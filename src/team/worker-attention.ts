@@ -1,10 +1,11 @@
 import type { TeamSnapshotV2 } from './runtime-v2.js';
+import type { ProviderStateRecord } from './provider-state.js';
 
 type SnapshotWorker = TeamSnapshotV2['workers'][number];
 type SnapshotTasks = TeamSnapshotV2['tasks'];
 type SnapshotTask = SnapshotTasks['items'][number];
 
-export type WorkerAttentionKind = 'dead' | 'provider_error' | 'blocked' | 'not_reporting' | 'silent';
+export type WorkerAttentionKind = 'dead' | 'waiting' | 'provider_error' | 'blocked' | 'not_reporting' | 'silent';
 
 export interface WorkerAttention {
   worker: string;
@@ -56,6 +57,11 @@ function lastReportMs(worker: SnapshotWorker, now: number): number | null {
   return Math.min(Math.max(...times), now);
 }
 
+/** The provider's reason in parentheses, or nothing when the state gives none. */
+function reasonSuffix(state: ProviderStateRecord): string {
+  return state.reason ? ` (${state.reason})` : '';
+}
+
 function attentionFor(
   worker: SnapshotWorker,
   tasks: SnapshotTasks,
@@ -66,6 +72,7 @@ function attentionFor(
   const workable = workableTaskIds(worker, tasks);
   // NaN when the screen has no valid unchangedSince; every comparison below is then false.
   const idleMs = now - (worker.unchangedSince === undefined ? Number.NaN : Date.parse(worker.unchangedSince));
+  const providerState = worker.providerState;
 
   if (isWorkerDead(worker) && open.length > 0) {
     return {
@@ -78,6 +85,19 @@ function attentionFor(
     };
   }
 
+  // Reported with or without an open task: the provider is stuck on a question the leader must answer.
+  if (providerState?.state === 'waiting') {
+    return {
+      worker: worker.name,
+      kind: 'waiting',
+      reason: `${providerState.provider} is waiting for an answer${reasonSuffix(providerState)}`,
+      since: providerState.updated_at,
+      task_ids: open,
+      key: `waiting:${worker.name}:${providerState.updated_at}`,
+    };
+  }
+
+  // The recorded error wins over a failed provider state: it names the error and keeps the entry it had before.
   if (worker.providerFailure && open.length > 0) {
     const { error, at } = worker.providerFailure;
     return {
@@ -87,6 +107,18 @@ function attentionFor(
       since: at,
       task_ids: open,
       key: `provider_error:${worker.name}:${error}`,
+    };
+  }
+
+  // Without a recorded error, a failed turn is reported with the same provider_error kind.
+  if (providerState?.state === 'failed' && open.length > 0) {
+    return {
+      worker: worker.name,
+      kind: 'provider_error',
+      reason: `the last ${providerState.provider} turn failed${reasonSuffix(providerState)}`,
+      since: providerState.updated_at,
+      task_ids: open,
+      key: `provider_error:${worker.name}:${providerState.updated_at}`,
     };
   }
 
@@ -132,7 +164,7 @@ function attentionFor(
   return null;
 }
 
-/** At most one entry per worker, chosen in the order dead, provider_error, blocked, not_reporting, silent. */
+/** At most one entry per worker, chosen in the order dead, waiting, provider_error, blocked, not_reporting, silent. */
 export function deriveWorkerAttention(
   snapshot: Pick<TeamSnapshotV2, 'workers' | 'tasks'>,
   options: { now?: number; silenceMs?: number; stallGraceMs?: number } = {},

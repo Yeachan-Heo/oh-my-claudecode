@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { TeamSnapshotV2 } from '../runtime-v2.js';
+import type { ProviderStateRecord } from '../provider-state.js';
 import type { TeamTask } from '../types.js';
 import {
   deriveWorkerAttention,
@@ -264,6 +265,126 @@ describe('deriveWorkerAttention', () => {
       `attention worker=worker-9 kind=not_reporting tasks=1 since=${minutesAgo(60)} for=60m reason="no turn progress"`,
     ]);
     expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+});
+
+function providerState(overrides: Partial<ProviderStateRecord>): ProviderStateRecord {
+  return {
+    schema_version: 1,
+    provider: 'codex',
+    source: 'hook',
+    launch_attempt_id: 'attempt-1',
+    state: 'working',
+    updated_at: minutesAgo(2),
+    ...overrides,
+  };
+}
+
+describe('deriveWorkerAttention: provider state', () => {
+  it('waiting row: a waiting worker gets an entry even without an open task', () => {
+    const withReason = snapshotOf(
+      [worker({ name: 'worker-1', providerState: providerState({ state: 'waiting', reason: 'permission', updated_at: minutesAgo(3) }) })],
+      [],
+    );
+    expect(deriveWorkerAttention(withReason, { now: NOW })).toEqual([
+      {
+        worker: 'worker-1',
+        kind: 'waiting',
+        reason: 'codex is waiting for an answer (permission)',
+        since: minutesAgo(3),
+        task_ids: [],
+        key: `waiting:worker-1:${minutesAgo(3)}`,
+      },
+    ]);
+
+    const withoutReason = snapshotOf(
+      [worker({ name: 'worker-1', providerState: providerState({ state: 'waiting', updated_at: minutesAgo(3) }) })],
+      [],
+    );
+    expect(deriveWorkerAttention(withoutReason, { now: NOW }).map((entry) => entry.reason)).toEqual([
+      'codex is waiting for an answer',
+    ]);
+  });
+
+  it('provider_error row: a failed turn with an open task gets the turn text', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-2', assignedTasks: ['2'], providerState: providerState({ state: 'failed', reason: 'usage_limit_exceeded', updated_at: minutesAgo(4) }) })],
+      [task('2', 'in_progress', { owner: 'worker-2' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-2',
+        kind: 'provider_error',
+        reason: 'the last codex turn failed (usage_limit_exceeded)',
+        since: minutesAgo(4),
+        task_ids: ['2'],
+        key: `provider_error:worker-2:${minutesAgo(4)}`,
+      },
+    ]);
+  });
+
+  it('provider_error row: a failed turn without an open task gives no entry', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-2', assignedTasks: ['2'], providerState: providerState({ state: 'failed', reason: 'usage_limit_exceeded' }) })],
+      [task('2', 'completed', { owner: 'worker-2' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('one entry when the recorded provider error and a failed state both exist: the recorded error wins', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-2',
+          assignedTasks: ['2'],
+          providerFailure: { error: 'usage_limit_exceeded', at: minutesAgo(4), launch_attempt_id: 'attempt-1' },
+          providerState: providerState({ state: 'failed', reason: 'usage_limit_exceeded', updated_at: minutesAgo(4) }),
+        }),
+      ],
+      [task('2', 'in_progress', { owner: 'worker-2' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-2',
+        kind: 'provider_error',
+        reason: 'the provider returned usage_limit_exceeded',
+        since: minutesAgo(4),
+        task_ids: ['2'],
+        key: 'provider_error:worker-2:usage_limit_exceeded',
+      },
+    ]);
+  });
+
+  it('waiting is checked before blocked: a blocked worker that is also waiting gets the waiting entry', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-1',
+          status: { state: 'blocked', reason: 'needs an answer', updated_at: minutesAgo(10) },
+          assignedTasks: ['1'],
+          providerState: providerState({ state: 'waiting', reason: 'permission', updated_at: minutesAgo(3) }),
+        }),
+      ],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual(['waiting']);
+  });
+
+  it('a working provider state with a still screen is silent, not not_reporting', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-4', unchangedSince: minutesAgo(31), providerState: providerState({ state: 'working' }), assignedTasks: ['5'] })],
+      [task('5', 'in_progress', { owner: 'worker-4' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-4',
+        kind: 'silent',
+        reason: 'no change on screen for 31m',
+        since: minutesAgo(31),
+        task_ids: ['5'],
+        key: 'silent:worker-4',
+      },
+    ]);
   });
 });
 

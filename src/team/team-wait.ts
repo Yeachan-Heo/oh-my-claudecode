@@ -45,6 +45,7 @@ export const TEAM_WAIT_REASONS = [
   'worker_dead',
   'worker_provider_error',
   'worker_blocked',
+  'worker_waiting',
   'worker_not_reporting',
   'worker_silent',
   'team_idle',
@@ -63,6 +64,7 @@ export type TeamWaitErrorCode =
 /** Attention kinds that end a wait, mapped to the reason they end it with. */
 const ATTENTION_REASON: Partial<Record<WorkerAttentionKind, TeamWaitReason>> = {
   dead: 'worker_dead',
+  waiting: 'worker_waiting',
   provider_error: 'worker_provider_error',
   blocked: 'worker_blocked',
   not_reporting: 'worker_not_reporting',
@@ -74,6 +76,7 @@ const ATTENTION_REASON_ORDER: readonly TeamWaitReason[] = [
   'worker_dead',
   'worker_provider_error',
   'worker_blocked',
+  'worker_waiting',
   'worker_not_reporting',
   'worker_silent',
 ];
@@ -254,8 +257,8 @@ function isFreeWorker(
   now: number,
 ): boolean {
   if (isWorkerDead(worker)) return true;
-  // A provider error stops the worker, so its idle pane does not mean it is free while it has open tasks.
-  if (attention?.kind === 'provider_error') return false;
+  // A provider error stops the worker, and a waiting one needs an answer: its idle pane does not mean it is free.
+  if (attention?.kind === 'provider_error' || attention?.kind === 'waiting') return false;
   if (attention && attention.kind !== 'silent' && worker.paneState !== 'busy') return true;
   if (worker.paneState === 'idle' || worker.paneState === 'trust') return true;
   const unchangedMs = now - (worker.unchangedSince === undefined ? Number.NaN : Date.parse(worker.unchangedSince));
@@ -293,6 +296,8 @@ function nextStep(reason: TeamWaitReason, team: string): string {
       return `Open the worker pane and check its provider limit or login, then run ${waitAgain()}.`;
     case 'worker_blocked':
       return `Send the worker an answer with ${formatOmcCliInvocation('team api send-message')}, then run ${waitAgain()}.`;
+    case 'worker_waiting':
+      return `Open the worker pane and answer the question, then run ${waitAgain()}.`;
     case 'worker_not_reporting':
     case 'worker_silent':
       return `Look at the worker pane before you act; nothing was stopped. Then run ${waitAgain()}.`;
