@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PassThrough, Writable } from 'node:stream';
+import { Duplex, PassThrough, Writable } from 'node:stream';
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type SharedChild, type SharedSessionStreams, SharedMcpServer } from '../server.js';
@@ -233,13 +233,16 @@ interface Harness {
 let dir = '';
 let open: Harness[] = [];
 
-function harness(options: { configure?: (child: FakeChild, index: number) => void; logPath?: string } = {}): Harness {
+function harness(
+  options: { configure?: (child: FakeChild, index: number) => void; logPath?: string; onStop?: () => void } = {},
+): Harness {
   const queue = new SessionQueue();
   const children: FakeChild[] = [];
   const logPath = options.logPath ?? join(dir, 'linear.log');
   const server = new SharedMcpServer({
     name: 'linear',
     sessions: queue,
+    onStop: options.onStop,
     spawnChild: () => {
       const child = new FakeChild(children.length + 1);
       options.configure?.(child, children.length);
@@ -768,5 +771,108 @@ describe('SharedMcpServer', () => {
     expect((await client.waitFor((msg) => msg.error !== undefined)).error?.code).toBe(-32000);
     expect(client.input.destroyed).toBe(true);
     expect(client.output.writableEnded).toBe(true);
+  });
+
+  it('a session refused after stop() gets its reason even when input and output are one socket', async () => {
+    const h = harness();
+    await h.ready(0);
+    h.server.stop();
+    const written: string[] = [];
+    const socket = new Duplex({
+      read() {},
+      write(chunk: Buffer, _encoding, callback) {
+        written.push(chunk.toString());
+        callback();
+      },
+    });
+    h.queue.add({ input: socket, output: socket });
+    await waitUntil(() => (socket.destroyed ? true : undefined));
+    const reply = JSON.parse(written.join('')) as Msg;
+    expect(reply.error?.code).toBe(-32000);
+    expect(reply.error?.message).toContain('has stopped');
+  });
+
+  it('a child that stops reading its input is abandoned after five minutes, and the next child takes over', async () => {
+    const h = harness();
+    const first = await h.ready(0);
+    const a = await attached(h);
+    first.stalled = true;
+    const text = 'x'.repeat(12 * MiB);
+    for (let id = 1; id <= 3; id++) a.send(echo(id, text));
+    await waitUntil(() => (a.input.isPaused() ? true : undefined));
+    vi.advanceTimersByTime(5 * MINUTE - 1);
+    await tick(3);
+    expect(first.exited).toBe(false);
+    vi.advanceTimersByTime(1);
+    await h.ready(1);
+    expect(first.exited).toBe(true);
+    a.send(echo(4, 'after'));
+    expect(textOf(await a.waitFor((msg) => msg.id === 4))).toBe('after');
+  });
+
+  it('a request that arrives after a child exits and before it closes waits for the next child', async () => {
+    const h = harness();
+    const first = await h.ready(0);
+    const a = await attached(h);
+    first.exited = true;
+    first.emit('exit', 1, null);
+    a.send(echo(1, 'between'));
+    await tick(5);
+    expect(a.received.some((msg) => msg.id === 1)).toBe(false);
+    vi.advanceTimersByTime(1000);
+    await h.ready(1);
+    expect(textOf(await a.waitFor((msg) => msg.id === 1))).toBe('between');
+  });
+
+  it('run() ends only after a child abandoned for not answering initialize has exited', async () => {
+    const h = harness({
+      configure: (child) => {
+        child.silent = true;
+        child.stubborn = true;
+      },
+    });
+    let ended = false;
+    h.done.then(() => {
+      ended = true;
+    });
+    vi.advanceTimersByTime(2 * MINUTE);
+    const [child] = h.children;
+    expect(child?.signals).toEqual(['SIGTERM']);
+    vi.advanceTimersByTime(5 * 1000 - 1);
+    h.server.stop();
+    await tick(3);
+    expect(ended).toBe(false);
+    vi.advanceTimersByTime(1);
+    await tick(3);
+    expect(child?.signals).toEqual(['SIGTERM', 'SIGKILL']);
+    expect(ended).toBe(true);
+  });
+
+  it('onStop runs once, synchronously, when the server starts to stop', async () => {
+    const calls: string[] = [];
+    const h = harness({
+      onStop: () => {
+        calls.push('stop');
+      },
+    });
+    await h.ready(0);
+    h.server.stop();
+    expect(calls).toEqual(['stop']);
+    h.server.stop();
+    await tick(3);
+    expect(calls).toEqual(['stop']);
+  });
+
+  it('onStop runs when the idle timeout ends the server', async () => {
+    const calls: string[] = [];
+    const h = harness({
+      onStop: () => {
+        calls.push('stop');
+      },
+    });
+    await h.ready(0);
+    vi.advanceTimersByTime(10 * MINUTE);
+    await tick(3);
+    expect(calls).toEqual(['stop']);
   });
 });

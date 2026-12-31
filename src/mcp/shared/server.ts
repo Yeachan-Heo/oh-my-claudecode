@@ -23,6 +23,8 @@ const CALL_TIMEOUT_MS = 30 * 60 * 1000;
 const START_TIMEOUT_MS = 2 * 60 * 1000;
 const IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 const KILL_AFTER_MS = 5 * 1000;
+/** How long a child may leave a full stdin unread before it is abandoned as stalled. */
+const STALL_TIMEOUT_MS = 5 * 60 * 1000;
 /** After 'exit', how long the child's last stdout lines may take to arrive when a grandchild keeps a pipe open. */
 const EXIT_DRAIN_MS = 1000;
 const DEATH_WINDOW_MS = 60 * 1000;
@@ -68,6 +70,8 @@ export interface SharedMcpServerOptions {
   readonly spawnChild: () => SharedChild;
   /** Log of child stderr and lifecycle events. */
   readonly logPath: string;
+  /** Called once, synchronously, as the server starts to stop: on stop(), when it goes idle, or when it fails. Nothing is torn down yet. */
+  readonly onStop?: () => void;
 }
 
 interface Session {
@@ -107,6 +111,7 @@ export class SharedMcpServer {
   private readonly spawnChild: () => SharedChild;
   private readonly logPath: string;
   private readonly log: BoundedLog;
+  private readonly onStop: (() => void) | undefined;
 
   private readonly sessions = new Map<number, Session>();
   /** Sessions whose input is paused because the child's stdin is full. */
@@ -130,6 +135,10 @@ export class SharedMcpServer {
   private paused = false;
   private pauseTimer: Timer | undefined;
   private idleTimer: Timer | undefined;
+  /** Armed while sessions wait on a full child stdin; the child is abandoned if it does not read it in time. */
+  private stallTimer: Timer | undefined;
+  /** Children abandoned while running; shutdown waits for each to exit. */
+  private readonly abandoned = new Set<Promise<void>>();
   private listChangedDue = false;
 
   private stopped = false;
@@ -141,9 +150,10 @@ export class SharedMcpServer {
     this.spawnChild = options.spawnChild;
     this.logPath = options.logPath;
     this.log = new BoundedLog(options.logPath);
+    this.onStop = options.onStop;
   }
 
-  /** Starts the child and accepts sessions. Resolves when the server stops and its child has exited; rejects when the child's protocol is unsupported. */
+  /** Starts the child and accepts sessions. Resolves when the server stops and every child it started has exited; rejects when the child's protocol is unsupported. */
   run(): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       this.finish = { resolve, reject };
@@ -271,7 +281,8 @@ export class SharedMcpServer {
       this.fail(session, request.id, CALL_LOST, this.keepsExitingMessage());
       return;
     }
-    if (this.child !== null && this.initResult !== null) {
+    // A child that has exited but not yet closed cannot take the request; it waits for the next child.
+    if (this.child !== null && this.initResult !== null && !this.exitedChildren.has(this.child)) {
       this.dispatch(session, request);
       return;
     }
@@ -488,11 +499,13 @@ export class SharedMcpServer {
     this.startTimer = setTimeout(() => this.abandonChild(child, 'did not answer initialize within 2 minutes'), START_TIMEOUT_MS);
   }
 
-  /** Gives up on the current child: its calls fail, and it is asked to exit. */
+  /** Gives up on the current child: its calls fail, and it is asked to exit. Shutdown waits for it to exit too. */
   private abandonChild(child: SharedChild, reason: string): void {
     if (child !== this.child) return;
     this.childDied(child, reason);
-    void this.stopChild(child);
+    const stopping = this.stopChild(child);
+    this.abandoned.add(stopping);
+    void stopping.then(() => this.abandoned.delete(stopping));
   }
 
   /** Closes a child's stdin and sends SIGTERM, then SIGKILL after KILL_AFTER_MS. Resolves once it has exited. */
@@ -572,8 +585,11 @@ export class SharedMcpServer {
   private shutdown(error: Error | undefined): void {
     if (this.stopped) return;
     this.stopped = true;
+    this.onStop?.();
     clearTimeout(this.startTimer);
     clearTimeout(this.pauseTimer);
+    clearTimeout(this.stallTimer);
+    this.stallTimer = undefined;
     this.disarmIdle();
     const child = this.child;
     this.child = null;
@@ -590,9 +606,9 @@ export class SharedMcpServer {
       this.fail(queued.session, queued.request.id, CALL_LOST, `The shared MCP server "${this.name}" stopped before this call reached it.`);
     }
     for (const session of [...this.sessions.values()]) this.closeSession(session);
-    // run() resolves only once the child has gone, so nothing it started outlives the server.
-    const exited = child === null ? Promise.resolve() : this.stopChild(child);
-    void exited.then(() => {
+    // run() resolves only once every child it started directly has exited. Grandchildren are not signalled or waited for.
+    const stopping = child === null ? [] : [this.stopChild(child)];
+    void Promise.all([...stopping, ...this.abandoned]).then(() => {
       this.log.close();
       if (error === undefined) this.finish?.resolve();
       else this.finish?.reject(error);
@@ -601,12 +617,22 @@ export class SharedMcpServer {
 
   /** Pauses a session that sends faster than the child reads; it resumes when the child's stdin drains. */
   private throttle(session: Session): void {
-    if (session.closed || this.child === null || this.child.stdin.writableLength <= MAX_BUFFER_BYTES) return;
+    const child = this.child;
+    if (session.closed || child === null || child.stdin.writableLength <= MAX_BUFFER_BYTES) return;
     this.throttled.add(session);
     session.streams.input.pause();
+    // A child that never reads its full stdin would hold this session forever; it is abandoned once the clock runs out.
+    if (this.stallTimer !== undefined) return;
+    this.stallTimer = setTimeout(() => {
+      this.stallTimer = undefined;
+      this.abandonChild(child, `stopped reading its input for ${STALL_TIMEOUT_MS / (60 * 1000)} minutes`);
+    }, STALL_TIMEOUT_MS);
   }
 
+  /** Resumes the paused sessions. Any read by the child, or its exit, stops the stall clock. */
   private resumeThrottled(): void {
+    clearTimeout(this.stallTimer);
+    this.stallTimer = undefined;
     for (const session of this.throttled) session.streams.input.resume();
     this.throttled.clear();
   }
@@ -688,8 +714,8 @@ function refuse(streams: SharedSessionStreams, message: JsonObject): void {
   const ignore = (): void => undefined;
   streams.input.on('error', ignore);
   streams.output.on('error', ignore);
-  streams.input.destroy();
-  streams.output.end(`${JSON.stringify(message)}\n`);
+  // The input comes last: when both are one socket, destroying it first would drop the reason.
+  streams.output.end(`${JSON.stringify(message)}\n`, () => streams.input.destroy());
 }
 
 /** Releases a child's pipes. A grandchild that inherited them can keep them open after the child has gone. */

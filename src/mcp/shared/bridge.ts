@@ -227,7 +227,7 @@ class Bridge {
     this.pump();
   }
 
-  /** The connection broke. Repeatable requests go back to the queue once; the others get an error, since they may have taken effect. */
+  /** The connection broke. Repeatable requests and the first initialize go back to the queue once; the others get an error, since they may have taken effect. */
   private detach(socket: Duplex): void {
     if (socket !== this.socket) return;
     this.socket = null;
@@ -239,7 +239,9 @@ class Bridge {
         clearTimeout(item.timer);
         continue;
       }
-      if (REPEATABLE_METHODS.has(item.method) && !item.retried) {
+      const repeatable =
+        REPEATABLE_METHODS.has(item.method) || (item.method === 'initialize' && this.initialized === null);
+      if (repeatable && !item.retried) {
         item.retried = true;
         repeat.push(item);
       } else {
@@ -363,6 +365,15 @@ class Bridge {
         clearTimeout(queued.timer);
         this.queue = this.queue.filter((item) => item !== queued);
         return;
+      }
+      if (key !== null) {
+        const sent = this.inFlight.get(key);
+        // Written and cancelled: the request is released here, so no timeout fires for it, a broken connection does not
+        // answer it, and a late response is dropped. The notification still goes to the shared process below.
+        if (sent && !sent.internal) {
+          clearTimeout(sent.timer);
+          this.inFlight.delete(key);
+        }
       }
     }
     if (method === 'notifications/initialized') this.initializedNotification = line;

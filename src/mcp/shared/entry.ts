@@ -276,15 +276,19 @@ async function runServe(command: { socketPath: string; pidPath: string }, io: Sh
   const input = parseServeInput(await readAll(io.stdin));
   if (input === null) return fail(io, 'Invalid shared MCP definition on stdin.');
 
+  // Read before the socket accepts anything: from listen to server.run() there must be no await, or a bridge that
+  // connects in that window sends its requests while no session is read and they are lost.
+  const startTime = await getCurrentProcessStartTime();
   const sessions = new SessionQueue();
-  let stopping = false;
-  const listener = net.createServer((socket) => {
-    if (stopping) socket.destroy();
-    else acceptSession(socket, input.name, sessions);
-  });
+  const listener = net.createServer((socket) => acceptSession(socket, input.name, sessions));
   // A failed listen means another process owns these paths; it is left untouched.
   await listen(listener, command.socketPath);
 
+  // Stops new bridges at once: the listener closes and the socket file goes, while the child exits.
+  const release = (): void => {
+    listener.close();
+    fs.rmSync(command.socketPath, { force: true });
+  };
   const server = new SharedMcpServer({
     name: input.name,
     sessions,
@@ -296,12 +300,12 @@ async function runServe(command: { socketPath: string; pidPath: string }, io: Sh
         windowsHide: true,
       }),
     logPath: getGlobalOmcStatePath('mcp-shared', `${input.name}.log`),
+    onStop: release,
   });
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
     process.on(signal, () => server.stop());
   }
   try {
-    const startTime = await getCurrentProcessStartTime();
     fs.writeFileSync(
       command.pidPath,
       JSON.stringify({ pid: process.pid, startTime, protocol: MCP_SHARED_PROTOCOL_VERSION, socketPath: command.socketPath }),
@@ -310,9 +314,7 @@ async function runServe(command: { socketPath: string; pidPath: string }, io: Sh
     await server.run();
     return EXIT_OK;
   } finally {
-    stopping = true;
-    listener.close();
-    fs.rmSync(command.socketPath, { force: true });
+    release();
     fs.rmSync(command.pidPath, { force: true });
   }
 }

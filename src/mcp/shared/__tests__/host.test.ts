@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import * as net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -82,6 +82,7 @@ describe.skipIf(!POSIX)('shared MCP host', () => {
 
       expect(key.length).toBe(32);
       expect(statSync(join(home, 'mcp-shared.key')).mode & 0o777).toBe(0o600);
+      expect(readdirSync(home)).toEqual(['mcp-shared.key']);
       expect(loadSharedKey().equals(key)).toBe(true);
     });
 

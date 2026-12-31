@@ -461,4 +461,80 @@ describe.skipIf(process.platform === 'win32')('bridge', () => {
     expect(bridge.outcome).toEqual({});
     expect(conn.socket.destroyed).toBe(true);
   });
+
+  it('forwards a cancellation of a sent request and releases it: no timeout fires and a late answer is dropped', async () => {
+    const conn = connection();
+    const bridge = await startInitialized(scriptedOpen(conn.socket).open, conn);
+
+    bridge.send({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'slow' } });
+    await run(0);
+    expect(count(conn, 'tools/call')).toBe(1);
+
+    bridge.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 9 } });
+    await run(0);
+    expect(conn.sent.at(-1)).toEqual({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 9 } });
+
+    const before = bridge.received.length;
+    conn.reply({ jsonrpc: '2.0', id: 9, result: { content: [] } });
+    await run(REQUEST_DEADLINE_MS + 1_000);
+    expect(bridge.received).toHaveLength(before);
+    expect(count(conn, 'tools/call')).toBe(1);
+  });
+
+  it('neither answers nor repeats a cancelled request when the connection breaks', async () => {
+    const first = connection();
+    const second = connection();
+    const { open } = scriptedOpen(first.socket, second.socket);
+    const bridge = await startInitialized(open, first);
+
+    bridge.send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'slow' } });
+    await run(0);
+    bridge.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 3 } });
+    await run(0);
+    const before = bridge.received.length;
+
+    first.break();
+    await run(1_000);
+    expect(bridge.received).toHaveLength(before);
+    expect(count(first, 'tools/call')).toBe(1);
+    expect(count(second, 'tools/call')).toBe(0);
+  });
+
+  it('repeats a broken first initialize once and keeps its deadline', async () => {
+    const first = connection();
+    const second = connection();
+    const { open } = scriptedOpen(first.socket, second.socket);
+    const bridge = startBridge(open, { MCP_TIMEOUT: '10000' });
+    bridge.send(INITIALIZE);
+    await run(0);
+    expect(count(first, 'initialize')).toBe(1);
+
+    first.break();
+    await run(1_000);
+    expect(count(second, 'initialize')).toBe(1);
+    expect(second.sent[0]).toEqual(INITIALIZE);
+    expect(bridge.received).toEqual([]);
+
+    // The deadline counts from the client's request, so the repeat gets until then and no longer.
+    await run(SHORT_INITIALIZE_MS - 1_000);
+    expect(bridge.received).toEqual([errorAt(1, -32000, STILL_STARTING)]);
+  });
+
+  it('answers a broken first initialize with -32001 when its repeat breaks too, and repeats it no further', async () => {
+    const first = connection();
+    const second = connection();
+    const third = connection();
+    const { open } = scriptedOpen(first.socket, second.socket, third.socket);
+    const bridge = startBridge(open, { MCP_TIMEOUT: '10000' });
+    bridge.send(INITIALIZE);
+    await run(0);
+
+    first.break();
+    await run(1_000);
+    second.break();
+    await run(1_000);
+
+    expect(bridge.received).toEqual([errorAt(1, -32001, LOST)]);
+    expect(count(third, 'initialize')).toBe(0);
+  });
 });

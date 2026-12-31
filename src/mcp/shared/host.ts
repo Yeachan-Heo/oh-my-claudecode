@@ -42,6 +42,8 @@ export class SharedMcpError extends Error {
 export interface SharedPaths {
   /** Private directory that holds the socket and the pid file. */
   dir: string;
+  /** Directories above `dir` that must be private too, outermost first. */
+  parents: string[];
   socketPath: string;
   pidPath: string;
 }
@@ -118,26 +120,40 @@ export function loadSharedKey(): Buffer {
   const existing = readKeyIfPresent(keyPath);
   if (existing) return existing;
   fs.mkdirSync(path.dirname(keyPath), { recursive: true });
+  // The key is written in full under a temporary name and published with link, so no reader sees a partial key.
+  // When another process published its key first, EEXIST leaves that key in place.
+  const tempPath = `${keyPath}.${randomBytes(8).toString('hex')}.tmp`;
   try {
-    fs.writeFileSync(keyPath, randomBytes(KEY_BYTES), { flag: 'wx', mode: 0o600 });
+    fs.writeFileSync(tempPath, randomBytes(KEY_BYTES), { flag: 'wx', mode: 0o600 });
+    fs.linkSync(tempPath, keyPath);
   } catch (error) {
-    // Another process created the key between the read and the write; its key is the one to use.
     if (codeOf(error) !== 'EEXIST') throw error;
+  } finally {
+    fs.rmSync(tempPath, { force: true });
   }
   const key = readKeyIfPresent(keyPath);
   if (!key) throw new SharedMcpError(`${keyPath} disappeared while it was created`);
   return key;
 }
 
+function sharedPathsIn(dir: string, parents: string[], hash: string): SharedPaths {
+  return { dir, parents, socketPath: path.join(dir, `${hash}.sock`), pidPath: path.join(dir, `${hash}.pid`) };
+}
+
 /** Socket and pid paths of the shared process with this hash. The directory carries the user and the protocol version. */
 export function resolveSharedPaths(hash: string): SharedPaths {
   const uid = uidOf();
-  let dir = path.join(getRuntimeDir(), `mcp-shared-${uid}`, `v${MCP_SHARED_PROTOCOL_VERSION}`);
-  if (Buffer.byteLength(path.join(dir, `${hash}.sock`), 'utf8') > MAX_UNIX_SOCKET_PATH_BYTES) {
-    // A long XDG_RUNTIME_DIR or home directory would push the socket past sockaddr_un; use a short per-user location.
-    dir = path.join('/tmp', `omc-${uid}`, 'mcp-shared', `v${MCP_SHARED_PROTOCOL_VERSION}`);
+  const version = `v${MCP_SHARED_PROTOCOL_VERSION}`;
+  const runtime = getRuntimeDir();
+  const sharedRoot = path.join(runtime, `mcp-shared-${uid}`);
+  const dir = path.join(sharedRoot, version);
+  if (Buffer.byteLength(path.join(dir, `${hash}.sock`), 'utf8') <= MAX_UNIX_SOCKET_PATH_BYTES) {
+    return sharedPathsIn(dir, [runtime, sharedRoot], hash);
   }
-  return { dir, socketPath: path.join(dir, `${hash}.sock`), pidPath: path.join(dir, `${hash}.pid`) };
+  // A long XDG_RUNTIME_DIR or home directory would push the socket past sockaddr_un; use a short per-user location.
+  const tmpRoot = path.join('/tmp', `omc-${uid}`);
+  const tmpShared = path.join(tmpRoot, 'mcp-shared');
+  return sharedPathsIn(path.join(tmpShared, version), [tmpRoot, tmpShared], hash);
 }
 
 /** Opens the socket. Resolves null when nothing listens there. */
@@ -147,7 +163,9 @@ function connectSocket(socketPath: string): Promise<net.Socket | null> {
     // The listener stays attached for the life of the socket, so a later error cannot crash the process.
     socket.on('error', (error: Error) => {
       socket.destroy();
-      if (codeOf(error) === 'ECONNREFUSED' || codeOf(error) === 'ENOENT') resolve(null);
+      // A leftover regular file answers ENOTSOCK on macOS and ECONNREFUSED on Linux: both mean nothing listens there.
+      const code = codeOf(error);
+      if (code === 'ECONNREFUSED' || code === 'ENOENT' || code === 'ENOTSOCK') resolve(null);
       else reject(error);
     });
     socket.once('connect', () => resolve(socket));
@@ -280,7 +298,7 @@ export async function openSharedSocket(target: SharedTarget, options: OpenShared
     const raced = await attachShared(target.name, paths, options.stat);
     if (raced) return raced;
     await removeStaleShared(paths);
-    ensurePrivateDir(paths.dir);
+    for (const dir of [...paths.parents, paths.dir]) ensurePrivateDir(dir);
     options.onStart?.();
     (options.spawn ?? spawnServe(options.entryPath))(paths, serveInputOf(target));
     return await waitForShared(target.name, paths, options.stat);
