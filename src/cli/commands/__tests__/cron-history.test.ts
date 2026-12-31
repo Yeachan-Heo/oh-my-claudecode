@@ -192,7 +192,7 @@ describe('missed runs on Windows and with until', () => {
       started('a', at(31, 3, 0, 1)),
     ];
 
-    expect(missedRuns(rows, { cron: '0 3 * * *', addedAt: added, platform: 'linux' }, at(31, 12))).toBeNull();
+    expect(missedRuns(rows, { cron: '0 3 * * *', addedAt: added, platform: 'linux' }, at(31, 12, 0))).toBeNull();
   });
 });
 
