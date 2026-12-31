@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { GOOGLE_API_KEY, OPENAI_PROJECT_KEY, ORDINARY_SENTENCES } from '../../../__tests__/helpers/credential-shapes.js';
 import { collectRules, renderRuleLines } from '../rules.js';
 import { directiveFixture, memoryFixture, noteFixture } from './helpers.js';
 
@@ -42,6 +43,21 @@ describe('collectRules', () => {
     expect(masked.text).toBe('Use ghp_**** only');
     expect(multiline.text).toBe('Line one omc:evil line two');
     expect(multiline.text).not.toContain('<!--');
+  });
+
+  it.each([OPENAI_PROJECT_KEY, GOOGLE_API_KEY])('masks the shape of a $name in directives and notes', ({ prefix, value }) => {
+    const memory = memoryFixture('/project', [directiveFixture(`Use ${value} only`, 'dir-1a2b3c4d')], [noteFixture(`Call it with ${value}`)]);
+
+    expect(collectRules(memory, NOW).map((rule) => rule.text)).toEqual([
+      `Use ${prefix}[REDACTED] only`,
+      `Call it with ${prefix}[REDACTED]`,
+    ]);
+  });
+
+  it.each([...ORDINARY_SENTENCES, 'Local tests use PASSWORD=short'])('keeps text without a known key shape: %s', (sentence) => {
+    const memory = memoryFixture('/project', [], [noteFixture(sentence)]);
+
+    expect(collectRules(memory, NOW).map((rule) => rule.text)).toEqual([sentence]);
   });
 
   it('keeps ordinary words after Bot and Bearer, and still masks a token-shaped value', () => {
