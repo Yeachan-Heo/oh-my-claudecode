@@ -39,17 +39,23 @@ const savedGitEnv = {
   GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
   GIT_CONFIG_SYSTEM: process.env.GIT_CONFIG_SYSTEM,
   GIT_CEILING_DIRECTORIES: process.env.GIT_CEILING_DIRECTORIES,
+  XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
 };
+// Git reads $XDG_CONFIG_HOME/git/ignore even with the global config off, so point it at an empty directory.
+let emptyXdgConfigHome: string;
 beforeAll(() => {
   process.env.GIT_CONFIG_GLOBAL = NULL_CONFIG;
   process.env.GIT_CONFIG_SYSTEM = NULL_CONFIG;
   process.env.GIT_CEILING_DIRECTORIES = tmpdir();
+  emptyXdgConfigHome = mkdtempSync(join(tmpdir(), 'node-modules-link-xdg-'));
+  process.env.XDG_CONFIG_HOME = emptyXdgConfigHome;
 });
 afterAll(() => {
   for (const [name, value] of Object.entries(savedGitEnv)) {
     if (value === undefined) delete process.env[name];
     else process.env[name] = value;
   }
+  rmSync(emptyXdgConfigHome, { recursive: true, force: true });
 });
 
 function git(cwd: string, ...args: string[]): string {

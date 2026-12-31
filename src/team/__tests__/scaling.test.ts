@@ -181,8 +181,12 @@ const gitWorktreeMocks = vi.hoisted(() => ({
 }));
 
 const loaderMocks = vi.hoisted(() => ({
-  // A test sets this to replace the plugin config that scaleUp loads; undefined keeps the real loader.
+  // A test sets this to replace the plugin config that scaleUp loads; undefined keeps the empty default config.
   pluginConfig: undefined as PluginConfig | undefined,
+  // A test sets this to make the config read throw.
+  loadError: undefined as Error | undefined,
+  // The working directory of each config read.
+  loadedFrom: [] as Array<string | undefined>,
 }));
 
 const workerLaunchMocks = vi.hoisted(() => ({
@@ -277,7 +281,11 @@ vi.mock('../../config/loader.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../config/loader.js')>();
   return {
     ...actual,
-    loadConfig: (...args: Parameters<typeof actual.loadConfig>) => loaderMocks.pluginConfig ?? actual.loadConfig(...args),
+    loadConfig: (workingDirectory?: string) => {
+      loaderMocks.loadedFrom.push(workingDirectory);
+      if (loaderMocks.loadError) throw loaderMocks.loadError;
+      return loaderMocks.pluginConfig ?? ({} as PluginConfig);
+    },
   };
 });
 
@@ -1410,10 +1418,73 @@ describe('scaleUp duplicate worker guard', () => {
       gitWorktreeMocks.ensureWorkerWorktree.mockReturnValue({ path: join(cwd, '.omc', 'team', 'demo-team', 'worktrees', 'worker-2'),
         branch: 'worker-2', detached: false, created: true });
       gitWorktreeMocks.installWorktreeRootAgents.mockReturnValue(undefined);
+      loaderMocks.loadedFrom.length = 0;
     });
 
     afterEach(() => {
       loaderMocks.pluginConfig = undefined;
+      loaderMocks.loadError = undefined;
+    });
+
+    it('reads the team config from the leader directory', async () => {
+      await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+      expect(loaderMocks.loadedFrom).toContain(resolve(cwd));
+    });
+
+    it('does not read the team config when the worktree mode is disabled, even if the read would fail', async () => {
+      config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'disabled' });
+      loaderMocks.loadError = new Error('invalid team.ops config');
+
+      const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+      expect(result).toMatchObject({ ok: true });
+      expect(loaderMocks.loadedFrom).toEqual([]);
+    });
+
+    it('scales up without linking when the team config cannot be read, and says why on stderr', async () => {
+      loaderMocks.loadError = new Error('invalid team.ops config');
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      try {
+        const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+          { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+        expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+        expect(gitWorktreeMocks.ensureWorkerWorktree).toHaveBeenCalledTimes(1);
+        expect(gitWorktreeMocks.ensureWorkerWorktree.mock.calls[0]?.[3]).not.toHaveProperty('linkNodeModules');
+        const linkLines = stderr.mock.calls.map(([chunk]) => String(chunk)).filter(chunk => chunk.includes('node_modules not linked'));
+        expect(linkLines).toEqual(['[omc] node_modules not linked: the config cannot be read (invalid team.ops config).\n']);
+      } finally {
+        stderr.mockRestore();
+      }
+    });
+
+    it('tells the scaled worker to install dependencies when its packages were not linked because of a workspace', async () => {
+      gitWorktreeMocks.ensureWorkerWorktree.mockReturnValueOnce({ path: join(cwd, '.omc', 'team', 'demo-team', 'worktrees', 'worker-2'),
+        branch: 'worker-2', detached: false, created: true, packagesNotLinked: 'workspaces' });
+      loaderMocks.pluginConfig = { team: { ops: { linkNodeModules: true } } } as PluginConfig;
+
+      const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+      expect(result).toMatchObject({ ok: true });
+      const overlay = await readFile(join(teamStateRoot(cwd, 'demo-team'), 'workers', 'worker-2', 'AGENTS.md'), 'utf-8');
+      expect(overlay).toContain('Install dependencies in this worktree before you trust test results.');
+    });
+
+    it('adds no install note to the scaled worker when the leader has no node_modules to link', async () => {
+      gitWorktreeMocks.ensureWorkerWorktree.mockReturnValueOnce({ path: join(cwd, '.omc', 'team', 'demo-team', 'worktrees', 'worker-2'),
+        branch: 'worker-2', detached: false, created: true, packagesNotLinked: 'no_node_modules' });
+      loaderMocks.pluginConfig = { team: { ops: { linkNodeModules: true } } } as PluginConfig;
+
+      const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+      expect(result).toMatchObject({ ok: true });
+      const overlay = await readFile(join(teamStateRoot(cwd, 'demo-team'), 'workers', 'worker-2', 'AGENTS.md'), 'utf-8');
+      expect(overlay).not.toContain('Install dependencies in this worktree before you trust test results.');
     });
 
     it('asks the worktree to link the leader packages when the switch is true on the host backend', async () => {

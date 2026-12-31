@@ -1,16 +1,17 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { existsSync, lstatSync, mkdirSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, writeFileSync } from 'fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import type { PluginConfig } from '../../shared/types.js';
 import { removeWithPushGuards } from './push-guard-cleanup.js';
 
-// team.ops.linkNodeModules at the entry point: startTeamV2 links the leader's packages into the worker worktree only when the switch is true.
+// team.ops.linkNodeModules at the entry point: startTeamV2 links the leader's packages into the worker worktree only when the switch is true and the backend is host.
 // Tmux and the provider launch are mocked as in runtime-v2.pr-flow.test.ts; git, the worktree and the team state are real.
 
 const mocks = vi.hoisted(() => ({
+  containerBinDir: '/opt/omc',
   createTeamSession: vi.fn(),
   spawnWorkerInPane: vi.fn(),
   spawnOwnedWorkerInPane: vi.fn(),
@@ -75,7 +76,7 @@ vi.mock('../tmux-session.js', async importOriginal => ({
 vi.mock('../model-contract.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../model-contract.js')>(),
   resolveValidatedBinaryPath: (agentType?: string) => `/usr/bin/${agentType ?? 'claude'}`,
-  resolveContainerRuntimeBinary: (runtime: string) => `/opt/omc/${runtime}`,
+  resolveContainerRuntimeBinary: (runtime: string) => `${mocks.containerBinDir}/${runtime}`,
   buildWorkerArgv: (agentType?: string) => [`/usr/bin/${agentType ?? 'claude'}`],
   assertHeadlessSupported: () => {},
   isHeadlessSupportedOnPlatform: () => true,
@@ -118,6 +119,7 @@ describe('runtime-v2 linked node_modules', () => {
     vi.stubEnv('OMC_STATE_DIR', undefined);
     vi.stubEnv('OMC_TEAM_WORKTREE_MODE', undefined);
     vi.stubEnv('OMC_TEAM_EXECUTION_BACKEND', undefined);
+    mocks.containerBinDir = '/opt/omc';
     vi.resetModules();
     mocks.createTeamSession.mockResolvedValue({
       sessionName: 'node-modules-link-session',
@@ -256,6 +258,26 @@ describe('runtime-v2 linked node_modules', () => {
     expect(lstatSync(linked).isSymbolicLink()).toBe(true);
     expect(existsSync(join(linked, 'index.js'))).toBe(true);
     expect(await overlayOf(teamName)).not.toContain(INSTALL_NOTE);
+  });
+
+  it.skipIf(process.platform === 'win32')('links no packages on the podman backend, where the leader checkout is not visible, even when the switch is true', async () => {
+    const teamName = 'link-podman';
+    initLeaderRepo(cwd, PLAIN_PACKAGE);
+    const { ensureWorkerWorktree } = await import('../git-worktree.js');
+    // The container launch checks the image by running the runtime binary, so a stub podman that exits 0 stands in for it.
+    const binDir = join(home, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(join(binDir, 'podman'), '#!/bin/sh\nexit 0\n');
+    chmodSync(join(binDir, 'podman'), 0o755);
+    mocks.containerBinDir = binDir;
+    vi.stubEnv('OMC_TEAM_EXECUTION_BACKEND', 'podman');
+    vi.stubEnv('OMC_TEAM_CONTAINER_IMAGE', 'img:1');
+
+    await startLinkedTeam(teamName, true);
+
+    expect(vi.mocked(ensureWorkerWorktree)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(ensureWorkerWorktree).mock.calls[0]?.[3]).not.toHaveProperty('linkNodeModules');
+    expect(existsSync(join(worktreeOf(teamName), 'node_modules'))).toBe(false);
   });
 
   it('tells the worker to install dependencies in a workspace repository, and links nothing', async () => {

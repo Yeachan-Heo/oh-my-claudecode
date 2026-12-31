@@ -811,7 +811,9 @@ describe('git-worktree', () => {
       const platform = Object.getOwnPropertyDescriptor(process, 'platform');
       Object.defineProperty(process, 'platform', { value: 'win32' });
       try {
-        expect(() => removeWorkerWorktree(teamName, 'worker-win', repoDir)).toThrow(/worktree_package_links_remain/);
+        expect(() => removeWorkerWorktree(teamName, 'worker-win', repoDir)).toThrow(
+          /worktree_package_links_remain: .*links into the leader's node_modules, or directories that could not be read, remain .*rmdir <path>, never recursively/,
+        );
       } finally {
         Object.defineProperty(process, 'platform', platform!);
       }

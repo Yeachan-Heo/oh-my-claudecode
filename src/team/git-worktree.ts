@@ -1202,9 +1202,9 @@ export function removeWorkerWorktree(
     // Links into the leader's packages go first, so the snapshot and the removal below never reach the leader's files.
     const unlinked = unlinkNodeModules(gitRoot, wtPath);
     const linksRemovedNote = unlinked.removed > 0 ? "; the links to the leader's packages were removed first" : '';
-    // Windows follows a junction that a removal reaches, so the copy stays while any link into the leader remains.
+    // Windows follows a junction that a removal reaches, so the copy stays while any link into the leader or unreadable directory remains.
     if (process.platform === 'win32' && unlinked.remaining.length > 0) {
-      const error = new Error(`worktree_package_links_remain: not removing ${wtPath}, links into the leader's node_modules remain (${unlinked.remaining.join(', ')}); remove them by hand, then retry the team shutdown${linksRemovedNote}`);
+      const error = new Error(`worktree_package_links_remain: not removing ${wtPath}, links into the leader's node_modules, or directories that could not be read, remain (${unlinked.remaining.join(', ')}); remove each listed path with rmdir <path>, never recursively, then retry the team shutdown${linksRemovedNote}`);
       (error as Error & { code?: string }).code = 'worktree_package_links_remain';
       throw error;
     }

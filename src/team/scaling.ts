@@ -869,9 +869,18 @@ export async function scaleUpOwned(
         config.team_state_root ?? resolveTeamStateRoot(leaderCwd, sanitized);
       const worktreeMode: TeamWorktreeMode = config.worktree_mode ?? "disabled";
       // Packages are linked only on request (team.ops.linkNodeModules) and on the host backend, where the leader checkout is visible.
-      const linkPackages = worktreeMode !== "disabled"
-        && loadConfig().team?.ops?.linkNodeModules === true
-        && resolveExecutionBackend(env) === "host";
+      // The config is read only when both hold, so a disabled or container scale-up never depends on it.
+      let linkPackages = false;
+      if (worktreeMode !== "disabled" && resolveExecutionBackend(env) === "host") {
+        try {
+          linkPackages = loadConfig(leaderCwd).team?.ops?.linkNodeModules === true;
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          process.stderr.write(
+            `[omc] node_modules not linked: the config cannot be read (${reason}).\n`,
+          );
+        }
+      }
 
       // Resolve the monotonic worker index counter
       let nextIndex = config.next_worker_index ?? currentCount + 1;
