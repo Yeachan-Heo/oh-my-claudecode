@@ -454,6 +454,16 @@ describe('monitorTeamV2 pane-based stall inference', () => {
       expect(restored?.workers[0]?.turnsWithoutProgress).toBe(6);
       expect(restored?.workers[0]?.stallReason).toBe('no_meaningful_turn_progress');
       expect(restored?.workers[0]?.unchangedSince).toBe('2026-12-31T11:00:01.000Z');
+
+      // The saved task ended while the status could not be read: its turns no longer count.
+      vi.setSystemTime(new Date('2026-12-31T11:00:04.000Z'));
+      await rm(statusPath, { force: true });
+      const taskPath = join(teamStateRoot(cwd, 'demo-team'), 'tasks', '1.json');
+      const task = JSON.parse(await readFile(taskPath, 'utf-8')) as Record<string, unknown>;
+      await writeFile(taskPath, JSON.stringify({ ...task, status: 'completed' }), 'utf-8');
+      const ended = await monitorTeamV2('demo-team', cwd);
+      expect(ended?.workers[0]?.turnsWithoutProgress).toBe(0);
+      expect(ended?.workers[0]?.stallReason).not.toBe('no_meaningful_turn_progress');
     } finally {
       vi.useRealTimers();
     }

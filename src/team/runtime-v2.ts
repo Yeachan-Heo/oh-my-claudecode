@@ -11262,18 +11262,19 @@ export async function monitorTeamV2(
     // A status that cannot be read for one poll is not a transition out of working.
     const statusUnread = status.state === "unknown" && status.updated_at === "";
     // The tracked task is status.current_task_id; without it, the task inferred for the worker.
-    const trackedTask = status.current_task_id
-      ? currentTask
-      : findOutstandingWorkerTask(w, taskById, inProgressByOwner);
+    // While the status cannot be read, it stays the task of the saved baseline as long as that task is open.
     const previousBaseline = previousSnapshot?.workerTurnBaselineByName?.[w.name];
+    const trackedTask = statusUnread
+      ? (previousBaseline ? taskById.get(previousBaseline.task_id) ?? null : null)
+      : status.current_task_id
+        ? currentTask
+        : findOutstandingWorkerTask(w, taskById, inProgressByOwner);
     const trackedTaskId =
-      status.state === "working" &&
+      (status.state === "working" || statusUnread) &&
       trackedTask !== null &&
       (trackedTask.status === "pending" || trackedTask.status === "in_progress")
         ? trackedTask.id
-        : statusUnread
-          ? previousBaseline?.task_id ?? null
-          : null;
+        : null;
     const turnCount = heartbeat?.turn_count;
     const turnProgress = computeTurnProgress({
       trackedTaskId,
