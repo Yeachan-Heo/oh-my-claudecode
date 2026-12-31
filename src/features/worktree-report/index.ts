@@ -6,13 +6,20 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { type Dirent, existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { type Dirent, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { hiddenChanges, localOnlyFiles } from '../../lib/local-only-files.js';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { hiddenChanges, localOnlyFiles, omcLocalEntries } from '../../lib/local-only-files.js';
 import { processCwds } from '../../lib/process-cwd.js';
 import { shellQuote, submoduleBlocker } from '../../lib/worktree-cleanup-safety.js';
-import { getOmcRoot, getProjectOmcDir } from '../../lib/worktree-paths.js';
+import { strayFolderEntries } from '../../lib/workspace-copies.js';
+import {
+  getOmcRoot,
+  getProjectOmcDir,
+  OmcPaths,
+  readWorkspaceMarkerConfig,
+  WORKSPACE_MARKER,
+} from '../../lib/worktree-paths.js';
 
 export type WorktreeVerdict = 'keep' | 'removable';
 
@@ -20,7 +27,7 @@ export type WorktreeReason =
   | 'locked' | 'current' | 'in_use' | 'team_active' | 'contains_worktree'
   | 'unreadable' | 'operation_in_progress' | 'dirty' | 'submodules' | 'no_base'
   | 'only_copy_commits' | 'not_merged' | 'recent' | 'local_files'
-  | 'missing' | 'merged';
+  | 'missing' | 'merged' | 'grouped';
 
 export interface WorktreeReportEntry {
   repo: string;
@@ -33,6 +40,8 @@ export interface WorktreeReportEntry {
   lastUsedAt: string | null;
   sizeBytes: number | null;
   commands: string[];
+  /** The task folder that holds this copy; set only for copies of a task folder. */
+  groupFolder?: string;
 }
 
 export interface WorktreeReport {
@@ -376,15 +385,155 @@ function keep(reason: WorktreeReason, detail: string, commands: string[] = []): 
   return { verdict: 'keep', reason, detail, commands };
 }
 
-/** Verdict of one copy; the first matching rule wins. */
-function decideCopy(copy: ListedWorktree, repo: RepoInfo, shared: Shared, state: CopyState): Decision {
+/** A copy as the task marker of its folder lists it, with both paths resolved. */
+interface TaskCopyRef {
+  path: string;
+  repoRoot: string;
+}
+
+/** A task folder: the folder whose `.omc-workspace` marker lists its copies. */
+interface TaskFolder {
+  folder: string;
+  copies: TaskCopyRef[];
+}
+
+/** The task of a folder: null when it holds none, 'unreadable' when its marker is damaged. */
+type TaskState = TaskFolder | 'unreadable' | null;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** The copies of a task marker, with their paths resolved; null when the task is malformed. */
+function taskCopyRefs(task: unknown): TaskCopyRef[] | null {
+  if (!isRecord(task)) return null;
+  const { workspaceRoot, copies } = task;
+  if (typeof workspaceRoot !== 'string' || !isAbsolute(workspaceRoot) || !Array.isArray(copies)) return null;
+  const refs: TaskCopyRef[] = [];
+  for (const copy of copies) {
+    if (!isRecord(copy) || typeof copy.path !== 'string' || !isAbsolute(copy.path)) return null;
+    if (typeof copy.repoRoot !== 'string') return null;
+    refs.push({ path: resolve(copy.path), repoRoot: resolve(workspaceRoot, copy.repoRoot) });
+  }
+  return refs;
+}
+
+/** The task of `folder`, read from its `.omc-workspace` marker. A marker that exists but does not parse is 'unreadable'. */
+function readTaskFolder(folder: string): TaskState {
+  const marker = join(folder, WORKSPACE_MARKER);
+  if (!existsSync(marker)) return null;
+  let raw: string;
+  try {
+    // A FIFO or device would block the read, so only a regular file is read.
+    if (!statSync(marker).isFile()) return 'unreadable';
+    raw = readFileSync(marker, 'utf8');
+  } catch {
+    return 'unreadable';
+  }
+  if (raw.trim() === '') return null;
+  try {
+    JSON.parse(raw);
+  } catch {
+    return 'unreadable';
+  }
+  const task: unknown = readWorkspaceMarkerConfig(folder).task;
+  if (task === undefined || task === null) return null;
+  const copies = taskCopyRefs(task);
+  return copies === null ? 'unreadable' : { folder, copies };
+}
+
+/** The task that holds the copy at `path`: its folder's task when the folder's marker lists this copy, else null. */
+function taskOfCopy(path: string, tasks: Map<string, TaskState>): TaskState {
+  const folder = dirname(path);
+  let state = tasks.get(folder);
+  if (state === undefined) {
+    state = readTaskFolder(folder);
+    tasks.set(folder, state);
+  }
+  if (state === null || state === 'unreadable') return state;
+  return state.copies.some((ref) => realOrResolve(ref.path) === realOrResolve(path)) ? state : null;
+}
+
+/** Files of a task folder that `omc worktree remove` would not delete: in `.omc` or directly in the folder. */
+function folderBlocker(task: TaskFolder): { reason: WorktreeReason; detail: string } | null {
+  let rows: string[];
+  try {
+    rows = [
+      ...omcLocalEntries(join(task.folder, OmcPaths.ROOT)),
+      ...strayFolderEntries(task.folder, [...task.copies.map((copy) => basename(copy.path)), OmcPaths.ROOT, WORKSPACE_MARKER]),
+    ];
+  } catch {
+    return { reason: 'unreadable', detail: 'task folder could not be listed; check it by hand' };
+  }
+  if (rows.length === 0) return null;
+  const more = rows.length > LIST_LIMIT ? ', and more' : '';
+  return { reason: 'grouped', detail: `task folder: ${rows.slice(0, LIST_LIMIT).join(', ')}${more} exists only here` };
+}
+
+/** Why the copies of a task folder stay: another copy must stay, a sibling could not be read, or the folder holds files. */
+function groupBlocker(
+  task: TaskFolder,
+  members: CopyRecord[],
+  unreadableRoots: ReadonlySet<string>,
+): { reason: WorktreeReason; detail: string } | null {
+  const kept = members.find((member) => member.decision.verdict === 'keep');
+  if (kept !== undefined) {
+    return { reason: 'grouped', detail: `another copy in this folder must stay: ${basename(kept.copy.path)}` };
+  }
+  const unseen = task.copies.find(
+    (ref) =>
+      unreadableRoots.has(ref.repoRoot) &&
+      !members.some((member) => realOrResolve(member.copy.path) === realOrResolve(ref.path)),
+  );
+  if (unseen !== undefined) {
+    return { reason: 'grouped', detail: `another copy in this folder could not be checked: ${basename(unseen.path)}` };
+  }
+  return folderBlocker(task);
+}
+
+/** The command that removes a task folder with all its copies; it runs every check itself. */
+function removeTaskCommand(folder: string): string {
+  return `omc worktree remove ${shellQuote(folder)}`;
+}
+
+/**
+ * Groups the copies of each task folder. One copy that must stay keeps the removable ones, and so does a folder holding
+ * files that removing it would lose. When every copy can go, one command removes the folder for all of them.
+ */
+function groupTaskFolders(records: CopyRecord[], unreadableRoots: ReadonlySet<string>): void {
+  const groups = new Map<string, { task: TaskFolder; members: CopyRecord[] }>();
+  for (const record of records) {
+    if (record.task === null || record.task === 'unreadable') continue;
+    const group = groups.get(record.task.folder);
+    if (group === undefined) groups.set(record.task.folder, { task: record.task, members: [record] });
+    else group.members.push(record);
+  }
+  for (const { task, members } of groups.values()) {
+    const blocker = groupBlocker(task, members, unreadableRoots);
+    if (blocker !== null) {
+      for (const member of members) {
+        if (member.decision.verdict === 'removable') member.decision = keep(blocker.reason, blocker.detail);
+      }
+    } else if (members.every((member) => member.decision.verdict === 'removable')) {
+      const command = removeTaskCommand(task.folder);
+      for (const member of members) member.decision = { ...member.decision, commands: [command] };
+    }
+  }
+}
+
+/** Verdict of one copy; the first matching rule wins. `task` is the task folder that holds it, if any. */
+function decideCopy(copy: ListedWorktree, repo: RepoInfo, shared: Shared, state: CopyState, task: TaskState): Decision {
   if (copy.locked !== undefined) {
     return keep('locked', copy.locked === '' ? 'locked without a reason' : `locked: ${copy.locked}`);
   }
+  if (task === 'unreadable') return keep('unreadable', 'the task marker of this folder cannot be read; check the folder by hand');
   if (!existsSync(copy.path)) return decideMissing(copy, repo);
-  if (within(copy.path, shared.cwd)) return keep('current', 'the current directory is inside this copy');
-  if (shared.processCwds.some((cwd) => within(copy.path, cwd))) {
-    return keep('in_use', 'a running process works in this copy');
+  // A task folder is used as one: work in it, or in any of its copies, holds all of them.
+  const scope = task === null ? copy.path : task.folder;
+  const where = task === null ? 'copy' : 'task folder';
+  if (within(scope, shared.cwd)) return keep('current', `the current directory is inside this ${where}`);
+  if (shared.processCwds.some((cwd) => within(scope, cwd))) {
+    return keep('in_use', `a running process works in this ${where}`);
   }
   const team = teamOwner(copy.path, repo.omcRoot);
   if (team !== null) {
@@ -605,8 +754,17 @@ function patchIds(main: string, bytes: Buffer): PatchId[] {
   return patches;
 }
 
-function toEntry(repo: RepoInfo, copy: ListedWorktree, decision: Decision, state: CopyState): WorktreeReportEntry {
-  return {
+/** A copy with its verdict and task folder, before the output is cut to the chosen repositories. */
+interface CopyRecord {
+  repo: RepoInfo;
+  copy: ListedWorktree;
+  state: CopyState;
+  task: TaskState;
+  decision: Decision;
+}
+
+function toEntry({ repo, copy, state, task, decision }: CopyRecord): WorktreeReportEntry {
+  const entry: WorktreeReportEntry = {
     repo: repo.main,
     path: copy.path,
     branch: copy.branch,
@@ -618,6 +776,8 @@ function toEntry(repo: RepoInfo, copy: ListedWorktree, decision: Decision, state
     sizeBytes: null,
     commands: decision.commands,
   };
+  if (task !== null && task !== 'unreadable') entry.groupFolder = task.folder;
+  return entry;
 }
 
 /** Bytes under `root` without entering symlinks; null when the deadline passes or `root` cannot be read. */
@@ -671,7 +831,27 @@ export function runWorktreeReport(options: WorktreeReportOptions = {}): Worktree
   }
   const cwd = resolve(options.cwd ?? process.cwd());
   const skipped: SkippedRepo[] = [];
-  const repos = collectRepos(startingPoints(options, cwd), options, skipped);
+  const selected = collectRepos(startingPoints(options, cwd), options, skipped);
+  const selectedKeys = new Set(selected.map((repo) => realOrResolve(repo.main)));
+  const tasks = new Map<string, TaskState>();
+
+  // The other copies of a selected copy's task folder decide its group, so their repositories are read as well. They are
+  // judged but not printed. A repository that cannot be read is remembered: its copies cannot be shown as checked.
+  const siblingRoots = new Set<string>();
+  for (const repo of selected) {
+    for (const copy of repo.copies) {
+      const task = taskOfCopy(copy.path, tasks);
+      if (task === null || task === 'unreadable') continue;
+      for (const ref of task.copies) {
+        if (!selectedKeys.has(realOrResolve(ref.repoRoot))) siblingRoots.add(ref.repoRoot);
+      }
+    }
+  }
+  const siblingSkipped: SkippedRepo[] = [];
+  const siblings = collectRepos([...siblingRoots], options, siblingSkipped);
+  const repos = [...selected, ...siblings.filter((repo) => !selectedKeys.has(realOrResolve(repo.main)))];
+  const unreadableRoots = new Set(siblingSkipped.map((item) => item.path));
+
   const processes = processCwds();
   const shared: Shared = {
     cwd,
@@ -681,12 +861,17 @@ export function runWorktreeReport(options: WorktreeReportOptions = {}): Worktree
     copyPaths: repos.flatMap((repo) => repo.copies.map((copy) => copy.path)),
   };
 
-  const entries = repos.flatMap((repo) =>
+  const records: CopyRecord[] = repos.flatMap((repo) =>
     repo.copies.map((copy) => {
       const state: CopyState = { lastUsed: null };
-      return toEntry(repo, copy, decideCopy(copy, repo, shared, state), state);
+      const task = taskOfCopy(copy.path, tasks);
+      return { repo, copy, state, task, decision: decideCopy(copy, repo, shared, state, task) };
     }),
   );
+  groupTaskFolders(records, unreadableRoots);
+  const entries = records
+    .filter((record) => selectedKeys.has(realOrResolve(record.repo.main)))
+    .map(toEntry);
 
   // Sizes: removable copies first, all under one shared time budget.
   const deadline = Date.now() + SIZE_BUDGET_MS;
@@ -701,7 +886,7 @@ export function runWorktreeReport(options: WorktreeReportOptions = {}): Worktree
       skipped,
       processCheck: processes.complete ? 'done' : 'unavailable',
     },
-    repos: repos.map((repo) => ({ repo: repo.main, base: repo.base?.name ?? null })),
+    repos: selected.map((repo) => ({ repo: repo.main, base: repo.base?.name ?? null })),
   };
 }
 
@@ -740,7 +925,8 @@ export function formatWorktreeReport({ report, repos }: WorktreeReportResult): s
   }
   if (removable.length > 0) {
     lines.push('To remove:');
-    for (const entry of removable) for (const command of entry.commands) lines.push(`  ${command}`);
+    // A task folder's one command is shared by its copies: it is printed once.
+    for (const command of new Set(removable.flatMap((entry) => entry.commands))) lines.push(`  ${command}`);
   }
   return lines.join('\n');
 }
