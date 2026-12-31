@@ -293,6 +293,43 @@ describe('a worker-started rebase that finishes between two owners', () => {
     30_000,
   );
 
+  it.each([
+    ['finishes it and rebases onto a newer leader commit', 'finish', false],
+    ['finishes it, commits and rebases onto a newer leader commit', 'commit', false],
+    ['finishes it, goes back and rebases onto a newer leader commit', 'back', false],
+    ['aborts it and rebases onto a newer leader commit', 'abort', false],
+    ['finishes it and commits', 'none', true],
+  ])('without reflogs, when the leader dropped its newest commit, handles a worker that saw its rebase adopted and %s', async (_name, how, merges) => {
+    const { repoRoot, worker, finish, startSuccessor, inLeader } = await stopOwnerDuringRebase('off', 'leader');
+    const target = fixture.getBranchSha(fixture.leaderBranch);
+    const leaderLog = git(repoRoot, 'rev-parse', '--git-path', `logs/refs/heads/${fixture.leaderBranch}`);
+    rmSync(isAbsolute(leaderLog) ? leaderLog : join(repoRoot, leaderLog), { force: true });
+    writeFileSync(join(repoRoot, 'newer.txt'), 'newer\n');
+    git(repoRoot, 'add', 'newer.txt');
+    git(repoRoot, 'commit', '-q', '-m', 'newer leader work');
+    const wt = worker.worktreePath;
+    const original = git(wt, 'rev-parse', worker.branch);
+    if (how === 'abort') git(wt, 'rebase', '--abort');
+    else finish();
+    if (how === 'commit' || how === 'none') await fixture.commitFile(worker.name, 'later.txt', 'later\n');
+    if (how === 'back') git(wt, 'reset', '-q', '--hard', original);
+    if (how === 'finish' || how === 'commit') git(wt, 'rebase', '-q', fixture.leaderBranch);
+    else if (how !== 'none') {
+      expect(() => git(wt, 'rebase', fixture.leaderBranch)).toThrow();
+      finish();
+    }
+    const tip = fixture.getBranchSha(worker.branch);
+    expect(existsSync(join(wt, 'newer.txt'))).toBe(!merges);
+    git(repoRoot, 'reset', '-q', '--hard', target);
+    expect(git(repoRoot, 'reflog', 'show', fixture.leaderBranch)).toBe('');
+
+    const successor = await startSuccessor();
+    expect(existsSync(join(repoRoot, 'newer.txt'))).toBe(false);
+    expect(inLeader(tip)).toBe(merges);
+    expect((await successor.drainAndStop()).unmerged).toHaveLength(merges ? 0 : 1);
+    active = undefined;
+  }, 30_000);
+
   /** An owner sees the worker rebase a temporary branch or a detached HEAD, not its own branch, and stops unless it is kept. */
   async function stopOwnerDuringOtherRebase(reflogs: 'on' | 'off', head: 'branch' | 'detached', keepOwner: boolean) {
     vi.stubEnv('OMC_RUNTIME_V2', '1');

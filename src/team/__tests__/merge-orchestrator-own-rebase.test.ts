@@ -355,6 +355,29 @@ describe('worker rebases between two owners', () => {
     expect(unmerged).toEqual(merges ? [] : [{ workerName: worker.name, reason: 'worker-base-unknown' }]);
   }, 30_000);
 
+  it.each([
+    ['force-rebases onto its saved tip', ['--force-rebase', '<saved>'], [], true, false],
+    ['force-rebases onto its saved tip, without a leader reflog', ['--force-rebase', '<saved>'], [], false, false],
+    ['force-rebases with a step that resets to the same commit', ['--force-rebase', '--exec', 'git reset -q --hard HEAD', '<saved>'], [], false, false],
+    ['force-rebases onto its saved tip twice', ['--force-rebase', '<saved>'], ['rebase', '-q', '--force-rebase', '<saved>'], false, false],
+    ['force-rebases, then returns to its own commit', ['--force-rebase', '<saved>'], ['reset', '-q', '--hard', '<own>'], false, true],
+  ] as [string, string[], string[], boolean, boolean][])('after a reset to a leader commit that was dropped later, handles a worker that %s', async (_name, rebase, after, leaderReflog, merges) => {
+    const { repoRoot, worker, config } = await setup(`reset-rebase-${randomUUID().slice(0, 12)}`);
+    const saved = await integrate(config, worker);
+    const own = await fixture.commitFile(worker.name, 'own.txt', 'own\n');
+    const fill = (args: string[]): string[] => args.map((arg) => ({ '<saved>': saved, '<own>': own })[arg] ?? arg);
+    takeDroppedCommit(repoRoot, saved, worker.worktreePath, 'reset', '-q', '--hard');
+    await fixture.commitFile(worker.name, 'next.txt', 'next\n');
+    git(worker.worktreePath, 'rebase', '-q', ...fill(rebase));
+    if (after.length > 0) git(worker.worktreePath, ...fill(after));
+    const tip = await fixture.commitFile(worker.name, 'later.txt', 'later\n');
+    if (!leaderReflog) removeLeaderReflog(repoRoot);
+    const { unmerged } = await runSuccessor(config, worker.name, saved);
+    expect(existsSync(join(repoRoot, 'removed.txt'))).toBe(false);
+    expect(isAncestorOfLeader(tip)).toBe(merges);
+    expect(unmerged).toEqual(merges ? [] : [{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+  }, 30_000);
+
   it('merges a worker whose rebase ran reset --soft on its own commits', async () => {
     const { repoRoot, worker, config } = await setup(`exec-own-${randomUUID().slice(0, 12)}`);
     const saved = await integrate(config, worker);

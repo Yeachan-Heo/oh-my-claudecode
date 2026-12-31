@@ -1781,7 +1781,7 @@ export async function startMergeOrchestrator(
    * Whether a reset, checkout or merge brought the worker branch a commit that is neither its own nor in the leader. It
    * can be a leader commit that was dropped since. The target of a rebase is judged elsewhere, but its exec steps can
    * move HEAD as well, and that counts for the worker branch once the rebase finishes there. A later return to an own or
-   * current commit discards it again. Work that the worker made on another branch from such commits is its own too.
+   * current commit discards it again, but a rebase copies it. Work that the worker made on another branch from such commits is its own too.
    */
   function movedOntoUnknownCommit(entries: HeadReflogEntry[], originalSha: string, leaderSha: string, workerBranch: string): boolean {
     const own = [originalSha];
@@ -1798,7 +1798,7 @@ export async function startMergeOrchestrator(
       const phase = parseRebaseReflogPhase(message);
       const checkedOut = /^checkout: moving from \S+ to (.+)$/.exec(message)?.[1];
       if (phase === 'start') {
-        rebase = { made: [newSha], onBranchBefore: rebase?.onBranchBefore ?? onBranch, unknownBefore: rebase?.unknownBefore ?? unknown };
+        rebase = { made: [newSha], onBranchBefore: rebase?.onBranchBefore ?? onBranch, unknownBefore: unknown || rebase?.unknownBefore === true };
         unknown = false;
         continue;
       }
@@ -1811,6 +1811,7 @@ export async function startMergeOrchestrator(
         onBranch = checkedOut !== undefined ? checkedOut === workerBranch
           : [undefined, `refs/heads/${workerBranch}`].includes(parseRebaseFinishReturn(message));
         if (checkedOut !== undefined && onBranch) unknown = !isKnown(newSha);
+        else if (rebase?.unknownBefore) unknown = true;
         if (onBranch) own.push(...(rebase?.made ?? []), ...(unknown ? [] : [newSha]));
         rebase = undefined;
         continue;
@@ -1829,7 +1830,7 @@ export async function startMergeOrchestrator(
         // A reset or merge in an exec step can carry the name of a rebase step.
         unknown = !isKnown(newSha);
       }
-      if (!unknown) (rebase?.made ?? own).push(newSha);
+      if (!unknown && !rebase?.unknownBefore) (rebase?.made ?? own).push(newSha);
     }
     return unknown;
   }
@@ -1919,6 +1920,33 @@ export async function startMergeOrchestrator(
   }
 
   /**
+   * Whether the worker tip is the result of the one rebase of originalSha onto target, with at most new commits on top.
+   * Without reflogs, a later rebase onto a newer leader version looks alike, because that version contains target too.
+   * It leaves another tip in ORIG_HEAD, or puts the newer leader commits below the copies of the worker's commits.
+   */
+  function isResultOfRebase(target: string, originalSha: string, workerSha: string, leaderSha: string, worktreePath: string): boolean {
+    if (workerSha === target || leaderReflogIsComplete(leaderSha)) return true;
+    let before: string;
+    try {
+      before = gitOutput(worktreePath, 'rev-parse', '--verify', '--quiet', 'ORIG_HEAD').trim();
+    } catch (err) {
+      if ((err as { status?: number }).status === 1) return false;
+      throw err;
+    }
+    if (before !== originalSha) return false;
+    // A rebase keeps the author, the author date and the subject, also when a conflict changed the commit.
+    const authors = (tip: string): string[] => gitOutput(
+      config.repoRoot, 'log', '--no-show-signature', '--reverse', '--topo-order', '--format=%P%x00%an%x00%ae%x00%at%x00%s', `${target}..${tip}`,
+    ).split('\n').filter(Boolean);
+    const commits = authors(workerSha);
+    if (commits.some((line) => line.split('\0')[0]!.includes(' '))) return false;
+    const author = (line: string): string => line.slice(line.indexOf('\0'));
+    const originals = new Set(authors(originalSha).map(author));
+    const copied = commits.map((line) => originals.has(author(line)));
+    return copied[0] === true && copied.slice(0, copied.lastIndexOf(true)).every(Boolean);
+  }
+
+  /**
    * Resolve the durable base after a rewrite. A proven landed target in the worker's history
    * authorizes only that real target, and only while every recorded target is in the leader's
    * history or was the worker's own; it never falls back to a stale snapshot. A target that never was in
@@ -1990,6 +2018,7 @@ export async function startMergeOrchestrator(
       // After an actual rewrite, accept only the real onto this owner read from the active rebase
       // state directory, validated against both tips.
       if (!observed || !isAncestor(observed, workerSha) || !isAncestor(observed, leaderSha)) return {};
+      if (!isResultOfRebase(observed, originalSha, workerSha, leaderSha, worktreePath)) return {};
       return { landedOnto: observed, base: observed };
     }
     if (!entries.some((entry) => entry.oldSha === evidence.originalSha || entry.newSha === evidence.originalSha)) {
