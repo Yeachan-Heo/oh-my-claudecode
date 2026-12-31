@@ -1670,6 +1670,16 @@ const settings: SettingEntry[] = [
         when: 'on',
         text: 'The team leader gets one message about the error; the same error is not reported again for 10 minutes.',
       },
+      {
+        kind: 'blocks',
+        when: 'on',
+        text: 'A Claude worker that ends its turn with a task still in progress and no report to the leader is sent back once for each task claim.',
+      },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'That reminder is recorded in stop-report.json in the state folder of the worker, and the file stays there.',
+      },
     ],
   },
   {

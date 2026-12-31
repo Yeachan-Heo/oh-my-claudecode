@@ -1683,7 +1683,7 @@ async function main() {
     if (process.env.OMC_TEAM_WORKER && process.env.OMC_TEAM_WORKER_REPORTS === "1") {
       let report = null;
       try {
-        const { workerStopReport } = await import(pathToFileURL(join(__dirname, "lib", "team-worker-reports.mjs")).href);
+        const { workerStopReport } = await import(pathToFileURL(join(__dirname, 'lib', 'team-worker-reports.mjs')).href);
         report = workerStopReport(data, process.env);
       } catch { /* never breaks the Stop */ }
       if (report) {

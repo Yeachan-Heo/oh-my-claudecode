@@ -22,6 +22,10 @@ provisionStandaloneStateLockBridge(root, join(TEMPLATE_ROOT, 'hooks', 'lib', 'st
 const LIBLESS_ROOT = join(lane, 'template-without-report-library');
 cpSync(TEMPLATE_ROOT, LIBLESS_ROOT, { recursive: true });
 rmSync(join(LIBLESS_ROOT, 'hooks', 'lib', 'team-worker-reports.mjs'));
+// The same scripts tree without the report library: the script must answer as it does with the library while the switch is off.
+const SCRIPTS_LIBLESS = join(lane, 'scripts-without-report-library');
+cpSync(join(root, 'scripts'), SCRIPTS_LIBLESS, { recursive: true });
+rmSync(join(SCRIPTS_LIBLESS, 'lib', 'team-worker-reports.mjs'));
 afterAll(() => rmSync(lane, { recursive: true, force: true }));
 
 const HOOKS: Array<[string, string]> = [
@@ -217,11 +221,6 @@ describe.each(HOOKS)('%s as a team worker stop', (_name, hook) => {
     ],
     ['the team is shutting down', (f) => patchConfig(f, { lifecycle_state: 'shutting_down' }), {}],
     ['the team is stopped', (f) => patchConfig(f, { lifecycle_state: 'stopped' }), {}],
-    [
-      'the leader has asked the worker to shut down',
-      (f) => writeJson(join(f.workerDir, 'shutdown-request.json'), { request_id: 'sd-1', created_at: isoAgo(1) }),
-      {},
-    ],
     ['config.json cannot be read', (f) => writeFileSync(join(f.teamRoot, 'config.json'), '{not json'), {}],
     ['the Stop re-enters (stop_hook_active)', () => {}, { stop_hook_active: true }],
     ['the Stop comes from a subagent (agent_id)', () => {}, { agent_id: 'agent-1' }],
@@ -245,10 +244,72 @@ describe.each(HOOKS)('%s as a team worker stop', (_name, hook) => {
     expect(stopReportExists(fixture)).toBe(false);
   }, TIMEOUT);
 
+  it('blocks a claim the worker rejected after the leader asked it to shut down', () => {
+    const fixture = teamFixture('rejected-shutdown');
+    writeJson(join(fixture.workerDir, 'shutdown-request.json'), { from: 'leader-fixed', requested_at: isoAgo(2) });
+    writeJson(join(fixture.workerDir, 'shutdown-ack.json'), { status: 'reject', reason: 'still working', updated_at: isoAgo(1) });
+    const { decision } = runStop(hook, fixture, workerEnv(fixture));
+    expect(decision.decision).toBe('block');
+    expect(decision.reason).toContain(TOKEN);
+  }, TIMEOUT);
+
+  it('releases the Stop when the shutdown request is newer than the rejection', () => {
+    const fixture = teamFixture('newer-shutdown');
+    writeJson(join(fixture.workerDir, 'shutdown-ack.json'), { status: 'reject', reason: 'still working', updated_at: isoAgo(3) });
+    writeJson(join(fixture.workerDir, 'shutdown-request.json'), { from: 'leader-fixed', requested_at: isoAgo(1) });
+    const { decision } = runStop(hook, fixture, workerEnv(fixture));
+    expect(decision.decision).toBeUndefined();
+    expect(stopReportExists(fixture)).toBe(false);
+  }, TIMEOUT);
+
+  it.each<[string, (fixture: Fixture) => void]>([
+    ['no answer', () => undefined],
+    ['an accept', (f) => writeJson(join(f.workerDir, 'shutdown-ack.json'), { status: 'accept', reason: 'ok', updated_at: isoAgo(1) })],
+    ['an unreadable answer', (f) => writeFileSync(join(f.workerDir, 'shutdown-ack.json'), '{not json')],
+  ])('releases the Stop on a shutdown request with %s', (_label, answer) => {
+    const fixture = teamFixture('shutdown-without-rejection');
+    writeJson(join(fixture.workerDir, 'shutdown-request.json'), { from: 'leader-fixed', requested_at: isoAgo(2) });
+    answer(fixture);
+    const { decision } = runStop(hook, fixture, workerEnv(fixture));
+    expect(decision.decision).toBeUndefined();
+    expect(stopReportExists(fixture)).toBe(false);
+  }, TIMEOUT);
+
+  it('does not count the automatic provider-error notice as a report', () => {
+    const notice = {
+      message_id: 'm-notice',
+      from_worker: WORKER,
+      to_worker: 'leader-fixed',
+      body: `Worker ${WORKER} stopped on a provider error: rate_limited. Its open tasks are not finished.`,
+      created_at: isoAgo(2),
+    };
+    const fixture = teamFixture('provider-notice', { leaderMessages: [ackMessage, notice] });
+    const { decision } = runStop(hook, fixture, workerEnv(fixture));
+    expect(decision.decision).toBe('block');
+  }, TIMEOUT);
+
   it('releases the Stop when stop-report.json cannot be written', () => {
     const fixture = teamFixture('unwritable');
     mkdirSync(join(fixture.workerDir, 'stop-report.json'));
     expect(runStop(hook, fixture, workerEnv(fixture)).decision.decision).toBeUndefined();
+  }, TIMEOUT);
+});
+
+describe('the Stop with the switch unset and no lib/team-worker-reports.mjs', () => {
+  it.each<[string, string, string]>([
+    ['scripts/persistent-mode.mjs', SCRIPT_PATH, join(SCRIPTS_LIBLESS, 'persistent-mode.mjs')],
+    ['templates/hooks/persistent-mode.mjs', TEMPLATE_PATH, join(LIBLESS_ROOT, 'hooks', 'persistent-mode.mjs')],
+  ])('answers the same as with the library: %s', (_name, withLibrary, withoutLibrary) => {
+    // A blocking team: with the switch on, the Stop would be sent back. With it unset, both answers release the Stop.
+    const switchOff: Record<string, string | undefined> = { OMC_TEAM_WORKER_REPORTS: undefined };
+    const withFile = teamFixture('parity-with-library');
+    const withoutFile = teamFixture('parity-without-library');
+    const answered = runStop(withLibrary, withFile, workerEnv(withFile, switchOff));
+    const answeredWithout = runStop(withoutLibrary, withoutFile, workerEnv(withoutFile, switchOff));
+    expect(answered.decision.decision).toBeUndefined();
+    expect(answeredWithout).toEqual(answered);
+    expect(stopReportExists(withFile)).toBe(false);
+    expect(stopReportExists(withoutFile)).toBe(false);
   }, TIMEOUT);
 });
 

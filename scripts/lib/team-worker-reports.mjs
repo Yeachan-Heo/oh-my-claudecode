@@ -17,9 +17,11 @@
  *   OMC_WORKER_LAUNCH_ATTEMPT_ID the worker's launch attempt (optional).
  *
  * Stop reports (workerStopReport) read the same environment. A worker that
- * ends its turn with a claimed task still in progress, and no report to the
- * leader since that claim, is blocked once per claim with the commands that
- * report it. The record of that block is <worker dir>/stop-report.json.
+ * ends its turn with a claimed task still in progress and no report to the
+ * leader newer than both its last message in its mailbox and its last
+ * completed task is blocked once per claim, with the commands that report it.
+ * The record of that block is <worker dir>/stop-report.json. An ACK message
+ * and the provider-error notice sent in the worker's name are not reports.
  */
 
 import { createHash } from 'node:crypto';
@@ -32,6 +34,8 @@ export const PROVIDER_FAILURE_FILE = 'provider-failure.json';
 export const NOTIFY_WINDOW_MS = 10 * 60 * 1000;
 
 const STOP_REPORT_FILE = 'stop-report.json';
+const SHUTDOWN_REQUEST_FILE = 'shutdown-request.json';
+const SHUTDOWN_ACK_FILE = 'shutdown-ack.json';
 const LEADER_MAILBOX = 'leader-fixed';
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
@@ -158,6 +162,39 @@ function messagesOf(box) {
   return Array.isArray(box?.messages) ? box.messages : [];
 }
 
+/**
+ * The stable start of the automatic leader message about a provider error. stop-failure-record.mjs sends it in the worker's name and
+ * appends the error code; it is not the worker's report.
+ */
+export function providerErrorNoticeStart(worker) {
+  return `Worker ${worker} stopped on a provider error: `;
+}
+
+/** An ACK message and the provider-error notice of this worker are not reports to the leader. */
+function isAutomaticMessage(message, worker) {
+  const body = String(message.body ?? '');
+  return body.startsWith('ACK') || body.startsWith(providerErrorNoticeStart(worker));
+}
+
+/** The time in ms of a timestamp string; NaN for anything else. */
+function timeOf(value) {
+  return typeof value === 'string' ? Date.parse(value) : Number.NaN;
+}
+
+/**
+ * True when the leader's shutdown request of this worker still releases the Stop. No request releases nothing. A request the worker
+ * rejected does not: shutdown-ack.json says reject and its updated_at is not older than the request's requested_at, the rule that
+ * readShutdownAck applies with requestedAfter. Any other answer (accept, pending, unreadable, undated) or none leaves it in force.
+ */
+function shutdownRequestReleases(workerDir) {
+  const requestPath = join(workerDir, SHUTDOWN_REQUEST_FILE);
+  if (!existsSync(requestPath)) return false;
+  const requestedMs = timeOf(readJson(requestPath)?.requested_at);
+  const ack = readJson(join(workerDir, SHUTDOWN_ACK_FILE));
+  const rejectedSinceRequest = ack?.status === 'reject' && timeOf(ack.updated_at) >= requestedMs;
+  return !rejectedSinceRequest;
+}
+
 /** The latest of the given timestamps in ms; 0 when none parses. */
 function latestMs(values) {
   let latest = 0;
@@ -219,11 +256,12 @@ function expiredClaimReport(ctx, task) {
 }
 
 /**
- * The Stop block text for a team worker that ends its turn with a claimed task still in progress and nothing reported to the leader
- * since that claim; null releases the Stop. Releases when: there is no worker context (the switch is not exactly 1 included),
- * the Stop is a re-entry or comes from an agent, background work is listed, config.json is unreadable, the team is shutting down or
- * stopped, a shutdown request exists, no task is claimed, the worker is blocked on that task, the worker reported after its last
- * completion and the last message to it, or this claim was already blocked (its key is in stop-report.json).
+ * The Stop block text for a team worker that ends its turn with a claimed task still in progress and no report to the leader newer
+ * than its last message in its mailbox and its last completed task; null releases the Stop. Releases when: there is no worker context
+ * (the switch is not exactly 1 included), the Stop is a re-entry or comes from an agent, background work is listed, config.json is
+ * unreadable, the team is shutting down or stopped, a shutdown request stands (see shutdownRequestReleases), no task is claimed, the
+ * worker is blocked on that task, the worker reported (an ACK or the provider-error notice is not a report), or this claim was already
+ * blocked (its key is in stop-report.json).
  *
  * A block writes the key first; if that write fails, the Stop is released. Reads only the team's own files.
  */
@@ -236,7 +274,7 @@ export function workerStopReport(data, env = process.env) {
   const config = readJson(join(ctx.root, 'config.json'));
   if (!config || typeof config !== 'object') return null;
   if (config.lifecycle_state === 'shutting_down' || config.lifecycle_state === 'stopped') return null;
-  if (existsSync(join(ctx.workerDir, 'shutdown-request.json'))) return null;
+  if (shutdownRequestReleases(ctx.workerDir)) return null;
 
   const tasks = readTasks(ctx.root);
   const claimed = tasks
@@ -256,7 +294,7 @@ export function workerStopReport(data, env = process.env) {
     ...tasks.filter((other) => other.owner === ctx.worker).map((other) => other.completed_at),
   ]);
   const reported = messagesOf(readJson(join(ctx.root, 'mailbox', `${LEADER_MAILBOX}.json`))).some((message) => message?.from_worker === ctx.worker
-    && !String(message.body ?? '').startsWith('ACK')
+    && !isAutomaticMessage(message, ctx.worker)
     && Date.parse(message.created_at) > sinceMs);
   if (reported) return null;
 
