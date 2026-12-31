@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { execFileSync } from 'child_process';
 
 const childProcess = vi.hoisted(() => ({ spawn: vi.fn() }));
 const processUtils = vi.hoisted(() => ({
@@ -48,6 +50,7 @@ vi.mock('../cleanup-manifest.js', async () => {
 });
 
 import { runSessionEndAction, runnerEnvironment } from '../action-runner.js';
+import { prepareCoreManifest, sessionEndJobsDirectory } from '../cleanup-manifest.js';
 import { getGlobalOmcStateRoot } from '../../../utils/paths.js';
 
 const directories: string[] = [];
@@ -80,6 +83,38 @@ async function withEnv<T>(env: NodeJS.ProcessEnv, fn: () => Promise<T>): Promise
     for (const key of Object.keys(process.env)) delete process.env[key];
     Object.assign(process.env, saved);
   }
+}
+
+/** The chat queue entries under OMC_HOME, read as the action child sees them. */
+async function queuedChats(env: NodeJS.ProcessEnv): Promise<Array<{ event: string; ownerSessionId: string }>> {
+  return withEnv(env, async () => {
+    const { outboxRoot } = await import('../../../notifications/outbox.js');
+    const dir = join(outboxRoot(), 'chat');
+    return readdirSync(dir)
+      .filter((name) => name.endsWith('.json'))
+      .map((name) => JSON.parse(readFileSync(join(dir, name), 'utf8')) as { event: string; ownerSessionId: string });
+  });
+}
+
+/**
+ * Runs the source of a spawned settlement child with its open-alerts import pointed at a recording module, and returns what the
+ * child settled, as the child sees its own OMC_HOME and token. The built open-alerts module is not in the test tree.
+ */
+function runSettleChild(source: string, env: NodeJS.ProcessEnv, home: string): unknown {
+  const recorder = join(home, 'settle-recorder.mjs');
+  const record = join(home, 'settled.json');
+  writeFileSync(
+    recorder,
+    `import { writeFileSync } from 'node:fs';\n` +
+      `export function settleAlert(subject, outcome) {\n` +
+      `  writeFileSync(${JSON.stringify(record)}, JSON.stringify({ subject, outcome, home: process.env.OMC_HOME, token: process.env.OMC_TELEGRAM_BOT_TOKEN }));\n` +
+      `  return Promise.resolve();\n` +
+      `}\n`,
+  );
+  const runnable = source.replace(/^import\(("[^"]*")\)/, `import(${JSON.stringify(pathToFileURL(recorder).href)})`);
+  if (runnable === source) throw new Error('settlement child source has no open-alerts import');
+  execFileSync(process.execPath, ['--input-type=module', '-e', runnable], { env, stdio: 'ignore' });
+  return JSON.parse(readFileSync(record, 'utf8'));
 }
 
 function context(directory: string, actionName: 'foreground-cleanup' | 'callback' | 'notification' | 'openclaw' = 'foreground-cleanup') {
@@ -233,6 +268,9 @@ describe('SessionEnd action runner', () => {
     vi.stubEnv('OMC_TELEGRAM', '1');
     vi.stubEnv('OMC_TELEGRAM_BOT_TOKEN', '123:settle');
     vi.stubEnv('OMC_TELEGRAM_CHAT_ID', '42');
+    const home = mkdtempSync(join(tmpdir(), 'omc-action-home-settle-'));
+    directories.push(home);
+    vi.stubEnv('OMC_HOME', home);
     const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-settle-'));
     directories.push(directory);
     const child = Object.assign(new EventEmitter(), { pid: 12352, unref: vi.fn() });
@@ -272,6 +310,78 @@ describe('SessionEnd action runner', () => {
     expect(args[2]).toContain('ask:s1');
     expect(options).toMatchObject({ detached: true, stdio: 'ignore' });
     expect(options.env).toMatchObject({ OMC_NOTIFY_OUTBOX: '1', OMC_TELEGRAM_BOT_TOKEN: '123:settle' });
+    expect(runSettleChild(args[2], options.env, home)).toEqual({ subject: 'ask:s1', outcome: 'closed', home, token: '123:settle' });
+  });
+
+  it('neither settles nor drops queued chats without OMC_NOTIFY_OUTBOX=1', async () => {
+    const configDir = mkdtempSync(join(tmpdir(), 'omc-action-config-off-'));
+    directories.push(configDir);
+    writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify({}));
+    const home = mkdtempSync(join(tmpdir(), 'omc-action-home-off-'));
+    directories.push(home);
+    const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-off-'));
+    directories.push(directory);
+    vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+    vi.stubEnv('OMC_HOME', home);
+    vi.stubEnv('OMC_NOTIFY_OUTBOX', '1');
+    const queueEnv = runnerEnvironment(context(directory, 'notification'));
+    const offEnv: NodeJS.ProcessEnv = { ...queueEnv };
+    delete offEnv.OMC_NOTIFY_OUTBOX;
+    childProcess.spawn.mockReset();
+    childProcess.spawn.mockReturnValue(Object.assign(new EventEmitter(), { pid: 12353, unref: vi.fn() }));
+
+    await withEnv(queueEnv, async () => {
+      const chat = await import('../../../notifications/chat-outbox.js');
+      chat.enqueueChat({ purpose: 'alert', platform: 'telegram', target: '123:42', event: 'ask-user-question', ownerSessionId: 's1', sessionIds: ['s1'], parts: ['Which?'] });
+    });
+    childProcess.spawn.mockClear();
+
+    await withEnv(offEnv, async () => {
+      const { runSessionEndNotifications } = await import('../index.js');
+      await runSessionEndNotifications(directory, 's1');
+    });
+
+    expect(childProcess.spawn).not.toHaveBeenCalled();
+    expect((await queuedChats(queueEnv)).map((entry) => entry.event)).toEqual(['ask-user-question']);
+  });
+
+  it('keeps the fresh question of a session resumed after its end job, in the queue and on the chat', async () => {
+    const configDir = mkdtempSync(join(tmpdir(), 'omc-action-config-resumed-'));
+    directories.push(configDir);
+    writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify({}));
+    const home = mkdtempSync(join(tmpdir(), 'omc-action-home-resumed-'));
+    directories.push(home);
+    const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-resumed-'));
+    directories.push(directory);
+    vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+    const stateDir = mkdtempSync(join(tmpdir(), 'omc-action-state-resumed-'));
+    directories.push(stateDir);
+    vi.stubEnv('OMC_HOME', home);
+    vi.stubEnv('OMC_STATE_DIR', stateDir);
+    vi.stubEnv('OMC_NOTIFY_OUTBOX', '1');
+    const env = runnerEnvironment(context(directory, 'notification'));
+    childProcess.spawn.mockReset();
+    childProcess.spawn.mockReturnValue(Object.assign(new EventEmitter(), { pid: 12354, unref: vi.fn() }));
+
+    // The session's end creates its job; SessionStart of the resumed session then runs after it.
+    expect(prepareCoreManifest(directory, 'resumed', { transcriptPath: '/tmp/transcript' })).not.toBeNull();
+    const startedDir = join(sessionEndJobsDirectory(directory), '..', 'sessions', 'resumed');
+    mkdirSync(startedDir, { recursive: true });
+    writeFileSync(join(startedDir, 'last-start.json'), JSON.stringify({ started_at: new Date(Date.now() + 1_000).toISOString() }));
+
+    await withEnv(env, async () => {
+      const chat = await import('../../../notifications/chat-outbox.js');
+      chat.enqueueChat({ purpose: 'alert', platform: 'telegram', target: '123:42', event: 'ask-user-question', ownerSessionId: 'resumed', sessionIds: ['resumed'], parts: ['Which?'] });
+    });
+    childProcess.spawn.mockClear();
+
+    await withEnv(env, async () => {
+      const { runSessionEndNotifications } = await import('../index.js');
+      await runSessionEndNotifications(directory, 'resumed');
+    });
+
+    expect((await queuedChats(env)).map((entry) => entry.event)).toEqual(['ask-user-question']);
+    expect(childProcess.spawn.mock.calls.some(([, args]) => (args as string[]).some((arg) => arg.includes('settleAlert')))).toBe(false);
   });
 
   it('tags the migrated legacy Telegram message on session-end only, not on session-idle', async () => {

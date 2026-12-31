@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { addChatTask, updateChatTasks, type ChatTaskKey } from "../chat-tasks.js";
 import { runChatOutbox, type ChatEntry } from "../chat-outbox.js";
 import { notify } from "../index.js";
 import { addAlertMessages, isAlertOpen, openAlert, settleAlert } from "../open-alerts.js";
@@ -14,7 +15,8 @@ import { outboxRoot } from "../outbox.js";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
 import type { DispatchResult } from "../types.js";
 
-// Telegram: each request's path and body are recorded, and the answer comes from the test.
+// Telegram: each request's path and body are recorded, and the answer comes from the test. `steps` is the order of the
+// Telegram requests and of the reply registrations, so a test can tell which one came first.
 const telegram = vi.hoisted(() => ({
   calls: [] as Array<{ path: string; body: Record<string, unknown> }>,
   reply: (_path: string, _body: Record<string, unknown>): { status: number; body: string } | { error: string } => ({
@@ -22,6 +24,7 @@ const telegram = vi.hoisted(() => ({
     body: '{"ok":true,"result":{"message_id":77}}',
   }),
 }));
+const steps = vi.hoisted(() => ({ order: [] as string[] }));
 vi.mock("https", async () => {
   const { EventEmitter } = await import("node:events");
   return {
@@ -32,9 +35,12 @@ vi.mock("https", async () => {
           sent += chunk;
           return true;
         },
-        end: () => {
+        end: (chunk?: string) => {
+          // The body of a request may come through end(body) alone, as the channel transport writes it.
+          if (chunk !== undefined) sent += chunk;
           const body = JSON.parse(sent || "{}") as Record<string, unknown>;
           telegram.calls.push({ path: options.path, body });
+          steps.order.push(options.path.split("/").pop() ?? "");
           const answer = telegram.reply(options.path, body);
           setImmediate(() => {
             if ("error" in answer) {
@@ -50,6 +56,17 @@ vi.mock("https", async () => {
         destroy: () => undefined,
       });
       return req;
+    },
+  };
+});
+
+vi.mock("../session-registry.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../session-registry.js")>();
+  return {
+    ...actual,
+    registerMessage: (entry: Parameters<typeof actual.registerMessage>[0]) => {
+      steps.order.push(`register:${entry.messageId}`);
+      return actual.registerMessage(entry);
     },
   };
 });
@@ -238,6 +255,75 @@ describe("open questions with the chat queue on", () => {
     expect(sends()).toHaveLength(1);
     await settleAlert("ask:s1", "answered");
     expect(edits()).toHaveLength(0);
+  });
+
+  it("notes the question it closes after the reply register holds the message of the new question", async () => {
+    acceptWithMessageId(7);
+    await question();
+    steps.order.length = 0;
+    acceptWithMessageId(8);
+
+    await question();
+
+    expect(steps.order).toEqual(["sendMessage", "register:8", "editMessageText"]);
+    expect(edits()[0].body).toMatchObject({ message_id: 7 });
+  });
+
+  it("notes a question closed during its queued send at the end of the run, after the next part is sent", async () => {
+    telegram.reply = () => ECONNREFUSED;
+    await question("s1");
+    await question("s2");
+    expect(queueFiles()).toHaveLength(2);
+
+    let nextMessageId = 7;
+    telegram.reply = (path) => {
+      if (path.endsWith("/editMessageText")) return { status: 200, body: '{"ok":true,"result":{"message_id":1}}' };
+      const messageId = nextMessageId++;
+      // The first queued question is settled while its own message is on its way.
+      if (messageId === 7) void settleAlert("ask:s1", "answered");
+      return { status: 200, body: JSON.stringify({ ok: true, result: { message_id: messageId } }) };
+    };
+    steps.order.length = 0;
+
+    await runLater();
+
+    expect(steps.order).toEqual(["sendMessage", "register:7", "sendMessage", "register:8", "editMessageText"]);
+    expect(edits()).toHaveLength(1);
+    expect(edits()[0].body).toMatchObject({ chat_id: "chat-1", message_id: 7 });
+    expect(String(edits()[0].body.text)).toMatch(/\n\nClosed\. No reply is needed\.$/);
+  });
+
+  it("edits a question with its text as sent, taking out only the formatter's markers", async () => {
+    acceptWithMessageId(7);
+    const message = [
+      "**Question:** Use **kwargs** or `2 ** 10`?",
+      "",
+      "Claude is waiting for your response.",
+      "",
+      "**tmux:** `main` | **project:** `proj`",
+    ].join("\n");
+    await notify("ask-user-question", { sessionId: "s1", tmuxPaneId: "%7", message });
+
+    await settleAlert("ask:s1", "answered");
+
+    expect(String(edits()[0].body.text)).toBe(
+      "Question: Use **kwargs** or `2 ** 10`?\n\nClaude is waiting for your response.\n\ntmux: main | project: proj\n\n✅ Answered. No reply is needed.",
+    );
+  });
+
+  it("keeps the task label of a one-part question in its edit when the chat has several tasks", async () => {
+    process.env.OMC_CHAT_SESSIONS = "1";
+    const key: ChatTaskKey = { channel: "telegram", chatId: "chat-1", senderId: "42" };
+    updateChatTasks(key, (record) => {
+      addChatTask(record, { name: "build", paneId: "%7", server: "4100:1795000000", state: "active" });
+      addChatTask(record, { name: "docs", paneId: "%8", server: "4100:1795000000", state: "active" });
+    });
+    acceptWithMessageId(7);
+    await question();
+
+    await settleAlert("ask:s1", "answered");
+
+    expect(String(edits()[0].body.text)).toBe("[build] Question?\n\n✅ Answered. No reply is needed.");
   });
 });
 

@@ -108,11 +108,19 @@ function maskMessages(messages: OpenMessage[]): OpenMessage[] {
   return kept;
 }
 
-/** A text with its markers removed, if the platform cannot format an edit, cut to the limit, and the note after a blank line. */
+/**
+ * A Telegram edit carries no formatting, so the markers the formatter (formatter.ts) puts around the labels of a question are
+ * taken out: the bold label at the start of a line, and the bold name and code of the footer. The question and its options are
+ * kept character for character.
+ */
+function plainTelegramText(text: string): string {
+  return text.replace(/\*\*(tmux|project):\*\* `([^`\n]*)`/g, "$1: $2").replace(/^\*\*([^*\n]+):\*\*/gm, "$1:");
+}
+
+/** The text of an edit, cut to the limit, with the note after a blank line. Telegram's text is plain, see plainTelegramText. */
 function settledText(platform: ChatPlatform, text: string, outcome: AlertOutcome, limit: number): string {
   const note = NOTES[outcome];
-  // Telegram edits carry no formatting, so the markers of a formatted message would show as they are.
-  const plain = platform === "telegram" ? text.replace(/\*\*|`/g, "") : text;
+  const plain = platform === "telegram" ? plainTelegramText(text) : text;
   const room = limit - note.length - 2;
   let body = plain.length <= room ? plain : plain.slice(0, room);
   // Do not keep half of a surrogate pair at the end of the cut.

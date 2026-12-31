@@ -17,7 +17,7 @@ import { presenceProfileForState, presenceProfilesConfigured, type PresenceReadi
 import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, readModeStateWithMeta } from '../../lib/mode-state-io.js';
 import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, keepTeamsAfterRestart, prepareSessionEndManifest, readSessionEndJob } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
-import { spawnSessionEndWorker } from './worker.js';
+import { sessionResumedAfterJob, spawnSessionEndWorker } from './worker.js';
 import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
 import { readLeaderReading, type LeaderReading } from '../../team/team-leader.js';
 import { readPendingTransitionMarker, readTransitionMarkerText, releaseHandedOverPredecessors, teamTransitionHostPid, teamTransitionMarkerPath, teamTransitionRoot } from './team-leader-transition.js';
@@ -1278,9 +1278,11 @@ async function settleEndingSessionQuestion(sessionId: string): Promise<void> {
 }
 
 export async function runSessionEndNotifications(directory: string, sessionId: string, strict = false): Promise<void> {
-  await dropEndingSessionQueuedChats(sessionId);
+  // A session resumed after this end's job owns its queued questions and open question now: they stay, as reply-cleanup leaves them.
+  const resumed = sessionResumedAfterJob(directory, sessionId);
+  if (!resumed) await dropEndingSessionQueuedChats(sessionId);
   if (endsOffRecord(directory, sessionId)) return;
-  await settleEndingSessionQuestion(sessionId);
+  if (!resumed) await settleEndingSessionQuestion(sessionId);
   const presence = sessionEndPresence(directory, sessionId);
   const profileName = sessionEndProfileName(presence);
   const config = getNotificationConfig(profileName);

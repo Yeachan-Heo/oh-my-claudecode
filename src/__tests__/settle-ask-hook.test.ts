@@ -5,7 +5,7 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -246,14 +246,32 @@ describe('dropQueuedIdle', () => {
     expect(existsSync(own)).toBe(true);
   });
 
-  it('leaves an entry whose lock stays held and does not throw', () => {
+  it('skips busy entries at once, whatever their number, and removes the free one', () => {
+    process.env.OMC_NOTIFY_OUTBOX = '1';
+    const busy = Array.from({ length: 50 }, (_, index) => writeQueuedEntry(`busy-idle-${index}`, 'session-idle', SESSION));
+    for (const file of busy) writeFileSync(`${file}.lock`, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+    const free = writeQueuedEntry('free-idle', 'session-idle', SESSION);
+    const started = Date.now();
+    expect(() => dropQueuedIdle(SESSION)).not.toThrow();
+    expect(Date.now() - started).toBeLessThan(1_000);
+    for (const file of busy) {
+      expect(existsSync(file)).toBe(true);
+      expect(existsSync(`${file}.lock`)).toBe(true);
+    }
+    expect(existsSync(free)).toBe(false);
+  });
+
+  it('does not take over an old lock: the entry and the lock stay', () => {
     process.env.OMC_NOTIFY_OUTBOX = '1';
     const own = writeQueuedEntry('own-idle', 'session-idle', SESSION);
-    writeFileSync(`${own}.lock`, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
-    expect(() => dropQueuedIdle(SESSION)).not.toThrow();
+    const lock = `${own}.lock`;
+    writeFileSync(lock, JSON.stringify({ pid: 999_999, timestamp: 0 }));
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lock, old, old);
+    dropQueuedIdle(SESSION);
     expect(existsSync(own)).toBe(true);
-    rmSync(`${own}.lock`, { force: true });
-  }, 15_000);
+    expect(existsSync(lock)).toBe(true);
+  });
 
   it('does not throw when the queue directory cannot be read', () => {
     process.env.OMC_NOTIFY_OUTBOX = '1';
@@ -285,6 +303,34 @@ describe('hooks that settle the question', () => {
     await new Promise((resolve) => setTimeout(resolve, SETTLE_WAIT_MS));
     expect(settleCalls()).toEqual([]);
   }, 60_000);
+
+  it('post-tool-use-failure closes the open question when its AskUserQuestion fails', async () => {
+    writeOpenQuestion(SESSION, 'question-1');
+    const run = runHook(
+      'post-tool-use-failure.mjs',
+      {
+        hook_event_name: 'PostToolUseFailure',
+        tool_name: 'AskUserQuestion',
+        tool_use_id: 'tool-ask-2',
+        tool_input: { questions: [{ question: QUESTION }] },
+        error: 'The user declined to answer',
+      },
+      { OMC_NOTIFY_OUTBOX: '1' },
+    );
+    expect(run.status).toBe(0);
+    const calls = await waitForCalls(1);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ subject: `ask:${SESSION}`, outcome: 'closed', options: { id: 'question-1' } });
+  }, 90_000);
+
+  it('pending-ask closes the open question as closed on an interrupt', async () => {
+    writeOpenQuestion(SESSION, 'question-1');
+    const run = runHook('pending-ask.mjs', { hook_event_name: 'Interrupt' }, { OMC_NOTIFY_OUTBOX: '1' });
+    expect(run.status).toBe(0);
+    const calls = await waitForCalls(1);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ subject: `ask:${SESSION}`, outcome: 'closed', options: { id: 'question-1' } });
+  }, 90_000);
 
   it('keyword-detector drops the idle notices of its session and keeps another session\'s', () => {
     const own = writeQueuedEntry('own-idle', 'session-idle', SESSION);

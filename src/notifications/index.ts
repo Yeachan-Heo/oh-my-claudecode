@@ -518,12 +518,14 @@ export async function notify(
     const openAlerts = chatQueue !== undefined ? await import("./open-alerts.js") : undefined;
     const alertSubject = payload.subject ?? defaultAlertSubject(event, payload);
     let alert: { subject: string; id: string } | undefined;
-    let previousAlertMessages: OpenMessage[] = [];
+    // Messages of the questions this notification closes: the one it replaces, and its own when it is settled while sent. They
+    // are noted after the reply register holds this notification's messages (below).
+    const closedAfterReply: OpenMessage[] = [];
     if (openAlerts !== undefined && alertSubject !== undefined) {
       try {
         const opened = openAlerts.openAlert(alertSubject, deliverySessionIds(payload.sessionId));
         alert = { subject: alertSubject, id: opened.id };
-        previousAlertMessages = opened.previous;
+        closedAfterReply.push(...opened.previous);
       } catch {
         // Not recorded: the notification is sent all the same.
       }
@@ -550,8 +552,8 @@ export async function notify(
       chatQueue.ensureChatWorker();
     }
     if (chatQueue !== undefined && openAlerts !== undefined && alert !== undefined) {
-      // The chat messages sent now are recorded under the question. A question settled while they were on their way gets
-      // the note at once; the messages of the question this one replaced get theirs.
+      // The chat messages sent now are recorded under the question. A question settled while they were on their way is noted
+      // closed with the messages it replaced.
       const messages = chatQueue.openMessagesOf(config, event, payload, platformMessages, result.results);
       let stillOpen = true;
       try {
@@ -559,8 +561,7 @@ export async function notify(
       } catch {
         // Not recorded: the messages stay as they were sent.
       }
-      if (!stillOpen) await openAlerts.noteSettled(messages, "closed");
-      await openAlerts.noteSettled(previousAlertMessages, "closed");
+      if (!stillOpen) closedAfterReply.push(...messages);
     }
 
     if (ledgerRecord !== null && result.anySuccess) {
@@ -577,6 +578,10 @@ export async function notify(
       } catch {
         // Non-fatal: reply correlation is best-effort
       }
+    }
+    if (openAlerts !== undefined && closedAfterReply.length > 0) {
+      // After the reply register: a reply to the new question finds its session before the closed notes are edited.
+      await openAlerts.noteSettled(closedAfterReply, "closed");
     }
 
     // Voice note after the text message: only for a session-idle reply with the switch on. It goes to the chat and bot of

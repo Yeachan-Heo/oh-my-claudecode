@@ -349,7 +349,7 @@ export interface NotificationResult {
   retry?: RetryHint;
   /** Set when the chat queue took the message for a later try: it is accepted for delivery, not yet delivered. */
   queued?: boolean;
-  /** Text of the last part, set when every part of a split message went out. */
+  /** Text the last sent part went out with, without the parse-mode escapes of the task label: the whole text, or the last part of a split message. Set on success only. */
   lastText?: string;
 }
 

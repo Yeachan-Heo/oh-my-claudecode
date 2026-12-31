@@ -9,6 +9,7 @@ import { Command, type CommanderError } from 'commander';
 import chalk from 'chalk';
 import { ZodError } from 'zod';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { budgetOmcRoot } from '../lib/worktree-paths.js';
 import {
@@ -36,7 +37,7 @@ import {
   writeApprovalDecision,
   writeHumanAnswer,
 } from '../graph/runtime/remote-approval.js';
-import type { PendingApprovalRecord } from '../graph/runtime/remote-approval.js';
+import type { PendingApprovalRecord, SettleOutcome } from '../graph/runtime/remote-approval.js';
 import { listRunArtifacts } from '../graph/runtime/human-ask-files.js';
 import { fenceText } from '../notifications/formatter.js';
 import { createAsciiProgressReporter } from '../graph/runtime/progress.js';
@@ -335,8 +336,10 @@ async function runAction(
 
   const approvalMode = approvalOptions.approvalMode ?? 'stdin';
   const timeoutPolicy = approvalOptions.approvalTimeoutPolicy ?? 'deny';
-  // Settles the chat message of an open question (open-alerts.ts); a question is open only with OMC_NOTIFY_OUTBOX=1.
-  const { settleAlert } = await import('../notifications/open-alerts.js');
+  // Chat questions are recorded and settled only with the chat queue on (OMC_NOTIFY_OUTBOX=1, open-alerts.ts). Off, the graph
+  // neither settles nor edits a record that an earlier run with the queue on left behind.
+  const { outboxEnabled } = await import('../notifications/outbox.js');
+  const settleChatQuestion = outboxEnabled() ? settleChatQuestionDetached : undefined;
 
   let prompter;
   if (approvalMode === 'remote') {
@@ -347,7 +350,12 @@ async function runAction(
         ? { timeoutMs: approvalOptions.approvalTimeout * 1000 }
         : {}),
       timeoutPolicy: timeoutPolicy === 'approve' ? 'approved' : 'denied',
-      onSettled: (request, outcome) => settleAlert(`approval:${request.run_id}:${request.activation_id}`, outcome),
+      ...(settleChatQuestion === undefined
+        ? {}
+        : {
+            onSettled: (request, outcome) =>
+              settleChatQuestion(`approval:${request.run_id}:${request.activation_id}`, outcome),
+          }),
       notifier: async (request, record) => {
         // Lazy import keeps `omc graph --help` free of the notifications stack.
         const { notify } = await import('../notifications/index.js');
@@ -403,9 +411,12 @@ async function runAction(
   });
 
   // A question is settled `answered` when its answer was polled, `closed` otherwise, as the runner closes it.
-  const askSettlement = withQuestionSettlement(askPrompter, (request, outcome) =>
-    settleAlert(`ask:${request.run_id}:${request.activation_id}`, outcome),
-  );
+  const askSettlement =
+    settleChatQuestion === undefined
+      ? undefined
+      : withQuestionSettlement(askPrompter, (request, outcome) =>
+          settleChatQuestion(`ask:${request.run_id}:${request.activation_id}`, outcome),
+        );
 
   // Gates read files and gh; an escalating gate that fails or expires posts one line to the approval-request channel.
   const gatePrompter = createGatePrompter({
@@ -438,7 +449,7 @@ async function runAction(
       new AgentNodeExecutor(undefined, resolvedTarget?.workdir, spend),
     ],
     prompter,
-    askPrompter: askSettlement.prompter,
+    askPrompter: askSettlement?.prompter ?? askPrompter,
     gatePrompter,
     suspendWhenBlocked: approvalOptions.suspendWhenBlocked,
     reporter: createAsciiProgressReporter(),
@@ -465,7 +476,30 @@ async function runAction(
   } finally {
     if (spend.wasRefused) writeGraphBudgetReport(stateRoot, sealed.run_id, spend);
     setGraphRunState(stateRoot, sealed.run_id, false, spend.spent, startedAt);
-    await askSettlement.settled();
+    await askSettlement?.settled();
+  }
+}
+
+/**
+ * Settles a chat question in a detached process (open-alerts.ts), as the session end does: the edit makes its own requests and
+ * retries, so the command never waits for it. Never throws.
+ */
+async function settleChatQuestionDetached(subject: string, outcome: SettleOutcome): Promise<void> {
+  try {
+    const openAlertsUrl = new URL('../notifications/open-alerts.js', import.meta.url).href;
+    const childSource = `import(${JSON.stringify(openAlertsUrl)})\n` +
+      `  .then((alerts) => alerts.settleAlert(${JSON.stringify(subject)}, ${JSON.stringify(outcome)}))\n` +
+      `  .catch(() => {});`;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', childSource], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: process.env,
+    });
+    child.on('error', () => undefined);
+    child.unref();
+  } catch {
+    // Best effort: the chat message keeps its state.
   }
 }
 

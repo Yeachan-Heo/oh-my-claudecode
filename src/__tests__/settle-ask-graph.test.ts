@@ -32,7 +32,8 @@ vi.mock("https", async () => {
           sent += chunk;
           return true;
         },
-        end: () => {
+        end: (chunk?: string) => {
+          if (chunk !== undefined) sent += chunk;
           telegram.calls.push({ path: options.path, body: JSON.parse(sent || "{}") as Record<string, unknown> });
           setImmediate(() => {
             const res = Object.assign(new Emitter(), { statusCode: 200, headers: {} });

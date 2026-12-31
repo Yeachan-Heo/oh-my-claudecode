@@ -707,6 +707,8 @@ interface Context {
   now: () => number;
   log: Log;
   report: ChatDrainReport;
+  /** Messages of questions closed while their alert was sent; noted closed at the end of the run. */
+  closed: OpenMessage[];
 }
 
 /** The reply listener log, which the worker shares with the daemon. Loaded before the first lock is taken. */
@@ -725,6 +727,8 @@ interface PartResult {
   messageIds: string[];
   /** Set on a failure that may be repeated. Absent: the chat refused the message for good. */
   retry?: RetryHint;
+  /** The text of the last message the part sent, when the platform reports it (see NotificationResult.lastText). */
+  lastText?: string;
 }
 
 function retryOf(error: unknown): RetryHint | undefined {
@@ -734,7 +738,7 @@ function retryOf(error: unknown): RetryHint | undefined {
 }
 
 function partOf(result: NotificationResult): PartResult {
-  return { success: result.success, messageIds: replyMessageIds(result), retry: result.retry };
+  return { success: result.success, messageIds: replyMessageIds(result), retry: result.retry, lastText: result.lastText };
 }
 
 function localClock(time: string): string {
@@ -789,15 +793,17 @@ async function sendPart(entry: ChatEntry, config: ChatPlatformConfig, at: number
 }
 
 /**
- * Records a sent alert part under its open question, so a later answer can edit it. A question that was closed while the
- * part was on its way gets the note at once. Best effort: the part is sent either way.
+ * Records a sent alert part under its open question, so a later answer can edit it. The message is recorded with the text it
+ * was sent with: the last message of a split part is the one an edit reaches. A question that was closed while the part was
+ * on its way is queued for the note, which runChatOutbox sends at the end of the run. Best effort: the part is sent either way.
  */
-async function recordAlertPart(entry: ChatEntry, alert: AlertRef, part: PartResult, at: number): Promise<void> {
+function recordAlertPart(entry: ChatEntry, alert: AlertRef, part: PartResult, at: number, ctx: Context): void {
   const messageId = part.messageIds.at(-1);
   if (messageId === undefined || !REPLY_PLATFORMS.has(entry.platform)) return;
-  const message: OpenMessage = { platform: entry.platform, target: entry.target, event: entry.event, messageId, text: alertText(entry, at) };
+  const text = part.lastText ?? alertText(entry, at);
+  const message: OpenMessage = { platform: entry.platform, target: entry.target, event: entry.event, messageId, text };
   try {
-    if (!addAlertMessages(alert.subject, alert.id, [message])) await noteSettled([message], "closed");
+    if (!addAlertMessages(alert.subject, alert.id, [message])) ctx.closed.push(message);
   } catch {
     // The question is not recorded; the message is sent all the same.
   }
@@ -895,7 +901,7 @@ async function settlePart(
   registerParts(entry, part.messageIds, at);
   if (part.success) {
     ctx.report.sent += 1;
-    if (entry.alert !== undefined) await recordAlertPart(entry, entry.alert, part, at);
+    if (entry.alert !== undefined) recordAlertPart(entry, entry.alert, part, at, ctx);
     const retries = entry.attempts + entry.unknownTries;
     if (retries > 0) ctx.log(`chat outbox: ${entry.platform} ${entry.purpose} sent after ${retries} retries`);
     return advance(file, entry, entry.parts.slice(1), at);
@@ -1096,7 +1102,7 @@ async function runPass(held: Map<string, HeldGroup>, ctx: Context): Promise<Pass
 export async function runChatOutbox(options: ChatOutboxOptions = {}): Promise<ChatDrainReport> {
   const report: ChatDrainReport = { sent: 0, dropped: 0, pending: 0, busy: false };
   if (!chatOutboxEnabled()) return { ...report, pending: listChatFiles().length };
-  const ctx: Context = { now: options.now ?? Date.now, log: await loadLog(), report };
+  const ctx: Context = { now: options.now ?? Date.now, log: await loadLog(), report, closed: [] };
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const held = new Map<string, HeldGroup>();
   try {
@@ -1118,6 +1124,8 @@ export async function runChatOutbox(options: ChatOutboxOptions = {}): Promise<Ch
     for (const group of held.values()) releaseGroupLock(group);
     held.clear();
     report.pending = listChatFiles().length;
+    // The sends are done and the locks are released: the questions closed meanwhile get their note now, not during a send.
+    await noteSettled(ctx.closed, "closed");
   }
   return report;
 }

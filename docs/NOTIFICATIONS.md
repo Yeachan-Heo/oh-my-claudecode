@@ -547,6 +547,20 @@ A queued entry that is not accepted stays in the queue, so a later try can still
 
 The question notice for `AskUserQuestion` is sent by a detached child process. The `PreToolUse` hook waits at most 500 ms for the child to take the message, never for the network, whether or not `OMC_NOTIFY_OUTBOX` is set. If the send then fails with the switch on, the rules above apply.
 
+With `OMC_NOTIFY_OUTBOX=1` the open question is recorded under its session, and its chat messages get a note when the question is settled. The note is added below the question text after a blank line:
+
+| Settled by | Note |
+|------------|------|
+| the answer to the `AskUserQuestion` (`post-tool-verifier.mjs`) | `✅ Answered. No reply is needed.` |
+| a failed `AskUserQuestion` call (`post-tool-use-failure.mjs`), an interrupt (`pending-ask.mjs`), or the end of the session | `Closed. No reply is needed.` |
+
+- Telegram edits carry no formatting, so `**` and backticks are removed from the question text first. A text longer than the platform's limit is cut before the note, so the note always stays.
+- An edit that fails is tried three times, two and five seconds apart. A message that still fails is logged as one line without its text.
+- The edits run in a detached child process, so no hook and no session end waits for the chat. A record older than a day is removed when the next question is sent.
+- A new prompt of the session removes the `session-idle` notices the session still has queued, and nothing else (`keyword-detector.mjs`). A queued notice whose lock is held is skipped at once and stays queued. A lock left behind by a dead process is not taken over, so that notice stays queued too.
+
+Without `OMC_NOTIFY_OUTBOX=1` nothing is recorded and no note is added: the question stays as it was sent.
+
 ## Other adapters
 
 Each of these is off unless its switch is `1`. Settings are read from the environment. Each section names the variables, what they do, and where the adapter sends and receives. The listener runs only with `OMC_REPLY_ENABLED=true` (or `notifications.reply.enabled: true`), and a reply is injected only into a session that runs in tmux or Herdr. A `notifications` block in `.omc-config.json`, when present, must also have `enabled: true` for listening: with `enabled: false` there, `OMC_REPLY_ENABLED=true` starts no listener.

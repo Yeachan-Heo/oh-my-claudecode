@@ -58,7 +58,7 @@ import type {
 
 type Decision = "approved" | "denied";
 
-/** How an open question ends: answered, or closed without an answer (timed out, aborted, or the run ended first). */
+/** How an open question ends: answered, or closed without an answer (its timeout passed, or the gate's signal was aborted). */
 export type SettleOutcome = "answered" | "closed";
 
 /**
@@ -655,7 +655,7 @@ export interface SettlingAskPrompter {
 
 /**
  * Settles each human-ask question when the runner closes it: `answered` for a question whose answer poll returned, `closed`
- * for the rest (timed out, aborted, or the run ended first). The settlements run in the background; settled() waits for
+ * for the rest (its deadline passed without an answer). The settlements run in the background; settled() waits for
  * them at most 5 s in all.
  */
 export function withQuestionSettlement(

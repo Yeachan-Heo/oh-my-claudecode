@@ -7,13 +7,14 @@
  * outcome and the id, through its argv.
  *
  * dropQueuedIdle removes the idle notices a session queued in the chat queue, by file operations only. Its lock file has
- * the name and the format of src/lib/file-lock.ts, so the queue's worker and this hook exclude each other.
+ * the name and the format of src/lib/file-lock.ts, so the queue's worker and this hook exclude each other. A busy entry is
+ * skipped at once: the hook neither waits for its lock nor takes over an old one.
  *
  * Nothing here runs without OMC_NOTIFY_OUTBOX=1, and nothing throws: a failure leaves the hook as it was.
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { getGlobalOmcStatePath } from "./global-state-root.mjs";
@@ -21,11 +22,6 @@ import { getGlobalOmcStatePath } from "./global-state-root.mjs";
 const ALERT_DIR = "notify-open";
 const CHAT_SEGMENTS = ["notify-outbox", "chat"];
 const OUTCOMES = new Set(["answered", "closed"]);
-/** How long dropQueuedIdle waits for an entry's lock, which the queue holds for a few milliseconds at most. */
-const LOCK_WAIT_MS = 2_000;
-/** A lock this old was left by a process that died. src/lib/file-lock.ts uses the same age. */
-const LOCK_STALE_MS = 30_000;
-const LOCK_POLL = new Int32Array(new SharedArrayBuffer(4));
 
 function outboxOn() {
   return process.env.OMC_NOTIFY_OUTBOX === "1";
@@ -110,38 +106,24 @@ function isIdleEntryOf(file, sessionId) {
   return value?.v === 1 && value.event === "session-idle" && value.ownerSessionId === sessionId;
 }
 
-function lockIsStale(lock) {
-  try {
-    return Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS;
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Runs fn while holding the lock of a queue file, `<file>.lock`, created exclusively as src/lib/file-lock.ts creates it.
- * Returns false when the lock stays held past LOCK_WAIT_MS, in which case fn does not run.
+ * A lock that is already held, whether by the queue or left behind by a dead process, is neither waited for nor taken
+ * over: fn does not run.
  */
 function withEntryLock(file, fn) {
   const lock = `${file}.lock`;
-  const deadline = Date.now() + LOCK_WAIT_MS;
-  for (;;) {
-    try {
-      writeFileSync(lock, JSON.stringify({ pid: process.pid, timestamp: Date.now() }), { flag: "wx", mode: 0o600 });
-      break;
-    } catch (error) {
-      if (error?.code !== "EEXIST") throw error;
-    }
-    if (lockIsStale(lock)) removeQuietly(lock);
-    if (Date.now() >= deadline) return false;
-    Atomics.wait(LOCK_POLL, 0, 0, 10);
+  try {
+    writeFileSync(lock, JSON.stringify({ pid: process.pid, timestamp: Date.now() }), { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if (error?.code === "EEXIST") return;
+    throw error;
   }
   try {
     fn();
   } finally {
     removeQuietly(lock);
   }
-  return true;
 }
 
 function dropIdleEntry(file, sessionId) {
@@ -156,7 +138,10 @@ function dropIdleEntry(file, sessionId) {
   }
 }
 
-/** Removes the idle notices a session queued in the chat queue. Entries of other sessions and other kinds stay. */
+/**
+ * Removes the idle notices a session queued in the chat queue. Entries of other sessions and other kinds stay. A busy entry
+ * is skipped, so the call takes the same time whatever the number of busy entries.
+ */
 export function dropQueuedIdle(sessionId) {
   try {
     if (!outboxOn() || typeof sessionId !== "string" || sessionId === "") return;
