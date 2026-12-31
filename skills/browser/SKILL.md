@@ -39,6 +39,10 @@ Declare `{"browser": "firefox"}` for a profile. All sessions of a Firefox profil
 
 To attach to your own browser, start it with its own data directory; the command and the `attach` profile are in [reference.md](reference.md). The dialog guard also answers dialogs in every tab of an attached browser, not only this agent's.
 
+## Reading a page
+
+With `OMC_BROWSER_SNAPSHOT_DELTA=1` (off by default; native Chrome profiles only), a later read gives only changed lines, `-` removed and `+` added, or `No change on page <id> since snapshot #<k>.`. `full: true` gives the whole tree. The server refuses a uid whose element is gone: take a new snapshot with `take_snapshot`. See [reference.md](reference.md).
+
 ## Dialogs
 
 A page `alert`, `confirm` or `prompt` blocks the page until it is answered. Answer with `handle_dialog` (Chrome, native), `accept_dialog` or `dismiss_dialog` (Firefox, native), or `browser_handle_dialog` (playwright). On Chrome, under `must_respond`, an unanswered dialog is rejected after 300 seconds. Native windows (file pickers, permission prompts) are not dialogs: use the page's own dialog tool if it has one, else send Escape.

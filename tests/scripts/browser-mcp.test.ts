@@ -214,6 +214,7 @@ if (mode) {
         const reply = (result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\\n');
         const name = message.params.name;
         const args = message.params.arguments || {};
+        fs.appendFileSync(path.join(process.env.FAKE_ROOT, 'calls.log'), JSON.stringify(message.params) + '\\n');
         if (name === 'list_pages') {
           const answer = () => {
             if (process.env.FAKE_LIST_ERROR) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'list failed' } }) + '\\n');
@@ -3607,6 +3608,27 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
     } finally {
       run.kill();
     }
+  }, 60_000);
+
+  it('takes full out of take_snapshot only when OMC_BROWSER_SNAPSHOT_DELTA is 1', async () => {
+    // The arguments of take_snapshot that the server gets, for a run with the given environment.
+    const serverArgs = async (extra: Record<string, string>) => {
+      const sb = makeSandbox({ chrome: true });
+      const run = startRelayedRun(sb, { FAKE_MCP_MODE: 'relay', ...extra });
+      try {
+        run.send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'take_snapshot', arguments: { pageId: 1, full: true } } });
+        await waitFor(() => run.responses().length === 1);
+        run.end();
+        expect(await run.exited, run.stderr()).toBe(0);
+        const calls = readLines(join(sb.root, 'calls.log')).map((line) => JSON.parse(line));
+        return calls.find((params) => params.name === 'take_snapshot')?.arguments;
+      } finally {
+        run.kill();
+      }
+    };
+    expect(await serverArgs({ OMC_BROWSER_SNAPSHOT_DELTA: '1' })).toEqual({ pageId: 1 });
+    expect(await serverArgs({})).toEqual({ pageId: 1, full: true });
+    expect(await serverArgs({ OMC_BROWSER_SNAPSHOT_DELTA: '0' })).toEqual({ pageId: 1, full: true });
   }, 60_000);
 
   it('finds the popups of the session pages and of their popups, and no page with another opener', () => {

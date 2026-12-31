@@ -203,6 +203,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_APPROVAL_MODE` | `default` | Recorded only: the value is copied into the permissions snapshot of the team manifest. |
 | `OMC_NETWORK_ACCESS` | `0` | Recorded only: `1` is copied as `network_access: true` into the permissions snapshot of the team manifest. |
 | `OMC_BROWSER_PROFILE` | `omc` | Browser profile the browser MCP uses when `--profile` is not given. Profiles are declared under `browser.profiles`. |
+| `OMC_BROWSER_SNAPSHOT_DELTA` | `0` | Set to `1` so that, after the first read of a page, a snapshot lists only the changed lines (or says there is no change). An element keeps the uid it has while it stays on the page, and the server refuses a uid whose element is gone. `full: true` on a read gives the whole tree; take_snapshot lists it in its schema only while this is on. Native Chrome profile only (`browser: "chrome"`, `driver: "native"`): other profiles and Firefox are not changed. |
 | `OMC_CADENCE_HINT` | `0` | Set to `1` to add the long-task cadence hint to persistent mode. |
 | `OMC_CHANNELS_OPS` | `0` | Set to `1` to turn on the channel operations: a queued, retried injection of replies with dead letters, the directory of chats and people, `omc channel status`, `dead-letters` and `directory`, and listener exit when every platform refuses its credentials. |
 | `OMC_CODEX_DISCOVERY` | `0` | Set to `1` to ask the Codex app server for its model list during provider checks and `omc config --validate`. |
