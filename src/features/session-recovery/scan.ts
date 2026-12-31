@@ -27,6 +27,7 @@ import {
   turnStatePath,
 } from '../../../scripts/lib/session-recover.mjs';
 import { interruptionOfRecord } from './interruption.js';
+import { badField, isString, recordProblem } from './record-check.js';
 
 export type RecoverKind = 'interrupted_turn' | 'interrupted_prompt' | 'degraded_history';
 /** boot-changed: the machine restarted after the session was last started. host-exited: its host ended in the same boot. */
@@ -82,29 +83,11 @@ function asObject(value: unknown): JsonObject | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as JsonObject) : undefined;
 }
 
-/** The first of these fields that has a value (not undefined or null) which `valid` refuses. */
-function badField(value: JsonObject, names: readonly string[], valid: (field: unknown) => boolean): string | undefined {
-  return names.find((name) => value[name] !== undefined && value[name] !== null && !valid(value[name]));
-}
-
-const isString = (value: unknown): boolean => typeof value === 'string';
-
-/** What is wrong with a session record, in the fields that the scan and the age limits judge by. Undefined when nothing is. */
-function recordProblem(record: JsonObject): string | undefined {
-  const bad = badField(record, ['hostPid'], Number.isInteger)
-    ?? badField(record, ['bootTime'], Number.isFinite)
-    ?? badField(record, ['hostUnreadable'], (value) => typeof value === 'boolean')
-    ?? badField(record, ['hostStart', 'machineId', 'hostname', 'pidNamespace', 'cwd', 'transcript_path'], isString);
-  if (bad) return `${bad} has the wrong type`;
-  // The hook writes both or neither. One alone names no host that could be judged.
-  return (record.hostPid ?? null) === null !== ((record.hostStart ?? null) === null) ? 'only one of hostPid and hostStart is set' : undefined;
-}
-
 /** What is wrong with a row of the run ledger. The session is optional: a run outside a session has none. */
 function ledgerRowProblem(row: JsonObject): string | undefined {
   if (typeof row.run !== 'string' || !/^[a-z][a-z0-9-]*$/.test(row.run)) return 'run is not a mode name';
   if (row.event !== 'start' && row.event !== 'end') return 'event is not start or end';
-  return badField(row, ['sessionId'], isString) && 'sessionId is not a string';
+  return badField(row, ['sessionId'], isSafeSessionId) && 'sessionId is not a session ID';
 }
 
 function indexRowProblem(row: JsonObject): string | undefined {
@@ -160,14 +143,14 @@ class ScanReader {
   }
 
   /**
-   * The field of a state file that this scan judges by. One of the wrong type is noted: it does not say that nothing is open.
+   * The field of a state file that this scan judges by. One with another value is noted: it does not say that nothing is open.
    * Checked here without zod, which this module must not load.
    */
-  field(path: string, name: string, type: 'boolean' | 'string'): unknown {
+  field(path: string, name: string, valid: (value: unknown) => boolean, expected: string): unknown {
     return this.read(path, (file) => {
       const value = asObject(JSON.parse(readFileSync(file, 'utf8')));
       if (!value) throw new Error('not a JSON object');
-      if (value[name] !== undefined && typeof value[name] !== type) throw new Error(`not a valid state: ${name} is not a ${type}`);
+      if (value[name] !== undefined && !valid(value[name])) throw new Error(`not a valid state: ${name} is not ${expected}`);
       return value[name];
     });
   }
@@ -192,7 +175,7 @@ function openStarts(reader: ScanReader, omcRoot: string): OpenStart[] {
 
 /** The mode state of the session for this run is still active. A mode switched off by a direct write leaves no end edge. */
 function modeStillActive(reader: ScanReader, omcRoot: string, open: OpenStart): boolean {
-  return reader.field(join(sessionDir(omcRoot, open.sessionId), `${open.run}-state.json`), 'active', 'boolean') === true;
+  return reader.field(join(sessionDir(omcRoot, open.sessionId), `${open.run}-state.json`), 'active', (value) => typeof value === 'boolean', 'a boolean') === true;
 }
 
 function lastTranscriptRow(path: string | undefined): JsonObject | undefined {
@@ -242,7 +225,8 @@ function openSessions(reader: ScanReader, omcRoot: string): string[] {
   const sessions = new Set<string>();
   for (const open of openStarts(reader, omcRoot)) if (modeStillActive(reader, omcRoot, open)) sessions.add(open.sessionId);
   for (const sessionId of sessionDirNames(reader, omcRoot)) {
-    if (reader.field(turnStatePath(omcRoot, sessionId), 'state', 'string') === 'started') sessions.add(sessionId);
+    const turn = reader.field(turnStatePath(omcRoot, sessionId), 'state', (value) => value === 'started' || value === 'ended', 'started or ended');
+    if (turn === 'started') sessions.add(sessionId);
   }
   return [...sessions];
 }

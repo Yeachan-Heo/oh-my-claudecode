@@ -76,6 +76,10 @@ describe('omc recover auto while another window resumes the newest session', () 
     }],
     ['is not JSON', (path: string) => writeFileSync(path, '{')],
     ['is not a record', (path: string) => writeFileSync(path, '[]')],
+    ['has a valid boot time', (path: string) => {
+      const record = JSON.parse(readFileSync(path, 'utf-8')) as { bootTime: number };
+      writeFileSync(path, JSON.stringify({ ...record, bootTime: String(record.bootTime) }));
+    }],
   ])('resumes nothing when the record of the newest session %s any more', async (_name, damage) => {
     const f = lateResumesAt('recover');
     race.resume = damage;
