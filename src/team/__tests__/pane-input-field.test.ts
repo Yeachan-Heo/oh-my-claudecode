@@ -66,6 +66,48 @@ describe('readPaneInputField', () => {
       .toEqual({ kind: 'text', agent: 'codex', shell: false, text: '1. Fix the build', styled: false });
   });
 
+  it('keeps blank lines inside a Codex draft and does not match only the first line', () => {
+    const field = readPaneInputField('› first\n  \n  second');
+    expect(field).toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'first\n\n  second', styled: false });
+    expect(inputFieldIsExactly(field, 'first')).toBe(false);
+    expect(inputFieldHolds(field, 'firstsecond')).toBe(true);
+  });
+
+  it('reads a Codex draft whose leading rows are blank as text', () => {
+    expect(readPaneInputField('› \n  \n  second'))
+      .toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'second', styled: false });
+  });
+
+  it('stops a Codex draft at the composer footer even across blank lines', () => {
+    const captured = [
+      '› first',
+      '  ',
+      '  second',
+      ' ',
+      '  GPT-6-Astra medium · /private/tmp/work',
+      '  ← for agents · ? for shortcuts',
+    ].join('\n');
+    const field = readPaneInputField(captured);
+    expect(field).toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'first\n\n  second', styled: false });
+    expect(inputFieldIsExactly(field, 'firstsecond')).toBe(true);
+  });
+
+  it('keeps a Codex draft row that looks like the footer', () => {
+    const field = readPaneInputField('› look here\n  build · ~/work\n  second\n\n  GPT-6-Astra medium · /private/tmp/work');
+    expect(field).toMatchObject({ kind: 'text', agent: 'codex', text: 'look here\n  build · ~/work\n  second' });
+    expect(inputFieldIsExactly(field, 'look here')).toBe(false);
+  });
+
+  it('keeps the text below a divider row in a Claude draft', () => {
+    const field = readPaneInputField(`${RULE}\n❯ first\n  ${RULE}\n  second\n${RULE}\n  status line`);
+    expect(field).toMatchObject({ kind: 'text', agent: 'claude', text: `first\n  ${RULE}\n  second` });
+    expect(inputFieldIsExactly(field, 'first')).toBe(false);
+  });
+
+  it('reports a Claude draft with a quoted line below a divider row as unknown', () => {
+    expect(readPaneInputField(`${RULE}\n❯ first\n  ${RULE}\n  > quoted\n${RULE}`)).toEqual({ kind: 'unknown' });
+  });
+
   it('reports a plain shell line as unknown', () => {
     expect(readPaneInputField('user@host:~$ ls')).toEqual({ kind: 'unknown' });
   });
