@@ -920,6 +920,34 @@ const features: FeatureEntry[] = [
     needs: [],
     docs: 'docs/REFERENCE.md',
   },
+  {
+    id: 'agent-cli-updates',
+    group: 'teams',
+    title: 'Check agent programs for new versions',
+    summary: 'Shows the agent programs your teams use that have a newer version. Nothing updates itself.',
+    switch: { kind: 'env', env: 'OMC_AGENT_CLI_UPDATE_CHECK', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'sends-data',
+        when: 'on',
+        text: 'Asks the npm registry, PyPI and the servers that publish each agent program for its newest version, for each program used in the last 30 days.',
+      },
+      {
+        kind: 'runs-program',
+        when: 'on',
+        text: 'A detached Node process runs at most once a day, and at once for an agent the last check did not cover. It starts each installed agent program with --version, and grok with its update check.',
+      },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Writes the agents used, their installed and latest versions and the time of the last check to agent-cli-updates.json in the OMC config folder.',
+      },
+    ],
+    surface: 'both',
+    needs: [],
+    docs: 'docs/REFERENCE.md',
+  },
 ];
 
 const settings: SettingEntry[] = [
@@ -1023,6 +1051,13 @@ const settings: SettingEntry[] = [
     kind: 'value',
     name: 'OMC_ACP_MAX_MESSAGE_BYTES',
     feature: 'acp',
+  },
+  // agent CLI version check
+  {
+    kind: 'value',
+    name: 'OMC_UPDATE_REGISTRY_BASE',
+    feature: 'agent-cli-updates',
+    readByOmc: true,
   },
   // delegate and agent types
   {

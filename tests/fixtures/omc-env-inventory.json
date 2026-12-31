@@ -58,6 +58,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_AGENT_CLI_UPDATE_CHECK",
+      "class": "public"
+    },
+    {
       "name": "OMC_AGENT_EXTRA_DISALLOWED_TOOLS",
       "class": "public"
     },
@@ -3000,6 +3004,10 @@
     {
       "name": "OMC_UPDATE_RECONCILE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_UPDATE_REGISTRY_BASE",
+      "class": "public"
     },
     {
       "name": "OMC_USAGE_REPORT",

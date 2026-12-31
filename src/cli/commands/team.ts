@@ -1066,6 +1066,16 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
     throw error;
   }
 
+  // The agents of a started team are recorded, and a detached version check may read them (only with OMC_AGENT_CLI_UPDATE_CHECK=1).
+  // Best effort: a failed record or check never fails a team that has started.
+  try {
+    const { markAgentsUsed, scheduleAgentCliCheck } = await import('../../features/agent-cli-updates/check.js');
+    markAgentsUsed([...plan.startupAssignments.values()].map((assignment) => assignment.agentType));
+    scheduleAgentCliCheck();
+  } catch {
+    // Best effort, see above.
+  }
+
   // Auto-merge outlives this command: a detached owner takes the service over, so the caller gets its shell back.
   let autoMergeError: string | undefined;
   let autoMergeWarning: string | undefined;

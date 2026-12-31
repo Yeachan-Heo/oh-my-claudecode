@@ -1825,6 +1825,18 @@ async function startTunerInBackground(directory, sessionId) {
     // Best-effort: the tuners wait for the next session start.
   }
 }
+
+// Agent CLI version check (OMC_AGENT_CLI_UPDATE_CHECK=1): the scheduler starts a detached check when it is due. Without the
+// switch the check module is not loaded.
+async function startAgentCliCheckInBackground() {
+  if (process.env.OMC_AGENT_CLI_UPDATE_CHECK !== '1') return;
+  try {
+    const { scheduleAgentCliCheck } = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'features', 'agent-cli-updates', 'check.js')).href);
+    scheduleAgentCliCheck();
+  } catch {
+    // Best-effort: the check waits for the next session start.
+  }
+}
 function refreshUpdateCacheInBackground() {
   if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
   try {
@@ -2972,6 +2984,8 @@ async function main() {
     if (!offRecord) startSemanticIndexBuild(directory, { script: __filename });
     // Nor does it start a tuner run: the run sends session transcripts to a model.
     if (!offRecord) await startTunerInBackground(directory, sessionId);
+    // The version check reads installed and latest CLI versions over the network, so an off-record or lean start does not run it.
+    if (!offRecord && !leanStart) await startAgentCliCheckInBackground();
     let messages = githubAccountWarning ? [githubAccountWarning] : [];
     // The account warning also reaches the user, not only the model.
     const userMessages = githubAccountWarning ? [githubAccountWarning] : [];

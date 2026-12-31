@@ -316,4 +316,9 @@ export const standalone: readonly StandaloneEntry[] = [
     kind: 'ONE_COMMAND',
     reason: 'Shows one web page that you start with a command. It needs no other switch.',
   },
+  {
+    feature: 'agent-cli-updates',
+    kind: 'OWN_CONSENT',
+    reason: 'Sends version lookups to npm, PyPI and the program makers, so it needs your separate consent.',
+  },
 ];
