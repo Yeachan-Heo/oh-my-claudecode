@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clickclackAdapter } from "../platforms/clickclack.js";
 import { requestPairing } from "../platforms/pairing.js";
-import { senderAllowed } from "../platforms/inbound.js";
 import type { InboundHandler } from "../platforms/registry.js";
 import { nostrAdapter } from "../platforms/nostr.js";
 import { nip04Encrypt, schnorrPublicKey, signNostrEvent } from "../platforms/nostr-crypto.js";
@@ -17,11 +16,6 @@ import { startFakeWsServer, waitFor, type FakeWsServer } from "./platforms/ws-fa
 vi.mock("../platforms/pairing.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../platforms/pairing.js")>()),
   requestPairing: vi.fn(async () => undefined),
-}));
-
-vi.mock("../platforms/inbound.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../platforms/inbound.js")>()),
-  senderAllowed: vi.fn(() => false),
 }));
 
 // The webhook channel is replaced by a capture: the adapter's startInbound returns at once with the options it built.
@@ -39,7 +33,12 @@ beforeEach(() => {
   omcHome = mkdtempSync(join(tmpdir(), "omc-adapter-pairing-"));
   vi.stubEnv("OMC_HOME", omcHome);
   vi.clearAllMocks();
-  vi.mocked(senderAllowed).mockImplementation(() => false);
+  // The real sender gate reads these lists from the environment: an empty list refuses every sender, whatever the shell set.
+  vi.stubEnv("OMC_SYNOLOGY_CHAT_ALLOWED_USERS", "");
+  vi.stubEnv("OMC_TEAMS_ALLOWED_USERS", "");
+  vi.stubEnv("OMC_NOSTR_ALLOWED_USERS", "");
+  vi.stubEnv("OMC_TLON_ALLOWED_USERS", "");
+  vi.stubEnv("OMC_CLICKCLACK_ALLOWED_USERS", "");
 });
 
 afterEach(async () => {
@@ -88,7 +87,7 @@ describe("Synology Chat: a refused sender", () => {
   });
 
   it("gives a listed sender its text and no pairing request", async () => {
-    vi.mocked(senderAllowed).mockImplementation((platform, senderId) => platform === "synology-chat" && senderId === "42");
+    vi.stubEnv("OMC_SYNOLOGY_CHAT_ALLOWED_USERS", "42");
     const options = await captureChannel((signal) => synologyChatAdapter.startInbound!(vi.fn(), signal, () => undefined));
     const onMessage = vi.fn();
     await deliver(options, body("42", "hi"), onMessage);
@@ -159,7 +158,7 @@ describe("Teams: a refused sender", () => {
   });
 
   it("gives a listed sender its message and no pairing request", async () => {
-    vi.mocked(senderAllowed).mockImplementation((platform, senderId) => platform === "teams" && senderId === SENDER);
+    vi.stubEnv("OMC_TEAMS_ALLOWED_USERS", SENDER);
     const options = await captureChannel((signal) => teamsAdapter.startInbound!(vi.fn(), signal, () => undefined));
     const onMessage = vi.fn();
     await deliver(options, activity(), onMessage);
@@ -210,7 +209,7 @@ describe("ClickClack: a refused sender", () => {
     vi.stubEnv("OMC_CLICKCLACK_TOKEN", "clk-token-test");
     vi.stubEnv("OMC_CLICKCLACK_WORKSPACE", "ws-1");
     vi.stubEnv("OMC_CLICKCLACK_BOT_USER_ID", BOT);
-    vi.mocked(senderAllowed).mockImplementation((platform, senderId) => platform === "clickclack" && senderId === "clk-ok");
+    vi.stubEnv("OMC_CLICKCLACK_ALLOWED_USERS", "clk-ok");
   });
 
   /** A realtime message.created event, as the ClickClack socket sends it. */
@@ -317,7 +316,7 @@ describe("Nostr: a refused sender", () => {
       frame(carolSecret, "hello from carol"),
     ]);
     vi.stubEnv("OMC_NOSTR_RELAYS", relay.url);
-    vi.mocked(senderAllowed).mockImplementation((platform, senderId) => platform === "nostr" && senderId === alicePub);
+    vi.stubEnv("OMC_NOSTR_ALLOWED_USERS", alicePub);
     const controller = new AbortController();
     const onMessage = vi.fn();
     const run = nostrAdapter.startInbound!(onMessage, controller.signal, () => undefined);
@@ -449,7 +448,7 @@ describe("Tlon: a refused sender", () => {
   });
 
   it("gives a listed sender its text and no pairing request", async () => {
-    vi.mocked(senderAllowed).mockImplementation((platform, senderId) => platform === "tlon" && senderId === "~nec");
+    vi.stubEnv("OMC_TLON_ALLOWED_USERS", "~nec");
     vi.stubGlobal("fetch", fakeShip([], (sentAt) => [diff("~nec/1", "~nec", "hi", sentAt)]));
     const onMessage = vi.fn();
     const log = vi.fn();
