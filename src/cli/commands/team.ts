@@ -198,6 +198,8 @@ const TEAM_API_OPERATION_OPTIONAL_FIELDS: Partial<Record<TeamApiOperation, strin
   'create-task': ['owner', 'blocked_by', 'requires_code_change', 'delegation', 'depends_on', 'base_task_id'],
   'update-task': ['subject', 'description', 'blocked_by', 'requires_code_change', 'delegation'],
   'claim-task': ['expected_version'],
+  'send-message': ['kind'],
+  'mailbox-list': ['include_delivered'],
   'read-shutdown-ack': ['min_updated_at'],
   'write-worker-identity': [
     'assigned_tasks', 'pid', 'pane_id', 'working_dir',
