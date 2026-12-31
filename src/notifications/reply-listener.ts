@@ -34,13 +34,23 @@ import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { homedir, hostname } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
-import { spawn } from "child_process";
+import { spawn, type ChildProcess } from "child_process";
 import { randomUUID } from "crypto";
 import { quoteForCmd, tmuxExec } from "../cli/tmux-utils.js";
 import { request as httpsRequest } from "https";
 import { resolveDaemonModulePath } from "../utils/daemon-module-path.js";
 import { getGlobalOmcStatePath, getGlobalOmcStateRoot } from "../utils/paths.js";
 import { getOmcRoot, projectOmcRoot } from "../lib/worktree-paths.js";
+import {
+  loadsInChild,
+  nextDaemonCode,
+  RUNNING_VERSION,
+  rejectDaemonCode,
+  SERVICE_RESTART_EXIT,
+  serviceUpdate,
+  watchSuccessor,
+} from "../lib/daemon-code.js";
+import { acquireFileLockSync, releaseFileLockSync } from "../lib/file-lock.js";
 import {
   capturePaneContent,
   sendToPane,
@@ -61,6 +71,7 @@ import { isHerdrPaneId, resolveTeamMultiplexer, tmuxFormatEscape } from "../team
 import { getCurrentHerdrPaneId } from "./tmux.js";
 import { CHANNEL_TICK_MS, createDaemonChannelStream } from "./channel-stream.js";
 import { ensureChatWorker } from "./chat-outbox.js";
+import { busyChatCount } from "./chat-state.js";
 import {
   loadAllMappings,
   lookupByMessageId,
@@ -329,6 +340,16 @@ const DEFAULT_STATE_DIR = getGlobalOmcStateRoot();
 const PID_FILE_PATH = join(DEFAULT_STATE_DIR, "reply-listener.pid");
 const STATE_FILE_PATH = join(DEFAULT_STATE_DIR, "reply-listener-state.json");
 const LOG_FILE_PATH = join(DEFAULT_STATE_DIR, "reply-listener.log");
+/** Held while a listener starts or moves to newer code, so only one of them launches a listener at a time. */
+const START_LOCK_PATH = join(DEFAULT_STATE_DIR, "reply-listener-start.lock");
+/** How long a handoff waits for the listener to go idle, and how often it checks. */
+const HANDOFF_QUIET_MS = 10_000;
+const HANDOFF_QUIET_STEP_MS = 250;
+
+/** Whether the listener may move to newer installed code; the same switch as in lib/daemon-code. */
+function handoffEnabled(): boolean {
+  return process.env.OMC_DAEMON_HANDOFF === "1";
+}
 
 /** Reply listener daemon state */
 export interface ReplyListenerState {
@@ -355,6 +376,8 @@ export interface ReplyListenerState {
   generation?: string;
   /** Platform-provided start identity that prevents PID-reuse signalling. */
   processStartIdentity?: string;
+  /** The OMC version the listener runs. Written only while OMC_DAEMON_HANDOFF=1; a listener without it runs older code. */
+  version?: string;
   /** The last Telegram voice message delivered to a session; enables voice replies to that session for 10 minutes. */
   voiceOrigin?: VoiceOrigin;
   /** Platforms that refused their credentials at startup (OMC_CHANNELS_OPS=1). */
@@ -1009,10 +1032,10 @@ export function startAdapterInbound(
     // A relay-only daemon runs the relay inbound and no other adapter.
     if (config.relayOnly && adapter.id !== "relay") continue;
     const onMessage: InboundHandler = adapter.durableInbound
-      ? (message) => store(bindMessageToAdapter(message, adapter.id))
+      ? (message) => trackInbound(() => store(bindMessageToAdapter(message, adapter.id)))
       : (message) =>
           // The adapter gets the disposition back: it keeps a waiting entry only for a message a route accepted.
-          handle(bindMessageToAdapter(message, adapter.id), config, state, rateLimiter).catch((error) => {
+          trackInbound(() => handle(bindMessageToAdapter(message, adapter.id), config, state, rateLimiter)).catch((error) => {
             log(`ERROR: ${adapter.id} message failed: ${String(error)}`);
             return { accepted: false };
           });
@@ -1592,11 +1615,14 @@ async function runPromptHook(message: InboundMessage, outcome: PromptOutcome): P
  * Poll the X mentions of the bot account on the configured interval. A poll still running is not started again, and
  * a failed poll is logged without the token and retried at the next interval.
  */
-function startXPolling(x: XReplyConfig, agentCredentials: Record<string, string>): void {
-  let polling = false;
+/** Whether an X poll is running; a handoff of the listener waits for it. */
+let xPolling = false;
+
+/** Starts the X poll timer and returns the function that stops it. */
+function startXPolling(x: XReplyConfig, agentCredentials: Record<string, string>): () => void {
   const poll = async (): Promise<void> => {
-    if (polling) return;
-    polling = true;
+    if (xPolling) return;
+    xPolling = true;
     try {
       await pollXMentions({
         apiBase: "https://api.x.com",
@@ -1616,11 +1642,12 @@ function startXPolling(x: XReplyConfig, agentCredentials: Record<string, string>
     } catch (error) {
       log(`WARN: X poll failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
     } finally {
-      polling = false;
+      xPolling = false;
     }
   };
   void poll();
-  setInterval(() => void poll(), x.pollIntervalMs);
+  const timer = setInterval(() => void poll(), x.pollIntervalMs);
+  return () => clearInterval(timer);
 }
 
 /** Panes whose title was set by a routed request: only the first request of a pane names it. */
@@ -4373,6 +4400,8 @@ export function resumeDaemonState(saved: ReplyListenerState | null): ReplyListen
   state.isRunning = true;
   state.pid = process.pid;
   state.startupFailures = [];
+  if (handoffEnabled()) state.version = RUNNING_VERSION;
+  else delete state.version;
   return state;
 }
 
@@ -4437,6 +4466,9 @@ async function pollLoop(): Promise<void> {
   log("Reply listener daemon starting poll loop");
   // The daemon is long-lived: the helper gets its configured timeout, not the 1 s hook budget.
   loadSecretsHelper(Number.POSITIVE_INFINITY);
+  // The environment before the provider keys leave it. A listener that a handoff starts gets this environment, so the keys
+  // reach it as they reached this one; nothing taken from it is written to the state, the PID record or the log.
+  const launchEnv = { ...process.env };
   // The persona and the X agent read some of the same keys: the persona takes its set from a copy, so the X agent still
   // finds its own, and the last call removes the persona's other keys from the daemon environment.
   personaProviderEnv = takeProviderAuthEnv({ ...process.env });
@@ -4463,217 +4495,352 @@ async function pollLoop(): Promise<void> {
     }
   }
 
-  if (config.x) startXPolling(config.x, agentCredentials);
-
   const state = resumeDaemonState(readDaemonState());
   await recordDaemonStartIdentity(state);
 
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
-  void startLarkRealtime(config, state, rateLimiter);
   let lastPruneAt = Date.now();
+  // The channel stream keeps its drafts across restarts of the inputs; only its timer starts and stops with them.
+  const channelStream = createDaemonChannelStream(config, process.env, log);
 
-  // Discord voice channel (/vc, transcript). Not awaited: the gateway connect must not hold the poll loop.
-  startDiscordVoiceChannel(config.discordBotToken, config.authorizedDiscordUserIds, process.env, log).then((session) => {
-    discordVoice = session;
-    if (session) log("Discord voice channel started");
-  });
+  // The inputs that take messages in. stop() ends all of them: a handoff stops them before it moves the listener, and a
+  // handoff that does not happen starts them again.
+  const startInputs = async (): Promise<() => void> => {
+    const stopX = config.x ? startXPolling(config.x, agentCredentials) : null;
+    void startLarkRealtime(config, state, rateLimiter);
 
-  // Start Slack Socket Mode listener if configured
-  let slackSocket: import("./slack-socket.js").SlackSocketClient | null = null;
-  if (config.slackAppToken && config.slackBotToken && config.slackChannelId) {
-    if (typeof WebSocket === "undefined") {
-      log(
-        "WARN: WebSocket not available (requires Node 20.10+), Slack Socket Mode disabled",
-      );
-    } else {
-      try {
-        const { SlackSocketClient, addSlackReaction } =
-          await import("./slack-socket.js");
-        const slackChannelId = config.slackChannelId;
-        const slackBotToken = config.slackBotToken;
+    // Discord voice channel (/vc, transcript). Not awaited: the gateway connect must not hold the poll loop.
+    let voiceStopped = false;
+    startDiscordVoiceChannel(config.discordBotToken, config.authorizedDiscordUserIds, process.env, log).then((session) => {
+      // A session that comes up after stop() is stopped at once, so no connection outlives its inputs.
+      if (voiceStopped) {
+        session?.stop();
+        return;
+      }
+      discordVoice = session;
+      if (session) log("Discord voice channel started");
+    });
 
-        slackSocket = new SlackSocketClient(
-          {
-            appToken: config.slackAppToken,
-            botToken: slackBotToken,
-            channelId: slackChannelId,
-          },
-          async (event) => {
-            // Authorization: fail-closed — reject when no authorized users configured
-            if (
-              !config.authorizedSlackUserIds ||
-              config.authorizedSlackUserIds.length === 0
-            ) {
-              log(
-                "WARN: No authorized Slack user IDs configured, rejecting all messages (fail-closed)",
-              );
-              return;
-            }
-            if (!config.authorizedSlackUserIds.includes(event.user)) {
-              log(
-                `REJECTED Slack message from unauthorized user ${event.user}`,
-              );
-              return;
-            }
-
-            noteObservedContact(
-              {
-                platform: "slack",
-                kind: "group",
-                chatId: slackChannelId,
-                userId: event.user,
-              },
-              () => lookupSlackUserName(slackBotToken, event.user),
-            );
-
-            // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
-            const threadRoot =
-              event.thread_ts && event.thread_ts !== event.ts ? event.thread_ts : undefined;
-            const inbound: InboundMessage = {
-              platform: "slack-bot",
-              chat: slackChannelId,
-              thread: threadRoot,
-              senderId: event.user,
-              sender: event.user,
-              messageId: event.ts,
-              text: event.text,
-            };
-            noteFollowThroughMessage(inbound, log);
-            const repliedTo = threadRoot ? lookupByMessageId("slack-bot", threadRoot) : null;
-            if (
-              !repliedTo &&
-              routeInbound(
-                { ...inbound, text: routedText(event.text, (event.files?.length ?? 0) > 0) },
-                config,
-                null,
-              )
-            ) {
-              return;
-            }
-
-            // Rate limiting
-            if (!rateLimiter.canProceed()) {
-              log(
-                `WARN: Rate limit exceeded, dropping Slack message ${event.ts}`,
-              );
-              state.errors++;
-              return;
-            }
-
-            // Find target pane for injection
-            let targetPaneId: string | null = null;
-            let targetMapping: SessionMapping | undefined;
-
-            // Thread replies: look up parent message in session registry
-            if (event.thread_ts && event.thread_ts !== event.ts) {
-              const mapping = lookupByMessageId("slack-bot", event.thread_ts);
-              if (mapping) {
-                // Approval-gate replies resolve the gate instead of injecting a pane
-                if (mapping.approvalRef) {
-                  const decision = handleApprovalReply(
-                    mapping.approvalRef,
-                    event.text,
-                    "slack",
-                  );
-                  if (decision !== null) {
-                    try {
-                      await addSlackReaction(
-                        slackBotToken,
-                        slackChannelId,
-                        event.ts,
-                      );
-                    } catch (e) {
-                      log(`WARN: Failed to add Slack approval reaction: ${e}`);
-                    }
-                  } else {
-                    log(
-                      `Slack reply on approval message ${event.thread_ts} was not a decision; ignored`,
-                    );
-                  }
-                  return;
-                }
-                targetPaneId = mapping.tmuxPaneId;
-                targetMapping = mapping;
-              }
-            }
-
-            // No thread match: skip injection to avoid sending to an unrelated session.
-            // Discord and Telegram already skip when no match is found.
-
-            if (!targetPaneId) {
-              log("WARN: No target pane found for Slack message, skipping");
-              return;
-            }
-
-            const withFiles = channelMediaEnabled() && (event.files?.length ?? 0) > 0;
-            const text = withFiles ? await slackMessageText(config, slackBotToken ?? "", targetMapping, event) : composeInboundText(event.text, []);
-            if (withFiles && text === "") return;
-
-            if (channelOpsEnabled()) {
-              enqueueInjection({
-                paneId: targetPaneId,
-                text,
-                platform: "slack",
-                mapping: targetMapping,
-                messageRef: event.ts,
-              });
-              return;
-            }
-
-            // Inject reply
-            const injectedAt = Date.now();
-            const success = await injectReply(
-              targetPaneId,
-              text,
-              "slack",
-              config,
-              targetMapping,
-            );
-            if (success) {
-              state.messagesInjected++;
-              writeDaemonState(state);
-              await acknowledgeSlackInjection(slackBotToken, slackChannelId, event.ts);
-              if (targetMapping) followPhaseReactions(config, "slack-bot", event.ts, targetMapping, injectedAt, text);
-            } else {
-              state.errors++;
-              writeDaemonState(state);
-            }
-          },
-          log,
+    // Start Slack Socket Mode listener if configured
+    let slackSocket: import("./slack-socket.js").SlackSocketClient | null = null;
+    if (config.slackAppToken && config.slackBotToken && config.slackChannelId) {
+      if (typeof WebSocket === "undefined") {
+        log(
+          "WARN: WebSocket not available (requires Node 20.10+), Slack Socket Mode disabled",
         );
+      } else {
+        try {
+          const { SlackSocketClient, addSlackReaction } =
+            await import("./slack-socket.js");
+          const slackChannelId = config.slackChannelId;
+          const slackBotToken = config.slackBotToken;
 
-        await slackSocket.start({ failOnRefusal: channelOpsEnabled() });
-        log("Slack Socket Mode listener started");
-      } catch (e) {
-        const message = e instanceof Error ? e.message : String(e);
-        log(`ERROR: Failed to start Slack Socket Mode: ${message}`);
-        noteStartupFailure(state, "slack", message);
-        slackSocket = null;
+          slackSocket = new SlackSocketClient(
+            {
+              appToken: config.slackAppToken,
+              botToken: slackBotToken,
+              channelId: slackChannelId,
+            },
+            (event) => trackInbound(async () => {
+              // Authorization: fail-closed — reject when no authorized users configured
+              if (
+                !config.authorizedSlackUserIds ||
+                config.authorizedSlackUserIds.length === 0
+              ) {
+                log(
+                  "WARN: No authorized Slack user IDs configured, rejecting all messages (fail-closed)",
+                );
+                return;
+              }
+              if (!config.authorizedSlackUserIds.includes(event.user)) {
+                log(
+                  `REJECTED Slack message from unauthorized user ${event.user}`,
+                );
+                return;
+              }
+
+              noteObservedContact(
+                {
+                  platform: "slack",
+                  kind: "group",
+                  chatId: slackChannelId,
+                  userId: event.user,
+                },
+                () => lookupSlackUserName(slackBotToken, event.user),
+              );
+
+              // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
+              const threadRoot =
+                event.thread_ts && event.thread_ts !== event.ts ? event.thread_ts : undefined;
+              const inbound: InboundMessage = {
+                platform: "slack-bot",
+                chat: slackChannelId,
+                thread: threadRoot,
+                senderId: event.user,
+                sender: event.user,
+                messageId: event.ts,
+                text: event.text,
+              };
+              noteFollowThroughMessage(inbound, log);
+              const repliedTo = threadRoot ? lookupByMessageId("slack-bot", threadRoot) : null;
+              if (
+                !repliedTo &&
+                routeInbound(
+                  { ...inbound, text: routedText(event.text, (event.files?.length ?? 0) > 0) },
+                  config,
+                  null,
+                )
+              ) {
+                return;
+              }
+
+              // Rate limiting
+              if (!rateLimiter.canProceed()) {
+                log(
+                  `WARN: Rate limit exceeded, dropping Slack message ${event.ts}`,
+                );
+                state.errors++;
+                return;
+              }
+
+              // Find target pane for injection
+              let targetPaneId: string | null = null;
+              let targetMapping: SessionMapping | undefined;
+
+              // Thread replies: look up parent message in session registry
+              if (event.thread_ts && event.thread_ts !== event.ts) {
+                const mapping = lookupByMessageId("slack-bot", event.thread_ts);
+                if (mapping) {
+                  // Approval-gate replies resolve the gate instead of injecting a pane
+                  if (mapping.approvalRef) {
+                    const decision = handleApprovalReply(
+                      mapping.approvalRef,
+                      event.text,
+                      "slack",
+                    );
+                    if (decision !== null) {
+                      try {
+                        await addSlackReaction(
+                          slackBotToken,
+                          slackChannelId,
+                          event.ts,
+                        );
+                      } catch (e) {
+                        log(`WARN: Failed to add Slack approval reaction: ${e}`);
+                      }
+                    } else {
+                      log(
+                        `Slack reply on approval message ${event.thread_ts} was not a decision; ignored`,
+                      );
+                    }
+                    return;
+                  }
+                  targetPaneId = mapping.tmuxPaneId;
+                  targetMapping = mapping;
+                }
+              }
+
+              // No thread match: skip injection to avoid sending to an unrelated session.
+              // Discord and Telegram already skip when no match is found.
+
+              if (!targetPaneId) {
+                log("WARN: No target pane found for Slack message, skipping");
+                return;
+              }
+
+              const withFiles = channelMediaEnabled() && (event.files?.length ?? 0) > 0;
+              const text = withFiles ? await slackMessageText(config, slackBotToken ?? "", targetMapping, event) : composeInboundText(event.text, []);
+              if (withFiles && text === "") return;
+
+              if (channelOpsEnabled()) {
+                enqueueInjection({
+                  paneId: targetPaneId,
+                  text,
+                  platform: "slack",
+                  mapping: targetMapping,
+                  messageRef: event.ts,
+                });
+                return;
+              }
+
+              // Inject reply
+              const injectedAt = Date.now();
+              const success = await injectReply(
+                targetPaneId,
+                text,
+                "slack",
+                config,
+                targetMapping,
+              );
+              if (success) {
+                state.messagesInjected++;
+                writeDaemonState(state);
+                await acknowledgeSlackInjection(slackBotToken, slackChannelId, event.ts);
+                if (targetMapping) followPhaseReactions(config, "slack-bot", event.ts, targetMapping, injectedAt, text);
+              } else {
+                state.errors++;
+                writeDaemonState(state);
+              }
+            }),
+            log,
+          );
+
+          await slackSocket.start({ failOnRefusal: channelOpsEnabled() });
+          log("Slack Socket Mode listener started");
+        } catch (e) {
+          const message = e instanceof Error ? e.message : String(e);
+          log(`ERROR: Failed to start Slack Socket Mode: ${message}`);
+          noteStartupFailure(state, "slack", message);
+          slackSocket = null;
+        }
       }
     }
-  }
 
-  // Chat adapters that take input (platforms/): each runs until shutdown.
-  const adapterAbort = new AbortController();
-  startAdapterInbound(config, state, rateLimiter, adapterAbort.signal, log);
+    // Chat adapters that take input (platforms/): each runs until shutdown.
+    const adapterAbort = new AbortController();
+    startAdapterInbound(config, state, rateLimiter, adapterAbort.signal, log);
 
-  // Scheduled chat turns: checked once a minute while the group persona is on. A relay-only daemon runs none: its config
-  // is read once at start and never reloaded, so this one check covers the whole run.
-  if (!config.relayOnly) startScheduledChatTurns(log, adapterAbort.signal);
+    // Scheduled chat turns: checked once a minute while the group persona is on. A relay-only daemon runs none: its config
+    // is read once at start and never reloaded, so this one check covers the whole run.
+    if (!config.relayOnly) startScheduledChatTurns(log, adapterAbort.signal);
+
+    // Channel stream (OMC_CHANNEL_STREAM): progress drafts for the turns the hooks record. Its own timer, so the
+    // draft timings do not wait for the reply poll.
+    const channelStreamTimer = channelStream
+      ? setInterval(() => {
+          void channelStream.tick(Date.now());
+        }, CHANNEL_TICK_MS)
+      : null;
+
+    return () => {
+      stopX?.();
+      adapterAbort.abort();
+      voiceStopped = true;
+      discordVoice?.stop();
+      discordVoice = null;
+      if (slackSocket) {
+        slackSocket.stop();
+        slackSocket = null;
+      }
+      if (channelStreamTimer) clearInterval(channelStreamTimer);
+      stopLarkRealtime();
+    };
+  };
+
+  let stopInputs = await startInputs();
+  // Whether the inputs are stopped for a handoff that has not restarted them yet.
+  let inputsStopped = false;
+  const restartInputs = async (): Promise<void> => {
+    stopInputs = await startInputs();
+    inputsStopped = false;
+  };
+
+  // Waits, delivering the routed messages that are due, until nothing is in progress. False when the wait runs out.
+  const quietInputs = async (): Promise<boolean> => {
+    stopInputs();
+    inputsStopped = true;
+    const deadline = Date.now() + HANDOFF_QUIET_MS;
+    try {
+      for (;;) {
+        await deliverRoutedMessages(config, state, rateLimiter);
+        if (!listenerBusy()) return true;
+        if (Date.now() >= deadline) return false;
+        await new Promise((resolve) => setTimeout(resolve, HANDOFF_QUIET_STEP_MS));
+      }
+    } catch (error) {
+      log(`Handoff wait failed: ${errorText(error)}`);
+      return false;
+    }
+  };
+
+  // Moves this listener to the newer code, or with the service exits so the service starts that code. Runs only while
+  // the listener is idle; its inputs stop first, and start again when the move does not happen. Returns the exit code of
+  // this process, or null when it goes on.
+  const handOver = async (next: { version: string; root: string }, modulePath: string): Promise<number | null> => {
+    if (!(await quietInputs())) {
+      await restartInputs();
+      return null;
+    }
+    if (process.env.OMC_SERVICE === "1") {
+      log(`OMC ${next.version} is installed; exiting with code ${SERVICE_RESTART_EXIT} so the service starts it`);
+      state.isRunning = false;
+      state.pid = null;
+      writeDaemonState(state);
+      removePidFile();
+      return SERVICE_RESTART_EXIT;
+    }
+    writeDaemonState(state);
+    handedOff = true;
+    let launched: LaunchedListener | null = null;
+    try {
+      launched = launchListener(modulePath, launchEnv, state, next.version);
+    } catch (error) {
+      log(`Could not start OMC ${next.version}: ${errorText(error)}`);
+    }
+    const outcome = launched === null ? "failed" : await watchSuccessor(launched.child);
+    if (launched === null || outcome === "failed") {
+      handedOff = false;
+      // A successor that failed may have saved cursors: they are taken, and this listener's own PID is restored.
+      const saved = readDaemonState();
+      if (saved !== null) adoptCursors(state, saved);
+      state.pid = process.pid;
+      state.isRunning = true;
+      try {
+        writePidFile({ pid: process.pid, generation: state.generation, processStartIdentity: state.processStartIdentity });
+        writeDaemonState(state);
+      } catch (error) {
+        log(`Could not restore PID ${process.pid}: ${errorText(error)}`);
+      }
+      log(`OMC ${next.version} did not start; staying on ${RUNNING_VERSION}`);
+      rejectDaemonCode(next.version);
+      await restartInputs();
+      return null;
+    }
+    if (outcome === "up") {
+      log(`Moved from OMC ${RUNNING_VERSION} to ${next.version} (PID ${process.pid} -> ${launched.child.pid})`);
+    }
+    return 0;
+  };
+
+  // Acts on newer installed code before a poll. Returns the exit code when this process must stop, or null when it goes
+  // on. A failing check is logged and polling goes on, so a broken update check never stops the chats.
+  const takeNewerCode = async (): Promise<number | null> => {
+    let next: { version: string; root: string } | null;
+    try {
+      next = process.env.OMC_SERVICE === "1" ? await serviceUpdate() : nextDaemonCode();
+    } catch (error) {
+      log(`Code update check failed: ${errorText(error)}`);
+      return null;
+    }
+    // A busy listener keeps its turn and moves on a later poll.
+    if (next === null || listenerBusy()) return null;
+    const modulePath = join(next.root, "dist", "notifications", "reply-listener.js");
+    if (!(await loadsInChild(modulePath))) {
+      log(`OMC ${next.version} does not load; staying on ${RUNNING_VERSION}`);
+      rejectDaemonCode(next.version);
+      return null;
+    }
+    const lock = acquireFileLockSync(START_LOCK_PATH);
+    if (lock === null) return null;
+    try {
+      return await handOver(next, modulePath);
+    } catch (error) {
+      log(`Handoff failed: ${errorText(error)}`);
+      handedOff = false;
+      if (inputsStopped) await restartInputs();
+      return null;
+    } finally {
+      releaseFileLockSync(lock);
+    }
+  };
 
   // Graceful shutdown handlers
   const shutdown = () => {
-    adapterAbort.abort();
+    // Once a successor runs, the PID and state files belong to it: this process leaves them as they are.
+    if (handedOff) process.exit(0);
+    stopInputs();
     log("Shutdown signal received");
     state.isRunning = false;
-    discordVoice?.stop();
-    discordVoice = null;
-    if (slackSocket) {
-      slackSocket.stop();
-      slackSocket = null;
-    }
-    if (channelStreamTimer) clearInterval(channelStreamTimer);
-    stopLarkRealtime();
     writeDaemonState(state);
     removePidFile();
     process.exit(0);
@@ -4681,15 +4848,6 @@ async function pollLoop(): Promise<void> {
 
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
-
-  // Channel stream (OMC_CHANNEL_STREAM): progress drafts for the turns the hooks record. Its own timer, so the
-  // draft timings do not wait for the reply poll.
-  const channelStream = createDaemonChannelStream(config, process.env, log);
-  const channelStreamTimer = channelStream
-    ? setInterval(() => {
-        void channelStream.tick(Date.now());
-      }, CHANNEL_TICK_MS)
-    : null;
 
   // Prune stale registry entries on startup
   try {
@@ -4712,6 +4870,15 @@ async function pollLoop(): Promise<void> {
   let lastChatWorkerAt = Date.now();
   while (state.isRunning) {
     try {
+      // Newer code is acted on before any poll, so a listener that moves never polls again. Every path needs
+      // OMC_DAEMON_HANDOFF=1; with it unset the loop takes no extra await.
+      if (handoffEnabled()) {
+        const exitCode = await takeNewerCode();
+        if (exitCode !== null) {
+          process.exit(exitCode);
+          return;
+        }
+      }
       state.lastPollAt = new Date().toISOString();
 
       // Poll platforms sequentially (shared state, avoid race conditions)
@@ -4801,6 +4968,162 @@ async function pollLoop(): Promise<void> {
 // Daemon Control
 // ============================================================================
 
+/** Chat messages whose handler has not finished; a handoff of the listener waits for them. */
+let inboundInFlight = 0;
+
+async function trackInbound<T>(work: () => T | Promise<T>): Promise<T> {
+  inboundInFlight++;
+  try {
+    return await work();
+  } finally {
+    inboundInFlight--;
+  }
+}
+
+/** Set when this process has started its successor: its shutdown leaves the PID and state files to the successor. */
+let handedOff = false;
+
+/**
+ * Whether the listener has work in progress that a handoff must not cut off: a chat turn, an X poll, a Feishu message,
+ * a routed message still waiting, a chat message whose handler runs, or a voice call.
+ */
+function listenerBusy(): boolean {
+  return (
+    busyChatCount() > 0 ||
+    feishuQueued > 0 ||
+    xPolling ||
+    (routing?.batcher.waiting ?? 0) > 0 ||
+    inboundInFlight > 0 ||
+    (discordVoice?.connections().length ?? 0) > 0
+  );
+}
+
+/** The cursors a listener continues from. A listener started without them replays the backlog of the platforms. */
+function cursorsOf(saved: ReplyListenerState): Partial<ReplyListenerState> {
+  return {
+    telegramLastUpdateId: saved.telegramLastUpdateId ?? null,
+    discordLastMessageId: saved.discordLastMessageId ?? null,
+    feishuLastCreateTimeMs: saved.feishuLastCreateTimeMs,
+    feishuLastMessageIds: saved.feishuLastMessageIds,
+    feishuHandledMessageIds: saved.feishuHandledMessageIds,
+  };
+}
+
+/** A digit-string snowflake that is later than another: longer, or the same length and greater. */
+function laterSnowflake(id: string, than: string): boolean {
+  return id.length > than.length || (id.length === than.length && id > than);
+}
+
+/**
+ * Takes the cursors a successor saved after a handoff that failed. A cursor only moves forward: a saved cursor that is
+ * behind the one in memory is ignored, so a message the platform already gave is not read again.
+ * @internal Exported for testing only.
+ */
+export function adoptCursors(state: ReplyListenerState, saved: ReplyListenerState): void {
+  if (
+    saved.telegramLastUpdateId != null &&
+    (state.telegramLastUpdateId == null || saved.telegramLastUpdateId > state.telegramLastUpdateId)
+  ) {
+    state.telegramLastUpdateId = saved.telegramLastUpdateId;
+  }
+  if (
+    saved.discordLastMessageId &&
+    (!state.discordLastMessageId || laterSnowflake(saved.discordLastMessageId, state.discordLastMessageId))
+  ) {
+    state.discordLastMessageId = saved.discordLastMessageId;
+  }
+  if (
+    saved.feishuLastCreateTimeMs != null &&
+    (state.feishuLastCreateTimeMs == null || saved.feishuLastCreateTimeMs > state.feishuLastCreateTimeMs)
+  ) {
+    state.feishuLastCreateTimeMs = saved.feishuLastCreateTimeMs;
+    state.feishuLastMessageIds = saved.feishuLastMessageIds;
+    state.feishuHandledMessageIds = saved.feishuHandledMessageIds;
+  }
+}
+
+/** A listener process started by launchListener, with the state it was recorded with. */
+interface LaunchedListener {
+  child: ChildProcess;
+  state: ReplyListenerState;
+}
+
+/**
+ * Starts a listener from `modulePath` and records it: the PID record with a new generation, and the state the listener
+ * continues from. `carried` is the state it takes over, or only its cursors, or null to start from zero. `env` goes to the
+ * child alone: nothing taken from it is written to the state, the PID record or the log. Returns null when the spawn gives
+ * no PID. A record that cannot be written stops the child before the error is rethrown, so no second listener runs.
+ * @internal Exported for testing only.
+ */
+export function launchListener(
+  modulePath: string,
+  env: NodeJS.ProcessEnv,
+  carried: Partial<ReplyListenerState> | null,
+  version: string | undefined,
+): LaunchedListener | null {
+  const moduleUrl = pathToFileURL(modulePath).href;
+  const daemonScript = `
+    import(${JSON.stringify(moduleUrl)}).then(({ pollLoop }) => {
+      return pollLoop();
+    }).catch((err) => { console.error('[reply-listener] Fatal:', err instanceof Error ? err.message : 'unknown error'); process.exit(1); });
+  `;
+  const child = spawn("node", ["-e", daemonScript], {
+    detached: true,
+    stdio: "ignore",
+    cwd: process.cwd(),
+    env: childEnv(env),
+  });
+  child.unref();
+
+  const pid = child.pid;
+  if (!pid) return null;
+  const generation = randomUUID();
+  const state: ReplyListenerState = {
+    messagesInjected: 0,
+    errors: 0,
+    telegramLastUpdateId: null,
+    discordLastMessageId: null,
+    ...carried,
+    isRunning: true,
+    pid,
+    startedAt: new Date().toISOString(),
+    lastPollAt: null,
+    generation,
+    processStartIdentity: undefined,
+    version,
+  };
+  try {
+    writePidFile({ pid, generation });
+    writeDaemonState(state);
+  } catch (error) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // The child has already exited.
+    }
+    throw error;
+  }
+
+  void getProcessStartIdentity(pid)
+    .then((processStartIdentity) => {
+      if (!processStartIdentity) return;
+      const current = readDaemonState();
+      const currentPid = readPidRecord();
+      if (
+        current?.pid !== pid ||
+        current.generation !== generation ||
+        currentPid?.generation !== generation
+      )
+        return;
+      current.processStartIdentity = processStartIdentity;
+      writeDaemonState(current);
+      writePidFile({ pid, generation, processStartIdentity });
+    })
+    .catch(() => {});
+
+  return { child, state };
+}
+
 /**
  * Start the reply listener daemon.
  *
@@ -4814,6 +5137,19 @@ async function pollLoop(): Promise<void> {
 export function startReplyListener(
   _config: ReplyListenerDaemonConfig,
 ): DaemonResponse {
+  if (!handoffEnabled()) return startReplyListenerLocked();
+  // A start and a handoff never run at once. A start that finds the lock held does not wait for it: the listener is
+  // being replaced, and the handoff starts the one that serves.
+  const lock = acquireFileLockSync(START_LOCK_PATH);
+  if (lock === null) return { success: true, message: "Reply listener is being replaced" };
+  try {
+    return startReplyListenerLocked();
+  } finally {
+    releaseFileLockSync(lock);
+  }
+}
+
+function startReplyListenerLocked(): DaemonResponse {
   // Check if already running (idempotent)
   if (isDaemonRunning()) {
     const state = readDaemonState();
@@ -4838,85 +5174,32 @@ export function startReplyListener(
 
   ensureStateDir();
 
-  // Fork a new process for the daemon
   const modulePath = resolveDaemonModulePath(__filename, ['notifications', 'reply-listener.js']);
-  const moduleUrl = pathToFileURL(modulePath).href;
-  const daemonScript = `
-    import(${JSON.stringify(moduleUrl)}).then(({ pollLoop }) => {
-      return pollLoop();
-    }).catch((err) => { console.error('[reply-listener] Fatal:', err instanceof Error ? err.message : 'unknown error'); process.exit(1); });
-  `;
-
   try {
-    const child = spawn("node", ["-e", daemonScript], {
-      detached: true,
-      stdio: "ignore",
-      cwd: process.cwd(),
-      env: childEnv(createMinimalDaemonEnv(getReplyConfig()?.x !== undefined, getReplyListenerConfig()?.relayOnly === true)),
-    });
-
-    child.unref();
-
-    const pid = child.pid;
-    if (pid) {
-      const generation = randomUUID();
-      writePidFile({ pid, generation });
-
-      // Cursors start from null unless OMC_REPLY_CARRY_CURSORS is exactly `1` (opt-in): a carried cursor
-      // replays the backlog of an older state, so the default keeps the reset.
-      const carried =
-        process.env.OMC_REPLY_CARRY_CURSORS === "1" ? readDaemonState() : null;
-      const state: ReplyListenerState = {
-        isRunning: true,
-        pid,
-        startedAt: new Date().toISOString(),
-        lastPollAt: null,
-        telegramLastUpdateId: carried?.telegramLastUpdateId ?? null,
-        discordLastMessageId: carried?.discordLastMessageId ?? null,
-        feishuLastCreateTimeMs: carried?.feishuLastCreateTimeMs,
-        feishuLastMessageIds: carried?.feishuLastMessageIds,
-        feishuHandledMessageIds: carried?.feishuHandledMessageIds,
-        messagesInjected: 0,
-        errors: 0,
-        generation,
-      };
-      writeDaemonState(state);
-
-      void getProcessStartIdentity(pid)
-        .then((processStartIdentity) => {
-          if (!processStartIdentity) return;
-          const current = readDaemonState();
-          const currentPid = readPidRecord();
-          if (
-            current?.pid !== pid ||
-            current.generation !== generation ||
-            currentPid?.generation !== generation
-          )
-            return;
-          current.processStartIdentity = processStartIdentity;
-          writeDaemonState(current);
-          writePidFile({ pid, generation, processStartIdentity });
-        })
-        .catch(() => {});
-
-      log(`Reply listener daemon started with PID ${pid}`);
-
-      return {
-        success: true,
-        message: `Reply listener daemon started with PID ${pid}`,
-        state,
-      };
+    // Cursors start from null unless OMC_REPLY_CARRY_CURSORS is exactly `1` (opt-in): a carried cursor
+    // replays the backlog of an older state, so the default keeps the reset.
+    const saved = process.env.OMC_REPLY_CARRY_CURSORS === "1" ? readDaemonState() : null;
+    const launched = launchListener(
+      modulePath,
+      createMinimalDaemonEnv(getReplyConfig()?.x !== undefined, getReplyListenerConfig()?.relayOnly === true),
+      saved === null ? null : cursorsOf(saved),
+      handoffEnabled() ? RUNNING_VERSION : undefined,
+    );
+    if (launched === null) {
+      return { success: false, message: "Failed to start daemon process" };
     }
-
+    const pid = launched.state.pid;
+    log(`Reply listener daemon started with PID ${pid}`);
     return {
-      success: false,
-      message: "Failed to start daemon process",
+      success: true,
+      message: `Reply listener daemon started with PID ${pid}`,
+      state: launched.state,
     };
   } catch (error) {
     return {
       success: false,
       message: "Failed to start daemon",
-      error: error instanceof Error ? error.message : String(error),
+      error: errorText(error),
     };
   }
 }
