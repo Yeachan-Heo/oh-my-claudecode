@@ -1086,6 +1086,7 @@ omc session search provider-routing --project all --json
 - Use `--project all` to search across all local Claude project transcripts
 - Supports `--limit`, `--session`, `--since`, `--context`, `--case-sensitive`, and `--json`
 - MCP/tool surface: `session_search` returns structured JSON for agents and automations
+- A hit from a stored Claude transcript also prints the command that resumes that session. A hit from the archive prints `omc session open <id>`, which unpacks it and prints the resume command.
 
 ### `omc session friction report`
 
