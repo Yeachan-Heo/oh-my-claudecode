@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { atomicWriteJson, safeReadJson } from '../lib/atomic-write.js';
+import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
 import { formatOmcCliInvocation } from '../utils/omc-cli-rendering.js';
 import { absPath, TeamPaths } from './state-paths.js';
 import { isRuntimeV2Enabled } from './runtime-flags.js';
@@ -221,6 +222,18 @@ export async function isTeamWaitRunning(teamName: string, cwd: string): Promise<
   if (team === null) return false;
   const waiter = (await readWaitState(cwd, team)).waiter;
   return waiter !== undefined && isWaiterRunning(waiter);
+}
+
+const logMailRetryFailure = createSwallowedErrorLogger('team.wait mail retry failed');
+
+/** Mail retry runs once per round. A failure is logged and the wait goes on. */
+async function redriveMail(team: string, cwd: string): Promise<void> {
+  try {
+    const { redriveMailboxNotifications } = await import('./mailbox-redrive.js');
+    await redriveMailboxNotifications(team, cwd);
+  } catch (error: unknown) {
+    logMailRetryFailure(error);
+  }
 }
 
 async function defaultMonitor(team: string, cwd: string, instanceId: string): Promise<TeamSnapshotV2 | null> {
@@ -466,6 +479,7 @@ export async function waitForTeam(
       await release();
       return done('team_closed', now(), null, []);
     }
+    await redriveMail(team, cwd);
     failures = 0;
     const at = now();
     const snap = snapshot;

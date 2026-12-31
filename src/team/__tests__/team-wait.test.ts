@@ -33,6 +33,14 @@ vi.mock('../../lib/atomic-write.js', async (importOriginal) => {
   };
 });
 
+const redriveMocks = vi.hoisted(() => ({
+  redriveMailboxNotifications: vi.fn(async () => ({ attempted: 0, notified: 0 })),
+}));
+
+vi.mock('../mailbox-redrive.js', () => ({
+  redriveMailboxNotifications: redriveMocks.redriveMailboxNotifications,
+}));
+
 const TEAM = 'demo';
 const INSTANCE = '11111111-1111-4111-8111-111111111111';
 const MINUTE = 60_000;
@@ -764,6 +772,51 @@ describe('team wait: sleep', () => {
 
     expect(result).toMatchObject({ ok: true, reason: 'team_asleep', waited_ms: 0 });
     expect(result.ok && result.next).toMatch(/^The team is asleep\. Run .*team wake demo\.$/);
+  });
+});
+
+describe('team wait: mail retry', () => {
+  const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
+  const redrive = redriveMocks.redriveMailboxNotifications;
+
+  afterEach(() => {
+    redrive.mockClear();
+    redrive.mockResolvedValue({ attempted: 0, notified: 0 });
+  });
+
+  it('redrives the mail once per round, for the team and its directory, until the wait ends', async () => {
+    const result = await runWait(cwd, { snapshot: () => busy, workers: ['worker-1'], timeoutMinutes: 1 });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: MINUTE });
+    expect(redrive).toHaveBeenCalledTimes(13);
+    expect(redrive).toHaveBeenCalledWith(TEAM, cwd);
+  });
+
+  it('does not redrive once the team has closed', async () => {
+    const result = await runWait(cwd, {
+      snapshot: () => busy,
+      workers: ['worker-1'],
+      config: (at) => (at < T0 + 2 * TEAM_WAIT_POLL_MS
+        ? config(['worker-1'])
+        : config(['worker-1'], { lifecycle_state: 'stopped' })),
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'team_closed' });
+    expect(redrive).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the wait going when the redrive fails, and logs the failure', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    redrive.mockRejectedValue(new Error('redrive failed'));
+    try {
+      const result = await runWait(cwd, { snapshot: () => busy, workers: ['worker-1'], timeoutMinutes: 1 });
+
+      expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: MINUTE });
+      expect(redrive).toHaveBeenCalledTimes(13);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('redrive failed'));
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 

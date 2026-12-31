@@ -17,6 +17,7 @@ import {
 import { teamApiNextStep } from '../../team/api-next-step.js';
 import { TASK_ID_SAFE_PATTERN } from '../../team/contracts.js';
 import { inferDelegationPlanForTeamTask } from '../../team/delegation-evidence.js';
+import type { MailboxRedriveResult } from '../../team/mailbox-redrive.js';
 import type { CliAgentType } from '../../team/model-contract.js';
 import type { PreflightFinding, PreflightWorker } from '../../team/start-preflight.js';
 import type { WakeReport, WakeReportWorker, WakeWorkerOutcome } from '../../team/team-wake.js';
@@ -31,6 +32,7 @@ import { isatty } from 'node:tty';
 import { join } from 'node:path';
 import { quoteShellArg, tmuxExec } from '../tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { createSwallowedErrorLogger } from '../../lib/swallowed-error.js';
 import { canonicalTeamOmcRoot, teamOmcRoot, teamStateRoot } from '../../team/state-paths.js';
 import { replanStateAnchor } from '../../features/replan-hints/config.js';
 import { terminalText } from '../../lib/terminal-text.js';
@@ -1174,6 +1176,19 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
 // Team status
 // ---------------------------------------------------------------------------
 
+const logMailRetryFailure = createSwallowedErrorLogger('team.status mail retry failed');
+
+/** Mail retry does nothing unless its switch is on. A failure is logged and leaves the status output as it is. */
+async function redriveMailForStatus(teamName: string, cwd: string): Promise<MailboxRedriveResult> {
+  try {
+    const { redriveMailboxNotifications } = await import('../../team/mailbox-redrive.js');
+    return await redriveMailboxNotifications(teamName, cwd);
+  } catch (error: unknown) {
+    logMailRetryFailure(error);
+    return { attempted: 0, notified: 0 };
+  }
+}
+
 async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
   const { isRuntimeV2Enabled } = await import('../../team/runtime-v2.js');
   if (isRuntimeV2Enabled()) {
@@ -1188,6 +1203,7 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
       console.log(`No team state found for ${teamName}`);
       return;
     }
+    const mailRetry = await redriveMailForStatus(teamName, cwd);
     const now = Date.now();
     const attention = deriveWorkerAttention(snapshot, { now, stallGraceMs: 0 });
     const { readTeamConfig } = await import('../../team/monitor.js');
@@ -1219,6 +1235,9 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
     }
     for (const entry of attention) {
       console.log(formatWorkerAttention(entry, now));
+    }
+    if (mailRetry.attempted > 0) {
+      console.log(`mail_retry attempted=${mailRetry.attempted} notified=${mailRetry.notified}`);
     }
     console.log(`leader_next_action=${leaderGuidance.nextAction}`);
     console.log(`leader_guidance=${leaderGuidance.message}`);

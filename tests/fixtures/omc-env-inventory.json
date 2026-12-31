@@ -2618,6 +2618,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_MAIL_RETRY",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_MULTIPLEXER",
       "class": "public"
     },
