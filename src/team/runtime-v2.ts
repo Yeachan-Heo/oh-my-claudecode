@@ -3458,8 +3458,8 @@ async function decideRecoveryConversation(
   // A container launch runs the provider inside `docker run`: a resume argument appended there would reach the runtime.
   if (containerRuntimeOfDescriptor(descriptor, containerNameFor(teamName, workerName, leaderCwd)))
     return fresh("container");
-  const provider = descriptor.provider;
-  if (provider !== "claude" && provider !== "codex") return fresh("provider_not_supported");
+  const provider = descriptor.provider === "claude" ? "claude" : descriptor.provider === "codex" ? "codex" : null;
+  if (provider === null) return fresh("provider_not_supported");
   const reopen = (
     conversation: Pick<WorkerConversation, "provider" | "session_id" | "transcript_path">,
   ): RecoveryConversationDecision => {
