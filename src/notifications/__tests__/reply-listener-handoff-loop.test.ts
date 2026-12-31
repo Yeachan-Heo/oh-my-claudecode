@@ -104,6 +104,7 @@ const ENV_KEYS = [
   "OMC_MEETINGS",
   "OMC_DISCORD_VOICE",
   "OMC_REPLY_DEBOUNCE_MS",
+  "ANTHROPIC_API_KEY",
 ] as const;
 const savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]])) as Record<
   (typeof ENV_KEYS)[number],
@@ -297,6 +298,17 @@ describe("the poll loop's handoff to newer code", () => {
     await run;
   });
 
+  it("hands the successor the provider keys the listener started with", async () => {
+    process.env.ANTHROPIC_API_KEY = "key-at-start";
+
+    const run = pollLoop();
+    await runUntil(() => mocks.spawn.mock.calls.length > 0);
+
+    expect(mocks.spawn.mock.calls[0]![2]).toMatchObject({ env: { ANTHROPIC_API_KEY: "key-at-start" } });
+    children[0]!.emit("exit", 0, null);
+    await run;
+  });
+
   it("waits while a chat turn runs, without loading the newer code", async () => {
     holdChatTurn();
     const run = pollLoop();
@@ -352,6 +364,8 @@ describe("the poll loop's handoff to newer code", () => {
       await runUntil(() => mocks.startDiscordVoice.mock.calls.length > 0);
       await realSleep(1);
       codeGate.open = true;
+      // The offers made while the voice channel was still starting do not count toward the waits below.
+      mocks.nextDaemonCode.mockClear();
       return run;
     }
 

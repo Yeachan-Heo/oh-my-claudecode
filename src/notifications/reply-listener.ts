@@ -4797,8 +4797,6 @@ async function pollLoop(): Promise<void> {
     const outcome = launched === null ? "failed" : await watchSuccessor(launched.child);
     if (launched === null || outcome === "failed") {
       handedOff = false;
-      // A successor that failed may have taken rows of the durable queue: they are queued again before the inputs restart.
-      requeueHeldInbound();
       // A successor that failed may have saved cursors: they are taken, and this listener's own PID is restored.
       const saved = readDaemonState();
       if (saved !== null) adoptCursors(state, saved);
@@ -4809,6 +4807,13 @@ async function pollLoop(): Promise<void> {
         writeDaemonState(state);
       } catch (error) {
         log(`Could not restore PID ${process.pid}: ${errorText(error)}`);
+      }
+      // A successor that failed may have taken rows of the durable queue: they are queued again before the inputs restart.
+      // After the PID is restored, so a throw here leaves no PID of a dead successor.
+      try {
+        requeueHeldInbound();
+      } catch (error) {
+        log(`Could not queue held inbound messages again: ${errorText(error)}`);
       }
       log(`OMC ${next.version} did not start; staying on ${RUNNING_VERSION}`);
       rejectDaemonCode(next.version);
