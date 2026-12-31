@@ -2,7 +2,7 @@ import { childEnv } from '../../utils/windows-search.js';
 import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
-import { claimSessionEndAction, claimSessionEndDiscoveryTickets, claimSessionEndJob, failClosedExhaustedForegroundCleanup, failClosedMissingCoreProducer, finishSessionEndAction, markSessionEndActionRunner, readSessionEndJob, reapStaleSessionEndOwner, recordSessionEndWorkerExit, recoverPreparedCoreProducer, releaseSessionEndDiscoveryTicket, releaseSessionEndJob, renewSessionEndLease, type SessionEndActionName, updateSessionEndActionPayload, type SessionEndActionAuthority, recordSessionEndPresence } from './cleanup-manifest.js';
+import { claimSessionEndAction, claimSessionEndDiscoveryTickets, claimSessionEndJob, failClosedExhaustedForegroundCleanup, failClosedMissingCoreProducer, finishSessionEndAction, markSessionEndActionRunner, readSessionEndJob, reapStaleSessionEndOwner, recordSessionEndWorkerExit, recoverPreparedCoreProducer, releaseSessionEndDiscoveryTicket, releaseSessionEndJob, renewSessionEndLease, type SessionEndActionName, updateSessionEndActionPayload, type SessionEndActionAuthority, recordSessionEndPresence, sessionStartedAfterJob } from './cleanup-manifest.js';
 import { runSessionEndAction } from './action-runner.js';
 import { chatAdapterEnvironment } from '../../notifications/platforms/registry.js';
 import { presenceEnvironmentKeys, readSessionEndPresence, sessionEndPresenceNeeded } from '../../lib/presence.js';
@@ -39,6 +39,14 @@ export function spawnSessionEndWorker(payload: SessionEndWorkerPayload): boolean
     return true;
   } catch { return false; }
 }
+/**
+ * A session that started again after its job was created or last refreshed is live: its state, teams, Python bridge, replies and session summary belong to it
+ * now, so the cleanups and the summary of that job must not touch them. Read right before each destructive call, since a resume can land during a run.
+ */
+function sessionResumedAfterJob(directory: string, sessionId: string): boolean {
+  const job = readSessionEndJob(directory, sessionId);
+  return job !== null && sessionStartedAfterJob(directory, sessionId, job);
+}
 export async function executeSessionEndAction(name: SessionEndActionName, payload: SessionEndWorkerPayload, authority?: SessionEndActionAuthority): Promise<void> {
   const legacy = await import('./index.js');
   const manifest = readSessionEndJob(payload.directory, payload.sessionId);
@@ -51,9 +59,16 @@ export async function executeSessionEndAction(name: SessionEndActionName, payloa
       const recorded = manifest?.actions['foreground-cleanup'].payload.metrics;
       const durable = recorded && typeof recorded === 'object' ? { ...prepared, metrics: recorded } : prepared;
       if (!updateSessionEndActionPayload(payload.directory, payload.sessionId, authority, ['foreground-cleanup', 'team-cleanup', 'python-cleanup', 'callback', 'notification', 'openclaw'], durable)) throw new Error('foreground-payload-not-durable');
-      await legacy.runForegroundSessionEndCleanup(payload.directory, payload.sessionId, false);
-      legacy.exportSessionSummary(payload.directory, durable.metrics as Parameters<typeof legacy.exportSessionSummary>[1]);
-    } else {
+      // The summary carries an ended_at of now; written for a resumed session it would mark a live session as ended.
+      if (!sessionResumedAfterJob(payload.directory, payload.sessionId)) {
+        await legacy.runForegroundSessionEndCleanup(payload.directory, payload.sessionId, false);
+        // The cleanup can take a while. A resume, or a new end that refreshed this job while it ran (its claim is marked refreshed), makes the
+        // summary of this run belong to another end: the manifest is read once right before the write for both checks, and the next run writes the new end's summary.
+        const latest = readSessionEndJob(payload.directory, payload.sessionId);
+        const superseded = latest !== null && (sessionStartedAfterJob(payload.directory, payload.sessionId, latest) || latest.actions['foreground-cleanup'].refreshed === true);
+        if (!superseded) legacy.exportSessionSummary(payload.directory, durable.metrics as Parameters<typeof legacy.exportSessionSummary>[1]);
+      }
+    } else if (!sessionResumedAfterJob(payload.directory, payload.sessionId)) {
       await legacy.runForegroundSessionEndCleanup(payload.directory, payload.sessionId, false);
     }
     return;
@@ -63,9 +78,9 @@ export async function executeSessionEndAction(name: SessionEndActionName, payloa
   if (typeof routing?.notificationProfile === 'string') process.env.OMC_NOTIFY_PROFILE = routing.notificationProfile;
   // A manifest sealed by an older version may still carry a capture payload; no page is written for it.
   if (name === 'wiki-capture') return;
-  if (name === 'team-cleanup') { const names = current?.actions['team-cleanup'].payload.initialTeamNames; const reason = current?.actions['team-cleanup'].payload.reason; const result = await legacy.cleanupSessionOwnedTeams(payload.directory, payload.sessionId, Array.isArray(names) ? names.filter((name): name is string => typeof name === 'string') : [], typeof reason === 'string' ? reason : undefined); if (result.failed.length > 0) throw new Error(`team-cleanup-incomplete:${result.failed.map(item => item.teamName).join(',')}`); return; }
-  if (name === 'python-cleanup') return legacy.cleanupSessionPython(payload.directory, payload.sessionId).then(() => undefined);
-  if (name === 'reply-cleanup') return legacy.cleanupSessionReplies(payload.sessionId);
+  if (name === 'team-cleanup') { if (sessionResumedAfterJob(payload.directory, payload.sessionId)) return; const names = current?.actions['team-cleanup'].payload.initialTeamNames; const reason = current?.actions['team-cleanup'].payload.reason; const result = await legacy.cleanupSessionOwnedTeams(payload.directory, payload.sessionId, Array.isArray(names) ? names.filter((name): name is string => typeof name === 'string') : [], typeof reason === 'string' ? reason : undefined); if (result.failed.length > 0) throw new Error(`team-cleanup-incomplete:${result.failed.map(item => item.teamName).join(',')}`); return; }
+  if (name === 'python-cleanup') { if (sessionResumedAfterJob(payload.directory, payload.sessionId)) return; return legacy.cleanupSessionPython(payload.directory, payload.sessionId).then(() => undefined); }
+  if (name === 'reply-cleanup') { if (sessionResumedAfterJob(payload.directory, payload.sessionId)) return; return legacy.cleanupSessionReplies(payload.sessionId); }
   if (name === 'callback') return legacy.runSessionEndCallbacks(payload.directory, payload.sessionId, current?.actions.callback.idempotencyKey, true);
   if (name === 'notification') return legacy.runSessionEndNotifications(payload.directory, payload.sessionId, true);
   if (name === 'spawn-next') {

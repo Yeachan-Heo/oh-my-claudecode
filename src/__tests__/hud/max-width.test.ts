@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { truncateLineToMaxWidth } from '../../hud/render.js';
-import { stringWidth } from '../../utils/string-width.js';
+import { stringWidth, stripAnsi } from '../../utils/string-width.js';
 
 describe('truncateLineToMaxWidth', () => {
   describe('basic truncation', () => {
@@ -64,6 +64,25 @@ describe('truncateLineToMaxWidth', () => {
       const result = truncateLineToMaxWidth(line, 20);
       // Should contain reset (\x1b[0m) before the ellipsis
       expect(result).toMatch(/\x1b\[0m\.\.\.$/);
+    });
+
+    it('treats non-CSI ANSI escapes as zero width when truncating', () => {
+      const result = truncateLineToMaxWidth('\x1b(Babcdefghij', 7);
+      expect(result).toBe('\x1b(Babcd\x1b[0m...');
+      expect(stripAnsi(result)).toBe('abcd...');
+      expect(stringWidth(result)).toBe(7);
+    });
+
+    it.each([
+      ['colon-separated color parameters', '\x1b[38:2::255:0:0m'],
+      ['private parameters', '\x1b[?25l'],
+      ['intermediate bytes', '\x1b[2 q'],
+      ['punctuation final byte', '\x1b[2@'],
+    ])('treats widened CSI sequences as zero width when truncating: %s', (_name, open) => {
+      const result = truncateLineToMaxWidth(`${open}abcdefghij`, 7);
+      expect(stripAnsi(result)).toBe('abcd...');
+      expect(result).toBe(`${open}abcd\x1b[0m...`);
+      expect(stringWidth(result)).toBe(7);
     });
 
     it('does not append ANSI reset when no ANSI codes are present', () => {
@@ -134,11 +153,32 @@ describe('truncateLineToMaxWidth', () => {
     });
 
     it('handles emoji-only content', () => {
-      // Each emoji is width 1 in our getCharWidth (not CJK). 10 emoji = 10 columns.
+      // Each emoji is 2 columns wide. 10 emoji = 20 columns.
       const line = '\uD83D\uDE00\uD83D\uDE01\uD83D\uDE02\uD83D\uDE03\uD83D\uDE04\uD83D\uDE05\uD83D\uDE06\uD83D\uDE07\uD83D\uDE08\uD83D\uDE09';
       const result = truncateLineToMaxWidth(line, 6);
       expect(result).toMatch(/\.\.\.$/);
       expect(stringWidth(result)).toBeLessThanOrEqual(6);
+      expect(result).toBe('\uD83D\uDE00...');
+    });
+
+    it('does not cut inside an emoji sequence', () => {
+      const flag = '\u{1F1E7}\u{1F1F7}';
+      const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}';
+      expect(truncateLineToMaxWidth(flag.repeat(4), 6)).toBe(`${flag}...`);
+      expect(truncateLineToMaxWidth(`\x1b[31m${family.repeat(4)}\x1b[0m`, 7)).toBe(`\x1b[31m${family.repeat(2)}\x1b[0m...`);
+    });
+
+    it('keeps the escape code that closes a hyperlink right before the cut', () => {
+      const link = '\x1b]8;;https://example.com\x07ab\x1b]8;;\x07';
+      expect(truncateLineToMaxWidth(`${link}cdefgh`, 5)).toBe(`${link}\x1b[0m...`);
+    });
+
+    it('recognizes an emoji sequence split by an ANSI escape code', () => {
+      const line = '\u2764\x1b[31m\uFE0F'.repeat(4);
+      const result = truncateLineToMaxWidth(line, 5);
+      expect(stripAnsi(result)).toBe('\u2764\uFE0F...');
+      expect(stringWidth(result)).toBe(5);
+      expect(result).toContain('\x1b[31m');
     });
   });
 

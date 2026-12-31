@@ -58,6 +58,39 @@ describe('readRtf line breaks and groups', () => {
   });
 });
 
+describe('readRtf fallback of a \\u escape', () => {
+  it('counts a control word as one fallback character', () => {
+    // \emdash with its delimiter space is the fallback: the dash shows once.
+    expect(rtfText('{\\rtf1 \\u8212\\emdash text}')).toBe('\u2014text');
+  });
+
+  it('counts a control symbol as one fallback character', () => {
+    // \~ is the fallback of \u160, so one non-breaking space shows.
+    expect(rtfText('{\\rtf1 a\\u160\\~x}')).toBe('a\u00a0x');
+  });
+
+  it('reads two escapes in a row when each has a one-character fallback', () => {
+    expect(rtfText('{\\rtf1 \\u322a\\u380b}')).toBe('łż');
+  });
+
+  it('reads a second escape that directly follows an escape without a fallback', () => {
+    expect(rtfText('{\\rtf1 \\u322\\u380?}')).toBe('łż');
+  });
+
+  it('keeps a line break that follows an escape without a fallback', () => {
+    // The paragraph break is not the fallback: the text after it is a second text unit.
+    expect(rtfText('{\\rtf1 \\u322\\par x}')).toBe('ł\n\nx');
+  });
+
+  it('skips the payload of a \\bin block that follows an escape', () => {
+    expect(rtfText('{\\rtf1 Za\\u322\\bin6 {\\par}Y}')).toBe('ZałY');
+  });
+
+  it('shows the text that follows a formatting word after an escape without a fallback', () => {
+    expect(rtfText('{\\rtf1 \\u322\\b0 x}')).toBe('łx');
+  });
+});
+
 describe('readRtf code pages of fonts', () => {
   it('decodes the bytes of a font through the code page of its charset', () => {
     // The document names Windows-1252, but the font that the text uses has charset 238, which is Windows-1250.

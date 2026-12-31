@@ -52,6 +52,7 @@ import {
 import { redactTokens } from "../redact.js";
 
 const SWITCH = "OMC_REDACT_KEY_SHAPES";
+const TEXT_FILE = "OMC_REPLY_TEXT_FILE";
 const LOG_FILE = join(stateHome, "state", "reply-listener.log");
 const PREFIX = "[reply:discord] ";
 
@@ -130,9 +131,13 @@ const LAYERS: Array<[name: string, message: (args: string[]) => string]> = [
 ];
 
 let saved: string | undefined;
+let savedTextFile: string | undefined;
 
 beforeEach(() => {
   saved = process.env[SWITCH];
+  // These tests check the cut of the reply, which a long reply gets only from a file: the file is off.
+  savedTextFile = process.env[TEXT_FILE];
+  process.env[TEXT_FILE] = "0";
   vi.clearAllMocks();
   mocks.isHerdrWorkerAlive.mockResolvedValue(true);
   rmSync(LOG_FILE, { force: true });
@@ -145,6 +150,8 @@ beforeEach(() => {
 afterEach(() => {
   if (saved === undefined) delete process.env[SWITCH];
   else process.env[SWITCH] = saved;
+  if (savedTextFile === undefined) delete process.env[TEXT_FILE];
+  else process.env[TEXT_FILE] = savedTextFile;
 });
 
 afterAll(() => {

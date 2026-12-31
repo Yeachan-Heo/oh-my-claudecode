@@ -24,7 +24,7 @@ interface GitCall {
   cmd: string;
   args: readonly string[];
   cwd?: string;
-  options?: { cwd?: string; encoding?: string; stdio?: string; windowsHide?: boolean };
+  options?: { cwd?: string; encoding?: string; stdio?: string; windowsHide?: boolean; input?: string };
 }
 
 const mocks = vi.hoisted(() => {
@@ -34,7 +34,7 @@ const mocks = vi.hoisted(() => {
   // with optional .status and .stdout properties (mimicking child_process).
   const handlers: Array<{
     match: (args: readonly string[], cwd?: string) => boolean;
-    handler: (args: readonly string[], cwd?: string) =>
+    handler: (args: readonly string[], cwd?: string, options?: GitCall['options']) =>
       | string
       | { stdout: string }
       | { throwStatus: number; stdout?: string; stderr?: string }
@@ -54,7 +54,7 @@ const mocks = vi.hoisted(() => {
       calls.push({ cmd, args, cwd: opts?.cwd, options: opts });
       for (const h of handlers) {
         if (h.match(args, opts?.cwd)) {
-          const r = h.handler(args, opts?.cwd);
+          const r = h.handler(args, opts?.cwd, opts);
           if (typeof r === 'string') {
             // Return a Buffer when no encoding requested, else a string.
             return opts?.encoding ? r : Buffer.from(r);
@@ -149,7 +149,7 @@ function defaultConfig(repoRoot: string): OrchestratorConfig {
   };
 }
 
-function on(match: (args: readonly string[], cwd?: string) => boolean, handler: (args: readonly string[], cwd?: string) => string | { throwStatus: number; stdout?: string } | { throw: true; message?: string } | { stdout: string }): void {
+function on(match: (args: readonly string[], cwd?: string) => boolean, handler: (args: readonly string[], cwd?: string, options?: GitCall['options']) => string | { throwStatus: number; stdout?: string } | { throw: true; message?: string } | { stdout: string }): void {
   mocks.handlers.push({ match, handler });
 }
 
@@ -1876,6 +1876,61 @@ describe('rebase that git refuses to start', () => {
         worker: 'bob',
         reason: expect.stringContaining('unstaged changes'),
       }));
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Leader reflog reachability batching
+// ---------------------------------------------------------------------------
+
+describe('leader reflog ancestry batching', () => {
+  it('checks every reflog tip against the leader in one rev-list call', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      const tips = ['1'.repeat(40), '2'.repeat(40), '3'.repeat(40)];
+      const workerSha = '4'.repeat(40);
+      const branchName = `omc-team/${cfg.teamName}/${sanitizeName('alice')}`;
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchName}`,
+        () => `${workerSha}\n`,
+      );
+      on(
+        (args) => args[0] === 'reflog' && args[1] === 'show',
+        () => `${tips.join('\n')}\n`,
+      );
+      on(
+        (args) => args[0] === 'cat-file' && args[1] === '--batch-check',
+        (_args, _cwd, options) => {
+          const input = options?.input ?? '';
+          return input.split('\n').filter(Boolean).map((sha) => `${sha} commit 123`).join('\n');
+        },
+      );
+      on(
+        (args) => args[0] === 'rev-list' && args[1] === '--no-walk',
+        () => '',
+      );
+
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice', leaderHeadSha);
+
+      const revListCall = mocks.calls.find(
+        (c) => c.args[0] === 'rev-list' && c.args[1] === '--no-walk',
+      );
+      expect(revListCall?.args).toEqual(['rev-list', '--no-walk', '--stdin', '--not', leaderHeadSha]);
+      expect(revListCall?.options?.input?.trim().split('\n')).toEqual(tips);
+      const perTipAncestry = mocks.calls.filter(
+        (c) => c.args[0] === 'merge-base' && c.args[1] === '--is-ancestor'
+          && tips.includes(c.args[3] ?? ''),
+      );
+      expect(perTipAncestry).toEqual([]);
+
+      await handle.drainAndStop();
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }

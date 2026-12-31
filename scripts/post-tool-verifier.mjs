@@ -2114,6 +2114,25 @@ async function settleBackgroundLimitPost(payload) {
   } catch { /* fail-open: the record ends at the next Stop or its expiry */ }
 }
 
+// The requires notice of a run that starts through the Skill tool (ralph, autopilot, team). It is shown once per session: keyword-detector
+// records the notice it shows under the same name, so a run started by /team is not named again here. Without a valid session id the
+// notice is shown and nothing is recorded. Returns '' when there is nothing to show. Never throws.
+async function requirementsSkillNotice(directory, rawSessionId) {
+  try {
+    const { projectRequirementsNotice, noticeShown, recordNotice } = await import('./lib/project-requirements.mjs');
+    const text = projectRequirementsNotice(directory, process.env, process.platform);
+    if (!text) return '';
+    if (typeof rawSessionId !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(rawSessionId)) return text;
+    const { writePath } = await resolveSessionStatePathsForHook(directory, 'requirements-notice', rawSessionId);
+    const now = Date.now();
+    if (noticeShown(writePath, text, now)) return '';
+    recordNotice(writePath, text, now);
+    return text;
+  } catch {
+    return '';
+  }
+}
+
 async function main() {
   if (HOOK_DISABLED) {
     console.log(JSON.stringify({ continue: true }));
@@ -2367,11 +2386,17 @@ async function main() {
       if (!offRecordMarkedSync(sessionId)) processRememberTags(clippedToolOutput, directory, toolName);
     }
 
+    let requirementsText = '';
     if (toolName === 'Skill' || toolName === 'skill') {
       const skillName = getInvokedSkillName(toolInput);
       const normalizedSkillName = (skillName ?? '')
         .toLowerCase()
         .replace(/^oh-my-claudecode:/, '');
+
+      // A run that starts here names the project's missing requirements once per session (see requirementsSkillNotice).
+      if (['ralph', 'autopilot', 'team'].includes(normalizedSkillName)) {
+        requirementsText = await requirementsSkillNotice(directory, data.session_id || data.sessionId || '');
+      }
 
       // Initialize ralph state with PRD mode when Skill(ralph) is invoked
       if (normalizedSkillName === 'ralph') {
@@ -2563,12 +2588,14 @@ async function main() {
     );
 
     const response = { continue: true };
-    if (stallWarning?.systemMessage) response.systemMessage = stallWarning.systemMessage;
+    const systemMessage = [stallWarning?.systemMessage, requirementsText].filter(Boolean).join('\n');
+    if (systemMessage) response.systemMessage = systemMessage;
     const hookOutput = {};
     // The items of the background recall worker (async delivery), once: they follow the message of this tool call. A call inside a
     // subagent never takes them: the answer belongs to the main thread.
     const pendingRecall = data.agent_id || data.agentId ? null : await takePendingRecall(directory, sessionId);
-    const additionalContext = [combineMessages(composed.message, listOutput?.additionalContext), yieldMessage, pendingRecall].filter(Boolean).join('\n\n');
+    const requirementsContext = requirementsText ? `[OMC CHECK] ${requirementsText} Tell the user this first, before other work.` : '';
+    const additionalContext = [requirementsContext, combineMessages(composed.message, listOutput?.additionalContext), yieldMessage, pendingRecall].filter(Boolean).join('\n\n');
     if (additionalContext) hookOutput.additionalContext = additionalContext;
 
     if (composed.updatedToolOutput !== undefined) hookOutput.updatedToolOutput = composed.updatedToolOutput;

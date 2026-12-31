@@ -14,6 +14,10 @@ import { join } from 'path';
 import { execFileSync } from 'child_process';
 
 vi.mock('../worker.js', () => ({ spawnSessionEndWorker: vi.fn(() => true) }));
+vi.mock('../index.js', async () => {
+  const actual = await vi.importActual<typeof import('../index.js')>('../index.js');
+  return { ...actual, runForegroundSessionEndCleanup: vi.fn(actual.runForegroundSessionEndCleanup) };
+});
 // prepareSessionEndManifest calls prepareCoreManifest inside its own module, so
 // mocking prepareCoreManifest never reaches the call made by publishSessionEndBootstrap.
 vi.mock('../cleanup-manifest.js', async () => {
@@ -25,6 +29,7 @@ import { publishSessionEndBootstrap } from '../foreground-bootstrap.js';
 import { prepareSessionEndManifest, readSessionEndJob } from '../cleanup-manifest.js';
 import { factoryStateDir } from '../chain-enqueuer.js';
 import { spawnSessionEndWorker } from '../worker.js';
+import { runForegroundSessionEndCleanup } from '../index.js';
 import { readCuratorSessions, registerSkillCuratorSession } from '../../learner/curator.js';
 
 const tempRoots: string[] = [];
@@ -161,5 +166,16 @@ describe('publishSessionEndBootstrap chain wiring (plugin session-end path)', ()
       if (saved.OMC_SKILL_CURATOR === undefined) delete process.env.OMC_SKILL_CURATOR;
       else process.env.OMC_SKILL_CURATOR = saved.OMC_SKILL_CURATOR;
     }
+  });
+
+  it('keeps the summary when the local cleanup throws on the null-manifest path', async () => {
+    const dir = tempDir();
+    vi.mocked(prepareSessionEndManifest).mockReturnValueOnce(null as never);
+    vi.mocked(runForegroundSessionEndCleanup).mockRejectedValueOnce(new Error('cleanup killed'));
+
+    await expect(publishSessionEndBootstrap(bootstrapInput(dir, 'sess-f'))).resolves.toEqual({ continue: true });
+
+    expect(runForegroundSessionEndCleanup).toHaveBeenCalledWith(dir, 'sess-f', false);
+    expect(JSON.parse(readFileSync(join(dir, '.omc', 'sessions', 'sess-f.json'), 'utf8'))).toMatchObject({ session_id: 'sess-f' });
   });
 });

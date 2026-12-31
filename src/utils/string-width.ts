@@ -1,9 +1,9 @@
 /**
- * CJK-aware String Width Utilities
+ * CJK- and emoji-aware String Width Utilities
  *
  * Provides functions for calculating visual width of strings containing
- * CJK (Chinese, Japanese, Korean) characters, which are typically displayed
- * as double-width in terminal emulators.
+ * CJK (Chinese, Japanese, Korean) characters and emoji, which are typically
+ * displayed as double-width in terminal emulators.
  *
  * This is a lightweight implementation without external dependencies.
  * For full Unicode support, consider using the 'string-width' npm package.
@@ -62,6 +62,45 @@ export function isCJKCharacter(codePoint: number): boolean {
   );
 }
 
+// Extended_Pictographic also covers emoji newer than the Unicode data of Node.
+const EMOJI_PART = String.raw`\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier}|[\u{E0020}-\u{E007E}]+\u{E007F})?`;
+
+/**
+ * One emoji that takes two columns: a flag, a keycap, a joined sequence, a
+ * symbol with an emoji selector or skin tone, or an emoji shown as such by
+ * default. Text symbols on their own (such as U+2714) do not match.
+ */
+const EMOJI = new RegExp(
+  [
+    String.raw`\p{Regional_Indicator}{2}`,
+    String.raw`[0-9#*]\uFE0F\u20E3`,
+    String.raw`${EMOJI_PART}(?:\u200D${EMOJI_PART})+`,
+    String.raw`(?=\p{Emoji_Presentation}|[\u{1FA70}-\u{1FAFF}]|.(?:\uFE0F|\p{Emoji_Modifier}))${EMOJI_PART}`,
+    String.raw`\p{Emoji_Modifier}`,
+  ].join("|"),
+  "uy"
+);
+
+/**
+ * Get the character that starts at an index: a whole emoji sequence, or one
+ * code point.
+ */
+export function characterAt(str: string, index: number): string {
+  EMOJI.lastIndex = index;
+  const emoji = EMOJI.exec(str);
+  if (emoji) return emoji[0];
+  const codePoint = str.codePointAt(index);
+  return codePoint === undefined ? "" : String.fromCodePoint(codePoint);
+}
+
+function* characters(str: string): Generator<string> {
+  for (let i = 0; i < str.length; ) {
+    const char = characterAt(str, i);
+    yield char;
+    i += char.length;
+  }
+}
+
 /**
  * Check if a character is a zero-width character.
  * These characters don't contribute to visual width.
@@ -73,6 +112,8 @@ export function isZeroWidth(codePoint: number): boolean {
     codePoint === 0x200c || // Zero Width Non-Joiner
     codePoint === 0x200d || // Zero Width Joiner
     codePoint === 0xfeff || // Byte Order Mark / Zero Width No-Break Space
+    // Variation Selectors (text or emoji style of the previous character)
+    (codePoint >= 0xfe00 && codePoint <= 0xfe0f) ||
     // Combining diacritical marks (they modify previous character)
     (codePoint >= 0x0300 && codePoint <= 0x036f) ||
     // Combining Diacritical Marks Extended
@@ -87,8 +128,8 @@ export function isZeroWidth(codePoint: number): boolean {
 }
 
 /**
- * Get the visual width of a single character.
- * - CJK characters: 2 (double-width)
+ * Get the visual width of a single character, as returned by characterAt.
+ * - CJK characters and emoji: 2 (double-width)
  * - Zero-width characters: 0
  * - Regular ASCII and most others: 1
  */
@@ -98,12 +139,13 @@ export function getCharWidth(char: string): number {
 
   if (isZeroWidth(codePoint)) return 0;
   if (isCJKCharacter(codePoint)) return 2;
-  return 1;
+  EMOJI.lastIndex = 0;
+  return EMOJI.test(char) ? 2 : 1;
 }
 
 /**
  * Calculate the visual width of a string in terminal columns.
- * Accounts for CJK double-width characters.
+ * Accounts for double-width CJK characters and emoji.
  *
  * Note: This strips ANSI escape codes before calculating width.
  *
@@ -117,7 +159,7 @@ export function stringWidth(str: string): number {
   const stripped = stripAnsi(str);
 
   let width = 0;
-  for (const char of stripped) {
+  for (const char of characters(stripped)) {
     width += getCharWidth(char);
   }
   return width;
@@ -138,7 +180,7 @@ export function stripAnsi(str: string): string {
 /**
  * Truncate a string to fit within a maximum visual width.
  * Boundary-limited output is plain text; fitting strings retain formatting.
- * CJK-aware: accounts for double-width characters.
+ * CJK- and emoji-aware: accounts for double-width characters.
  *
  * @param str - The string to truncate
  * @param maxWidth - Maximum visual width in terminal columns
@@ -174,7 +216,7 @@ function truncateToWidthNoSuffix(str: string, maxWidth: number): string {
   let width = 0;
   let result = "";
 
-  for (const char of stripAnsi(str)) {
+  for (const char of characters(stripAnsi(str))) {
     const charWidth = getCharWidth(char);
     if (width + charWidth > maxWidth) break;
     result += char;
@@ -186,7 +228,7 @@ function truncateToWidthNoSuffix(str: string, maxWidth: number): string {
 
 /**
  * Pad a string to a minimum visual width (right-pad with spaces).
- * CJK-aware: accounts for double-width characters.
+ * CJK- and emoji-aware: accounts for double-width characters.
  *
  * @param str - The string to pad
  * @param minWidth - Minimum visual width
@@ -208,7 +250,7 @@ export function padToWidth(
 /**
  * Slice a string by visual width instead of character count.
  * Partial slices are plain text; a full visible-range slice retains formatting.
- * CJK-aware: accounts for double-width characters.
+ * CJK- and emoji-aware: accounts for double-width characters.
  *
  * @param str - The string to slice
  * @param startWidth - Start position in visual columns (0-based)
@@ -227,7 +269,7 @@ export function sliceByWidth(
   let result = "";
   let started = false;
 
-  for (const char of stripAnsi(str)) {
+  for (const char of characters(stripAnsi(str))) {
     const charWidth = getCharWidth(char);
 
     // Check if we've reached the start position.
