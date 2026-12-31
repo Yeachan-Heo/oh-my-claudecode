@@ -10,6 +10,7 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
+import { renderTeamApiJsonStdin, renderTeamApiText } from '../../scripts/lib/team-api-text-command.mjs';
 import { commandLabels, deliveryTargets, LABELS } from '../../scripts/git-guardrails.mjs';
 import { validateCheckPath } from '../../scripts/lib/delivery-check.mjs';
 
@@ -875,4 +876,33 @@ describe('delivery check script path under the Windows rules', () => {
     expect(asWindows(() => validateCheckPath(script, repo))).toContain('must live outside the repository');
   });
 
+});
+
+describe('delivery check: report text of a rendered team API command', () => {
+  const report = 'Ready. Run this:\ngit commit -m done\ngit push origin branch\ngh pr merge 1';
+  const forms = ['omc', 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs'].flatMap((prefix): Array<[string, string]> => [
+    [`${prefix}, text form`, renderTeamApiText({ prefix, operation: 'send-message', input: { team_name: 't' }, field: 'body', text: report })],
+    [`${prefix}, text form with --json`, renderTeamApiText({ prefix, operation: 'send-message', input: { team_name: 't' }, field: 'body', text: report, jsonOutput: true })],
+    [`${prefix}, JSON form`, renderTeamApiJsonStdin({ prefix, operation: 'send-message', json: { team_name: 't', body: report } })],
+  ]);
+  const refusing = () => recordingCheck({ verdict: 'refused', reason: 'not checked' }).script;
+
+  it.each(forms)('lets the report through without a check: %s', (_name, command) => {
+    const repo = makeRepo();
+    const run = runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: refusing() });
+    expect({ status: run.status, stderr: run.stderr }).toEqual({ status: 0, stderr: '' });
+  });
+
+  it.each(forms)('still checks a push after the report: %s', (_name, command) => {
+    const repo = makeRepo();
+    const run = runHook(bashPayload(`${command}\ngit push origin branch`, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: refusing() });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('Delivery check refused');
+  });
+
+  it('still checks a push in a report whose marker is not quoted', () => {
+    const repo = makeRepo();
+    const command = forms[0]![1].replace("<<'OMC_TEXT'", '<<OMC_TEXT').replace('git push origin branch', '$(git push origin branch)');
+    expect(runHook(bashPayload(command, repo), repo, { OMC_DELIVERY_CHECK_COMMAND: refusing() }).status).toBe(2);
+  });
 });
