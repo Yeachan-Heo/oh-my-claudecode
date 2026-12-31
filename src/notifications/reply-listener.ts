@@ -352,6 +352,8 @@ const HANDOFF_QUIET_STEP_MS = 250;
 /** How long a one-time replacement waits for the start lock, and for the old listener to exit. */
 const REPLACE_LOCK_WAIT_MS = 10_000;
 const REPLACE_EXIT_MS = 5_000;
+/** How long a one-time replacement waits for the successor's start identity to be recorded. */
+const REPLACE_IDENTITY_WAIT_MS = 5_000;
 /** How often a replacement retries the start lock and checks whether the old listener has exited. */
 const REPLACE_STEP_MS = 100;
 
@@ -387,6 +389,8 @@ export interface ReplyListenerState {
   processStartIdentity?: string;
   /** The OMC version the listener runs. Written only while OMC_DAEMON_HANDOFF=1; a listener without it runs older code. */
   version?: string;
+  /** Set when a one-time replacement stopped the old listener and no successor started: the next start takes over the cursors on disk. */
+  replacementFailed?: boolean;
   /** The last Telegram voice message delivered to a session; enables voice replies to that session for 10 minutes. */
   voiceOrigin?: VoiceOrigin;
   /** Platforms that refused their credentials at startup (OMC_CHANNELS_OPS=1). */
@@ -5109,6 +5113,8 @@ function mergeHandledFeishu(mine: string[] | undefined, saved: string[]): string
 interface LaunchedListener {
   child: ChildProcess;
   state: ReplyListenerState;
+  /** Settles once the start identity is recorded, or the lookup gives none. Never rejects. */
+  identityRecorded: Promise<void>;
 }
 
 /**
@@ -5171,7 +5177,7 @@ export function launchListener(
     throw error;
   }
 
-  void getProcessStartIdentity(pid)
+  const identityRecorded = getProcessStartIdentity(pid)
     .then((processStartIdentity) => {
       if (!processStartIdentity) return;
       const current = readDaemonState();
@@ -5188,7 +5194,7 @@ export function launchListener(
     })
     .catch(() => {});
 
-  return { child, state };
+  return { child, state, identityRecorded };
 }
 
 /**
@@ -5243,9 +5249,11 @@ function startReplyListenerLocked(): DaemonResponse {
 
   const modulePath = resolveDaemonModulePath(__filename, ['notifications', 'reply-listener.js']);
   try {
-    // Cursors start from null unless OMC_REPLY_CARRY_CURSORS is exactly `1` (opt-in): a carried cursor
-    // replays the backlog of an older state, so the default keeps the reset.
-    const saved = process.env.OMC_REPLY_CARRY_CURSORS === "1" ? readDaemonState() : null;
+    // Cursors start from null unless OMC_REPLY_CARRY_CURSORS is exactly `1` (opt-in), or a replacement failed after it
+    // stopped the old listener: then the next start takes over the cursors left on disk. A carried cursor replays the
+    // backlog of an older state, so the default keeps the reset.
+    const previous = readDaemonState();
+    const saved = (process.env.OMC_REPLY_CARRY_CURSORS === "1" || previous?.replacementFailed) ? previous : null;
     const launched = launchListener(
       modulePath,
       createMinimalDaemonEnv(getReplyConfig()?.x !== undefined, getReplyListenerConfig()?.relayOnly === true),
@@ -5319,13 +5327,58 @@ async function listenerExited(pid: number, processStartIdentity: string, deadlin
   }
 }
 
+/** Settles when `promise` settles or after `ms`, whichever comes first; the timer is cleared either way. */
+async function settledWithin(promise: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([promise, new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Starts the successor of a replaced listener with the state it takes over. A start that gives no PID or throws is logged
+ * and tried once more with the same state; null when both tries fail.
+ */
+function launchSuccessor(modulePath: string, carried: ReplyListenerState): LaunchedListener | null {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const launched = launchListener(
+        modulePath,
+        createMinimalDaemonEnv(getReplyConfig()?.x !== undefined, getReplyListenerConfig()?.relayOnly === true),
+        carried,
+        RUNNING_VERSION,
+        { command: process.execPath, cwd: existingCwd() },
+      );
+      if (launched !== null) return launched;
+      log(`Successor start ${attempt} of 2 gave no PID`);
+    } catch (error) {
+      log(`Successor start ${attempt} of 2 failed: ${errorText(error)}`);
+    }
+  }
+  return null;
+}
+
+/** Writes the stopped state with its cursors and the mark that the next start takes them over, and removes the PID record. */
+function keepStoppedState(carried: ReplyListenerState): void {
+  try {
+    writeDaemonState({ ...carried, isRunning: false, pid: null, replacementFailed: true });
+    removePidFile();
+  } catch (error) {
+    log(`Could not record the failed replacement: ${errorText(error)}`);
+  }
+}
+
 /**
  * One-time move of a listener from before the version was recorded (its state has no version). Session start runs it in
  * a detached process and does not wait for it. The start lock is held throughout, so a start or a second replacement
  * waits; a listener that has a version by then is left alone. Only the listener with the recorded PID and start identity
  * is stopped, and it must exit within REPLACE_EXIT_MS, otherwise no new listener starts. Its code does not report that
- * it is idle, so it is stopped without waiting for its chats: text it accepted in the debounce window before that may be
- * lost. The new listener starts from the whole state the old one left on disk.
+ * it is idle, so it is stopped without waiting for its chats: the chat turns it is running or has queued (persona and Lark)
+ * are interrupted and not resumed, and text it accepted in the last 1.5 seconds of its debounce may be lost. The new
+ * listener starts from the whole state the old one left on disk. A successor that does not start is tried once more; if
+ * that fails too, the stopped state keeps the cursors and the next start takes them over.
  * @internal Exported for session start.
  */
 export async function replaceUnversionedListener(): Promise<DaemonResponse> {
@@ -5351,14 +5404,13 @@ export async function replaceUnversionedListener(): Promise<DaemonResponse> {
     const carried = readDaemonState() ?? old.state;
     ensureStateDir();
     const modulePath = resolveDaemonModulePath(__filename, ["notifications", "reply-listener.js"]);
-    const launched = launchListener(
-      modulePath,
-      createMinimalDaemonEnv(getReplyConfig()?.x !== undefined, getReplyListenerConfig()?.relayOnly === true),
-      carried,
-      RUNNING_VERSION,
-      { command: process.execPath, cwd: existingCwd() },
-    );
-    if (launched === null) return { success: false, message: "Failed to start daemon process" };
+    const launched = launchSuccessor(modulePath, carried);
+    if (launched === null) {
+      log(`Reply listener PID ${old.pid} was stopped and no successor started; the next start takes over its cursors`);
+      keepStoppedState(carried);
+      return { success: false, message: "Failed to start daemon process" };
+    }
+    await settledWithin(launched.identityRecorded, REPLACE_IDENTITY_WAIT_MS);
     const pid = launched.state.pid;
     log(`Replaced the reply listener from before this version: PID ${old.pid} -> ${pid}`);
     return { success: true, message: `Reply listener replaced (PID ${old.pid} -> ${pid})`, state: launched.state };

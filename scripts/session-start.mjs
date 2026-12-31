@@ -932,7 +932,9 @@ function dispatchSessionStartNotificationInBackground(pluginRoot, payload) {
 }
 
 // Detached one-time replacement of a reply listener from before the update (see replaceUnversionedListener in reply-listener.ts).
-// The hook does not wait for it; a replacement that fails leaves the listener as it was and is tried again at the next start.
+// The hook does not wait for it. A replacement that fails before the old listener is stopped leaves it running, to be tried again at the next start;
+// once it is stopped, a successor that does not start is tried once more, and the next start then takes over the cursors left on disk.
+// The child exits only after replaceUnversionedListener returns, which waits for the successor's start identity to be recorded.
 function replaceUnversionedListenerInBackground(pluginRoot) {
   const moduleUrl = pathToFileURL(join(pluginRoot, 'dist', 'notifications', 'reply-listener.js')).href;
   const childSource = `import(${JSON.stringify(moduleUrl)})\n`

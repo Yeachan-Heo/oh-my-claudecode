@@ -62,7 +62,7 @@ const readJson = (file: string): Record<string, unknown> =>
   JSON.parse(readFileSync(file, "utf-8")) as Record<string, unknown>;
 
 /** A child process as spawn returns it: a pid and an unref method. */
-const fakeChild = (pid: number) => Object.assign(new EventEmitter(), { pid, unref: () => {} });
+const fakeChild = (pid: number | undefined) => Object.assign(new EventEmitter(), { pid, unref: () => {} });
 
 /** The state of a listener from before the version was recorded, with cursors 41 and 'd9'. */
 function oldListenerState(overrides: Partial<ReplyListenerState> = {}): ReplyListenerState {
@@ -133,7 +133,7 @@ describe("replaceUnversionedListener", () => {
   });
 
   it.each<[string, Partial<ReplyListenerState>]>([
-    ["a version, and neither a generation nor a start identity", { version: "1.0.0", generation: undefined, processStartIdentity: undefined }],
+    ["a version", { version: "1.0.0" }],
     ["no generation", { generation: undefined }],
     ["no start identity", { processStartIdentity: undefined }],
   ])("gives no signal and starts nothing for a state with %s", async (_label, overrides) => {
@@ -159,10 +159,63 @@ describe("replaceUnversionedListener", () => {
       expect(readJson(STATE_FILE)).toMatchObject({ pid: OLD_PID, telegramLastUpdateId: 41 });
     },
   );
+
+  it("tries a successor that gives no PID once more, with the same state", async () => {
+    mocks.spawn.mockReturnValueOnce(fakeChild(undefined)).mockReturnValueOnce(fakeChild(NEW_PID));
+    writeListener(oldListenerState());
+
+    const response = await replaceUnversionedListener();
+
+    expect(response.message).toMatch(/^Reply listener replaced/);
+    expect(mocks.spawn).toHaveBeenCalledTimes(2);
+    expect(readJson(STATE_FILE)).toMatchObject({
+      isRunning: true,
+      pid: NEW_PID,
+      telegramLastUpdateId: 41,
+      discordLastMessageId: "d9",
+      version: RUNNING_VERSION,
+    });
+  });
+
+  it.each<[string, () => unknown]>([
+    ["no PID", () => fakeChild(undefined)],
+    ["a spawn that throws", () => { throw new Error("spawn failed"); }],
+  ])("keeps the cursors for the next start when no successor starts (%s)", async (_label, attempt) => {
+    mocks.spawn.mockImplementation(attempt);
+    writeListener(oldListenerState());
+
+    const response = await replaceUnversionedListener();
+
+    expect(response.success).toBe(false);
+    expect(mocks.terminate).toHaveBeenCalledOnce();
+    expect(mocks.spawn).toHaveBeenCalledTimes(2);
+    expect(readJson(STATE_FILE)).toMatchObject({
+      isRunning: false,
+      pid: null,
+      replacementFailed: true,
+      telegramLastUpdateId: 41,
+      discordLastMessageId: "d9",
+    });
+    expect(existsSync(PID_FILE)).toBe(false);
+
+    mocks.spawn.mockReset();
+    mocks.spawn.mockReturnValue(fakeChild(NEW_PID));
+    const started = startReplyListener({} as ReplyListenerDaemonConfig);
+
+    expect(started.success).toBe(true);
+    expect(readJson(STATE_FILE)).toMatchObject({
+      isRunning: true,
+      pid: NEW_PID,
+      telegramLastUpdateId: 41,
+      discordLastMessageId: "d9",
+    });
+    expect(readJson(STATE_FILE)).not.toHaveProperty("replacementFailed");
+  });
 });
 
 describe("a start without a replacement", () => {
   it("starts from zero cursors unless OMC_REPLY_CARRY_CURSORS=1", () => {
+    mkdirSync(STATE_DIR, { recursive: true });
     writeFileSync(STATE_FILE, JSON.stringify(oldListenerState({ isRunning: false, pid: null })));
 
     const response = startReplyListener({} as ReplyListenerDaemonConfig);
