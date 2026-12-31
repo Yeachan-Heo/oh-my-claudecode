@@ -323,9 +323,9 @@ describe('importGbrainPages', () => {
       expect(wikiText()).not.toContain('[truncated]');
     });
 
-    it('in the last slug of a full page stop the listing', async () => {
+    it.each(['slug', 'updated'])('in the last %s of a full page stop the listing', async (field) => {
       vi.stubEnv('OMC_PRIVATE_TAGS', '1');
-      listing(Array.from({ length: 100 }, (_, i) => ({ slug: i === 99 ? 'z<private>hidden</private>' : `page-${i}`, updated: at(i) })));
+      listing(Array.from({ length: 100 }, (_, i) => ({ slug: `page-${i}`, updated: at(i), ...(i === 99 ? { [field]: 'z<private>hidden</private>' } : {}) })));
       await expect(importGbrainPages({ ...base(), apply: false })).rejects.toThrow('holds a private block');
       expect(calls()).toHaveLength(1);
     });
@@ -337,9 +337,9 @@ describe('importGbrainPages', () => {
         await importGbrainPages({ ...base(), apply: true });
       };
       vi.stubEnv('OMC_PRIVATE_TAGS', '1');
-      await importTitled(1, '東京 <private>details</private> 支店 <private>more</private>');
+      await importTitled(1, '東京　支店 <private>details</private> A <private>more</private>');
       const [file] = wikiTitles();
-      await importTitled(2, '東京 支店');
+      await importTitled(2, '東京　支店 A');
       expect(wikiTitles()).toEqual([file]);
     });
 

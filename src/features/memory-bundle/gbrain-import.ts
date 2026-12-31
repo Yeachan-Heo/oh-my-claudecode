@@ -133,8 +133,10 @@ async function listAll(options: GbrainImportOptions, run: GbrainCommandRunner): 
     if (after && after.updated === last.updated && after.slug === last.slug) {
       throw new Error('gbrain list did not move past the last page; stopping instead of listing forever');
     }
-    // The slug would stand in the arguments of the next command. A changed one could skip pages.
-    if (importText(last.slug) !== last.slug) throw new Error('the last slug of a full gbrain list page holds a private block; stopping, so that it is not passed on');
+    // The two would stand in the arguments of the next command. Changed ones could skip pages.
+    if ([last.slug, last.updated].some(text => importText(text) !== text)) {
+      throw new Error('the last row of a full gbrain list page holds a private block in its slug or date; stopping, so that it is not passed on');
+    }
     after = { updated: last.updated, slug: last.slug };
   }
 }
@@ -224,10 +226,9 @@ async function fetchPage(options: GbrainImportOptions, run: GbrainCommandRunner,
   };
 }
 
-/** A title without its private blocks and the space beside them: the name of the wiki file depends on every character. */
+/** A title without its private blocks and the space before each: the name of the wiki file depends on every character. */
 function openTitle(title: string): string {
-  const open = importText(title);
-  return open === title ? title : open.replace(/\s+/g, ' ').trim();
+  return importText(title) === title ? title : importText(title.replace(/\s+(?=<private>)/gi, '')).trim();
 }
 
 /**
