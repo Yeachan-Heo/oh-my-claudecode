@@ -95,6 +95,15 @@ describe('M6: restart recovery', () => {
     return git(cwd, 'rev-parse', 'HEAD');
   }
 
+  function gitWithEnv(cwd: string, env: NodeJS.ProcessEnv, ...args: string[]): string {
+    return execFileSync('git', args, {
+      cwd,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      env: { ...process.env, ...env },
+    }).trim();
+  }
+
   function savedState() {
     return JSON.parse(readFileSync(persistedPath, 'utf-8')) as {
       lastShas: Record<string, string>;
@@ -3040,6 +3049,110 @@ describe('M6: restart recovery', () => {
     expect(refHasFile(config.leaderBranch, 'main.txt')).toBe(false);
     expect(refHasFile(config.leaderBranch, 'newer.txt')).toBe(false);
     expect(await drain(handle)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+  });
+
+  it('holds a worker that reset --soft onto the old base after taking a dropped leader commit', async () => {
+    const worker = fixture.workers[0];
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker own work\n');
+
+    commit(config.repoRoot, 'removed.txt', 'leader work later dropped\n');
+    git(worker.worktreePath, 'rebase', config.leaderBranch);
+    git(worker.worktreePath, 'reset', '--soft', base);
+    git(worker.worktreePath, 'commit', '-m', 'worker commit keeping removed.txt');
+    const carried = fixture.getBranchSha(worker.branch);
+    expect(refHasFile(worker.branch, 'removed.txt')).toBe(true);
+    expect(ancestryStatus(carried)).toBe(1);
+
+    git(config.repoRoot, 'reset', '--hard', base);
+    await handle.pollOnce();
+
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(base);
+    expect(refHasFile(config.leaderBranch, 'removed.txt')).toBe(false);
+    expect(refHasFile(config.leaderBranch, 'worker.txt')).toBe(false);
+    expect(withdrawnNoticeCount()).toBe(1);
+    expect(await drain(handle)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+  });
+
+  it('holds a worker that reset --soft onto the old base without a commit of its own', async () => {
+    const worker = fixture.workers[0];
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+
+    commit(config.repoRoot, 'removed.txt', 'leader work later dropped\n');
+    git(worker.worktreePath, 'rebase', config.leaderBranch);
+    git(worker.worktreePath, 'reset', '--soft', base);
+    git(worker.worktreePath, 'commit', '-m', 'worker commit keeping removed.txt');
+    expect(refHasFile(worker.branch, 'removed.txt')).toBe(true);
+
+    git(config.repoRoot, 'reset', '--hard', base);
+    await handle.pollOnce();
+
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(base);
+    expect(refHasFile(config.leaderBranch, 'removed.txt')).toBe(false);
+    expect(withdrawnNoticeCount()).toBe(1);
+    expect(await drain(handle)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+  });
+
+  it('holds a worker that rebased a dropped leader commit onto the old base with a new id', async () => {
+    const worker = fixture.workers[0];
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+
+    const dropped = commit(config.repoRoot, 'removed.txt', 'leader work later dropped\n');
+    git(worker.worktreePath, 'reset', '--hard', dropped);
+    gitWithEnv(worker.worktreePath, { GIT_COMMITTER_DATE: '2030-01-01T00:00:00Z' },
+      'rebase', '--force-rebase', '--onto', base, base);
+    const carried = fixture.getBranchSha(worker.branch);
+    expect(carried).not.toBe(dropped);
+    expect(refHasFile(worker.branch, 'removed.txt')).toBe(true);
+    expect(ancestryStatus(carried)).toBe(1);
+
+    git(config.repoRoot, 'reset', '--hard', base);
+    await handle.pollOnce();
+
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(base);
+    expect(refHasFile(config.leaderBranch, 'removed.txt')).toBe(false);
+    expect(withdrawnNoticeCount()).toBe(1);
+    expect(await drain(handle)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+  });
+
+  it('holds a reset --soft worker carrying a dropped leader commit across a restart', async () => {
+    const worker = fixture.workers[0];
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const initial = await start();
+    await initial.registerWorker(worker.name, base);
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+
+    await fixture.commitFile(worker.name, 'worker.txt', 'worker own work\n');
+    commit(config.repoRoot, 'removed.txt', 'leader work later dropped\n');
+    git(worker.worktreePath, 'rebase', config.leaderBranch);
+    git(worker.worktreePath, 'reset', '--soft', base);
+    git(worker.worktreePath, 'commit', '-m', 'worker commit keeping removed.txt');
+    expect(refHasFile(worker.branch, 'removed.txt')).toBe(true);
+    git(config.repoRoot, 'reset', '--hard', base);
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, base);
+    await restarted.pollOnce();
+
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(base);
+    expect(refHasFile(config.leaderBranch, 'removed.txt')).toBe(false);
+    expect(refHasFile(config.leaderBranch, 'worker.txt')).toBe(false);
+    expect(withdrawnNoticeCount()).toBe(1);
+    expect(await drain(restarted)).toEqual({
       unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
     });
   });
