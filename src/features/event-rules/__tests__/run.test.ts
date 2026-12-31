@@ -1,4 +1,4 @@
-import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,7 +8,7 @@ import { readJsonlRows } from '../../../lib/bounded-jsonl.js';
 import type { ClaudeOnce, ClaudeOnceResult } from '../../../lib/claude-once.js';
 import { getProcessStartIdentitySync } from '../../../platform/process-utils.js';
 import type { GhResult, GhRunner } from '../../pr-watch/gh.js';
-import { addRule, enableRule, type NewRule } from '../rules.js';
+import { addRule, enableRule, listRules, type NewRule } from '../rules.js';
 import { createRuleRunner, type RuleRunner, type RuleRunnerOptions, ruleRunsFile, ruleStatusFile } from '../run.js';
 import type { RuleRow, RuleStatus } from '../types.js';
 
@@ -723,6 +723,52 @@ describe('event rule runs', () => {
     await later.close();
     expect(first.calls).toHaveLength(1);
     expect(second.calls).toEqual([]);
+  });
+
+  it('a watcher that died after its claude started does not start the event again', async () => {
+    enable(readRule('review'), T - 60 * MIN);
+    const first = fakeClaude();
+    const earlier = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: first.run });
+    await earlier.tick();
+    await waitFor(() => rowsOf('done').length > 0, 2_000);
+    await earlier.close();
+    expect(first.calls).toHaveLength(1);
+
+    // The earlier watcher died before it recorded the delivery: only its copy row is left, and its claim is pending with no live owner.
+    const started = rowsOf('started')[0] as Extract<RuleRow, { type: 'started' }>;
+    writeRows([{ type: 'copying', at: started.at, run: started.run, rule: 'review', key: started.key }]);
+    const ruleId = listRules(file).rules[0]!.id;
+    // The pid of a process that has already exited: no live owner.
+    const dead = spawnSync(process.execPath, ['-e', '']).pid;
+    writeFileSync(join(stateDir, 'claimed-events.txt'), `pending\t${Date.parse(started.at)}\t${dead}\t\trule:${ruleId}:${started.key}\n`);
+    now += 3 * MIN;
+
+    const second = fakeClaude();
+    const later = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: second.run });
+    await later.tick();
+    await later.close();
+
+    expect(second.calls).toEqual([]);
+    expect(logs.some((line) => line.includes('already has a run in the runs file'))).toBe(true);
+  });
+
+  it('an event with a started row in the runs file is not run again when its claim is gone', async () => {
+    enable(readRule('review'), T - 60 * MIN);
+    const first = fakeClaude();
+    const earlier = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: first.run });
+    await earlier.tick();
+    await waitFor(() => rowsOf('done').length > 0, 2_000);
+    await earlier.close();
+    expect(first.calls).toHaveLength(1);
+
+    rmSync(join(stateDir, 'claimed-events.txt'), { force: true });
+    const second = fakeClaude();
+    const later = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: second.run });
+    await later.tick();
+    await later.close();
+
+    expect(second.calls).toEqual([]);
+    expect(rowsOf('started')).toHaveLength(1);
   });
 
 });

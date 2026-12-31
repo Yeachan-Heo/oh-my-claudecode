@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -104,6 +104,23 @@ function makeRepo(url?: string, remoteName = 'origin'): string {
   execFileSync('git', ['init', '-q', dir]);
   if (url !== undefined) execFileSync('git', ['-C', dir, 'remote', 'add', remoteName, url]);
   return dir;
+}
+
+/** Runs `body` with a git first on PATH whose `--version` answers `version`; the other calls run the real git. POSIX only. */
+async function withGitVersion(version: string, body: () => Promise<void>): Promise<void> {
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const shimDir = join(root, 'git-shim');
+  mkdirSync(shimDir, { recursive: true });
+  const shim = join(shimDir, 'git');
+  writeFileSync(shim, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "git version ${version}"; exit 0; fi\nexec '${realGit}' "$@"\n`);
+  chmodSync(shim, 0o755);
+  const path = process.env.PATH ?? '';
+  process.env.PATH = `${shimDir}:${path}`;
+  try {
+    await body();
+  } finally {
+    process.env.PATH = path;
+  }
 }
 
 /** Every file under `dir` with its content, so a test can show that nothing was written. */
@@ -279,26 +296,36 @@ describe('omc event-rules command', () => {
     expect(existsSync(file)).toBe(false);
   });
 
-  it('prints the edit notice with the commands, and drops its last sentence when a command pushes', async () => {
+  it('prints the edit notice with the commands, and says what a started script can do', async () => {
     const repo = makeRepo('https://github.com/acme/shop.git');
     const edit = (allowCommand: string[]) => addOptions({ new: true, maxUsd: '1', access: 'edit', cwd: repo, allowCommand });
+    const scriptSentence = 'An allowed command can start a script that does anything your account can, including git push and gh pr comment.';
 
     expect(await add('no-cmd', edit([]))).toBe(0);
     expect(logs.at(-1)).toBe('The agent can read, edit, move and delete files in its own worktree, commit there, and read pull requests, issues and runs with gh.');
 
     expect(await add('npm-only', edit(['npm test']))).toBe(0);
-    expect(logs.at(-1)).toBe('The agent can read, edit, move and delete files in its own worktree, commit there, read pull requests, issues and runs with gh, and run: npm test. It is not allowed to push or comment.');
+    expect(logs.at(-1)).toBe(`The agent can read, edit, move and delete files in its own worktree, commit there, read pull requests, issues and runs with gh, and run: npm test. ${scriptSentence}`);
 
     expect(await add('with-push', edit(['npm test', 'git push -u origin HEAD']))).toBe(0);
-    expect(logs.at(-1)).toBe('The agent can read, edit, move and delete files in its own worktree, commit there, read pull requests, issues and runs with gh, and run: npm test, git push -u origin HEAD.');
+    expect(logs.at(-1)).toBe(`The agent can read, edit, move and delete files in its own worktree, commit there, read pull requests, issues and runs with gh, and run: npm test, git push -u origin HEAD. ${scriptSentence}`);
 
     expect(await add('with-gh', edit(['gh pr create --fill']))).toBe(0);
-    expect(logs.at(-1)).not.toContain('It is not allowed');
+    expect(logs.at(-1)).toContain(scriptSentence);
   });
 
   it('prints no edit notice for read access', async () => {
     expect(await add('reader', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
     expect(logs.some((line) => line.includes('The agent can'))).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses an edit rule when git is older than 2.31, with the reason, and saves nothing', async () => {
+    const repo = makeRepo('https://github.com/acme/shop.git');
+    await withGitVersion('2.30.2', async () => {
+      expect(await add('edit-old-git', addOptions({ new: true, maxUsd: '1', access: 'edit', cwd: repo }))).toBe(1);
+    });
+    expect(errors.at(-1)).toContain('git 2.30.2 is older than 2.31: an edit session cannot turn git hooks off');
+    expect(existsSync(file)).toBe(false);
   });
 
   it('turns a rule on and starts the watcher that runs it', async () => {

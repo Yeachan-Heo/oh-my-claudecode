@@ -231,7 +231,12 @@ function git(cwd: string, args: string[]): Promise<string> {
  * event commit inside the session, so the session is refused.
  */
 async function requireGitHooksOff(cwd: string): Promise<void> {
-  const printed = (await git(cwd, ['--version'])).trim();
+  let printed: string;
+  try {
+    printed = (await git(cwd, ['--version'])).trim();
+  } catch (error) {
+    throw new Error(`cannot read the git version (${messageOf(error)})`);
+  }
   const match = /^git version (\d+)\.(\d+)/.exec(printed);
   if (match === null) throw new Error(`cannot read the git version (${printed})`);
   const major = Number(match[1]);
@@ -374,9 +379,12 @@ function unfinishedRuns(rows: RuleRow[]): Orphan[] {
   return [...open.values()];
 }
 
-/** Rows the cap keeps whatever their age: truncated reads, and the starts of `day`, which count the runs of that day. */
+/**
+ * Rows the cap keeps whatever their age: truncated reads, and the copies and starts of `day`. The starts count the runs of that day;
+ * the copies and starts together show that an event already has a run (see runOpenedFor).
+ */
 function retainedRow(row: RuleRow, day: string): boolean {
-  return row.type === 'truncated' || (row.type === 'started' && localDay(Date.parse(row.at)) === day);
+  return row.type === 'truncated' || ((row.type === 'copying' || row.type === 'started') && localDay(Date.parse(row.at)) === day);
 }
 
 /** The repositories whose last read failed, as the status file holds them. A missing or unreadable file has none. */
@@ -440,6 +448,18 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       if (row.type === 'started' && localDay(Date.parse(row.at)) === day) counts.set(row.rule, (counts.get(row.rule) ?? 0) + 1);
     }
     return counts;
+  }
+
+  /**
+   * Whether the runs file already holds a copy or a start of this rule for this event. The copy row is written before claude
+   * starts, so a watcher that died after its start left that row while its claim was still pending, and the event is not run
+   * again. A failed start of this watcher left only a copy with no session, so its retry still runs.
+   */
+  function runOpenedFor(item: Queued): boolean {
+    if (startTries.has(claimKeyOf(item))) return false;
+    return readRows().some(
+      (row) => (row.type === 'copying' || row.type === 'started') && row.rule === item.active.rule.name && row.key === item.event.key,
+    );
   }
 
   function recordDelivered(key: string, now: number): void {
@@ -793,6 +813,12 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       }
       // Busy: another writer holds the claim. The event stays queued until that claim is released or expires.
       if (claim === 'busy') continue;
+      if (runOpenedFor(item)) {
+        recordDelivered(key, now);
+        removeItem(item);
+        log(`[event-rules] ${name}: ${subjectOf(item.event)} already has a run in the runs file; it is not started again`);
+        continue;
+      }
       if (await startRun(item, key)) counts.set(name, (counts.get(name) ?? 0) + 1);
     }
   }

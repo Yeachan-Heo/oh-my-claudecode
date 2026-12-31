@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -129,13 +130,27 @@ describe('emitWatchEvent delivery', () => {
 });
 
 describe('event registry states, emit outcomes and observer freshness', () => {
-  it('holds a claim for a send in progress as busy until it expires', () => {
+  it('holds a claim for a send in progress as busy while its owner lives', () => {
     const dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-busy-'));
     try {
       const start = 1_000_000;
       expect(claimEventId('test:busy', dir, start)).toBe('claimed');
       expect(claimEventId('test:busy', dir, start + 60_000)).toBe('busy');
-      expect(claimEventId('test:busy', dir, start + 2 * 60_000)).toBe('claimed');
+      expect(claimEventId('test:busy', dir, start + 2 * 60_000)).toBe('busy');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('frees a pending claim once it is two minutes old and its owner has died', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-dead-owner-'));
+    try {
+      const start = 1_000_000;
+      // The pid of a process that has already exited: no live owner.
+      const dead = spawnSync(process.execPath, ['-e', '']).pid;
+      writeFileSync(join(dir, 'claimed-events.txt'), `pending\t${start}\t${dead}\t\ttest:dead-owner\n`);
+      expect(claimEventId('test:dead-owner', dir, start + 60_000)).toBe('busy');
+      expect(claimEventId('test:dead-owner', dir, start + 2 * 60_000)).toBe('claimed');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
