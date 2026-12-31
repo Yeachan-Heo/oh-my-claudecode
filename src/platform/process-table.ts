@@ -6,7 +6,7 @@
 
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { readStat } from '../features/session-diagnosis/collect.js';
+import { readStat } from './proc-stat.js';
 
 export interface ProcessRow {
   pid: number;
