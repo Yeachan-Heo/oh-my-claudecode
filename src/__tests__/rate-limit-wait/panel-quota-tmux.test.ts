@@ -391,6 +391,23 @@ describe('panelQuotaTmux adapter', () => {
     expect(vi.mocked(execFileSync).mock.calls[0][1]).toEqual(['-o', 'pgid=,tpgid=', '-p', '4242']);
   });
 
+  it.skipIf(process.platform === 'win32')('providerRunning checks the foreground process group for dash and tcsh shells at their prompt', () => {
+    for (const command of ['dash', 'tcsh', '-dash', '-tcsh']) {
+      vi.mocked(tmuxExec).mockReset();
+      vi.mocked(execFileSync).mockReset();
+      vi.mocked(tmuxExec).mockReturnValueOnce(`0 4242 ${command}\n`);
+      vi.mocked(execFileSync).mockImplementation((_file, args) => {
+        const psArgs = args ?? [];
+        if (psArgs.includes('pgid=,tpgid=')) return ' 4242  4242\n';
+        if (psArgs.includes('args=')) return command;
+        return '';
+      });
+
+      expect(panelQuotaTmux.providerRunning(PANE), command).toBe(false);
+      expect(vi.mocked(execFileSync).mock.calls[0][1], command).toEqual(['-o', 'pgid=,tpgid=', '-p', '4242']);
+    }
+  });
+
   it('capture returns the pane screen read with capture-pane', () => {
     vi.mocked(tmuxExec).mockReturnValueOnce('working...\nAPI Error: 429 {"error":{"code":1308}}\n');
     const screen = panelQuotaTmux.capture(PANE, 15);

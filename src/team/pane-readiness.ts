@@ -610,6 +610,8 @@ export function paneLooksReady(
 const FOCUSED_CHOICE_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?[❯›]\s*\d+\.\s/u;
 // The footer of a choice dialog.
 const CHOICE_FOOTER_LINE = /Esc to cancel/iu;
+// A busy provider's work line, e.g. "⠏ Working... (esc to cancel, 1m 5s)", is not a footer.
+const BUSY_TIMER_LINE = /\(esc to cancel,\s*\d+[smh](?:\s*\d+[smh])*\)/iu;
 // The footer of an ask-user-question dialog.
 const ASK_USER_QUESTION_FOOTER_LINE = /^Enter to select\b.*\bEsc to cancel\s*$/u;
 
@@ -648,11 +650,85 @@ export function paneAcceptsReply(
   return !choiceDialogIsOpen(lines, patternsFor(provider).idlePromptLine);
 }
 
-function choiceDialogIsOpen(lines: readonly string[], promptLine: RegExp): boolean {
+/**
+ * Whether a choice dialog is open: typed text or Enter would answer it. `typedText` is the text the caller has just
+ * typed into the input line; a numbered line or a dialog footer that echoes it is that input, not a choice.
+ */
+export function paneShowsChoiceDialog(captured: string, provider?: CliAgentType, typedText?: string): boolean {
+  return choiceDialogIsOpen(paneLines(captured), patternsFor(provider).idlePromptLine, typedText);
+}
+
+// A numbered line with its focus marker and frame border left out, white space removed: "1. Yes", "2) No".
+const NUMBERED_CHOICE_TEXT = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?(?:[❯›]\s*)?(\d+[.)]\s.*?)\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?$/u;
+
+function numberedChoiceText(line: string): string | null {
+  const match = NUMBERED_CHOICE_TEXT.exec(line);
+  return match ? squeeze(match[1] ?? '') : null;
+}
+
+// A focused choice line is the typed text on the input line when it starts that text and every numbered line below
+// it is part of that text too. A long text wraps, so the focused line can hold only the start of it. A numbered line
+// under it that the text does not hold, such as "  2. No" under "❯ 1. Yes", is a dialog.
+function echoesTypedText(lines: readonly string[], index: number, typedText: string): boolean {
+  const typed = squeeze(typedText);
+  const echoed = numberedChoiceText(lines[index] ?? '');
+  if (!echoed || !typed.startsWith(echoed)) return false;
+  return lines.slice(index + 1).every((line) => {
+    const choice = numberedChoiceText(line);
+    return choice === null || typed.includes(choice);
+  });
+}
+
+// A line with its frame border left out, white space removed.
+function framedLineText(line: string): string {
+  return squeeze(
+    line
+      .replace(/^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?/u, '')
+      .replace(/\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?$/u, ''),
+  );
+}
+
+// The echoed input starts on the prompt line and wraps over the lines below it. Each line up to `index` must continue
+// the typed text, so a footer label inside the typed text is input, while a footer below the input is a dialog.
+function echoRunsThrough(
+  lines: readonly string[],
+  prompt: number,
+  index: number,
+  promptLine: RegExp,
+  typedText: string,
+): boolean {
+  const typed = squeeze(typedText);
+  const first = framedLineText(lines[prompt]!.replace(promptLine, ''));
+  if (!first || !typed.startsWith(first)) return false;
+  let offset = first.length;
+  for (let line = prompt + 1; line <= index; line++) {
+    const text = framedLineText(lines[line]!);
+    if (!text || !typed.startsWith(text, offset)) return false;
+    offset += text.length;
+  }
+  return true;
+}
+
+function choiceDialogIsOpen(lines: readonly string[], promptLine: RegExp, typedText?: string): boolean {
   const prompt = lines.findLastIndex((line) => promptLine.test(line));
   if (prompt < 0) return false;
   return (
-    lines.slice(prompt).some((line) => FOCUSED_CHOICE_LINE.test(line)) ||
-    lines.slice(prompt + 1).some((line) => CHOICE_FOOTER_LINE.test(line))
+    lines.some(
+      (line, index) =>
+        index >= prompt &&
+        FOCUSED_CHOICE_LINE.test(line) &&
+        !(typedText !== undefined && echoesTypedText(lines, index, typedText)),
+    ) ||
+    lines
+      .slice(prompt + 1)
+      .some(
+        (line, index) =>
+          CHOICE_FOOTER_LINE.test(line) &&
+          !BUSY_TIMER_LINE.test(line) &&
+          !(
+            typedText !== undefined &&
+            echoRunsThrough(lines, prompt, prompt + 1 + index, promptLine, typedText)
+          ),
+      )
   );
 }

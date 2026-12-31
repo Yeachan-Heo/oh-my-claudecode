@@ -283,6 +283,10 @@ function isExplicitRalphSlashInvocation(prompt) {
   return /^\s*\/(?:oh-my-claudecode:)?ralph(?:\s|$|:)/i.test(prompt);
 }
 
+function isExplicitTeamSlashInvocation(prompt) {
+  return /^\s*\/(?:oh-my-claudecode:)?team(?:\s|$)/i.test(prompt);
+}
+
 // RALPLAN gate for `ralph` (issue #997). Mirrors applyRalplanGate and
 // isUnderspecifiedForExecution in src/hooks/keyword-detector/index.ts, and the
 // message in src/hooks/bridge.ts; the TypeScript copies are the reference.
@@ -3143,6 +3147,32 @@ async function startPromptPrerequisites(directory, sessionId, prompt, keywords) 
   } catch { /* fail-open: a prerequisite never breaks the hook */ }
 }
 
+const REQUIREMENT_NOTICE_MODES = new Set(['ralph', 'autopilot', 'team']);
+
+// Notices for the runs that start, as a text for the additionalContext ("" when there is none). Each part has its own try/catch, so a
+// failing part is empty and the others still run. The notice is also set as systemMessage and its shown time is recorded per session.
+// Never throws.
+async function startNotices(directory, sessionId, modes, prompt) {
+  const parts = [];
+  try {
+    if (modes.some(mode => REQUIREMENT_NOTICE_MODES.has(mode))) {
+      const { projectRequirementsNotice } = await import('./lib/project-requirements.mjs');
+      parts.push(projectRequirementsNotice(directory, process.env, process.platform));
+    }
+  } catch { /* fail-open: this part is empty */ }
+  const notice = parts.filter(Boolean).join('\n');
+  if (!notice) return '';
+  attachSystemMessage(notice);
+  try {
+    if (typeof sessionId === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId)) {
+      const { recordNotice } = await import('./lib/project-requirements.mjs');
+      const { writePath } = await resolveSessionStatePathsForHook(directory, 'requirements-notice', sessionId);
+      recordNotice(writePath, notice, Date.now());
+    }
+  } catch { /* fail-open: the notice is shown again next time */ }
+  return `[OMC CHECK] ${notice} Tell the user this first, before other work.\n\n`;
+}
+
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -3344,8 +3374,9 @@ async function main() {
         if (resumedPrompt) {
           // A paused named run is active again: it saves the prompt's prerequisites as a new start does.
           await startPromptPrerequisites(directory, sessionId, prompt, ['autopilot']);
+          const requirementsNotice = await startNotices(directory, sessionId, ['autopilot'], prompt);
           commitWorkContextNote();
-          console.log(JSON.stringify(createHookOutput(workContextNoteText + resumedPrompt)));
+          console.log(JSON.stringify(createHookOutput(requirementsNotice + workContextNoteText + resumedPrompt)));
           return;
         }
         const workflow = selectWorkflowProfile(directory, workflowInvocation.workflowName);
@@ -3355,8 +3386,9 @@ async function main() {
         }
         // A new named autopilot run starts here, so it saves the prompt's prerequisites.
         await startPromptPrerequisites(directory, sessionId, prompt, ['autopilot']);
+        const requirementsNotice = await startNotices(directory, sessionId, ['autopilot'], prompt);
         commitWorkContextNote();
-        console.log(JSON.stringify(createHookOutput(workContextNoteText + stagePrompt)));
+        console.log(JSON.stringify(createHookOutput(requirementsNotice + workContextNoteText + stagePrompt)));
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Workflow activation failed.';
         console.log(JSON.stringify(createHookOutput(
@@ -3609,13 +3641,15 @@ async function main() {
         });
 
         if (isTeamFollowup && !keywordSkillOff('team', directory)) {
+          const requirementsNotice = await startNotices(directory, sessionId, ['team'], prompt);
           commitWorkContextNote();
-          console.log(JSON.stringify(createHookOutput(workContextNoteText + createSkillInvocation('team', prompt, '', directory))));
+          console.log(JSON.stringify(createHookOutput(requirementsNotice + workContextNoteText + createSkillInvocation('team', prompt, '', directory))));
           return;
         }
         if (isRalphFollowup && !keywordSkillOff('ralph', directory)) {
+          const requirementsNotice = await startNotices(directory, sessionId, ['ralph'], prompt);
           commitWorkContextNote();
-          console.log(JSON.stringify(createHookOutput(workContextNoteText + createSkillInvocation('ralph', prompt, '', directory))));
+          console.log(JSON.stringify(createHookOutput(requirementsNotice + workContextNoteText + createSkillInvocation('ralph', prompt, '', directory))));
           return;
         }
 
@@ -3641,6 +3675,11 @@ async function main() {
     // the workflow-stage, ralplan and approved follow-up outputs above return earlier and do not carry them.
     const referenceNotes = referenceMentionNotes(prompt, directory);
     if (resolved.length === 0) {
+      // An explicit /team starts the team skill without a keyword: its requires notice goes with this answer.
+      if (isExplicitTeamSlashInvocation(prompt) && !keywordSkillOff('team', directory)) {
+        const requirementsNotice = await startNotices(directory, sessionId, ['team'], prompt);
+        if (requirementsNotice) hookNotes.push(requirementsNotice);
+      }
       // Stage hint (OMC_STAGE_HINTS=1): one line naming the skill that fits a plain prompt, once per session and skill.
       // It needs a valid session id to record the shown skills. A failure gives no hint and leaves the output as it is.
       const stageSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : undefined;
@@ -3725,6 +3764,10 @@ async function main() {
     // first tool call is checked. A mode whose state was kept (a named workflow run) starts nothing. A ralph the gate redirected or the size
     // filter dropped is not in stateModes and starts nothing either.
     await startPromptPrerequisites(directory, sessionId, prompt, activatedModes);
+    // The requires notice for the modes that started, and for an explicit /team.
+    const noticeModes = isExplicitTeamSlashInvocation(prompt) && !keywordSkillOff('team', directory) ? [...activatedModes, 'team'] : activatedModes;
+    const requirementsNotice = await startNotices(directory, sessionId, noticeModes, prompt);
+    if (requirementsNotice) hookNotes.push(requirementsNotice);
 
     // Record mode changes to flow trace
     if (tracer) {

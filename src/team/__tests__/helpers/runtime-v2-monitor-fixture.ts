@@ -133,6 +133,7 @@ export function createMonitorFixture(getCwd: () => string) {
     taskStatus: 'pending' | 'in_progress' = 'pending',
     instanceId = TEAM_INSTANCE_ID,
     reserve = true,
+    workerCli?: string,
   ): Promise<void> {
     const cwd = getCwd();
     if (reserve) await reserveTeamInstance({ teamName: 'demo-team', cwd, instanceId });
@@ -154,6 +155,7 @@ export function createMonitorFixture(getCwd: () => string) {
         assigned_tasks: ['1'],
         pane_id: '%2',
         working_dir: cwd,
+        ...(workerCli ? { worker_cli: workerCli } : {}),
       }],
       created_at: new Date().toISOString(),
       tmux_session: 'demo-session:0',
