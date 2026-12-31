@@ -1211,6 +1211,37 @@ pr_out="$(psm_in_home "$home" psm_create_pr_worktree "$repo" demo 1 pr "" 1 2>/d
 assert_contains "six arguments with a local origin: created as before" "created|" "$pr_out"
 
 echo ""
+echo "=== base: origin's HEAD names no branch starts from main; a failed read of origin is an error ==="
+
+case_dir="$(new_case "base-origin-head-detached")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" main)"
+mkdir -p "$home"
+git -C "$repo" config omc.baseRemote origin
+git -C "${case_dir}/github/alice/demo.git" update-ref --no-deref HEAD "$(git -C "${case_dir}/github/alice/demo.git" rev-parse main)"
+base_out="$(psm_in_home "$home" psm_base_source "$repo" 2>/dev/null)"
+assert_equals "origin HEAD detached: starts from main" "origin|main|$(git -C "${case_dir}/github/alice/demo.git" rev-parse main)" "$base_out"
+
+case_dir="$(new_case "base-origin-unreadable")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" main)"
+mkdir -p "$home"
+git -C "$repo" config omc.baseRemote origin
+git -C "$repo" remote set-url origin "${case_dir}/missing.git"
+base_out="$(psm_in_home "$home" psm_base_source "$repo" 2>/dev/null)"
+assert_equals "origin unreadable: the error says origin cannot be read, not that main is missing" "error|Could not read from origin" "$base_out"
+
+case_dir="$(new_case "base-upstream-unreadable-hint")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" main)"
+mkdir -p "$home"
+git -C "$repo" remote set-url upstream https://github.com/example/gone.git
+git -C "$repo" config "url.${case_dir}/gone.git.insteadOf" https://github.com/example/gone.git
+base_out="$(psm_in_home "$home" psm_base_source "$repo" 2>/dev/null)"
+assert_contains "upstream default branch unreadable: the error names the remote" "error|Could not read the default branch of upstream." "$base_out"
+assert_contains "upstream default branch unreadable: the error says how to start from origin" "To start from origin, run git config omc.baseRemote origin." "$base_out"
+
+echo ""
 echo "=== push address without a matching remote: origin's transport, SSH when origin is SSH ==="
 
 case_dir="$(new_case "push-url-transport")"
@@ -1222,6 +1253,16 @@ git -C "$repo" remote add origin git@github.com:example/demo.git
 assert_equals "SSH origin: the push address of another repository stays SSH" "git@github.com:alice/demo.git" "$(psm_in_home "$home" psm_push_url_for_repo "$repo" alice/demo 2>/dev/null)"
 git -C "$repo" remote set-url origin https://github.com/example/demo.git
 assert_equals "HTTPS origin: the push address of another repository is HTTPS" "https://github.com/alice/demo.git" "$(psm_in_home "$home" psm_push_url_for_repo "$repo" alice/demo 2>/dev/null)"
+
+case_dir="$(new_case "push-url-narrow-insteadof")"
+home="${case_dir}/home"
+repo="${case_dir}/local"
+mkdir -p "$home"
+git init -q "$repo"
+git -C "$repo" remote add origin git@github.com:example/demo.git
+# Only example/ is rewritten to HTTPS, so git fetches origin over HTTPS while its configured address is SSH.
+git -C "$repo" config "url.https://github.com/example/.insteadOf" "git@github.com:example/"
+assert_equals "narrow insteadOf: the push address of another repository follows origin's resolved HTTPS, not its SSH config" "https://github.com/alice/demo.git" "$(psm_in_home "$home" psm_push_url_for_repo "$repo" alice/demo 2>/dev/null)"
 
 echo ""
 echo "=== push target: a PR from a fork whose author remote is already named alice ==="
@@ -1247,6 +1288,26 @@ dry="$(git -C "$repo" push --dry-run --porcelain 2>&1)"
 assert_contains "named remote: dry-run pushes the review branch to the PR branch" "refs/heads/psm-pr-1-review:refs/heads/pr" "$dry"
 assert_contains "named remote: dry-run goes to alice/demo" "/alice/demo.git" "$dry"
 assert_not_contains "named remote: dry-run does not go to example/demo" "/example/demo.git" "$dry"
+
+echo ""
+echo "=== push target: a pushurl that names no repository sets no target and no fallback address ==="
+
+case_dir="$(new_case "push-target-pushurl-no-push")"
+repo="$(make_fork_fixture "$case_dir" main)"
+git -C "$repo" remote rename origin alice
+git -C "$repo" remote rename upstream origin
+git -C "$repo" config remote.alice.pushurl no_push
+make_permission_stub "${case_dir}/perm-bin"
+git -C "$repo" checkout -q -b psm-pr-1-review
+pr_json='{"number":1,"url":"https://github.com/example/demo/pull/1","headRefName":"pr","isCrossRepository":true,"headRepository":{"name":"demo"},"headRepositoryOwner":{"login":"alice"},"maintainerCanModify":true}'
+(
+    export PATH="${case_dir}/perm-bin:${PATH}" PSM_TEST_PUSH_REPOS="alice/demo"
+    psm_set_pr_push_target "$repo" 1 psm-pr-1-review "$pr_json"
+) 2>"${case_dir}/stderr" >/dev/null
+assert_contains "pushurl no_push: stderr names the remote whose pushurl does not point to alice/demo" "Remote alice has a pushurl that does not point to alice/demo." "$(cat "${case_dir}/stderr")"
+assert_contains "pushurl no_push: stderr says no push target was set" "Could not set the push target for PR #1. No push target was set." "$(cat "${case_dir}/stderr")"
+assert_equals "pushurl no_push: no omc-pr-1 remote is added" "" "$(git -C "$repo" config --get remote.omc-pr-1.url || true)"
+assert_equals "pushurl no_push: no pushRemote is set" "" "$(git -C "$repo" config --get branch.psm-pr-1-review.pushRemote || true)"
 
 echo ""
 echo "=== review block: a PR from alice, author allows edits, write access to example/demo ==="

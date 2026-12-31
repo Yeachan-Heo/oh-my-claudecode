@@ -385,18 +385,19 @@ psm_matching_github_remote() {
     return 1
 }
 
-# Prints the GitHub address of <owner/repo>. It uses origin's transport: SSH when origin is an SSH address on github.com,
-# as resolved by insteadOf or as configured.
+# Prints the GitHub address of <owner/repo>. It uses origin's transport: SSH when origin is an SSH address on github.com.
+# The address git resolves for origin (insteadOf applied) decides; the configured one is read only when that does not name GitHub.
 # Usage: psm_github_address <local_repo> <owner/repo>
 psm_github_address() {
     local local_repo="$1" target="$2" prefix="https://github.com/" url=""
     local ssh_re='^(git@github\.com:|ssh://git@github\.com(:[0-9]+)?/)'
-    for url in "$(git -C "$local_repo" remote get-url -- origin 2>/dev/null)" "$(git -C "$local_repo" config --get remote.origin.url 2>/dev/null)"; do
-        if [[ "$url" =~ $ssh_re ]]; then
-            prefix="${BASH_REMATCH[1]}"
-            break
-        fi
-    done
+    url=$(git -C "$local_repo" remote get-url -- origin 2>/dev/null) || url=""
+    if ! psm_github_repo_of "$url" >/dev/null; then
+        url=$(git -C "$local_repo" config --get remote.origin.url 2>/dev/null) || url=""
+    fi
+    if [[ "$url" =~ $ssh_re ]]; then
+        prefix="${BASH_REMATCH[1]}"
+    fi
     printf '%s%s.git\n' "$prefix" "$target"
 }
 
@@ -613,7 +614,8 @@ psm_symref_branch() {
 # address, base the branch name in it, sha the commit fetched from it. The order is that of teleport: `omc.baseRemote`
 # (origin pins it), an `upstream` remote on GitHub, then the fork parent from gh, then origin. origin/<branch> and an origin
 # that is not on GitHub use origin without a question to gh. Without a base, the default branch of the chosen repository is
-# used: the branch origin's HEAD names, main when it names none; for another remote, an error. Notes go to stderr. A
+# used: the branch origin's HEAD names, main when it names none, and an error when origin cannot be read; for another
+# remote, an error. Notes go to stderr. A
 # failure prints error|... and returns 1.
 # Usage: psm_base_source <local_repo> [base]
 psm_base_source() {
@@ -667,8 +669,11 @@ psm_base_source() {
 
         if [[ "$remote" == origin ]]; then
             if [[ -z "$base" ]]; then
-                # origin's HEAD names no branch (none, detached, or a missing one): main, as before.
-                symref=$(git ls-remote --symref -- origin HEAD 2>/dev/null) || symref=""
+                # origin's HEAD names no branch (none, detached, or a missing one): main, as before. A failed read is an error.
+                symref=$(git ls-remote --symref -- origin HEAD 2>/dev/null) || {
+                    echo "error|Could not read from origin"
+                    exit 1
+                }
                 base=$(psm_symref_branch "$symref") || base=main
             fi
             if ! psm_branch_name_ok "$base"; then
@@ -690,7 +695,7 @@ psm_base_source() {
         if [[ -z "$base" ]]; then
             symref=$(git ls-remote --symref -- "$remote" HEAD 2>/dev/null) || symref=""
             base=$(psm_symref_branch "$symref") || {
-                echo "error|Could not read the default branch of ${remote}"
+                echo "error|Could not read the default branch of ${remote}. To start from origin, run git config omc.baseRemote origin."
                 exit 1
             }
         fi
