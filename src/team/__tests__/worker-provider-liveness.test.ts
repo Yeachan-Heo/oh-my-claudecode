@@ -112,6 +112,16 @@ describe('getWorkerProviderLiveness', () => {
 
     await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id)))
       .resolves.toBe('unknown');
+    if (process.platform === 'win32') {
+      // Windows proves a restart only with boot ids on both sides; this start record has none, so nothing is proven.
+      await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
+        earlierBoot: { currentBootTime: nowBoot.boot_time },
+      }))
+        .resolves.toBe('unknown');
+      await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
+        .rejects.toMatchObject({ code: 'ENOENT' });
+      return;
+    }
     await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
       earlierBoot: { currentBootTime: nowBoot.boot_time },
     }))
