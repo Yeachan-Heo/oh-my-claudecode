@@ -1045,6 +1045,7 @@ describe('omc team takeover output and the replaced leader', () => {
     ['wake', 'Next: omc team wake api'],
     ['shutdown', 'Next: omc team shutdown api'],
     ['takeover_from_team_server', "Next: run omc team takeover api from a session on the team's tmux server"],
+    ['check_tmux_server', "Next: check the team's tmux server first (its state cannot be read), then run omc team wake api"],
   ])('prints the next step for next_step %s', async (nextStep, line) => {
     vi.mocked(takeoverTeam).mockResolvedValueOnce({
       outcome: 'taken_over',
@@ -1074,7 +1075,8 @@ describe('omc team takeover output and the replaced leader', () => {
     const next = printed.indexOf('Next: omc team shutdown api');
     expect(next).toBeGreaterThanOrEqual(0);
     expect(printed[next + 1]).toContain('shutdown_gate_blocked');
-    expect(printed[next + 2]).toBe('Run omc team shutdown api --force only after the user agrees: it skips the task-status gate and the graceful waits, so the workers are stopped without finishing their tasks, and those tasks stay as they are. Ownership and cleanup checks still apply.');
+    expect(printed[next + 2]).toBe(`Save the task list before --force: omc team api list-tasks --input '{"team_name":"api"}' --json`);
+    expect(printed[next + 3]).toBe('Run omc team shutdown api --force only after the user agrees. It skips the task-status gate, the graceful waits, and the ownership checks of a worker with no recorded pane or with a pane whose ownership cannot be confirmed; those workers are not checked. After a successful shutdown the team\'s state is removed, tasks and messages included, unless the result is preserved.');
     expect(process.exitCode).toBe(0);
 
     logSpy.mockClear();
@@ -1090,22 +1092,51 @@ describe('omc team takeover output and the replaced leader', () => {
   });
 
   it('names a former leader window that was kept, in the text and in the JSON result', async () => {
-    const kept = { window: 'api-leader', reason: 'pane_busy' };
     const taken = {
       outcome: 'taken_over',
       previous_leader: { session_id: OLD_SESSION, state: 'alive' },
       moved_panes: ['%2'],
       messages: [],
       next_step: 'wake',
-      former_window_kept: kept,
+      former_window_kept: 'api-leader',
     };
     vi.mocked(takeoverTeam).mockResolvedValueOnce(taken as unknown as TakeoverTeamResult);
     await teamCommand(['takeover', 'api']);
-    expect(logSpy.mock.calls.map((call) => String(call[0]))).toContain('Former leader window kept: api-leader (pane_busy)');
+    expect(logSpy.mock.calls.map((call) => String(call[0]))).toContain('Former leader window kept: api-leader. Close it by hand if nothing else runs in it.');
 
     vi.mocked(takeoverTeam).mockResolvedValueOnce(taken as unknown as TakeoverTeamResult);
     const logs = await captureLog(() => teamCommand(['takeover', 'api', '--json']));
-    expect(JSON.parse(logs[0])).toMatchObject({ outcome: 'taken_over', former_window_kept: kept });
+    expect(JSON.parse(logs[0])).toMatchObject({ outcome: 'taken_over', former_window_kept: 'api-leader' });
+  });
+
+  it('gives next_step and the shutdown notes in the JSON result, and no notes for other steps', async () => {
+    vi.mocked(takeoverTeam).mockResolvedValueOnce({
+      outcome: 'taken_over',
+      previous_leader: { session_id: null, state: 'none' },
+      moved_panes: [],
+      messages: [],
+      next_step: 'shutdown',
+    } as unknown as TakeoverTeamResult);
+    const shutdown = await captureLog(() => teamCommand(['takeover', 'api', '--json']));
+    expect(JSON.parse(shutdown[0])).toMatchObject({
+      next_step: 'shutdown',
+      next: 'omc team shutdown api',
+      next_notes: [
+        'Tasks that are pending, blocked, in progress or failed make that shutdown refuse with shutdown_gate_blocked.',
+        `Save the task list before --force: omc team api list-tasks --input '{"team_name":"api"}' --json`,
+        expect.stringContaining('the team\'s state is removed, tasks and messages included'),
+      ],
+    });
+
+    vi.mocked(takeoverTeam).mockResolvedValueOnce({
+      outcome: 'taken_over',
+      previous_leader: { session_id: null, state: 'none' },
+      moved_panes: [],
+      messages: [],
+      next_step: 'wake',
+    } as unknown as TakeoverTeamResult);
+    const wake = await captureLog(() => teamCommand(['takeover', 'api', '--json']));
+    expect(JSON.parse(wake[0])).toMatchObject({ next_step: 'wake', next_notes: [] });
   });
 
   it('refuses sleep and wake for a replaced session with a JSON error object, and shutdown with text', async () => {

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { hostBootNow } from '../host-boot.js';
 import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
-import { describeTeamLeader, leaderProcessOf, observeTeamLeader } from '../team-leader.js';
+import { describeTeamLeader, leaderProcessFromStart, leaderProcessOf, observeTeamLeader } from '../team-leader.js';
 import type { TeamConfig } from '../types.js';
 
 // Strict start identities exist on Linux, macOS and Windows; where the probe cannot read one, the identity tests have nothing to compare.
@@ -25,6 +25,13 @@ describe('leaderProcessOf', () => {
   });
 });
 
+describe('leaderProcessFromStart', () => {
+  it('is undefined when the start identity is missing or malformed', () => {
+    expect(leaderProcessFromStart(process.pid, null)).toBeUndefined();
+    expect(leaderProcessFromStart(process.pid, 'not-an-identity')).toBeUndefined();
+  });
+});
+
 describe('describeTeamLeader', () => {
   it.skipIf(!hasIdentity)('reports the current process as alive', () => {
     const config: Pick<TeamConfig, 'host_boot' | 'leader_process'> = {
@@ -41,6 +48,23 @@ describe('describeTeamLeader', () => {
       leader_process: { ...current, start_identity: otherIdentity(current.start_identity) },
     };
     expect(describeTeamLeader(config)).toEqual({ state: 'dead', reason: 'process_ended' });
+  });
+
+  it.skipIf(!hasIdentity)('keeps a live leader of this process alive when the team record names an earlier boot', () => {
+    const now = hostBootNow();
+    const config: Pick<TeamConfig, 'host_boot' | 'leader_process'> = {
+      host_boot: { ...now, boot_id: 'earlier-boot', boot_time: now.boot_time - 86_400 },
+      leader_process: leaderProcessOf(process.pid),
+    };
+    expect(describeTeamLeader(config)).toEqual({ state: 'alive', reason: 'same_process' });
+  });
+
+  it.skipIf(!hasIdentity)('decides a record of this process by the host read the caller passes, without probing again', () => {
+    const current = leaderProcessOf(process.pid)!;
+    const config: Pick<TeamConfig, 'host_boot' | 'leader_process'> = { host_boot: hostBootNow(), leader_process: current };
+    expect(describeTeamLeader(config, undefined, current)).toEqual({ state: 'alive', reason: 'same_process' });
+    const otherHost = { ...current, start_identity: otherIdentity(current.start_identity) };
+    expect(describeTeamLeader(config, undefined, otherHost)).toEqual({ state: 'dead', reason: 'process_ended' });
   });
 
   it('reports a team from an earlier boot of this machine as dead, whatever the leader record', () => {

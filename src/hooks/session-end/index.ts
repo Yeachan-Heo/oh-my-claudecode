@@ -18,7 +18,7 @@ import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, re
 import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, keepTeamsAfterRestart, prepareSessionEndManifest, readSessionEndJob } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
 import { spawnSessionEndWorker } from './worker.js';
-import { currentProcessStartIdentity, isValidStrictProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
+import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
 import { readPendingTransitionMarker, readTransitionMarkerText, releaseHandedOverPredecessors, teamTransitionHostPid, teamTransitionMarkerPath, teamTransitionRoot } from './team-leader-transition.js';
 import { replayFileName } from '../subagent-tracker/session-replay.js';
 import {
@@ -969,19 +969,14 @@ function hostStartReader(hostPid: number): HostStartReader {
  * bounded by PROCESS_START_PROBE_TIMEOUT_MS.
  */
 async function leaderProcessReader(hostPid: number, hostStart: HostStartReader): Promise<LeaderProcessReader> {
-  const { currentLeaderProcess } = await import('../../team/team-leader.js');
-  const { readBootId } = await import('../../team/host-boot.js');
-  const { pidNamespaceNow } = await import('../../../scripts/lib/session-recover.mjs');
+  const { currentLeaderProcess, leaderProcessFromStart } = await import('../../team/team-leader.js');
   const leaderIsConfiguredHost = process.platform === 'win32' && Number(process.env.OMC_SESSION_OWNER_PID) === hostPid;
   let read = false;
   let leaderProcess: TeamLeaderProcess | undefined;
   return () => {
     if (!read) {
       if (leaderIsConfiguredHost) {
-        const start = hostStart();
-        leaderProcess = start !== null && isValidStrictProcessStartIdentity(start)
-          ? { pid: hostPid, start_identity: start, boot_id: readBootId(), pid_namespace: pidNamespaceNow() }
-          : undefined;
+        leaderProcess = leaderProcessFromStart(hostPid, hostStart());
       } else {
         leaderProcess = currentLeaderProcess(PROCESS_START_PROBE_TIMEOUT_MS);
       }
@@ -996,12 +991,18 @@ async function leaderProcessReader(hostPid: number, hostStart: HostStartReader):
  * record the new process. The session id does not change, and the marker is not involved. A record whose recorded process still runs
  * is kept by refreshTeamLeaderProcess.
  */
-async function refreshLedTeamLeaderProcesses(root: string, sessionId: string, leaderProcess: LeaderProcessReader): Promise<void> {
+async function refreshLedTeamLeaderProcesses(
+  root: string,
+  sessionId: string,
+  leaderProcess: LeaderProcessReader,
+  isAbandoned: () => boolean,
+): Promise<void> {
   const { teamNames } = await scanSessionOwnedTeams(root, sessionId);
   if (teamNames.length === 0) return;
   const stateTeamName = sessionStateTeamName(root, sessionId);
   const { refreshTeamLeaderProcess } = await import('../../team/monitor.js');
   for (const teamName of teamNames) {
+    if (isAbandoned()) return;
     // A team that only the mode state names has no leader record to refresh while it has no config: it is skipped without a message.
     if (teamName === stateTeamName && !fs.existsSync(path.join(getOmcRoot(root), 'state', 'team', teamName, 'config.json'))) continue;
     try {
@@ -1012,13 +1013,43 @@ async function refreshLedTeamLeaderProcesses(root: string, sessionId: string, le
   }
 }
 
-export async function rebindSessionOwnedTeamsOnTransition(directory: string, sessionId: string, source: string): Promise<string[]> {
+/** The teams whose former_leaders name `sessionId`: a takeover replaced it there. A team whose config cannot be read is reported. */
+async function teamsFormerlyLedBy(root: string, sessionId: string): Promise<{ teamNames: string[]; unreadable: string[] }> {
+  const teamNames: string[] = [];
+  const unreadable: string[] = [];
+  const teamRoot = path.join(getOmcRoot(root), 'state', 'team');
+  if (!fs.existsSync(teamRoot)) return { teamNames, unreadable };
+  const { teamReadConfig } = await import('../../team/team-ops.js');
+  for (const entry of fs.readdirSync(teamRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    try {
+      const config = await teamReadConfig(entry.name, root);
+      if (config?.former_leaders?.some((former) => former.session_id === sessionId)) teamNames.push(entry.name);
+    } catch {
+      unreadable.push(entry.name);
+    }
+  }
+  return { teamNames, unreadable };
+}
+
+/**
+ * SessionStart side of a /clear or /resume: moves the teams of the sessions the marker names to `sessionId`, and adds `sessionId` to the
+ * former leaders of the teams that already list a predecessor there. `isAbandoned` tells that the SessionStart gave the hand-over up: it
+ * then stops between teams and returns what it moved so far, and the marker stays whole for the next SessionStart of this host.
+ */
+export async function rebindSessionOwnedTeamsOnTransition(
+  directory: string,
+  sessionId: string,
+  source: string,
+  isAbandoned: () => boolean = () => false,
+): Promise<string[]> {
   if (source !== 'clear' && source !== 'resume') return [];
   const root = teamTransitionRoot(directory);
   const hostPid = teamTransitionHostPid();
   const hostStart = hostStartReader(hostPid);
   const leaderProcess = await leaderProcessReader(hostPid, hostStart);
-  if (source === 'resume') await refreshLedTeamLeaderProcesses(root, sessionId, leaderProcess);
+  if (source === 'resume') await refreshLedTeamLeaderProcesses(root, sessionId, leaderProcess, isAbandoned);
+  if (isAbandoned()) return [];
   const markerPath = teamTransitionMarkerPath(root, hostPid);
   // A failed probe keeps the marker for a later SessionStart of this host.
   const hostStartedAt = hostStart();
@@ -1038,23 +1069,40 @@ export async function rebindSessionOwnedTeamsOnTransition(directory: string, ses
 
   // The marker is released only when every predecessor's teams are handed over. A failed hand-over leaves it whole for the next
   // SessionStart of this host, which repeats the hand-over; a hand-over that moved a team already finds no team to move then.
-  const { rebindTeamLeaderSession } = await import('../../team/monitor.js');
+  const { rebindTeamLeaderSession, addFormerLeaderSession } = await import('../../team/monitor.js');
   const predecessors = marker.sessions.map((end) => end.session_id);
   const moved: string[] = [];
   let complete = true;
   for (const predecessorSessionId of predecessors) {
     if (predecessorSessionId === sessionId) continue;
+    if (isAbandoned()) return moved;
     const { teamNames, unreadable } = await scanSessionOwnedTeams(root, predecessorSessionId);
     for (const teamName of unreadable) {
       complete = false;
       process.stderr.write(`[omc] team ${teamName}: config is unreadable, so whether session ${predecessorSessionId} leads it is unknown; the marker stays for the next SessionStart of this host.\n`);
     }
     for (const teamName of teamNames) {
+      if (isAbandoned()) return moved;
       try {
         if (await rebindTeamLeaderSession(teamName, root, predecessorSessionId, sessionId, leaderProcess())) moved.push(teamName);
       } catch (error) {
         complete = false;
         process.stderr.write(`[omc] team ${teamName}: leader hand-over from session ${predecessorSessionId} failed: ${error instanceof Error ? error.message : String(error)}; the marker stays for the next SessionStart of this host.\n`);
+      }
+    }
+    // A session that a takeover replaced and that /clear gave a new id keeps its place: the new id joins the former leaders too.
+    const formerLed = await teamsFormerlyLedBy(root, predecessorSessionId);
+    for (const teamName of formerLed.unreadable) {
+      complete = false;
+      process.stderr.write(`[omc] team ${teamName}: config is unreadable, so whether session ${predecessorSessionId} was replaced in it is unknown; the marker stays for the next SessionStart of this host.\n`);
+    }
+    for (const teamName of formerLed.teamNames) {
+      if (isAbandoned()) return moved;
+      try {
+        await addFormerLeaderSession(teamName, root, predecessorSessionId, sessionId);
+      } catch (error) {
+        complete = false;
+        process.stderr.write(`[omc] team ${teamName}: former leader ${predecessorSessionId} could not be joined by session ${sessionId}: ${error instanceof Error ? error.message : String(error)}; the marker stays for the next SessionStart of this host.\n`);
       }
     }
   }

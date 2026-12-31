@@ -785,6 +785,7 @@ function requiredString(args: Record<string, unknown>, field: string): string | 
 function writesAsLeader(operation: TeamApiOperation, args: Record<string, unknown>): boolean {
   if (operation === 'create-task' || operation === 'update-task' || operation === 'write-worker-inbox' || operation === 'recover-worker'
     || operation === 'cleanup' || operation === 'orphan-cleanup' || operation === 'write-shutdown-request' || operation === 'write-task-approval') return true;
+  if (operation === 'mailbox-mark-delivered' || operation === 'mailbox-mark-notified') return String(args.worker || '').trim() === 'leader-fixed';
   return (operation === 'send-message' || operation === 'broadcast') && String(args.from_worker || '').trim() === 'leader-fixed';
 }
 

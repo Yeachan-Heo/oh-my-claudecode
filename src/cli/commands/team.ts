@@ -103,7 +103,7 @@ Wake: omc team wake <team-name> returns each stopped worker to its conversation,
   Exit 0 all workers back, 2 refused, 4 some workers not back or still waking.
 
 Takeover: omc team takeover <team-name> makes this session the team's leader. Its worker panes move into this session's window. When the team is asleep, only the leader is recorded, and the next step is omc team wake.
-  When the team's tmux server is gone or it started on an earlier boot, only the leader is recorded and omc team wake cannot bring the workers back yet.
+  When the team's tmux server is gone, it started on an earlier boot or a helper's earlier cleanup is pending, only the leader is recorded and omc team wake cannot bring the workers back yet.
   Exit 0 taken over, 2 refused, 3 the leader that is alive or unknown must be confirmed with --confirm <first 8 characters of its session id>, 4 some panes could not go back.
   A session that was replaced cannot sleep, wake or shut down the team any more; wake --report still reads the report.
 
@@ -127,7 +127,7 @@ Runtime safety:
   OMC_RUNTIME_V2=0|false|no|off is rejected before any native effects.
   This command reports only the tmux runtime-v2 outcome. An implicit team
   finishing does not make it succeed, and it does not finish an implicit team.
-  --force skips the task-status gate and graceful waits; it does not bypass ownership or cleanup verification.
+  --force skips the task-status gate, the graceful waits, and the ownership checks of a worker with no recorded pane or with a pane whose ownership cannot be confirmed; the other cleanup verification still applies. After a successful shutdown the team's state is removed, tasks and messages included, unless the result is preserved.
   Unverified worker/provider cleanup preserves worktrees and team state. Errors report the outcome and reason/detail; preserved outcomes name affected workers.
   Some failures also write details to stderr.
   Retained paths need later operator or janitor cleanup.
@@ -1536,7 +1536,8 @@ function takeoverRefusalLines(team: string, result: TakeoverTeamResult): string[
 function shutdownGateNote(team: string): string[] {
   return [
     'Tasks that are pending, blocked, in progress or failed make that shutdown refuse with shutdown_gate_blocked.',
-    `Run omc team shutdown ${team} --force only after the user agrees: it skips the task-status gate and the graceful waits, so the workers are stopped without finishing their tasks, and those tasks stay as they are. Ownership and cleanup checks still apply.`,
+    `Save the task list before --force: omc team api list-tasks --input '{"team_name":"${team}"}' --json`,
+    `Run omc team shutdown ${team} --force only after the user agrees. It skips the task-status gate, the graceful waits, and the ownership checks of a worker with no recorded pane or with a pane whose ownership cannot be confirmed; those workers are not checked. After a successful shutdown the team's state is removed, tasks and messages included, unless the result is preserved.`,
   ];
 }
 
@@ -1549,6 +1550,8 @@ function takeoverNextStepText(team: string, next: TakeoverTeamResult['next_step'
       return `omc team shutdown ${team}`;
     case 'takeover_from_team_server':
       return `run omc team takeover ${team} from a session on the team's tmux server`;
+    case 'check_tmux_server':
+      return `check the team's tmux server first (its state cannot be read), then run omc team wake ${team}`;
     default:
       return null;
   }
@@ -1584,7 +1587,9 @@ async function handleTeamTakeover(args: string[], cwd: string): Promise<void> {
         created_at: message.created_at,
         body: message.body,
       })),
+      next_step: result.next_step,
       next: takeoverNextStepText(parsed.team, result.next_step),
+      next_notes: result.next_step === 'shutdown' ? shutdownGateNote(parsed.team) : [],
     })));
   } else if (result.outcome === 'taken_over') {
     printSafe(`Team "${parsed.team}" is led by this session now.`);
@@ -1601,7 +1606,7 @@ async function handleTeamTakeover(args: string[], cwd: string): Promise<void> {
     if (next !== null) printSafe(`Next: ${next}`);
     if (result.next_step === 'shutdown') for (const line of shutdownGateNote(parsed.team)) printSafe(line);
     const kept = result.former_window_kept;
-    if (kept) printSafe(`Former leader window kept: ${kept.window} (${kept.reason})`);
+    if (kept) printSafe(`Former leader window kept: ${kept}. Close it by hand if nothing else runs in it.`);
   } else if (result.outcome === 'confirm_required') {
     const state = result.previous_leader?.state === 'alive' ? 'alive' : 'unknown';
     const session = result.previous_leader?.session_id?.slice(0, 8) ?? 'unknown';

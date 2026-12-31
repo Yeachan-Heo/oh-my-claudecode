@@ -8,12 +8,14 @@ import { absPath, TeamPaths } from '../state-paths.js';
 import { executeTeamApiOperation } from '../api-interop.js';
 import { isFormerLeaderSession, takeoverTeam } from '../team-takeover.js';
 import { killTeamSession } from '../tmux-session.js';
-import type { TeamConfig, TeamLeaderProcess, TeamSleepState, TmuxServerIdentity, WorkerInfo } from '../types.js';
+import type { TeamConfig, TeamLeaderProcess, TeamSleepState, TmuxServerIdentity, WorkerInfo, WorkerParked } from '../types.js';
 
 // The tmux server is a stub: panes live in a map from pane id to `session:window`, and `join-pane` moves a pane between windows.
 const state = vi.hoisted(() => ({
   /** Pane id -> `session:window` it is in. */
   panes: new Map<string, string>(),
+  /** Every tmux command line the takeover ran. */
+  commands: [] as string[],
   /** Every join-pane call, as the command line it ran. */
   joins: [] as string[],
   /** Panes whose join-pane fails. */
@@ -28,8 +30,6 @@ const state = vi.hoisted(() => ({
   serverObservation: 'matching' as 'matching' | 'dead' | 'unknown',
   /** The tmux server the caller is on, or null when it cannot be read. */
   currentServer: null as TmuxServerIdentity | null,
-  /** Whether a job runs in a pane's shell, per pane id: true runs one, null cannot be read; a pane not listed is idle. */
-  paneRunning: new Map<string, boolean | null>(),
   /** Mailbox of `leader-fixed`. */
   mailbox: [] as Array<{ message_id: string; from_worker: string; to_worker: string; body: string; created_at: string; delivered_at?: string }>,
 }));
@@ -38,18 +38,17 @@ vi.mock('../../cli/tmux-utils.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../cli/tmux-utils.js')>()),
   tmuxExecAsync: vi.fn(async (args: string[]) => {
     const [command] = args;
+    state.commands.push(args.join(' '));
     if (command === 'display-message') {
       // As tmux does for a pane it does not know: empty fields, exit 0.
       const pane = args[3] as string;
       const window = state.panes.get(pane);
       return { stdout: window === undefined ? '\t:\n' : `${pane}\t${window}\n`, stderr: '' };
     }
-    if (command === 'list-panes') {
-      const target = (args[args.indexOf('-t') + 1] as string).replace(/^=/, '');
-      const sessionScope = args.includes('-s');
-      const panes = [...state.panes].filter(([, window]) =>
-        sessionScope ? window.startsWith(`${target.replace(/:$/, '')}:`) : window === target);
-      return { stdout: panes.map(([pane]) => `${pane}\n`).join(''), stderr: '' };
+    if (command === 'list-windows') {
+      // A window exists while a pane is in it: tmux closes a window with its last pane.
+      const windows = new Set(state.panes.values());
+      return { stdout: [...windows].map((window) => `${window}\n`).join(''), stderr: '' };
     }
     if (command === 'join-pane') {
       const source = args[args.indexOf('-s') + 1] as string;
@@ -73,11 +72,6 @@ vi.mock('../tmux-session.js', async (importOriginal) => ({
   // The team's leader pane is alive while tmux still has it.
   workerPaneBelongsToOwnedProviderTarget: vi.fn(async (input: { paneId: string }) => state.panes.has(input.paneId)),
   killTeamSession: vi.fn(async () => true),
-}));
-
-vi.mock('../../features/rate-limit-wait/tmux-detector.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../features/rate-limit-wait/tmux-detector.js')>()),
-  providerRunningInPane: vi.fn((paneId: string): boolean | null => state.paneRunning.get(paneId) ?? false),
 }));
 
 vi.mock('../team-owner-epoch.js', async (importOriginal) => ({
@@ -196,7 +190,7 @@ beforeEach(() => {
   state.serverObservation = 'matching';
   state.currentServer = SERVER;
   state.mailbox = [];
-  state.paneRunning = new Map();
+  state.commands = [];
 });
 
 afterEach(() => {
@@ -208,6 +202,7 @@ afterEach(() => {
   else process.env.OMC_STATE_DIR = previousStateDir;
   if (previousSession === undefined) delete process.env.CLAUDE_SESSION_ID;
   else process.env.CLAUDE_SESSION_ID = previousSession;
+  vi.unstubAllEnvs();
   rmSync(cwd, { recursive: true, force: true });
 });
 
@@ -441,7 +436,7 @@ describe('takeoverTeam', () => {
     expect(readConfigFile()).toMatchObject({ leader_session_id: NEW_SESSION, state_revision: 2 });
   });
 
-  it('takes over an asleep team from a caller on the team server and closes the old window once its placeholder is idle', async () => {
+  it('takes over an asleep team from a caller on the team server, names the old window it leaves open and closes nothing', async () => {
     state.panes = new Map([['%1', 'team:0'], ['%9', 'leader:0']]);
     writeConfig(baseConfig({
       sleep: sleepingState(),
@@ -451,74 +446,73 @@ describe('takeoverTeam', () => {
 
     const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
 
-    expect(result).toMatchObject({ outcome: 'taken_over', next_step: 'wake', moved_panes: [] });
+    expect(result).toMatchObject({ outcome: 'taken_over', next_step: 'wake', moved_panes: [], former_window_kept: 'team:0' });
     expect(readConfigFile()).toMatchObject({ leader_pane_id: '%9', tmux_session: 'leader:0', sleep: expect.objectContaining({ phase: 'asleep' }) });
-    expect(killTeamSession).toHaveBeenCalledWith(
-      'team:0',
-      [],
-      '%1',
-      expect.objectContaining({ sessionMode: 'dedicated-window', tmuxServerIdentity: SERVER }),
-    );
-  });
-
-  it('keeps the team own window when the old leader placeholder runs a job, and names the pane busy', async () => {
-    state.paneRunning.set('%1', true);
-    writeConfig(baseConfig({ tmux_window_owned: true }));
-
-    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
-
-    expect(result).toMatchObject({ outcome: 'taken_over', former_window_kept: { window: 'team:0', reason: 'pane_busy' } });
     expect(killTeamSession).not.toHaveBeenCalled();
+    expect(state.commands.filter((command) => command.startsWith('kill-'))).toEqual([]);
   });
 
-  it('keeps the team own window when the old leader placeholder cannot be read, and names it unreadable', async () => {
-    state.paneRunning.set('%1', null);
+  it('never closes the team own window, even when only the old leader placeholder is left in it, and names it', async () => {
     writeConfig(baseConfig({ tmux_window_owned: true }));
 
     const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
 
-    expect(result).toMatchObject({ outcome: 'taken_over', former_window_kept: { window: 'team:0', reason: 'unreadable' } });
+    expect(result).toMatchObject({ outcome: 'taken_over', moved_panes: ['%2', '%3'], former_window_kept: 'team:0' });
+    expect(state.panes.get('%1')).toBe('team:0');
     expect(killTeamSession).not.toHaveBeenCalled();
+    expect(state.commands.filter((command) => command.startsWith('kill-'))).toEqual([]);
   });
 
-  it('names close_failed when the idle team window could not be closed', async () => {
-    vi.mocked(killTeamSession).mockResolvedValueOnce(false);
-    writeConfig(baseConfig({ tmux_window_owned: true }));
-
-    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
-
-    expect(result).toMatchObject({ outcome: 'taken_over', former_window_kept: { window: 'team:0', reason: 'close_failed' } });
-  });
-
-  it('closes the team own window once only the old leader placeholder is left in it', async () => {
+  it('does not name the old leader window once it is gone', async () => {
+    state.panes.delete('%1');
     writeConfig(baseConfig({ tmux_window_owned: true }));
 
     const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
 
     expect(result).toMatchObject({ outcome: 'taken_over', moved_panes: ['%2', '%3'] });
-    expect(killTeamSession).toHaveBeenCalledWith(
-      'team:0',
-      [],
-      '%1',
-      expect.objectContaining({ sessionMode: 'dedicated-window', tmuxServerIdentity: SERVER }),
-    );
+    expect(result).not.toHaveProperty('former_window_kept');
+    expect(state.commands.filter((command) => command.startsWith('kill-'))).toEqual([]);
   });
 
-  it('keeps the team own window when another pane is still in it', async () => {
+  it('names the team own window when another pane is still in it', async () => {
     state.panes.set('%7', 'team:0');
     writeConfig(baseConfig({ tmux_window_owned: true }));
 
-    await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
+    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
 
+    expect(result).toMatchObject({ outcome: 'taken_over', former_window_kept: 'team:0' });
     expect(killTeamSession).not.toHaveBeenCalled();
   });
 
-  it('keeps the window of a split-pane team, which the user owns', async () => {
+  it('does not name the window of a split-pane team, which the user owns', async () => {
     writeConfig(baseConfig());
 
-    await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
+    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
 
+    expect(result).not.toHaveProperty('former_window_kept');
     expect(killTeamSession).not.toHaveBeenCalled();
+    expect(state.commands.filter((command) => command.startsWith('kill-'))).toEqual([]);
+  });
+
+  it('names shutdown, not wake, when a helper of an asleep team has a cleanup pending', async () => {
+    const pending: WorkerParked = { pane_id: '%5', reason: 'sleep', interrupted: false, parked_at: TS, conversation: null, cleanup_pending: true };
+    writeConfig(baseConfig({
+      sleep: sleepingState(),
+      workers: [{ ...worker('worker-1', undefined), parked: pending }, worker('worker-2', undefined)],
+    }));
+
+    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: null });
+
+    expect(result).toMatchObject({ outcome: 'taken_over', next_step: 'shutdown', moved_panes: [] });
+  });
+
+  it('names the tmux server check, not wake, when the team server state cannot be read', async () => {
+    state.serverObservation = 'unknown';
+    writeConfig(baseConfig({ sleep: sleepingState(), workers: [worker('worker-1', undefined), worker('worker-2', undefined)] }));
+
+    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: null });
+
+    expect(result).toMatchObject({ outcome: 'taken_over', next_step: 'check_tmux_server', moved_panes: [] });
   });
 
   it('lets the replaced session be refused by the team API and still reads the task list', async () => {
@@ -534,5 +528,32 @@ describe('takeoverTeam', () => {
     expect(await isFormerLeaderSession(TEAM, cwd, NEW_SESSION)).toBe(false);
     expect(write).toMatchObject({ ok: false, error: { code: 'leader_moved' } });
     expect(read.ok).toBe(true);
+  });
+});
+
+describe('isFormerLeaderSession', () => {
+  it('refuses a replaced session that the raw config.json lists when the strict read fails on a corrupt manifest', async () => {
+    vi.stubEnv('OMC_TEAM_STRICT_MANIFEST_READ', '1');
+    writeConfig(baseConfig({ leader_session_id: NEW_SESSION, former_leaders: [{ session_id: OLD_SESSION, replaced_at: TS }] }));
+    writeFileSync(absPath(cwd, TeamPaths.manifest(TEAM)), '{not json');
+
+    expect(await isFormerLeaderSession(TEAM, cwd, OLD_SESSION)).toBe(true);
+    expect(await isFormerLeaderSession(TEAM, cwd, NEW_SESSION)).toBe(false);
+  });
+
+  it('does not refuse a session that an older config without former leaders does not list, with or without a strict read', async () => {
+    writeConfig(baseConfig({ leader_session_id: NEW_SESSION }));
+    expect(await isFormerLeaderSession(TEAM, cwd, OLD_SESSION)).toBe(false);
+
+    vi.stubEnv('OMC_TEAM_STRICT_MANIFEST_READ', '1');
+    writeFileSync(absPath(cwd, TeamPaths.manifest(TEAM)), '{not json');
+    expect(await isFormerLeaderSession(TEAM, cwd, OLD_SESSION)).toBe(false);
+  });
+
+  it('does not refuse when config.json cannot be read at all', async () => {
+    writeConfig(baseConfig({ leader_session_id: NEW_SESSION, former_leaders: [{ session_id: OLD_SESSION, replaced_at: TS }] }));
+    writeFileSync(configPath(), '{not json');
+
+    expect(await isFormerLeaderSession(TEAM, cwd, OLD_SESSION)).toBe(false);
   });
 });

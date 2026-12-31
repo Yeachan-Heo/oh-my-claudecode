@@ -1,5 +1,5 @@
+import { readFile } from 'node:fs/promises';
 import { tmuxExecAsync } from '../cli/tmux-utils.js';
-import { providerRunningInPane } from '../features/rate-limit-wait/tmux-detector.js';
 import { isTeamFromEarlierBoot } from './host-boot.js';
 import { migrateTeamConfigRevision, readRevisionedTeamConfig, readTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
 import { scaleUpFenceBlocks } from './scaling.js';
@@ -7,9 +7,9 @@ import { currentLeaderProcess, observeTeamLeader } from './team-leader.js';
 import { isProcessIdentityDead } from './team-owner-epoch.js';
 import { withTeamInstanceLifecycleLock } from './team-instance.js';
 import { teamListMailbox } from './team-ops.js';
+import { absPath, TeamPaths } from './state-paths.js';
 import {
   captureTmuxServerIdentity,
-  killTeamSession,
   observeTmuxServerIdentity,
   providerForTeamTarget,
   workerPaneBelongsToOwnedProviderTarget,
@@ -38,7 +38,7 @@ export interface TakeoverTeamOptions {
 export type PreviousLeaderState = 'none' | 'same' | 'dead' | 'alive' | 'unknown';
 
 /** The step the user takes after a takeover that only recorded the leader. */
-export type TakeoverNextStep = 'wake' | 'shutdown' | 'takeover_from_team_server';
+export type TakeoverNextStep = 'wake' | 'shutdown' | 'takeover_from_team_server' | 'check_tmux_server';
 
 export interface TakeoverTeamResult {
   outcome: 'taken_over' | 'confirm_required' | 'panes_moved_partially' | 'refused';
@@ -56,20 +56,17 @@ export interface TakeoverTeamResult {
   /** Undelivered `leader-fixed` messages, the newest 20 in time order. They are not marked read. */
   messages: TeamMailboxMessage[];
   /**
-   * What to do next after a takeover that recorded the leader without moving panes: `wake` when the team can wake,
-   * `shutdown` when its tmux server is gone or it started on an earlier boot, `takeover_from_team_server` when it sleeps and
-   * its old leader pane is gone. Null when nothing is needed next.
+   * What to do next after a takeover that recorded the leader without moving panes: `wake` when the team can wake, `shutdown` when its
+   * tmux server is gone, it started on an earlier boot or a helper's earlier cleanup is pending, `check_tmux_server` when the state of
+   * its tmux server cannot be read, `takeover_from_team_server` when it sleeps and its old leader pane is gone. Null when nothing is
+   * needed next.
    */
   next_step: TakeoverNextStep | null;
-  /**
-   * Set when a takeover left the old leader's own window open: `pane_busy` when something else runs there or sits beside the placeholder,
-   * `unreadable` when that cannot be told, `close_failed` when the window could not be closed.
-   */
-  former_window_kept?: { window: string; reason: 'pane_busy' | 'unreadable' | 'close_failed' };
+  /** The window the team made for the old leader, when it is still open after the takeover. Never closed by the takeover. */
+  former_window_kept?: string;
 }
 
 type PreviousLeader = NonNullable<TakeoverTeamResult['previous_leader']>;
-type FormerWindowKept = NonNullable<TakeoverTeamResult['former_window_kept']>;
 
 function refused(reason: string, extra: Partial<TakeoverTeamResult> = {}): TakeoverTeamResult {
   return { outcome: 'refused', reason, moved_panes: [], messages: [], next_step: null, ...extra };
@@ -182,35 +179,22 @@ async function partialMove(config: TeamConfig, callerWindow: string, previous: P
 }
 
 /**
- * Closes the window or session the team made for its old leader, once a takeover has moved the leader away and the only pane left in
- * it is that leader's placeholder. A window or session that still holds anything else, or that the user owns, is left alone. The
- * placeholder is closed only while its shell is idle with no job in it: otherwise the window stays and the result says why. Null when
- * nothing was kept.
+ * The window the team made for its old leader, when a takeover has moved the leader to another window and that window is still open.
+ * Only a window or detached session the team made counts: a split-pane team's window belongs to the user. A window that no longer exists
+ * is not named. A window list that cannot be read counts as open. Nothing is closed here; the user closes the named window by hand.
  */
-async function closeFormerPlaceholder(config: TeamConfig, callerPane: string): Promise<FormerWindowKept | null> {
+async function formerWindowOpen(config: TeamConfig, leaderWindow: string): Promise<string | null> {
   const target = config.tmux_session;
-  const placeholder = config.leader_pane_id;
-  const identity = config.tmux_server_identity;
-  if (!target || !placeholder || !identity || callerPane === placeholder) return null;
-  const ownsWindow = config.tmux_window_owned === true;
-  // A split-pane team lives in a window the user owns; only a window or session the team made is closed.
-  if (!ownsWindow && target.includes(':')) return null;
-  const kept = (reason: FormerWindowKept['reason']): FormerWindowKept => ({ window: target, reason });
-  const sessionMode = ownsWindow && target.includes(':') ? 'dedicated-window' : 'detached-session';
-  const listed = await tmuxExecAsync(sessionMode === 'detached-session'
-    ? ['list-panes', '-s', '-t', `=${target}:`, '-F', '#{pane_id}']
-    : ['list-panes', '-t', `=${target}`, '-F', '#{pane_id}'])
+  if (!target || target === leaderWindow) return null;
+  if (config.tmux_window_owned !== true && target.includes(':')) return null;
+  const windows = await tmuxExecAsync(['list-windows', '-a', '-F', '#{session_name}:#{window_index}'])
     .then(({ stdout }) => stdout.split('\n').map((line) => line.trim()).filter(Boolean))
     .catch(() => null);
-  if (listed === null) return kept('unreadable');
-  if (listed.length === 0) return null;
-  if (listed.length !== 1 || listed[0] !== placeholder) return kept('pane_busy');
-  // The shell's foreground and children are read with a bounded process query: a job there is the user's, so the window stays.
-  const running = providerRunningInPane(placeholder, identity.socket_path);
-  if (running === null) return kept('unreadable');
-  if (running) return kept('pane_busy');
-  const closed = await killTeamSession(target, [], placeholder, { sessionMode, tmuxServerIdentity: identity }).catch(() => false);
-  return closed ? null : kept('close_failed');
+  if (windows === null) return target;
+  const open = target.includes(':')
+    ? windows.includes(target)
+    : windows.some((window) => window.startsWith(`${target}:`));
+  return open ? target : null;
 }
 
 /**
@@ -223,6 +207,9 @@ async function nextStepAfter(
   fromTeamServer: boolean,
 ): Promise<TakeoverNextStep> {
   if (serverState === 'dead' || isTeamFromEarlierBoot(config)) return 'shutdown';
+  if (config.workers.some((worker) => worker.parked?.cleanup_pending)) return 'shutdown';
+  // wake refuses an unobservable server only when a server identity is recorded.
+  if (serverState === 'unknown' && config.tmux_server_identity) return 'check_tmux_server';
   if (fromTeamServer || serverState === 'unknown') return 'wake';
   const identity = config.tmux_server_identity;
   const leaderAlive = identity !== undefined && config.leader_pane_id !== null && (await workerPaneBelongsToOwnedProviderTarget({
@@ -362,8 +349,8 @@ async function takeOverLocked(
     return refused('state_write_failed', { previous_leader: previous });
   }
 
-  // The old leader's window or session is no longer the team's: close it when only its idle placeholder is left.
-  const formerWindowKept = leaderWindow !== null ? await closeFormerPlaceholder(config, leaderWindow.pane) : null;
+  // The old leader's window is never closed: the result names it while it stays open.
+  const formerWindow = leaderWindow !== null ? await formerWindowOpen(config, leaderWindow.window) : null;
 
   return {
     outcome: 'taken_over',
@@ -371,17 +358,37 @@ async function takeOverLocked(
     moved_panes: movedPanes,
     messages: await undeliveredLeaderMessages(config.name, cwd),
     next_step: recordOnly ? await nextStepAfter(config, serverState, leaderWindow !== null) : null,
-    ...(formerWindowKept ? { former_window_kept: formerWindowKept } : {}),
+    ...(formerWindow ? { former_window_kept: formerWindow } : {}),
   };
+}
+
+type LeaderRecord = { leader_session_id?: unknown; former_leaders?: unknown };
+
+/**
+ * The leader record a session gate judges by: the strict read, tried twice; when both fail, config.json as written, without validation.
+ * Null when the team has no config, or when config.json cannot be read or parsed at all.
+ */
+async function leaderRecord(teamName: string, cwd: string): Promise<LeaderRecord | null> {
+  let strict = await readTeamConfig(teamName, cwd).catch(() => undefined);
+  if (strict === undefined) strict = await readTeamConfig(teamName, cwd).catch(() => undefined);
+  if (strict !== undefined) return strict;
+  try {
+    const parsed: unknown = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(teamName)), 'utf8'));
+    return typeof parsed === 'object' && parsed !== null ? parsed as LeaderRecord : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Whether a session that a takeover replaced is the one asking. Such a session may not change the team any more. */
 export async function isFormerLeaderSession(teamName: string, cwd: string, sessionId: string | undefined): Promise<boolean> {
   if (!sessionId) return false;
-  // An unreadable config is not evidence of a former leader: the caller's own read reports the state, so the gate lets it through.
-  const config = await readTeamConfig(teamName, cwd).catch(() => null);
-  if (!config || config.leader_session_id === sessionId) return false;
-  return (config.former_leaders ?? []).some((entry) => entry.session_id === sessionId);
+  // No record can be read at all: nothing shows a former leader, so the gate does not refuse the session.
+  const record = await leaderRecord(teamName, cwd);
+  if (record === null || record.leader_session_id === sessionId) return false;
+  return Array.isArray(record.former_leaders)
+    && record.former_leaders.some((entry: unknown) => typeof entry === 'object' && entry !== null
+      && (entry as { session_id?: unknown }).session_id === sessionId);
 }
 
 export function leaderMovedMessage(teamName: string): string {

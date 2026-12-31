@@ -896,16 +896,17 @@ export async function saveTeamConfigAtRevision(
   }, options.lockBound);
 }
 
+const REBIND_LEADER_ATTEMPTS = 3;
+
 /**
  * Moves a team's leader_session_id from the session that ended with /clear or /resume to its successor.
  * The write goes through saveTeamConfigAtRevision: the team config lock and the revision CAS both apply.
- * Returns false when the team already has another leader (nothing to move). Throws when the leader cannot be moved:
+ * Returns false when the team already has another leader (nothing to move), or when its recorded process may still run and is not
+ * `leaderProcess`, the process of this hook: a live leader of another pid is not taken over. Throws when the leader cannot be moved:
  * the config is missing or not revisioned, or every attempt lost a revision race.
  * The config lock is bounded by PROCESS_START_PROBE_TIMEOUT_MS for its wait and its process-start reads, so the SessionStart
  * hook finishes in its budget; a lock that cannot be checked in time throws and the caller keeps its marker.
  */
-const REBIND_LEADER_ATTEMPTS = 3;
-
 export async function rebindTeamLeaderSession(
   teamName: string,
   cwd: string,
@@ -913,7 +914,15 @@ export async function rebindTeamLeaderSession(
   toSessionId: string,
   leaderProcess?: TeamLeaderProcess,
 ): Promise<boolean> {
-  return writeTeamLeaderRecord(teamName, cwd, fromSessionId, toSessionId, leaderProcess, { leaderSessionRebind: { from: fromSessionId } });
+  return writeTeamLeaderRecord(
+    teamName,
+    cwd,
+    fromSessionId,
+    toSessionId,
+    leaderProcess,
+    { leaderSessionRebind: { from: fromSessionId } },
+    (config) => !leaderHeldByOtherProcess(config, leaderProcess),
+  );
 }
 
 /**
@@ -923,17 +932,52 @@ export async function rebindTeamLeaderSession(
  * leader or its recorded process may still run. Same lock, revision CAS and retries as rebindTeamLeaderSession.
  */
 export async function refreshTeamLeaderProcess(teamName: string, cwd: string, sessionId: string, leaderProcess?: TeamLeaderProcess): Promise<boolean> {
-  return writeTeamLeaderRecord(teamName, cwd, sessionId, sessionId, leaderProcess, {}, (config) => !leaderRecordMayStillRun(config));
+  return writeTeamLeaderRecord(teamName, cwd, sessionId, sessionId, leaderProcess, {}, (config) => !leaderRecordMayStillRun(config, leaderProcess));
 }
 
 /**
  * Whether the leader process a config records may still run: it is alive, or its state is unreadable while its strict identity is well
- * formed (a probe that failed says nothing about the process). A dead, foreign or absent record may not.
+ * formed (a probe that failed says nothing about the process). A dead, foreign or absent record may not. `host` is this hook's process
+ * when it is known.
  */
-function leaderRecordMayStillRun(config: TeamConfig): boolean {
-  const leader = describeTeamLeader(config, PROCESS_START_PROBE_TIMEOUT_MS);
+function leaderRecordMayStillRun(config: TeamConfig, host?: TeamLeaderProcess): boolean {
+  const leader = describeTeamLeader(config, PROCESS_START_PROBE_TIMEOUT_MS, host);
   if (leader.reason === 'same_process') return true;
   return leader.reason === 'unreadable' && isValidStrictProcessStartIdentity(config.leader_process?.start_identity);
+}
+
+/**
+ * Whether the record of `config` names a process that may still run and is not `host`, the process of this hook. Without a readable
+ * host there is nothing to compare, so the record does not block the write.
+ */
+function leaderHeldByOtherProcess(config: TeamConfig, host: TeamLeaderProcess | undefined): boolean {
+  if (host === undefined) return false;
+  return config.leader_process?.pid !== host.pid && leaderRecordMayStillRun(config, host);
+}
+
+/**
+ * Saves the config that `propose` builds from the current revisioned config, at the next revision; `propose` returns null when nothing is
+ * to be written, and the result is then false. Each attempt reads the config again: another writer may have moved the revision between
+ * the read and the write. The config lock, the revision CAS and the retries are the same for every leader write.
+ */
+async function saveRevisedTeamConfig(
+  teamName: string,
+  cwd: string,
+  authorization: Pick<SaveTeamConfigAtRevisionOptions, 'leaderSessionRebind'>,
+  propose: (config: TeamConfig) => TeamConfig | null,
+): Promise<boolean> {
+  for (let attempt = 1; attempt <= REBIND_LEADER_ATTEMPTS; attempt++) {
+    const current = await readRevisionedTeamConfig(teamName, cwd);
+    if (!current) throw new Error('team config is missing or not revisioned; nothing was written');
+    const proposed = propose(current.config);
+    if (!proposed) return false;
+    proposed.state_revision = current.stateRevision + 1;
+    if (await saveTeamConfigAtRevision(proposed, current.stateRevision, cwd, undefined, {
+      ...authorization,
+      lockBound: { waitMs: PROCESS_START_PROBE_TIMEOUT_MS, probeTimeoutMs: PROCESS_START_PROBE_TIMEOUT_MS },
+    })) return true;
+  }
+  throw new Error(`lost ${REBIND_LEADER_ATTEMPTS} revision races; nothing was written`);
 }
 
 async function writeTeamLeaderRecord(
@@ -945,23 +989,39 @@ async function writeTeamLeaderRecord(
   authorization: Pick<SaveTeamConfigAtRevisionOptions, 'leaderSessionRebind'>,
   mayWrite: (config: TeamConfig) => boolean = () => true,
 ): Promise<boolean> {
-  for (let attempt = 1; attempt <= REBIND_LEADER_ATTEMPTS; attempt++) {
-    // Each attempt reads the config again: another writer may have moved the revision between the read and the write.
-    const current = await readRevisionedTeamConfig(teamName, cwd);
-    if (!current) throw new Error('team config is missing or not revisioned; the leader record was not written');
-    if (current.config.leader_session_id !== fromSessionId) return false;
-    if (!mayWrite(current.config)) return false;
-    const proposed: TeamConfig = { ...current.config, leader_session_id: toSessionId, state_revision: current.stateRevision + 1 };
+  return saveRevisedTeamConfig(teamName, cwd, authorization, (config) => {
+    if (config.leader_session_id !== fromSessionId) return null;
+    if (!mayWrite(config)) return null;
+    const proposed: TeamConfig = { ...config, leader_session_id: toSessionId };
     // The process of the leader moves with the session, in this same revision. Without a readable process the old record goes only
     // when its process is gone: a failed probe never erases a record whose process may still run.
     if (leaderProcess) proposed.leader_process = leaderProcess;
-    else if (!leaderRecordMayStillRun(current.config)) delete proposed.leader_process;
-    if (await saveTeamConfigAtRevision(proposed, current.stateRevision, cwd, undefined, {
-      ...authorization,
-      lockBound: { waitMs: PROCESS_START_PROBE_TIMEOUT_MS, probeTimeoutMs: PROCESS_START_PROBE_TIMEOUT_MS },
-    })) return true;
-  }
-  throw new Error(`lost ${REBIND_LEADER_ATTEMPTS} revision races; the leader record was not written`);
+    else if (!leaderRecordMayStillRun(config)) delete proposed.leader_process;
+    return proposed;
+  });
+}
+
+/**
+ * Adds `successorSessionId` to the former leaders of a team that already lists `replacedSessionId`: a session that /clear gave a new id
+ * then stays cut off from the team's writes. Returns false when the team does not list `replacedSessionId` or already lists the successor.
+ * Same config lock, revision CAS and retries as the leader record.
+ */
+export async function addFormerLeaderSession(
+  teamName: string,
+  cwd: string,
+  replacedSessionId: string,
+  successorSessionId: string,
+): Promise<boolean> {
+  return saveRevisedTeamConfig(teamName, cwd, {}, (config) => {
+    const former = config.former_leaders ?? [];
+    if (!former.some((entry) => entry.session_id === replacedSessionId)) return null;
+    if (former.some((entry) => entry.session_id === successorSessionId)) return null;
+    const replacedAt = new Date().toISOString();
+    return {
+      ...config,
+      former_leaders: [...former, { session_id: successorSessionId, replaced_at: replacedAt }].slice(-FORMER_LEADERS_LIMIT),
+    };
+  });
 }
 
 /**

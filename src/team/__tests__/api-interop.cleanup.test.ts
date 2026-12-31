@@ -459,6 +459,8 @@ describe('team api leader writes after a takeover', () => {
     ['orphan-cleanup', { team_name: TEAM, acknowledge_lost_worktree_recovery: true }],
     ['write-shutdown-request', { team_name: TEAM, worker: 'worker-1', requested_by: 'leader' }],
     ['write-task-approval', { team_name: TEAM, task_id: '1', status: 'approved', reviewer: 'leader', decision_reason: 'checked' }],
+    ['mailbox-mark-delivered', { team_name: TEAM, worker: 'leader-fixed', message_id: 'msg-1' }],
+    ['mailbox-mark-notified', { team_name: TEAM, worker: 'leader-fixed', message_id: 'msg-1' }],
   ];
   let cwd = '';
   let restoreFixtureEnv: (() => void) | undefined;
@@ -537,5 +539,13 @@ describe('team api leader writes after a takeover', () => {
   it('does not refuse a session that never led the team', async () => {
     await expect(callAs(OTHER_SESSION, 'write-shutdown-request', { team_name: TEAM, worker: 'worker-1', requested_by: 'leader' }))
       .resolves.toEqual({ ok: true, operation: 'write-shutdown-request', data: { worker: 'worker-1' } });
+  });
+
+  it.each([
+    ['mailbox-mark-delivered', 'updated'],
+    ['mailbox-mark-notified', 'notified'],
+  ] as const)('does not refuse the replaced session when it runs %s for a regular worker', async (operation, flag) => {
+    await expect(callAs(OLD_SESSION, operation, { team_name: TEAM, worker: 'worker-1', message_id: 'msg-1' }))
+      .resolves.toEqual({ ok: true, operation, data: { worker: 'worker-1', message_id: 'msg-1', [flag]: false } });
   });
 });
