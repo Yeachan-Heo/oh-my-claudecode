@@ -17,9 +17,9 @@ export interface InstructionRule {
   text: string;
 }
 
-// The GitHub and Slack rules of redactTokens stop inside some tokens: the part of a token that they leave after their mask. A `_` at its
-// end can be Markdown emphasis and stays.
-const UNMASKED_TAIL = /(gh[pos]_|github_pat_|xox[bpae]-|xapp-)\*{4}(?:[A-Za-z0-9_-]*[A-Za-z0-9-])?(?:\.[A-Za-z0-9_-]{10,})*/g;
+// The GitHub and Slack rules of redactTokens stop inside some tokens: the part of a token that they leave after their mask,
+// also the two further parts of a JWT. A `_` at its end can be Markdown emphasis and stays.
+const UNMASKED_TAIL = /(gh[pos]_|github_pat_|xox[bpae]-|xapp-)\*{4}(?:[A-Za-z0-9_-]*[A-Za-z0-9-])?(?:\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{9,}[A-Za-z0-9-])?/g;
 
 // A NUL is a word boundary for every pattern. The pattern of a `<hex>.<chars>` key does not look after a `=`.
 const maskKeys = (text: string, keyShapes?: boolean): string =>
@@ -44,7 +44,7 @@ function sha1(text: string): string {
 export function maskRuleSecrets(text: string): string {
   if (PRIVATE_KEY_BLOCK.test(text)) return text;
   // The text as it is comes first, so the edges only add to what is masked. The names that OMC_REDACT_KEY_SHAPES=1 looks for are read there too.
-  return maskKeys(maskKeys(text).replace(RULE_EDGES, '$&\0'), false);
+  return maskKeys(maskKeys(text.replaceAll('\0', ' ')).replace(RULE_EDGES, '$&\0'), false);
 }
 
 /**
@@ -52,8 +52,7 @@ export function maskRuleSecrets(text: string): string {
  * until none is left: one pass would join the pieces of a nested one (`<!<!---->--` becomes `<!--`).
  */
 function sanitizeRuleText(text: string): string {
-  // maskRuleSecrets removes NUL: one inside a delimiter would hide it from this check.
-  let stripped = text.replaceAll('\0', '').replace(/<!--|-->/g, '');
+  let stripped = text.replaceAll('\0', ' ').replace(/<!--|-->/g, '');
   while (/<!--|-->/.test(stripped)) stripped = stripped.replace(/<!--|-->/g, '');
   return maskRuleSecrets(stripped.replace(/\s+/g, ' ').trim());
 }

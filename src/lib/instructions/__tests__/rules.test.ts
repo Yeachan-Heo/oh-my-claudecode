@@ -101,7 +101,8 @@ describe('collectRules', () => {
 
   it.each(['', '1'])('keeps the emphasis around a phrase that ends with a key (OMC_REDACT_KEY_SHAPES=%s)', (keyShapes) => {
     vi.stubEnv('OMC_REDACT_KEY_SHAPES', keyShapes);
-    expect(textsOf([`_Never use ghp_${'a'.repeat(36)}_.`, `__Never use ${hexKey}__`])).toEqual(['_Never use ghp_****_.', '__Never use [REDACTED]__']);
+    expect(textsOf([`_Never use ghp_${'a'.repeat(36)}_.`, `__Never use ${hexKey}__`, `__Never use ${jwtToken}__`])).toEqual(['_Never use ghp_****_.', '__Never use [REDACTED]__', '__Never use ghs_****__']);
+    expect(textsOf(['Validate ghp_token.startsWith(prefix)'])).toEqual(['Validate ghp_****.startsWith(prefix)']);
   });
 
   it('masks a key with an underscore at an edge of its parts', () => {
@@ -111,12 +112,12 @@ describe('collectRules', () => {
     expect(textsOf([`Send Bearer eyJ${'a'.repeat(20)}.${'b'.repeat(20)}._${'c'.repeat(20)} here`])).toEqual(['Send Bearer **** here']);
   });
 
-  it('builds no marker from a delimiter that holds a NUL', () => {
-    expect(textsOf(['Note <!\0-- omc:other --\0>'])).toEqual(['Note omc:other']);
+  it('builds no marker from a delimiter that holds a NUL, and still finds a key after one', () => {
+    expect(textsOf(['Note <!\0-- omc:other --\0>', `TOKEN\0ghp_${'a'.repeat(36)}`])).toEqual(['Note <! -- omc:other -- >', 'TOKEN ghp_****']);
   });
 
   it('keeps underscores, dots and equals signs of ordinary text', () => {
-    const texts = ['Call __init__ and _private_name_.', 'Set A_B=0a and a.b.c...', `See ${'_'.repeat(20_000)}a`];
+    const texts = ['Call __init__ and _private_name_.', 'Open https://xapp.example-company.com/ghp_ first', 'Set A_B=0a and a.b.c...', `See ${'_'.repeat(20_000)}a`];
     expect(textsOf(texts)).toEqual(texts);
   });
 
