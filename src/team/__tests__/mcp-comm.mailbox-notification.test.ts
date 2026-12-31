@@ -184,8 +184,12 @@ function serialLock(): MailboxNotificationAttemptDependencies['withRequestLock']
   };
 }
 
-function harness(input = params(), overrides: Partial<MailboxNotificationAttemptDependencies> = {}) {
-  let current = request(input);
+function harness(
+  input = params(),
+  overrides: Partial<MailboxNotificationAttemptDependencies> = {},
+  requestOverrides: Partial<TeamDispatchRequest> = {},
+) {
+  let current = request(input, requestOverrides);
   let mailboxMarked = false;
   const effect = vi.fn(async () => ({
     kind: 'confirmed' as const,
@@ -237,6 +241,78 @@ describe.sequential('direct mailbox notification orchestration', () => {
     expect(lock).toMatch(/^\.omc\/state\/team\/dispatch-team\/dispatch\/\.mailbox-notification-[a-f0-9]{64}\.lock$/);
     expect(lock).not.toContain('foreign');
   });
+  it('persists delivery uncertainty before the pane effect is invoked', async () => {
+    const state = harness();
+    const reasonsAtEffect: Array<string | undefined> = [];
+    state.dependencies.invokeEffect = vi.fn(async () => {
+      reasonsAtEffect.push(state.request.last_reason);
+      return { kind: 'confirmed' as const, transport: 'tmux_send_keys' as const, reason: 'worker_pane_notified' as const };
+    });
+
+    await runMailboxNotificationAttempt(state.input, state.dependencies);
+
+    expect(reasonsAtEffect).toEqual(['notification_delivery_uncertain']);
+  });
+
+  it('does not reinvoke the pane after uncertainty when a fresh module instance has no tombstone', async () => {
+    const state = harness();
+    state.dependencies.invokeEffect = vi.fn(async () => ({
+      kind: 'attempted_unconfirmed' as const,
+      transport: 'tmux_send_keys' as const,
+      reason: 'notification_delivery_uncertain' as const,
+      cause: 'returned_false' as const,
+    }));
+
+    await runMailboxNotificationAttempt(state.input, state.dependencies);
+    vi.resetModules();
+    const fresh = await import('../mcp-comm.js');
+    const second = await fresh.runMailboxNotificationAttempt(state.input, state.dependencies);
+
+    expect(second.reason).toBe('notification_delivery_uncertain');
+    expect(state.dependencies.invokeEffect).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not type when the uncertainty reason cannot be persisted before typing', async () => {
+    const state = harness();
+    state.dependencies.patchPendingReason = vi.fn(async () => ({ kind: 'write_failed' }));
+
+    const outcome = await runMailboxNotificationAttempt(state.input, state.dependencies);
+
+    expect(outcome.reason).toBe('pending_reason_persist_failed');
+    expect(state.dependencies.invokeEffect).not.toHaveBeenCalled();
+  });
+
+  it('keeps the not-submitted reason across a not_attempted retry and retries with submit_only', async () => {
+    const state = harness();
+    state.dependencies.invokeEffect = vi.fn()
+      .mockResolvedValueOnce({ kind: 'not_submitted', transport: 'tmux_send_keys', reason: 'notification_not_submitted' })
+      .mockResolvedValueOnce({ kind: 'not_attempted', reason: 'choice_dialog_open' });
+
+    await runMailboxNotificationAttempt(state.input, state.dependencies);
+    const second = await runMailboxNotificationAttempt(state.input, state.dependencies);
+
+    expect(second.ok).toBe(false);
+    expect(state.request.status).toBe('pending');
+    expect(state.request.last_reason).toBe('notification_not_submitted');
+    expect(state.dependencies.invokeEffect).toHaveBeenLastCalledWith(
+      expect.objectContaining({ paneId: '%9' }),
+      state.input.triggerMessage,
+      { mode: 'submit_only', retry: true },
+    );
+  });
+
+  it('gives a first attempt from a freshly queued request type_and_submit without retry', async () => {
+    const state = harness(params(), {}, { last_reason: 'notification_not_started' });
+
+    await runMailboxNotificationAttempt(state.input, state.dependencies);
+
+    expect(state.dependencies.invokeEffect).toHaveBeenCalledWith(
+      expect.objectContaining({ paneId: '%9' }),
+      state.input.triggerMessage,
+      { mode: 'type_and_submit', retry: false },
+    );
+  });
+
   it('serializes two waiters after mutation then false without a second transport effect', async () => {
     const state = harness();
     let mutations = 0;

@@ -124,8 +124,8 @@ interface MailboxMarkerState {
 }
 
 /**
- * These are deliberately process-local. Without a persisted attempt phase,
- * delivery uncertainty after a restart or in another process remains ambiguous.
+ * Process-local reconciliation state for commit markers. Delivery uncertainty
+ * survives restarts through the persisted `notification_delivery_uncertain` reason.
  */
 const mailboxNotificationTombstones = new Map<string, MailboxTombstone>();
 
@@ -172,7 +172,7 @@ function defaultMailboxNotificationDependencies(): MailboxNotificationAttemptDep
     invokeEffect: (target, message, options) =>
       invokeDirectMailboxEffect(target, message, undefined, options),
     markMailbox: teamMarkMessageNotified,
-    markDispatch: (teamName, requestId, cwd) => markDispatchRequestNotified(teamName, requestId, {}, cwd),
+    markDispatch: (teamName, requestId, cwd) => markDispatchRequestNotified(teamName, requestId, { last_reason: 'pane_notified' }, cwd),
     patchPendingReason: patchPendingDispatchReason,
     withRequestLock: (lockPath, fn) => withProcessIdentityFileLock(lockPath, fn),
   };
@@ -279,11 +279,17 @@ async function persistPendingReason(
   return managedOutcome(false, 'none', 'pending_reason_persist_failed');
 }
 
+/** Reasons that say the text may already be in the pane field; guard reasons must not replace them. */
+function isTextInFieldReason(reason: string | undefined): boolean {
+  return reason === 'notification_not_submitted' || reason === 'notification_delivery_uncertain';
+}
+
 async function suppressFromGuard(
   params: MailboxNotificationAttemptParams,
   deps: MailboxNotificationAttemptDependencies,
   guard: Extract<MailboxNotificationGuardResult, { kind: 'suppress' }>,
 ): Promise<DispatchOutcome> {
+  if (isTextInFieldReason(guard.safePendingRequest?.last_reason)) return managedOutcome(false, 'none', guard.reason);
   return persistPendingReason(params, deps, guard.reason, !!guard.safePendingRequest);
 }
 
@@ -345,13 +351,31 @@ export async function runMailboxNotificationAttempt(
       const final = await deps.readGuard(guardInput, params.cwd);
       if (final.kind === 'suppress') return suppressFromGuard(params, deps, final);
       if (!mailboxNotificationSecurityTupleEquals(current.securityTuple, final.securityTuple)) {
+        if (isTextInFieldReason(final.request.last_reason)) return managedOutcome(false, 'none', 'mailbox_security_tuple_changed');
         return persistPendingReason(params, deps, 'mailbox_security_tuple_changed', true);
       }
+
+      // The stored reason is the only durable record that text may already be in the pane field.
+      const previous = final.request.last_reason;
+      if (previous === 'notification_delivery_uncertain') {
+        return managedOutcome(false, 'tmux_send_keys', 'notification_delivery_uncertain');
+      }
+      const options: DirectMailboxEffectOptions = {
+        mode: previous === 'notification_not_submitted' ? 'submit_only' : 'type_and_submit',
+        retry: previous !== undefined && previous !== 'notification_not_started',
+      };
+      let persisted: { kind: string };
+      try {
+        persisted = await deps.patchPendingReason(params.teamName, params.requestId, 'notification_delivery_uncertain', params.cwd);
+      } catch {
+        persisted = { kind: 'failed' };
+      }
+      if (persisted.kind !== 'patched') return managedOutcome(false, 'none', 'pending_reason_persist_failed');
 
       mailboxNotificationTombstones.set(key, { cause: 'delivery' });
       let effect: DirectMailboxEffectResult;
       try {
-        effect = await deps.invokeEffect(final.target, final.request.trigger_message);
+        effect = await deps.invokeEffect(final.target, final.request.trigger_message, options);
       } catch {
         effect = {
           kind: 'attempted_unconfirmed',
@@ -363,7 +387,9 @@ export async function runMailboxNotificationAttempt(
 
       if (effect.kind === 'not_attempted') {
         mailboxNotificationTombstones.delete(key);
-        return persistPendingReason(params, deps, effect.reason, true);
+        // In submit_only the text from an earlier attempt is still in the field, so that fact stays the stored reason.
+        const reason = options.mode === 'submit_only' ? 'notification_not_submitted' : effect.reason;
+        return persistPendingReason(params, deps, reason, true);
       }
       if (effect.kind === 'not_submitted') {
         // The text may still be in the input field: a later attempt only presses Enter, unless the pane has no record of it.
@@ -561,6 +587,7 @@ export async function queueDirectMailboxMessage(params: QueueDirectMessageParams
         message_id: message.message_id,
         transport_preference: params.transportPreference,
         fallback_allowed: params.fallbackAllowed,
+        last_reason: 'notification_not_started',
       },
       params.cwd,
     );
@@ -692,6 +719,7 @@ export async function queueBroadcastMailboxMessage(params: QueueBroadcastParams)
           message_id: recipient.message.message_id,
           transport_preference: params.transportPreference,
           fallback_allowed: params.fallbackAllowed,
+          last_reason: 'notification_not_started',
         },
         params.cwd,
       );
