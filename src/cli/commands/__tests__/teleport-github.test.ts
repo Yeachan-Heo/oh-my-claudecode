@@ -151,12 +151,9 @@ describe('teleport GitHub PR worktrees', () => {
     ['non-commit', 'absent'],
     ['fetch failure', 'absent'],
     ['missing', 'existing'],
-    ['valid', 'existing'],
-    ['valid', 'checked out'],
   ])('preserves user state on failure (remote: %s, local topic: %s)', async (remote, branch) => {
     if (remote === 'offline') rmSync(upstream, { recursive: true });
     if (remote === 'non-commit') git('-C', upstream, 'update-ref', prRef, 'HEAD^{tree}');
-    if (remote === 'valid') publish(upstream);
     if (remote === 'fetch failure') {
       // Cache the real head first, then make fetch fail while ls-remote still succeeds.
       const target = publish(upstream);
@@ -166,7 +163,6 @@ describe('teleport GitHub PR worktrees', () => {
       expect(git('rev-parse', 'FETCH_HEAD')).toBe(target);
     }
     if (branch === 'existing') git('branch', 'topic');
-    if (branch === 'checked out') git('switch', '-c', 'topic');
     writeFileSync('note', 'local edits');
     const branches = git('show-ref', '--heads');
     const worktrees = git('worktree', 'list', '--porcelain');
@@ -182,6 +178,31 @@ describe('teleport GitHub PR worktrees', () => {
     expect(readFileSync('note', 'utf8')).toBe('local edits');
     expect(existsSync(join(worktreePath, 'pr/repo-42'))).toBe(false);
   });
+
+  it.each(['existing', 'checked out'])(
+    'checks out a cross-repository PR as pr-42-topic when a local topic branch exists (local topic: %s)',
+    async (branch) => {
+      const target = publish(upstream);
+      vi.mocked(GitHubProvider.prototype.viewPR).mockReturnValue({
+        title: 'Review', headBranch: 'topic', head: { repository: 'alice/repo', crossRepository: true, maintainerCanModify: true },
+      });
+      stubGhPushAccess({ 'alice/repo': true });
+      if (branch === 'existing') git('branch', 'topic');
+      if (branch === 'checked out') git('switch', '-c', 'topic');
+      const topic = git('rev-parse', 'refs/heads/topic');
+      const current = git('branch', '--show-current');
+      writeFileSync('note', 'local edits');
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result).toMatchObject({ success: true, branch: 'pr-42-topic' });
+      expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(target);
+      expect(git('rev-parse', 'refs/heads/pr-42-topic')).toBe(target);
+      expect(git('rev-parse', 'refs/heads/topic')).toBe(topic);
+      expect(git('branch', '--show-current')).toBe(current);
+      expect(readFileSync('note', 'utf8')).toBe('local edits');
+    },
+  );
 
   it('rejects a checkout hook moving the new worktree back to main', async () => {
     const target = publish(upstream);
