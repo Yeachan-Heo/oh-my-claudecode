@@ -2,7 +2,7 @@
  * Drains the publish queue into the sinks. Each sink runs its own loop over the entries that name it, oldest first. The entry files are
  * rewritten or removed only after every loop has finished, so two loops never edit one file.
  */
-import { rmSync } from 'node:fs';
+import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { checkOutwardEntry } from './guard.js';
@@ -59,6 +59,11 @@ export interface DrainReport {
 
 const defaultSleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 
+/** Whether the exclude list holds back the entries of a project. A folder that is gone cannot be compared with the list, so it is held back too. */
+function heldBack(project: string, env: NodeJS.ProcessEnv): boolean {
+  return publishExcludedBy(project, env) !== undefined || (Boolean(env.OMC_MEMORY_PUBLISH_EXCLUDE?.trim()) && !existsSync(project));
+}
+
 /**
  * Publishes the queued entries with the given sinks. An entry leaves the queue once no sink still names it. Each attempt passes the entry
  * through checkOutwardEntry first. A refusal about the entry itself skips it with a reason, and the sink does not see it. A refusal about
@@ -75,7 +80,7 @@ export async function drainPublishQueue(project: string, sinks: PublishSink[], o
     const entry = readPublishEntry(dir, name);
     if (entry) {
       // Repositories of one workspace share a queue: an entry of an excluded one stays in it, whichever of them starts the drain.
-      if (publishExcludedBy(entry.project, options.env) === undefined) entries.set(name, entry);
+      if (!heldBack(entry.project, options.env ?? process.env)) entries.set(name, entry);
     } else {
       rmSync(join(dir, name), { force: true });
       log(`[memory-publish] removed an unreadable queue file ${name}`);

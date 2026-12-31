@@ -60,13 +60,13 @@ function excludePath(entry: string, env: NodeJS.ProcessEnv): string {
 
 /**
  * Whether two paths lead to the same folder. The volume and the file number decide: one folder can have two real paths, as with a bind mount.
- * Where the volume is unknown (0, on Windows), or both folders are missing, the real paths decide. Throws when a folder cannot be
- * resolved, also for a symlink to a missing folder when the project is missing too.
+ * Where the volume is unknown (0, on Windows) the real paths decide. Of two missing folders the text decides. Throws when a folder that exists
+ * cannot be resolved.
  */
 function samePlace(a: string, b: string): boolean {
   const [one, other] = [a, b].map(path => statSync(path, { bigint: true, throwIfNoEntry: false }));
-  if (!one !== !other) return false;
-  if (one && other && one.dev !== 0n && other.dev !== 0n) return one.dev === other.dev && one.ino === other.ino;
+  if (!one || !other) return !one && !other && resolve(a) === resolve(b);
+  if (one.dev !== 0n && other.dev !== 0n) return one.dev === other.dev && one.ino === other.ino;
   const [real, otherReal] = [a, b].map(path => safeRealpath(path, { native: true, strict: true }));
   return real === otherReal;
 }

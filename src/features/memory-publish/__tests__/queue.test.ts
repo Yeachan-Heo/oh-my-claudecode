@@ -217,15 +217,6 @@ describe('OMC_MEMORY_PUBLISH_EXCLUDE', () => {
     }
   });
 
-  it('counts a removed project as excluded when the entry is a symlink to a missing folder', () => {
-    const link = join(base, 'link');
-    symlinkSync(secret, link, 'junction');
-    expect(enabledWith(link)).toBe(false);
-    rmSync(secret, { recursive: true });
-    expect(enabledWith(link)).toBe(false);
-    expect(enabledWith(link, join(base, 'work'))).toBe(true);
-  });
-
   it('counts the project as excluded when a path cannot be worked out', () => {
     const loop = join(base, 'loop');
     symlinkSync(loop, loop, 'junction');
@@ -460,15 +451,20 @@ describe('stored secrets in a queued entry', () => {
 });
 
 describe('drainPublishQueue', () => {
-  it('leaves an entry of an excluded project in a queue that projects share', async () => {
+  it.each([
+    ['of an excluded project', 'sibling', 'sibling', 1],
+    ['of a project whose folder is gone, while there is an exclude list', 'gone', 'other', 1],
+    ['of a project whose folder is gone, without an exclude list', 'gone', '', 0],
+  ])('looks at the project of each entry in a shared queue: %s', async (_name, folder, exclude, left) => {
     enqueuePublish(project, [entry('a.md'), entry('b.md')]);
+    mkdirSync(join(project, 'sibling'));
     const [name] = listPublishQueue(project);
     const file = join(publishQueueDir(project), name);
-    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), project: '/work/secret' }));
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), project: join(project, folder) }));
     const sink = fakeSink('obsidian');
-    await drainPublishQueue(project, [sink], { sleep: noSleep, log: () => {}, env: { OMC_MEMORY_PUBLISH_EXCLUDE: 'secret' } });
-    expect(sink.calls).toEqual(['b.md']);
-    expect(listPublishQueue(project)).toEqual([name]);
+    await drainPublishQueue(project, [sink], { sleep: noSleep, log: () => {}, env: { OMC_MEMORY_PUBLISH_EXCLUDE: exclude } });
+    expect(sink.calls).toEqual(left === 1 ? ['b.md'] : ['a.md', 'b.md']);
+    expect(listPublishQueue(project)).toHaveLength(left);
   });
 
   it('writes a sink progress into the queue file during the pass, so the next pass finds it', async () => {
