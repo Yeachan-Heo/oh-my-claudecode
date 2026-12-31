@@ -1064,6 +1064,9 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   const ok = startupFailures.length === 0 && autoMergeError === undefined;
   if (!ok) process.exitCode = 1;
   const snapshot = await monitorTeamV2(runtime.teamName, cwd, runtime.instanceId);
+  // The team is new, so the leader is told to wait for it, not to poll it.
+  const { teamWaitGuidance } = await import('../../team/leader-nudge-guidance.js');
+  const waitGuidance = teamWaitGuidance(runtime.teamName, false);
 
   const apiKeyHint = workerApiKeyHint(process.env, parsed.agentTypes.slice(0, runtime.config.worker_count));
   if (parsed.json) {
@@ -1078,6 +1081,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       ok,
       startupFailures,
       ...(hints.length > 0 ? { hints } : {}),
+      ...(ok ? { next: waitGuidance } : {}),
       ...(preflightEnabled(process.env) ? { preflight: { findings: preflightFindings } } : {}),
       ...(parsed.autoMerge
         ? {
@@ -1116,6 +1120,8 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   if (snapshot) {
     console.log(`tasks: total=${snapshot.tasks.total} pending=${snapshot.tasks.pending} in_progress=${snapshot.tasks.in_progress} completed=${snapshot.tasks.completed} failed=${snapshot.tasks.failed}`);
   }
+  console.log('leader_next_action=wait-for-team');
+  console.log(`leader_guidance=${waitGuidance}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -1129,12 +1135,19 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
     const { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance } = await import('../../team/leader-nudge-guidance.js');
     const { readTeamEventsByType } = await import('../../team/events.js');
     const { deriveWorkerAttention, formatWorkerAttention } = await import('../../team/worker-attention.js');
+    const { isTeamWaitRunning } = await import('../../team/team-wait.js');
     const snapshot = await monitorTeamV2(teamName, cwd);
     if (!snapshot) {
       console.log(`No team state found for ${teamName}`);
       return;
     }
-    const leaderGuidance = deriveTeamLeaderGuidance(buildTeamLeaderGuidanceInput(snapshot));
+    const now = Date.now();
+    const attention = deriveWorkerAttention(snapshot, { now, stallGraceMs: 0 });
+    const leaderGuidance = deriveTeamLeaderGuidance({
+      ...buildTeamLeaderGuidanceInput(snapshot),
+      attention: attention.length,
+      wait: { teamName, running: await isTeamWaitRunning(teamName, cwd) },
+    });
     const latestLeaderNudge = (await readTeamEventsByType(teamName, 'team_leader_nudge', cwd)).at(-1);
     const { readTeamConfig } = await import('../../team/monitor.js');
     const config = await readTeamConfig(teamName, cwd);
@@ -1147,8 +1160,7 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
       console.log(`worker=${worker.name} working_dir=${worker.working_dir ?? 'n/a'} worktree_repo_root=${worker.worktree_repo_root ?? 'n/a'} worktree_path=${worker.worktree_path ?? 'n/a'} worktree_branch=${worker.worktree_branch ?? 'n/a'} worktree_detached=${String(worker.worktree_detached ?? false)} worktree_created=${String(worker.worktree_created ?? false)}`);
     }
     console.log(`tasks: total=${snapshot.tasks.total} pending=${snapshot.tasks.pending} blocked=${snapshot.tasks.blocked} in_progress=${snapshot.tasks.in_progress} completed=${snapshot.tasks.completed} failed=${snapshot.tasks.failed}`);
-    const now = Date.now();
-    for (const entry of deriveWorkerAttention(snapshot, { now, stallGraceMs: 0 })) {
+    for (const entry of attention) {
       console.log(formatWorkerAttention(entry, now));
     }
     console.log(`leader_next_action=${leaderGuidance.nextAction}`);

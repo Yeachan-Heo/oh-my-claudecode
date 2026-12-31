@@ -1,10 +1,12 @@
+import { formatOmcCliInvocation } from '../utils/omc-cli-rendering.js';
 import type { TeamSnapshotV2 } from './runtime-v2.js';
 
 export type TeamLeaderNextAction =
   | 'shutdown'
   | 'reuse-current-team'
   | 'launch-new-team'
-  | 'keep-checking-status';
+  | 'check-attention'
+  | 'wait-for-team';
 
 export interface TeamLeaderGuidanceInput {
   tasks: {
@@ -20,6 +22,10 @@ export interface TeamLeaderGuidanceInput {
     idle: number;
     nonReporting: number;
   };
+  /** Number of workers listed under attention by the team status. */
+  attention?: number;
+  /** Team whose `omc team wait` the leader may run in the background instead of polling. */
+  wait?: { teamName: string; running: boolean };
 }
 
 export interface TeamLeaderGuidance {
@@ -30,6 +36,17 @@ export interface TeamLeaderGuidance {
 
 function activeTaskCount(input: TeamLeaderGuidanceInput): number {
   return input.tasks.pending + input.tasks.blocked + input.tasks.inProgress;
+}
+
+/**
+ * Advice to wait for a team with `omc team wait`. A running wait only needs the leader to end its turn.
+ */
+export function teamWaitGuidance(teamName: string, running: boolean): string {
+  const waitCommand = formatOmcCliInvocation(`team wait ${teamName}`);
+  if (running) {
+    return `Workers are active and ${waitCommand} is already running. End your turn; it wakes you when the team needs you. Do not poll the status.`;
+  }
+  return `Workers are active. Run ${waitCommand} as a background command, then end your turn. Do not poll the status.`;
 }
 
 /**
@@ -67,6 +84,7 @@ export function deriveTeamLeaderGuidance(input: TeamLeaderGuidanceInput): TeamLe
   const aliveWorkers = Math.max(0, input.workers.alive);
   const idleWorkers = Math.max(0, input.workers.idle);
   const nonReportingWorkers = Math.max(0, input.workers.nonReporting);
+  const attentionWorkers = Math.max(0, input.attention ?? 0);
 
   if (activeTasks === 0) {
     return {
@@ -83,6 +101,14 @@ export function deriveTeamLeaderGuidance(input: TeamLeaderGuidanceInput): TeamLe
       reason: `no_alive_workers:active=${activeTasks},total_workers=${totalWorkers}`,
       message:
         'Active tasks remain, but no workers appear alive. Launch a new team, replace the dead workers, or recover them with `omc team api recover-worker`.',
+    };
+  }
+
+  if (attentionWorkers > 0) {
+    return {
+      nextAction: 'check-attention',
+      reason: `workers_need_attention:count=${attentionWorkers}`,
+      message: 'Check the workers listed under attention first. Healthy workers keep running.',
     };
   }
 
@@ -105,9 +131,8 @@ export function deriveTeamLeaderGuidance(input: TeamLeaderGuidanceInput): TeamLe
   }
 
   return {
-    nextAction: 'keep-checking-status',
+    nextAction: 'wait-for-team',
     reason: `workers_still_active:active=${activeTasks},alive=${aliveWorkers},idle=${idleWorkers},non_reporting=${nonReportingWorkers}`,
-    message:
-      'Workers still appear active. Keep checking team status before intervening.',
+    message: teamWaitGuidance(input.wait?.teamName ?? '<team-name>', input.wait?.running ?? false),
   };
 }
