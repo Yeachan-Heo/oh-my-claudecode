@@ -412,6 +412,25 @@ describe('dropped leader commits that a worker still has', () => {
     expect((await handle.drainAndStop()).unmerged).toEqual([{ workerName: fixture.workers[0]!.name, reason: 'worker-base-unknown' }]);
   });
 
+  it('holds a worker that kept a blank line the leader added with another line, next to its own edit', async () => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const body = (...lines: string[]): string => `top\n${lines.join('\n')}\nbottom\n`;
+    commit(config.repoRoot, 'x.ts', body('text: |', '  second'));
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'x.ts', body('text: |', '', '    withdrawn: true', '  second'));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(config.repoRoot, 'x.ts', body('text: |', '  second'));
+    git(cwd, 'merge', '--no-commit', '--no-ff', config.leaderBranch);
+    commit(cwd, 'x.ts', body('text: |', '', '  second edited'));
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe(body('text: |', '  second').trim());
+    expect((await handle.drainAndStop()).unmerged).toEqual([{ workerName: fixture.workers[0]!.name, reason: 'worker-base-unknown' }]);
+  });
+
   it('releases a worker that wrote the same blank line itself', async () => {
     const cwd = fixture.workers[0]!.worktreePath;
     const body = (...lines: string[]): string => `top\n${lines.join('\n')}\nbottom\n`;
@@ -731,6 +750,55 @@ describe('dropped leader commits that a worker still has', () => {
 
     expect(leaderFiles()).not.toContain('renamed.js');
     expect((await handle.drainAndStop()).unmerged).toHaveLength(1);
+  });
+
+  it.each(['copied a dropped file', 'renamed a dropped file and copied it'])('holds a worker that %s and edited the line in the copy', async (how) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const lines = Array.from({ length: 12 }, (_, i) => `const line${i} = ${i};`);
+    const body = (limit?: number): string => `${[...(limit === undefined ? [] : [`const limit = ${limit};`]), ...lines].join('\n')}\n`;
+    commit(config.repoRoot, 'config.js', body());
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'config.js', body(100));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    if (how.startsWith('renamed')) {
+      git(cwd, 'mv', 'config.js', 'moved.js');
+      git(cwd, 'commit', '-m', 'Move config');
+    }
+    writeFileSync(join(cwd, 'copied.js'), body(100));
+    git(cwd, 'add', '--', 'copied.js');
+    git(cwd, 'commit', '-m', 'Copy config');
+    commit(cwd, 'copied.js', body(250));
+    commit(config.repoRoot, 'config.js', body());
+    git(cwd, 'merge', '--no-edit', config.leaderBranch);
+    commit(cwd, 'newer.txt', 'newer work\n');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(leaderFiles()).not.toContain('newer.txt');
+    expect(leaderFiles()).not.toContain('copied.js');
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(1);
+  });
+
+  it('releases a worker that copied a file after it took the removal of the dropped line', async () => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const lines = Array.from({ length: 12 }, (_, i) => `const line${i} = ${i};`);
+    const body = (...first: string[]): string => `${[...first, ...lines].join('\n')}\n`;
+    commit(config.repoRoot, 'config.js', body());
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'config.js', body('const limit = 100;'));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(config.repoRoot, 'config.js', body());
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'copied.js', body('import { join } from "node:path";'));
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(leaderFiles()).toContain('copied.js');
+    expect((await handle.drainAndStop()).unmerged).toEqual([]);
   });
 
   it.each([
