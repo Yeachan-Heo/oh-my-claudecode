@@ -74,6 +74,55 @@ describe('readProjectRequirements', () => {
     expect(JSON.stringify(result)).not.toContain('sekret-9d1c');
   });
 
+  // Stands in for a config value. A problem message must name the position and the rule, never the value.
+  const MARKER = 'do-not-echo-me';
+
+  it('accepts a requires section that names only bin', () => {
+    writeProjectConfig(JSON.stringify({ requires: { bin: ['ffmpeg'] } }));
+
+    expect(readProjectRequirements(root)).toEqual({
+      state: 'ok',
+      path: join(root, '.claude', 'omc.jsonc'),
+      env: [],
+      bin: ['ffmpeg'],
+    });
+  });
+
+  it.each<[string, unknown, string[]]>([
+    ['null', { requires: null, note: MARKER }, ['requires must be an object']],
+    ['an array', { requires: [MARKER] }, ['requires must be an object']],
+    ['text', { requires: MARKER }, ['requires must be an object']],
+    ['a number', { requires: 42, note: MARKER }, ['requires must be an object']],
+    ['an unknown key with a value', { requires: { env: ['STRIPE_API_KEY'], shell: MARKER } }, ['requires has an unknown key']],
+    ['an unknown key that is the value', { requires: { [MARKER]: true } }, ['requires has an unknown key']],
+    ['env as text', { requires: { env: MARKER } }, ['requires.env must be an array']],
+    ['env as an object', { requires: { env: { name: MARKER } } }, ['requires.env must be an array']],
+    ['env as null', { requires: { env: null } }, ['requires.env must be an array']],
+    ['bin as text', { requires: { bin: MARKER } }, ['requires.bin must be an array']],
+    ['bin as an object', { requires: { bin: { name: MARKER } } }, ['requires.bin must be an array']],
+    ['bin as null', { requires: { bin: null } }, ['requires.bin must be an array']],
+    ['an env entry that is null', { requires: { env: [null] } }, ['requires.env entry 1 is not a variable name']],
+    ['an env entry that is an object', { requires: { env: [{ name: MARKER }] } }, ['requires.env entry 1 is not a variable name']],
+    ['a bin entry that is a boolean', { requires: { bin: [true] } }, ['requires.bin entry 1 is not a program name']],
+    ['an empty env entry', { requires: { env: [''] } }, ['requires.env entry 1 is not a variable name']],
+    ['an empty bin entry', { requires: { bin: [''] } }, ['requires.bin entry 1 is not a program name']],
+    ['an env name that is the value', { requires: { env: [MARKER] } }, ['requires.env entry 1 is not a variable name']],
+    ['a bin name with a slash', { requires: { bin: [`${MARKER}/x`] } }, ['requires.bin entry 1 is not a program name']],
+    ['a bad second env entry', { requires: { env: ['STRIPE_API_KEY', MARKER] } }, ['requires.env entry 2 is not a variable name']],
+    ['several problems together', { requires: { shell: MARKER, env: [MARKER], bin: MARKER } }, [
+      'requires has an unknown key',
+      'requires.env entry 1 is not a variable name',
+      'requires.bin must be an array',
+    ]],
+  ])('rejects requires with %s and echoes no value', (_label, config, problems) => {
+    writeProjectConfig(JSON.stringify(config));
+
+    const result = readProjectRequirements(root);
+
+    expect(result).toEqual({ state: 'invalid', path: join(root, '.claude', 'omc.jsonc'), problems });
+    expect(JSON.stringify(result)).not.toContain(MARKER);
+  });
+
   it('keeps the two copies of requirement-names.mjs identical apart from the header comment', () => {
     const [shared, skill] = REQUIREMENT_NAMES_COPIES.map((path) => withoutHeaderComment(readFileSync(path, 'utf8')));
 
