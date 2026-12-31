@@ -79,6 +79,19 @@ describe('auto-merge configuration refresh', () => {
     expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:shared.txt`)).toBe('driver merge');
   });
 
+  it('commits the merge when the leader has --no-commit in its merge options', async () => {
+    const { repoRoot, leaderBranch } = config;
+    git(repoRoot, 'config', `branch.${leaderBranch}.mergeOptions`, '--no-commit');
+    const handle = await start();
+    const worker = fixture.workers[0];
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
+
   it('filters an unchanged leader mergeOptions setting for the pinned candidate merge', async () => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];

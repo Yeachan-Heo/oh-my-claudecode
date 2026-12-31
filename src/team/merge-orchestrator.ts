@@ -2198,6 +2198,7 @@ function runHook(
         cwd,
         encoding: 'utf-8',
         stdio: 'pipe',
+        maxBuffer: GIT_OUTPUT_MAX_BUFFER,
         windowsHide: true,
         env: configEnv,
       });
@@ -2245,9 +2246,9 @@ function runHook(
       }
       // Git for Windows runs hooks through sh so their shebang decides the interpreter;
       // passing the path to sh as a script would parse non-shell hooks as shell code.
-      execFileSync(shell, ['-c', '"$0" "$@"', hookPath, ...hookArgs], { cwd, stdio: 'pipe', windowsHide: true, env });
+      execFileSync(shell, ['-c', '"$0" "$@"', hookPath, ...hookArgs], { cwd, stdio: 'pipe', maxBuffer: GIT_OUTPUT_MAX_BUFFER, windowsHide: true, env });
     } else {
-      execFileSync(hookPath, hookArgs, { cwd, stdio: 'pipe', windowsHide: true, env });
+      execFileSync(hookPath, hookArgs, { cwd, stdio: 'pipe', maxBuffer: GIT_OUTPUT_MAX_BUFFER, windowsHide: true, env });
     }
   } finally {
     if (candidateHooks) rmSync(candidateHooks, { recursive: true, force: true });
@@ -2259,7 +2260,11 @@ function runPostMergeHook(cwd: string, settings: GitConfigSetting[], source?: Ho
     runHook(cwd, 'post-merge', ['0'], settings, { source });
   } catch (err) {
     if (err instanceof MissingHookShellError) throw err;
-    // A post-merge hook cannot change the result of the candidate merge.
+    // Node stopped the hook or could not start it, for example because of too much output. Git also goes on without a hook file
+    // that cannot be executed.
+    const { code } = err as NodeJS.ErrnoException;
+    if (typeof code === 'string' && !['ENOENT', 'EACCES', 'ENOEXEC'].includes(code)) throw err;
+    // The exit status of a post-merge hook cannot change the result of the candidate merge.
   }
 }
 
@@ -2412,7 +2417,7 @@ function advanceLeader(
   try {
     runPostMergeHook(publishedTree, hookConfig, leaderHookSource(repoRoot, leaderBranch, publishedTree, leaderSha));
   } catch (err) {
-    // The hook never ran, so publishing would skip it without telling anyone.
+    // The hook never ran or did not finish, so publishing would skip its work without telling anyone.
     return { status: 'blocked', detail: gitErrorText(err) };
   }
   // The post-merge hook can move the leader ref; it may also create a checkout.

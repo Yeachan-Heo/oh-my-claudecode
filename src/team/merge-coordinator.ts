@@ -491,7 +491,8 @@ export function mergeWorkerBranch(
       // Keep our own override last so the hook wrapper can drop only it.
       mergeConfig.args.push('-c', `core.hooksPath=${candidateHooks}`);
     }
-    execFileSync('git', [...mergeConfig.args, 'merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
+    // --commit: the leader's merge options can have --no-commit, which would leave the merge open here without any error.
+    execFileSync('git', [...mergeConfig.args, 'merge', '--no-ff', '--commit', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
       cwd: repoRoot, stdio: 'pipe', windowsHide: true,
       maxBuffer: GIT_MERGE_OUTPUT_LIMIT,
       env: mergeEnv,
