@@ -118,6 +118,14 @@ function resignJob(sessionId: string, edit: (job: Record<string, unknown>) => vo
   fs.writeFileSync(jobPath, JSON.stringify({ ...job, provenance: createHmac('sha256', key).update(JSON.stringify(job)).digest('hex') }));
 }
 
+/** Ends the session as a job written where the kernel gives no boot id (macOS, Windows): the id is null and the boot time is `secondsBefore` earlier than this boot. */
+function endSessionWithoutBootId(sessionId: string, secondsBefore: number): void {
+  endSession(sessionId);
+  resignJob(sessionId, (job) => {
+    job.boot = { id: null, time: bootStartSeconds() - secondsBefore };
+  });
+}
+
 beforeEach(() => {
   savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-team-restart-'));
@@ -187,6 +195,40 @@ describe('team cleanup after a restart', () => {
     expect(teamMocks.shutdownTeamV2).not.toHaveBeenCalled();
     expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
     expect(readSessionEndJob(tmpDir, sessionId)).toMatchObject({ phase: 'complete' });
+  });
+
+  // The boot time is read as the code reads it (Date.now() minus os.uptime(), rounded). Each reading and the worker's run move the
+  // difference by about a second, so the offsets keep clear of the 5 s tolerance: a start 4 s earlier could pass 5 s on a slow run.
+  it.each([
+    [0, true],
+    [2, true],
+    [60, false],
+    [600, false],
+  ])('a job without a boot id, recorded %i s before this boot: team shut down is %s', async (secondsBefore, shutDown) => {
+    const sessionId = `restart-null-boot-${secondsBefore}`;
+    seedTeam(sessionId);
+    endSessionWithoutBootId(sessionId, secondsBefore);
+
+    await runWorker(sessionId);
+
+    if (shutDown) expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(1);
+    else expect(teamMocks.shutdownTeamV2).not.toHaveBeenCalled();
+    expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
+  });
+
+  it.each([
+    [0, true],
+    [60, false],
+  ])('a job without a boot id, compared with a current boot id, recorded %i s before this boot: team shut down is %s', async (secondsBefore, shutDown) => {
+    const sessionId = `restart-half-id-${secondsBefore}`;
+    seedTeam(sessionId);
+    endSessionWithoutBootId(sessionId, secondsBefore);
+    process.env[BOOT_ENV] = AFTER_RESTART;
+
+    await runWorker(sessionId);
+
+    if (shutDown) expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(1);
+    else expect(teamMocks.shutdownTeamV2).not.toHaveBeenCalled();
   });
 
   it.skipIf(process.platform !== 'linux')('leaves the team alone while the system is stopping, in the same boot', async () => {

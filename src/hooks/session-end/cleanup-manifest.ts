@@ -320,14 +320,20 @@ export function currentBootIdentity(): BootIdentity {
 }
 
 /**
+ * Boot-time tolerance in seconds. Two starts of one machine cannot be this close together, so a boot-time difference above it is a restart.
+ * A clock correction above it only leaves a team alone, which is the safer error.
+ */
+const BOOT_TIME_TOLERANCE_SECONDS = 5;
+
+/**
  * Whether the job was recorded before the last restart. A job without the boot field is from an older build: it is from an earlier boot
- * when it was created more than 5 s before this boot began.
+ * when it was created more than BOOT_TIME_TOLERANCE_SECONDS before this boot began.
  */
 export function isJobFromEarlierBoot(job: SessionEndJobV1): boolean {
   const current = currentBootIdentity();
-  if (!job.boot) return Date.parse(job.createdAt) < (current.time - 5) * 1000;
+  if (!job.boot) return Date.parse(job.createdAt) < (current.time - BOOT_TIME_TOLERANCE_SECONDS) * 1000;
   if (job.boot.id !== null && current.id !== null) return job.boot.id !== current.id;
-  return Math.abs(job.boot.time - current.time) > 120;
+  return Math.abs(job.boot.time - current.time) > BOOT_TIME_TOLERANCE_SECONDS;
 }
 
 /** On by default. OMC_KEEP_TEAMS_AFTER_RESTART=0 restores the shutdown of the teams a restart left behind. */
