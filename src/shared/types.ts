@@ -129,6 +129,9 @@ export interface PluginConfig {
     maxBackgroundTasks?: number;
   };
 
+  /** Names of the variables and programs the project needs. Read from the project config only; never values. */
+  requires?: { env?: string[]; bin?: string[] };
+
   // Magic keyword customization
   magicKeywords?: {
     search?: string[];

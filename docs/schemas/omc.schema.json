@@ -153,6 +153,15 @@
       },
       "additionalProperties": false
     },
+    "requires": {
+      "type": "object",
+      "description": "Names of the variables and programs the project needs. Read from the project config only; never values.",
+      "properties": {
+        "env": { "type": "array", "items": { "type": "string" } },
+        "bin": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": false
+    },
     "magicKeywords": {
       "type": "object",
       "description": "Magic keyword customization.",

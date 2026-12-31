@@ -11,19 +11,13 @@
 //     env: [ELEVENLABS_API_KEY]
 //     bin:
 //       - ffmpeg
-import { accessSync, constants, readFileSync, statSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { BIN_NAME, ENV_NAME, missingBin, missingEnv } from './lib/requirement-names.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
 
-const IS_WINDOWS = process.platform === 'win32';
-const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const BIN_NAME = /^[A-Za-z0-9._+-]+$/;
 const REQUIRES_HEADER = /^requires:\s*(#.*)?$/;
-const PATH_EXTENSIONS = IS_WINDOWS
-  ? ['', ...(process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)]
-  : [''];
 
 function unquote(value) {
   return value.replace(/^(['"])(.*)\1$/, '$2');
@@ -73,26 +67,6 @@ function passthroughNames() {
   return (process.env.OMC_TEAM_WORKER_ENV_PASSTHROUGH ?? '').split(',').map((name) => name.trim()).filter((name) => name !== '');
 }
 
-function isExecutableFile(path) {
-  try {
-    if (!statSync(path).isFile()) return false;
-    if (!IS_WINDOWS) accessSync(path, constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function onPath(name) {
-  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
-    if (dir === '') continue;
-    for (const extension of PATH_EXTENSIONS) {
-      if (isExecutableFile(join(dir, name + extension))) return true;
-    }
-  }
-  return false;
-}
-
 function main(argv) {
   const briefPath = argv[2];
   if (!briefPath) {
@@ -110,11 +84,11 @@ function main(argv) {
 
   const passthrough = passthroughNames();
   const missing = [
-    ...requires.env.filter((name) => !process.env[name]).map((name) => `missing env: ${name}`),
+    ...missingEnv(requires.env, process.env).map((name) => `missing env: ${name}`),
     ...requires.env
       .filter((name) => process.env[name] && !passthrough.includes(name))
       .map((name) => `missing passthrough: ${name}`),
-    ...requires.bin.filter((name) => !onPath(name)).map((name) => `missing bin: ${name}`),
+    ...missingBin(requires.bin, process.env, process.platform).map((name) => `missing bin: ${name}`),
   ];
   if (missing.length > 0) {
     for (const line of missing) console.log(line);
