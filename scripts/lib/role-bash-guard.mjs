@@ -358,12 +358,17 @@ function readonlyArgv(words, table, top, braceChars) {
 // The bridge form of the same call, which OMC writes when `omc` is not on PATH (formatOmcCliInvocation, src/utils/omc-cli-rendering.ts):
 // `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api ...`. The program word must be spelled that way in the source text (rawWords): a single-quoted
 // or unquoted spelling names a file called `$CLAUDE_PLUGIN_ROOT` in the working directory, not the plugin, and is refused. Nothing else counts as the team API.
+// The text form (team-api-text-command.mjs) carries its free text as the body of one quoted here-document on the command line: `<<'OMC_TEXT'`.
+// The body is data and is not read; any other here-document is refused.
 const TEAM_API_BRIDGE_PROGRAM_TEXT = '"$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs';
 const teamApiCommand = (segment) => {
   const { words, rawWords } = segment;
   if (words.length >= 3 && commandPathAllowed(words[0]) && commandName(words[0]) === 'omc' && words[1] === 'team' && words[2] === 'api') return true;
   return words.length >= 4 && words[0] === 'node' && rawWords[1] === TEAM_API_BRIDGE_PROGRAM_TEXT && words[2] === 'team' && words[3] === 'api';
 };
+// The one here-document the team API text form allows: an unnumbered `<<` with the quoted delimiter OMC_TEXT, the only here-document of its command.
+const teamApiTextHeredoc = (segment, redirect, options) => options.teamApi === true && redirect.operator === '<<' && redirect.fd === null
+  && redirect.rawTarget === "'OMC_TEXT'" && segment.redirects.filter((r) => r.operator === '<<' || r.operator === '<<-').length === 1 && teamApiCommand(segment);
 
 // The protocol file of a team worker: an Edit under its own worker directory (the read profile writes its status and heartbeat there).
 const ownWorkerFile = (dir, file) => typeof dir === 'string' && dir !== '' && typeof file === 'string' && resolve(file).startsWith(resolve(dir) + sep);
@@ -373,6 +378,10 @@ function readonlySegment(segment, options) {
   if (segment.assignments.length > 0) return refuse('assignment before the command');
   if (segment.braced !== null) return refuse(`brace expansion in ${segment.braced}: bash expands it into options`);
   for (const r of segment.redirects) {
+    if (r.operator === '<<' || r.operator === '<<-') {
+      if (!teamApiTextHeredoc(segment, r, options)) return refuse('here-document');
+      continue;
+    }
     if (!READONLY_REDIRECTS.some((a) => a.operator === r.operator && a.fd === r.fd && a.target === r.target) && !tmpRedirectAllowed(r, options.cwd)) {
       return refuse(`redirection ${r.operator}${r.target}`);
     }
@@ -382,7 +391,7 @@ function readonlySegment(segment, options) {
 }
 
 function evaluateReadonly(command, options) {
-  const split = splitSimpleCommands(command);
+  const split = splitSimpleCommands(command, { heredocStdin: options.teamApi === true });
   if (!split.ok) return refuse(split.reason);
   for (const segment of split.segments) {
     const verdict = readonlySegment(segment, options);

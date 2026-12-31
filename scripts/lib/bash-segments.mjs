@@ -15,6 +15,7 @@
 //     rawWords: the source text of each command word, as written (quotes included), parallel to words
 //     assignments: the values of the NAME=value words before the command word
 //     redirects: [{ operator, fd, target }] in source order; operator is the text of the operator (>, >>, >|, <>, >&, &>, &>>, <, <<<...)
+//       A here-document also has rawTarget: the source text of its delimiter word as written (quotes included), so 'OMC_TEXT' and OMC_TEXT differ.
 //     operatorBefore: the operator that joins the segment to the one before it (null for the first segment)
 
 import { decodedWordValue, tokenizeBash, walkBashParts, wordText } from './shell-parse.mjs';
@@ -94,10 +95,11 @@ function buildSegments(tokens, src, heredocStdin, newlineSeparates) {
     if (t.type === 'redir') {
       if (HEREDOC_OPERATORS.has(t.value)) {
         if (!heredocStdin) return refused('here-document');
+        if (!t.target) return refused('here-document without a delimiter');
         heredocPending = true;
         const delimiter = decodedWordValue(t.target, src);
         if (delimiter === null) return refused(UNDECODED_ANSI_C);
-        current.redirects.push({ operator: t.value, fd: t.fd ?? null, target: delimiter });
+        current.redirects.push({ operator: t.value, fd: t.fd ?? null, target: delimiter, rawTarget: src.slice(t.target.start, t.target.end) });
         continue;
       }
       const target = tokens[i + 1];

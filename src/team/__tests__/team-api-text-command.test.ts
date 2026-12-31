@@ -80,6 +80,12 @@ describe('teamApiCommandHead, on commands the renderers write', () => {
     expect(teamApiCommandHead(rendered)).toBe(rendered);
   });
 
+  it.each(PREFIXES)('returns the command line of a text form with --json under the prefix %s', (prefix) => {
+    const rendered = renderTeamApiText({ prefix, operation: 'send-message', input: INPUT, field: 'body', text: 'hello', jsonOutput: true });
+
+    expect(teamApiCommandHead(rendered)).toBe(`${prefix} team api send-message --input '${JSON.stringify(INPUT)}' --text-stdin body --json`);
+  });
+
   it.each(PREFIXES)('still shortens a valid text form whose input has an apostrophe, under %s', (prefix) => {
     const rendered = renderTeamApiText({ prefix, operation: 'send-message', input: { team_name: "it's" }, field: 'body', text: 'hello' });
 
@@ -117,6 +123,9 @@ const TEXT_FORM_CASES: Array<[string, string]> = [
   ['--input - with --text-stdin', withBody(`${OMC} team api send-message --input - --text-stdin body <<'OMC_TEXT'`, 'hello')],
   ['--input with --json', withBody(`${OMC} team api send-message --input '${TEXT_INPUT}' --json <<'OMC_TEXT'`, 'hello')],
   ['a text line equal to the marker', withBody(TEXT_HEAD(TEXT_INPUT), 'hello\nOMC_TEXT\nworld')],
+  ['--json twice after the field', withBody(`${OMC} team api send-message --input '${TEXT_INPUT}' --text-stdin body --json --json <<'OMC_TEXT'`, 'hello')],
+  ['--json before --text-stdin', withBody(`${OMC} team api send-message --input '${TEXT_INPUT}' --json --text-stdin body <<'OMC_TEXT'`, 'hello')],
+  ['text after the marker with --json', `${withBody(`${OMC} team api send-message --input '${TEXT_INPUT}' --text-stdin body --json <<'OMC_TEXT'`, 'hello')}\necho done`],
 ];
 
 const JSON_FORM_CASES: Array<[string, string]> = [

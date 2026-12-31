@@ -431,9 +431,16 @@ const decodeAnsiCUtf8 = (body) => {
 // optionally `--json`, and nothing else. Only that instruction is exempt from the kill text rule and the tmux rule; every other rule reads it.
 const TEAM_API_VERBS = ['claim-task', 'transition-task-status', 'mailbox-list', 'mailbox-mark-delivered', 'read-task', 'release-task-claim', 'renew-task-claim', 'send-message', 'write-task-checkpoint'];
 const TEAM_API_CHANNEL = new RegExp(`^(?:omc|node "\\$CLAUDE_PLUGIN_ROOT"/bridge/cli\\.cjs) team api (?:${TEAM_API_VERBS.join('|')}) --input (?:'[^']*'|"(?:[^"\\\\$\`]|\\\\["\\\\])*")(?: --json)?$`);
+// The free-text form of the same channel (scripts/lib/team-api-text-command.mjs renders it): the first line is the channel with its JSON in single quotes and `--text-stdin <field>`,
+// or `--input -` with the JSON as the here-document, optionally `--json`; then `<<'OMC_TEXT'`, the text lines (none of them is exactly OMC_TEXT) and the closing OMC_TEXT line that ends the command.
+// The text lines are data for the API, so reason() reads only the first line of this form as a command.
+const TEAM_API_TEXT_CHANNEL = new RegExp(`^(?:omc|node "\\$CLAUDE_PLUGIN_ROOT"/bridge/cli\\.cjs) team api (?:${TEAM_API_VERBS.join('|')}) (?:--input '[^']*'(?: --text-stdin [a-z_]+)?|--input -)(?: --json)? <<'OMC_TEXT'\\n(?:(?!OMC_TEXT(?:\\n|$))[^\\n]*\\n)*OMC_TEXT$`);
+const isTeamApiChannel = (text) => TEAM_API_CHANNEL.test(text) || TEAM_API_TEXT_CHANNEL.test(text);
+// A line OMC_TEXT in a command that starts like the worker channel but is not exactly the free-text form: the text after the marker would run as commands, so the command is refused.
+const TEAM_API_MARKER_LINE = /^OMC_TEXT$/m;
 // An instruction that starts like the worker channel but is not exactly its form: the refusal of the built program name gets the advice that fits `omc team api` (it takes the JSON as the --input word only, not as a file).
 const TEAM_API_PREFIX = /^(?:omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api(?![\w-])/;
-const TEAM_API_INPUT_MESSAGE = `this instruction starts like the worker channel (omc team api) but is not exactly its form, so the guard reads it as any other command and refuses a word that an expansion or a glob builds ($, backtick, * ? [ {, ~ inside the word); omc team api takes the JSON only as the word behind --input, not as a file; instead put the JSON in single quotes (omc team api <verb> --input '{"team_name":"t",...}' [--json], one verb of: ${TEAM_API_VERBS.join(', ')}) and run no other command in the same instruction; the JSON in double quotes passes only without $ and backtick`;
+const TEAM_API_INPUT_MESSAGE = `this instruction starts like the worker channel (omc team api) but is not exactly its form, so the guard reads it as any other command and refuses a word that an expansion or a glob builds ($, backtick, * ? [ {, ~ inside the word); omc team api takes the JSON only as the word behind --input, not as a file; instead put the JSON in single quotes (omc team api <verb> --input '{"team_name":"t",...}' [--json], one verb of: ${TEAM_API_VERBS.join(', ')}) and run no other command in the same instruction; for free text use omc team api <verb> --input '{...}' --text-stdin <field> <<'OMC_TEXT', then the text lines, none of them exactly OMC_TEXT, and the closing OMC_TEXT line as the last line; the JSON in double quotes passes only without $ and backtick`;
 const QUOTED_ESC = '\uE1FF'; // escapes whitespace and shell metacharacters inside a quoted or escaped span
 const EMPTY_QUOTE = '\x1e'; // an empty quoted argument: kept as a word so argv positions stay aligned
 const QUOTED_META = /[;&|(){}`$<>]/;
@@ -1116,9 +1123,10 @@ function reason(command, config = guardConfig(), depth = 0) {
   if (raw.length > MAX_COMMAND_CHARS) return COMMAND_TOO_LONG_MESSAGE; // the length rule first: a long command must not outlast the 10 s limit of the hook
   if (raw.includes('\u0000')) return NUL_MESSAGE; // before the channel exemption too: a NUL byte is refused in every command
   // The exact form of the worker channel is exempt from the word backstop only; the credential file and variable rules still apply to it.
-  if (config.scope === 'credentials') return credentialReason(raw, config, depth === 0 && TEAM_API_CHANNEL.test(raw.trim()));
+  if (config.scope === 'credentials') return credentialReason(raw, config, depth === 0 && isTeamApiChannel(raw.trim()));
   if (depth > 4) return 'command nesting deeper than the analysis limit of the guard (five nested command bodies); simplify the invocation'; // fail-closed
-  const channel = depth === 0 && (TEAM_API_CHANNEL.test(raw.trim()) || plainTmuxCall(raw, config)); // the worker channel and one plain read-only tmux call are exempt from the text rules
+  const channel = depth === 0 && (isTeamApiChannel(raw.trim()) || plainTmuxCall(raw, config)); // the worker channel and one plain read-only tmux call are exempt from the text rules
+  if (depth === 0 && !channel && TEAM_API_PREFIX.test(raw.trim()) && TEAM_API_MARKER_LINE.test(raw)) return TEAM_API_INPUT_MESSAGE; // text after a closing marker, or a second marker, would run as commands
   if (depth === 0 && !channel) { const t = tmuxRuleDenial(raw, config); if (t) return t; }
   if (!channel) { // a heredoc fed to a shell is a script, and so is the -c operand of a shell or the command of a find action, with its quoting kept
     for (const body of shellHeredocBodies(raw)) { const w = reason(body, config, depth + 1); if (w) return w; }
@@ -1157,7 +1165,9 @@ function reason(command, config = guardConfig(), depth = 0) {
   // Only the rule that finds `claude` at the start of a statement reads the text without the message of git commit/tag (-m/-F/-C): a message line that starts with a blocked name is no command.
   // Every rule above reads the whole text, message included.
   const gitCommitTag = /\bgit\b[^;&|\n]*\b(?:commit|tag)\b/.test(plain);
-  const commandText = gitCommitTag ? decodeAnsiC(joined.replace(/(-m|--message|-F|--file|-C|--reuse-message|--reedit-message)(\s+(?:"[^"]*"|'[^']*'|[^\s;&|()`"\\]+))?/g, '$1')).replace(/["'\\]/g, '') : plain;
+  // The lines between the OMC_TEXT markers are data, so only the command line of the free-text form is split into statements.
+  const textChannel = depth === 0 && TEAM_API_TEXT_CHANNEL.test(raw.trim());
+  const commandText = textChannel ? raw.trim().split('\n', 1)[0].replace(/["'\\]/g, '') : gitCommitTag ? decodeAnsiC(joined.replace(/(-m|--message|-F|--file|-C|--reuse-message|--reedit-message)(\s+(?:"[^"]*"|'[^']*'|[^\s;&|()`"\\]+))?/g, '$1')).replace(/["'\\]/g, '') : plain;
   const segments = normalizeRedirects(commandText).split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   for (const segment of segments) {
     const t = segment.trim().split(/\s+/).filter(Boolean);

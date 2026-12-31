@@ -72,10 +72,22 @@ function count(key) {
 // redirection, command substitution or newline is allowed.
 const LIFECYCLE_OPERATIONS = 'claim-task|transition-task-status|release-task-claim|renew-task-claim|send-message|read-task';
 const LIFECYCLE_COMMAND = new RegExp(`^\\s*(?:(?:[\\w.~/-]*/)?omc|node\\s+(?:"[^"]*"|[^\\s"]*)/bridge/cli\\.cjs)\\s+team\\s+api\\s+(?:${LIFECYCLE_OPERATIONS})(?=\\s|$)`);
+// The free-text form (scripts/lib/team-api-text-command.mjs): the text is a quoted here-document that ends the command with a line OMC_TEXT. The text is data, so when
+// the command ends with that block it is cut off, and the command line in front of it must be the plain form (JSON in single quotes or `--input -`, optional
+// `--text-stdin <field>` and `--json`): a stray quote there would let the shell read the text as command words. The first marker is the only candidate, since
+// the quote of the marker cannot sit inside the single-quoted JSON of the head.
+const TEXT_START = " <<'OMC_TEXT'\n";
+const TEXT_TAIL = /^ <<'OMC_TEXT'\n(?:(?!OMC_TEXT(?:\n|$))[^\n]*\n)*OMC_TEXT\s*$/;
+const TEXT_HEAD = new RegExp(`^\\s*(?:omc|node "\\$CLAUDE_PLUGIN_ROOT"/bridge/cli\\.cjs) team api (?:${LIFECYCLE_OPERATIONS}) (?:--input '[^']*'(?: --text-stdin [a-z_]+)?|--input -)(?: --json)?$`);
 function isLifecycleCommand(input) {
   if (!input || typeof input !== 'object') return false;
   if (input.tool_name !== 'Bash') return false;
-  const cmd = String(input.tool_input?.command ?? '');
+  let cmd = String(input.tool_input?.command ?? '');
+  const at = cmd.indexOf(TEXT_START);
+  if (at >= 0 && TEXT_TAIL.test(cmd.slice(at))) {
+    cmd = cmd.slice(0, at);
+    if (!TEXT_HEAD.test(cmd)) return false;
+  }
   if (!LIFECYCLE_COMMAND.test(cmd)) return false;
   if (/`|\$\(/.test(cmd)) return false; // command substitution runs inside double quotes too
   const outsideQuotes = cmd.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, '""');

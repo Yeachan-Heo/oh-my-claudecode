@@ -95,6 +95,26 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(no.filter((c) => respond(c) !== null)).toEqual([]);
   });
 
+  it('(11a) the free-text form of the worker channel: its text lines are data, so text with kill, environment and command words passes; the same lines in a plain heredoc, an unquoted marker, a second marker line and a command after the closing marker are refused', () => {
+    const head = `omc team api send-message --input '{}' --text-stdin body <<'OMC_TEXT'`;
+    const text = (...lines) => `${head}\n${lines.join('\n')}\nOMC_TEXT`;
+    const passes = [
+      text('kill-session $(kill 1) printenv'),
+      text('git push origin main', 'claude -p x', 'omc team status t'),
+      text(`it's $(id) and 'quoted'`),
+      `omc team api transition-task-status --input '{}' --text-stdin result --json <<'OMC_TEXT'\nok\nOMC_TEXT`,
+      `omc team api write-task-checkpoint --input - --json <<'OMC_TEXT'\n{}\nOMC_TEXT`,
+    ];
+    expect(passes.filter((c) => denied(respond(c)))).toEqual([]);
+    const refused = [
+      `cat <<'OMC_TEXT'\ngit push origin main\nclaude -p x\nomc team status t\nOMC_TEXT`,
+      `omc team api send-message --input '{}' --text-stdin body <<OMC_TEXT\nkill-session 1\nOMC_TEXT`,
+      text('first', 'OMC_TEXT', 'ls'),
+      `${text('first')}\nls`,
+    ];
+    expect(refused.filter((c) => !denied(respond(c)))).toEqual([]);
+  });
+
   it('(11b) the allowed list holds the advisor command, an entry of it unblocks a command, and claude and the wrapper stay blocked', () => {
     const config = guard.guardConfig(ENV);
     expect([...config.allowed]).toEqual(['provider-advisor']);
