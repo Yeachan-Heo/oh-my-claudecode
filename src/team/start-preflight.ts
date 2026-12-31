@@ -9,6 +9,7 @@ import { resolveExecutionBackend } from './container-launch.js';
 import { resolveWorkerPermission } from './worker-permissions.js';
 import { cliHomeEnv } from './stage-router.js';
 import { parseEnvPassthrough, workerReceivesEnvName } from './worker-launch-ack.js';
+import { WORKER_LAUNCH_ENV_NAME_PATTERN } from './types.js';
 import { collectEvidence, type SettingsSource } from '../policy/evidence.js';
 import { readProjectRequirements } from '../../scripts/lib/project-requirements.mjs';
 import { missingBin } from '../../scripts/lib/requirement-names.mjs';
@@ -139,7 +140,7 @@ function claudeRootBypassFinding(
       ? ''
       : `${sandboxSet.join(' and ')} ${sandboxSet.length === 1 ? 'is' : 'are'} set here but workers do not receive ${
           sandboxSet.length === 1 ? 'it' : 'them'
-        }: start with OMC_TEAM_WORKER_ENV_PASSTHROUGH=${[...passed, ...sandboxSet].join(',')}.`;
+        }: start with OMC_TEAM_WORKER_ENV_PASSTHROUGH=${[...adviceNames(passed), ...sandboxSet].join(',')}.`;
   return {
     level: 'problem',
     code: 'claude_root_bypass',
@@ -150,6 +151,11 @@ function claudeRootBypassFinding(
 
 function isSet(value: string | undefined): boolean {
   return value !== undefined && value.length > 0;
+}
+
+/** The entries of an OMC_TEAM_*_ENV list that are variable names. An entry written as NAME=value is left out of the advice. */
+function adviceNames(names: string[]): string[] {
+  return names.filter((name) => WORKER_LAUNCH_ENV_NAME_PATTERN.test(name));
 }
 
 function applySkips(findings: PreflightFinding[], env: NodeJS.ProcessEnv): PreflightFinding[] {
@@ -251,7 +257,7 @@ function requirementFindings(input: PreflightInput, host: PreflightHost): Prefli
   });
 
   // One list to paste: the names already in the variable, then every name that is missing.
-  const list = [...new Set([...current, ...gaps.map((gap) => gap.name)])].join(',');
+  const list = [...new Set([...adviceNames(current), ...gaps.map((gap) => gap.name)])].join(',');
   const findings: PreflightFinding[] = [];
   for (const gap of gaps) {
     const certain = gap.sure.length > 0;

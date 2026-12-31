@@ -95,6 +95,18 @@ describe('start preflight: requires section', () => {
     expect(requiresCheck(dir, [claudeWorker], hostEnv(dir, { A_KEY: SECRET, OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'A_KEY' }))).toEqual([]);
   });
 
+  it('advises only the variable names, leaving out a list entry written as NAME=value', () => {
+    const dir = project({ '.claude/omc.jsonc': requiresEnv('A_KEY') });
+    const passthrough = hostEnv(dir, { A_KEY: SECRET, OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'GOOD_NAME,OTHER_NAME=text' });
+    expect(requiresCheck(dir, [claudeWorker], passthrough)).toEqual([
+      expect.objectContaining({ code: 'env_not_passed', fix: 'Start with OMC_TEAM_WORKER_ENV_PASSTHROUGH=GOOD_NAME,A_KEY.' }),
+    ]);
+    const container = hostEnv(dir, { A_KEY: SECRET, OMC_TEAM_EXECUTION_BACKEND: 'docker', OMC_TEAM_CONTAINER_ENV: 'GOOD_NAME,OTHER_NAME=text' });
+    expect(requiresCheck(dir, [claudeWorker], container)).toEqual([
+      expect.objectContaining({ code: 'env_not_passed', fix: 'Start with OMC_TEAM_CONTAINER_ENV=GOOD_NAME,A_KEY.' }),
+    ]);
+  });
+
   it('lets a Claude worker get a variable from its settings, and still reports a Codex worker', () => {
     const dir = project({
       '.claude/omc.jsonc': requiresEnv('A_KEY'),
@@ -226,6 +238,13 @@ describe('start preflight: claude as root', () => {
     const findings = rootCheck({ IS_SANDBOX: '1', OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'B' });
     expect(findings.map((finding) => finding.code)).toEqual(['claude_root_bypass']);
     expect(findings[0].fix).toContain('OMC_TEAM_WORKER_ENV_PASSTHROUGH=B,IS_SANDBOX');
+  });
+
+  it('advises only the variable names of the passthrough list, not NAME=value entries', () => {
+    const findings = rootCheck({ IS_SANDBOX: '1', OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'GOOD_NAME,OTHER_NAME=text' });
+    expect(findings[0].fix).toContain('OMC_TEAM_WORKER_ENV_PASSTHROUGH=GOOD_NAME,IS_SANDBOX.');
+    expect(findings[0].fix).not.toContain('text');
+    expect(findings[0].fix).not.toContain('OTHER_NAME=');
   });
 
   it('reports nothing on root when OMC_TEAM_PREFLIGHT_SKIP names the check', () => {
