@@ -1422,17 +1422,19 @@ describe("sendSlackBot ambiguous 2xx replies", () => {
   });
 });
 
+const fetchSenders: Array<[NotificationPlatform, () => Promise<unknown>]> = [
+  ["discord", () => sendDiscord({ enabled: true, webhookUrl: "https://discord.com/api/webhooks/123/abc" }, basePayload)],
+  ["discord-bot", () => sendDiscordBot({ enabled: true, botToken: "test-token", channelId: "123" }, basePayload)],
+  ["slack", () => sendSlack({ enabled: true, webhookUrl: "https://hooks.slack.com/services/T00/B00/xxx" }, basePayload)],
+  ["slack-bot", () => sendSlackBot({ enabled: true, botToken: "xoxb-test", channelId: "C1" }, basePayload)],
+];
+
 describe("retry hint of a non-2xx reply", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
-  const senders: Array<[NotificationPlatform, () => Promise<unknown>]> = [
-    ["discord", () => sendDiscord({ enabled: true, webhookUrl: "https://discord.com/api/webhooks/123/abc" }, basePayload)],
-    ["discord-bot", () => sendDiscordBot({ enabled: true, botToken: "test-token", channelId: "123" }, basePayload)],
-    ["slack", () => sendSlack({ enabled: true, webhookUrl: "https://hooks.slack.com/services/T00/B00/xxx" }, basePayload)],
-    ["slack-bot", () => sendSlackBot({ enabled: true, botToken: "xoxb-test", channelId: "C1" }, basePayload)],
-  ];
+  const senders = fetchSenders;
   const text = (body: string) => async () => body;
   const unreadable = async (): Promise<string> => {
     throw new Error("body read failed");
@@ -1454,6 +1456,29 @@ describe("retry hint of a non-2xx reply", () => {
       );
 
       expect(await send()).toStrictEqual({ platform, success: false, error: `HTTP ${status}`, ...(retry ? { retry } : {}) });
+    });
+  });
+});
+
+describe("network retry hint of a rejected fetch", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const fetchFailure = (cause: Record<string, unknown>): Error => Object.assign(new TypeError("fetch failed"), { cause });
+  const timeout = new DOMException("The operation was aborted due to timeout", "TimeoutError");
+
+  describe.each(fetchSenders)("%s", (platform, send) => {
+    it.each([
+      ["a pre-connect refusal", fetchFailure({ code: "ECONNREFUSED" }), { delivered: "no" }],
+      ["a pre-connect connect timeout", fetchFailure({ code: "ETIMEDOUT", syscall: "connect" }), { delivered: "no" }],
+      ["an ambiguous timeout", fetchFailure({ code: "ETIMEDOUT", syscall: "read" }), { delivered: "unknown" }],
+      ["a read failure", fetchFailure({ code: "ECONNRESET" }), { delivered: "unknown" }],
+      ["a timeout without a network code", timeout, { delivered: "unknown" }],
+    ] as const)("reports %s with its retry hint and unchanged error text", async (_name, failure, retry) => {
+      vi.stubGlobal("fetch", vi.fn().mockRejectedValue(failure));
+
+      expect(await send()).toStrictEqual({ platform, success: false, error: failure.message, retry });
     });
   });
 });

@@ -946,4 +946,25 @@ describe('channel transport failure hints', () => {
     expect(failure).toBeInstanceOf(ChannelApiError);
     expect((failure as ChannelApiError).retry).toBeUndefined();
   });
+
+  it.each([
+    ['ratelimited', '7', { delivered: 'no', afterMs: 7000 }],
+    ['invalid_auth', undefined, { delivered: 'no', refusedKey: true }],
+    ['internal_error', undefined, { delivered: 'unknown' }],
+    ['channel_not_found', '7', undefined],
+  ] as const)('passes the Slack %s refusal hint through the slack destination', async (error, retryAfter, retry) => {
+    const http: HttpClient = async () => ({
+      status: 200,
+      body: JSON.stringify({ ok: false, error }),
+      ...(retryAfter !== undefined ? { retryAfter } : {}),
+    });
+
+    const failure = await slackDestination({ botToken: 'xoxb-1', channelId: 'C1' }, http)
+      .sendText('hi', false)
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(ChannelApiError);
+    expect((failure as ChannelApiError).message).toBe(`slack chat.postMessage: ${error}`);
+    expect((failure as ChannelApiError).retry).toEqual(retry);
+  });
 });
