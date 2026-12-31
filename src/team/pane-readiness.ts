@@ -597,6 +597,11 @@ export function paneAcceptsReply(
   return !choiceDialogIsOpen(lines, patternsFor(provider).idlePromptLine);
 }
 
+/** Whether a choice dialog is open: typed text or Enter would answer it. */
+export function paneShowsChoiceDialog(captured: string, provider?: CliAgentType): boolean {
+  return choiceDialogIsOpen(paneLines(captured), patternsFor(provider).idlePromptLine);
+}
+
 function choiceDialogIsOpen(lines: readonly string[], promptLine: RegExp): boolean {
   const prompt = lines.findLastIndex((line) => promptLine.test(line));
   if (prompt < 0) return false;
