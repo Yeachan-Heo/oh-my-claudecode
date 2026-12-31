@@ -20,8 +20,15 @@ export interface InstructionRule {
 // The GitHub rules of redactTokens stop at the first `_` or `-` of a token: the part of it that they leave after their mask.
 const UNMASKED_TAIL = /\b(gh[pos]_|github_pat_)\*{4}[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]{10,})*/g;
 
-// A comparison in a coding rule (`access_token===undefined`), which the provider mask reads as `token=<value>`. In a URL `?token==x` is a value.
-const TOKEN_COMPARISON = /((?<![\w?&;])\w*token={2,3}(?!=))/i;
+// `token=<value>` where the provider mask takes it for a credential, but the value ends before a Markdown delimiter, which must stay.
+const TOKEN_PARAMETER = /((?:(?:^|[?;]|&+)(?:\w*_)?|(?<!\w)\w*_)token=[^&\s"'`)\]>]{4,})/i;
+
+/** A token parameter with its value masked. A comparison (`access_token===undefined`) stays; in a URL `?token==x` is a value. */
+function maskTokenParameter(text: string): string {
+  const comparison = /^(?:&&)?\w*token={2,3}(?!=)/i.exec(text)?.[0];
+  if (comparison === undefined) return text.replace(/(token=).+/i, '$1[REDACTED]');
+  return comparison + maskCredentialShapesExceptBearer(text.slice(comparison.length));
+}
 
 const RULE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -39,8 +46,8 @@ function maskRuleSecrets(text: string): string {
   if (PRIVATE_KEY_BLOCK.test(text)) return text;
   return redactTokens(text, { tokenShapedAuthorization: true })
     .replace(UNMASKED_TAIL, '$1****')
-    .split(TOKEN_COMPARISON)
-    .map((part, i) => (i % 2 === 1 ? part : maskCredentialShapesExceptBearer(part)))
+    .split(TOKEN_PARAMETER)
+    .map((part, i) => (i % 2 === 1 ? maskTokenParameter(part) : maskCredentialShapesExceptBearer(part)))
     .join('');
 }
 
