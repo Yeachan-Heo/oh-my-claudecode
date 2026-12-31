@@ -1929,6 +1929,17 @@ export function teamSleepBlocksRecovery(config: TeamConfig): boolean {
 }
 
 /**
+ * Whether a sleep holds its workers stopped on purpose. A stopping or waking sleep whose owner is dead holds nothing: its workers are
+ * not stopped on purpose, so the wait reports the interrupted sleep instead of reading them as dead workers to reassign.
+ */
+export function sleepStopsWorkers(config: TeamConfig): boolean {
+  const sleep = config.sleep;
+  if (sleep === undefined) return false;
+  if (sleep.phase === "stopping" || sleep.phase === "waking") return !isProcessIdentityDead(sleep.owner);
+  return true;
+}
+
+/**
  * A team that is stopping or waking is still in its sleep, and shutdown waits for it while the owner of that sleep is alive.
  * A dead owner blocks nothing; an owner whose identity cannot be checked counts as alive.
  */
@@ -12120,7 +12131,7 @@ export async function monitorTeamV2(
     const turnsWithoutProgress = turnProgress.turnsWithoutProgress;
 
     // A sleeping team, or a parked worker, has no provider running on purpose: a dead provider there is not a dead worker to reassign.
-    const stoppedOnPurpose = config.sleep !== undefined || w.parked !== undefined;
+    const stoppedOnPurpose = sleepStopsWorkers(config) || w.parked !== undefined;
     const entry: TeamSnapshotV2["workers"][number] = {
       name: w.name,
       alive,

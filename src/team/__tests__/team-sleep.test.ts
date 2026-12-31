@@ -6,11 +6,12 @@ import { join } from 'node:path';
 import { readTeamConfig } from '../monitor.js';
 import { hostBootNow } from '../host-boot.js';
 import { classifyAllDeadRecoveryEvidence } from '../runtime-cli.js';
+import { sleepStopsWorkers } from '../runtime-v2.js';
 import { removeWorkerContainer } from '../model-contract.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { currentProcessStartIdentity, currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 import { sleepTeam } from '../team-sleep.js';
-import type { TeamConfig, WorkerInfo, WorkerParked } from '../types.js';
+import type { TeamConfig, TeamRecoveryAttempt, TeamRuntimeOwnerEpoch, WorkerInfo, WorkerLaunchDescriptor, WorkerParked } from '../types.js';
 import { retireAndCleanupCurrentWorkerLaunchAttempt } from '../worker-launch-ack.js';
 
 const state = vi.hoisted(() => ({
@@ -20,8 +21,12 @@ const state = vi.hoisted(() => ({
   provider: new Map<string, 'alive' | 'dead' | 'unknown'>(),
   /** What the cleanup of a worker's launch returns, keyed by worker name; true when absent. */
   cleanupReturns: new Map<string, boolean>(),
-  /** Workers with no current launch attempt. */
-  noAttempt: new Set<string>(),
+  /** Workers whose checkpoint fails. */
+  checkpointFails: new Set<string>(),
+  /** The owned-pane stops, checkpoints and cleanups, in the order they ran. */
+  events: [] as string[],
+  /** The next final write (asleep or partial) is interrupted before it is saved. */
+  interruptFinalWrite: false,
   /** Workers whose container removal fails. */
   containerFails: new Set<string>(),
   /** Conversation each worker resolves to, keyed by worker name. */
@@ -39,6 +44,10 @@ vi.mock('../monitor.js', async (importOriginal) => {
     ...actual,
     saveTeamConfigAtRevision: vi.fn(async (...args: Parameters<typeof actual.saveTeamConfigAtRevision>) => {
       const [config, expectedRevision, cwd, afterCommit, options] = args;
+      if (state.interruptFinalWrite && (config.sleep?.phase === 'asleep' || config.sleep?.phase === 'partial')) {
+        state.interruptFinalWrite = false;
+        throw new Error('interrupted before the final write');
+      }
       if (state.loseFinalRevision && (config.sleep?.phase === 'asleep' || config.sleep?.phase === 'partial')) {
         state.loseFinalRevision = false;
         // Another writer commits a change to a field this sleep does not own, at the next revision.
@@ -69,13 +78,12 @@ vi.mock('../runtime-v2.js', async (importOriginal) => ({
 
 vi.mock('../worker-launch-ack.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../worker-launch-ack.js')>()),
-  loadCurrentWorkerLaunchAttempt: vi.fn(async (input: { workerName: string }) =>
-    state.noAttempt.has(input.workerName) ? null : { workerName: input.workerName }),
-  retireAndCleanupCurrentWorkerLaunchAttempt: vi.fn(async (attempt: { workerName: string }, _reason: string, cleanup: () => Promise<boolean>) => {
+  retireAndCleanupCurrentWorkerLaunchAttempt: vi.fn(async (attempt: { worker_name: string }, _reason: string, cleanup: () => Promise<boolean>) => {
+    state.events.push(`retire:${attempt.worker_name}`);
     const cleaned = await cleanup();
-    return cleaned && (state.cleanupReturns.get(attempt.workerName) ?? true);
+    return cleaned && (state.cleanupReturns.get(attempt.worker_name) ?? true);
   }),
-  observeWorkerLaunchProvider: vi.fn(async (attempt: { workerName: string }) => state.provider.get(attempt.workerName) ?? 'unknown'),
+  observeWorkerLaunchProvider: vi.fn(async (attempt: { worker_name: string }) => state.provider.get(attempt.worker_name) ?? 'unknown'),
 }));
 
 vi.mock('../worker-conversation.js', async (importOriginal) => ({
@@ -85,7 +93,10 @@ vi.mock('../worker-conversation.js', async (importOriginal) => ({
 
 vi.mock('../runtime-checkpoint.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../runtime-checkpoint.js')>()),
-  ensureRuntimeCheckpoints: vi.fn(async () => []),
+  ensureRuntimeCheckpoints: vi.fn(async (_teamName: string, workerName: string) => {
+    state.events.push(`checkpoint:${workerName}`);
+    return state.checkpointFails.has(workerName) ? [{ taskId: '3', ok: false as const, error: 'malformed' as const }] : [];
+  }),
 }));
 
 vi.mock('../team-ops.js', async (importOriginal) => ({
@@ -105,6 +116,10 @@ const INSTANCE = '11111111-1111-4111-8111-111111111111';
 const OTHER_INSTANCE = '22222222-2222-4222-8222-222222222222';
 const DEAD_PID = 999_999;
 const parkedAt = '2026-12-31T06:00:00.000Z';
+const LAUNCH_NONCE = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1';
+/** The launch attempt a worker of these tests was launched under; its identity is written with the config. */
+const attemptIdOf = (workerName: string): string => `aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa${workerName.slice(-1)}`;
+const CONTAINER_LAUNCH: WorkerLaunchDescriptor = { schema_version: 1, provider: 'claude', model: null, binary: '/bin/echo', args: [] };
 
 let cwd: string;
 let previousHome: string | undefined;
@@ -120,7 +135,7 @@ function worker(name: string, paneId: string | undefined, fields: Partial<Worker
     role: 'executor',
     assigned_tasks: [],
     worker_cli: 'claude',
-    launch_attempt_id: `attempt-${name}`,
+    launch_attempt_id: attemptIdOf(name),
     ...(paneId === undefined ? {} : { pane_id: paneId }),
     ...fields,
   };
@@ -158,9 +173,33 @@ function sleepState(phase: 'stopping' | 'partial' | 'asleep' | 'waking', owner: 
   return { phase, reason: 'user' as const, owner, requested_at: parkedAt, updated_at: parkedAt };
 }
 
+/** The launch identity a worker's launch writes; the loader reads it as the proof of the launch the worker names. */
+function writeLaunchIdentity(workerName: string, paneId: string, attemptId: string): void {
+  const path = absPath(cwd, TeamPaths.workerLaunchExpected(teamName, workerName, attemptId));
+  mkdirSync(join(path, '..'), { recursive: true });
+  writeFileSync(path, JSON.stringify({
+    schema_version: 1,
+    attempt_id: attemptId,
+    nonce: LAUNCH_NONCE,
+    instance_id: INSTANCE,
+    team_name: teamName,
+    worker_name: workerName,
+    pane_id: paneId,
+    provider: 'claude',
+    created_at: parkedAt,
+  }));
+}
+
+function dropLaunchIdentity(workerName: string): void {
+  rmSync(absPath(cwd, TeamPaths.workerLaunchExpected(teamName, workerName, attemptIdOf(workerName))));
+}
+
 function writeConfig(config: TeamConfig): void {
   mkdirSync(join(configPath(), '..'), { recursive: true });
   writeFileSync(configPath(), JSON.stringify(config));
+  for (const worker of config.workers) {
+    if (worker.pane_id && worker.launch_attempt_id) writeLaunchIdentity(worker.name, worker.pane_id, worker.launch_attempt_id);
+  }
 }
 
 function readConfigFile(): TeamConfig {
@@ -183,7 +222,9 @@ beforeEach(() => {
   state.liveness.clear();
   state.provider.clear();
   state.cleanupReturns.clear();
-  state.noAttempt.clear();
+  state.checkpointFails.clear();
+  state.events = [];
+  state.interruptFinalWrite = false;
   state.containerFails.clear();
   state.conversations.clear();
   state.tasks = [];
@@ -287,9 +328,9 @@ describe('sleepTeam', () => {
     expect(readConfigFile().workers[1]!.pane_id).toBe('%2');
   });
 
-  it('keeps the pane_id of a worker with no launch attempt to prove its stop against: partial', async () => {
+  it('keeps the pane_id of a worker whose launch identity is missing to prove its stop against: partial', async () => {
     writeConfig(baseConfig());
-    state.noAttempt.add('worker-2');
+    dropLaunchIdentity('worker-2');
 
     const result = await sleep();
 
@@ -322,6 +363,165 @@ describe('sleepTeam', () => {
     expect(result.outcome).toBe('partial');
     expect(result.workers[0]).toMatchObject({ name: 'worker-1', stopped: false });
     expect(readConfigFile().workers[0]!.parked).toMatchObject({ cleanup_pending: true });
+  });
+
+  it('parks a worker whose provider has already exited: its launch identity alone proves the stop', async () => {
+    writeConfig(baseConfig());
+    // An exited provider leaves no current launch record behind; the launch the worker recorded is still there.
+    expect(existsSync(absPath(cwd, TeamPaths.workerLaunchCurrent(teamName, 'worker-1')))).toBe(false);
+
+    const result = await sleep();
+
+    expect(result.outcome).toBe('asleep');
+    expect(retireMock().mock.calls.map(([attempt]) => attempt.worker_name).sort()).toEqual(['worker-1', 'worker-2']);
+    expect(readConfigFile().workers.map((w) => w.parked?.pane_id)).toEqual(['%1', '%2']);
+  });
+
+  it('a second sleep parks a worker whose container removal failed the first time', async () => {
+    writeConfig(baseConfig({ workers: [worker('worker-1', '%1'), worker('worker-2', '%2', { launch_descriptor: CONTAINER_LAUNCH })] }));
+    state.containerFails.add('worker-2');
+    await expect(sleep()).resolves.toMatchObject({ outcome: 'partial' });
+    expect(readConfigFile().workers[1]!.pane_id).toBe('%2');
+
+    state.containerFails.clear();
+    const again = await sleep();
+
+    expect(again).toEqual({
+      outcome: 'asleep',
+      workers: [
+        { name: 'worker-1', stopped: true, resumable: false },
+        { name: 'worker-2', stopped: true, resumable: false },
+      ],
+    });
+    expect(readConfigFile().sleep?.phase).toBe('asleep');
+    expect(readConfigFile().workers[1]!.parked).toMatchObject({ pane_id: '%2', reason: 'sleep' });
+  });
+
+  it('a second sleep parks the workers an interrupted sleep left with their panes', async () => {
+    writeConfig(baseConfig());
+    state.interruptFinalWrite = true;
+    await expect(sleep()).rejects.toThrow('interrupted before the final write');
+    expect(readConfigFile().workers.map((w) => w.pane_id)).toEqual(['%1', '%2']);
+    // The sleep the interrupted run left has an owner that is gone, so the next sleep takes it over.
+    writeFileSync(configPath(), JSON.stringify({ ...readConfigFile(), sleep: sleepState('stopping', { pid: DEAD_PID, process_started_at: 'linux:1' }) }));
+
+    const result = await sleep();
+
+    expect(result.outcome).toBe('asleep');
+    expect(readConfigFile().workers.map((w) => w.parked?.pane_id)).toEqual(['%1', '%2']);
+  });
+
+  it('checkpoints a worker before its pane is stopped', async () => {
+    writeConfig(baseConfig());
+
+    await expect(sleep()).resolves.toMatchObject({ outcome: 'asleep' });
+
+    expect(state.events.indexOf('checkpoint:worker-1')).toBeGreaterThanOrEqual(0);
+    expect(state.events.indexOf('checkpoint:worker-1')).toBeLessThan(state.events.indexOf('retire:worker-1'));
+  });
+
+  it('a failed checkpoint keeps the pane and sends no signal to it', async () => {
+    writeConfig(baseConfig());
+    state.checkpointFails.add('worker-1');
+
+    const result = await sleep();
+
+    expect(result.outcome).toBe('partial');
+    expect(result.workers[0]).toEqual({ name: 'worker-1', stopped: false, resumable: false });
+    expect(readConfigFile().workers[0]!.pane_id).toBe('%1');
+    expect(killed()).toEqual(['%2']);
+    expect(retireMock().mock.calls.map(([attempt]) => attempt.worker_name)).toEqual(['worker-2']);
+  });
+
+  it('keeps the conversation and the interruption of a parked worker that has a pane again', async () => {
+    const kept = { provider: 'claude', session_id: 'kept-session', transcript_path: null };
+    writeConfig(baseConfig({
+      workers: [worker('worker-1', '%1', { parked: parkedRecord({ interrupted: true, conversation: kept }) }), worker('worker-2', '%2')],
+    }));
+    state.conversations.set('worker-1', { provider: 'claude', session_id: 'fresh-session', transcript_path: null });
+
+    const result = await sleep();
+
+    expect(result.outcome).toBe('asleep');
+    expect(result.workers[0]).toEqual({ name: 'worker-1', stopped: true, resumable: true });
+    expect(readConfigFile().workers[0]!.parked).toEqual({
+      pane_id: '%1',
+      reason: 'sleep',
+      interrupted: true,
+      parked_at: expect.any(String),
+      conversation: kept,
+    });
+  });
+
+  describe('a recovery or a scale in progress', () => {
+    const identity = currentProcessStartIdentity()!;
+    const recovery = (): TeamRecoveryAttempt => ({
+      request_id: 'request-1',
+      recovery_id: 'recovery-1',
+      worker_name: 'worker-1',
+      owner_epoch: 1,
+      owner_nonce: 'owner-nonce',
+      phase: 'active',
+      state_revision: 1,
+      created_at: parkedAt,
+      updated_at: parkedAt,
+    });
+    const ownerEpoch = (pid: number, processStartedAt: string): TeamRuntimeOwnerEpoch => ({
+      epoch: 1,
+      nonce: 'owner-nonce',
+      pid,
+      process_started_at: processStartedAt,
+      created_at: parkedAt,
+    });
+
+    it('refuses while the recovery has a live owner, and changes nothing', async () => {
+      const config = baseConfig({ active_recovery: recovery(), runtime_owner_epoch: ownerEpoch(process.pid, identity) });
+      writeConfig(config);
+
+      await expect(sleep()).resolves.toEqual({ outcome: 'refused', reason: 'team_mutation_busy', workers: [] });
+      expect(readConfigFile()).toEqual(config);
+      expect(killed()).toEqual([]);
+      expect(retireMock()).not.toHaveBeenCalled();
+    });
+
+    it('goes ahead when the owner of the recovery is dead', async () => {
+      writeConfig(baseConfig({ active_recovery: recovery(), runtime_owner_epoch: ownerEpoch(DEAD_PID, 'linux:1') }));
+
+      await expect(sleep()).resolves.toMatchObject({ outcome: 'asleep' });
+    });
+
+    it.each<[string, Partial<TeamConfig>]>([
+      ['a scale-down', {
+        active_scale_down: {
+          operation_id: 'scale-down-1',
+          phase: 'draining',
+          pid: process.pid,
+          process_started_at: identity,
+          workers: [],
+          state_revision: 1,
+          created_at: parkedAt,
+          updated_at: parkedAt,
+        },
+      }],
+      ['an uncommitted scale-up', {
+        active_scale_up: {
+          operation_id: 'scale-up-1',
+          phase: 'effects',
+          pid: process.pid,
+          process_started_at: identity,
+          state_revision: 1,
+          created_at: parkedAt,
+          updated_at: parkedAt,
+        },
+      }],
+    ])('refuses while %s is in progress, and changes nothing', async (_label, extra) => {
+      const config = baseConfig(extra);
+      writeConfig(config);
+
+      await expect(sleep()).resolves.toEqual({ outcome: 'refused', reason: 'team_mutation_busy', workers: [] });
+      expect(readConfigFile()).toEqual(config);
+      expect(killed()).toEqual([]);
+    });
   });
 
   it('refuses while a live owner is in the stopping phase, and changes nothing', async () => {
@@ -486,12 +686,14 @@ describe('sleepTeam', () => {
       writeConfig(baseConfig());
       await expect(sleep()).resolves.toMatchObject({ outcome: 'asleep' });
       const config = readConfigFile();
-      const refresh = { allWorkerPaneIdsKnown: true, authoritativePaneIds: [] as string[] };
-      // runtime-v2 flags every worker of a sleeping team as stopped on purpose.
+      // The refresh reads the pane ids the config still holds: a sleeping team has none.
+      const authoritativePaneIds = config.workers.flatMap((w) => (w.pane_id ? [w.pane_id] : []));
+      const refresh = { allWorkerPaneIdsKnown: authoritativePaneIds.length === config.workers.length, authoritativePaneIds };
+      // The monitor flags every worker of a sleeping team as stopped on purpose.
       const workers = config.workers.map((w) => ({
         name: w.name,
         alive: false,
-        stoppedOnPurpose: config.sleep !== undefined || w.parked !== undefined,
+        stoppedOnPurpose: sleepStopsWorkers(config) || w.parked !== undefined,
         liveness: 'dead',
         providerLiveness: 'dead',
       }));

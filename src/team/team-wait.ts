@@ -42,6 +42,7 @@ export const TEAM_WAIT_REASONS = [
   'superseded',
   'team_closed',
   'team_asleep',
+  'sleep_interrupted',
   'all_tasks_finished',
   'worker_dead',
   'worker_provider_error',
@@ -252,11 +253,19 @@ function recoveringWorker(config: TeamConfig, now: number): string | null {
 
 /**
  * A stop or a wake whose owner is alive is still taking workers out or bringing them back, so its dead workers and its
- * idle workers do not end the wait. A dead owner holds nothing: the ordinary rules apply again.
+ * idle workers do not end the wait. A dead owner is not in progress: sleepInterrupted ends the wait instead.
  */
 function sleepInProgress(config: TeamConfig): boolean {
   const sleep = config.sleep;
   return sleep !== undefined && (sleep.phase === 'stopping' || sleep.phase === 'waking') && !isProcessIdentityDead(sleep.owner);
+}
+
+/**
+ * A stop or a wake whose owner is dead stopped partway: nothing carries it on, so the wait ends and the sleep or the wake is run again.
+ */
+function sleepInterrupted(config: TeamConfig): boolean {
+  const sleep = config.sleep;
+  return sleep !== undefined && (sleep.phase === 'stopping' || sleep.phase === 'waking') && isProcessIdentityDead(sleep.owner);
 }
 
 /** A free worker is not working on anything now: it is dead, or its pane says so, or its screen has been still. */
@@ -300,6 +309,8 @@ function nextStep(reason: TeamWaitReason, team: string): string {
       return 'The team is closed or closing. Nothing to wait for.';
     case 'team_asleep':
       return `The team is asleep. Run ${formatOmcCliInvocation(`team wake ${team}`)}.`;
+    case 'sleep_interrupted':
+      return `The sleep of the team stopped before it finished. Run ${formatOmcCliInvocation(`team sleep ${team}`)} again, or ${formatOmcCliInvocation(`team wake ${team}`)} to bring the team back.`;
     case 'all_tasks_finished':
       return `Review the results and any failed tasks, then run: ${formatOmcCliInvocation(`team shutdown ${team}`)}`;
     case 'worker_dead':
@@ -488,6 +499,7 @@ export async function waitForTeam(
     };
 
     if (cfg.sleep?.phase === 'asleep' || cfg.sleep?.phase === 'partial') return finish('team_asleep');
+    if (sleepInterrupted(cfg)) return finish('sleep_interrupted');
     if (snap.allTasksTerminal) return finish('all_tasks_finished');
     if (allDeadConfirmed) return finish('worker_dead');
     for (const reason of ATTENTION_REASON_ORDER) {

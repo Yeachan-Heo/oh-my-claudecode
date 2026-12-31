@@ -2,12 +2,14 @@ import { migrateTeamConfigRevision, readRevisionedTeamConfig, saveTeamConfigAtRe
 import { removeWorkerContainer } from './model-contract.js';
 import { ensureRuntimeCheckpoints } from './runtime-checkpoint.js';
 import { configuredPaneOwnership, paneTreeFence } from './runtime-v2.js';
+import { resolveRuntimeCliPath } from './runtime-owner-client.js';
+import { scaleUpFenceBlocks } from './scaling.js';
 import { observeProcessIdentity, currentProcessStartIdentity, isProcessIdentityDead } from './team-owner-epoch.js';
 import { withTeamInstanceLifecycleLock } from './team-instance.js';
 import { isTeamFromEarlierBoot } from './host-boot.js';
 import { teamListTasks } from './team-ops.js';
 import { getOwnedWorkerLiveness, killOwnedWorkerPane, type WorkerPaneOwnership } from './tmux-session.js';
-import { loadCurrentWorkerLaunchAttempt, observeWorkerLaunchProvider, retireAndCleanupCurrentWorkerLaunchAttempt } from './worker-launch-ack.js';
+import { loadWorkerLaunchAttempt, observeWorkerLaunchProvider, retireAndCleanupCurrentWorkerLaunchAttempt } from './worker-launch-ack.js';
 import { resolveWorkerConversation, type WorkerConversation } from './worker-conversation.js';
 import type { TeamConfig, TeamInstanceId, TeamSleepState, WorkerInfo, WorkerParked } from './types.js';
 
@@ -62,6 +64,17 @@ async function commitRevisioned<T>(
     if (await saveTeamConfigAtRevision(next, current.stateRevision, cwd)) return { config: next, info: planned.info };
   }
   throw new Error('stale_state_revision');
+}
+
+/**
+ * A recovery whose owner is alive, a scale-down, or a scale-up that is not committed: each one changes the workers, so the sleep
+ * waits for it. A recovery whose owner is dead blocks nothing.
+ */
+function teamChangeInProgress(config: TeamConfig): boolean {
+  const ownerDead = config.runtime_owner_epoch !== undefined && isProcessIdentityDead(config.runtime_owner_epoch);
+  return (config.active_recovery !== undefined && !ownerDead)
+    || config.active_scale_down !== undefined
+    || scaleUpFenceBlocks(config);
 }
 
 function currentOwner(): TeamSleepState['owner'] {
@@ -121,9 +134,10 @@ function conversationRecord(conversation: WorkerConversation | null): WorkerPark
 }
 
 /**
- * Stops one worker's pane under its current launch. Returns the parked record only with proof the provider is dead; any doubt
- * (missing ownership or launch, a failed checkpoint, a failed cleanup, a provider still alive or unknown) returns null and the
- * worker keeps its pane.
+ * Stops one worker's pane under the launch the worker recorded. Returns the parked record only with proof the provider is dead; any
+ * doubt (missing ownership or launch, a failed checkpoint, a failed cleanup, a provider still alive or unknown) returns null and the
+ * worker keeps its pane. The launch is read by its recorded identity, not as the current launch: a provider that has already exited
+ * has no current launch left to read.
  */
 async function stopWorkerPane(
   config: TeamConfig,
@@ -131,15 +145,26 @@ async function stopWorkerPane(
   worker: WorkerInfo,
   paneId: string,
   cwd: string,
-  conversation: WorkerConversation | null,
+  conversation: WorkerParked['conversation'],
 ): Promise<WorkerParked | null> {
   const provider = worker.launch_descriptor?.provider ?? worker.worker_cli;
   const ownership: WorkerPaneOwnership | null = configuredPaneOwnership(config, worker);
-  if (!provider || !ownership) return null;
-  const attempt = await loadCurrentWorkerLaunchAttempt({ cwd, teamName: config.name, workerName: worker.name, instanceId, provider });
+  if (!provider || !ownership || !worker.launch_attempt_id) return null;
+  const attempt = await loadWorkerLaunchAttempt({
+    cwd,
+    teamName: config.name,
+    workerName: worker.name,
+    instanceId,
+    paneId,
+    provider,
+    attemptId: worker.launch_attempt_id,
+    runtimeCliPath: resolveRuntimeCliPath(),
+  });
   if (!attempt) return null;
   const tasks = await teamListTasks(config.name, cwd);
-  const interrupted = tasks.some((task) => task.owner === worker.name && task.status === 'in_progress');
+  // A parked record keeps the interruption it was parked with; the tasks in progress now are not the ones it was parked with.
+  const interrupted = worker.parked?.interrupted
+    ?? tasks.some((task) => task.owner === worker.name && task.status === 'in_progress');
   const checkpoints = await ensureRuntimeCheckpoints(config.name, worker.name, cwd, 'worker_stopped');
   if (checkpoints.some((result) => !result.ok)) return null;
   const fence = paneTreeFence(ownership);
@@ -166,7 +191,7 @@ async function stopWorkerPane(
     reason: 'sleep',
     interrupted,
     parked_at: new Date().toISOString(),
-    conversation: conversationRecord(conversation),
+    conversation,
   };
 }
 
@@ -175,7 +200,9 @@ async function stopWorker(config: TeamConfig, instanceId: TeamInstanceId, worker
   if (worker.parked && !worker.pane_id) {
     return { name: worker.name, stopped: !worker.parked.cleanup_pending, resumable: worker.parked.conversation !== null, park: null };
   }
-  const conversation = await resolveWorkerConversation(config, worker, cwd).catch(() => null);
+  // The conversation a parked worker was parked with is kept; only a worker without one reads its conversation now.
+  const conversation = worker.parked?.conversation
+    ?? conversationRecord(await resolveWorkerConversation(config, worker, cwd).catch(() => null));
   const resumable = conversation !== null;
   if (!worker.pane_id) return { name: worker.name, stopped: false, resumable, park: null };
   const park = await stopWorkerPane(config, instanceId, worker, worker.pane_id, cwd, conversation).catch(() => null);
@@ -194,6 +221,7 @@ export async function sleepTeam(teamName: string, cwd: string, options: SleepTea
     const planned = await commitRevisioned(teamName, cwd, (config): Planned<{ previous: TeamSleepState | undefined; takenOver: boolean }> => {
       if (config.instance_id !== options.instanceId) return { refused: 'instance_mismatch' };
       if ((config.lifecycle_state ?? 'active') !== 'active') return { refused: 'team_not_active' };
+      if (teamChangeInProgress(config)) return { refused: 'team_mutation_busy' };
       const previous = config.sleep;
       if (previous?.phase === 'asleep') return { refused: 'already_asleep' };
       // A stopping or waking phase of a dead owner is taken over. A live owner's phase is a mutation in progress.
