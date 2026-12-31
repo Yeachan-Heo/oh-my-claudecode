@@ -8,7 +8,8 @@
 // --log-keys (with --log: one `keys` line with the *_API_KEY variables of its environment),
 // --model-option (offers a model config option), --set-model (answers session/set_model). Both reject the model "nope".
 // --mode markdown (a line of agent text in two chunks, then a quote line), --mode control (text with an ESC clear-screen sequence),
-// --mode hang (never answers a prompt and ignores session/cancel). A prompt whose text is "break" gets a JSON-RPC error.
+// --mode hang (never answers a prompt and ignores session/cancel), --mode die-at-new (exits without answering session/new).
+// A prompt whose text is "break" gets a JSON-RPC error.
 import { appendFileSync, writeFileSync } from 'node:fs';
 
 const args = process.argv.slice(2);
@@ -118,6 +119,7 @@ function handleRequest(message) {
       return;
     case 'session/new':
       record(`session cwd ${params.cwd}`);
+      if (mode === 'die-at-new') process.exit(1);
       reply({ sessionId: 'agent-s1', configOptions });
       return;
     case 'session/load':

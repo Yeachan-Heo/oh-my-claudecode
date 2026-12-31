@@ -12191,7 +12191,16 @@ export async function monitorTeamV2(
         `Investigate ${w.name}: ${providerState.provider} is waiting for an answer${providerReasonSuffix}; open its pane`,
       );
     }
-    if (providerState?.state === "failed" && expectedTaskId !== "") {
+    // A worker stopped by its input or a signal did not fail a turn, and a finished task needs no investigation.
+    const expectedWorkerTask = expectedTaskId === "" ? undefined : taskById.get(expectedTaskId);
+    const expectedWorkerTaskOpen =
+      expectedWorkerTask?.status === "pending" || expectedWorkerTask?.status === "in_progress";
+    if (
+      providerState?.state === "failed" &&
+      providerState.reason !== "worker_stopped" &&
+      !stoppedOnPurpose &&
+      expectedWorkerTaskOpen
+    ) {
       recommendations.push(
         `Investigate ${w.name}: the last ${providerState.provider} turn failed${providerReasonSuffix}`,
       );

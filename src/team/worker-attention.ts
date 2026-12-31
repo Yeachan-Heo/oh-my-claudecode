@@ -120,8 +120,9 @@ function attentionFor(
     };
   }
 
-  // Without a recorded error, a failed turn is reported with the same provider_error kind.
-  if (providerState?.state === 'failed' && open.length > 0) {
+  // Without a recorded error, a failed turn is reported with the same provider_error kind. A worker stopped by its input or a signal
+  // did not fail a turn.
+  if (providerState?.state === 'failed' && providerState.reason !== 'worker_stopped' && open.length > 0) {
     return {
       worker: worker.name,
       kind: 'provider_error',

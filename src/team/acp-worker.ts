@@ -385,10 +385,13 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
     parked = rl.line;
     rl.write('', { ctrl: true, name: 'e' });
     rl.write('', { ctrl: true, name: 'u' });
+    // Keys that leave the text on the line (a terminal that ignores them) set nothing aside.
+    if (rl.line !== '') parked = undefined;
     screen.setInput(rl.line, rl.cursor);
   };
+  /** Puts the set-aside text back on an empty line only, so typed text is never joined to it. Until the line is empty, it waits. */
   const restoreInput = (): void => {
-    if (finished || questions.length > 0 || parked === undefined) return;
+    if (finished || questions.length > 0 || parked === undefined || rl.line !== '') return;
     const held = parked;
     parked = undefined;
     rl.write(held);
@@ -441,10 +444,30 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
     fireCancel?.();
   };
 
+  /** Adds an instruction to the queue; the turn loop takes it when the turn in progress ends. */
+  const enqueue = (text: string): void => {
+    if (queue.length >= QUEUE_LIMIT) {
+      say('Queue full; instruction not accepted.');
+      return;
+    }
+    queue.push(text);
+    say(`Instruction received (${[...text].length} characters).`);
+    wake?.();
+    wake = undefined;
+  };
+
   const onLine = (raw: string): void => {
     if (finished) return;
     const text = clean(raw);
-    if (text.trim() === '') return;
+    if (text.trim() === '') {
+      // An empty line at a question sends the text set aside, so the draft is not lost behind the answer prompt.
+      if (questions.length > 0 && parked !== undefined) {
+        const held = parked;
+        parked = undefined;
+        enqueue(held);
+      }
+      return;
+    }
     const question = questions[0];
     if (question !== undefined) {
       const answer = text.trim().toLowerCase();
@@ -462,14 +485,8 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
         return;
       }
     }
-    if (queue.length >= QUEUE_LIMIT) {
-      say('Queue full; instruction not accepted.');
-      return;
-    }
-    queue.push(text);
-    say(`Instruction received (${[...text].length} characters).`);
-    wake?.();
-    wake = undefined;
+    enqueue(text);
+    restoreInput();
   };
 
   // Registered after readline, so each key has been applied to rl.line when the input line is drawn.
@@ -572,8 +589,8 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
       return;
     }
     live.connection = connection;
-    // The adapter's exit ends the worker, in a turn or not. A turn's request fails too; whichever comes first gives the same reason.
-    void connection.exited.then(() => endWorker(1, 'failed', 'acp_adapter_exited', 'The agent exited.'));
+    // The adapter's exit ends the worker only while it waits for input. During a turn the turn's request fails and reports it.
+    const adapterExit = connection.exited.then((): 'exited' => 'exited');
     if (finished) return;
     let session: string;
     try {
@@ -602,9 +619,16 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
       if (finished) return;
       if (queue.length === 0) {
         screen.setTail('prompt');
-        await new Promise<void>((resolveWake) => {
-          wake = resolveWake;
-        });
+        const woke = await Promise.race([
+          new Promise<'line'>((resolveWake) => {
+            wake = () => resolveWake('line');
+          }),
+          adapterExit,
+        ]);
+        if (woke === 'exited') {
+          endWorker(1, 'failed', 'acp_adapter_exited', 'The agent exited.');
+          return;
+        }
         continue;
       }
       const text = queue.shift() as string;

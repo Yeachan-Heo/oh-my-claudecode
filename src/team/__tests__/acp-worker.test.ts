@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
@@ -57,6 +57,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
   else process.env.OMC_STATE_DIR = savedStateDir;
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -176,9 +177,17 @@ async function waitFor(check: () => boolean, what: string): Promise<void> {
 const count = (values: string[], value: string): number => values.filter((entry) => entry === value).length;
 const logText = (run: Run): string => (existsSync(run.log) ? readFileSync(run.log, 'utf8') : '');
 
+/** A path the test creates to let the adapter ask its question. Its directory is removed after the test. */
+function askGate(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'omc-acpw-gate-'));
+  dirs.push(dir);
+  return join(dir, 'ask');
+}
+
 /**
  * A test adapter for node -e. It answers the start, echoes each prompt as agent text, and for the prompt "two" asks two questions at
- * once and echoes the two outcomes. With DIE_AT_REST set it exits shortly after the session starts.
+ * once and echoes the two outcomes. The prompt "slow" asks one question once the file named by ASK_GATE exists. With DIE_AT_REST set
+ * it exits shortly after the session starts.
  */
 const SCRIPT = `
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
@@ -213,7 +222,7 @@ const prompt = async (params) => {
   } else if (text === 'wrap') {
     update(params.sessionId, 'abcdefghijklmnopqrstuv');
   } else if (text === 'slow') {
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    while (process.env.ASK_GATE && !require('node:fs').existsSync(process.env.ASK_GATE)) await new Promise((resolve) => setTimeout(resolve, 10));
     const answer = await ask(params.sessionId, 'slow file');
     update(params.sessionId, 'answered ' + answer.result.outcome.optionId);
   } else if (text === 'two') {
@@ -469,12 +478,16 @@ describe('runAcpWorker', () => {
   }, 20_000);
 
   it('sets the unfinished input aside while a question waits, and puts it back after the answer', async () => {
-    const run = start({ provider: 'opencode', script: SCRIPT, tty: true, columns: 40 });
+    // TERM must not be dumb: readline then ignores the keys that clear the line.
+    vi.stubEnv('TERM', 'xterm');
+    const gate = askGate();
+    const run = start({ provider: 'opencode', script: SCRIPT, tty: true, columns: 40, env: { ASK_GATE: gate } });
     await waitFor(() => count(run.states(), 'idle') >= 1, 'the session to start');
     run.input.write('slow\n');
     await waitFor(() => run.screen().split('\n').at(-1) === 'Working (esc to interrupt)', 'the status row');
     run.input.write('draft');
     await waitFor(() => run.screen().split('\n').at(-1) === 'Working (esc to interrupt) draft', 'the draft on the status row');
+    writeFileSync(gate, '');
     await waitFor(() => run.raw().includes('Permission needed: slow file.'), 'the question');
     expect(run.screen().split('\n').at(-1)).toBe('answer:');
     run.input.write('y\n');
@@ -484,6 +497,26 @@ describe('runAcpWorker', () => {
     run.input.end();
     expect(await run.done).toBe(0);
     expect(run.screen()).toContain('| answered allow');
+    expect(run.screen()).toContain('| draft');
+  }, 20_000);
+
+  it('sends the text set aside at a question when an empty line is entered', async () => {
+    vi.stubEnv('TERM', 'xterm');
+    const gate = askGate();
+    const run = start({ provider: 'opencode', script: SCRIPT, tty: true, env: { ASK_GATE: gate } });
+    await waitFor(() => count(run.states(), 'idle') >= 1, 'the session to start');
+    run.input.write('slow\n');
+    await waitFor(() => run.screen().split('\n').at(-1) === 'Working (esc to interrupt)', 'the status row');
+    run.input.write('draft');
+    await waitFor(() => run.screen().split('\n').at(-1) === 'Working (esc to interrupt) draft', 'the draft on the status row');
+    writeFileSync(gate, '');
+    await waitFor(() => run.raw().includes('Permission needed: slow file.'), 'the question');
+    run.input.write('\n');
+    await waitFor(() => run.raw().includes('Instruction received (5 characters).'), 'the set-aside text queued');
+    run.input.write('y\n');
+    await waitFor(() => count(run.states(), 'idle') >= 3, 'the queued turn to end');
+    run.input.end();
+    expect(await run.done).toBe(0);
     expect(run.screen()).toContain('| draft');
   }, 20_000);
 
@@ -562,6 +595,15 @@ describe('runAcpWorker', () => {
     expect(await run.done).toBe(1);
     expect(run.states()).toEqual(['failed:acp_start_failed']);
     expect(run.screen()).toContain('The agent did not start: ACP_TURN_TIMEOUT');
+    expect(isAlive(adapterPid(run.log))).toBe(false);
+  }, 20_000);
+
+  it('ends with acp_start_failed when the adapter exits before it answers session/new, and reports it', async () => {
+    const run = start({ provider: 'gemini', stub: ['--mode', 'die-at-new'] });
+    expect(await run.done).toBe(1);
+    expect(run.states()).toEqual(['failed:acp_start_failed']);
+    expect(run.screen()).toContain('The agent did not start:');
+    expect(run.screen()).not.toContain('The agent exited.');
     expect(isAlive(adapterPid(run.log))).toBe(false);
   }, 20_000);
 
