@@ -52,21 +52,13 @@ function textOrNull(value: unknown): string | null {
   return typeof value === 'string' && value !== '' ? value : null;
 }
 
-function reportTime(value: unknown): number {
-  const text = textOrNull(value);
-  return text === null ? Number.NaN : Date.parse(text);
-}
-
 /**
- * The later valid of the status and heartbeat timestamps, never after `now`.
- * Null when neither report has a valid time.
+ * When the worker last wrote its status, never after `now`; null without a valid time. The heartbeat is left out: workers
+ * send one every few minutes, and it stamps last_turn_at even when nothing was done.
  */
-function lastReportMs(worker: SnapshotWorker, now: number): number | null {
-  const times = [worker.status.updated_at, worker.heartbeat?.last_turn_at]
-    .map(reportTime)
-    .filter(Number.isFinite);
-  if (times.length === 0) return null;
-  return Math.min(Math.max(...times), now);
+function lastStatusMs(worker: SnapshotWorker, now: number): number | null {
+  const time = Date.parse(textOrNull(worker.status.updated_at) ?? '');
+  return Number.isNaN(time) ? null : Math.min(time, now);
 }
 
 function attentionFor(
@@ -110,9 +102,9 @@ function attentionFor(
     if (idleMs >= stallGraceMs && taskIds.length > 0) {
       // Stale reports use the screen clock: a heartbeat-only refresh does not move
       // unchangedSince (the runtime-v2 digest leaves out last_turn_at), so report times
-      // are not used here. Other reasons keep the newer valid report time.
+      // are not used here. Other reasons keep the time of the last status write.
       const lastReport =
-        worker.stallReason === 'stale_or_missing_worker_reports' ? null : lastReportMs(worker, now);
+        worker.stallReason === 'stale_or_missing_worker_reports' ? null : lastStatusMs(worker, now);
       return {
         worker: worker.name,
         kind: 'not_reporting',

@@ -545,7 +545,30 @@ describe('deriveWorkerAttention', () => {
     ]);
   });
 
-  // Passes on the previous code too: lastReportMs already clamps a future report time to now.
+  it.each(['no_meaningful_turn_progress', 'no_work_start_evidence', 'missing_dependency'] as const)(
+    'not_reporting row: heartbeats alone do not reset the time of a %s stall',
+    (stallReason) => {
+      const sinceAfterHeartbeat = (heartbeatAt: string, updatedAt: string) => deriveWorkerAttention(snapshotOf(
+        [
+          worker({
+            name: 'worker-19',
+            stallReason,
+            unchangedSince: minutesAgo(10),
+            status: { state: 'working', updated_at: updatedAt },
+            heartbeat: { pid: 1, last_turn_at: heartbeatAt, turn_count: 3, alive: true },
+            assignedTasks: ['21'],
+          }),
+        ],
+        [task('21', 'pending', { owner: 'worker-19' })],
+      ), { now: NOW }).map((entry) => entry.since);
+
+      expect(sinceAfterHeartbeat(minutesAgo(4), minutesAgo(12))).toEqual([minutesAgo(12)]);
+      expect(sinceAfterHeartbeat(minutesAgo(0), minutesAgo(12))).toEqual([minutesAgo(12)]);
+      expect(sinceAfterHeartbeat(minutesAgo(0), '')).toEqual([minutesAgo(10)]);
+    },
+  );
+
+  // Passes on the previous code too: lastStatusMs clamps a future report time to now.
   it('not_reporting row: a report time in the future is cut to now', () => {
     const snapshot = snapshotOf(
       [
