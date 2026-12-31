@@ -20,7 +20,8 @@ function hasGpg(): boolean {
 const sshSigningAvailable = hasSshKeygen();
 const gpgAvailable = hasGpg();
 
-const gitMergeHelp = spawnSync('git', ['merge', '-h'], { encoding: 'utf-8' }).stdout ?? '';
+const gitMergeHelpResult = spawnSync('git', ['merge', '-h'], { encoding: 'utf-8' });
+const gitMergeHelp = `${gitMergeHelpResult.stdout ?? ''}\n${gitMergeHelpResult.stderr ?? ''}`;
 
 describe('auto-merge publication signature verification', () => {
   const context = useMergeFixture();
@@ -259,8 +260,10 @@ describe('auto-merge publication signature verification', () => {
     ['--verify-signatures -qm --no-verify-signatures', false],
     ['--verify-signatures --mess --no-verify-signatures', false],
     ['--verify-signatures --log --no-verify-signatures', true],
-    // Older Git versions reject this option themselves.
-    ...(gitMergeHelp.includes('compact-summary') ? [['--compact-summary', true] as [string, boolean]] : []),
+    // Older Git versions reject --compact-summary and resolve --com to --commit instead.
+    ...(gitMergeHelp.includes('compact-summary')
+      ? [['--compact-summary', true] as [string, boolean], ['--com', false] as [string, boolean]]
+      : [['--com', true] as [string, boolean]]),
   ] as Array<[string, boolean, boolean?]>)('applies branch merge options set by a hook like Git does: %s', async (options, published, detached) => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];

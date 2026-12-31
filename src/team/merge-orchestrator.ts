@@ -59,7 +59,7 @@
 
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, readlinkSync, rmSync, statSync, mkdirSync, mkdtempSync, symlinkSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
@@ -1379,6 +1379,45 @@ const MERGE_OPTION_DEFINITIONS: readonly MergeOptionDefinition[] = [
   { name: 'no-verify', argument: 'none' },
 ];
 
+let installedMergeOptionDefinitions: readonly MergeOptionDefinition[] | undefined;
+
+/** Long options listed by the installed Git's `git merge -h`. */
+function installedMergeLongOptionNames(): ReadonlySet<string> | undefined {
+  let result: ReturnType<typeof spawnSync>;
+  try {
+    result = spawnSync('git', ['merge', '-h'], {
+      encoding: 'utf-8',
+      env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
+      windowsHide: true,
+    });
+  } catch {
+    return undefined;
+  }
+  if (result.error) return undefined;
+  const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
+  const names = new Set<string>();
+  for (const match of output.matchAll(/^[ \t]+(?:-[A-Za-z0-9],?[ \t]+)?--(?:\[no-\])?([A-Za-z][A-Za-z0-9-]*)/gm)) {
+    names.add(match[1]!);
+  }
+  return names.size > 0 ? names : undefined;
+}
+
+/**
+ * Long options of the installed Git's merge. Options added in newer Git must
+ * not make an abbreviation ambiguous for an older installed Git: `--com` is
+ * `--commit` when the installed Git has no `--compact-summary`. Older help
+ * also omits `--verify` while still accepting it.
+ */
+function mergeOptionDefinitions(): readonly MergeOptionDefinition[] {
+  if (!installedMergeOptionDefinitions) {
+    const names = installedMergeLongOptionNames();
+    installedMergeOptionDefinitions = names
+      ? MERGE_OPTION_DEFINITIONS.filter(option => option.name === 'verify' || names.has(option.name))
+      : MERGE_OPTION_DEFINITIONS;
+  }
+  return installedMergeOptionDefinitions;
+}
+
 const MERGE_SHORT_OPTIONS: Readonly<Record<string, MergeOptionArgument>> = {
   n: 'none',
   e: 'none',
@@ -1398,17 +1437,18 @@ interface ResolvedMergeOption {
 
 /** Resolve a long option name the way parse-options does: exact, negation, then unique abbreviation. */
 function resolveMergeLongOption(name: string): ResolvedMergeOption | undefined {
-  const exact = MERGE_OPTION_DEFINITIONS.find(option => option.name === name);
+  const definitions = mergeOptionDefinitions();
+  const exact = definitions.find(option => option.name === name);
   if (exact) return { option: exact, negated: false };
   const negatedName = name.startsWith('no-') ? name.slice(3) : undefined;
   if (negatedName) {
-    const negatedExact = MERGE_OPTION_DEFINITIONS.find(
+    const negatedExact = definitions.find(
       option => option.name === negatedName && option.negatable !== false,
     );
     if (negatedExact) return { option: negatedExact, negated: true };
   }
   const candidates: ResolvedMergeOption[] = [];
-  for (const option of MERGE_OPTION_DEFINITIONS) {
+  for (const option of definitions) {
     if (option.name.startsWith(name)) candidates.push({ option, negated: false });
     if (negatedName && option.negatable !== false && option.name.startsWith(negatedName)) {
       candidates.push({ option, negated: true });
