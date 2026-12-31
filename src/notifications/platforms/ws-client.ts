@@ -34,6 +34,11 @@ export interface WsOptions {
   onMessage?: (text: string) => void;
   /** Called once after the connection closes, whether or not the handshake completed. */
   onClose?: () => void;
+  /**
+   * After this long with no data from the peer, a ping is sent; if the next such period also passes silently, the socket
+   * is destroyed. Unset: the connection is never probed.
+   */
+  idleTimeoutMs?: number;
 }
 
 export interface WsClient {
@@ -127,6 +132,28 @@ export function openWebSocket(options: WsOptions): Promise<WsClient> {
       },
     };
 
+    // Idle probe: any data from the peer, a pong included, restarts the clock.
+    const idleTimeoutMs = options.idleTimeoutMs;
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let pingPending = false;
+    const armIdle = (timeoutMs: number): void => {
+      idleTimer = setTimeout(() => {
+        if (pingPending) {
+          socket.destroy();
+          return;
+        }
+        pingPending = true;
+        if (!closing && !socket.destroyed) socket.write(encodeClientFrame(OP_PING, Buffer.alloc(0)));
+        armIdle(timeoutMs);
+      }, timeoutMs);
+    };
+    const noteActivity = (): void => {
+      if (!upgraded || idleTimeoutMs === undefined) return;
+      pingPending = false;
+      clearTimeout(idleTimer);
+      armIdle(idleTimeoutMs);
+    };
+
     const handleFrame = (fin: boolean, opcode: number, payload: Buffer): void => {
       if (opcode === OP_TEXT || opcode === OP_BINARY) {
         fragments = [payload];
@@ -199,6 +226,7 @@ export function openWebSocket(options: WsOptions): Promise<WsClient> {
         options.onOpen?.(client);
         resolve(client);
       }
+      noteActivity();
       readFrames();
     };
 
@@ -206,11 +234,14 @@ export function openWebSocket(options: WsOptions): Promise<WsClient> {
     socket.on("error", (error) => {
       if (!upgraded) reject(error);
     });
+    const onAbort = (): void => client.close();
     socket.on("close", () => {
+      clearTimeout(idleTimer);
+      options.signal?.removeEventListener("abort", onAbort);
       if (!upgraded) reject(new Error("connection closed before the WebSocket handshake"));
       options.onClose?.();
     });
-    options.signal?.addEventListener("abort", () => client.close(), { once: true });
+    options.signal?.addEventListener("abort", onAbort, { once: true });
     socket.once(socket instanceof TLSSocket ? "secureConnect" : "connect", onHandshake);
   });
 }

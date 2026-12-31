@@ -11,6 +11,7 @@ import { createHash } from "crypto";
 import { chmodSync, mkdirSync, readFileSync } from "fs";
 import { join } from "path";
 import { atomicWriteFileSync } from "../lib/atomic-write.js";
+import { lockPathFor, withFileLock } from "../lib/file-lock.js";
 import { createBaseRecord, updateBaseRecord, type FeishuDomain } from "./feishu.js";
 
 export interface KanbanTask {
@@ -40,6 +41,8 @@ interface KanbanEntry {
 
 const NAME = /^[A-Za-z0-9_-]+$/;
 const MAX_ERRORS = 3;
+/** A sync waits this long for another sync of the same table; a live holder is never reaped, so a long sync is waited for. */
+const LOCK_OPTIONS = { timeoutMs: 600_000, retryDelayMs: 50 };
 
 /** The Base fields of one task. The Base columns are named title, status and owner. */
 export function kanbanFields(task: KanbanTask): Record<string, string> {
@@ -73,7 +76,8 @@ function writeState(path: string, state: Record<string, KanbanEntry>): void {
 
 /**
  * Projects the tasks of one team into the Base table. `teamKey` identifies the team (its state root). The state is
- * written after every record, so a record created before a later failure is never created twice.
+ * written after every record, so a record created before a later failure is never created twice. The state file is locked
+ * from its read to its last write: two syncs of one shared table never both create the same record.
  */
 export async function syncKanban(options: {
   stateDir: string;
@@ -86,33 +90,39 @@ export async function syncKanban(options: {
 }): Promise<KanbanSyncResult> {
   const { stateDir, domain, token, appToken, tableId, teamKey, tasks } = options;
   const path = statePath(stateDir, tableId);
-  const state = readState(path);
-  const result: KanbanSyncResult = { created: 0, updated: 0, unchanged: 0, failed: 0, errors: [] };
+  return withFileLock(
+    lockPathFor(path),
+    async () => {
+      const state = readState(path);
+      const result: KanbanSyncResult = { created: 0, updated: 0, unchanged: 0, failed: 0, errors: [] };
 
-  for (const task of tasks) {
-    const key = recordKey(appToken, teamKey, task.id, task.createdAt);
-    try {
-      const fields = kanbanFields(task);
-      const hash = createHash("sha256").update(JSON.stringify(fields)).digest("hex");
-      const entry = state[key];
-      if (entry === undefined) {
-        const recordId = await createBaseRecord({ domain, token, appToken, tableId, fields });
-        state[key] = { recordId, hash };
-        writeState(path, state);
-        result.created++;
-      } else if (entry.hash !== hash) {
-        await updateBaseRecord({ domain, token, appToken, tableId, recordId: entry.recordId, fields });
-        state[key] = { recordId: entry.recordId, hash };
-        writeState(path, state);
-        result.updated++;
-      } else {
-        result.unchanged++;
+      for (const task of tasks) {
+        const key = recordKey(appToken, teamKey, task.id, task.createdAt);
+        try {
+          const fields = kanbanFields(task);
+          const hash = createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+          const entry = state[key];
+          if (entry === undefined) {
+            const recordId = await createBaseRecord({ domain, token, appToken, tableId, fields });
+            state[key] = { recordId, hash };
+            writeState(path, state);
+            result.created++;
+          } else if (entry.hash !== hash) {
+            await updateBaseRecord({ domain, token, appToken, tableId, recordId: entry.recordId, fields });
+            state[key] = { recordId: entry.recordId, hash };
+            writeState(path, state);
+            result.updated++;
+          } else {
+            result.unchanged++;
+          }
+        } catch (error) {
+          // One failing record must not stop the tasks after it; the count and the messages show it, and the next sync tries it again
+          result.failed++;
+          if (result.errors.length < MAX_ERRORS) result.errors.push(error instanceof Error ? error.message : String(error));
+        }
       }
-    } catch (error) {
-      // One failing record must not stop the tasks after it; the count and the messages show it, and the next sync tries it again
-      result.failed++;
-      if (result.errors.length < MAX_ERRORS) result.errors.push(error instanceof Error ? error.message : String(error));
-    }
-  }
-  return result;
+      return result;
+    },
+    LOCK_OPTIONS,
+  );
 }

@@ -8,6 +8,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { claudeInvocation } from '../platform/claude-invocation.js';
 import { redactTokens } from '../notifications/redact.js';
 import { untrustedEnvelopeAround } from '../../scripts/lib/context-text-sanitize.mjs';
 
@@ -74,13 +75,16 @@ export async function runIsolated(input: { key: string; prompt: string; outDir: 
 export function claudeReply(prompt: string): Promise<string> {
   return new Promise((resolve, reject) => {
     // The prompt carries text from outside, so the owner's CLAUDE.md files stay out: the reply must not repeat them.
+    // On Windows the npm install of claude is a claude.cmd shim, so the call goes through cmd.exe with every argument quoted.
+    const invocation = claudeInvocation([...CLAUDE_ARGS]);
     const child = execFile(
-      'claude',
-      [...CLAUDE_ARGS],
+      invocation.command,
+      invocation.args,
       {
         encoding: 'utf8',
         maxBuffer: MAX_REPLY_BYTES,
         timeout: RUN_TIMEOUT_MS,
+        windowsVerbatimArguments: invocation.windowsVerbatimArguments,
         env: { ...process.env, DISABLE_OMC: '1', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1' },
       },
       (error, stdout, stderr) => {

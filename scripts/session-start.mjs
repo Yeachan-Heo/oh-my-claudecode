@@ -2401,12 +2401,12 @@ async function workspaceTreeBlock(directory, projectMemoryModules) {
 }
 
 // The external memory context at session start (OMC_MEMORY_EXTERNAL_CONFIG with the claude-mem provider): one request for the
-// project, cut off at the session start deadline. The bridge returns the text already framed as untrusted data, or null.
+// project, cut off before the session start deadline less the output reserve. The bridge returns the text already framed as untrusted data, or null.
 async function externalStartMessage(directory, deadline) {
   if (!process.env.OMC_MEMORY_EXTERNAL_CONFIG) return null;
   const bridge = loadRecallBridge();
   if (!bridge) return null;
-  const budgetMs = Math.min(EXTERNAL_START_MAX_MS, deadline - Date.now());
+  const budgetMs = Math.min(EXTERNAL_START_MAX_MS, deadline - Date.now() - SESSION_START_OUTPUT_RESERVE_MS);
   if (budgetMs <= 0) return null;
   return bridge.sessionStartExternal({ cwd: directory, env: process.env, budgetMs });
 }

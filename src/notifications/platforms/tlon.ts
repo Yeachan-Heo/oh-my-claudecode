@@ -9,6 +9,7 @@
 import { randomUUID } from "node:crypto";
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
+import { pairRefusedSender } from "./webhook-channel.js";
 
 const RETRY_MS = 5000;
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -101,6 +102,12 @@ export function tlonDirectMessage(
   if (typeof essay?.author !== "string" || essay.author === ownShip) return null;
   const text = tlonStoryText(essay.content);
   return text === "" ? null : { messageId: id, sender: essay.author, text };
+}
+
+/** When the author wrote a chat event, in ms since the epoch, or undefined when the event carries no such time. */
+function tlonSentAt(event: unknown): number | undefined {
+  const sent = asRecord(asRecord(asRecord(asRecord(event)?.response)?.add)?.essay)?.sent;
+  return typeof sent === "number" ? sent : undefined;
 }
 
 /** The @ud text of the @da of `ms`, the form Tlon writs carry in their id: decimal digits grouped by threes with dots. */
@@ -251,6 +258,8 @@ export interface TlonInboundOptions {
   signal: AbortSignal;
   log: (message: string) => void;
   senderAllowed: (senderId: string) => boolean;
+  /** Called with the sender id of each live direct message the gate refuses: the pairing hook. */
+  refused?: (senderId: string) => void;
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -269,8 +278,10 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 
 /** One channel: subscribe to the chat firehose and hand each allowed direct message to the handler, acking every event. */
 async function receiveDirectMessages(options: TlonInboundOptions): Promise<void> {
-  const { settings, onMessage, signal, log, senderAllowed } = options;
+  const { settings, onMessage, signal, log, senderAllowed, refused } = options;
   const channel = await TlonChannel.open(settings);
+  // A message written before this moment is history replayed on connect, and never starts pairing.
+  const subscribedAt = Date.now();
   await channel.subscribeChatFirehose();
   for await (const event of channel.events(signal)) {
     if (event.body.response === "quit") throw new Error("Tlon chat subscription ended");
@@ -278,7 +289,10 @@ async function receiveDirectMessages(options: TlonInboundOptions): Promise<void>
       throw new Error("Tlon chat subscription failed");
     }
     const message = event.body.response === "diff" ? tlonDirectMessage(event.body.json, settings.ship) : null;
-    if (message && senderAllowed(message.sender)) {
+    if (message && !senderAllowed(message.sender)) {
+      const sentAt = tlonSentAt(event.body.json);
+      if (refused && sentAt !== undefined && sentAt >= subscribedAt) refused(message.sender);
+    } else if (message) {
       try {
         onMessage({
           platform: "tlon",
@@ -383,6 +397,7 @@ export const tlonAdapter: PlatformAdapter = {
       signal,
       log,
       senderAllowed: (senderId) => senderAllowed("tlon", senderId),
+      refused: pairRefusedSender(tlonAdapter, log),
     });
   },
 };

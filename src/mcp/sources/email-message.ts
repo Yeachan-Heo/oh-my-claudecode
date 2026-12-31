@@ -12,7 +12,7 @@ export interface EmailHeader {
 
 export interface EmailMessage {
   headers: EmailHeader[];
-  /** Everything after the first blank line, undecoded. */
+  /** Everything after the first blank line, as bytes: one char per byte, undecoded. */
   body: string;
 }
 
@@ -28,10 +28,20 @@ export interface EmailEnvelope {
 
 const AUTOMATED_LOCAL_PARTS: ReadonlySet<string> = new Set(['noreply', 'no-reply', 'mailer-daemon', 'bounce']);
 
+/** Parses a mail given as text. Its bytes are its UTF-8 encoding, so the result is the same as for the raw bytes. */
 export function parseMessage(raw: string): EmailMessage {
-  const separator = /\r?\n\r?\n/.exec(raw);
-  const head = separator ? raw.slice(0, separator.index) : raw;
-  const body = separator ? raw.slice(separator.index + separator[0].length) : '';
+  return parseBytes(Buffer.from(raw, 'utf8').toString('latin1'));
+}
+
+/** Parses a raw mail as himalaya prints it when read as latin1: one char per byte. Header values are UTF-8; the body stays bytes. */
+export function parseRawMessage(bytes: string): EmailMessage {
+  return parseBytes(bytes);
+}
+
+function parseBytes(bytes: string): EmailMessage {
+  const separator = /\r?\n\r?\n/.exec(bytes);
+  const head = separator ? bytes.slice(0, separator.index) : bytes;
+  const body = separator ? bytes.slice(separator.index + separator[0].length) : '';
   const headers: EmailHeader[] = [];
   for (const line of head.split(/\r?\n/)) {
     const last = headers[headers.length - 1];
@@ -43,7 +53,12 @@ export function parseMessage(raw: string): EmailMessage {
     if (colon <= 0) continue;
     headers.push({ name: line.slice(0, colon).trim().toLowerCase(), value: line.slice(colon + 1).trim() });
   }
-  return { headers, body };
+  return { headers: headers.map((header) => ({ name: header.name, value: utf8Of(header.value) })), body };
+}
+
+/** A header value read from its bytes as UTF-8. */
+function utf8Of(bytes: string): string {
+  return Buffer.from(bytes, 'latin1').toString('utf8');
 }
 
 export function headerValue(headers: readonly EmailHeader[], name: string): string | undefined {
@@ -149,12 +164,17 @@ function parseEnvelope(item: unknown): EmailEnvelope {
   };
 }
 
+/** The text of a mail given as text. See bodyTextOf. */
+export function bodyText(raw: string): string {
+  return bodyTextOf(parseMessage(raw));
+}
+
 /**
- * The text of a message: its text/plain part, or when there is none its text/html part with the tags removed.
+ * The text of a parsed message: its text/plain part, or when there is none its text/html part with the tags removed.
  * Parts are decoded from their transfer encoding and charset. Attachments are not text.
  */
-export function bodyText(raw: string): string {
-  const parts = textParts(parseMessage(raw));
+export function bodyTextOf(message: EmailMessage): string {
+  const parts = textParts(message);
   return (parts.find((part) => part.type === 'plain') ?? parts[0])?.text.trim() ?? '';
 }
 
@@ -186,7 +206,7 @@ function textParts(message: EmailMessage): TextPart[] {
   if (type.startsWith('multipart/')) {
     const boundary = parameter(contentType, 'boundary');
     if (boundary === undefined) return [];
-    return splitParts(message.body, boundary).flatMap((part) => textParts(parseMessage(part)));
+    return splitParts(message.body, boundary).flatMap((part) => textParts(parseBytes(part)));
   }
   const disposition = headerValue(message.headers, 'content-disposition')?.toLowerCase() ?? '';
   if (disposition.startsWith('attachment') || (type !== 'text/plain' && type !== 'text/html')) return [];
@@ -222,7 +242,8 @@ function decodeBody(message: EmailMessage, charset: string): string {
       .replace(/=([0-9A-Fa-f]{2})/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)));
     bytes = Buffer.from(decoded, 'latin1');
   } else {
-    return message.body;
+    // 7bit, 8bit and no encoding: the body is still bytes, so the charset decides its text.
+    bytes = Buffer.from(message.body, 'latin1');
   }
   return decodeCharset(bytes, charset);
 }

@@ -225,7 +225,7 @@ describe('part 5: kind of a gap (missing, unchecked, switch)', () => {
 
   it('an env need whose names are not switches is missing', () => {
     const view = featureOf(loadPanelWith(noPrograms()), 'email');
-    expect(gapOf(view, 'Set OMC_EMAIL_AUTHSERV_ID or OMC_EMAIL_TRUST_FROM.').kind).toBe('missing');
+    expect(gapOf(view, 'Set OMC_EMAIL_AUTHSERV_ID or OMC_EMAIL_TRUST_FROM=1.').kind).toBe('missing');
   });
 
   it('a feature that needs a feature the user switches by hand, with no variable, is unchecked', () => {

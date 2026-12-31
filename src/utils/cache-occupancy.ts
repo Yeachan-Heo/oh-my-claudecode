@@ -74,7 +74,8 @@ function processAlive(pid: number): boolean {
 // place, or none (a record of the previous publisher), belongs to an owner this machine cannot probe, so a local process probe never proves it gone.
 // Where no machine id can be read at all the machine is unknown (empty) and every record is foreign. The hardware addresses of the network interfaces
 // are no stand-in: they change when an adapter comes or goes.
-function machineId(): string {
+/** The machine id of this machine, or '' when it cannot be read (the file or the subprocess failed, or there is none). */
+export function machineId(): string {
   let machine = '';
   for (const file of ['/etc/machine-id', '/var/lib/dbus/machine-id']) {
     try { machine = readFileSync(file, 'utf8').trim(); } catch { /* no such file */ }

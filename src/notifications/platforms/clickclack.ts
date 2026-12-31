@@ -112,11 +112,13 @@ export async function runClickClackInbound(options: ClickClackInboundOptions): P
     });
     if (signal.aborted) return;
     await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, RETRY_MS);
-      signal.addEventListener("abort", () => {
+      const wake = (): void => {
         clearTimeout(timer);
+        signal.removeEventListener("abort", wake);
         resolve();
-      }, { once: true });
+      };
+      const timer = setTimeout(wake, RETRY_MS);
+      signal.addEventListener("abort", wake, { once: true });
     });
   }
 }

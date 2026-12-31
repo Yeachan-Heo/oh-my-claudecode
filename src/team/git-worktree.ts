@@ -334,7 +334,7 @@ function statusEntryPath(line: string): string {
 function isWorktreeDirtyExcept(wtPath: string, ignoredRootPaths: string[] = []): { dirty: boolean; entries: string[] } {
   try {
     const ignored = new Set(ignoredRootPaths);
-    const entries = execFileSync('git', ['status', '--porcelain'], { cwd: wtPath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true })
+    const entries = execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: wtPath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true })
       .split('\n')
       .filter(line => line.trim().length > 0);
     const relevantEntries = entries.filter(line => !ignored.has(statusEntryPath(line)));
@@ -968,6 +968,47 @@ export function assertWorkerWorktreeHasBase(teamName: string, workerName: string
   }
 }
 
+const isJsonObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/**
+ * Whether a settings file holds nothing but what uninstalling the auto-commit hook leaves: a `hooks` object whose only entry is
+ * an empty PostToolUse list. Any other key, or a hook still listed, is the worker's own setting. A symlink is never leftover.
+ */
+function isOmcHookSettingsLeftover(settingsPath: string): boolean {
+  let parsed: unknown;
+  try {
+    if (lstatSync(settingsPath).isSymbolicLink()) return false;
+    parsed = JSON.parse(readFileSync(settingsPath, 'utf-8'));
+  } catch {
+    return false;
+  }
+  if (!isJsonObject(parsed) || Object.keys(parsed).join(',') !== 'hooks') return false;
+  const hooks = parsed.hooks;
+  return isJsonObject(hooks)
+    && Object.keys(hooks).join(',') === 'PostToolUse'
+    && Array.isArray(hooks.PostToolUse)
+    && hooks.PostToolUse.length === 0;
+}
+
+/**
+ * The worker's hook settings file is OMC leftover that git does not track: git status lists it as untracked, and nothing in it is
+ * the worker's work. A tracked file is never leftover, since removing it would discard a committed change.
+ */
+function isUntrackedHookSettingsLeftover(wtPath: string): boolean {
+  if (!isOmcHookSettingsLeftover(join(wtPath, CLAUDE_HOOK_SETTINGS_PATH))) return false;
+  try {
+    const tracked = execFileSync('git', ['ls-files', '--', CLAUDE_HOOK_SETTINGS_PATH], { cwd: wtPath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true });
+    return tracked.trim() === '';
+  } catch {
+    return false;
+  }
+}
+
+/** Deletes the hook settings file when it is an untracked leftover, so `git worktree remove` does not find it. */
+function removeUntrackedHookSettingsLeftover(wtPath: string): void {
+  if (isUntrackedHookSettingsLeftover(wtPath)) rmSync(join(wtPath, CLAUDE_HOOK_SETTINGS_PATH), { force: true });
+}
+
 /**
  * Dry-run validation for worker worktree removal. This does not restore/remove
  * managed root AGENTS.md and does not delete backup state.
@@ -1014,7 +1055,9 @@ export function checkWorkerWorktreeRemovalSafety(
     ignoreRootAgents = true;
   }
 
-  const dirtyCheck = isWorktreeDirtyExcept(wtPath, ignoreRootAgents ? ['AGENTS.md'] : []);
+  const ignored: string[] = ignoreRootAgents ? ['AGENTS.md'] : [];
+  if (isUntrackedHookSettingsLeftover(wtPath)) ignored.push(CLAUDE_HOOK_SETTINGS_PATH);
+  const dirtyCheck = isWorktreeDirtyExcept(wtPath, ignored);
   if (dirtyCheck.dirty && !options.dirtyPreserved) {
     const error = new Error(`worktree_dirty: preserving dirty worker worktree at ${wtPath}`);
     (error as Error & { code?: string }).code = 'worktree_dirty';
@@ -1100,6 +1143,7 @@ export function removeWorkerWorktree(
       } catch { /* ignore */ }
     }
 
+    removeUntrackedHookSettingsLeftover(wtPath);
     const wasRegisteredWorktree = isRegisteredWorktreePath(gitRoot, wtPath);
     try {
       execFileSync('git', preserving ? ['worktree', 'remove', '--force', wtPath] : ['worktree', 'remove', wtPath], {

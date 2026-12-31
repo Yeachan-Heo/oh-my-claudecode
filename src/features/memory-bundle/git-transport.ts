@@ -186,9 +186,12 @@ function projectAddressesOf(projectRoot: string): string[] {
     .map((line) => line.slice(line.indexOf(' ') + 1));
 }
 
-/** Whether an address is a URL (`scheme://` or `user@host:path`) rather than a local path. */
+/**
+ * Whether an address is a URL (`scheme://`, `user@host:path`, or `host:path` of an SSH alias) rather than a local path. A one-letter host is
+ * a drive letter, so `C:\repo` stays a local path.
+ */
 function isUrlAddress(address: string): boolean {
-  return /^[a-z][a-z0-9+.-]*:\/\//i.test(address) || /^[^/\s]+@[^/\s]+:/.test(address);
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(address) || /^[^/\s]+@[^/\s]+:/.test(address) || /^[^/\\\s:]{2,}:/.test(address);
 }
 
 /** An address as it compares with another: a local path made absolute from the project, without a trailing slash or `.git`. */

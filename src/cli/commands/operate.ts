@@ -195,6 +195,7 @@ export async function operateStart(options: OperateStartOptions): Promise<number
     tmuxSocket: linked.link.tmuxSocket,
     sessionId: linked.link.sessionId,
     transcriptPath: linked.link.transcriptPath,
+    cwd: linked.link.cwd,
   });
   saveOperateState(omcRoot, state);
 

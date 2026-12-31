@@ -26,7 +26,7 @@ import {
 } from "../inbound-media.js";
 import { deferInboundMedia, renderDeferredMedia, streamToFile, type DeferredFile } from "./deferred-media.js";
 import { BOT_FRAMEWORK_KEYS_URL, BotKeys, verifyBotToken } from "./teams-auth.js";
-import { serveWebhookUntil, type WebhookRoute } from "./webhook-channel.js";
+import { pairRefusedSender, serveWebhookUntil, type WebhookRoute } from "./webhook-channel.js";
 import type { PlatformAdapter } from "./registry.js";
 
 export const TEAMS_PATH = "/api/messages";
@@ -241,6 +241,8 @@ export interface TeamsRouteOptions {
   requireMention?: boolean;
   /** The sender gate. A sender it refuses gets no message, and no file of its activity is named. */
   allowed: (senderId: string) => boolean;
+  /** Called with the sender id of each message the gate refuses: the pairing hook. */
+  refused?: (senderId: string) => void;
   /** Receives one line for each message of a sender the gate refuses. */
   log?: (line: string) => void;
 }
@@ -252,7 +254,7 @@ export interface TeamsRouteOptions {
  * beforePrompt hook, after the 200 answer.
  */
 export function teamsRoute(options: TeamsRouteOptions): WebhookRoute {
-  const { appId, tenantId, keys, store, now, requireMention = true, allowed, log } = options;
+  const { appId, tenantId, keys, store, now, requireMention = true, allowed, refused, log } = options;
   return {
     path: TEAMS_PATH,
     health: true,
@@ -274,6 +276,7 @@ export function teamsRoute(options: TeamsRouteOptions): WebhookRoute {
       if (inbound === null) return [];
       if (!allowed(inbound.message.senderId)) {
         log?.("teams message from a sender outside the allow list ignored");
+        refused?.(inbound.message.senderId);
         return [];
       }
       store.remember(inbound.message.chat, inbound.reference);
@@ -506,6 +509,7 @@ export const teamsAdapter: PlatformAdapter = {
           store: teamsReferenceStore(),
           requireMention: settings.requireMention,
           allowed: (senderId) => senderAllowed("teams", senderId),
+          refused: pairRefusedSender(teamsAdapter, log),
           log,
         }),
         host: settings.host,

@@ -1259,6 +1259,35 @@ async function endAutoMergeService(input: AutoMergeServiceInput): Promise<void> 
   });
 }
 
+/**
+ * A recovery owner that synced the team under a newer service generation takes the merge service over from the
+ * superseded one: it writes its own status, then runs the service loop, which publishes ready and answers the
+ * shutdown's drain request. The status is written before the loop starts, so a repeated sync starts no second loop.
+ */
+function takeOverAutoMergeService(config: TeamConfig, cwd: string, descriptor: ServiceDescriptor): void {
+  const claimed = readAutoMergeServiceStatus(config.name, cwd);
+  if (!claimed || claimed.serviceGeneration >= descriptor.service_generation || !config.instance_id) return;
+  const input: AutoMergeServiceInput = {
+    teamName: config.name,
+    cwd,
+    instanceId: config.instance_id,
+    workspaceRoot: descriptor.workspace_root,
+    serviceGeneration: descriptor.service_generation,
+    serviceAttemptId: descriptor.service_attempt_id,
+  };
+  writeAutoMergeServiceStatus(config.name, cwd, {
+    pid: process.pid,
+    processStartedAt: currentProcessStartIdentity() ?? undefined,
+    serviceGeneration: input.serviceGeneration,
+    serviceAttemptId: input.serviceAttemptId,
+    state: "starting",
+    unmerged: [],
+  });
+  void runAutoMergeServiceLoop(input).catch((error: unknown) => {
+    process.stderr.write(`[auto-merge-service] ${String(error)}\n`);
+  });
+}
+
 export async function reconcileCommittedTeamServices(
   config: TeamConfig,
   cwd: string,
@@ -1425,15 +1454,17 @@ export async function reconcileCommittedTeamServices(
           cadenceContextMatches(candidate, context),
         ),
       );
-    return cadenceRemovalsConverged &&
+    const synced =
+      cadenceRemovalsConverged &&
       !staleOrchestratorRemovalFailed &&
       exactCadence &&
       local.registeredWorkers.size === expectedWorkers.size &&
       [...expectedWorkers].every((workerName) =>
         local.registeredWorkers.has(workerName),
-      )
-      ? "synced"
-      : "repair_required";
+      );
+    if (!synced) return "repair_required";
+    takeOverAutoMergeService(config, cwd, descriptor);
+    return "synced";
   } catch {
     return "repair_required";
   }

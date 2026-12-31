@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { readHostAgents } from './agents.js';
 import { CoordinatorError } from './envelope.js';
 import { backupsDir } from './paths.js';
+import { userFileWriteTarget } from '../lib/atomic-write.js';
 import { spawnSync } from 'node:child_process';
 import { startSession, stopSession } from './start.js';
 import { quote } from '../../scripts/lib/bg-session.mjs';
@@ -77,14 +78,16 @@ function writeCodexBlock(path: string, table: string): void {
   const next = start !== -1 && end !== -1
     ? `${old.slice(0, start)}${block}${old.slice(end + CODEX_END.length).replace(/^\n/, '')}`
     : `${old.endsWith('\n') || old === '' ? old : `${old}\n`}${old === '' ? '' : '\n'}${block}`;
-  mkdirSync(dirname(path), { recursive: true });
+  // A symlink is followed to the file it names, so the link survives the rename and that file gets the table.
+  const target = userFileWriteTarget(path);
+  mkdirSync(dirname(target), { recursive: true });
   if (old !== '') {
     mkdirSync(backupsDir(), { recursive: true, mode: 0o700 });
     copyFileSync(path, join(backupsDir(), `config-${Date.now()}.toml`));
   }
-  const temporary = `${path}.${process.pid}.tmp`;
+  const temporary = `${target}.${process.pid}.tmp`;
   writeFileSync(temporary, next, { encoding: 'utf8', mode: 0o600 });
-  renameSync(temporary, path);
+  renameSync(temporary, target);
 }
 
 /** Reads `claude --version` and checks the host has `claude agents --json` and a new enough version for background resume. */

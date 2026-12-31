@@ -827,6 +827,14 @@ class RateLimiter {
     return true;
   }
 
+  /** Epoch milliseconds when a slot is free: now when one is free already. Takes no slot. */
+  nextFreeAt(): number {
+    if (this.hasCapacity()) return Date.now();
+    // hasCapacity dropped the expired timestamps: a slot frees when the oldest of those that fill the limit leaves the window.
+    const blocking = this.timestamps[this.timestamps.length - this.maxPerMinute];
+    return (blocking ?? Date.now()) + this.windowMs;
+  }
+
   reset(): void {
     this.timestamps = [];
   }
@@ -1063,6 +1071,8 @@ interface AdapterActionResult {
   disposition: InboundDisposition;
   /** The message waits in the chat batcher: its queue row settles when the batcher injects or releases it. */
   held: boolean;
+  /** Set when the rate limit refused the message: the epoch time its window frees. A failed action with this set is not failed for good. */
+  deferUntil?: number;
 }
 
 /** Perform the action of a decided adapter message. A failed action reports the outcome that releases the message. */
@@ -1076,6 +1086,7 @@ async function actOnAdapterDecision(
   let outcome: AdapterMessageOutcome = "handled";
   let disposition: InboundDisposition = { accepted: false };
   let held = false;
+  let deferUntil: number | undefined;
   switch (decision.action) {
     case "drop":
       log(`REJECTED ${message.platform} message ${message.messageId}: ${decision.reason}`);
@@ -1118,9 +1129,10 @@ async function actOnAdapterDecision(
         break;
       }
       if (!rateLimiter.canProceed()) {
-        log(`WARN: Rate limit exceeded, dropping ${message.platform} message ${message.messageId}`);
+        log(`WARN: Rate limit exceeded, ${message.platform} message ${message.messageId} waits for a free window`);
         state.errors++;
         outcome = "failed";
+        deferUntil = rateLimiter.nextFreeAt();
         break;
       }
       const success = await injectReply(mapping.tmuxPaneId, composeInboundText(message.text, []), message.platform, config, mapping);
@@ -1135,7 +1147,7 @@ async function actOnAdapterDecision(
       break;
     }
   }
-  return { outcome, disposition, held };
+  return { outcome, disposition, held, deferUntil };
 }
 
 /** True when chat routes can route a message: the switch is on and at least one route is configured. */
@@ -1213,7 +1225,7 @@ const ROUTE_PLATFORM_LABEL: Record<string, string> = {
 export async function deliverRoutedMessages(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
-  rateLimiter: { canProceed(): boolean },
+  rateLimiter: Pick<RateLimiter, "canProceed" | "nextFreeAt">,
 ): Promise<void> {
   if (!routing) return;
   for (const batch of routing.batcher.flush()) {
@@ -1223,9 +1235,9 @@ export async function deliverRoutedMessages(
     const command = chatSessionsEnabled() ? parseSessionCommand(batch.text) : null;
     if (command) {
       if (!rateLimiter.canProceed()) {
-        log(`WARN: Rate limit exceeded, chat command ${first.messageId} waits for a later attempt`);
+        log(`WARN: Rate limit exceeded, chat command ${first.messageId} waits for a free window`);
         state.errors++;
-        retryRouted(batch.messages, "rate limit");
+        deferRouted(batch.messages, rateLimiter.nextFreeAt());
         continue;
       }
       await runChatCommand(config, first, command, batch.match.paneId);
@@ -1267,9 +1279,10 @@ export async function deliverRoutedMessages(
     await settleRouted(released, "dropped");
     for (const [index, injection] of injections.entries()) {
       if (!rateLimiter.canProceed()) {
-        log(`WARN: Rate limit exceeded, routed message ${injection.messages[0].messageId} waits for a later injection`);
+        log(`WARN: Rate limit exceeded, routed message ${injection.messages[0].messageId} waits for a free window`);
         state.errors++;
-        for (const waiting of injections.slice(index)) retryRouted(waiting.messages, "rate limit");
+        const deferUntil = rateLimiter.nextFreeAt();
+        for (const waiting of injections.slice(index)) deferRouted(waiting.messages, deferUntil);
         break;
       }
       const outcome = await injectReplyOutcome(
@@ -1455,11 +1468,23 @@ async function settleRouted(messages: readonly InboundMessage[], outcome: Prompt
  * The message ids are forgotten first, so the retried copy is not taken for a duplicate.
  */
 function retryRouted(messages: readonly InboundMessage[], error: string): void {
+  releaseRouted(messages, (row) => ingress().markFailed(row, error, Date.now()));
+}
+
+/**
+ * Returns the queue rows of messages the rate limit refused: each is due again at `deferUntil`, and no attempt is counted.
+ * The message ids are forgotten first, as in retryRouted.
+ */
+function deferRouted(messages: readonly InboundMessage[], deferUntil: number): void {
+  releaseRouted(messages, (row) => ingress().defer(row, deferUntil));
+}
+
+function releaseRouted(messages: readonly InboundMessage[], returnRow: (row: number) => void): void {
   for (const message of messages) {
     if (message.row === undefined) continue;
     routing?.batcher.forget(message);
     adapterDeduper.forget(adapterMessageKey(message.platform, message.messageId));
-    ingress().markFailed(message.row, error, Date.now());
+    returnRow(message.row);
   }
 }
 
@@ -2444,7 +2469,7 @@ async function drainAdapterInbound(
   const adapter = platformAdapter(message.platform);
   if (adapter?.beforePrompt && !(await adapter.beforePrompt(message))) return "delivered";
   const result = await handleAdapterMessage(message, config, state, rateLimiter);
-  if (result.outcome === "failed") return "retry";
+  if (result.outcome === "failed") return result.deferUntil === undefined ? "retry" : { deferUntil: result.deferUntil };
   if (result.held) return "held";
   await runPromptHook(message, result.disposition.accepted ? "delivered" : "dropped");
   return "delivered";

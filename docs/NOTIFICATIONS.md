@@ -53,8 +53,8 @@ An adapter's notifications can be held while the user is at the terminal. This i
 With the settings present, the rules are:
 
 - Screen unlocked: the notification is not sent, and it is not sent later.
-- Screen locked: the notification is sent at once. On Linux the lock is read from `loginctl` (`LockedHint=yes`).
-  On macOS it is read from `ioreg`.
+- Screen locked: the notification is sent at once. On Linux the lock is read from `loginctl` (`LockedHint=yes`) of the user's graphical session
+  (`Type=x11`, `wayland` or `mir`); any other session type is unknown. On macOS it is read from `ioreg`.
 - Screen state unknown: the notification is sent.
 - `IDLE_SECONDS` only switches the gate on. Its value is not read, and there is no countdown.
 

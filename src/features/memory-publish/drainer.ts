@@ -104,9 +104,17 @@ export function releaseDrain(project: string): void {
   if (lock !== null && lock.pid === process.pid) rmSync(drainPidFile(project), { force: true });
 }
 
-/** Starts a detached drain of the project unless one is alive. Start failures are logged; the caller's write has already happened. */
+/**
+ * Projects whose detached drain this process started and that have not exited yet. The drain writes its lock only once it runs,
+ * so the lock alone cannot tell a write made before that.
+ */
+const startedDrains = new Set<string>();
+
+/**
+ * Starts a detached drain of the project unless one is alive or this process has one running. Start failures are logged; the caller's write has already happened.
+ */
 export function startPublishDrain(project: string, env: NodeJS.ProcessEnv = process.env): void {
-  if (drainRunning(project)) return;
+  if (startedDrains.has(project) || drainRunning(project)) return;
   try {
     const modulePath = publishRunModulePath(here);
     const script = `import(${JSON.stringify(pathToFileURL(modulePath).href)})`
@@ -122,7 +130,13 @@ export function startPublishDrain(project: string, env: NodeJS.ProcessEnv = proc
         env: childEnv(env),
         windowsHide: true,
       });
+      const forget = (): void => {
+        startedDrains.delete(project);
+      };
+      startedDrains.add(project);
+      child.once('exit', forget);
       child.on('error', error => {
+        forget();
         console.error(`[memory-publish] could not start the drain: ${error.message}`);
       });
       child.unref();

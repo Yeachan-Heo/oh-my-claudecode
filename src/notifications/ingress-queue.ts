@@ -3,7 +3,8 @@
  *
  * A reply is enqueued before its platform offset is saved; when the enqueue throws, the offset stays and the
  * reply is fetched again. A delivered row keeps no text. Only the injection is retried: a failed row waits a
- * growing delay and goes `dead` after INGRESS_MAX_ATTEMPTS failures. `resubmit` puts a dead row back in line.
+ * growing delay and goes `dead` after INGRESS_MAX_ATTEMPTS failures. A refusal by the rate limit is no failure: the row
+ * waits for a free window and takes no attempt. `resubmit` puts a dead row back in line.
  * A row whose message waits in memory for its injection is held: no drain selects it again until `releaseHeld`
  * runs at the next start, which makes every held row due again.
  */
@@ -57,6 +58,7 @@ export interface IngressQueue {
   markDone(id: number): void;
   markFailed(id: number, error: string, now: number): IngressRow;
   markDead(id: number, error: string): void;
+  defer(id: number, nextAt: number): void;
   hold(id: number): void;
   releaseHeld(): number;
   resubmit(id: number, now: number): boolean;
@@ -68,8 +70,9 @@ export interface IngressQueue {
 /**
  * `delivered`: the reply reached the pane. `retry`: nothing reached it, a later attempt may deliver. `dead`: it may have
  * reached the pane, so it is never retried. `held`: the message waits in memory for its injection, which settles the row.
+ * `{ deferUntil }`: the rate limit refused it; the row is due again at that epoch time and no attempt is counted.
  */
-export type DeliveryOutcome = "delivered" | "retry" | "dead" | "held";
+export type DeliveryOutcome = "delivered" | "retry" | "dead" | "held" | { deferUntil: number };
 
 export interface DrainResult {
   delivered: number;
@@ -143,7 +146,7 @@ export function openIngressQueue(file: string): IngressQueue {
     "UPDATE ingress SET attempts = ?, last_error = ?, state = ?, next_at = ? WHERE id = ?",
   );
   const markDeadStmt = db.prepare("UPDATE ingress SET state = 'dead', attempts = attempts + 1, last_error = ? WHERE id = ?");
-  const holdStmt = db.prepare("UPDATE ingress SET next_at = ? WHERE id = ? AND state = 'pending'");
+  const setNextAt = db.prepare("UPDATE ingress SET next_at = ? WHERE id = ? AND state = 'pending'");
   const releaseHeldStmt = db.prepare("UPDATE ingress SET next_at = 0 WHERE state = 'pending' AND next_at = ?");
   const resubmit = db.prepare(
     "UPDATE ingress SET state = 'pending', attempts = 0, last_error = NULL, next_at = ? WHERE id = ? AND state = 'dead'",
@@ -185,8 +188,11 @@ export function openIngressQueue(file: string): IngressQueue {
     markDead(id, error) {
       markDeadStmt.run(error, id);
     },
+    defer(id, nextAt) {
+      setNextAt.run(nextAt, id);
+    },
     hold(id) {
-      holdStmt.run(HELD_NEXT_AT, id);
+      setNextAt.run(HELD_NEXT_AT, id);
     },
     releaseHeld() {
       return releaseHeldStmt.run(HELD_NEXT_AT).changes;
@@ -231,6 +237,9 @@ export async function drainIngress(
       result.delivered++;
     } else if (outcome === "held") {
       queue.hold(row.id);
+    } else if (typeof outcome === "object") {
+      queue.defer(row.id, outcome.deferUntil);
+      result.failed++;
     } else if (outcome === "dead") {
       queue.markDead(row.id, "not injected, not retried");
       result.failed++;

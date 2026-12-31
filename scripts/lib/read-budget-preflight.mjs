@@ -41,7 +41,8 @@
 // Env overrides: `OMC_READ_BUDGET=off` disables the gate entirely (this is the
 // replacement for explore.md's unenforceable "unless the caller specifically
 // asked for full file content" clause — a PreToolUse hook cannot see caller
-// intent, so the escape has to be explicit). `OMC_READ_BUDGET_MAX_LINES` and
+// intent, so the escape has to be explicit). `OMC_READ_BUDGET=1` turns the gate on even when
+// `context.readBudget.enabled` is false. `OMC_READ_BUDGET_MAX_LINES` and
 // `OMC_READ_BUDGET_MAX_BYTES` override the thresholds for one-off runs.
 //
 // Bash is gated too, but only for a bare `cat <file>`: `cat f | grep x`,
@@ -448,7 +449,8 @@ export function evaluateReadBudget({
   if ((env.OMC_READ_BUDGET || '').trim().toLowerCase() === 'off') return null;
 
   const cfg = readBudgetConfig(loadOmcConfig);
-  if (cfg && cfg.enabled === false) return null;
+  const forcedOn = env.OMC_READ_BUDGET?.trim() === '1';
+  if (cfg && cfg.enabled === false && !forcedOn) return null;
 
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
 

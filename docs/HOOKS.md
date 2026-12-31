@@ -727,6 +727,7 @@ Fires when the user interrupts a turn.
 | Script | Role | Timeout |
 |--------|------|---------|
 | `pending-ask.mjs` | Removes the saved pending `AskUserQuestion` of the session | 3s |
+| `channel-stream-hook.mjs` | Records the interrupt row of the channel stream (see the channel stream section); with `OMC_CHANNEL_STREAM` unset it writes nothing | 5s |
 
 Only with `OMC_RECOVER=1`: the question the session had open is kept on disk for a later resume (see `docs/RECOVER.md`). The hook writes no context.
 
@@ -1827,7 +1828,7 @@ The observer needs `better-sqlite3`; without it the capture does nothing, and `o
 
 ## Channel stream hook (`channel-stream-hook.mjs`)
 
-Registered under `StopFailure` in `hooks/hooks.json`. It records the error row of the channel stream, which the reply daemon reads to keep the progress draft. It is not registered under `Interrupt`: after an interrupt no row comes, and the draft and the typing action end by the silence limit (20 seconds without a row). It writes nothing to stdout.
+Registered under `StopFailure` and `Interrupt` in `hooks/hooks.json`. It records the error row (`StopFailure`) or the interrupt row (`Interrupt`) of the channel stream, which the reply daemon reads. The error row ends the turn and keeps the progress draft. The interrupt row (Escape) shows the reaction as `Stopped`; the daemon does not end the turn on it, so the draft and the typing action end by the silence limit (20 seconds without a row). It writes nothing to stdout.
 
 - Switch: `OMC_CHANNEL_STREAM`, empty by default. It names the parts of the stream to turn on, separated by commas: `progress`, `blocks`, `typing`.
 - `OMC_CHANNEL_TYPING_INTERVAL_S`: seconds between two typing actions, `4` by default; a value that is not a positive number keeps the default. The action stops after 20 seconds without a row of the turn and starts again with the next tool row.

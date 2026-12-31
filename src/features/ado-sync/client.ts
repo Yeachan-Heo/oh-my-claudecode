@@ -61,6 +61,8 @@ export interface WorkItemData extends WorkItemRef {
 /** The most ids one batch read asks for (beads/docs/integrations/azure-devops.md: 200 work items per GET). */
 export const BATCH_MAX = 200;
 const READ_FIELDS = 'System.Title,System.State,System.ChangedDate';
+/** The most characters a System.Title keeps; a longer text is cut to it, and its whole text goes to System.Description. */
+const TITLE_MAX = 255;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -81,6 +83,18 @@ function retryAfterOf(value: string | null): number | null {
   if (value === null || !/^\d+$/.test(value.trim())) return null;
   return Number(value.trim()) * 1000;
 }
+
+/** The title of a new Task: the text cut to TITLE_MAX UTF-16 units, never between the two halves of a surrogate pair. */
+function titleOf(text: string): string {
+  if (text.length <= TITLE_MAX) return text;
+  const last = text.charCodeAt(TITLE_MAX - 1);
+  const end = last >= 0xd800 && last <= 0xdbff ? TITLE_MAX - 1 : TITLE_MAX;
+  return text.slice(0, end);
+}
+
+/** The whole text as System.Description, which the service reads as HTML: markup characters are escaped and line breaks kept. */
+const descriptionOf = (text: string): string =>
+  text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\r?\n/g, '<br>');
 
 function itemRef(body: unknown, where: string): WorkItemRef {
   const id = (body as { id?: unknown } | null)?.id;
@@ -185,13 +199,18 @@ export class AdoClient {
     }
   }
 
-  /** A new Task with this title, in the initial state of the process template. */
-  async createTask(project: string, title: string): Promise<WorkItemRef> {
+  /**
+   * A new Task with this text, in the initial state of the process template. The title holds the start of the text; a text longer than
+   * the title keeps its whole text in the description.
+   */
+  async createTask(project: string, text: string): Promise<WorkItemRef> {
     const where = `POST /${project}/_apis/wit/workitems/$Task`;
+    const fields: Array<{ op: 'add'; path: string; value: string }> = [{ op: 'add', path: '/fields/System.Title', value: titleOf(text) }];
+    if (text.length > TITLE_MAX) fields.push({ op: 'add', path: '/fields/System.Description', value: descriptionOf(text) });
     const body = await this.send({
       method: 'POST',
       path: `/${encodeURIComponent(project)}/_apis/wit/workitems/$Task`,
-      body: [{ op: 'add', path: '/fields/System.Title', value: title }],
+      body: fields,
       contentType: JSON_PATCH,
     });
     return itemRef(body, where);

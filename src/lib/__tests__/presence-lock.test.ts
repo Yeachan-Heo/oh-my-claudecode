@@ -20,9 +20,14 @@ function ok(stdout: string) {
   return { stdout, status: 0, error: undefined };
 }
 
-/** Answers loginctl: `display` to the user's display-session query, `lock` to the LockedHint query of the session. */
-function loginctl(lock: string, display = "7\n") {
-  spawnSync.mockImplementation((_file: string, args: string[]) => ok(args[0] === "show-user" ? display : lock));
+/**
+ * Answers loginctl: `display` to the user's display-session query; `type` and `lock` to the session query, which asks for
+ * Type and LockedHint of the session.
+ */
+function loginctl(lock: string, display = "7\n", type = "Type=x11\n") {
+  spawnSync.mockImplementation((_file: string, args: string[]) =>
+    ok(args[0] === "show-user" ? display : type + lock),
+  );
 }
 
 describe("screen lock probe", () => {
@@ -44,26 +49,26 @@ describe("screen lock probe", () => {
     process.getuid = savedGetuid;
   });
 
-  it("asks loginctl for the display session, then LockedHint of that session, with a one second timeout", () => {
+  it("asks loginctl for the display session, then LockedHint and Type of that session, 1 s timeout", () => {
     expect(readScreenLock("linux").state).toBe("locked");
     expect(spawnSync).toHaveBeenCalledTimes(2);
     expect(spawnSync.mock.calls[0][0]).toBe("loginctl");
     expect(spawnSync.mock.calls[0][1]).toEqual(["show-user", "1000", "-p", "Display", "--value"]);
-    expect(spawnSync.mock.calls[1][1]).toEqual(["show-session", "7", "-p", "LockedHint"]);
+    expect(spawnSync.mock.calls[1][1]).toEqual(["show-session", "7", "-p", "LockedHint", "-p", "Type"]);
     expect(spawnSync.mock.calls[1][2]).toMatchObject({ timeout: 1000 });
   });
 
   it("prefers the display session to XDG_SESSION_ID, so an SSH login is not asked about", () => {
     process.env.XDG_SESSION_ID = "c3";
     expect(readScreenLock("linux").state).toBe("locked");
-    expect(spawnSync.mock.calls[1][1]).toEqual(["show-session", "7", "-p", "LockedHint"]);
+    expect(spawnSync.mock.calls[1][1]).toEqual(["show-session", "7", "-p", "LockedHint", "-p", "Type"]);
   });
 
   it("falls back to XDG_SESSION_ID when the user has no display session", () => {
     process.env.XDG_SESSION_ID = "c3";
     loginctl("LockedHint=no\n", "\n");
     expect(readScreenLock("linux").state).toBe("unlocked");
-    expect(spawnSync.mock.calls[1][1]).toEqual(["show-session", "c3", "-p", "LockedHint"]);
+    expect(spawnSync.mock.calls[1][1]).toEqual(["show-session", "c3", "-p", "LockedHint", "-p", "Type"]);
   });
 
   it("reports unknown without asking about a session when there is no display session and no XDG_SESSION_ID", () => {
@@ -83,7 +88,7 @@ describe("screen lock probe", () => {
   });
 
   it("reports unknown when the LockedHint line is missing", () => {
-    loginctl("Type=tty\n");
+    loginctl("");
     expect(readScreenLock("linux").state).toBe("unknown");
   });
 

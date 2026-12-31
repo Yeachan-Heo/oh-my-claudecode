@@ -491,8 +491,24 @@ export async function sendDiscord(
 let taskLabelWarned = false;
 
 /**
- * Puts the task name in front of a result when the sender has several named tasks in that chat (OMC_CHAT_SESSIONS=1).
- * A chat task file that cannot be read costs the label, never the result: the message is sent without it.
+ * The task label a result sent to this chat carries when the sender has several named tasks there (OMC_CHAT_SESSIONS=1),
+ * before any escaping; "" when none goes out. A chat task file that cannot be read costs the label, never the result.
+ */
+function taskLabelOf(channel: ChatTaskChannel, chatId: string | undefined, paneId: string | undefined): string {
+  if (!chatSessionsEnabled() || chatId === undefined) return "";
+  try {
+    return taskSourceLabel(channel, chatId, paneId);
+  } catch (error) {
+    if (!taskLabelWarned) {
+      taskLabelWarned = true;
+      console.warn(`[notifications] chat task labels are left off: the chat task file cannot be read (${String(error)})`);
+    }
+    return "";
+  }
+}
+
+/**
+ * Puts the task name in front of a result when the sender has several named tasks in that chat (see taskLabelOf).
  */
 function withTaskLabel(
   message: string,
@@ -501,18 +517,8 @@ function withTaskLabel(
   paneId: string | undefined,
   format: (label: string) => string = (label) => label,
 ): string {
-  if (!chatSessionsEnabled() || chatId === undefined) return message;
-  let label: string;
-  try {
-    label = taskSourceLabel(channel, chatId, paneId);
-  } catch (error) {
-    if (!taskLabelWarned) {
-      taskLabelWarned = true;
-      console.warn(`[notifications] chat task labels are left off: the chat task file cannot be read (${String(error)})`);
-    }
-    return message;
-  }
-  return `${format(label)}${message}`;
+  const label = taskLabelOf(channel, chatId, paneId);
+  return label === "" ? message : `${format(label)}${message}`;
 }
 
 /**
@@ -533,7 +539,9 @@ export async function sendDiscordBot(
   payload: NotificationPayload,
 ): Promise<NotificationResult> {
   if (!channelMediaEnabled()) return sendDiscordBotText(config, payload);
-  const overhead = config.mention ? config.mention.length + 1 : 0;
+  // Each part carries the mention and the task label ahead of its text, so both come off the content limit.
+  const overhead =
+    (config.mention ? config.mention.length + 1 : 0) + taskLabelOf("discord-bot", config.channelId, payload.tmuxPaneId).length;
   return sendChunks("discord-bot", chunkBlock(payload.message, DISCORD_MAX_CONTENT_LENGTH - overhead), (text) =>
     sendDiscordBotText(config, { ...payload, message: text }),
   );
@@ -784,6 +792,20 @@ export function replyMessageIds(result: NotificationResult): string[] {
   return result.success && result.messageId ? [result.messageId] : [];
 }
 
+/** The legacy tags of a Telegram message: on the session-end message only. */
+function telegramTagsFor(config: TelegramNotificationConfig, payload: NotificationPayload): string[] {
+  return payload.event === "session-end" ? normalizeTelegramTagList(config.tagList) : [];
+}
+
+/**
+ * Characters a Telegram part spends ahead of its text: the tag line and the task label, escaped for the parse mode that
+ * sends it. The plain-text retry is never longer than the first attempt, so the first attempt sets the room.
+ */
+function telegramPartPrefixLength(config: TelegramNotificationConfig, payload: NotificationPayload): number {
+  const label = escapeTelegramLabel(taskLabelOf("telegram", config.chatId, payload.tmuxPaneId), config.parseMode || "Markdown");
+  return prefixMessageWithTags(label, telegramTagsFor(config, payload)).length;
+}
+
 /**
  * Send notification via Telegram bot API. With OMC_CHANNEL_MEDIA=1 a text longer than one message goes out in
  * several messages, cut at line ends; without it the text goes out whole, as before.
@@ -794,7 +816,7 @@ export async function sendTelegram(
   options: { replyMarkup?: unknown } = {},
 ): Promise<NotificationResult> {
   if (!channelMediaEnabled()) return sendTelegramText(config, payload, options.replyMarkup);
-  const chunks = chunkBlock(payload.message, TELEGRAM_MAX_TEXT_LENGTH);
+  const chunks = chunkBlock(payload.message, TELEGRAM_MAX_TEXT_LENGTH - telegramPartPrefixLength(config, payload));
   let sent = 0;
   // Buttons go once, under the last part of a split message.
   return sendChunks("telegram", chunks, (text) =>
@@ -825,7 +847,7 @@ async function sendTelegramText(
   try {
     const parseMode = config.parseMode || "Markdown";
     // Same rule as sendDiscord: the legacy tags go on the session-end message only.
-    const tags = payload.event === "session-end" ? normalizeTelegramTagList(config.tagList) : [];
+    const tags = telegramTagsFor(config, payload);
     // The task label is escaped for the parse mode that sends it; the plain-text retry below sends it unescaped.
     const textFor = (mode: string | undefined): string =>
       prefixMessageWithTags(

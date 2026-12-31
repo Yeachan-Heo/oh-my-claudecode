@@ -33,6 +33,8 @@ import {
 
 const execFileAsync = promisify(execFile);
 const TOOL_TIMEOUT_MS = 10 * 60_000;
+/** The speech-to-text command gets a longer limit: a slow local model can need more than 10 minutes for a long meeting. */
+export const STT_TIMEOUT_MS = 120 * 60_000;
 const TOOL_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 
 const RECORDING_RESOURCE =
@@ -180,7 +182,7 @@ async function transcribe(ref: RecordingResource, dir: string, sttTemplate: stri
       .filter((part) => part.length > 0)
       .map((part) => part.split('{wav}').join(wav));
     if (command === undefined) throw new Error('OMC_MSGRAPH_STT_CMD is empty');
-    const text = (await runTool(command, args, deps.env)).trim();
+    const text = (await runTool(command, args, deps.env, STT_TIMEOUT_MS)).trim();
     if (text.length === 0) throw new Error('speech-to-text produced no text');
     return text;
   } finally {
@@ -214,19 +216,25 @@ function sizeLimit(): Transform {
   });
 }
 
-/** Runs one program without a shell and returns its stdout. A program that is not installed is named in the error. */
-async function runTool(file: string, args: string[], env: NodeJS.ProcessEnv): Promise<string> {
+/**
+ * Runs one program without a shell and returns its stdout. A program that is not installed is named in the error, and so is
+ * a program that ran past `timeoutMs`: a bare failure would not say why the job ended.
+ */
+async function runTool(file: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs = TOOL_TIMEOUT_MS): Promise<string> {
   try {
     const { stdout } = await execFileAsync(file, args, {
       encoding: 'utf8',
       env,
-      timeout: TOOL_TIMEOUT_MS,
+      timeout: timeoutMs,
       maxBuffer: TOOL_MAX_BUFFER_BYTES,
       windowsHide: true,
     });
     return stdout;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error(`${file} not found`);
+    const failure = error as NodeJS.ErrnoException & { killed?: boolean };
+    if (failure.code === 'ENOENT') throw new Error(`${file} not found`);
+    // execFile kills the program when its timeout expires and sets `killed`; a too-large output does not set it.
+    if (failure.killed === true) throw new Error(`${file} timed out after ${timeoutMs / 60_000} minutes`);
     throw new Error(`${file} failed`);
   }
 }

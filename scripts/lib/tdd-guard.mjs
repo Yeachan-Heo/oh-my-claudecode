@@ -215,7 +215,8 @@ export function absoluteWriteTargets(toolName, data, cwd) {
 
 /** The first write of a tool call or a Bash command that the hardening refuses (isTddStatePath), as `{what, path}`, or null. */
 export function tddStateTarget(toolName, data, cwd, { rulesDir, stateRoot }) {
-  return absoluteWriteTargets(toolName, data, cwd).find((target) => isTddStatePath(target.path, { rulesDir, stateRoot, what: target.what })) ?? null;
+  const literal = toolName !== 'Bash';
+  return absoluteWriteTargets(toolName, data, cwd).find((target) => isTddStatePath(target.path, { rulesDir, stateRoot, what: target.what, literal })) ?? null;
 }
 
 // True when `path` is `dir` or lies under it.
@@ -235,14 +236,15 @@ const GLOB_CHARS = /[*?[{]/;
  * <stateRoot>/state/sessions/<id>; the roots themselves (the rules root, the state root, <stateRoot>/state) and every `.omc` directory of any
  * project (a hook run from a subdirectory outside git reads the rules of its own `.omc`, so the name is what protects them); and any path
  * with a `.omc/tdd-guard` part. It is also true for a directory above one of these when `what` (the command the scanner found) removes or moves
- * it, and for a glob that could name one of them. `stateRoot` is the state root of the hook (resolveOmcStateRoot); `rulesDir` is the directory
- * of the rules (resolveTddRulesRoot + tdd-guard).
+ * it, and for a glob that could name one of them. `literal` is true for the path of a write tool: the name is taken as it is, so its brackets
+ * and braces are not glob syntax; a Bash word (`literal` false) is matched as a glob. `stateRoot` is the state root of the hook
+ * (resolveOmcStateRoot); `rulesDir` is the directory of the rules (resolveTddRulesRoot + tdd-guard).
  */
-export function isTddStatePath(absolutePath, { rulesDir, stateRoot, what }) {
+export function isTddStatePath(absolutePath, { rulesDir, stateRoot, what, literal = false }) {
   const rulesRoot = dirname(rulesDir);
   const stateDir = join(stateRoot, 'state');
   const sessionsDir = join(stateDir, 'sessions');
-  if (GLOB_CHARS.test(absolutePath)) return globMayNameGuard(absolutePath, rulesRoot, stateRoot);
+  if (!literal && GLOB_CHARS.test(absolutePath)) return globMayNameGuard(absolutePath, rulesRoot, stateRoot);
   if (within(absolutePath, rulesDir)) return true;
   if (within(absolutePath, stateDir) && /^tdd-guard.*\.json$/.test(basename(absolutePath))) return true;
   if (within(absolutePath, sessionsDir) && relative(sessionsDir, absolutePath).split(sep).length <= 1) return true;

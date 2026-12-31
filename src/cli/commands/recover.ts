@@ -17,7 +17,14 @@ import {
 } from '../../../scripts/lib/session-recover.mjs';
 import { type ProcessLookup, type RecoverCandidate, type SessionScan, scanSessions } from '../../features/session-recovery/scan.js';
 import { getDefaultClaudeConfigDir } from '../../utils/config-dir.js';
-import { buildTmuxShellCommandWithEnv, isClaudeAvailable, isTmuxAvailable, tmuxExec } from '../tmux-utils.js';
+import {
+  buildTmuxShellCommandWithEnv,
+  isClaudeAvailable,
+  isNativeWindowsShell,
+  isTmuxAvailable,
+  tmuxExec,
+  wrapWithLoginShell,
+} from '../tmux-utils.js';
 import { takeLoadedSwitches } from '../settings-env.js';
 
 export const RESUME_WINDOW_MS = 5 * 60_000;
@@ -100,8 +107,18 @@ function resumesWithin(globalRoot: string, sid: string, nowMs: number): number {
   }).length;
 }
 
+/**
+ * The command a resumed session runs in its tmux pane. On native Windows the unset of a saved-config variable is joined with `&`:
+ * `set "X="` reports an error in cmd when X is not set, and `&&` would stop the chain before claude starts. The whole command then
+ * goes through the cmd wrapper, as `omc launch` does, because the pane shell may be PowerShell. POSIX is unchanged.
+ */
+function buildResumeCommand(argv: string[], env: Record<string, string>, unsetNames: string[]): string {
+  if (!isNativeWindowsShell()) return buildTmuxShellCommandWithEnv('claude', argv, env, unsetNames);
+  const unsetPrefix = unsetNames.map((name) => `set "${name}=" & `).join('');
+  return wrapWithLoginShell(`${unsetPrefix}${buildTmuxShellCommandWithEnv('claude', argv, env)}`);
+}
+
 function resumeOne(
-  sid: string,
   candidate: RecoverCandidate | undefined,
   unknown: boolean,
   globalRoot: string,
@@ -134,7 +151,7 @@ function resumeOne(
   const tmuxEnv: Record<string, string> = { OMC_RECOVER: '1' };
   if (candidate.configDir) tmuxEnv.CLAUDE_CONFIG_DIR = candidate.configDir;
   // Without a saved config dir the session uses ~/.claude: a CLAUDE_CONFIG_DIR inherited from the tmux server or from omc is removed.
-  const command = buildTmuxShellCommandWithEnv('claude', argv, tmuxEnv, candidate.configDir ? [] : ['CLAUDE_CONFIG_DIR']);
+  const command = buildResumeCommand(argv, tmuxEnv, candidate.configDir ? [] : ['CLAUDE_CONFIG_DIR']);
   if (options.dryRun) {
     out(`${sid}: ${command}`);
     return 0;

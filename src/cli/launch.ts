@@ -2147,6 +2147,24 @@ export function parsePluginDirArg(args: string[]): string | null {
   return null;
 }
 
+/**
+ * loadConfig reads the switches from process.env, and launchCommand has already taken the settings.json switches out of it.
+ * With `restore`, each taken switch the launch has not set since is put back for the load and taken out again after it,
+ * also when the load throws.
+ */
+function loadConfigWithSettingsSwitches(loaded: Record<string, string>, restore: boolean): ReturnType<typeof loadConfig> {
+  if (!restore) return loadConfig(process.cwd());
+  const restored = Object.keys(loaded).filter((name) => process.env[name] === undefined);
+  for (const name of restored) process.env[name] = loaded[name];
+  try {
+    return loadConfig(process.cwd());
+  } finally {
+    for (const name of restored) {
+      if (process.env[name] === loaded[name]) delete process.env[name];
+    }
+  }
+}
+
 export async function launchCommand(args: string[]): Promise<void> {
   // Switches from the user's settings.json are used by this launch only; the session gets them from Claude Code.
   const loaded = takeLoadedSwitches();
@@ -2273,7 +2291,7 @@ export async function launchCommand(args: string[]): Promise<void> {
     process.env.OMC_MODEL_PROFILE = modelProfile;
     // A name that no config defines is refused here: the loader only warns about an unknown name it is given by the environment,
     // and the launch would then run on the default models without the user noticing.
-    const config = loadConfig(process.cwd());
+    const config = loadConfigWithSettingsSwitches(loaded, profileDir === undefined);
     const defined = listModelProfileNames(config);
     if (!defined.includes(modelProfile)) {
       if (envBefore === undefined) delete process.env.OMC_MODEL_PROFILE;

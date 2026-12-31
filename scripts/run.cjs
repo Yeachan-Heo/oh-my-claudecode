@@ -1113,8 +1113,8 @@ function grepContextPreCheck(targetPath, env = process.env) {
 }
 
 // channel-stream-hook.mjs does nothing unless OMC_CHANNEL_STREAM is set (the same test the script makes). Returns 0 to exit
-// without starting it, or null to run it. It is registered for StopFailure, so with the switch off only
-// run.cjs itself starts, not the script.
+// without starting it, or null to run it. It is registered for StopFailure and Interrupt, so with the switch off only
+// run.cjs itself starts, not the script. The check reads the script path only, so it applies to both events alike.
 function channelStreamPreCheck(targetPath, env = process.env) {
   if (basename(targetPath) !== 'channel-stream-hook.mjs') return null;
   return env.OMC_CHANNEL_STREAM ? null : 0;

@@ -7,8 +7,10 @@
 
 import { execFile } from "child_process";
 import { randomUUID } from "crypto";
-import { existsSync, readFileSync } from "fs";
-import { resolve } from "path";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join, resolve } from "path";
+import { quoteForCmd } from "../cli/tmux-utils.js";
 import { atomicWriteJsonSync } from "../lib/atomic-write.js";
 
 export const DEFAULT_ALLOWED_TOOLS: readonly string[] = ["Read", "Grep", "Glob"];
@@ -77,7 +79,10 @@ export interface HeadlessRunOptions {
    * no tools, no MCP servers, no skills or commands and no user, project or local settings. Widened only by configuration.
    */
   allowedTools?: readonly string[];
-  /** Text appended to the system prompt of the run, for example the channel memory. Omitted when empty. */
+  /**
+   * Text appended to the system prompt of the run, for example the channel memory. Omitted when empty. On Windows a text
+   * with a line break is passed in a file, which is removed after the run.
+   */
   appendSystemPrompt?: string;
   /** Added to the environment of the run, over the inherited one. */
   env?: Record<string, string>;
@@ -126,76 +131,111 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
     tools.length === 0
       ? ["--tools", "", "--disallowedTools", "mcp__*", "--disable-slash-commands"]
       : ["--tools", tools.join(","), "--allowedTools", permissionRules(tools)];
-  const systemArgs = options.appendSystemPrompt ? ["--append-system-prompt", options.appendSystemPrompt] : [];
-  const args = [
-    "--print",
-    ...toolArgs,
-    "--permission-mode",
-    "dontAsk",
-    "--permission-prompts",
-    "none",
-    "--strict-mcp-config",
-    "--setting-sources",
-    tools.length === 0 ? "" : "project",
-    ...sessionArgs,
-    ...systemArgs,
-    // Options end here: a prompt that starts with a dash is text, never a flag.
-    "--",
-    options.prompt,
-  ];
+  // Windows: cmd.exe carries the arguments as one line, so an appended text with a line break cannot be an argument there.
+  // Such a text goes to a file that the run reads with --append-system-prompt-file.
+  const windows = process.platform === "win32";
+  const appendInFile = windows && /[\0\r\n]/.test(options.appendSystemPrompt ?? "");
   return new Promise((resolveRun, rejectRun) => {
     if (options.signal?.aborted) {
       resolveRun({ ok: false, aborted: true });
       return;
     }
-    execFile(
-      options.claudeCommand,
-      args,
-      {
-        cwd,
-        timeout: CLAUDE_TIMEOUT_MS,
-        maxBuffer: CLAUDE_MAX_BUFFER,
-        signal: options.signal,
-        // Without this an `@path` in the prompt would be attached as a file, whatever the tools allow.
-        env: { ...process.env, ...options.env, CLAUDE_CODE_DISABLE_ATTACHMENTS: "1" },
-      },
-      (error, stdout, stderr) => {
-        if (!error) {
-          if (resumed === undefined) {
-            sessions[options.routeKey] = { sessionId, cwd };
-            // An exception thrown in this callback would not reject the promise: it would end the whole channel process.
-            try {
-              writeSessions(options.sessionsFile, sessions);
-            } catch (writeError) {
-              // The answer is kept: a rejection would drop it and pay for the run again. The next event starts a new session.
-              console.warn(`headless run finished; the session of ${options.routeKey} could not be recorded: ${messageOf(writeError)}`);
-            }
+    // mkdtemp makes the directory 0700, so only this user can read the file. The directory is removed after the run ends,
+    // on every outcome: the callback below runs only once the process has exited.
+    const promptDir = appendInFile ? mkdtempSync(join(tmpdir(), "omc-headless-prompt-")) : undefined;
+    const removePromptDir = (): void => {
+      if (promptDir !== undefined) rmSync(promptDir, { recursive: true, force: true });
+    };
+    try {
+      let systemArgs: string[] = [];
+      if (promptDir !== undefined) {
+        const promptFile = join(promptDir, "append-system-prompt.txt");
+        writeFileSync(promptFile, options.appendSystemPrompt ?? "", { mode: 0o600 });
+        systemArgs = ["--append-system-prompt-file", promptFile];
+      } else if (options.appendSystemPrompt) {
+        systemArgs = ["--append-system-prompt", options.appendSystemPrompt];
+      }
+      const args = [
+        "--print",
+        ...toolArgs,
+        "--permission-mode",
+        "dontAsk",
+        "--permission-prompts",
+        "none",
+        "--strict-mcp-config",
+        "--setting-sources",
+        tools.length === 0 ? "" : "project",
+        ...sessionArgs,
+        ...systemArgs,
+      ];
+      // POSIX: the prompt is the last argument, after `--`, so a prompt that starts with a dash is text, never a flag. Windows: cmd.exe
+      // starts claude (an npm install is a claude.cmd shim that only cmd.exe runs) with every argument quoted; the prompt goes over stdin.
+      const invocation = windows
+        ? {
+            command: process.env.COMSPEC || "cmd.exe",
+            args: ["/d", "/s", "/c", [options.claudeCommand, ...args].map(quoteForCmd).join(" ")],
+            windowsVerbatimArguments: true,
           }
-          resolveRun({ ok: true, exitCode: 0, stdout: stdout.trim() });
-          return;
-        }
-        if (options.signal?.aborted) {
-          resolveRun({ ok: false, aborted: true });
-          return;
-        }
-        const detail = `${stderr || stdout || error.message}`.trim().slice(0, ERROR_DETAIL_LIMIT);
-        if (resumed !== undefined) {
-          delete sessions[options.routeKey];
-          try {
-            writeSessions(options.sessionsFile, sessions);
-          } catch (cleanupError) {
-            rejectRun(new Error(`headless run failed: ${detail}; the session record of ${options.routeKey} could not be removed: ${messageOf(cleanupError)}`));
+        : { command: options.claudeCommand, args: [...args, "--", options.prompt], windowsVerbatimArguments: false };
+      const child = execFile(
+        invocation.command,
+        invocation.args,
+        {
+          cwd,
+          timeout: CLAUDE_TIMEOUT_MS,
+          maxBuffer: CLAUDE_MAX_BUFFER,
+          signal: options.signal,
+          windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+          // Without this an `@path` in the prompt would be attached as a file, whatever the tools allow.
+          env: { ...process.env, ...options.env, CLAUDE_CODE_DISABLE_ATTACHMENTS: "1" },
+        },
+        (error, stdout, stderr) => {
+          removePromptDir();
+          if (!error) {
+            if (resumed === undefined) {
+              sessions[options.routeKey] = { sessionId, cwd };
+              // An exception thrown in this callback would not reject the promise: it would end the whole channel process.
+              try {
+                writeSessions(options.sessionsFile, sessions);
+              } catch (writeError) {
+                // The answer is kept: a rejection would drop it and pay for the run again. The next event starts a new session.
+                console.warn(`headless run finished; the session of ${options.routeKey} could not be recorded: ${messageOf(writeError)}`);
+              }
+            }
+            resolveRun({ ok: true, exitCode: 0, stdout: stdout.trim() });
             return;
           }
-        }
-        resolveRun({
-          ok: false,
-          aborted: false,
-          exitCode: typeof error.code === "number" ? error.code : null,
-          error: detail,
-        });
-      },
-    );
+          if (options.signal?.aborted) {
+            resolveRun({ ok: false, aborted: true });
+            return;
+          }
+          const detail = `${stderr || stdout || error.message}`.trim().slice(0, ERROR_DETAIL_LIMIT);
+          if (resumed !== undefined) {
+            delete sessions[options.routeKey];
+            try {
+              writeSessions(options.sessionsFile, sessions);
+            } catch (cleanupError) {
+              rejectRun(new Error(`headless run failed: ${detail}; the session record of ${options.routeKey} could not be removed: ${messageOf(cleanupError)}`));
+              return;
+            }
+          }
+          resolveRun({
+            ok: false,
+            aborted: false,
+            exitCode: typeof error.code === "number" ? error.code : null,
+            error: detail,
+          });
+        },
+      );
+      if (windows) {
+        // A run that exits before it reads its stdin gives EPIPE here; its exit status reaches the callback above.
+        child.stdin?.on("error", () => undefined);
+        child.stdin?.end(options.prompt);
+      }
+    } catch (error) {
+      removePromptDir();
+      rejectRun(error);
+    }
   });
 }
 
