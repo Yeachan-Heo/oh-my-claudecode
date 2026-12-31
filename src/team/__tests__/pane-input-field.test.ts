@@ -41,6 +41,12 @@ describe('readPaneInputField', () => {
       .toEqual({ kind: 'empty', agent: 'claude', shell: true });
   });
 
+  it('reads a standalone indented Claude field whose rows above the divider are blank or indented', () => {
+    const captured = ['  ', `  ${RULE}`, '  ❯ hello', `  ${RULE}`].join('\n');
+    expect(readPaneInputField(captured))
+      .toEqual({ kind: 'text', agent: 'claude', shell: false, text: 'hello', styled: false });
+  });
+
   it('reports a choice dialog as unknown', () => {
     expect(readPaneInputField(`${RULE}\n❯ 1. Yes\n  2. No\n${RULE}\nEnter to select · Esc to cancel`))
       .toEqual({ kind: 'unknown' });
@@ -64,6 +70,17 @@ describe('readPaneInputField', () => {
   it('reads numbered text in a Codex composer when no chooser is on screen', () => {
     expect(readPaneInputField('› 1. Fix the build\n'))
       .toEqual({ kind: 'text', agent: 'codex', shell: false, text: '1. Fix the build', styled: false });
+  });
+
+  it('keeps a multiline numbered Codex draft when no dialog footer is shown', () => {
+    expect(readPaneInputField('› 1. Fix the build\n  2. Run the tests'))
+      .toEqual({ kind: 'text', agent: 'codex', shell: false, text: '1. Fix the build\n  2. Run the tests', styled: false });
+  });
+
+  it('rejects a confirmed non-trust Codex selection dialog', () => {
+    const field = readPaneInputField('Update available\n› 1. Update now\n  2. Skip\nPress enter to continue');
+    expect(field).toEqual({ kind: 'unknown' });
+    expect(inputFieldHolds(field, '2. Skip')).toBe(false);
   });
 
   it('keeps blank lines inside a Codex draft and does not match only the first line', () => {
@@ -343,6 +360,14 @@ describe('readPaneInputField', () => {
 
   it('reports a plain shell line as unknown', () => {
     expect(readPaneInputField('user@host:~$ ls')).toEqual({ kind: 'unknown' });
+  });
+});
+
+describe('inputFieldHolds and inputFieldIsExactly', () => {
+  it.each(['', '   ', '\t\n'])('rejects an empty or whitespace-only message %j', (message) => {
+    const field = readPaneInputField(`${RULE}\n❯ hello\n${RULE}`);
+    expect(inputFieldHolds(field, message)).toBe(false);
+    expect(inputFieldIsExactly(field, message)).toBe(false);
   });
 });
 

@@ -34,6 +34,11 @@ const CLAUDE_CHOICE_FOOTER = /Esc to cancel|Enter to select/iu;
 // Codex draws continuation rows indented two columns, so only a flush marker
 // starts the composer.
 const CODEX_PROMPT = /^›(?:\s|$)/u;
+// A Codex menu marks its focused choice with the same › as the composer and ends
+// with a choice-dialog footer, such as the update picker's "Press enter to
+// continue". A numbered draft has no such footer.
+const CODEX_FOCUSED_CHOICE = /^›\s*\d+\.\s/u;
+const CODEX_SELECTION_FOOTER = /^\s*(?:press enter to (?:continue|confirm)|enter to (?:select|continue)|enter continue|esc to cancel)\b/iu;
 // Codex draws a status footer under the composer: the model and working
 // directory, then the key hints. A draft can hold blank rows and rows that look
 // like a footer, so only a footer block confirmed by a known footer row at the
@@ -197,6 +202,10 @@ function locateCodexField(rows: Cell[][], claudeBottom: number | undefined): Loc
   // the same › as the composer, so those menu rows are never input text.
   if (detectPaneTrustPromptKind(lines.join('\n'), 'codex') !== null) return 'unknown';
   if (prompt < 0) return undefined;
+  // A non-trust selection menu, such as the update picker, also marks its
+  // focused choice with ›; its dialog footer confirms it is not a draft.
+  if (CODEX_FOCUSED_CHOICE.test(lines[prompt])
+    && lines.slice(prompt + 1).some(line => CODEX_SELECTION_FOOTER.test(line))) return 'unknown';
   const boundary = codexContentEnd(lines, prompt);
   if (boundary === 'unknown') return 'unknown';
   if (boundary.end - prompt - 1 > CODEX_MAX_LINES) return 'unknown';
