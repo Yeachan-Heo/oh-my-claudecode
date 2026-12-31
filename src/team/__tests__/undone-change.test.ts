@@ -323,19 +323,47 @@ describe('remerge', () => {
     ['accepts another setting with the same plain value', 'mode: fast', 'level: fast', false],
     ['accepts another setting with another plain value', 'mode: fast', 'level: slow', false],
     ['accepts another comparison', 'mode == fast', 'mode == slow', false],
+    ['holds another value with a comment', 'const limit = 100;', 'const limit = 250; // worker', true],
+    ['holds another value after a block comment', 'const limit = 100;', 'const limit = /* worker */ 250;', true],
+    ['holds another value with a type', 'const limit = 100;', 'const limit: number = 250;', true],
+    ['holds another value that is exported', 'const limit = 100;', 'export const limit = 250;', true],
+    ['holds another expression', 'const limit = 100;', 'const limit = 250 * first;', true],
+    ['holds another kind of declaration', 'const limit = 100;', 'let limit = 250;', true],
+    ['accepts a new line that uses the name', 'const limit = 100;', 'const size = limit;', false],
+    ['accepts a new line with another name', 'const limit = 100;', 'const size = 7;', false],
     ['accepts another property', '  "timeout": 100,', '  "retries": 3,', false],
     ['accepts another property with the same value', '  "timeout": 3,', '  "retries": 3,', false],
     ['accepts another property in one line', '{ "timeout": 3 }', '{ "retries": 3 }', false],
     ['accepts another case', "case 'timeout':", "case 'retries':", false],
     ['accepts another list entry', '  "timeout",', '  "retries",', false],
   ])('%s where a dropped line was', (_name, addition, own, expected) => {
-    const body = (line?: string): string => `first\n${line === undefined ? '' : `${line}\n`}last case ms unit mode fast a b c timeout\n`;
+    const body = (line?: string): string => `first\n${line === undefined ? '' : `${line}\n`}last case ms unit mode fast a b c timeout const limit\n`;
     base = commit({ 'src/config.txt': body() });
     const dropped = commit({ 'src/config.txt': body(addition) });
     const removed = commit({ 'src/config.txt': body() });
     git('checkout', '-q', '-b', 'worker', base);
     const tip = commit({ 'src/config.txt': body(own) });
     expect(editsPlaceOf(repo, dropped, removed, base, tip)).toBe(expected);
+  });
+
+  it.each(['folder', 'link'])('compares the other files of a commit where the worker has a %s in place of a file', (kind) => {
+    base = commit({ 'src/a.txt': 'a\nb\n', 'src/conf': 'old\n' });
+    const dropped = commit({ 'src/a.txt': 'a\n\nb\n', 'src/conf': 'new\n' });
+    const restored = commit({ 'src/a.txt': 'a\nb\n', 'src/conf': 'old\n' });
+    git('checkout', '-q', '-b', 'worker', dropped);
+    git('rm', '-q', 'src/conf');
+    if (kind === 'folder') commit({ 'src/conf/own.txt': 'own\n' });
+    else {
+      const target = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: repo, input: 'a.txt', encoding: 'utf-8', stdio: 'pipe' }).trim();
+      git('update-index', '--add', '--cacheinfo', `120000,${target},src/conf`);
+      git('commit', '-q', '-m', 'link');
+    }
+    const kept = git('rev-parse', 'HEAD');
+    expect(keepsLinesOf(repo, dropped, base, base, kept)).toBe(true);
+    git('checkout', '-q', '-f', 'HEAD');
+    const own = commit({ 'src/a.txt': 'a\nb\nreturn;\n' });
+    expect(keepsLinesOf(repo, dropped, base, base, own)).toBe(false);
+    expect(editsPlaceOf(repo, dropped, restored, base, own)).toBe(false);
   });
 
   describe('movesLinesOf', () => {
