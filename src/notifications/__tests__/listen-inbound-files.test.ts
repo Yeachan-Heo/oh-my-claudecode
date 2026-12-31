@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { EventEmitter } from "node:events";
@@ -110,7 +110,6 @@ type ReplyModule = typeof import("../reply-listener.js");
 type RegistryModule = typeof import("../session-registry.js");
 type RouterModule = typeof import("../inbound-router.js");
 type RoomsModule = typeof import("../room-events.js");
-type WorktreePathsModule = typeof import("../../lib/worktree-paths.js");
 type ChannelStreamModule = typeof import("../channel-stream.js");
 
 // Fixtures in the shape the config parser accepts: a Discord user id is 17 to 20 digits, a Slack user id is U or W
@@ -145,7 +144,6 @@ let reply: ReplyModule;
 let registry: RegistryModule;
 let router: RouterModule;
 let rooms: RoomsModule;
-let worktree: WorktreePathsModule;
 let channelStream: ChannelStreamModule;
 
 type FakeFile = { body: string | Buffer; type: string };
@@ -236,7 +234,7 @@ function firstSentText(): string {
 const DISCORD_CDN = "https://cdn.discordapp.com/attachments/1";
 
 beforeAll(async () => {
-  base = mkdtempSync(join(homedir(), "omc-listen-files-"));
+  base = realpathSync.native(mkdtempSync(join(homedir(), "omc-listen-files-")));
   project = join(base, "project");
   claudeDir = join(base, "claude");
   mkdirSync(project, { recursive: true });
@@ -252,7 +250,6 @@ beforeAll(async () => {
   registry = await import("../session-registry.js");
   router = await import("../inbound-router.js");
   rooms = await import("../room-events.js");
-  worktree = await import("../../lib/worktree-paths.js");
   channelStream = await import("../channel-stream.js");
 });
 
@@ -298,7 +295,7 @@ describe("a Discord file from the sender reaches the session", () => {
 
     await reply.pollDiscord(discordConfig(), daemonState(), new reply.RateLimiter(60));
 
-    const path = join(worktree.getOmcRoot(project), "inbox", "M1", "shot.png");
+    const path = join(project, ".omc", "inbox", "M1", "shot.png");
     expect(firstSentText()).toContain(`[attachment: ${path}]`);
     expect(readFileSync(path)).toEqual(PNG_FILE);
   });
@@ -322,7 +319,7 @@ describe("a Discord file from the sender reaches the session", () => {
 
     expect(firstSentText()).toContain("[attachment: skipped: too large (limit 1048576)]");
     expect(fileRequests).toEqual([]);
-    expect(existsSync(join(worktree.getOmcRoot(project), "inbox", "M2"))).toBe(false);
+    expect(existsSync(join(project, ".omc", "inbox", "M2"))).toBe(false);
   });
 
   it("gives the session the transcript of a .wav file when transcription is on", async () => {
@@ -355,7 +352,7 @@ describe("a Discord file from the sender reaches the session", () => {
     // The audio is downloaded and handed to the recognizer, which refuses without OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL.
     expect(stt.calls).toHaveLength(1);
     expect(firstSentText()).toContain("[voice: unavailable]");
-    expect(existsSync(join(worktree.getOmcRoot(project), "inbox", "M4", "voice.wav"))).toBe(false);
+    expect(existsSync(join(project, ".omc", "inbox", "M4", "voice.wav"))).toBe(false);
   });
 
   it("passes a file on a chat route as [attachment: omitted] and downloads nothing", async () => {
@@ -443,7 +440,7 @@ describe("a Slack file from the sender reaches the session through Socket Mode",
       });
 
       await vi.waitFor(() => expect(mockSendToPane).toHaveBeenCalledTimes(1), { timeout: 10_000 });
-      const path = join(worktree.getOmcRoot(project), "inbox", "1700000001.000200", "notes.pdf");
+      const path = join(project, ".omc", "inbox", "1700000001.000200", "notes.pdf");
       expect(String(mockSendToPane.mock.calls[0][1])).toContain(`[attachment: ${path}]`);
       expect(readFileSync(path)).toEqual(PDF_FILE);
     } finally {
@@ -493,7 +490,7 @@ describe("a reply to a progress draft the channel stream sent reaches the projec
 
     await reply.pollDiscord(discordConfig(), daemonState(), new reply.RateLimiter(60));
 
-    const path = join(worktree.getOmcRoot(project), "inbox", messageId, "shot.png");
+    const path = join(project, ".omc", "inbox", messageId, "shot.png");
     expect(firstSentText()).toContain(`[attachment: ${path}]`);
     expect(readFileSync(path)).toEqual(PNG_FILE);
   });
@@ -609,7 +606,7 @@ describe("with OMC_CHANNEL_MEDIA off, a file is neither downloaded nor injected"
     expect(firstSentText()).toContain("zobacz");
     expect(firstSentText()).not.toContain("[attachment: ");
     expect(fileRequests).toEqual([]);
-    expect(existsSync(join(worktree.getOmcRoot(project), "inbox", "M7"))).toBe(false);
+    expect(existsSync(join(project, ".omc", "inbox", "M7"))).toBe(false);
   });
 
   it("injects nothing for a Slack file_share event and takes the next plain message", async () => {

@@ -610,11 +610,17 @@ async function bootstrapPersistentOwner(input: RecoverDeadWorkerOwnerInput, prio
       const childPid = child.pid;
       if (typeof childPid !== 'number' || !Number.isSafeInteger(childPid) || childPid < 1) return null;
       const childProcessStartedAt = currentProcessStartIdentity(childPid);
-      if (!childProcessStartedAt || childFailed) return null;
+      if (childFailed) return null;
+      // No candidate names the child yet, so it cannot own the epoch. Stop it instead of leaving an untracked process running.
+      if (!childProcessStartedAt) {
+        child.kill('SIGKILL');
+        return null;
+      }
       try {
         await publishRecoveryOwnerBootstrapCandidate(input, reservation.recovery_id, expectedEpoch, bootstrapNonce,
           childPid, childProcessStartedAt, predecessor);
       } catch {
+        child.kill('SIGKILL');
         return null;
       }
       return { reservation, expectedEpoch, bootstrapNonce, child, childPid, childProcessStartedAt };

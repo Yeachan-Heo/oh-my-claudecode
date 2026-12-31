@@ -440,7 +440,7 @@ async function handleRaw(trigger: MailTrigger, mail: RawMail, state: JobState): 
       envelopeId: mail.envelope?.id,
       hasAttachment: mail.envelope?.hasAttachment ?? false,
       eventKey: mail.eventKey,
-      replyKey: replyKey({ messageId, sender: decision.sender, subject, body }),
+      replyKey: replyKey({ messageId, sender: decision.sender, subject, body, date: headerValue(message.headers, 'date') ?? '' }),
       recorded,
       label: mail.label,
       acceptedMs,
@@ -603,10 +603,11 @@ export async function acceptPush(trigger: MailTrigger, body: unknown): Promise<I
     let changed = false;
     let accepted = false;
     for (const message of messages) {
-      // Without raw the mail carries no authentication, so it can only be unverified and the default minimum refuses it.
-      const raw = bytesOf(message.raw ?? syntheticMail(message, nowMs));
+      // Only a raw mail can carry a Message-ID, and its bytes do not depend on the time. They are made once, here, and the job
+      // takes them. A mail built from the fields of a push has no Message-ID and takes its time in the job.
+      const raw = message.raw === undefined ? undefined : bytesOf(message.raw);
       const eventKey = `mail:${trigger.account}:push:${message.id}`;
-      const messageId = messageIdOf(headerValue(parseRawMessage(raw).headers, 'message-id'));
+      const messageId = raw === undefined ? undefined : messageIdOf(headerValue(parseRawMessage(raw).headers, 'message-id'));
       const id = messageId === undefined ? eventKey : `mid:${messageId}`;
       if (handled.includes(id) || queue.jobs.some((job) => job.id === id) || jobs.some((job) => job.id === id)) continue;
       // A push that already waits is queued again under the time it was first accepted.
@@ -615,7 +616,7 @@ export async function acceptPush(trigger: MailTrigger, body: unknown): Promise<I
         waiting.push({ id, acceptedMs: nowMs, push: message });
         changed = true;
       }
-      jobs.push(pushJob(trigger, message, known?.acceptedMs ?? nowMs, id));
+      jobs.push(pushJob(trigger, message, known?.acceptedMs ?? nowMs, id, raw));
       accepted = true;
     }
     // The entries are written before their jobs are queued, so a queued push always has its entry in the list.
@@ -627,9 +628,18 @@ export async function acceptPush(trigger: MailTrigger, body: unknown): Promise<I
   return { status };
 }
 
-/** A pushed mail as one job: an attempt handles the mail the relay posted, or the mail built from its fields. */
-function pushJob(trigger: MailTrigger, message: PushMessage, acceptedMs: number, id: string): Omit<MailJob, 'epoch'> {
-  const raw = bytesOf(message.raw ?? syntheticMail(message, acceptedMs));
+/**
+ * A pushed mail as one job: an attempt handles the mail the relay posted, or the mail built from its fields. `rawBytes` is the
+ * bytes of a raw mail when the caller has them already; otherwise they are made here.
+ */
+function pushJob(
+  trigger: MailTrigger,
+  message: PushMessage,
+  acceptedMs: number,
+  id: string,
+  rawBytes?: string,
+): Omit<MailJob, 'epoch'> {
+  const raw = rawBytes ?? bytesOf(message.raw ?? syntheticMail(message, acceptedMs));
   return {
     id,
     uid: undefined,

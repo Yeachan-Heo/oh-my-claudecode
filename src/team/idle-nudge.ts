@@ -62,8 +62,9 @@ export interface NudgeAuthority {
    */
   getPaneOwnership: (paneId: string) => WorkerPaneOwnership | undefined;
   /**
-   * Provider of one persisted worker pane. Without it the pane is read with
-   * the shared screen patterns only, which miss some providers' prompts.
+   * Provider of one persisted worker pane. Without it the pane is read with the
+   * shared prompt and busy patterns and every provider's trust dialogs, so a
+   * provider's own prompt, such as Cursor's arrow, is not read as idle.
    */
   getWorkerProvider?: (paneId: string) => CliAgentType | undefined;
   /**

@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -7,6 +8,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 const REPO_ROOT = resolve(join(__dirname, '..', '..'));
 const STARTER_PATH = join(REPO_ROOT, 'scripts', 'lib', 'windows-shim.mjs');
+const SETTINGS_PATH = join(REPO_ROOT, 'scripts', 'provider', 'lib', 'settings.cjs');
 const COMSPEC = 'C:\\Windows\\System32\\cmd.exe';
 
 interface Invocation {
@@ -22,16 +24,26 @@ interface StarterModule {
   ): Invocation;
   binScriptOf(shim: string): string | null;
 }
+interface SettingsModule {
+  installShims(profile: { shimNames: string[] }, env: Record<string, string>, options: { target: string }): string;
+  starterCommand(
+    program: string,
+    args: string[],
+    options: { platform: NodeJS.Platform; env: Record<string, string> },
+  ): { file: string; args: string[] };
+}
 
 let starter: StarterModule;
+let settings: SettingsModule;
 let base: string;
 
 beforeAll(async () => {
   starter = (await import(pathToFileURL(STARTER_PATH).href)) as StarterModule;
+  settings = createRequire(SETTINGS_PATH)(SETTINGS_PATH) as SettingsModule;
 });
 
 beforeEach(() => {
-  base = mkdtempSync(join(tmpdir(), 'windows-shim-'));
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'windows-shim-')));
 });
 
 afterEach(() => {
@@ -216,6 +228,76 @@ describe('commandInvocation for a package bin shim on Windows', () => {
   it('reads the bin script a shim names through binScriptOf', () => {
     const { shim, script } = installBin(base, { name: 'prettier', bin: { prettier: './bin/prettier.cjs' } });
     expect(starter.binScriptOf(shim)).toBe(script);
+  });
+});
+
+// A native bin's shim as npm writes it: the .exe sits beside node_modules/<name>. `shimLine` is the line that names the .exe.
+function installNativeShim(dir: string, shimLine: string): { shim: string; exe: string } {
+  const exe = join(dir, 'node_modules', 'claude', 'claude.exe');
+  write(exe, '');
+  const shim = join(dir, 'node_modules', '.bin', 'claude.cmd');
+  write(shim, `@ECHO off\r\n${shimLine}\r\n`);
+  return { shim, exe };
+}
+
+describe('commandInvocation for a native .exe shim on Windows', () => {
+  it('starts the .exe as it is when its line passes only %*', () => {
+    const { shim, exe } = installNativeShim(base, '"%dp0%\\..\\claude\\claude.exe" %*');
+    expect(starter.commandInvocation(shim, ['C:\\p\\a.ts'], { platform: 'win32', comspec: COMSPEC })).toEqual({
+      file: exe,
+      args: ['C:\\p\\a.ts'],
+      windowsVerbatimArguments: false,
+    });
+  });
+
+  it('keeps the cmd.exe route when fixed arguments stand before %*, so the shim still passes them', () => {
+    const { shim } = installNativeShim(base, '"%dp0%\\..\\claude\\claude.exe" --print %*');
+    const invocation = starter.commandInvocation(shim, ['a.ts'], { platform: 'win32', comspec: COMSPEC });
+    expect(invocation.file).toBe(COMSPEC);
+    expect(invocation.args.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+    expect(invocation.args[3]).toContain(shim);
+  });
+
+  it('keeps the cmd.exe route when text follows %* on the line', () => {
+    const { shim } = installNativeShim(base, '"%dp0%\\..\\claude\\claude.exe" %* & pause');
+    expect(starter.commandInvocation(shim, ['a.ts'], { platform: 'win32', comspec: COMSPEC }).file).toBe(COMSPEC);
+  });
+});
+
+describe('starterCommand (settings.cjs) for a native .exe shim on Windows', () => {
+  it('starts the .exe with the arguments when its line passes only %*', () => {
+    const { shim, exe } = installNativeShim(base, '"%dp0%\\..\\claude\\claude.exe" %*');
+    expect(settings.starterCommand(shim, ['x'], { platform: 'win32', env: {} })).toEqual({ file: exe, args: ['x'] });
+  });
+
+  it('refuses a shim whose line has fixed arguments before %*, since running the .exe directly would drop them', () => {
+    const { shim } = installNativeShim(base, '"%dp0%\\..\\claude\\claude.exe" --print %*');
+    expect(() => settings.starterCommand(shim, ['x'], { platform: 'win32', env: {} })).toThrow(/names no JavaScript script or executable/);
+  });
+});
+
+describe('installShims writes claude.cmd in the UTF-8 code page', () => {
+  const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+  function withPlatform<T>(value: NodeJS.Platform, fn: () => T): T {
+    Object.defineProperty(process, 'platform', { value });
+    try {
+      return fn();
+    } finally {
+      if (platformDescriptor) Object.defineProperty(process, 'platform', platformDescriptor);
+    }
+  }
+
+  it('sets chcp 65001 before the first non-ASCII byte, so cmd.exe reads a target path with Polish letters', () => {
+    const target = join(base, 'zażółć gęślą', 'provider-worker.cjs');
+    write(target, '');
+    const shims = withPlatform('win32', () =>
+      settings.installShims({ shimNames: [] }, { OMC_PROVIDER_SHIM_DIR: join(base, 'shims') }, { target }),
+    );
+    const bytes = readFileSync(join(shims, 'claude.cmd'));
+    const text = bytes.toString('utf8');
+    expect(text.split('\r\n').slice(0, 2)).toEqual(['@echo off', 'chcp 65001 >nul']);
+    expect(text).toContain(`"${realpathSync.native(target)}"`);
+    expect(bytes.indexOf('chcp 65001')).toBeLessThan(bytes.findIndex((byte) => byte > 0x7f));
   });
 });
 

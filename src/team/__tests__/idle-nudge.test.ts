@@ -242,6 +242,15 @@ describe('isPaneIdle', () => {
     expect(await isPaneIdle({ ...TEST_OWNERSHIP, paneId: '%1' })).toBe(false);
   });
 
+  it.each([
+    ['claude', 'Do you trust the files in this folder?\n❯ No, exit\n  Yes, proceed'],
+    ['codex', 'Trust this folder?\n› 1. Yes, trust this folder\n  2. No, continue without trust'],
+  ] as const)('returns false at the %s trust dialog, read with that provider', async (provider, capture) => {
+    vi.useRealTimers();
+    mockCaptureOutput(capture);
+    expect(await isPaneIdle({ ...TEST_OWNERSHIP, paneId: '%1' }, provider)).toBe(false);
+  });
+
   it('returns false while a startup status line is drawn above the prompt', async () => {
     vi.useRealTimers();
     mockCaptureOutput('⠋ Connecting to MCP servers... (0/3) - Waiting for: playwright, filesystem, github\n│ > Type your message │');
@@ -304,6 +313,21 @@ describe('NudgeTracker', () => {
 
     expect(nudged).toEqual([]);
     expect(vi.mocked(sendToWorker)).not.toHaveBeenCalled();
+  });
+
+  it('nudges a Cursor pane whose arrow input field is empty, only when read with the Cursor provider', async () => {
+    mockCaptureOutput('→ ');
+    const cursor = new NudgeTracker({ delayMs: 10_000 });
+    const withProvider: NudgeAuthority = { ...TEST_AUTHORITY, getWorkerProvider: () => 'cursor' };
+
+    await cursor.checkAndNudge(['%2'], '%1', withProvider);
+    vi.advanceTimersByTime(15_000);
+    expect(await cursor.checkAndNudge(['%2'], '%1', withProvider)).toEqual(['%2']);
+
+    const withoutProvider = new NudgeTracker({ delayMs: 10_000 });
+    await withoutProvider.checkAndNudge(['%2'], '%1', TEST_AUTHORITY);
+    vi.advanceTimersByTime(15_000);
+    expect(await withoutProvider.checkAndNudge(['%2'], '%1', TEST_AUTHORITY)).toEqual([]);
   });
 
   it('nudges after delay has elapsed', async () => {

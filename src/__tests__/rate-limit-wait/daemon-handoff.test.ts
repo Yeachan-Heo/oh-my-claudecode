@@ -7,7 +7,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { EventEmitter } from 'events';
@@ -205,6 +205,27 @@ describe('daemon handoff to newer installed code', () => {
       `Moved from OMC ${running} to ${NEW_VERSION} (PID ${process.pid} -> 5555)`,
     );
     expect(readFileSync(pidFile, 'utf-8')).toMatch(/^5555/);
+  }, TEST_MS);
+
+  it('ends without restoring its PID when a stop was requested for the successor that then fails', async () => {
+    announceNewer();
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    const successor = fakeSuccessor(5555);
+    mockSpawn.mockReturnValue(successor);
+
+    const run = daemon.pollLoop(config, true);
+    await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledOnce(), { timeout: WAIT_MS });
+    await vi.waitFor(() => expect(readFileSync(pidFile, 'utf-8')).toMatch(/^5555/), { timeout: WAIT_MS });
+
+    // stopDaemon writes this request before it signals the PID the file names.
+    writeFileSync(`${pidFile}.stop`, '5555');
+    successor.emit('exit', 1, null);
+    await run;
+
+    expect(exit).toHaveBeenCalledWith(0);
+    expect(readFileSync(pidFile, 'utf-8')).toMatch(/^5555/);
+    expect(existsSync(`${pidFile}.stop`)).toBe(false);
+    expect(readFileSync(logFile, 'utf-8')).not.toContain(`OMC ${NEW_VERSION} did not start`);
   }, TEST_MS);
 
   it('stays on the running code when the newer code does not load', async () => {

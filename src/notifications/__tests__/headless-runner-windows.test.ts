@@ -247,4 +247,54 @@ describe("headless runner on Windows with an appended prompt", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("settles the run when taskkill fails and a child of the shell still holds its output", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omc-headless-win-prompt-"));
+    const tree = treeTail(dir);
+    try {
+      const stub = promptFileStub(dir, tree.tail);
+      const controller = new AbortController();
+      // taskkill fails: only the root pid is signalled, so the grandchild keeps the output pipes open.
+      vi.mocked(killProcessTree).mockImplementationOnce(async (pid: number) => {
+        process.kill(pid, "SIGKILL");
+        return false;
+      });
+      const run = onWindows(stub.comSpec, () => runHeadlessTurn(runOptions(dir, controller.signal)));
+      await vi.waitFor(() => expect(readFileSync(tree.grandchildPidFile, "utf8")).toMatch(/^\d+$/));
+      controller.abort();
+
+      const outcome = await Promise.race([run, new Promise<"unsettled">((resolve) => setTimeout(() => resolve("unsettled"), 5_000))]);
+      expect(outcome).toEqual({ ok: false, aborted: true });
+      expect(killProcessTree).toHaveBeenCalledTimes(1);
+      const promptFile = readFileSync(stub.pathFile, "utf8");
+      expect(existsSync(promptFile)).toBe(false);
+    } finally {
+      try {
+        process.kill(Number(readFileSync(tree.grandchildPidFile, "utf8")), "SIGKILL");
+      } catch {
+        // already gone
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it("fails a run whose output exceeds the limit, even when it exits with code 0", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omc-headless-win-prompt-"));
+    try {
+      const stub = promptFileStub(dir, ["head -c 1100000 /dev/zero | tr '\\0' a", "exit 0"]);
+      const result = await onWindows(stub.comSpec, () => runHeadlessTurn(runOptions(dir)));
+
+      expect(result).toEqual({
+        ok: false,
+        aborted: false,
+        exitCode: null,
+        error: "claude run printed more than 1048576 bytes",
+      });
+      expect(killProcessTree).toHaveBeenCalledTimes(1);
+      const promptFile = readFileSync(stub.pathFile, "utf8");
+      expect(existsSync(promptFile)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

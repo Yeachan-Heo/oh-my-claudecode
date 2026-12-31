@@ -77,7 +77,7 @@ vi.mock('../spawn-next.js', async (importOriginal) => {
 
 import { claimSessionEndAction, claimSessionEndDiscoveryTickets, claimSessionEndJob, isManifestTerminal, sessionEndJobPath, sessionEndJobsDirectory, markSessionEndActionRunner, mutateSessionEndJob, releaseSessionEndJob, prepareCoreManifest, readSessionEndJob, sealCoreManifest, sealWikiManifest, takeSessionEndDiscoveryPage, updateSessionEndActionPayload } from '../cleanup-manifest.js';
 import { processSessionEndWorker, reconcileSessionEndJobs, workerEnvironment } from '../worker.js';
-import { runnerEnvironment } from '../action-runner.js';
+import { runnerEnvironment, runnerSuperseded } from '../action-runner.js';
 import { AFK_INCLUDE_USER_SETTINGS_ENV, executeSpawnNext } from '../spawn-next.js';
 import { getGlobalOmcStatePath, getGlobalOmcStateRoot } from '../../../utils/paths.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
@@ -1031,7 +1031,10 @@ describe('SessionEnd durable worker', () => {
     expect(actions.cleanupSessionOwnedTeams).not.toHaveBeenCalled();
     expect(actions.cleanupSessionPython).not.toHaveBeenCalled();
     expect(actions.cleanupSessionReplies).not.toHaveBeenCalled();
-    expect(executeSpawnNext).toHaveBeenCalledTimes(1);
+    expect(actions.runSessionEndCallbacks).not.toHaveBeenCalled();
+    expect(actions.runSessionEndNotifications).not.toHaveBeenCalled();
+    expect(actions.runSessionEndOpenClaw).not.toHaveBeenCalled();
+    expect(executeSpawnNext).not.toHaveBeenCalled();
 
     // The first job is complete, so the second end gets a new job that carries no chain.
     const second = prepareCoreManifest(directory, sessionId, { input, initialTeamNames: [] })!;
@@ -1046,7 +1049,7 @@ describe('SessionEnd durable worker', () => {
     expect(actions.cleanupSessionPython).toHaveBeenCalledTimes(1);
     expect(actions.cleanupSessionReplies).toHaveBeenCalledTimes(1);
     expect(actions.exportSessionSummary).toHaveBeenCalledTimes(1);
-    expect(executeSpawnNext).toHaveBeenCalledTimes(1);
+    expect(executeSpawnNext).not.toHaveBeenCalled();
     expect(readSessionEndJob(directory, sessionId)).toMatchObject({ jobId: second.jobId, phase: 'complete', owner: null });
   });
 
@@ -1070,7 +1073,8 @@ describe('SessionEnd durable worker', () => {
     expect(actions.cleanupSessionPython).toHaveBeenCalledTimes(1);
     expect(actions.cleanupSessionReplies).toHaveBeenCalledTimes(1);
     expect(actions.exportSessionSummary).toHaveBeenCalledTimes(1);
-    expect(executeSpawnNext).toHaveBeenCalledTimes(1);
+    // The second end carries no chain, so the chain of the first end, still pending, is replaced and does not run.
+    expect(executeSpawnNext).not.toHaveBeenCalled();
     expect(readSessionEndJob(directory, sessionId)).toMatchObject({ jobId: first.jobId, phase: 'complete', owner: null });
   });
 
@@ -1164,9 +1168,117 @@ describe('SessionEnd durable worker', () => {
     // The team list and reason come from the foreground run of the new end (prepareSessionEndWorkerInput), not from the prepared core payload.
     expect(actions.cleanupSessionOwnedTeams).toHaveBeenCalledTimes(1);
     expect(actions.cleanupSessionOwnedTeams).toHaveBeenCalledWith(directory, sessionId, [], 'clear');
-    expect(executeSpawnNext).toHaveBeenCalledTimes(1);
-    expect(executeSpawnNext).toHaveBeenCalledWith({ intentId: 'i-first' }, directory);
+    // The new end has no chain (reason clear halts it), so the chain of the first end does not run.
+    expect(executeSpawnNext).not.toHaveBeenCalled();
     expect(readSessionEndJob(directory, sessionId)).toMatchObject({ jobId: first.jobId, phase: 'complete', owner: null });
+  });
+
+  it('a new end that rejects the chain of an unfinished job runs no chain of the earlier end', async () => {
+    const directory = project();
+    const sessionId = 'rejected-chain-after-resume';
+    const input = { session_id: sessionId, transcript_path: join(directory, 'session.jsonl'), cwd: directory, reason: 'clear' };
+    const first = prepareCoreManifest(directory, sessionId, { input, initialTeamNames: [], chain: { intentId: 'i-first' } })!;
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000).toISOString());
+    // The new end: planChainEnqueue rejected its chain, so its payload has none.
+    expect(prepareCoreManifest(directory, sessionId, { input, initialTeamNames: [] })).toMatchObject({ jobId: first.jobId });
+    armActionsBeforeRun(directory, sessionId);
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(executeSpawnNext).not.toHaveBeenCalled();
+    expect(readSessionEndJob(directory, sessionId)!.actions['spawn-next']).toMatchObject({ status: 'completed' });
+  });
+
+  it('a session resumed after its end runs no chain link, callback, notification or OpenClaw wake of that end', async () => {
+    const directory = project();
+    const sessionId = 'resumed-end-actions';
+    const input = { session_id: sessionId, transcript_path: join(directory, 'session.jsonl'), cwd: directory, reason: 'other' };
+    const first = prepareCoreManifest(directory, sessionId, { input, initialTeamNames: [], chain: { intentId: 'i-first' } })!;
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000).toISOString());
+    armActionsBeforeRun(directory, sessionId);
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(executeSpawnNext).not.toHaveBeenCalled();
+    expect(actions.runSessionEndCallbacks).not.toHaveBeenCalled();
+    expect(actions.runSessionEndNotifications).not.toHaveBeenCalled();
+    expect(actions.runSessionEndOpenClaw).not.toHaveBeenCalled();
+    expect(readSessionEndJob(directory, sessionId)).toMatchObject({
+      jobId: first.jobId,
+      phase: 'complete',
+      owner: null,
+      actions: {
+        'spawn-next': { status: 'expired', lastOutcomeCode: 'session-resumed' },
+        callback: { status: 'expired', lastOutcomeCode: 'session-resumed' },
+        notification: { status: 'expired', lastOutcomeCode: 'session-resumed' },
+        openclaw: { status: 'expired', lastOutcomeCode: 'session-resumed' },
+      },
+    });
+  });
+
+  it.each([
+    { reason: 'prompt_input_exit', chain: { intentId: 'i-second' } },
+    { reason: 'logout', chain: undefined },
+    { reason: 'clear', chain: undefined },
+  ])('an unfinished job of a resumed session takes the $reason end: it runs the cleanups with its reason and only the chain that end carries', async ({ reason, chain }) => {
+    const directory = project();
+    const sessionId = `resumed-end-${reason}`;
+    const endInput = (endReason: string) => ({ session_id: sessionId, transcript_path: join(directory, 'session.jsonl'), cwd: directory, reason: endReason });
+    const first = prepareCoreManifest(directory, sessionId, { input: endInput('other'), initialTeamNames: [], chain: { intentId: 'i-first' } })!;
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000).toISOString());
+    expect(prepareCoreManifest(directory, sessionId, { input: endInput(reason), initialTeamNames: [], ...(chain ? { chain } : {}) })).toMatchObject({ jobId: first.jobId });
+    armActionsBeforeRun(directory, sessionId);
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(actions.cleanupSessionOwnedTeams).toHaveBeenCalledWith(directory, sessionId, [], reason);
+    expect(executeSpawnNext).toHaveBeenCalledTimes(chain ? 1 : 0);
+    if (chain) expect(executeSpawnNext).toHaveBeenCalledWith(chain, directory);
+    expect(readSessionEndJob(directory, sessionId)).toMatchObject({ jobId: first.jobId, phase: 'complete', owner: null });
+  });
+
+  it('a team cleanup that a restart leaves to the user is recorded in the worker exit record, not only on stderr', async () => {
+    vi.stubEnv('OMC_KEEP_TEAMS_AFTER_RESTART', '1');
+    vi.stubEnv('OMC_SESSION_END_TEST_BOOT_ID', 'boot-now');
+    const directory = project();
+    const sessionId = 'team-skipped-after-restart';
+    expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: ['old-team'] })).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    // The job was recorded by an earlier boot than the one the test runs in.
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      job.boot = { id: 'boot-before', time: 1, sessionStartedAt: null };
+    })).not.toBeNull();
+    armActionsBeforeRun(directory, sessionId);
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(actions.cleanupSessionOwnedTeams).not.toHaveBeenCalled();
+    expect(readFileSync(join(sessionEndJobsDirectory(directory), 'worker-exits.jsonl'), 'utf8')).toContain('"outcome":"team-cleanup-skipped"');
+  });
+
+  describe('runner supersession', () => {
+    it('a runner stops once a later end refreshes its claim, and keeps running while its claim holds', () => {
+      const directory = project();
+      const sessionId = 'runner-superseded';
+      const first = prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })!;
+      expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+      expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+      expect(claimSessionEndJob(directory, sessionId, 'worker-a', 'start-a', Date.now() + 5_000)).toMatchObject({ owner: { nonce: 'worker-a' } });
+      const claimed = claimSessionEndAction(directory, sessionId, 'worker-a', 'team-cleanup', Date.now() + 5_000)!;
+      const runner = { jobId: first.jobId, actionName: 'team-cleanup' as const, attempt: 1, ownerNonce: 'worker-a', runnerNonce: claimed.actions['team-cleanup'].runner!.runnerNonce };
+      expect(runnerSuperseded(readSessionEndJob(directory, sessionId)!, runner)).toBe(false);
+
+      markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000).toISOString());
+      expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: ['new-team'] })).toMatchObject({ jobId: first.jobId });
+      expect(runnerSuperseded(readSessionEndJob(directory, sessionId)!, runner)).toBe(true);
+    });
   });
 
   describe('workerEnvironment()', () => {

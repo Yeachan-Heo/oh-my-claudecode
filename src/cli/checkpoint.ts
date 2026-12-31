@@ -77,8 +77,9 @@ export function checkpointCommand(): Command {
     .option('--label <text>', 'Human-readable label', 'manual')
     .action((options: { label: string }) => {
       try {
-        // Same time limit as the background warm-up of a timed-out automatic snapshot, which this command is suggested for.
-        const id = createCheckpoint(process.cwd(), options.label, { gitTimeoutMs: 5 * 60_000 });
+        // Same time limit as the background warm-up of a timed-out automatic snapshot, which this command is suggested for. Outside git it
+        // writes to the shadow repository that list and rollback read, so the same switch applies.
+        const id = createCheckpoint(process.cwd(), options.label, { gitTimeoutMs: 5 * 60_000, shadowFallback: shadowFallback() });
         console.log(
           `Checkpoint ${chalk.bold(id)} created${options.label ? ` (${options.label})` : ''}.`,
         );

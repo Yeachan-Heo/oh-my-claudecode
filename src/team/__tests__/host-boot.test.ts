@@ -6,7 +6,8 @@ import type { TeamConfig } from '../types.js';
 type HostBoot = NonNullable<TeamConfig['host_boot']>;
 
 const LINUX_HOST: HostBoot = { machine_id: 'machine-a', hostname: 'host-a', boot_id: 'boot-1', boot_time: 1_000_000 };
-const MAC_HOST: HostBoot = { machine_id: 'ioplatform:UUID-1', hostname: 'mac-a', boot_id: null, boot_time: 1_000_000 };
+const MAC_HOST: HostBoot = { machine_id: 'ioplatform:UUID-1', hostname: 'mac-a', boot_id: 'mac-boot-1', boot_time: 1_000_000 };
+const WINDOWS_HOST: HostBoot = { machine_id: 'machine-w', hostname: 'win-a', boot_id: null, boot_time: 1_000_000 };
 
 const realPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
 
@@ -47,21 +48,39 @@ describe('isTeamFromEarlierBoot', () => {
     expect(isTeamFromEarlierBoot({ host_boot: LINUX_HOST }, { ...LINUX_HOST, boot_time: 1_000_900 })).toBe(false);
   });
 
+  it('is false for the same boot id when the clock jumped by an hour: a live team is not taken for a dead one', () => {
+    expect(isTeamFromEarlierBoot({ host_boot: LINUX_HOST }, { ...LINUX_HOST, boot_time: 1_003_600 })).toBe(false);
+  });
+
   it('is false for a team with no host record', () => {
     expect(isTeamFromEarlierBoot({}, LINUX_HOST)).toBe(false);
   });
 
-  it('compares boot times where no boot id is known: 60 s is the same boot, 600 s another one', () => {
-    expect(isTeamFromEarlierBoot({ host_boot: MAC_HOST }, { ...MAC_HOST, boot_time: 1_000_060 })).toBe(false);
-    expect(isTeamFromEarlierBoot({ host_boot: MAC_HOST }, { ...MAC_HOST, boot_time: 1_000_600 })).toBe(true);
+  it('is false when the current boot id is unknown, whatever the boot time, so a clock that jumps leaves a live team alive', () => {
+    expect(isTeamFromEarlierBoot({ host_boot: LINUX_HOST }, { ...LINUX_HOST, boot_id: null, boot_time: 1_003_600 })).toBe(false);
+    expect(isTeamFromEarlierBoot({ host_boot: LINUX_HOST }, { ...LINUX_HOST, boot_id: null, boot_time: 1_000_060 })).toBe(false);
+  });
+
+  it('is false when the recorded boot id is unknown, whatever the boot time', () => {
+    const recorded = { ...LINUX_HOST, boot_id: null };
+    expect(isTeamFromEarlierBoot({ host_boot: recorded }, { ...LINUX_HOST, boot_time: 1_003_600 })).toBe(false);
+    expect(isTeamFromEarlierBoot({ host_boot: recorded }, { ...LINUX_HOST, boot_id: 'boot-2', boot_time: 1_003_600 })).toBe(false);
+  });
+
+  it('is false when no boot id is known on either side and the boot time moved within the tolerance', () => {
+    expect(isTeamFromEarlierBoot({ host_boot: WINDOWS_HOST }, { ...WINDOWS_HOST, boot_time: 1_000_060 })).toBe(false);
+  });
+
+  it('is true when no boot id is known on either side and the boot time moved beyond the tolerance, as after a Windows restart', () => {
+    expect(isTeamFromEarlierBoot({ host_boot: WINDOWS_HOST }, { ...WINDOWS_HOST, boot_time: 1_000_600 })).toBe(true);
   });
 
   it('ignores a renamed host when both machine ids are the same IOPlatformUUID', () => {
-    expect(isTeamFromEarlierBoot({ host_boot: MAC_HOST }, { ...MAC_HOST, hostname: 'mac-renamed', boot_time: 1_000_600 })).toBe(true);
+    expect(isTeamFromEarlierBoot({ host_boot: MAC_HOST }, { ...MAC_HOST, hostname: 'mac-renamed', boot_id: 'mac-boot-2' })).toBe(true);
   });
 
   it('is false for another IOPlatformUUID', () => {
-    expect(isTeamFromEarlierBoot({ host_boot: MAC_HOST }, { ...MAC_HOST, machine_id: 'ioplatform:UUID-2', boot_time: 1_000_600 })).toBe(false);
+    expect(isTeamFromEarlierBoot({ host_boot: MAC_HOST }, { ...MAC_HOST, machine_id: 'ioplatform:UUID-2', boot_id: 'mac-boot-2' })).toBe(false);
   });
 });
 

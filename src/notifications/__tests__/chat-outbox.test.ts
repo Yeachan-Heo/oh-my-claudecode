@@ -24,14 +24,20 @@ import {
   dropQueuedChats,
   enqueueChat,
   hasQueuedReplies,
+  queueFailedChats,
   runChatOutbox,
   type ChatEnqueueInput,
   type ChatEntry,
 } from "../chat-outbox.js";
 import { outboxRoot } from "../outbox.js";
+import type { NotificationConfig, NotificationPayload, NotificationResult } from "../types.js";
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
+/** Older than the 10-minute late threshold of an alert. */
+const LATE_MS = 11 * 60 * 1000;
+/** The note an alert gets when it is sent late; the text before its clock time. */
+const LATE_NOTE = "Delayed message";
 
 const secretStore = vi.hoisted(() => ({ current: null as null | { literals: string[]; notice: string; withheld: string } }));
 vi.mock("../../../scripts/lib/secret-literals.mjs", async (importOriginal) => {
@@ -43,14 +49,16 @@ vi.mock("../../../scripts/lib/secret-literals.mjs", async (importOriginal) => {
   };
 });
 
-// While set, every atomic write of the queue fails the way a full disk does.
-const failWrites = vi.hoisted(() => ({ current: false }));
+// While `current` is set, every atomic write of the queue fails the way a full disk does; `only` fails the writes of one file.
+const failWrites = vi.hoisted(() => ({ current: false, only: undefined as string | undefined }));
 vi.mock("../../lib/atomic-write.js", async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   return {
     ...actual,
     atomicWriteFileSync: (...args: unknown[]) => {
-      if (failWrites.current) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+      if (failWrites.current || args[0] === failWrites.only) {
+        throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+      }
       return (actual.atomicWriteFileSync as (...rest: unknown[]) => unknown)(...args);
     },
   };
@@ -225,6 +233,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   secretStore.current = null;
   failWrites.current = false;
+  failWrites.only = undefined;
   restoreEnv();
   rmSync(home, { recursive: true, force: true });
 });
@@ -269,6 +278,78 @@ describe("chat outbox worker", () => {
     expect(calls[5].body).toContain("part B");
     expect(queueFiles()).toEqual([]);
     expect(report).toMatchObject({ sent: 1, dropped: 1 });
+  });
+
+  it("drops the uncertain piece of a split alert after five unknown outcomes and sends the pieces after it", async () => {
+    process.env.OMC_CHANNEL_MEDIA = "1";
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    const [first, second, third] = [1, 2, 3].map((n) => `part ${n} ${"x ".repeat(950)}`);
+    queue("chan-1", [[first, second, third].join("\n")]);
+    respond = (call) => (call.body.includes("part 2") ? status(502) : ok());
+
+    const report = await run();
+
+    expect(calls.filter((call) => call.body.includes("part 2"))).toHaveLength(5);
+    expect(calls.at(-1)?.body).toContain("part 3");
+    expect(calls.filter((call) => call.body.includes("part 3"))).toHaveLength(1);
+    expect(queueFiles()).toEqual([]);
+    expect(report).toMatchObject({ sent: 1, dropped: 1, pending: 0 });
+  });
+
+  it("keeps one late note on a piece that is repeated after its first piece failed", async () => {
+    process.env.OMC_CHANNEL_MEDIA = "1";
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    const [first, second] = [1, 2].map((n) => `part ${n} ${"x ".repeat(950)}`);
+    queue("chan-1", [[first, second].join("\n")]);
+    clock += LATE_MS;
+    respond = (_call, n) => (n === 1 ? status(502) : ok());
+
+    await run();
+
+    const notes = calls.map((call) => call.body.split(LATE_NOTE).length - 1);
+    expect(notes[0]).toBe(1);
+    expect(notes[1]).toBe(1);
+    expect(queueFiles()).toEqual([]);
+  });
+
+  it("repeats only the parts a refused key did not send, once a new key is set", async () => {
+    process.env.OMC_CHANNEL_MEDIA = "1";
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-old") });
+    const [first, second, third] = [1, 2, 3].map((n) => `part ${n} ${"x ".repeat(950)}`);
+    queue("chan-1", [[first, second, third].join("\n")]);
+    respond = (_call, n) => (n === 2 ? status(401) : ok());
+
+    await run({ once: true });
+    expect(calls).toHaveLength(2);
+    expect(readEntry(chatDir, queueFiles()[0]).parts).toEqual([second, third]);
+
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-new") });
+    await run();
+
+    expect(calls).toHaveLength(4);
+    expect(calls[2].body).toContain("part 2");
+    expect(calls[3].body).toContain("part 3");
+    expect(calls.slice(2).some((call) => call.body.includes("part 1"))).toBe(false);
+    expect(queueFiles()).toEqual([]);
+  });
+
+  it("does not mark a failed send as refused because of an entry older than a day", () => {
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    writeEntry({
+      id: "old-refused",
+      target: "chan-1",
+      queuedAt: iso(clock - DAY_MS - HOUR_MS),
+      dueAt: iso(clock - DAY_MS - HOUR_MS),
+      refusedKey: createHash("sha256").update("tok-1").digest("hex").slice(0, 16),
+    });
+    const config = { enabled: true, "discord-bot": discordBot("chan-1", "tok-1") } as NotificationConfig;
+    const payload = { event: "session-end", sessionId: "s1", message: "hello", timestamp: iso(clock) } as NotificationPayload;
+    const results: NotificationResult[] = [{ platform: "discord-bot", success: false, retry: { delivered: "no" } }];
+
+    queueFailedChats(config, "session-end", payload, undefined, results);
+
+    expect(results[0].queued).toBe(true);
+    expect(results[0].retry).toEqual({ delivered: "no" });
   });
 
   it("keeps the second and third messages of an alert when the second one gets a 500", async () => {
@@ -607,30 +688,54 @@ describe("chat outbox entry files", () => {
     expect(report).toMatchObject({ sent: 1, pending: 0 });
   });
 
-  it("sends nothing when the in-flight mark cannot be written, and the run stops with the error", async () => {
+  it("sends nothing when the in-flight mark cannot be written, skips the target, and logs the code", async () => {
     writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
     queue("chan-1", ["hello"]);
     const before = queueText();
     failWrites.current = true;
 
-    await expect(run()).rejects.toThrow("ENOSPC");
+    const report = await run();
 
     expect(calls).toHaveLength(0);
     expect(queueText()).toBe(before);
     expect(lockFiles()).toEqual([]);
+    expect(report).toMatchObject({ sent: 0, pending: 1 });
+    expect(logs.lines).toContain("chat outbox: discord-bot target skipped for this run, ENOSPC");
   });
 
-  it("stops at once when an expired copy cannot be written, and keeps no text in expired/", async () => {
+  it("skips only the target whose file cannot be written, and sends the other targets", async () => {
+    writeConfig(
+      { "discord-bot": discordBot("chan-1", "tok-1") },
+      { other: { enabled: true, "discord-bot": discordBot("chan-2", "tok-2") } },
+    );
+    queue("chan-1", ["blocked"]);
+    queue("chan-2", ["sent"]);
+    const blocked = queueFiles().find((name) => readEntry(chatDir, name).target === "chan-1");
+    failWrites.only = join(chatDir, blocked ?? "");
+
+    const report = await run();
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body).toContain("sent");
+    expect(calls[0].auth).toBe("Bot tok-2");
+    expect(report).toMatchObject({ sent: 1, pending: 1 });
+    expect(lockFiles()).toEqual([]);
+    expect(logs.lines).toContain("chat outbox: discord-bot target skipped for this run, ENOSPC");
+  });
+
+  it("skips the target when an expired copy cannot be written, and keeps no text in expired/", async () => {
     writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
     writeEntry({ id: "old-reply", queuedAt: iso(clock - DAY_MS - HOUR_MS), dueAt: iso(clock - DAY_MS - HOUR_MS) });
     failWrites.current = true;
 
-    await expect(run()).rejects.toThrow("ENOSPC");
+    const report = await run();
 
     expect(calls).toHaveLength(0);
     expect(sleeps).toEqual([]);
     expect(existsSync(join(chatDir, "expired", "old-reply.json"))).toBe(false);
     expect(lockFiles()).toEqual([]);
+    expect(report.dropped).toBe(0);
+    expect(logs.lines).toContain("chat outbox: discord-bot target skipped for this run, ENOSPC");
   });
 
   it("stops the run when chat/expired is a plain file, without looping, and keeps the entry", async () => {

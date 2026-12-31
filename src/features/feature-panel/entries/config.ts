@@ -652,7 +652,7 @@ const file: GroupFile = {
       summary: 'Limit, shorten or pause autopilot, the mode that takes an idea to working code by itself.',
       switch: {
         kind: 'manual',
-        howTo: 'Set the autopilot block in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"autopilot": {"maxIterations": 5}}. The keys are listed in skills/autopilot/SKILL.md (Config keys). maxIterations takes effect from 1 to 19; 20 or more keeps the built-in cap of 20.',
+        howTo: 'Set the autopilot block in .claude/omc.jsonc or claude-omc/config.jsonc in your config directory ($XDG_CONFIG_HOME, or ~/.config; %APPDATA% on Windows), e.g. {"autopilot": {"maxIterations": 5}}. The keys are listed in skills/autopilot/SKILL.md (Config keys). maxIterations takes effect from 1 to 19; 20 or more keeps the built-in cap of 20.',
       },
       whenUnset: { state: 'depends', note: 'Off unless an autopilot key is set in a config file.' },
       effects: [],
@@ -918,7 +918,7 @@ const file: GroupFile = {
       summary: 'Autopilot is told to describe what it will build and ask for your yes. Nothing forces it to wait.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'autopilot.pauseAfterExpansion', on: true, off: false },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'blocks', when: 'on', text: 'The skill writes paused_at to the autopilot state before the pause; while it holds a valid time, the Stop hook releases the run instead of sending it back with "Autopilot not complete". The skill says a headless run ends with its state saved, and /autopilot resumes it.' }],
+      effects: [{ kind: 'blocks', when: 'on', text: 'The skill writes paused_at to the autopilot state before the pause; while it holds a valid time, the Stop hook releases the run instead of sending it back with "Autopilot not complete". The skill says a headless run ends with its state saved, and /autopilot resumes it. A named --workflow run ignores this key.' }],
     },
     {
       kind: 'option',
@@ -928,7 +928,7 @@ const file: GroupFile = {
       summary: 'Autopilot is told to show its plan and ask for your yes before it writes code. Nothing forces it to wait.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'autopilot.pauseAfterPlanning', on: true, off: false },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'blocks', when: 'on', text: 'The skill writes paused_at to the autopilot state before the pause; while it holds a valid time, the Stop hook releases the run instead of sending it back with "Autopilot not complete". The skill says a headless run ends with its state saved, and /autopilot resumes it.' }],
+      effects: [{ kind: 'blocks', when: 'on', text: 'The skill writes paused_at to the autopilot state before the pause; while it holds a valid time, the Stop hook releases the run instead of sending it back with "Autopilot not complete". The skill says a headless run ends with its state saved, and /autopilot resumes it. A named --workflow run ignores this key.' }],
     },
     {
       kind: 'option',

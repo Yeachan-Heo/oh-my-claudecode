@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync as createTempDir, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync as createTempDir, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -34,7 +34,7 @@ function setFixtureEnv(root: string): void {
 }
 
 function mkdtempSync(prefix: string): string {
-  const root = createTempDir(prefix);
+  const root = realpathSync.native(createTempDir(prefix));
   setFixtureEnv(root);
   return root;
 }
@@ -713,17 +713,19 @@ describe('runtime owner bootstrap spawn lifecycle regressions', () => {
     } finally { rmSync(cwd, { recursive: true, force: true }); }
   });
 
-  it('fails closed when the child identity is missing or reused', async () => {
+  it('fails closed and stops the child when its identity is missing', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-child-identity-'));
     try {
       const requestId = 'child-identity-request';
       const recoveryId = 'child-identity-recovery';
       seed(cwd, requestId, recoveryId);
+      const kill = vi.fn(() => true);
       recoveryOwnerBootstrapTestHooks.spawn((() => {
-        const child = new EventEmitter() as EventEmitter & { pid?: number; exitCode?: number | null; signalCode?: NodeJS.Signals | null; unref: () => void };
+        const child = new EventEmitter() as EventEmitter & { pid?: number; exitCode?: number | null; signalCode?: NodeJS.Signals | null; unref: () => void; kill: typeof kill };
         child.pid = 2_147_483_647;
         child.exitCode = null;
         child.signalCode = null;
+        child.kill = kill;
         child.unref = () => undefined;
         return child;
       }) as any);
@@ -731,8 +733,27 @@ describe('runtime owner bootstrap spawn lifecycle regressions', () => {
         minTimeoutMs: 100, maxTimeoutMs: 100, pollIntervalMs: 10 });
       await expect(client.recoverDeadWorker({ teamName: 'recovery-team', cwd, workerName: 'worker-1', requestId, instanceId: INSTANCE_ID, timeoutMs: 100 }))
         .resolves.toMatchObject({ outcome: 'failed', error: 'recovery_request_timeout' });
+      expect(kill).toHaveBeenCalledWith('SIGKILL');
       expect(readRecoveryOutcome(cwd, requestId)).not.toMatchObject({ kind: 'final' });
       expect(existsSync(absPath(cwd, TeamPaths.recoveryIntent('recovery-team', recoveryId)))).toBe(true);
+    } finally { rmSync(cwd, { recursive: true, force: true }); }
+  });
+
+  it('never removes a foreign git lock when the owner bootstrap fails', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-foreign-git-lock-'));
+    try {
+      const requestId = 'foreign-git-lock-request';
+      const recoveryId = 'foreign-git-lock-recovery';
+      seed(cwd, requestId, recoveryId);
+      const indexLock = join(cwd, '.git', 'index.lock');
+      mkdirSync(join(cwd, '.git'), { recursive: true });
+      writeFileSync(indexLock, 'held by another git process\n');
+      recoveryOwnerBootstrapTestHooks.spawn((() => { throw new Error('spawn failed'); }) as any);
+      const client = createRecoveryOwnerClient(vi.fn(), { persistentOwnerBootstrap: true,
+        minTimeoutMs: 100, maxTimeoutMs: 100, pollIntervalMs: 10 });
+      await expect(client.recoverDeadWorker({ teamName: 'recovery-team', cwd, workerName: 'worker-1', requestId, instanceId: INSTANCE_ID, timeoutMs: 100 }))
+        .resolves.toMatchObject({ outcome: 'failed', error: 'recovery_request_timeout' });
+      expect(readFileSync(indexLock, 'utf8')).toBe('held by another git process\n');
     } finally { rmSync(cwd, { recursive: true, force: true }); }
   });
 });

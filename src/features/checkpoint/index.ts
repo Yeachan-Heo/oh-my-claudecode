@@ -76,7 +76,7 @@ export class CheckpointError extends Error {
 export type NestedRepositoryMode = "skip" | "record";
 
 export interface CheckpointOptions {
-  /** Snapshot outside a git repository into a shadow repository under the OMC state root (automatic checkpoints only). */
+  /** Snapshot outside a git repository into a shadow repository under the OMC state root. */
   readonly shadowFallback?: boolean;
   /** Soft limit for the whole snapshot, in milliseconds. */
   readonly timeoutMs?: number;
@@ -143,6 +143,8 @@ interface Repo {
   readonly shadow: boolean;
   /** Epoch milliseconds after which git calls fail (the soft limit of an automatic checkpoint). */
   readonly deadline?: number;
+  /** The persisted index files of this context, as git names them: read once per context. */
+  readonly indexFiles?: Map<SnapshotIndexName, string>;
 }
 
 interface GitOptions {
@@ -397,13 +399,14 @@ function shadowRepo(cwd: string, deadline?: number): Repo {
     env: { ...process.env, GIT_DIR: gitDir, GIT_WORK_TREE: worktree },
     shadow: true,
     deadline,
+    indexFiles: new Map(),
   };
 }
 
 /** The git context of a directory: its repository, or the shadow repository when the caller allows one. */
 function resolveRepo(cwd: string, shadowFallback: boolean, deadline?: number): Repo {
   try {
-    return { ...plainRepo(repoToplevel(cwd, deadline)), deadline };
+    return { ...plainRepo(repoToplevel(cwd, deadline)), deadline, indexFiles: new Map() };
   } catch (error) {
     // Only a directory outside git gets the shadow repository; any other git failure stays an error.
     const outsideGit = error instanceof CheckpointError && /not (a|inside a) git repository/.test(error.message);
@@ -425,9 +428,13 @@ function indexNameFor(limited: boolean): SnapshotIndexName {
 
 /** The index file of the snapshots of a repository: one per repository and name, in its git directory, kept between snapshots. */
 function snapshotIndexFile(repo: Repo, name: SnapshotIndexName = "omc-checkpoint-index"): string {
+  const known = repo.indexFiles?.get(name);
+  if (known !== undefined) return known;
   const env = { ...repo.env };
   delete env.GIT_INDEX_FILE;
-  return resolve(repo.cwd, git({ ...repo, env }, ["rev-parse", "--git-path", name]));
+  const file = resolve(repo.cwd, git({ ...repo, env }, ["rev-parse", "--git-path", name]));
+  repo.indexFiles?.set(name, file);
+  return file;
 }
 
 interface IndexRecord {
@@ -526,6 +533,11 @@ function snapshotTreeOn(
     return listing;
   };
   syncSnapshotIndex(repo, indexEnv, scope, untrackedListing);
+  // The index a snapshot starts from may hold OMC state entries (a sandbox snapshot keeps them). The scope never lists them, so they are dropped here.
+  if (!includeOmcState) {
+    const omcEntries = gitBytes(repo, ["ls-files", "-z", "--", ":(glob)**/.omc/**"], { env: indexEnv });
+    if (omcEntries.length > 0) gitBytes(repo, ["update-index", "--force-remove", "-z", "--stdin"], { env: indexEnv, input: omcEntries });
+  }
   // A sparse checkout's cone refuses a path outside it, and the sandbox's own files sit outside the cone whenever `.omc/` is not part
   // of it. Staging with `--sparse` allows them, and the exclusions are applied while staging so an excluded path is never visited at
   // all: a sandbox worktree with no commit checked out would otherwise fail the add. The files the checkout leaves out are then put
@@ -1136,7 +1148,11 @@ function warmupLockHeld(lock: string): boolean {
   return stats !== undefined && Date.now() - stats.mtimeMs < WARMUP_LOCK_STALE_MS;
 }
 
-/** Takes the warm-up lock, taking over a stale one. Returns false while a live warm-up holds it. */
+/**
+ * Takes the warm-up lock, taking over a stale one. Returns false while a live warm-up holds it. The stale lock is renamed away rather than
+ * removed by its path: a rename moves the very directory that was found stale, so a lock another warm-up took in between is not deleted.
+ * A live lock that was moved this way is put back.
+ */
 function takeWarmupLock(lock: string): boolean {
   for (let round = 0; round < 2; round += 1) {
     try {
@@ -1146,7 +1162,24 @@ function takeWarmupLock(lock: string): boolean {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
     if (warmupLockHeld(lock)) return false;
-    rmSync(lock, { recursive: true, force: true });
+    const taken = `${lock}.${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2)}.stale`;
+    try {
+      renameSync(lock, taken);
+    } catch (error) {
+      // Gone already: another process took the stale lock over, so the next round tries to make a lock again.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      continue;
+    }
+    if (warmupLockHeld(taken)) {
+      try {
+        renameSync(taken, lock);
+      } catch {
+        // Another warm-up made a lock meanwhile: that one stays, and the moved directory is dropped.
+        rmSync(taken, { recursive: true, force: true });
+      }
+      return false;
+    }
+    rmSync(taken, { recursive: true, force: true });
   }
   return false;
 }
@@ -1617,16 +1650,15 @@ function indexFlagsOf(repo: Repo, names: ReadonlySet<string>): IndexFlags {
  * Sets intent-to-add entries for files that git cannot reach, for example under a directory without search permission. `git add -N`
  * needs a file only for its name and mode, so it runs in a temporary work tree that holds an empty file for each record, or a link for
  * each symbolic link. Each mode has its own try: a failure puts that mode's records back without the flag, and the other modes still run.
- * Returns false when some records could not be put back at all.
  */
 function addUnreachable(
   repo: Repo,
   records: readonly Buffer[],
   nameOf: (record: Buffer) => string,
   put: (records: readonly Buffer[]) => void,
-): boolean {
+): IndexRestore {
   const workTree = mkdtempSync(join(tmpdir(), "omc-git-"));
-  let complete = true;
+  const restored: IndexRestore = { entries: true, flags: true };
   try {
     const gitDir = git(repo, ["rev-parse", "--absolute-git-dir"], { detached: false });
     // git runs in the temporary work tree, so a relative GIT_INDEX_FILE is resolved against the repository here.
@@ -1650,26 +1682,34 @@ function addUnreachable(
           env,
         });
       } catch {
+        // The records go back without the flag: a failed add leaves them out of the intent-to-add state.
+        restored.flags = false;
         try {
           put(modeRecords);
         } catch {
-          complete = false;
+          restored.entries = false;
         }
       }
     }
   } finally {
     rmSync(workTree, { recursive: true, force: true });
   }
-  return complete;
+  return restored;
+}
+
+/** What restoreIndexEntries could not put back: the entries, and their intent-to-add or skip-worktree flags. `false` names the lost part. */
+interface IndexRestore {
+  entries: boolean;
+  flags: boolean;
 }
 
 /**
  * Puts the dropped `ls-files --stage` records back in the index with their flags. An intent-to-add entry whose file is gone (ENOENT,
  * ENOTDIR, or in `removed`, the files this rollback deleted) stays out: it would come back as a staged empty file. Each step has its own
- * try, so a failure of one does not skip the others. Returns false when an entry, or its flags, could not be put back.
+ * try, so a failure of one does not skip the others.
  */
-function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: IndexFlags, removed: ReadonlySet<string>): boolean {
-  let complete = true;
+function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: IndexFlags, removed: ReadonlySet<string>): IndexRestore {
+  const restored: IndexRestore = { entries: true, flags: true };
   const put = (records: readonly Buffer[]): void => {
     if (records.length === 0) return;
     gitBytes(repo, ["update-index", "-z", "--index-info"], {
@@ -1682,7 +1722,7 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
     put(dropped.filter((record) => !flags.intentToAdd.has(nameOf(record))));
   } catch {
     // The intent-to-add entries below can still go back.
-    complete = false;
+    restored.entries = false;
   }
   // `git add -N` takes the mode from the file, so the executable bit of the record is given to it. Git refuses that option for a link.
   const intentToAdd = new Map<string, Buffer[]>();
@@ -1704,9 +1744,13 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
     intentToAdd.set(chmod, [...(intentToAdd.get(chmod) ?? []), record]);
   }
   try {
-    if (unreachable.length > 0 && !addUnreachable(repo, unreachable, nameOf, put)) complete = false;
+    if (unreachable.length > 0) {
+      const outcome = addUnreachable(repo, unreachable, nameOf, put);
+      restored.entries = restored.entries && outcome.entries;
+      restored.flags = restored.flags && outcome.flags;
+    }
   } catch {
-    complete = false;
+    restored.entries = false;
   }
   for (const [chmod, records] of intentToAdd) {
     try {
@@ -1714,11 +1758,12 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
       const options = ["-N", "-f", ...(isSparseCheckout(repo) ? ["--sparse"] : []), ...(chmod ? [chmod] : [])];
       gitBytes(repo, ["add", ...options, "--", ...records.map((record) => `:(literal)${nameOf(record)}`)], { detached: false });
     } catch {
-      // An entry without the flag is better than none.
+      // An entry without the flag is better than none: it goes back as a plain entry, and the flag is lost.
+      restored.flags = false;
       try {
         put(records);
       } catch {
-        complete = false;
+        restored.entries = false;
       }
     }
   }
@@ -1730,9 +1775,9 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
       });
     }
   } catch {
-    complete = false;
+    restored.flags = false;
   }
-  return complete;
+  return restored;
 }
 
 /**
@@ -1787,9 +1832,11 @@ function applyRestore(repo: Repo, plan: RestorePlan, restore: () => void): void 
     // Deleted files are not restored: the pre-rollback point holds them. Only the index entries go back, with their flags.
     // The pre-rollback point holds the worktree's files, not the index, so the message names the files only.
     if (dropped.length > 0) {
-      const complete = restoreIndexEntries(repo, dropped, flags, removed);
-      if (!complete && error instanceof Error) {
-        error.message += " Some staged entries could not be put back in the index; check git status. The files as they were are in the pre-rollback checkpoint.";
+      const restored = restoreIndexEntries(repo, dropped, flags, removed);
+      if (error instanceof Error && (!restored.entries || !restored.flags)) {
+        if (!restored.entries) error.message += " Some staged entries could not be put back in the index; check git status.";
+        if (!restored.flags) error.message += " Some intent-to-add or skip-worktree flags were not put back; check git status.";
+        error.message += " The pre-rollback checkpoint holds the files as they were, except the ones it left out for their size or as secrets.";
       }
     }
     throw error;

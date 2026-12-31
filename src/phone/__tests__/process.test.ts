@@ -125,7 +125,7 @@ describe('startVoice', () => {
     writeSecrets({ LIVEKIT_API_KEY: LIVEKIT_KEY, LIVEKIT_API_SECRET: LIVEKIT_SECRET, OPENAI_API_KEY: OPENAI_KEY });
     nextSpawnRuns(registeringSleeper());
 
-    const started = await startVoice();
+    const started = await startVoice({ readySettleMs: 0 });
 
     expect(started.alreadyRunning).toBe(false);
     const [command, args, options] = vi.mocked(spawn).mock.calls.at(-1) as unknown as [string, string[], SpawnOptions];
@@ -144,7 +144,7 @@ describe('startVoice', () => {
     writeSecrets({ LIVEKIT_API_KEY: LIVEKIT_KEY, LIVEKIT_API_SECRET: LIVEKIT_SECRET });
     nextSpawnRuns(registeringSleeper());
 
-    await startVoice();
+    await startVoice({ readySettleMs: 0 });
 
     const file = phonePaths().runtimeFile;
     expect(statSync(file).mode & 0o777).toBe(0o600);
@@ -154,7 +154,7 @@ describe('startVoice', () => {
   it('starts nothing more while the voice process runs', async () => {
     installFixture();
     nextSpawnRuns(registeringSleeper());
-    const first = await startVoice();
+    const first = await startVoice({ readySettleMs: 0 });
 
     const second = await startVoice();
 
@@ -177,10 +177,22 @@ describe('startVoice', () => {
     const ready = voiceReadyPath();
     nextSpawnRuns(`setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(ready)}, ''), 50); ${SLEEPER}`);
 
-    const result = await startVoice({ readyWaitMs: 5_000, readyPollMs: 10 });
+    const result = await startVoice({ readyWaitMs: 5_000, readyPollMs: 10, readySettleMs: 0 });
 
     expect(result.alreadyRunning).toBe(false);
     expect(voiceRunning()).toBe(true);
+  });
+
+  it('fails with the log when the voice process stops inside the settle window after it registered', async () => {
+    installFixture();
+    nextSpawnRuns(
+      `require('node:fs').writeFileSync(${JSON.stringify(voiceReadyPath())}, ''); setTimeout(() => process.exit(3), 100);`,
+    );
+
+    await expect(startVoice({ readyWaitMs: 5_000, readyPollMs: 10, readySettleMs: 5_000 })).rejects.toThrow(
+      `stopped after it registered with LiveKit; its log is ${join(phonePaths().runDir, 'voice.log')}.`,
+    );
+    expect(existsSync(phonePaths().pidFile)).toBe(false);
   });
 
   it('stops the supervisor and fails with the log when the voice process never registers', async () => {
@@ -211,7 +223,7 @@ describe('startVoice', () => {
     installFixture();
     nextSpawnRuns(registeringSleeper());
 
-    const starting = startVoice();
+    const starting = startVoice({ readySettleMs: 0 });
     try {
       await waitFor(() => vi.mocked(spawn).mock.calls.length > 0);
       expect(existsSync(phonePaths().pidFile)).toBe(true);
@@ -227,7 +239,7 @@ describe('startVoice', () => {
     writeFileSync(phonePaths().bridgeLauncher, '#!/bin/sh\nexec /old/version/python\n');
     nextSpawnRuns(registeringSleeper());
 
-    await startVoice();
+    await startVoice({ readySettleMs: 0 });
 
     expect(readFileSync(phonePaths().bridgeLauncher, 'utf8')).toContain(join(ownDir(), 'bridge.py'));
   });
@@ -262,7 +274,7 @@ describe('startVoice', () => {
     };
     nextSpawnRuns(registeringSleeper());
 
-    await startVoice({ run });
+    await startVoice({ run, readySettleMs: 0 });
 
     expect(existsSync(join(ownDir(), '.installed'))).toBe(true);
     expect(existsSync(join(ownDir(), 'bridge.py'))).toBe(true);
@@ -294,7 +306,7 @@ describe('startVoice', () => {
     writeFileSync(join(inbox, 'turn-3'), 'the owner spoke');
     nextSpawnRuns(registeringSleeper());
 
-    await startVoice();
+    await startVoice({ readySettleMs: 0 });
 
     for (const name of ['call', 'blocked', 'agent-waiting', 'later-5', 'part-3-1', 'answer-3']) {
       expect(existsSync(join(inbox, name))).toBe(false);
@@ -310,7 +322,7 @@ describe('startVoice', () => {
     writeFileSync(join(inbox, 'incoming'), '');
     nextSpawnRuns(registeringSleeper());
 
-    await startVoice();
+    await startVoice({ readySettleMs: 0 });
 
     expect(existsSync(join(inbox, 'incoming'))).toBe(false);
   });

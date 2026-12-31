@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { AddressInfo } from 'node:net';
@@ -994,6 +994,59 @@ describe('a key equal to a JSON property name of the doctor', () => {
 
   it('prints the checks as an object when the key equals no property name', async () => {
     expect(JSON.parse(await printedFor('unrelated-key-0987', true))).toMatchObject({ checks: expect.any(Array) });
+  });
+});
+
+describe('the external LLM switch read from the project root, from a subdirectory', () => {
+  let base: string;
+  let root: string;
+  let sub: string;
+
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'jev-doctor-project-')));
+    root = join(base, 'repo');
+    sub = join(root, 'src');
+    mkdirSync(sub, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    // The home and the user configuration are empty, so only the project file of the root can set the switch.
+    vi.stubEnv('HOME', join(base, 'home'));
+    vi.stubEnv('USERPROFILE', join(base, 'home'));
+    vi.stubEnv('XDG_CONFIG_HOME', join(base, 'config'));
+    vi.stubEnv('APPDATA', join(base, 'appdata'));
+    vi.spyOn(process, 'cwd').mockReturnValue(sub);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  function writeProjectConfig(content: string): void {
+    mkdirSync(join(root, '.claude'), { recursive: true });
+    writeFileSync(join(root, '.claude', 'omc.jsonc'), content);
+  }
+
+  it('refuses the key and sends nothing when the project file of the root sets disableExternalLLM', async () => {
+    writeProjectConfig(JSON.stringify({ security: { disableExternalLLM: true } }));
+    const { fetchFn, calls } = fakeFetch(status(200));
+
+    const checks = await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fetchFn);
+
+    expect(calls).toHaveLength(0);
+    expect(checkOf(checks, 'key').message).toContain('external LLM use is disabled');
+    expect(JSON.stringify(checks)).not.toContain(KEY);
+  });
+
+  it('names the project config file of the root that cannot be parsed', async () => {
+    writeProjectConfig('{"security": { "disableExternalLLM": true ');
+    const warnings: string[] = [];
+    vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+      warnings.push(args.map(String).join(' '));
+    });
+
+    await diagnoseJev(envFor({ ...enabled, TYPESAFE_API_KEY: KEY }), fakeFetch(status(200)).fetchFn);
+
+    expect(warnings).toContain(`${join(root, '.claude', 'omc.jsonc')} cannot be read as JSON, so the security settings in it are not applied`);
   });
 });
 

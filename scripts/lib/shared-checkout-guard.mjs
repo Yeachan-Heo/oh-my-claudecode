@@ -30,6 +30,8 @@ const GIT_TIMEOUT_MS = 2_000;
 const TMUX_TIMEOUT_MS = 2_000;
 // One sharedCheckoutRefusal call, all its steps together. Past it the command passes.
 const CALL_BUDGET_MS = 8_000;
+// The hook runner kills the hook at OMC_HOOK_DEADLINE_MS (epoch ms); the call ends this much earlier, so its answer is written in time.
+const HOOK_CUSHION_MS = 500;
 const PANE_ID = /^%\d+$/;
 const SWITCH_LINE = "Changing the branch here would put that session's next commits on the wrong branch.";
 const REMOVE_LINE = 'Removing this worktree would delete the directory that session works in.';
@@ -40,9 +42,15 @@ export function sharedCheckoutGuardOn(env = process.env) {
   return env?.OMC_SHARED_CHECKOUT_GUARD === '1';
 }
 
-/** One sharedCheckoutRefusal call: its deadline, the session list it reads once (agents), and the tmux panes per server. */
-function newBudget() {
-  return { deadlineAt: Date.now() + CALL_BUDGET_MS, agents: undefined, panes: new Map() };
+/**
+ * One sharedCheckoutRefusal call: its deadline (the call budget, or the hook deadline less HOOK_CUSHION_MS when that comes first), the
+ * session list it reads once (agents), and the tmux panes per server.
+ */
+function newBudget(env = process.env) {
+  const enclosing = Number(env?.OMC_HOOK_DEADLINE_MS);
+  const ownDeadline = Date.now() + CALL_BUDGET_MS;
+  const deadlineAt = enclosing > 0 ? Math.min(ownDeadline, enclosing - HOOK_CUSHION_MS) : ownDeadline;
+  return { deadlineAt, agents: undefined, panes: new Map() };
 }
 
 /** Throws when the call has used its time budget. */
@@ -124,18 +132,28 @@ function heartbeatFresh(file, now) {
   return Number.isFinite(at) && now - at < HEARTBEAT_TTL_MS;
 }
 
-/** The panes of one tmux server as pane id -> alive, or null when tmux cannot list them. Cached per server for one call. */
-function tmuxPanes(budget, socket, env) {
-  const key = socket ?? '';
+/** The tmux server a team config records as {socket_path, server_pid}, or undefined when it records none usable. */
+function serverIdentityOf(config) {
+  const identity = config.tmux_server_identity;
+  if (!identity || typeof identity !== 'object') return undefined;
+  const usable = typeof identity.socket_path === 'string' && identity.socket_path !== '' && Number.isSafeInteger(identity.server_pid) && identity.server_pid > 0;
+  return usable ? identity : undefined;
+}
+
+/**
+ * The panes of one tmux server as pane id -> alive, or null when the recorded identity is missing, tmux cannot list the panes, or the
+ * server that answers is not the recorded one (its pane ids mean other panes). The pid is read with the panes in one call, cached per server.
+ */
+function tmuxPanes(budget, identity, env) {
+  const key = identity.socket_path;
   if (!budget.panes.has(key)) {
-    const args = [...(socket ? ['-S', socket] : []), 'list-panes', '-a', '-F', '#{pane_id} #{pane_dead}'];
+    const args = ['-S', identity.socket_path, 'list-panes', '-a', '-F', '#{pid} #{pane_id} #{pane_dead}'];
     const result = spawnSync('tmux', args, { encoding: 'utf8', timeout: stepTimeout(budget, TMUX_TIMEOUT_MS), env, windowsHide: true });
     let panes = null;
     if (!result.error && result.status === 0) {
-      panes = new Map();
-      for (const line of String(result.stdout).split('\n')) {
-        const [id, dead] = line.trim().split(' ');
-        if (id) panes.set(id, dead === '0');
+      const rows = String(result.stdout).split('\n').map((line) => line.trim().split(' ')).filter(([, id]) => id);
+      if (rows.every(([pid]) => Number(pid) === identity.server_pid)) {
+        panes = new Map(rows.map(([, id, dead]) => [id, dead === '0']));
       }
     }
     budget.panes.set(key, panes);
@@ -143,12 +161,12 @@ function tmuxPanes(budget, socket, env) {
   return budget.panes.get(key);
 }
 
-/** Whether a team worker still runs: its pane when the pane id is a tmux pane, else its process, else its heartbeat. */
-function workerAlive({ worker, socket, heartbeatFile, now, env, budget }) {
+/** Whether a team worker still runs: its pane when the pane id is a tmux pane of the recorded server, else its process, else its heartbeat. */
+function workerAlive({ worker, identity, heartbeatFile, now, env, budget }) {
   const pane = worker.pane_id;
   if (pane === undefined || pane === null || pane === '') return heartbeatFresh(heartbeatFile, now);
-  if (typeof pane === 'string' && PANE_ID.test(pane)) {
-    const panes = tmuxPanes(budget, socket, env);
+  if (typeof pane === 'string' && PANE_ID.test(pane) && identity) {
+    const panes = tmuxPanes(budget, identity, env);
     if (panes) return panes.get(pane) === true;
   }
   if (Number.isInteger(worker.pid) && worker.pid > 0) return pidAlive(worker.pid);
@@ -168,7 +186,7 @@ function teamWorkers(omcRoot, root, env, now, budget) {
   for (const team of teams) {
     const config = readJson(join(teamsDir, team, 'config.json'));
     if (!config || !Array.isArray(config.workers)) continue;
-    const socket = typeof config.tmux_server_identity?.socket_path === 'string' ? config.tmux_server_identity.socket_path : undefined;
+    const identity = serverIdentityOf(config);
     for (const worker of config.workers) {
       if (!worker || typeof worker !== 'object' || typeof worker.name !== 'string') continue;
       if (typeof worker.worker_cli !== 'string' || worker.worker_cli === 'claude') continue; // claude workers are listed as sessions
@@ -176,7 +194,7 @@ function teamWorkers(omcRoot, root, env, now, budget) {
       const id = `${team}/${worker.name}`;
       if (id === env?.OMC_TEAM_WORKER || (worker.parked !== undefined && worker.parked !== null)) continue;
       const heartbeatFile = join(teamsDir, team, 'workers', worker.name, 'heartbeat.json');
-      if (!workerAlive({ worker, socket, heartbeatFile, now, env, budget })) continue;
+      if (!workerAlive({ worker, identity, heartbeatFile, now, env, budget })) continue;
       found.push({ id, label: `${worker.name} of team ${team} (${worker.worker_cli})` });
     }
   }
@@ -215,7 +233,7 @@ function claudeSessions(root, sessionId, env, budget) {
  * recorded for it, else the root of its cwd. A team worker is a worker of a non-claude provider under omcRoot whose working
  * directory is in `root`, unless it is this worker, parked, or no longer running. Throws when the session list cannot be read.
  */
-export function otherSessions({ root, sessionId, env = process.env, omcRoot, now = Date.now(), budget = newBudget() }) {
+export function otherSessions({ root, sessionId, env = process.env, omcRoot, now = Date.now(), budget = newBudget(env) }) {
   return [
     ...claudeSessions(root, sessionId, env, budget),
     ...(typeof omcRoot === 'string' ? teamWorkers(omcRoot, root, env, now, budget) : []),
@@ -232,8 +250,8 @@ function gitRun(args, cwd, env, budget) {
 const isPreviousRef = (ref) => ref === '-' || /^@\{-\d+\}$/.test(ref);
 
 /**
- * The changes that have an effect, each with the checkout it touches: {kind, root, ref, path}. A switch to the current branch,
- * a switch to a name that is no commit but a path (a file restore) and a removal of a path that does not exist do nothing.
+ * The changes that have an effect, each with the checkout it touches: {kind, root, ref, path}. A switch to the current branch or to
+ * HEAD, a switch to a name that is neither a commit nor a remote branch (a path) and a removal of a path that does not exist do nothing.
  * Throws when git cannot answer in time.
  */
 function effectiveChanges(changes, env, budget) {
@@ -251,11 +269,15 @@ function effectiveChanges(changes, env, budget) {
     const root = checkoutRoot(dir);
     if (!root) continue;
     const ref = typeof change.ref === 'string' && !isPreviousRef(change.ref) ? change.ref : null;
+    // HEAD is the commit already checked out: moving to it changes no branch.
+    if (ref === 'HEAD') continue;
     if (ref !== null) {
       const current = gitRun(['symbolic-ref', '--short', 'HEAD'], dir, env, budget);
       if (current.status === 0 && current.stdout === ref) continue;
-      const known = gitRun(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], dir, env, budget).status === 0;
-      if (!known && existsSync(join(dir, ref))) continue;
+      const commit = gitRun(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], dir, env, budget).status === 0;
+      // A name that is neither a commit nor a remote branch is a path (a file restore, a deleted file): git only checks files out.
+      const remote = gitRun(['for-each-ref', '--count=1', '--format=%(refname)', `refs/remotes/*/${ref}`], dir, env, budget).stdout !== '';
+      if (!commit && !remote) continue;
     }
     found.push({ kind: 'switch', root, ref, path: null });
   }
@@ -303,13 +325,13 @@ function pruneSessionCheckouts(now) {
  * the command through. `changes` are {kind: 'switch' | 'remove', dir, ref, path}: for a switch `ref` is the branch it names
  * (null when it creates or detaches) and `path` is null; for a remove `path` is the worktree removed and `ref` is null. Each
  * kind of change in each checkout is refused once for the sessions named. Every error passes the command, a missing session_id
- * included. The call has CALL_BUDGET_MS in all: the session list and the tmux panes are read at most once, and a call that runs
- * past the budget passes the command.
+ * included. The call has CALL_BUDGET_MS in all, and never past the hook deadline (OMC_HOOK_DEADLINE_MS less HOOK_CUSHION_MS): the
+ * session list and the tmux panes are read at most once, and a call that runs past the budget passes the command.
  */
 export async function sharedCheckoutRefusal({ changes, sessionId, directory, env = process.env, now = Date.now() } = {}) {
   if (!sharedCheckoutGuardOn(env) || !sessionId || typeof directory !== 'string' || !Array.isArray(changes)) return null;
   try {
-    const budget = newBudget();
+    const budget = newBudget(env);
     try {
       pruneSessionCheckouts(now);
     } catch {

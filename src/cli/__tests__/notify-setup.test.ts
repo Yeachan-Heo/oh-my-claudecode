@@ -1,7 +1,11 @@
 import type { Command } from "commander";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { setupInstructions } from "../../notifications/platform-setup.js";
-import { senderAllowed } from "../../notifications/platforms/inbound.js";
+import { allowFilePath, senderAllowed } from "../../notifications/platforms/inbound.js";
+import { formatSender } from "../../notifications/platforms/pairing.js";
 import { notifyCommand } from "../commands/notify.js";
 
 vi.mock("../../notifications/whatsapp-consent.js", async (importOriginal) => ({
@@ -119,5 +123,104 @@ describe("omc setup [platform]", () => {
       throw new Error(`exit:${code}`);
     }) as never);
     await expect(program.parseAsync(["setup", "no-such-target"], { from: "user" })).rejects.toThrow("exit:2");
+  });
+});
+
+describe("omc notify pair list and revoke output", () => {
+  const CLEARED_ENV = [
+    "OMC_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "OMC_REPLY_ROUTES",
+    "OMC_REPLY_TELEGRAM_USER_IDS",
+    "OMC_FEISHU",
+    "OMC_NOTIFY_PROFILE",
+    "OMC_TELEGRAM_CHAT_ID",
+    "OMC_SECRETS_HELPER",
+  ];
+  let savedEnv: NodeJS.ProcessEnv = process.env;
+  let home = "";
+  let configDir = "";
+  let logged: string[] = [];
+  let errors: string[] = [];
+
+  function writeAllow(platform: string, body: unknown): void {
+    mkdirSync(dirname(allowFilePath(platform)), { recursive: true });
+    writeFileSync(allowFilePath(platform), JSON.stringify(body));
+  }
+
+  function writeConfig(config: unknown): void {
+    writeFileSync(join(configDir, ".omc-config.json"), JSON.stringify(config));
+  }
+
+  async function run(...args: string[]): Promise<void> {
+    await notifyCommand().parseAsync(["pair", ...args], { from: "user" });
+  }
+
+  beforeEach(() => {
+    savedEnv = process.env;
+    process.env = { ...savedEnv };
+    for (const key of CLEARED_ENV) delete process.env[key];
+    home = realpathSync.native(mkdtempSync(join(tmpdir(), "omc-notify-setup-")));
+    configDir = join(home, "claude-config");
+    mkdirSync(configDir);
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    process.env.OMC_HOME = home;
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+    logged = [];
+    errors = [];
+    vi.spyOn(console, "log").mockImplementation((line?: unknown) => {
+      logged.push(String(line));
+    });
+    vi.spyOn(console, "error").mockImplementation((line?: unknown) => {
+      errors.push(String(line));
+    });
+    process.exitCode = undefined;
+  });
+
+  afterEach(() => {
+    process.env = savedEnv;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("lists a sender that needs quotes in single quotes, and revoke takes the same text back", async () => {
+    const sender = "ana mar\u00eda";
+    writeAllow("teams", { senders: [sender, "bob"] });
+
+    await run("list");
+    const shown = formatSender(sender);
+    expect(logged).toContainEqual(`teams  '${shown}'  granted unknown  last used never recorded  paired`);
+
+    logged = [];
+    await run("revoke", "teams", shown);
+    expect(logged).toContain(`Revoked teams sender ${shown}.`);
+    expect(senderAllowed("teams", sender, {}, allowFilePath("teams"))).toBe(false);
+    expect(senderAllowed("teams", "bob", {}, allowFilePath("teams"))).toBe(true);
+  });
+
+  it("reminds after a revoke that environment entries are read from this shell", async () => {
+    writeAllow("teams", { senders: ["bob"] });
+
+    await run("revoke", "teams", "bob");
+    expect(logged).toContain("Environment entries are read from this shell; a running reply listener keeps the values it started with.");
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("names the chat id field of the private Telegram chat, which revoke cannot remove", async () => {
+    writeConfig({ notifications: { enabled: true, telegram: { enabled: true, botToken: "123456:ABC", chatId: "42" } } });
+
+    await run("revoke", "telegram", "42");
+    expect(logged).toContain(
+      "Still allowed: this is the private Telegram chat id from the notifications config (telegram chatId) or OMC_TELEGRAM_CHAT_ID. Clear that chat id to remove it.",
+    );
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("gives the read error code for an allow file that cannot be read, and exits 1", async () => {
+    mkdirSync(allowFilePath("teams"), { recursive: true });
+
+    await run("list");
+    expect(errors.some((line) => line.startsWith(`${allowFilePath("teams")} cannot be read (`))).toBe(true);
+    expect(process.exitCode).toBe(1);
   });
 });

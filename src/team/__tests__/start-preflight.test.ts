@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { projectRequirementsNotice } from '../../../scripts/lib/project-requirements.mjs';
@@ -25,7 +25,7 @@ vi.mock('../../config/loader.js', async (importOriginal) => {
 
 const made: string[] = [];
 function tempDir(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
   made.push(dir);
   return dir;
 }
@@ -220,6 +220,42 @@ describe('start preflight: requires section', () => {
     expect(text).toContain('To skip one check, set OMC_TEAM_PREFLIGHT_SKIP to its code: env_not_passed.');
     expect(text).not.toContain(SECRET);
     expect(JSON.stringify(findings)).not.toContain(SECRET);
+  });
+
+  it('does not report a variable the worker gets from its own account, when the leader does not set it', () => {
+    const dir = project({ '.claude/omc.jsonc': requiresEnv('CODEX_HOME') });
+    const env = hostEnv(dir);
+    const account: PreflightInput['workers'][number] = {
+      name: 'worker-2',
+      agentType: 'codex',
+      cliHome: { account: 'work', variable: 'CODEX_HOME', dir: join(dir, 'codex-work') },
+    };
+    expect(requiresCheck(dir, [account], env)).toEqual([]);
+  });
+
+  it('reads the Claude settings of a CLAUDE_CONFIG_DIR written with a leading ~ in the worker home', () => {
+    const dir = project({
+      '.claude/omc.jsonc': requiresEnv('A_KEY'),
+      'home/claude-alt/settings.json': JSON.stringify({ env: { A_KEY: SECRET } }),
+    });
+    const env = hostEnv(dir, { CLAUDE_CONFIG_DIR: '~/claude-alt', HOME: join(dir, 'home') });
+    expect(requiresCheck(dir, [claudeWorker], env)).toEqual([]);
+  });
+
+  it('does not ask a container worker to receive PATH or HOME, which its image and the launch set', () => {
+    const dir = project({ '.claude/omc.jsonc': requiresEnv('PATH', 'HOME') });
+    const env = hostEnv(dir, { OMC_TEAM_EXECUTION_BACKEND: 'docker', PATH: '/usr/bin:/bin', HOME: join(dir, 'home') });
+    expect(requiresCheck(dir, [claudeWorker], env)).toEqual([]);
+  });
+
+  it('counts SystemRoot as reaching a Windows host worker when the leader sets it', () => {
+    const dir = project({ '.claude/omc.jsonc': requiresEnv('SystemRoot') });
+    const env = hostEnv(dir, { SystemRoot: 'C:\\Windows' });
+    const findings = localFindings(
+      { teamName: 'team', cwd: dir, worktrees: false, workers: [claudeWorker], missingBinaries: [] },
+      { env, platform: 'win32', uid: 1000 },
+    );
+    expect(findings).toEqual([]);
   });
 });
 

@@ -65,7 +65,7 @@ When a worker worktree is removed, its links are removed first, so the leader pa
 - OMC must check the leader workspace before provisioning worktrees. If the leader repo is dirty, startup should refuse worktree provisioning rather than copying an unsafe base state.
 - Existing compatible clean worker worktrees may be reused.
 - Dirty worker worktrees must be preserved and surfaced as warnings/events. Cleanup must not force-remove dirty worker edits.
-- Worker worktrees and branches holding commits made after their starting commit that no non-worker branch, tag, or remote has are preserved the same way (`worktree_unmerged`). Merge or discard the commits, then retry shutdown.
+- Worker worktrees and branches holding commits made after their starting commit that no non-worker branch, tag, or remote has are preserved the same way (`worktree_unmerged`). Nothing merges these branches at shutdown, so merge each one by hand (`git merge <branch>` run in the leader checkout) or discard its commits, then retry shutdown. The `worktree_unmerged` reason names the branch and the command.
 - Branch/path mismatches should fail instead of reusing the wrong workspace.
 - Rollback may remove newly created clean worktrees and runtime-created branches when safe; reused worktrees are preserved.
 - `orphan-cleanup` requires the same instance, provider, pane, and worktree cleanup evidence as normal shutdown. Neither force nor `acknowledge_lost_worktree_recovery` permits deleting unknown ownership records or worktree recovery backups.
@@ -76,7 +76,8 @@ When a worker worktree is removed, its links are removed first, so the leader pa
 
 - Claude Code asks whether to trust a folder when a worker starts in one it has not trusted. A worktree uses the trust of the repository's main checkout, so the question appears only when that checkout is untrusted; `git worktree list` shows the main checkout first. A separate nested repository, such as a submodule, needs its own trust. The start then fails with `claude_directory_consent_required`, and `omc team` prints how to trust the main checkout.
 - Codex asks the same kind of question about the folder a worker starts in. The start then fails with `codex_workspace_untrusted`, and `omc team` prints how to trust the folder. Whether trust of the main checkout also covers a worktree for Codex is not verified; the printed hint names both folders.
-- OMC never answers these questions, because trusting a folder enables its settings and hooks.
+- OMC never answers the Claude question (`claude_directory_consent_required`) or the newer Codex question (`codex_workspace_untrusted`), because trusting a folder enables its settings and hooks.
+- One exception: the older Codex folder dialog (`Do you trust the contents of this directory?` with `› 1. Yes, continue`) is answered by OMC with `Yes, continue`, both when a worker starts and when a message is sent to a pane that shows it.
 
 ## CLI and status expectations
 

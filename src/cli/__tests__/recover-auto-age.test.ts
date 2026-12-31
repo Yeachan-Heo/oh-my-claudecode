@@ -7,16 +7,33 @@ import type { ProcessLookup } from '../../features/session-recovery/scan.js';
 import { hostnameNow, machineIdNow } from '../../../scripts/lib/session-recover.mjs';
 import { type Fixture, GONE, calls, captured, fixture, roots, savedEnv, sessionRow, startedSessions, useFake } from './recover-offers-fixture.js';
 
-// Lets one test make reading the saved age cutoffs fail, as a transient I/O error does.
-const fsControl = vi.hoisted(() => ({ cutoffReadFault: null as (Error & { code?: string }) | null }));
+// Lets one test make reading the saved age cutoffs fail, as a transient I/O error does. `onActivityStat` runs once, on the first
+// stat of a transcript after the saved cutoffs were read: that is where a resume can land between the two reads of a record.
+const fsControl = vi.hoisted(() => ({
+  cutoffReadFault: null as (Error & { code?: string }) | null,
+  onActivityStat: null as (() => void) | null,
+  armActivityStat: false,
+}));
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
     ...actual,
     readFileSync: ((...args: Parameters<typeof actual.readFileSync>) => {
-      if (fsControl.cutoffReadFault && String(args[0]).endsWith('age-cutoffs.json')) throw fsControl.cutoffReadFault;
+      if (String(args[0]).endsWith('age-cutoffs.json')) {
+        if (fsControl.cutoffReadFault) throw fsControl.cutoffReadFault;
+        if (fsControl.onActivityStat) fsControl.armActivityStat = true;
+      }
       return actual.readFileSync(...args);
     }) as typeof actual.readFileSync,
+    statSync: ((...args: Parameters<typeof actual.statSync>) => {
+      if (fsControl.armActivityStat && String(args[0]).endsWith('.jsonl')) {
+        const hook = fsControl.onActivityStat;
+        fsControl.armActivityStat = false;
+        fsControl.onActivityStat = null;
+        hook?.();
+      }
+      return actual.statSync(...args);
+    }) as typeof actual.statSync,
   };
 });
 
@@ -30,6 +47,8 @@ beforeEach(() => {
 
 afterEach(() => {
   fsControl.cutoffReadFault = null;
+  fsControl.onActivityStat = null;
+  fsControl.armActivityStat = false;
   process.env.PATH = savedEnv.PATH;
   process.env.OMC_FAKE_LOG = savedEnv.OMC_FAKE_LOG;
   process.env.OMC_RECOVER = savedEnv.OMC_RECOVER;
@@ -158,13 +177,45 @@ describe('omc recover offers', () => {
     writeFileSync(path, '{not json');
     const unparsable = captured();
     expect(await recoverAutoCommand(settings, unparsable.out)).toBe(1);
-    expect(unparsable.lines).toEqual([expect.stringMatching(/^age cutoffs not available: .*; nothing resumed$/)]);
+    expect(unparsable.lines).toEqual([expect.stringContaining(`age cutoffs not available: ${path} is not valid JSON`)]);
     expect(startedSessions(f)).toEqual([]);
 
     writeCutoffs(f, { schema_version: 1, cutoffs: [{ boot_time: 'yesterday', newest_ms: 0, at: 'not a date' }] });
     const invalid = captured();
     expect(await recoverAutoCommand(settings, invalid.out)).toBe(1);
-    expect(invalid.lines).toEqual([expect.stringMatching(/^age cutoffs not available: invalid age-cutoffs\.json: .*; nothing resumed$/)]);
+    expect(invalid.lines).toEqual([expect.stringContaining(`age cutoffs not available: ${path} is not a valid age cutoffs file: `)]);
+    expect(startedSessions(f)).toEqual([]);
+  });
+
+  it('a cutoff that names only a machine id governs that machine: the session it leaves out is not resumed', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'victim', {}, boot - 3600);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    writeCutoffs(f, {
+      schema_version: 1,
+      cutoffs: [{ boot_time: 1000, newest_ms: (boot - 60) * 1000, at: new Date().toISOString(), machine_id: machineIdNow() }],
+    });
+    const io = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, io.out)).toBe(0);
+    expect(io.lines.filter((line) => line.includes('skipped'))).toEqual([expect.stringContaining('victim: skipped, stopped before the restart')]);
+    expect(startedSessions(f)).toEqual([]);
+  });
+
+  it('auto stops when a session record changes while its activity is read, and resumes nothing', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'victim', {}, boot - 3600);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    // A resume writes the record and the transcript between the two reads of the record around the activity read.
+    fsControl.onActivityStat = () => {
+      sessionRow(f, 'victim', { hostPid: 4343, hostStart: 'HOST-4343' }, boot + 60);
+    };
+    const io = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, io.out)).toBe(1);
+    expect(io.lines).toEqual([expect.stringMatching(/^age cutoffs not available: victim: its session record changed while its activity was read; nothing resumed$/)]);
     expect(startedSessions(f)).toEqual([]);
   });
 
@@ -219,7 +270,8 @@ describe('omc recover offers', () => {
         process.exit(0);
       }, Number(delayMs));
     `;
-    const child = spawn(process.execPath, ['-e', script, lockPath, marker, cutoffPath, '200', cutoff], { stdio: 'ignore' });
+    // The hold is long compared with a run that does not wait for the lock, so such a run reads the cutoffs before they are saved.
+    const child = spawn(process.execPath, ['-e', script, lockPath, marker, cutoffPath, '1500', cutoff], { stdio: 'ignore' });
     try {
       await waitForFile(marker);
       const auto = captured();

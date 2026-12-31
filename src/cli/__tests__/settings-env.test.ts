@@ -6,11 +6,11 @@
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { FeatureEntry, SettingEntry } from '../../features/feature-panel/types.js';
-import { REGISTRY } from '../../features/feature-panel/registry.js';
+import { loadedBySettings, REGISTRY } from '../../features/feature-panel/registry.js';
 import { resolveHeadroomLaunch } from '../commands/headroom.js';
 import { readContainerTeamConfig } from '../../team/container-launch.js';
 
@@ -37,7 +37,7 @@ let settingsEnv: SettingsEnvModule;
 let profile: ProfileModule;
 
 beforeAll(async () => {
-  root = mkdtempSync(join(tmpdir(), 'omc-settings-env-'));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-settings-env-')));
   // Importing the module loads the real settings.json unless the skip flag is set; the tests load their own files.
   vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
   settingsEnv = await import('../settings-env.js');
@@ -391,6 +391,57 @@ describe('switches of the both surface and readByOmc values that omc loads at st
     const shell: NodeJS.ProcessEnv = { [name]: 'bypass' };
     expect(loadRegistry(shell, dir).has(name)).toBe(false);
     expect(shell[name]).toBe('bypass');
+  });
+
+  it('loads OMC_RTK_CHECK from settings.json, the switch of omc rtk-check, and a shell value wins', () => {
+    const name = 'OMC_RTK_CHECK';
+    const dir = configDir('rtk-check-on', { env: { [name]: '1' } });
+    const env: NodeJS.ProcessEnv = {};
+    expect(loadRegistry(env, dir).get(name)).toBe('1');
+    expect(env[name]).toBe('1');
+
+    // Control: a value the registry does not know is not loaded, and a readable file reports nothing.
+    const unknown = configDir('rtk-check-unknown', { env: { [name]: 'yes' } });
+    const reportError = vi.fn();
+    expect(loadRegistry({}, unknown, reportError).has(name)).toBe(false);
+    expect(reportError).not.toHaveBeenCalled();
+
+    const shell: NodeJS.ProcessEnv = { [name]: '0' };
+    expect(loadRegistry(shell, dir).has(name)).toBe(false);
+    expect(shell[name]).toBe('0');
+  });
+
+  it('loads a value from settings.json exactly when the feature panel counts it as loaded', () => {
+    const cases: Array<[string, string, boolean]> = [
+      ['OMC_RTK_CHECK', '1', true],
+      ['OMC_RTK_CHECK', '0', true],
+      ['OMC_RTK_CHECK', 'yes', false],
+      ['OMC_RTK_CHECK', '', false],
+      ['OMC_TEAM_PR_FLOW', '1', true],
+      ['OMC_TEAM_PR_FLOW', 'not-a-known-value', false],
+      ['OMC_TEAM_WORKER_PERMISSIONS', 'probe', true],
+      ['OMC_TEAM_WORKER_PERMISSIONS', 'not-a-known-value', false],
+      ['OMC_TEAM_TASK_LEASE_MS', '900000', true],
+      ['OMC_TEAM_TASK_LEASE_MS', '   ', false],
+    ];
+    cases.forEach(([name, value, expected], index) => {
+      const dir = configDir(`panel-agrees-${index}`, { env: { [name]: value } });
+      const loaded = loadRegistry({}, dir).has(name);
+      expect(loaded, `${name}=${JSON.stringify(value)} loaded by omc`).toBe(expected);
+      expect(loadedBySettings(REGISTRY, name, value), `${name}=${JSON.stringify(value)} counted by the panel`).toBe(expected);
+    });
+  });
+
+  it('does not load a credential from settings.json, even under a name the registry knows', () => {
+    const names = ['OMC_TEAMS_WEBHOOK_URL', 'OMC_INJECTION_CLASSIFIER_TOKEN', 'OMC_SMITHERY_API_KEY'];
+    const dir = configDir('credentials', { env: Object.fromEntries(names.map((name) => [name, 'invented-credential'])) });
+    const env: NodeJS.ProcessEnv = {};
+    const loaded = loadRegistry(env, dir);
+    for (const name of names) {
+      expect(loaded.has(name), name).toBe(false);
+      expect(env[name], name).toBeUndefined();
+      expect(loadedBySettings(REGISTRY, name, 'invented-credential'), name).toBe(false);
+    }
   });
 
   it('loads the container image of team workers from settings.json', () => {

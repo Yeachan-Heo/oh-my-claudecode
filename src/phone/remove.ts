@@ -2,26 +2,18 @@
  * `omc phone remove`: ends the call and the session, deletes the Twilio and LiveKit trunks, then the files of the phone.
  * The steps run in that order, and a failed step stops the rest. The settings stay in place, so a second remove can
  * finish the job, and the message names the step that failed. The phone object of calls.json goes with the files; every
- * other key of calls.json stays.
+ * other key of calls.json stays. The trunks are deleted only when setup made one, and with the account of the phone.
  */
 import { existsSync, readFileSync, rmSync } from 'node:fs';
-import { atomicWriteJsonSync } from '../lib/atomic-write.js';
+import { atomicWriteJsonSync, userFileWriteTarget } from '../lib/atomic-write.js';
+import { lockPathFor, withFileLockSync } from '../lib/file-lock.js';
 import { callsConfigPath } from '../voice/calls/config.js';
-import { readPhoneConfig, type PhoneConfig } from './config.js';
+import { CALLS_LOCK_TIMEOUT_MS, readPhoneConfig, type PhoneConfig } from './config.js';
 import { phonePaths } from './paths.js';
-import { callActive, callDriverContext, childBaseEnvironment, stopVoice, venvPythonOf, voiceVersionDir } from './process.js';
+import { callActive, callDriverContext, stopVoice, venvPythonOf, voiceVersionDir } from './process.js';
 import { readSecrets } from './secrets.js';
 import type { SessionDriver } from './session-driver.js';
-import type { SetupIo } from './setup.js';
-
-/** Deletes the LiveKit and Twilio trunks named by the phone, through the venv that holds the phone code. */
-const TRUNK_REMOVE_SCRIPT = [
-  'import asyncio, os, config, twilio_trunk',
-  'cfg = config.load(os.environ)',
-  'asyncio.run(twilio_trunk.remove(cfg))',
-].join('\n');
-
-const HINT_LIMIT = 300;
+import { deleteTrunks, type SetupIo } from './setup.js';
 
 export interface RemoveOptions {
   /** Prompts, commands and output; the terminal in the command, fakes in tests. */
@@ -52,7 +44,8 @@ export async function removePhone({ io, driver }: RemoveOptions): Promise<number
     return fail(io, `The session did not stop (${errorName(error)}). The settings are kept; run omc phone remove again.`);
   }
 
-  if (config.accountId !== '') {
+  // Only a trunk that setup made is named in the settings: the account of the phone is the one it was made in.
+  if (config.trunkId !== undefined) {
     const failure = await removeTrunks(io);
     if (failure !== null) return fail(io, failure);
   }
@@ -75,19 +68,8 @@ async function removeTrunks(io: SetupIo): Promise<string | null> {
   const token = process.env.OMC_TWILIO_AUTH_TOKEN?.trim() || (await io.ask('Twilio Auth Token', { secret: true })).trim();
   if (token === '') return 'The Twilio Auth Token is needed to remove the trunks. The settings are kept.';
 
-  const secrets = readSecrets();
-  const result = await io.run(venvPythonOf(dir), ['-c', TRUNK_REMOVE_SCRIPT], {
-    cwd: dir,
-    env: {
-      ...childBaseEnvironment(process.env),
-      ...secrets,
-      OMC_PHONE_RUNTIME: phonePaths().runtimeFile,
-      OMC_TWILIO_AUTH_TOKEN: token,
-    },
-  });
-  if (result.code === 0) return null;
-  const detail = lastLine(result.stderr, [...Object.values(secrets), token]) || `exit ${result.code}`;
-  return `Removing the trunks failed (${detail}). The settings are kept; run omc phone remove again.`;
+  const failure = await deleteTrunks(io, venvPythonOf(dir), dir, token, readSecrets());
+  return failure === null ? null : `${failure} The settings are kept; run omc phone remove again.`;
 }
 
 /** The folder of the version the phone uses now, or null when no install finished. */
@@ -107,22 +89,21 @@ function deleteFiles(): void {
   removePhoneObject();
 }
 
+/** Removes the phone object of calls.json under the lock the feature panel takes, so a write of the panel is not lost. */
 function removePhoneObject(): void {
-  const file = callsConfigPath();
+  // A link stays: the lock and the write go to the file the link names, as writePhoneConfig takes them.
+  const file = userFileWriteTarget(callsConfigPath());
   if (!existsSync(file)) return;
-  const top = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
-  if (!('phone' in top)) return;
-  delete top.phone;
-  atomicWriteJsonSync(file, top);
-}
-
-/** The last line of a program's error output, with every secret value replaced in case one reached the error. */
-function lastLine(text: string, secrets: readonly string[]): string {
-  let line = text.trim().split('\n').pop() ?? '';
-  for (const value of secrets) {
-    if (value.length > 0) line = line.split(value).join('[redacted]');
-  }
-  return line.slice(0, HINT_LIMIT);
+  withFileLockSync(
+    lockPathFor(file),
+    () => {
+      const top = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+      if (!('phone' in top)) return;
+      delete top.phone;
+      atomicWriteJsonSync(file, top);
+    },
+    { timeoutMs: CALLS_LOCK_TIMEOUT_MS },
+  );
 }
 
 function fail(io: SetupIo, message: string): number {

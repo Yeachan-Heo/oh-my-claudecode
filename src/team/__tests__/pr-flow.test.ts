@@ -12,6 +12,8 @@ import { ensureWorkerWorktree, cleanupTeamWorktrees } from '../git-worktree.js';
 import { getWorkerEnv, withPrFlowEnv } from '../model-contract.js';
 import { buildV2TaskInstruction, startTeamV2 } from '../runtime-v2.js';
 import { generateWorkerOverlay } from '../worker-bootstrap.js';
+// @ts-expect-error The PR flow guard is a JS module loaded directly by the tests; it has no declaration file.
+import { prFlowViolation } from '../../../scripts/lib/pr-flow-guard.mjs';
 
 const PR_FLOW = 'OMC_TEAM_PR_FLOW';
 const previousPrFlow = process.env[PR_FLOW];
@@ -45,6 +47,34 @@ describe('PR flow: worker environment from the team decision', () => {
     expect(getWorkerEnv('pr-team', 'worker-1', 'claude', off).OMC_TEAM_PR_FLOW).toBeUndefined();
     const on = withPrFlowEnv({}, 'main');
     expect(getWorkerEnv('pr-team', 'worker-1', 'claude', on).OMC_TEAM_PR_FLOW).toBe('1');
+  });
+});
+
+describe('PR flow: the text guard reads the command a trap runs', () => {
+  // The worker has its own branch checked out, so a push of that branch is allowed and any other push is refused.
+  const context = {
+    ownBranch: 'omc-team/pr-team/worker-1',
+    current: 'omc-team/pr-team/worker-1',
+    followsTags: false,
+    recurseSubmodules: false,
+  };
+
+  // The action is read after $'...' decoding: a hex escape and a trailing newline in the text stay on the refused side.
+  it.each([
+    "trap $'git push origin HEAD:main' EXIT",
+    "trap $'\\x67it push origin HEAD:main' EXIT",
+    "trap $'git push origin HEAD:main\\n' EXIT",
+  ])('refuses a push to main that %s runs', (command) => {
+    expect(prFlowViolation(command, context)).toBe('git push outside the worker branch');
+  });
+
+  it.each([
+    "trap $'echo done' EXIT",
+    "trap $'git push origin omc-team/pr-team/worker-1' EXIT",
+    'trap -p EXIT',
+    "trap '' EXIT",
+  ])('lets an ordinary trap through: %s', (command) => {
+    expect(prFlowViolation(command, context)).toBeNull();
   });
 });
 

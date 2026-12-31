@@ -317,6 +317,15 @@ describe('voice call manager', () => {
       expect(manager.get('call-1').transcript.map((line) => `${line.who}:${line.text}`)).toEqual(['agent:Dzień dobry.', 'callee:Halo?']);
     });
 
+    it('writes the timing of the reply the live session left unsaved as a turn of the record', async () => {
+      const timing = { totalMs: 1200, firstTextMs: 5, firstSentMs: 300 };
+      const manager = build('safe-read-only', openFast(fakeLive({ lines: [{ who: 'agent', text: 'Do widzenia.' }], timing })));
+      await manager.initiate({ to: TO, task: TASK, mode: 'fast' });
+      manager.setState('call-1', 'answered');
+      await manager.end('call-1');
+      expect(manager.get('call-1').turns).toEqual([timing]);
+    });
+
     it('opens the live session after the record is written and before the number is dialled', async () => {
       const live = fakeLive();
       const seen: boolean[] = [];
@@ -450,6 +459,26 @@ describe('voice call manager', () => {
       expect(await manager.takeTurn('call-1')).toEqual({ state: 'none' });
       expect(consult).not.toHaveBeenCalled();
       expect(manager.get('call-1').transcript.map((line) => `${line.who}:${line.text}`)).toEqual(['agent:Dzień dobry.']);
+    });
+
+    it('falls back with the greeting that was not spoken and told the reply was not heard, as the opening turn', async () => {
+      const manager = build('safe-read-only', openFast(fakeLive({ opening: true, unheard: true })));
+      await manager.initiate({ to: TO, task: TASK, mode: 'fast' });
+      manager.setState('call-1', 'answered');
+      manager.fallBackToClassic('call-1', 'relay: no answer');
+      expect(await manager.takeTurn('call-1', 1000)).toEqual({ state: 'ready', spoken: 'Dobrze, sprawdzę.' });
+      expect(consult).toHaveBeenCalledTimes(1);
+      expect(consult.mock.calls[0][0]).toMatchObject({ heard: null, opening: true, previousHeard: '' });
+    });
+
+    it('falls back with the unanswered callee line as the opening turn, told the reply was not heard', async () => {
+      const manager = build('safe-read-only', openFast(fakeLive({ opening: true, unanswered: 'Halo?', unheard: true })));
+      await manager.initiate({ to: TO, task: TASK, mode: 'fast' });
+      manager.setState('call-1', 'answered');
+      manager.fallBackToClassic('call-1', 'relay: no answer');
+      expect(await manager.takeTurn('call-1', 1000)).toEqual({ state: 'ready', spoken: 'Dobrze, sprawdzę.' });
+      expect(consult).toHaveBeenCalledTimes(1);
+      expect(consult.mock.calls[0][0]).toMatchObject({ heard: 'Halo?', opening: true, previousHeard: '' });
     });
 
     it('changes nothing when the fallback repeats', async () => {

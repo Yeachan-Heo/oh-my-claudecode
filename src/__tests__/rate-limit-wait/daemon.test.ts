@@ -5,7 +5,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync, rmSync } from 'fs';
 import { join } from 'path';
-import { tmpdir } from 'os';
+import { homedir, tmpdir } from 'os';
 import {
   readDaemonState,
   isDaemonRunning,
@@ -204,6 +204,50 @@ describe('daemon', () => {
       expect(result.message).toBe('Failed to start daemon');
       expect(result.error).toBeDefined();
       expect(configFiles()).toEqual(before);
+    });
+  });
+
+  describe('startDaemon records its state before the spawn and starts in an existing directory', () => {
+    const originalEnv = { ...process.env };
+
+    beforeEach(() => {
+      process.env.HOME = testDir;
+      process.env.USERPROFILE = testDir;
+      process.env.CLAUDE_CONFIG_DIR = join(testDir, '.claude');
+      process.env.OMC_STATE_DIR = join(testDir, 'state');
+      delete process.env.OMC_DAEMON_HANDOFF;
+      rmSync(testConfig.pidFilePath!, { force: true });
+      rmSync(testConfig.stateFilePath!, { force: true });
+      mockSpawn.mockReset();
+    });
+
+    afterEach(() => {
+      process.env = { ...originalEnv };
+    });
+
+    it('has the running record on disk when the child is spawned', () => {
+      let recordAtSpawn: DaemonState | null = null;
+      mockSpawn.mockImplementation(() => {
+        recordAtSpawn = readDaemonState(testConfig);
+        return { pid: 4242, unref: vi.fn(), on: vi.fn() };
+      });
+
+      expect(startDaemon(testConfig).success).toBe(true);
+      expect(recordAtSpawn).toMatchObject({ isRunning: true, pid: null });
+    });
+
+    it('starts in the home directory when the current directory no longer exists', () => {
+      const cwd = vi.spyOn(process, 'cwd').mockImplementationOnce(() => {
+        throw Object.assign(new Error('ENOENT: no such file or directory, uv_cwd'), { code: 'ENOENT' });
+      });
+      mockSpawn.mockReturnValue({ pid: 4242, unref: vi.fn(), on: vi.fn() });
+      try {
+        expect(startDaemon(testConfig).success).toBe(true);
+      } finally {
+        cwd.mockRestore();
+      }
+
+      expect(mockSpawn.mock.calls[0]![2].cwd).toBe(homedir());
     });
   });
 

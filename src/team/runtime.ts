@@ -240,10 +240,12 @@ export async function shutdownTeam(
   if (!instanceId) return false;
   try {
     const { shutdownTeamV2 } = await import('./runtime-v2.js');
+    // Called from code, not by the omc team shutdown command: team history records the close as an API close.
     const result = await shutdownTeamV2(teamName, cwd, {
       instanceId,
       force: timeoutMs === 0,
       timeoutMs,
+      closedBy: 'api',
     });
     return result.outcome === 'cleaned';
   } catch {

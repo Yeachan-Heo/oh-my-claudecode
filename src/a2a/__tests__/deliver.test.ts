@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -32,6 +32,10 @@ interface Fake {
   redirectTo?: string;
   /** When set, the send answers with a JSON-RPC error. */
   errorOnSend: boolean;
+  /** When set, every request is answered with this HTTP status and no task. */
+  refuseStatus?: number;
+  /** When set, every request is cut off before any answer. */
+  dropConnection: boolean;
   /** When set, the send answers with this task id instead of the stored one. */
   taskIdOverride?: string;
   /** The A2A-Version header of each request, in arrival order; undefined when the request has none. */
@@ -58,9 +62,14 @@ function startFake(): Promise<Fake> {
     cancels: 0,
     cancelIgnored: false,
     errorOnSend: false,
+    dropConnection: false,
     a2aVersions: [],
   };
   fake.server.on('request', (req: IncomingMessage, res: ServerResponse) => {
+    if (fake.dropConnection) {
+      req.socket.destroy();
+      return;
+    }
     if (fake.redirectTo) {
       res.writeHead(302, { location: fake.redirectTo });
       res.end();
@@ -71,6 +80,11 @@ function startFake(): Promise<Fake> {
       body += chunk.toString('utf8');
     });
     req.on('end', () => {
+      if (fake.refuseStatus !== undefined) {
+        res.writeHead(fake.refuseStatus);
+        res.end();
+        return;
+      }
       const rpc = JSON.parse(body) as { id: string; method: string; params: { id?: string; message?: { messageId: string } } };
       const version = req.headers['a2a-version'];
       fake.a2aVersions.push(typeof version === 'string' ? version : undefined);
@@ -142,7 +156,7 @@ function deliver(entry: A2aAgentEntry, message: string, key: string, env: NodeJS
 }
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'a2a-deliver-'));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'a2a-deliver-')));
   stateDir = join(root, 'state');
 });
 
@@ -406,6 +420,32 @@ describe('deliverOnce: intent records and replays', () => {
     fake.errorOnSend = true;
     expect(await deliver(entry, 'hello', 'k3')).toEqual({ status: 'outcome_unknown' });
     expect(readEffectRecord(stateDir, scopeOf(entry, `${fake.baseUrl}/rpc`), 'k3')?.state).toBe('outcome_unknown');
+  });
+});
+
+describe('deliverOnce: login and transport errors', () => {
+  it('answers a 401 whose renewed credential cannot be built with login_error, and rejects the record', async () => {
+    const fake = await startFake();
+    fake.refuseStatus = 401;
+    const url = `${fake.baseUrl}/rpc`;
+    // The first run of the command gives the token; the renewal run fails.
+    const flag = join(root, 'renewed');
+    const token = `!if [ -e "${flag}" ]; then exit 1; fi; : > "${flag}"; echo tok`;
+    const entry = agent(url, { auth: { type: 'http', scheme: 'Bearer', token } });
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'login_error' });
+    expect(readEffectRecord(stateDir, scopeOf(entry, url), 'k1')?.state).toBe('rejected');
+    expect(fake.tasks.size).toBe(0);
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'failed' });
+  });
+
+  it('keeps the outcome unknown when the connection is cut before any answer', async () => {
+    const fake = await startFake();
+    fake.dropConnection = true;
+    const url = `${fake.baseUrl}/rpc`;
+    const entry = agent(url, { auth: { type: 'http', scheme: 'Bearer', token: 'tok' } });
+    expect(await deliver(entry, 'hello', 'k2')).toEqual({ status: 'outcome_unknown' });
+    expect(readEffectRecord(stateDir, scopeOf(entry, url), 'k2')?.state).toBe('outcome_unknown');
+    expect(fake.tasks.size).toBe(0);
   });
 });
 

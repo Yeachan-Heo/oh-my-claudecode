@@ -4,8 +4,10 @@
  * The checks are pure over `PreflightInput`. Host facts (env, platform, uid) come in through `PreflightHost`, so the
  * caller and the tests decide them explicitly instead of reading the account they run under.
  */
+import { homedir } from 'os';
+import { join } from 'path';
 import { getContract, getWorkerEnv, launchSelection, type CliAgentType } from './model-contract.js';
-import { resolveExecutionBackend, type ExecutionBackend } from './container-launch.js';
+import { resolveExecutionBackend, WORKER_ENV_NAMES, type ExecutionBackend } from './container-launch.js';
 import { resolveWorkerPermission } from './worker-permissions.js';
 import { cliHomeEnv } from './stage-router.js';
 import { workerRoleOf } from './track-record.js';
@@ -76,6 +78,9 @@ const CLAUDE_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh
 
 /** Settings sources a container worker gets from the host: the project file, and the local one when there is no worktree. */
 const CONTAINER_SETTINGS_LABELS = ['settings.project', 'settings.local'];
+
+/** Names a container worker has whatever the leader holds: PATH from its image, the HOME the launch sets, and the team identity. */
+const CONTAINER_OWN_ENV_NAMES: readonly string[] = ['PATH', 'HOME', 'OMC_TEAM_IN_CONTAINER', ...WORKER_ENV_NAMES];
 
 const CLAUDE_ROOT_FIX =
   'Start omc team as a regular user, or set OMC_TEAM_WORKER_PERMISSIONS=guarded (calls outside the profile are refused; allow more with team.workerAllow). If your claude command already handles root, set OMC_TEAM_PREFLIGHT_SKIP=claude_root_bypass.';
@@ -210,7 +215,8 @@ function applySkips(findings: PreflightFinding[], env: NodeJS.ProcessEnv): Prefl
 function claudeSettingsEnv(input: PreflightInput, worker: PreflightInputWorker, host: PreflightHost): Map<string, string> | null {
   const env = host.env ?? process.env;
   const container = resolveExecutionBackend(env) !== 'host';
-  const claudeConfigDir = worker.cliHome?.variable === 'CLAUDE_CONFIG_DIR' ? worker.cliHome.dir : env.CLAUDE_CONFIG_DIR || undefined;
+  const claudeConfigDir =
+    worker.cliHome?.variable === 'CLAUDE_CONFIG_DIR' ? worker.cliHome.dir : claudeConfigDirOf(env, host.platform ?? process.platform);
   let sources: SettingsSource[];
   try {
     sources = collectEvidence({ cwd: input.cwd, claudeConfigDir }).settings;
@@ -228,6 +234,18 @@ function claudeSettingsEnv(input: PreflightInput, worker: PreflightInputWorker, 
     }
   }
   return values;
+}
+
+/**
+ * The Claude config dir the leader names in CLAUDE_CONFIG_DIR, with a leading ~ expanded to the home of the account the worker
+ * runs under, as getClaudeConfigDir does. Undefined when the variable is unset or empty.
+ */
+function claudeConfigDirOf(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | undefined {
+  const configured = env.CLAUDE_CONFIG_DIR?.trim();
+  if (!configured) return undefined;
+  if (configured !== '~' && !configured.startsWith('~/') && !configured.startsWith('~\\')) return configured;
+  const home = (platform === 'win32' ? env.USERPROFILE : env.HOME) || homedir();
+  return configured === '~' ? home : join(home, configured.slice(2));
 }
 
 /**
@@ -258,9 +276,12 @@ function requirementFindings(input: PreflightInput, host: PreflightHost): Prefli
   const env = host.env ?? process.env;
   const platform = host.platform ?? process.platform;
   const container = resolveExecutionBackend(env) !== 'host';
-  // A container worker gets only the names of OMC_TEAM_CONTAINER_ENV; a host worker gets the baseline, its identity and provider keys, and OMC_TEAM_WORKER_ENV_PASSTHROUGH.
+  // A container worker gets the names of OMC_TEAM_CONTAINER_ENV from the leader, and the names its image and the launch set.
+  // A host worker gets the baseline, its identity and OMC_TEAM_WORKER_ENV_PASSTHROUGH from the leader, and its own provider
+  // environment whether or not the leader sets the variable.
   const listVar = container ? 'OMC_TEAM_CONTAINER_ENV' : 'OMC_TEAM_WORKER_ENV_PASSTHROUGH';
   const current = parseEnvPassthrough(env[listVar]);
+  const sameName = (a: string, b: string): boolean => (platform === 'win32' ? a.toUpperCase() === b.toUpperCase() : a === b);
   const views = requirements.env.length === 0 ? [] : input.workers.map((worker) => ({
     name: worker.name,
     providerEnv: container
@@ -271,11 +292,18 @@ function requirementFindings(input: PreflightInput, host: PreflightHost): Prefli
 
   const gaps = requirements.env.flatMap((name) => {
     const leaderHas = isSet(env[name]);
+    // Reaches the workers from the leader only when the leader sets it.
+    const fromLeader =
+      leaderHas &&
+      (container
+        ? current.some((listed) => sameName(listed, name))
+        : workerReceivesEnvName(name, {}, env, platform) || (platform === 'win32' && sameName(name, 'SystemRoot')));
+    const ownEnv = container && CONTAINER_OWN_ENV_NAMES.some((own) => sameName(own, name));
     const sure: string[] = [];
     const unsure: string[] = [];
     for (const view of views) {
-      const receives = leaderHas && (container ? current.includes(name) : workerReceivesEnvName(name, view.providerEnv, env, platform));
-      if (receives || view.settings?.has(name)) continue;
+      const fromProvider = Object.keys(view.providerEnv).some((key) => sameName(key, name));
+      if (ownEnv || fromLeader || fromProvider || view.settings?.has(name)) continue;
       if (view.settings === null) unsure.push(view.name);
       else sure.push(view.name);
     }

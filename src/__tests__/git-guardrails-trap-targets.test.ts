@@ -550,3 +550,40 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(snapshots(repo).length).toBeGreaterThan(0);
   });
 });
+
+describe('git guardrails: reads and calls in a trap action', () => {
+  // A trap action that defines echo as a function runs its words, so the read it holds writes the variable the alias reads.
+  it('refuses an alias from a variable that a read in a trap action writes, when the action defines echo', () => {
+    const command = "export X=status; trap 'echo() { \"$@\"; }; echo read X <<< reset' DEBUG; git --config-env=alias.x=X x --hard";
+    expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(2);
+  });
+
+  // A function that an EXIT action calls runs its body when it is called: the reset in the body is read whatever the action does.
+  it('refuses a reset in a function that a trap action calls at exit', () => {
+    const labels = destructiveCommandTargets("f() { git reset --hard; }; trap 'f' EXIT", root).map((target: { label: string }) => target.label);
+    expect(labels).toContain('git reset --hard');
+  });
+
+  // Without a definition of echo, echo only prints its words: the read is an argument, and the alias keeps the value it had.
+  it('still lets an alias through when echo only prints a read in a trap action', () => {
+    const command = "export X=status; trap 'echo read X <<< reset' DEBUG; git --config-env=alias.x=X x --hard";
+    expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(0);
+  });
+});
+
+describe('git guardrails: a command whose program is a variable the text assigns', () => {
+  // The program is read as git when the variable holds git, in the line itself or in a DEBUG trap action that assigns it before the command runs.
+  it.each([
+    'c=git; $c reset --hard',
+    "trap 'c=git' DEBUG; $c reset --hard",
+    'c=git; env $c reset --hard',
+  ])('refuses a hard reset through the variable in %s', (command) => {
+    const labels = destructiveCommandTargets(command, root).map((target: { label: string }) => target.label);
+    expect(labels).toContain('git reset --hard');
+  });
+
+  it('does not read a variable that holds another program as git', () => {
+    const labels = destructiveCommandTargets('c=ls; $c reset --hard', root).map((target: { label: string }) => target.label);
+    expect(labels).not.toContain('git reset --hard');
+  });
+});

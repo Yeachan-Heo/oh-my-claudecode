@@ -76,6 +76,8 @@ export interface LiveRest {
   opening: boolean;
   /** True: the callee did not hear the last reply, which the next turn says again. Set only when true. */
   unheard?: boolean;
+  /** Timing of the reply in `lines`, when that reply is a turn of its own. Not set for the greeting. */
+  timing?: TurnTiming;
 }
 
 /** The live session of a fast or stream call: the claude process and the line of the call, held by this process. */
@@ -404,12 +406,10 @@ export class CallManager implements LiveCallWriter {
    * Starts the call's turn in the background, unless one is already running or waiting to be taken: a repeated webhook starts
    * no second turn. The promise settles once the turn has an outcome and never rejects.
    */
-  startTurn(callId: string, heard: string | null, previousHeard?: string): Promise<void> {
+  startTurn(callId: string, heard: string | null, previousHeard?: string, opening = heard === null && previousHeard === undefined): Promise<void> {
     const current = this.turns.get(callId);
     if (current !== undefined) return current.done;
     const turn: Turn = { done: Promise.resolve() };
-    // A turn that says again a reply the callee missed is not an opening, even when it has no callee line.
-    const opening = heard === null && previousHeard === undefined;
     turn.done = withTurnLimit(this.draft(callId, heard, opening, previousHeard), this.turnLimitMs).then(
       (spoken) => {
         turn.outcome = { spoken };
@@ -574,8 +574,8 @@ export class CallManager implements LiveCallWriter {
     });
     // A reply the callee did not hear is said again: the turn is told so, with the unanswered line or alone.
     const previousHeard = rest.unheard === true ? '' : undefined;
-    if (rest.unanswered !== null) void this.startTurn(callId, rest.unanswered, previousHeard);
-    else if (rest.opening) void this.startTurn(callId, null);
+    if (rest.unanswered !== null) void this.startTurn(callId, rest.unanswered, previousHeard, rest.opening);
+    else if (rest.opening) void this.startTurn(callId, null, previousHeard, true);
     else if (previousHeard !== undefined) void this.startTurn(callId, null, previousHeard);
     return next;
   }
@@ -612,7 +612,8 @@ export class CallManager implements LiveCallWriter {
       const rest = this.closeLive(next.callId);
       if (rest !== undefined) {
         const unsaved = rest.unanswered === null ? rest.lines : [...rest.lines, { who: 'callee' as const, text: rest.unanswered }];
-        next = { ...next, transcript: [...next.transcript, ...toUtterances(unsaved, stamp)] };
+        const turns = rest.timing === undefined ? next.turns : [...(next.turns ?? []), rest.timing];
+        next = { ...next, transcript: [...next.transcript, ...toUtterances(unsaved, stamp)], turns };
       }
     }
     this.options.store.save(next);

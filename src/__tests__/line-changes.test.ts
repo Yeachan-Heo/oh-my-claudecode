@@ -8,8 +8,9 @@ import {
   type LineHunk,
 } from '../../scripts/lib/line-changes.mjs';
 
-// Pairs whose lines are distinct within each text, so every block has a single place to go back to. The last pair
-// removes a section with the blank line in front of it, so the blank line is part of the removed block.
+// Pairs whose lines are distinct within each text, so every block has a single place to go back to. The pairs that remove
+// a section with the blank line in front of it show that the blank line is part of the removed block, also at the end of
+// the text.
 const ROUND_TRIP_PAIRS: Array<[string, string]> = [
   ['a\nb\nc', 'a\nc'],
   ['A\n', 'A\nB\n'],
@@ -25,6 +26,7 @@ const ROUND_TRIP_PAIRS: Array<[string, string]> = [
   ['a\nb\nc', 'a\nb'],
   ['a\nb\nc\nd\n', 'a\nd\n'],
   ['- a\n\n## Old\n- rule\n', '- a\n'],
+  ['# R\n\n## Old\n- x', '# R\n'],
   ['a\nb\nc', 'b\nc'],
   ['a', 'a\nb\nc'],
 ];
@@ -188,6 +190,28 @@ describe('undoChange', () => {
     const u1 = 'a\nL\nZ\nb\n';
     const u2 = 'a\nZ\nb\n';
     expect(undoChange(u2, lineHunks(t0, u1), [lineHunks(u1, u2)])).toEqual({ ok: true, text: 'a\nX\nY\nb\n' });
+  });
+
+  it('moves a removed block past an insertion at its start that repeats the first line of the block', () => {
+    // Writing 'x' again after the first 'x' gives the same text as writing it before the block: the block moves past it.
+    const t0 = 'a\nc\n';
+    const t1 = 'a\nx\ny\nc\n';
+    const t2 = 'a\nx\nx\ny\nc\n';
+    expect(undoChange(t2, lineHunks(t0, t1), [lineHunks(t1, t2)])).toEqual({ ok: true, text: 'a\nx\nc\n' });
+  });
+
+  it('refuses a block that a later insertion cuts through when the inserted line repeats its last line', () => {
+    // The inserted 'z' has no place at the edge of the block: it lies between 'x' and 'y', so the block is cut.
+    const t0 = 'a\nc\n';
+    const t1 = 'a\nx\ny\nz\nc\n';
+    const t2 = 'a\nx\nz\ny\nz\nc\n';
+    expect(undoChange(t2, lineHunks(t0, t1), [lineHunks(t1, t2)])).toEqual({ ok: false, reason: 'later' });
+  });
+
+  it('refuses a removed block whose neighbour line was changed', () => {
+    const hunks = lineHunks('a\nb\nc\n', 'a\nc\n');
+    expect(undoChange('X\nc\n', hunks)).toEqual({ ok: false, reason: 'chain' });
+    expect(undoChange('a\nX\n', hunks)).toEqual({ ok: false, reason: 'chain' });
   });
 
   it('refuses a block without an index, one past the end, or one after the final line break', () => {
