@@ -169,6 +169,16 @@ export function acpCommand(): Command {
     .action(async (target: string | undefined, options: { cwd: string }) => {
       assertAcpEnabled();
       const record = resolveSessionTarget(options.cwd, target);
+      // A one-shot run takes no cancel: a record closed here would hide a run that still works, also from `doctor --reap`.
+      if (record.mode === 'run' && record.status === 'running' && record.ownerPid !== undefined && isPidAlive(record.ownerPid)) {
+        console.error(
+          `${record.id} is not closed: its run is still going (pid ${record.ownerPid}). Ctrl-C in its terminal stops it; ` +
+            'a run in the background stops when that process gets SIGTERM. ' +
+            'A run of the acp_run tool has no terminal: that process is the MCP server, and the run ends by itself or at its timeout.',
+        );
+        process.exitCode = 1;
+        return;
+      }
       // Closed first: the turn that ends after the cancel keeps the record closed.
       saveSession(touch({ ...record, status: 'closed' }));
       if (record.status === 'running' && record.mode === 'session') {

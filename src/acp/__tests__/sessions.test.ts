@@ -1,10 +1,10 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
-import { resolveSessionTarget, saveSession } from '../registry.js';
+import { readSession, resolveSessionTarget, saveSession } from '../registry.js';
 import { deadPid, projectWithAlias, runAcp, useAcpEnv } from './support.js';
 
 /** Polls until the stub has logged the line: the adapter has the prompt (or has asked for permission), not merely a running record. */
@@ -105,6 +105,58 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
       'ACP_SESSION_CLOSED',
     );
   });
+
+  it('close refuses a one-shot run that is still going: the record stays running, exit code 1, and the run goes on to its end', async () => {
+    const { cwd, log } = projectWithAlias(['--mode', 'pong', '--delay-ms', '1500']);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const turn = runAcp(['run', 'stub', '--cwd', cwd, '--task', 'ping']);
+      await waitForLog(log, 'prompt ping');
+      const before = resolveSessionTarget(cwd);
+      const output = await runAcp(['close', '--cwd', cwd]);
+
+      expect(readSession(cwd, before.id)).toEqual(before);
+      expect(before).toMatchObject({ mode: 'run', status: 'running', ownerPid: process.pid });
+      expect(output).toEqual([]);
+      expect(process.exitCode).toBe(1);
+      const message = errors.mock.calls.flat().join('\n');
+      expect(message).toContain(`${before.id} is not closed: its run is still going (pid ${process.pid})`);
+      expect(message).toContain('Ctrl-C in its terminal');
+      await turn;
+      expect(readSession(cwd, before.id)).toMatchObject({ status: 'closed', lastStopReason: 'end_turn' });
+    } finally {
+      errors.mockRestore();
+    }
+  }, 20_000);
+
+  it('close closes a one-shot run whose owner process is gone, with exit code 0', async () => {
+    const { cwd } = projectWithAlias(['--mode', 'pong']);
+    saveSession({
+      id: 'acp-dead-run',
+      alias: 'stub',
+      cwd,
+      mode: 'run',
+      status: 'running',
+      ownerPid: await deadPid(),
+      createdAt: OLD,
+      updatedAt: OLD,
+    });
+
+    expect(await runAcp(['close', '--cwd', cwd])).toEqual(['closed acp-dead-run']);
+    expect(process.exitCode).toBeUndefined();
+    expect(readSession(cwd, 'acp-dead-run')?.status).toBe('closed');
+  });
+
+  it('close still closes a session and cancels its running turn', async () => {
+    const { cwd, log } = projectWithAlias(['--mode', 'pong', '--delay-ms', '5000']);
+    const turn = runAcp(['spawn', 'stub', '--cwd', cwd, '--task', 'ping', '--mode', 'session', '--label', 'demo']);
+    await waitForLog(log, 'prompt ping');
+    const { id } = resolveSessionTarget(cwd, 'demo');
+
+    expect(await runAcp(['close', 'demo', '--cwd', cwd])).toEqual([`closed ${id}`]);
+    await turn;
+    expect(readSession(cwd, id)).toMatchObject({ status: 'closed', lastStopReason: 'cancelled' });
+  }, 20_000);
 
   it('resumes a record whose owner process is gone instead of refusing it as busy', async () => {
     const { cwd } = projectWithAlias(['--mode', 'pong']);
