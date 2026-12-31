@@ -24,7 +24,6 @@ import {
   writeBridgeLauncher,
   writeRuntimeFile,
 } from './python-env.js';
-import { readSecrets } from './secrets.js';
 import type { DriverContext } from './session-driver.js';
 
 /** How long a stop lets the call in progress finish; the supervisor kills the voice process after it. */

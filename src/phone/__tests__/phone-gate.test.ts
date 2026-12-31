@@ -80,10 +80,10 @@ describe('a remote shell or a database client that reads standard input', () => 
   });
 
   it.each([
-    "ssh host ls <<'EOF'\nrm -rf x\nEOF",
-    "docker exec -i web cat <<'EOF'\nrm -rf x\nEOF",
-    "kubectl exec -i pod -- ls <<'EOF'\nDROP TABLE x;\nEOF",
-  ])('lets through a here-document that the remote command does not read: %s', (command) => {
+    "cat <<'EOF'\nrm -rf x\nEOF",
+    "tee notes.md <<'EOF'\nDROP TABLE x;\nEOF",
+    "grep -c x <<'EOF'\nrm -rf x\nEOF",
+  ])('lets through a here-document that a listed program only stores: %s', (command) => {
     expect(classifyIrreversible(bash(command))).toBeNull();
   });
 });
@@ -198,6 +198,7 @@ describe('MCP tools', () => {
     ['message', 'mcp__mail__forward_email'],
     ['message', 'mcp__github__add_comment'],
     ['message', 'mcp__github__create_review'],
+    ['message', 'mcp__chat__forward_message'],
   ])('refuses the MCP tool %s as %s', (kind, toolName) => {
     expect(classifyIrreversible({ toolName, toolInput: {} })).toBe(kind);
   });
@@ -211,6 +212,8 @@ describe('MCP tools', () => {
     'mcp__git__git_checkout',
     'mcp__branch__branch_checkout',
     'mcp__github__add_label',
+    'mcp__crm__forward_lead',
+    'mcp__github__checkout_pr',
   ])('lets through the MCP tool %s', (toolName) => {
     expect(classifyIrreversible({ toolName, toolInput: {} })).toBeNull();
   });
@@ -234,6 +237,81 @@ describe('sandbox code and monitors', () => {
 
   it('refuses a Monitor command that stops a service', () => {
     expect(classifyIrreversible({ toolName: 'Monitor', toolInput: { command: 'systemctl stop nginx' } })).toBe('production');
+  });
+});
+
+describe('text that a program reads: here-documents, here-strings and pipes', () => {
+  it.each<[string, string]>([
+    ['delete', "ssh prod <<'EOF' 2>&1\nrm -rf /data\nEOF"],
+    ['delete', "ssh prod <<'EOF' > /tmp/log\nrm -rf /data\nEOF"],
+    ['delete', "ssh prod 'bash -s' <<'EOF' 2>&1\nrm -rf /data\nEOF"],
+    ['delete', "bash <<'EOF' 2>&1\nrm -rf /data\nEOF"],
+    ['delete', "docker exec -i web sh <<'EOF' > /tmp/out\nrm -rf /data\nEOF"],
+    ['delete', "echo 'rm -rf x' | bash 2>&1"],
+    ['delete', "bash -euo pipefail <<'EOF'\nrm -rf /data\nEOF"],
+    ['delete', "ssh prod bash -euo pipefail <<'EOF'\nrm -rf /data\nEOF"],
+    ['delete', "docker exec -i web bash -euo pipefail <<'EOF'\nrm -rf /data\nEOF"],
+    ['delete', "ssh prod bash -s -- v2 <<'EOF'\nrm -rf /data\nEOF"],
+    ['delete', "ssh host ls <<'EOF'\nrm -rf x\nEOF"],
+    ['delete', "docker exec -i web cat <<'EOF'\nrm -rf x\nEOF"],
+    ['delete', "kubectl exec -i pod -- ls <<'EOF'\nDROP TABLE x;\nEOF"],
+    ['delete', "sudo -s <<'EOF'\nrm -rf /data\nEOF"],
+    ['delete', "echo 'rm -rf /data' | sudo -i"],
+    ['delete', 'sudo -iu postgres psql -c "DROP DATABASE app"'],
+    ['delete', "mysql app <<< 'DROP TABLE users;'"],
+    ['delete', "myrunner <<'EOF'\nrm -rf /data\nEOF"],
+    ['delete', 'cat <<EOF\n# $(rm -rf x)\nEOF'],
+    ['delete', 'echo `echo # ok`; rm -rf x'],
+    ['delete', 'echo a#b; rm -rf x'],
+    ['delete', 'echo ${x#y}; rm -rf x'],
+    ['delete', 'echo $#; rm -rf x'],
+    ['delete', 'echo $(date)#1; rm -rf x'],
+    ['delete', 'gh api -XDELETE repos/o/r'],
+    ['delete', 'gh api --method=DELETE repos/o/r'],
+    ['delete', 'mongosh --eval "db.users.deleteMany({})"'],
+    ['delete', "mongo app --eval 'db.users.drop()'"],
+  ])('refuses %s: %s', (kind, command) => {
+    expect(classifyIrreversible(bash(command))).toBe(kind);
+  });
+
+  it.each([
+    "omc-phone-bridge answer 5 <<'ODP' 2>&1\nrm -rf build\nDROP TABLE users;\nsecrets.env\nODP",
+    "omc-phone-bridge say <<'ODP' 2>&1\nrm -rf build\nODP",
+    "omc-phone-bridge later 5 <<'ODP'\nDROP TABLE users;\nODP",
+    "cat > notes.md <<'EOF'\nrm -rf build\nEOF",
+    "git commit -F - <<'EOF'\ndocs\n\ngit push --force\nEOF",
+    "gh pr view --json body | grep 'rm -rf'",
+    "python3 - <<'EOF'\nprint('rm -rf')\nEOF",
+    'npm test 2>&1 | tail -n 20',
+    "psql <<'SQL'\nSELECT 1;\nSQL",
+    "ssh prod <<'EOF'\nuptime\ndf -h\nEOF",
+    'aws s3 rm s3://bucket/key --dryrun',
+    'cargo test publish',
+    'git grep -n "rm -rf"',
+  ])('lets through: %s', (command) => {
+    expect(classifyIrreversible(bash(command))).toBeNull();
+  });
+});
+
+describe('the secrets file in code and in redirections', () => {
+  it.each([
+    "python3 -c \"import os; open('/state/phone/secrets.env')\"",
+    "python3 - <<'EOF'\nprint(open('secrets.env').read())\nEOF",
+    "node -e \"require('fs').readFileSync('/state/phone/secrets.env')\"",
+    'echo x > secrets.env',
+    'cat </state/phone/secrets.env',
+  ])('refuses: %s', (command) => {
+    expect(runPhoneGate(['irreversible'], { tool_name: 'Bash', tool_input: { command } }, SECRETS_ENV)).toMatchObject(DENY);
+  });
+
+  it.each([
+    "python3 -c \"print('rm -rf')\"",
+    'rg -t ts secrets.env',
+    'find . -name secrets.env',
+    'echo secrets.env >> .gitignore',
+    "cat > notes.md <<'EOF'\nsecrets.env\nEOF",
+  ])('lets through: %s', (command) => {
+    expect(runPhoneGate(['irreversible'], { tool_name: 'Bash', tool_input: { command } }, SECRETS_ENV)).toBeNull();
   });
 });
 

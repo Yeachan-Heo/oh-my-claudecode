@@ -19,8 +19,14 @@ const REFUSAL =
 const INCOMING = 'A phone call is about to come in. Leave the work in the background and run the wait.';
 
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
+// The programs that only store or show the text they get: a text given to them is read for its `$(...)` and backticks alone.
+const TEXT_ONLY = new Set(['omc-phone-bridge', 'cat', 'tee', 'git', 'gh', 'grep', 'rg', 'sed', 'awk', 'jq', 'head', 'tail', 'wc', 'sort', 'uniq', 'tr', 'cut', 'diff', 'less']);
+// The interpreters: the code after -c, -e or --eval, and the here-document given to them, are checked for the secrets file.
+const INTERPRETERS = new Set(['python', 'python3', 'node', 'ruby', 'perl']);
 const MAX_DEPTH = 4;
 const DESTRUCTIVE_SQL = /\b(drop\s+(table|database|schema|index|view)|truncate|delete\s+from|dropdatabase)\b/i;
+// Mongo calls that delete or drop, read in the text of mongosh and mongo.
+const MONGO_DELETE = /\.(drop|deleteMany|deleteOne|remove)\(/i;
 const DB_CLIENTS = new Set(['psql', 'mysql', 'mariadb', 'sqlite3', 'mongosh', 'mongo', 'clickhouse-client', 'sqlcmd', 'duckdb']);
 const GIT_VALUE_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace']);
 // The options that take a value, for the programs whose subcommand may come after one (`gh -R o/r pr`, `docker -H host ps`).
@@ -43,21 +49,22 @@ const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const FIND_EXEC = new Set(['-exec', '-execdir', '-ok', '-okdir']);
 // grep and its kin: their first operand is the pattern, unless -e or -f gives it.
 const GREP_PROGRAMS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ack']);
-const GREP_VALUE_FLAGS = new Set(['-A', '-B', '-C', '-d', '-D', '-m', '--max-count', '--include', '--exclude', '--exclude-dir', '--label', '--context']);
-// The secrets file: its path, its name, or a path that ends in its name. A redirection operator in front of a word is not part of it.
+const GREP_VALUE_FLAGS = new Set(['-A', '-B', '-C', '-d', '-D', '-m', '-t', '-g', '--glob', '--type', '--max-count', '--include', '--exclude', '--exclude-dir', '--label', '--context']);
+// The secrets file: its path, its name, or a path that ends in its name.
 const SECRETS_NAME = 'secrets.env';
-const REDIRECT = /^&?\d*[<>]+&?/;
 // The name in a text (code, not a longer name such as secrets.env.example or mysecrets.env).
 const SECRETS_NAME_IN_TEXT = /(^|[^\w.-])secrets\.env(?![\w-]|\.\w)/;
 const PYTHON_REPL = /(^|__)python_repl$/;
 // A here-document leaves a reference in its place: `<<` + HEREDOC_MARK + its index in the list of the text's here-documents.
 const HEREDOC_MARK = '\uE000';
-const HEREDOC_REF = /^<<\uE000(\d+)$/;
+// A reference to a here-document in a command line, sticky: it is read at the position it is tested.
+const HEREDOC_AT = /<<\uE000(\d+)/y;
 const HEREDOC_END = ' \t\r\n;&|()<>';
 
-// The options of a wrapper that take a value (`values`), and the operands it takes before its command (`operands`).
+// The options of a wrapper that take a value (`values`), its operands before the command (`operands`), and its `cluster` of short options
+// that end in u or g, which take one too.
 const WRAPPERS = {
-  sudo: { values: ['-u', '-g', '--user', '--group'], operands: 0 },
+  sudo: { values: ['-u', '-g', '--user', '--group'], operands: 0, cluster: true },
   env: { values: ['-u', '-C', '-S', '--unset', '--chdir'], operands: 0 },
   nice: { values: ['-n', '--adjustment'], operands: 0 },
   ionice: { values: ['-c', '-n', '--class', '--classdata'], operands: 0 },
@@ -103,8 +110,9 @@ function gitKind(args) {
   return null;
 }
 
-// The request of gh api that sends DELETE: -X DELETE or --method DELETE.
-const sendsDelete = (args) => args.some((arg, i) => (arg === '-X' || arg === '--method') && args[i + 1]?.toUpperCase() === 'DELETE');
+// The request of gh api that sends DELETE: -X DELETE, -XDELETE, --method DELETE or --method=DELETE.
+const sendsDelete = (args) =>
+  args.some((arg, i) => /^(-X|--method=)DELETE$/i.test(arg) || (/^(-X|--method)$/.test(arg) && args[i + 1]?.toUpperCase() === 'DELETE'));
 
 function ghKind(args) {
   const [area, action] = positional(args, GH_VALUE_FLAGS).map((i) => args[i]);
@@ -136,13 +144,13 @@ function kubectlKind(args) {
   return null;
 }
 
-// The publish of a package manager: `publish` with no --dry-run.
-const publishes = (args) => (args.includes('publish') && !args.includes('--dry-run') ? 'publish' : null);
+// The publish of a package manager: `publish` as its first operand, with no --dry-run.
+const publishes = (args) => (args.find((arg) => !arg.startsWith('-')) === 'publish' && !args.includes('--dry-run') ? 'publish' : null);
 
-// aws s3 rm and aws s3 rb: the objects of a bucket, and the bucket.
+// aws s3 rm and aws s3 rb: the objects of a bucket, and the bucket. A dry run (--dryrun) deletes nothing.
 function awsKind(args) {
   const at = args.indexOf('s3');
-  return at >= 0 && ['rm', 'rb'].includes(args[at + 1]) ? 'delete' : null;
+  return at >= 0 && ['rm', 'rb'].includes(args[at + 1]) && !args.includes('--dryrun') ? 'delete' : null;
 }
 
 const SYSTEMCTL_PRODUCTION = ['stop', 'restart', 'disable', 'reboot', 'poweroff', 'halt', 'kill', 'try-restart', 'reload-or-restart', 'mask'];
@@ -182,10 +190,11 @@ const PROGRAMS = {
 // The rules by the words of a tool name. A rule applies when the name has one of `words`, and one of `with` when that is given,
 // and none of `unless`. A payment tool whose verb reads (get, list, retrieve, search, read) passes.
 const MCP_RULES = [
-  { kind: 'message', words: ['send', 'reply', 'post', 'forward'] },
+  { kind: 'message', words: ['send', 'reply', 'post'] },
+  { kind: 'message', words: ['forward'], with: ['mail', 'email', 'message'] },
   { kind: 'message', words: ['comment', 'review'], with: ['add', 'create'] },
   { kind: 'payment', words: ['pay', 'pays', 'payment', 'payments', 'payout', 'purchase', 'charge', 'refund', 'transfer'] },
-  { kind: 'payment', words: ['checkout'], unless: ['git', 'branch'] },
+  { kind: 'payment', words: ['checkout'], unless: ['git', 'branch', 'github', 'gitlab', 'repo', 'repository'] },
   { kind: 'delete', words: ['delete', 'remove'] },
 ];
 const MCP_READ_VERBS = new Set(['get', 'list', 'retrieve', 'search', 'read']);
@@ -218,21 +227,24 @@ function commentEnd(text, i) {
   return eol < 0 ? text.length : eol;
 }
 
-// The pipelines of a command line: the simple commands joined by pipes, split at the other shell operators outside quotes.
-// A simple command is its argv. Null when a quote is not closed.
+// The pipelines of a command line: each simple command has its words (`argv`), its redirection targets (`files`) and the here-documents
+// it reads (`refs`). Operators end a command; a redirection (`2>&1`, `>f`) and a `$(...)` or backtick (part of a word) do not. Null when unclosed.
 function splitCommands(text) {
   const pipelines = [];
   let pipeline = [];
-  let argv = [];
+  let command = { argv: [], files: [], refs: [] };
   let word = null;
+  let target = false; // the next word is the target of a redirection
   const endWord = () => {
-    if (word !== null) argv.push(word);
+    if (word !== null) (target ? command.files : command.argv).push(word);
+    if (word !== null) target = false;
     word = null;
   };
   const endCommand = () => {
     endWord();
-    if (argv.length > 0) pipeline.push(argv);
-    argv = [];
+    if (command.argv.length > 0 || command.refs.length > 0) pipeline.push(command);
+    command = { argv: [], files: [], refs: [] };
+    target = false;
   };
   const endPipeline = () => {
     endCommand();
@@ -241,7 +253,14 @@ function splitCommands(text) {
   };
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
-    if (c === "'") {
+    HEREDOC_AT.lastIndex = i;
+    const ref = c === '<' ? HEREDOC_AT.exec(text) : null;
+    if (ref) {
+      endWord();
+      command.refs.push(Number(ref[1]));
+      target = false;
+      i = HEREDOC_AT.lastIndex - 1;
+    } else if (c === "'") {
       const close = text.indexOf("'", i + 1);
       if (close < 0) return null;
       word = (word ?? '') + text.slice(i + 1, close);
@@ -255,6 +274,23 @@ function splitCommands(text) {
       // A backslash at the end of a line joins the lines: the pair is nothing.
       if (text[i + 1] !== '\n') word = (word ?? '') + (text[i + 1] ?? '');
       i++;
+    } else if (c === '$' && text[i + 1] === '(') {
+      // A # after the closing parenthesis of a substitution is a character of its word.
+      const close = closeOf(text, i + 1, true);
+      word = (word ?? '') + text.slice(i, close + 1);
+      i = close;
+    } else if (c === '`') {
+      const close = text.indexOf('`', i + 1);
+      word = (word ?? '') + text.slice(i, close < 0 ? text.length : close + 1);
+      i = close < 0 ? text.length : close;
+    } else if (c === '<' || c === '>' || (c === '&' && text[i + 1] === '>')) {
+      // A redirection: a file descriptor before it is no word, and the word after the operator is its target.
+      if (word !== null && /^\d+$/.test(word)) word = null;
+      endWord();
+      let end = i + 1;
+      while (end < text.length && '<>&'.includes(text[end])) end++;
+      target = true;
+      i = end - 1;
     } else if (c === '|') {
       if (text[i + 1] === '|') {
         endPipeline();
@@ -264,16 +300,12 @@ function splitCommands(text) {
       // `|&` joins the pipeline too; `&&` and `&` end it.
       if (text[i - 1] === '|') endCommand();
       else endPipeline();
-    } else if (c === '\n' || c === ';' || c === '(' || c === ')') {
-      endPipeline();
-    } else if (c === ' ' || c === '\t' || c === '\r') {
-      endWord();
-    } else if (c === '#' && word === null) {
+    } else if (c === '\n' || c === ';' || c === '(' || c === ')') endPipeline();
+    else if (c === ' ' || c === '\t' || c === '\r') endWord();
+    else if (c === '#' && word === null) {
       // A comment runs to the end of its line; the newline that ends it is read next, as the end of the command.
       i = commentEnd(text, i) - 1;
-    } else {
-      word = (word ?? '') + c;
-    }
+    } else word = (word ?? '') + c;
   }
   endPipeline();
   return pipelines;
@@ -287,19 +319,32 @@ function closingDoubleQuote(text, open) {
   return -1;
 }
 
-// Without a parse (an unclosed quote): the same operators split the text and the words are taken as they are, so the
-// rules still see a listed program and nothing else counts. The parts form one pipeline.
+// Without a parse (an unclosed quote): the same operators split the text and the words are taken as they are, so the rules still see a
+// listed program and nothing else counts. The redirections are cut off; here-document references keep their command. One pipeline.
 function splitLoose(text) {
-  const argvs = text
-    .replace(/\\\n/g, '')
-    .split(/&&|\|\||[;&|\n()`]/)
-    .map((part) => part.split(/\s+/).map((word) => word.replace(/["']/g, '')).filter(Boolean))
-    .filter((argv) => argv.length > 0);
-  return [argvs];
+  const parts = text.replace(/\\\n/g, '').replace(/\d+(?=[<>])/g, '').split(/&&|\|\||[;&|\n()`<>]/);
+  const pipeline = parts.map((part) => ({
+    argv: part.replace(/\uE000\d+/g, ' ').split(/\s+/).map((word) => word.replace(/["']/g, '')).filter(Boolean),
+    files: [],
+    refs: [...part.matchAll(/\uE000(\d+)/g)].map((match) => Number(match[1])),
+  }));
+  return [pipeline.filter((command) => command.argv.length > 0 || command.refs.length > 0)];
 }
 
-// The bodies of the $(...) and `...` substitutions that the shell runs. In single quotes they are text, not commands.
-function substitutions(text) {
+// The index of the `)` that closes the `(` at `open`, or the text length. With `comments`, a comment at a word start does not count.
+function closeOf(text, open, comments) {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (comments && text[i] === '#' && startsWord(text, i)) i = commentEnd(text, i);
+    else if (text[i] === '(') depth++;
+    else if (text[i] === ')' && --depth === 0) return i;
+  }
+  return text.length;
+}
+
+// The bodies of the $(...) and `...` substitutions that the shell runs. In single quotes they are text, not commands. A comment is skipped
+// outside quotes only with `comments`: a here-document body has none.
+function substitutions(text, comments = true) {
   const bodies = [];
   let quote = null;
   for (let i = 0; i < text.length; i++) {
@@ -309,17 +354,11 @@ function substitutions(text) {
       if (c === "'") quote = null;
     } else if (c === "'" && quote === null) quote = "'";
     else if (c === '"') quote = quote === null ? '"' : null;
-    else if (c === '#' && quote === null && startsWord(text, i)) i = commentEnd(text, i) - 1;
+    else if (c === '#' && comments && quote === null && startsWord(text, i)) i = commentEnd(text, i) - 1;
     else if (c === '$' && text[i + 1] === '(') {
-      let depth = 0;
-      let end = i + 1;
-      for (; end < text.length; end++) {
-        if (text[end] === '#' && startsWord(text, end)) end = commentEnd(text, end) - 1;
-        else if (text[end] === '(') depth++;
-        else if (text[end] === ')' && --depth === 0) break;
-      }
-      bodies.push(text.slice(i + 2, end));
-      i = end;
+      const close = closeOf(text, i + 1, comments);
+      bodies.push(text.slice(i + 2, close));
+      i = close;
     } else if (c === '`') {
       const end = text.indexOf('`', i + 1);
       const close = end < 0 ? text.length : end;
@@ -340,7 +379,7 @@ function skipWrapper(argv, start, wrapper) {
       at++;
       break;
     }
-    at += wrapper.values.includes(argv[at]) ? 2 : 1;
+    at += wrapper.values.includes(argv[at]) || (wrapper.cluster && /^-[A-Za-z]*[ug]$/.test(argv[at])) ? 2 : 1;
   }
   return at + wrapper.operands;
 }
@@ -378,7 +417,7 @@ function findExecKind(rest, depth, state) {
     if (!FIND_EXEC.has(rest[i])) continue;
     let end = i + 1;
     while (end < rest.length && rest[end] !== ';' && !(rest[end] === '+' && rest[end - 1] === '{}')) end++;
-    const kind = classifyArgv(rest.slice(i + 1, end), depth, state);
+    const kind = classifyCommand({ argv: rest.slice(i + 1, end), files: [] }, depth, state);
     if (kind) return kind;
     // The words up to the end of this command are its arguments, not the next -exec: the scan goes on from there.
     i = end;
@@ -386,53 +425,64 @@ function findExecKind(rest, depth, state) {
   return null;
 }
 
-// The state of a text that a shell runs: the here-document bodies in it may be the commands that run.
-const executed = (state) => ({ ...state, dynamic: true });
-
-// The words of a simple command that a program may open: the program and its operands. For grep and its kin the pattern is no file,
-// unless -e or -f gives it.
+// The words of a simple command that a program may open: its operands and the program itself, but not the words of echo and printf, nor
+// the value of find -name; for grep and its kin the pattern is no file, unless -e or -f gives it, and `git grep` is grep.
 function fileWordsOf(program, rest) {
+  if (program === 'echo' || program === 'printf') return [];
+  if (program === 'find') return rest.filter((_, i) => !['-name', '-iname'].includes(rest[i - 1]));
+  if (program === 'git') {
+    const at = positional(rest, GIT_VALUE_FLAGS)[0];
+    return at !== undefined && rest[at] === 'grep' ? fileWordsOf('grep', rest.slice(at + 1)) : [program, ...rest];
+  }
   if (!GREP_PROGRAMS.has(program) || rest.some((arg) => /^(-[ef]|--regexp|--file)(=|$)/.test(arg))) return [program, ...rest];
   const pattern = positional(rest, GREP_VALUE_FLAGS)[0];
   return [program, ...rest.filter((_, i) => i !== pattern)];
 }
 
-// A word that names the secrets file: its path, its name, or a path that ends in the name.
-function opensSecrets(word, file) {
-  const path = word.replace(REDIRECT, '');
-  return path === file || path === SECRETS_NAME || path.endsWith(`/${SECRETS_NAME}`);
-}
+// A word that names the secrets file (its path, its name, or a path that ends in the name); a text (code, or a body) that names it.
+const opensSecrets = (word, file) => word === file || word === SECRETS_NAME || word.endsWith(`/${SECRETS_NAME}`);
+const namesSecrets = (text, file) => text.includes(file) || SECRETS_NAME_IN_TEXT.test(text);
+// The destructive statements of a text that a client runs: SQL, and the mongo calls that delete or drop, in mongosh and mongo.
+const destructive = (program, text) => DESTRUCTIVE_SQL.test(text) || (/^mongo(sh)?$/.test(program) && MONGO_DELETE.test(text));
+// The code an interpreter runs: the word after its -c, -e or --eval, or ''.
+const codeOf = (rest) => {
+  const at = rest.findIndex((arg) => ['-c', '-e', '--eval'].includes(arg));
+  return at < 0 ? '' : (rest[at + 1] ?? '');
+};
 
-function classifyArgv(argv, depth, state) {
+// One simple command: the secrets file (its words, its redirection targets, the code of an interpreter), then what the command does.
+// A shell runs its -c text; a wrapper or a remote command runs its text or its argv. Text that is run is read in full.
+function classifyCommand({ argv, files }, depth, state) {
   const command = commandOf(argv);
   if (!command) return null;
   const { program, rest } = command;
-  if (state.secretsFile && fileWordsOf(program, rest).some((word) => opensSecrets(word, state.secretsFile))) return 'secrets';
+  const file = state.secretsFile;
+  if (file && [...fileWordsOf(program, rest), ...files].some((word) => opensSecrets(word, file))) return 'secrets';
+  if (file && INTERPRETERS.has(program) && namesSecrets(codeOf(rest), file)) return 'secrets';
   if (SHELLS.has(program)) {
     const flag = rest.findIndex((arg) => hasShortFlag(arg, 'c'));
-    return flag >= 0 && rest[flag + 1] !== undefined ? classifyText(rest[flag + 1], depth + 1, executed(state)) : null;
+    return flag >= 0 && rest[flag + 1] !== undefined ? classifyText(rest[flag + 1], depth + 1, { ...state, dynamic: true }) : null;
   }
-  if (program === 'eval') return classifyText(rest.join(' '), depth + 1, executed(state));
-  if (DB_CLIENTS.has(program)) return DESTRUCTIVE_SQL.test(rest.join(' ')) ? 'delete' : null;
+  if (program === 'eval') return classifyText(rest.join(' '), depth + 1, { ...state, dynamic: true });
+  if (DB_CLIENTS.has(program)) return destructive(program, rest.join(' ')) ? 'delete' : null;
   if (program === 'find') return PROGRAMS.find(rest) ?? findExecKind(rest, depth, state);
   const kind = Object.hasOwn(PROGRAMS, program) ? PROGRAMS[program](rest) : null;
   if (kind) return kind;
   const run = runOf(program, rest);
   if (!run) return null;
-  return run.argv ? classifyArgv(run.argv, depth + 1, state) : classifyText(run.text, depth + 1, state);
+  return run.argv ? classifyCommand({ argv: run.argv, files: [] }, depth + 1, state) : classifyText(run.text, depth + 1, { ...state, dynamic: true });
 }
 
 // The command that another program runs: ssh and su take a command line, which the remote or the new shell reads; docker exec,
 // docker compose exec and kubectl exec take the argv of the command in the container or the pod.
 function runOf(program, rest) {
-  // A remote or new shell with no command runs a shell, which reads its input: the text is then empty.
+  // A remote or new shell with no command gets no text here: the here-document of the call, if any, is what it reads.
   if (program === 'ssh') {
     const host = positional(rest, SSH_VALUE_FLAGS)[0];
     if (host === undefined) return null;
     // `ssh host -- command`: the `--` after the host ends the options of ssh.
     const start = rest[host + 1] === '--' ? host + 2 : host + 1;
-    // The here-document reference is no word of the command: the remote shell reads the here-document as its input.
-    return { text: rest.slice(start).filter((arg) => !HEREDOC_REF.test(arg)).join(' ') };
+    return { text: rest.slice(start).join(' ') };
   }
   if (program === 'su') {
     const flag = rest.findIndex((arg) => hasShortFlag(arg, 'c') || arg === '--command');
@@ -458,42 +508,6 @@ function kubectlExec(args) {
   if (args[at[0]] !== 'exec' || at[1] === undefined) return null;
   const dash = args.indexOf('--');
   return { argv: args.slice((dash < 0 ? at[1] : dash) + 1) };
-}
-
-// The reader of the standard input of a simple command, past the wrappers that hand it on: ssh with no command and su without -c run
-// a shell, and docker exec, docker compose exec and kubectl exec run the command after the container or the pod. A shell reads commands
-// ('shell'), a database client reads SQL ('sql'). Null when neither reads it.
-function stdinReader(argv, depth = 0) {
-  const command = commandOf(argv);
-  if (!command || depth > MAX_DEPTH) return null;
-  const { program, rest } = command;
-  if (SHELLS.has(program)) return shellReadsStdin(rest) ? 'shell' : null;
-  if (DB_CLIENTS.has(program)) return 'sql';
-  const run = runOf(program, rest);
-  if (!run) return null;
-  if (run.argv) return stdinReader(run.argv, depth + 1);
-  return run.text === '' ? 'shell' : readerOfText(run.text, depth + 1);
-}
-
-// The reader of a command line that a wrapper runs: the first command of it that reads its input.
-function readerOfText(text, depth) {
-  for (const pipeline of splitCommands(text) ?? splitLoose(text)) {
-    for (const argv of pipeline) {
-      const reader = stdinReader(argv, depth);
-      if (reader) return reader;
-    }
-  }
-  return null;
-}
-
-// A database client, or a shell, that an earlier command of the pipeline feeds with DROP TABLE, TRUNCATE or the like.
-function feedsSql(pipeline, readers) {
-  let fed = false;
-  for (let k = 0; k < pipeline.length; k++) {
-    if (fed && readers[k] === 'sql') return true;
-    fed ||= DESTRUCTIVE_SQL.test(pipeline[k].join(' '));
-  }
-  return false;
 }
 
 // Sets the body of a here-document whose lines start at `start`: up to its delimiter line, or the rest of the text when there is none.
@@ -640,66 +654,51 @@ function extractHeredocs(text, state) {
   return out;
 }
 
-// A shell that reads its commands from its input: no -c, and no script file (an operand that is not an option or a here-document).
-function shellReadsStdin(rest) {
-  if (rest.some((arg) => hasShortFlag(arg, 'c'))) return false;
-  for (let k = 0; k < rest.length; k++) {
-    const arg = rest[k];
-    if (arg === '-o' || arg === '+o' || arg === '-O' || arg === '+O') k++;
-    else if (!arg.startsWith('-') && !arg.startsWith('+') && !HEREDOC_REF.test(arg)) return false;
-  }
-  return true;
-}
+// What echo and printf among `commands` print, as a line and as each word on a line of its own (printf's formats are not applied).
+const printedBy = (commands) =>
+  commands.filter((c) => ['echo', 'printf'].includes(commandOf(c.argv)?.program)).map((c) => [c.argv.slice(1).join(' '), ...c.argv.slice(1)].join('\n')).join('\n');
 
-// What a here-document's body means, by the program that reads it: a shell runs it as commands, a database client takes its
-// DROP and TRUNCATE, and any other program reads only the `$(...)` and backticks of an unquoted body.
-function heredocKind(readers, doc, depth, state) {
-  if (readers.includes('sql') && DESTRUCTIVE_SQL.test(doc.body)) return 'delete';
-  if (doc.runs) {
-    const kind = classifyText(doc.body, depth + 1, state);
-    if (kind || !readers.includes('shell')) return kind;
-    return classifyText(printedBy((splitCommands(doc.body) ?? splitLoose(doc.body)).flat()), depth + 1, state);
-  }
-  if (state.dynamic || readers.includes('shell')) return classifyText(doc.body, depth + 1, state);
-  if (doc.quoted) return null;
-  for (const inner of substitutions(doc.body)) {
-    const kind = classifyText(inner, depth + 1, state);
-    if (kind) return kind;
-  }
-  return null;
-}
-
-// The text that commands print, as far as it is known: the arguments of each (echo and printf print theirs), one line each.
-function printedBy(argvs) {
-  return argvs.map((argv) => argv.slice(1).join(' ')).join('\n');
-}
-
-// A pipeline: the SQL that an earlier command feeds, what the commands before a shell print (a shell reads its commands from
-// stdin), the bodies of its here-documents, then its simple commands.
+// A pipeline. Each command reads what the earlier ones passed on (echo output, here-document bodies) and its own here-documents. A program on
+// the text-only list reads only the `$(...)` and backticks of an unquoted body (all of it in a text that another program runs); any other
+// program, known or not, reads the whole text, as shell commands and for destructive SQL. A process substitution's output is its taker's input.
 function classifyPipeline(pipeline, depth, state) {
-  const readers = pipeline.map((argv) => stdinReader(argv));
-  if (feedsSql(pipeline, readers)) return 'delete';
-  const reader = readers.findIndex((kind, k) => k > 0 && kind === 'shell');
-  if (reader > 0) {
-    const kind = classifyText(printedBy(pipeline.slice(0, reader)), depth + 1, state);
-    if (kind) return kind;
-  }
-  for (const argv of pipeline) {
-    for (const word of argv) {
-      const reference = HEREDOC_REF.exec(word);
-      const doc = reference ? state.docs[Number(reference[1])] : undefined;
-      const kind = doc ? heredocKind(readers, doc, depth, state) : null;
-      if (kind) return kind;
+  let unread = ''; // what the commands passed on, and no program has read yet
+  let mongo = false; // whether a text read so far holds a mongo call that deletes or drops
+  for (const command of pipeline) {
+    const program = commandOf(command.argv)?.program ?? null;
+    const plain = TEXT_ONLY.has(program) && !state.dynamic;
+    const docs = command.refs.map((n) => state.docs[n]);
+    let input = unread;
+    for (const doc of docs) {
+      if (doc.runs) {
+        const kind = classifyText(doc.body, depth + 1, state);
+        if (kind) return kind;
+        input += `${printedBy((splitCommands(doc.body) ?? splitLoose(doc.body)).flat())}\n`;
+      } else if (plain) {
+        for (const inner of doc.quoted ? [] : substitutions(doc.body, false)) {
+          const kind = classifyText(inner, depth + 1, state);
+          if (kind) return kind;
+        }
+      } else {
+        if (state.secretsFile && INTERPRETERS.has(program) && namesSecrets(doc.body, state.secretsFile)) return 'secrets';
+        input += `${doc.body}\n`;
+      }
     }
-  }
-  for (const argv of pipeline) {
-    const kind = classifyArgv(argv, depth, state);
+    if (!plain) {
+      if (MONGO_DELETE.test(input)) mongo = true;
+      const kind = classifyText(input, depth + 1, state) ?? (destructive(program, input) || (mongo && /^mongo(sh)?$/.test(program)) ? 'delete' : null);
+      if (kind) return kind;
+      unread = '';
+    }
+    const kind = classifyCommand(command, depth, state);
     if (kind) return kind;
+    unread += `${printedBy([command])}\n`;
+    for (const doc of docs) if (!doc.runs) unread += `${doc.body}\n`;
   }
   return null;
 }
 
-// `state` holds the here-documents of the top text (`docs`); a text inside a substitution or a shell's -c shares it.
+// `state` holds the here-documents of the top text (`docs`). A text inside a substitution, or a text that another program runs, shares it.
 function classifyText(text, depth, state) {
   if (depth > MAX_DEPTH) return null;
   const source = extractHeredocs(text, state);
@@ -750,7 +749,7 @@ export function classifyIrreversible({ toolName, toolInput } = {}, secretsFile =
   const name = typeof toolName === 'string' ? toolName : '';
   const texts = commandTexts(name, toolInput);
   const codes = codeTexts(name, toolInput);
-  if (secretsFile && codes.some((code) => code.includes(secretsFile) || SECRETS_NAME_IN_TEXT.test(code))) return 'secrets';
+  if (secretsFile && codes.some((code) => namesSecrets(code, secretsFile))) return 'secrets';
   if (texts === null) return name.startsWith('mcp__') ? mcpKind(name) : null;
   for (const text of texts) {
     const kind = classifyText(text, 0, { docs: [], dynamic: false, secretsFile });
