@@ -232,6 +232,10 @@ function isExplicitAskSlashInvocation(prompt) {
   return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse|copilot|opencode|blackbox|openhands)\b/i.test(prompt);
 }
 
+function isExplicitTeamSlashInvocation(prompt) {
+  return /^\s*\/(?:oh-my-claudecode:)?team(?:\s|$)/i.test(prompt);
+}
+
 function isRetiredSlashInvocation(prompt) {
   return /^\s*\/(?:omc:|oh-my-claudecode:)?(?:ultrawork|ulw|uw|울트라워크|ウルトラワーク|ccg|claude-codex-gemini|씨씨지|シーシージー|ultraqa|omc-teams)(?=\s|$|[?!.,;:])/i.test(prompt);
 }
@@ -2112,6 +2116,41 @@ function createHookOutput(additionalContext) {
   };
 }
 
+// Modes that get the requires notice (project-requirements.mjs) when they start.
+const REQUIREMENT_NOTICE_MODES = new Set(['ralph', 'autopilot', 'team']);
+
+// An explicit /team starts a run, so it is a notice mode unless team is off.
+function explicitTeamModes(prompt, directory) {
+  return isExplicitTeamSlashInvocation(prompt) && !keywordSkillDenied('team', directory) ? ['team'] : [];
+}
+
+// The requires notice for the runs that start in `modes`: `context` is the text for additionalContext, `systemMessage` the bare
+// notice (both '' when nothing is missing). Each part has its own try/catch, so a failing part gives '' and the hook goes on. Never throws.
+async function startNotices(directory, sessionId, modes) {
+  let notice = '';
+  try {
+    if (modes.some(mode => REQUIREMENT_NOTICE_MODES.has(mode))) {
+      const { projectRequirementsNotice } = await import(pathToFileURL(join(__dirname, 'lib', 'project-requirements.mjs')).href);
+      notice = projectRequirementsNotice(directory, process.env, process.platform);
+    }
+  } catch { /* fail-open: no notice */ }
+  if (!notice) return { context: '', systemMessage: '' };
+  try {
+    if (typeof sessionId === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId)) {
+      const { recordNotice } = await import(pathToFileURL(join(__dirname, 'lib', 'project-requirements.mjs')).href);
+      const { writePath } = await resolveSessionStatePathsForHook(directory, 'requirements-notice', sessionId);
+      recordNotice(writePath, notice, Date.now());
+    }
+  } catch { /* fail-open: the notice is shown again next time */ }
+  return { context: `[OMC CHECK] ${notice} Tell the user this first, before other work.\n\n`, systemMessage: notice };
+}
+
+// Sets systemMessage on a hook output, when there is one to set.
+function withSystemMessage(output, systemMessage) {
+  if (systemMessage) output.systemMessage = systemMessage;
+  return output;
+}
+
 /**
  * Detect an installed AND enabled official Anthropic `ralph-loop` plugin
  * that exposes a `/ralph-loop` command, without scanning any plugin payloads.
@@ -2554,8 +2593,9 @@ async function main() {
         const resumedPrompt = await resumeWorkflowProfile(directory, invocationSessionId, workflowInvocation.workflowName);
         if (resumedPrompt === false) throw new Error('workflow_descriptor_integrity_failed');
         if (resumedPrompt) {
+          const notice = await startNotices(directory, sessionId, ['autopilot']);
           commitWorkContextNote();
-          console.log(JSON.stringify(createHookOutput(workContextNoteText + resumedPrompt)));
+          console.log(JSON.stringify(withSystemMessage(createHookOutput(workContextNoteText + notice.context + resumedPrompt), notice.systemMessage)));
           return;
         }
         const workflow = selectWorkflowProfile(directory, workflowInvocation.workflowName);
@@ -2563,8 +2603,9 @@ async function main() {
         if (!stagePrompt) {
           throw new Error('Could not persist workflow state.');
         }
+        const notice = await startNotices(directory, sessionId, ['autopilot']);
         commitWorkContextNote();
-        console.log(JSON.stringify(createHookOutput(workContextNoteText + stagePrompt)));
+        console.log(JSON.stringify(withSystemMessage(createHookOutput(workContextNoteText + notice.context + stagePrompt), notice.systemMessage)));
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Workflow activation failed.';
         console.log(JSON.stringify(createHookOutput(
@@ -2700,8 +2741,9 @@ async function main() {
 
     // No matches - pass through (with any opt-in note that is due)
     if (enabledMatches.length === 0) {
-      console.log(JSON.stringify(taskSizeNotes.length > 0
-        ? createHookOutput(taskSizeNotes.join(''))
+      const notice = await startNotices(directory, sessionId, explicitTeamModes(prompt, directory));
+      console.log(JSON.stringify(taskSizeNotes.length > 0 || notice.context
+        ? withSystemMessage(createHookOutput(notice.context + taskSizeNotes.join('')), notice.systemMessage)
         : { continue: true, suppressOutput: true }));
       commitTaskSizeNotes();
       return;
@@ -2758,7 +2800,9 @@ async function main() {
       }
     }
 
-    const additionalContextParts = [...taskSizeNotes, ...(gateNote ? [gateNote] : [])];
+    // The requires notice for the runs that start here: the activated states and an explicit /team.
+    const requirementsNotice = await startNotices(directory, sessionId, [...stateModes.map(m => m.name), ...explicitTeamModes(prompt, directory)]);
+    const additionalContextParts = [...(requirementsNotice.context ? [requirementsNotice.context] : []), ...taskSizeNotes, ...(gateNote ? [gateNote] : [])];
     for (const [keywordName, message] of [
       ['deepsearch', SEARCH_MESSAGE],
       ['analyze', ANALYZE_MESSAGE],
@@ -2775,7 +2819,7 @@ async function main() {
     }
 
     if (resolved.length === 0 && additionalContextParts.length > 0) {
-      console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      console.log(JSON.stringify(withSystemMessage(createHookOutput(additionalContextParts.join('')), requirementsNotice.systemMessage)));
       commitTaskSizeNotes();
       return;
     }
@@ -2803,7 +2847,7 @@ async function main() {
     }
 
     if (additionalContextParts.length > 0) {
-      console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      console.log(JSON.stringify(withSystemMessage(createHookOutput(additionalContextParts.join('')), requirementsNotice.systemMessage)));
       commitTaskSizeNotes();
       return;
     }
