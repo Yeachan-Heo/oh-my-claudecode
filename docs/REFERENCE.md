@@ -1106,7 +1106,8 @@ Supported entrypoints: direct start (`omc team [N:agent] "<task>"`), `status`, `
 
 Startup reserves the team name for an immutable instance. Shutdown and job cleanup
 require matching instance and worker-launch evidence; `--force` skips graceful
-waits but does not bypass ownership checks. Missing or corrupt evidence preserves
+waits and the ownership checks of a worker with no recorded pane or with an
+unconfirmed pane, and does not bypass the other checks. Missing or corrupt evidence preserves
 resources, and an old job cannot clean up a newer same-name team. Keep external
 cleanup receipts when retrying a partial state removal. See
 [Team Instance Ownership](MIGRATION.md#v590-team-instance-ownership).
@@ -1115,6 +1116,23 @@ validates Claude-session ownership from config `leader_session_id` before
 delegating instance-bound shutdown.
 Tmux effects require the original socket and precise server process identity;
 reused pane IDs after a server restart do not grant ownership.
+
+`omc team takeover <team-name> [--confirm <id>] [--json]` makes the calling session the team's leader after its leader session is lost, for example after `/clear` or a crash. The caller's id comes from the host (`resolveHostBashSessionId()`), and its tmux pane is `TMUX_PANE`, unless the session runs in a borrowed pane (`CLAUDE_JOB_DIR` set), where the pane is none. The takeover runs under the team's lifecycle lock and is refused while a team change is in progress (`team_mutation_busy`), for a cmux or herdr team (`unsupported_multiplexer`), for a session that is not in a tmux pane when the team is awake on a live server (`no_tmux_pane`), and for a team on another tmux server than the caller's (`tmux_server_mismatch`, with the `tmux -S <socket> attach -t <session>` command to run). A refused takeover changes nothing in the config.
+
+When the team is awake on the caller's server, its worker panes are moved into the caller's window: the first beside the caller's pane, each next one below the previous one, the layout tiled after each. A pane already in that window is skipped, so an interrupted takeover can be repeated. If a move fails, the moved panes go back beside the team's old leader pane; if that pane is gone, the result is `panes_moved_partially` and the command is repeated. When the team is asleep, its server is dead, or it started on an earlier boot, no pane moves: the leader session, the leader process and `former_leaders` change. A sleeping team also records the caller's own pane and window (`leader_pane_id`, `tmux_session`, `tmux_window_owned: false`) when the caller runs in a pane on the team's server. The result's `next_step` names what follows; the text output prints it as `Next:`, and the JSON result carries it as `next_step`, its text as `next`, and the notes of a `shutdown` step as `next_notes` (empty for the other steps):
+
+- `wake` (`omc team wake <team-name>`): the caller runs on the team's server, the team records no tmux server identity, or the leader pane still belongs to the team on its server.
+- `shutdown` (`omc team shutdown <team-name>`): the team's server is dead, the team started on an earlier boot, or a helper's earlier cleanup is still pending (`cleanup_pending`), which `omc team wake` refuses with `needs_relocation`. A shutdown refuses with `shutdown_gate_blocked` while tasks are pending, blocked, in progress or failed. Before `--force`, save the task list: `omc team api list-tasks --input '{"team_name":"<team-name>"}' --json`. `--force` skips that gate, the graceful waits, and the ownership checks of a worker with no recorded pane or with a pane whose ownership cannot be confirmed; those workers are not checked, and the other cleanup verification still applies. It is for use after the user agrees. After a successful shutdown the team's state is removed, tasks and messages included, unless the result is `preserved` (for example a kept worktree), which keeps it. With `OMC_TEAM_HISTORY=1` the closed team also gets a record of its tasks (ids, titles, statuses, owners, branches and commits); messages are not in it.
+- `check_tmux_server`: the team records a tmux server identity and the state of that server cannot be read. `omc team wake` would refuse with `tmux_state_unknown`; check the team's tmux server first, then run `omc team wake <team-name>`.
+- `takeover_from_team_server`: otherwise, meaning the caller is not on the team's server and the leader pane is gone from it. Run `omc team takeover <team-name>` from a session on the team's tmux server.
+
+A takeover refuses a caller whose pane is a worker's pane on the team's own server (`caller_pane_is_worker`). A pane id names a pane only on its own server, so the same id on another server is not refused.
+
+A takeover never closes a window. When the caller takes over from a pane on the team's server, the window or detached session that the team made for the old leader is named when it is still open after the panes moved: the result carries `former_window_kept` with its name, and the text output prints `Former leader window kept: <window>. Close it by hand if nothing else runs in it.` A window that no longer exists is not named. A user-owned window or a split-pane team's window is never named.
+
+A takeover of a team whose previous leader may still be alive (or whose leader process is unknown) needs `--confirm <first 8 characters of that session id>`, or `--confirm unknown` when no session id was recorded; without it the command exits 3 and names the leader. A team that records neither a leader session nor a leader process (`previous_leader.state` `none`) needs no confirmation. Exit codes: 0 taken over, 2 refused, 3 confirmation required, 4 some panes did not go back. The result lists the previous leader's state and up to 20 undelivered `leader-fixed` messages; they are not marked read.
+
+A session that a takeover replaced is cut off from writes to the team: `create-task`, `update-task`, `write-worker-inbox`, `recover-worker`, `cleanup`, `orphan-cleanup`, `write-shutdown-request`, `write-task-approval`, `mailbox-mark-delivered` and `mailbox-mark-notified` with `worker: leader-fixed`, and `send-message` or `broadcast` with `from_worker: leader-fixed` return `leader_moved`. The two mailbox marks for any other worker are not refused. `omc team sleep`, `wake` and `shutdown` refuse it too. With `--json`, sleep and wake print the refusal as a JSON error object, `{"schema_version":"1.0","ok":false,"error":{"code":"leader_moved","message":...}}`, and exit 2; shutdown prints it as text. `omc team wake --report` is not refused: it only reads the last report. The current leader and other sessions are not refused. Reads stay open. A call without a session id works as before; that is the limit of this protection. A `/clear` gives the replaced session a new id: the SessionStart after that `/clear` adds the new id to `former_leaders` of the teams that already name the replaced session, so the new id is refused from then on. That hand-over is limited to 2 s; if it does not finish, its marker stays for the next SessionStart of this host, and the new id is not refused until it does.
 
 #### `omc team retry`
 
@@ -3402,9 +3420,10 @@ omc queue                            # Show the check slots in use and the runs 
 omc queue run -- npx vitest run      # Wait for a check slot, then run the command (exit status passed through)
 OMC_RTK_CHECK=1 omc rtk-check git status   # Dry-run RTK's rewrite of a command (needs OMC_RTK_CHECK=1)
 omc team status <team-name>          # Inspect a running team job
-omc team wait <team-name> [--timeout <minutes>] [--silence <minutes>] [--json]   # Block until the team needs you; run in the background, then end your turn
 omc team sleep <team-name> [--json]   # Stop every worker; tasks, reports and worktrees are kept and the conversations stay resumable (exit 0 asleep, 2 refused, 4 partly asleep)
 omc team wake <team-name> [--wait <seconds>] [--report] [--json]   # Return the stopped workers to their conversations, one at a time; waits up to 100 s for the report (exit 0 all back, 2 refused, 4 some not back or still waking); `--report` only reads the last saved wake report and starts no wake
+omc team takeover <team-name> [--confirm <id>] [--json]   # Make this session the leader after the leader session is lost; worker panes move into this window, or only the leader is recorded when the team sleeps (exit 0 taken over, 2 refused, 3 confirm the live leader, 4 some panes did not go back)
+omc team wait <team-name> [--timeout <minutes>] [--silence <minutes>] [--json]   # Block until the team needs you; run in the background, then end your turn
 omc team read <team-name> <worker> [--cursor <value>] [--limit <1-200>] [--json]   # What a worker did, from its conversation or its panel; the last line gives the cursor for the next read
 omc team list [--all] [--json]      # Open teams on this computer, then the closed teams of this project (10 newest; --all for all); `omc team ls` is the same command
 omc team show <team-name|instance-id> [--json]   # Status hint of an open team, or the record of a closed team

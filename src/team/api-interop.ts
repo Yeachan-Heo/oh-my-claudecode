@@ -78,6 +78,8 @@ import { readWorkerConversation, type WorkerConversation } from './worker-conver
 import { isSafeRecoveryRequestId } from './recovery-request-store.js';
 import { inspectTeamWorktreeCleanupSafety, workerWorktreeChanged } from './git-worktree.js';
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
+import { resolveHostBashSessionId } from '../lib/session-id.js';
+import { isFormerLeaderSession, leaderMovedMessage } from './team-takeover.js';
 import { isValidTeamInstanceId, TEAM_MESSAGE_KINDS } from './types.js';
 import type {
   RecoverDeadWorkerV2Result,
@@ -818,6 +820,17 @@ function requiredString(args: Record<string, unknown>, field: string): string | 
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
 }
 
+/**
+ * Writes made as the leader: a session that a takeover replaced may not make them any more. Workers never write these, and the
+ * current leader is never a former one, so neither is refused.
+ */
+function writesAsLeader(operation: TeamApiOperation, args: Record<string, unknown>): boolean {
+  if (operation === 'create-task' || operation === 'update-task' || operation === 'write-worker-inbox' || operation === 'recover-worker'
+    || operation === 'cleanup' || operation === 'orphan-cleanup' || operation === 'write-shutdown-request' || operation === 'write-task-approval') return true;
+  if (operation === 'mailbox-mark-delivered' || operation === 'mailbox-mark-notified') return String(args.worker || '').trim() === 'leader-fixed';
+  return (operation === 'send-message' || operation === 'broadcast') && String(args.from_worker || '').trim() === 'leader-fixed';
+}
+
 export async function executeTeamApiOperation(
   operation: TeamApiOperation,
   args: Record<string, unknown>,
@@ -827,6 +840,10 @@ export async function executeTeamApiOperation(
     validateCommonFields(args);
     const teamNameForCwd = String(args.team_name || '').trim();
     const cwd = teamNameForCwd ? resolveTeamWorkingDirectory(teamNameForCwd, fallbackCwd) : fallbackCwd;
+    if (teamNameForCwd && writesAsLeader(operation, args)
+      && await isFormerLeaderSession(teamNameForCwd, cwd, resolveHostBashSessionId())) {
+      return { ok: false, operation, error: { code: 'leader_moved', message: leaderMovedMessage(teamNameForCwd) } };
+    }
 
     switch (operation) {
       case 'recover-worker': {

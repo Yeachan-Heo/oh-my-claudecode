@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hostBootNow } from '../host-boot.js';
+import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 import {
   currentLeaderProcess,
   describeTeamLeader,
@@ -16,6 +17,9 @@ type HostBoot = NonNullable<TeamConfig['host_boot']>;
 /** When set, replaces hostProcess for the test; otherwise the real chain walk runs. */
 const hostMock = vi.hoisted(() => ({ override: null as null | ((startPid: number) => unknown) }));
 
+/** When set, replaces the strict start identity read of any pid for the test; otherwise the real probe runs. */
+const identityMock = vi.hoisted(() => ({ override: null as null | ((pid?: number) => string | null) }));
+
 vi.mock('../../../scripts/lib/session-recover.mjs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../scripts/lib/session-recover.mjs')>();
   return {
@@ -24,9 +28,26 @@ vi.mock('../../../scripts/lib/session-recover.mjs', async (importOriginal) => {
   };
 });
 
+vi.mock('../team-owner-epoch.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../team-owner-epoch.js')>();
+  return {
+    ...actual,
+    currentStrictProcessStartIdentity: (pid?: number) =>
+      identityMock.override ? identityMock.override(pid) : actual.currentStrictProcessStartIdentity(pid),
+  };
+});
+
 const NOW_BOOT: HostBoot = { machine_id: 'machine-1', hostname: 'host-1', boot_id: 'boot-a', boot_time: 1_700_000_000 };
 const LEADER: TeamLeaderProcess = { pid: 4321, start_identity: 'linux:900001', boot_id: 'boot-a', pid_namespace: 'pidns-a', machine_id: 'machine-1' };
 const TEAM: Pick<TeamConfig, 'host_boot' | 'leader_process'> = { host_boot: NOW_BOOT, leader_process: LEADER };
+
+// Whether this host can read a strict start identity; the identity tests have nothing to compare where it cannot.
+const hasIdentity = currentStrictProcessStartIdentity() !== null;
+
+/** The same identity format with a different last field: another incarnation of the same pid. */
+function otherIdentity(identity: string): string {
+  return identity.replace(/:\d+$/, identity.endsWith(':1') ? ':2' : ':1');
+}
 
 /** Readers that agree with TEAM: same boot, same pid namespace, the leader alive with its recorded start identity. */
 function readers(overrides: Partial<TeamLeaderReaders> = {}): TeamLeaderReaders {
@@ -81,11 +102,6 @@ describe('describeTeamLeader, rules applied in order with substituted readers', 
     expect(startIdentity).toHaveBeenCalledTimes(1);
   });
 
-  it('rule 1: a leader record of an earlier boot stays dead even when its pid still has the recorded start identity', () => {
-    const config = { host_boot: { ...NOW_BOOT, boot_id: 'boot-old' }, leader_process: { ...LEADER, boot_id: 'boot-old' } };
-    expect(describeTeamLeader(config, readers())).toEqual({ state: 'dead', reason: 'previous_boot' });
-  });
-
   it('rule 1 comes before rule 2: an earlier boot without a leader record is dead too', () => {
     const config = { host_boot: { ...NOW_BOOT, boot_id: 'boot-old' } };
     expect(describeTeamLeader(config, readers())).toEqual({ state: 'dead', reason: 'previous_boot' });
@@ -102,11 +118,19 @@ describe('describeTeamLeader, rules applied in order with substituted readers', 
 
   it('rule 3 is skipped when the record has no boot id', () => {
     const config = { host_boot: NOW_BOOT, leader_process: { ...LEADER, boot_id: null } };
-    expect(describeTeamLeader(config, readers({ processEnded: () => true }))).toEqual({ state: 'dead', reason: 'process_ended' });
+    expect(describeTeamLeader(config, readers({ startIdentity: () => null, processEnded: () => true }))).toEqual({
+      state: 'dead',
+      reason: 'process_ended',
+    });
   });
 
   it('rule 4: a pid from another pid namespace is unknown, not dead', () => {
     const config = { host_boot: NOW_BOOT, leader_process: { ...LEADER, pid_namespace: 'pidns-b' } };
+    expect(describeTeamLeader(config, readers())).toEqual({ state: 'unknown', reason: 'foreign_host' });
+  });
+
+  it('host: a team whose record names another machine is unknown, whatever its leader says', () => {
+    const config = { host_boot: { ...NOW_BOOT, machine_id: 'machine-b' }, leader_process: LEADER };
     expect(describeTeamLeader(config, readers())).toEqual({ state: 'unknown', reason: 'foreign_host' });
   });
 
@@ -121,7 +145,10 @@ describe('describeTeamLeader, rules applied in order with substituted readers', 
   });
 
   it('machine id: the same machine id is judged as usual', () => {
-    expect(describeTeamLeader(TEAM, readers({ processEnded: () => true }))).toEqual({ state: 'dead', reason: 'process_ended' });
+    expect(describeTeamLeader(TEAM, readers({ startIdentity: () => null, processEnded: () => true }))).toEqual({
+      state: 'dead',
+      reason: 'process_ended',
+    });
   });
 
   it('machine id: a record without one, or with null, is not compared on it', () => {
@@ -133,12 +160,21 @@ describe('describeTeamLeader, rules applied in order with substituted readers', 
     });
   });
 
-  it('rule 5: an ended process is dead, even when the start identity read would match', () => {
-    expect(describeTeamLeader(TEAM, readers({ processEnded: () => true }))).toEqual({ state: 'dead', reason: 'process_ended' });
+  it('rule 5: an ended process is dead, even when its start identity cannot be read', () => {
+    expect(describeTeamLeader(TEAM, readers({ startIdentity: () => null, processEnded: () => true }))).toEqual({
+      state: 'dead',
+      reason: 'process_ended',
+    });
   });
 
   it('rule 6: the same start identity is alive', () => {
     expect(describeTeamLeader(TEAM, readers())).toEqual({ state: 'alive', reason: 'same_process' });
+  });
+
+  it('rule 6: the start identity of the leader is read once per call', () => {
+    const startIdentity = vi.fn(() => LEADER.start_identity);
+    expect(describeTeamLeader(TEAM, readers({ startIdentity }))).toEqual({ state: 'alive', reason: 'same_process' });
+    expect(startIdentity).toHaveBeenCalledTimes(1);
   });
 
   it('rule 7: a start identity that cannot be read is unknown', () => {
@@ -151,7 +187,7 @@ describe('describeTeamLeader, rules applied in order with substituted readers', 
 
   it('observeTeamLeader returns the state only', () => {
     expect(observeTeamLeader(TEAM, readers())).toBe('alive');
-    expect(observeTeamLeader(TEAM, readers({ processEnded: () => true }))).toBe('dead');
+    expect(observeTeamLeader(TEAM, readers({ startIdentity: () => null, processEnded: () => true }))).toBe('dead');
   });
 });
 
@@ -165,14 +201,44 @@ describe('describeTeamLeader against the live process', () => {
   it.skipIf(process.platform !== 'linux')('the same pid with another start identity is dead', () => {
     const self = leaderProcessOf(process.pid);
     expect(self).toBeDefined();
-    const reused = { ...self!, start_identity: 'linux:1' };
+    const reused = { ...self!, start_identity: otherIdentity(self!.start_identity) };
     expect(describeTeamLeader({ leader_process: reused })).toEqual({ state: 'dead', reason: 'process_ended' });
+  });
+
+  it.skipIf(!hasIdentity)('keeps a live leader of this process alive when the team record names an earlier boot', () => {
+    const now = hostBootNow();
+    const config: Pick<TeamConfig, 'host_boot' | 'leader_process'> = {
+      host_boot: { ...now, boot_id: 'earlier-boot', boot_time: now.boot_time - 86_400 },
+      leader_process: leaderProcessOf(process.pid),
+    };
+    expect(describeTeamLeader(config)).toEqual({ state: 'alive', reason: 'same_process' });
   });
 });
 
 describe('leaderProcessOf', () => {
   it('returns undefined for a pid that is not a process, without throwing', () => {
     expect(leaderProcessOf(2147483646)).toBeUndefined();
+  });
+
+  it.skipIf(!hasIdentity)('records the current process with its strict start identity', () => {
+    expect(leaderProcessOf(process.pid)).toMatchObject({ pid: process.pid, start_identity: currentStrictProcessStartIdentity() });
+  });
+
+  // The mock replaces the identity read on Linux and macOS only; Windows reads its identity through its own bounded probe.
+  describe.skipIf(process.platform === 'win32')('a start identity that is missing or malformed', () => {
+    afterEach(() => {
+      identityMock.override = null;
+    });
+
+    it('gives undefined for a null identity', () => {
+      identityMock.override = () => null;
+      expect(leaderProcessOf(process.pid)).toBeUndefined();
+    });
+
+    it('gives undefined for an identity that is not in the strict format', () => {
+      identityMock.override = () => 'not-an-identity';
+      expect(leaderProcessOf(process.pid)).toBeUndefined();
+    });
   });
 
   it.skipIf(process.platform !== 'linux')('records the machine id that host-boot records for this host', () => {
@@ -273,7 +339,9 @@ describe('nextLeaderProcess', () => {
   });
 
   it('a readable process of another pid replaces a dead record of the same session', () => {
-    expect(nextLeaderProcess(TEAM, { pid: OTHER.pid, process: OTHER }, true, readers({ processEnded: () => true }))).toBe(OTHER);
+    expect(nextLeaderProcess(TEAM, { pid: OTHER.pid, process: OTHER }, true, readers({ startIdentity: () => null, processEnded: () => true }))).toBe(
+      OTHER,
+    );
   });
 
   it('a readable process of another pid replaces an unknown record of the same session', () => {
@@ -297,7 +365,7 @@ describe('nextLeaderProcess', () => {
   });
 
   it('a resume of the same session clears a dead record when the unreadable pid is another one', () => {
-    expect(nextLeaderProcess(TEAM, { pid: 99 }, true, readers({ processEnded: () => true }))).toBeUndefined();
+    expect(nextLeaderProcess(TEAM, { pid: 99 }, true, readers({ startIdentity: () => null, processEnded: () => true }))).toBeUndefined();
   });
 
   it('a resume of the same session clears an unknown record when the unreadable pid is another one', () => {

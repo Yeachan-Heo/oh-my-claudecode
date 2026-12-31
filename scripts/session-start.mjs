@@ -2804,7 +2804,7 @@ async function main() {
             const { rebindSessionOwnedTeamsOnTransition } = await import(
               pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'session-end', 'index.js')).href
             );
-            await rebindSessionOwnedTeamsOnTransition(directory ?? rawDirectory, transitionSessionId, data.source);
+            await rebindSessionOwnedTeamsOnTransition(directory ?? rawDirectory, transitionSessionId, data.source, () => handoverAbandoned);
           })(),
           new Promise((_, reject) => {
             handoverTimer = setTimeout(() => {
