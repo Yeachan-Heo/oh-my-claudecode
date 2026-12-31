@@ -1913,7 +1913,7 @@ function pressureStage(composed, data, pressure, stateRoot, maskedValue, deliver
  * to the free share of the context window (see pressureStage). (4) The text of the
  * content rules (OMC_CONTENT_RULES) is added to the message; the rules read the original result, which the caller passes in
  * `contentRules` already matched. (5) The message, now with that text, is masked with the profile of
- * the result, and with the stored literals alone without OMC_REDACT_TOOL_OUTPUT=1. (6) The replacement of the tool result is present only when a cut changed something, or when the masking changed something and the replacement is masked: with the masking on, with a stored literal, or with OMC_COMPRESS_OUTPUT=1 for a tool the compression takes. With OMC_COMPRESS_OUTPUT unset and the masking off, a result that no filter or rule shortens stays as the host sent it. A failure of the
+ * the result, and with the stored literals alone without OMC_REDACT_TOOL_OUTPUT=1. (6) The replacement of the tool result is present only when a cut changed something, or when the masking changed something and the replacement is masked: with the masking on, with a stored literal, or with OMC_COMPRESS_OUTPUT=1 for a tool the compression takes. A stored literal alone (the masking off, no OMC_COMPRESS_OUTPUT=1) builds the replacement from the literals only, so a credential pattern alone is not published. With OMC_COMPRESS_OUTPUT unset and the masking off, a result that no filter or rule shortens stays as the host sent it. A failure of the
  * element tree cut skips it, with a notice and a log row, and the result stays masked as in (1). A failed
  * compression keeps the result as it was, and a failed masking of the result skips the compression and sets no replacement. A failure of the content rules is
  * caught by the caller before this call, which skips them without a notice. A failure of the masking of the result replaces the
@@ -1987,11 +1987,15 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
         }
       } else if (!NO_REPLACE.has(toolName)) {
         const observed = cut(masked.value);
+        // Without the masking switch and without the compression of this tool (OMC_COMPRESS_OUTPUT=1), a stored literal alone builds the
+        // replacement: a change of the credential patterns is then not published. The compression below still runs on the full masked text.
+        const literalOnly = patterns && maskRequired && !redactOn && !compressing;
+        const literal = literalOnly ? redactToolResponse(toolName, rawResponse, { budgetMs, literals, patterns: false }) : masked;
         // The masked value replaces the result when masking changed it and the replacement is masked (the masking on, a stored
         // secret literal, or the compression of this tool with OMC_COMPRESS_OUTPUT=1), or when the element tree cut changed it.
         const maskReplaces = maskRequired || compressing;
-        const replaces = observed.changed || (masked.changed && maskReplaces);
-        if (replaces) composed.updatedToolOutput = observed.value;
+        const replaces = observed.changed || (literal.changed && maskReplaces);
+        if (replaces) composed.updatedToolOutput = observed.changed ? observed.value : literal.value;
         // A withheld part is logged with the masking on, and also when it is in the replacement with the compression alone.
         if (masked.unscanned > 0 && (redactOn || replaces)) composed.rows.push({ tool_name: toolName, size: masked.unscanned, reason: 'budget' });
       }

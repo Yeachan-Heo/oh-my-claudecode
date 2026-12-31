@@ -810,6 +810,13 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     expect(inboxFiles(cwd)).toEqual([]);
   });
 
+  it('reads the key only from an OMC_ variable name: any other name gives no configuration, so nothing is sent', () => {
+    const base = ingestEnv('https://ingest.example.com');
+    expect(loadRemoteIngestConfig(base)).not.toBeNull();
+    expect(loadRemoteIngestConfig({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'TEST_REMOTE_KEY', TEST_REMOTE_KEY: 'test-remote-key' })).toBeNull();
+    expect(loadRemoteIngestConfig({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'GITHUB_TOKEN', GITHUB_TOKEN: 'test-remote-key' })).toBeNull();
+  });
+
   it('a flush with disableExternalLLM sends nothing to a remote address and leaves the spool as it was', async () => {
     const cwd = tempDir('remote-disabled-flush-');
     disableExternalLLMFor(cwd);

@@ -13,7 +13,7 @@ import { clearWorktreeCache, getWorktreeProjectMemoryPath } from '../../lib/work
 
 const DEPLOY_SCHEDULE = 'Deploy runs every week on thursday at noon in production.';
 const DEPLOY_PLAN = 'Deploy runs every week on friday at noon in production.';
-const GUARD_ENV = ['OMC_MEMORY_GUARD', 'OMC_MEMORY_CONFLICT_POLICY', 'OMC_WIKI_HISTORY'] as const;
+const GUARD_ENV = ['OMC_MEMORY_GUARD', 'OMC_MEMORY_CONFLICT_POLICY', 'OMC_WIKI_HISTORY', 'OMC_REDACT_TOOL_OUTPUT'] as const;
 
 /** Writes come a few milliseconds apart, so item ids (timestamps) differ. */
 const tick = () => new Promise(done => setTimeout(done, 5));
@@ -119,6 +119,18 @@ describe('memory_conflicts', () => {
     expect((await list()).content[0].text).toBe('No open memory conflicts.');
   });
 
+  it('revise masks a secret in the replacement page and its title when OMC_REDACT_TOOL_OUTPUT is on', async () => {
+    process.env.OMC_REDACT_TOOL_OUTPUT = '1';
+    const result = await resolve('wiki:deploy-plan', 'revise', {
+      title: 'Deploy plan v2',
+      content: 'Deploy runs every week on monday at noon in production.\nDB_PASSWORD=hunter2!',
+    });
+
+    expect(result.isError).toBeUndefined();
+    expect(page('deploy-plan-v2.md')?.content).toContain('DB_PASSWORD=***');
+    expect(page('deploy-plan-v2.md')?.content).not.toContain('hunter2');
+  });
+
   it('refuses a resolution for a pair that is not in conflict', async () => {
     // Both pages exist, so the refusal is the no-conflict one; a missing page gets the "gone or not active" refusal instead.
     await wikiAddTool.handler({ title: 'Office kitchen', content: 'The office kitchen stocks green tea.', workingDirectory: root });
@@ -180,6 +192,24 @@ describe('memory_conflicts', () => {
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('BLACKLISTED:');
     expect(savedNotes()[0].content).toBe(DEPLOY_SCHEDULE);
+  });
+
+  it('revise of a note stores the replacement masked when OMC_REDACT_TOOL_OUTPUT is on', async () => {
+    process.env.OMC_REDACT_TOOL_OUTPUT = '1';
+    writeProjectMemory({ customNotes: flaggedNotes() });
+
+    const result = await memoryConflictsTool.handler({
+      action: 'resolve',
+      id: 'note:1',
+      other: 'note:2',
+      resolution: 'revise',
+      content: `${DEPLOY_SCHEDULE}\nDB_PASSWORD=hunter2!`,
+      workingDirectory: root,
+    });
+
+    expect(result.isError).toBeUndefined();
+    expect(savedNotes()[0].content).toContain('DB_PASSWORD=***');
+    expect(savedNotes()[0].content).not.toContain('hunter2');
   });
 
   it('reports an error, and changes nothing, when project memory fails validation', async () => {

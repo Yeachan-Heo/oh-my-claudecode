@@ -2622,6 +2622,7 @@ const STANDALONE_SKILL_SCRIPT_LIB_FILES = [
   'jev-key-check.mjs',
   'jev-mask.mjs',
   'jev-private-paths.mjs',
+  'off-record-gate.mjs',
   'patch-targets.mjs',
   'pr-protected-paths.mjs',
   'project-registers.mjs',

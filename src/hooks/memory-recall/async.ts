@@ -20,12 +20,13 @@ import { strictProcessStartIdentityForPlatform } from '../../team/team-owner-epo
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { loadApprovedCandidates, overlapScore, wordsOf, type Candidate } from './candidates.js';
 import { recalledBlock, cpSlice, type MemoryItem } from './format.js';
-import { isPastQuestion, recallGate, recallMode, sanitizeQuery } from './gate.js';
+import { isPastQuestion, maskMemoryText, recallGate, recallMode, sanitizeQuery } from './gate.js';
 import { appendRecallFailed } from './log.js';
 import { attenuatedIds, dedupedRecently, MAX_ITEMS, MIN_HIT } from './recall.js';
 import { resolveMemoryUtilityRoot } from '../project-memory/root.js';
 import { readState, writeState } from './state.js';
 import { selectWithModel, selectorModel, type ModelRunner } from './selector.js';
+import { loadSecretLiterals } from '../../../scripts/lib/secret-literals.mjs';
 
 const DEFAULT_WAIT_MS = 100;
 const MAX_WAIT_MS = 5000;
@@ -264,12 +265,20 @@ export async function runRecallWorker(input: {
   if (readHandle(path)?.runId !== input.runId) return;
   const now = input.now ?? Date.now();
   let items: RecallItem[] = [];
-  const pastOK = recallGate() === 'always' || isPastQuestion(input.prompt);
+  // As in the synchronous path (runRecall): without a readable secret store nothing is selected.
+  const secrets = loadSecretLiterals();
+  const pastOK = secrets.notice === '' && (recallGate() === 'always' || isPastQuestion(input.prompt));
   if (pastOK) {
     const query = sanitizeQuery(input.prompt);
     const state = readState(input.root, input.sessionId);
     const attenuated = attenuatedIds(resolveMemoryUtilityRoot(input.root));
+    // Masked before the selector and before the handle, as runRecall masks the candidates it injects. sha256 stays the candidate's.
     const pool = (await loadApprovedCandidates(input.root, now))
+      .map(candidate => ({
+        ...candidate,
+        title: maskMemoryText(candidate.title, secrets.literals),
+        text: maskMemoryText(candidate.text, secrets.literals),
+      }))
       .filter(candidate => !attenuated.has(candidate.id) && !dedupedRecently(state, candidate.id));
     let chosen: Candidate[];
     if (selectorModel()) {

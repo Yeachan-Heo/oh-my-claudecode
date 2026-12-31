@@ -2362,19 +2362,19 @@ function hasEncodedCommandParameter(command) {
 }
 // The components a write must not name, however the path is built: the repository state and the session configuration.
 const PROTECTED_COMPONENTS = new Set(['.git', '.claude', '.claude.json']);
+// A text that cannot be a path: after path.posix.normalize (`..` is removed lexically, as PowerShell reads it) a component longer than 255 bytes
+// (NAME_MAX), or the whole text longer than 4095 bytes (PATH_MAX). The lookup of such a path fails with ENAMETOOLONG, so no path rule judges it.
+function longComponent(s) {
+  const p = nodePath.posix.normalize(s);
+  return Buffer.byteLength(p) > 4095 || p.split('/').some((c) => Buffer.byteLength(c) > 255);
+}
 function powershellWriteReason(command, config) {
   const bare = command.replace(/`/g, ''); // the escape character of PowerShell: `Set-Con`tent` is Set-Content
   if (hasEncodedCommandParameter(bare)) return 'PowerShell -EncodedCommand (write the command out in full so that the guard can read it)';
   if (!POWERSHELL_WRITE.test(bare.replace(/[\d*]*>>?\s*\$null\b/gi, ' ').replace(/[\d*]*>&\d+/g, ' '))) return null; // a stream sent to $null, or merged into another stream, writes nothing
   const text = bare.replace(/\$\{HOME\}|\$env:(?:USERPROFILE|HOME)\b/gi, '$HOME').replace(/\\/g, '/').replace(/["']\s*\+\s*["']/g, ''); // `'.g'+'it'` is glued before the split
   // Every word between separators is a candidate, and so is each quoted text whole, spaces included: `pwsh -c "Set-Content .git/x"` names its path inside the quotes.
-  // A candidate is measured after path.posix.normalize, as PowerShell reads it (`..` is removed lexically), so a long component that a `..` cancels is no obstacle.
-  // A candidate with a component longer than 255 bytes (NAME_MAX), or longer than 4095 bytes (PATH_MAX), after normalization is no path: the lookup fails with ENAMETOOLONG.
-  // Such a candidate is dropped here, for words and quoted texts alike; the other words of the same text are still checked.
-  const longComponent = (s) => {
-    const p = require('node:path').posix.normalize(s);
-    return Buffer.byteLength(p) > 4095 || p.split('/').some((c) => Buffer.byteLength(c) > 255);
-  };
+  // Such a candidate (see longComponent) is dropped here, for words and quoted texts alike; the other words of the same text are still checked.
   const quoted = (text.match(/"[^"]*"|'[^']*'/g) ?? []).map((q) => q.slice(1, -1));
   // A protected component (.git, .claude, .claude.json) in the text without quote characters: a path built from variables, Join-Path, concatenation or %USERPROFILE% names it too.
   // The task directory is cut off first (a worktree under .claude is no protected path); a component is compared in lower case, without its final dots.
@@ -2852,7 +2852,8 @@ function mcpArgumentReason(value, config, key = '', depth = 0) {
       if (w) return w;
     }
     if (config.fileCredentials.some((re) => re.test(value))) return 'reading credential files (an argument of an MCP tool)';
-    if (config.scope === 'worker' && (writesSupervision(value) || writesGit(value) || inExtraPaths(value, config))) {
+    // A text that cannot be a path (longComponent) is no path to judge: the lookup of it fails with ENAMETOOLONG, which the path rules read as a denial.
+    if (config.scope === 'worker' && !longComponent(value) && (writesSupervision(value) || writesGit(value) || inExtraPaths(value, config))) {
       return 'a protected path (the supervision configuration or a .git component) named by an argument of an MCP tool';
     }
     return null;

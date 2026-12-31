@@ -480,3 +480,17 @@ describe.skipIf(process.platform === 'win32')('account session guard with a key 
     expect(ordinary.filter((c) => denied(bash(c)))).toEqual([]);
   });
 });
+
+describe('worker session: a long text argument of an MCP tool is not read as a path', () => {
+  const mcp = (tool_input) => guard.guardResponse({ tool_name: 'mcp__files__search', tool_input }, {});
+
+  it('lets a long text argument through, since it cannot be a path', () => {
+    expect(mcp({ query: 'find the handler '.repeat(400) })).toBeNull();
+    expect(mcp({ code: 'const x = 1;\n'.repeat(400) })).toBeNull();
+  });
+
+  it('still refuses a protected path, and a credential file named inside a long text', () => {
+    expect(denied(mcp({ path: '/repo/.git/hooks/pre-commit' }))).toBe(true);
+    expect(denied(mcp({ query: `${'x '.repeat(200)} /home/u/.claude/.credentials.json` }))).toBe(true);
+  });
+});

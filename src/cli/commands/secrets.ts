@@ -18,7 +18,17 @@ import { HOOK_BUDGET_MS, loadSecretsHelper } from '../../notifications/secrets-h
 import { readAudit } from '../../../scripts/lib/secret-audit.mjs';
 import { secretsDir } from '../../../scripts/lib/secret-store.mjs';
 
-const SECRET_KEYS: ReadonlySet<string> = new Set(['botToken', 'webhookUrl', 'appToken', 'appSecret', 'signingSecret']);
+// accessToken, refreshToken and clientSecret are the X adapter's credentials (notifications.reply.x).
+const SECRET_KEYS: ReadonlySet<string> = new Set([
+  'botToken',
+  'webhookUrl',
+  'appToken',
+  'appSecret',
+  'signingSecret',
+  'accessToken',
+  'refreshToken',
+  'clientSecret',
+]);
 // The webhook headers that carry a credential. Other headers (Content-Type, User-Agent) are not secrets.
 const CREDENTIAL_HEADER = /authorization|token|key|secret|signature/i;
 

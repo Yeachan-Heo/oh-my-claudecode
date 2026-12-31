@@ -50,7 +50,9 @@ const REFUSALS_BEFORE_PAUSE = 3;
 const PAUSE_FIRST_S = 60;
 const PAUSE_MAX_S = 900;
 const RETRY_AFTER_DEFAULT_S = 60;
-const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+// The key variable must carry the OMC_ prefix, as the credential of the external memory provider does: project settings can set
+// any variable, and a name outside the prefix would send another tool's token to the remote address.
+const KEY_ENV_NAME = /^OMC_[A-Z0-9_]+$/;
 
 export interface RemoteIngestConfig {
   /** Origin of the service (scheme, host, port). */
@@ -64,7 +66,7 @@ export function loadRemoteIngestConfig(env: NodeJS.ProcessEnv = process.env): Re
   if (String(env.OMC_MEMORY_REMOTE_INGEST ?? '').trim() !== '1') return null;
   const raw = String(env.OMC_MEMORY_REMOTE_URL ?? '').trim();
   const keyEnv = String(env.OMC_MEMORY_REMOTE_KEY_ENV ?? '').trim();
-  if (!ENV_NAME.test(keyEnv) || !endpointAllowed(raw)) return null;
+  if (!KEY_ENV_NAME.test(keyEnv) || !endpointAllowed(raw)) return null;
   const url = new URL(raw);
   if ((url.pathname !== '/' && url.pathname !== '') || url.search !== '' || url.hash !== '') return null;
   if (url.username !== '' || url.password !== '') return null;

@@ -2,7 +2,8 @@
  * Observation queue and observation store of one project: `<omcRoot>/state/observations/events.db` on better-sqlite3 (an
  * optional dependency, loaded on first use like the FTS index). Capture writes the raw tool events into `events`; the observer
  * turns batches of them into `observations` and `summaries`, and the FTS index (fts-store.mjs) is built from these tables.
- * Text that is stored is cleaned first: private blocks are removed and credentials are masked (sanitizeText).
+ * Text that is stored is cleaned first: private blocks are removed and credentials are masked (sanitizeText). The masking keeps commit
+ * SHAs and long names readable, so it uses the credential patterns only.
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
@@ -19,8 +20,8 @@ let maskText = null;
 function redact(text) {
   if (maskText === null) {
     const redactor = providerLib('redact.cjs');
-    if (typeof redactor?.mask !== 'function') throw new Error('redaction library unavailable: scripts/provider/lib/redact.cjs has no mask');
-    maskText = redactor.mask;
+    if (typeof redactor?.maskSpecific !== 'function') throw new Error('redaction library unavailable: scripts/provider/lib/redact.cjs has no maskSpecific');
+    maskText = redactor.maskSpecific;
   }
   return maskText(text);
 }
