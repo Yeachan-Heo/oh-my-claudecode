@@ -1828,24 +1828,24 @@ setInterval(() => {}, 1000);
     await waitFor(() => !isAlive(pid));
   }, 60_000);
 
-  // A cold CI runner has taken over 20 s to open the DevTools endpoint of the first real Chrome it launches. The start
-  // keeps waiting for a live Chrome instead of closing the MCP session at 20 s.
-  it.runIf(NODE_22_OR_NEWER)('waits past 20 s for a Chrome that binds its DevTools port late', async () => {
+  // Both waits run at once: the first session waits for Chrome, and the second one for the lock that the first one holds.
+  it.runIf(NODE_22_OR_NEWER)('two sessions wait for a Chrome that takes 31 s to open its DevTools port', async () => {
     const sb = makeSandbox({ chrome: true });
-    const env = sandboxEnv(sb, { FAKE_CHROME_BIND_DELAY_MS: '21000' });
+    const slow = sandboxEnv(sb, { FAKE_CHROME_BIND_DELAY_MS: '31000' });
     const savedHome = process.env.HOME;
     process.env.HOME = sb.home;
+    const names = ['slow-a', 'slow-b'];
     try {
-      const started = await acquireBrowser({ profile: managedProfile('slow-start'), ownerPid: process.pid, env });
-      try {
-        expect(started.wsEndpoint).toMatch(/\/devtools\/browser\/fake$/);
-      } finally {
-        await releaseBrowser({ profile: managedProfile('slow-start'), ownerPid: process.pid });
-      }
+      const first = acquireBrowser({ profile: managedProfile(names[0]!), ownerPid: process.pid, env: slow });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 300));
+      const second = acquireBrowser({ profile: managedProfile(names[1]!), ownerPid: process.pid, env: sandboxEnv(sb) });
+      const results = await Promise.allSettled([first, second]);
+      expect(results.map((result) => (result.status === 'rejected' ? String(result.reason) : 'started'))).toEqual(['started', 'started']);
     } finally {
+      for (const name of names) await releaseBrowser({ profile: managedProfile(name), ownerPid: process.pid });
       process.env.HOME = savedHome;
     }
-  }, 90_000);
+  }, 120_000);
 
   it('starts the browser that the profile executablePath names, not the one on CHROME_PATH', async () => {
     const sb = makeSandbox({ chrome: false });
