@@ -408,6 +408,21 @@ describe('model-contract', () => {
       expect(args).not.toContain('--full-auto');
       expect(args).toContain('--dangerously-bypass-approvals-and-sandbox');
     });
+    it('codex passes the update-check opt-out after the permission flag and before --model', () => {
+      expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp', model: 'gpt-5.5' })).toEqual([
+        '--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false', '--model', 'gpt-5.5',
+      ]);
+    });
+    it('codex passes the update-check opt-out without a model', () => {
+      expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp' })).toEqual([
+        '--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false',
+      ]);
+    });
+    it('codex keeps extraFlags last, after the update-check opt-out and --model', () => {
+      expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp', model: 'gpt-5.5', extraFlags: ['--foo'] })).toEqual([
+        '--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false', '--model', 'gpt-5.5', '--foo',
+      ]);
+    });
     it('gemini includes --approval-mode yolo', () => {
       const args = buildLaunchArgs('gemini', { teamName: 't', workerName: 'w', cwd: '/tmp' });
       expect(args).toContain('--approval-mode');
@@ -585,7 +600,7 @@ describe('model-contract', () => {
     const base = { teamName: 't', workerName: 'w', cwd: '/tmp' };
 
     it('codex keeps the bypass when no restriction is requested', () => {
-      expect(buildLaunchArgs('codex', base)).toEqual(['--dangerously-bypass-approvals-and-sandbox']);
+      expect(buildLaunchArgs('codex', base)).toEqual(['--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false']);
     });
 
     it('codex runs under the sandbox OMC_SANDBOX_MODE names and grants the team state root outside the cwd', () => {
@@ -593,11 +608,11 @@ describe('model-contract', () => {
       const stateRoot = teamStateRoot('/tmp', 't');
       expect(stateRoot.startsWith('/tmp/')).toBe(false);
       expect(buildLaunchArgs('codex', { ...base, sandboxMode: 'workspace-write' }))
-        .toEqual(['--sandbox', 'workspace-write', '--ask-for-approval', 'never', '--add-dir', stateRoot]);
+        .toEqual(['--sandbox', 'workspace-write', '--ask-for-approval', 'never', '-c', 'check_for_update_on_startup=false', '--add-dir', stateRoot]);
     });
 
     it('a read-only role leaves the codex launch arguments unchanged', () => {
-      expect(buildLaunchArgs('codex', { ...base, role: 'code-reviewer' })).toEqual(['--dangerously-bypass-approvals-and-sandbox']);
+      expect(buildLaunchArgs('codex', { ...base, role: 'code-reviewer' })).toEqual(['--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false']);
     });
 
     it('refuses OMC_SANDBOX_MODE=read-only because a team worker must write its verdict', () => {
@@ -629,7 +644,7 @@ describe('model-contract', () => {
     });
 
     it('treats a blank OMC_SANDBOX_MODE as no restriction', () => {
-      expect(buildLaunchArgs('codex', { ...base, sandboxMode: '  ' })).toEqual(['--dangerously-bypass-approvals-and-sandbox']);
+      expect(buildLaunchArgs('codex', { ...base, sandboxMode: '  ' })).toEqual(['--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false']);
     });
   });
 
@@ -853,6 +868,8 @@ describe('model-contract', () => {
       expect(argv).toEqual([
         'codex',
         '--dangerously-bypass-approvals-and-sandbox',
+        '-c',
+        'check_for_update_on_startup=false',
       ]);
       expect(argv).not.toContain('exec');
       expect(mockSpawnSync).toHaveBeenCalledWith('which', ['codex'], { timeout: 5000, encoding: 'utf8' });

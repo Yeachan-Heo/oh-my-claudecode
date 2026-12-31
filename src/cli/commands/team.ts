@@ -859,6 +859,34 @@ function workerApiKeyHint(env: NodeJS.ProcessEnv, workerTypes: string[]): string
   return 'Claude workers use their saved login: ANTHROPIC_API_KEY is set for the leader but is not passed to them. To pass it, add ANTHROPIC_API_KEY to OMC_TEAM_WORKER_ENV_PASSTHROUGH before starting the team; the value is not printed.';
 }
 
+// Each hint answers a trust or first-run question that omc team does not answer for the user.
+function startupFailureHints(failures: Array<{ reason: string }>): string[] {
+  const hints: string[] = [];
+  if (failures.some(failure => /(?:claude_bypass_permissions_consent_required|claude_onboarding_required)$/.test(failure.reason))) {
+    hints.push(
+      'Claude Code has first-run screens that omc team does not answer for you. '
+      + 'Run `claude --dangerously-skip-permissions` once in a terminal with the same CLAUDE_CONFIG_DIR, '
+      + 'finish Claude Code\'s first-run setup, choose "Yes, I accept" on the Bypass Permissions warning, '
+      + 'exit Claude Code, then run omc team again.',
+    );
+  }
+  if (failures.some(failure => /claude_directory_consent_required$/.test(failure.reason))) {
+    hints.push(
+      'Claude Code asks whether to trust the folder a worker starts in, and omc team does not answer that question for you. '
+      + 'Run `claude` once in the repository\'s main folder (a worktree uses the trust of the main checkout; `git worktree list` shows it first), '
+      + 'choose "Yes, I trust this folder", exit Claude Code, then run omc team again.',
+    );
+  }
+  if (failures.some(failure => /codex_workspace_untrusted$/.test(failure.reason))) {
+    hints.push(
+      'Codex asks whether to trust the folder a worker starts in, and omc team does not answer that question for you. '
+      + 'Run `codex` once in the project folder (with worktrees on, also in the worker worktree listed by `git worktree list`), '
+      + 'choose to trust it, exit Codex, then run omc team again.',
+    );
+  }
+  return hints;
+}
+
 async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<void> {
   const { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, handOffAutoMergeService } = await import('../../team/runtime-v2.js');
   if (!isRuntimeV2Enabled()) {
@@ -949,6 +977,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
 
   const uniqueTypes = [...new Set(parsed.agentTypes)].join(',');
   const startupFailures = runtime.startupFailures ?? [];
+  const hints = startupFailureHints(startupFailures);
   const ok = startupFailures.length === 0 && autoMergeError === undefined;
   if (!ok) process.exitCode = 1;
   const snapshot = await monitorTeamV2(runtime.teamName, cwd, runtime.instanceId);
@@ -965,6 +994,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       tasks: snapshot ? snapshot.tasks : null,
       ok,
       startupFailures,
+      ...(hints.length > 0 ? { hints } : {}),
       ...(parsed.autoMerge
         ? {
           autoMerge: autoMergeError !== undefined
@@ -990,21 +1020,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       console.error(`startup_failure worker=${failure.worker} reason=${failure.reason}${claimError}${providerError}`);
     }
     printProviderErrorHints(startupFailures.map(failure => failure.providerError));
-    if (startupFailures.some(failure => /(?:claude_bypass_permissions_consent_required|claude_onboarding_required)$/.test(failure.reason))) {
-      console.error(
-        'Claude Code has first-run screens that omc team does not answer for you. '
-        + 'Run `claude --dangerously-skip-permissions` once in a terminal with the same CLAUDE_CONFIG_DIR, '
-        + 'finish Claude Code\'s first-run setup, choose "Yes, I accept" on the Bypass Permissions warning, '
-        + 'exit Claude Code, then run omc team again.',
-      );
-    }
-    if (startupFailures.some(failure => /claude_directory_consent_required$/.test(failure.reason))) {
-      console.error(
-        'Claude Code asks whether to trust the folder a worker starts in, and omc team does not answer that question for you. '
-        + 'Run `claude` once in that folder (the worker worktree, listed by `git worktree list`), choose "Yes, I trust this folder", '
-        + 'exit Claude Code, then run omc team again.',
-      );
-    }
+    for (const hint of hints) console.error(hint);
     return;
   }
 

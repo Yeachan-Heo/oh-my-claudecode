@@ -344,6 +344,8 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
       const args = sandbox && profile?.mode !== 'profile'
         ? ['--sandbox', sandbox, '--ask-for-approval', 'never']
         : profile ? [...profile.flags] : ['--dangerously-bypass-approvals-and-sandbox'];
+      // The update screen takes the first Enter as "Update now", which installs and exits.
+      args.push('-c', 'check_for_update_on_startup=false');
       if (model) args.push('--model', model);
       if (reasoningEffort) {
         args.push('-c', `model_reasoning_effort="${reasoningEffort}"`);

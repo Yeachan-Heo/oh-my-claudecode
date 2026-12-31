@@ -1004,7 +1004,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     modelEnv: 'OMC_EXTERNAL_MODELS_DEFAULT_CODEX_MODEL',
     fallbackEnv: 'OMC_CODEX_DEFAULT_MODEL',
     model: 'gpt-4o',
-    expectedArgs: ['--dangerously-bypass-approvals-and-sandbox', '--model', 'gpt-4o'],
+    expectedArgs: ['--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false', '--model', 'gpt-4o'],
     promptMode: false,
   },
   {
@@ -1905,6 +1905,8 @@ describe('runtime v2 startup inbox dispatch', () => {
       } | undefined;
       expect(launchConfig?.launchArgs).toEqual([
         '--dangerously-bypass-approvals-and-sandbox',
+        '-c',
+        'check_for_update_on_startup=false',
         '--model',
         'o3-mini',
       ]);

@@ -308,9 +308,63 @@ describe('teamCommand role-only shorthand', () => {
     const stderr = errorSpy.mock.calls.flat().join('\n');
     expect(stderr).toContain('startup_failure worker=worker-1 reason=worker_notify_failed:claude_directory_consent_required');
     expect(stderr).toContain('git worktree list');
+    expect(stderr).toContain("Run `claude` once in the repository's main folder");
     expect(stderr).toContain('choose "Yes, I trust this folder"');
     expect(stderr).toContain('then run omc team again');
     expect(process.exitCode).toBe(1);
+  });
+
+  it('tells the user which folder to trust and how to rerun after the Codex workspace trust prompt', async () => {
+    runtimeV2Mocks.startTeamV2.mockResolvedValueOnce({
+      teamName: 'fix-the-bug',
+      sessionName: 'team-session',
+      instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      config: { worker_count: 1 },
+      startupFailures: [{ worker: 'worker-1', reason: 'worker_notify_failed:codex_workspace_untrusted' }],
+    });
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['1:codex:executor', 'reply with exactly: PONG']);
+
+    const stderr = errorSpy.mock.calls.flat().join('\n');
+    expect(stderr).toContain('startup_failure worker=worker-1 reason=worker_notify_failed:codex_workspace_untrusted');
+    expect(stderr).toContain('Run `codex` once in the project folder');
+    expect(stderr).toContain('git worktree list');
+    expect(stderr).toContain('then run omc team again');
+    expect(stderr).not.toContain('Claude Code');
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('adds hints to the --json result only when a startup failure has one', async () => {
+    runtimeV2Mocks.startTeamV2.mockResolvedValueOnce({
+      teamName: 'fix-the-bug',
+      sessionName: 'team-session',
+      instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      config: { worker_count: 1 },
+      startupFailures: [{ worker: 'worker-1', reason: 'worker_notify_failed:codex_workspace_untrusted' }],
+    });
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['1:codex:executor', 'reply with exactly: PONG', '--json']);
+
+    const withHint = JSON.parse(String(logSpy.mock.calls.at(-1)?.[0]));
+    expect(withHint.hints).toEqual([expect.stringContaining('Run `codex` once in the project folder')]);
+    expect(process.exitCode).toBe(1);
+
+    logSpy.mockClear();
+    runtimeV2Mocks.startTeamV2.mockResolvedValueOnce({
+      teamName: 'fix-the-bug',
+      sessionName: 'team-session',
+      instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      config: { worker_count: 1 },
+      startupFailures: [{ worker: 'worker-1', reason: 'worker_startup_evidence_missing' }],
+    });
+
+    await teamCommand(['1:codex:executor', 'reply with exactly: PONG', '--json']);
+
+    const withoutHint = JSON.parse(String(logSpy.mock.calls.at(-1)?.[0]));
+    expect(withoutHint).not.toHaveProperty('hints');
+    expect(withoutHint.startupFailures).toEqual([{ worker: 'worker-1', reason: 'worker_startup_evidence_missing' }]);
   });
 
   it('prints a claim error line beside a pane-busy startup failure', async () => {
