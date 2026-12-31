@@ -160,7 +160,7 @@ export async function runTwitchInbound(options: TwitchInboundOptions): Promise<v
       });
       armIdle(idle.pingMs);
       session.socket.on("error", (error) => log(`WARN: Twitch connection failed: ${String(error)}`));
-      const destroy = (): void => session.socket.destroy();
+      const destroy = (): void => { session.socket.destroy(); };
       session.socket.on("close", () => {
         clearTimeout(idleTimer);
         signal.removeEventListener("abort", destroy);
