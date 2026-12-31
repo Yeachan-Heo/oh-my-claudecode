@@ -1505,6 +1505,34 @@ export function claudeMcpConfigHasServer(name: string): boolean {
 }
 
 /**
+ * Replaces the Claude MCP entry `name` with `next`, but only while the file still holds `expected` for it, compared deeply.
+ * Other servers and settings are written back as parsed. An entry that changed since it was read, or a file without it,
+ * gives 'changed' and nothing is written. A file that is not a JSON object throws, so a write never replaces it.
+ */
+export function replaceClaudeMcpEntry(name: string, expected: unknown, next: unknown): 'written' | 'changed' {
+  const claudeConfigPath = getClaudeMcpConfigPath();
+  if (!existsSync(claudeConfigPath)) return 'changed';
+  const raw = readFileSync(claudeConfigPath, 'utf-8');
+  if (raw.trim() === '') return 'changed';
+  let config: unknown;
+  try {
+    config = JSON.parse(raw);
+  } catch {
+    // The parser message quotes part of the file, which can hold a secret, so only the path is reported.
+    throw new Error(`Claude config ${claudeConfigPath} is not valid JSON; fix or remove it. Nothing was written.`);
+  }
+  if (!isRecord(config)) {
+    throw new Error(`Claude config ${claudeConfigPath} must hold a JSON object; fix or remove it. Nothing was written.`);
+  }
+  const servers = config.mcpServers;
+  if (!isRecord(servers) || !Object.hasOwn(servers, name)) return 'changed';
+  if (!isDeepStrictEqual(servers[name], expected)) return 'changed';
+  servers[name] = next;
+  writeMcpFileSync(claudeConfigPath, JSON.stringify(config, null, 2), false);
+  return 'written';
+}
+
+/**
  * A corrupt Claude config cannot bootstrap the registry: read as {} it would bootstrap an empty one, so the bootstrap stops here.
  */
 function assertClaudeConfigBootstrappable(claudeConfigPath: string): void {

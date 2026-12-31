@@ -174,6 +174,31 @@ class FakeChild extends EventEmitter implements SharedChild {
   }
 }
 
+/** A child that answers initialize inside the write of that request, so the answer arrives before the write returns. */
+class AnsweringChild extends EventEmitter implements SharedChild {
+  readonly pid = 77;
+  readonly stdout = new PassThrough();
+  readonly stderr = new PassThrough();
+  readonly signals: string[] = [];
+  private readonly parse = eachLine((line) => this.answer(JSON.parse(line) as Msg));
+  readonly stdin = new Writable({
+    write: (chunk: Buffer, _encoding, callback) => {
+      this.parse(chunk);
+      callback();
+    },
+  });
+
+  private answer(msg: Msg): void {
+    if (msg.method !== 'initialize') return;
+    this.stdout.emit('data', Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: DEFAULT_INIT })}\n`));
+  }
+
+  kill(signal: NodeJS.Signals = 'SIGTERM'): boolean {
+    this.signals.push(signal);
+    return true;
+  }
+}
+
 /** Sessions the server consumes, in the order they were added. */
 class SessionQueue implements AsyncIterable<SharedSessionStreams> {
   private readonly items: SharedSessionStreams[] = [];
@@ -899,6 +924,76 @@ describe('SharedMcpServer', () => {
     });
     await h.ready(0);
     vi.advanceTimersByTime(10 * MINUTE);
+    await tick(3);
+    expect(calls).toEqual(['stop']);
+  });
+
+  it('an answer that arrives inside the write of initialize clears the start timer', () => {
+    const children: AnsweringChild[] = [];
+    const server = new SharedMcpServer({
+      name: 'linear',
+      sessions: new SessionQueue(),
+      spawnChild: () => {
+        const child = new AnsweringChild();
+        children.push(child);
+        return child;
+      },
+      logPath: join(dir, 'linear.log'),
+    });
+    server.run().catch(() => undefined);
+    vi.advanceTimersByTime(2 * MINUTE + 1);
+    expect(children).toHaveLength(1);
+    expect(children[0]?.signals).toEqual([]);
+    server.stop();
+  });
+
+  it('status reports no sessions and no call while idle', async () => {
+    const h = harness();
+    await h.ready(0);
+    expect(h.server.status()).toEqual({ sessions: 0, oldestCallAt: null });
+  });
+
+  it('status reports the oldest call that waits for the child, and clears once it is answered', async () => {
+    const h = harness();
+    const child = await h.ready(0);
+    const a = await attached(h);
+    const sent = Date.now();
+    a.send(slow(1));
+    await waitUntil(() => (child.held.length === 1 ? true : undefined));
+    vi.advanceTimersByTime(90 * 1000);
+    expect(h.server.status()).toEqual({ sessions: 1, oldestCallAt: sent });
+
+    const [held] = child.held;
+    if (held === undefined) throw new Error('held call expected');
+    child.reply(held.id, { content: [{ type: 'text', text: 'late' }] });
+    await a.waitFor((msg) => msg.id === 1);
+    expect(h.server.status()).toEqual({ sessions: 1, oldestCallAt: null });
+  });
+
+  it('status counts a call queued while the child starts', async () => {
+    const h = harness({
+      configure: (child) => {
+        child.silent = true;
+      },
+    });
+    const a = h.connect();
+    const sent = Date.now();
+    a.send(echo(1, 'queued'));
+    await tick(5);
+    expect(h.server.status()).toEqual({ sessions: 1, oldestCallAt: sent });
+  });
+
+  it('a status query does not extend the idle timeout', async () => {
+    const calls: string[] = [];
+    const h = harness({
+      onStop: () => {
+        calls.push('stop');
+      },
+    });
+    await h.ready(0);
+    vi.advanceTimersByTime(9 * MINUTE);
+    h.server.status();
+    vi.advanceTimersByTime(MINUTE);
     await tick(3);
     expect(calls).toEqual(['stop']);
   });
