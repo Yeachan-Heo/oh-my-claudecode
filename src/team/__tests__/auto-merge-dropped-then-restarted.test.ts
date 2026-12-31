@@ -141,21 +141,22 @@ describe('dropped leader commits that a worker still has', () => {
 
   describe.each([false, true])('after the leader added a line, the worker edited it and the leader removed it again, with a restart: %s', (restart) => {
     it.each([
-      ['keeps the edited line', false, []],
-      ['keeps the edited line, where another function has the same name', false, ['function other() {', '  const limit = 5;', '}']],
-      ['takes the line out', true, []],
-    ])('handles a worker that %s', async (_name, expected, rest) => {
+      ['keeps the edited line', false, [], 'const limit = 100;', 'const limit = 250;'],
+      ['keeps the edited line, where another function has the same name', false, ['function other() {', '  const limit = 5;', '}'], 'const limit = 100;', 'const limit = 250;'],
+      ['takes the line out', true, [], 'const limit = 100;', 'const limit = 250;'],
+      ['keeps an edited value-only line whose shared words are a minority', false, [], 'timeout: 100;', 'timeout: 250;'],
+    ] as Array<[string, boolean, string[], string, string]>)('handles a worker that %s', async (_name, expected, rest, droppedLine, editedLine) => {
       const cwd = fixture.workers[0]!.worktreePath;
       const lines = Array.from({ length: 12 }, (_, i) => `const line${i} = ${i};`);
       const body = (added: string[] = []): string => (
         `${[...lines.flatMap((line, i) => [...(i === 5 ? added : []), line]), ...rest].join('\n')}\n`
       );
-      const edited = body(['const limit = 250;']);
+      const edited = body([editedLine]);
       commit(config.repoRoot, 'x.ts', body());
       git(cwd, 'reset', '--hard', config.leaderBranch);
       const base = fixture.getBranchSha(config.leaderBranch);
       let handle = await start(base);
-      commit(config.repoRoot, 'x.ts', body(['const limit = 100;']));
+      commit(config.repoRoot, 'x.ts', body([droppedLine]));
       git(cwd, 'merge', '--ff-only', config.leaderBranch);
       if (!expected) commit(cwd, 'x.ts', edited);
       commit(config.repoRoot, 'x.ts', body());
@@ -333,6 +334,30 @@ describe('dropped leader commits that a worker still has', () => {
     expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe((expected ? mine : body()).trim());
     expect(leaderFiles().includes('newer.txt')).toBe(expected);
     expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+  });
+
+  it.each([false, true])('releases a never-merged worker that inherited a dropped commit after the leader restores it, with a restart: %s', async (restart) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    commit(config.repoRoot, 'x.ts', 'before\n');
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    let handle = await start(base);
+    const dropped = commit(config.repoRoot, 'x.ts', 'before\ndropped\n');
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'worker.txt', 'worker work\n');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+    if (restart) {
+      await handle.drainAndStop();
+      handle = await start(base);
+      await poll(handle);
+    }
+    expect(leaderFiles()).not.toContain('worker.txt');
+    git(config.repoRoot, 'reset', '--hard', dropped);
+    await poll(handle);
+
+    expect(leaderFiles()).toContain('worker.txt');
+    expect((await handle.drainAndStop()).unmerged).toEqual([]);
   });
 
   it.each([

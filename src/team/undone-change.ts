@@ -460,9 +460,9 @@ const wordsOf = (text: string): Set<string> => new Set(text.match(/[\p{L}\p{N}_$
 const withoutValues = (line: string): string => line.replace(/"[^"]*"|'[^']*'|`[^`]*`|(?<![\p{L}\p{N}_$])\d[\p{L}\p{N}_.]*/gu, '#');
 
 /**
- * Whether `mine` has an edited form of a line that `theirs` adds: more than half of its words are the same, and one of
- * them is not in the leader's file, which has only common words such as `const` in both. If the leader's file has all of
- * them, for example another `const limit`, the lines must differ only in a value. Equal lines are not edited.
+ * Whether `mine` has an edited form of a line that `theirs` adds: only a value differs, or more than half of its words are
+ * the same and one of them is not in the leader's file, which has only common words such as `const` in both. Equal lines
+ * are not edited.
  */
 function editsLineOf(mine: Place, theirs: Place, known: Set<string>): boolean {
   const added = ({ text }: Place): string[] => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!.trim());
@@ -470,7 +470,8 @@ function editsLineOf(mine: Place, theirs: Place, known: Set<string>): boolean {
   return added(theirs).filter((line) => !lines.includes(line)).some((line) => lines.some((own) => {
     const [words, ownWords] = [wordsOf(line), wordsOf(own)];
     const shared = Array.from(words).filter((word) => ownWords.has(word));
-    return shared.length * 2 > words.size && (shared.some((word) => !known.has(word)) || withoutValues(line) === withoutValues(own));
+    return withoutValues(line) === withoutValues(own)
+      || (shared.length * 2 > words.size && shared.some((word) => !known.has(word)));
   }));
 }
 

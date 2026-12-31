@@ -195,6 +195,7 @@ describe('remerge', () => {
 
   it.each([
     ['recognizes an edited dropped addition whose identifiers are already', 'const limit = 100;', 'const limit = 250;', true],
+    ['recognizes an edited dropped addition whose only shared word is its name', 'timeout: 100;', 'timeout: 250;', true],
     ['does not take a new line for an edit of a dropped addition whose shared words are already', 'const a = 5;', 'const b = 5;', false],
   ])('%s elsewhere in the leader file', (_name, addition, own, expected) => {
     const body = (addition?: string): string => {

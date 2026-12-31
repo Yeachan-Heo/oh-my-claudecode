@@ -1517,7 +1517,8 @@ export async function startMergeOrchestrator(
     // After a held worker is released by a restored (copied) change, its old base can be the
     // common ancestor rather than the tip remembered while it was held.
     // The saved hold and the recorded merged work that both share show this also after a restart.
-    if (heldWorkers.has(sanitizeName(entry.workerName)) || outsideLeader.some(({ sharedBases }) => sharedBases.length > 0)) baseCandidates.push(...mergeBases(workerSha, leaderSha));
+    if (entry.heldTipSha !== undefined || heldWorkers.has(sanitizeName(entry.workerName))
+      || outsideLeader.some(({ sharedBases }) => sharedBases.length > 0)) baseCandidates.push(...mergeBases(workerSha, leaderSha));
     for (let i = 0; i < baseCandidates.length; i += 1) {
       const baseSha = baseCandidates[i];
       if (!baseSha) continue;
