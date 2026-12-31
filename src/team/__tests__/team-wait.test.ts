@@ -69,7 +69,7 @@ function snapshotOf(workers: SnapshotWorker[], items: TeamTask[]): TeamSnapshotV
   const count = (status: TeamTask['status']): number => items.filter((item) => item.status === status).length;
   return {
     teamName: TEAM,
-    phase: 'team-exec',
+    phase: 'executing',
     workers,
     tasks: {
       total: items.length,
