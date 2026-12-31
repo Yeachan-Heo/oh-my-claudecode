@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LocalTeam } from '../../../team/local-teams.js';
+import { mkdtempSync, readFileSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import type { TeamConfig, TeamTask } from '../../../team/types.js';
+import { writeTeamHistory } from '../../../team/team-history.js';
 import type { TeamHistoryRecord } from '../../../team/team-history.js';
 
 const mocks = vi.hoisted(() => ({
@@ -219,6 +224,45 @@ describe('omc team list and show', () => {
     expect(output()).toContain('2 older teams with this name: iid-2, iid-1');
   });
 
+  it('shows the closed record of this project before an open team of another project with the same name', async () => {
+    const { teamCommand } = await import('../team.js');
+    mocks.readLocalTeams.mockResolvedValue({
+      teams: [open({ instance_id: 'iid-open', team_name: 'add-search', cwd: '/elsewhere/shop' })],
+      unreadable: [],
+    });
+    mocks.readTeamHistory.mockReturnValue([closed({ instance_id: 'iid-closed-here', team_name: 'add-search' })]);
+
+    await teamCommand(['show', 'add-search']);
+
+    expect(output()).toContain('team=add-search instance_id=iid-closed-here');
+    expect(output()).not.toContain('still open');
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('points to the other project when the only team of that name is open there', async () => {
+    const { teamCommand } = await import('../team.js');
+    mocks.readLocalTeams.mockResolvedValue({
+      teams: [open({ instance_id: 'iid-open', team_name: 'add-search', cwd: '/elsewhere/shop' })],
+      unreadable: [],
+    });
+
+    await teamCommand(['show', 'add-search']);
+
+    expect(output()).toContain('The team is still open: omc team status add-search (run it in /elsewhere/shop)');
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('rejects a second positional argument to show with Usage and exit code 1', async () => {
+    const { teamCommand } = await import('../team.js');
+    mocks.readTeamHistory.mockReturnValue([closed({ team_name: 'add-search' })]);
+
+    await teamCommand(['show', 'add-search', 'fix-login']);
+
+    expect(errorSpy).toHaveBeenCalledWith('Usage: omc team show <team-name|instance-id> [--json]');
+    expect(mocks.readTeamHistory).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+  });
+
   it('reports a team that is neither open nor closed with exit code 1', async () => {
     const { teamCommand } = await import('../team.js');
 
@@ -226,5 +270,39 @@ describe('omc team list and show', () => {
 
     expect(errorSpy).toHaveBeenCalledWith('No open or closed team named ghost in this project.');
     expect(process.exitCode).toBe(1);
+  });
+});
+
+describe('team history title masking', () => {
+  it('masks a secret in a task title before the record is written', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-title-mask-'));
+    const previousStateDir = process.env.OMC_STATE_DIR;
+    const previousHistory = process.env.OMC_TEAM_HISTORY;
+    process.env.OMC_STATE_DIR = join(root, 'state');
+    process.env.OMC_TEAM_HISTORY = '1';
+    try {
+      const path = writeTeamHistory({
+        cwd: root,
+        instanceId: '11111111-1111-4111-8111-111111111111',
+        config: { name: 'add-search', created_at: '2026-12-30T10:00:00.000Z', workers: [] } as unknown as TeamConfig,
+        tasks: [{
+          id: '1',
+          subject: 'Rotate sk-AbCdEfGh1Jk2Lm3Np4Qr5St6Uv7Wx8 in the search box',
+          status: 'completed',
+          created_at: '2026-12-30T10:00:00.000Z',
+        } as unknown as TeamTask],
+        closedBy: 'command',
+        forced: false,
+      });
+      expect(path).not.toBeNull();
+      const record = JSON.parse(readFileSync(path as string, 'utf-8'));
+      expect(record.tasks[0].title).not.toContain('AbCdEfGh1Jk2Lm3Np4Qr5St6Uv7Wx8');
+    } finally {
+      if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previousStateDir;
+      if (previousHistory === undefined) delete process.env.OMC_TEAM_HISTORY;
+      else process.env.OMC_TEAM_HISTORY = previousHistory;
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

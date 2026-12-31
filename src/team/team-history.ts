@@ -175,7 +175,7 @@ function toHistoryTask(task: TeamTask, config: TeamConfig, retired: RetiredWorke
   const raw = task.result ?? task.error;
   return {
     id: task.id,
-    title: truncate(task.subject, TITLE_MAX),
+    title: truncate(redactImportedText(task.subject).value, TITLE_MAX),
     status: task.status,
     worker: task.owner ?? null,
     branch: branchFor(task, config, retired),

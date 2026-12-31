@@ -123,6 +123,35 @@ describe('teamCommand role-only shorthand', () => {
     expect(process.exitCode).not.toBe(1);
   });
 
+  it.each([['ls'], ['ls', '--json'], ['ls', '--all']])(
+    'lists teams with `%s` as an alias of list, without starting a team',
+    async (...tokens: string[]) => {
+      const { teamCommand } = await import('../team.js');
+      process.exitCode = 0;
+
+      await teamCommand(tokens);
+
+      expect(runtimeV2Mocks.startTeamV2).not.toHaveBeenCalled();
+      expect(localTeamsMocks.readLocalTeams).toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalledWith(expect.stringContaining('Unsupported team command'));
+      expect(process.exitCode).not.toBe(1);
+    },
+  );
+
+  it.each([['-a'], ['--bogus']])(
+    'rejects `ls %s` as an unknown list option without starting a team',
+    async (option: string) => {
+      const { teamCommand } = await import('../team.js');
+      process.exitCode = 0;
+
+      await teamCommand(['ls', option]);
+
+      expect(runtimeV2Mocks.startTeamV2).not.toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('Unknown option'));
+      expect(process.exitCode).toBe(1);
+    },
+  );
+
   it.each(['resume', 'logs', 'attach'])(
     'rejects `%s` instead of starting a team',
     async (subcommand) => {

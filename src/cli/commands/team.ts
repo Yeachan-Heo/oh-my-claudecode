@@ -58,7 +58,7 @@ Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decomp
        omc team [N:agent-type[:role]] --task "<task description>"
        omc team status <team-name>
        omc team shutdown <team-name> [--force]
-       omc team list [--all] [--json]
+       omc team list|ls [--all] [--json]
        omc team show <team-name|instance-id> [--json]
        omc team api <operation> [--input <json>] [--json]
        omc team api --help
@@ -1224,28 +1224,40 @@ async function handleTeamList(args: string[], cwd: string): Promise<void> {
 }
 
 async function handleTeamShow(args: string[], cwd: string): Promise<void> {
-  const nameOrId = args.find((arg) => !arg.startsWith('--'));
+  const positional = args.filter((arg) => !arg.startsWith('--'));
+  const nameOrId = positional[0];
   const unknown = args.filter((arg) => arg.startsWith('--') && arg !== '--json');
-  if (!nameOrId || unknown.length > 0) throw new Error('Usage: omc team show <team-name|instance-id> [--json]');
+  if (!nameOrId || positional.length > 1 || unknown.length > 0) throw new Error('Usage: omc team show <team-name|instance-id> [--json]');
   const json = args.includes('--json');
   const { readLocalTeams } = await import('../../team/local-teams.js');
   const { readTeamHistory } = await import('../../team/team-history.js');
   const matchingOpen = (await readLocalTeams({ cwd })).teams
     .filter((team) => team.team_name === nameOrId || team.instance_id === nameOrId);
   const sameProject = (team: LocalTeam): boolean => safeRealpath(team.cwd) === safeRealpath(cwd);
-  const open = matchingOpen.find(sameProject) ?? matchingOpen[0];
-  if (open) {
+  const printOpen = (team: LocalTeam, here: boolean): void => {
     if (json) {
-      console.log(JSON.stringify(safeJson({ state: 'open', team_name: open.team_name, instance_id: open.instance_id, cwd: open.cwd }), null, 2));
+      console.log(JSON.stringify(safeJson({ state: 'open', team_name: team.team_name, instance_id: team.instance_id, cwd: team.cwd }), null, 2));
       return;
     }
-    const where = sameProject(open) ? '' : ` (run it in ${open.cwd})`;
-    printSafe(`The team is still open: omc team status ${open.team_name}${where}`);
+    const where = here ? '' : ` (run it in ${team.cwd})`;
+    printSafe(`The team is still open: omc team status ${team.team_name}${where}`);
+  };
+  // Order: an open team of this project, the closed record of this project, an open team of another project.
+  const openHere = matchingOpen.find(sameProject);
+  if (openHere) {
+    printOpen(openHere, true);
     return;
   }
   // readTeamHistory returns every match, newest first.
   const matches = readTeamHistory(cwd, nameOrId);
-  if (matches.length === 0) throw new Error(`No open or closed team named ${nameOrId} in this project.`);
+  if (matches.length === 0) {
+    const openElsewhere = matchingOpen[0];
+    if (openElsewhere) {
+      printOpen(openElsewhere, false);
+      return;
+    }
+    throw new Error(`No open or closed team named ${nameOrId} in this project.`);
+  }
   const [newest, ...older] = matches;
   const olderIds = older.map((record) => record.instance_id);
   if (json) {
@@ -1373,11 +1385,11 @@ export async function teamCommand(args: string[]): Promise<void> {
     return;
   }
 
-  // omc team list [--all] [--json] / omc team show <team-name|instance-id> [--json]
-  if (subcommand === 'list' || subcommand === 'show') {
+  // omc team list|ls [--all] [--json] / omc team show <team-name|instance-id> [--json]
+  if (subcommand === 'list' || subcommand === 'ls' || subcommand === 'show') {
     try {
-      if (subcommand === 'list') await handleTeamList(args.slice(1), cwd);
-      else await handleTeamShow(args.slice(1), cwd);
+      if (subcommand === 'show') await handleTeamShow(args.slice(1), cwd);
+      else await handleTeamList(args.slice(1), cwd);
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));
       process.exitCode = 1;
