@@ -1447,7 +1447,7 @@ const settings: SettingEntry[] = [
     title: 'Check a team before its workers start',
     summary: 'Refuse a team start that would fail, such as Claude workers under the root account, before any pane opens.',
     switch: { kind: 'env', env: 'OMC_TEAM_PREFLIGHT', on: '1', off: '0' },
-    whenUnset: { state: 'on' },
+    whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'blocks',
