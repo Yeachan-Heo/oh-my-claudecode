@@ -205,14 +205,17 @@ describe('sharedCheckoutRefusal: sessions in the checkout', () => {
 
   it('refuses again when a session that was not named yet appears, and passes while the named ones are present', async () => {
     const real = realpathSync(repo);
+    setAgents([row(OTHER, 'api-fix', 4242, repo)]);
+    expect(await refuse(switchTo('other'))).toBe(switchText(real, '"api-fix" (busy, pid 4242)', 'other'));
+    expect(await refuse(switchTo('other'))).toBeNull();
     setAgents([row(OTHER, 'api-fix', 4242, repo), row(THIRD, 'docs', 4300, repo, 'idle')]);
     expect(await refuse(switchTo('other'))).toBe(
       switchText(real, '"api-fix" (busy, pid 4242), "docs" (idle, pid 4300)', 'other'),
     );
+    expect(await refuse(switchTo('other'))).toBeNull();
     setAgents([row(OTHER, 'api-fix', 4242, repo)]);
     expect(await refuse(switchTo('other'))).toBeNull();
     setAgents([row(OTHER, 'api-fix', 4242, repo), row(THIRD, 'docs', 4300, repo, 'idle')]);
-    expect(await refuse(switchTo('other'))).toContain('"docs" (idle, pid 4300).');
     expect(await refuse(switchTo('other'))).toBeNull();
   });
 
