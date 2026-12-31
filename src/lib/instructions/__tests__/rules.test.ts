@@ -79,25 +79,34 @@ describe('collectRules', () => {
     expect(textsOf(tokens.map((token) => `Never print ${token} here`))).toEqual(masked);
   });
 
-  it('masks a Slack token to its end, and a key in Markdown emphasis or after a name', () => {
-    expect(textsOf(['Not xoxb-123456-123456-abc_somemore', `Not __${OPENAI_PROJECT_KEY.value}__ or _ghp_${'a'.repeat(36)}_`, `Not api_key=${'0a'.repeat(12)}.${'b'.repeat(14)}`])).toEqual([
-      'Not xoxb-****',
-      'Not __sk-proj-[REDACTED]__ or _ghp_[REDACTED]_',
-      'Not api_key=[REDACTED]',
-    ]);
-  });
-
   it('masks a key that a token is compared with, and masks nothing more in a masked rule', () => {
     const [masked] = textsOf([`Fail if access_token===${GOOGLE_API_KEY.value} or ghs_abc_defghijklmnopq`]);
     expect(masked).toBe('Fail if access_token===AIza[REDACTED] or ghs_****');
     expect(textsOf([masked])).toEqual([masked]);
   });
 
+  const hexKey = `${'0a'.repeat(12)}.${'b'.repeat(14)}`;
+  const jwtToken = ['ghs_eyJ' + 'x'.repeat(20), 'y'.repeat(30), 'z'.repeat(30)].join('.');
+
+  it.each([
+    [OPENAI_PROJECT_KEY.value, 'sk-proj-[REDACTED]'], [GOOGLE_API_KEY.value, 'AIza[REDACTED]'], [hexKey, '[REDACTED]'],
+    [`ghp_${'a'.repeat(36)}`, 'ghp_****'], [jwtToken, 'ghs_****'], [jwtToken.replace('ghs_', 'ghs_123456_'), 'ghs_****'],
+    ['xoxb-123456-123456-abc_somemore', 'xoxb-****'], [`xapp-1-${'A1'.repeat(10)}`, 'xapp-****'],
+    [`glrt-${'a'.repeat(20)}`, 'glrt-****'], [`123456789:${'A'.repeat(35)}`, '123456789:****'],
+  ])('masks %s in Markdown, at the end of a sentence and after a name', (key, masked) => {
+    const around = [['__', '__'], ['_', '_.'], ['**', '**'], ['`', '`'], ['', '.'], ['', '...'], ['api_key=', '']];
+    const texts = around.map(([before, after]) => `Use ${before}${key}${after}`);
+    expect(texts.flatMap((text) => textsOf([text]))).toEqual(around.map(([before, after]) => `Use ${before}${masked}${after}`));
+  });
+
+  it('keeps underscores, dots and equals signs of ordinary text', () => {
+    const texts = ['Call __init__ and _private_name_.', 'Set A_B=0a and a.b.c...', `See ${'_'.repeat(20_000)}a`];
+    expect(textsOf(texts)).toEqual(texts);
+  });
+
   it('masks a known key shape also with OMC_REDACT_KEY_SHAPES=1', () => {
     vi.stubEnv('OMC_REDACT_KEY_SHAPES', '1');
-    const memory = memoryFixture('/project', [], [noteFixture(`Use ${GOOGLE_API_KEY.value} only`)]);
-
-    expect(collectRules(memory, NOW)[0].text).not.toContain(GOOGLE_API_KEY.value);
+    expect(textsOf([`Use ${hexKey} only`])).toEqual(['Use [REDACTED] only']);
   });
 
   it('keeps the header of a private key block, so the check of the file refuses the rule', () => {

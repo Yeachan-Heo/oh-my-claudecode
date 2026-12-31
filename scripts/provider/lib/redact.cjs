@@ -69,17 +69,9 @@ function maskCredentialShapesExceptBearer(text) {
 
 // Only values with the shape of a known key, for text that people write: `access_token===undefined` or `"token": "string"` there is no credential.
 const NAMED_VALUE_PATTERNS = [BEARER_PATTERN, TOKEN_PARAMETER_PATTERN, JSON_CREDENTIAL_PATTERN];
-// The text can be Markdown: a key may stand next to the `_` of an emphasis, which counts as a letter for `\b`, and the closing `_` stays.
-const KEY_SHAPE_PATTERNS = CREDENTIAL_SHAPE_PATTERNS.filter((pattern) => !NAMED_VALUE_PATTERNS.includes(pattern)).map(([re, replacement]) => {
-  const source = re.source.replace(/^\\b/, '(?<![A-Za-z0-9])').replace(/\\b$/, '(?![A-Za-z0-9])').replace('(?<![\\w=-])', '(?<![A-Za-z0-9-])');
-  return [new RegExp(source, re.flags), replacement];
-});
+const KEY_SHAPE_PATTERNS = CREDENTIAL_SHAPE_PATTERNS.filter((pattern) => !NAMED_VALUE_PATTERNS.includes(pattern));
 function maskKeyShapes(text) {
-  let s = String(text ?? '');
-  for (const [shape, replacement] of KEY_SHAPE_PATTERNS) {
-    s = s.replace(shape, (match, head) => (typeof replacement === 'function' ? replacement(match) : replacement.replace('$1', () => head)) + /_*$/.exec(match)[0]);
-  }
-  return s;
+  return applyPatterns(text, KEY_SHAPE_PATTERNS);
 }
 
 module.exports = { mask, maskSpecific, maskCredentialShapes, maskCredentialShapesExceptBearer, maskKeyShapes, SECRET_PATTERNS };

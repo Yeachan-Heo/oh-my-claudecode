@@ -17,8 +17,14 @@ export interface InstructionRule {
   text: string;
 }
 
-// The GitHub and Slack rules of redactTokens stop at the first `_` or `-` of a token: the part of it that they leave after their mask.
-const UNMASKED_TAIL = /(gh[pos]_|github_pat_|xox[a-z]-|xapp-)\*{4}[A-Za-z0-9_-]*[A-Za-z0-9-](?:\.[A-Za-z0-9_-]{10,})*/g;
+// The GitHub and Slack rules of redactTokens stop inside some tokens: the part of a token that they leave after their mask.
+const UNMASKED_TAIL = /(gh[pos]_|github_pat_|xox[bpae]-|xapp-)\*{4}[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]{10,})*/g;
+
+const maskTokens = (text: string, keyShapes?: boolean): string =>
+  redactTokens(text, { tokenShapedAuthorization: true, keyShapes }).replace(UNMASKED_TAIL, '$1****');
+
+// What can touch a key in a rule and hides its edge from the patterns: the `_` of Markdown emphasis, the end of a sentence, a `=`.
+const KEY_EDGES = /(?<![A-Za-z0-9_-])_+(?=[A-Za-z0-9])|=(?=[0-9a-f])|(?<=[A-Za-z0-9_-])(?=(?<![_.])[_.]+(?![A-Za-z0-9_.-]))/g;
 
 const RULE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -34,7 +40,9 @@ function sha1(text: string): string {
  */
 export function maskRuleSecrets(text: string): string {
   if (PRIVATE_KEY_BLOCK.test(text)) return text;
-  return maskKeyShapes(redactTokens(text, { tokenShapedAuthorization: true }).replace(UNMASKED_TAIL, '$1****'));
+  // A NUL at each edge is a word boundary for every pattern. The first pass sees the text as it is, for OMC_REDACT_KEY_SHAPES.
+  const apart = maskTokens(text).replace(KEY_EDGES, '$&\0');
+  return maskKeyShapes(maskTokens(apart, false)).replaceAll('\0', '');
 }
 
 /**
