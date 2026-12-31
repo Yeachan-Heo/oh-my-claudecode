@@ -37,7 +37,7 @@ import { teamStateRoot } from './state-paths.js';
 import { recordContainerLaunch } from './container-launch-record.js';
 import { findWorkspaceRoot, WORKSPACE_MARKER } from '../lib/worktree-paths.js';
 import type { CliHome } from '../shared/types.js';
-import { isReadOnlyTeamWorker, isReadRoleGuarded, resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
+import { isReadOnlyRole, isReadRoleGuarded, resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
@@ -1290,9 +1290,9 @@ export function getWorkerEnv(
     workerEnv.OMC_AUTO_CHECKPOINT = '0';
   }
   // A host worker gets the stable SSH agent link of the leader's session (scripts/lib/ssh-agent-link.mjs, on only with OMC_SSH_AGENT_LINK=1).
-  // A read-only role, whatever the permission switch, and a container backend get no agent socket.
+  // A read-only role, whatever the provider and the permission switch, and a container backend get no agent socket.
   const executionBackend = env.OMC_TEAM_EXECUTION_BACKEND?.trim() ?? '';
-  if (!isReadOnlyTeamWorker(agentType, role) && (executionBackend === '' || executionBackend === 'host')) {
+  if (!isReadOnlyRole(role) && (executionBackend === '' || executionBackend === 'host')) {
     const agentPath = stableAgentPath(env);
     if (agentPath !== null) workerEnv.SSH_AUTH_SOCK = agentPath;
   }

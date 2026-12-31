@@ -195,6 +195,19 @@ describe.skipIf(process.platform === 'win32')('team worker SSH agent socket', ()
     expect(getWorkerEnv(TEAM, 'worker-1', 'claude', sessionEnv(agent), 'critic', false).SSH_AUTH_SOCK).toBeUndefined();
   });
 
+  it('gives a read-only role no agent socket on codex and gemini under any permission switch, and an executor one', () => {
+    const agent = join(root, 'agent-a.sock');
+    const stable = stableAgentPath(sessionEnv(agent)) as string;
+
+    for (const permissions of [undefined, 'bypass', 'guarded', 'probe']) {
+      const env = sessionEnv(agent, { OMC_TEAM_WORKER_PERMISSIONS: permissions });
+      for (const agentType of ['codex', 'gemini'] as const) {
+        expect(getWorkerEnv(TEAM, 'worker-1', agentType, env, 'critic').SSH_AUTH_SOCK).toBeUndefined();
+        expect(getWorkerEnv(TEAM, 'worker-1', agentType, env, 'executor').SSH_AUTH_SOCK).toBe(stable);
+      }
+    }
+  });
+
   it('gives a read-only role in a container, without SSH_CONNECTION or with OMC_SSH_AGENT_LINK=0 no agent socket', () => {
     const agent = join(root, 'agent-a.sock');
     for (const env of [
