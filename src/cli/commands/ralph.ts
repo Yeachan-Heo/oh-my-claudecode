@@ -239,9 +239,8 @@ Examples:
   the launcher's declared --verify commands run. Repository-supplied PRD
   feedbackCommands are printed with their source before anything runs and need
   approval with --approve <code>; the refusal prints the exact approval
-  command, including --session <id> (quoted if needed) when the PRD came from that
-  session, and the --write-baseline, --timeout, --fresh and --json of the
-  refused call. Run it as printed: without --write-baseline no baseline is
+  command, including --session <id> when the call had a session, and the
+  --write-baseline, --timeout, --fresh and --json of the refused call. Run it as printed: without --write-baseline no baseline is
   recorded. The approval code is a digest of the exact ordered command list and
   the resolved directory, so a changed list asks again and a wrong or outdated
   code is refused. OMC_SECURITY=strict refuses unapproved PRD commands.
@@ -664,8 +663,7 @@ function approvalCommand(approvalCode: string, sessionId?: string, kept: KeptVer
  * The approval check shared by `omc ralph verify`, `omc ralph loop` and
  * `omc ralph from-map --launch`. `approve` records the exact command list for
  * the resolved directory when its code matches; every refusal names the exact
- * command to run, including the resolved `--session` (quoted if needed) when the
- * commands came from a session-selected PRD.
+ * command to run, including the resolved `--session` when the call had a session.
  */
 function checkPrdFeedbackApproval(
   commands: readonly string[],

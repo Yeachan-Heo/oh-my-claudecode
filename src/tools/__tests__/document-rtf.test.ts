@@ -82,6 +82,10 @@ describe('readRtf fallback of a \\u escape', () => {
     expect(rtfText('{\\rtf1 \\u322\\par x}')).toBe('ł\n\nx');
   });
 
+  it('skips the payload of a \\bin block that follows an escape', () => {
+    expect(rtfText('{\\rtf1 Za\\u322\\bin6 {\\par}Y}')).toBe('ZałY');
+  });
+
   it('shows the text that follows a formatting word after an escape without a fallback', () => {
     expect(rtfText('{\\rtf1 \\u322\\b0 x}')).toBe('łx');
   });

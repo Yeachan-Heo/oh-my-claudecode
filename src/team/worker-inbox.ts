@@ -20,11 +20,17 @@ const ONCE_AFTER_RESOLVED_NOTICE_PREFIXES = [
   '## Auto-commit audit: ',
 ] as const;
 
-/** Appended once a rebase is over. Notices before it are not carried over when the inbox is rewritten. */
+/** Appended once a rebase is over. Rebase notices before the last one are not carried over when the inbox is rewritten; audits after the first one still are. */
 export const REBASE_RESOLVED_NOTICE = '### Rebase resolved\n\nThe rebase notices above no longer apply.';
 
 /** Ends an audit that a rewrite carried over, so the next assignment drops it whatever other notices the inbox has by then. */
 export const CARRIED_AUDIT_MARK = '<!-- omc: carried over once -->';
+
+/** A section without the mark that ends a carried audit: the mark is not part of the notice's text. */
+function withoutCarriedMark(section: string): string {
+  const trimmed = section.trimEnd();
+  return trimmed.endsWith(CARRIED_AUDIT_MARK) ? trimmed.slice(0, -CARRIED_AUDIT_MARK.length).trimEnd() : trimmed;
+}
 
 function isPersistentInboxNotice(section: string): boolean {
   const trimmed = section.trimStart();
@@ -53,7 +59,7 @@ function configuredWorkerWorktreePaths(context: WorkerInboxMergeContext): string
   for (const relativePath of [TeamPaths.config(context.teamName), TeamPaths.manifest(context.teamName)]) {
     try {
       const parsed: unknown = JSON.parse(readFileSync(absPath(context.cwd, relativePath), 'utf-8'));
-      if (!parsed || typeof parsed !== 'object') return undefined;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
       const revisioned = Object.hasOwn(parsed, 'state_revision');
       const workers = (parsed as { workers?: unknown }).workers;
       if (!Array.isArray(workers)) {
@@ -194,17 +200,19 @@ export function mergeWorkerInboxPreservingNotices(
     .split(INBOX_SECTION_DELIMITER)
     .slice(1)
     .map((section) => section.trim());
-  const resolvedIdx = appended.lastIndexOf(REBASE_RESOLVED_NOTICE);
-  const trailing = appended.slice(resolvedIdx + 1);
-  const legacyInbox = resolvedIdx < 0;
-  const hasLegacyRebaseNotice = legacyInbox && trailing.some((section) => isPersistentInboxNotice(section));
+  // The last marker retires every rebase notice before it. Audits are retired only by their own mark, so they count from the first marker on.
+  const firstResolvedIdx = appended.indexOf(REBASE_RESOLVED_NOTICE);
+  const lastResolvedIdx = appended.lastIndexOf(REBASE_RESOLVED_NOTICE);
+  const legacyInbox = lastResolvedIdx < 0;
+  const hasLegacyRebaseNotice = legacyInbox && appended.some((section) => isPersistentInboxNotice(section));
   const legacyRebaseActive = hasLegacyRebaseNotice ? workerRebaseActive(context) : undefined;
   const sameDelivery = isSameDelivery(existing, nextContent);
-  const preserved = trailing.filter((section) => {
+  const preserved = appended.filter((section, index) => {
     if (isPersistentInboxNotice(section)) {
-      return !legacyInbox || legacyRebaseActive !== false;
+      return index > lastResolvedIdx && (!legacyInbox || legacyRebaseActive !== false);
     }
     if (isOnceAfterResolvedInboxNotice(section)) {
+      if (index <= firstResolvedIdx) return false;
       return section.endsWith(CARRIED_AUDIT_MARK) ? sameDelivery : !legacyInbox || hasLegacyRebaseNotice;
     }
     return false;
@@ -213,11 +221,13 @@ export function mergeWorkerInboxPreservingNotices(
 
   const additions: string[] = [];
   // Only a delimited section is still a notice for the next rewrite, so other copies in the new content do not count.
-  const seen = new Set(nextContent.split(INBOX_SECTION_DELIMITER).slice(1).map((section) => section.trim()));
+  const seen = nextContent.split(INBOX_SECTION_DELIMITER).slice(1).map((section) => section.trim());
   for (const notice of preserved) {
     const trimmedNotice = notice.trimEnd();
-    if (seen.has(trimmedNotice)) continue;
-    seen.add(trimmedNotice);
+    const bare = withoutCarriedMark(trimmedNotice);
+    // A section that starts with the notice already carries it, even when more text follows in that section.
+    if (seen.some((section) => section.startsWith(bare))) continue;
+    seen.push(bare);
     const unmarkedAudit = isOnceAfterResolvedInboxNotice(trimmedNotice) && !trimmedNotice.endsWith(CARRIED_AUDIT_MARK);
     additions.push(unmarkedAudit ? `${trimmedNotice}\n\n${CARRIED_AUDIT_MARK}` : trimmedNotice);
   }
