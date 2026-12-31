@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'fs/promises';
-import { existsSync, mkdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, join, resolve } from 'path';
 import { homedir, tmpdir } from 'os';
 import { execFileSync } from 'child_process';
@@ -2514,6 +2514,83 @@ describe('scaleUp duplicate worker guard', () => {
       if (previousLaunch) workerLaunchMocks.loadWorkerLaunchAttempt.mockImplementation(previousLaunch);
       else workerLaunchMocks.loadWorkerLaunchAttempt.mockReset();
     }
+  });
+
+  describe('retired worker record of a scale down', () => {
+    let previousHistory: string | undefined;
+
+    beforeEach(() => {
+      previousHistory = process.env.OMC_TEAM_HISTORY;
+    });
+
+    afterEach(() => {
+      if (previousHistory === undefined) delete process.env.OMC_TEAM_HISTORY;
+      else process.env.OMC_TEAM_HISTORY = previousHistory;
+    });
+
+    /** Forces out worker-2 of the Herdr fixture above; the mock implementations are put back afterwards. */
+    async function scaleDownHerdrWorker2(): Promise<unknown> {
+      config = makeConfig({
+        state_revision: 4,
+        tmux_session: 'herdr:w1',
+        worker_count: 2,
+        workers: [
+          { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: 'w1:p1' },
+          { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: 'w1:p2', worktree_branch: 'omc/demo-team/worker-2', worker_cli: 'claude',
+            launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+        ],
+      });
+      const previousLiveness = tmuxSessionMocks.getWorkerLiveness.getMockImplementation();
+      const previousKill = tmuxSessionMocks.killOwnedWorkerPane.getMockImplementation();
+      const previousExec = tmuxUtilsMocks.tmuxExec.getMockImplementation();
+      const previousLaunch = workerLaunchMocks.loadWorkerLaunchAttempt.getMockImplementation();
+      tmuxUtilsMocks.tmuxExec.mockImplementation(() => undefined);
+      tmuxSessionMocks.getWorkerLiveness.mockReset();
+      tmuxSessionMocks.getWorkerLiveness.mockResolvedValue('dead');
+      tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(async () => {});
+      workerLaunchMocks.loadWorkerLaunchAttempt.mockReset();
+      workerLaunchMocks.loadWorkerLaunchAttempt.mockResolvedValue({
+        attempt_id: 'attempt-loaded', currentPath: '/tmp/current', decisionPath: '/tmp/decision', startedPath: '/tmp/started',
+      });
+      try {
+        return await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], force: true },
+          { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
+      } finally {
+        if (previousLiveness) tmuxSessionMocks.getWorkerLiveness.mockImplementation(previousLiveness);
+        if (previousKill) tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(previousKill);
+        if (previousExec) tmuxUtilsMocks.tmuxExec.mockImplementation(previousExec);
+        if (previousLaunch) workerLaunchMocks.loadWorkerLaunchAttempt.mockImplementation(previousLaunch);
+        else workerLaunchMocks.loadWorkerLaunchAttempt.mockReset();
+      }
+    }
+
+    it('keeps the branch and the provider of the worker a scale down removes', async () => {
+      process.env.OMC_TEAM_HISTORY = '1';
+      const result = await scaleDownHerdrWorker2();
+
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+      const record = JSON.parse(
+        await readFile(join(teamStateRoot(cwd, 'demo-team'), 'retired-workers', 'worker-2.json'), 'utf-8'),
+      );
+      expect(record).toMatchObject({ name: 'worker-2', provider: 'claude', branch: 'omc/demo-team/worker-2' });
+    });
+
+    it('still scales the worker down when its retired record cannot be written', async () => {
+      process.env.OMC_TEAM_HISTORY = '1';
+      mkdirSync(teamStateRoot(cwd, 'demo-team'), { recursive: true });
+      writeFileSync(join(teamStateRoot(cwd, 'demo-team'), 'retired-workers'), 'not a directory');
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      try {
+        const result = await scaleDownHerdrWorker2();
+
+        expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+        expect(stderr.mock.calls.map(([chunk]) => String(chunk)).join('')).toContain(
+          '[team/scaling] retired worker not recorded:',
+        );
+      } finally {
+        stderr.mockRestore();
+      }
+    });
   });
 
   it.skipIf(process.platform === 'win32')('removes a scaled-down container worker by its container name and keeps the host worker', async () => {

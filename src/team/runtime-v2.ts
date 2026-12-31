@@ -405,6 +405,11 @@ import {
   TeamInstanceError,
   withTeamInstanceLifecycleLock,
 } from "./team-instance.js";
+import {
+  teamHistoryEnabled,
+  writeTeamHistory,
+  type TeamClosedBy,
+} from "./team-history.js";
 
 export interface RecoverDeadWorkerV2Options {
   workerName: string;
@@ -1524,6 +1529,8 @@ export interface ShutdownOptionsV2 {
   timeoutMs?: number;
   /** Refuse to operate on a replacement sharing the same team name. */
   instanceId?: TeamInstanceId;
+  /** Why the team closes; recorded in the team history. */
+  closedBy?: TeamClosedBy;
 }
 
 export type ShutdownTeamV2Result =
@@ -12686,6 +12693,25 @@ async function shutdownTeamState(
           reason: "worktrees_preserved",
           workers: [],
         };
+      }
+      // The record of the closed team is written before its state is disposed. A failed write
+      // is reported and never stops the shutdown.
+      if (config) {
+        try {
+          const tasks = teamHistoryEnabled() ? await teamListTasks(sanitized, cwd) : [];
+          writeTeamHistory({
+            cwd,
+            instanceId: shutdownInstance.instance_id,
+            config,
+            tasks,
+            closedBy: options.closedBy ?? "unknown",
+            forced: force,
+          });
+        } catch (err) {
+          process.stderr.write(
+            `[team/runtime-v2] team history not written: ${err instanceof Error ? err.message : String(err)}\n`,
+          );
+        }
       }
       try {
         await disposeTeamInstanceUnderLock(

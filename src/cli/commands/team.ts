@@ -25,9 +25,14 @@ import { tmuxExec } from '../tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { canonicalTeamOmcRoot, teamOmcRoot } from '../../team/state-paths.js';
 import { replanStateAnchor } from '../../features/replan-hints/config.js';
+import { terminalText } from '../../lib/terminal-text.js';
+import { safeRealpath } from '../../lib/safe-realpath.js';
+import type { LocalTeam } from '../../team/local-teams.js';
+import type { TeamClosedBy, TeamHistoryRecord } from '../../team/team-history.js';
 
 const HELP_TOKENS = new Set(['--help', '-h', 'help']);
-const RESERVED_TEAM_SUBCOMMANDS = new Set(['list', 'ls', 'resume', 'logs', 'attach']);
+const RESERVED_TEAM_SUBCOMMANDS = new Set(['resume', 'logs', 'attach']);
+const CLOSED_LIST_LIMIT = 10;
 const MIN_WORKER_COUNT = 1;
 const MAX_WORKER_COUNT = 20;
 const DEFAULT_TEAM_CLI_AGENT_TYPE: CliAgentType = 'claude';
@@ -53,6 +58,8 @@ Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decomp
        omc team [N:agent-type[:role]] --task "<task description>"
        omc team status <team-name>
        omc team shutdown <team-name> [--force]
+       omc team list [--all] [--json]
+       omc team show <team-name|instance-id> [--json]
        omc team api <operation> [--input <json>] [--json]
        omc team api --help
 
@@ -67,6 +74,8 @@ Examples:
   omc team 1:openhands:executor "apply the implementation"
   omc team 2:codex "review auth flow" --new-window
   omc team status fix-failing-tests
+  omc team list
+  omc team show fix-failing-tests
   omc team shutdown fix-failing-tests
   omc team api send-message --input '{"team_name":"my-team","from_worker":"worker-1","to_worker":"leader-fixed","body":"ACK"}' --json
 
@@ -96,6 +105,12 @@ Runtime safety:
   Unverified worker/provider cleanup preserves worktrees and team state. Errors report the outcome and reason/detail; preserved outcomes name affected workers.
   Some failures also write details to stderr.
   Retained paths need later operator or janitor cleanup.
+
+Teams on this computer:
+  list [--all]              Open teams of every project, then the closed teams of this project (10 newest; --all shows all).
+  show <team-name|id>       The status command of an open team, or the record of a closed team.
+  Closed-team records are written only when OMC_TEAM_HISTORY=1 is set when the team closes. Without it
+  nothing is recorded at close, and the closed section of list stays empty.
 
 Roles (optional): architect, executor, planner, analyst, critic, debugger, verifier,
   code-reviewer, security-reviewer, test-engineer, designer, writer, scientist
@@ -1105,6 +1120,7 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean)
     instanceId,
     force,
     timeoutMs: force ? 0 : 30_000,
+    closedBy: 'command',
   });
   if (shutdown.outcome !== 'cleaned') {
     const detail = shutdown.outcome === 'preserved'
@@ -1113,6 +1129,141 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean)
     throw new Error(`Team shutdown ${shutdown.outcome}: ${detail}`);
   }
   console.log(`Team shutdown complete: ${teamName}`);
+}
+
+// ---------------------------------------------------------------------------
+// Team list and show
+// ---------------------------------------------------------------------------
+
+const CLOSED_BY_TEXT: Record<TeamClosedBy, string> = {
+  command: 'by omc team shutdown',
+  'leader-session-ended': 'the leader session ended',
+  api: 'by the team API',
+  mcp: 'by the MCP team server',
+  'runtime-exit': 'the runtime exited',
+  unknown: 'reason not recorded',
+};
+
+/** Prints through terminalText: names and records come from disk and may hold terminal controls. */
+function printSafe(line: string): void {
+  console.log(terminalText(line));
+}
+
+/** JSON keeps its structure; every string value is made safe like the text output. */
+function safeJson(value: unknown): unknown {
+  if (typeof value === 'string') return terminalText(value);
+  if (Array.isArray(value)) return value.map(safeJson);
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, safeJson(item)]));
+  }
+  return value;
+}
+
+function localTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function describeTasks(record: TeamHistoryRecord): string {
+  const counts = new Map<string, number>();
+  for (const task of record.tasks) counts.set(task.status, (counts.get(task.status) ?? 0) + 1);
+  const parts = [...counts].map(([status, count]) => `${count} ${status}`).join(', ');
+  const total = record.tasks.length + record.tasks_omitted;
+  return `${total} tasks${parts ? `: ${parts}` : ''}`;
+}
+
+function openLine(team: LocalTeam): string {
+  return `  ${team.team_name}  ${team.config.worker_count} workers  since ${localTime(team.created_at)}  ${team.cwd}`;
+}
+
+function closedLine(record: TeamHistoryRecord): string {
+  const reason = CLOSED_BY_TEXT[record.closed_by] ?? CLOSED_BY_TEXT.unknown;
+  return `  ${record.team_name}  ${describeTasks(record)}  closed ${localTime(record.closed_at)} (${reason}${record.forced ? ', forced' : ''})`;
+}
+
+async function handleTeamList(args: string[], cwd: string): Promise<void> {
+  const unknown = args.filter((arg) => arg !== '--all' && arg !== '--json');
+  if (unknown.length > 0) throw new Error(`Unknown option for omc team list: ${unknown.join(' ')}\nUsage: omc team list [--all] [--json]`);
+  const { readLocalTeams } = await import('../../team/local-teams.js');
+  const { listTeamHistory } = await import('../../team/team-history.js');
+  const read = await readLocalTeams({ cwd });
+  // A record of a team that is still open (its shutdown could not finish) is listed only as open.
+  const openIds = new Set(read.teams.map((team) => team.instance_id));
+  const closedAll = listTeamHistory(cwd).filter((record) => !openIds.has(record.instance_id));
+  const closed = args.includes('--all') ? closedAll : closedAll.slice(0, CLOSED_LIST_LIMIT);
+  if (args.includes('--json')) {
+    console.log(JSON.stringify(safeJson({
+      open: read.teams.map((team) => ({
+        instance_id: team.instance_id,
+        team_name: team.team_name,
+        cwd: team.cwd,
+        created_at: team.created_at,
+        worker_count: team.config.worker_count,
+      })),
+      unreadable: read.unreadable,
+      closed,
+      closed_total: closedAll.length,
+    }), null, 2));
+    return;
+  }
+  printSafe('open');
+  if (read.teams.length === 0) printSafe('  none');
+  for (const team of read.teams) printSafe(openLine(team));
+  if (read.unreadable.length > 0) {
+    printSafe('unreadable');
+    for (const entry of read.unreadable) printSafe(`  ${entry.team_name}  ${entry.cwd}  ${entry.reason}`);
+  }
+  if (closedAll.length > 0) {
+    printSafe(closed.length === closedAll.length
+      ? `closed (${closedAll.length})`
+      : `closed (${closed.length} of ${closedAll.length}, --all shows the rest)`);
+    for (const record of closed) printSafe(closedLine(record));
+  }
+}
+
+async function handleTeamShow(args: string[], cwd: string): Promise<void> {
+  const nameOrId = args.find((arg) => !arg.startsWith('--'));
+  const unknown = args.filter((arg) => arg.startsWith('--') && arg !== '--json');
+  if (!nameOrId || unknown.length > 0) throw new Error('Usage: omc team show <team-name|instance-id> [--json]');
+  const json = args.includes('--json');
+  const { readLocalTeams } = await import('../../team/local-teams.js');
+  const { readTeamHistory } = await import('../../team/team-history.js');
+  const matchingOpen = (await readLocalTeams({ cwd })).teams
+    .filter((team) => team.team_name === nameOrId || team.instance_id === nameOrId);
+  const sameProject = (team: LocalTeam): boolean => safeRealpath(team.cwd) === safeRealpath(cwd);
+  const open = matchingOpen.find(sameProject) ?? matchingOpen[0];
+  if (open) {
+    if (json) {
+      console.log(JSON.stringify(safeJson({ state: 'open', team_name: open.team_name, instance_id: open.instance_id, cwd: open.cwd }), null, 2));
+      return;
+    }
+    const where = sameProject(open) ? '' : ` (run it in ${open.cwd})`;
+    printSafe(`The team is still open: omc team status ${open.team_name}${where}`);
+    return;
+  }
+  // readTeamHistory returns every match, newest first.
+  const matches = readTeamHistory(cwd, nameOrId);
+  if (matches.length === 0) throw new Error(`No open or closed team named ${nameOrId} in this project.`);
+  const [newest, ...older] = matches;
+  const olderIds = older.map((record) => record.instance_id);
+  if (json) {
+    console.log(JSON.stringify(safeJson({ state: 'closed', record: newest, older_instance_ids: olderIds }), null, 2));
+    return;
+  }
+  printSafe(`team=${newest.team_name} instance_id=${newest.instance_id} closed=${localTime(newest.closed_at)} closed_by=${newest.closed_by} forced=${String(newest.forced)}`);
+  printSafe(`cwd=${newest.cwd} created=${localTime(newest.created_at)}`);
+  printSafe(`workers: total=${newest.workers.length}`);
+  for (const worker of newest.workers) {
+    printSafe(`  worker=${worker.name} role=${worker.role} provider=${worker.provider ?? 'n/a'} branch=${worker.branch ?? 'n/a'} retired_at=${worker.retired_at ? localTime(worker.retired_at) : 'n/a'}`);
+  }
+  printSafe(`tasks: ${describeTasks(newest)}`);
+  for (const task of newest.tasks) {
+    printSafe(`  task=${task.id} status=${task.status} title=${JSON.stringify(task.title)} worker=${task.worker ?? 'n/a'} branch=${task.branch ?? 'n/a'} commit=${task.commit ?? 'n/a'} completed_at=${task.completed_at ? localTime(task.completed_at) : 'n/a'} outcome=${task.outcome ?? 'n/a'}`);
+  }
+  if (newest.tasks_omitted > 0) printSafe(`  ${newest.tasks_omitted} more tasks are not in the record`);
+  if (older.length > 0) printSafe(`${older.length} older teams with this name: ${olderIds.join(', ')}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -1219,6 +1370,18 @@ export async function teamCommand(args: string[]): Promise<void> {
 
   if (args.slice(1).some((arg) => arg === '--help' || arg === '-h')) {
     console.log(TEAM_HELP.trim());
+    return;
+  }
+
+  // omc team list [--all] [--json] / omc team show <team-name|instance-id> [--json]
+  if (subcommand === 'list' || subcommand === 'show') {
+    try {
+      if (subcommand === 'list') await handleTeamList(args.slice(1), cwd);
+      else await handleTeamShow(args.slice(1), cwd);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
     return;
   }
 

@@ -3057,10 +3057,22 @@ For complete documentation, see **[Performance Monitoring Guide](./PERFORMANCE-M
 omc hud                              # Render the current HUD statusline
 OMC_RTK_CHECK=1 omc rtk-check git status   # Dry-run RTK's rewrite of a command (needs OMC_RTK_CHECK=1)
 omc team status <team-name>          # Inspect a running team job
+omc team list [--all] [--json]      # Open teams on this computer, then the closed teams of this project (10 newest; --all for all)
+omc team show <team-name|instance-id> [--json]   # Status hint of an open team, or the record of a closed team
 omc moa list [--json]                # Show the mixture-of-agents presets of the provider profile (docs/PROVIDER-WORKERS.md)
 OMC_COMPUTER=1 omc computer doctor   # Check computer-use prerequisites (on Linux: that DISPLAY is set; the X server is not probed)
 tail -20 .omc/state/agent-replay-*.jsonl
 ls .omc/sessions/*.json
+```
+
+### Team History
+
+A closed-team record is written only when `OMC_TEAM_HISTORY=1` is set while the team closes. Without it, a closed team leaves no record: `omc team list` shows no closed section for the project, and `omc team show <name>` reports that no open or closed team has that name. A record keeps the team name, the workers, the tasks (titles and outcomes, up to 200 per team), the close reason (`closed_by`) and the close time. Task descriptions and messages are not stored. The 50 newest records of a project are kept.
+
+```bash
+OMC_TEAM_HISTORY=1 omc team shutdown fix-login   # the shutdown writes the record
+omc team list --all                               # open teams, then every closed team of this project
+omc team show fix-login --json                    # one team as JSON
 ```
 
 ### Grade Sessions
