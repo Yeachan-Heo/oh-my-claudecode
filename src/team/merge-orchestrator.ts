@@ -90,7 +90,7 @@ import {
 } from './merge-tip-refs.js';
 import { leaderHasChangesOf, sameInPathsOf } from './restored-changes.js';
 import {
-  addsLinesOf, addsOnlyLinesOf, dropsLinesOf, editsPlaceOf, keepsLinesOf, movesLinesOf, remerge, tookVersionOf,
+  addsLinesOf, addsOnlyLinesOf, dropsLinesOf, editsPlaceOf, keepsLinesOf, movesLinesOf, remerge, renamedAfterRestore, tookVersionOf,
 } from './undone-change.js';
 
 // ---------------------------------------------------------------------------
@@ -540,8 +540,9 @@ function unresolvedCheckoutPath(cwd: string, path: string): string | undefined {
 
 /**
  * Asks Git for one `tree:path` object record, using NUL-delimited input when Git supports `cat-file -Z`. Git before
- * 2.43 rejects -Z as a usage error; without it a newline-delimited request is used and only the first output line is
- * trusted. A query that cannot be delimited that way is undecidable (undefined), so callers fail closed.
+ * 2.43 rejects -Z as a usage error; without it a newline-delimited request is used. The whole answer is kept, because
+ * a link that leaves the tree has its target on the second line. A query that cannot be delimited that way is
+ * undecidable (undefined), so callers fail closed.
  */
 function catFileBatchCheck(cwd: string, tree: string, queryPath: string, symlinksEnabled: boolean): string | undefined {
   const query = `${tree}:${queryPath}`;
@@ -569,7 +570,7 @@ function catFileBatchCheck(cwd: string, tree: string, queryPath: string, symlink
     stdio: 'pipe',
     windowsHide: true,
   });
-  return normalize(output.split('\n')[0] ?? '');
+  return normalize(output.replace(/\n$/, ''));
 }
 
 /** True when the path exists in a checkout of `tree`, following the symlinks of that tree and not those on disk. */
@@ -3467,11 +3468,12 @@ export async function startMergeOrchestrator(
         .filter(([sha, parent]) => !parent || !leaderHasChangesOf(repoRoot, sha, [parent], leaderSha));
       const workerBases = mergeBases(workerSha, leaderSha);
       // The worker can have kept what one commit changed although a later one undid it, which the result does not show.
-      const keepsUndone = (sha: string, parent: string): boolean => (
-        editsPlaceOf(repoRoot, sha, tip, leaderSha, workerSha)
-          || (remerge(repoRoot, sha, parent, leaderSha) === 'same' && remerge(repoRoot, sha, parent, workerSha) === 'altered')
-          || workerBases.some((base) => dropsLinesOf(repoRoot, sha, base, leaderSha, workerSha))
-      );
+      const keepsUndone = (sha: string, parent: string): boolean => {
+        const renamed = renamedAfterRestore(repoRoot, sha, tip, workerSha);
+        return editsPlaceOf(repoRoot, sha, tip, leaderSha, workerSha)
+          || (remerge(repoRoot, sha, parent, leaderSha) === 'same' && remerge(repoRoot, sha, parent, workerSha, renamed) === 'altered')
+          || workerBases.some((base) => dropsLinesOf(repoRoot, sha, base, leaderSha, workerSha, renamed));
+      };
       if (leaderHasChangesOf(repoRoot, tip, bases, leaderSha)) {
         // The leader has the result again. Text that one of these commits added and a later one removed is not in that
         // result, so a worker that kept a part of it or moved it to another file would bring it back, unless the leader

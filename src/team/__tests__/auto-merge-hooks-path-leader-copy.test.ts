@@ -304,6 +304,44 @@ describe('auto-merge absolute leader hooks path', () => {
     }
   });
 
+  it('sees a hook link move to another outside file when Git lacks cat-file -Z', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const log = join(repoRoot, '..', 'outside-link.log');
+    // Same length, so only the target itself tells the two links apart.
+    const outside = (name: string): string => join(repoRoot, '..', `outside-${name}.sh`);
+    for (const [name, status] of [['old', 0], ['new', 1]] as const) {
+      writeFileSync(outside(name), `#!/bin/sh\necho ${name} >> ${JSON.stringify(log)}\nexit ${status}\n`, { mode: 0o755 });
+    }
+    mkdirSync(join(repoRoot, '.husky'), { recursive: true });
+    // The hooks folder itself stays the same: its link names a second tracked link, and only that one moves.
+    symlinkSync('../hook-link', join(repoRoot, '.husky', 'pre-merge-commit'));
+    symlinkSync(outside('old'), join(repoRoot, 'hook-link'));
+    git(repoRoot, 'add', '--', '.husky', 'hook-link');
+    git(repoRoot, 'commit', '-m', 'old hook link');
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    const base = fixture.getBranchSha(leaderBranch);
+    rmSync(join(worker.worktreePath, 'hook-link'));
+    symlinkSync(outside('new'), join(worker.worktreePath, 'hook-link'));
+    git(worker.worktreePath, 'commit', '-am', 'new hook link');
+    const sha = fixture.getBranchSha(worker.branch);
+    git(repoRoot, 'config', 'core.hooksPath', join(repoRoot, '.husky'));
+    const bin = join(repoRoot, '..', 'outside-link-bin');
+    mkdirSync(bin);
+    const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" cat-file "*" -Z "*) echo 'usage: git cat-file' >&2; exit 129 ;; esac\nexec ${JSON.stringify(real)} "$@"\n`, { mode: 0o755 });
+    vi.stubEnv('PATH', `${bin}:${process.env.PATH}`);
+    try {
+      const handle = await start();
+      await handle.registerWorker(worker.name, base);
+      await handle.pollOnce();
+      expect(ancestryStatus(sha)).toBe(1);
+      expect(readFileSync(log, 'utf8').trim()).toBe('new');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('runs no hook when the merge deletes the tracked hook', async () => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];

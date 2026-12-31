@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { dropsLinesOf, movesLinesOf, remerge } from '../undone-change.js';
+import { dropsLinesOf, editsPlaceOf, movesLinesOf, remerge } from '../undone-change.js';
 
 const LINES = Array.from({ length: 30 }, (_, index) => `line ${index + 1}`);
 const text = (edits: Record<number, string> = {}): string => (
@@ -200,7 +200,7 @@ describe('remerge', () => {
     git('checkout', '-q', 'lead');
     const removed = commit({ 'src/a.txt': 'a\nb\n' });
     const restored = commit({ 'src/a.txt': 'a\n\nb\n' });
-    expect(dropsLinesOf(repo, removed, base, restored, worker)).toBe(true);
+    expect(dropsLinesOf(repo, removed, base, restored, worker, new Set())).toBe(true);
   });
 
   it.each([
@@ -216,7 +216,7 @@ describe('remerge', () => {
     git('checkout', '-q', 'lead');
     const removed = commit({ 'src/a.txt': body([1]) });
     const restored = commit({ 'src/a.txt': body() });
-    expect(dropsLinesOf(repo, removed, base, restored, worker)).toBe(expected);
+    expect(dropsLinesOf(repo, removed, base, restored, worker, new Set())).toBe(expected);
   });
 
   it('does not match the same removed text in another file', () => {
@@ -226,9 +226,34 @@ describe('remerge', () => {
     git('checkout', '-q', 'lead');
     const removed = commit({ 'one.txt': 'keep\n' });
     const restored = commit({ 'one.txt': 'return;\nkeep\n' });
-    expect(dropsLinesOf(repo, removed, base, restored, worker)).toBe(false);
+    expect(dropsLinesOf(repo, removed, base, restored, worker, new Set())).toBe(false);
   });
 
+  it.each([
+    ['restores', '1'.repeat(40), false],
+    ['keeps', '2'.repeat(40), true],
+  ])('judges a dropped submodule update the worker renamed and %s', (_name, pointer, expected) => {
+    const point = (sha: string): void => {
+      git('update-index', '--add', '--cacheinfo', `160000,${sha},module`);
+      git('commit', '-q', '-m', 'point');
+    };
+    point('1'.repeat(40));
+    base = git('rev-parse', 'HEAD');
+    point('2'.repeat(40));
+    const dropped = git('rev-parse', 'HEAD');
+    point('1'.repeat(40));
+    const restored = git('rev-parse', 'HEAD');
+    git('checkout', '-q', '-b', 'worker', restored);
+    git('update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},module2`);
+    git('update-index', '--force-remove', 'module');
+    git('commit', '-q', '-m', 'rename');
+    if (pointer !== '1'.repeat(40)) {
+      git('update-index', '--add', '--cacheinfo', `160000,${pointer},module2`);
+      git('commit', '-q', '-m', 'keep');
+    }
+    const tip = git('rev-parse', 'HEAD');
+    expect(editsPlaceOf(repo, dropped, restored, base, tip)).toBe(expected);
+  });
 
   describe('movesLinesOf', () => {
     const block = ['const first = 1;', 'const second = 2;', 'const third = 3;'];
