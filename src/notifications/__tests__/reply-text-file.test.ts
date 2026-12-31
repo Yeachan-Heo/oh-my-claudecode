@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -11,10 +11,14 @@ const { stateRoot } = await vi.hoisted(async () => {
   return { stateRoot: mkdtempSync(join(tmpdir(), "omc-reply-text-state-")) };
 });
 
-vi.mock("../../utils/paths.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../utils/paths.js")>()),
-  getGlobalOmcStateRoot: () => stateRoot,
-}));
+vi.mock("../../utils/paths.js", async (importOriginal) => {
+  const { join } = await import("path");
+  return {
+    ...(await importOriginal<typeof import("../../utils/paths.js")>()),
+    getGlobalOmcStateRoot: () => stateRoot,
+    getGlobalOmcStatePath: (...segments: string[]) => join(stateRoot, ...segments),
+  };
+});
 vi.mock("../../cli/tmux-utils.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../cli/tmux-utils.js")>()),
   tmuxExec: vi.fn(() => ""),
@@ -27,7 +31,16 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
   sendToPaneOutcome: vi.fn(() => "delivered"),
 }));
 
-import { composeInboundText, injectReply, type ReplyListenerDaemonConfig } from "../reply-listener.js";
+import {
+  composeInboundText,
+  injectReply,
+  injectReplyResult,
+  processSlackSocketMessage,
+  RateLimiter,
+  SlackConnectionStateTracker,
+  type ReplyListenerDaemonConfig,
+  type ReplyListenerState,
+} from "../reply-listener.js";
 import { replyTextFileEnabled, saveReplyText } from "../reply-text-file.js";
 import { capturePaneContent, providerRunningInPane, sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
 import { tmuxExec } from "../../cli/tmux-utils.js";
@@ -84,6 +97,10 @@ const keysSent = () =>
     .filter((args) => args[0] === "send-keys")
     .map((args) => args.slice(3));
 
+afterAll(() => {
+  rmSync(stateRoot, { recursive: true, force: true });
+});
+
 describe("reply text file", () => {
   beforeEach(() => {
     for (const key of ENV_KEYS) savedEnv.set(key, process.env[key]);
@@ -98,6 +115,7 @@ describe("reply text file", () => {
 
   afterEach(() => {
     rmSync(projectDir, { recursive: true, force: true });
+    rmSync(join(stateRoot, "notify"), { recursive: true, force: true });
     for (const key of ENV_KEYS) {
       const value = savedEnv.get(key);
       if (value === undefined) delete process.env[key];
@@ -219,6 +237,63 @@ describe("reply text file", () => {
     const typed = typedSent();
     expect(pathIn(typed).startsWith(repliesDir())).toBe(true);
     expect(readFileSync(pathIn(typed), "utf-8")).toBe("a".repeat(500));
+  });
+
+  it("a route whose pane cannot be asked saves its reply in the global reply directory", async () => {
+    vi.mocked(tmuxExec).mockImplementation(() => {
+      throw new Error("no server running");
+    });
+
+    expect(await injectReply(PANE, "first\nsecond", "telegram", configWith())).toBe(true);
+
+    const path = pathIn(typedSent());
+    expect(path.startsWith(join(stateRoot, "notify", "replies"))).toBe(true);
+    expect(readFileSync(path, "utf-8")).toBe("first\nsecond");
+  });
+
+  it("a multi-line Slack reply from an authorized user is saved in the inbox of the pane's directory", async () => {
+    vi.mocked(tmuxExec).mockImplementation((args: string[]) =>
+      args[0] === "display-message" ? `${projectDir}\n` : "",
+    );
+    const message = JSON.stringify({
+      type: "events_api",
+      envelope_id: "E1",
+      payload: { event: { type: "message", user: "U_OWNER", text: "line one\nline two", ts: "1700000000.000100" } },
+    });
+    const connection = new SlackConnectionStateTracker();
+    connection.onAuthenticated();
+    const state = { errors: 0, messagesInjected: 0 } as unknown as ReplyListenerState;
+
+    const result = await processSlackSocketMessage(
+      message,
+      connection,
+      PANE,
+      configWith({ authorizedSlackUserIds: ["U_OWNER"] }),
+      state,
+      new RateLimiter(10),
+    );
+
+    expect(result.injected).toBe(true);
+    const typed = typedSent();
+    expect(pathIn(typed).startsWith(repliesDir())).toBe(true);
+    expect(readFileSync(pathIn(typed), "utf-8")).toBe("line one\nline two");
+  });
+
+  it("injectReplyResult reports the delivery and types the path of the file", async () => {
+    expect(await injectReplyResult(PANE, "first\nsecond", "telegram", configWith(), mappingWith())).toBe("delivered");
+
+    expect(readFileSync(pathIn(typedSent()), "utf-8")).toBe("first\nsecond");
+  });
+
+  it("types the Feishu envelope header in the pane and saves only the message body", async () => {
+    const envelope = "[Feishu | ou_1 | oc_1 | 2026-12-31T03:00:00.000Z] first line\nsecond line";
+
+    expect(await injectReply(PANE, envelope, "feishu", configWith(), mappingWith())).toBe(true);
+
+    const typed = typedSent();
+    expect(typed).toContain("[Feishu | ou_1 | oc_1 | 2026-12-31T03:00:00.000Z]");
+    expect(typed).not.toContain("first line");
+    expect(readFileSync(pathIn(typed), "utf-8")).toBe("first line\nsecond line");
   });
 
   it("switches the file off with OMC_REPLY_TEXT_FILE=0 only", () => {

@@ -5,7 +5,10 @@
  * sanitization (buildReplyInjectionSteps) runs for real.
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterAll, afterEach } from "vitest";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 
 const herdrMocks = vi.hoisted(() => ({
   captureHerdrWorkerPane: vi.fn(),
@@ -37,6 +40,24 @@ vi.mock("../session-registry.js", async (importOriginal) => {
   };
 });
 
+const { stateRoot } = await vi.hoisted(async () => {
+  const { mkdtempSync } = await import("fs");
+  const { tmpdir } = await import("os");
+  const { join } = await import("path");
+  return { stateRoot: mkdtempSync(join(tmpdir(), "omc-herdr-state-")) };
+});
+
+// The daemon log and the global reply directory go to a temp root, never to the real ~/.omc.
+vi.mock("../../utils/paths.js", async (importOriginal) => {
+  const { join } = await import("path");
+  return {
+    ...(await importOriginal<typeof import("../../utils/paths.js")>()),
+    getGlobalOmcStateRoot: () => stateRoot,
+    getGlobalOmcStatePath: (...segments: string[]) => join(stateRoot, ...segments),
+  };
+});
+
+import type { SessionMapping } from "../session-registry.js";
 import {
   createMinimalDaemonEnv,
   injectReplyIntoHerdrPane,
@@ -186,4 +207,120 @@ describe("createMinimalDaemonEnv herdr pin forwarding", () => {
     expect("HERDR_BIN_PATH" in env).toBe(false);
     expect("HERDR_PANE_ID" in env).toBe(false);
   });
+});
+
+describe("injectReplyIntoHerdrPane and the reply file", () => {
+  const PANE = "w9:p2";
+  let projectDir: string;
+  let savedTextFile: string | undefined;
+
+  /** A mapping of the session; `overrides` adds the projectPath, or leaves it out. */
+  const mappingWith = (overrides: Partial<SessionMapping> = {}) =>
+    ({
+      platform: "telegram-bot",
+      messageId: "1",
+      sessionId: "s1",
+      tmuxPaneId: PANE,
+      tmuxSessionName: "",
+      event: "session-end",
+      createdAt: new Date().toISOString(),
+      lastSeenAt: new Date().toISOString(),
+      ...overrides,
+    }) as unknown as SessionMapping;
+
+  /** The prompt the Herdr agent surface received: exactly one call, to this pane. */
+  const promptSent = (): string => {
+    expect(herdrMocks.herdrSendPrompt).toHaveBeenCalledTimes(1);
+    expect(herdrMocks.herdrSendPrompt.mock.calls[0][0]).toBe(PANE);
+    return herdrMocks.herdrSendPrompt.mock.calls[0][1];
+  };
+
+  /** The path in the line `[message: <path>] ...` of a prompt. */
+  const pathIn = (prompt: string): string => /\[message: (.+?)\] /.exec(prompt)?.[1] ?? "";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    herdrMocks.isHerdrWorkerAlive.mockResolvedValue(true);
+    herdrMocks.captureHerdrWorkerPane.mockResolvedValue("Claude Code session output");
+    herdrMocks.herdrSendPrompt.mockResolvedValue(undefined);
+    savedTextFile = process.env.OMC_REPLY_TEXT_FILE;
+    delete process.env.OMC_REPLY_TEXT_FILE;
+    projectDir = mkdtempSync(join(tmpdir(), "omc-herdr-project-"));
+  });
+
+  afterEach(() => {
+    rmSync(projectDir, { recursive: true, force: true });
+    rmSync(join(stateRoot, "notify"), { recursive: true, force: true });
+    if (savedTextFile === undefined) delete process.env.OMC_REPLY_TEXT_FILE;
+    else process.env.OMC_REPLY_TEXT_FILE = savedTextFile;
+  });
+
+  it("types one line with the path of a file that holds the whole long multi-line reply", async () => {
+    const text = ["Pierwsza linia: zażółć gęślą jaźń", "b".repeat(600), "- `$(x)` \\ \"koniec\"", ""].join("\n");
+
+    await expect(
+      injectReplyIntoHerdrPane(PANE, text, "discord", config, mappingWith({ projectPath: projectDir })),
+    ).resolves.toBe(true);
+
+    const prompt = promptSent();
+    expect(prompt).not.toMatch(/[\r\n]/);
+    const path = pathIn(prompt);
+    expect(path.startsWith(join(projectDir, ".omc", "inbox", "replies"))).toBe(true);
+    expect(readFileSync(path)).toEqual(Buffer.from(text, "utf-8"));
+  });
+
+  it("saves a mapping without projectPath to the global reply directory, and the line names that file", async () => {
+    const text = `${"c".repeat(300)}\nd`;
+
+    await expect(injectReplyIntoHerdrPane(PANE, text, "discord", config, mappingWith())).resolves.toBe(true);
+
+    const path = pathIn(promptSent());
+    expect(path.startsWith(join(stateRoot, "notify", "replies"))).toBe(true);
+    expect(readFileSync(path, "utf-8")).toBe(text);
+  });
+
+  it("saves a multi-line route reply cut to the limit in the global reply directory", async () => {
+    await expect(injectReplyIntoHerdrPane(PANE, `${"a".repeat(600)}\nb`, "slack", config)).resolves.toBe(true);
+
+    const path = pathIn(promptSent());
+    expect(path.startsWith(join(stateRoot, "notify", "replies"))).toBe(true);
+    expect(readFileSync(path, "utf-8")).toBe("a".repeat(200));
+  });
+
+  it("types nothing and keeps the mapping when the reply file cannot be written", async () => {
+    // the project's .omc is a file, so the inbox cannot be created under it
+    writeFileSync(join(projectDir, ".omc"), "not a directory");
+
+    await expect(
+      injectReplyIntoHerdrPane(PANE, "x".repeat(600), "discord", config, mappingWith({ projectPath: projectDir })),
+    ).resolves.toBe(false);
+
+    expect(herdrMocks.herdrSendPrompt).not.toHaveBeenCalled();
+    expect(registryMocks.removeMessagesByPane).not.toHaveBeenCalled();
+  });
+
+  it("types a short one-line reply as it is, with no file", async () => {
+    await expect(
+      injectReplyIntoHerdrPane(PANE, "hello", "discord", config, mappingWith({ projectPath: projectDir })),
+    ).resolves.toBe(true);
+
+    expect(promptSent()).toBe("[reply:discord] hello");
+    expect(existsSync(join(projectDir, ".omc"))).toBe(false);
+    expect(existsSync(join(stateRoot, "notify"))).toBe(false);
+  });
+
+  it("with OMC_REPLY_TEXT_FILE=0 types a multi-line reply on one line, as before, with no file", async () => {
+    process.env.OMC_REPLY_TEXT_FILE = "0";
+
+    await expect(
+      injectReplyIntoHerdrPane(PANE, "line one\nline two", "discord", config, mappingWith({ projectPath: projectDir })),
+    ).resolves.toBe(true);
+
+    expect(promptSent()).toBe("[reply:discord] line one line two");
+    expect(existsSync(join(projectDir, ".omc"))).toBe(false);
+  });
+});
+
+afterAll(() => {
+  rmSync(stateRoot, { recursive: true, force: true });
 });
