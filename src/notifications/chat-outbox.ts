@@ -10,21 +10,23 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
   existsSync,
-  fsyncSync,
-  ftruncateSync,
   mkdirSync,
-  openSync,
   readFileSync,
   readdirSync,
   renameSync,
   statSync,
   unlinkSync,
   utimesSync,
-  writeSync,
 } from "node:fs";
 import { basename, join } from "node:path";
 import { atomicWriteFileSync } from "../lib/atomic-write.js";
-import { acquireFileLockSync, releaseFileLockSync, type FileLockHandle } from "../lib/file-lock.js";
+import {
+  acquireFileLockSync,
+  lockPathFor,
+  releaseFileLockSync,
+  withFileLockSync,
+  type FileLockHandle,
+} from "../lib/file-lock.js";
 import {
   ChannelApiError,
   SendNetworkError,
@@ -128,6 +130,8 @@ const UNKNOWN_TERMS_MS = [15_000, 60_000, 300_000, 900_000];
 const MAX_UNKNOWN_TRIES = 5;
 const LATE_AFTER_MS = 10 * 60 * 1000;
 const LOCK_STALE_MS = 120_000;
+/** How long a write or removal of one entry file waits for its lock, which is held for a few milliseconds at most. */
+const ENTRY_LOCK_WAIT_MS = 2_000;
 const MAX_SLEEP_MS = 5_000;
 const REPLY_PLATFORMS: ReadonlySet<ChatPlatform> = new Set<ChatPlatform>(["telegram", "discord-bot", "slack-bot"]);
 const PLATFORMS: ReadonlySet<string> = new Set(["telegram", "discord", "discord-bot", "slack", "slack-bot"]);
@@ -267,47 +271,31 @@ function serialize(entry: ChatEntry): string {
 }
 
 /**
- * Rewrites an entry in place. The file is opened without creating it, so a file removed meanwhile (by dropQueuedChats, say)
- * is not created again: the open fails, or the write goes to an unlinked file. A rename would create it again, so it is not
- * used here. A crash mid-write leaves unreadable JSON, which the next read moves to corrupt/. False when the file is gone or
- * cannot be written.
+ * Rewrites an entry atomically, under the entry's lock, so a reader sees the old file or the new one, never a part of it.
+ * A file removed meanwhile (by dropQueuedChats, say) is not written again: the existence check runs under the same lock, so
+ * nothing is created. False when the file is gone. Any other error throws, and so does a lock that cannot be taken within
+ * ENTRY_LOCK_WAIT_MS: the run stops, and the caller does not send what it could not record.
  */
 function rewriteEntry(file: string, entry: ChatEntry): boolean {
-  let fd: number;
-  try {
-    fd = openSync(file, "r+");
-  } catch {
-    return false;
-  }
-  try {
-    ftruncateSync(fd, 0);
-    writeSync(fd, serialize(entry), 0, "utf8");
-    fsyncSync(fd);
-    // Removed after the open: the entry is not sent, as if it had been removed before.
-    return existsSync(file);
-  } catch {
-    return false;
-  } finally {
-    closeSync(fd);
-  }
+  return withFileLockSync(
+    lockPathFor(file),
+    () => {
+      if (!existsSync(file)) return false;
+      atomicWriteFileSync(file, serialize(entry), undefined, undefined, true);
+      return true;
+    },
+    { timeoutMs: ENTRY_LOCK_WAIT_MS },
+  );
 }
 
+/** Removes a queue file. False when it was already gone; any other error throws. */
 function removeFile(file: string): boolean {
   try {
     unlinkSync(file);
     return true;
-  } catch {
-    return false;
-  }
-}
-
-/** Removes an entry that must not be sent. "next" when it is gone, "stop" when it stays, so the same entry is not picked again at once. */
-function dropEntry(file: string): "next" | "stop" {
-  try {
-    unlinkSync(file);
-    return "next";
   } catch (error) {
-    return isMissing(error) ? "next" : "stop";
+    if (isMissing(error)) return false;
+    throw error;
   }
 }
 
@@ -340,8 +328,12 @@ function expireEntry(file: string, entry: ChatEntry): boolean {
   try {
     atomicWriteFileSync(target, serialize(copy), undefined, undefined, true);
   } catch (error) {
-    // The text must not stay in expired/.
-    removeFile(target);
+    // The text must not stay in expired/; the error that stopped the copy is the one to report.
+    try {
+      removeFile(target);
+    } catch {
+      // The copy stays with its text; the error below stops the run anyway.
+    }
     throw error;
   }
   return true;
@@ -452,7 +444,8 @@ export function chatQueueStatus(): { queued: number; expired: number } {
 
 /**
  * Removes the questions and idle notices a session queued, when the session ends. Returns how many were removed.
- * A removed entry that is being sent is not written back: its file is gone.
+ * The removal holds the entry's lock, as rewriteEntry does, so a write in progress cannot bring the file back. A removed
+ * entry that is being sent is not written back: its file is gone.
  */
 export function dropQueuedChats(sessionId: string): number {
   let removed = 0;
@@ -460,7 +453,7 @@ export function dropQueuedChats(sessionId: string): number {
     const read = readEntryFile(file);
     if (read.kind !== "entry" || read.entry.ownerSessionId !== sessionId) continue;
     if (read.entry.event !== "ask-user-question" && read.entry.event !== "session-idle") continue;
-    if (removeFile(file)) removed += 1;
+    if (withFileLockSync(lockPathFor(file), () => removeFile(file), { timeoutMs: ENTRY_LOCK_WAIT_MS })) removed += 1;
   }
   return removed;
 }
@@ -809,21 +802,19 @@ async function sendEntry(stored: Stored, group: HeldGroup, ctx: Context): Promis
   const { file, entry } = stored;
   const at = ctx.now();
   if (ageOf(entry, at) > ENTRY_MAX_AGE_MS) {
-    try {
-      if (expireEntry(file, entry)) ctx.report.dropped += 1;
-      return "next";
-    } catch {
-      return "stop";
-    }
+    if (expireEntry(file, entry)) ctx.report.dropped += 1;
+    return "next";
   }
   // A session that went off the record sends nothing, queued copies included.
   if (entry.sessionIds.some((id) => offRecordMarkerExists(id))) {
     ctx.report.dropped += 1;
-    return dropEntry(file);
+    removeFile(file);
+    return "next";
   }
   if (entry.event === "session-idle" && hasNewerIdle(entry)) {
     ctx.report.dropped += 1;
-    return dropEntry(file);
+    removeFile(file);
+    return "next";
   }
   if (entry.inFlight) {
     // An earlier request had no answer (the worker died during it): its part may already be in the chat.
@@ -831,10 +822,10 @@ async function sendEntry(stored: Stored, group: HeldGroup, ctx: Context): Promis
   }
   const config = sendableConfig(entry);
   if (config === undefined || !holdsGroupLock(group)) return "stop";
-  // Written before the request: a worker that dies during it leaves the part marked as unknown.
+  // Written before the request: a worker that dies during it leaves the part marked as unknown. A write that fails throws,
+  // so nothing is sent; a file removed meanwhile is not sent either.
   entry.inFlight = true;
-  // Gone: removed meanwhile, so not sent. Not gone but not written: stop, or the same entry is picked again at once.
-  if (!rewriteEntry(file, entry)) return existsSync(file) ? "stop" : "next";
+  if (!rewriteEntry(file, entry)) return "next";
   const part = await sendPart(entry, config, at);
   return settlePart(file, entry, part, config, ctx.now(), ctx);
 }
@@ -870,16 +861,15 @@ async function drainGroup(group: HeldGroup, ctx: Context): Promise<void> {
   }
 }
 
-/** Moves the entries of a target that are older than a day to expired/, without sending them. */
+/**
+ * Moves the entries of a target that are older than a day to expired/, without sending them. A disk error throws: were it
+ * swallowed, the same entry would be found old again at once, and the worker would spin.
+ */
 function expireOld(entries: Stored[], ctx: Context): void {
   const at = ctx.now();
   for (const { file, entry } of entries) {
     if (ageOf(entry, at) <= ENTRY_MAX_AGE_MS) continue;
-    try {
-      if (expireEntry(file, entry)) ctx.report.dropped += 1;
-    } catch {
-      // The entry stays for the next run.
-    }
+    if (expireEntry(file, entry)) ctx.report.dropped += 1;
   }
 }
 

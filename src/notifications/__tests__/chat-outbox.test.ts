@@ -5,7 +5,17 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -30,6 +40,19 @@ vi.mock("../../../scripts/lib/secret-literals.mjs", async (importOriginal) => {
     ...actual,
     loadSecretLiterals: (...args: unknown[]) =>
       secretStore.current ?? (actual.loadSecretLiterals as (...rest: unknown[]) => unknown)(...args),
+  };
+});
+
+// While set, every atomic write of the queue fails the way a full disk does.
+const failWrites = vi.hoisted(() => ({ current: false }));
+vi.mock("../../lib/atomic-write.js", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    atomicWriteFileSync: (...args: unknown[]) => {
+      if (failWrites.current) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+      return (actual.atomicWriteFileSync as (...rest: unknown[]) => unknown)(...args);
+    },
   };
 });
 
@@ -201,6 +224,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   secretStore.current = null;
+  failWrites.current = false;
   restoreEnv();
   rmSync(home, { recursive: true, force: true });
 });
@@ -507,6 +531,91 @@ describe("chat outbox worker", () => {
     expect(calls[0].body).toContain("alert two");
     expect(calls[1].body).toContain("reply one");
     expect(queueFiles()).toEqual([]);
+  });
+});
+
+describe("chat outbox entry files", () => {
+  it("publishes each rewrite by rename: a reader during a request sees whole JSON with mode 0600", async () => {
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    queue("chan-1", ["part A", "part B"]);
+    const name = queueFiles()[0];
+    const file = join(chatDir, name);
+    const before = statSync(file).ino;
+    const seen: { entry?: ChatEntry; ino?: number; mode?: number } = {};
+    respond = () => {
+      if (seen.entry === undefined) {
+        seen.entry = readEntry(chatDir, name);
+        seen.ino = statSync(file).ino;
+        seen.mode = statSync(file).mode & 0o777;
+      }
+      return ok();
+    };
+
+    await run({ once: true });
+
+    expect(seen.entry?.inFlight).toBe(true);
+    expect(seen.entry?.parts).toEqual(["part A", "part B"]);
+    expect(seen.ino).not.toBe(before);
+    expect(seen.mode).toBe(0o600);
+    expect(lockFiles()).toEqual([]);
+  });
+
+  it("does not write back an entry removed during its request", async () => {
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    queue("chan-1", ["part A", "part B"]);
+    let removed = -1;
+    respond = () => {
+      removed = dropQueuedChats("s1");
+      return ok();
+    };
+
+    const report = await run();
+
+    expect(removed).toBe(1);
+    expect(calls).toHaveLength(1);
+    expect(calls.some((call) => call.body.includes("part B"))).toBe(false);
+    expect(queueFiles()).toEqual([]);
+    expect(lockFiles()).toEqual([]);
+    expect(report).toMatchObject({ sent: 1, pending: 0 });
+  });
+
+  it("sends nothing when the in-flight mark cannot be written, and the run stops with the error", async () => {
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    queue("chan-1", ["hello"]);
+    const before = queueText();
+    failWrites.current = true;
+
+    await expect(run()).rejects.toThrow("ENOSPC");
+
+    expect(calls).toHaveLength(0);
+    expect(queueText()).toBe(before);
+    expect(lockFiles()).toEqual([]);
+  });
+
+  it("stops at once when an expired copy cannot be written, and keeps no text in expired/", async () => {
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    writeEntry({ id: "old-reply", queuedAt: iso(clock - DAY_MS - HOUR_MS), dueAt: iso(clock - DAY_MS - HOUR_MS) });
+    failWrites.current = true;
+
+    await expect(run()).rejects.toThrow("ENOSPC");
+
+    expect(calls).toHaveLength(0);
+    expect(sleeps).toEqual([]);
+    expect(existsSync(join(chatDir, "expired", "old-reply.json"))).toBe(false);
+    expect(lockFiles()).toEqual([]);
+  });
+
+  it("stops the run when chat/expired is a plain file, without looping, and keeps the entry", async () => {
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    writeEntry({ id: "old-reply", queuedAt: iso(clock - DAY_MS - HOUR_MS), dueAt: iso(clock - DAY_MS - HOUR_MS) });
+    writeFileSync(join(chatDir, "expired"), "not a directory");
+
+    await expect(run()).rejects.toThrow();
+
+    expect(calls).toHaveLength(0);
+    expect(sleeps).toEqual([]);
+    expect(queueFiles()).toEqual(["old-reply.json"]);
+    expect(lockFiles()).toEqual([]);
   });
 });
 
