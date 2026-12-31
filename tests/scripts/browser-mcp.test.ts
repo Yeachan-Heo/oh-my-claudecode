@@ -3235,7 +3235,9 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
       expect(result.serverInfo).toEqual({ name: 'fake', version: '1.0.0' });
       expect(result.instructions.startsWith('Server text.\n\nSign-in pages: when a page shows a sign-in form, stop.')).toBe(true);
       expect(result.instructions).toContain('Ask the user to sign in once in a visible browser window');
-      expect(result.instructions.endsWith('do not retry in a loop.')).toBe(true);
+      expect(result.instructions).toContain('do not ask for one in the chat');
+      expect(result.instructions).toContain('set headless: false for this profile and restart Claude Code');
+      expect(result.instructions.endsWith('use only those values.')).toBe(true);
       expect(serverLines(sb).some((line) => line.includes('"method":"initialize"'))).toBe(true);
     } finally {
       relay.kill();
@@ -3257,21 +3259,30 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
     }
   }, 60_000);
 
-  it('passes the answer to initialize unchanged without a session window and when the server answers with an error', async () => {
-    const sbPlain = makeSandbox({ chrome: false });
-    const plain = startRelay(sbPlain, null, { FAKE_INSTRUCTIONS: 'Server text.' });
-    const sbError = makeSandbox({ chrome: false });
-    const browser = await fakeBrowser(sbError.root, false);
-    const failing = startRelay(sbError, { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] }, { FAKE_INIT_ERROR: '1' });
+  it('adds the sign-in rule to the answer to initialize when the session has no window, as when its window could not be opened', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const relay = startRelay(sb, null, { FAKE_INSTRUCTIONS: 'Server text.' });
     try {
-      plain.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
-      await waitFor(() => plain.clientLines().length === 1);
-      expect(plain.clientLines()[0]).toEqual({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'fake', version: '1.0.0' }, instructions: 'Server text.' } });
+      relay.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+      await waitFor(() => relay.clientLines().length === 1);
+      const result = relay.clientLines()[0].result;
+      expect(result.serverInfo).toEqual({ name: 'fake', version: '1.0.0' });
+      expect(result.instructions.startsWith('Server text.\n\nSign-in pages: when a page shows a sign-in form, stop.')).toBe(true);
+      expect(result.instructions.endsWith('use only those values.')).toBe(true);
+    } finally {
+      relay.kill();
+    }
+  }, 60_000);
+
+  it('passes an error answer to initialize on unchanged', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const failing = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] }, { FAKE_INIT_ERROR: '1' });
+    try {
       failing.send({ jsonrpc: '2.0', id: 2, method: 'initialize', params: {} });
       await waitFor(() => failing.clientLines().length === 1);
       expect(failing.clientLines()[0]).toEqual({ jsonrpc: '2.0', id: 2, error: { code: -32600, message: 'no init' } });
     } finally {
-      plain.kill();
       failing.kill();
       browser.close();
     }

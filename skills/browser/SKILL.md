@@ -53,7 +53,11 @@ A page `alert`, `confirm` or `prompt` blocks the page until it is answered. Answ
 
 ## Sign-in pages
 
-When a page shows a sign-in form, stop there. Do not type, guess or look for a password, code or token, do not ask for one in the chat, and do not try another way around the login. Ask the user to sign in once in a visible browser window (a profile with `headless: false`, or an attached browser: see [reference.md](reference.md)) and wait for their answer. Then take a fresh snapshot of the page and carry on with the task. If the sign-in form is still shown, say so and stop: do not retry in a loop.
+When a page shows a sign-in form, stop there. Do not type, guess or look for a password, code or token, do not ask for one in the chat, and do not try another way around the login. Ask the user to sign in once in a visible browser window and wait for their answer. Then take a fresh snapshot of the page and carry on with the task. If the sign-in form is still shown, say so and stop: do not retry in a loop.
+
+The default profile `omc` is headless and has no window, so check this first. Tell the user the URL, and that they must set `"headless": false` for the same profile name in the user config (or use an attached browser: see [reference.md](reference.md)), stop the other sessions that use this profile (a running headless Chrome is reused without a window), and restart Claude Code. Then open the URL again and take a snapshot. The same applies when this session's window could not be opened. Logins stay in the data directory of their profile name, so a profile with another name does not carry them over.
+
+This does not apply when the task is to test sign-in or sign-up, with a test account that the user gave for it or that the task itself creates: use only those values.
 
 ## Safety
 

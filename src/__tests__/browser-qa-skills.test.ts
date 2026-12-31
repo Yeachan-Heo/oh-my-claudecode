@@ -45,7 +45,7 @@ describe('browser QA skills', () => {
     }
   });
 
-  it('browser skill has a sign-in section after Dialogs: stop, never type a credential, ask the user once, no retry loop', () => {
+  it('browser skill has a sign-in section after Dialogs: stop, never type a credential, ask the user once, no retry loop, headless default with restart, test-account exception', () => {
     const text = read('browser', 'SKILL.md');
     const dialogs = text.indexOf('\n## Dialogs\n');
     const signIn = text.indexOf('\n## Sign-in pages\n');
@@ -53,7 +53,7 @@ describe('browser QA skills', () => {
     expect(signIn).toBeGreaterThan(dialogs);
     const rest = text.slice(signIn + 1);
     const section = rest.slice(0, rest.indexOf('\n## '));
-    for (const phrase of ['stop there', 'Do not type, guess or look for a password', 'ask for one in the chat', 'headless: false', 'do not retry in a loop']) {
+    for (const phrase of ['stop there', 'Do not type, guess or look for a password', 'ask for one in the chat', 'headless: false', 'restart Claude Code', 'do not retry in a loop', 'test account', 'use only those values']) {
       expect(section, phrase).toContain(phrase);
     }
   });

@@ -28,9 +28,11 @@ const TARGET_WAIT_MS = 5_000;
 const PAGE_POLL_MS = 250;
 const LIST_MISS_LIMIT = 5;
 const SIGN_IN_RULE = [
-  'Sign-in pages: when a page shows a sign-in form, stop. Do not type, guess or look for passwords, codes or tokens, and do not try',
-  'another way around the login. Ask the user to sign in once in a visible browser window and wait for their answer. Then take a fresh',
-  'snapshot of the page and continue. If the sign-in form is still shown, say so and stop; do not retry in a loop.',
+  'Sign-in pages: when a page shows a sign-in form, stop. Do not type, guess or look for a password, code or token, do not ask for one',
+  'in the chat, and do not go around the login. Ask the user to sign in once in a visible browser window, then take a fresh snapshot',
+  'and continue; if the form is still shown, say so and stop. With no visible window (the default profile is headless), tell the user',
+  'to set headless: false for this profile and restart Claude Code. Not for a sign-in or sign-up test with a test account the user',
+  'gave or the task creates: use only those values.',
 ].join(' ');
 
 const keyOf = (id) => JSON.stringify(id);
@@ -105,7 +107,7 @@ function isOpenable(message) {
  * Relays the messages of one session between its client (`input`, `output`) and its server (`server`: a child process with
  * pipes for stdin and stdout). `sessionWindow` is `{ wsUrl, targetId, tabs }`: the window the session opened, and the array of
  * the pages it opened in it, which this relay fills and the launcher closes. With `sessionWindow` null every message is passed
- * on unchanged.
+ * on unchanged, except that the answer to initialize still carries the sign-in rule.
  *
  * Returns `{ drained }`, a promise that resolves once the server has exited and no new_page is being opened.
  */
@@ -414,11 +416,11 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
 
   const handle = (line) => {
     if (inputEnded) return;
-    const message = sessionWindow === null ? null : parse(line);
+    const message = parse(line);
     if (message?.method === 'notifications/cancelled') cancelRequest(message.params?.requestId);
     if (message?.method === 'initialize' && message.id !== undefined) clientPending.set(keyOf(message.id), { initialize: true });
-    // Only requests (tools/call with an id) wait behind a new_page. Notifications, ping and answers pass at once.
-    if (message?.method !== 'tools/call' || message.id === undefined) {
+    // Only requests (tools/call with an id) wait behind a new_page, and only with a window. Notifications, ping and answers pass at once.
+    if (sessionWindow === null || message?.method !== 'tools/call' || message.id === undefined) {
       toServer(line);
       return;
     }
