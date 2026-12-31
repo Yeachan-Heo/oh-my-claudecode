@@ -1016,6 +1016,7 @@ omc ask claude --agent-prompt executor --prompt "create an implementation plan"
 ```
 
 - Provider matrix: `claude | codex | gemini | antigravity | grok | cursor | muse`
+- Put `--read-only`, `--allow-write` and `--agent-prompt` before the prompt flag (`-p`, `--print` or `--prompt`): every argument after it is prompt text. `--prompt-stdin` takes the place of the prompt flag. One of these flags as a separate argument after the prompt flag is refused with exit code 1, and no provider starts. A prompt in quotes may contain their names.
 - On Windows, `claude`, `codex`, `gemini` and `copilot` receive the prompt on stdin. A provider whose CLI is a `.cmd` or `.bat` file without a package script (for example `cursor-agent` installed as a `.cmd` shim) receives the prompt as an argument that cmd.exe reads. A prompt with a double quote, a percent sign, a bang, a line break or a NUL character is refused before the provider starts; the error names those characters and never prints the prompt. A multi-line prompt, such as one built with `--agent-prompt`, is refused the same way. Shorten the prompt to one line without those characters, or install the provider as an `.exe`.
 - Artifacts: `.omc/artifacts/ask/{provider}-{slug}-{timestamp}.md`
 - Canonical env vars: `OMC_ASK_ADVISOR_SCRIPT`, `OMC_ASK_ORIGINAL_TASK`, `OMC_RESTRICTED_SURFACE` (`1` turns on the restricted surface below; off by default)
