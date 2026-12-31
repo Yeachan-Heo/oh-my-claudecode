@@ -68,16 +68,14 @@ async function commitRevisioned<T>(
 
 /**
  * A recovery whose owner is alive, a scale-down, or a scale-up that is not committed: each one changes the workers, so the sleep
- * waits for it. A recovery whose owner is dead blocks nothing. A scale-down still draining or a scale-up still reserved under a dead
- * owner has started no effect, so it blocks nothing either: the next scale operation replaces it.
+ * waits for it. A scale-down or a scale-up is refused whatever its owner is, dead or alive; only a recovery whose owner is dead
+ * blocks nothing.
  */
 function teamChangeInProgress(config: TeamConfig): boolean {
   const ownerDead = config.runtime_owner_epoch !== undefined && isProcessIdentityDead(config.runtime_owner_epoch);
-  const scaleDown = config.active_scale_down;
-  const scaleUp = config.active_scale_up;
   return (config.active_recovery !== undefined && !ownerDead)
-    || (scaleDown !== undefined && !(scaleDown.phase === 'draining' && isProcessIdentityDead(scaleDown)))
-    || (scaleUpFenceBlocks(config) && !(scaleUp?.phase === 'reserved' && isProcessIdentityDead(scaleUp)));
+    || config.active_scale_down !== undefined
+    || scaleUpFenceBlocks(config);
 }
 
 function currentOwner(): TeamSleepState['owner'] {

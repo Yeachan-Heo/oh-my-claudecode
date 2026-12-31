@@ -619,8 +619,8 @@ describe('sleepTeam', () => {
       expect(killed()).toEqual([]);
     });
 
-    it('goes ahead over a scale-down a dead owner left draining: no worker has moved yet', async () => {
-      writeConfig(baseConfig({
+    it.each<[string, Partial<TeamConfig>]>([
+      ['a scale-down still draining', {
         active_scale_down: {
           operation_id: 'scale-down-1',
           phase: 'draining',
@@ -631,14 +631,8 @@ describe('sleepTeam', () => {
           created_at: parkedAt,
           updated_at: parkedAt,
         },
-      }));
-
-      await expect(sleep()).resolves.toMatchObject({ outcome: 'asleep' });
-      expect(killed()).toEqual(['%1', '%2']);
-    });
-
-    it('goes ahead over a scale-up a dead owner left reserved: no effect has started', async () => {
-      writeConfig(baseConfig({
+      }],
+      ['a scale-up still reserved', {
         active_scale_up: {
           operation_id: 'scale-up-1',
           phase: 'reserved',
@@ -648,13 +642,7 @@ describe('sleepTeam', () => {
           created_at: parkedAt,
           updated_at: parkedAt,
         },
-      }));
-
-      await expect(sleep()).resolves.toMatchObject({ outcome: 'asleep' });
-      expect(killed()).toEqual(['%1', '%2']);
-    });
-
-    it.each<[string, Partial<TeamConfig>]>([
+      }],
       ['a scale-down in its effects', {
         active_scale_down: {
           operation_id: 'scale-down-1',
@@ -678,7 +666,7 @@ describe('sleepTeam', () => {
           updated_at: parkedAt,
         },
       }],
-    ])('still refuses over %s of a dead owner, and changes nothing', async (_label, extra) => {
+    ])('refuses over %s even though its owner is dead, and changes nothing', async (_label, extra) => {
       const config = baseConfig(extra);
       writeConfig(config);
 
