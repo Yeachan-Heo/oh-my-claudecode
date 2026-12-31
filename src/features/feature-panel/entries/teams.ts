@@ -1602,6 +1602,16 @@ const settings: SettingEntry[] = [
     name: 'omc-jsonc:team.workerAllow',
     feature: 'team-read-guard',
   },
+  {
+    kind: 'value',
+    name: 'omc-jsonc:requires.env',
+    feature: 'team-runtime',
+  },
+  {
+    kind: 'value',
+    name: 'omc-jsonc:requires.bin',
+    feature: 'team-runtime',
+  },
   ...['maxAgents', 'defaultAgentType', 'worktreeMode', 'multiplexer', 'costMode', 'monitorIntervalMs', 'shutdownTimeoutMs'].map(
     (key): SettingEntry => configValue(`team.ops.${key}`, 'team-ops'),
   ),

@@ -147,6 +147,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 - `bashHistory` (`.omc-config.json`, default `true`): plugin only, not on Windows. Each Bash command that succeeds is appended to `~/.bash_history`. `false`, or `{ "enabled": false }`, stops it.
 - `teleport.symlinkNodeModules` (default `true`): `omc teleport` links the parent repository's `node_modules` into a new worktree when `package.json` matches; `false` installs the dependencies instead.
 - SDK sessions only (`createOmcSession`): `permissions.allowBash`, `permissions.allowEdit` and `permissions.allowWrite` leave their tool out of the pre-approved list when `false`. `features.continuationEnforcement` and `features.autoContextInjection` (both on by default) leave out the continuation prompt and the project context files of the system prompt when `false`. Claude Code ignores all of them. `features.lspTools` is described in [TOOLS.md](TOOLS.md#lsp).
+- `requires` (`.claude/omc.jsonc`, project only; default unset): the names of the variables and programs the project needs, for example `{ "requires": { "env": ["STRIPE_API_KEY"], "bin": ["ffmpeg"] } }`. Names only: never write a value here. OMC prints these names when something is missing.
 
 ### Environment Variables
 
