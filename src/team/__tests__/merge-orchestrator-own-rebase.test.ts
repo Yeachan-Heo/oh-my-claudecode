@@ -422,4 +422,139 @@ describe('worker rebases between two owners', () => {
     expect(isAncestorOfLeader(tip)).toBe(merges);
     expect(unmerged).toEqual(merges ? [] : [{ workerName: worker.name, reason: 'worker-base-unknown' }]);
   }, 30_000);
+
+  function interactiveRebase(cwd: string, upstream: string, todoText: string, todoDir: string): void {
+    mkdirSync(todoDir, { recursive: true });
+    const todo = join(todoDir, `todo-${randomUUID()}`);
+    writeFileSync(todo, todoText);
+    execFileSync('git', ['rebase', '-i', upstream], {
+      cwd,
+      env: { ...process.env, GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: `cp '${todo}'` },
+      stdio: 'pipe',
+    });
+  }
+
+  it('holds a worker whose interactive rebase reset to a dropped leader commit when the leader reflog expired', async () => {
+    const { repoRoot, worker, config } = await setup(`todo-reset-dropped-${randomUUID().slice(0, 12)}`);
+    writeFileSync(join(repoRoot, 'basefile.txt'), 'base\n');
+    git(repoRoot, 'add', 'basefile.txt');
+    git(repoRoot, 'commit', '-qm', 'base');
+    git(worker.worktreePath, 'reset', '-q', '--hard', fixture.leaderBranch);
+    const saved = await integrate(config, worker);
+    const own = await fixture.commitFile(worker.name, 'own.txt', 'own\n');
+    writeFileSync(join(repoRoot, 'removed.txt'), 'removed\n');
+    git(repoRoot, 'add', 'removed.txt');
+    git(repoRoot, 'commit', '-qm', 'leader commit later removed');
+    const dropped = fixture.getBranchSha(fixture.leaderBranch);
+    interactiveRebase(worker.worktreePath, saved, `reset ${dropped}\npick ${own} own\n`, join(repoRoot, '.omc'));
+    expect(readFileSync(headReflogPath(worker.worktreePath), 'utf-8')).toMatch(/\(reset\): '/);
+    await fixture.commitFile(worker.name, 'later.txt', 'later\n');
+    git(repoRoot, 'reset', '-q', '--hard', saved);
+    git(repoRoot, 'reflog', 'expire', '--expire-unreachable=now', `refs/heads/${fixture.leaderBranch}`);
+    const { unmerged } = await runSuccessor(config, worker.name, saved);
+    expect(existsSync(join(repoRoot, 'removed.txt'))).toBe(false);
+    expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(saved);
+    expect(unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+  }, 30_000);
+
+  it('merges a --rebase-merges rebase between two owners', async () => {
+    const { repoRoot, base, worker, config } = await setup(`rebase-merges-${randomUUID().slice(0, 12)}`);
+    await fixture.commitFile(worker.name, 'w1.txt', 'w1\n');
+    git(worker.worktreePath, 'checkout', '-qb', 'worker-side');
+    await fixture.commitFile(worker.name, 'side.txt', 'side\n');
+    git(worker.worktreePath, 'checkout', '-q', worker.branch);
+    await fixture.commitFile(worker.name, 'w2.txt', 'w2\n');
+    git(worker.worktreePath, 'merge', '-q', '--no-ff', '-m', 'worker merge', 'worker-side');
+    await saveUnmergedTip(config, worker.name, base);
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-qm', 'leader work');
+    git(worker.worktreePath, 'rebase', '-q', '--rebase-merges', fixture.leaderBranch);
+    const log = readFileSync(headReflogPath(worker.worktreePath), 'utf-8');
+    expect(log).toContain('(reset)');
+    expect(log).toMatch(/rebase(?: \([^)]*\))?: worker merge/);
+    const tip = await fixture.commitFile(worker.name, 'later.txt', 'later\n');
+    const { unmerged } = await runSuccessor(config, worker.name, base);
+    expect(unmerged).toEqual([]);
+    expect(isAncestorOfLeader(tip)).toBe(true);
+  }, 30_000);
+
+  it('merges an interactive rebase that resets to the worker own commit between two owners', async () => {
+    const { repoRoot, base, worker, config } = await setup(`reset-own-commit-${randomUUID().slice(0, 12)}`);
+    await fixture.commitFile(worker.name, 'worker.txt', 'original\n');
+    await saveUnmergedTip(config, worker.name, base);
+    const own = await fixture.commitFile(worker.name, 'own.txt', 'own\n');
+    await fixture.commitFile(worker.name, 'dropped-in-rebase.txt', 'dropped\n');
+    const dropped = fixture.getBranchSha(worker.branch);
+    interactiveRebase(worker.worktreePath, base, `reset ${own}\n`, join(repoRoot, '.omc'));
+    expect(readFileSync(headReflogPath(worker.worktreePath), 'utf-8')).toMatch(/\(reset\): '/);
+    const { unmerged } = await runSuccessor(config, worker.name, base);
+    expect(unmerged).toEqual([]);
+    expect(isAncestorOfLeader(own)).toBe(true);
+    expect(isAncestorOfLeader(dropped)).toBe(false);
+  }, 30_000);
+
+  it('merges a worker that ran git pull --rebase with a conflict and continued it between two owners', async () => {
+    const { repoRoot, worker, config } = await setup(`pull-rebase-conflict-${randomUUID().slice(0, 12)}`);
+    const cwd = worker.worktreePath;
+    const body = (value: string): string => `one\ntwo\nconst limit = ${value};\nfour\nfive\n`;
+    writeFileSync(join(repoRoot, 'x.ts'), body('1'));
+    git(repoRoot, 'add', 'x.ts');
+    git(repoRoot, 'commit', '-qm', 'base x');
+    git(cwd, 'reset', '-q', '--hard', fixture.leaderBranch);
+    const startBase = fixture.getBranchSha(fixture.leaderBranch);
+    const first = active = await startMergeOrchestrator(config);
+    await first.registerWorker(worker.name, startBase);
+    await fixture.commitFile(worker.name, 'worker.txt', 'merged by the first owner\n');
+    await first.pollOnce();
+    await first.drainAndStop({ handOff: true } as never);
+    active = undefined;
+    await fixture.commitFile(worker.name, 'one.txt', 'one\n');
+    writeFileSync(join(cwd, 'x.ts'), body('3'));
+    git(cwd, 'add', 'x.ts');
+    git(cwd, 'commit', '-qm', 'conflict');
+    await fixture.commitFile(worker.name, 'three.txt', 'three\n');
+    writeFileSync(join(repoRoot, 'x.ts'), body('2'));
+    writeFileSync(join(repoRoot, 'leader-new.txt'), 'leader work\n');
+    git(repoRoot, 'add', 'x.ts', 'leader-new.txt');
+    git(repoRoot, 'commit', '-qm', 'leader work');
+    expect(() => git(cwd, 'pull', '--rebase', '.', fixture.leaderBranch)).toThrow();
+    writeFileSync(join(cwd, 'x.ts'), body('3'));
+    git(cwd, 'add', 'x.ts');
+    git(cwd, 'rebase', '--continue');
+    await fixture.commitFile(worker.name, 'last.txt', 'last\n');
+    expect(readFileSync(headReflogPath(cwd), 'utf-8')).toMatch(/pull --rebase .*\(pick\)/);
+    const { unmerged } = await runSuccessor(config, worker.name, startBase);
+    expect(unmerged).toEqual([]);
+    expect(git(repoRoot, 'ls-tree', '--name-only', fixture.leaderBranch).split('\n')).toContain('last.txt');
+  }, 30_000);
+
+  it('holds a worker after a pull --rebase rebase that resets to a dropped leader commit', async () => {
+    const { repoRoot, worker, config } = await setup(`pull-rebase-reset-dropped-${randomUUID().slice(0, 12)}`);
+    git(worker.worktreePath, 'reset', '-q', '--hard', fixture.leaderBranch);
+    const saved = await integrate(config, worker);
+    const own = await fixture.commitFile(worker.name, 'own.txt', 'own\n');
+    git(repoRoot, 'branch', 'before', saved);
+    writeFileSync(join(repoRoot, 'removed.txt'), 'removed\n');
+    git(repoRoot, 'add', 'removed.txt');
+    git(repoRoot, 'commit', '-qm', 'leader commit later removed');
+    const dropped = fixture.getBranchSha(fixture.leaderBranch);
+    const todoDir = join(repoRoot, '.omc');
+    mkdirSync(todoDir, { recursive: true });
+    const todo = join(todoDir, `todo-pull-${randomUUID()}`);
+    writeFileSync(todo, `reset ${dropped}\npick ${own} own\n`);
+    execFileSync('git', ['pull', '--rebase=interactive', '.', 'before'], {
+      cwd: worker.worktreePath,
+      env: { ...process.env, GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: `cp '${todo}'` },
+      stdio: 'pipe',
+    });
+    expect(readFileSync(headReflogPath(worker.worktreePath), 'utf-8')).toMatch(/pull --rebase=interactive .*\(reset\): '/);
+    await fixture.commitFile(worker.name, 'later.txt', 'later\n');
+    git(repoRoot, 'reset', '-q', '--hard', saved);
+    git(repoRoot, 'reflog', 'expire', '--expire-unreachable=now', `refs/heads/${fixture.leaderBranch}`);
+    const { unmerged } = await runSuccessor(config, worker.name, saved);
+    expect(existsSync(join(repoRoot, 'removed.txt'))).toBe(false);
+    expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(saved);
+    expect(unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+  }, 30_000);
 });

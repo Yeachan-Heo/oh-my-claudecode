@@ -222,12 +222,16 @@ function parseRebaseReflogPhase(message: string): RebaseReflogPhase {
     // The text differs between Git versions ("returning to <ref>", older "updating HEAD").
     if (phase === 'abort') return 'abort';
     if (phase === 'finish') return 'finish';
+    // An interactive rebase `reset` step moves HEAD like a plain reset; its destination must be checked.
+    if (phase === 'reset') return 'reset';
     if (REBASE_PHASE_NAMES.has(phase)) return 'other';
     // Standard actions such as `commit (amend): ...` end in a parenthetical before the colon.
     return STANDARD_REFLOG_ACTION_PREFIX.test(prefix) ? 'none' : 'ambiguous';
   }
   // A standard `git reset` entry returns HEAD to the recorded destination.
   if (prefix === 'reset') return 'reset';
+  // A merge commit made by `git rebase --rebase-merges` is recorded as a plain `rebase:` entry.
+  if (prefix === 'rebase') return message.slice(colon + 1).startsWith(' ') ? 'other' : 'ambiguous';
   if (!STANDARD_REFLOG_ACTION_PREFIX.test(prefix) && /\([^()]+\): /.test(message.slice(colon + 1))) {
     return 'ambiguous';
   }
@@ -567,6 +571,16 @@ interface HeadReflogEntry {
   oldSha: string;
   newSha: string;
   message: string;
+}
+
+/** True when a reflog entry moved HEAD nowhere, such as `git reset --hard HEAD`. */
+function isNoOpReflogEntry(entry: HeadReflogEntry): boolean {
+  return entry.oldSha === entry.newSha;
+}
+
+/** True when a reflog entry records a merge of commits, not a rebase step whose text happens to start with `pull`. */
+function isMergeReflogEntry(message: string, phase: RebaseReflogPhase): boolean {
+  return phase !== 'other' && /^(?:merge |pull|commit \(merge\):)/.test(message);
 }
 
 /**
@@ -1647,6 +1661,7 @@ export async function startMergeOrchestrator(
   /** Whether surviving HEAD reflog entries show a commit rewrite or a rebase of the worker branch. */
   function reflogEntriesShowRewrite(entries: HeadReflogEntry[]): boolean {
     for (const entry of entries) {
+      if (isNoOpReflogEntry(entry)) continue;
       if (parseRebaseReflogPhase(entry.message) !== 'none') return true;
       if (/^0+$/.test(entry.oldSha)) continue;
       if (/^0+$/.test(entry.newSha)) return true;
@@ -1716,7 +1731,7 @@ export async function startMergeOrchestrator(
       // A step without its start names no target. `git reflog expire --rewrite` can close the gap that the start left.
       // The step that made originalSha belongs to an earlier rebase.
       const madeOriginal = offset === 0 && entry.newSha === originalSha;
-      if (['other', 'finish', 'abort'].includes(phase) && !rebasing && !madeOriginal && entry.oldSha !== entry.newSha) return undefined;
+      if (['other', 'finish', 'abort'].includes(phase) && !rebasing && !madeOriginal && !isNoOpReflogEntry(entry)) return undefined;
       if (phase === 'start') rebasing = true;
       else if (phase === 'finish' || phase === 'abort') rebasing = false;
       for (const attempt of attempts) for (const reset of attempt.resets) reset.headsSince.push(entry.newSha);
@@ -1725,7 +1740,9 @@ export async function startMergeOrchestrator(
       } else if (phase === 'abort' && latest && entry.newSha === latest.startedFrom) {
         latest.aborted = true;
       } else if (phase === 'reset') {
-        for (const attempt of attempts) attempt.resets.push({ to: entry.newSha, headsSince: [entry.newSha] });
+        if (!isNoOpReflogEntry(entry)) {
+          for (const attempt of attempts) attempt.resets.push({ to: entry.newSha, headsSince: [entry.newSha] });
+        }
       } else if (phase === 'finish' && latest) {
         latest.finished = true;
         latest.finishReturn = parseRebaseFinishReturn(entry.message);
@@ -1794,7 +1811,8 @@ export async function startMergeOrchestrator(
       const parents = gitOutput(config.repoRoot, 'rev-list', '--max-count=1', '--parents', newSha).trim().split(/\s+/).slice(1);
       return parents.length > 1 && parents.filter((parent) => parent !== oldSha).every(isKnown);
     };
-    for (const { oldSha, newSha, message } of entries) {
+    for (const entry of entries) {
+      const { oldSha, newSha, message } = entry;
       const phase = parseRebaseReflogPhase(message);
       const checkedOut = /^checkout: moving from \S+ to (.+)$/.exec(message)?.[1];
       if (phase === 'start') {
@@ -1816,8 +1834,8 @@ export async function startMergeOrchestrator(
         rebase = undefined;
         continue;
       }
-      if (oldSha === newSha) continue;
-      const merges = /^(?:merge |pull|commit \(merge\):)/.test(message);
+      if (isNoOpReflogEntry(entry)) continue;
+      const merges = isMergeReflogEntry(message, phase);
       const makesCommit = !merges && /^(?:commit\b|cherry-pick\b|revert\b|am: )/.test(message);
       if (!onBranch && !rebase) {
         if (isKnown(oldSha) && (makesCommit || (merges && mergesKnown(oldSha, newSha)))) own.push(newSha);
@@ -1868,7 +1886,7 @@ export async function startMergeOrchestrator(
       const entry = entries[index]!;
       if (entry.oldSha !== cursor) return false;
       // `git stash` and `git reset --hard HEAD` record a reset that leaves HEAD where it was.
-      if (entry.oldSha === entry.newSha) continue;
+      if (isNoOpReflogEntry(entry)) continue;
       const rebased = rebasesChecked && !['none', 'ambiguous', 'reset'].includes(parseRebaseReflogPhase(entry.message));
       if (!rebased && !/^commit(?::| \((?:initial|amend)\):)/.test(entry.message)) return false;
       if (entry.message.startsWith('commit (amend):') && isMergeCommit(entry.oldSha)) return false;
@@ -2275,6 +2293,7 @@ export async function startMergeOrchestrator(
     const rest: HeadReflogEntry[] = [];
     let start: number | undefined;
     for (const entry of since) {
+      if (isNoOpReflogEntry(entry)) continue;
       const phase = parseRebaseReflogPhase(entry.message);
       if (phase === 'abort' && start !== undefined && entry.newSha === rest[start]!.oldSha) {
         rest.length = start;
@@ -2289,6 +2308,7 @@ export async function startMergeOrchestrator(
     if (others.length === 0) {
       let cursor = originalSha;
       for (const entry of since) {
+        if (isNoOpReflogEntry(entry)) continue;
         if (entry.oldSha !== cursor) return false;
         cursor = entry.newSha;
       }
