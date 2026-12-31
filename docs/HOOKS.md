@@ -116,6 +116,10 @@ export OMC_SKIP_HOOKS="keyword-detector,notepad"
 
 Separate hook names with commas to skip only those hooks.
 
+## Turn-failed alert (opt-in, events.turn-failed.enabled)
+
+`scripts/turn-failed-notify.mjs` runs on `StopFailure` (fourth entry, 5 s limit). When a turn ends in an API error it sends a `turn-failed` notification. It is off unless the notification config has `"events": { "turn-failed": { "enabled": true } }`; `"enabled": false` there turns it off again, and no entry means no alert. `run.cjs` ends the hook before it starts unless `OMC_NOTIFY` is not `0` and at least one chat adapter switch (`OMC_<ID>=1`, the adapters listed in [NOTIFICATIONS.md](NOTIFICATIONS.md)) is exactly `1`, or `OMC_WORKER_ALERT_ENV` is set. The hook writes nothing to stdout and exits 0 in every case. The details of the repeat rule, the stream exception and the off-record rule are in [NOTIFICATIONS.md](NOTIFICATIONS.md#setup).
+
 ## Record commands (opt-in, OMC_OFF_RECORD=1 or OMC_MEMORY=1)
 
 With `OMC_OFF_RECORD=1`, or `OMC_MEMORY=1` while `OMC_OFF_RECORD` is unset (default off), a prompt whose first line is one of these commands is handled by the hooks:

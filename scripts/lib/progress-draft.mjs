@@ -14,6 +14,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSy
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isOffRecordEgress, offRecordMarkerExists } from './off-record-gate.mjs';
+import { describeTurnFailure } from './turn-failure.mjs';
 
 // Literal dist paths, checked by scripts/plugin-shipping-surface.mjs.
 const PACKAGE_ROOT = dirname(fileURLToPath(import.meta.url));
@@ -29,8 +30,9 @@ const SESSION_ID = /^[A-Za-z0-9_-]{1,200}$/;
 const TOOL_ARG_MAX = 120;
 const TOOL_NAME_MAX = 64;
 const ERROR_MAX = 120;
+const FAILURE_MAX = 240;
 const TEXT_MAX = 1500;
-const FIELD_MAX = { tool: TOOL_NAME_MAX, arg: TOOL_ARG_MAX, text: TEXT_MAX, error: ERROR_MAX };
+const FIELD_MAX = { tool: TOOL_NAME_MAX, arg: TOOL_ARG_MAX, text: TEXT_MAX, error: ERROR_MAX, failure: FAILURE_MAX };
 // Secrets in a tool argument that the token rules do not match: a password in a URL, the user:password of curl -u, a
 // password flag, and a KEY=value assignment whose name says it holds a secret. The name stays; the value is masked.
 const ARG_SECRET_RULES = [
@@ -85,7 +87,7 @@ function toolTarget(input) {
 function fieldsFor(kind, data) {
   if (kind === 'tool') return { tool: data.tool_name ?? data.toolName, arg: toolTarget(data.tool_input ?? data.toolInput) };
   if (kind === 'end') return { text: data.last_assistant_message };
-  if (kind === 'error') return { error: data.error };
+  if (kind === 'error') return { error: data.error, failure: describeTurnFailure(data).sentence };
   return {};
 }
 
@@ -134,8 +136,11 @@ function redactField(key, value) {
   return redactTokens(value);
 }
 
-/** A row as one JSON object: redacted, cut per field, and shortened until it fits PROGRESS_ROW_MAX_BYTES. */
-function buildRow(kind, data) {
+/**
+ * A row as one JSON object: redacted, cut per field, and shortened until it fits PROGRESS_ROW_MAX_BYTES. An error row of a
+ * Claude pool worker (OMC_ACCOUNTS_WORKER_ID) is marked deferred: its outcome is decided elsewhere.
+ */
+function buildRow(kind, data, env) {
   const row = { ts: new Date().toISOString(), kind };
   for (const [key, value] of Object.entries(fieldsFor(kind, data))) {
     if (typeof value !== 'string' || value === '') continue;
@@ -143,6 +148,7 @@ function buildRow(kind, data) {
     row[key] = masked.slice(0, FIELD_MAX[key]).join('');
     if (masked.length > FIELD_MAX[key]) row.cut = true;
   }
+  if (kind === 'error' && String(env.OMC_ACCOUNTS_WORKER_ID ?? '').trim() !== '') row.deferred = true;
   while (Buffer.byteLength(JSON.stringify(row), 'utf8') > PROGRESS_ROW_MAX_BYTES && typeof row.text === 'string') {
     const chars = Array.from(row.text);
     if (chars.length === 0) break;
@@ -200,7 +206,7 @@ export function recordChannelStreamRow(event, data, directory, env = process.env
   if (offRecordMarkerExists(sessionId, env) || isOffRecordEgress({ sessionId, prompt: data?.prompt }, env)) return false;
 
   const progressPath = join(getOmcRoot(directory), 'state', 'sessions', sessionId, 'progress.jsonl');
-  const row = buildRow(kind, data);
+  const row = buildRow(kind, data, env);
   appendRow(progressPath, row);
 
   // The turn keeps the start time of its start row; the daemon removes the pointer only while that time is still its own.

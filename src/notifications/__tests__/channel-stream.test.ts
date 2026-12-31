@@ -729,6 +729,80 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     expect(sentMessages().filter((text) => text === blockText)).toHaveLength(1);
   });
 
+  const LIMIT_TEXT = "You've hit your session limit · resets 3:45pm";
+  const LIMIT_SENTENCE = 'Turn stopped: session limit reached, resets 3:45pm.';
+
+  /** A transcript with a text block and the API error entry a limit writes, both timed now, as Claude Code writes them. */
+  const writeStoppedTranscript = (path: string, sid: string) => {
+    const at = new Date().toISOString();
+    const entry = (uuid: string, text: string, extra: Record<string, unknown> = {}) => JSON.stringify({
+      type: 'assistant',
+      uuid,
+      timestamp: at,
+      isSidechain: false,
+      ...extra,
+      message: { role: 'assistant', content: [{ type: 'text', text }] },
+    });
+    writeFileSync(path, `${entry(`${sid}-a1`, blockText)}\n${entry(`${sid}-a2`, LIMIT_TEXT, { isApiErrorMessage: true })}\n`);
+  };
+
+  it('sends the block and one sentence with the reason for a turn stopped on a limit, and no raw API error', async () => {
+    const transcript = join(base, 'lim1.jsonl');
+    const stream = blocksStream();
+    await feed(stream, 'UserPromptSubmit', 'lim1', 0, { transcript_path: transcript });
+    writeStoppedTranscript(transcript, 'lim1');
+    recordChannelStreamRow('StopFailure', { session_id: 'lim1', cwd: proj, error: 'rate_limit', last_assistant_message: LIMIT_TEXT }, proj);
+    await stream.tick(1000);
+    expect(sentMessages()).toEqual([blockText, LIMIT_SENTENCE]);
+  });
+
+  it('sends no sentence for a deferred turn that stopped on a limit, and still sends its block', async () => {
+    const transcript = join(base, 'lim2.jsonl');
+    const stream = blocksStream();
+    await feed(stream, 'UserPromptSubmit', 'lim2', 0, { transcript_path: transcript });
+    writeStoppedTranscript(transcript, 'lim2');
+    recordChannelStreamRow('StopFailure', { session_id: 'lim2', cwd: proj, error: 'rate_limit', last_assistant_message: LIMIT_TEXT }, proj, { ...process.env, OMC_ACCOUNTS_WORKER_ID: '3' });
+    await stream.tick(1000);
+    expect(sentMessages()).toEqual([blockText]);
+  });
+
+  it('says the reason is unknown for an error row written without a failure text', async () => {
+    const stream = blocksStream();
+    await feed(stream, 'UserPromptSubmit', 'lim3', 0);
+    const progressPath = JSON.parse(readFileSync(pointerPath('lim3'), 'utf8')).progressPath as string;
+    appendFileSync(progressPath, `${JSON.stringify({ ts: new Date().toISOString(), kind: 'error', error: 'server_error' })}\n`);
+    await stream.tick(1000);
+    expect(sentMessages()).toEqual(['Turn stopped: an API error without a known reason.']);
+  });
+
+  it('does not send the sentence again when a restarted daemon reads the error row of an answered turn', async () => {
+    const stream = blocksStream();
+    await feed(stream, 'UserPromptSubmit', 'done1', 0);
+    const pointer = readFileSync(pointerPath('done1'), 'utf8');
+    recordChannelStreamRow('StopFailure', { session_id: 'done1', cwd: proj, error: 'rate_limit', last_assistant_message: LIMIT_TEXT }, proj);
+    await stream.tick(1000);
+    expect(sentMessages()).toEqual([LIMIT_SENTENCE]);
+
+    // The pointer is put back, as if the daemon stopped before it removed it: a new daemon reads the same rows.
+    writeFileSync(pointerPath('done1'), pointer);
+    await blocksStream().tick(2000);
+    expect(sentMessages()).toEqual([LIMIT_SENTENCE]);
+  });
+
+  it('answers a turn whose start and error rows are written before the first tick, once, unless its error is deferred', async () => {
+    process.env.OMC_NOTIFY_OUTBOX = '1';
+    const stream = blocksStream();
+    const limit = { error: 'rate_limit', last_assistant_message: LIMIT_TEXT };
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 'pad1', cwd: proj }, proj);
+    recordChannelStreamRow('StopFailure', { session_id: 'pad1', cwd: proj, ...limit }, proj);
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 'pad2', cwd: proj }, proj);
+    recordChannelStreamRow('StopFailure', { session_id: 'pad2', cwd: proj, ...limit }, proj, { ...process.env, OMC_ACCOUNTS_WORKER_ID: '3' });
+    await stream.tick(0);
+    expect(sentMessages()).toEqual([LIMIT_SENTENCE]);
+    expect(existsSync(pointerPath('pad1'))).toBe(false);
+    expect(existsSync(pointerPath('pad2'))).toBe(false);
+  });
+
   /** A stream that sends text blocks over Telegram; `startedAt` is when it started (default: now). */
   const blocksStream = (startedAt?: number) => new ChannelStream({
     flags: new Set(['blocks']),

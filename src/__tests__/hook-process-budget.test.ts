@@ -91,7 +91,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   InstructionsLoaded: 2,
   PostToolBatch: 1, // check-queue-release.mjs, exits in run.cjs without a tool ticket file
   Stop: 19, // check-queue-release.mjs (1, exits in run.cjs without a tool ticket file); text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and auto-commit.mjs run as children so they can be killed on timeout; code-simplifier.mjs is a child only with codeSimplifier enabled in the global config (one process otherwise); budget-guard.mjs is a child only with a positive OMC_RUN_BUDGET_TOKENS, OMC_STOP_PRIMARY=1 or a persistent-mode skip (one process otherwise); auto-check.mjs stop child; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; memory-capture.mjs child (2); pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1
-  StopFailure: 3, // accounts-notice.mjs (1, outside an account session), channel-stream-hook.mjs (1, OMC_CHANNEL_STREAM unset) and stop-failure-record.mjs (1, OMC_JEV_STOP_FAILURE unset): each only run.cjs
+  StopFailure: 4, // accounts-notice.mjs (1, outside an account session), channel-stream-hook.mjs (1, OMC_CHANNEL_STREAM unset), stop-failure-record.mjs (1, OMC_JEV_STOP_FAILURE unset) and turn-failed-notify.mjs (1, no chat switch or no events.turn-failed entry): each only run.cjs
   SessionEnd: 1,
   Interrupt: 4, // pending-ask.mjs runs as a spawned child (2); channel-stream-hook.mjs (1, OMC_CHANNEL_STREAM unset) and check-queue-release.mjs (1) exit in run.cjs
 };
@@ -113,7 +113,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   InstructionsLoaded: 3,
   PostToolBatch: 1,
   Stop: 25, // check-queue-release.mjs (1, exits in run.cjs without a tool ticket file); text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and auto-commit.mjs run as children so they can be killed on timeout; code-simplifier.mjs is a child only with codeSimplifier enabled in the global config (one process otherwise); budget-guard.mjs is a child only with a positive OMC_RUN_BUDGET_TOKENS, OMC_STOP_PRIMARY=1 or a persistent-mode skip (one process otherwise); auto-check.mjs stop child; stop-dispatch.mjs (3 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; memory-capture.mjs child (3); pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1
-  StopFailure: 3, // the three StopFailure scripts exit in run.cjs with their switches off, one process each (as on Linux)
+  StopFailure: 4, // the four StopFailure scripts exit in run.cjs with their switches off, one process each (as on Linux)
   SessionEnd: 1,
   Interrupt: 5, // pending-ask.mjs runs as a spawned child behind the Windows supervisor (3); channel-stream-hook.mjs (1, OMC_CHANNEL_STREAM unset) and check-queue-release.mjs (1) exit in run.cjs
 };
@@ -148,6 +148,8 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   // The check queue hook exits in run.cjs without OMC_CHECK_QUEUE=1, and the release hook without a tool ticket in the queue directory.
   if (runner.checkQueuePreCheck(targetPath, { OMC_HOME: EMPTY_OMC_HOME }, platform) === 0) return 1;
   if (runner.checkQueueReleasePreCheck(targetPath, { OMC_HOME: EMPTY_OMC_HOME }) === 0) return 1;
+  // turn-failed-notify.mjs exits in run.cjs unless a chat switch is 1 and events.turn-failed is enabled; with no switch set it stops there.
+  if (runner.turnFailedPreCheck(targetPath, {}) === 0) return 1;
 
   const resolution: Resolution = { targetPath, trustedPluginRoot: REPO_ROOT };
   if (runner.resolveWorkerTarget(resolution, extraArgs)) return 1;

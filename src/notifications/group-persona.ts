@@ -30,6 +30,7 @@ import { redactTokens } from "./redact.js";
 import { addChatJob, listChatJobs, removeChatJob, type ChatJob } from "./channel-cron.js";
 import type { ChatAdapter, ChatMedia } from "./platforms/registry.js";
 import type { NotificationResult } from "./types.js";
+import { describeFailureText } from "../../scripts/lib/turn-failure.mjs";
 
 /** Turns one chat may run per local day, unless the owner sets otherwise. */
 export const DEFAULT_MAX_RUNS_PER_DAY = 50;
@@ -212,7 +213,9 @@ async function runChatTurn(
   } catch (error) {
     const detail = redactTokens(error instanceof Error ? error.message : String(error));
     appendAudit(dir, { sender: who, kind: "turn", outcome: "error", detail }, now);
-    await sendReply(options, message, "OMC could not answer this message. The chat audit has the failure.");
+    const failure = describeFailureText(detail);
+    const reason = failure === null ? "The chat audit has the failure." : failure.sentence;
+    await sendReply(options, message, `OMC could not answer this message. ${reason}`);
     return "dropped";
   }
   if (answer.trim() === "") {

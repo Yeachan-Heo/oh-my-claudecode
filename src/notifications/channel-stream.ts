@@ -25,6 +25,7 @@ import { registerMessage } from './session-registry.js';
 import { redactTokens } from './redact.js';
 import { SendNetworkError, type RetryHint } from './send-failure.js';
 import { offRecordMarkerExists } from '../../scripts/lib/off-record-gate.mjs';
+import { describeTurnFailure } from '../../scripts/lib/turn-failure.mjs';
 
 /** How often the daemon checks the pointers and the rows. */
 export const CHANNEL_TICK_MS = 500;
@@ -172,6 +173,15 @@ interface Turn {
   textSince: string;
   /** When a cut end row began waiting for its full text in the transcript (see waitsForFinalText); null when none waits. */
   finalWaitSince: number | null;
+  /** The sentence of the error row the segment ends with (see finishBlocks); null until an error row is applied. */
+  failure: string | null;
+  /** True when the error row is deferred: its outcome is decided elsewhere, so the turn gets no sentence. */
+  deferred: boolean;
+}
+
+/** The sentence an error row gives its turn: the text the hook wrote, or the unknown-reason sentence for a row written without one. */
+function failureSentence(failure: string | undefined): string {
+  return failure !== undefined && failure.trim() !== '' ? failure : describeTurnFailure({}).sentence;
 }
 
 /** The message of a failure, with any token masked, for the log. */
@@ -338,6 +348,7 @@ function readNewRows(turn: Turn): ProgressRow[] {
  * The assistant's text entries written to the transcript since the turn's last read, main thread only. The turn keeps
  * a byte offset, so each second reads only the new complete lines, not the whole transcript. An entry written after
  * `until` (the time of an end row, or of the next start row that follows it) is left unread, so the segment that owns it reads it.
+ * An API error entry is left out: the turn's reason is the sentence the turn ends with (see finishBlocks).
  */
 function readNewAssistantTexts(turn: Turn, path: string, since: string, until = Infinity): Array<{ id: string; text: string }> {
   const size = statSync(path).size;
@@ -369,7 +380,7 @@ function readNewAssistantTexts(turn: Turn, path: string, since: string, until = 
     if (entry && typeof entry.timestamp === 'string' && Date.parse(entry.timestamp) > until) break;
     position = newline + 1;
     if (!entry) continue;
-    if (entry.type !== 'assistant' || entry.isSidechain === true || entry.isMeta === true) continue;
+    if (entry.type !== 'assistant' || entry.isSidechain === true || entry.isMeta === true || entry.isApiErrorMessage === true) continue;
     if (typeof entry.timestamp !== 'string' || !(Date.parse(entry.timestamp) >= sinceMs)) continue;
     const text = redactTokens(textOf(entry).trim(), { keyShapes: true, tokenShapedAuthorization: true });
     if (!text) continue;
@@ -461,6 +472,8 @@ export class ChannelStream {
         answeredEnd: null,
         endAt: '',
         finalWaitSince: null,
+        failure: null,
+        deferred: false,
       });
     }
   }
@@ -615,6 +628,8 @@ export class ChannelStream {
         turn.ended = null;
         turn.endText = undefined;
         turn.endCut = false;
+        turn.failure = null;
+        turn.deferred = false;
         turn.firstToolAt = null;
         turn.drafts.clear();
         turn.typingNextAt = now;
@@ -650,6 +665,8 @@ export class ChannelStream {
       case 'error':
         turn.ended = 'error';
         turn.endAt = row.ts ?? '';
+        turn.failure = failureSentence(row.failure);
+        turn.deferred = row.deferred === true;
         turn.typingNextAt = null;
         break;
       default:
@@ -738,7 +755,8 @@ export class ChannelStream {
    * Last step of a segment, at its end or error row: the transcript is read once more, then the blocks not sent go out, then the
    * last block. The last block is the end row's text, except that a long text cut in the row is replaced by the transcript block
    * that starts with it. A block the transcript already gave is not sent twice. The transcript is read only up to `until` (see
-   * advance), so the text after it stays unread for the segment that owns it.
+   * advance), so the text after it stays unread for the segment that owns it. An error row's last text is its failure sentence, sent
+   * after the blocks, unless the row is deferred: its outcome is decided elsewhere.
    */
   private async finishBlocks(turn: Turn, now: number, until: number): Promise<void> {
     if (!this.options.flags.has('blocks')) return;
@@ -766,6 +784,8 @@ export class ChannelStream {
         }
         finalText = endText;
       }
+    } else if (turn.ended === 'error' && turn.failure !== null && !turn.deferred) {
+      finalText = turn.failure;
     }
     if (turn.queue.length > 0) {
       const rest = turn.queue;
@@ -873,6 +893,8 @@ export class ChannelStream {
     turn.ended = null;
     turn.endText = undefined;
     turn.endCut = false;
+    turn.failure = null;
+    turn.deferred = false;
   }
 
   /**

@@ -17,6 +17,7 @@ export type NotificationEvent =
   | "session-end"
   | "session-idle"
   | "session-stop"
+  | "turn-failed"
   | "ask-user-question"
   | "agent-call"
   | "approval-request"
@@ -225,6 +226,8 @@ export interface NotificationConfig {
     "session-start"?: EventNotificationConfig;
     /** Sent only when explicitly enabled: the session continues after a Stop hook. */
     "session-stop"?: EventNotificationConfig;
+    /** Sent only when explicitly enabled: the turn ends in a failure (StopFailure hook). */
+    "turn-failed"?: EventNotificationConfig;
     "session-end"?: EventNotificationConfig;
     "session-idle"?: EventNotificationConfig;
     "ask-user-question"?: EventNotificationConfig;

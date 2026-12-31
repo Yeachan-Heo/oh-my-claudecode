@@ -27,11 +27,13 @@ code reads. `whatsapp-cloud` is described in `docs/REFERENCE.md`.
 Which events an active adapter receives is set by the verbosity (`OMC_NOTIFY_VERBOSITY`, or `verbosity` in the
 notifications block; default `session`). At `minimal` and `session` it receives session-start, session-end, session-idle,
 approval-request, escalation, human-ask and cron-output. `agent` adds agent-call, and `verbose` sends every event except
-compact-start. Three events are sent at any verbosity once they are switched on: `ask-user-question` with
+compact-start. Four events are sent at any verbosity once they are switched on: `ask-user-question` with
 `events.ask-user-question.enabled: true`, and `compact-start` with `OMC_NOTIFY_COMPACTION=1` or
-`events.compact-start.enabled: true`, and `session-stop` with `events.session-stop.enabled: true`. An `events` entry with `enabled: false` turns its event off.
+`events.compact-start.enabled: true`, and `session-stop` with `events.session-stop.enabled: true`, and `turn-failed` with `events.turn-failed.enabled: true`. An `events` entry with `enabled: false` turns its event off.
 
 `session-stop` is sent when the Stop hook keeps a ralph or autopilot run going, with a session id, once per run; the message names the mode and the iteration (`Iteration: n/max`). It is sent only when the event is enabled under `events` in the notification config (`{"events": {"session-stop": {"enabled": true}}}`); an enabled platform alone does not send it.
+
+`turn-failed` is sent when a turn ends in an API error (the `StopFailure` hook, see [HOOKS.md](HOOKS.md#turn-failed-alert-opt-in-eventsturn-failedenabled)). The message is a `# Turn Failed` heading, the error reason and the project footer. It is sent only when the event is enabled under `events` (`{"events": {"turn-failed": {"enabled": true}}}`); an enabled platform alone does not send it. An agent whose whole process dies does not run the hook, so no alert comes for that. The same session and error code are not sent again for 10 minutes (the key is the team name, `OMC_TEAM_NAME`, or the session id, then the code); the record is `<state root>/state/turn-failed-notified.json`, and entries older than a day are removed. No alert is sent for an off-record session, for an account pool worker (`OMC_ACCOUNTS_WORKER_ID`), or with `OMC_NOTIFY=0`. A chat the session streams to is left out only when all three hold: the failing session has `OMC_CHANNEL_STREAM` set, the reply daemon runs, and that platform's configured chat is one of the stream's targets. An unreadable daemon state leaves every chat in. Other platforms still get the alert.
 
 ## Who can answer
 
