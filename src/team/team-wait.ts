@@ -51,7 +51,13 @@ export const TEAM_WAIT_REASONS = [
 ] as const;
 export type TeamWaitReason = (typeof TEAM_WAIT_REASONS)[number];
 
-export type TeamWaitErrorCode = 'runtime_v2_required' | 'team_not_found' | 'monitor_failed';
+/** `state_unreadable`: the team config exists but cannot be read. `wait_failed`: an unexpected error reached the command. */
+export type TeamWaitErrorCode =
+  | 'runtime_v2_required'
+  | 'team_not_found'
+  | 'state_unreadable'
+  | 'monitor_failed'
+  | 'wait_failed';
 
 /** Attention kinds that end a wait, mapped to the reason they end it with. */
 const ATTENTION_REASON: Partial<Record<WorkerAttentionKind, TeamWaitReason>> = {
@@ -158,20 +164,38 @@ async function readWaitState(cwd: string, team: string): Promise<TeamWaitState> 
   };
 }
 
+/** A waiter with a missing or dead process holds nothing; an unknown identity counts as dead. */
+function isWaiterRunning(waiter: TeamWaitWaiter): boolean {
+  return isValidProcessStartIdentity(waiter.process_started_at)
+    && !isProcessIdentityDead({ pid: waiter.pid, process_started_at: waiter.process_started_at });
+}
+
 /**
  * Writes under the lifecycle lock. A team root that is gone is never recreated, and a
- * replaced instance is never written to. Returns false when nothing was written.
+ * replaced instance is never written to. A normal write leaves a waiter of another token
+ * in place; only a takeover replaces it. Returns false when nothing was written.
  */
-async function saveWaitState(cwd: string, team: string, instanceId: string, state: TeamWaitState): Promise<boolean> {
+async function saveWaitState(
+  cwd: string,
+  team: string,
+  instanceId: string,
+  token: string,
+  state: TeamWaitState,
+  takeover: boolean,
+): Promise<boolean> {
   try {
     return await withTeamInstanceLifecycleLock(cwd, team, async () => {
       if (!existsSync(absPath(cwd, TeamPaths.root(team)))) return false;
       await assertTeamInstanceUnderLock(createTeamInstanceBinding({ teamName: team, cwd, instanceId }));
+      if (!takeover) {
+        const latest = await readWaitState(cwd, team);
+        if (latest.waiter && latest.waiter.token !== token) return false;
+      }
       await atomicWriteJson(absPath(cwd, TeamPaths.waitState(team)), state);
       return true;
     });
   } catch {
-    // A failed write never ends the wait; the next changed round writes again.
+    // A failed write never ends the wait; the next round tries again.
     return false;
   }
 }
@@ -181,8 +205,7 @@ export async function isTeamWaitRunning(teamName: string, cwd: string): Promise<
   const team = waitTeamName(teamName);
   if (team === null) return false;
   const waiter = (await readWaitState(cwd, team)).waiter;
-  if (!waiter || !isValidProcessStartIdentity(waiter.process_started_at)) return false;
-  return !isProcessIdentityDead({ pid: waiter.pid, process_started_at: waiter.process_started_at });
+  return waiter !== undefined && isWaiterRunning(waiter);
 }
 
 async function defaultMonitor(team: string, cwd: string, instanceId: string): Promise<TeamSnapshotV2 | null> {
@@ -291,8 +314,14 @@ export async function waitForTeam(
   const now = options.now ?? Date.now;
 
   const team = waitTeamName(teamName);
-  const first = team === null ? null : await readConfig(team, cwd);
-  if (team === null || !first?.instance_id) {
+  if (team === null) return failure('team_not_found', `No team state found for ${teamName}`);
+  let first: TeamConfig | null;
+  try {
+    first = await readConfig(team, cwd);
+  } catch (error: unknown) {
+    return failure('state_unreadable', `Team state for ${teamName} cannot be read: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!first?.instance_id) {
     return failure('team_not_found', `No team state found for ${teamName}`);
   }
   const instanceId = first.instance_id;
@@ -312,21 +341,27 @@ export async function waitForTeam(
     next: nextStep(reason, team),
   });
 
-  // Writes only when the content changes from the last write of this wait.
+  // Writes only when the content changes from the last write of this wait. Returns true when
+  // this wait's waiter is in the file.
   let saved = '';
-  const persist = async (next: TeamWaitState): Promise<void> => {
+  const write = async (next: TeamWaitState, takeover: boolean): Promise<boolean> => {
     const json = JSON.stringify(next);
-    if (json !== saved && (await saveWaitState(cwd, team, instanceId, next))) saved = json;
+    if (json === saved) return true;
+    if (!(await saveWaitState(cwd, team, instanceId, token, next, takeover))) return false;
+    saved = json;
+    return true;
   };
-  // Drops this wait's waiter; another waiter's record and the reported map are kept.
-  const release = async (reported?: Record<string, string>): Promise<void> => {
-    const latest = await readWaitState(cwd, team);
-    const other = latest.waiter && latest.waiter.token !== token ? latest.waiter : undefined;
-    await persist({ schema_version: WAIT_STATE_SCHEMA_VERSION, waiter: other, reported: reported ?? latest.reported });
+  // The reported map of the last round; kept when this wait drops its waiter.
+  let reported: Record<string, string> = {};
+  // Drops this wait's waiter. A waiter of another token is left in place, with its record.
+  const release = async (): Promise<void> => {
+    await saveWaitState(cwd, team, instanceId, token, { schema_version: WAIT_STATE_SCHEMA_VERSION, reported }, false);
   };
 
   const claimed = await readWaitState(cwd, team);
-  await persist({ ...claimed, waiter });
+  reported = claimed.reported;
+  // The startup takeover is the only write that replaces a waiter of another token.
+  let holding = await write({ ...claimed, waiter }, true);
 
   let failures = 0;
   let lastError = '';
@@ -339,7 +374,9 @@ export async function waitForTeam(
   for (;;) {
     const current = await readWaitState(cwd, team);
     if (current.waiter && current.waiter.token !== token) {
-      return done('superseded', now(), null, []);
+      // Superseded only after this wait held the file; until then, take over from a stopped waiter.
+      if (holding) return done('superseded', now(), null, []);
+      if (!isWaiterRunning(current.waiter)) holding = await write({ ...current, waiter }, true);
     }
 
     let snapshot: TeamSnapshotV2 | null;
@@ -403,7 +440,7 @@ export async function waitForTeam(
     const idleReady = idleCondition && (noWorkers || (idleSince !== null && at - idleSince >= STALL_GRACE_MS));
 
     // Keys of the full condition list, including unconfirmed dead entries and team_idle before its grace ends.
-    const reported: Record<string, string> = { ...current.reported };
+    reported = { ...current.reported };
     const currentKeys = new Set<string>([...attention.map((entry) => entry.key), ...(idleKey === null ? [] : [idleKey])]);
     if (previousKeys !== null) {
       for (const key of Object.keys(reported)) {
@@ -421,7 +458,7 @@ export async function waitForTeam(
       for (const key of [...visible.map((entry) => entry.key), ...extraKeys]) {
         if (isNew(key)) reported[key] = new Date(at).toISOString();
       }
-      await release(reported);
+      await release();
       return done(reason, at, tasks, workers);
     };
 
@@ -433,7 +470,7 @@ export async function waitForTeam(
     if (idleReady && idleKey !== null && isNew(idleKey)) return finish('team_idle', idleKey);
     if (options.timeoutMs !== undefined && at - startedAt >= options.timeoutMs) return finish('timeout');
 
-    await persist({ schema_version: WAIT_STATE_SCHEMA_VERSION, waiter, reported });
+    if (await write({ schema_version: WAIT_STATE_SCHEMA_VERSION, waiter, reported }, false)) holding = true;
     await sleep(TEAM_WAIT_POLL_MS);
   }
 }

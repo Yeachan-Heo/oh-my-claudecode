@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TeamSnapshotV2 } from '../runtime-v2.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { reserveTeamInstance } from '../team-instance.js';
@@ -14,6 +14,23 @@ import {
   type TeamWaitResult,
 } from '../team-wait.js';
 import type { TeamConfig, TeamTask } from '../types.js';
+
+// A failed write stands in for a busy lifecycle lock: the write returns false and the wait goes on.
+const writeFaults = vi.hoisted(() => ({ failNext: 0 }));
+
+vi.mock('../../lib/atomic-write.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteJson: async (...args: Parameters<typeof actual.atomicWriteJson>) => {
+      if (writeFaults.failNext > 0) {
+        writeFaults.failNext -= 1;
+        throw new Error('lifecycle lock busy');
+      }
+      return actual.atomicWriteJson(...args);
+    },
+  };
+});
 
 const TEAM = 'demo';
 const INSTANCE = '11111111-1111-4111-8111-111111111111';
@@ -170,11 +187,15 @@ describe('team wait: dead workers', () => {
   });
 
   it('does not repeat worker_dead for a reported dead worker before two hours have passed', async () => {
-    const gone = snapshotOf([worker('worker-1'), dead('worker-2')], [task('2', 'in_progress', 'worker-2')]);
+    // worker-1 keeps a task of its own, so it is not free; silence is off so only worker_dead can end the wait.
+    const gone = snapshotOf(
+      [worker('worker-1'), dead('worker-2')],
+      [task('1', 'in_progress', 'worker-1'), task('2', 'in_progress', 'worker-2')],
+    );
     const first = await runWait(cwd, { snapshot: () => gone });
     expect(first).toMatchObject({ ok: true, reason: 'worker_dead' });
 
-    const second = await runWait(cwd, { snapshot: () => gone });
+    const second = await runWait(cwd, { snapshot: () => gone, silenceMinutes: 0 });
 
     expect(second).toMatchObject({ ok: true, reason: 'worker_dead', workers: [{ worker: 'worker-2', new: true }] });
     expect(waitedMs(second)).toBeGreaterThanOrEqual(TEAM_WAIT_REMIND_MS);
@@ -186,11 +207,11 @@ describe('team wait: dead workers', () => {
       [task('1', 'in_progress', 'worker-1'), task('2', 'pending', 'worker-2')],
     );
     const first = await runWait(cwd, { snapshot: () => allGone });
-    expect(first).toMatchObject({ ok: true, reason: 'worker_dead', waited_ms: 2 * TEAM_WAIT_POLL_MS });
+    expect(first).toMatchObject({ ok: true, reason: 'worker_dead', waited_ms: TEAM_WAIT_POLL_MS });
 
     const second = await runWait(cwd, { snapshot: () => allGone });
 
-    expect(second).toMatchObject({ ok: true, reason: 'worker_dead', waited_ms: 2 * TEAM_WAIT_POLL_MS });
+    expect(second).toMatchObject({ ok: true, reason: 'worker_dead', waited_ms: TEAM_WAIT_POLL_MS });
   });
 
   it('ends all_tasks_finished for a dead worker when every task is terminal', async () => {
@@ -329,7 +350,7 @@ describe('team wait: recovery, silence and closing', () => {
       config: () => config(['worker-1', 'worker-2'], recovery('worker-1', T0)),
     });
 
-    expect(result).toMatchObject({ ok: true, reason: 'worker_dead', waited_ms: 2 * TEAM_WAIT_POLL_MS });
+    expect(result).toMatchObject({ ok: true, reason: 'worker_dead', waited_ms: TEAM_WAIT_POLL_MS });
     if (!result.ok) throw new Error('expected a reason');
     expect(result.workers.map((entry) => entry.worker)).toEqual(['worker-2']);
   });
@@ -393,6 +414,61 @@ describe('team wait: recovery, silence and closing', () => {
 
     expect(result).toMatchObject({ ok: true, reason: 'team_closed', tasks: null, workers: [] });
     expect(existsSync(root)).toBe(false);
+  });
+});
+
+describe('team wait: takeover and state', () => {
+  it('does not report superseded when the first takeover fails over a dead waiter', async () => {
+    seedWaitState({ waiter: { token: 'dead-wait', pid: 999_999, process_started_at: null } });
+    const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
+    const seen: unknown[] = [];
+    writeFaults.failNext = 1;
+
+    const result = await runWait(cwd, {
+      snapshot: () => busy,
+      workers: ['worker-1'],
+      timeoutMinutes: 1,
+      onSleep: () => seen.push(readWaitStateFile().waiter),
+    });
+
+    expect(writeFaults.failNext).toBe(0);
+    expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: MINUTE });
+    expect(seen[0]).toMatchObject({ pid: process.pid });
+  });
+
+  it('does not let an older wait overwrite a newer waiter written during its round', async () => {
+    // The stale reported key is dropped in the second round, so that round really tries to write.
+    seedWaitState({ reported: { 'silent:worker-1': iso(T0) } });
+    const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
+
+    const result = await runWait(cwd, {
+      snapshot: (at) => {
+        if (at === T0 + TEAM_WAIT_POLL_MS) {
+          seedWaitState({ waiter: { token: 'newer-wait', pid: process.pid, process_started_at: null } });
+        }
+        return busy;
+      },
+      workers: ['worker-1'],
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'superseded', waited_ms: 2 * TEAM_WAIT_POLL_MS });
+    expect(readWaitStateFile().waiter).toMatchObject({ token: 'newer-wait' });
+  });
+
+  it('reports state_unreadable when the team config cannot be read', async () => {
+    const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
+
+    const result = await runWait(cwd, {
+      snapshot: () => busy,
+      config: () => {
+        throw new Error('invalid_persisted_state');
+      },
+    });
+
+    expect(result).toEqual({
+      ok: false,
+      error: { code: 'state_unreadable', message: `Team state for ${TEAM} cannot be read: invalid_persisted_state` },
+    });
   });
 });
 

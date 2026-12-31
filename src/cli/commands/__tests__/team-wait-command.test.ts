@@ -99,6 +99,29 @@ describe('omc team wait', () => {
     expect(process.exitCode).toBe(1);
   });
 
+  it('prints an unexpected failure as a plain message with exit 1, never a stack', async () => {
+    waitMocks.waitForTeam.mockRejectedValue(new Error('invalid_persisted_state'));
+
+    await teamCommand(['wait', 'my-team']);
+
+    expect(errors).toEqual(['invalid_persisted_state']);
+    expect(logs).toEqual([]);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('prints an unexpected failure as ok:false JSON with exit 1, never a stack', async () => {
+    waitMocks.waitForTeam.mockRejectedValue(new Error('invalid_persisted_state'));
+
+    await teamCommand(['wait', 'my-team', '--json']);
+
+    expect(JSON.parse(logs.join('\n'))).toEqual({
+      schema_version: '1.0',
+      ok: false,
+      error: { code: 'wait_failed', message: 'invalid_persisted_state' },
+    });
+    expect(process.exitCode).toBe(1);
+  });
+
   it('rejects a non-numeric --timeout with the usage line and exits 1 without waiting', async () => {
     await teamCommand(['wait', 'my-team', '--timeout', 'abc']);
 

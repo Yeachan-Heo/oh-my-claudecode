@@ -18,6 +18,7 @@ import { teamApiNextStep } from '../../team/api-next-step.js';
 import { inferDelegationPlanForTeamTask } from '../../team/delegation-evidence.js';
 import type { CliAgentType } from '../../team/model-contract.js';
 import type { PreflightFinding } from '../../team/start-preflight.js';
+import type { TeamWaitResult } from '../../team/team-wait.js';
 import { isValidTeamInstanceId, type TeamTaskDelegationPlan } from '../../team/types.js';
 import { loadConfig } from '../../config/loader.js';
 import { isKnownProvider, listKnownProviders } from '../../team/providers.js';
@@ -1201,9 +1202,15 @@ async function handleTeamWait(args: string[], cwd: string): Promise<void> {
     process.exitCode = 1;
     return;
   }
-  const { waitForTeam } = await import('../../team/team-wait.js');
+  let result: TeamWaitResult;
+  try {
+    const { waitForTeam } = await import('../../team/team-wait.js');
+    result = await waitForTeam(parsed.team, cwd, { timeoutMs: parsed.timeoutMs, silenceMs: parsed.silenceMs });
+  } catch (error: unknown) {
+    // An unexpected error is reported like any other failure; no stack trace reaches the user.
+    result = { ok: false, error: { code: 'wait_failed', message: error instanceof Error ? error.message : String(error) } };
+  }
   const { formatWorkerAttention } = await import('../../team/worker-attention.js');
-  const result = await waitForTeam(parsed.team, cwd, { timeoutMs: parsed.timeoutMs, silenceMs: parsed.silenceMs });
   if (!result.ok) {
     if (parsed.json) console.log(JSON.stringify({ schema_version: '1.0', ok: false, error: result.error }));
     else console.error(result.error.message);
