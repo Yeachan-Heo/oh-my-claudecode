@@ -433,7 +433,11 @@ function refreshRuntimeClaudeJson(
   }
 
 
-  const sourceMcpServers = mcpServersSourceJson?.mcpServers;
+  // A readable base file without an mcpServers key has no servers, so the servers the last start took are removed.
+  // A missing or unreadable base file (null) changes nothing.
+  const sourceMcpServers = mcpServersSourceJson && !hasOwn(mcpServersSourceJson, 'mcpServers')
+    ? {}
+    : mcpServersSourceJson?.mcpServers;
   if (isJsonObject(sourceMcpServers)) {
     // Servers the session added survive. A base server wins over a runtime server with the same name, and a server
     // the base dropped since the last start is removed rather than kept from the runtime copy.
@@ -1023,7 +1027,8 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
           baseHadCredentials,
           sourceConfigDir: baseConfigDir,
           sourceClaudeMd: companionPath,
-          sourceMcpServerNames: mcpServerNames(mcpServersSourceJson),
+          // An unreadable base keeps the record of the last start, so its servers are not later taken for session servers.
+          sourceMcpServerNames: mcpServersSourceJson ? mcpServerNames(mcpServersSourceJson) : previousMcpServerNames,
           sourceProjectSha256: Object.fromEntries(
             Object.entries(jsonObjectField(sourceClaudeJson, 'projects')).map(([path, entry]) => [path, sha256Json(entry)]),
           ),

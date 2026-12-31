@@ -16,8 +16,10 @@ import { ADAPTERS } from './adapters/index.js';
 import {
   configFileExists,
   readConfigKey,
+  readProjectConfigKey,
   removeConfigKey,
   setConfigKey,
+  type ConfigJson,
   type ConfigRead,
   type ConfigValue,
 } from './config-store.js';
@@ -218,6 +220,8 @@ interface Ctx {
   commandLayers: Layers;
   /** Reads a config key once per panel load. */
   config(file: ConfigFile, path: string): ConfigRead;
+  /** Reads a key of the project `.claude/omc.jsonc`, which the loader merges over the user config. Read once per panel load. */
+  projectConfig(path: string): ConfigRead;
 }
 
 function variablesOf(registry: Registry): string[] {
@@ -235,21 +239,22 @@ function variablesOf(registry: Registry): string[] {
 
 function contextOf(deps: PanelDeps): Ctx {
   const cache = new Map<string, ConfigRead>();
+  const once = (key: string, read: () => ConfigRead): ConfigRead => {
+    let found = cache.get(key);
+    if (found === undefined) {
+      found = read();
+      cache.set(key, found);
+    }
+    return found;
+  };
   const layers = layersOf(deps);
   return {
     deps,
     layers: layers.session,
     variables: variablesOf(deps.registry),
     commandLayers: layers.command,
-    config(file, path) {
-      const key = `${file}\n${path}`;
-      let read = cache.get(key);
-      if (read === undefined) {
-        read = readConfigKey(file, path);
-        cache.set(key, read);
-      }
-      return read;
-    },
+    config: (file, path) => once(`${file}\n${path}`, () => readConfigKey(file, path)),
+    projectConfig: (path) => once(`project\n${path}`, () => readProjectConfigKey(deps.cwd, path)),
   };
 }
 
@@ -263,9 +268,12 @@ function contextFor(surface: FeatureEntry['surface'], ctx: Ctx): Ctx {
 
 const PROJECT_NOTE = 'omc commands do not read the project settings file; they read settings.json and the shell.';
 
-/** A `both` feature whose value comes from a project file: the session uses it, the omc commands do not, so the note says so. */
-function withProjectNote(surface: FeatureEntry['surface'], resolved: Resolved): Resolved {
-  if (surface !== 'both' || resolved.source !== 'project') return resolved;
+/**
+ * A `both` feature whose value comes from a project file: the session uses it, the omc commands do not, so the note says so. A config
+ * key is read from the project file by the omc commands too, so it has its own note (see resolveConfig).
+ */
+function withProjectNote(surface: FeatureEntry['surface'], sw: Switch, resolved: Resolved): Resolved {
+  if (surface !== 'both' || sw.kind === 'config' || resolved.source !== 'project') return resolved;
   return { ...resolved, note: resolved.note === undefined ? PROJECT_NOTE : `${resolved.note} ${PROJECT_NOTE}` };
 }
 
@@ -504,15 +512,55 @@ function resolveList(sw: ListSwitch, whenUnset: WhenUnset, reader: ReaderName | 
 /** The note of a security switch that OMC_SECURITY=strict forces on. */
 const STRICT_NOTE = 'OMC_SECURITY=strict forces it on; a config file cannot turn it off.';
 
+/** Whether a switch is a security flag that the project `.claude/omc.jsonc` can only tighten: security-config.ts reads it only when true. */
+function isTighteningFlag(sw: ConfigSwitch): boolean {
+  return (
+    sw.file === 'omc-jsonc' &&
+    sw.path.startsWith('security.') &&
+    (TIGHTENING_FLAGS as readonly string[]).includes(sw.path.slice('security.'.length))
+  );
+}
+
 /**
  * The OMC_SECURITY value that forces a security switch on. Under strict, security-config.ts sets every TIGHTENING_FLAGS switch on,
  * and a file can only tighten it: the switch is on whatever its file says. Undefined when strict does not force the switch.
  */
 function strictForcing(sw: ConfigSwitch, ctx: Ctx): Lookup | undefined {
-  if (sw.file !== 'omc-jsonc' || !sw.path.startsWith('security.')) return undefined;
-  if (!(TIGHTENING_FLAGS as readonly string[]).includes(sw.path.slice('security.'.length))) return undefined;
+  if (!isTighteningFlag(sw)) return undefined;
   const found = ctx.layers.lookup('OMC_SECURITY');
   return found?.value === 'strict' ? found : undefined;
+}
+
+/** The note of a config switch whose key the project `.claude/omc.jsonc` sets: the loader merges that file over the user file. */
+const PROJECT_CONFIG_NOTE = 'This switch saves only the user config; this project uses the value in .claude/omc.jsonc, so change it there.';
+const PROJECT_CONFIG_UNREADABLE = '.claude/omc.jsonc cannot be read, so OMC skips it and the user or default value is shown; fix that file.';
+const PROJECT_CONFIG_HELD = '.claude/omc.jsonc sets it; change it there.';
+
+/** The state of a config switch for the value of its key: `custom` for a value that the switch does not name. */
+function configStateOf(sw: ConfigSwitch, value: ConfigJson): ViewState {
+  return value === sw.on ? 'on' : value === sw.off ? 'off' : 'custom';
+}
+
+/**
+ * The value of a config key that the project `.claude/omc.jsonc` sets and the loader uses, or undefined. The project file wins over the
+ * user file in the loader, so a key it sets is the value omc uses, whatever the user file says. A tightening flag is the exception: its
+ * project value counts only when true, so a project false leaves the user file in charge.
+ */
+function projectValueOf(sw: ConfigSwitch, ctx: Ctx): ConfigJson | undefined {
+  if (sw.file !== 'omc-jsonc') return undefined;
+  const project = ctx.projectConfig(sw.path);
+  if (project.ok !== true || !project.present) return undefined;
+  return isTighteningFlag(sw) && project.value !== true ? undefined : project.value;
+}
+
+/**
+ * Whether the project file decides the state of a config switch: no strict force, a readable user file and no session variable come
+ * first in resolveConfig, and the project sets the key.
+ */
+function projectDecidesConfig(sw: ConfigSwitch, ctx: Ctx): boolean {
+  if (strictForcing(sw, ctx) !== undefined || !ctx.config(sw.file, sw.path).ok) return false;
+  if (sw.env !== undefined && ctx.layers.lookup(sw.env) !== undefined) return false;
+  return projectValueOf(sw, ctx) !== undefined;
 }
 
 function resolveConfig(sw: ConfigSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolved {
@@ -526,9 +574,14 @@ function resolveConfig(sw: ConfigSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolv
     const found = ctx.layers.lookup(sw.env);
     if (found !== undefined) return { state: booleanText(found.value), source: found.source, canToggle: true, revision };
   }
-  if (!read.present) return { state: whenUnset.state, source: 'default', canToggle: true, revision };
-  const state: ViewState = read.value === sw.on ? 'on' : read.value === sw.off ? 'off' : 'custom';
-  return { state, source, canToggle: true, revision };
+  const projectValue = projectValueOf(sw, ctx);
+  if (projectValue !== undefined) {
+    return { state: configStateOf(sw, projectValue), source: 'project', note: PROJECT_CONFIG_NOTE, canToggle: true, revision };
+  }
+  const project = sw.file === 'omc-jsonc' ? ctx.projectConfig(sw.path) : undefined;
+  const note = project?.ok === false ? PROJECT_CONFIG_UNREADABLE : undefined;
+  if (!read.present) return { state: whenUnset.state, source: 'default', note, canToggle: true, revision };
+  return { state: configStateOf(sw, read.value), source, note, canToggle: true, revision };
 }
 
 const MANUAL_UNREADABLE = 'The variable is set to a value the panel cannot read, so its state is unknown.';
@@ -756,6 +809,8 @@ function heldOf(sw: Switch, ctx: Ctx): string | undefined {
   if (sw.kind === 'config') {
     const forced = strictForcing(sw, ctx);
     if (forced !== undefined) return `OMC_SECURITY=strict in ${placeOf(forced)} forces this on; change OMC_SECURITY there.`;
+    // The project file sets the key and the loader uses it, so a user-file write would not change the state: a bundle leaves it by hand.
+    if (projectDecidesConfig(sw, ctx)) return PROJECT_CONFIG_HELD;
   }
   if (sw.kind === 'list') {
     const disabled = ctx.layers.lookup('OMC_DISABLE_TOOLS');
@@ -801,6 +856,7 @@ function settingViewOf(setting: SettingEntry, feature: FeatureEntry, ctx: Ctx): 
   const control = switchViewOf(
     withProjectNote(
       feature.surface,
+      setting.switch,
       withProjectProblemNote(featureCtx.layers, resolveSwitch(setting.switch, setting.whenUnset, undefined, featureCtx)),
     ),
     setting.switch,
@@ -881,6 +937,7 @@ function buildPanel(deps: PanelDeps): Built {
         featureCtx,
         withProjectNote(
           feature.surface,
+          feature.switch,
           withProjectProblemNote(featureCtx.layers, resolveSwitch(feature.switch, feature.whenUnset, feature.reader, featureCtx)),
         ),
       ),

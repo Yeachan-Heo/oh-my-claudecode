@@ -172,6 +172,9 @@ export const AST_GREP_TIME_BUDGET_MS = 20_000;
 /** Most changes that ast_grep_replace lists in its output; the count still covers every change. */
 const MAX_SHOWN_CHANGES = 50;
 
+/** Most skipped files that ast_grep_replace names in its output; the rest are counted by reason. */
+const MAX_SHOWN_SKIPPED = 20;
+
 export interface AstToolRunOptions {
   /** Wall-clock budget in milliseconds; defaults to AST_GREP_TIME_BUDGET_MS. */
   timeBudgetMs?: number;
@@ -613,6 +616,24 @@ function rewriteExcludedFiles(searchRoot: string, files: string[]): Map<string, 
     }
   }
   return excluded;
+}
+
+/**
+ * One `Skipped` line per excluded file, up to MAX_SHOWN_SKIPPED; the files after them are counted by reason.
+ */
+function skippedNoteLines(excluded: Map<string, string>): string[] {
+  const entries = [...excluded];
+  const lines = entries
+    .slice(0, MAX_SHOWN_SKIPPED)
+    .map(([file, reason]) => `Skipped ${file}: ${reason}`);
+  const rest = entries.slice(MAX_SHOWN_SKIPPED);
+  if (rest.length > 0) {
+    const counts = new Map<string, number>();
+    for (const [, reason] of rest) counts.set(reason, (counts.get(reason) ?? 0) + 1);
+    const byReason = [...counts].map(([reason, count]) => `${count} ${reason}`).join(", ");
+    lines.push(`... and ${rest.length} more skipped files: ${byReason}`);
+  }
+  return lines;
 }
 
 /**
@@ -1084,7 +1105,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
       }
 
       // Files left out of the search, each with its reason. They are not counted as searched.
-      const skippedNotes = [...excluded].map(([file, reason]) => `Skipped ${file}: ${reason}`);
+      const skippedNotes = skippedNoteLines(excluded);
 
       const timeLimitReached = scope.truncated || timeLimited;
       if (changes.length === 0 && failed.length === 0 && unchanged.length === 0) {

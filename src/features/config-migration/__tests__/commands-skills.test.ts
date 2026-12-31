@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -128,6 +129,29 @@ describe('config migration: commands, skills and symlinks', () => {
 
     applyMigrationPlan(plan, { overwrite: false });
     expect(existsSync(join(claudeDir, 'commands', 'link.md'))).toBe(false);
+  });
+
+  it('leaves a target that is a symbolic link as it is, and writes only the skill files that are missing or differ', () => {
+    writeText(join(codexDir, 'prompts', 'review.md'), '---\nname: review\ndescription: Review\n---\n\nBody\n');
+    const dotfile = join(testRoot, 'dotfiles', 'review.md');
+    writeText(dotfile, 'Mine\n');
+    mkdirSync(join(claudeDir, 'commands'), { recursive: true });
+    symlinkSync(dotfile, join(claudeDir, 'commands', 'review.md'));
+
+    writeText(join(codexDir, 'skills', 'deploy', 'SKILL.md'), '---\nname: deploy\ndescription: Ship\n---\n\n# Deploy\n');
+    writeText(join(codexDir, 'skills', 'deploy', 'notes.txt'), 'same notes');
+    writeText(join(claudeDir, 'skills', 'deploy', 'notes.txt'), 'same notes');
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: projectDir });
+    expect(plan.items.find(item => item.kind === 'command' && item.name === 'review')?.action).toBe('skip-symlink');
+    const deploy = plan.items.find(item => item.kind === 'skill' && item.name === 'deploy');
+    expect(deploy?.action).toBe('add');
+    expect(deploy?.writes?.map(write => write.path)).toEqual([join(claudeDir, 'skills', 'deploy', 'SKILL.md')]);
+
+    applyMigrationPlan(plan, { overwrite: true });
+
+    expect(lstatSync(join(claudeDir, 'commands', 'review.md')).isSymbolicLink()).toBe(true);
+    expect(readFileSync(dotfile, 'utf-8')).toBe('Mine\n');
   });
 
   it('imports project-scope commands and skills under the project and removes them on rollback', () => {

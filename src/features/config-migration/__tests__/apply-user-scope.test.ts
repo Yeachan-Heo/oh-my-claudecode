@@ -15,10 +15,10 @@ vi.mock('../../../installer/mcp-registry.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../installer/mcp-registry.js')>();
   return {
     ...actual,
-    syncUnifiedMcpRegistryTargets: (settings: Record<string, unknown>) => {
+    syncUnifiedMcpRegistryTargets: (settings: Record<string, unknown>, explicitNames?: readonly string[]) => {
       syncFault.calls += 1;
       if (syncFault.failBeforeSync) throw new Error('sync failed before writing the targets');
-      const outcome = actual.syncUnifiedMcpRegistryTargets(settings);
+      const outcome = actual.syncUnifiedMcpRegistryTargets(settings, explicitNames);
       if (syncFault.crashAfterSync) {
         writeFault.dead = true;
         throw new Error('process killed after the sync wrote the targets');
@@ -268,6 +268,16 @@ describe('config migration user scope', () => {
     expect(result.removed).toEqual([]);
     expect(JSON.parse(readFileSync(claudeFile, 'utf-8')).mcpServers.alpha).toMatchObject({ command: 'own-alpha' });
     expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).not.toHaveProperty('alpha');
+  });
+
+  it('keeps an imported server as it was imported when the user changed it in ~/.claude.json after the last sync', () => {
+    applyUser();
+    writeFileSync(claudePath, JSON.stringify({ numStartups: 1, mcpServers: { alpha: { command: 'own-alpha' } } }));
+
+    applyUser(true);
+
+    expect(readJson(claudePath).mcpServers.alpha).toMatchObject({ command: 'alpha-bin' });
+    expect(readJson(registryPath).alpha).toMatchObject({ command: 'alpha-bin' });
   });
 
   it('keeps a server that only ~/.claude.json held out of the registry after rollback, with its raw fields back', () => {
