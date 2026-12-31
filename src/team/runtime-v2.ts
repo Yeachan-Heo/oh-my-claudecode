@@ -1857,7 +1857,7 @@ function readFencedWorkerPaneTree(
  * readWorkerPaneProcessTree) and, when `proved` is given, that it also proves to be the pane of the team in that way; what is not read is
  * not signalled.
  */
-function paneTreeFence(
+export function paneTreeFence(
   ownership: WorkerPaneOwnership | null | undefined,
   proved?: () => Promise<boolean>,
 ): {

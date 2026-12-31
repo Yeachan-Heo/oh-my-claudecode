@@ -41,6 +41,7 @@ const OPEN_TASK_STATUSES: ReadonlySet<string> = new Set(['pending', 'blocked', '
 export const TEAM_WAIT_REASONS = [
   'superseded',
   'team_closed',
+  'team_asleep',
   'all_tasks_finished',
   'worker_dead',
   'worker_provider_error',
@@ -249,6 +250,15 @@ function recoveringWorker(config: TeamConfig, now: number): string | null {
   return now - Date.parse(recovery.updated_at) < RECOVERY_QUIET_MS ? recovery.worker_name : null;
 }
 
+/**
+ * A stop or a wake whose owner is alive is still taking workers out or bringing them back, so its dead workers and its
+ * idle workers do not end the wait. A dead owner holds nothing: the ordinary rules apply again.
+ */
+function sleepInProgress(config: TeamConfig): boolean {
+  const sleep = config.sleep;
+  return sleep !== undefined && (sleep.phase === 'stopping' || sleep.phase === 'waking') && !isProcessIdentityDead(sleep.owner);
+}
+
 /** A free worker is not working on anything now: it is dead, or its pane says so, or its screen has been still. */
 function isFreeWorker(
   worker: SnapshotWorker,
@@ -288,6 +298,8 @@ function nextStep(reason: TeamWaitReason, team: string): string {
       return 'A newer wait is running for this team. Nothing to do here.';
     case 'team_closed':
       return 'The team is closed or closing. Nothing to wait for.';
+    case 'team_asleep':
+      return `The team is asleep. Run ${formatOmcCliInvocation(`team wake ${team}`)}.`;
     case 'all_tasks_finished':
       return `Review the results and any failed tasks, then run: ${formatOmcCliInvocation(`team shutdown ${team}`)}`;
     case 'worker_dead':
@@ -425,8 +437,9 @@ export async function waitForTeam(
     const cfg = config;
 
     const recovering = recoveringWorker(cfg, at);
+    const sleeping = sleepInProgress(cfg);
     const attention = deriveWorkerAttention(snap, { now: at, silenceMs: options.silenceMs }).filter(
-      (entry) => !(entry.kind === 'dead' && entry.worker === recovering),
+      (entry) => !(entry.kind === 'dead' && (entry.worker === recovering || sleeping)),
     );
     const attentionByWorker = new Map(attention.map((entry) => [entry.worker, entry] as const));
     const deadKeys = new Set(attention.filter((entry) => entry.kind === 'dead').map((entry) => entry.key));
@@ -435,7 +448,7 @@ export async function waitForTeam(
 
     const tasks = countTasks(snap.tasks);
     const tasksOpen = !snap.allTasksTerminal;
-    const allDead = tasksOpen && recovering === null && snap.workers.length > 0
+    const allDead = tasksOpen && recovering === null && !sleeping && snap.workers.length > 0
       && snap.workers.every((worker) => isWorkerDead(worker));
     const allDeadConfirmed = allDead && previousAllDead;
     previousAllDead = allDead;
@@ -443,7 +456,7 @@ export async function waitForTeam(
 
     // Workers with no configured entry count as idle at once; the rest after STALL_GRACE_MS.
     const noWorkers = cfg.workers.length === 0;
-    const idleCondition = tasksOpen && recovering === null && (noWorkers || snap.workers.every(
+    const idleCondition = tasksOpen && recovering === null && !sleeping && (noWorkers || snap.workers.every(
       (worker) => isFreeWorker(worker, snap.tasks, attentionByWorker.get(worker.name), at),
     ));
     if (!idleCondition) idleSince = null;
@@ -474,6 +487,7 @@ export async function waitForTeam(
       return done(reason, at, tasks, workers);
     };
 
+    if (cfg.sleep?.phase === 'asleep' || cfg.sleep?.phase === 'partial') return finish('team_asleep');
     if (snap.allTasksTerminal) return finish('all_tasks_finished');
     if (allDeadConfirmed) return finish('worker_dead');
     for (const reason of ATTENTION_REASON_ORDER) {
