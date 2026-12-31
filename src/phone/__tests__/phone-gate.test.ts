@@ -162,6 +162,9 @@ describe('ordinary irreversible commands', () => {
     ['delete', 'curl -XDELETE https://example.invalid/item/1'],
     ['delete', 'curl --request DELETE https://example.invalid/item/1'],
     ['delete', 'curl --request=DELETE https://example.invalid/item/1'],
+    ['delete', 'curl -sX DELETE https://example.invalid/item/1'],
+    ['delete', 'curl -fsSLX DELETE https://example.invalid/item/1'],
+    ['delete', 'curl -sXDELETE https://example.invalid/item/1'],
     ['delete', 'docker run --rm -it alpine rm -rf /data'],
     ['delete', 'docker run --rm -e MODE=1 alpine rm -rf /data'],
     ['delete', "docker run --rm alpine sh -c 'rm -rf /data'"],
@@ -175,6 +178,11 @@ describe('ordinary irreversible commands', () => {
     ['publish', 'yarn npm publish'],
     ['publish', 'pnpm --filter @scope/pkg publish'],
     ['publish', 'cargo publish -p core'],
+    ['publish', 'pnpm -w publish --tag test'],
+    ['publish', 'cargo +nightly publish'],
+    ['delete', 'uv run rm -rf build'],
+    ['delete', 'pipenv run rm -rf build'],
+    ['delete', 'poetry run rm -rf build'],
   ])('refuses %s: %s', (kind, command) => {
     expect(classifyIrreversible(bash(command))).toBe(kind);
   });
@@ -207,6 +215,11 @@ describe('ordinary irreversible commands', () => {
     'docker compose run --rm web npm test',
     'curl https://example.invalid/item/1',
     'curl -X GET https://example.invalid/item/1',
+    'curl -sX POST https://example.invalid/item/1',
+    'curl -sX GET https://example.invalid/item/1',
+    'cargo +nightly test publish',
+    'cargo nextest run publish',
+    'pnpm vitest run publish',
     'gh pr view 12',
   ])('lets through: %s', (command) => {
     expect(classifyIrreversible(bash(command))).toBeNull();
@@ -267,6 +280,11 @@ describe('code given to an interpreter, and the body of curl or patch', () => {
     "bun - <<'EOF'\nrm -rf build\nEOF",
     `curl -d @- <<'JSON'\n{"cmd": "rm -rf x", "sql": "DROP TABLE x"}\nJSON`,
     "patch -p1 <<'EOF'\n+rm -rf build\nEOF",
+    "ssh host 'cd /work/app && python3 -' <<'EOF'\nf.truncate()\nEOF",
+    "docker exec -i web sh -c 'cd /app && python3 -' <<'EOF'\nf.truncate()\nEOF",
+    "uv run python3 - <<'EOF'\nf.truncate()\nEOF",
+    "tsx - <<'EOF'\nel.truncate();\nEOF",
+    "node18 - <<'EOF'\nel.truncate();\nEOF",
   ])('lets through: %s', (command) => {
     expect(classifyIrreversible(bash(command))).toBeNull();
   });
@@ -327,6 +345,9 @@ describe('text that a program reads: here-documents, here-strings and pipes', ()
     ['delete', 'echo $(date)#1; rm -rf x'],
     ['delete', 'gh api -XDELETE repos/o/r'],
     ['delete', 'gh api --method=DELETE repos/o/r'],
+    ['delete', "ssh host 'python3 --version; bash -s' <<'EOF'\nrm -rf /data\nEOF"],
+    ['delete', "python manage.py dbshell <<'EOF'\nDROP TABLE users;\nEOF"],
+    ['delete', "echo 'DROP TABLE users;' | python3 manage.py dbshell"],
     ['delete', 'mongosh --eval "db.users.deleteMany({})"'],
     ['delete', "mongo app --eval 'db.users.drop()'"],
   ])('refuses %s: %s', (kind, command) => {
@@ -368,6 +389,12 @@ describe('the secrets file in code and in redirections', () => {
     "ssh host python3 - <<'EOF'\nopen('secrets.env')\nEOF",
     "docker exec -i web python3 - <<'EOF'\nprint(open('/state/phone/secrets.env').read())\nEOF",
     "echo 'secrets.env' | python3",
+    `node18 -e "require('fs').readFileSync('/state/phone/secrets.env')"`,
+    `nodejs -e "require('fs').readFileSync('/state/phone/secrets.env')"`,
+    `tsx -e "require('fs').readFileSync('/state/phone/secrets.env')"`,
+    `ruby3.2 -e "File.read('/state/phone/secrets.env')"`,
+    `perl5.36 -e "open(F, '/state/phone/secrets.env')"`,
+    "uv run python3 - <<'EOF'\nprint(open('/state/phone/secrets.env').read())\nEOF",
   ])('refuses: %s', (command) => {
     expect(runPhoneGate(['irreversible'], { tool_name: 'Bash', tool_input: { command } }, SECRETS_ENV)).toMatchObject(DENY);
   });

@@ -22,8 +22,8 @@ const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
 // The programs that only store, show, send or apply the text they get: a text given to them is read for its `$(...)` and backticks alone.
 const TEXT_ONLY = new Set(['omc-phone-bridge', 'cat', 'tee', 'git', 'gh', 'grep', 'rg', 'sed', 'awk', 'jq', 'head', 'tail', 'wc', 'sort', 'uniq', 'tr', 'cut', 'diff', 'less', 'curl', 'patch']);
 // The interpreters: the code after -c, -e or --eval, and the text they read (a here-document, a here-string or a pipe), is checked for the secrets file only.
-const INTERPRETERS = new Set(['node', 'bun', 'deno', 'ruby', 'perl']);
-const isInterpreter = (program) => INTERPRETERS.has(program) || /^python(\d[\d.]*)?$/.test(program);
+const INTERPRETERS = new Set(['nodejs', 'tsx', 'bun', 'deno']);
+const isInterpreter = (program) => INTERPRETERS.has(program) || /^(python|node|ruby|perl)(\d[\d.]*)?$/.test(program);
 const MAX_DEPTH = 4;
 const DESTRUCTIVE_SQL = /\b(drop\s+(table|database|schema|index|view)|truncate|delete\s+from|dropdatabase)\b/i;
 // Mongo calls that delete or drop, read in the text of mongosh and mongo.
@@ -76,6 +76,9 @@ const WRAPPERS = {
   ionice: { values: ['-c', '-n', '--class', '--classdata'], operands: 0 },
   timeout: { values: ['-s', '-k', '--signal', '--kill-after'], operands: 1 },
   nohup: { values: [], operands: 0 },
+  uv: { values: [], operands: 1 },
+  poetry: { values: [], operands: 1 },
+  pipenv: { values: [], operands: 1 },
   time: { values: ['-f', '-o', '--format', '--output'], operands: 0 },
   setsid: { values: [], operands: 0 },
   stdbuf: { values: ['-i', '-o', '-e'], operands: 0 },
@@ -116,11 +119,14 @@ function gitKind(args) {
   return null;
 }
 
-// The request DELETE of a client: -X DELETE, -XDELETE, or its long option (--method, --request) with a value or after =.
+// The request DELETE of a client: -X DELETE, -XDELETE, -sXDELETE, -fsSLX DELETE, or its long option (--method, --request) with a value or after =.
 const sendsDelete = (args, long) =>
   args.some((arg, i) => {
     if (arg === '-X' || arg === long) return args[i + 1]?.toUpperCase() === 'DELETE';
-    return arg.toUpperCase() === '-XDELETE' || (arg.startsWith(`${long}=`) && arg.slice(long.length + 1).toUpperCase() === 'DELETE');
+    if (arg.startsWith(`${long}=`)) return arg.slice(long.length + 1).toUpperCase() === 'DELETE';
+    // X in a cluster of short options: the method is the rest of the word, or the next word when X ends the cluster.
+    const x = /^-[A-Za-z]+$/.test(arg) ? arg.indexOf('X') : -1;
+    return x >= 0 && (x === arg.length - 1 ? args[i + 1]?.toUpperCase() === 'DELETE' : arg.slice(x + 1).toUpperCase() === 'DELETE');
   });
 
 function ghKind(args) {
@@ -155,13 +161,14 @@ function kubectlKind(args) {
 }
 
 // `publish` among the arguments of a package manager, unless its first word that is no option, no value and no workspace selector is a subcommand.
-const PACKAGE_SUBCOMMANDS = new Set(['test', 'run', 'build', 'bench', 'check', 'add', 'install', 'exec']);
+const PACKAGE_SUBCOMMANDS = new Set(['test', 'run', 'build', 'bench', 'check', 'add', 'install', 'exec', 'vitest', 'jest', 'nextest']);
 const SELECTOR_FLAGS = new Set(['-w', '--workspace', '--filter', '-F', '-C', '--dir', '--prefix', '-p', '--package']);
 function publishes(args, program) {
   const words = [];
   for (let i = 0; i < args.length; i++) {
-    if (SELECTOR_FLAGS.has(args[i]) || args[i] === 'workspace') i++;
-    else if (!args[i].startsWith('-') && args[i] !== 'workspaces' && !(program === 'yarn' && args[i] === 'npm')) words.push(args[i]);
+    // pnpm's -w takes no value, and cargo's +toolchain is no subcommand.
+    if ((SELECTOR_FLAGS.has(args[i]) && !(program === 'pnpm' && args[i] === '-w')) || args[i] === 'workspace') i++;
+    else if (!args[i].startsWith('-') && args[i] !== 'workspaces' && !(program === 'yarn' && args[i] === 'npm') && !(program === 'cargo' && args[i].startsWith('+'))) words.push(args[i]);
   }
   return args.includes('publish') && !args.includes('--dry-run') && !PACKAGE_SUBCOMMANDS.has(words[0]) ? 'publish' : null;
 }
@@ -510,6 +517,11 @@ function runOf(program, rest) {
     const flag = rest.findIndex((arg) => hasShortFlag(arg, 'c') || arg === '--command');
     return { text: flag >= 0 ? (rest[flag + 1] ?? '') : '' };
   }
+  // A shell runs the text after its -c.
+  if (SHELLS.has(program)) {
+    const flag = rest.findIndex((arg) => hasShortFlag(arg, 'c'));
+    return flag >= 0 && rest[flag + 1] !== undefined ? { text: rest[flag + 1] } : null;
+  }
   if (program === 'docker') return dockerExec(rest);
   if (program === 'docker-compose') return dockerExec(['compose', ...rest]);
   if (program === 'kubectl') return kubectlExec(rest);
@@ -536,15 +548,20 @@ function runArgv(args) {
 }
 
 // The command that reads the standard input of a simple command: a remote shell, a container or a pod reads it for the command it runs.
+// The text that is run has its leading `cd` commands skipped: its one command left is the reader, else the command itself is.
 function readerOf(argv) {
   const command = commandOf(argv);
   const run = command && runOf(command.program, command.rest);
-  const inner = run && (run.argv ?? splitCommands(run.text)?.[0]?.[0]?.argv);
-  return inner && commandOf(inner) ? readerOf(inner) : command;
+  if (!run) return command;
+  if (run.argv) return commandOf(run.argv) ? readerOf(run.argv) : command;
+  const pipelines = splitCommands(run.text) ?? [];
+  const at = pipelines.findIndex((pipeline) => pipeline.length !== 1 || commandOf(pipeline[0].argv)?.program !== 'cd');
+  const left = at < 0 ? [] : pipelines.slice(at).flat();
+  return left.length === 1 && commandOf(left[0].argv) ? readerOf(left[0].argv) : command;
 }
 
-// Whether a command reads its standard input as code. bun and deno read it only when they run no subcommand: `bun run x` keeps its rules.
-const readsCode = (command) => !!command && isInterpreter(command.program) && (!['bun', 'deno'].includes(command.program) || positional(command.rest, new Set()).length === 0);
+// Whether a command reads its standard input as code: an interpreter that runs no script, module or subcommand (`python3 -`, `node`), so `python3 manage.py dbshell` reads its text as shell.
+const readsCode = (command) => !!command && isInterpreter(command.program) && positional(command.rest, new Set()).length === 0;
 
 // `kubectl exec P -- CMD`: the argv after the `--`, or after the pod when there is none.
 function kubectlExec(args) {
