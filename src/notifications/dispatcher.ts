@@ -705,7 +705,20 @@ async function sendChunks(
   const messageIds: string[] = [];
   for (const [index, text] of chunks.entries()) {
     const remaining = deadline - Date.now();
-    const sent = remaining > 0 ? await withinBudget(send(text), remaining) : undefined;
+    if (remaining <= 0) {
+      // The deadline passed before this part was tried, so it did not go out.
+      return withRetry(
+        {
+          platform,
+          success: false,
+          error: "Chunk series timeout",
+          messageId: messageIds[messageIds.length - 1],
+          messageIds,
+        },
+        { delivered: "no", unsent: chunks.slice(index) },
+      );
+    }
+    const sent = await withinBudget(send(text), remaining);
     if (sent?.success) {
       if (sent.messageId) messageIds.push(sent.messageId);
       continue;
@@ -897,10 +910,11 @@ async function uploadTelegramFile(
   config: TelegramNotificationConfig,
   upload: TelegramFileUpload,
 ): Promise<NotificationResult> {
-  const fail = (error: string): NotificationResult => ({
+  const fail = (error: string, retry?: RetryHint): NotificationResult => ({
     platform: "telegram",
     success: false,
     error: config.botToken ? error.split(config.botToken).join("****") : error,
+    ...(retry ? { retry } : {}),
   });
 
   if (!config.enabled || !config.botToken || !config.chatId) {
@@ -999,17 +1013,19 @@ async function uploadTelegramFile(
       resolve(result);
     }
 
+    // Once the whole file is sent Telegram may accept it and lose the response; before that it cannot have accepted the upload.
+    const transportRetry = (): RetryHint => ({ delivered: fileSent ? "unknown" : "no" });
     req.on("error", (e) => {
-      finish(fail(e.message));
+      finish(fail(e.message, transportRetry()));
     });
     req.on("timeout", () => {
       req.destroy();
-      finish(fail("Request timeout"));
+      finish(fail("Request timeout", transportRetry()));
     });
     // A response that ends before its body is complete never emits end: resolve on the abort instead.
     const onResponseAborted = (): void => {
       req.destroy();
-      finish(fail("Response aborted"));
+      finish(fail("Response aborted", transportRetry()));
     };
     req.on("response", (res) => {
       res.on("aborted", onResponseAborted);

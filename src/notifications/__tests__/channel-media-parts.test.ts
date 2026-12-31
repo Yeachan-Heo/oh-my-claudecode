@@ -105,6 +105,22 @@ describe("every part of a split message is registered", () => {
     expect(result.retry?.unsent).toHaveLength(2);
   });
 
+  it("marks a part skipped after the series deadline as not delivered", async () => {
+    const now = vi.spyOn(Date, "now");
+    now.mockImplementation(() => (telegram.bodies.length === 0 ? 0 : 1_000_000));
+    try {
+      const result = await sendTelegram(TELEGRAM as never, { message: longText } as never);
+
+      expect(telegram.bodies).toHaveLength(1);
+      expect(result.success).toBe(false);
+      expect(result.error).toBe("Chunk series timeout");
+      expect(result.retry).toEqual({ delivered: "no", unsent: [expect.any(String)] });
+      expect(result.messageIds).toHaveLength(1);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   it("registers nothing for a failed result without sent parts", () => {
     expect(replyMessageIds({ platform: "telegram", success: false, error: "Not configured" })).toEqual([]);
     expect(replyMessageIds({ platform: "telegram", success: true, messageId: "7" })).toEqual(["7"]);

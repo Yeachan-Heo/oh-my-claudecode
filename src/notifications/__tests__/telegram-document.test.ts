@@ -419,6 +419,7 @@ describe("sendTelegramDocument", () => {
       platform: "telegram",
       success: false,
       error: "connect ECONNREFUSED api.telegram.org/bot****/sendDocument",
+      retry: { delivered: "unknown" },
     });
   });
 
@@ -429,7 +430,7 @@ describe("sendTelegramDocument", () => {
 
     const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
 
-    expect(result).toEqual({ platform: "telegram", success: false, error: "Request timeout" });
+    expect(result).toEqual({ platform: "telegram", success: false, error: "Request timeout", retry: { delivered: "unknown" } });
     expect(telegram.requests[0].destroyed).toBe(true);
   });
 
@@ -440,7 +441,7 @@ describe("sendTelegramDocument", () => {
 
     const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
 
-    expect(result).toEqual({ platform: "telegram", success: false, error: "Response aborted" });
+    expect(result).toEqual({ platform: "telegram", success: false, error: "Response aborted", retry: { delivered: "unknown" } });
     expect(telegram.requests[0].destroyed).toBe(true);
   });
 
@@ -451,7 +452,18 @@ describe("sendTelegramDocument", () => {
 
     const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
 
-    expect(result).toEqual({ platform: "telegram", success: false, error: "Response aborted" });
+    expect(result).toEqual({ platform: "telegram", success: false, error: "Response aborted", retry: { delivered: "unknown" } });
+  });
+
+  it("marks a transport failure before the upload completes as not delivered", async () => {
+    const filePath = join(dir, "large.bin");
+    writeFileSync(filePath, Buffer.alloc(64 * 1024, 0x61));
+    telegram.respondDuringUpload = true;
+    telegram.requestError = "socket hang up";
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "large.bin" });
+
+    expect(result).toEqual({ platform: "telegram", success: false, error: "socket hang up", retry: { delivered: "no" } });
   });
 
   it("waits 60 s for the answer once the file is sent, not the 10 s limit of the upload", async () => {
