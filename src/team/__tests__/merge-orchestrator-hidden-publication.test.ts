@@ -1,0 +1,159 @@
+// Regression: a worker's saved work was merged into the leader and removed again while no owner ran, and Git then expired
+// both from the leader's reflog. The next owner must not restore the older base, which would publish the work again.
+
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const fault = vi.hoisted(() => ({ path: '', tipRef: '', triggered: 0 }));
+
+async function withStatFault(importOriginal: () => Promise<Record<string, unknown>>) {
+  const actual = await importOriginal();
+  const real = actual.statSync as (...args: unknown[]) => unknown;
+  return {
+    ...actual,
+    statSync: (...args: unknown[]) => {
+      if (fault.path && String(args[0]) === fault.path) {
+        fault.path = '';
+        fault.triggered += 1;
+        throw Object.assign(new Error('EIO: injected rebase-state stat failure'), { code: 'EIO' });
+      }
+      return real(...args);
+    },
+  };
+}
+
+async function withTipFault(importOriginal: () => Promise<Record<string, unknown>>) {
+  const actual = await importOriginal();
+  const real = actual.execFileSync as (...args: unknown[]) => unknown;
+  return {
+    ...actual,
+    execFileSync: (...args: unknown[]) => {
+      const [command, commandArgs] = args as [string, string[] | undefined];
+      if (fault.tipRef && command === 'git' && commandArgs?.[0] === 'rev-parse' && commandArgs[1] === fault.tipRef) {
+        fault.tipRef = '';
+        fault.triggered += 1;
+        throw Object.assign(new Error('EIO: injected worker tip read failure'), { code: 'EIO' });
+      }
+      return real(...args);
+    },
+  };
+}
+
+vi.mock('node:fs', withStatFault);
+vi.mock('fs', withStatFault);
+vi.mock('node:child_process', withTipFault);
+vi.mock('child_process', withTipFault);
+
+import { createGitFixture, type GitFixture } from './helpers/git-fixture.js';
+import { startMergeOrchestrator, type OrchestratorConfig, type OrchestratorHandle } from '../merge-orchestrator.js';
+
+type Probe = 'works' | 'rebase-state' | 'worker-tip';
+type Change = 'append' | 'amend' | 'nothing';
+type Log = 'complete' | 'without the saved tip' | 'missing';
+
+describe('saved worker bases after a publication that the leader reflog no longer shows', () => {
+  let fixture: GitFixture;
+  let active: OrchestratorHandle | undefined;
+
+  afterEach(async () => {
+    Object.assign(fault, { path: '', tipRef: '', triggered: 0 });
+    try {
+      await active?.drainAndStop();
+    } finally {
+      active = undefined;
+      vi.unstubAllEnvs();
+      await fixture?.cleanup();
+    }
+  });
+
+  const git = (cwd: string, ...args: string[]): string => (
+    execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe', env: { ...process.env, GIT_EDITOR: 'true' } }).trim()
+  );
+
+  async function handOver(probe: Probe, change: Change, log: Log, published: boolean) {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `hidden-publication-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName, keepLeaderBranchCheckedOut: true });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const worker = fixture.workers[0]!;
+    const cwd = worker.worktreePath;
+    const saved = await fixture.commitFile(worker.name, 'worker.txt', 'original\n');
+    // The worker does not have this one, so nothing it adds later can have come from the leader.
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-qm', 'leader work');
+    const leader = fixture.getBranchSha(fixture.leaderBranch);
+    const config: OrchestratorConfig = {
+      teamName, instanceId: randomUUID(), repoRoot, leaderBranch: fixture.leaderBranch, cwd: repoRoot,
+      pollIntervalMs: 60_000, drainTimeoutMs: 5_000,
+    };
+    const first = active = await startMergeOrchestrator({ ...config, drainTimeoutMs: 0 });
+    if (probe === 'rebase-state') fault.path = join(git(cwd, 'rev-parse', '--absolute-git-dir'), 'rebase-merge');
+    if (probe === 'worker-tip') fault.tipRef = `refs/heads/${worker.branch}`;
+    await first.registerWorker(worker.name, base);
+    expect(fault.triggered).toBe(probe === 'works' ? 0 : 1);
+    await first.drainAndStop();
+    active = undefined;
+
+    if (published) {
+      git(repoRoot, 'merge', '-q', '--no-ff', '-m', 'publish worker', worker.branch);
+      git(repoRoot, 'reset', '-q', '--hard', leader);
+      git(repoRoot, 'reflog', 'expire', '--expire-unreachable=now', `refs/heads/${fixture.leaderBranch}`);
+    }
+    if (change === 'append') {
+      await fixture.commitFile(worker.name, 'later.txt', 'later\n');
+      await fixture.commitFile(worker.name, 'latest.txt', 'latest\n');
+    }
+    if (change === 'amend') {
+      writeFileSync(join(cwd, 'worker.txt'), 'amended\n');
+      git(cwd, 'commit', '-qa', '--amend', '-m', 'amended');
+    }
+    const headLog = resolve(cwd, git(cwd, 'rev-parse', '--git-path', 'logs/HEAD'));
+    if (log === 'missing') rmSync(headLog);
+    if (log === 'without the saved tip') {
+      // As after an expiry: only what came after the saved tip is left.
+      const entries = readFileSync(headLog, 'utf-8').split('\n').filter(Boolean);
+      const last = entries.findLastIndex((line) => line.includes(saved));
+      writeFileSync(headLog, entries.slice(last + 1).map((line) => `${line}\n`).join(''));
+    }
+
+    const next = active = await startMergeOrchestrator(config);
+    await next.registerWorker(worker.name, base);
+    for (let poll = 0; poll < 5; poll += 1) await next.pollOnce();
+    const { unmerged } = await next.drainAndStop();
+    active = undefined;
+    const reasons = unmerged.map(({ reason }) => reason);
+    return { reasons, onLeader: existsSync(join(repoRoot, 'worker.txt')) };
+  }
+
+  it.each([
+    ['works', 'append', 'complete'],
+    ['works', 'append', 'missing'],
+    ['works', 'append', 'without the saved tip'],
+    ['works', 'nothing', 'complete'],
+    ['rebase-state', 'append', 'complete'],
+    ['rebase-state', 'amend', 'complete'],
+  ] as Array<[Probe, Change, Log]>)('holds removed work (first read: %s, worker then: %s, worker reflog: %s)', async (probe, change, log) => {
+    expect(await handOver(probe, change, log, true)).toEqual({ reasons: ['worker-base-unknown'], onLeader: false });
+  }, 30_000);
+
+  it.each([
+    ['works', 'append', 'complete'],
+    ['works', 'append', 'missing'],
+    ['works', 'append', 'without the saved tip'],
+    ['works', 'nothing', 'complete'],
+    ['rebase-state', 'append', 'complete'],
+    ['rebase-state', 'amend', 'complete'],
+    ['worker-tip', 'append', 'complete'],
+  ] as Array<[Probe, Change, Log]>)('merges work that was never published (first read: %s, worker then: %s, worker reflog: %s)', async (probe, change, log) => {
+    expect(await handOver(probe, change, log, false)).toEqual({ reasons: [], onLeader: true });
+  }, 30_000);
+});

@@ -223,7 +223,7 @@ describe('worker registration when the rebase-state probe fails', () => {
     };
     expect(persisted.verified?.bases?.[worker.name]).toBeUndefined();
     expect(persisted.verified?.pendingBases?.[worker.name]).toEqual({
-      baseSha: base, originalSha: workerSha, leaderSha: fixture.getBranchSha(fixture.leaderBranch),
+      baseSha: base, originalSha: workerSha, leaderSha: fixture.getBranchSha(fixture.leaderBranch), leaderLog: expect.any(String),
     });
 
     // Stop the first owner without processing the worker, leaving the saved snapshot as after a crash.

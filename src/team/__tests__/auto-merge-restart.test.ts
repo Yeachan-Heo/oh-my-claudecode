@@ -496,7 +496,7 @@ describe('M6: restart recovery', () => {
     await successor.registerWorker(worker.name);
     git(config.repoRoot, 'update-ref', 'refs/heads/' + worker.branch, sha);
     expect(savedState().verified?.bases[worker.name]).toBeUndefined();
-    expect(savedState().verified?.pendingBases?.[worker.name]).toEqual({ baseSha: reset, originalSha: reset, leaderSha: reset });
+    expect(savedState().verified?.pendingBases?.[worker.name]).toEqual({ baseSha: reset, originalSha: reset, leaderSha: reset, leaderLog: expect.any(String) });
     await successor.pollOnce();
     expect(savedState().verified?.pendingBases?.[worker.name]).toBeUndefined();
     expect(savedState().verified?.bases[worker.name]).toBeDefined();

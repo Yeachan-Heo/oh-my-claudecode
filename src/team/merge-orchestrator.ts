@@ -2226,6 +2226,11 @@ export async function startMergeOrchestrator(
       // Work that merge published and the leader then removed must not come back through this rewrite.
       return {};
     }
+    // Work can have been published and removed again without a trace once Git has rewritten the leader's reflog. A worker
+    // that only added commits still holds that work, so its older base proves nothing then.
+    const publicationHidden = evidence.leaderLog !== undefined && !options?.skipPublicationCheck
+      && !isAncestor(evidence.originalSha, leaderSha)
+      && !isSameReflogFile(evidence.leaderLog, leaderReflogFileId(config.repoRoot, leaderBranchName));
     const entries = readReflog(worktreePath);
     if (!entries) return { unproven: true };
     if (entries.length === 0) {
@@ -2240,6 +2245,7 @@ export async function startMergeOrchestrator(
       const target = evidence.target ?? observed;
       const unchanged = workerSha === originalSha;
       if (evidence.leaderSha && baseSha) {
+        if (publicationHidden) return { unproven: true };
         // No rebase was seen. A worker that only added commits to the recorded tip keeps its base while the leader
         // also only added commits. A leader that moved back may have dropped work the worker holds, so that stays
         // unknown, also when it moved forward first and back to the saved tip afterwards.
@@ -2271,7 +2277,7 @@ export async function startMergeOrchestrator(
       // rewrite it cannot attribute leaves the outcome unproven.
       if (reflogEntriesShowRewrite(entries)) return { unproven: true };
       const { baseSha, originalSha, leaderSha: savedLeaderSha } = evidence;
-      if (!savedLeaderSha || !baseSha) return { unproven: true };
+      if (!savedLeaderSha || !baseSha || publicationHidden) return { unproven: true };
       return isAncestor(originalSha, workerSha) && isAncestor(savedLeaderSha, leaderSha)
         && isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)
         && !mayHaveTakenNewerLeader(savedLeaderSha, originalSha, workerSha, leaderSha)
@@ -2322,7 +2328,7 @@ export async function startMergeOrchestrator(
     if (isAncestor(evidence.originalSha, workerSha)
         && isAncestor(evidence.baseSha, workerSha)
         && isAncestor(evidence.baseSha, leaderSha)) {
-      return { base: evidence.baseSha };
+      return publicationHidden ? { unproven: true } : { base: evidence.baseSha };
     }
     return {};
   }
@@ -3481,9 +3487,12 @@ export async function startMergeOrchestrator(
       let rebaseStateProbed = false;
       try {
         entry.lastObservedSha = gitRevParseHead(config.repoRoot, workerBranch);
-        if (initialBaseSha && savedTip && savedTip !== entry.lastObservedSha) {
+        const leaderLogReplaced = savedLeaderLog !== undefined
+          && !isSameReflogFile(savedLeaderLog, leaderReflogFileId(config.repoRoot, leaderBranchName));
+        if (initialBaseSha && savedTip && (savedTip !== entry.lastObservedSha || leaderLogReplaced)) {
           // The branch moved while no owner watched it. A finished rebase can have landed on work the leader has since
-          // removed, so the saved base stays fenced until the reflog from the saved tip proves it.
+          // removed, so the saved base stays fenced until the reflog from the saved tip proves it. An unmoved branch can
+          // have been published and removed without a trace once Git has rewritten the leader's reflog.
           entry.pendingBase = { baseSha: initialBaseSha, originalSha: savedTip, ...savedLeader };
         }
         if (savedTip !== entry.lastObservedSha || !savedLeaderLog) {
@@ -3522,10 +3531,11 @@ export async function startMergeOrchestrator(
       } catch {
         // Without a HEAD reflog the next owner needs a leader tip to check a fenced base against. A worker no owner saved
         // before has none, so the tip read now stands in. If that fails as well, the base stays unproven.
-        let leaderEvidence: { leaderSha?: string } = savedLeader;
+        let leaderEvidence: { leaderSha?: string; leaderLog?: string } = savedLeader;
         if (!savedTip && !rebaseStateProbed) {
           try {
-            leaderEvidence = { leaderSha: gitRevParseHead(config.repoRoot, leaderBranchName) };
+            const leaderLog = entry.observedLeaderLog ??= leaderReflogFileId(config.repoRoot, leaderBranchName);
+            leaderEvidence = { leaderSha: gitRevParseHead(config.repoRoot, leaderBranchName), ...(leaderLog ? { leaderLog } : {}) };
           } catch {
             // Keep the base without leader evidence.
           }
