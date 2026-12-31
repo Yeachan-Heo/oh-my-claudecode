@@ -6,7 +6,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { getProcessStartIdentitySync } from '../platform/process-utils.js';
@@ -18,6 +18,8 @@ export interface SessionRecord {
   id: string;
   label?: string;
   alias: string;
+  /** Set for a record a team worker writes (`<team>/<worker>`). Without a target, resolveSessionTarget never picks such a record. */
+  team_worker?: string;
   /** Absolute project directory the run or session was started in. */
   cwd: string;
   mode: 'run' | 'session';
@@ -205,7 +207,15 @@ export function removeControlSocket(cwd: string, record: SessionRecord): void {
 
 /** Writes the record atomically: a concurrent reader (the heartbeat, another omc acp command) never sees a truncated file. */
 export function saveSession(record: SessionRecord): void {
-  atomicWriteJsonSync(join(sessionsDir(record.cwd), `${record.id}.json`), record);
+  saveSessionIn(record.cwd, record);
+}
+
+/**
+ * Writes the record into the sessions directory of `cwd`, the project it was listed from. saveSession takes that directory from
+ * record.cwd, which a hand-edited record can name anywhere.
+ */
+export function saveSessionIn(cwd: string, record: SessionRecord): void {
+  atomicWriteJsonSync(join(sessionsDir(cwd), `${record.id}.json`), record);
 }
 
 export function readSession(cwd: string, id: string): SessionRecord | undefined {
@@ -214,23 +224,29 @@ export function readSession(cwd: string, id: string): SessionRecord | undefined 
   return JSON.parse(readFileSync(file, 'utf8')) as SessionRecord;
 }
 
-/** Every record of the project, the most recently updated first. */
+/**
+ * Every record of the project, the most recently updated first. A file whose record names another id (a hand-edited id with `../`, say)
+ * is skipped: the record is written under its id, so that id must be the file's name.
+ */
 export function listSessions(cwd: string): SessionRecord[] {
   const dir = sessionsDir(cwd);
-  const records = readdirSync(dir)
-    .filter((name) => name.endsWith('.json'))
-    .map((name) => JSON.parse(readFileSync(join(dir, name), 'utf8')) as SessionRecord);
+  const records: SessionRecord[] = [];
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith('.json')) continue;
+    const record = JSON.parse(readFileSync(join(dir, name), 'utf8')) as SessionRecord;
+    if (record.id === basename(name, '.json')) records.push(record);
+  }
   return records.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
 /**
- * The record a target names: its id or label, or, without a target, the project's most recent record.
+ * The record a target names: its id or label, or, without a target, the project's most recent record that no team worker owns.
  * Anything else is an error, never a new session.
  */
 export function resolveSessionTarget(cwd: string, target?: string): SessionRecord {
   const records = listSessions(cwd);
   const found = target === undefined
-    ? records.find((record) => record.cwd === resolve(cwd))
+    ? records.find((record) => record.cwd === resolve(cwd) && record.team_worker === undefined)
     : records.find((record) => record.id === target || record.label === target);
   if (!found) {
     const named = target === undefined ? '' : ` "${target}"`;

@@ -3,7 +3,8 @@
  *
  * approve-reads allows tool calls that only read, refuses the rest. deny refuses all, approve-all allows all.
  * ask needs a person: a non-interactive run cannot ask, so it fails the turn, or refuses when
- * acp.nonInteractivePermissions is "deny"; an interactive session holds the request until the turn is cancelled.
+ * acp.nonInteractivePermissions is "deny"; an interactive session holds the request until the turn is cancelled, or until
+ * the context's ask callback answers it.
  */
 import type { AcpConfig } from './config.js';
 import { AcpError } from './jsonrpc.js';
@@ -29,6 +30,8 @@ export interface PermissionContext {
   nonInteractiveDeny: boolean;
   /** A persistent session driven by a person: the ask policy holds the request instead of failing. */
   interactive: boolean;
+  /** Answers a held request; without it a held request waits until the turn is cancelled. */
+  ask?: (params: PermissionParams) => Promise<PermissionAnswer>;
 }
 
 /** The context of a run from the loaded acp config. */
@@ -46,11 +49,14 @@ interface PermissionOption {
 }
 
 export interface PermissionParams {
-  toolCall?: { kind?: string };
+  toolCall?: { kind?: string; title?: string };
   options?: PermissionOption[];
 }
 
 export type PermissionVerdict = 'allow' | 'refuse' | 'hold';
+
+/** The answer of a person to a held request. 'cancel' answers cancelled, the outcome of a turn that is being stopped. */
+export type PermissionAnswer = 'allow' | 'refuse' | 'cancel';
 
 /** Verdict for one request. Throws PermissionPromptUnavailableError when the ask policy cannot be answered. */
 export function decidePermission(params: PermissionParams, context: PermissionContext): PermissionVerdict {
@@ -70,8 +76,9 @@ export function decidePermission(params: PermissionParams, context: PermissionCo
 
 export const CANCELLED_PERMISSION_RESULT = { outcome: { outcome: 'cancelled' } };
 
-/** The JSON-RPC result for allow or refuse: the agent's matching option, or cancelled when it offers none. */
-function resultFor(verdict: 'allow' | 'refuse', params: PermissionParams): unknown {
+/** The JSON-RPC result for allow or refuse: the agent's matching option, or cancelled when it offers none. Cancel is always cancelled. */
+function resultFor(verdict: PermissionAnswer, params: PermissionParams): unknown {
+  if (verdict === 'cancel') return CANCELLED_PERMISSION_RESULT;
   const kinds = verdict === 'allow' ? ['allow_once', 'allow_always'] : ['reject_once', 'reject_always'];
   const option = (params.options ?? []).find((entry) => kinds.includes(entry.kind ?? ''));
   if (option) return { outcome: { outcome: 'selected', optionId: option.optionId } };
@@ -105,6 +112,16 @@ export class PermissionGate {
         resolve(result);
       };
       this.held.add(release);
+      const ask = this.context.ask;
+      if (ask) {
+        ask(params).then(
+          (answer) => release(resultFor(answer, params)),
+          (error: unknown) => {
+            this.onFatal(error instanceof AcpError ? error : new AcpError(ACP_PERMISSION_PROMPT_UNAVAILABLE, `permission prompt failed: ${String(error)}`));
+            release(CANCELLED_PERMISSION_RESULT);
+          },
+        );
+      }
     });
   }
 

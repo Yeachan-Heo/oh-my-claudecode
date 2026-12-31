@@ -1,11 +1,13 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
-import { resolveSessionTarget, saveSession } from '../registry.js';
-import { deadPid, projectWithAlias, runAcp, useAcpEnv } from './support.js';
+import { AcpConnection } from '../client.js';
+import { reapOrphans } from '../doctor.js';
+import { listSessions, readSession, resolveSessionTarget, saveSession } from '../registry.js';
+import { STUB, deadPid, projectWithAlias, runAcp, useAcpEnv } from './support.js';
 
 /** Polls until the stub has logged the line: the adapter has the prompt (or has asked for permission), not merely a running record. */
 async function waitForLog(log: string, line: string): Promise<void> {
@@ -18,6 +20,23 @@ async function waitForLog(log: string, line: string): Promise<void> {
 }
 
 const OLD = '2000-01-01T00:00:00.000Z';
+
+/** A record that the project at `cwd` lists, whose cwd field names `other`: a record moved from another project, or hand-edited. */
+function listedRecordNaming(cwd: string, other: string, id: string, agentSessionId?: string): void {
+  const dir = join(getOmcRoot(cwd), 'state', 'acp', 'sessions');
+  mkdirSync(dir, { recursive: true });
+  const record = {
+    id,
+    alias: 'stub',
+    cwd: other,
+    mode: 'session',
+    status: 'idle',
+    ...(agentSessionId ? { agentSessionId } : {}),
+    createdAt: OLD,
+    updatedAt: OLD,
+  };
+  writeFileSync(join(dir, `${id}.json`), JSON.stringify(record));
+}
 
 describe('omc acp spawn, sessions, steer and cancel (end to end through the stub agent)', () => {
   useAcpEnv();
@@ -106,6 +125,26 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
     );
   });
 
+  it('closes a record the project lists even when its cwd field names another project, and saves it in this project', async () => {
+    const { cwd } = projectWithAlias(['--mode', 'pong']);
+    const { cwd: other } = projectWithAlias(['--mode', 'pong']);
+    listedRecordNaming(cwd, other, 'acp-moved');
+    await runAcp(['close', 'acp-moved', '--cwd', cwd]);
+
+    expect(readSession(cwd, 'acp-moved')).toMatchObject({ status: 'closed', cwd });
+    expect(existsSync(join(getOmcRoot(other), 'state', 'acp', 'sessions', 'acp-moved.json'))).toBe(false);
+  });
+
+  it('resumes a record the project lists even when its cwd field names another project, and saves it in this project', async () => {
+    const { cwd } = projectWithAlias(['--mode', 'pong']);
+    const { cwd: other } = projectWithAlias(['--mode', 'pong']);
+    listedRecordNaming(cwd, other, 'acp-moved', 'agent-s1');
+
+    expect(await runAcp(['spawn', '--cwd', cwd, '--task', 'again', '--resume', 'acp-moved'])).toEqual(['pong']);
+    expect(readSession(cwd, 'acp-moved')).toMatchObject({ cwd });
+    expect(existsSync(join(getOmcRoot(other), 'state', 'acp', 'sessions', 'acp-moved.json'))).toBe(false);
+  });
+
   it('resumes a record whose owner process is gone instead of refusing it as busy', async () => {
     const { cwd } = projectWithAlias(['--mode', 'pong']);
     saveSession({
@@ -171,5 +210,66 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
     await runAcp(['spawn', 'stub', '--cwd', cwd, '--task', 'ping', '--mode', 'session', '--label', 'demo']);
 
     await expect(runAcp(['steer', 'demo', '--cwd', cwd, '--message', 'late'])).rejects.toThrow('has no running turn');
+  });
+
+  it('lists only the records whose id is their file name, so a hand-edited id cannot reach another path', async () => {
+    const { cwd } = projectWithAlias(['--mode', 'pong']);
+    const dir = join(getOmcRoot(cwd), 'state', 'acp', 'sessions');
+    mkdirSync(dir, { recursive: true });
+    saveSession({ id: 'acp-ok', alias: 'stub', cwd, mode: 'session', status: 'idle', createdAt: OLD, updatedAt: OLD });
+    const hostile = join(dir, 'acp-hostile.json');
+    writeFileSync(
+      hostile,
+      JSON.stringify({ id: '../../escape', alias: 'stub', cwd, mode: 'session', status: 'running', ownerPid: await deadPid(), createdAt: OLD, updatedAt: OLD }),
+    );
+
+    expect(listSessions(cwd).map((record) => record.id)).toEqual(['acp-ok']);
+    await reapOrphans(cwd);
+
+    expect(existsSync(join(getOmcRoot(cwd), 'state', 'escape.json'))).toBe(false);
+    expect(JSON.parse(readFileSync(hostile, 'utf8')).status).toBe('running');
+  });
+
+  it('reaps a record into the project it was listed from, not the project its cwd field names', async () => {
+    const { cwd } = projectWithAlias(['--mode', 'pong']);
+    const { cwd: other } = projectWithAlias(['--mode', 'pong']);
+    const dir = join(getOmcRoot(cwd), 'state', 'acp', 'sessions');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, 'acp-moved.json'),
+      JSON.stringify({ id: 'acp-moved', alias: 'stub', cwd: other, mode: 'session', status: 'running', ownerPid: await deadPid(), createdAt: OLD, updatedAt: OLD }),
+    );
+
+    await reapOrphans(cwd);
+
+    expect(JSON.parse(readFileSync(join(dir, 'acp-moved.json'), 'utf8')).status).toBe('closed');
+    expect(existsSync(join(getOmcRoot(other), 'state', 'acp', 'sessions', 'acp-moved.json'))).toBe(false);
+  });
+
+  it('picks the newest record that no team worker owns when no target is given', () => {
+    const { cwd } = projectWithAlias(['--mode', 'pong']);
+    const base = { alias: 'stub', cwd, mode: 'session' as const, status: 'idle' as const, createdAt: OLD };
+    saveSession({ ...base, id: 'acp-plain', updatedAt: OLD });
+    saveSession({ ...base, id: 'acp-team', team_worker: 'team/w1', updatedAt: '2000-06-01T00:00:00.000Z' });
+
+    expect(resolveSessionTarget(cwd).id).toBe('acp-plain');
+    expect(resolveSessionTarget(cwd, 'acp-team').team_worker).toBe('team/w1');
+  });
+
+  it('refuses to hand the helper environment to a project adapter, and starts no adapter', async () => {
+    const { cwd, log } = projectWithAlias(['--mode', 'pong']);
+    const spec = { command: process.execPath, args: [STUB, '--mode', 'pong', '--log', log], envAllow: [], origin: 'project' as const };
+
+    await expect(
+      AcpConnection.open({
+        spec,
+        cwd,
+        inheritEnv: true,
+        onUpdate: () => undefined,
+        permission: { policy: 'deny', nonInteractiveDeny: true, interactive: false },
+      }),
+    ).rejects.toMatchObject({ code: 'ACP_CONFIG_INVALID' });
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    expect(existsSync(log)).toBe(false);
   });
 });
