@@ -1442,7 +1442,7 @@ describe('omc memory bundle of a linked worktree under OMC_MEMORY=1', () => {
     return buildMemoryBundle({ projectRoot: source, bundleId: 'bundle-s' });
   }
 
-  it('a prune in the main worktree keeps its own skill, and removes the skill a linked import created only in the linked worktree', async () => {
+  it('a prune in the main worktree keeps its own skill; only a prune in the linked worktree removes the skill its import created', async () => {
     const { main, linked } = linkedWorktreeOf(base);
     const v1 = await bundleOf('# review v1\n');
     writeText(join(main, '.omc', 'skills', 'review.md'), '# review v1\n');

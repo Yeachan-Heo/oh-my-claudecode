@@ -3,10 +3,10 @@
  * Tracks frequently accessed files and directories
  */
 
-import { execFileSync } from "child_process";
 import { realpathSync } from "fs";
 import path from "path";
-import { getGitTopLevel } from "../../lib/worktree-paths.js";
+import { resolveMemoryLocation } from "../../lib/memory-location.js";
+import { findWorkspaceRoot, getGitTopLevel } from "../../lib/worktree-paths.js";
 import { HotPath, ProjectMemoryContext } from "./types.js";
 
 const MAX_HOT_PATHS = 50;
@@ -67,33 +67,20 @@ export function trackAccess(
 export function hotPathRootOf(projectRoot: string, directory?: string): string {
   const top = directory ? getGitTopLevel(directory) : null;
   if (top === null || canonical(top) === canonical(projectRoot)) return projectRoot;
-  const owner = linkedWorktreeOwnerOf(top);
-  return owner !== null && canonical(owner) === canonical(projectRoot) ? top : projectRoot;
+  // A repository that a workspace marker anchors counts from projectRoot, as the workspace does.
+  if (findWorkspaceRoot(top) !== null) return projectRoot;
+  // The owner is the one the memory location gives the worktree, so the paths and the memory agree on the root.
+  const location = resolveMemoryLocation(top);
+  return location.ok && canonical(location.projectRoot) === canonical(projectRoot) ? top : projectRoot;
 }
 
 /**
- * The main checkout a linked worktree belongs to: the directory above the common .git, or the common directory of a bare
- * repository. Null for a main checkout, or when git cannot say.
+ * The directory of a session relative to the root its hot paths count from (see hotPathRootOf), with forward slashes. Empty for
+ * that root itself.
  */
-function linkedWorktreeOwnerOf(top: string): string | null {
-  let output: string;
-  try {
-    // No --path-format: git before 2.31 does not know it. Both paths are resolved against the call directory below.
-    output = execFileSync("git", ["rev-parse", "--git-dir", "--git-common-dir"], {
-      cwd: top,
-      encoding: "utf-8",
-      stdio: ["ignore", "pipe", "ignore"],
-      windowsHide: true,
-      timeout: 2000,
-    });
-  } catch {
-    return null;
-  }
-  const [gitDir, commonDir] = output.split(/\r?\n/, 2);
-  if (!gitDir || !commonDir) return null;
-  const common = path.resolve(top, commonDir);
-  if (canonical(path.resolve(top, gitDir)) === canonical(common)) return null;
-  return path.basename(common) === ".git" ? path.dirname(common) : common;
+export function hotPathScopeOf(projectRoot: string, directory: string): string {
+  const root = hotPathRootOf(projectRoot, directory);
+  return path.relative(canonical(root), canonical(directory)).split(path.sep).join("/");
 }
 
 /**
@@ -103,11 +90,25 @@ function linkedWorktreeOwnerOf(top: string): string | null {
 function hotPathOf(filePath: string, root: string): string | null {
   // path.relative() returns the platform separator (backslashes on Windows). Store hot paths with forward slashes so the persisted
   // data, the rendered output, and the scope-affinity comparison are identical on every OS (a no-op on POSIX).
-  const relative = path.isAbsolute(filePath) ? path.relative(canonical(root), canonical(filePath)) : filePath;
-  if (path.isAbsolute(relative)) return null;
+  const relative = path.isAbsolute(filePath) ? relativeOf(root, filePath) : filePath;
+  if (escapes(relative)) return null;
   const stored = relative.replace(/\\/g, "/");
-  if (stored === "" || stored === ".." || stored.startsWith("../")) return null;
+  if (stored === "") return null;
   return stored;
+}
+
+/**
+ * The path of filePath relative to root. A path that root does not hold is taken again by real paths, so a symlinked root or file
+ * still names the same path. A symlink inside root keeps the name it has there, as it did before the real paths were compared.
+ */
+function relativeOf(root: string, filePath: string): string {
+  const direct = path.relative(root, filePath);
+  return escapes(direct) ? path.relative(canonical(root), canonical(filePath)) : direct;
+}
+
+/** Whether a relative path leaves its root: an absolute one (another drive on Windows), or one that starts with `..`. */
+function escapes(relative: string): boolean {
+  return path.isAbsolute(relative) || relative === ".." || relative.startsWith("../") || relative.startsWith("..\\");
 }
 
 /**

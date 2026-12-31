@@ -42,8 +42,8 @@ const SLOW = 60_000;
 // its privileges, so it is probed with a real mount rather than read from the user id.
 function probeBindMount(): boolean {
   if (process.platform !== 'linux') return false;
-  const from = mkdtempSync(join(tmpdir(), 'omc-bind-from-'));
-  const to = mkdtempSync(join(tmpdir(), 'omc-bind-to-'));
+  const from = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-bind-from-')));
+  const to = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-bind-to-')));
   let mounted = false;
   try {
     execFileSync('mount', ['--bind', from, to], { stdio: 'ignore' });
@@ -59,7 +59,7 @@ function probeBindMount(): boolean {
 const canBindMount = probeBindMount();
 // Some Windows setups refuse to make a symbolic link without a privilege: the tests that need one are skipped there.
 function probeSymlink(): boolean {
-  const dir = mkdtempSync(join(tmpdir(), 'omc-link-'));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-link-')));
   try {
     mkdirSync(join(dir, 'target'));
     symlinkSync(join(dir, 'target'), join(dir, 'link'), 'dir');
@@ -76,7 +76,7 @@ let base = '';
 let savedOmcHome: string | undefined;
 
 beforeEach(() => {
-  base = mkdtempSync(join(tmpdir(), 'omc-projects-'));
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-projects-')));
   savedOmcHome = process.env.OMC_HOME;
   process.env.OMC_HOME = join(base, 'omc');
 });
@@ -402,7 +402,7 @@ describe('project registry', () => {
     mkdirSync(borrowing);
     writeFileSync(join(borrowing, '.git'), `gitdir: ${join(repo, '.git')}\n`);
 
-    expect(() => registerProject(borrowing)).toThrow(ProjectRegistryError);
+    expect(() => registerProject(borrowing)).toThrow("git storage is another repository's");
     expect(() => grantProjectConsent(borrowing)).toThrow(ProjectRegistryError);
     expect(() => resolveProject(borrowing)).toThrow(ProjectRegistryError);
     expect(borrowsForeignGitDir(borrowing)).toBe(true);
@@ -418,7 +418,7 @@ describe('project registry', () => {
     mkdirSync(linking);
     symlinkSync(join(repo, '.git'), join(linking, '.git'), 'dir');
 
-    expect(() => registerProject(linking)).toThrow(ProjectRegistryError);
+    expect(() => registerProject(linking)).toThrow('the .git entry is a symbolic link');
     expect(() => grantProjectConsent(linking)).toThrow(ProjectRegistryError);
     expect(() => resolveProject(linking)).toThrow(ProjectRegistryError);
     expect(borrowsForeignGitDir(linking)).toBe(true);
@@ -451,6 +451,47 @@ describe('project registry', () => {
     expect(borrowsForeignGitDir(work)).toBe(false);
     expect(grantProjectConsent(work)).toMatchObject({ consent: true });
     expect(resolveProject(work)?.consent).toBe(true);
+  });
+
+  it('refuses a second checkout whose .git names the --separate-git-dir of a first checkout that still names it', () => {
+    const first = join(base, 'first');
+    const second = join(base, 'second');
+    const gitDir = join(base, 'elsewhere.git');
+    mkdirSync(first);
+    git(base, ['init', '-q', '--separate-git-dir', gitDir, first]);
+    grantProjectConsent(first);
+    mkdirSync(second);
+    writeFileSync(join(second, '.git'), `gitdir: ${gitDir}\n`);
+
+    expect(() => registerProject(second)).toThrow('still used by the checkout');
+    expect(() => grantProjectConsent(second)).toThrow(ProjectRegistryError);
+    expect(() => resolveProject(second)).toThrow(ProjectRegistryError);
+    expect(listProjects()).toHaveLength(1);
+    expect(resolveProject(first)?.consent).toBe(true);
+  });
+
+  it('accepts a container whose bare repository lies inside it, and keeps that repository as its storage', () => {
+    const container = join(base, 'container');
+    mkdirSync(container);
+    git(container, ['init', '-q', '--bare', '.bare']);
+    writeFileSync(join(container, '.git'), 'gitdir: ./.bare\n');
+
+    const entry = registerProject(container);
+
+    expect(entry.paths.map((checkout) => checkout.path)).toEqual([realpathSync.native(container)]);
+    expect(entry.anchor.path).toBe(realpathSync.native(join(container, '.bare')));
+    expect(borrowsForeignGitDir(container)).toBe(false);
+    expect(grantProjectConsent(container).consent).toBe(true);
+    expect(resolveProject(container)?.consent).toBe(true);
+  });
+
+  it.skipIf(!canSymlink)('refuses a directory whose .git is a dangling link, instead of taking it for a plain folder', () => {
+    const dir = join(base, 'dangling');
+    mkdirSync(dir);
+    symlinkSync(join(base, 'missing'), join(dir, '.git'));
+
+    expect(() => registerProject(dir)).toThrow('git repository cannot be identified');
+    expect(listProjects()).toHaveLength(0);
   });
 
   it('keeps a submodule as its own storage, apart from its superproject', () => {

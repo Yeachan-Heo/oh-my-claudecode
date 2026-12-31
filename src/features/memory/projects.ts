@@ -13,8 +13,9 @@
  * at that path still has the inode and creation time recorded for it. A moved checkout keeps its consent under the new path,
  * and a checkout that no longer exists is dropped from the entry. A path recorded by another entry leaves that entry when another
  * storage stands there now (git init, a new clone): the new storage starts without consent. A copy is refused: a storage still
- * alive at a path that does not lead to it, a linked worktree whose git link names another checkout that still exists, or a
- * directory whose `.git` is a link or names another repository's git directory. A repository moved with a link left at its old path
+ * alive at a path that does not lead to it, a linked worktree whose git link names another checkout that still exists, a
+ * directory whose `.git` is a link or names another repository's git directory, or a second checkout that names a git directory not
+ * called `.git` while the first checkout still names it. A repository moved with a link left at its old path
  * is not a copy: the link leads to the storage, so the storage keeps its consent.
  *
  * Consent is set and read per directory through resolveProject and grantProjectConsent. Removal goes by identifier.
@@ -194,17 +195,44 @@ function isWorktreeCopy(root: string, gitDir: string): boolean {
   return realpathSync.native(target) !== realpathSync.native(join(root, '.git'));
 }
 
-// True when the checkout at `root` does not use a git storage of its own. Its `.git` may be a link, or a directory whose git directory
-// is another one (a commondir file names the common one). A file names a git directory that is the checkout's own when it is a
-// submodule's or a --separate-git-dir's (not named `.git`), or a linked worktree's (in the `worktrees` folder of the common directory,
-// with a `gitdir` file). A file that names another repository's `.git` borrows that storage.
-function borrowsGitDir(root: string, dirs: GitDirectories): boolean {
+const FOREIGN_STORAGE = "git storage is another repository's";
+
+// The reason the `.git` entry of the checkout at `root` may not be used, or null when it is the checkout's own storage. A link can name
+// any storage, so it is refused. A directory is its own storage unless it names a common directory of another repository (commondir).
+// A file names a git directory that is the checkout's own when it is a submodule's or a --separate-git-dir's (not named `.git`), or a
+// linked worktree's (in the `worktrees` folder of the common directory, with a `gitdir` file). A file that names another repository's
+// `.git` borrows that storage. Whether another checkout still uses a git directory not named `.git` is decided by ownerIndex.
+function gitLinkRefusal(root: string, dirs: GitDirectories): string | null {
   const stats = lstatSync(join(root, '.git'), { throwIfNoEntry: false });
-  if (stats === undefined || stats.isSymbolicLink()) return true;
-  if (stats.isDirectory()) return dirs.gitDir !== dirs.commonDir;
-  if (!stats.isFile()) return true;
-  if (dirs.gitDir === dirs.commonDir) return basename(dirs.gitDir) === '.git';
-  return dirname(dirs.gitDir) !== join(dirs.commonDir, 'worktrees') || !existsSync(join(dirs.gitDir, 'gitdir'));
+  if (stats === undefined) return 'the .git entry is missing';
+  if (stats.isSymbolicLink()) return 'the .git entry is a symbolic link';
+  if (stats.isDirectory()) return dirs.gitDir === dirs.commonDir ? null : FOREIGN_STORAGE;
+  if (!stats.isFile()) return 'the .git entry is neither a file nor a directory';
+  const own =
+    dirs.gitDir === dirs.commonDir
+      ? basename(dirs.gitDir) !== '.git'
+      : dirname(dirs.gitDir) === join(dirs.commonDir, 'worktrees') && existsSync(join(dirs.gitDir, 'gitdir'));
+  return own ? null : FOREIGN_STORAGE;
+}
+
+// A bare repository has no working tree, so git finds no toplevel for it. A container holds one: its `.git` entry names it
+// (`gitdir: ./.bare`). Null when there is no `.git` entry, git does not report a bare repository, or git cannot say.
+function bareContainerDirs(real: string): GitDirectories | null {
+  if (!existsSync(join(real, '.git'))) return null;
+  try {
+    const [isBare, gitDir] = execFileSync('git', ['rev-parse', '--is-bare-repository', '--git-dir'], {
+      cwd: real,
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      timeout: 5000,
+    }).split(/\r?\n/, 2);
+    if (isBare !== 'true' || !gitDir) return null;
+    const bare = realpathSync.native(resolve(real, gitDir));
+    return { commonDir: bare, gitDir: bare };
+  } catch {
+    return null;
+  }
 }
 
 interface GitStorage {
@@ -219,18 +247,21 @@ interface GitStorage {
 function checkGitStorage(real: string): GitStorage {
   const top = getGitTopLevel(real);
   const root = realpathSync.native(top ?? real);
-  const dirs = top === null ? null : gitDirectories(root);
-  return { root, dirs, refusal: gitRefusal(real, root, top, dirs) };
+  const dirs = top === null ? bareContainerDirs(real) : gitDirectories(root);
+  return { root, dirs, refusal: gitRefusal(real, root, dirs) };
 }
 
-function gitRefusal(real: string, root: string, top: string | null, dirs: GitDirectories | null): string | null {
+function gitRefusal(real: string, root: string, dirs: GitDirectories | null): string | null {
   try {
-    // Metadata that git cannot use must not make the directory a plain one, or the wrong storage would be recorded.
-    if (top === null ? findGitMetadataDir(real) !== null : dirs === null) return 'git repository cannot be identified';
-    if (dirs === null) return null;
+    if (dirs === null) {
+      // Metadata that git cannot use must not make the directory a plain one, or the wrong storage would be recorded.
+      // A `.git` entry that is a dangling link counts as metadata too.
+      const plain =
+        findGitMetadataDir(real) === null && lstatSync(join(real, '.git'), { throwIfNoEntry: false }) === undefined;
+      return plain ? null : 'git repository cannot be identified';
+    }
     if (isWorktreeCopy(root, dirs.gitDir)) return 'linked worktree is a copy of a checkout that still exists';
-    if (borrowsGitDir(root, dirs)) return "git storage is another repository's";
-    return null;
+    return gitLinkRefusal(root, dirs);
   } catch {
     return 'git storage cannot be read';
   }
@@ -291,15 +322,38 @@ function projectDirectory(directory: string): ProjectDirectory {
   });
 }
 
+// True when the `.git` file of the checkout at `root` names the git directory `gitDir`, a real path. A file that cannot be read, or has
+// no `gitdir:` line, counts as naming it: the checkout that is still there keeps its git directory.
+function pointsAtGitDir(root: string, gitDir: string): boolean {
+  try {
+    if (!lstatSync(join(root, '.git'), { throwIfNoEntry: false })?.isFile()) return false;
+    const link = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(join(root, '.git'), 'utf8'))?.[1];
+    return link === undefined || realPathOf(resolve(root, link)) === gitDir;
+  } catch {
+    return true;
+  }
+}
+
 // The index of the entry whose storage is this directory's storage, or -1. A storage that is still alive at a path that does not
 // lead to it was not moved but copied, so that copy is refused. A link left at the old path leads to the storage, so it is no copy.
+// A git directory not named `.git` may be named by a `.git` file of another checkout (--separate-git-dir): while the first checkout
+// still lives there and names it, a second one is refused.
 function ownerIndex(projects: readonly ProjectEntry[], directory: ProjectDirectory): number {
   const index = projects.findIndex((project) => sameIdentity(project.anchor, directory.anchor));
   if (index !== -1) {
-    const { anchor } = projects[index];
+    const { anchor, paths } = projects[index];
     if (stillAt(anchor.path, anchor) && realPathOf(anchor.path) !== directory.anchor.path) {
       throw new ProjectRegistryError(
         `the storage of this directory is still at ${anchor.path}; this copy is refused: ${directory.root}`,
+      );
+    }
+    const first = paths.find(
+      (checkout) =>
+        checkout.path !== directory.root && isLive(checkout) && pointsAtGitDir(checkout.path, directory.anchor.path),
+    );
+    if (first !== undefined) {
+      throw new ProjectRegistryError(
+        `the git directory of this checkout is still used by the checkout at ${first.path}; this checkout is refused: ${directory.root}`,
       );
     }
   }

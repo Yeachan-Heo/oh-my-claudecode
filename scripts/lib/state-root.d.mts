@@ -29,6 +29,12 @@ export function memoryOmcRoot(directory: string): Promise<string | null>;
 /** The project root of the memory of a directory (OMC_MEMORY=1), or null when that location is refused. */
 export function memoryProjectRootOf(directory: string): string | null;
 
+/** The checkout a directory works in (checkoutIdentity of memory-location.ts), or null when git cannot say about a directory in a repository. */
+export function checkoutIdentityOf(directory: string): string | null;
+
+/** The directories whose security switch applies (policyDirsOf of external-policy.ts), without repeats. */
+export function policyDirsOf(cwd: string, root: string): string[];
+
 /** The session-scoped and legacy paths of a state file for a worktree directory. */
 export function resolveSessionStatePathsForHook(
   directory: string,

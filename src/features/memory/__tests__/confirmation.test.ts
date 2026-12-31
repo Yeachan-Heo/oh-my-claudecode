@@ -36,7 +36,7 @@ let base = '';
 let savedOmcHome: string | undefined;
 
 beforeEach(() => {
-  base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-confirmation-')));
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-confirmation-')));
   savedOmcHome = process.env.OMC_HOME;
   process.env.OMC_HOME = join(base, 'omc');
 });
@@ -125,6 +125,8 @@ describe('remember-request marks', () => {
     'Remember that bug from yesterday? It is back.',
     'Remember my password checkbox is broken',
     'Remember for 30 days does not work',
+    'Remember the "Delete?" button is broken',
+    'Remember the (?) button is broken',
     'Zapamiętaj mój przycisk nie działa',
     'Merk dir den Haken, der funktioniert nicht',
     'Recuerda el botón, no funciona',
@@ -210,7 +212,13 @@ describe('remember-request marks', () => {
     expect(consumeUserRequest(dir, 'sess-1')).toBe(true);
   });
 
-  it.each(['remember: the export is broken', 'Zapamiętaj: przycisk nie działa', 'Merk dir: der Haken funktioniert nicht'])(
+  it.each([
+    'remember: the export is broken',
+    'Zapamiętaj: przycisk nie działa',
+    'Merk dir: der Haken funktioniert nicht',
+    'remember: the button says "Delete?"',
+    'Remember: is it broken?',
+  ])(
     'makes a mark for a remember request with a colon, even when it names a fault: %s',
     (prompt) => {
       const dir = plainDir('alpha');
@@ -234,6 +242,30 @@ describe('remember-request marks', () => {
 
   it.each(['Bunu hatırla.', 'Bunu hatırla!', 'Bunu hatırla…', 'これを覚えておいて。', 'これを覚えておいて！', 'これを覚えておいて．'])(
     'makes a mark for a remember request that ends with final punctuation: %s',
+    (prompt) => {
+      const dir = plainDir('alpha');
+      registerProject(dir);
+
+      expect(recordUserRequest(dir, 'sess-1', prompt)).toBe(true);
+      expect(consumeUserRequest(dir, 'sess-1')).toBe(true);
+    },
+  );
+
+  it.each([
+    "Remember that we don't save secrets in logs",
+    'Remember to restart the server, it does not work otherwise',
+    'Zapamiętaj że testy nie działają bez dockera',
+    'Merk dir dass der Test ohne Docker nicht funktioniert',
+    'Recuerda que no guarda los secretos en los logs',
+    'Hatırla ki testler Docker olmadan çalışmıyor',
+    'تذكر أن الاختبارات لا تعمل بدون Docker',
+    '覚えておいて、テストはDockerなしでは動かない',
+    '记住以后不能用npm',
+    '记住我们不能用npm',
+    'Remember that the (?) button is broken',
+    'remember this: the (?) button is fine',
+  ])(
+    'makes a mark for a request whose fault follows a word that introduces its content, or whose question mark is inside the line: %s',
     (prompt) => {
       const dir = plainDir('alpha');
       registerProject(dir);

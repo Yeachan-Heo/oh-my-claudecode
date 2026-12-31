@@ -1,10 +1,12 @@
 // Session-start launches of the memory jobs. A snapshot is taken when the newest one of this checkout is older than the interval (OMC_MEMORY_BACKUP=1),
 // and the watch roots are imported when OMC_MEMORY_WATCH_IMPORT=1 (their folders are in OMC_MEMORY_WATCH_ROOTS). Each job runs as a detached child of the omc CLI, and the hook does not
 // wait for it. The snapshot name format is the one features/memory-bundle/backup.ts writes.
-import { execFileSync, spawn as spawnChild } from 'node:child_process';
-import { closeSync, existsSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
-import { join, relative, resolve, sep } from 'node:path';
+import { spawn as spawnChild } from 'node:child_process';
+import { closeSync, existsSync, openSync, readdirSync, readSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { memorySwitch } from './memory-switch.cjs';
+import { checkoutIdentityOf } from './state-root.mjs';
 
 const SNAPSHOT_FILE = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z\.ndjson$/;
 const HOUR_MS = 3_600_000;
@@ -12,39 +14,10 @@ const DEFAULT_INTERVAL_HOURS = 24;
 /** Bytes read from the start of a snapshot to find its header line, as features/memory-bundle/backup.ts does. */
 const HEADER_READ_BYTES = 64 * 1024;
 
-function canonicalPath(path) {
-  try {
-    return realpathSync.native(path);
-  } catch {
-    return path;
-  }
-}
-
 /**
- * The checkout a directory works in, named as features/memory-bundle/backup.ts names it (checkoutIdentityOf): the git directory relative to the
- * directory all checkouts of the repository share, `.` for the main worktree and outside git, `worktrees/<name>` for a linked worktree.
+ * The checkout a snapshot was taken in, from its header line: its `checkout` field, `null` when the header has none (a snapshot from before the
+ * field existed), and `undefined` when the header cannot be read.
  */
-export function checkoutIdentityOf(projectRoot) {
-  let output;
-  try {
-    output = execFileSync('git', ['rev-parse', '--git-dir', '--git-common-dir'], {
-      cwd: projectRoot,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-      timeout: 2000,
-    });
-  } catch {
-    return '.';
-  }
-  const [gitDir, commonDir] = output.split(/\r?\n/, 2);
-  if (!gitDir || !commonDir) return '.';
-  const git = canonicalPath(resolve(projectRoot, gitDir));
-  const common = canonicalPath(resolve(projectRoot, commonDir));
-  return git === common ? '.' : relative(common, git).split(sep).join('/');
-}
-
-/** The checkout a snapshot was taken in, from its header line: `.` when the header has none, null when it cannot be read. */
 function checkoutOfSnapshot(path) {
   let fd;
   try {
@@ -52,25 +25,33 @@ function checkoutOfSnapshot(path) {
     const buffer = Buffer.alloc(HEADER_READ_BYTES);
     const bytes = readSync(fd, buffer, 0, buffer.length, 0);
     const header = JSON.parse(buffer.subarray(0, bytes).toString('utf8').split('\n', 1)[0]);
-    return typeof header.checkout === 'string' ? header.checkout : '.';
+    return typeof header.checkout === 'string' ? header.checkout : null;
   } catch {
-    return null;
+    return undefined;
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
 }
 
-/** The time of the newest regular snapshot of `checkout` under `memoryOmc` (the .omc of the memory), in epoch milliseconds, or null when there is none. */
-export function newestSnapshotTime(memoryOmc, checkout) {
+/**
+ * The time of the newest regular snapshot of `checkout` under `memoryOmc` (the .omc of the memory), in epoch milliseconds, or null when there is
+ * none. A snapshot without a checkout field is the checkout's own when OMC_MEMORY is off, since there every checkout keeps its own memory; under
+ * OMC_MEMORY=1 it is the main worktree's (`.`), as in backup.ts.
+ */
+export function newestSnapshotTime(memoryOmc, checkout, env = process.env) {
   const dir = join(memoryOmc, 'backups', 'memory');
   if (!existsSync(dir)) return null;
+  const unnamedIsOwn = !memorySwitch('memory', env);
   let newest = null;
   for (const file of readdirSync(dir)) {
     const match = SNAPSHOT_FILE.exec(file);
     if (!match) continue;
     const time = Date.parse(`${match[1]}T${match[2]}:${match[3]}:${match[4]}.${match[5]}Z`);
     if (newest !== null && time <= newest) continue;
-    if (checkoutOfSnapshot(join(dir, file)) === checkout) newest = time;
+    const named = checkoutOfSnapshot(join(dir, file));
+    if (named === undefined) continue;
+    const own = named === null ? (unnamedIsOwn || checkout === '.') : named === checkout;
+    if (own) newest = time;
   }
   return newest;
 }
@@ -107,7 +88,10 @@ function launchCli(args, { env, spawn }) {
 export function startMemoryBackupInBackground({ projectRoot, memoryOmc, env = process.env, now = Date.now(), spawn = spawnChild }) {
   if (env.OMC_MEMORY_BACKUP !== '1' || env.OMC_HOOK_BACKGROUND_CHILD === '1') return false;
   if (memoryOmc === null) return false;
-  const newest = newestSnapshotTime(memoryOmc, checkoutIdentityOf(projectRoot));
+  const checkout = checkoutIdentityOf(projectRoot);
+  // A checkout that git cannot name is not snapshotted: its snapshots would land under another checkout's identity.
+  if (checkout === null) return false;
+  const newest = newestSnapshotTime(memoryOmc, checkout, env);
   if (newest !== null && now - newest < intervalHours(env) * HOUR_MS) return false;
   // --if-due: the child checks the interval again under the snapshot lock, so sessions that start together take one snapshot.
   return launchCli(['memory', 'backup', 'run', '--if-due', '--project', projectRoot], { env, spawn });

@@ -342,7 +342,7 @@ describe('project-memory-posttool under OMC_MEMORY=1', () => {
     const worktree = join(base, 'linked');
     addWorktree(repo, worktree, 'linked');
     const link = join(base, 'link');
-    symlinkSync(worktree, link, 'dir');
+    symlinkSync(worktree, link, process.platform === 'win32' ? 'junction' : 'dir');
 
     readIn(link, join(link, 'src', 'app.ts'), home);
 

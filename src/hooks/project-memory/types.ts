@@ -135,8 +135,6 @@ export interface UserDirective {
   confirmedAt?: number;
   /** Read-only legacy: the check position of the offline tuner is kept in its local state, per checkout. A number here is the start for a checkout with no position of its own. */
   checkedAt?: number;
-  /** Answers in a row that the offline tuner could not read for this directive. From 3 on the directive is checked after the others. */
-  unreadableRuns?: number;
   /** Corrections the user rejected. The offline tuner does not propose them again. */
   rejected?: string[];
   /** Set by the memory write guard when a write conflicts with this directive */

@@ -2,20 +2,24 @@
  * Where the project memory of a directory lives: the project root and the .omc directory that holds its wiki.
  *
  * Inside a git repository or a workspace the memory belongs to that root. A linked worktree belongs to the main
- * worktree of its repository, so its memory is not lost with `git worktree remove`. A bare repository, or a container
- * whose `.git` names one, is its own project: that is where its linked worktrees resolve to. A submodule belongs to the
- * same path inside the main worktree of its superproject. A repository whose git directory lies outside its work tree
- * (--separate-git-dir) belongs to its main worktree. Outside them it belongs to the directory itself. The shared ~/.omc is
- * never a project's memory: it is reported as sharedLegacy so callers can show it. A home directory or a filesystem root is
- * never a project, so a memory location there is refused.
+ * worktree of its repository, so its memory is not lost with `git worktree remove`; the link must agree both ways, and a
+ * linked worktree whose main worktree git cannot name (a --separate-git-dir repository without core.worktree) is refused.
+ * A bare repository, or a container whose `.git` names one, is its own project: that is where its linked worktrees resolve
+ * to. A submodule belongs to the same path inside the main worktree of its superproject, so a linked worktree of the
+ * superproject shares the memory of the main one. Outside them a directory belongs to itself. The shared ~/.omc is never a
+ * project's memory: it is reported as sharedLegacy so callers can show it. A home directory or a filesystem root is never a
+ * project, so a memory location there is refused.
  */
 
 import { execFileSync } from 'child_process';
-import { existsSync, realpathSync, statSync } from 'fs';
+import { existsSync, lstatSync, realpathSync, statSync } from 'fs';
 import { homedir } from 'os';
 import { basename, dirname, join, relative, resolve, sep } from 'path';
+import { readRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
 import {
+  WORKSPACE_MARKER,
+  findGitMetadataDir,
   findWorkspaceRoot,
   folderProjectMemoryPath,
   getGitTopLevel,
@@ -30,8 +34,19 @@ export type MemoryLocation =
   | { ok: true; projectRoot: string; omcRoot: string; sharedLegacy: string | null }
   | { ok: false; reason: string };
 
+/** A location before sharedLegacy is added: the project root and its .omc, or the reason it is refused. */
+type Located = { ok: true; projectRoot: string; omcRoot: string } | { ok: false; reason: string };
+
+/** The memory root of a checkout, or the reason it cannot be named (the reason completes "<dir>: ..."). */
+type SharedRoot = { root: string } | { reason: string };
+
 // The limit on every git call that decides a memory location. The hooks and the tools use the same limit, so they agree.
 const GIT_TIMEOUT_MS = 5000;
+
+// Remembered locations, per directory and OMC_STATE_DIR (and the other environment that changes the answer). Bounded; the
+// oldest entry goes first.
+const MAX_LOCATION_CACHE_SIZE = 64;
+const locationCache = new Map<string, { signature: string; located: Located }>();
 
 /** Realpath of a path that exists, or the resolved path otherwise. */
 function canonical(path: string): string {
@@ -77,26 +92,42 @@ function isBareGitDir(gitDir: string, cwd: string): boolean {
 }
 
 /**
- * The bare repository a directory is: the directory itself when it holds one, or the bare repository its `.git` file names
- * (a container, for example `project/.git` with `gitdir: ./.bare`). Null when it is neither, or git cannot say. A bare
- * repository has no working tree, so getGitTopLevel does not find it; the cheap test is its HEAD and objects, and one git
- * question settles it.
+ * The bare repository a directory is, or the bare repository its `.git` file names (a container, for example `project/.git`
+ * with `gitdir: ./.bare`), also when the directory lies inside the container. Git answers from the directory and from above
+ * it. Null when git says it is not a bare repository, or cannot say.
  */
 function bareRepositoryOf(directory: string): string | null {
-  const dotGit = statSync(join(directory, '.git'), { throwIfNoEntry: false });
-  if (dotGit?.isDirectory()) return null;
-  if (dotGit === undefined && !(existsSync(join(directory, 'HEAD')) && existsSync(join(directory, 'objects')))) return null;
   const [isBare, gitDir] = gitOutput(directory, ['rev-parse', '--is-bare-repository', '--git-dir'])?.split(/\r?\n/, 2) ?? [];
   if (isBare !== 'true' || !gitDir) return null;
   return canonical(resolve(directory, gitDir));
 }
 
-/** The main worktree of a repository: the first entry of `git worktree list`. Null when git cannot say or it is gone. */
-function mainWorktreeOf(anchor: string): string | null {
-  const entry = gitOutput(anchor, ['worktree', 'list', '--porcelain'])?.split(/\r?\n/).find((line) => line.startsWith('worktree '));
-  if (entry === undefined) return null;
-  const main = entry.slice('worktree '.length);
-  return existsSync(main) ? canonical(main) : null;
+/**
+ * The git directory a `.git` file names, canonical, when git resolves that file's `gitdir:` line; null otherwise. A linked
+ * worktree's administrative directory names its `.git` back with a `gitdir` file.
+ */
+function backPointerOf(gitPath: string): string | null {
+  try {
+    return canonical(resolve(gitPath, readRegularFile(join(gitPath, 'gitdir')).trim()));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The main checkout of a linked worktree's repository: core.worktree of the common directory, or the directory above it when the
+ * common directory is named `.git`. It counts only when git run there resolves its git directory to the common directory, so
+ * a --separate-git-dir repository without core.worktree has none. Null otherwise.
+ */
+function mainCheckoutOf(commonPath: string, anchor: string): string | null {
+  const configured = gitOutput(anchor, ['--git-dir', commonPath, 'config', '--get', 'core.worktree'])?.trim();
+  const candidate = configured
+    ? resolve(commonPath, configured)
+    : basename(commonPath) === '.git' ? dirname(commonPath) : null;
+  if (candidate === null || !existsSync(candidate)) return null;
+  const main = canonical(candidate);
+  const gitDir = gitOutput(main, ['rev-parse', '--git-dir'])?.trim();
+  return gitDir && canonical(resolve(main, gitDir)) === canonical(commonPath) ? main : null;
 }
 
 /**
@@ -105,6 +136,26 @@ function mainWorktreeOf(anchor: string): string | null {
  * under it one project, so the directory itself is used then.
  */
 export function resolveMemoryLocation(dir: string, env: NodeJS.ProcessEnv = process.env): MemoryLocation {
+  const key = [resolve(dir), env.OMC_STATE_DIR ?? '', env.OMC_DISABLE_MULTIREPO ?? '', homedir()].join('\0');
+  const signature = locationSignature(dir);
+  const cached = locationCache.get(key);
+  let located: Located;
+  if (cached !== undefined && cached.signature === signature) {
+    located = cached.located;
+  } else {
+    located = locate(dir, env);
+    locationCache.delete(key);
+    if (locationCache.size >= MAX_LOCATION_CACHE_SIZE) {
+      const oldest = locationCache.keys().next().value;
+      if (oldest !== undefined) locationCache.delete(oldest);
+    }
+    locationCache.set(key, { signature, located });
+  }
+  return located.ok ? finish(located.projectRoot, located.omcRoot) : located;
+}
+
+/** The location of a directory, computed without the cache. */
+function locate(dir: string, env: NodeJS.ProcessEnv): Located {
   let directory: string;
   try {
     directory = canonical(dir);
@@ -120,23 +171,52 @@ export function resolveMemoryLocation(dir: string, env: NodeJS.ProcessEnv = proc
   let project: string | null = null;
   if (anchor !== null) {
     const shared = sharedRootOf(anchor);
-    if (shared === null) return { ok: false, reason: `${dir} belongs to a git repository that cannot be read` };
-    if (shared !== anchor && !existsSync(shared)) {
-      return { ok: false, reason: `${dir} is a submodule whose checkout is missing from the main worktree of its superproject` };
-    }
-    if (!isHomeOrFilesystemRoot(shared)) project = shared;
+    if ('reason' in shared) return { ok: false, reason: `${dir}: ${shared.reason}` };
+    if (!isHomeOrFilesystemRoot(shared.root)) project = shared.root;
   }
 
   if (project === null) {
     // A bare repository has no git top level, so it is its own project; without a repository above it, it is not a folder.
     const bare = anchor === null ? bareRepositoryOf(directory) : null;
-    if (bare !== null) return finish(bare, omcRootOf(bare, env));
+    if (bare !== null) return { ok: true, projectRoot: bare, omcRoot: omcRootOf(bare, env) };
     if (isHomeOrFilesystemRoot(directory)) {
       return { ok: false, reason: `${dir} is a home directory or a filesystem root, not a project` };
     }
-    return finish(directory, getProjectOmcDir(directory));
+    return { ok: true, projectRoot: directory, omcRoot: getProjectOmcDir(directory) };
   }
-  return finish(project, omcRootOf(project, env));
+  return { ok: true, projectRoot: project, omcRoot: omcRootOf(project, env) };
+}
+
+/**
+ * What a remembered location depends on: the `.git` entry and the workspace marker of the directory and of every folder above
+ * it. A `.git` that appears, disappears or changes (its text, and whether the git directory it names still exists) makes
+ * the location be computed again.
+ */
+function locationSignature(dir: string): string {
+  const parts: string[] = [];
+  let cursor = canonical(dir);
+  for (;;) {
+    parts.push(entrySignature(join(cursor, '.git')), entrySignature(join(cursor, WORKSPACE_MARKER)));
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return parts.join('\n');
+}
+
+function entrySignature(path: string): string {
+  try {
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (stat === undefined) return `${path}:absent`;
+    const info = [path, stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':');
+    if (!stat.isFile()) return info;
+    const text = readRegularFile(path);
+    const target = /^\s*gitdir:\s*(.+?)\s*$/im.exec(text)?.[1];
+    if (target === undefined) return `${info}:${text}`;
+    return `${info}:${text}:${existsSync(resolve(dirname(path), target))}`;
+  } catch {
+    return `${path}:unreadable`;
+  }
 }
 
 /**
@@ -152,58 +232,71 @@ function omcRootOf(project: string, env: NodeJS.ProcessEnv): string {
 }
 
 /**
- * The root that holds the memory of a git anchor. A linked worktree (its git dir differs from the common dir) belongs to
- * its repository: the directory above the common .git, or the common directory of a bare repository, so its memory
- * outlives `git worktree remove`. A submodule belongs to its place in the main worktree of its superproject. A repository
- * whose git directory lies outside its work tree belongs to its main worktree. A main worktree stands for itself. Null when
- * git cannot say.
+ * The root that holds the memory of a git anchor. A main worktree stands for itself, and a repository whose git directory is
+ * its main worktree's `.git` (or a bare repository) belongs to the directory above it. A submodule belongs to its place in the
+ * main worktree of its superproject. A linked worktree belongs to its main worktree, and only when its `.git` and the
+ * worktree's administrative directory name each other; otherwise it is refused with the reason.
  */
-function sharedRootOf(anchor: string): string | null {
+function sharedRootOf(anchor: string): SharedRoot {
   // A linked worktree and a submodule have a .git file; a main worktree has a .git directory and needs no git call.
-  if (statSync(join(anchor, '.git'), { throwIfNoEntry: false })?.isFile() !== true) return anchor;
+  if (statSync(join(anchor, '.git'), { throwIfNoEntry: false })?.isFile() !== true) return { root: anchor };
   const dirs = gitDirsOf(anchor);
-  if (dirs === null) return null;
+  if (dirs === null) return { reason: 'belongs to a git repository that cannot be read' };
   const { gitPath, commonPath } = dirs;
-  if (commonPath.includes(`${sep}.git${sep}modules${sep}`)) return submoduleProjectOf(anchor, commonPath);
   if (canonical(gitPath) === canonical(commonPath)) {
-    // The git directory is the common one: a main worktree (possibly with --separate-git-dir), or a container of a bare repository.
-    return isBareGitDir(commonPath, anchor) ? canonical(commonPath) : anchor;
+    // A checkout whose git directory is its own: a submodule of a superproject (its git directory sits in the superproject's
+    // .git, also under a linked worktree of it), or a checkout that stands for itself.
+    const superproject = resolveSuperprojectRoot(anchor);
+    if (superproject !== null) return submoduleProjectOf(anchor, superproject);
+    return isBareGitDir(commonPath, anchor) ? { root: canonical(commonPath) } : { root: anchor };
   }
-  if (basename(commonPath) === '.git') return canonical(dirname(commonPath));
-  return isBareGitDir(commonPath, anchor) ? canonical(commonPath) : mainWorktreeOf(anchor);
+
+  // A linked worktree: its administrative directory must name this .git back.
+  if (backPointerOf(gitPath) !== canonical(join(anchor, '.git'))) {
+    return { reason: 'the git directory of this linked worktree does not name it back' };
+  }
+  if (isBareGitDir(commonPath, anchor)) return { root: canonical(commonPath) };
+  const main = mainCheckoutOf(commonPath, anchor);
+  return main === null ? { reason: 'core.worktree does not name the main worktree' } : { root: main };
 }
 
 /**
  * The project of a submodule checkout: the same path inside the main worktree of its superproject, so a linked worktree of
- * the superproject shares the memory of the main one. With no superproject answer, the checkout that the git directory names
- * (core.worktree, relative to it) is used.
+ * the superproject shares the memory of the main one. That checkout must be initialized there (it has a .git entry).
  */
-function submoduleProjectOf(checkout: string, gitDir: string): string | null {
-  const superproject = resolveSuperprojectRoot(checkout);
-  if (superproject === null) return submoduleCheckoutOf(checkout, gitDir);
+function submoduleProjectOf(checkout: string, superproject: string): SharedRoot {
   const shared = sharedRootOf(superproject);
-  if (shared === null) return null;
-  return canonical(join(shared, relative(canonical(superproject), canonical(checkout))));
+  if ('reason' in shared) return shared;
+  const mapped = canonical(join(shared.root, relative(canonical(superproject), canonical(checkout))));
+  if (!existsSync(join(mapped, '.git'))) {
+    return { reason: 'submodule checkout is missing or not initialized in the main worktree of its superproject' };
+  }
+  return { root: mapped };
 }
 
 /**
- * The checkout of a submodule, from the git directory it shares with its linked worktrees (`.git/modules/<name>`). Its
- * core.worktree names the checkout, relative to that directory. Null when git cannot say.
+ * The identity of a checkout, which names its per-checkout state: its git directory relative to the common directory, which does
+ * not change when the checkout moves. `.` for the main worktree and outside git, `worktrees/<name>` for a linked worktree. A
+ * submodule takes the identity of the superproject it belongs to. A repository other than the one that roots the memory (a
+ * workspace holding several) is prefixed with the path of its main checkout from that root, as `a:.` or `super/sub:.`.
+ * Null when the directory is in git and git cannot say, or its memory root is refused by a shared-root refusal: callers write
+ * nothing then.
  */
-function submoduleCheckoutOf(anchor: string, gitDir: string): string | null {
-  const worktree = gitOutput(anchor, ['--git-dir', gitDir, 'config', '--get', 'core.worktree'])?.trim();
-  return worktree ? canonical(resolve(gitDir, worktree)) : null;
-}
+export function checkoutIdentity(dir: string): string | null {
+  const checkout = canonical(dir);
+  const superproject = resolveSuperprojectRoot(checkout);
+  const owner = superproject === null ? checkout : canonical(superproject);
+  const dirs = gitDirsOf(owner);
+  if (dirs === null) return findGitMetadataDir(checkout) === null ? '.' : null;
+  const gitIdentity = relative(canonical(dirs.commonPath), canonical(dirs.gitPath)).split(sep).join('/') || '.';
 
-/**
- * The identity of a checkout: its git directory relative to the common directory, which does not change when the checkout
- * moves. `.` for the main worktree, `worktrees/<name>` for a linked worktree, and `.` outside git.
- */
-export function checkoutIdentity(dir: string): string {
-  const dirs = gitDirsOf(resolve(dir));
-  if (dirs === null) return '.';
-  const identity = relative(canonical(dirs.commonPath), canonical(dirs.gitPath));
-  return identity === '' ? '.' : identity.split(sep).join('/');
+  const location = resolveMemoryLocation(owner);
+  if (!location.ok) return gitIdentity;
+  const main = sharedRootOf(owner);
+  if ('reason' in main) return null;
+  const mainRoot = canonical(main.root);
+  if (mainRoot === location.projectRoot) return gitIdentity;
+  return `${relative(location.projectRoot, mainRoot).split(sep).join('/')}:${gitIdentity}`;
 }
 
 /**

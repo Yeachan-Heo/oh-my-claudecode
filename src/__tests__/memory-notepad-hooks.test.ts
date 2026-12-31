@@ -4,8 +4,8 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSyn
 import { homedir, tmpdir } from "os";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
-import { resolveMemoryLocation } from "../lib/memory-location.js";
-import { memoryOmcRoot, memoryProjectRootOf } from "../../scripts/lib/state-root.mjs";
+import { checkoutIdentity, resolveMemoryLocation } from "../lib/memory-location.js";
+import { checkoutIdentityOf, memoryOmcRoot, memoryProjectRootOf } from "../../scripts/lib/state-root.mjs";
 import { copyHookLibDir } from "./helpers/hook-lib.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -319,6 +319,115 @@ describe("memoryOmcRoot in a workspace inside a repository", () => {
       expect(await memoryOmcRoot(join(workspace, "app"))).toBe(join(workspace, ".omc"));
       expect(memoryProjectRootOf(join(workspace, "app"))).toBe(workspace);
       expect(resolveMemoryLocation(join(workspace, "app"))).toMatchObject({ ok: true, projectRoot: workspace, omcRoot: join(workspace, ".omc") });
+    },
+    HOOK_TIMEOUT_MS,
+  );
+});
+
+// The script resolvers (state-root.mjs) and the TypeScript ones (memory-location.ts) name the same memory root, .omc and checkout identity
+// for every layout a checkout can have.
+describe("script and TypeScript agree on the location and the checkout identity of every layout", () => {
+  let root: string;
+
+  beforeEach(() => {
+    vi.stubEnv("OMC_STATE_DIR", undefined);
+    root = realpathSync.native(mkdtempSync(join(homedir(), "omc-memory-agree-")));
+    const home = join(root, "home");
+    mkdirSync(home);
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  async function expectAgreement(dir: string, identity: string): Promise<void> {
+    const location = resolveMemoryLocation(dir);
+    expect(location.ok).toBe(true);
+    expect(memoryProjectRootOf(dir)).toBe(location.ok ? location.projectRoot : null);
+    expect(await memoryOmcRoot(dir)).toBe(location.ok ? location.omcRoot : null);
+    expect(checkoutIdentityOf(dir)).toBe(checkoutIdentity(dir));
+    expect(checkoutIdentityOf(dir)).toBe(identity);
+  }
+
+  function repository(name: string): string {
+    const repo = join(root, name);
+    mkdirSync(repo);
+    git(repo, "init", "-q");
+    git(repo, "commit", "-q", "--allow-empty", "-m", "init");
+    return repo;
+  }
+
+  it(
+    "agrees for the main worktree, a linked worktree, a bare repository and a linked worktree of it",
+    async () => {
+      const repo = repository("repo");
+      mkdirSync(join(repo, "src"));
+      const linked = join(root, "linked");
+      git(repo, "worktree", "add", "-q", linked, "-b", "feature");
+      const bare = join(root, "bare.git");
+      execFileSync("git", ["clone", "-q", "--bare", repo, bare]);
+      const bareLinked = join(root, "bare-linked");
+      git(bare, "worktree", "add", "-q", bareLinked, "-b", "feature");
+
+      await expectAgreement(repo, ".");
+      await expectAgreement(join(repo, "src"), ".");
+      await expectAgreement(linked, "worktrees/linked");
+      await expectAgreement(bare, ".");
+      await expectAgreement(bareLinked, "worktrees/bare-linked");
+    },
+    HOOK_TIMEOUT_MS,
+  );
+
+  it(
+    "agrees for a container of a bare repository, and for a submodule in the main and in a linked worktree of its superproject",
+    async () => {
+      const origin = repository("origin");
+      const container = join(root, "container");
+      mkdirSync(container);
+      execFileSync("git", ["clone", "-q", "--bare", origin, join(container, ".bare")]);
+      writeFileSync(join(container, ".git"), "gitdir: ./.bare\n");
+      const containerLinked = join(root, "container-linked");
+      git(container, "worktree", "add", "-q", containerLinked, "-b", "feature");
+
+      const superproject = repository("superproject");
+      git(superproject, "-c", "protocol.file.allow=always", "submodule", "add", "-q", origin, "sub");
+      git(superproject, "commit", "-q", "-m", "add sub");
+      const superLinked = join(root, "super-linked");
+      git(superproject, "worktree", "add", "-q", superLinked, "-b", "feature");
+      git(superLinked, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q");
+
+      await expectAgreement(container, ".");
+      await expectAgreement(containerLinked, "worktrees/container-linked");
+      await expectAgreement(join(superproject, "sub"), ".");
+      await expectAgreement(join(superLinked, "sub"), "worktrees/super-linked");
+    },
+    HOOK_TIMEOUT_MS,
+  );
+
+  it(
+    "agrees for a folder without git, a workspace holding a repository and its linked worktree, and under OMC_STATE_DIR",
+    async () => {
+      const folder = join(root, "folder");
+      mkdirSync(folder);
+      const workspace = join(root, "workspace");
+      mkdirSync(workspace);
+      writeFileSync(join(workspace, ".omc-workspace"), "{}\n");
+      const app = join(workspace, "app");
+      mkdirSync(app);
+      git(app, "init", "-q");
+      git(app, "commit", "-q", "--allow-empty", "-m", "init");
+      const appLinked = join(workspace, "app-linked");
+      git(app, "worktree", "add", "-q", appLinked, "-b", "feature");
+
+      await expectAgreement(folder, ".");
+      await expectAgreement(app, "app:.");
+      await expectAgreement(appLinked, "app:worktrees/app-linked");
+      vi.stubEnv("OMC_STATE_DIR", join(root, "state"));
+      await expectAgreement(app, "app:.");
+      await expectAgreement(appLinked, "app:worktrees/app-linked");
     },
     HOOK_TIMEOUT_MS,
   );

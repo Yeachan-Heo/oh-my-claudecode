@@ -29,6 +29,7 @@ let home: string;
 let savedHome: string | undefined;
 let savedUserProfile: string | undefined;
 let savedConfig: string | undefined;
+let savedCeiling: string | undefined;
 
 beforeEach(async () => {
   // Projects that write OMC state live under the home directory, not under the system temp directory.
@@ -37,6 +38,10 @@ beforeEach(async () => {
   savedHome = process.env.HOME;
   savedUserProfile = process.env.USERPROFILE;
   savedConfig = process.env.CLAUDE_CONFIG_DIR;
+  savedCeiling = process.env.GIT_CEILING_DIRECTORIES;
+  // The test folders sit in the home directory, which may be a repository (dotfiles). Git stops at their parent folder,
+  // so no test folder finds a repository above it.
+  process.env.GIT_CEILING_DIRECTORIES = path.dirname(root);
   // The home directory of the test on every platform: os.homedir() reads HOME on POSIX and USERPROFILE on Windows.
   process.env.HOME = home;
   process.env.USERPROFILE = home;
@@ -50,6 +55,8 @@ afterEach(async () => {
   else process.env.USERPROFILE = savedUserProfile;
   if (savedConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR;
   else process.env.CLAUDE_CONFIG_DIR = savedConfig;
+  if (savedCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+  else process.env.GIT_CEILING_DIRECTORIES = savedCeiling;
   await fsp.rm(root, { recursive: true, force: true });
   await fsp.rm(home, { recursive: true, force: true });
 });

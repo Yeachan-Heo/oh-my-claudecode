@@ -4,10 +4,11 @@ import { formatContextSummary } from '../../../hooks/project-memory/formatter.js
 import { loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import type { ProjectMemory, UserDirective } from '../../../hooks/project-memory/types.js';
 import { confirmCorrection, parseCorrection, rejectCorrection, reviewCorrections, tunePreferences } from '../preferences.js';
-import { readTunerState, setTunerMode } from '../state.js';
+import { readTunerState, setTunerMode, writeTunerState } from '../state.js';
 import { HOUR, readCalls, sandbox, setAnswer, writeSubagentTranscript, writeTranscript, type Sandbox } from './helpers.js';
 
 const NOW = Date.parse('2026-12-18T12:00:00.000Z');
+const noCorrection = JSON.stringify({ correction: '', evidence: '' });
 
 let box: Sandbox & { restore: () => void };
 
@@ -309,6 +310,38 @@ describe('preference tuner', () => {
     await tunePreferences({ directory: box.project, now: NOW });
 
     expect((await directives())[0].provisional).toBeUndefined();
+  });
+
+  it('a confirmed correction is not reverted on the basis of a message written before the confirmation', async () => {
+    await setUpCorrection('we use spaces now');
+    await tunePreferences({ directory: box.project, now: NOW });
+    const id = (await directives())[0].provisional!.id;
+    await confirmCorrection({ directory: box.project, id });
+    // The first run checked up to the message at NOW - HOUR / 2. This message is newer than that check but older than the confirmation.
+    writeTranscript(box, 'sess-later', [
+      { role: 'user', text: 'Please fix the lint errors.', ts: new Date(NOW - HOUR).toISOString() },
+      { role: 'user', text: 'we use spaces now', ts: new Date(NOW - HOUR / 2).toISOString() },
+      { role: 'user', text: 'we use tabs after all', ts: new Date(NOW - HOUR / 4).toISOString() },
+    ]);
+    setAnswer(box, JSON.stringify({ correction: 'Use tabs', evidence: 'we use tabs after all' }));
+
+    const again = await tunePreferences({ directory: box.project, now: NOW + HOUR });
+
+    expect(again.calls).toBe(0);
+    expect((await directives())[0].directive).toBe('Use spaces');
+    expect((await directives())[0].provisional).toBeUndefined();
+  });
+
+  it('a check time is written into the entry of this checkout; the entries of the other checkouts stay', async () => {
+    setTunerMode(box.project, 'on');
+    await memoryWithDirective('Use tabs', NOW - 2 * HOUR);
+    writeTranscript(box, 'sess-later', [{ role: 'user', text: 'we use spaces now', ts: new Date(NOW - HOUR / 2).toISOString() }]);
+    setAnswer(box, noCorrection);
+    writeTunerState(box.project, { ...readTunerState(box.project), checkedAt: { 'dir-tabs': { 'worktrees/other': NOW - HOUR } } });
+
+    await tunePreferences({ directory: box.project, now: NOW });
+
+    expect(readTunerState(box.project).checkedAt?.['dir-tabs']).toEqual({ 'worktrees/other': NOW - HOUR, '.': NOW - HOUR / 2 });
   });
 
   it('a subscription limit error pauses the tuners: the next run makes no model call', async () => {

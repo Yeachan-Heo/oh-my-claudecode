@@ -357,6 +357,36 @@ describe('memory root agreement under OMC_MEMORY=1', () => {
     expect(onSessionStart({ cwd: worktree })).toEqual({});
   });
 
+  it('tells a submodule of a linked worktree once that the .omc of that worktree still holds pages from before OMC_MEMORY', () => {
+    const lib = join(base, 'lib-src');
+    const repo = join(base, 'repo-sub-legacy');
+    const worktree = join(base, 'wt-sub-legacy');
+    const git = (cwd: string, args: string[]): void => {
+      execFileSync('git', ['-c', 'user.name=memory-test', '-c', 'user.email=memory-test@example.invalid', '-c', 'protocol.file.allow=always', ...args], { cwd });
+    };
+    mkdirSync(lib);
+    git(lib, ['init', '-q']);
+    git(lib, ['commit', '-q', '--allow-empty', '-m', 'lib']);
+    mkdirSync(repo);
+    git(repo, ['init', '-q']);
+    git(repo, ['commit', '-q', '--allow-empty', '-m', 'init']);
+    git(repo, ['submodule', 'add', '-q', lib, 'sub']);
+    git(repo, ['commit', '-q', '-m', 'add sub']);
+    git(repo, ['worktree', 'add', '-q', '--detach', worktree]);
+    git(worktree, ['submodule', 'update', '-q', '--init']);
+    const oldPage = join(worktree, '.omc', 'wiki', 'old-page.md');
+    mkdirSync(dirname(oldPage), { recursive: true });
+    writeFileSync(oldPage, '---\ntitle: Old Page\n---\n\nOld page body.\n');
+    const session = join(worktree, 'sub');
+    enterSession(session);
+
+    const first = onSessionStart({ cwd: session }).additionalContext ?? '';
+    expect(first).toContain(join(worktree, '.omc'));
+    expect(first).toContain(join(repo, 'sub'));
+    expect(existsSync(oldPage)).toBe(true);
+    expect(onSessionStart({ cwd: session })).toEqual({});
+  });
+
   it('a partial project_memory_write with a language written as a plain name still gives the session its memory', async () => {
     const app = join(base, 'app-partial');
     mkdirSync(app);

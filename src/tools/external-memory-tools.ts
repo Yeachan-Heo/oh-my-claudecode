@@ -18,6 +18,7 @@ import { z } from 'zod';
 import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from '../../scripts/lib/secret-literals.mjs';
 import { redactSecrets } from '../hooks/memory-recall/gate.js';
+import { policyDirsOf } from '../lib/external-policy.js';
 import { loadProviderConfig, projectRootOf } from '../lib/memory-provider/config.js';
 import {
   createMemoryProvider, EXTERNAL_NOTICE, externalEnvelope, type MemoryProvider,
@@ -50,14 +51,15 @@ function text(value: string, isError = false) {
 
 /**
  * Whether security.disableExternalLLM refuses this service now. The switch is read from the user config and from the project
- * file of the working directory, of its project root and of CLAUDE_PROJECT_DIR, each time (not from the process cache), so a
- * switch written or removed after the server started is seen by the next call. A literal loopback address is never refused.
+ * files of the policy directories (policyDirsOf, for the working directory and its project root) and of CLAUDE_PROJECT_DIR, each
+ * time (not from the process cache), so a switch written or removed after the server started is seen by the next call. A literal
+ * loopback address is never refused.
  */
 function refusedNow(baseUrl: string, env: NodeJS.ProcessEnv): boolean {
   if (isLoopbackJevEndpoint(baseUrl)) return false;
   const cwd = process.cwd();
-  const projectDir = env.CLAUDE_PROJECT_DIR?.trim();
-  return [cwd, projectRootOf(cwd), projectDir].some(dir => dir !== undefined && dir !== '' && getSecurityConfig(dir).disableExternalLLM);
+  const dirs: Array<string | undefined> = [...policyDirsOf(cwd, projectRootOf(cwd)), env.CLAUDE_PROJECT_DIR?.trim()];
+  return dirs.some(dir => dir !== undefined && dir !== '' && getSecurityConfig(dir).disableExternalLLM);
 }
 
 /** One safe path segment: ASCII letters, digits, `.`, `_`, `:`, `-`, and not the whole value `.` or `..`. */

@@ -6,10 +6,9 @@
  * locally since that import is spared. An element that cannot be read is spared too, with a warning. Under OMC_MEMORY=1 a skill is per checkout:
  * its journal entry names the checkout that wrote it, and a prune removes only the skills its own checkout's imports created.
  */
-import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, unlinkSync, utimesSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, utimesSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getNotepadPath } from '../../hooks/notepad/index.js';
 import { SCHEMA_VERSION } from '../../hooks/project-memory/constants.js';
@@ -29,6 +28,7 @@ import {
 } from '../../hooks/wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { assertNoBlacklistedField, assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
+import { checkoutIdentity } from '../../lib/memory-location.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import {
   closeEvents,
@@ -67,7 +67,7 @@ export interface ImportOptions {
 export interface ImportReport {
   /** 0 done, 1 done with warnings or a prune was refused, 2 the bundle was refused. */
   code: 0 | 1 | 2;
-  /** Why the bundle was refused: a critical lint issue, an unreadable bundle, or a memory location that is refused (`Memory location refused: ...`). */
+  /** Why the bundle was refused: a critical lint issue, an unreadable bundle, a checkout that git cannot name, or a memory location that is refused (`Memory location refused: ...`). */
   refused?: string;
   /** Why the prune was refused. */
   pruneRefused?: string;
@@ -162,49 +162,14 @@ const keyOf = (entry: { kind: string; id: string }): string => `${entry.kind}:${
 /** The checkout of the main worktree. It is also the checkout of an `.omc` that no other checkout shares (without OMC_MEMORY=1). */
 export const MAIN_CHECKOUT = '.';
 
-const canonicalPathOf = (path: string): string => {
-  try {
-    return realpathSync.native(path);
-  } catch {
-    return path;
-  }
-};
-
-/**
- * The identity of the checkout of `projectRoot`, from `git rev-parse --git-dir --git-common-dir`: `.` for the main worktree (its git directory is
- * the common directory) and `worktrees/<name>` for a linked one (its git directory relative to the common directory). A project outside git is
- * `.`. The identity is not a path, so a checkout that moves keeps it.
- */
-export function checkoutIdOf(projectRoot: string): string {
-  let output: string;
-  try {
-    output = execFileSync('git', ['rev-parse', '--git-dir', '--git-common-dir'], {
-      cwd: projectRoot,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-      timeout: 2000,
-    });
-  } catch {
-    return MAIN_CHECKOUT;
-  }
-  const [gitDir = '', commonDir = ''] = output.split(/\r?\n/, 2);
-  if (gitDir === '' || commonDir === '') return MAIN_CHECKOUT;
-  const gitPath = canonicalPathOf(resolve(projectRoot, gitDir));
-  const commonPath = canonicalPathOf(resolve(projectRoot, commonDir));
-  if (gitPath === commonPath) return MAIN_CHECKOUT;
-  const inside = relative(commonPath, gitPath);
-  if (inside === '' || inside.split(sep)[0] === '..' || isAbsolute(inside)) return gitPath;
-  return inside.split(sep).join('/');
-}
-
 /**
  * The checkout that skill entries of the journal and the sync state belong to. Under OMC_MEMORY=1 the worktrees of a memory share one `.omc`, so
- * each checkout keeps its own skills' entries (its skill files are its own). Otherwise every checkout has an `.omc` of its own, and every entry
- * is the main checkout's, as it was before the shared location.
+ * each checkout keeps its own skills' entries (its skill files are its own), named by its identity (see checkoutIdentity). Otherwise every
+ * checkout has an `.omc` of its own, and every entry is the main checkout's, as it was before the shared location. Null when git cannot name the
+ * checkout under OMC_MEMORY=1: the caller refuses, and writes nothing under the main checkout's name.
  */
-export function skillCheckoutOf(projectRoot: string): string {
-  return memorySwitch('memory', process.env) ? checkoutIdOf(projectRoot) : MAIN_CHECKOUT;
+export function skillCheckoutOf(projectRoot: string): string | null {
+  return memorySwitch('memory', process.env) ? checkoutIdentity(projectRoot) : MAIN_CHECKOUT;
 }
 
 /** The checkout a journal entry belongs to. An entry without one is an entry of the main worktree, as the journals of earlier versions are. */
@@ -728,6 +693,8 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
 
   const unreadable = unreadableReason(files);
   if (unreadable !== undefined) return { ...empty, code: 2, refused: `bundle unreadable: ${unreadable}` };
+  const checkout = skillCheckoutOf(projectRoot);
+  if (checkout === null) return { ...empty, code: 2, refused: `the checkout of ${projectRoot} cannot be read from git; nothing was imported` };
   const elements = elementsOf(files);
 
   const root = rootIndexData(files);
@@ -735,7 +702,6 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
   // The events database stays in the state root, where its writers keep it. The journal and the conflict copies are in the memory's .omc.
   const stateRoot = getOmcRoot(projectRoot);
   const memoryOmc = memoryOmcRootOf(projectRoot);
-  const checkout = skillCheckoutOf(projectRoot);
   const warnings: string[] = [];
   const failed: BundleElement[] = [];
   // A skill whose location goes through a symbolic link is skipped with a warning before anything is written; the rest of the bundle imports.

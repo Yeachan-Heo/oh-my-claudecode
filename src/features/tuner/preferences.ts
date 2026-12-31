@@ -24,8 +24,8 @@ const MAX_CORRECTION_CHARS = 300;
 const MIN_EVIDENCE_CHARS = 12;
 // An unreadable answer for a batch is retried in the next run; after this many in a row the batch is passed over and reported.
 const UNREADABLE_LIMIT = 3;
-// A directive whose answer was unreadable waits behind the others until that answer is read or its batch is passed over.
-const isBehindOthers = (directive: UserDirective): boolean => (directive.unreadableRuns ?? 0) > 0;
+// What a checkout keeps per directive in the local tuner state.
+type OwnField = 'checkedAt' | 'unreadableRuns';
 // A message in a prompt keeps its first and last PROMPT_EDGE_CHARS characters. The evidence is still checked against the whole message.
 const PROMPT_EDGE_CHARS = 1000;
 const promptText = (text: string): string => (text.length > 2 * PROMPT_EDGE_CHARS
@@ -116,26 +116,44 @@ export async function tunePreferences({ directory, now = Date.now() }: { directo
     report.lines.push(caught instanceof Error ? caught.message : String(caught));
     return report;
   }
+  const checkout = checkoutIdentity(projectRoot);
+  if (checkout === null) {
+    report.lines.push('the checkout has no identity: git could not read its repository, so nothing is checked or saved');
+    return report;
+  }
   const memory = await loadProjectMemory(memoryRoot);
   if (!memory) return report;
 
   const files = projectTranscriptFiles(projectRoot);
-  // The check times belong to this checkout, because its transcripts are its own. They are kept in the local tuner state, not in the
-  // project memory, which every checkout and every computer shares. A checkout without a check time of its own starts from the one the
-  // project memory held before (checkedAt), or from the directive itself.
-  const checkout = checkoutIdentity(projectRoot);
-  const checked = readTunerState(projectRoot).checkedAt ?? {};
-  const checkedAtOf = (directive: UserDirective): number => checked[directiveId(directive)]?.[checkout] ?? directive.checkedAt ?? directive.timestamp;
-  const setCheckedAt = (directive: UserDirective, at: number): void => {
+  // The check times and the counts of unreadable answers belong to this checkout, because its transcripts are its own. They are kept in the
+  // local tuner state, not in the project memory, which every checkout and every computer shares. A checkout without a check time of its own
+  // starts from the one the project memory held before (checkedAt), or from the directive itself. Nothing before the confirmation of a
+  // directive is checked, so a confirmed correction is not reverted on the basis of an older message.
+  const snapshot = readTunerState(projectRoot);
+  const checkedAtOf = (directive: UserDirective): number => Math.max(
+    snapshot.checkedAt?.[directiveId(directive)]?.[checkout] ?? directive.checkedAt ?? directive.timestamp,
+    directive.confirmedAt ?? 0,
+  );
+  // A directive whose answer was unreadable waits behind the others until that answer is read or its batch is passed over.
+  const behindOthers = (directive: UserDirective): boolean => (snapshot.unreadableRuns?.[directiveId(directive)]?.[checkout] ?? 0) > 0;
+  // The value of this checkout, read again: other runs and checkouts write the same file.
+  const ownValue = (field: OwnField, key: string): number | undefined => readTunerState(projectRoot)[field]?.[key]?.[checkout];
+  // Writes one value of this checkout and keeps the entries of the other directives and checkouts the state holds now. Nothing awaits
+  // between the read and the write.
+  const setOwn = (field: OwnField, directive: UserDirective, value: number | null): void => {
     const key = directiveId(directive);
-    checked[key] = { ...checked[key], [checkout]: at };
-    writeTunerState(projectRoot, { ...readTunerState(projectRoot), checkedAt: checked });
+    const state = readTunerState(projectRoot);
+    const entry = { ...state[field]?.[key] };
+    if (value === null) delete entry[checkout];
+    else entry[checkout] = value;
+    const map = { ...state[field], [key]: entry };
+    writeTunerState(projectRoot, field === 'checkedAt' ? { ...state, checkedAt: map } : { ...state, unreadableRuns: map });
   };
   // The directives checked longest ago come first, so a run that stops at the daily limit does not always skip the same ones.
   // A directive behind the others (see UNREADABLE_LIMIT) comes last whatever its check time.
   const due = activeDirectives(memory.userDirectives, now)
     .filter((directive) => !directive.provisional)
-    .sort((a, b) => Number(isBehindOthers(a)) - Number(isBehindOthers(b)) || checkedAtOf(a) - checkedAtOf(b));
+    .sort((a, b) => Number(behindOthers(a)) - Number(behindOthers(b)) || checkedAtOf(a) - checkedAtOf(b));
   // The check time of each directive as this run moves it forward. A round takes the next batch of every directive still waiting,
   // so a long backlog does not starve the others. A directive leaves the run when it has no newer message, gets a proposal, or
   // its answer is unreadable.
@@ -167,14 +185,11 @@ export async function tunePreferences({ directory, now = Date.now() }: { directo
       const proposal = parseCorrection(call.text);
       const judged = proposal ? judgeAnswer(directive, statements, proposal, now) : null;
       if (!judged || judged.unreadable) {
-        // The batch stays unchecked and the next run asks again. After UNREADABLE_LIMIT unreadable answers in a row it is passed over.
-        let passedOver = false;
-        await updateDirective(memoryRoot, key, (target) => {
-          target.unreadableRuns = (target.unreadableRuns ?? 0) + 1;
-          passedOver = target.unreadableRuns >= UNREADABLE_LIMIT;
-          if (passedOver) delete target.unreadableRuns;
-        });
-        if (passedOver) setCheckedAt(directive, batchEnd);
+        // The batch stays unchecked and the next run asks again. After UNREADABLE_LIMIT unreadable answers in a row of this checkout it is passed over.
+        const runs = (ownValue('unreadableRuns', key) ?? 0) + 1;
+        const passedOver = runs >= UNREADABLE_LIMIT;
+        setOwn('unreadableRuns', directive, passedOver ? null : runs);
+        if (passedOver) setOwn('checkedAt', directive, batchEnd);
         report.lines.push(passedOver
           ? `${directive.directive}: ${UNREADABLE_LIMIT} unreadable answers in a row; the messages up to ${new Date(batchEnd).toISOString()} are passed over`
           : `${directive.directive}: ${judged?.line ?? 'the answer is not the expected JSON object'}; the messages are checked again on the next run`);
@@ -182,10 +197,10 @@ export async function tunePreferences({ directory, now = Date.now() }: { directo
       }
       // The proposal is saved before the check time: a run that stops in between asks again, and never loses a proposal.
       await updateDirective(memoryRoot, key, (target) => {
-        delete target.unreadableRuns;
         if (judged.provisional && !target.provisional) target.provisional = judged.provisional;
       });
-      setCheckedAt(directive, batchEnd);
+      setOwn('unreadableRuns', directive, null);
+      setOwn('checkedAt', directive, batchEnd);
       report.lines.push(judged.line);
       // A proposal waits for review, so the directive is not checked again in this run.
       if (judged.provisional) continue;

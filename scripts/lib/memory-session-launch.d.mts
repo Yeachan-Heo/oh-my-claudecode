@@ -1,7 +1,10 @@
 /** Types of memory-session-launch.mjs (the TypeScript sources and tests import it). */
 
-/** The time of the newest regular snapshot of `checkout` (its identity, as checkoutIdentityOf names it) under `memoryOmc` in epoch milliseconds, or null when there is none. */
-export function newestSnapshotTime(memoryOmc: string, checkout: string): number | null;
+/**
+ * The time of the newest regular snapshot of `checkout` (its identity, as checkoutIdentityOf names it) under `memoryOmc` in epoch milliseconds, or
+ * null when there is none. A snapshot without a checkout field is the checkout's own when OMC_MEMORY is off in `env`; under OMC_MEMORY=1 it is `.`.
+ */
+export function newestSnapshotTime(memoryOmc: string, checkout: string, env?: NodeJS.ProcessEnv): number | null;
 
 export interface SessionLaunchOptions {
   env?: NodeJS.ProcessEnv;

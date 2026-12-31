@@ -120,30 +120,39 @@ describe('memory relevance measurement', () => {
   });
 });
 
-/** A positive control: a prompt that repeats the text of a wiki page gets context, so an empty measurement cannot pass. */
-describe('recall gate positive control', () => {
-  const TITLE = 'Deploy window';
-  const BODY = 'Production deploys run on Thursdays only, after the freeze review with the on-call engineer.';
-
+/**
+ * A positive control in each language: the text of one entry, given as a prompt, gets context from the page of that entry.
+ * The gate of a language that stops giving memory fails here with the name of that language.
+ */
+describe.each(EVAL_LANGUAGES)('recall gate positive control (%s)', language => {
   afterEach(() => {
     vi.unstubAllEnvs();
   });
 
-  it('gives context for a prompt with the text of a test page', async () => {
+  it('gives context for a prompt with the text of an entry', async () => {
+    const dataset = loadDataset(language);
+    const superseded = new Set(dataset.entries.map(candidate => candidate.supersedes));
+    const entry = dataset.entries.find(
+      candidate =>
+        candidate.validFrom === undefined && candidate.supersedes === undefined && !superseded.has(candidate.id),
+    );
+    if (entry === undefined) throw new Error(`${language}: no entry that is neither superseded nor superseding`);
+
     const home = realpathSync(mkdtempSync(join(tmpdir(), 'memory-control-home-')));
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'memory-control-')));
     vi.stubEnv('OMC_HOME', home);
     vi.stubEnv('OMC_MEMORY_INDEX', '1');
     try {
       execFileSync('git', ['init', '-q'], { cwd: root });
+      const when = `${entry.created}T00:00:00.000Z`;
       writePage(root, {
-        filename: titleToSlug(TITLE),
-        content: BODY,
+        filename: titleToSlug(entry.title),
+        content: entry.body,
         frontmatter: {
-          title: TITLE,
-          tags: ['deploy'],
-          created: '2026-12-01T00:00:00.000Z',
-          updated: '2026-12-01T00:00:00.000Z',
+          title: entry.title,
+          tags: entry.tags,
+          created: when,
+          updated: when,
           sources: [],
           links: [],
           category: 'decision',
@@ -156,12 +165,18 @@ describe('recall gate positive control', () => {
         cwd: root,
         root,
         utilityRoot: root,
-        sessionId: 'positive-control',
-        prompt: BODY,
+        sessionId: `positive-control-${language}`,
+        prompt: entry.body,
         env: { OMC_MEMORY_RECALL: 'on', OMC_MEMORY_RECALL_GATE: 'local' },
         now: Date.now(),
       });
-      expect(result.context).not.toBeNull();
+      expect(result.context, `${language}: entry ${entry.id} given as a prompt`).not.toBeNull();
+      // The gate names the page of the entry: its title (pointer) or its text (injected).
+      const context = result.context ?? '';
+      expect(
+        context.includes(entry.title) || context.includes(entry.body),
+        `${language}: the page of ${entry.id} is named or shown in the context`,
+      ).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
       rmSync(home, { recursive: true, force: true });

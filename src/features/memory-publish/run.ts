@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
-import { drainPublishQueue, type DrainReport, type PublishSink } from './drain.js';
+import { drainPublishQueue, type DrainReport, type PublishResult, type PublishSink } from './drain.js';
 import { claimDrain, releaseDrain } from './drainer.js';
 import { gbrainSinkFromEnv } from './gbrain.js';
 import { allowedSinks, publishOffRecord } from './guard.js';
@@ -51,22 +51,45 @@ export function buildPublishSinks(env: NodeJS.ProcessEnv, sourceId: string): Pub
   return sinks;
 }
 
-/** Publishing runs for the project, at least one switched-on sink is allowed, and this session is not off-record. */
+/** Publishing runs for the project, at least one sink is switched on, and this session is not off-record. */
 function publishingOn(project: string, env: NodeJS.ProcessEnv): boolean {
-  return publishEnabled(project, env) && allowedSinks(project, enabledSinks(env)).length > 0 && !publishOffRecord([], env);
+  return publishEnabled(project, env) && enabledSinks(env).length > 0 && !publishOffRecord([], env);
 }
 
-/** The built sinks the security policy of the project allows. */
-function projectSinks(project: string, env: NodeJS.ProcessEnv, sourceId: string): PublishSink[] {
-  const allowed = allowedSinks(project, enabledSinks(env));
-  return buildPublishSinks(env, sourceId).filter(sink => allowed.includes(sink.name));
+/**
+ * A sink under the security switch. The switch of the directory the drain runs from holds every entry. The switch of the directory an entry
+ * was queued from holds that entry. A held entry stays queued and the sink goes on with the others (see drainPublishQueue). An entry
+ * queued before its directory was kept counts from the project root.
+ */
+function switchedSink(sink: PublishSink, project: string, cwd: string): PublishSink {
+  return {
+    name: sink.name,
+    async publish(entry, progress): Promise<PublishResult> {
+      if (allowedSinks(project, [sink.name], cwd).length === 0) {
+        return { kind: 'hold', reason: `security.disableExternalLLM is set for ${cwd}` };
+      }
+      const from = entry.cwd ?? project;
+      if (allowedSinks(project, [sink.name], from).length === 0) {
+        return { kind: 'hold', reason: `security.disableExternalLLM is set for ${from}` };
+      }
+      return sink.publish(entry, progress);
+    },
+  };
 }
 
-/** One pass over the queue of a project with the sinks that are switched on. */
-export async function runMemoryPublishDrain(project: string, env: NodeJS.ProcessEnv = process.env): Promise<DrainReport> {
-  if (!publishingOn(project, env)) return { published: 0, skipped: 0, stopped: {} };
+/** The built sinks, each under the security switch of `cwd` and of the directories its entries were queued from. */
+function projectSinks(project: string, env: NodeJS.ProcessEnv, sourceId: string, cwd: string): PublishSink[] {
+  return buildPublishSinks(env, sourceId).map(sink => switchedSink(sink, project, cwd));
+}
+
+/**
+ * One pass over the queue of a project with the sinks that are switched on. `cwd` is the directory the drain is run for: the project
+ * directory it names, or the process directory.
+ */
+export async function runMemoryPublishDrain(project: string, env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): Promise<DrainReport> {
+  if (!publishingOn(project, env)) return { published: 0, skipped: 0, stopped: {}, held: [] };
   const sourceId = loadOrCreatePublishSourceId(publishSourceIdPath());
-  return drainPublishQueue(project, projectSinks(project, env, sourceId));
+  return drainPublishQueue(project, projectSinks(project, env, sourceId, cwd), { env });
 }
 
 /**
@@ -75,23 +98,23 @@ export async function runMemoryPublishDrain(project: string, env: NodeJS.Process
  * looked at again, so an entry written while the role was held is drained by this process, and an entry written after the release
  * starts a drain of its own.
  */
-export async function runMemoryPublishDrainProcess(project: string, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+export async function runMemoryPublishDrainProcess(project: string, env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): Promise<void> {
   if (!publishingOn(project, env)) return;
   const sourceId = loadOrCreatePublishSourceId(publishSourceIdPath());
-  let sinks = projectSinks(project, env, sourceId);
+  let sinks = projectSinks(project, env, sourceId, cwd);
   const given = new Set<string>();
-  const unseen = (): boolean => listPublishQueue(project).some(name => !given.has(name));
+  const unseen = (): boolean => listPublishQueue(project, env).some(name => !given.has(name));
   while (sinks.length > 0 && unseen()) {
     // A live drain holds the role. It looks at the queue again after it releases the role, so this entry is not lost.
-    if (!claimDrain(project)) return;
+    if (!claimDrain(project, env)) return;
     try {
       while (sinks.length > 0 && unseen()) {
-        for (const name of listPublishQueue(project)) given.add(name);
-        const report = await drainPublishQueue(project, sinks);
+        for (const name of listPublishQueue(project, env)) given.add(name);
+        const report = await drainPublishQueue(project, sinks, { env });
         sinks = sinks.filter(sink => report.stopped[sink.name] === undefined);
       }
     } finally {
-      releaseDrain(project);
+      releaseDrain(project, env);
     }
   }
 }

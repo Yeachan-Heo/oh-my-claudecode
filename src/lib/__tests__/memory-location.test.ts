@@ -4,6 +4,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs'
 import { homedir, tmpdir } from 'os';
 import { dirname, join, parse } from 'path';
 import { checkoutIdentity, legacyProjectMemoryPath, memoryStateRoot, resolveMemoryLocation } from '../memory-location.js';
+import { externalForbidden, policyDirsOf } from '../external-policy.js';
+import { clearSecurityConfigCache } from '../security-config.js';
 import { folderProjectMemoryPath, getOmcRoot, getProjectIdentifier } from '../worktree-paths.js';
 
 // The memory location of a directory: its project root and the .omc that holds its wiki. Two folders that are no
@@ -23,6 +25,7 @@ function makeSubmodule(base: string): { superproject: string; sub: string } {
   mkdirSync(superproject);
   git(superproject, 'init', '-q');
   git(superproject, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', origin, 'sub');
+  git(superproject, 'commit', '-q', '-m', 'add sub');
   return { superproject, sub: join(superproject, 'sub') };
 }
 
@@ -201,6 +204,18 @@ describe('resolveMemoryLocation', () => {
     expect(resolveMemoryLocation(home, env)).toMatchObject({ ok: false });
   });
 
+  it('computes a remembered location again once a .git appears above its directory', () => {
+    const x = join(base, 'cache-x');
+    const src = join(x, 'src');
+    mkdirSync(src, { recursive: true });
+    setHome(join(base, 'home'));
+    const env = { ...process.env, OMC_STATE_DIR: '' };
+
+    expect(resolveMemoryLocation(src, env)).toEqual({ ok: true, projectRoot: src, omcRoot: join(src, '.omc'), sharedLegacy: null });
+    execFileSync('git', ['init', '-q', x]);
+    expect(resolveMemoryLocation(src, env)).toEqual({ ok: true, projectRoot: x, omcRoot: join(x, '.omc'), sharedLegacy: null });
+  });
+
   it('reports the shared ~/.omc as sharedLegacy when it exists and is not the project memory', () => {
     const home = join(base, 'home');
     const project = join(base, 'project');
@@ -256,6 +271,20 @@ describe('resolveMemoryLocation in a workspace inside a repository', () => {
       sharedLegacy: null,
     });
   });
+
+  it('prefixes the identity of a repository inside a workspace with its path from the workspace root', () => {
+    const ws = join(root, 'ws2');
+    const a = join(ws, 'a');
+    mkdirSync(a, { recursive: true });
+    writeFileSync(join(ws, '.omc-workspace'), '{}\n');
+    git(a, 'init', '-q');
+    git(a, 'commit', '-q', '--allow-empty', '-m', 'init');
+    const worktree = join(ws, 'wt');
+    git(a, 'worktree', 'add', '-q', worktree, '-b', 'feature');
+
+    expect(checkoutIdentity(a)).toBe('a:.');
+    expect(checkoutIdentity(worktree)).toBe('a:worktrees/wt');
+  });
 });
 
 // Each layout of a repository gets the memory location its own project root resolves to again: resolve(projectRoot).omcRoot equals
@@ -302,9 +331,11 @@ describe('memory location layouts', () => {
     execFileSync('git', ['clone', '-q', '--bare', repo, join(container, '.bare')]);
     writeFileSync(join(container, '.git'), 'gitdir: ./.bare\n');
     git(join(container, '.bare'), 'worktree', 'add', '-q', join(container, 'main'), '-b', 'container-feature');
+    mkdirSync(join(container, 'docs'));
     const separate = join(base, 'separate');
     execFileSync('git', ['init', '-q', '--separate-git-dir', join(base, 'separate.git-dir'), separate]);
     git(separate, 'commit', '-q', '--allow-empty', '-m', 'init');
+    git(separate, 'config', 'core.worktree', separate);
     const separateWorktree = join(base, 'separate-worktree');
     git(separate, 'worktree', 'add', '-q', separateWorktree, '-b', 'separate-feature');
     const submoduleCase = join(base, 'sub-case');
@@ -312,7 +343,7 @@ describe('memory location layouts', () => {
     const { sub } = makeSubmodule(submoduleCase);
     const folder = join(base, 'folder');
     mkdirSync(folder);
-    return { repo, src: join(repo, 'src'), worktree, bare, bareWorktree, container, separate, separateWorktree, sub, folder };
+    return { repo, src: join(repo, 'src'), worktree, bare, bareWorktree, container, containerDocs: join(container, 'docs'), separate, separateWorktree, sub, folder };
   }
 
   it('resolves every layout so that resolve(projectRoot).omcRoot equals its omcRoot, with and without OMC_STATE_DIR', () => {
@@ -412,6 +443,151 @@ describe('memory location layouts', () => {
     expect(memoryStateRoot(dirs.repo, { ...plain, OMC_MEMORY: '1' })).toBe(join(dirs.repo, '.omc'));
     expect(() => memoryStateRoot(home, { ...plain, OMC_MEMORY: '1' })).toThrow(/^Memory location refused: .*home directory/);
     expect(memoryStateRoot(dirs.folder, plain)).toBe(getOmcRoot(dirs.folder, plain));
+  });
+
+  it('gives a folder inside a container the memory of the container bare repository', () => {
+    const dirs = layouts();
+    const env = { ...process.env, OMC_STATE_DIR: '' };
+    expect(resolveMemoryLocation(dirs.containerDocs, env)).toMatchObject({ ok: true, projectRoot: join(dirs.container, '.bare') });
+  });
+
+  it('refuses a linked worktree of a --separate-git-dir repository whose core.worktree does not name its main worktree', () => {
+    const separate = join(base, 'unnamed-separate');
+    execFileSync('git', ['init', '-q', '--separate-git-dir', join(base, 'unnamed-separate.git-dir'), separate]);
+    git(separate, 'commit', '-q', '--allow-empty', '-m', 'init');
+    const linked = join(base, 'unnamed-separate-worktree');
+    git(separate, 'worktree', 'add', '-q', linked, '-b', 'unnamed-feature');
+    const env = { ...process.env, OMC_STATE_DIR: '' };
+
+    expect(resolveMemoryLocation(linked, env)).toEqual({
+      ok: false,
+      reason: `${linked}: core.worktree does not name the main worktree`,
+    });
+  });
+
+  it('refuses a linked worktree of a superproject submodule whose checkout is not initialized in the main worktree', () => {
+    const superBase = join(base, 'uninit-case');
+    mkdirSync(superBase);
+    const { superproject } = makeSubmodule(superBase);
+    const superWorktree = join(base, 'uninit-worktree');
+    git(superproject, 'worktree', 'add', '-q', superWorktree, '-b', 'feature');
+    execFileSync('git', ['-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '-q'], { cwd: superWorktree });
+    execFileSync('git', ['-c', 'protocol.file.allow=always', 'submodule', 'deinit', '-f', '-q', 'sub'], { cwd: superproject });
+    const env = { ...process.env, OMC_STATE_DIR: '' };
+    const checkout = join(superWorktree, 'sub');
+
+    expect(resolveMemoryLocation(checkout, env)).toEqual({
+      ok: false,
+      reason: `${checkout}: submodule checkout is missing or not initialized in the main worktree of its superproject`,
+    });
+  });
+
+  it('refuses a folder whose .git names a linked worktree that names another checkout back', () => {
+    const repo = join(base, 'back-repo');
+    mkdirSync(repo);
+    git(repo, 'init', '-q');
+    git(repo, 'commit', '-q', '--allow-empty', '-m', 'init');
+    const worktree = join(base, 'back-worktree');
+    git(repo, 'worktree', 'add', '-q', worktree, '-b', 'back-feature');
+    const folder = join(base, 'back-folder');
+    mkdirSync(folder);
+    writeFileSync(join(folder, '.git'), `gitdir: ${join(repo, '.git', 'worktrees', 'back-worktree')}\n`);
+    const env = { ...process.env, OMC_STATE_DIR: '' };
+
+    expect(resolveMemoryLocation(folder, env)).toEqual({
+      ok: false,
+      reason: `${folder}: the git directory of this linked worktree does not name it back`,
+    });
+  });
+
+  it('names no checkout when a .git file names a git directory that is missing', () => {
+    const broken = join(base, 'broken');
+    mkdirSync(broken);
+    writeFileSync(join(broken, '.git'), `gitdir: ${join(base, 'missing.git')}\n`);
+
+    expect(checkoutIdentity(broken)).toBeNull();
+  });
+
+  it('names a bare repository, a container and a submodule by the checkout their memory belongs to', () => {
+    const dirs = layouts();
+    expect(checkoutIdentity(dirs.bare)).toBe('.');
+    expect(checkoutIdentity(dirs.container)).toBe('.');
+    expect(checkoutIdentity(dirs.sub)).toBe('.');
+  });
+});
+
+// The security switch of a directory reaches the whole memory location: a linked worktree shares its main worktree's switch when
+// OMC_MEMORY=1, and a submodule's own switch applies from its checkout and from below it.
+describe('policyDirsOf and externalForbidden', () => {
+  let base: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousMemory: string | undefined;
+
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-policy-')));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousMemory = process.env.OMC_MEMORY;
+    process.env.HOME = join(base, 'home');
+    process.env.USERPROFILE = join(base, 'home');
+    delete process.env.OMC_MEMORY;
+    clearSecurityConfigCache();
+  });
+
+  afterEach(() => {
+    rmSync(base, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousMemory === undefined) delete process.env.OMC_MEMORY;
+    else process.env.OMC_MEMORY = previousMemory;
+    clearSecurityConfigCache();
+  });
+
+  function disableExternalLLM(dir: string): void {
+    mkdirSync(join(dir, '.claude'), { recursive: true });
+    writeFileSync(join(dir, '.claude', 'omc.jsonc'), '{ "security": { "disableExternalLLM": true } }\n');
+  }
+
+  it('applies the switch of the main worktree to its linked worktree, with OMC_MEMORY=1 only', () => {
+    const repo = join(base, 'repo');
+    mkdirSync(repo);
+    git(repo, 'init', '-q');
+    git(repo, 'commit', '-q', '--allow-empty', '-m', 'init');
+    const worktree = join(base, 'worktree');
+    git(repo, 'worktree', 'add', '-q', worktree, '-b', 'feature');
+    const cwd = join(worktree, 'src');
+    mkdirSync(cwd);
+    disableExternalLLM(repo);
+
+    expect(externalForbidden(cwd, worktree)).toBe(false);
+    process.env.OMC_MEMORY = '1';
+    expect(policyDirsOf(cwd, worktree)).toContain(repo);
+    expect(externalForbidden(cwd, worktree)).toBe(true);
+  });
+
+  it("applies a submodule's own switch from its checkout and from below it", () => {
+    const { superproject, sub } = makeSubmodule(base);
+    const cwd = join(sub, 'src');
+    mkdirSync(cwd);
+    disableExternalLLM(sub);
+
+    expect(policyDirsOf(cwd, superproject)).toContain(sub);
+    expect(externalForbidden(cwd, superproject)).toBe(true);
+  });
+
+  it('lists every policy directory once', () => {
+    const repo = join(base, 'repo');
+    mkdirSync(repo);
+    git(repo, 'init', '-q');
+    git(repo, 'commit', '-q', '--allow-empty', '-m', 'init');
+    process.env.OMC_MEMORY = '1';
+
+    const dirs = policyDirsOf(repo, repo);
+    expect(dirs).toContain(repo);
+    expect(new Set(dirs).size).toBe(dirs.length);
   });
 });
 

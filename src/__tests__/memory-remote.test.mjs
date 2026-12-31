@@ -27,6 +27,34 @@ function tempDir(prefix) {
   return dir;
 }
 
+// A repository with one commit, so that it can have linked worktrees.
+function mainWithCommit(prefix) {
+  const dir = tempDir(prefix);
+  execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+  return dir;
+}
+
+// A linked worktree of a repository from mainWithCommit, in a directory of its own, named by its real path.
+function linkedWorktreeOf(main) {
+  const parent = realpathSync(mkdtempSync(join(tmpdir(), 'remote-wt-')));
+  tempDirs.push(parent);
+  const dir = join(parent, 'checkout');
+  execFileSync('git', ['worktree', 'add', '-q', '--detach', dir], { cwd: main, stdio: 'ignore' });
+  return realpathSync(dir);
+}
+
+// Runs `run` with OMC_MEMORY=1 in the process environment: the queue location (remoteSpoolPath) reads it from there.
+async function withOmcMemory(run) {
+  const saved = process.env.OMC_MEMORY;
+  process.env.OMC_MEMORY = '1';
+  try {
+    return await run();
+  } finally {
+    if (saved === undefined) delete process.env.OMC_MEMORY;
+    else process.env.OMC_MEMORY = saved;
+  }
+}
+
 // A local HTTP server standing in for the claude-mem service. `respond` decides each answer from the request.
 function startServer(respond, port = 0) {
   const requests = [];
@@ -943,5 +971,122 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     await flushRemoteSpool(cwd, config, Date.now(), fetchImpl, Date.now() + 2000, env);
     expect(sent).toEqual([]);
     expect(readFileSync(spool, 'utf-8')).toBe(before);
+  });
+
+  it('a linked worktree queues nothing and sends nothing while the switch is in its main worktree, and sends once it is lifted', async () => {
+    const main = mainWithCommit('remote-wt-main-');
+    const checkout = linkedWorktreeOf(main);
+    disableExternalLLMFor(main);
+    const env = { ...ingestEnv('https://ingest.example.com'), OMC_MEMORY: '1' };
+    const sent = [];
+    const fetchImpl = async (_url, init) => {
+      sent.push(...JSON.parse(init.body).batch);
+      return new Response('{"accepted":1}', { status: 202 });
+    };
+    const capture = (id) => bridge.captureRemoteEvent({
+      payload: bashPayload(checkout, 'ingest-wt', id, `echo ${id}`), root: checkout, cwd: checkout, env, fetchImpl,
+    });
+    // The security policy is read from the process environment (policyDirsOf), so the switch is set there as well.
+    const saved = process.env.OMC_MEMORY;
+    process.env.OMC_MEMORY = '1';
+    try {
+      await capture('tu-wt-off');
+      expect(sent).toEqual([]);
+      expect(existsSync(bridge.remoteSpoolPath(checkout))).toBe(false);
+      expect(existsSync(bridge.remoteSpoolPath(main))).toBe(false);
+      expect(inboxFiles(checkout)).toEqual([]);
+
+      rmSync(join(main, '.claude'), { recursive: true, force: true });
+      await capture('tu-wt-on');
+      expect(sent.map(envelope => envelope.payload.tool_use_id)).toEqual(['tu-wt-on']);
+      // Under OMC_MEMORY=1 the events of a linked worktree name the project of its main worktree, which the reader uses.
+      expect(sent[0].project).toBe(basename(main));
+      expect(spoolLines(checkout)).toEqual([]);
+    } finally {
+      if (saved === undefined) delete process.env.OMC_MEMORY;
+      else process.env.OMC_MEMORY = saved;
+    }
+  });
+
+  it('names a linked worktree by its own checkout when OMC_MEMORY is not set', async () => {
+    const checkout = linkedWorktreeOf(mainWithCommit('remote-wt-dev-'));
+    const sent = [];
+    await bridge.captureRemoteEvent({
+      payload: bashPayload(checkout, 'ingest-wt-dev', 'tu-wt-dev', 'echo dev'),
+      root: checkout,
+      env: ingestEnv('https://ingest.example.com'),
+      fetchImpl: async (_url, init) => {
+        sent.push(...JSON.parse(init.body).batch);
+        return new Response('{"accepted":1}', { status: 202 });
+      },
+    });
+    expect(sent.map(envelope => envelope.project)).toEqual([basename(checkout)]);
+  });
+
+  it('an entry queued in a linked worktree outlives the removal of the worktree and leaves from the main worktree', async () => {
+    const main = mainWithCommit('remote-wt-removed-');
+    const checkout = linkedWorktreeOf(main);
+    const env = { ...ingestEnv('https://ingest.example.com'), OMC_MEMORY: '1' };
+    await withOmcMemory(async () => {
+      // The service is down for the worktree, so its entry stays in the queue, which is the one of the main worktree.
+      await bridge.captureRemoteEvent({
+        payload: bashPayload(checkout, 'ingest-rm', 'tu-rm', 'echo rm'),
+        root: checkout,
+        cwd: checkout,
+        env,
+        fetchImpl: async () => { throw new Error('connection refused'); },
+      });
+      expect(spoolLines(main).map(line => JSON.parse(line).payload.tool_use_id)).toEqual(['tu-rm']);
+      execFileSync('git', ['worktree', 'remove', '--force', checkout], { cwd: main, stdio: 'ignore' });
+      expect(existsSync(checkout)).toBe(false);
+
+      const sent = [];
+      await bridge.captureRemoteEvent({
+        payload: bashPayload(main, 'ingest-rm', 'tu-main', 'echo main'),
+        root: main,
+        cwd: main,
+        env,
+        fetchImpl: async (_url, init) => {
+          sent.push(...JSON.parse(init.body).batch);
+          return new Response('{"accepted":2}', { status: 202 });
+        },
+      });
+      expect(sent.map(envelope => envelope.payload.tool_use_id)).toEqual(['tu-rm', 'tu-main']);
+      // The origin is local: it never reaches the service.
+      expect(sent.every(envelope => !('origin' in envelope))).toBe(true);
+      expect(spoolLines(main)).toEqual([]);
+    });
+  });
+
+  it('a switch set in a linked worktree stops the entry of that worktree when the send runs from the main worktree', async () => {
+    const main = mainWithCommit('remote-wt-switch-');
+    const checkout = linkedWorktreeOf(main);
+    const env = { ...ingestEnv('https://ingest.example.com'), OMC_MEMORY: '1' };
+    const sent = [];
+    const accept = async (_url, init) => {
+      sent.push(...JSON.parse(init.body).batch);
+      return new Response('{"accepted":1}', { status: 202 });
+    };
+    await withOmcMemory(async () => {
+      await bridge.captureRemoteEvent({
+        payload: bashPayload(checkout, 'ingest-sw', 'tu-sw-held', 'echo held'),
+        root: checkout,
+        cwd: checkout,
+        env,
+        fetchImpl: async () => { throw new Error('connection refused'); },
+      });
+      // The switch is written in the worktree after its entry was queued.
+      disableExternalLLMFor(checkout);
+      await bridge.captureRemoteEvent({ payload: bashPayload(main, 'ingest-sw', 'tu-sw-main', 'echo main'), root: main, cwd: main, env, fetchImpl: accept });
+      expect(sent).toEqual([]);
+      const queued = spoolLines(main);
+      expect(queued.map(line => JSON.parse(line).payload.tool_use_id)).toEqual(['tu-sw-held', 'tu-sw-main']);
+      expect(JSON.parse(queued[0]).origin).toBe(checkout);
+
+      rmSync(join(checkout, '.claude'), { recursive: true, force: true });
+      await bridge.captureRemoteEvent({ payload: bashPayload(main, 'ingest-sw', 'tu-sw-later', 'echo later'), root: main, cwd: main, env, fetchImpl: accept });
+      expect(sent.map(envelope => envelope.payload.tool_use_id)).toEqual(['tu-sw-held', 'tu-sw-main', 'tu-sw-later']);
+      expect(spoolLines(main)).toEqual([]);
+    });
   });
 });

@@ -587,8 +587,10 @@ export interface WikiWriteMeta {
 /**
  * Write a wiki page to disk. MUST be called inside withWikiLock.
  * With OMC_WIKI_HISTORY=1 the replaced version is kept and the page gets its next revision.
+ * `cwd` is the directory the write comes from (the tool's working directory). The publish queue keeps it, so the external switch of that
+ * directory holds the publishing of the page. Absent: the process directory.
  */
-export function writePageUnsafe(root: string, page: WikiPage, meta: WikiWriteMeta = { op: 'write' }): void {
+export function writePageUnsafe(root: string, page: WikiPage, meta: WikiWriteMeta = { op: 'write' }, cwd?: string): void {
   const wikiDir = getWikiDir(root);
   if (RESERVED_FILES.has(page.filename) || isSchemaFile(wikiDir, page.filename)) {
     throw new Error(`Cannot write to reserved wiki file: ${page.filename}`);
@@ -607,7 +609,7 @@ export function writePageUnsafe(root: string, page: WikiPage, meta: WikiWriteMet
     tags: page.frontmatter.tags,
     sources: page.frontmatter.sources,
     created: page.frontmatter.created,
-  }]);
+  }], process.env, cwd);
 }
 
 /** Keep the bytes of the version being replaced and set the revision of the new one. */

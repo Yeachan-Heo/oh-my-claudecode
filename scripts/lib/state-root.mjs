@@ -24,6 +24,7 @@ import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { homedir, tmpdir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
+import { memorySwitch } from './memory-switch.cjs';
 
 export function findWorkspaceRoot(directory, env = process.env) {
   if (env.OMC_DISABLE_MULTIREPO === '1') return null;
@@ -116,10 +117,11 @@ function findGitRootFs(directory) {
 }
 
 // The top level git reports for a directory ({ top }, top null when git says none), and absent: true only when git cannot be
-// spawned (ENOENT). A timeout or a non-zero exit leaves absent false.
-function gitTopLevelBySpawn(directory) {
+// spawned (ENOENT). A timeout or a non-zero exit leaves absent false. The limit is the caller's: the memory probes use 5000 ms,
+// the state probe its own 2000 ms.
+function gitTopLevelBySpawn(directory, timeoutMs) {
   try {
-    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim() || null;
+    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: timeoutMs, env: gitEnv() }).trim() || null;
     return { top, absent: false };
   } catch (error) {
     return { top: null, absent: error?.code === 'ENOENT' };
@@ -135,7 +137,7 @@ function probeGitRoot(directory) {
   // consumer (guardrails, watchdog, session restore) at ~/.omc.
   const fsRoot = findGitRootFs(directory);
   if (!fsRoot) return null;
-  const { top, absent } = gitTopLevelBySpawn(directory);
+  const { top, absent } = gitTopLevelBySpawn(directory, 2000);
   return { root: top || fsRoot, gitAbsent: absent };
 }
 
@@ -231,16 +233,10 @@ export function anchoredOmcRootSync(directory) {
   return join(stateTopOf(gitRoot), '.omc');
 }
 
-// Mirror the canonical resolver: a Git submodule's state lives in the
-// superproject's .omc, not the submodule checkout. The inline fallback
-// otherwise returns <superproject>/sub/.omc where getOmcRoot returns
-// <superproject>/.omc, splitting the state tree.
+// Mirror the canonical resolver: a Git submodule's state lives in the outermost superproject's .omc (resolveSuperprojectRoot),
+// not the submodule checkout. Stopping one level up would split the state tree for a submodule of a submodule.
 function stateTopOf(gitRoot) {
-  try {
-    const superproject = execFileSync('git', ['rev-parse', '--show-superproject-working-tree'], { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim();
-    if (superproject) return superproject;
-  } catch {}
-  return gitRoot;
+  return superprojectOf(gitRoot) ?? gitRoot;
 }
 
 /**
@@ -375,6 +371,64 @@ export function memoryProjectRootOf(directory) {
   return memoryLocationOf(directory)?.projectRoot ?? null;
 }
 
+/**
+ * The directories whose security switch applies, as policyDirsOf in src/lib/external-policy.ts: the working directory, its git top level, the
+ * session anchor, the root, and under OMC_MEMORY=1 the memory project root when that location is not refused. Without repeats.
+ *
+ * @param {string} cwd - Working directory
+ * @param {string} root - The memory root of the session
+ * @returns {string[]} The policy directories
+ */
+export function policyDirsOf(cwd, root) {
+  const dirs = [cwd, gitTopOf(cwd), sessionAnchorOf(cwd), root];
+  if (memorySwitch('memory', process.env)) dirs.push(memoryProjectRootOf(cwd));
+  return [...new Set(dirs.filter((dir) => typeof dir === 'string'))];
+}
+
+// The session anchor, as resolveSessionStateAnchor in src/lib/worktree-paths.ts: the git top level under OMC_STATE_DIR, else the worktree root
+// (the outermost superproject of a submodule). The directory itself outside git.
+function sessionAnchorOf(directory) {
+  if (process.env.OMC_STATE_DIR) return gitTopOf(directory) ?? directory;
+  const top = gitTopOf(directory);
+  return top === null ? directory : stateTopOf(top);
+}
+
+/**
+ * The checkout a directory works in, as checkoutIdentity in src/lib/memory-location.ts names it: `.` for the main worktree and outside git,
+ * `worktrees/<name>` for a linked worktree, and for a submodule the identity of its outermost superproject. A repository that is not the
+ * memory root's own gets a prefix `<its main checkout relative to the memory root, with />:`. Null when git cannot say about a directory in a
+ * repository, or when the repository's root is not shared. A refused memory location gives the plain identity.
+ *
+ * @param {string} dir - Directory inside the checkout
+ * @returns {string|null} The identity, or null
+ */
+export function checkoutIdentityOf(dir) {
+  // git cannot say: null inside a repository (its .git is here or above), '.' outside git.
+  const own = gitDirsOf(dir);
+  if (own === null) return findGitRootFs(dir) === null ? '.' : null;
+  // A bare repository or a container has no working tree of its own: its identity is its own git directory, with no prefix.
+  const top = gitTopOf(dir);
+  if (top === null) return identityOfDirs(own);
+  const superproject = superprojectOf(dir);
+  const dirs = superproject === null ? own : gitDirsOf(superproject);
+  if (dirs === null) return null;
+  const identity = identityOfDirs(dirs);
+  const memoryRoot = memoryProjectRootOf(dir);
+  if (memoryRoot === null) return identity;
+  const shared = sharedRootOf(top);
+  if (shared === null) return null;
+  if (shared === memoryRoot) return identity;
+  return `${relative(memoryRoot, shared).split(sep).join('/')}:${identity}`;
+}
+
+// The identity of a checkout from its git directories: `.` for the main worktree (its git directory is the common one), else the git directory
+// relative to the common one, with '/' separators.
+function identityOfDirs(dirs) {
+  const gitPath = nativeRealpath(dirs.gitPath);
+  const commonPath = nativeRealpath(dirs.commonPath);
+  return gitPath === commonPath ? '.' : relative(commonPath, gitPath).split(sep).join('/');
+}
+
 // The memory location of a directory: its project root, and whether that root is a repository or workspace project (false when
 // it is the directory itself). Null when refused: not a directory, a git root that cannot be read, a home directory or a filesystem root.
 function memoryLocationOf(directory) {
@@ -412,10 +466,12 @@ async function memoryProjectOmcRoot(project) {
   return anchoredOmcRootSync(project) ?? join(project, '.omc');
 }
 
-// The git top level of a directory as getGitTopLevel reports it (src/lib/worktree-paths.ts): null outside a repository and when
-// git cannot say.
+// The git top level of a directory as getGitTopLevel reports it (src/lib/worktree-paths.ts), in the native form of
+// nativeRealpath: null outside a repository and when git cannot say. The 5000 ms limit is the memory probes' limit.
 function gitTopOf(directory) {
-  return findGitRootFs(directory) === null ? null : gitTopLevelBySpawn(directory).top;
+  if (findGitRootFs(directory) === null) return null;
+  const top = gitTopLevelBySpawn(directory, 5000).top;
+  return top === null ? null : nativeRealpath(top);
 }
 
 // The realpath of src/lib/memory-location.ts (realpathSync.native), so both resolvers name the same memory root.
@@ -461,14 +517,6 @@ function bareRepositoryOf(directory) {
   return nativeRealpath(resolve(directory, gitDir));
 }
 
-// The main worktree of a repository: the first entry of `git worktree list`. Mirrors mainWorktreeOf in src/lib/memory-location.ts.
-function mainWorktreeOf(anchor) {
-  const entry = gitOutputOf(anchor, ['worktree', 'list', '--porcelain'])?.split(/\r?\n/).find((line) => line.startsWith('worktree '));
-  if (entry === undefined) return null;
-  const main = entry.slice('worktree '.length);
-  return existsSync(main) ? nativeRealpath(main) : null;
-}
-
 // The outermost superproject of a checkout, or null. Mirrors resolveSuperprojectRoot in src/lib/worktree-paths.ts.
 function superprojectOf(checkout) {
   let anchor = null;
@@ -499,22 +547,45 @@ function submoduleCheckoutOf(anchor, gitDir) {
   return worktree ? nativeRealpath(resolve(gitDir, worktree)) : null;
 }
 
-// The root that holds the memory of a git anchor, as sharedRootOf in src/lib/memory-location.ts: a linked worktree belongs to its
-// repository (the directory above the common .git, or the common directory of a bare repository); a linked worktree of a submodule
-// belongs to the submodule checkout. Null when git cannot say.
 // The root that holds the memory of a git anchor. Mirrors sharedRootOf in src/lib/memory-location.ts: a linked worktree belongs to its
-// repository, a bare repository or a container of one to the bare repository, a submodule to its place in the main worktree of its
-// superproject, and a repository whose git directory lies outside its work tree to its main worktree.
+// repository, a bare repository or a container of one to the bare repository, a submodule (its own main checkout, or a linked worktree
+// of its superproject) to its place in the main worktree of its superproject, and a linked worktree of a repository whose git directory
+// lies outside its work tree (--separate-git-dir) to the main worktree that core.worktree names. Null when git cannot say or the
+// location is refused.
 function sharedRootOf(anchor) {
   // A linked worktree and a submodule have a .git file; a main worktree has a .git directory and needs no git call.
   if (statSync(join(anchor, '.git'), { throwIfNoEntry: false })?.isFile() !== true) return anchor;
   const dirs = gitDirsOf(anchor);
   if (dirs === null) return null;
-  const { gitPath, commonPath } = dirs;
-  if (commonPath.includes(`${sep}.git${sep}modules${sep}`)) return submoduleProjectOf(anchor, commonPath);
-  if (nativeRealpath(gitPath) === nativeRealpath(commonPath)) return isBareGitDir(commonPath, anchor) ? nativeRealpath(commonPath) : anchor;
+  const gitPath = nativeRealpath(dirs.gitPath);
+  const commonPath = nativeRealpath(dirs.commonPath);
+  if (gitPath === commonPath) {
+    if (superprojectOf(anchor) !== null) return submoduleProjectOf(anchor, commonPath);
+    return isBareGitDir(commonPath, anchor) ? commonPath : anchor;
+  }
   if (basename(commonPath) === '.git') return nativeRealpath(dirname(commonPath));
-  return isBareGitDir(commonPath, anchor) ? nativeRealpath(commonPath) : mainWorktreeOf(anchor);
+  if (isBareGitDir(commonPath, anchor)) return commonPath;
+  return separateGitDirMainOf(anchor, gitPath, commonPath);
+}
+
+// The main worktree of a linked worktree whose repository keeps its git directory outside the work tree (--separate-git-dir). git does not
+// know that location (`git worktree list` names the git directory), so the common directory's core.worktree decides. It is used only when it
+// exists, names this git directory when run there, and the linked worktree's gitdir file names this .git file; otherwise null, which refuses
+// the location (the reason text is in src/lib/memory-location.ts).
+function separateGitDirMainOf(anchor, gitPath, commonPath) {
+  const worktree = gitOutputOf(anchor, ['--git-dir', commonPath, 'config', '--get', 'core.worktree'])?.trim();
+  if (!worktree) return null;
+  const main = nativeRealpath(resolve(commonPath, worktree));
+  if (!existsSync(main)) return null;
+  const mainGitDir = gitOutputOf(main, ['rev-parse', '--git-dir'])?.trim();
+  if (!mainGitDir || nativeRealpath(resolve(main, mainGitDir)) !== commonPath) return null;
+  let back;
+  try {
+    back = readFileSync(join(gitPath, 'gitdir'), 'utf8').trim();
+  } catch {
+    return null;
+  }
+  return nativeRealpath(resolve(gitPath, back)) === nativeRealpath(join(anchor, '.git')) ? main : null;
 }
 
 function isHomeOrFilesystemRoot(path) {

@@ -10,7 +10,8 @@ import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'fs';
 import { dirname, join, resolve } from 'path';
 
-import { getGitTopLevel, getProjectOmcDir, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
+import { getGitTopLevel, getOmcRoot, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
+import { memoryStateRoot } from '../../lib/memory-location.js';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { resolveSessionMemoryRoot } from '../project-memory/root.js';
 import {
@@ -171,15 +172,17 @@ function sharedLegacyNotice(root: string, sharedLegacy: string | null): string[]
 }
 
 /**
- * One line for a linked worktree whose own .omc still holds wiki pages, a notepad or project memory from before OMC_MEMORY=1.
- * The session reads the memory of its repository, so the line names those files and nothing is moved. The notice is shown
- * once per worktree and repository.
+ * One line for a checkout whose .omc still holds wiki pages, a notepad or project memory from before OMC_MEMORY=1: the .omc that
+ * the checkout used without the switch (getOmcRoot, which a submodule of a linked worktree climbs out of) is not the .omc the
+ * session reads. The session reads the memory of its repository, so the line names those files and nothing is moved. The
+ * notice is shown once per .omc and memory root.
  */
 function worktreeLegacyNotice(root: string, cwd: string): string[] {
   if (!memorySwitch('memory', process.env)) return [];
-  const worktree = getGitTopLevel(cwd);
-  if (worktree === null || canonicalDir(worktree) === root) return [];
-  const omcDir = getProjectOmcDir(worktree);
+  const checkout = getGitTopLevel(cwd);
+  if (checkout === null) return [];
+  const omcDir = getOmcRoot(checkout);
+  if (canonicalDir(omcDir) === canonicalDir(memoryStateRoot(cwd))) return [];
   const held = holdsPages(join(omcDir, LEGACY_WIKI_DIR))
     || existsSync(join(omcDir, LEGACY_NOTEPAD_FILE))
     || existsSync(join(omcDir, LEGACY_PROJECT_MEMORY_FILE));

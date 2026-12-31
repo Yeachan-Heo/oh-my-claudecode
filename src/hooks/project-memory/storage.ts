@@ -5,7 +5,7 @@
 
 import fs from 'fs/promises';
 import path from 'path';
-import type { FrameworkDetection, LanguageDetection, ProjectMemory } from './types.js';
+import type { BuildInfo, CodeConventions, FrameworkDetection, LanguageDetection, ProjectMemory, ProjectStructure, TechStack } from './types.js';
 import { CACHE_EXPIRY_MS } from './constants.js';
 import { atomicWriteJson } from '../../lib/atomic-write.js';
 import { existsSync, realpathSync } from 'fs';
@@ -27,35 +27,21 @@ export function getMemoryPath(projectRoot: string): string {
  * A language or a framework written as a plain name is taken as that name.
  */
 export function normalizeProjectMemory(memory: ProjectMemory): ProjectMemory {
+  const techStack = sectionOf<TechStack>(memory.techStack, { languages: [], frameworks: [], packageManager: null, runtime: null });
+  const structure = sectionOf<ProjectStructure>(memory.structure, { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null });
   return {
     ...memory,
     techStack: {
-      languages: listOf(memory.techStack?.languages).map(languageOf).filter(isPresent),
-      frameworks: listOf(memory.techStack?.frameworks).map(frameworkOf).filter(isPresent),
-      packageManager: memory.techStack?.packageManager ?? null,
-      runtime: memory.techStack?.runtime ?? null,
+      ...techStack,
+      languages: entriesOf(techStack.languages).map(languageOf).filter(isPresent),
+      frameworks: entriesOf(techStack.frameworks).map(frameworkOf).filter(isPresent),
     },
-    build: {
-      buildCommand: null,
-      testCommand: null,
-      lintCommand: null,
-      devCommand: null,
-      scripts: {},
-      ...memory.build,
-    },
-    conventions: {
-      namingStyle: null,
-      importStyle: null,
-      testPattern: null,
-      fileOrganization: null,
-      ...memory.conventions,
-    },
+    build: sectionOf<BuildInfo>(memory.build, { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} }),
+    conventions: sectionOf<CodeConventions>(memory.conventions, { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null }),
     structure: {
-      isMonorepo: false,
-      gitBranches: null,
-      ...memory.structure,
-      workspaces: listOf(memory.structure?.workspaces),
-      mainDirectories: listOf(memory.structure?.mainDirectories),
+      ...structure,
+      workspaces: stringsOf(structure.workspaces),
+      mainDirectories: stringsOf(structure.mainDirectories),
     },
     customNotes: Array.isArray(memory.customNotes) ? memory.customNotes : [],
     userDirectives: Array.isArray(memory.userDirectives) ? memory.userDirectives : [],
@@ -63,8 +49,22 @@ export function normalizeProjectMemory(memory: ProjectMemory): ProjectMemory {
   };
 }
 
-function listOf(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
+/** The entries of a list field: an array as it is, none for a missing value, and a single value as a list of one. */
+function entriesOf(value: unknown): unknown[] {
+  if (value === undefined || value === null) return [];
+  return Array.isArray(value) ? value : [value];
+}
+
+function stringsOf(value: unknown): string[] {
+  return entriesOf(value).filter((entry): entry is string => typeof entry === 'string');
+}
+
+/**
+ * A section of the memory with the defaults for the fields it lacks. Every field it holds is kept, whatever its type. A section that
+ * is not an object is replaced by the defaults, so its text is never read as a list of characters.
+ */
+function sectionOf<T extends object>(value: unknown, defaults: T): T {
+  return { ...structuredClone(defaults), ...(isRecord(value) ? value : {}) } as T;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -81,10 +81,11 @@ function languageOf(value: unknown): LanguageDetection | null {
   if (!isRecord(value) || typeof value.name !== 'string') return null;
   const confidence = value.confidence;
   return {
+    ...value,
     name: value.name,
     version: typeof value.version === 'string' ? value.version : null,
     confidence: confidence === 'high' || confidence === 'low' ? confidence : 'medium',
-    markers: listOf(value.markers).filter((marker): marker is string => typeof marker === 'string'),
+    markers: stringsOf(value.markers),
   };
 }
 
@@ -98,7 +99,7 @@ function frameworkOf(value: unknown): FrameworkDetection | null {
   if (typeof value === 'string') return { name: value, version: null, category: 'build' };
   if (!isRecord(value) || typeof value.name !== 'string') return null;
   const category = FRAMEWORK_CATEGORIES.find(known => known === value.category) ?? 'build';
-  return { name: value.name, version: typeof value.version === 'string' ? value.version : null, category };
+  return { ...value, name: value.name, version: typeof value.version === 'string' ? value.version : null, category };
 }
 
 /**

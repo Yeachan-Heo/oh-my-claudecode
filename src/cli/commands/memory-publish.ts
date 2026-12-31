@@ -112,7 +112,10 @@ export interface MemoryPublishDrainOptions {
   project?: string;
 }
 
-/** `omc memory publish drain`: drains the queue of the project now, in this process. */
+/**
+ * `omc memory publish drain`: drains the queue of the project now, in this process. The external switch is read for the directory the drain
+ * runs for: --project when it is given, else the process directory.
+ */
 export async function memoryPublishDrainCommand(options: MemoryPublishDrainOptions): Promise<number> {
   const project = publishRootOf(options.project);
   if (project === null) return 1;
@@ -121,8 +124,11 @@ export async function memoryPublishDrainCommand(options: MemoryPublishDrainOptio
     return 0;
   }
   try {
-    const report = await runMemoryPublishDrain(project, process.env);
+    const report = await runMemoryPublishDrain(project, process.env, resolve(options.project ?? process.cwd()));
     console.log(`published ${report.published}, skipped ${report.skipped}`);
+    // A held entry is a security hold, not a failure: it stays queued and the exit code stays 0.
+    if (report.held.length > 0) console.log(`held ${report.held.length}, they stay queued`);
+    for (const hold of report.held) console.log(`${hold.sink} held ${hold.key}: ${hold.reason}`);
     for (const [sink, reason] of Object.entries(report.stopped)) console.log(`${sink} stopped: ${reason}`);
     return Object.keys(report.stopped).length > 0 ? 1 : 0;
   } catch (error) {

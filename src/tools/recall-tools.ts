@@ -12,7 +12,7 @@
 import { z } from 'zod';
 import { readNotepad } from '../hooks/notepad/index.js';
 import { loadProjectMemory } from '../hooks/project-memory/index.js';
-import { resolveProjectMemoryRoot, resolveSessionMemoryRoot } from '../hooks/project-memory/root.js';
+import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
 import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
 import { queryWiki } from '../hooks/wiki/query.js';
 import {
@@ -106,7 +106,7 @@ export interface RecallOptions {
 export interface RecallResult {
   hits: RankedRecallHit[];
   scopeErrors: RecallScope[];
-  /** The reason OMC_MEMORY=1 refuses the call's directory, for each memory scope that reads nothing because of it. */
+  /** The reason OMC_MEMORY=1 refuses the call's directory (a foreign repository or a refused location), for each memory scope that reads nothing because of it. */
   refusals: Partial<Record<RecallScope, string>>;
 }
 
@@ -205,13 +205,15 @@ async function notepadReader(ctx: RecallContext): Promise<RecallHit[]> {
 }
 
 /**
- * The memory root of a call, resolved once: under OMC_MEMORY=1 the session root of the directory (the root project_memory_* writes to,
- * so a note written in a linked worktree is read back), or the reason the location is refused; otherwise the project root.
+ * The memory root of a call, resolved once: under OMC_MEMORY=1 the memory location of the directory, as the wiki tools resolve it (the
+ * root project_memory_* writes to, so a note written in a linked worktree is read back), or the reason it is refused, a foreign
+ * repository included; otherwise the project root.
  */
 function memoryRootOf(root: string, workingDirectory: string | undefined): { ok: true; root: string } | { ok: false; reason: string } {
   if (!memorySwitch('memory', process.env)) return { ok: true, root };
-  const session = resolveSessionMemoryRoot(workingDirectory || process.cwd());
-  return session.ok ? { ok: true, root: session.root } : { ok: false, reason: session.reason };
+  const resolved = resolveWikiRoot(workingDirectory);
+  if (resolved.ok) return { ok: true, root: resolved.root };
+  return { ok: false, reason: resolved.error instanceof MemoryLocationRefused ? resolved.error.reason : resolved.error.message };
 }
 
 /** The scopes that read the memory location: when it is refused, each of them reads nothing and names the reason. */

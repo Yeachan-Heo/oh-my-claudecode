@@ -1,14 +1,21 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runTuneCommand } from '../../../cli/commands/tune.js';
 import { SCHEMA_VERSION } from '../../../hooks/project-memory/constants.js';
 import { loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import type { ProjectMemory, UserDirective } from '../../../hooks/project-memory/types.js';
-import { reviewCorrections, tunePreferences } from '../preferences.js';
-import { setTunerMode } from '../state.js';
+import { confirmCorrection, reviewCorrections, tunePreferences } from '../preferences.js';
+import { readTunerState, setTunerMode } from '../state.js';
 import { HOUR, readCalls, sandbox, setAnswer, writeSessionIn, writeTranscript, type Sandbox } from './helpers.js';
+
+// The identity of a checkout is unknown while `unknownCheckout.on` is set; otherwise the real identity is used.
+const unknownCheckout = vi.hoisted(() => ({ on: false }));
+vi.mock('../../../lib/memory-location.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/memory-location.js')>();
+  return { ...actual, checkoutIdentity: (dir: string) => (unknownCheckout.on ? null : actual.checkoutIdentity(dir)) };
+});
 
 const NOW = Date.parse('2026-12-18T12:00:00.000Z');
 const SWITCHES = ['OMC_MEMORY', 'HOME', 'USERPROFILE'] as const;
@@ -118,6 +125,72 @@ describe('tuner memory location', () => {
     expect(readCalls(box)).toHaveLength(1);
     const memory = await loadProjectMemory(main);
     expect(memory?.userDirectives[0].checkedAt).toBeUndefined();
+  });
+
+  it('a checkout without a check time of its own does not send the messages older than the confirmation of a directive', async () => {
+    process.env.OMC_MEMORY = '1';
+    const { main, wt } = repoWithWorktree();
+    setTunerMode(main, 'on');
+    setTunerMode(wt, 'on');
+    await memoryAt(main, [tabsDirective]);
+    writeSessionIn(box, main, 'sess-main', [{ role: 'user', text: 'we use spaces now', ts: new Date(NOW - HOUR / 2).toISOString() }]);
+    setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: 'we use spaces now' }));
+    await tunePreferences({ directory: main, now: NOW });
+    const id = (await loadProjectMemory(main))!.userDirectives[0].provisional!.id;
+    await confirmCorrection({ directory: main, id });
+    const confirmedAt = (await loadProjectMemory(main))!.userDirectives[0].confirmedAt!;
+
+    // The older message would revert the confirmed text; only the newer one is new to the worktree.
+    writeSessionIn(box, wt, 'sess-wt', [
+      { role: 'user', text: 'we use tabs after all', ts: new Date(confirmedAt - HOUR).toISOString() },
+      { role: 'user', text: 'Please fix the lint errors.', ts: new Date(confirmedAt + 1000).toISOString() },
+    ]);
+    setAnswer(box, noCorrection);
+
+    await tunePreferences({ directory: wt, now: NOW });
+
+    const calls = readCalls(box);
+    expect(calls).toHaveLength(2);
+    expect(calls[1].prompt).toContain('Please fix the lint errors.');
+    expect(calls[1].prompt).not.toContain('we use tabs after all');
+  });
+
+  it('unreadable answers are counted per checkout: a worktree does not take over the count of the main worktree', async () => {
+    process.env.OMC_MEMORY = '1';
+    const { main, wt } = repoWithWorktree();
+    setTunerMode(main, 'on');
+    setTunerMode(wt, 'on');
+    await memoryAt(main, [tabsDirective]);
+    writeSessionIn(box, main, 'sess-main', [{ role: 'user', text: 'we use spaces now', ts: new Date(NOW - HOUR / 2).toISOString() }]);
+    writeSessionIn(box, wt, 'sess-wt', [{ role: 'user', text: 'Please fix the lint errors.', ts: new Date(NOW - HOUR).toISOString() }]);
+    setAnswer(box, 'I think the user means spaces.');
+
+    await tunePreferences({ directory: main, now: NOW });
+    await tunePreferences({ directory: main, now: NOW + HOUR });
+    const worktree = await tunePreferences({ directory: wt, now: NOW + 2 * HOUR });
+
+    expect(worktree.lines.join('\n')).toContain('checked again on the next run');
+    expect(worktree.lines.join('\n')).not.toContain('passed over');
+  });
+
+  it('a checkout whose identity is unknown writes nothing and gives the reason', async () => {
+    process.env.OMC_MEMORY = '1';
+    const { main } = repoWithWorktree();
+    setTunerMode(main, 'on');
+    await memoryAt(main, [tabsDirective]);
+    writeSessionIn(box, main, 'sess-main', [{ role: 'user', text: 'we use spaces now', ts: new Date(NOW - HOUR / 2).toISOString() }]);
+    setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: 'we use spaces now' }));
+
+    unknownCheckout.on = true;
+    const report = await tunePreferences({ directory: main, now: NOW }).finally(() => {
+      unknownCheckout.on = false;
+    });
+
+    expect(report.lines.join('\n')).toContain('nothing is checked or saved');
+    expect(report.calls).toBe(0);
+    expect(readCalls(box)).toHaveLength(0);
+    expect((await loadProjectMemory(main))!.userDirectives[0].provisional).toBeUndefined();
+    expect(readTunerState(main).checkedAt?.['dir-tabs']).toBeUndefined();
   });
 
   it('an old numeric checkedAt in the project memory is read as the start of a checkout without a check of its own', async () => {

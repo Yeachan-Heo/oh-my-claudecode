@@ -16,7 +16,7 @@ import { createHash, randomBytes } from 'crypto';
 import { existsSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, statSync } from 'fs';
 import { basename, dirname, join } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { resolveMemoryLocation } from '../../lib/memory-location.js';
+import { legacyProjectMemoryPath, resolveMemoryLocation } from '../../lib/memory-location.js';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { getLegacyOmcDir } from '../../utils/paths.js';
 import { FtsUnavailableError, openFtsDatabase, type FtsDatabase } from '../../lib/fts-store.js';
@@ -571,12 +571,14 @@ function pageFilesIn(dir: string): string[] {
 }
 
 /**
- * Whether the project memory file that loadProjectMemory reads is this project's own. Under OMC_MEMORY=1 it is not when
- * readableMemoryPath falls back to the shared ~/.omc/project-memory.json, which a folder that is no repository gets: that file
- * is another project's memory.
+ * Whether the project memory file that loadProjectMemory reads is this project's own. Under OMC_MEMORY=1 it is the project's
+ * file or the file a folder outside git kept before OMC_MEMORY (legacyProjectMemoryPath). It is not when readableMemoryPath
+ * falls back to the shared ~/.omc/project-memory.json: that file is another project's memory.
  */
 function projectMemoryIsOwn(root: string): boolean {
-  return !memorySwitch('memory', process.env) || readableMemoryPath(root) === getMemoryPath(root);
+  if (!memorySwitch('memory', process.env)) return true;
+  const readable = readableMemoryPath(root);
+  return readable === getMemoryPath(root) || readable === legacyProjectMemoryPath(root);
 }
 
 /** Files whose change makes the index stale: both wiki directories, the project memory and the notepad. */

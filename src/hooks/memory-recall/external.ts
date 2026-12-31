@@ -38,6 +38,7 @@ export function autoRecallServiceOf(cwd: string, root: string, env: NodeJS.Proce
   const forbidden = externalForbidden(cwd, root);
   const claudeMem = loadClaudeMemConfig(env, root);
   if (claudeMem !== null) {
+    // claude-mem is refused under a forbidden directory even at a loopback address; only a generic provider has that exception.
     return !forbidden && isInsideRepository(claudeMem.repositoryRoot, scope) ? { kind: 'claude-mem', config: claudeMem } : null;
   }
   const config = loadProviderConfig(env, root);

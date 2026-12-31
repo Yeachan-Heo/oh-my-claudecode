@@ -27,6 +27,8 @@ export type PublishResult =
   | { kind: 'done' }
   | { kind: 'skip'; reason: string }
   | { kind: 'retry'; reason: string; retryAfterMs?: number }
+  /** The entry may not leave from where it is held now: it stays queued, and the sink goes on with the other entries. */
+  | { kind: 'hold'; reason: string }
   | { kind: 'stop'; reason: string };
 
 /**
@@ -45,6 +47,15 @@ export interface DrainOptions {
   sleep?: (ms: number) => Promise<void>;
   log?: (line: string) => void;
   maxRetries?: number;
+  /** The environment the queue location is read from (see publishQueueDir). */
+  env?: NodeJS.ProcessEnv;
+}
+
+/** An entry a sink holds back, with the reason. The entry stays queued. */
+export interface DrainHold {
+  sink: PublishSinkName;
+  key: string;
+  reason: string;
 }
 
 export interface DrainReport {
@@ -52,6 +63,8 @@ export interface DrainReport {
   skipped: number;
   /** A sink that stopped, with the reason. Its entries stay queued. */
   stopped: Partial<Record<PublishSinkName, string>>;
+  /** Entries held back by a sink, one by one. The other entries of that sink are still sent. */
+  held: DrainHold[];
 }
 
 const defaultSleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
@@ -59,14 +72,16 @@ const defaultSleep = (ms: number): Promise<void> => new Promise(resolve => setTi
 /**
  * Publishes the queued entries with the given sinks. An entry leaves the queue once no sink still names it. Each attempt passes the entry
  * through checkOutwardEntry first. A refusal about the entry itself skips it with a reason, and the sink does not see it. A refusal about
- * the publisher's state (an off-record session, an unreadable store or rules file) stops the sink, and the entry stays queued.
+ * the publisher's state (an off-record session, an unreadable store or rules file) stops the sink, and the entry stays queued. A sink's
+ * hold (the security switch of a directory) keeps that entry queued and the sink goes on with the other entries; a later entry of the
+ * same page waits behind a held one, so the page is never written out of queue order.
  */
 export async function drainPublishQueue(project: string, sinks: PublishSink[], options: DrainOptions = {}): Promise<DrainReport> {
   const sleep = options.sleep ?? defaultSleep;
   const log = options.log ?? (line => console.error(line));
   const maxRetries = options.maxRetries ?? PUBLISH_MAX_RETRIES;
-  const dir = publishQueueDir(project);
-  const names = listPublishQueue(project);
+  const dir = publishQueueDir(project, options.env);
+  const names = listPublishQueue(project, options.env);
   const entries = new Map<string, PublishEntry>();
   for (const name of names) {
     const entry = readPublishEntry(dir, name);
@@ -77,15 +92,23 @@ export async function drainPublishQueue(project: string, sinks: PublishSink[], o
     }
   }
 
-  const report: DrainReport = { published: 0, skipped: 0, stopped: {} };
+  const report: DrainReport = { published: 0, skipped: 0, stopped: {}, held: [] };
   // outcome[sink][name]: 'done' or 'skip' once the sink is finished with the entry.
   const outcomes = new Map<PublishSinkName, Map<string, 'done' | 'skip'>>();
 
   await Promise.all(sinks.map(async sink => {
     const finished = new Map<string, 'done' | 'skip'>();
     outcomes.set(sink.name, finished);
+    // Pages whose entry this sink holds: a later entry of such a page waits behind it.
+    const heldPages = new Set<string>();
     for (const [name, entry] of entries) {
       if (!entry.sinks.includes(sink.name)) continue;
+      if (heldPages.has(entry.key)) {
+        const reason = `an earlier entry of ${entry.key} is held`;
+        report.held.push({ sink: sink.name, key: entry.key, reason });
+        log(`[memory-publish] ${sink.name} held ${entry.key}: ${reason}; it stays queued`);
+        continue;
+      }
       const progress: PublishProgress = patch => {
         Object.assign(entry, patch);
         atomicWriteFileSync(join(dir, name), `${JSON.stringify(entry)}\n`);
@@ -95,6 +118,12 @@ export async function drainPublishQueue(project: string, sinks: PublishSink[], o
         report.stopped[sink.name] = outcome.reason;
         log(`[memory-publish] ${sink.name} stopped: ${outcome.reason}; the remaining entries stay queued`);
         return;
+      }
+      if (outcome.kind === 'hold') {
+        heldPages.add(entry.key);
+        report.held.push({ sink: sink.name, key: entry.key, reason: outcome.reason });
+        log(`[memory-publish] ${sink.name} held ${entry.key}: ${outcome.reason}; it stays queued`);
+        continue;
       }
       finished.set(name, outcome.kind);
     }
@@ -124,7 +153,7 @@ async function publishWithRetry(
   sleep: (ms: number) => Promise<void>,
   log: (line: string) => void,
   progress: PublishProgress,
-): Promise<{ kind: 'done' } | { kind: 'skip' } | { kind: 'stop'; reason: string }> {
+): Promise<{ kind: 'done' } | { kind: 'skip' } | { kind: 'hold'; reason: string } | { kind: 'stop'; reason: string }> {
   for (let attempt = 0; ; attempt++) {
     // Asked again on every attempt: a session switched off-record or a store that stops reading while the drain runs holds the sink from
     // its next attempt on, and a source switched off-record skips the entry from then on.
@@ -141,6 +170,7 @@ async function publishWithRetry(
     const result: PublishResult = await sink.publish(check.entry, progress);
     if (result.kind === 'done') return { kind: 'done' };
     if (result.kind === 'stop') return { kind: 'stop', reason: result.reason };
+    if (result.kind === 'hold') return { kind: 'hold', reason: result.reason };
     if (result.kind === 'skip') {
       log(`[memory-publish] ${sink.name} skipped ${entry.key}: ${result.reason}`);
       return { kind: 'skip' };

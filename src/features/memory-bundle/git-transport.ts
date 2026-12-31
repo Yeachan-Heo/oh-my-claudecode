@@ -17,7 +17,7 @@ import { withFileLock } from '../../lib/file-lock.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { type BundleElement, CONCEPT_DIRS, elementsOf, readBundleDir, versionOf, writeBundleDir } from './bundle.js';
 import { memoryOmcRootOf } from './collect.js';
-import { deviceIdOf, syncMemory } from './sync.js';
+import { checkoutFoldersOf, deviceIdOf, syncMemory } from './sync.js';
 
 export interface MemoryGitSyncOptions {
   projectRoot: string;
@@ -360,11 +360,15 @@ function approvalKeyOf(element: BundleElement): string {
   return element.kind === 'skill' ? `skill:${String(element.meta.location)}` : `directive:${element.id}`;
 }
 
-/** The version of each skill and directive of a bundle, by approval key. Throws when a concept cannot be read. */
-function gatedVersionsOf(files: Map<string, string>): Record<string, string> {
+/**
+ * The version of each skill and directive of a bundle, by approval key. A checkout of this memory on this machine has no directive to approve: its
+ * directives are the memory's own and are not taken from its folder (see syncMemory). Throws when a concept cannot be read.
+ */
+function gatedVersionsOf(files: Map<string, string>, checkoutFolder: boolean): Record<string, string> {
   const versions: Record<string, string> = {};
   for (const element of elementsOf(files)) {
-    if (GATED_KINDS.has(element.kind)) versions[approvalKeyOf(element)] = versionOf(element);
+    if (!GATED_KINDS.has(element.kind) || (checkoutFolder && element.kind === 'directive')) continue;
+    versions[approvalKeyOf(element)] = versionOf(element);
   }
   return versions;
 }
@@ -435,13 +439,16 @@ function heldLinesOf(item: Incoming, approvals: Approvals): string[] {
   return lines;
 }
 
-/** The device folders of the checkout, except this device's own, read and described. A folder that cannot be read is rejected. */
-function readIncoming(repo: string, own: string, report: MemoryGitSyncReport): Incoming[] {
+/**
+ * The device folders of the checkout, except this device's own, read and described. A folder that cannot be read is rejected. `checkouts` holds the
+ * folders of the other checkouts of this memory on this machine (see checkoutFoldersOf).
+ */
+function readIncoming(repo: string, own: string, checkouts: ReadonlySet<string>, report: MemoryGitSyncReport): Incoming[] {
   const incoming: Incoming[] = [];
   for (const device of readdirSync(repo).filter((name) => DEVICE_ID.test(name) && name !== own).sort()) {
     try {
       const files = readBundleDir(join(repo, device));
-      incoming.push({ device, files, versions: gatedVersionsOf(files) });
+      incoming.push({ device, files, versions: gatedVersionsOf(files, checkouts.has(device)) });
     } catch (error) {
       report.rejected.push({ device, reason: `unreadable: ${(error as Error).message}` });
     }
@@ -523,7 +530,7 @@ async function attempt(ctx: RunContext): Promise<'done' | 'moved' | 'error'> {
   const own = deviceIdOf(ctx.projectRoot).id;
   const approvals = readApprovals(ctx.memoryDir);
   const toImport: Incoming[] = [];
-  for (const item of readIncoming(repo, own, report)) {
+  for (const item of readIncoming(repo, own, checkoutFoldersOf(ctx.projectRoot), report)) {
     const lines = heldLinesOf(item, approvals);
     if (lines.length === 0) {
       toImport.push(item);
@@ -633,7 +640,7 @@ export function memorySyncStatus(projectRoot: string): MemorySyncStatus {
   let uncommitted = false;
   if (initialised) {
     const scratch = emptyReport();
-    for (const item of readIncoming(repo, ownDeviceOf(projectRoot) ?? '', scratch)) {
+    for (const item of readIncoming(repo, ownDeviceOf(projectRoot) ?? '', checkoutFoldersOf(projectRoot), scratch)) {
       devices.push(item.device);
       held.push(...heldLinesOf(item, approvals));
     }

@@ -1,7 +1,17 @@
 // Notes of the Claude Code auto memory directory (src/features/memory/native-source.ts). Every home, config and project
 // directory is temporary. git runs only where a project holds a `.git` entry; no claude process runs.
 import { execFileSync } from 'node:child_process';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -41,7 +51,7 @@ beforeEach(() => {
     saved[key] = process.env[key];
     delete process.env[key];
   }
-  box = mkdtempSync(join(tmpdir(), 'native-source-'));
+  box = realpathSync.native(mkdtempSync(join(tmpdir(), 'native-source-')));
   config = join(box, 'claude-config');
   mkdirSync(config);
   process.env.HOME = join(box, 'home');

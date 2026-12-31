@@ -17,6 +17,7 @@ import {
 } from "./storage.js";
 import { detectProjectEnvironment } from "./detector.js";
 import { formatContextSummary } from "./formatter.js";
+import { hotPathScopeOf } from "./hot-path-tracker.js";
 import type { ProjectMemory } from "./types.js";
 
 /**
@@ -107,7 +108,7 @@ export async function registerProjectMemoryContext(
     }
 
     const content = formatContextSummary(memory, {
-      workingDirectory: path.relative(projectRoot, workingDirectory),
+      workingDirectory: hotPathScopeOf(projectRoot, workingDirectory),
       scopeKey,
     });
 

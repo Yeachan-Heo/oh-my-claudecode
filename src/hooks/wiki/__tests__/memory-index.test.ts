@@ -18,12 +18,12 @@ import {
   wikiToolsFor,
 } from '../../../tools/wiki-tools.js';
 import { notepadWriteWorkingTool } from '../../../tools/notepad-tools.js';
-import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
+import { clearWorktreeCache, folderProjectMemoryPath } from '../../../lib/worktree-paths.js';
 import { ingestKnowledge } from '../ingest.js';
 import { readPage, resolvePageFilename, serializePage, writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
 import { collectMemoryDocs, foldText, memoryIndexPath, memoryVectorState, refreshIndex, searchMemoryWiki, tokensOf } from '../memory-index.js';
-import { readableMemoryPath, saveProjectMemory } from '../../project-memory/storage.js';
+import { loadProjectMemory, readableMemoryPath, saveProjectMemory } from '../../project-memory/storage.js';
 import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 
 const ENV_KEYS = [
@@ -1259,6 +1259,34 @@ describe('memory index: readOnly, now, refreshIndex and the memory location', ()
     } finally {
       process.chdir(root);
       clearWorktreeCache();
+      rmSync(plain, { recursive: true, force: true });
+    }
+  });
+
+  it('with OMC_MEMORY=1 a folder that is no repository finds the project memory it kept before OMC_MEMORY, as reading it does', async () => {
+    const plain = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-loc-legacy-')));
+    process.env.OMC_MEMORY = '1';
+    try {
+      // Only the file the folder had before OMC_MEMORY exists: no own memory file and no shared ~/.omc file.
+      const legacy = folderProjectMemoryPath(plain);
+      mkdirSync(dirname(legacy), { recursive: true });
+      writeFileSync(legacy, JSON.stringify({
+        version: '1.0.0', lastScanned: Date.now(), projectRoot: plain,
+        techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+        build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+        conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+        structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+        customNotes: [{ timestamp: 1, source: 'learned', category: 'runtime', content: 'Legacy folder note.' }],
+        directoryMap: {}, hotPaths: [], userDirectives: [],
+      }));
+      expect(readableMemoryPath(plain)).toBe(legacy);
+
+      const read = (await loadProjectMemory(plain))?.customNotes.map(note => note.content);
+      const found = (await searchMemoryWiki(plain, 'legacy', { limit: 5, kinds: ['note'] }))?.matches.map(match => match.doc.content);
+
+      expect(read).toEqual(['Legacy folder note.']);
+      expect(found).toEqual(['Legacy folder note.']);
+    } finally {
       rmSync(plain, { recursive: true, force: true });
     }
   });

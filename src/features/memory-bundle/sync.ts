@@ -9,8 +9,9 @@
  * `state/memory-sync/conflicts/`, and so is the local text that a masked version replaces, so no text a device wrote is lost.
  * A skill is matched by its location, not by its id: two skill files can share one folder name.
  * Under OMC_MEMORY=1 the checkouts of one memory share its notes, directives, wiki pages and notepad. A pull takes those only from a device folder that is
- * not a checkout of that memory, so a page removed here does not come back from another checkout's folder. Each checkout keeps its own skills and the
- * versions it has seen of them.
+ * not a checkout of that memory on this machine, so a page removed here does not come back from another checkout's folder. Observations and summaries
+ * stay in the events database of the checkout that wrote them, so a pull takes none of them from such a folder either. Each checkout keeps its own skills
+ * and the versions it has seen of them.
  * Deletions are not propagated. A damaged bundle (a critical lint issue or an unreadable one) is rejected; a skill whose location goes
  * through a symbolic link is skipped with a warning and its text goes once to the conflicts; the other devices still import.
  */
@@ -109,6 +110,17 @@ export function deviceIdOf(projectRoot: string): DeviceIdentity {
   return { id, warning };
 }
 
+/**
+ * The binding that the device record of this checkout holds (see deviceIdOf), or undefined when there is no record. deviceIdOf writes the record of a
+ * checkout that has none, so the binding is there once it has run.
+ */
+function recordedBindingOf(projectRoot: string): string | undefined {
+  const file = join(getOmcRoot(projectRoot), 'state', 'device-id');
+  if (!existsSync(file)) return undefined;
+  const [, recorded = ''] = readFileSync(file, 'utf8').split('\n');
+  return recorded.trim() || undefined;
+}
+
 /** What one device folder asks of the local elements: the paths to leave out of the import, and the conflict copies to keep. */
 interface ConflictPlan {
   /** Incoming concept paths to leave out of this import: the local version is kept. */
@@ -126,26 +138,56 @@ interface SyncState {
   devices: Record<string, SyncBase>;
   /** Per checkout (see skillCheckoutOf): per device folder, the version of each skill in that folder at the last pull from it, by sync key. */
   skills: Record<string, Record<string, SyncBase>>;
-  /** The device ids of the checkouts of this memory (OMC_MEMORY=1). Their folders hold the same shared elements, so a pull takes only their skills. */
-  worktrees: string[];
+  /** The checkouts of this memory registered on this machine (OMC_MEMORY=1). Their folders hold the same shared elements, so a pull takes only their skills. */
+  worktrees: WorktreeEntry[];
+}
+
+/** A checkout of the memory: its device id, and the binding its device record held when it registered (see deviceIdOf). */
+interface WorktreeEntry {
+  id: string;
+  binding: string;
 }
 
 const CONFLICT_KINDS = new Set(['note', 'directive', 'wiki', 'skill', 'notepad']);
-/** The elements the checkouts of one memory share. A pull takes them only from a device folder that is not a checkout of that memory. */
-const SHARED_KINDS = new Set(['note', 'directive', 'wiki', 'notepad']);
+/**
+ * What a pull never takes from a device folder that is a checkout of this memory on this machine: the elements the checkouts share (notes, directives,
+ * wiki pages, notepad), and the events, which stay in the events database of the checkout that wrote them.
+ */
+const NOT_FROM_CHECKOUT_FOLDER = new Set(['note', 'directive', 'wiki', 'notepad', 'observation', 'summary']);
 
 function baseFile(projectRoot: string): string {
   return join(memoryOmcRootOf(projectRoot), 'state', 'memory-sync', 'base.json');
 }
 
-function readState(projectRoot: string): SyncState {
+/**
+ * The checkouts of this memory that were registered on this machine. An entry of another machine has another binding, so it is a device of its own;
+ * an entry in another form (an earlier version kept device ids only) is dropped.
+ */
+function worktreesOf(stored: unknown, binding: string | undefined): WorktreeEntry[] {
+  if (!Array.isArray(stored) || binding === undefined) return [];
+  return (stored as Array<Partial<WorktreeEntry> | null>).filter(
+    (entry): entry is WorktreeEntry => typeof entry?.id === 'string' && entry.binding === binding,
+  );
+}
+
+/** The device ids of the checkouts of this memory on this machine, under OMC_MEMORY=1: their folders hold no shared element to take. */
+function checkoutIdsOf(state: SyncState): Set<string> {
+  return memorySwitch('memory', process.env) ? new Set(state.worktrees.map((entry) => entry.id)) : new Set();
+}
+
+/** The device folders of the other checkouts of this memory on this machine, as a pull of this checkout takes them. */
+export function checkoutFoldersOf(projectRoot: string): ReadonlySet<string> {
+  return checkoutIdsOf(readState(projectRoot, recordedBindingOf(projectRoot)));
+}
+
+function readState(projectRoot: string, binding: string | undefined): SyncState {
   const file = baseFile(projectRoot);
   const state: SyncState = { devices: {}, skills: {}, worktrees: [] };
   if (!existsSync(file)) return state;
   try {
     const stored = JSON.parse(readFileSync(file, 'utf8')) as Partial<SyncState>;
     state.skills = stored.skills ?? {};
-    state.worktrees = Array.isArray(stored.worktrees) ? stored.worktrees : [];
+    state.worktrees = worktreesOf(stored.worktrees, binding);
     // An earlier version kept the skills of every checkout in `devices`: they are the main worktree's, as the journal of an earlier version is.
     for (const [device, base] of Object.entries(stored.devices ?? {})) {
       const shared: SyncBase = {};
@@ -177,14 +219,14 @@ function conflictElementsOf(incoming: Map<string, string>): Array<{ path: string
 }
 
 /**
- * The bundle without its shared elements (notes, directives, wiki pages and the notepad), for a device folder that is another checkout of this
- * memory: those elements are the memory's own and are not taken from that folder. Its skills stay, and the rest of the bundle with them.
+ * The bundle of a device folder that is a checkout of this memory on this machine, as a pull takes it: without the elements of
+ * NOT_FROM_CHECKOUT_FOLDER. Its skills stay, and the rest of the bundle with them.
  */
-function withoutSharedElements(files: Map<string, string>): Map<string, string> {
+function takenFromCheckoutFolder(files: Map<string, string>): Map<string, string> {
   const kept = new Map<string, string>();
   let left = false;
   for (const [path, text] of files) {
-    if (isConceptPath(path) && SHARED_KINDS.has(elementsOf(new Map([[path, text]]))[0].kind)) {
+    if (isConceptPath(path) && NOT_FROM_CHECKOUT_FOLDER.has(elementsOf(new Map([[path, text]]))[0].kind)) {
       left = true;
       continue;
     }
@@ -275,18 +317,22 @@ async function planConflicts(projectRoot: string, incoming: Map<string, string>,
 /** Synchronises with the shared folder. Pulls first, so the push carries what was pulled. */
 export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
   const now = options.now ?? new Date();
+  // Named before anything is written: the skills and the sync state of this checkout are keyed by it.
+  const checkout = skillCheckoutOf(options.projectRoot);
+  if (checkout === null) throw new Error(`the checkout of ${options.projectRoot} cannot be read from git; nothing was synced`);
   const memoryOmc = memoryOmcRootOf(options.projectRoot);
   const identity = deviceIdOf(options.projectRoot);
   const device = identity.id;
-  const checkout = skillCheckoutOf(options.projectRoot);
   const shared = resolve(options.dir);
   mkdirSync(shared, { recursive: true });
   const report: SyncReport = { changed: 0, pulled: [], rejected: [], pushed: 0, warnings: identity.warning ? [identity.warning] : [], code: 0 };
   const conflictDir = join(memoryOmc, 'state', 'memory-sync', 'conflicts');
-  const state = readState(options.projectRoot);
-  // Under OMC_MEMORY=1 this checkout is registered, so the other checkouts of the memory take only its skills from its folder.
-  const registering = memorySwitch('memory', process.env) && !state.worktrees.includes(device);
-  if (registering) state.worktrees.push(device);
+  const binding = recordedBindingOf(options.projectRoot);
+  const state = readState(options.projectRoot, binding);
+  // Under OMC_MEMORY=1 this checkout is registered on this machine, so the other checkouts of the memory take only its skills from its folder.
+  const registering = binding !== undefined && memorySwitch('memory', process.env) && !state.worktrees.some((entry) => entry.id === device);
+  if (registering) state.worktrees.push({ id: device, binding });
+  const worktrees = checkoutIdsOf(state);
 
   if (options.pull) {
     for (const entry of readdirSync(shared).sort()) {
@@ -324,9 +370,9 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
         report.rejected.push({ device: entry, reason: blacklisted });
         continue;
       }
-      // A device folder of another checkout of this memory: its shared elements are not taken (see withoutSharedElements).
-      const worktree = state.worktrees.includes(entry);
-      const folder = worktree ? withoutSharedElements(incoming) : incoming;
+      // A device folder of another checkout of this memory on this machine: its shared elements and events are not taken (see takenFromCheckoutFolder).
+      const worktree = worktrees.has(entry);
+      const folder = worktree ? takenFromCheckoutFolder(incoming) : incoming;
       try {
         const plan = await planConflicts(options.projectRoot, folder, entry, now, state, checkout);
         const kept = new Map(folder);

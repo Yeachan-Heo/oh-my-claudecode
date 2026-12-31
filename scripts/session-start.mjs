@@ -2780,7 +2780,8 @@ async function main() {
       // directory is refused there, so nothing starts). Without the switch nothing here is read or started, as before.
       const noWorkspaceStore = memorySwitch('memory', process.env) ? await autoMemoryStoreOf(rawDirectory) : null;
       if ((data.source === 'startup' || data.source === 'resume') && isTopLevelSession(data) && !noWorkspaceOffRecord) await startAutoMemoryInBackground(rawDirectory, noWorkspaceSessionId, noWorkspaceStore);
-      const noWorkspaceAutoMemory = await autoMemoryMessage(noWorkspaceStore);
+      // A lean worker start leaves the memory block out, as the workspace path does (workspaceAdvisoryMessages).
+      const noWorkspaceAutoMemory = leanWorkerStart(process.env) ? null : await autoMemoryMessage(noWorkspaceStore);
       runSkillCuratorInBackground(data.source, data.session_id || data.sessionId || '');
       // Unchanged-file read placeholder (OMC_READ_DEDUP=1): the records of this session sit under the root the hooks resolve for its cwd,
       // which is not the workspace root of the branch below. Clear that root, for the same sources as the workspace path.

@@ -33,6 +33,8 @@ export interface TunerState {
   skillActivations?: Record<string, Record<string, number>>;
   /** Per directive id, the epoch ms of the newest user message each checkout has checked. Local: never in the project memory. */
   checkedAt?: Record<string, Record<string, number>>;
+  /** Per directive id, the answers in a row that each checkout could not read. Local, like checkedAt. */
+  unreadableRuns?: Record<string, Record<string, number>>;
 }
 
 export const DAY_MS = 24 * 60 * 60 * 1000;
@@ -94,7 +96,7 @@ function readActivations(value: unknown): Record<string, Record<string, number>>
   ]));
 }
 
-function readCheckedAt(value: unknown): Record<string, Record<string, number>> {
+function readPerCheckout(value: unknown): Record<string, Record<string, number>> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
   return Object.fromEntries(Object.entries(value).map(([directive, checkouts]) => [
     directive,
@@ -127,7 +129,8 @@ function readRepositoryState(directory: string): Omit<TunerState, 'mode'> {
     lastRunAt: typeof value.lastRunAt === 'number' ? value.lastRunAt : undefined,
     skillTunedAt: Object.fromEntries(Object.entries(tuned).filter((entry): entry is [string, number] => typeof entry[1] === 'number')),
     skillActivations: readActivations(value.skillActivations),
-    checkedAt: readCheckedAt(value.checkedAt),
+    checkedAt: readPerCheckout(value.checkedAt),
+    unreadableRuns: readPerCheckout(value.unreadableRuns),
   };
 }
 

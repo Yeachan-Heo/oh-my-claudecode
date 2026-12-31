@@ -147,8 +147,8 @@ function writeSession(box, project, sid, { idleMs, firstUser = 'Fix the build.' 
   const file = join(dir, `${sid}.jsonl`);
   const stamp = new Date().toISOString();
   writeFileSync(file, [
-    JSON.stringify({ type: 'user', timestamp: stamp, message: { role: 'user', content: firstUser } }),
-    JSON.stringify({ type: 'assistant', timestamp: stamp, message: { role: 'assistant', content: [{ type: 'text', text: 'Done: the build uses tabs.' }] } }),
+    JSON.stringify({ type: 'user', timestamp: stamp, cwd: realpathSync(project), message: { role: 'user', content: firstUser } }),
+    JSON.stringify({ type: 'assistant', timestamp: stamp, cwd: realpathSync(project), message: { role: 'assistant', content: [{ type: 'text', text: 'Done: the build uses tabs.' }] } }),
   ].join('\n') + '\n');
   const at = new Date(Date.now() - idleMs);
   utimesSync(file, at, at);
@@ -218,7 +218,7 @@ function sessionBox() {
 }
 
 // One SessionStart of a main session in `cwd`, with the switch on under OMC_MEMORY=1: the memory location decides the store.
-function sessionStart(box, cwd) {
+function sessionStart(box, cwd, extraEnv = {}) {
   return spawnSync(process.execPath, [SESSION_START], {
     input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'sess-memory', cwd }),
     cwd,
@@ -239,6 +239,7 @@ function sessionStart(box, cwd) {
       FAKE_LOG: box.log,
       NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require "${box.spy.replace(/\\/g, '/')}"`.trim(),
       SPAWN_LOG: box.spawns,
+      ...extraEnv,
     },
   });
 }
@@ -728,6 +729,134 @@ describe('auto memory under OMC_MEMORY=1: the store follows the memory location'
     expect(JSON.parse(built.stdout.trim()).extracted).toBe(1);
     expect(run(box, ['view', '--project', repo], memory).stdout).toContain('Summary line.');
     expect(run(box, ['view', '--project', worktree], memory).stdout).toContain('Summary line.');
+  }, 120000);
+
+  it('reads the sessions of every checkout of a repository, each from the directory it ran in, and names each session once', () => {
+    const box = sandbox();
+    const repo = join(box.root, 'repo');
+    const worktree = join(box.root, 'linked');
+    const sub = join(repo, 'sub');
+    mkdirSync(repo, { recursive: true });
+    git(repo, ['init', '-q']);
+    git(repo, ['-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    git(repo, ['worktree', 'add', '-q', '-b', 'linked', worktree]);
+    mkdirSync(sub);
+    writeSession(box, repo, 'main-old', { idleMs: 20 * HOUR });
+    writeSession(box, worktree, 'linked-old', { idleMs: 20 * HOUR });
+    writeSession(box, sub, 'sub-old', { idleMs: 20 * HOUR });
+    expect(run(box, ['gaps', '--project', repo], memory).stdout.split('\n').filter(Boolean).sort()).toEqual(['linked-old', 'main-old', 'sub-old']);
+    const built = rebuild(box, sub, [], memory);
+    expect(built.status).toBe(0);
+    expect(JSON.parse(built.stdout.trim()).extracted).toBe(3);
+    expect(run(box, ['gaps', '--project', repo], memory).stdout.trim()).toBe('');
+  }, 120000);
+
+  it('a bare repository reads the sessions of its worktrees; its own entry in the listing is no checkout', () => {
+    const box = sandbox();
+    const repo = join(box.root, 'repo');
+    const bare = join(box.root, 'bare.git');
+    const worktree = join(box.root, 'linked');
+    mkdirSync(repo, { recursive: true });
+    git(repo, ['init', '-q']);
+    git(repo, ['-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    git(box.root, ['clone', '-q', '--bare', repo, bare]);
+    git(bare, ['worktree', 'add', '-q', '-b', 'linked', worktree]);
+    writeSession(box, worktree, 'linked-old', { idleMs: 20 * HOUR });
+    const built = rebuild(box, bare, [], memory);
+    expect(built.status).toBe(0);
+    expect(JSON.parse(built.stdout.trim()).extracted).toBe(1);
+    expect(run(box, ['gaps', '--project', bare], memory).stdout.trim()).toBe('');
+  }, 120000);
+
+  it('under OMC_MEMORY=1 a promoted draft goes into the worktree the command runs in, not into the main checkout', () => {
+    const box = sandbox();
+    const repo = join(box.root, 'repo');
+    const worktree = join(box.root, 'linked');
+    mkdirSync(repo, { recursive: true });
+    git(repo, ['init', '-q']);
+    git(repo, ['-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    git(repo, ['worktree', 'add', '-q', '-b', 'linked', worktree]);
+    writeSession(box, worktree, 'old', { idleMs: 20 * HOUR });
+    const summary = 'Build notes.\nSKILLS:\n## release-checklist\nRun the tests before tagging.\n';
+    expect(rebuild(box, worktree, [], { ...memory, FAKE_SUMMARY: summary }).status).toBe(0);
+    expect(run(box, ['skills', 'list', '--project', worktree], memory).stdout).toContain('release-checklist');
+    const promoted = run(box, ['skills', 'promote', 'release-checklist', '--project', worktree], memory);
+    expect(promoted.status, promoted.stderr).toBe(0);
+    expect(existsSync(join(worktree, '.omc', 'skills', 'release-checklist.md'))).toBe(true);
+    expect(existsSync(join(repo, '.omc', 'skills', 'release-checklist.md'))).toBe(false);
+  }, 120000);
+
+  it('the security switch in the main checkout refuses a remote endpoint for a rebuild that runs in a linked worktree', () => {
+    const box = sandbox();
+    const repo = join(box.root, 'repo');
+    const worktree = join(box.root, 'linked');
+    mkdirSync(repo, { recursive: true });
+    git(repo, ['init', '-q']);
+    git(repo, ['-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    git(repo, ['worktree', 'add', '-q', '-b', 'linked', worktree]);
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    writeFileSync(join(repo, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+    const endpoints = join(box.root, 'endpoints.jsonc');
+    writeFileSync(endpoints, JSON.stringify({ primary: 'main', profiles: { main: { baseUrl: 'https://example.test/v1', model: 'm1', keySlots: [1], remoteOk: true } } }));
+    writeSession(box, worktree, 'old', { idleMs: 20 * HOUR });
+    const result = rebuild(box, worktree, [], { ...memory, OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: endpoints, OMC_ENDPOINT_KEY_1: 'k1' });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('security.disableExternalLLM');
+    expect(calls(box)).toHaveLength(0);
+    expect(existsSync(join(repo, '.omc', 'auto-memory'))).toBe(false);
+  }, 120000);
+
+  it('a lean worker start outside a workspace leaves the memory block out; the same start without the lean mode shows it', () => {
+    const box = sessionBox();
+    const store = storeIn(join(box.project, '.omc'), box.project);
+    mkdirSync(store, { recursive: true });
+    writeFileSync(join(store, 'memory_summary.md'), 'Remembered decision.\n');
+    const plain = sessionStart(box, box.project);
+    expect(plain.status, plain.stderr).toBe(0);
+    expect(plain.stdout).toContain('[AUTO MEMORY]');
+    const lean = sessionStart(box, box.project, { OMC_TEAM_WORKER: '1', OMC_WORKER_LEAN_START: '1' });
+    expect(lean.status, lean.stderr).toBe(0);
+    expect(lean.stdout).not.toContain('[AUTO MEMORY]');
+  }, 120000);
+
+  it('reads a session started in a deep subdirectory, and leaves out a neighbour with a similar name and a nested repository with its own memory', () => {
+    const box = sandbox();
+    const repo = join(box.root, 'repo');
+    const deep = join(repo, 'a', 'b');
+    const neighbour = join(box.root, 'repo-2');
+    const nested = join(repo, 'vendor', 'lib');
+    mkdirSync(deep, { recursive: true });
+    mkdirSync(neighbour, { recursive: true });
+    mkdirSync(nested, { recursive: true });
+    git(repo, ['init', '-q']);
+    git(repo, ['-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    git(nested, ['init', '-q']);
+    writeSession(box, deep, 'deep-old', { idleMs: 20 * HOUR });
+    writeSession(box, neighbour, 'neighbour-old', { idleMs: 20 * HOUR });
+    writeSession(box, nested, 'nested-old', { idleMs: 20 * HOUR });
+    expect(run(box, ['gaps', '--project', repo], memory).stdout.split('\n').filter(Boolean)).toEqual(['deep-old']);
+    const built = rebuild(box, repo, [], memory);
+    expect(built.status).toBe(0);
+    expect(JSON.parse(built.stdout.trim()).extracted).toBe(1);
+    expect(run(box, ['gaps', '--project', repo], memory).stdout.trim()).toBe('');
+  }, 120000);
+
+  it('the security switch in the directory of a subdirectory session refuses a remote endpoint for the rebuild', () => {
+    const box = sandbox();
+    const repo = join(box.root, 'repo');
+    const deep = join(repo, 'a', 'b');
+    mkdirSync(deep, { recursive: true });
+    git(repo, ['init', '-q']);
+    git(repo, ['-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    mkdirSync(join(deep, '.claude'), { recursive: true });
+    writeFileSync(join(deep, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+    const endpoints = join(box.root, 'endpoints.jsonc');
+    writeFileSync(endpoints, JSON.stringify({ primary: 'main', profiles: { main: { baseUrl: 'https://example.test/v1', model: 'm1', keySlots: [1], remoteOk: true } } }));
+    writeSession(box, deep, 'deep-old', { idleMs: 20 * HOUR });
+    const result = rebuild(box, repo, [], { ...memory, OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: endpoints, OMC_ENDPOINT_KEY_1: 'k1' });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('security.disableExternalLLM');
+    expect(calls(box)).toHaveLength(0);
   }, 120000);
 
   it('names an earlier store of a folder without reading or removing it: view and clear print its path', () => {
