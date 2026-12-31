@@ -55,6 +55,7 @@ const TEAM_HELP = `
 Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decompose] [--dry-run] "<task description>"
        omc team [N:agent-type[:role]] --task "<task description>"
        omc team status <team-name>
+       omc team wait <team-name> [--timeout <minutes>] [--silence <minutes>] [--json]
        omc team shutdown <team-name> [--force]
        omc team api <operation> [--input <json>] [--json]
        omc team api --help
@@ -1156,6 +1157,93 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Team wait
+// ---------------------------------------------------------------------------
+
+const TEAM_WAIT_USAGE = 'Usage: omc team wait <team-name> [--timeout <minutes>] [--silence <minutes>] [--json]';
+
+interface TeamWaitArgs {
+  team: string;
+  timeoutMs?: number;
+  silenceMs?: number;
+  json: boolean;
+}
+
+function parseTeamWaitMinutes(value: string | undefined, positive: boolean): number {
+  const minutes = value !== undefined && /^\d+(\.\d+)?$/.test(value) ? Number(value) : Number.NaN;
+  if (!Number.isFinite(minutes) || (positive && minutes <= 0)) throw new Error(TEAM_WAIT_USAGE);
+  return minutes;
+}
+
+function parseTeamWaitArgs(args: string[]): TeamWaitArgs {
+  let team: string | undefined;
+  let timeoutMs: number | undefined;
+  let silenceMs: number | undefined;
+  let json = false;
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === '--json') json = true;
+    else if (arg === '--timeout') timeoutMs = parseTeamWaitMinutes(args[++index], true) * 60_000;
+    else if (arg === '--silence') silenceMs = parseTeamWaitMinutes(args[++index], false) * 60_000;
+    else if (team === undefined && !arg.startsWith('--')) team = arg;
+    else throw new Error(TEAM_WAIT_USAGE);
+  }
+  if (team === undefined) throw new Error(TEAM_WAIT_USAGE);
+  return { team, timeoutMs, silenceMs, json };
+}
+
+async function handleTeamWait(args: string[], cwd: string): Promise<void> {
+  let parsed: TeamWaitArgs;
+  try {
+    parsed = parseTeamWaitArgs(args);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+    return;
+  }
+  const { waitForTeam } = await import('../../team/team-wait.js');
+  const { formatWorkerAttention } = await import('../../team/worker-attention.js');
+  const result = await waitForTeam(parsed.team, cwd, { timeoutMs: parsed.timeoutMs, silenceMs: parsed.silenceMs });
+  if (!result.ok) {
+    if (parsed.json) console.log(JSON.stringify({ schema_version: '1.0', ok: false, error: result.error }));
+    else console.error(result.error.message);
+    process.exitCode = 1;
+    return;
+  }
+  if (parsed.json) {
+    const workers = result.workers.map((entry) => ({
+      worker: entry.worker,
+      kind: entry.kind,
+      reason: entry.reason,
+      since: entry.since,
+      task_ids: entry.task_ids,
+      new: entry.new,
+    }));
+    console.log(JSON.stringify({
+      schema_version: '1.0',
+      ok: true,
+      team: result.team,
+      instance_id: result.instance_id,
+      reason: result.reason,
+      at: result.at,
+      waited_ms: result.waited_ms,
+      tasks: result.tasks,
+      workers,
+      next: result.next,
+    }));
+    return;
+  }
+  console.log(`team=${result.team} reason=${result.reason} waited=${Math.floor(result.waited_ms / 60_000)}m`);
+  const now = Date.parse(result.at);
+  for (const entry of result.workers) console.log(formatWorkerAttention(entry, now));
+  if (result.tasks) {
+    const counts = result.tasks;
+    console.log(`tasks: total=${counts.total} pending=${counts.pending} blocked=${counts.blocked} in_progress=${counts.in_progress} completed=${counts.completed} failed=${counts.failed}`);
+  }
+  console.log(`next: ${result.next}`);
+}
+
+// ---------------------------------------------------------------------------
 // Team shutdown
 // ---------------------------------------------------------------------------
 
@@ -1297,6 +1385,7 @@ async function handleTeamApi(args: string[], cwd: string): Promise<void> {
  * Routes:
  *   omc team [N:agent-type] "task"          -> Start team
  *   omc team status <team-name>             -> Monitor
+ *   omc team wait <team-name> [options]     -> Block until the team needs attention
  *   omc team shutdown <team-name> [--force] -> Shutdown
  *   omc team api <operation> [--input] ...  -> Worker CLI API
  */
@@ -1333,6 +1422,12 @@ export async function teamCommand(args: string[]): Promise<void> {
     const name = args[1];
     if (!name) throw new Error('Usage: omc team status <team-name>');
     await handleTeamStatus(name, cwd);
+    return;
+  }
+
+  // omc team wait <team-name> [--timeout <minutes>] [--silence <minutes>] [--json]
+  if (subcommand === 'wait') {
+    await handleTeamWait(args.slice(1), cwd);
     return;
   }
 

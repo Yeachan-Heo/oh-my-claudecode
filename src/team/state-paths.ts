@@ -111,6 +111,9 @@ export const TeamPaths = {
   shutdown: (teamName: string) =>
     `.omc/state/team/${teamName}/shutdown.json`,
 
+  waitState: (teamName: string) =>
+    `.omc/state/team/${teamName}/wait-state.json`,
+
   tasks: (teamName: string) =>
     `.omc/state/team/${teamName}/tasks`,
 
