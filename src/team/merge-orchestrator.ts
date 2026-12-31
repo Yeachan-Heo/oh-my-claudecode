@@ -189,6 +189,8 @@ interface WorkerEntry {
   lastObservedSha: string;
   /** The leader tip checked against the last observation. */
   lastCheckedLeaderSha?: string;
+  /** Configuration the last failed merge used. Another configuration makes the same tips worth a new try. */
+  failedConfigKey?: string;
   /** Verified against live refs during this registration. */
   baseSha?: string;
   /** Upstream seen during our own rebase, which the worker did not contribute. */
@@ -1229,6 +1231,11 @@ function readMergeConfig(cwd: string, mergerRoot: string, incomingTree?: string)
   });
 }
 
+/** Identifies the whole configuration seen from `cwd`, without keeping its values. */
+function configKey(cwd: string): string {
+  return createHash('sha256').update(gitOutputRaw(cwd, 'config', '--null', '--list')).digest('hex');
+}
+
 const COMMAND_DIRECTORY_SETTING = 'omc.autoMergeCommandDirectory';
 
 /** Git's own words for a failed filter; the command line in an error only has the `filter.<name>.` keys. */
@@ -1790,6 +1797,45 @@ function readPatchSet(cwd: string, args: string[]): PatchSet {
   return { byCommit, ids, counts, commitCount };
 }
 
+/**
+ * Run a checkout of `tree` whose filters may be programs in that same tree. Git writes files in path order, so a
+ * filtered file can come before its program. Only when the checkout fails, write every file without filters first and
+ * run it again: the empty index makes it write every file again, now with the programs in place.
+ */
+function withTrackedFilterPrograms(
+  worktreePath: string,
+  settings: GitConfigSetting[],
+  tree: string,
+  checkout: () => void,
+): void {
+  const isFilter = (setting: GitConfigSetting): boolean => canonicalConfigKey(setting.key).startsWith('filter.');
+  try {
+    checkout();
+    return;
+  } catch (err) {
+    if (!settings.some(isFilter)) throw err;
+  }
+  const filters = new Set(settings.filter(isFilter).map(({ key }) => key.slice(0, key.lastIndexOf('.'))));
+  const unfiltered = conversionArgs(worktreePath, settings.filter(setting => !isFilter(setting)));
+  // Git skips a filter whose commands are empty.
+  const disabled = configSettingsOverrides(Array.from(filters).flatMap(filter => [
+    { key: `${filter}.process`, value: '' },
+    { key: `${filter}.smudge`, value: '' },
+    { key: `${filter}.clean`, value: '' },
+    { key: `${filter}.required`, value: 'false' },
+  ]));
+  // Only filter names can contain "=", so the two sets never use the same variable.
+  const env = { ...process.env, ...unfiltered.env, ...disabled.env };
+  const run = (...args: string[]): void => {
+    execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
+      cwd: worktreePath, stdio: 'pipe', windowsHide: true, maxBuffer: GIT_OUTPUT_MAX_BUFFER, env,
+    });
+  };
+  run(...unfiltered.args, ...disabled.args, 'read-tree', '--reset', '-u', '--no-recurse-submodules', tree);
+  run('read-tree', '--empty');
+  checkout();
+}
+
 /** The attributes file can choose its own filter, and its converted text can name rules again. Few passes settle that. */
 const MAX_ATTRIBUTES_PASSES = 5;
 
@@ -1839,11 +1885,13 @@ function materializeTrackedAttributes(worktreePath: string, settings: GitConfigS
     // It differs or cannot be compared: write it again.
   }
   const checkout = ['read-tree', '--reset', '-u', '--no-recurse-submodules', tree];
-  run(...conversions.args, '-c', 'core.attributesFile=', ...checkout);
+  withTrackedFilterPrograms(worktreePath, settings, tree, () => {
+    run(...conversions.args, '-c', 'core.attributesFile=', ...checkout);
+  });
   for (let pass = 0; pass < MAX_ATTRIBUTES_PASSES; pass += 1) {
     const before = rules();
     run('read-tree', '--empty');
-    run(...conversions.args, ...checkout);
+    withTrackedFilterPrograms(worktreePath, settings, tree, () => run(...conversions.args, ...checkout));
     if (rules() === before) return;
   }
 }
@@ -1905,11 +1953,13 @@ function createMergerWorktree(
   const settings = leaderMergeConfig(repoRoot, leaderBranch, mergerPath, detachedFallback ?? mergerPath);
   const conversions = conversionArgs(mergerPath, settings);
   materializeTrackedAttributes(mergerPath, settings, 'HEAD');
-  execFileSync('git', [...conversions.args, 'read-tree', '--reset', '-u', '--no-recurse-submodules', 'HEAD'], {
-    cwd: mergerPath,
-    stdio: 'pipe',
-    windowsHide: true,
-    env: { ...process.env, ...conversions.env },
+  withTrackedFilterPrograms(mergerPath, settings, 'HEAD', () => {
+    execFileSync('git', [...conversions.args, 'read-tree', '--reset', '-u', '--no-recurse-submodules', 'HEAD'], {
+      cwd: mergerPath,
+      stdio: 'pipe',
+      windowsHide: true,
+      env: { ...process.env, ...conversions.env },
+    });
   });
   const headSha = gitOutput(mergerPath, 'rev-parse', 'HEAD');
   runHook(mergerPath, 'post-checkout', ['0'.repeat(headSha.length), headSha, '1'], settings, {
@@ -1950,11 +2000,13 @@ function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch
     if (attached) {
       materializeTrackedAttributes(mergerPath, settings, 'HEAD');
       try {
-        execFileSync('git', [...conversions.args, 'checkout', '--force', '--detach', '--no-recurse-submodules'], {
-          cwd: mergerPath,
-          stdio: 'pipe',
-          windowsHide: true,
-          env: { ...process.env, ...conversions.env },
+        withTrackedFilterPrograms(mergerPath, settings, 'HEAD', () => {
+          execFileSync('git', [...conversions.args, 'checkout', '--force', '--detach', '--no-recurse-submodules'], {
+            cwd: mergerPath,
+            stdio: 'pipe',
+            windowsHide: true,
+            env: { ...process.env, ...conversions.env },
+          });
         });
       } catch (err) {
         const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
@@ -4540,6 +4592,15 @@ export async function startMergeOrchestrator(
     return leaderWt ? leaderBlocker(leaderWt) : undefined;
   }
 
+  function failedConfigChanged(entry: WorkerEntry): boolean {
+    if (entry.failedConfigKey === undefined) return false;
+    try {
+      return configKey(leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath)) !== entry.failedConfigKey;
+    } catch {
+      return false; // Unreadable for now; the next poll looks again.
+    }
+  }
+
   async function processWorkerLocked(
     entry: WorkerEntry,
     deadline?: number,
@@ -4596,7 +4657,8 @@ export async function startMergeOrchestrator(
           if (gitRevParseHead(config.repoRoot, entry.workerBranch) !== workerSha) return 'worker-base-unknown';
         }
         const tips = { workerSha, leaderSha: gitRevParseHead(config.repoRoot, leaderBranchName) };
-        if (idle && !entry.noticeOwed && tips.leaderSha === entry.lastCheckedLeaderSha) return;
+        if (idle && !entry.noticeOwed && tips.leaderSha === entry.lastCheckedLeaderSha && !failedConfigChanged(entry)) return;
+        entry.failedConfigKey = undefined;
         const rejectSignature = async (): Promise<PendingReason> => {
           // Keep the worker eligible for the next poll: trust material or policy may change.
           entry.consecutiveFailures += 1;
@@ -4663,16 +4725,17 @@ export async function startMergeOrchestrator(
         } catch {
           // A leader worktree that cannot take the update is reported when publication runs.
         }
-        if (status === 'eligible') {
-          // Detach even a legacy merger that still shares the leader branch.
-          gitOutputWithEnv(mergerPath, conversionsEnv, ...conversions.args, 'checkout', '--detach', '--force', '--no-recurse-submodules', tips.leaderSha);
-        } else {
-          // Refresh the scratch index and files without writing the shared leader ref.
-          gitOutputWithEnv(mergerPath, conversionsEnv, ...conversions.args, 'read-tree', '--reset', '-u', '--no-recurse-submodules', tips.leaderSha);
-        }
+        // Detach even a legacy merger that still shares the leader branch. Work that cannot merge only refreshes
+        // the scratch index and files, without writing the shared leader ref.
+        const refresh = status === 'eligible' ? ['checkout', '--detach', '--force'] : ['read-tree', '--reset', '-u'];
+        withTrackedFilterPrograms(mergerPath, setupConfig, tips.leaderSha, () => {
+          gitOutputWithEnv(mergerPath, conversionsEnv, ...conversions.args, ...refresh, '--no-recurse-submodules', tips.leaderSha);
+        });
 
         // Checkout can run a hook that changes repository config.
         let configContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
+        // Taken before the settings are used, so a change during the merge is noticed too.
+        let usedConfigKey = configKey(configContext);
         let mergeConfig = readMergeConfig(configContext, mergerPath, workerSha);
         // Check the same commits even for unknown work, so drain can hand off actual conflicts.
         const conflicts = checkMergeConflicts(workerSha, tips.leaderSha, mergerPath, mergeConfig);
@@ -4681,6 +4744,7 @@ export async function startMergeOrchestrator(
           if (status === 'eligible' && rebaseStateDir(wtPath)) return 'rebase-in-progress';
           const mergeBaseSha = gitOutput(config.repoRoot, 'merge-base', '--', tips.leaderSha, workerSha);
           entry.lastCheckedLeaderSha = tips.leaderSha;
+          entry.failedConfigKey = usedConfigKey;
           const note = autoMergeCommandDirectoryHint(configContext, { conflict: true }, workerSha);
           await reportMergeConflict(entry, conflicts, mergeBaseSha || 'unknown', note);
           return draining && !tipsMatch(entry, tips) ? 'worker-base-unknown' : 'merge-conflict';
@@ -4694,6 +4758,7 @@ export async function startMergeOrchestrator(
 
         // The conflict preview and fetch can run hooks that change repository config.
         configContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
+        usedConfigKey = configKey(configContext);
         mergeConfig = readMergeConfig(configContext, mergerPath, workerSha);
         // Checkout can run a hook. Check the worker phase again at the actual merge.
         // The merger is detached: the leader sha is the base. The merge commit reaches the leader below.
@@ -4723,6 +4788,7 @@ export async function startMergeOrchestrator(
             return rejectSignature();
           }
           entry.lastCheckedLeaderSha = tips.leaderSha;
+          entry.failedConfigKey = usedConfigKey;
           const files = result.conflicts.length ? result.conflicts : ['(merge failed after clean check)'];
           const note = autoMergeCommandDirectoryHint(configContext, { error: result.error, conflict: result.conflicts.length > 0 }, workerSha);
           await reportMergeConflict(entry, files, 'unknown', note);
