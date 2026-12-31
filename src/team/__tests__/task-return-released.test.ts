@@ -92,7 +92,7 @@ describe('returnTasksOfReleasedWorker', () => {
     expect(store.get('1')).toMatchObject({ status: 'pending', version: 4 });
     expect(store.get('2')).toMatchObject({ status: 'blocked', version: 4, depends_on: ['1'] });
     for (const id of ['1', '2']) {
-      const persisted = store.get(id) as Record<string, unknown>;
+      const persisted = store.get(id);
       expect(persisted).not.toHaveProperty('owner');
       expect(persisted).not.toHaveProperty('claim');
       expect(persisted).not.toHaveProperty('recovery_reservation');
