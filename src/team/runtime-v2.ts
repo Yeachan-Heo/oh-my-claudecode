@@ -90,6 +90,7 @@ import {
   getConfigGovernance,
 } from "./governance.js";
 import { inferPhase, toPhaseableTaskMetadata } from "./phase-controller.js";
+import { computeTurnProgress } from "./turn-progress.js";
 import type {
   TeamConfig,
   TeamManifestV2,
@@ -11257,46 +11258,30 @@ export async function monitorTeamV2(
       outstandingTask?.id ??
       w.assigned_tasks[0] ??
       "";
-    const previousTaskId = previousSnapshot?.workerTaskIdByName[w.name] ?? "";
-    const currentTaskId = status.current_task_id ?? "";
-    const previousTurnBaseline = previousSnapshot?.workerTurnBaselineByName?.[w.name];
-    const tracksTurnProgress =
-      heartbeat !== null &&
+    // The tracked task is status.current_task_id; without it, the task inferred for the worker.
+    const trackedTask = status.current_task_id
+      ? currentTask
+      : findOutstandingWorkerTask(w, taskById, inProgressByOwner);
+    const trackedTaskId =
       status.state === "working" &&
-      currentTask !== null &&
-      (currentTask.status === "pending" ||
-        currentTask.status === "in_progress") &&
-      currentTaskId !== "";
-    // A heartbeat without a finite turn_count ({}, a missing file, a write in progress)
-    // counts no turns. The previous count and baseline carry over, so the next readable
-    // heartbeat is not counted from zero.
+      trackedTask !== null &&
+      (trackedTask.status === "pending" || trackedTask.status === "in_progress")
+        ? trackedTask.id
+        : null;
     const turnCount = heartbeat?.turn_count;
-    const hasTurnCount = typeof turnCount === "number" && Number.isFinite(turnCount);
-    let turnsWithoutProgress = 0;
-    if (hasTurnCount) {
-      workerTurnCountByName[w.name] = turnCount;
-    } else {
-      workerTurnCountByName[w.name] = previousSnapshot?.workerTurnCountByName[w.name] ?? 0;
-      if (previousTurnBaseline) workerTurnBaselineByName[w.name] = previousTurnBaseline;
+    const turnProgress = computeTurnProgress({
+      trackedTaskId,
+      turnCount: typeof turnCount === "number" && Number.isFinite(turnCount) ? turnCount : undefined,
+      previousTurnCount: previousSnapshot?.workerTurnCountByName[w.name],
+      previousBaseline: previousSnapshot?.workerTurnBaselineByName?.[w.name],
+    });
+    if (turnProgress.turnCount !== undefined) {
+      workerTurnCountByName[w.name] = turnProgress.turnCount;
     }
-    if (tracksTurnProgress && hasTurnCount) {
-      // Turns are counted from the previous poll. A poll without new turns keeps
-      // the earlier baseline, so a burst followed by silence stays reported.
-      const previousTurns = previousSnapshot?.workerTurnCountByName[w.name] ?? 0;
-      let baselineTurnCount = turnCount;
-      if (previousTaskId === currentTaskId) {
-        baselineTurnCount =
-          turnCount === previousTurns &&
-          previousTurnBaseline?.task_id === currentTaskId
-            ? previousTurnBaseline.turn_count
-            : previousTurns;
-      }
-      turnsWithoutProgress = Math.max(0, turnCount - baselineTurnCount);
-      workerTurnBaselineByName[w.name] = {
-        task_id: currentTaskId,
-        turn_count: baselineTurnCount,
-      };
+    if (turnProgress.baseline) {
+      workerTurnBaselineByName[w.name] = turnProgress.baseline;
     }
+    const turnsWithoutProgress = turnProgress.turnsWithoutProgress;
 
     const entry: TeamSnapshotV2["workers"][number] = {
       name: w.name,
