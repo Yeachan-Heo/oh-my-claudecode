@@ -34,14 +34,14 @@ const features: FeatureEntry[] = [
     id: 'process-registry',
     group: 'long-running',
     title: 'List of programs OMC started',
-    summary: 'Note the language servers, council helpers, and omc ask and omc infer runs under a Claude session that OMC starts, so that you can find leftover ones.',
+    summary: 'Note language servers, council helpers, and omc ask or omc infer model run calls made under a Claude session.',
     switch: { kind: 'env', env: 'OMC_PROCESS_REGISTRY', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'writes-files',
         when: 'on',
-        text: 'Writes one 0600 record per LSP server, per council seat, and per omc ask or omc infer run under a Claude session (never on Windows). Each record holds the pid, start identity, kind and time, but no command line or environment, and sits under the global state folder; it is removed when the process ends. omc doctor processes lists the records; it stops a process only when you pass --stop <pid> for an orphan.',
+        text: 'Writes one 0600 record per LSP server, per council seat, and per omc ask or omc infer model run under a Claude session (never on Windows). Each record holds the pid, start identity, kind and time, but no command line or environment, and sits under the global state folder; it is removed when the process ends. omc doctor processes lists the records; it stops a process only when you pass --stop <pid> for an orphan.',
       },
     ],
     surface: 'both',

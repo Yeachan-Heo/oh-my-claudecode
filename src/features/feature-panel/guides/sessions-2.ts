@@ -26,7 +26,7 @@ export const guide: GuideFile = {
       ],
     },
     'process-registry': {
-      does: 'You can see which helper programs were left behind when their session ended. OMC notes each language server it starts (a program that understands code) and each model program it runs for a council, a skill that puts one task to several models.',
+      does: 'You can see which helper programs were left behind when their session ended. OMC notes each language server (a program that understands code), each council seat (one model of a council), and each omc ask or omc infer model run made under a Claude session.',
       when: 'Your computer is slow after a session crashed, and you suspect that OMC left something running.',
       example: 'omc doctor processes marks number 4242 as orphan, which means that the program that started it is gone. omc doctor processes --stop 4242 ends it.',
       after: 'Only programs started after you turn it on are noted; team workers and language servers inside a container are not. Listing ends nothing; the stop command takes one orphan at a time and refuses when it is not sure. On Windows it only lists. The notes hold no commands or texts.',

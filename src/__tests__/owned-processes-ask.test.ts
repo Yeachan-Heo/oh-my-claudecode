@@ -1,5 +1,5 @@
 /**
- * Registration of `omc ask` and `omc infer` runs in the process registry (OMC_PROCESS_REGISTRY=1). The ask runs are real child
+ * Registration of `omc ask` and `omc infer model run` calls in the process registry (OMC_PROCESS_REGISTRY=1). The ask runs are real child
  * processes of a fake Claude session: a node script whose command line the session lookup accepts as the claude host. The infer
  * calls run in this process, with the session lookup replaced, because the call under test is the process itself. The provider
  * CLI is a shell script on PATH, so the tests that start processes are skipped on Windows.
@@ -53,7 +53,7 @@ const FAKE_WINDOWS_PRELOAD = [
   '  if (String(file).toLowerCase().includes("powershell")) appendFileSync(process.env.PS_LOG, `${file}\\n`);',
   '  return execFileSync.call(this, file, ...rest);',
   '};',
-  '// A shell spawn would start cmd.exe, which this Linux host lacks: every spawn runs without a shell.',
+  '// A shell spawn would start cmd.exe, which a POSIX host lacks: every spawn runs without a shell.',
   'const spawnSync = childProcess.spawnSync;',
   'childProcess.spawnSync = function (file, args, options) {',
   '  return spawnSync.call(this, file, args, { ...options, shell: false });',
@@ -116,6 +116,9 @@ beforeEach(() => {
   for (const dir of [home, project, bin]) mkdirSync(dir, { recursive: true });
   writeFileSync(join(bin, 'claude'), FAKE_PROVIDER);
   chmodSync(join(bin, 'claude'), 0o755);
+  // The same stub as claude.exe, for the tests that fake win32: a Windows lookup then finds this stub, not a real program under WSL.
+  writeFileSync(join(bin, 'claude.exe'), FAKE_PROVIDER);
+  chmodSync(join(bin, 'claude.exe'), 0o755);
   savedHome = process.env.OMC_HOME;
   savedSwitch = process.env.OMC_PROCESS_REGISTRY;
   process.env.OMC_HOME = home;
