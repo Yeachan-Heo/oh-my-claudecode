@@ -1286,7 +1286,7 @@ export async function processSessionEnd(input: SessionEndInput): Promise<HookOut
     const manifest = prepareSessionEndManifest(directory, input.session_id, chain ? { ...payload, chain } : payload);
     // Another process holds the job and does the cleanup. It can still need the state that the cleanup removes.
     if (manifest === 'busy') return { continue: true };
-    exportSessionSummary(directory, metrics);
+    try { exportSessionSummary(directory, metrics); } catch { /* an unwritable sessions directory never blocks session end */ }
     // The manifest already carries the enqueued chain, so the worker must be
     // launched even when inline cleanup or core sealing fails — the worker's
     // post-grace path owns deferred foreground cleanup + recovery, and without

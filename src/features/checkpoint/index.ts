@@ -1456,14 +1456,16 @@ function indexFlagsOf(repo: Repo, names: ReadonlySet<string>): IndexFlags {
  * Sets intent-to-add entries for files that git cannot reach, for example under a directory without search permission. `git add -N`
  * needs a file only for its name and mode, so it runs in a temporary work tree that holds an empty file for each record, or a link for
  * each symbolic link. Each mode has its own try: a failure puts that mode's records back without the flag, and the other modes still run.
+ * Returns false when some records could not be put back at all.
  */
 function addUnreachable(
   repo: Repo,
   records: readonly Buffer[],
   nameOf: (record: Buffer) => string,
   put: (records: readonly Buffer[]) => void,
-): void {
+): boolean {
   const workTree = mkdtempSync(join(tmpdir(), "omc-git-"));
+  let complete = true;
   try {
     const gitDir = git(repo, ["rev-parse", "--absolute-git-dir"], { detached: false });
     // git runs in the temporary work tree, so a relative GIT_INDEX_FILE is resolved against the repository here.
@@ -1490,21 +1492,23 @@ function addUnreachable(
         try {
           put(modeRecords);
         } catch {
-          /* the first error is the one to report */
+          complete = false;
         }
       }
     }
   } finally {
     rmSync(workTree, { recursive: true, force: true });
   }
+  return complete;
 }
 
 /**
  * Puts the dropped `ls-files --stage` records back in the index with their flags. An intent-to-add entry whose file is gone (ENOENT,
- * ENOTDIR, or in `removed`, the files this rollback deleted) stays out: it would come back as a staged empty file. Each step after the
- * first has its own try, so a failure of one does not skip the others.
+ * ENOTDIR, or in `removed`, the files this rollback deleted) stays out: it would come back as a staged empty file. Each step has its own
+ * try, so a failure of one does not skip the others. Returns false when an entry, or its flags, could not be put back.
  */
-function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: IndexFlags, removed: ReadonlySet<string>): void {
+function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: IndexFlags, removed: ReadonlySet<string>): boolean {
+  let complete = true;
   const put = (records: readonly Buffer[]): void => {
     if (records.length === 0) return;
     gitBytes(repo, ["update-index", "-z", "--index-info"], {
@@ -1516,7 +1520,8 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
   try {
     put(dropped.filter((record) => !flags.intentToAdd.has(nameOf(record))));
   } catch {
-    /* the first error is the one to report; the intent-to-add entries below can still go back */
+    // The intent-to-add entries below can still go back.
+    complete = false;
   }
   // `git add -N` takes the mode from the file, so the executable bit of the record is given to it. Git refuses that option for a link.
   const intentToAdd = new Map<string, Buffer[]>();
@@ -1538,9 +1543,9 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
     intentToAdd.set(chmod, [...(intentToAdd.get(chmod) ?? []), record]);
   }
   try {
-    if (unreachable.length > 0) addUnreachable(repo, unreachable, nameOf, put);
+    if (unreachable.length > 0 && !addUnreachable(repo, unreachable, nameOf, put)) complete = false;
   } catch {
-    /* the first error is the one to report */
+    complete = false;
   }
   for (const [chmod, records] of intentToAdd) {
     try {
@@ -1552,7 +1557,7 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
       try {
         put(records);
       } catch {
-        /* the first error is the one to report */
+        complete = false;
       }
     }
   }
@@ -1564,8 +1569,9 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
       });
     }
   } catch {
-    /* the first error is the one to report */
+    complete = false;
   }
+  return complete;
 }
 
 /**
@@ -1618,11 +1624,11 @@ function applyRestore(repo: Repo, plan: RestorePlan, restore: () => void): void 
     restore();
   } catch (error) {
     // Deleted files are not restored: the pre-rollback point holds them. Only the index entries go back, with their flags.
+    // The pre-rollback point holds the worktree's files, not the index, so the message names the files only.
     if (dropped.length > 0) {
-      try {
-        restoreIndexEntries(repo, dropped, flags, removed);
-      } catch {
-        /* the first error is the one to report */
+      const complete = restoreIndexEntries(repo, dropped, flags, removed);
+      if (!complete && error instanceof Error) {
+        error.message += " Some staged entries could not be put back in the index; check git status. The files as they were are in the pre-rollback checkpoint.";
       }
     }
     throw error;
