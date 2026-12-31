@@ -3,8 +3,9 @@
  *
  * Each session speaks newline-delimited JSON-RPC over its own streams. The server keeps one child, rewrites request ids
  * and progress tokens so sessions cannot collide, and routes every answer, progress report and cancellation to the
- * session that made the call. The child is restarted after it exits; three exits within a minute pause restarts for a
- * minute. Sockets, locks and the stdio bridge are added around this class by the caller.
+ * session that made the call. The child is restarted after it exits; three exits within a minute, or three starts in a
+ * row that never answer, pause restarts for a minute. Sockets, locks and the stdio bridge are added around this class by
+ * the caller.
  */
 import type { EventEmitter } from 'node:events';
 import { closeSync, fchmodSync, fstatSync, ftruncateSync, mkdirSync, openSync, writeSync } from 'node:fs';
@@ -14,10 +15,16 @@ import { LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS } from '@modelcont
 
 const MAX_SESSIONS = 256;
 const MAX_LINE_BYTES = 16 * 1024 * 1024;
+/** Unsent bytes a session may accumulate, and unread bytes the child's stdin may hold; also caps the queued calls' size. */
+const MAX_BUFFER_BYTES = 32 * 1024 * 1024;
+const MAX_QUEUED_CALLS = 1024;
 const MAX_LOG_BYTES = 1024 * 1024;
 const CALL_TIMEOUT_MS = 30 * 60 * 1000;
 const START_TIMEOUT_MS = 2 * 60 * 1000;
 const IDLE_TIMEOUT_MS = 10 * 60 * 1000;
+const KILL_AFTER_MS = 5 * 1000;
+/** After 'exit', how long the child's last stdout lines may take to arrive when a grandchild keeps a pipe open. */
+const EXIT_DRAIN_MS = 1000;
 const DEATH_WINDOW_MS = 60 * 1000;
 const DEATHS_BEFORE_PAUSE = 3;
 const PAUSE_MS = 60 * 1000;
@@ -76,6 +83,10 @@ interface ClientRequest {
   readonly id: JsonRpcId;
   readonly method: string;
   readonly params: unknown;
+  /** Length of the line that carried the request; a queued request counts this much against the queue's limit. */
+  readonly size: number;
+  /** When the server accepted the request. Its call timeout runs from here, so time spent queued counts. */
+  readonly admittedAt: number;
 }
 
 interface Queued {
@@ -98,8 +109,11 @@ export class SharedMcpServer {
   private readonly log: BoundedLog;
 
   private readonly sessions = new Map<number, Session>();
+  /** Sessions whose input is paused because the child's stdin is full. */
+  private readonly throttled = new Set<Session>();
   private readonly pending = new Map<number, PendingCall>();
   private readonly progressOwners = new Map<number, { sessionId: number; token: JsonRpcId }>();
+  private readonly exitedChildren = new WeakSet<SharedChild>();
   private queue: Queued[] = [];
   private nextSessionId = 1;
   private nextRequestId = 1;
@@ -111,6 +125,8 @@ export class SharedMcpServer {
   private initRequestId = 0;
   private startTimer: Timer | undefined;
   private deaths: number[] = [];
+  /** Starts in a row that ended before the child answered initialize. */
+  private startFailures = 0;
   private paused = false;
   private pauseTimer: Timer | undefined;
   private idleTimer: Timer | undefined;
@@ -127,7 +143,7 @@ export class SharedMcpServer {
     this.log = new BoundedLog(options.logPath);
   }
 
-  /** Starts the child and accepts sessions. Resolves when the server stops; rejects when the child's protocol is unsupported. */
+  /** Starts the child and accepts sessions. Resolves when the server stops and its child has exited; rejects when the child's protocol is unsupported. */
   run(): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       this.finish = { resolve, reject };
@@ -137,7 +153,7 @@ export class SharedMcpServer {
     });
   }
 
-  /** Stops the server: closes every session, ends the child, and does not wait for the session source to end. */
+  /** Stops the server: closes every session and ends the child. Does not wait for the session source to end. */
   stop(): void {
     this.shutdown(undefined);
   }
@@ -145,7 +161,10 @@ export class SharedMcpServer {
   private async consumeSessions(): Promise<void> {
     try {
       for await (const streams of this.sessionSource) {
-        if (this.stopped) break;
+        if (this.stopped) {
+          refuse(streams, errorMessage(null, SERVER_ERROR, `The shared MCP server "${this.name}" has stopped.`));
+          break;
+        }
         this.attach(streams);
       }
     } catch (error) {
@@ -155,8 +174,7 @@ export class SharedMcpServer {
 
   private attach(streams: SharedSessionStreams): void {
     if (this.sessions.size >= MAX_SESSIONS) {
-      streams.output.end(`${JSON.stringify(errorMessage(null, SERVER_ERROR, `The shared MCP server "${this.name}" already has ${MAX_SESSIONS} sessions.`))}\n`);
-      streams.input.destroy();
+      refuse(streams, errorMessage(null, SERVER_ERROR, `The shared MCP server "${this.name}" already has ${MAX_SESSIONS} sessions.`));
       return;
     }
     const session: Session = {
@@ -171,7 +189,10 @@ export class SharedMcpServer {
     };
     this.sessions.set(session.id, session);
     this.disarmIdle();
-    streams.input.on('data', (chunk: Buffer) => session.feed(chunk));
+    streams.input.on('data', (chunk: Buffer) => {
+      session.feed(chunk);
+      this.throttle(session);
+    });
     const close = (): void => this.closeSession(session);
     streams.input.on('end', close);
     streams.input.on('close', close);
@@ -184,15 +205,18 @@ export class SharedMcpServer {
     session.closed = true;
     this.sessions.delete(session.id);
     this.queue = this.queue.filter((queued) => queued.session !== session);
+    this.throttled.delete(session);
     const child = this.child;
     for (const childId of session.calls.values()) {
-      if (child !== null && this.pending.has(childId)) {
-        this.writeChild(child, { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: childId, reason: 'client disconnected' } });
-      }
+      const call = this.pending.get(childId);
+      if (call === undefined) continue;
+      // No session is left to receive the answer, so the call is released now; a late answer from the child is dropped.
+      this.finishCall(childId, call);
+      if (child !== null) this.writeChild(child, { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: childId, reason: 'client disconnected' } });
     }
     session.calls.clear();
     session.streams.input.destroy();
-    session.streams.output.end();
+    if (!session.streams.output.destroyed) session.streams.output.end();
     if (this.sessions.size === 0) this.armIdle();
   }
 
@@ -223,7 +247,7 @@ export class SharedMcpServer {
       this.fail(session, null, INVALID_REQUEST, 'Invalid request id');
       return;
     }
-    this.onSessionRequest(session, { id: value.id, method: value.method, params: value.params });
+    this.onSessionRequest(session, { id: value.id, method: value.method, params: value.params, size: line.length, admittedAt: Date.now() });
   }
 
   private onSessionNotification(session: Session, method: string, params: unknown): void {
@@ -251,8 +275,19 @@ export class SharedMcpServer {
       this.dispatch(session, request);
       return;
     }
+    if (this.queueIsFull(request.size)) {
+      this.fail(session, request.id, SERVER_ERROR, `The shared MCP server "${this.name}" has too many calls waiting for its child.`);
+      return;
+    }
     this.queue.push({ session, request });
     this.startChild();
+  }
+
+  /** The queue is bounded by count and by the size of the lines it holds, so a slow start cannot grow the daemon without limit. */
+  private queueIsFull(size: number): boolean {
+    let bytes = size;
+    for (const queued of this.queue) bytes += queued.request.size;
+    return this.queue.length >= MAX_QUEUED_CALLS || bytes > MAX_BUFFER_BYTES;
   }
 
   /** Sends one request to the ready child. The caller checks that the child is ready. */
@@ -274,7 +309,7 @@ export class SharedMcpServer {
       const meta = isObject(params._meta) ? params._meta : {};
       params = { ...params, _meta: { ...meta, progressToken } };
     }
-    const timer = setTimeout(() => this.timeoutCall(childId), CALL_TIMEOUT_MS);
+    const timer = setTimeout(() => this.timeoutCall(childId), CALL_TIMEOUT_MS - (Date.now() - request.admittedAt));
     this.pending.set(childId, { sessionId: session.id, id: request.id, progressToken, timer });
     session.calls.set(idKey(request.id), childId);
     this.writeChild(child, { jsonrpc: '2.0', id: childId, method: request.method, params });
@@ -292,6 +327,9 @@ export class SharedMcpServer {
     const childId = session.calls.get(key);
     const child = this.child;
     if (childId === undefined || child === null) return;
+    // A cancelled call gets no answer from the server: it is released now, so no timeout fires later and a late answer is dropped.
+    const call = this.pending.get(childId);
+    if (call !== undefined) this.finishCall(childId, call);
     this.writeChild(child, { jsonrpc: '2.0', method: 'notifications/cancelled', params: { ...params, requestId: childId } });
   }
 
@@ -307,8 +345,9 @@ export class SharedMcpServer {
     if (!isObject(value)) return;
     if (typeof value.method === 'string') {
       if (value.id !== undefined) {
-        // The server asks clients for nothing, so any request from the child is refused.
-        this.writeChild(child, { jsonrpc: '2.0', id: value.id, error: errorObject(METHOD_NOT_FOUND, 'Method not found') });
+        // Ping is answered as the protocol requires; the server asks clients for nothing, so other requests are refused.
+        if (value.method === 'ping') this.writeChild(child, { jsonrpc: '2.0', id: value.id, result: {} });
+        else this.writeChild(child, { jsonrpc: '2.0', id: value.id, error: errorObject(METHOD_NOT_FOUND, 'Method not found') });
         return;
       }
       this.onChildNotification(value.method, value.params);
@@ -326,7 +365,7 @@ export class SharedMcpServer {
     this.startTimer = undefined;
     const result = response.result;
     if (!isObject(result) || typeof result.protocolVersion !== 'string') {
-      this.childDied(child, 'answered initialize without a result');
+      this.abandonChild(child, 'answered initialize without a result');
       return;
     }
     const version = result.protocolVersion;
@@ -336,6 +375,7 @@ export class SharedMcpServer {
       return;
     }
     this.initResult = sharedInitResult(result);
+    this.startFailures = 0;
     this.writeChild(child, { jsonrpc: '2.0', method: 'notifications/initialized' });
     this.log.event(`ready with protocol ${version}`);
     if (this.listChangedDue) {
@@ -345,9 +385,7 @@ export class SharedMcpServer {
         if (capabilities[kind] !== undefined) this.broadcast(`notifications/${kind}/list_changed`);
       }
     }
-    const queued = this.queue;
-    this.queue = [];
-    for (const item of queued) {
+    for (const item of this.queue.splice(0)) {
       if (!item.session.closed) this.dispatch(item.session, item.request);
     }
   }
@@ -407,21 +445,34 @@ export class SharedMcpServer {
       child = this.spawnChild();
     } catch (error) {
       this.log.event(`child did not start: ${errorCode(error)}`);
-      this.recordDeath();
+      this.recordDeath(true);
       return;
     }
     this.child = child;
     this.log.event(child.pid === undefined ? 'child started' : `child started with pid ${child.pid}`);
     child.stdin.on('error', (error: unknown) => this.log.event(`write to child failed: ${errorCode(error)}`));
+    child.stdin.on('drain', () => this.resumeThrottled());
     const readLines = createLineReader(
       (line) => this.onChildLine(child, line),
-      () => this.childDied(child, 'wrote a line that is too long'),
+      () => this.abandonChild(child, 'wrote a line that is too long'),
     );
     child.stdout.on('data', (chunk: Buffer) => readLines(chunk));
     child.stderr.on('data', (chunk: Buffer) => this.log.write(chunk));
-    child.once('error', (error: unknown) => this.childDied(child, `failed with ${errorCode(error)}`));
+    child.once('error', (error: unknown) => {
+      this.childDied(child, `failed with ${errorCode(error)}`);
+      destroyStreams(child);
+      child.kill('SIGKILL');
+    });
     child.once('exit', (code: number | null, signal: NodeJS.Signals | null) => {
-      this.childDied(child, `exited with code ${code ?? 'none'} and signal ${signal ?? 'none'}`);
+      this.exitedChildren.add(child);
+      const reason = `exited with code ${code ?? 'none'} and signal ${signal ?? 'none'}`;
+      const finish = (): void => {
+        this.childDied(child, reason);
+        destroyStreams(child);
+      };
+      // 'close' follows the last stdout lines; a grandchild holding a pipe open is waited out for EXIT_DRAIN_MS.
+      const drain = setTimeout(finish, EXIT_DRAIN_MS);
+      child.once('close', () => { clearTimeout(drain); finish(); });
     });
     this.initRequestId = this.nextRequestId++;
     this.writeChild(child, {
@@ -434,17 +485,35 @@ export class SharedMcpServer {
         clientInfo: { name: 'omc-mcp-shared', version: '1' },
       },
     });
-    this.startTimer = setTimeout(() => this.childDied(child, 'did not answer initialize within 2 minutes'), START_TIMEOUT_MS);
+    this.startTimer = setTimeout(() => this.abandonChild(child, 'did not answer initialize within 2 minutes'), START_TIMEOUT_MS);
   }
 
-  /** Handles the child's exit once. Calls it had in flight fail; none of them is sent again. */
+  /** Gives up on the current child: its calls fail, and it is asked to exit. */
+  private abandonChild(child: SharedChild, reason: string): void {
+    if (child !== this.child) return;
+    this.childDied(child, reason);
+    void this.stopChild(child);
+  }
+
+  /** Closes a child's stdin and sends SIGTERM, then SIGKILL after KILL_AFTER_MS. Resolves once it has exited. */
+  private stopChild(child: SharedChild): Promise<void> {
+    if (this.exitedChildren.has(child)) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const kill = setTimeout(() => child.kill('SIGKILL'), KILL_AFTER_MS);
+      child.once('exit', () => { clearTimeout(kill); resolve(); });
+      child.stdin.end();
+      child.kill('SIGTERM');
+    });
+  }
+
+  /** Releases the state of the current child, once. Calls it had in flight fail; none of them is sent again. */
   private childDied(child: SharedChild, reason: string): void {
     if (child !== this.child) return;
+    const starting = this.initResult === null;
     this.child = null;
     this.initResult = null;
     clearTimeout(this.startTimer);
     this.startTimer = undefined;
-    child.kill();
     this.log.event(`child ${reason}`);
     const lost = [...this.pending.values()];
     this.pending.clear();
@@ -456,14 +525,16 @@ export class SharedMcpServer {
       if (session !== undefined) this.fail(session, call.id, CALL_LOST, this.stoppedMessage());
     }
     this.listChangedDue = true;
-    this.recordDeath();
+    this.resumeThrottled();
+    this.recordDeath(starting);
   }
 
-  private recordDeath(): void {
+  private recordDeath(starting: boolean): void {
     const now = Date.now();
     this.deaths = this.deaths.filter((at) => now - at < DEATH_WINDOW_MS);
     this.deaths.push(now);
-    if (this.deaths.length >= DEATHS_BEFORE_PAUSE) {
+    this.startFailures = starting ? this.startFailures + 1 : 0;
+    if (this.deaths.length >= DEATHS_BEFORE_PAUSE || this.startFailures >= DEATHS_BEFORE_PAUSE) {
       this.pause();
       return;
     }
@@ -472,6 +543,7 @@ export class SharedMcpServer {
 
   private pause(): void {
     this.deaths = [];
+    this.startFailures = 0;
     this.paused = true;
     this.log.event(`restarts paused for ${PAUSE_MS / 1000} s after ${DEATHS_BEFORE_PAUSE} exits`);
     for (const queued of this.queue.splice(0)) {
@@ -518,10 +590,25 @@ export class SharedMcpServer {
       this.fail(queued.session, queued.request.id, CALL_LOST, `The shared MCP server "${this.name}" stopped before this call reached it.`);
     }
     for (const session of [...this.sessions.values()]) this.closeSession(session);
-    this.log.close();
-    child?.kill();
-    if (error === undefined) this.finish?.resolve();
-    else this.finish?.reject(error);
+    // run() resolves only once the child has gone, so nothing it started outlives the server.
+    const exited = child === null ? Promise.resolve() : this.stopChild(child);
+    void exited.then(() => {
+      this.log.close();
+      if (error === undefined) this.finish?.resolve();
+      else this.finish?.reject(error);
+    });
+  }
+
+  /** Pauses a session that sends faster than the child reads; it resumes when the child's stdin drains. */
+  private throttle(session: Session): void {
+    if (session.closed || this.child === null || this.child.stdin.writableLength <= MAX_BUFFER_BYTES) return;
+    this.throttled.add(session);
+    session.streams.input.pause();
+  }
+
+  private resumeThrottled(): void {
+    for (const session of this.throttled) session.streams.input.resume();
+    this.throttled.clear();
   }
 
   private broadcast(method: string): void {
@@ -538,7 +625,14 @@ export class SharedMcpServer {
 
   private writeSession(session: Session, message: JsonObject): void {
     if (session.closed) return;
-    session.streams.output.write(`${JSON.stringify(message)}\n`);
+    const output = session.streams.output;
+    // A client that stops reading must not grow the daemon without limit: its backlog is dropped and the session closed.
+    if (output.writableLength > MAX_BUFFER_BYTES) {
+      output.destroy();
+      this.closeSession(session);
+      return;
+    }
+    output.write(`${JSON.stringify(message)}\n`);
   }
 
   private writeChild(child: SharedChild, message: JsonObject): void {
@@ -589,11 +683,26 @@ function createLineReader(onLine: (line: string) => void, onOverflow: () => void
   };
 }
 
+/** Ends a session the server will not serve. Its streams may emit 'error' if the client is gone; the listeners keep that from ending the daemon. */
+function refuse(streams: SharedSessionStreams, message: JsonObject): void {
+  const ignore = (): void => undefined;
+  streams.input.on('error', ignore);
+  streams.output.on('error', ignore);
+  streams.input.destroy();
+  streams.output.end(`${JSON.stringify(message)}\n`);
+}
+
+/** Releases a child's pipes. A grandchild that inherited them can keep them open after the child has gone. */
+function destroyStreams(child: SharedChild): void {
+  child.stdin.destroy();
+  child.stdout.destroy();
+  child.stderr.destroy();
+}
+
 /** Child stderr and lifecycle events. When a write would pass MAX_LOG_BYTES, the file starts again from empty. */
 class BoundedLog {
   private readonly path: string;
   private fd: number | undefined;
-  private size = 0;
   private closed = false;
 
   constructor(path: string) {
@@ -610,12 +719,9 @@ class BoundedLog {
       let bytes = typeof data === 'string' ? Buffer.from(data) : data;
       if (bytes.length > MAX_LOG_BYTES) bytes = bytes.subarray(bytes.length - MAX_LOG_BYTES);
       const fd = this.open();
-      if (this.size + bytes.length > MAX_LOG_BYTES) {
-        ftruncateSync(fd, 0);
-        this.size = 0;
-      }
+      // The size is read from the file, because other servers may be writing the same file.
+      if (fstatSync(fd).size + bytes.length > MAX_LOG_BYTES) ftruncateSync(fd, 0);
       writeSync(fd, bytes);
-      this.size += bytes.length;
     } catch {
       // A log that cannot be written must not stop the server.
     }
@@ -637,7 +743,6 @@ class BoundedLog {
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
     const fd = openSync(this.path, 'a', 0o600);
     fchmodSync(fd, 0o600);
-    this.size = fstatSync(fd).size;
     this.fd = fd;
     return fd;
   }

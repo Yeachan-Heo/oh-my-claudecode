@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Writable } from 'node:stream';
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type SharedChild, type SharedSessionStreams, SharedMcpServer } from '../server.js';
@@ -84,21 +84,44 @@ function slow(id: number, progressToken?: string): object {
  */
 class FakeChild extends EventEmitter implements SharedChild {
   readonly pid: number;
-  readonly stdin = new PassThrough();
+  /** Writes from the server. While `stalled`, a write is held and not completed, as a child that stopped reading would leave it. */
+  readonly stdin: Writable;
   readonly stdout = new PassThrough();
   readonly stderr = new PassThrough();
   /** Every message the server sent to this child. */
   readonly received: Msg[] = [];
   /** `slow` calls, which the test answers itself. */
   readonly held: Array<Msg & { id: number | string }> = [];
+  /** Signals the server sent through kill(), in order. */
+  readonly signals: string[] = [];
   protocolVersion: string = LATEST_PROTOCOL_VERSION;
   silent = false;
+  /** Ignores SIGTERM, as a child stuck in a handler would. */
+  stubborn = false;
+  stalled = false;
   exited = false;
+  private readonly stalledWrites: Array<() => void> = [];
+  private readonly parse = eachLine((line) => this.handle(JSON.parse(line) as Msg));
 
   constructor(pid: number) {
     super();
     this.pid = pid;
-    this.stdin.on('data', eachLine((line) => this.handle(JSON.parse(line) as Msg)));
+    this.stdin = new Writable({
+      write: (chunk: Buffer, _encoding, callback) => {
+        const complete = (): void => {
+          this.parse(chunk);
+          callback();
+        };
+        if (this.stalled) this.stalledWrites.push(complete);
+        else complete();
+      },
+    });
+  }
+
+  /** Completes the writes held while stalled. */
+  unstall(): void {
+    this.stalled = false;
+    for (const complete of this.stalledWrites.splice(0)) complete();
   }
 
   reply(id: number | string, result: unknown): void {
@@ -113,13 +136,17 @@ class FakeChild extends EventEmitter implements SharedChild {
   die(code: number | null, signal: NodeJS.Signals | null): void {
     if (this.exited) return;
     this.exited = true;
-    this.stdout.end();
     this.emit('exit', code, signal);
+    // 'close' follows once stdout has been read to its end, as it does for a real child.
+    this.stdout.once('end', () => this.emit('close', code, signal));
+    this.stdout.end();
   }
 
-  kill(): boolean {
+  kill(signal: NodeJS.Signals = 'SIGTERM'): boolean {
     if (this.exited) return false;
-    this.die(null, 'SIGTERM');
+    this.signals.push(signal);
+    if (this.stubborn && signal !== 'SIGKILL') return true;
+    this.die(null, signal);
     return true;
   }
 
@@ -197,6 +224,7 @@ interface Harness {
   readonly children: FakeChild[];
   readonly done: Promise<void>;
   readonly logPath: string;
+  readonly queue: SessionQueue;
   connect(): Client;
   /** Waits until the child at `index` has finished its initialize handshake. */
   ready(index: number): Promise<FakeChild>;
@@ -205,10 +233,10 @@ interface Harness {
 let dir = '';
 let open: Harness[] = [];
 
-function harness(options: { configure?: (child: FakeChild, index: number) => void } = {}): Harness {
+function harness(options: { configure?: (child: FakeChild, index: number) => void; logPath?: string } = {}): Harness {
   const queue = new SessionQueue();
   const children: FakeChild[] = [];
-  const logPath = join(dir, 'linear.log');
+  const logPath = options.logPath ?? join(dir, 'linear.log');
   const server = new SharedMcpServer({
     name: 'linear',
     sessions: queue,
@@ -227,6 +255,7 @@ function harness(options: { configure?: (child: FakeChild, index: number) => voi
     children,
     done,
     logPath,
+    queue,
     connect: () => new Client(queue),
     ready: (index) =>
       waitUntil(() => {
@@ -244,6 +273,14 @@ async function attached(h: Harness): Promise<Client> {
   client.send({ jsonrpc: '2.0', id: 0, method: 'tools/list' });
   await client.waitFor((msg) => msg.id === 0);
   return client;
+}
+
+/** `count` sessions that have reached the server, each attached as `attached` does. */
+async function attachedMany(h: Harness, count: number): Promise<Client[]> {
+  const clients = Array.from({ length: count }, () => h.connect());
+  for (const client of clients) client.send({ jsonrpc: '2.0', id: 0, method: 'tools/list' });
+  await Promise.all(clients.map((client) => client.waitFor((msg) => msg.id === 0)));
+  return clients;
 }
 
 describe('SharedMcpServer', () => {
@@ -344,8 +381,9 @@ describe('SharedMcpServer', () => {
 
     child.reply(heldA.id, { content: [{ type: 'text', text: 'a done' }] });
     child.reply(heldB.id, { content: [{ type: 'text', text: 'b done' }] });
-    expect(textOf(await a.waitFor((msg) => msg.id === 7))).toBe('a done');
     expect(textOf(await b.waitFor((msg) => msg.id === 7))).toBe('b done');
+    await tick(3);
+    expect(a.received.some((msg) => msg.id === 7)).toBe(false);
   });
 
   it('a session that disconnects cancels its calls at the child', async () => {
@@ -389,6 +427,7 @@ describe('SharedMcpServer', () => {
       h.children[index]?.die(1, null);
       if (index < 2) await h.ready(index + 1);
     }
+    await tick(3);
     expect(h.children).toHaveLength(3);
 
     a.send(echo(1, 'refused'));
@@ -502,9 +541,7 @@ describe('SharedMcpServer', () => {
   it('a session beyond 256 is refused', async () => {
     const h = harness();
     await h.ready(0);
-    const clients = Array.from({ length: 256 }, () => h.connect());
-    for (const client of clients) client.send({ jsonrpc: '2.0', id: 0, method: 'tools/list' });
-    await Promise.all(clients.map((client) => client.waitFor((msg) => msg.id === 0)));
+    await attachedMany(h, 256);
     const extra = h.connect();
     const refused = await extra.waitFor((msg) => msg.error !== undefined);
     expect(refused.error?.code).toBe(-32000);
@@ -546,5 +583,190 @@ describe('SharedMcpServer', () => {
     const size = statSync(h.logPath).size;
     expect(size).toBeGreaterThan(0);
     expect(size).toBeLessThanOrEqual(MiB);
+  });
+
+  it('two servers writing one log file keep it within 1 MiB together', async () => {
+    const logPath = join(dir, 'shared.log');
+    const first = await harness({ logPath }).ready(0);
+    const second = await harness({ logPath }).ready(0);
+    const chunk = 'z'.repeat(64 * 1024);
+    for (let i = 0; i < 10; i++) {
+      first.stderr.write(chunk);
+      second.stderr.write(chunk);
+      await tick(1);
+    }
+    await tick(3);
+    expect(statSync(logPath).size).toBeLessThanOrEqual(MiB);
+  });
+
+  it('a ping from the child is answered with an empty result', async () => {
+    const h = harness();
+    const child = await h.ready(0);
+    child.say({ jsonrpc: '2.0', id: 'p1', method: 'ping' });
+    const reply = await waitUntil(() => child.received.find((msg) => msg.id === 'p1'));
+    expect(reply).toEqual({ jsonrpc: '2.0', id: 'p1', result: {} });
+  });
+
+  it('a cancelled call gets no answer, even a late one, and no timeout fires for it later', async () => {
+    const h = harness();
+    const child = await h.ready(0);
+    const a = await attached(h);
+    a.send(slow(7));
+    await waitUntil(() => (child.held.length === 1 ? true : undefined));
+    a.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 7 } });
+    await waitUntil(() => child.received.find((msg) => msg.method === 'notifications/cancelled'));
+    const [held] = child.held;
+    if (held === undefined) throw new Error('call expected');
+    child.reply(held.id, { content: [{ type: 'text', text: 'late' }] });
+    vi.advanceTimersByTime(30 * MINUTE);
+    await tick(3);
+    expect(a.received.some((msg) => msg.id === 7)).toBe(false);
+  });
+
+  it('a reply the child writes just before it exits is delivered', async () => {
+    const h = harness();
+    const child = await h.ready(0);
+    const a = await attached(h);
+    a.send(slow(12));
+    await waitUntil(() => (child.held.length === 1 ? true : undefined));
+    const [held] = child.held;
+    if (held === undefined) throw new Error('call expected');
+    child.reply(held.id, { content: [{ type: 'text', text: 'last words' }] });
+    child.die(0, null);
+    expect(textOf(await a.waitFor((msg) => msg.id === 12))).toBe('last words');
+  });
+
+  it('a child that ignores SIGTERM is killed five seconds later, and run() ends only after it has exited', async () => {
+    const h = harness({
+      configure: (child) => {
+        child.stubborn = true;
+      },
+    });
+    const child = await h.ready(0);
+    let ended = false;
+    h.done.then(() => {
+      ended = true;
+    });
+    h.server.stop();
+    await tick(3);
+    expect(child.signals).toEqual(['SIGTERM']);
+    expect(ended).toBe(false);
+    vi.advanceTimersByTime(5 * 1000 - 1);
+    expect(child.signals).toEqual(['SIGTERM']);
+    vi.advanceTimersByTime(1);
+    await tick(3);
+    expect(child.signals).toEqual(['SIGTERM', 'SIGKILL']);
+    expect(child.exited).toBe(true);
+    expect(ended).toBe(true);
+  });
+
+  it('a call that waits for a restarted child has its 30 minutes counted from when it arrived', async () => {
+    const h = harness({
+      configure: (child, index) => {
+        child.silent = index === 0;
+      },
+    });
+    const a = h.connect();
+    a.send(slow(11));
+    await tick(5);
+    vi.advanceTimersByTime(2 * MINUTE);
+    const child = await h.ready(1);
+    await waitUntil(() => (child.held.length === 1 ? true : undefined));
+    vi.advanceTimersByTime(28 * MINUTE - 1);
+    await tick(3);
+    expect(a.received.some((msg) => msg.id === 11)).toBe(false);
+    vi.advanceTimersByTime(1);
+    const failed = await a.waitFor((msg) => msg.id === 11);
+    expect(failed.error).toEqual({ code: -32001, message: 'The shared MCP server "linear" did not answer within 30 minutes.' });
+  });
+
+  it('children that never answer initialize pause restarts after three starts, and the waiting call is refused', async () => {
+    const h = harness({
+      configure: (child) => {
+        child.silent = true;
+      },
+    });
+    const a = h.connect();
+    a.send(echo(1, 'waiting'));
+    await tick(5);
+    vi.advanceTimersByTime(2 * MINUTE);
+    vi.advanceTimersByTime(2 * MINUTE);
+    expect(h.children).toHaveLength(3);
+    vi.advanceTimersByTime(2 * MINUTE);
+    expect(h.children).toHaveLength(3);
+    const refused = await a.waitFor((msg) => msg.id === 1);
+    expect(refused.error).toEqual({ code: -32001, message: `The shared MCP server "linear" keeps exiting. See ${h.logPath}.` });
+  });
+
+  it('calls beyond the queue limit are refused at once while the child is starting', async () => {
+    const h = harness({
+      configure: (child) => {
+        child.silent = true;
+      },
+    });
+    const a = h.connect();
+    for (let id = 1; id <= 1025; id++) a.send(echo(id, 'queued'));
+    const refused = await a.waitFor((msg) => msg.id === 1025);
+    expect(refused.error?.code).toBe(-32000);
+    expect(a.received.some((msg) => msg.id === 1024)).toBe(false);
+  });
+
+  it('a session whose client stops reading is closed once its backlog passes 32 MiB; other sessions keep working', async () => {
+    const h = harness();
+    await h.ready(0);
+    const b = await attached(h);
+    const input = new PassThrough();
+    // An output whose writes never complete, as a client that has stopped reading leaves it.
+    const stuck = new Writable({
+      write() {
+        // Never completes a write.
+      },
+    });
+    h.queue.add({ input, output: stuck });
+    const text = 'o'.repeat(12 * MiB);
+    for (let id = 1; id <= 4; id++) input.write(`${JSON.stringify(echo(id, text))}\n`);
+    await waitUntil(() => (stuck.destroyed ? true : undefined));
+    expect(input.destroyed).toBe(true);
+    b.send(echo(1, 'b still works'));
+    expect(textOf(await b.waitFor((msg) => msg.id === 1))).toBe('b still works');
+  });
+
+  it('a session is paused while the child is behind on its input, and resumes once the child catches up', async () => {
+    const h = harness();
+    const child = await h.ready(0);
+    const a = await attached(h);
+    child.stalled = true;
+    const text = 'x'.repeat(12 * MiB);
+    for (let id = 1; id <= 3; id++) a.send(echo(id, text));
+    await waitUntil(() => (a.input.isPaused() ? true : undefined));
+    child.unstall();
+    expect(textOf(await a.waitFor((msg) => msg.id === 3)).length).toBe(text.length);
+    await waitUntil(() => (a.input.isPaused() ? undefined : true));
+  });
+
+  it('a session refused at the limit whose client has gone does not end the daemon', async () => {
+    const h = harness();
+    await h.ready(0);
+    const [first] = await attachedMany(h, 256);
+    const broken = new Writable({
+      write(_chunk, _encoding, callback) {
+        callback(new Error('EPIPE'));
+      },
+    });
+    h.queue.add({ input: new PassThrough(), output: broken });
+    await tick(5);
+    if (first === undefined) throw new Error('session expected');
+    first.send(echo(1, 'still running'));
+    expect(textOf(await first.waitFor((msg) => msg.id === 1))).toBe('still running');
+  });
+
+  it('a session handed over after stop() is refused and closed', async () => {
+    const h = harness();
+    await h.ready(0);
+    h.server.stop();
+    const client = h.connect();
+    expect((await client.waitFor((msg) => msg.error !== undefined)).error?.code).toBe(-32000);
+    expect(client.input.destroyed).toBe(true);
+    expect(client.output.writableEnded).toBe(true);
   });
 });

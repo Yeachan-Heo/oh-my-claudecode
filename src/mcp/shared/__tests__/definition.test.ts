@@ -77,6 +77,7 @@ describe('expandVariables', () => {
     const plugin = { root: '/plugins/x', data: '/data/x', projectDir: '/work' };
 
     expect(expandVariables('${CLAUDE_PLUGIN_ROOT}/${CLAUDE_PROJECT_DIR}', plugin)).toBe('/plugins/x//work');
+    vi.stubEnv('CLAUDE_PLUGIN_ROOT', undefined);
     expect(() => expandVariables('${CLAUDE_PLUGIN_ROOT}')).toThrow('CLAUDE_PLUGIN_ROOT is not set');
   });
 });
