@@ -40,7 +40,6 @@ import { existsSync, readFileSync, realpathSync } from 'fs';
 import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'path';
 import { homedir } from 'node:os';
-import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readStdin } from './lib/stdin.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
