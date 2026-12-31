@@ -119,6 +119,7 @@ const ENV_KEYS = [
   "OMC_NTFY_HANDOFF_IDLE_SECONDS",
   "OMC_NTFY_HANDOFF_PRESENCE_CMD",
   "OMC_NOTIFY_OUTBOX",
+  "OMC_WEBHOOK",
   "OMC_HOME",
 ] as const;
 let saved: Record<string, string | undefined>;
@@ -418,7 +419,6 @@ describe("runNotifySend", () => {
     expect(telegram.requests).toHaveLength(1);
   });
 
-  // Fails today: a network failure is a stderr line with exit 1, and nothing is queued or started.
   it("queues a Telegram send that failed with a network error: exit 0, queued for retry, one entry and a worker start", async () => {
     process.env.OMC_NOTIFY_OUTBOX = "1";
     isolatedOutbox();
@@ -433,7 +433,6 @@ describe("runNotifySend", () => {
     expect(spawned.calls).toEqual([true]);
   });
 
-  // Fails today: the JSON result has no queued flag, and the failed send makes the exit code 1.
   it("prints a queued Telegram send in --json with queued: true and exits 0", async () => {
     process.env.OMC_NOTIFY_OUTBOX = "1";
     isolatedOutbox();
@@ -447,7 +446,7 @@ describe("runNotifySend", () => {
     expect(parsed.results).toEqual([expect.objectContaining({ platform: "telegram", success: false, queued: true })]);
   });
 
-  // A guard: this passes on today's code too. With the switch off the same network failure stays a failure, with no queue.
+  // With the switch off the same network failure stays a failure: no queue entry and no worker start.
   it("keeps a network failure a failure with the queue switched off: exit 1, no queued key, nothing queued or started", async () => {
     isolatedOutbox();
     telegram.error = "connect ECONNREFUSED 149.154.167.220:443";
@@ -459,6 +458,68 @@ describe("runNotifySend", () => {
     expect(outcome.stderr.join("\n")).toContain("telegram: ");
     expect(queueFiles()).toEqual([]);
     expect(spawned.calls).toEqual([]);
+  });
+
+  it("fails a Telegram send whose key was refused, names the reason and that the message waits for a new key, and keeps it queued", async () => {
+    process.env.OMC_NOTIFY_OUTBOX = "1";
+    isolatedOutbox();
+    telegram.status = 401;
+    telegram.responseBody = JSON.stringify({ ok: false, description: "Unauthorized" });
+
+    const outcome = await runNotifySend({ to: "telegram", message: "hello" }, deps());
+
+    expect(outcome.code).toBe(1);
+    expect(outcome.stdout).toEqual([]);
+    expect(outcome.stderr).toHaveLength(1);
+    expect(outcome.stderr[0]).toMatch(/^telegram: HTTP 401.*; the message waits for a new key$/);
+    expect(queueFiles()).toHaveLength(1);
+    expect(spawned.calls).toEqual([true]);
+  });
+
+  it("keeps the refused-key failure a failure under --quiet, on stderr with exit 1", async () => {
+    process.env.OMC_NOTIFY_OUTBOX = "1";
+    isolatedOutbox();
+    telegram.status = 401;
+    telegram.responseBody = JSON.stringify({ ok: false, description: "Unauthorized" });
+
+    const outcome = await runNotifySend({ to: "telegram", message: "hello", quiet: true }, deps());
+
+    expect(outcome.code).toBe(1);
+    expect(outcome.stdout).toEqual([]);
+    expect(outcome.stderr.join("\n")).toContain("waits for a new key");
+  });
+
+  it("prints the refused-key send in --json with queued: true and exits 1", async () => {
+    process.env.OMC_NOTIFY_OUTBOX = "1";
+    isolatedOutbox();
+    telegram.status = 401;
+    telegram.responseBody = JSON.stringify({ ok: false, description: "Unauthorized" });
+
+    const outcome = await runNotifySend({ to: "telegram", message: "hello", json: true }, deps());
+
+    expect(outcome.code).toBe(1);
+    const parsed = JSON.parse(outcome.stdout[0]) as { results: Array<Record<string, unknown>> };
+    expect(parsed.results).toEqual([expect.objectContaining({ platform: "telegram", success: false, queued: true })]);
+  });
+
+  it("fails a webhook send the outbox took: exit 1, the reason named, and the message goes out at the next notification or with relay flush", async () => {
+    process.env.OMC_NOTIFY_OUTBOX = "1";
+    process.env.OMC_WEBHOOK = "1";
+    isolatedOutbox();
+    const fetchMock = vi.fn(async () => new Response("", { status: 503 }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const hookConfig: NotificationConfig = { enabled: true, webhook: { enabled: true, url: "https://hooks.example.test/omc" } };
+
+      const outcome = await runNotifySend({ to: "webhook", message: "hello" }, deps({ config: hookConfig }));
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(outcome.code).toBe(1);
+      expect(outcome.stdout).toEqual([]);
+      expect(outcome.stderr).toEqual(["webhook: HTTP 503; the message goes out at the next notification or with omc relay flush"]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

@@ -134,9 +134,11 @@ describe('off-record sessions and the hooks that load the dist notification modu
     expect(notifyCalls()).toEqual([]);
   }, 60_000);
 
-  it('control: PreToolUse AskUserQuestion notifies when the session is not off-record', () => {
+  it('control: PreToolUse AskUserQuestion notifies when the session is not off-record', async () => {
     const run = runAskUserQuestion(true);
     expect(run.status).toBe(0);
+    // The detached child that sends the notice writes its call after the hook has exited: wait for that write.
+    await waitForCalls(1, 10_000);
     expect(notifyCalls().map((call) => call.event)).toEqual(['ask-user-question']);
   }, 60_000);
 

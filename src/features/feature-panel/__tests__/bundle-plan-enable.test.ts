@@ -93,8 +93,9 @@ describe('enable: parts and add-ons', () => {
   it('a switch need that stays unmet: left, "left off: turn on <titles> first"', () => {
     const model = loadPanelWith(depsWith());
     const plan = planBundle(model, POSITION({ feature: 'notify-outbox', without: 'w' }), 'pos', 'on');
-    const titles = ['webhook', 'relay'].map((id) => titleOf(model, id));
-    expect(plan.left.map((item) => item.text)).toEqual([`left off: turn on ${titles[0]} or ${titles[1]} first`]);
+    // Five switches meet the need (anyOf of notify-outbox): the first three titles, then the count of the rest.
+    const titles = ['webhook', 'relay', 'telegram'].map((id) => titleOf(model, id));
+    expect(plan.left.map((item) => item.text)).toEqual([`left off: turn on ${titles.join(', ')} and 2 more first`]);
     expect(plan.changes).toEqual([]);
   });
 

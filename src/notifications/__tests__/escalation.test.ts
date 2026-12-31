@@ -63,13 +63,13 @@ function readStore(file: string): Array<Record<string, unknown>> {
 }
 
 /** A notifications config with one Telegram chat, which routes the escalation to Telegram when the route names it. */
-function writeChatConfig(): void {
+function writeChatConfig(high: string[] = ["telegram"]): void {
   mkdirSync(join(dir, "claude"), { recursive: true });
   writeFileSync(
     join(dir, "claude", ".omc-config.json"),
     JSON.stringify({
       notifications: { enabled: true, telegram: { enabled: true, botToken: "123456:TOKEN", chatId: "chat-1" } },
-      escalation: { routes: { high: ["telegram"] } },
+      escalation: { routes: { high } },
     }),
   );
   process.env.OMC_TELEGRAM = "1";
@@ -972,7 +972,7 @@ describe("escalate: stale re-escalation", () => {
     expect(logged.join("\n")).toContain("esc-dry");
   });
 
-  // Fails today: the queued result counts as accepted, so the delivery line says "Sent to ." with no platform name.
+  // A guard: the queued telegram message is accepted by the queue itself, so it is named as queued.
   it("says a chat message the queue took is queued for retry, not sent", async () => {
     writeChatConfig();
     dispatchOnce.result = {
@@ -1003,6 +1003,141 @@ describe("escalate: stale re-escalation", () => {
 
     expect(logged).toContain("Not sent: telegram (HTTP 401).");
     expect(logged.join("\n")).not.toContain("Queued for retry");
+  });
+
+  // A failed platform is named as not sent even when another platform's message is queued.
+  it("names a failed platform as not sent when another platform is queued", async () => {
+    writeChatConfig(["telegram", "discord"]);
+    dispatchOnce.result = {
+      event: "escalation",
+      results: [
+        { platform: "telegram", success: false, error: "connect ECONNREFUSED", queued: true },
+        { platform: "discord", success: false, error: "HTTP 401" },
+      ],
+      anySuccess: true,
+    };
+    const { cli } = await load();
+
+    expect(await run(cli, ["-s", "high", "x"])).toBe(0);
+
+    expect(logged).toContain("Queued for retry on telegram. Not sent: discord (HTTP 401).");
+  });
+
+  // A queued chat message with a refused key is not repeated by the queue, so its platform is named as not sent.
+  it("does not count a queued chat message with a refused key as queued for retry", async () => {
+    writeChatConfig();
+    dispatchOnce.result = {
+      event: "escalation",
+      results: [
+        {
+          platform: "telegram",
+          success: false,
+          error: "HTTP 401: Unauthorized",
+          queued: true,
+          retry: { delivered: "no", refusedKey: true },
+        },
+      ],
+      anySuccess: true,
+    };
+    const { esc, cli } = await load();
+
+    expect(await run(cli, ["-s", "high", "x"])).toBe(0);
+
+    expect(readStore(esc.escalationStorePath())).toHaveLength(1);
+    expect(logged).toContain("Not sent: telegram (HTTP 401: Unauthorized).");
+    expect(logged.join("\n")).not.toContain("Queued for retry");
+  });
+
+  // A guard: a platform that sent directly is named, and the queued one is not added to the Sent line.
+  it("keeps the Sent line when a platform sent the message directly", async () => {
+    writeChatConfig(["telegram", "discord"]);
+    dispatchOnce.result = {
+      event: "escalation",
+      results: [
+        { platform: "telegram", success: false, error: "connect ECONNREFUSED", queued: true },
+        { platform: "discord", success: true },
+      ],
+      anySuccess: true,
+    };
+    const { cli } = await load();
+
+    expect(await run(cli, ["-s", "high", "x"])).toBe(0);
+
+    expect(logged).toContain("Sent to discord.");
+    expect(logged.join("\n")).not.toContain("Not sent");
+  });
+
+  // A raise the chat queue took as its only result keeps its new level; the stale line says it is queued, not Raised.
+  it("stale does not report a raise as Raised when the queue took it as the only result", async () => {
+    writeChatConfig();
+    dispatchOnce.result = {
+      event: "escalation",
+      results: [{ platform: "telegram", success: false, error: "connect ECONNREFUSED", queued: true }],
+      anySuccess: true,
+    };
+    const { esc, cli } = await load();
+    const file = esc.escalationStorePath();
+    writeStore(file, [
+      {
+        id: "esc-queued",
+        severity: "MEDIUM",
+        original_severity: "MEDIUM",
+        source: "test",
+        message: "queued",
+        created_at: new Date(Date.now() - 5 * HOUR_MS).toISOString(),
+        last_escalated_at: new Date(Date.now() - 5 * HOUR_MS).toISOString(),
+        acked_at: null,
+        reescalation_count: 0,
+        closed_at: null,
+      },
+    ]);
+
+    expect(await run(cli, ["stale"])).toBe(0);
+
+    expect(readStore(file)[0]).toMatchObject({ severity: "HIGH", reescalation_count: 1 });
+    expect(logged.join("\n")).toContain("esc-queued: MEDIUM -> HIGH (re-escalation 1). Queued for retry on telegram.");
+    expect(logged.join("\n")).not.toContain("Raised");
+  });
+
+  // A raise whose chat message waits for a new key keeps its new level, so the next run does not send another copy; the line
+  // names the platform as not sent.
+  it("stale keeps a raise at its new level when its chat message waits for a new key, and names it as not sent", async () => {
+    writeChatConfig();
+    dispatchOnce.result = {
+      event: "escalation",
+      results: [
+        {
+          platform: "telegram",
+          success: false,
+          error: "HTTP 401: Unauthorized",
+          queued: true,
+          retry: { delivered: "no", refusedKey: true },
+        },
+      ],
+      anySuccess: true,
+    };
+    const { esc, cli } = await load();
+    const file = esc.escalationStorePath();
+    writeStore(file, [
+      {
+        id: "esc-refused",
+        severity: "MEDIUM",
+        original_severity: "MEDIUM",
+        source: "test",
+        message: "refused",
+        created_at: new Date(Date.now() - 5 * HOUR_MS).toISOString(),
+        last_escalated_at: new Date(Date.now() - 5 * HOUR_MS).toISOString(),
+        acked_at: null,
+        reescalation_count: 0,
+        closed_at: null,
+      },
+    ]);
+
+    expect(await run(cli, ["stale"])).toBe(0);
+
+    expect(readStore(file)[0]).toMatchObject({ severity: "HIGH", reescalation_count: 1 });
+    expect(logged.join("\n")).toContain("Not sent: telegram (HTTP 401");
+    expect(logged.join("\n")).not.toContain("Raised");
   });
 });
 

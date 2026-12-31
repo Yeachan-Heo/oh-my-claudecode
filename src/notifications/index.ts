@@ -251,6 +251,21 @@ function cutReply(text: string, length: number): string {
 }
 
 /**
+ * The chat platforms the chat queue sends to. Kept here, not imported from chat-outbox.ts, which loads only when the queue is on.
+ * It must list the same platforms as PLATFORMS in chat-outbox.ts.
+ */
+const CHAT_QUEUE_PLATFORMS: ReadonlySet<string> = new Set(["telegram", "discord", "discord-bot", "slack", "slack-bot"]);
+
+/**
+ * Whether a result was accepted for delivery and its message is repeated by the chat queue without a new call: a chat
+ * message the queue took, whose key was not refused. A webhook or relay message is queued too, but its queue waits for the
+ * next notification or `omc relay flush`; a refused key waits for a new key. Neither counts.
+ */
+export function willRetryByItself(result: NotificationResult): boolean {
+  return result.queued === true && CHAT_QUEUE_PLATFORMS.has(result.platform) && result.retry?.refusedKey !== true;
+}
+
+/**
  * High-level notification function.
  *
  * Reads config, checks if the event is enabled, formats the message,
@@ -490,6 +505,8 @@ export async function notify(
       ? chatQueue.queueChatNow(config, event, payload, platformMessages, activePlatforms)
       : [];
     for (const queued of queuedNow) activePlatforms.delete(queued.platform);
+    // The worker starts before the direct sends: a slow webhook must not end the session before the queue's process starts.
+    if (chatQueue !== undefined && queuedNow.length > 0) chatQueue.ensureChatWorker();
     const dispatched = await dispatchNotifications(
       config, event, payload, platformMessages, activePlatforms,
     );
@@ -499,7 +516,7 @@ export async function notify(
       anySuccess: dispatched.anySuccess || queuedNow.length > 0,
     };
     if (chatQueue !== undefined) {
-      // A failed chat send that may be repeated is queued. The worker is started once here, also when nothing failed, so
+      // A failed chat send that may be repeated is queued. The worker is started again here, also when nothing failed, so
       // entries left by an earlier run go out. A queued message counts as accepted, so no other path sends it again.
       chatQueue.queueFailedChats(config, event, payload, platformMessages, result.results);
       if (result.results.some((r) => r.queued)) result.anySuccess = true;

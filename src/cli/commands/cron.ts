@@ -324,7 +324,7 @@ function executeScript(cwd: string, job: CronJob, script: { relPath: string; int
 
 /**
  * Send through notify with exactly the job's platforms switched on; no other platform, adapter included, gets the output.
- * Returns the job's platforms that neither confirmed delivery nor queued it for a later try; an empty list means every one of them did.
+ * Returns the job's platforms that neither confirmed delivery nor left it to the chat queue to repeat; an empty list means every one of them did.
  */
 async function deliverNotify(job: CronJob, cwd: string, text: string): Promise<CronPlatform[]> {
   const saved = new Map<string, string | undefined>();
@@ -335,7 +335,7 @@ async function deliverNotify(job: CronJob, cwd: string, text: string): Promise<C
   }
   try {
     // Loaded here, not at import: `omc` starts without the notification stack unless cron is switched on.
-    const { notify } = await import('../../notifications/index.js');
+    const { notify, willRetryByItself } = await import('../../notifications/index.js');
     // A cron output takes no reply, so it must not register the current tmux or Herdr pane for one.
     const result = await notify('cron-output', {
       sessionId: `cron:${job.name}`,
@@ -345,10 +345,10 @@ async function deliverNotify(job: CronJob, cwd: string, text: string): Promise<C
       tmuxSession: '',
       platforms: job.platforms.flatMap((platform) => PLATFORM_TARGETS[platform]),
     });
-    // A platform is delivered when every variant it dispatched confirmed or queued the message; a variant that was not dispatched is not counted.
+    // A platform is delivered when every variant it dispatched confirmed the message or the chat queue repeats it by itself; a variant that was not dispatched is not counted.
     return job.platforms.filter((platform) => {
       const sent = result?.results.filter((r) => PLATFORM_TARGETS[platform].includes(r.platform)) ?? [];
-      return sent.length === 0 || sent.some((r) => !r.success && !r.queued);
+      return sent.length === 0 || sent.some((r) => !r.success && !willRetryByItself(r));
     });
   } finally {
     for (const [switchName, value] of saved) {
@@ -529,7 +529,7 @@ export async function runCronJob(options: { cwd: string; name: string }): Promis
 
 /**
  * Sends a job's text: to the local file, or to the notification platforms of the job. Notify is delivered only when every platform
- * of the job confirmed it or queued it for a later try. The run is not retried, so the platforms that did confirm are not sent again.
+ * of the job confirmed it or the chat queue repeats it by itself. The run is not retried, so the platforms that did confirm are not sent again.
  */
 async function deliverOutcome(job: CronJob, cwd: string, text: string): Promise<CronResult> {
   if (job.deliver === 'local') {

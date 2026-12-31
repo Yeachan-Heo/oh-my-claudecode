@@ -4,10 +4,19 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import type { IntakeExecResult, IntakeRunner } from '../intake.js';
 
+/** A platform result of the fake dispatcher, with the fields a failed or queued send adds. */
+type FakeResult = {
+  platform: string;
+  success: boolean;
+  error?: string;
+  queued?: boolean;
+  retry?: { delivered: 'no' | 'unknown'; refusedKey?: true };
+};
+
 // Dispatcher-level fake: the test never sends anything to a real channel.
 const dispatchNotifications = vi.fn(async (_config: unknown, event: string) => ({
   event,
-  results: [{ platform: 'telegram', success: true }],
+  results: [{ platform: 'telegram', success: true }] as FakeResult[],
   anySuccess: true,
 }));
 
@@ -399,8 +408,7 @@ describe('omc cron run', () => {
     expect(await runCli(['run', 'disk', '--cwd', cwd])).toBe(0);
   });
 
-  // Fails today: a queued result has no success, so the platform is named as not delivered and the run exits 1.
-  it('a platform whose message the chat queue took is delivered: the run exits 0 and names no platform', async () => {
+  it('a platform whose message the chat queue repeats by itself is delivered: the run exits 0 and names no platform', async () => {
     registerJob('disk', "printf 'disk 91%%\\n'\n", { platforms: ['telegram'] });
     dispatchNotifications.mockResolvedValueOnce({
       event: 'cron-output',
@@ -416,7 +424,6 @@ describe('omc cron run', () => {
     }
   });
 
-  // Fails today: the queued telegram is named with the failed webhook as not delivered.
   it('a queued platform is not named as undelivered when another platform of the job fails', async () => {
     registerJob('disk', "printf 'disk 91%%\\n'\n", { platforms: ['telegram', 'webhook'] });
     dispatchNotifications.mockResolvedValueOnce({
@@ -432,6 +439,39 @@ describe('omc cron run', () => {
       expect(await runCli(['run', 'disk', '--cwd', cwd])).toBe(1);
       expect(errors.mock.calls.join('\n')).toContain('not delivered to webhook');
       expect(errors.mock.calls.join('\n')).not.toContain('telegram');
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('a chat message whose key the platform refused is not delivered: the run exits 1, names the platform and saves the output', async () => {
+    registerJob('disk', "printf 'disk 91%%\\n'\n", { platforms: ['telegram'] });
+    dispatchNotifications.mockResolvedValueOnce({
+      event: 'cron-output',
+      results: [{ platform: 'telegram', success: false, error: 'HTTP 401: Unauthorized', queued: true, retry: { delivered: 'no', refusedKey: true } }],
+      anySuccess: true,
+    });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(await runCli(['run', 'disk', '--cwd', cwd])).toBe(1);
+      expect(errors.mock.calls.join('\n')).toContain('not delivered to telegram');
+      expect(readFileSync(join(cwd, '.omc', 'cron', 'disk.last.txt'), 'utf8')).toContain('disk 91%');
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('a webhook message the outbox took is not delivered by the outbox alone: the run exits 1 and names the webhook', async () => {
+    registerJob('disk', "printf 'disk 91%%\\n'\n", { platforms: ['webhook'] });
+    dispatchNotifications.mockResolvedValueOnce({
+      event: 'cron-output',
+      results: [{ platform: 'webhook', success: false, error: 'HTTP 503', queued: true }],
+      anySuccess: true,
+    });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(await runCli(['run', 'disk', '--cwd', cwd])).toBe(1);
+      expect(errors.mock.calls.join('\n')).toContain('not delivered to webhook');
     } finally {
       errors.mockRestore();
     }

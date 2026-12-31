@@ -105,8 +105,9 @@ describe('PreToolUse AskUserQuestion notice', () => {
     const run = runAskUserQuestion({ NOTIFY_DELAY_MS: '5000' });
     const elapsed = Date.now() - started;
     expect(run.status).toBe(0);
-    // Before the change the hook awaited the module in-process, so it lasted as long as the 5 s call it made.
-    expect(elapsed).toBeLessThan(2000);
+    // Before the change the hook awaited the module in-process, so it lasted as long as the 5 s call it made. A cold node
+    // start can take over 2 s, so the bound is 4 s: still well under the 5 s the stand-in waits.
+    expect(elapsed).toBeLessThan(4000);
     await waitForCalls(1, 15_000);
     expect(notifyCalls()).toEqual([
       { event: 'ask-user-question', payload: { sessionId: SESSION, projectPath: expect.any(String), question: QUESTION } },

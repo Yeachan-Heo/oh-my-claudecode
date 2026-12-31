@@ -503,14 +503,22 @@ There is no timer and no backoff. A drain (a detached process) sends every queue
 
 **What the commands report**
 
-With `OMC_NOTIFY_OUTBOX=1`, `omc notify send` queues a failed send by the rules above: a chat send goes to the chat queue, and a webhook or relay send is queued by its own adapter. A queued platform is not an error:
+With `OMC_NOTIFY_OUTBOX=1`, `omc notify send` queues a failed send by the rules above: a chat send goes to the chat queue, and a webhook or relay send is queued by its own adapter.
 
-- Text output prints `<platform>: queued for retry` on stdout, and the command exits 0 when every platform either sent or was queued. A platform that failed and was not queued makes it exit 1. `--quiet` prints no text line.
-- `--json` gives that platform `"success": false` with `"queued": true`, and the exit code follows the same rule.
+A message counts as accepted only when the queue sends it again by itself, with no new command. That is a chat message (Telegram, Discord or Slack, link or bot) that the queue took and whose key was not refused. Three cases are not accepted, and the command reports them as failed:
 
-`omc cron` counts a queued platform as delivered: the job exits 0 and does not report it as not delivered. A platform that neither sent nor queued makes the job exit 1 with `not delivered to <platforms>`.
+- A webhook or relay entry. The queue has no timer for these: the entry is sent only at the next notice or `omc relay flush`.
+- A chat entry with a refused key. It waits for a new key in the configuration.
+- Any other failed send, which was not queued.
 
-`omc escalate` says `Queued for retry on <platforms>.` when the queue took the message and no platform sent it directly. If one platform sent it directly, the line says `Sent to <platforms>.` and names only the platforms that sent.
+A queued entry that is not accepted stays in the queue, so a later try can still send it. The command reports it as failed all the same.
+
+- `omc notify send` prints `<platform>: queued for retry` on stdout for an accepted chat message, and exits 0 only when every platform sent or was accepted. Any other platform makes it exit 1. `--quiet` prints no text line.
+- `--json` gives an accepted chat message `"success": false` with `"queued": true`. The exit code follows the same rule.
+
+`omc cron` counts a job's notify delivery as done only when every platform sent it or the queue accepted it. Otherwise the job saves its output, exits 1 and prints `cron <job>: not delivered to <platforms>; output saved to <file>`. A run is not retried, so platforms that did confirm are not sent again.
+
+`omc escalate` says `Queued for retry on <platforms>.` for an accepted chat message. If a platform sent it directly, the line says `Sent to <platforms>.` and names only the platforms that sent. Any other failure is named as `Not sent: <platform> (<error>).`, also when another platform is queued.
 
 **Off the record and stored data**
 

@@ -128,20 +128,22 @@ export async function runNotifySend(options: NotifySendOptions, deps: NotifySend
       error: 'no result: the handoff gate held the send or the platform did not run',
     }));
   const results = [...dispatch.results, ...unanswered];
+  // Loaded here, not at import, so the notification index stays out of the CLI's startup.
+  const { willRetryByItself } = await import('../../notifications/index.js');
 
   const stdout: string[] = [];
   const stderr: string[] = [];
   for (const result of results) {
     if (result.success) {
       stdout.push(`${result.platform}: sent`);
-    } else if (result.queued) {
+    } else if (willRetryByItself(result)) {
       stdout.push(`${result.platform}: queued for retry`);
     } else {
-      stderr.push(`${result.platform}: ${redactTokens(result.error ?? 'unknown error')}`);
+      stderr.push(`${result.platform}: ${redactTokens(result.error ?? 'unknown error')}${waitNote(result)}`);
     }
   }
-  // A message the queue took is accepted for a later try: it does not fail the command.
-  const sent = results.length > 0 && results.every((result) => result.success || result.queued === true);
+  // Only a message that went out, or that the chat queue repeats by itself, is accepted: any other failure fails the command.
+  const sent = results.length > 0 && results.every((result) => result.success || willRetryByItself(result));
   if (options.json) {
     const jsonResults = results.map((result) => ({
       platform: result.platform,
@@ -153,6 +155,17 @@ export async function runNotifySend(options: NotifySendOptions, deps: NotifySend
     return { code: sent ? 0 : 1, stdout: [JSON.stringify({ results: jsonResults })], stderr };
   }
   return { code: sent ? 0 : 1, stdout: options.quiet ? [] : stdout, stderr };
+}
+
+/**
+ * What a failed message kept in the queue waits for: a refused key waits for a new key; a webhook or relay message waits for
+ * the next notification or for `omc relay flush`. Empty when the queue did not keep the message.
+ */
+function waitNote(result: NotificationResult): string {
+  if (!result.queued) return '';
+  return result.retry?.refusedKey === true
+    ? '; the message waits for a new key'
+    : '; the message goes out at the next notification or with omc relay flush';
 }
 
 /** The --file path to read: checked against the project only when OMC_NOTIFY_SEND_FILE_IN_PROJECT=1, else read as given. */
