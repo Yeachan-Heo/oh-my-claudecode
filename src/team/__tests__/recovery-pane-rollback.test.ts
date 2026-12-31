@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync as createTempDir, readFileSync, readdirSync, writeFileSync, mkdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getProcessStartIdentity, isProcessAlive } from '../../platform/process-utils.js';
 import { hostBootNow } from '../host-boot.js';
 import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+import type { PaneTreeTermination } from '../tmux-session.js';
 import { removeWithPushGuards } from './push-guard-cleanup.js';
 
 const paneMocks = vi.hoisted(() => {
@@ -36,14 +38,14 @@ const paneMocks = vi.hoisted(() => {
     state.serverIdentity = identity;
   },
   capturePaneProcessTree: vi.fn(async (_identity: unknown, _paneId: string): Promise<unknown> => null),
-  terminatePaneProcessTree: vi.fn(async (_tree: unknown): Promise<void> => undefined),
+  terminatePaneProcessTree: vi.fn(async (_tree: unknown): Promise<PaneTreeTermination> => ({ outcome: 'exited', survivors: [] })),
   splitTeamWorkerPaneWithEvidence: vi.fn(async () => ({ commandSucceeded: true, provider: 'tmux' as const,
     splitTarget: '%0', direction: 'right' as const, rawOutput: '%2\n', stderr: '', paneId: '%2' as string | null,
     ...(state.serverIdentity ? { tmuxServerIdentity: state.serverIdentity } : {}) })),
   spawnWorkerInPane: vi.fn(async (_sessionName: string, _paneId: string, _config: unknown) => { throw new Error('spawn failed --api-key SUPERSECRET after pane creation'); }),
   spawnOwnedWorkerInPane: vi.fn(),
   killTeamPane: vi.fn(async (_paneId: string) => { throw new Error('pane still alive'); }),
-  killOwnedWorkerPane: vi.fn(),
+  killOwnedWorkerPane: vi.fn(async (_ownership: { paneId: string }): Promise<PaneTreeTermination | null> => null),
   applyMainVerticalLayout: vi.fn(async () => undefined),
   workerPaneBelongsToProviderTarget: vi.fn(async () => true),
   adoptWorkerPaneOwnership: vi.fn(async (input: { provider: 'tmux' | 'cmux'; providerTarget: string; paneId: string }) => ({
@@ -93,6 +95,7 @@ paneMocks.spawnOwnedWorkerInPane.mockImplementation(async (sessionName: string, 
 });
 paneMocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
   await paneMocks.killTeamPane(ownership.paneId);
+  return null;
 });
 
 import { canonicalRecoveryPayloadHash, readRecoveryOutcome, reserveRecoveryRequest as persistRecoveryRequest } from '../recovery-request-store.js';
@@ -544,10 +547,12 @@ describe('recovery pane rollback evidence', () => {
     paneMocks.terminatePaneProcessTree.mockImplementation(async (captured: unknown) => {
       events.push(`terminate:${providerState()}${captured === detached ? '' : ':other'}`);
       if (paneDiesWithProvider) paneMocks.setPaneLiveness('%2', 'dead');
+      return { outcome: 'exited', survivors: [] };
     });
     paneMocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
       events.push('kill-pane');
       paneMocks.setPaneLiveness(ownership.paneId, 'dead');
+      return null;
     });
     try {
       await expect(executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID }))
@@ -568,6 +573,93 @@ describe('recovery pane rollback evidence', () => {
       paneMocks.verifyTeamTargetOwnership.mockImplementation(verifyDefault);
       paneMocks.capturePaneProcessTree.mockReset();
       paneMocks.terminatePaneProcessTree.mockReset();
+    }
+  });
+
+  // The confirming loop of the rollback runs its kill of the pane twice while the pane stays alive; a descendant that survives the tree kill is
+  // named once, by the warning the loop writes when it gives up.
+  it('names the descendants that survive the confirming kills of a rolled back recovery pane', async () => {
+    cwd = mkdtempSync(join(tmpdir(), 'recovery-rollback-survivor-'));
+    const teamName = 'rollback-survivor-team';
+    const requestId = 'rollback-survivor-request';
+    const recoveryId = 'rollback-survivor-recovery';
+    const configPath = absPath(cwd, TeamPaths.config(teamName));
+    await reservePersistedTeamInstance(teamName, cwd);
+    mkdirSync(join(configPath, '..'), { recursive: true });
+    writeFileSync(configPath, JSON.stringify({
+      name: teamName,
+      worker_count: 1,
+      workers: [{ name: 'worker-1', index: 1, ...launchMetadata, replacement_generation: 1 }],
+      agent_type: 'claude',
+      created_at: new Date().toISOString(),
+      tmux_session: `${teamName}:0`,
+      lifecycle_state: 'active',
+      state_revision: 1,
+      leader_pane_id: '%leader',
+    }));
+    await activatePersistedTeamInstance(teamName, cwd);
+    await attachPersistedPriorLaunch(teamName, configPath);
+    reserveRecoveryRequest(cwd, requestId, { operation: 'recover-worker',
+      workspaceHash: createHash('sha256').update(cwd).digest('hex'), teamName, workerName: 'worker-1', instanceId: TEAM_INSTANCE_ID }, recoveryId);
+    paneMocks.setPaneLiveness('%1', 'dead');
+    paneMocks.setPaneLiveness('%2', 'alive');
+    const stopPath = join(cwd, `${teamName}-new-provider-stop`);
+    const providerScript = [
+      "const fs=require('node:fs')",
+      `const stopPath=${JSON.stringify(stopPath)}`,
+      'const deadline=Date.now()+20000',
+      'const timer=setInterval(()=>{if(fs.existsSync(stopPath)||Date.now()>deadline){clearInterval(timer);process.exit(0)}},10)',
+    ].join(';');
+    let bootstrap: Promise<unknown> = Promise.resolve();
+    paneMocks.spawnOwnedWorkerInPane.mockImplementationOnce(async (_sessionName, ownership) => {
+      const attempt = await prepareWorkerLaunchAttempt({ cwd, teamName, workerName: 'worker-1', paneId: ownership.paneId,
+        instanceId: TEAM_INSTANCE_ID, provider: 'claude', runtimeCliPath: '/runtime-cli.cjs', context: { kind: 'recovery',
+          recovery_id: recoveryId, replacement_generation: 2, pane_attempt_id: 'test-pane-attempt' } });
+      bootstrap = runWorkerLaunchBootstrap(buildWorkerLaunchBootstrapSpec(attempt, [process.execPath, '-e', providerScript], cwd));
+      await expect(awaitWorkerLaunchAcknowledgement(attempt, { timeoutMs: 1_000, pollIntervalMs: 5 })).resolves.toEqual({ ok: true });
+      await expect(awaitWorkerLaunchProviderStarted(attempt, { timeoutMs: 2_000, pollIntervalMs: 5 })).resolves.toBe(true);
+      let reads = 0;
+      return Object.defineProperty({ ownership }, 'attempt', {
+        enumerable: true,
+        get: () => {
+          if (reads++ === 0) throw new Error('activation record failed');
+          return attempt;
+        },
+      });
+    });
+    const defaultKill = paneMocks.killOwnedWorkerPane.getMockImplementation()!;
+    const survivor = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: 'ignore' });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let killsOfNewPane = 0;
+    paneMocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
+      if (ownership.paneId !== '%2') return null;
+      killsOfNewPane += 1;
+      // the kill of the retirement: the pane is gone with its provider
+      if (killsOfNewPane === 1) {
+        paneMocks.setPaneLiveness('%2', 'dead');
+        return null;
+      }
+      // the confirming loop: the pane stays alive, and the tree kill leaves the descendant running
+      paneMocks.setPaneLiveness('%2', 'alive');
+      return { outcome: 'unverifiable', survivors: [survivor.pid!] };
+    });
+    try {
+      await expect(executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID }))
+        .resolves.toMatchObject({ outcome: 'failed', error: 'spawn_failed', recoveryId });
+
+      expect(killsOfNewPane).toBeGreaterThanOrEqual(3);
+      const lines = warn.mock.calls.map(([line]) => String(line)).filter(line => line.includes('may still be running'));
+      expect(lines).toEqual([expect.stringContaining(`worker-1: these processes started in its pane may still be running: ${survivor.pid}.`)]);
+      const evidenceRoot = absPath(cwd, `.omc/state/team/${teamName}/recovery/rollback-failures/${recoveryId}`);
+      const evidenceFiles = readdirSync(evidenceRoot);
+      expect(evidenceFiles.length).toBeGreaterThan(0);
+      expect(JSON.parse(readFileSync(join(evidenceRoot, evidenceFiles.at(-1)!), 'utf8'))).toMatchObject({ pane_id: '%2', liveness: 'alive' });
+    } finally {
+      warn.mockRestore();
+      survivor.kill('SIGKILL');
+      writeFileSync(stopPath, 'stop');
+      await bootstrap.catch(() => undefined);
+      paneMocks.killOwnedWorkerPane.mockImplementation(defaultKill);
     }
   });
 
@@ -732,6 +824,7 @@ describe('recovery pane rollback evidence', () => {
         paneMocks.setPaneLiveness('%1', 'dead');
       }
       // Successful owned kill of the legacy pane — do not throw
+      return null;
     });
 
     await expect(executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID }))
@@ -848,7 +941,7 @@ describe('recovery pane rollback evidence', () => {
     reserveRecoveryRequest(cwd, requestId, { operation: 'recover-worker',
       workspaceHash: createHash('sha256').update(cwd).digest('hex'), teamName, workerName: 'worker-1', instanceId: TEAM_INSTANCE_ID }, recoveryId);
     paneMocks.setPaneLiveness('%1', 'alive');
-    paneMocks.killOwnedWorkerPane.mockResolvedValue(undefined);
+    paneMocks.killOwnedWorkerPane.mockResolvedValue(null);
 
     await expect(executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID }))
       .resolves.toMatchObject({ outcome: 'failed', error: 'worker_cleanup_incomplete', recoveryId });
@@ -1298,9 +1391,11 @@ describe('recovery pane rollback evidence', () => {
   function killPanesCleanly(): () => void {
     paneMocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
       paneMocks.setPaneLiveness(ownership.paneId, 'dead');
+      return null;
     });
     return () => paneMocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
       await paneMocks.killTeamPane(ownership.paneId);
+      return null;
     });
   }
 

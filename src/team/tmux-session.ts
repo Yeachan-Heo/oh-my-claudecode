@@ -17,6 +17,7 @@ import { CLI_HOME_VARIABLE_BY_PROVIDER } from "../shared/types.js";
 import { loadConfig } from "../config/loader.js";
 import { sanitizeName, validateTeamName } from "./team-name.js";
 import { readWindowsProcessRecords } from "../platform/windows-process-table.js";
+import { hasProcessEnded } from "../platform/process-utils.js";
 import {
   captureHerdrWorkerPane,
   ensureHerdrServer,
@@ -4134,12 +4135,17 @@ export async function spawnOwnedWorkerInPane(
       attempt,
       "launch_failed",
       async () => {
+        const results: PaneTreeTermination[] = [];
         try {
-          for (const tree of fencedTrees) await terminatePaneProcessTree(tree);
-          await killOwnedWorkerPane(ownership);
+          for (const tree of fencedTrees)
+            results.push(await terminatePaneProcessTree(tree));
+          const killed = await killOwnedWorkerPane(ownership);
+          if (killed) results.push(killed);
           return (await getOwnedWorkerLiveness(ownership)) === "dead";
         } catch {
           return false;
+        } finally {
+          warnPaneTreeSurvivors(config.workerName, results);
         }
       },
       async (persisted) => {
@@ -4462,9 +4468,24 @@ async function paneShowsShell(
 export interface PaneProcessTreeDependencies {
   readProcessRecords?: () => Promise<Map<number, { ppid: number }>>;
   processIdentity?: (pid: number) => string | null;
-  killProcess?: (pid: number, signal: NodeJS.Signals | 0) => void;
+  hasEnded?: (pid: number) => boolean;
+  killProcess?: (pid: number, signal: NodeJS.Signals) => void;
   sleep?: (ms: number) => Promise<void>;
 }
+
+/**
+ * What terminating a pane's process tree proved. `exited`: every descendant was shown to have ended.
+ * `unverifiable`: at least one descendant was not shown to have ended, or there was no tree to read.
+ */
+export interface PaneTreeTermination {
+  outcome: "exited" | "unverifiable";
+  /** The descendants not shown to have ended, in the breadth-first order of the capture. */
+  survivors: number[];
+}
+
+const PANE_TREE_CHECK_MS = 50;
+const PANE_TREE_TERM_CHECKS = 40;
+const PANE_TREE_KILL_CHECKS = 20;
 
 /** The descendants of a pane's root process with the start identity each had when the process table was read. */
 export interface PaneProcessTree {
@@ -4593,76 +4614,108 @@ export async function capturePaneProcessTree(
 /**
  * Second half: terminates the descendants captured by `capturePaneProcessTree`.
  * A PID is signalled only when its process start identity was readable when the
- * tree was captured and is the same now, so a PID that was reused in between,
- * or that exited, is never hit, and a PID whose identity cannot be read is
- * skipped. The descendants that pass get SIGTERM, deepest first; the ones still
- * alive with an unchanged identity after 2 seconds get SIGKILL. The pane's root
- * process and this process are never signalled. A PID reused in the remaining
- * windows is still possible: each identity check and the signal that follows
- * are not atomic (no pidfd). Errors are swallowed so that the pane kill still
- * runs.
+ * tree was captured and is the same now, so a PID that was reused in between is
+ * never hit, and a PID whose identity cannot be read is not signalled. The
+ * descendants that pass get SIGTERM, deepest first. Then the PIDs that have not
+ * ended are checked every 50 ms, up to 40 times; the ones still alive with an
+ * unchanged identity get SIGKILL, and are checked every 50 ms, up to 20 times.
+ * The pane's root process and this process are never signalled. A PID reused in
+ * the remaining windows is still possible: each identity check and the signal
+ * that follows are not atomic (no pidfd). Errors are swallowed so that the pane
+ * kill still runs.
+ *
+ * A PID has ended when `hasEnded` says so, or when its identity now differs from
+ * the captured one. A PID whose identity cannot be read has not been shown to
+ * end, so it is a survivor. Without a tree the outcome is unverifiable with no
+ * survivors.
  */
 export async function terminatePaneProcessTree(
   tree: PaneProcessTree | null,
   dependencies: PaneProcessTreeDependencies = {},
-): Promise<void> {
-  if (!tree) return;
+): Promise<PaneTreeTermination> {
+  if (!tree) return { outcome: "unverifiable", survivors: [] };
+  const candidates = tree.pids.filter(
+    (pid) => pid > 1 && pid !== process.pid && pid !== tree.panePid,
+  );
   try {
     const readIdentity =
       dependencies.processIdentity ?? currentStrictProcessStartIdentity;
     const killProcess =
       dependencies.killProcess ?? ((pid, signal) => process.kill(pid, signal));
+    const hasEnded = dependencies.hasEnded ?? hasProcessEnded;
     const sleep =
       dependencies.sleep ??
       ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-    const ownPid = process.pid;
-    const sameIncarnation = (pid: number): boolean => {
+    const stateOf = (pid: number): "ended" | "live" | "unknown" => {
+      if (hasEnded(pid)) return "ended";
       const recorded = tree.startIdentities.get(pid);
-      if (!recorded) return false;
+      if (!recorded) return "unknown";
+      let now: string | null;
       try {
-        return readIdentity(pid) === recorded;
+        now = readIdentity(pid);
       } catch {
-        return false;
+        return "unknown";
+      }
+      if (now === null) return "unknown";
+      return now === recorded ? "live" : "ended";
+    };
+    // Each check comes after a wait; the wait ends early once none of the PIDs is left.
+    const waitForEnd = async (pids: number[], checks: number): Promise<void> => {
+      let remaining = pids;
+      for (let check = 0; check < checks && remaining.length > 0; check++) {
+        await sleep(PANE_TREE_CHECK_MS);
+        remaining = remaining.filter((pid) => stateOf(pid) !== "ended");
       }
     };
-    const signalled: number[] = [];
-    for (const pid of [...tree.pids].reverse()) {
-      if (
-        pid > 1 &&
-        pid !== ownPid &&
-        pid !== tree.panePid &&
-        sameIncarnation(pid)
-      ) {
-        try {
-          killProcess(pid, "SIGTERM");
-          signalled.push(pid);
-        } catch {
-          /* already exited */
-        }
-      }
-    }
-    if (signalled.length === 0) return;
-    await sleep(2000);
-    const isAlive = (pid: number): boolean => {
+    // The identity of a PID is read and its signal sent before the next PID is looked at, so each signal rests on a check made just before it.
+    const signalIfLive = (pid: number, signal: "SIGTERM" | "SIGKILL"): boolean => {
+      if (stateOf(pid) !== "live") return false;
       try {
-        killProcess(pid, 0);
-        return true;
-      } catch (error) {
-        return (error as NodeJS.ErrnoException)?.code === "EPERM";
+        killProcess(pid, signal);
+      } catch {
+        /* already exited, or still alive: the checks below decide */
       }
+      return true;
     };
-    for (const pid of signalled) {
-      if (isAlive(pid) && sameIncarnation(pid)) {
-        try {
-          killProcess(pid, "SIGKILL");
-        } catch {
-          /* already exited */
-        }
-      }
+    const termSent: number[] = [];
+    for (const pid of [...candidates].reverse()) {
+      if (signalIfLive(pid, "SIGTERM")) termSent.push(pid);
     }
+    await waitForEnd(termSent, PANE_TREE_TERM_CHECKS);
+    const killed: number[] = [];
+    for (const pid of termSent) {
+      if (signalIfLive(pid, "SIGKILL")) killed.push(pid);
+    }
+    await waitForEnd(killed, PANE_TREE_KILL_CHECKS);
+    const survivors = candidates.filter((pid) => stateOf(pid) !== "ended");
+    return {
+      outcome: survivors.length === 0 ? "exited" : "unverifiable",
+      survivors,
+    };
   } catch {
-    /* terminating the tree must not block the pane kill */
+    /* terminating the tree must not block the pane kill; nothing is known to have ended */
+    return { outcome: "unverifiable", survivors: candidates };
   }
+}
+
+/**
+ * Writes one line naming the descendants that may still run after the signals were sent, also when the pane was not closed. The survivors
+ * of all results are merged; repeated PIDs and those that have ended since are dropped. Nothing is written when none remain.
+ */
+export function warnPaneTreeSurvivors(
+  workerName: string,
+  results: PaneTreeTermination[],
+): void {
+  const pids = [...new Set(results.flatMap((result) => result.survivors))].filter(
+    (pid) => !hasProcessEnded(pid),
+  );
+  if (pids.length === 0) return;
+  const list = pids.join(",");
+  const check =
+    process.platform === "win32" ? `Get-Process -Id ${list}` : `ps -p ${list}`;
+  console.warn(
+    `[OMC] ${workerName}: these processes started in its pane may still be running: ${list}. Check them with: ${check}`,
+  );
 }
 
 function readProcessRecords(): Promise<Map<number, { ppid: number }>> {
@@ -4684,9 +4737,13 @@ function readProcessRecords(): Promise<Map<number, { ppid: number }>> {
   );
 }
 
+/**
+ * Closes a worker's pane. A tmux pane's descendants are terminated first, and that result is returned. Returns null for herdr and cmux,
+ * which have no pane process tree here.
+ */
 export async function killOwnedWorkerPane(
   ownership: WorkerPaneOwnership,
-): Promise<void> {
+): Promise<PaneTreeTermination | null> {
   if (ownership.paneId === ownership.leaderPaneId) {
     throw new Error("owned_pane_leader_excluded");
   }
@@ -4700,7 +4757,7 @@ export async function killOwnedWorkerPane(
     const serverState = await observeTmuxServerIdentity(
       ownership.tmuxServerIdentity,
     );
-    if (serverState === "dead") return;
+    if (serverState === "dead") return { outcome: "unverifiable", survivors: [] };
     if (serverState !== "matching") {
       throw new Error("owned_pane_tmux_server_identity_unknown");
     }
@@ -4726,11 +4783,11 @@ export async function killOwnedWorkerPane(
     // used by spawnOwnedWorkerInPane's failure handler and v2 startup
     // rollback, so herdrClosePane must run before any tmux-only fallback.
     await herdrClosePane(ownership.paneId);
-    return;
+    return null;
   }
   if (ownership.provider === "cmux") {
     await cmuxCloseSurface(ownership.paneId);
-    return;
+    return null;
   }
   const tree = await capturePaneProcessTree(
     ownership.tmuxServerIdentity!,
@@ -4743,14 +4800,17 @@ export async function killOwnedWorkerPane(
     (await verifyTeamTargetOwnership(membershipTarget)).kind !== "owned"
   )
     throw new Error("owned_pane_membership_unverified");
-  await terminatePaneProcessTree(tree);
+  const termination = await terminatePaneProcessTree(tree);
   const result = await runGuardedNativeTmuxCommand(
     ownership.tmuxServerIdentity!,
     tmuxCommandString(["kill-pane", "-t", ownership.paneId]),
   );
   if (result.outcome !== "executed") {
+    // The tree is already terminated and the pane is still there: its survivors are reported here, since the caller gets no result.
+    warnPaneTreeSurvivors(`pane ${ownership.paneId}`, [termination]);
     throw new Error("owned_pane_tmux_server_guard_failed");
   }
+  return termination;
 }
 
 export interface WaitForPaneReadyOptions {

@@ -284,25 +284,6 @@ async function pipelineId(target: GitlabTarget, input: ViewInput): Promise<numbe
   return pipelines[0].id;
 }
 
-/** A job line; a job with an id names it, the id that job_log takes. */
-function jobLine(job: Job): string {
-  const line = `  ${text(job.stage)}/${text(job.name)} ${text(job.status)}`;
-  return typeof job.id === 'number' ? `${line} (job_id ${job.id})` : line;
-}
-
-/** A trigger job line: its downstream pipeline's id and project, which pipeline_view takes. No job_id: job_log does not take it. */
-function bridgeLine(bridge: Bridge): string {
-  const line = `  ${text(bridge.stage)}/${text(bridge.name)} ${text(bridge.status)}`;
-  const downstream = bridge.downstream_pipeline;
-  if (!downstream) return `${line} (no downstream pipeline)`;
-  const parts = [
-    typeof downstream.id === 'number' ? `downstream pipeline_id ${downstream.id}` : 'downstream pipeline',
-  ];
-  if (typeof downstream.project_id === 'number') parts.push(`project ${downstream.project_id}`);
-  if (downstream.status) parts.push(downstream.status);
-  return `${line} (${parts.join(', ')})`;
-}
-
 /** The status and the text of a pipeline: its jobs and its trigger (bridge) jobs, every job whatever its allow_failure. */
 async function pipelineState(target: GitlabTarget, id: number): Promise<{ status: string; text: string }> {
   const base = `${projectEndpoint(target.project)}/pipelines/${id}`;
