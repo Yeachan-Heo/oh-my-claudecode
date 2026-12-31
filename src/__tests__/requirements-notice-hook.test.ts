@@ -1,10 +1,11 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { noticeShown, recordNotice } from '../../scripts/lib/project-requirements.mjs';
+import { isWorkflowRuntimeSupported } from '../../scripts/lib/workflow-profile-runtime.mjs';
 
 // The requires section of a project (`requires.env: ['A_KEY']`) reaches the session from the keyword detector (ralph, autopilot,
 // /team) and from the post-tool verifier (a Skill call). Each case runs the real script over stdin, in a git project of its own.
@@ -15,6 +16,15 @@ const POST_TOOL_VERIFIER = join(root, 'scripts', 'post-tool-verifier.mjs');
 const SECRET = 'sekret-9d1c';
 const REQUIRES_A_KEY = JSON.stringify({ requires: { env: ['A_KEY'] } });
 const RALPH_PROMPT = '/ralph fix the login bug in src/login.ts';
+const AUTOPILOT_PROMPT = '/autopilot fix the login bug in src/login.ts';
+const NAMED_AUTOPILOT_PROMPT = '/autopilot --workflow release-flow ship the release';
+const AUTOPILOT_CONFIG = JSON.stringify({
+  requires: { env: ['A_KEY'] },
+  autopilot: { workflows: { 'release-flow': { version: 1, stages: ['ralplan', 'execution'] } } },
+});
+// Program names for requires.bin. The file of BIN_PRESENT is created, never run.
+const BIN_ABSENT = `omc-absent-bin-${process.pid}`;
+const BIN_PRESENT = `omc-present-bin-${process.pid}`;
 const bases: string[] = [];
 
 afterAll(() => {
@@ -83,6 +93,34 @@ function skillCall(project: Project, skill: string, sessionId: string): HookOutp
   });
 }
 
+// A named run stores its transcript boundary, so the session's transcript must exist under CLAUDE_CONFIG_DIR/projects (runHook sets it).
+function autopilotPrompt(project: Project, text: string, sessionId: string): HookOutput {
+  const projects = join(project.home, '.claude', 'projects');
+  mkdirSync(projects, { recursive: true });
+  const transcriptPath = join(projects, `${sessionId}.jsonl`);
+  writeFileSync(transcriptPath, '');
+  return runHook(KEYWORD_DETECTOR, project, { hook_event_name: 'UserPromptSubmit', session_id: sessionId, prompt: text, transcript_path: transcriptPath });
+}
+
+// A directory whose only entry is an executable named `name`, as the PATH lookup of requires.bin finds it. On Windows the name
+// carries a PATHEXT extension (the hook's default list has .CMD); the file is never run.
+function directoryWithProgram(name: string): string {
+  const dir = mkdtempSync(join(tmpdir(), 'requirements-notice-bin-'));
+  bases.push(dir);
+  if (process.platform === 'win32') {
+    writeFileSync(join(dir, `${name}.CMD`), '@exit /b 0\r\n');
+  } else {
+    const file = join(dir, name);
+    writeFileSync(file, '#!/bin/sh\nexit 0\n');
+    chmodSync(file, 0o755);
+  }
+  return dir;
+}
+
+function withPathFirst(dir: string): Record<string, string> {
+  return { PATH: `${dir}${delimiter}${process.env.PATH ?? ''}` };
+}
+
 describe('requires notice in the keyword detector', () => {
   it('names the missing variable when /ralph starts a run', () => {
     const output = keywordPrompt(makeProject(REQUIRES_A_KEY), RALPH_PROMPT);
@@ -119,6 +157,17 @@ describe('requires notice in the keyword detector', () => {
     const output = keywordPrompt(makeProject(), RALPH_PROMPT);
     expect(output.systemMessage).toBeUndefined();
   });
+
+  it('names the missing program when requires.bin lists a name that is not on PATH', () => {
+    const output = keywordPrompt(makeProject(JSON.stringify({ requires: { bin: [BIN_ABSENT] } })), RALPH_PROMPT);
+    expect(output.systemMessage).toContain(`program ${BIN_ABSENT}`);
+  });
+
+  it('names nothing when the same name is an executable in a directory first on PATH', () => {
+    const dir = directoryWithProgram(BIN_PRESENT);
+    const output = keywordPrompt(makeProject(JSON.stringify({ requires: { bin: [BIN_PRESENT] } })), RALPH_PROMPT, 'sess-a', withPathFirst(dir));
+    expect(output.systemMessage).toBeUndefined();
+  });
 });
 
 describe('requires notice in the Skill call of the post-tool verifier', () => {
@@ -139,6 +188,24 @@ describe('requires notice in the Skill call of the post-tool verifier', () => {
 
   it('names nothing for a Skill that starts no run of the list', () => {
     expect(skillCall(makeProject(REQUIRES_A_KEY), 'deep-interview', 'sess-d').systemMessage).toBeUndefined();
+  });
+});
+
+describe('requires notice for an autopilot run', () => {
+  it('stays quiet after /autopilot in the same session, and names it in another session', () => {
+    const project = makeProject(AUTOPILOT_CONFIG);
+    expect(autopilotPrompt(project, AUTOPILOT_PROMPT, 'sess-b').systemMessage).toContain('variable A_KEY');
+    expect(skillCall(project, 'autopilot', 'sess-b').systemMessage).toBeUndefined();
+    expect(skillCall(project, 'autopilot', 'sess-c').systemMessage).toContain('variable A_KEY');
+  });
+
+  it.skipIf(!isWorkflowRuntimeSupported())('names the missing variable when a named workflow run starts, and stays quiet on its Skill call in the same session', () => {
+    const project = makeProject(AUTOPILOT_CONFIG);
+    const output = autopilotPrompt(project, NAMED_AUTOPILOT_PROMPT, 'sess-a');
+    expect(output.hookSpecificOutput?.additionalContext).toContain('## PIPELINE STAGE: RALPLAN');
+    expect(output.systemMessage).toContain('variable A_KEY');
+    expect(skillCall(project, 'autopilot', 'sess-a').systemMessage).toBeUndefined();
+    expect(skillCall(project, 'autopilot', 'sess-d').systemMessage).toContain('variable A_KEY');
   });
 });
 
