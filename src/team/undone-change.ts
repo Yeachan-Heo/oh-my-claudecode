@@ -382,7 +382,7 @@ function inheritedLines(repoRoot: string, commit: string, tip: string): Set<stri
 /**
  * Whether merging `tip` into the leader would add a line that this commit added, in the same place. One line is enough:
  * the worker can have kept a part of the commit where a later commit removed all of it. Lines without a letter or digit,
- * such as `}`, count only if the commit added no others, and blank ones only if the worker has them from the commit. The
+ * such as `}`, count only if the commit added no others, and blank ones if the worker has them from the commit. The
  * same text in new code of the worker says nothing.
  * movesLinesOf() finds lines in other places, where one line can match by chance.
  */
@@ -392,14 +392,14 @@ export function keepsLinesOf(repoRoot: string, commit: string, base: string, lea
   const word = (line: string): boolean => /[\p{L}\p{N}]/u.test(line);
   let inherited: Set<string> | undefined;
   // Where the commit also added lines that the leader has nowhere, the worker's new code can match a common one by chance.
+  // A blank line has no text that could match: blame alone tells whether the worker has it from the commit.
   const isInherited = (line: string, others: string[]): boolean => (
     (line === '' || others.every((other) => other === '' || hasLine(repoRoot, leaderSha, other)))
       && (inherited ??= inheritedLines(repoRoot, commit, tip)).has(line)
   );
   return keptLines(repoRoot, `${commit}^`, commit, tip, true).some(([file, line]) => {
     const lines = own.get(file)?.flat() ?? [];
-    if (!word(line) && lines.some(line === '' ? (other) => other !== '' : word)
-      && !(line === '' && isInherited(line, lines))) return false;
+    if (line !== '' && !word(line) && lines.some(word)) return false;
     return [added, notInLeader].every((byFile) => byFile.get(file)?.flat().includes(line))
       && ((line !== '' && !isCommonLine(repoRoot, line, new Set(lines), notInLeader.get(file)!, leaderSha)) || isInherited(line, lines));
   });
@@ -484,35 +484,42 @@ function editsHunksOf(
   return pairs.some(([own, theirs]) => theirs.start < theirs.end || editsLineOf(own, theirs, known) || editsWordless(own, theirs));
 }
 
+/** More paths are not compared one by one: Git takes them as arguments, which have a limited size. */
+const MAX_COMPARED_PATHS = 500;
+
 /**
- * Where the files of `commit` are in `tip` if its history renamed or copied them. Each step is compared alone: a small file
- * that was renamed and then edited has nothing in common with its first version. A squash leaves only the first and last
- * version. A merge commit can rename or copy a file too, so it is compared with each parent. A path that was made again
- * after its file moved away can be renamed again: then both names count. Copies are followed as well, since an edited copy
- * of a dropped file is no rename of it.
+ * Where the files of `commit` are in `tip` if its history renamed them. Each step is compared alone: a small file that was
+ * renamed and then edited has nothing in common with its first version. A squash leaves only the first and last version.
+ * A merge commit can rename a file too, so it is compared with each parent. A path that was made again after its file moved
+ * away can be renamed again: then both names count.
+ * With `copied`, the copies of these files count as well, also of a file that did not change in the same commit. Only
+ * the paths that can matter are compared: Git would compare each new file with the whole repository.
  */
-function renamesSince(repoRoot: string, commit: string, tip: string): Map<string, Set<string>> {
+function renamesSince(repoRoot: string, commit: string, tip: string, copied?: string[]): Map<string, Set<string>> {
   const renames = new Map<string, Set<string>>();
+  let detect = ['-M', '--diff-filter=R'];
+  let paths: string[] = [];
+  if (copied) {
+    const created = git(
+      repoRoot, '-c', 'log.diffMerges=separate', 'log', '-m', '--format=', '--no-renames', '--diff-filter=A', '--name-only', '-z', `${commit}..${tip}`, '--',
+    ).toString('utf-8').split('\0').filter(Boolean);
+    if (created.length === 0) return renames;
+    detect = ['-C', '--find-copies-harder', '--diff-filter=RC'];
+    paths = Array.from(new Set([...copied, ...created]));
+    // Git takes the paths as arguments, which have a limited size. Without them the search is slow but the same.
+    if (paths.length > MAX_COMPARED_PATHS) paths = [];
+  }
   for (const args of [['log', '-m', '--reverse', '--topo-order', '--format=', `${commit}..${tip}`], ['diff-tree', '-r', commit, tip]]) {
     const fields = git(
-      repoRoot, '-c', 'log.diffMerges=separate', args[0]!, '-M', '-C', '--find-copies-harder', '-l0', '--diff-filter=RC',
-      '--name-status', '-z', ...args.slice(1), '--',
+      repoRoot, '--literal-pathspecs', '-c', 'log.diffMerges=separate', args[0]!, ...detect, '-l0', '--name-status', '-z', ...args.slice(1), '--', ...paths,
     ).toString('utf-8').split('\0').filter(Boolean);
     const steps = new Map<string, Set<string>>();
     for (let i = 0; i + 2 < fields.length; i += 3) {
-      const [status, from, to] = [fields[i]!, fields[i + 1]!, fields[i + 2]!];
-      const copied = status.startsWith('C');
-      const moved = Array.from(steps.values()).filter((names) => names.has(from));
-      if (moved.length > 0) {
-        for (const names of moved) {
-          if (!copied) names.delete(from);
-          names.add(to);
-        }
-      } else {
-        const names = steps.get(from) ?? new Set<string>();
-        names.add(to);
-        steps.set(from, names);
-      }
+      const [from, to] = [fields[i + 1]!, fields[i + 2]!];
+      const isCopy = fields[i]!.startsWith('C');
+      const moved = Array.from(steps.values()).filter((names) => (isCopy ? names.has(from) : names.delete(from)));
+      for (const names of moved) names.add(to);
+      if (moved.length === 0) steps.set(from, (steps.get(from) ?? new Set()).add(to));
     }
     for (const [from, names] of steps) if (!renames.has(from)) renames.set(from, names);
   }
@@ -528,7 +535,7 @@ const editsSymlink = (mine: Side, theirs: Side): boolean => (
  * Whether `tip` differs from the leader in the place that this commit had changed, where a later commit up to `formerTip`
  * undid it. The worker can have kept an edited form of the change, which no comparison of lines finds. What differs
  * between the leader and `formerTip` as well is newer leader work and not a change of the commit. A file that the worker
- * renamed is compared under its new name, also when the worker made the old path again.
+ * renamed or copied is compared under its new name, also when the worker made the old path again.
  */
 export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string, leaderSha: string, tip: string): boolean {
   const edited = changedPaths(repoRoot, leaderSha, tip);
@@ -537,7 +544,9 @@ export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string
     return hunksOf(repoRoot, leaderSha, commit, path).filter(({ start, text }) => !newer.has(`${start} ${text}`));
   };
   let renames: Map<string, Set<string>> | undefined;
-  return Array.from(changedPaths(repoRoot, `${commit}^`, commit)).some(([path, { to }]) => {
+  const changes = Array.from(changedPaths(repoRoot, `${commit}^`, commit));
+  const touched = changes.filter(([, { to }]) => to.mode !== NO_FILE).map(([path]) => path);
+  return changes.some(([path, { to }]) => {
     // A file that the worker has is no edited form of its deletion.
     if (to.mode === NO_FILE) return false;
     const own = edited.get(path);
@@ -545,8 +554,8 @@ export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string
       const undone = undoneIn(path);
       if (undone.length > 0 && (editsSymlink(own.to, to) || editsHunksOf(repoRoot, leaderSha, tip, path, undone))) return true;
     }
-    // The worker can have the file under another name, whatever is at the path now.
-    renames ??= renamesSince(repoRoot, commit, tip);
+    // The worker can have the file under another name or as a copy, whatever is at the path now.
+    renames ??= renamesSince(repoRoot, commit, tip, touched);
     const targets = Array.from(renames.get(path) ?? []).filter((name) => (edited.get(name)?.to.mode ?? NO_FILE) !== NO_FILE);
     if (targets.length === 0) return false;
     const undone = undoneIn(path);
@@ -554,6 +563,7 @@ export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string
     const leader = entryAt(repoRoot, leaderSha, path);
     return targets.some((name) => {
       const target = edited.get(name)!.to;
+      if (leader && target.mode === leader.mode && target.sha === leader.sha) return false;
       return editsSymlink(target, to) || editsHunksOf(repoRoot, leaderSha, tip, path, undone, leader
         ? entryHunksOf(repoRoot, leader, target) : hunksOf(repoRoot, leaderSha, tip, name));
     });
@@ -572,9 +582,6 @@ function addsEditedCopy(repoRoot: string, formerTip: string, base: string, tip: 
   const known = wordsOf(/^100/.test(mode) ? git(repoRoot, 'cat-file', 'blob', sha).toString('utf-8') : '');
   return pairs.some(([mine, theirs]) => editsLineOf(mine, theirs, known));
 }
-
-/** So many paths in conflict are not compared line by line: Git takes them as arguments, which have a limited size. */
-const MAX_COMPARED_PATHS = 500;
 
 /**
  * Whether a worker that merged `base`, the leader's later version, has it in place of the dropped commits that end in
