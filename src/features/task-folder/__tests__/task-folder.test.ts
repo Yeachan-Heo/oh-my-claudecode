@@ -78,7 +78,7 @@ let root: string;
 let home: string;
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), 'task-folder-test-')));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'task-folder-test-')));
   home = join(root, 'home');
   mkdirSync(home);
   vi.stubEnv('HOME', home);
@@ -401,6 +401,41 @@ describe('task folder removal: blockers', () => {
     expect(existsSync(copy)).toBe(true);
   });
 
+  it('removes a copy whose submodule is not initialized', () => {
+    const workspace = makeWorkspace();
+    const submodule = join(root, 'submodule');
+    makeRepo(submodule);
+    const frontend = join(workspace, 'frontend');
+    git(frontend, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', submodule, 'libsub');
+    git(frontend, 'commit', '-q', '-m', 'add submodule');
+    const created = createTask(workspace);
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.blockers).toEqual([]);
+    expect(result.removed).toBe(true);
+    expect(existsSync(created.folder)).toBe(false);
+  });
+
+  it('keeps a copy whose submodule was deinitialized but left its modules directory', () => {
+    const workspace = makeWorkspace();
+    const submodule = join(root, 'submodule');
+    makeRepo(submodule);
+    const frontend = join(workspace, 'frontend');
+    git(frontend, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', submodule, 'libsub');
+    git(frontend, 'commit', '-q', '-m', 'add submodule');
+    const created = createTask(workspace);
+    const copy = join(created.folder, 'frontend');
+    git(copy, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '-q');
+    git(copy, 'submodule', 'deinit', '-q', '-f', 'libsub');
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(false);
+    expect(result.blockers).toContain('frontend: contains a submodule; git cannot remove this copy');
+    expect(existsSync(copy)).toBe(true);
+  });
+
   it('keeps the folder when a copy holds an ignored file that exists only there', () => {
     const workspace = makeWorkspace();
     write(join(workspace, 'backend', '.gitignore'), '.env\n');
@@ -445,6 +480,28 @@ describe('task folder removal: blockers', () => {
     expect(result.removed).toBe(false);
     expect(result.blockers).toContain('frontend: operation in progress: MERGE_HEAD');
     expect(existsSync(copy)).toBe(true);
+  });
+
+  it('keeps the folder when a cherry-pick of several commits was finished with git commit', () => {
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    const copy = join(created.folder, 'frontend');
+    git(copy, 'checkout', '-q', '-b', 'side');
+    write(join(copy, 'README.md'), 'side one\n');
+    git(copy, 'commit', '-q', '-am', 'side one');
+    write(join(copy, 'README.md'), 'side two\n');
+    git(copy, 'commit', '-q', '-am', 'side two');
+    git(copy, 'checkout', '-q', 'feat/login');
+    write(join(copy, 'README.md'), 'own\n');
+    git(copy, 'commit', '-q', '-am', 'own');
+    expect(() => git(copy, 'cherry-pick', 'side~1', 'side')).toThrow();
+    write(join(copy, 'README.md'), 'resolved\n');
+    git(copy, 'commit', '-q', '-am', 'resolved');
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(false);
+    expect(result.blockers).toContain('frontend: operation in progress: sequencer');
   });
 
   it('keeps the folder when a copy contains another worktree', () => {
@@ -583,6 +640,21 @@ describe('task folder removal: commits, branches and copies removed by hand', ()
     expect(result.removed).toBe(true);
     expect(existsSync(first.folder)).toBe(false);
     expect(listedWorktrees(join(workspace, 'backend'))).toContain(join(second.folder, 'backend'));
+  });
+
+  it('removes the folder and warns about a commit that only the copy reflog holds', () => {
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    const copy = join(created.folder, 'backend');
+    git(copy, 'checkout', '-q', '--detach');
+    git(copy, 'commit', '-q', '--allow-empty', '-m', 'detached work');
+    const detached = git(copy, 'rev-parse', 'HEAD');
+    git(copy, 'checkout', '-q', 'feat/login');
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(true);
+    expect(result.warnings).toContain(`backend: commit ${detached} is only in this copy's reflog; removing the copy drops it`);
   });
 
   it('keeps a branch that another checkout of the repository has checked out', () => {
@@ -751,5 +823,39 @@ describe('task folder removal: interrupted', () => {
     expect(result.blockers).toContain('task folder: late.md exists only here');
     expect(existsSync(join(created.folder, 'late.md'))).toBe(true);
     expect(existsSync(created.folder)).toBe(true);
+  });
+
+  it('stops before a later copy when work appears in it during an earlier removal', () => {
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    const backend = join(created.folder, 'backend');
+    const frontend = join(created.folder, 'frontend');
+    linkState.hook = (_repoRoot, path) => {
+      if (path === backend) write(join(frontend, 'draft.txt'), 'draft\n');
+      return null;
+    };
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(false);
+    expect(result.copiesRemoved).toBe(1);
+    expect(result.blockers).toContain('frontend: 1 uncommitted or untracked file');
+    expect(existsSync(backend)).toBe(false);
+    expect(existsSync(join(frontend, 'draft.txt'))).toBe(true);
+    expect(readWorkspaceMarkerConfig(created.folder).task?.copies.map((copy) => copy.name)).toEqual(['frontend']);
+  });
+
+  it('keeps a copy that git cannot remove, with the files written into it', () => {
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    const frontend = join(created.folder, 'frontend');
+    linkState.hook = (_repoRoot, path) => {
+      if (path === frontend) write(join(frontend, 'late.txt'), 'late\n');
+      return null;
+    };
+
+    expect(() => removeFrom(workspace, created.folder)).toThrow('frontend: git worktree remove failed:');
+    expect(existsSync(join(frontend, 'late.txt'))).toBe(true);
+    expect(readWorkspaceMarkerConfig(created.folder).task?.copies.map((copy) => copy.name)).toEqual(['frontend']);
   });
 });

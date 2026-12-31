@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { shellQuote, worktreeCommand } from '../worktree.js';
 
 // Git reads these before `-C`, so a value exported by a git hook would point the helpers at another repository.
 const GIT_REDIRECT_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY'];
@@ -46,10 +47,9 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
+/** A new command for each call: commander keeps option values on a command between parses. */
 async function runWorktree(args: string[]): Promise<void> {
-  vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
-  const { buildProgram } = await import('../../index.js');
-  await buildProgram().parseAsync(['worktree', ...args], { from: 'user' });
+  await worktreeCommand().parseAsync(args, { from: 'user' });
 }
 
 /** Runs the command from `dir`, as a user runs it from a workspace or from outside every task folder. */
@@ -155,7 +155,7 @@ describe('omc worktree create', () => {
     expect(lines).toContain('  omc worktree remove shop-login');
   });
 
-  it('prints the quoted path to remove a folder outside the default root', async () => {
+  it('prints the quoted path to enter and remove a folder outside the default root', async () => {
     const workspace = makeWorkspace(['backend']);
     useHome();
     const outside = join(root, "the work's");
@@ -164,7 +164,9 @@ describe('omc worktree create', () => {
     await runFrom(workspace, ['create', 'login', '--repos', 'backend', '--path', outside]);
 
     const folder = join(outside, 'task', 'shop-login');
-    expect(lines).toContain(`  omc worktree remove '${folder.replace(/'/g, "'\\''")}'`);
+    const quoted = process.platform === 'win32' ? `"${folder}"` : `'${folder.replace(/'/g, "'\\''")}'`;
+    expect(lines).toContain(`  cd ${quoted}`);
+    expect(lines).toContain(`  omc worktree remove ${quoted}`);
   });
 
   it('aligns the branch column after the longest repository name', async () => {
@@ -252,5 +254,43 @@ describe('omc worktree remove', () => {
     expect(existsSync(join(folder, 'backend'))).toBe(false);
     expect(() => git(join(root, 'shop', 'backend'), 'show-ref', '--verify', '--quiet', 'refs/heads/feat/login')).toThrow();
     expect(process.exitCode).toBeUndefined();
+  });
+
+  it('keeps a branch that has commits and reports it in the JSON notes', async () => {
+    const folder = await createLogin();
+    const backend = join(folder, 'backend');
+    writeFileSync(join(backend, 'work.txt'), 'work\n');
+    git(backend, 'add', '.');
+    git(backend, 'commit', '-q', '-m', 'work');
+    const lines = captureLog();
+
+    await runFrom(root, ['remove', 'shop-login', '--json']);
+
+    const result = JSON.parse(lines.join('\n'));
+    expect(result).toMatchObject({ success: true, folder });
+    expect(result.notes).toContain('Kept branch feat/login in backend: it has commits');
+    expect(() => git(join(root, 'shop', 'backend'), 'show-ref', '--verify', '--quiet', 'refs/heads/feat/login')).not.toThrow();
+  });
+});
+
+describe('shellQuote', () => {
+  it('quotes a POSIX path with a space and an apostrophe for sh', () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    try {
+      expect(shellQuote("/home/ana/the work's")).toBe("'/home/ana/the work'\\''s'");
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  });
+
+  it('wraps a Windows path in double quotes, which PowerShell and cmd both read as one argument', () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      expect(shellQuote("C:\\Users\\Ana\\the work's")).toBe("\"C:\\Users\\Ana\\the work's\"");
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
   });
 });

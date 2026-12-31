@@ -38,8 +38,12 @@ function parseRepos(value: string): string[] {
   return names;
 }
 
-/** A path as one POSIX shell word, so that a printed command can be pasted as it is. */
-function shellQuote(path: string): string {
+/**
+ * A path as one shell word, so that a printed command can be pasted as it is. Windows gets double quotes, which both
+ * PowerShell and cmd read as one argument; POSIX shells get single quotes.
+ */
+export function shellQuote(path: string): string {
+  if (process.platform === 'win32') return `"${path}"`;
   return `'${path.replace(/'/g, "'\\''")}'`;
 }
 
@@ -176,6 +180,7 @@ export function worktreeCommand(): Command {
             success: result.removed,
             folder: result.folder,
             ...(result.removed ? {} : { error: result.copiesRemoved === 0 ? 'Nothing was removed.' : 'Some copies were removed; the task folder stays.', blockers: result.blockers }),
+            notes: result.notes,
             warnings: result.warnings,
           }, null, 2));
         } else {

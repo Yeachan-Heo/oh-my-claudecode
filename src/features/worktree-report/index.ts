@@ -79,7 +79,7 @@ const COPIES_ROOT_DEPTH = 3;
 const COPIES_ROOT_PATH = ['Workspace', 'omc-worktrees'];
 const MISSING_DETAIL = 'directory is missing; keep it if it is on a disk that is not mounted';
 const PROCESS_WARNING = 'Running processes could not be checked. Close agents working in a copy before you remove it.';
-const OPERATION_FILES = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG'];
+const OPERATION_FILES = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'sequencer'];
 const BASE_CANDIDATES = ['refs/remotes/origin/HEAD', 'origin/main', 'origin/master', 'main', 'master'];
 const ORIGIN_HEAD = 'refs/remotes/origin/HEAD';
 /** Newest base commits, after the fork point, that a copy's patches are compared with. */
@@ -450,6 +450,19 @@ function hasGitEntry(dir: string, depth: number): boolean {
   return listDirs(dir).some((name) => hasGitEntry(join(dir, name), depth - 1));
 }
 
+/**
+ * True when git refuses to remove the copy because of its submodules; null when git cannot say. An uninitialized
+ * submodule has a status line that starts with "-", and it does not block.
+ */
+function submoduleBlocks(copy: string): boolean | null {
+  const modules = git(copy, ['rev-parse', '--git-path', 'modules']);
+  if (!modules.ok) return null;
+  if (isDirectory(resolve(copy, modules.stdout.trim()))) return true;
+  const status = git(copy, ['submodule', 'status']);
+  if (!status.ok) return null;
+  return status.stdout.split('\n').some((line) => line !== '' && !line.startsWith('-'));
+}
+
 /** Rules 7 to 15 for a copy whose directory exists. */
 function decideCheckout(copy: ListedWorktree, repo: RepoInfo, shared: Shared, state: CopyState): Decision {
   const status = git(copy.path, ['status', '--porcelain=v1', '-z', '--ignored=traditional', '--untracked-files=normal']);
@@ -488,12 +501,9 @@ function decideCheckout(copy: ListedWorktree, repo: RepoInfo, shared: Shared, st
     );
   }
 
-  const submodules = git(copy.path, ['submodule', 'status']);
-  if (!submodules.ok) return keep('unreadable', 'git submodule status failed; check this copy by hand');
-  // git refuses to remove a working tree with a submodule entry, checked out or not: the same rule as remove.
-  if (submodules.stdout.trim() !== '') {
-    return keep('submodules', 'a submodule is registered in this copy; git cannot remove it');
-  }
+  const submodules = submoduleBlocks(copy.path);
+  if (submodules === null) return keep('unreadable', 'git submodule status failed; check this copy by hand');
+  if (submodules) return keep('submodules', 'a submodule is registered in this copy; git cannot remove it');
 
   if (repo.base === null) return keep('no_base', 'no base branch found; pass --base <ref>');
   if (!isMerged(repo.main, copy.head, repo.base.sha)) return notMerged(copy, repo.main);

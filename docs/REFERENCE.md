@@ -1749,7 +1749,7 @@ Options (default in brackets):
 | `contains_worktree` | keep | another known copy, or a team worktree with a `.git` entry, lies inside it |
 | `unreadable` | keep | a git read of the copy failed or took more than 15 s |
 | `operation_in_progress` | keep | a rebase, merge, cherry-pick, revert or bisect is in progress |
-| `dirty` | keep | uncommitted or untracked changes, or a change to a file marked skip-worktree or assume-unchanged (`git status` does not show it); ignored files do not count, and neither does a `node_modules` link to the main repository's `node_modules` |
+| `dirty` | keep | uncommitted or untracked changes, or a file marked skip-worktree or assume-unchanged (`git status` does not show it; the mark blocks even when the content is unchanged); ignored files do not count, and neither does a `node_modules` link to the main repository's `node_modules` |
 | `submodules` | keep | a submodule is checked out in the copy |
 | `no_base` | keep | no base branch was found; pass `--base` |
 | `not_merged` | keep | not merged into the base, but its commits are on a branch, tag or remote ref |
@@ -1794,8 +1794,8 @@ omc worktree create login --path /srv/work --json
 The folder is `<path>/task/<workspace>-<name>`, where `<path>` is `~/Workspace/omc-worktrees` by default. Options (default in brackets):
 
 - `<name>`: the task name. It is lowercased, its words are joined by `-`, and it is cut to 48 characters.
-- `--repos <dirs>` [the `repos` list of `.omc-workspace`; inside a task folder, that folder's repositories]: comma-separated repository folder names under the workspace. A list with no name exits 2.
-- `--base <ref>` [the upstream default branch when `origin` is a GitHub fork, else `origin/HEAD`]: the commit each copy starts from. `origin/<branch>` takes that branch from origin after a fetch. A bare name is tried on origin, then as a local branch.
+- `--repos <dirs>` [the `repos` list of `.omc-workspace`; when that list is empty, inside a task folder that folder's repositories]: comma-separated repository folder names under the workspace. A list with no name exits 2.
+- `--base <ref>` [the upstream default branch when `origin` is a GitHub fork, else `origin/HEAD`]: the commit each copy starts from. `origin/<branch>` takes that branch from origin after a fetch. On a GitHub fork, a bare name is taken from the repository the fork was made from, with no fallback to origin or a local branch. Otherwise a bare name is tried on origin, then as a local branch. `origin/<branch>` always takes the branch from origin.
 - `--branch <name>` [`feat/<name>`]: the branch created in each repository. When a repository already has that branch, nothing is created.
 - `--path <dir>` [`~/Workspace/omc-worktrees`]: the folder that holds the `task` directory. A relative path is taken from the current directory.
 - `--json`: print `success`, `folder`, `branch`, `copies` and `warnings` as JSON. A failure prints `success: false` and `error`.
@@ -1804,7 +1804,7 @@ The text output lists each copy with its branch, the `cd` command for the folder
 
 A failed create leaves nothing behind: the copies made by the call are removed again, and so is the folder when the call made it. Exit codes: `0` created, `1` failed (for example the folder exists, there is no `.omc-workspace`, or a repository has no commit to start from), `2` usage error.
 
-**Linked `node_modules`.** When a repository has a `package.json` and a `node_modules` folder that git ignores, each copy gets a link to that repository's `node_modules` (a symbolic link, or a junction on Windows). This is on by default for task folders. Set `team.ops.linkNodeModules` to `false` to turn it off; team worktrees keep the opposite default (see [TEAM-WORKTREE-MODE.md](TEAM-WORKTREE-MODE.md)). A copy that cannot be linked prints a warning with the reason, such as `workspaces` or `different_dependencies`; a missing `package.json` or `node_modules` gives no warning. Do not install dependencies in a linked copy: the packages are those of the main checkout, so `npm install` there changes them for that checkout too.
+**Linked `node_modules`.** When a repository has a `package.json` and a `node_modules` folder that git ignores, each copy gets a link to that repository's `node_modules` (a symbolic link, or a junction on Windows). This is on by default for task folders. Set `team.ops.linkNodeModules` to `false` to turn it off; team worktrees keep the opposite default (see [TEAM-WORKTREE-MODE.md](TEAM-WORKTREE-MODE.md)). A copy that cannot be linked prints a warning with the reason, such as `workspaces` or `different_dependencies`; a missing `package.json` gives no warning, while a repository with a `package.json` and no `node_modules` gives the warning `no_node_modules`. Do not install dependencies in a linked copy: the packages are those of the main checkout, so `npm install` there changes them for that checkout too.
 
 ### `omc worktree remove`
 
@@ -1815,7 +1815,7 @@ omc worktree remove login
 omc worktree remove /srv/work/task/shop-login --json
 ```
 
-`<name-or-path>` is an absolute path to the task folder, a folder name under `~/Workspace/omc-worktrees/task`, or a task name that only one folder has. A folder made with `--path` is found by its absolute path, which `create` prints.
+`<name-or-path>` is an absolute path to the task folder, a relative path with a separator in it (taken from the current directory), a folder name under `~/Workspace/omc-worktrees/task`, or a task name that only one folder has. A folder made with `--path` is found by its absolute path, which `create` prints.
 
 There is no `--force`. The command checks every copy before it removes the first one. When any check fails, nothing is removed, and each reason is printed as a blocker prefixed with the copy's name:
 
@@ -1827,15 +1827,15 @@ Nothing was removed.
 A copy is blocked when any of these holds:
 
 - It has uncommitted or untracked files, or `git status` fails.
-- A file marked skip-worktree or assume-unchanged has changes. `git status` does not show them, so the command checks them separately.
-- It holds a submodule. Git refuses to remove such a worktree.
+- A file marked skip-worktree or assume-unchanged blocks, even when its content is unchanged. `git status` does not show it, so the command checks the marks separately; a skip-worktree file that is not on disk does not block. Clear a mark with `git update-index --no-assume-unchanged <path>` or `git update-index --no-skip-worktree <path>`.
+- It holds an initialized submodule: its git directory has a `modules` folder, or `git submodule status` shows a submodule that is checked out (a line that does not start with `-`). Git refuses to remove such a worktree. An uninitialized submodule does not block.
 - It has an ignored file that the main repository lacks or holds with different content. Build and cache names (`node_modules`, `dist`, `build`, `target`, `*.log` and similar) are not checked and are removed with the copy.
 - Its HEAD commit is on no branch, tag or remote-tracking ref.
 - A rebase, merge, cherry-pick, revert or bisect is in progress.
 - git has the copy locked, another worktree lies inside it, or its `.git` points to another repository.
 - A process you can inspect works in the folder. On Linux and macOS the processes are checked; where they cannot be listed, a warning says so.
 - A team whose leader works in the folder.
-- The task folder or its `.omc` directory holds entries the command does not own, listed as `<path> exists only here`.
+- The task folder or its `.omc` directory holds entries the command does not own, listed as `task folder: <path> exists only here`.
 - A copy whose directory is gone has a HEAD commit that exists only in that copy.
 
 The command also stops, with exit 1, when run from inside the task folder.
@@ -1846,9 +1846,9 @@ Then each copy is removed in turn:
 2. Its worktree is removed with `git worktree remove`, without `--force`.
 3. Its branch (`feat/<name>` by default) is deleted only while it still points at the commit the copy started from. A branch with commits stays, and the command prints `Kept branch <branch> in <repo>: it has commits`.
 
-The marker drops each copy after it is gone, so an interrupted removal is finished by running the same command again. When a removal fails after some copies are gone, the output says `Some copies were removed; the task folder stays.`
+The marker drops each copy after it is gone, so an interrupted removal is finished by running the same command again. When a removal fails after some copies are gone, the command prints `Error: <copy>: ...` and exits 1; the copies already removed stay removed. If git drops a copy's registration but its directory stays, the directory is left in place, since it may hold work written after the checks: delete it by hand, then run the command again. The output says `Some copies were removed; the task folder stays.` when a check before a later copy finds a blocker, or when the folder still holds entries of its own after every copy is gone.
 
-Exit codes: `0` removed, `1` blocked, failed or stopped partway, `2` usage error. With `--json`, the output has `success`, `folder`, `error` and `blockers` when nothing was removed, and `warnings`.
+Exit codes: `0` removed, `1` blocked, failed or stopped partway, `2` usage error. With `--json`, the output has `success`, `folder`, `notes` and `warnings`; when the folder stays it also has `error` and `blockers`. A removal that fails partway prints only `success: false` and `error`.
 
 ### `omc ci-evidence`
 

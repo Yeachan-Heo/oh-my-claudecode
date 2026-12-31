@@ -2,8 +2,9 @@
  * Task folders: one folder per task, holding one git worktree ("copy") per repository of a multi-repo workspace.
  *
  * `createTaskFolder` builds the folder and writes its `.omc-workspace` marker, which lists every copy. `removeTaskFolder`
- * runs every check before it removes anything. It then removes one copy at a time, and the marker drops a copy only
- * after that copy is gone, so an interrupted removal is finished by running the command again.
+ * runs every check before it removes anything, and runs them again before each later copy. It removes one copy at a
+ * time, and the marker drops a copy only after that copy is gone, so an interrupted removal is finished by running the
+ * command again.
  */
 
 import { spawnSync } from 'node:child_process';
@@ -95,7 +96,7 @@ export interface TaskFolderRemoveResult {
   removed: boolean;
   /** Reasons that stopped the removal, one per row. Empty when removed. */
   blockers: string[];
-  /** Copies removed by this call. Non-zero only when a check after the copies stopped the removal. */
+  /** Copies removed by this call. Non-zero only when a check made during the removal stopped it. */
   copiesRemoved: number;
   notes: string[];
   warnings: string[];
@@ -136,7 +137,7 @@ const ORIGIN_HEAD = 'refs/remotes/origin/HEAD';
 const ORIGIN_PREFIX = 'refs/remotes/origin/';
 const NO_PROMPT_ENV = { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const PROCESS_WARNING = 'Running processes could not be checked. Close agents working in a copy before you remove it.';
-const OPERATION_FILES = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG'];
+const OPERATION_FILES = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'sequencer'];
 /** Link reasons that leave a copy without packages; the other reasons are silent by design. */
 const LINK_WARNING_REASONS = new Set(['workspaces', 'different_dependencies', 'no_node_modules', 'not_ignored', 'failed']);
 const NO_WORKSPACE =
@@ -153,10 +154,15 @@ function gitEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   return env;
 }
 
-function runGit(cwd: string, args: string[], options: { timeout?: number; env?: Record<string, string> } = {}): GitRun {
+function runGit(
+  cwd: string,
+  args: string[],
+  options: { timeout?: number; env?: Record<string, string>; input?: string } = {},
+): GitRun {
   const run = spawnSync('git', args, {
     cwd,
     env: gitEnv(options.env ?? {}),
+    input: options.input,
     encoding: 'utf8',
     timeout: options.timeout ?? GIT_TIMEOUT_MS,
     maxBuffer: GIT_MAX_BUFFER,
@@ -657,11 +663,24 @@ function hiddenRows(label: string, copyPath: string): string[] {
   }
 }
 
-/** Git refuses to remove a working tree that has a submodule entry, whether the submodule is checked out or not. */
+/** Git refuses to remove a copy that is left with a `modules` directory or has a submodule checked out. */
 function submoduleRows(label: string, copyPath: string): string[] {
-  const run = runGit(copyPath, ['submodule', 'status']);
-  if (!run.ok) return [`${label}: git submodule status failed; check this copy by hand`];
-  return run.stdout.trim() === '' ? [] : [`${label}: contains a submodule; git cannot remove this copy`];
+  const blocks = submoduleBlocks(copyPath);
+  if (blocks === null) return [`${label}: git submodule status failed; check this copy by hand`];
+  return blocks ? [`${label}: contains a submodule; git cannot remove this copy`] : [];
+}
+
+/**
+ * True when git refuses to remove the copy because of its submodules; null when git cannot say. An uninitialized
+ * submodule has a status line that starts with "-", and it does not block.
+ */
+function submoduleBlocks(copyPath: string): boolean | null {
+  const modules = runGit(copyPath, ['rev-parse', '--git-path', 'modules']);
+  if (!modules.ok) return null;
+  if (isDirectory(resolve(copyPath, modules.stdout.trim()))) return true;
+  const status = runGit(copyPath, ['submodule', 'status']);
+  if (!status.ok) return null;
+  return status.stdout.split('\n').some((line) => line !== '' && !line.startsWith('-'));
 }
 
 /** Commits that no branch, tag or remote branch holds: they exist only in this copy. */
@@ -670,6 +689,23 @@ function commitRows(label: string, copyPath: string): string[] {
   if (!run.ok) return [`${label}: git could not check the commits of this copy`];
   const sha = run.stdout.trim();
   return sha === '' ? [] : [`${label}: commit ${sha.slice(0, 7)} exists only in this copy`];
+}
+
+/**
+ * The newest commit in the copy's reflog that no branch, tag or remote holds. Removing the copy drops its reflog, so the
+ * commit is then reachable from nothing. A warning, not a blocker: amend and rebase leave such commits too.
+ */
+function reflogWarning(label: string, copyPath: string): string | null {
+  const reflog = runGit(copyPath, ['reflog', 'show', '--format=%H', 'HEAD']);
+  if (!reflog.ok) return `${label}: git could not read the reflog of this copy`;
+  const run = runGit(
+    copyPath,
+    ['rev-list', '--stdin', '--max-count=1', '--not', '--branches', '--tags', '--remotes'],
+    { input: reflog.stdout },
+  );
+  if (!run.ok) return `${label}: git could not check the reflog of this copy`;
+  const sha = run.stdout.trim();
+  return sha === '' ? null : `${label}: commit ${sha} is only in this copy's reflog; removing the copy drops it`;
 }
 
 function localRows(label: string, copyPath: string, repoRoot: string): string[] {
@@ -691,7 +727,7 @@ function folderBlockers(folder: string, copyNames: string[], warnings: string[])
 
 function processRows(folder: string, warnings: string[]): string[] {
   const processes = processCwds();
-  if (!processes.complete) warnings.push(PROCESS_WARNING);
+  if (!processes.complete && !warnings.includes(PROCESS_WARNING)) warnings.push(PROCESS_WARNING);
   const inside = processes.cwds.filter((cwd) => within(folder, cwd));
   return listRows(TASK_LABEL, inside, (cwd) => `a process works in ${cwd}`);
 }
@@ -763,7 +799,7 @@ function deleteBranch(repoRoot: string, name: string, branch: string, baseCommit
 }
 
 /** Removes one copy: its node_modules links, its worktree without --force, then its branch. */
-function removeCopy(folder: string, workspace: string, copy: TaskCopy, notes: string[]): void {
+function removeCopy(folder: string, workspace: string, copy: TaskCopy, out: Notices): void {
   const repoRoot = resolve(workspace, copy.repoRoot);
   if (existsOnDisk(copy.path)) {
     try {
@@ -779,31 +815,31 @@ function removeCopy(folder: string, workspace: string, copy: TaskCopy, notes: st
   const listed = listWorktrees(repoRoot);
   if (listed === null) throw new TaskFolderError(`${copy.name}: git could not list the worktrees of this repository`);
   if (listed.some((item) => samePath(item.path, copy.path))) {
+    const lost = reflogWarning(copy.name, copy.path);
+    if (lost !== null) out.warnings.push(lost);
     // No time limit: removing a copy with installed packages can take longer than the limit of the other git calls.
     const run = runGit(repoRoot, ['worktree', 'remove', copy.path], { timeout: 0 });
     if (!run.ok) failedRemoval(copy, repoRoot, run.stderr);
   }
   if (copy.branch !== null) {
     const note = deleteBranch(repoRoot, copy.name, copy.branch, copy.baseCommit);
-    if (note !== null) notes.push(note);
+    if (note !== null) out.notes.push(note);
   }
 }
 
 /**
- * git drops a copy's registration even when it cannot delete the directory. The leftover directory is then deleted here:
- * the checks before the removal already passed for this copy, so what git kept is cache output or a file it could not
- * delete. Stops with the path when the directory stays, or when git still lists the copy.
+ * `git worktree remove` failed. Stops with git's reason while git still lists the copy. git can drop the registration and
+ * leave the directory when it stops partway through it; the directory is then left as it is, since it may hold work
+ * written after the checks. The marker keeps the copy, so the next run reports the directory until it is deleted.
  */
 function failedRemoval(copy: TaskCopy, repoRoot: string, stderr: string): void {
   const listed = listWorktrees(repoRoot);
   if (listed === null || listed.some((item) => samePath(item.path, copy.path))) {
     throw new TaskFolderError(`${copy.name}: git worktree remove failed: ${stderr}`);
   }
-  try {
-    rmSync(copy.path, { recursive: true, force: true });
-  } catch (error) {
+  if (existsOnDisk(copy.path)) {
     throw new TaskFolderError(
-      `${copy.name}: git removed the copy but its directory stays: ${copy.path} (${errorMessage(error)}). Delete it by hand, then run this command again.`,
+      `${copy.name}: git removed the copy but its directory stays: ${copy.path}. Delete it by hand, then run this command again.`,
     );
   }
 }
@@ -828,7 +864,8 @@ function removeFolderContents(folder: string): void {
 
 /**
  * Removes a task folder and its copies. Every check runs before the first copy is touched: one blocker removes nothing
- * and returns the reasons. Copies are removed one by one; the marker drops each copy after it is gone.
+ * and returns the reasons. The checks run again before each later copy, so work that appears during an earlier removal
+ * stops the rest. Copies are removed one by one; the marker drops each copy after it is gone.
  */
 export function removeTaskFolder(options: TaskFolderRemoveOptions): TaskFolderRemoveResult {
   const cwd = resolve(options.cwd);
@@ -847,8 +884,21 @@ export function removeTaskFolder(options: TaskFolderRemoveOptions): TaskFolderRe
   }
 
   let remaining = task.copies;
-  for (const copy of task.copies) {
-    removeCopy(folder, task.workspaceRoot, copy, out.notes);
+  for (const [index, copy] of task.copies.entries()) {
+    if (index > 0) {
+      const late = blockersOf(folder, { ...task, copies: remaining }, out.warnings);
+      if (late.length > 0) {
+        return {
+          folder,
+          removed: false,
+          blockers: late,
+          copiesRemoved: task.copies.length - remaining.length,
+          notes: out.notes,
+          warnings: out.warnings,
+        };
+      }
+    }
+    removeCopy(folder, task.workspaceRoot, copy, out);
     remaining = remaining.filter((other) => other !== copy);
     writeTaskMarker(folder, { ...marker, task: { ...task, copies: remaining } });
   }
