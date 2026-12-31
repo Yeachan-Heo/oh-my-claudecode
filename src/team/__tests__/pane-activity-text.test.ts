@@ -27,6 +27,13 @@ describe('paneActivityText', () => {
     );
   });
 
+  it('keeps a quoted ">" output line near the bottom that is not the input box', () => {
+    const frame = readFileSync(join(FRAMES_ROOT, 'claude/synthetic/prompt-glyph-in-output.txt'), 'utf8');
+    const changed = frame.replace('Then write the shutdown ack.', 'Then write a different ack.');
+    expect(paneActivityText(changed, 'claude')).not.toBe(paneActivityText(frame, 'claude'));
+    expect(paneActivityText(frame, 'claude')).toContain('Then write the shutdown ack');
+  });
+
   it('ignores the status rows below a Codex input box that shows its placeholder', () => {
     const frame = readFileSync(join(FRAMES_ROOT, 'codex/0.167.0/idle.txt'), 'utf8');
     const early = paneActivityText(frame, 'codex');

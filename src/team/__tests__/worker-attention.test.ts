@@ -454,6 +454,63 @@ describe('deriveWorkerAttention', () => {
     ]);
   });
 
+  it('not_reporting row: a fresh heartbeat-only update does not advance the stale status clock', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-16',
+          stallReason: 'stale_or_missing_worker_reports',
+          stallDetail: 'pane is idle while status/heartbeat are stale or missing',
+          unchangedSince: minutesAgo(10),
+          status: { state: 'working', updated_at: minutesAgo(12) },
+          heartbeat: { pid: 1, last_turn_at: minutesAgo(0), turn_count: 3, alive: true },
+          assignedTasks: ['18'],
+        }),
+      ],
+      [task('18', 'pending', { owner: 'worker-16' })],
+    );
+    const entries = deriveWorkerAttention(snapshot, { now: NOW });
+    expect(entries).toEqual([
+      {
+        worker: 'worker-16',
+        kind: 'not_reporting',
+        reason: 'pane is idle while status/heartbeat are stale or missing',
+        since: minutesAgo(12),
+        task_ids: ['18'],
+        key: 'not_reporting:worker-16:stale_or_missing_worker_reports',
+      },
+    ]);
+    expect(formatWorkerAttention(entries[0], NOW)).toBe(
+      `attention worker=worker-16 kind=not_reporting tasks=1 since=${minutesAgo(12)} for=12m reason="pane is idle while status/heartbeat are stale or missing"`,
+    );
+  });
+
+  it('not_reporting row: heartbeat-only updates without a status time keep the activity start', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-17',
+          stallReason: 'stale_or_missing_worker_reports',
+          unchangedSince: minutesAgo(10),
+          status: { state: 'unknown', updated_at: '' },
+          heartbeat: { pid: 1, last_turn_at: minutesAgo(0), turn_count: 3, alive: true },
+          assignedTasks: ['19'],
+        }),
+      ],
+      [task('19', 'pending', { owner: 'worker-17' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-17',
+        kind: 'not_reporting',
+        reason: 'stale_or_missing_worker_reports',
+        since: minutesAgo(10),
+        task_ids: ['19'],
+        key: 'not_reporting:worker-17:stale_or_missing_worker_reports',
+      },
+    ]);
+  });
+
   // Passes on the previous code too: lastReportMs already clamps a future report time to now.
   it('not_reporting row: a report time in the future is cut to now', () => {
     const snapshot = snapshotOf(

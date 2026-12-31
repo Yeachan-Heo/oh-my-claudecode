@@ -52,13 +52,28 @@ function textOrNull(value: unknown): string | null {
   return typeof value === 'string' && value !== '' ? value : null;
 }
 
-/** The later valid of the status and heartbeat timestamps, never after `now`. */
-function lastReportMs(worker: SnapshotWorker, now: number): number | null {
+function reportTime(value: unknown): number {
+  const text = textOrNull(value);
+  return text === null ? Number.NaN : Date.parse(text);
+}
+
+/**
+ * The later valid of the status and heartbeat timestamps, never after `now`.
+ * For `stale_or_missing_worker_reports` a heartbeat-only update can stamp a fresh
+ * last_turn_at while the status stays old, so the older report is kept as the
+ * stale signal and the displayed stall clock does not follow the heartbeat. A
+ * missing status report falls back to the screen's activity start instead.
+ */
+function lastReportMs(worker: SnapshotWorker, stallReason: SnapshotWorker['stallReason'], now: number): number | null {
+  if (stallReason === 'stale_or_missing_worker_reports') {
+    const statusMs = reportTime(worker.status.updated_at);
+    if (!Number.isFinite(statusMs)) return null;
+    const heartbeatMs = reportTime(worker.heartbeat?.last_turn_at);
+    const staleMs = Number.isFinite(heartbeatMs) ? Math.min(statusMs, heartbeatMs) : statusMs;
+    return Math.min(staleMs, now);
+  }
   const times = [worker.status.updated_at, worker.heartbeat?.last_turn_at]
-    .map((value) => {
-      const text = textOrNull(value);
-      return text === null ? Number.NaN : Date.parse(text);
-    })
+    .map(reportTime)
     .filter(Number.isFinite);
   if (times.length === 0) return null;
   return Math.min(Math.max(...times), now);
@@ -103,7 +118,7 @@ function attentionFor(
   if (worker.stallReason && unchangedSince !== null) {
     const taskIds = worker.stallReason === 'missing_dependency' ? open : workable;
     if (idleMs >= stallGraceMs && taskIds.length > 0) {
-      const lastReport = lastReportMs(worker, now);
+      const lastReport = lastReportMs(worker, worker.stallReason, now);
       return {
         worker: worker.name,
         kind: 'not_reporting',

@@ -474,6 +474,16 @@ const BOXED_ROW = /^\s*[│┃║▌▐▏▕╎┆┊].*[│┃║▌▐▏▕�
 // An input box has at most its own status rows below it. Codex draws a model row and a key hint row.
 const MAX_ROWS_BELOW_INPUT = 3;
 
+// Footer rows drawn below an input box: a model/effort row or a key hint. A quoted or submitted prompt near the
+// bottom has output rows below it instead, so row count alone must not turn it into the input box.
+const INPUT_FOOTER_LINES: readonly RegExp[] = [
+  /\bfor shortcuts\b/i,
+  /\bfor agents\b/i,
+  /\bcontext (?:left|remaining)\b/i,
+  /^⌃/u,
+  /^(?:[│┃║▌▐▏▕╎┆┊]\s*)?[A-Za-z0-9][A-Za-z0-9._-]*(?:\s+[A-Za-z0-9._-]+)*\s+(?:minimal|low|medium|high|xhigh)\s+·\s+\S/iu,
+];
+
 /**
  * Whether a prompt row is the input box. An input box can hold a draft or a placeholder, so its text says nothing. A
  * submitted prompt has the same marker, but it has no frame or rule around it, and the worker's spinner or output is below it.
@@ -483,7 +493,8 @@ function isInputRow(lines: readonly string[], index: number, patterns: ProviderP
   if (!match) return false;
   if (lines[index]!.slice(match[0].length).trim() === '' || BOXED_ROW.test(lines[index]!) || INPUT_BOX_RULE.test(lines[index - 1] ?? '')) return true;
   const below = lines.slice(index + 1);
-  return below.length <= MAX_ROWS_BELOW_INPUT && !anyLineMatches(below, patterns.busyLines);
+  if (below.length > MAX_ROWS_BELOW_INPUT || anyLineMatches(below, patterns.busyLines)) return false;
+  return below.some((line) => INPUT_FOOTER_LINES.some((pattern) => pattern.test(line)));
 }
 
 /** Pane text for change detection: no input box, status line, timers or spinner glyphs. */
