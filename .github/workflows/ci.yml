@@ -83,7 +83,10 @@ jobs:
 
       # Without tmux the suites that need a real tmux server are skipped.
       - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y tmux
+        timeout-minutes: 5
+        run: |
+          command -v tmux || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
 
       - name: Run functional tests (shard ${{ matrix.shard }}/2)
         run: npm test -- --run --shard=${{ matrix.shard }}/2
@@ -120,7 +123,10 @@ jobs:
 
       # Without tmux the suites that need a real tmux server are skipped.
       - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y tmux
+        timeout-minutes: 5
+        run: |
+          command -v tmux || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
 
       - name: Run functional tests (unsharded, Node 24)
         run: npm test -- --run
@@ -886,7 +892,10 @@ jobs:
 
       # Without tmux the suites that need a real tmux server are skipped.
       - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install -y tmux
+        timeout-minutes: 5
+        run: |
+          command -v tmux || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
 
       - name: Run functional tests
         run: npm test -- --run

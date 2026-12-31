@@ -22,6 +22,9 @@ const RUNS = process.platform !== "win32" && (HAS_TMUX || (process.platform === 
 
 // Digits only: the tag is the fractional part of the sleep arguments, and every process of this run has it in its command line.
 const TAG = `${Date.now()}${Math.floor(Math.random() * 1_000_000)}`;
+// A background sleep that ignores SIGHUP, so the pane's close does not end it and only the tree kill can. The shell then execs a
+// second sleep once the first has ended, so the pane root stays alive and kill-pane still finds the pane.
+const BACKGROUND_SLEEP_PANE = `nohup sleep 601.${TAG} >/dev/null 2>&1 & wait; exec sleep 603.${TAG}`;
 // The server is private to this test process; no other server of the machine is addressed.
 const SERVER = `omc-tree-${process.pid}`;
 const SESSION = "omc-tree";
@@ -242,7 +245,7 @@ describe.skipIf(!RUNS)("the process tree of a worker pane on a real tmux server"
 
   it("ends a plain background sleep of the worker pane with OMC_TEAM_KILL_PANE_TREE=1", async () => {
     setKillPaneTree("1");
-    await splitHelper(`sleep 601.${TAG} & wait`);
+    await splitHelper(BACKGROUND_SLEEP_PANE);
     const background = await waitForPid(`sleep 601.${TAG}`);
 
     await killOwnedWorkerPane(workerOwnership());
@@ -257,7 +260,7 @@ describe.skipIf(!RUNS)("the process tree of a worker pane on a real tmux server"
     { label: "without OMC_TEAM_KILL_PANE_TREE", flag: undefined },
   ])("keeps a sleep of the leader pane $label", async ({ flag }) => {
     setKillPaneTree(flag);
-    await splitHelper(`sleep 601.${TAG} & wait`);
+    await splitHelper(BACKGROUND_SLEEP_PANE);
     await waitForPid(`sleep 601.${TAG}`);
 
     await killOwnedWorkerPane(workerOwnership());
