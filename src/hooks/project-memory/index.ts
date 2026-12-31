@@ -8,6 +8,7 @@ import { contextCollector } from "../../features/context-injector/collector.js";
 import { findProjectRoot } from "../rules-injector/finder.js";
 import { isHomeOrFilesystemRoot } from "../../lib/memory-location.js";
 import { memorySwitch } from "../../../scripts/lib/memory-switch.cjs";
+import { withWriteOrigin } from "../../lib/write-origin.js";
 import { resolveHookMemoryRoot } from "./root.js";
 import {
   loadProjectMemory,
@@ -54,10 +55,22 @@ function applyRescanMerge(
 const sessionCaches = new Map<string, Set<string>>();
 const MAX_SESSIONS = 100;
 
+/**
+ * Registers the project context of the session for the directory it runs in. The session directory is the write origin of the
+ * memory writes it makes (a rescan), so they publish with the external switch of that directory.
+ */
 export async function registerProjectMemoryContext(
   sessionId: string,
   workingDirectory: string,
   deadline = Infinity,
+): Promise<boolean> {
+  return withWriteOrigin(path.resolve(workingDirectory), () => registerSessionContext(sessionId, workingDirectory, deadline));
+}
+
+async function registerSessionContext(
+  sessionId: string,
+  workingDirectory: string,
+  deadline: number,
 ): Promise<boolean> {
   const projectRoot = resolveHookMemoryRoot(workingDirectory);
   if (!projectRoot) {

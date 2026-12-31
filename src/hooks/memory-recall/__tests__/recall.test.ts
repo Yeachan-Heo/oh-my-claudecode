@@ -700,9 +700,10 @@ describe('approved items, reminders and the deadline', () => {
 
   it('reads the judge key only from an OMC_ variable', () => {
     const base = { OMC_MEMORY_JUDGE_URL: 'https://judge.example/v1/chat' };
-    expect(judgeConfigFrom({ ...base, OMC_MEMORY_JUDGE_KEY_ENV: 'GITHUB_TOKEN', GITHUB_TOKEN: 'ghp_secret' })?.key).toBeNull();
-    expect(judgeConfigFrom({ ...base, OMC_MEMORY_JUDGE_KEY_ENV: 'OMC_TELEGRAM_BOT_TOKEN', OMC_TELEGRAM_BOT_TOKEN: 'tg' })?.key).toBeNull();
-    expect(judgeConfigFrom({ ...base, OMC_MEMORY_JUDGE_KEY_ENV: 'OMC_MEMORY_JUDGE_KEY', OMC_MEMORY_JUDGE_KEY: 'judge-key' })?.key).toBe('judge-key');
+    const egress = memoryEgress(root, root);
+    expect(judgeConfigFrom({ ...base, OMC_MEMORY_JUDGE_KEY_ENV: 'GITHUB_TOKEN', GITHUB_TOKEN: 'ghp_secret' }, egress)?.key).toBeNull();
+    expect(judgeConfigFrom({ ...base, OMC_MEMORY_JUDGE_KEY_ENV: 'OMC_TELEGRAM_BOT_TOKEN', OMC_TELEGRAM_BOT_TOKEN: 'tg' }, egress)?.key).toBeNull();
+    expect(judgeConfigFrom({ ...base, OMC_MEMORY_JUDGE_KEY_ENV: 'OMC_MEMORY_JUDGE_KEY', OMC_MEMORY_JUDGE_KEY: 'judge-key' }, egress)?.key).toBe('judge-key');
   });
 
   it('finds the project memory of a subdirectory of a project without git', async () => {
@@ -1308,7 +1309,7 @@ describe('memory index requests in the prompt hook', () => {
     const rejects: Array<(reason?: unknown) => void> = [];
     let signals: Array<AbortSignal | undefined> = [];
     try {
-      await searchMemoryWiki(root, PAST_PROMPT, { limit: 5, kinds: ['wiki'] });
+      await searchMemoryWiki(root, PAST_PROMPT, { limit: 5, kinds: ['wiki'], egress: memoryEgress(root, root) });
       signals = [];
       fetchSpy.mockImplementation((_url, init) => new Promise<Response>((_resolve, reject) => {
         active += 1;
@@ -1323,7 +1324,7 @@ describe('memory index requests in the prompt hook', () => {
         else signal?.addEventListener('abort', onAbort, { once: true });
       }));
       const controller = new AbortController();
-      const pending = searchMemoryWiki(root, PAST_PROMPT, { limit: 5, kinds: ['wiki'], signal: controller.signal });
+      const pending = searchMemoryWiki(root, PAST_PROMPT, { limit: 5, kinds: ['wiki'], egress: memoryEgress(root, root), signal: controller.signal });
       const state = await Promise.race([
         vi.waitFor(() => expect(active).toBe(1)).then(() => 'started'),
         new Promise<string>(resolve => setTimeout(() => resolve('not-started'), 1000)),

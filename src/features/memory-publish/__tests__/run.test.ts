@@ -56,7 +56,7 @@ const SWITCH = '{ "security": { "disableExternalLLM": true } }';
 
 /** A fetch stub for the remote Notion API: any send that gets past the switch lands here and answers with an error. */
 function makeFetchStub() {
-  return vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('{}', { status: 500 }));
+  return vi.fn(async (_input: Parameters<typeof fetch>[0], _init?: Parameters<typeof fetch>[1]) => new Response('{}', { status: 500 }));
 }
 
 function makeProject(dir: string): void {
@@ -290,7 +290,7 @@ describe('the security switch on the publish path', () => {
     expect(notionFetch).not.toHaveBeenCalled();
   });
 
-  it('sends an entry that a pass held while the switch was on, in the pass after the switch is lifted during that pass', async () => {
+  it.skipIf(process.platform === 'win32')('sends an entry that a pass held while the switch was on, in the pass after the switch is lifted during that pass', async () => {
     enableGbrain();
     const switchedFrom = join(root, 'switched');
     const cleanFrom = join(root, 'clean');

@@ -3,7 +3,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryBackupListCommand, memoryBackupRunCommand, memoryBackupStatusCommand, memoryRestoreCommand } from '../../../cli/commands/memory-backup.js';
@@ -13,7 +13,7 @@ import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot, getProjectIdentifier } from '../../../lib/worktree-paths.js';
 import { startMemoryBackupInBackground } from '../../../../scripts/lib/memory-session-launch.mjs';
-import { memoryOmcRoot } from '../../../../scripts/lib/state-root.mjs';
+import { memoryOmcRoot } from '../../../../scripts/lib/memory-root.mjs';
 import { eventsDbPath, openEventsFile } from '../../../../scripts/lib/observation-store.mjs';
 import { sessionStartLaunchArgs } from './session-start-launch.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
@@ -641,7 +641,9 @@ describe('omc memory backup of a linked worktree without OMC_MEMORY', () => {
     execFileSync('git', ['init', '-q', project]);
     writeText(join(project, '.omc', 'notepad.md'), 'notes v1\n');
     const before = runMemoryBackup({ projectRoot: project, now: new Date(T0) });
-    const snapshots = () => readdirSync(join(getOmcRoot(project), 'backups', 'memory')).sort();
+    // Counted once while git can still name the checkout: once `.git` is broken, getOmcRoot falls back to the home directory.
+    const snapshotDirectory = join(getOmcRoot(project), 'backups', 'memory');
+    const snapshots = () => readdirSync(snapshotDirectory).sort();
     const listed = snapshots();
     // The checkout still has a `.git` entry, but it names a git directory that does not exist, so git cannot say where the checkout is.
     rmSync(join(project, '.git'), { recursive: true, force: true });
@@ -663,7 +665,7 @@ describe('omc memory backup of the repositories of a workspace under OMC_MEMORY=
   let repoB: string;
 
   beforeEach(() => {
-    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-backup-workspace-')));
+    base = realpathSync.native(mkdtempSync(join(homedir(), 'omc-backup-workspace-')));
     mkdirSync(join(base, 'home'));
     vi.stubEnv('OMC_MEMORY', '1');
     vi.stubEnv('OMC_STATE_DIR', '');

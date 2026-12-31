@@ -9,6 +9,7 @@ import { mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { memoryStateRoot } from '../../lib/memory-location.js';
+import { writeOrigin } from '../../lib/write-origin.js';
 import { startPublishDrain } from './drainer.js';
 import { allowedSinks, outwardEntry } from './guard.js';
 
@@ -127,13 +128,14 @@ export function sinksFor(entry: Pick<PublishEntry, 'sources'>, sinks: PublishSin
 /**
  * Queues entries for the sinks that are switched on. Nothing is written when publishing is off, the project is excluded or no sink
  * is on. `cwd` is the directory the items are written from; it is kept on each entry, and its external switch decides which sinks
- * the entry names. A failed queue write is logged and never reaches the caller: the page or note is already stored.
+ * the entry names. Absent: the write origin (see writeOrigin). A failed queue write is logged and never reaches the caller: the page or note
+ * is already stored.
  */
 export function enqueuePublish(
   project: string,
   entries: Omit<PublishEntry, 'sinks'>[],
   env: NodeJS.ProcessEnv = process.env,
-  cwd: string = process.cwd(),
+  cwd: string = writeOrigin(),
 ): void {
   const sinks = enabledSinks(env);
   if (entries.length === 0 || sinks.length === 0 || !publishEnabled(project, env)) return;

@@ -19,7 +19,7 @@ const savedHome = process.env.HOME;
 const savedUserProfile = process.env.USERPROFILE;
 
 function makeFetch() {
-  return vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('{}'));
+  return vi.fn(async (_input: Parameters<typeof fetch>[0], _init?: Parameters<typeof fetch>[1]) => new Response('{}'));
 }
 
 function setSwitch(dir: string): void {
@@ -123,7 +123,7 @@ describe('memory egress: the switch in each directory', () => {
 
   it('sends a remote request unchanged when no directory sets the switch', async () => {
     const egress = createMemoryEgress(facts({ gitTop: newDir('clean-top'), memoryRoot: newDir('clean-memory') }));
-    const init: RequestInit = { method: 'POST' };
+    const init: NonNullable<Parameters<typeof fetch>[1]> = { method: 'POST' };
 
     expect(egress.disabled()).toBe(false);
     expect(egress.refuses(REMOTE, 'allow')).toBe(false);
@@ -199,7 +199,7 @@ describe('memory egress: loopback under the switch (E3)', () => {
 
   it('passes the request with no redirect change when the switch is not set', async () => {
     const egress = createMemoryEgress(facts());
-    const init: RequestInit = {};
+    const init: NonNullable<Parameters<typeof fetch>[1]> = {};
 
     await egress.fetch(LOOPBACK, init, 'refuse');
 

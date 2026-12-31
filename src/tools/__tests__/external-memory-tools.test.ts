@@ -451,7 +451,7 @@ describe('disableExternalLLM and the external memory tools', () => {
     ], { cwd, stdio: 'ignore' });
 
     /** The session runs in the linked worktree; the environment names the worktree as the project directory. */
-    const envInWorktree = (): NodeJS.ProcessEnv => ({ ...writeProviderFiles(dir, REMOTE, { ...FULL }), CLAUDE_PROJECT_DIR: checkout });
+    const envInWorktree = (): NodeJS.ProcessEnv => ({ ...writeProviderFiles(dir, REMOTE, { ...FULL }), CLAUDE_PROJECT_DIR: checkout, OMC_MEMORY: '1' });
 
     beforeEach(() => {
       parent = realpathSync.native(mkdtempSync(join(tmpdir(), 'external-tools-wt-')));

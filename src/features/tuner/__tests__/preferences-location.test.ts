@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, realpathSync } from 'node:fs';
+import { mkdirSync, realpathSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runTuneCommand } from '../../../cli/commands/tune.js';
@@ -141,10 +141,13 @@ describe('tuner memory location', () => {
     const confirmedAt = (await loadProjectMemory(main))!.userDirectives[0].confirmedAt!;
 
     // The older message would revert the confirmed text; only the newer one is new to the worktree.
-    writeSessionIn(box, wt, 'sess-wt', [
+    const wtTranscript = writeSessionIn(box, wt, 'sess-wt', [
       { role: 'user', text: 'we use tabs after all', ts: new Date(confirmedAt - HOUR).toISOString() },
       { role: 'user', text: 'Please fix the lint errors.', ts: new Date(confirmedAt + 1000).toISOString() },
     ]);
+    // The tuner reads a transcript only when its mtime is after confirmedAt, and the file system stamps mtime from a coarser clock than Date.now(),
+    // so a fresh file could read earlier than confirmedAt. Its mtime is set after the confirmation, independent of the clock resolution.
+    utimesSync(wtTranscript, new Date(confirmedAt + 2000), new Date(confirmedAt + 2000));
     setAnswer(box, noCorrection);
 
     await tunePreferences({ directory: wt, now: NOW });

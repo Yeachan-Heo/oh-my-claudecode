@@ -33,7 +33,7 @@ let egress: MemoryEgress;
 const SWITCH = '{ "security": { "disableExternalLLM": true } }';
 
 function makeFetch() {
-  return vi.fn((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
+  return vi.fn((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => fetch(input, init));
 }
 
 function setSwitch(): void {

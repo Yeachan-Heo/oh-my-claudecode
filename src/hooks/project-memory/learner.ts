@@ -8,6 +8,8 @@ import { CustomNote } from './types.js';
 import { hotPathRootOf, trackAccess } from './hot-path-tracker.js';
 import { detectDirectivesFromMessage, addDirective } from './directive-detector.js';
 import { hasPrivate, stripPrivate } from '../../../scripts/lib/private-tags.mjs';
+import { withWriteOrigin } from '../../lib/write-origin.js';
+import { resolve } from 'node:path';
 
 /**
  * Per-projectRoot async mutex to prevent concurrent load-modify-save races.
@@ -33,6 +35,14 @@ function withMutex<T>(projectRoot: string, fn: () => Promise<T>): Promise<T> {
 }
 
 /**
+ * Runs `fn` with the session directory as the write origin, so the memory and publish writes it starts use that directory.
+ * Without one the write origin is left as it is.
+ */
+function inSessionOrigin<T>(sessionDirectory: string | undefined, fn: () => T): T {
+  return sessionDirectory === undefined ? fn() : withWriteOrigin(resolve(sessionDirectory), fn);
+}
+
+/**
  * Learn from tool output and update project memory
  *
  * @param toolName - Name of the tool that was executed
@@ -40,7 +50,7 @@ function withMutex<T>(projectRoot: string, fn: () => Promise<T>): Promise<T> {
  * @param toolOutput - Output from the tool
  * @param projectRoot - Project root directory
  * @param userMessage - Optional user message for directive detection
- * @param sessionDirectory - Directory the session runs in; a linked worktree there is the base of the recorded file paths
+ * @param sessionDirectory - Directory the session runs in: the write origin of the memory and publish writes, and a linked worktree there is the base of the recorded file paths
  */
 export async function learnFromToolOutput(
   toolName: string,
@@ -50,7 +60,7 @@ export async function learnFromToolOutput(
   userMessage?: string,
   sessionDirectory?: string
 ): Promise<void> {
-  return withMutex(projectRoot, async () => {
+  return inSessionOrigin(sessionDirectory, () => withMutex(projectRoot, async () => {
     // Cross-process file lock for safe concurrent access
     await withProjectMemoryLock(projectRoot, async () => {
       // Learn from multiple tool types
@@ -131,7 +141,7 @@ export async function learnFromToolOutput(
         console.error('Error learning from tool output:', error);
       }
     });
-  });
+  }));
 }
 
 

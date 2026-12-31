@@ -1,8 +1,8 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
-import { dirname, join } from "path";
+import { delimiter, dirname, join } from "path";
 import { fileURLToPath } from "url";
 import { checkoutIdentity, resolveMemoryLocation } from "../lib/memory-location.js";
 import { checkoutIdentityOf, memoryOmcRoot, memoryProjectRootOf } from "../../scripts/lib/memory-root.mjs";
@@ -92,8 +92,16 @@ function rememberPriority(cwd: string, home: string, note: string): void {
   });
 }
 
+// The commit identity comes from the environment, not from git configuration.
+const GIT_IDENTITY = {
+  GIT_AUTHOR_NAME: "t",
+  GIT_AUTHOR_EMAIL: "t@example.com",
+  GIT_COMMITTER_NAME: "t",
+  GIT_COMMITTER_EMAIL: "t@example.com",
+};
+
 function git(cwd: string, ...args: string[]): void {
-  execFileSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", ...args], { cwd, stdio: "ignore" });
+  execFileSync("git", args, { cwd, stdio: "ignore", env: { ...process.env, ...GIT_IDENTITY } });
 }
 
 describe("notepad of OMC_MEMORY=1 in the session-start and post-tool-use hooks", () => {
@@ -379,7 +387,7 @@ describe("script and TypeScript agree on the location and the checkout identity 
       const bare = join(root, "bare.git");
       execFileSync("git", ["clone", "-q", "--bare", repo, bare]);
       const bareLinked = join(root, "bare-linked");
-      git(bare, "worktree", "add", "-q", bareLinked, "-b", "feature");
+      git(bare, "worktree", "add", "-q", bareLinked, "-b", "bare-feature");
 
       await expectAgreement(repo, ".");
       await expectAgreement(join(repo, "src"), ".");
@@ -470,7 +478,7 @@ describe("script and TypeScript agree on the location and the checkout identity 
   );
 
   it(
-    "agrees for a submodule of a workspace, prefixed with its checkout path from the workspace root",
+    "agrees for a submodule of a workspace, with the identity of its outermost superproject prefixed by its path from the workspace root",
     async () => {
       const workspace = join(root, "submodule-workspace");
       mkdirSync(workspace);
@@ -484,7 +492,7 @@ describe("script and TypeScript agree on the location and the checkout identity 
       git(superproject, "commit", "-q", "-m", "add sub");
 
       await expectAgreement(superproject, "super:.");
-      await expectAgreement(join(superproject, "sub"), "super/sub:.");
+      await expectAgreement(join(superproject, "sub"), "super:.");
     },
     HOOK_TIMEOUT_MS,
   );
@@ -504,4 +512,107 @@ describe("script and TypeScript agree on the location and the checkout identity 
     },
     HOOK_TIMEOUT_MS,
   );
+});
+
+// The git calls a memory location costs. A git on PATH logs each call and then runs the real program; a second question about the
+// same directory in the same process asks git nothing. Windows is skipped: the shim is a shell script.
+describe.skipIf(process.platform === "win32")("git calls of the memory project in the script resolver", () => {
+  let root: string;
+  let log: string;
+
+  // The calls logged so far. The shim is on PATH from the start, so a question's cost is the difference of two counts.
+  function gitCalls(): number {
+    return existsSync(log) ? readFileSync(log, "utf-8").split("\n").filter((line) => line !== "").length : 0;
+  }
+
+  beforeEach(() => {
+    vi.stubEnv("OMC_STATE_DIR", undefined);
+    root = realpathSync.native(mkdtempSync(join(homedir(), "omc-memory-git-calls-")));
+    const home = join(root, "home");
+    mkdirSync(home);
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+    const shimDir = join(root, "shim");
+    mkdirSync(shimDir);
+    writeFileSync(
+      join(shimDir, "git"),
+      '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$OMC_GIT_CALL_LOG"\nPATH="$OMC_GIT_REAL_PATH"\nexec git "$@"\n',
+      { mode: 0o755 },
+    );
+    log = join(root, "git-calls.log");
+    vi.stubEnv("OMC_GIT_CALL_LOG", log);
+    vi.stubEnv("OMC_GIT_REAL_PATH", process.env.PATH ?? "");
+    vi.stubEnv("PATH", `${shimDir}${delimiter}${process.env.PATH ?? ""}`);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("asks git at most 7 times for a linked worktree, and nothing for a second question about it", () => {
+    const repo = join(root, "repo");
+    mkdirSync(repo);
+    git(repo, "init", "-q");
+    git(repo, "commit", "-q", "--allow-empty", "-m", "init");
+    const linked = join(root, "linked");
+    git(repo, "worktree", "add", "-q", linked, "-b", "feature");
+
+    const before = gitCalls();
+    expect(memoryProjectRootOf(linked)).toBe(repo);
+    expect(gitCalls() - before).toBeLessThanOrEqual(7);
+
+    const asked = gitCalls();
+    expect(checkoutIdentityOf(linked)).toBe("worktrees/linked");
+    expect(memoryProjectRootOf(linked)).toBe(repo);
+    expect(gitCalls() - asked).toBe(0);
+  }, HOOK_TIMEOUT_MS);
+
+  it("asks git at most 5 times for a repository, and nothing for a second question about a directory in it", () => {
+    const repo = join(root, "repo");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    git(repo, "init", "-q");
+    git(repo, "commit", "-q", "--allow-empty", "-m", "init");
+
+    const before = gitCalls();
+    expect(memoryProjectRootOf(join(repo, "src"))).toBe(repo);
+    expect(gitCalls() - before).toBeLessThanOrEqual(5);
+
+    const asked = gitCalls();
+    expect(checkoutIdentityOf(join(repo, "src"))).toBe(".");
+    expect(memoryProjectRootOf(join(repo, "src"))).toBe(repo);
+    expect(gitCalls() - asked).toBe(0);
+  }, HOOK_TIMEOUT_MS);
+
+  it("asks git nothing for a second question about a submodule and a linked worktree, both in a workspace", () => {
+    const workspace = join(root, "workspace");
+    mkdirSync(workspace);
+    writeFileSync(join(workspace, ".omc-workspace"), "{}\n");
+    const origin = join(root, "origin");
+    mkdirSync(origin);
+    git(origin, "init", "-q");
+    git(origin, "commit", "-q", "--allow-empty", "-m", "init");
+    const superproject = join(workspace, "super");
+    mkdirSync(superproject);
+    git(superproject, "init", "-q");
+    git(superproject, "commit", "-q", "--allow-empty", "-m", "init");
+    git(superproject, "-c", "protocol.file.allow=always", "submodule", "add", "-q", origin, "sub");
+    git(superproject, "commit", "-q", "-m", "add sub");
+    const app = join(workspace, "app");
+    mkdirSync(app);
+    git(app, "init", "-q");
+    git(app, "commit", "-q", "--allow-empty", "-m", "init");
+    const appLinked = join(workspace, "app-linked");
+    git(app, "worktree", "add", "-q", appLinked, "-b", "feature");
+
+    const sub = join(superproject, "sub");
+    expect(memoryProjectRootOf(sub)).toBe(workspace);
+    expect(memoryProjectRootOf(appLinked)).toBe(workspace);
+    const asked = gitCalls();
+    expect(checkoutIdentityOf(sub)).toBe("super:.");
+    expect(checkoutIdentityOf(appLinked)).toBe("app:worktrees/app-linked");
+    expect(memoryProjectRootOf(sub)).toBe(workspace);
+    expect(memoryProjectRootOf(appLinked)).toBe(workspace);
+    expect(gitCalls() - asked).toBe(0);
+  }, HOOK_TIMEOUT_MS);
 });

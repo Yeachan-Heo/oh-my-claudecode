@@ -45,6 +45,25 @@ function isHomeOrFilesystemRoot(path) {
   return real === nativeRealpath(homedir()) || dirname(real) === real;
 }
 
+// Projects remembered for this process, per directory, workspace and home directory. Only the project state is kept: a folder is
+// cheap to find again, and a refusal caused by git may pass. Bounded; the oldest entry goes first.
+const MAX_PROJECT_CACHE_SIZE = 64;
+const projectCache = new Map();
+
+// The memory project of a directory, asked of git once per process while it is a project.
+function projectOf(directory) {
+  const workspace = workspaceRootOf(directory);
+  const key = [nativeRealpath(directory), workspace ?? '', homedir()].join('\0');
+  const cached = projectCache.get(key);
+  if (cached !== undefined) return cached;
+  const project = memoryProjectOf(directory, workspace);
+  if (project.state === 'project') {
+    if (projectCache.size >= MAX_PROJECT_CACHE_SIZE) projectCache.delete(projectCache.keys().next().value);
+    projectCache.set(key, project);
+  }
+  return project;
+}
+
 /**
  * The project root of the memory of a directory (OMC_MEMORY=1), or null when that location is refused.
  *
@@ -52,7 +71,7 @@ function isHomeOrFilesystemRoot(path) {
  * @returns {string | null} Absolute path of the project root, or null
  */
 export function memoryProjectRootOf(directory) {
-  const project = memoryProjectOf(directory, workspaceRootOf(directory));
+  const project = projectOf(directory);
   return project.state === 'refused' ? null : project.root;
 }
 
@@ -64,7 +83,7 @@ export function memoryProjectRootOf(directory) {
  * @returns {string | null} The identity, or null
  */
 export function checkoutIdentityOf(dir) {
-  const project = memoryProjectOf(dir, workspaceRootOf(dir));
+  const project = projectOf(dir);
   if (project.state === 'project') return project.identity;
   if (project.state === 'folder') return '.';
   return isHomeOrFilesystemRoot(dir) ? '.' : null;
@@ -91,7 +110,7 @@ async function memoryProjectOmcRoot(project) {
  * @returns {Promise<string | null>} Absolute path of the .omc root, or null when the location is refused
  */
 export async function memoryOmcRoot(directory) {
-  const project = memoryProjectOf(directory, workspaceRootOf(directory));
+  const project = projectOf(directory);
   if (project.state === 'refused') return null;
   if (project.state === 'folder') return join(project.root, '.omc');
   return memoryProjectOmcRoot(project.root);
@@ -109,7 +128,7 @@ export async function memoryOmcRoot(directory) {
  */
 export function memoryEgressOf(cwd, root, options = {}) {
   const env = options.env ?? process.env;
-  const project = memorySwitch('memory', env) ? memoryProjectOf(cwd, workspaceRootOf(cwd)) : null;
+  const project = memorySwitch('memory', env) ? projectOf(cwd) : null;
   return createMemoryEgress({
     cwd,
     gitTop: gitTopOf(cwd),
