@@ -85,7 +85,7 @@ import {
   loadHeldWorkers, loadMergedTips, loadWithdrawnCommits, mergedTipRef, pinHeldWorker, pinMergedTip, pinPendingMergedTip,
   pinWithdrawnCommits, unpinHeldWorker, unpinMergedTip,
 } from './merge-tip-refs.js';
-import { leaderHasChangesOf } from './restored-changes.js';
+import { leaderHasChangesOf, sameInPathsOf } from './restored-changes.js';
 import { addsLinesOf, movesLinesOf, remerge } from './undone-change.js';
 
 // ---------------------------------------------------------------------------
@@ -140,7 +140,6 @@ interface HeldNotice {
   baseSha?: string;
   lookalikeSha?: string;
   tipSha?: string;
-  withdrawnBaseSha?: string;
 }
 
 interface PersistedState {
@@ -783,13 +782,8 @@ export async function startMergeOrchestrator(
   function persistState(): void {
     const heldNotices: Record<string, HeldNotice> = Object.fromEntries(savedNotices);
     for (const worker of workers.values()) {
-      const {
-        rewrittenBaseReported: baseSha, lookalikeReported: lookalikeSha, heldTipSha: tipSha,
-        withdrawnBaseSha,
-      } = worker;
-      if (baseSha || lookalikeSha || tipSha || withdrawnBaseSha) {
-        heldNotices[worker.workerName] = { baseSha, lookalikeSha, tipSha, withdrawnBaseSha };
-      }
+      const { rewrittenBaseReported: baseSha, lookalikeReported: lookalikeSha, heldTipSha: tipSha } = worker;
+      if (baseSha || lookalikeSha || tipSha) heldNotices[worker.workerName] = { baseSha, lookalikeSha, tipSha };
     }
     const payload: PersistedState = {
       lastShas: Object.fromEntries(
@@ -848,7 +842,7 @@ export async function startMergeOrchestrator(
     try {
       // A tip that was merged before has nothing new, also when the leader now has it only as a copy.
       if (Array.from(mergedTips).some((tip) => isAncestor(tips.workerSha, tip))) return;
-      staleBaseSha = formerLeaderCommit(tips);
+      staleBaseSha = formerLeaderCommit(tips) ?? droppedLeaderCommit(tips);
       if (!staleBaseSha && (!baseSha || isAncestor(baseSha, tips.leaderSha))) return;
     } catch {
       // Git could not tell; the message is owed until a later check can.
@@ -872,15 +866,6 @@ export async function startMergeOrchestrator(
     persistState();
   }
 
-  /** Whether the worker has a commit that the leader dropped. A failed read counts as one. */
-  function hasFormerLeaderCommit(tips: WorkerTips): boolean {
-    try {
-      return formerLeaderCommit(tips) !== undefined;
-    } catch {
-      return true;
-    }
-  }
-
   async function applyWithdrawnStatus(
     entry: WorkerEntry,
     status: 'integrated' | 'inherited' | 'withdrawn' | 'eligible' | 'unknown',
@@ -898,11 +883,7 @@ export async function startMergeOrchestrator(
     }
     if (status !== 'withdrawn') {
       entry.withdrawnReported = false;
-      // The leader can restore the worker's work first and its own dropped commit in a later poll.
-      if ((status !== 'unknown' || !hasFormerLeaderCommit(tips)) && entry.withdrawnBaseSha !== undefined) {
-        entry.withdrawnBaseSha = undefined;
-        persistState();
-      }
+      entry.withdrawnBaseSha = undefined;
       if (status !== 'unknown' && heldWorkers.delete(sanitizeName(entry.workerName))) {
         unpinHeldWorker(config.repoRoot, config.teamName, entry.workerName);
       }
@@ -919,10 +900,7 @@ export async function startMergeOrchestrator(
       }
       return;
     }
-    if (entry.withdrawnBaseSha !== tips.leaderSha) {
-      entry.withdrawnBaseSha = tips.leaderSha;
-      persistState();
-    }
+    entry.withdrawnBaseSha = tips.leaderSha;
     const heldName = sanitizeName(entry.workerName);
     if (!heldWorkers.get(heldName)) {
       const saved = pinHeldWorker(config.repoRoot, config.teamName, entry.workerName, tips.workerSha);
@@ -1045,6 +1023,45 @@ export async function startMergeOrchestrator(
       if ((err as { status?: number }).status === 1) return undefined;
       throw err;
     }
+  }
+
+  /**
+   * The commits the leader branch no longer has but the worker still contains, from the leader's reflog, without those
+   * that another one contains. --fork-point alone finds only the newest shared commit, which is the leader's tip once
+   * the worker merged the leader again.
+   */
+  function formerLeaderTips(tips: WorkerTips): string[] {
+    const shas = (...args: string[]): string[] => gitOutput(config.repoRoot, ...args).split('\n').filter((sha) => OBJECT_SHA.test(sha));
+    const outside = new Set(shas('rev-list', tips.workerSha, `^${tips.leaderSha}`));
+    const former = new Set(shas('log', '-g', '--format=%H', `refs/heads/${leaderBranchName}`, '--').filter((sha) => outside.has(sha)));
+    const forkPoint = formerLeaderCommit(tips);
+    if (forkPoint) former.add(forkPoint);
+    return former.size > 1 ? shas('merge-base', '--independent', ...former) : Array.from(former);
+  }
+
+  /** A dropped leader commit whose changes the worker would bring back, judged from file contents. */
+  function droppedLeaderCommit(tips: WorkerTips): string | undefined {
+    const { workerSha, leaderSha } = tips;
+    const { repoRoot } = config;
+    return formerLeaderTips(tips).find((tip) => {
+      const bases = mergeBases(tip, leaderSha);
+      if (bases.length === 0) return true;
+      if (leaderHasChangesOf(repoRoot, tip, bases, leaderSha)) return false;
+      const missing = gitOutput(repoRoot, 'rev-list', '--parents', tip, `^${leaderSha}`).split('\n').filter(Boolean)
+        .map((line) => line.split(' ') as [string, string?])
+        .filter(([sha, parent]) => !parent || !leaderHasChangesOf(repoRoot, sha, [parent], leaderSha));
+      if (missing.some(([, parent]) => !parent)) return true;
+      // The worker can have taken the commits out together, where one of them alone would conflict.
+      const workerBases = mergeBases(workerSha, leaderSha);
+      if (bases.every((base) => remerge(repoRoot, tip, base, workerSha) === 'same')
+        && !workerBases.some((base) => addsLinesOf(repoRoot, missing.map(([sha]) => sha), base, workerSha))) return false;
+      return missing.some(([sha, parent]) => (
+        // Where the worker's files are the leader's, a merge changes nothing; only moved lines could still come back.
+        sameInPathsOf(repoRoot, parent!, sha, leaderSha, workerSha)
+          ? addsLinesOf(repoRoot, [sha], leaderSha, workerSha)
+          : stillInWorker([sha], tips)
+      ));
+    });
   }
 
   // Patch ids are keyed by the two tips they relate, so an unchanged pair costs no Git work.
@@ -1284,16 +1301,14 @@ export async function startMergeOrchestrator(
     if (entry.heldTipSha) baseCandidates.push(entry.heldTipSha);
     // After a held worker is released by a restored (copied) change, its old base can be the
     // common ancestor rather than the tip remembered while it was held.
-    if (entry.withdrawnBaseSha) baseCandidates.push(...mergeBases(workerSha, leaderSha));
+    // The saved hold and the recorded merged work that both share show this also after a restart.
+    if (heldWorkers.has(sanitizeName(entry.workerName)) || outsideLeader.some(({ sharedBases }) => sharedBases.length > 0)) baseCandidates.push(...mergeBases(workerSha, leaderSha));
     for (let i = 0; i < baseCandidates.length; i += 1) {
       const baseSha = baseCandidates[i];
       if (!baseSha) continue;
       if (isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)) {
-        // The worker may have picked up a later leader commit that the leader dropped since. A worker released by a
-        // restored change still contains such commits rightly, but only if the leader has all of their changes again.
-        const droppedSha = formerLeaderCommit(tips);
-        if (droppedSha && (i === 0 || baseSha === entry.heldTipSha
-          || !leaderHasChangesOf(config.repoRoot, droppedSha, mergeBases(droppedSha, leaderSha), leaderSha))) continue;
+        // The worker may have picked up a later leader commit that the leader dropped since.
+        if (droppedLeaderCommit(tips)) continue;
         entry.baseSha = baseSha;
         entry.withdrawnBaseSha = undefined;
         return 'eligible';
@@ -1491,10 +1506,7 @@ export async function startMergeOrchestrator(
           adoptRebase(entry, rebaseDir);
           if (isAncestor(workerSha, tips.leaderSha) || isInheritedTip(entry, workerSha)) {
             entry.withdrawnReported = false;
-            if (entry.withdrawnBaseSha !== undefined) {
-              entry.withdrawnBaseSha = undefined;
-              persistState();
-            }
+            entry.withdrawnBaseSha = undefined;
             return;
           }
           return 'rebase-in-progress';
@@ -1744,7 +1756,6 @@ export async function startMergeOrchestrator(
         rewrittenBaseReported: savedNotices.get(workerName)?.baseSha,
         lookalikeReported: savedNotices.get(workerName)?.lookalikeSha,
         heldTipSha: savedNotices.get(workerName)?.tipSha,
-        withdrawnBaseSha: savedNotices.get(workerName)?.withdrawnBaseSha,
         consecutiveFailures: 0,
       };
       try {

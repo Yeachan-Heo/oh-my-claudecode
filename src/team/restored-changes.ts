@@ -56,11 +56,17 @@ export function leaderHasChangesOf(repoRoot: string, droppedSha: string, bases: 
     for (const [path, change] of changedPaths(repoRoot, base, droppedSha)) {
       const leader = missing.get(path)?.from;
       if (!leader) continue;
-      if (!change.from.mode.startsWith('100') || !change.to.mode.startsWith('100')
-        || leader.mode !== change.to.mode) return false;
+      if (![change.from, change.to, leader].every((side) => side.mode.startsWith('100'))) return false;
+      if (change.from.mode !== change.to.mode && leader.mode !== change.to.mode) return false;
       const ours = git(repoRoot, 'cat-file', 'blob', leader.sha);
       if (!mergeText(repoRoot, ours, change.from.sha, change.to.sha)?.equals(ours)) return false;
     }
     return true;
   });
+}
+
+/** Whether two commits have the same content at every path that `from..to` changes. */
+export function sameInPathsOf(repoRoot: string, from: string, to: string, one: string, other: string): boolean {
+  const different = changedPaths(repoRoot, one, other);
+  return Array.from(changedPaths(repoRoot, from, to).keys()).every((path) => !different.has(path));
 }
