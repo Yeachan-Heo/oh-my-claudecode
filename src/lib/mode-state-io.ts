@@ -308,8 +308,8 @@ function ownerLive(owner: MutationLockOwner): boolean | null {
   return current === 'absent' ? false : current === owner.processStart;
 }
 
-// Errno codes meaning the filesystem has no hard links (DrvFs, exFAT, some shares).
-const LINK_UNSUPPORTED_CODES = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL']);
+// Errno codes meaning the filesystem has no hard links (DrvFs, exFAT, some shares; libuv reports FAT and exFAT as EISDIR).
+const LINK_UNSUPPORTED_CODES = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL', 'EISDIR']);
 
 // An empty lock artifact younger than this is still being written by its publisher.
 const EMPTY_LOCK_GRACE_MS = 5000;

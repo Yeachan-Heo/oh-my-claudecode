@@ -21,7 +21,7 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import { dirname, join } from 'node:path';
-import { memoryRelocateCommand } from '../memory-relocate.js';
+import { memoryRelocateCommand, shellWordOf } from '../memory-relocate.js';
 import { memoryChangesListCommand, memoryChangesUndoCommand } from '../memory-changes.js';
 import { getMemoryPath } from '../../../hooks/project-memory/storage.js';
 import {
@@ -346,6 +346,31 @@ describe('omc memory relocate', () => {
     expect(stdoutText()).toContain(`The memory under ${oldPath} was not copied, so that move stays open.`);
     const record = JSON.parse(read(join(project, '.git', 'omc-project-path.json'))) as { sources: { path: string }[] };
     expect(record.sources.map((source) => source.path)).toEqual([oldPath]);
+  });
+
+  it('quotes the old path in the --from command and names the project, and says nothing else is to copy while the move stays open', async () => {
+    setEnv('OMC_STATE_DIR', state);
+    const project = gitProject('shop-api');
+    withOrigin(project);
+    // The folder name is the last part of the path, so the space in the parent folder keeps the state folder name.
+    const oldPath = join(work, 'old dir', 'shop');
+    const hash = sha16(REMOTE);
+    const oldState = join(state, `shop-${hash}`);
+    const newState = join(state, `shop-api-${hash}`);
+    const directive = { timestamp: 1, directive: 'Use pnpm', context: '', source: 'explicit', priority: 'normal' };
+    write(join(oldState, 'project-memory.json'), JSON.stringify({ version: '1', lastScanned: 1, projectRoot: oldPath, customNotes: [], userDirectives: [directive] }));
+    write(join(newState, 'project-memory.json'), JSON.stringify({ version: '1', lastScanned: 2, projectRoot: project, customNotes: [], userDirectives: [directive] }));
+    write(join(project, '.claude', 'settings.json'), JSON.stringify({ autoMemoryDirectory: join(work, 'elsewhere') }));
+    write(join(ccMemoryOf(oldPath), 'x.md'), 'old\n');
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(stdoutText()).toContain(`The memory under ${oldPath} was not copied, so that move stays open.`);
+    const quoted = process.platform === 'win32' ? `"${oldPath}"` : `'${oldPath}'`;
+    expect(stdoutText()).toContain(
+      `Run omc memory relocate --from ${quoted} --project ${shellWordOf(project)} once the settings allow the copy.`,
+    );
+    expect(stdoutText()).toContain('Nothing else to copy.');
+    expect(stdoutText()).not.toContain('already here');
   });
 
   it('keeps consent off through a move when the new name was switched off', async () => {
@@ -737,5 +762,24 @@ describe('omc memory relocate', () => {
 
     expect(await run({ project, from: oldPath })).toBe(0);
     expect(readdirSync(ccMemoryOf(project))).toEqual(['x.md']);
+  });
+});
+
+// The platform is passed in, so the Windows quoting is checked on every system.
+describe('shellWordOf', () => {
+  it('doubles the trailing backslash of a Windows path, so the closing quote is not escaped', () => {
+    expect(shellWordOf('E:\\', 'win32')).toBe('"E:\\\\"');
+    expect(shellWordOf('C:\\work\\shop', 'win32')).toBe('"C:\\work\\shop"');
+  });
+
+  it('single-quotes a Windows path with $ or a backtick, doubling each single quote', () => {
+    expect(shellWordOf('C:\\$Recycle\\a`b', 'win32')).toBe("'C:\\$Recycle\\a`b'");
+    expect(shellWordOf("C:\\it's $x\\", 'win32')).toBe("'C:\\it''s $x\\'");
+  });
+
+  it('quotes a POSIX path with a single quote for the POSIX shell, and leaves a plain path bare', () => {
+    expect(shellWordOf("/tmp/it's", 'linux')).toBe("'/tmp/it'\\''s'");
+    expect(shellWordOf('/tmp/$x', 'linux')).toBe("'/tmp/$x'");
+    expect(shellWordOf('/tmp/shop', 'linux')).toBe('/tmp/shop');
   });
 });

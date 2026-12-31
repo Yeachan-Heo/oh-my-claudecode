@@ -61,7 +61,7 @@ afterEach(() => {
 });
 
 describe('restore where hard links are refused', () => {
-  it.each(['EPERM', 'ENOSYS', 'ENOTSUP', 'EXDEV'])('moves the archived copy when linkSync fails with %s', (code) => {
+  it.each(['EPERM', 'ENOSYS', 'ENOTSUP', 'EXDEV', 'EISDIR'])('moves the archived copy when linkSync fails with %s', (code) => {
     refusal.linkCode = code;
 
     restoreSkill(archive, target, NOW);
