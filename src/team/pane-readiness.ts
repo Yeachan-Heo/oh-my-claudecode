@@ -599,16 +599,45 @@ export function paneAcceptsReply(
   return !choiceDialogIsOpen(lines, patternsFor(provider).idlePromptLine);
 }
 
-/** Whether a choice dialog is open: typed text or Enter would answer it. */
-export function paneShowsChoiceDialog(captured: string, provider?: CliAgentType): boolean {
-  return choiceDialogIsOpen(paneLines(captured), patternsFor(provider).idlePromptLine);
+/**
+ * Whether a choice dialog is open: typed text or Enter would answer it. `typedText` is the text the caller has just
+ * typed into the input line; a numbered line that echoes it is that input, not a choice.
+ */
+export function paneShowsChoiceDialog(captured: string, provider?: CliAgentType, typedText?: string): boolean {
+  return choiceDialogIsOpen(paneLines(captured), patternsFor(provider).idlePromptLine, typedText);
 }
 
-function choiceDialogIsOpen(lines: readonly string[], promptLine: RegExp): boolean {
+// A numbered line with its focus marker and frame border left out, white space removed: "1. Yes", "2) No".
+const NUMBERED_CHOICE_TEXT = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?(?:[❯›]\s*)?(\d+[.)]\s.*?)\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?$/u;
+
+function numberedChoiceText(line: string): string | null {
+  const match = NUMBERED_CHOICE_TEXT.exec(line);
+  return match ? squeeze(match[1] ?? '') : null;
+}
+
+// A focused choice line is the typed text on the input line when it starts that text and every numbered line below
+// it is part of that text too. A long text wraps, so the focused line can hold only the start of it. A numbered line
+// under it that the text does not hold, such as "  2. No" under "❯ 1. Yes", is a dialog.
+function echoesTypedText(lines: readonly string[], index: number, typedText: string): boolean {
+  const typed = squeeze(typedText);
+  const echoed = numberedChoiceText(lines[index] ?? '');
+  if (!echoed || !typed.startsWith(echoed)) return false;
+  return lines.slice(index + 1).every((line) => {
+    const choice = numberedChoiceText(line);
+    return choice === null || typed.includes(choice);
+  });
+}
+
+function choiceDialogIsOpen(lines: readonly string[], promptLine: RegExp, typedText?: string): boolean {
   const prompt = lines.findLastIndex((line) => promptLine.test(line));
   if (prompt < 0) return false;
   return (
-    lines.slice(prompt).some((line) => FOCUSED_CHOICE_LINE.test(line)) ||
+    lines.some(
+      (line, index) =>
+        index >= prompt &&
+        FOCUSED_CHOICE_LINE.test(line) &&
+        !(typedText !== undefined && echoesTypedText(lines, index, typedText)),
+    ) ||
     lines
       .slice(prompt + 1)
       .some((line) => CHOICE_FOOTER_LINE.test(line) && !BUSY_TIMER_LINE.test(line))

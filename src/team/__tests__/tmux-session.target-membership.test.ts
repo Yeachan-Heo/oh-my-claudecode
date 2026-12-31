@@ -785,6 +785,45 @@ describe('direct mailbox input guard', () => {
     expect(dependencies.sendWorker).not.toHaveBeenCalled();
   });
 
+  it.skipIf(!supportsStrictTmuxFixture)('sends worker input after a numbered text echoes on the input line', async () => {
+    tmuxUtilsMocks.tmuxExecAsync
+      .mockResolvedValueOnce({ stdout: '%9\n', stderr: '' })
+      .mockResolvedValueOnce({ stdout: '❯ ready\n', stderr: '' })
+      .mockResolvedValueOnce({ stdout: '❯ 1. Fix the build\n', stderr: '' });
+    const dependencies = effectDependencies();
+
+    const result = await invokeDirectMailboxEffect(workerTarget(), '1. Fix the build', dependencies);
+    const sent = sentKeyCommands();
+
+    expect(result).toEqual({ kind: 'confirmed', transport: 'tmux_send_keys', reason: 'worker_pane_notified' });
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toContain('1. Fix the build');
+    expect(sent[1]).toContain('Enter');
+    expect(dependencies.sendWorker).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(!supportsStrictTmuxFixture)('does not press Enter when a choice window opens under a numbered text typed as a message', async () => {
+    tmuxUtilsMocks.tmuxExecAsync
+      .mockResolvedValueOnce({ stdout: '%9\n', stderr: '' })
+      .mockResolvedValueOnce({ stdout: '❯ ready\n', stderr: '' })
+      .mockResolvedValueOnce({ stdout: '❯ 1. Yes\n  2. No\n', stderr: '' });
+    const dependencies = effectDependencies();
+
+    const result = await invokeDirectMailboxEffect(workerTarget(), '1. Yes, please', dependencies);
+    const sent = sentKeyCommands();
+
+    expect(result).toEqual({
+      kind: 'attempted_unconfirmed',
+      transport: 'tmux_send_keys',
+      reason: 'notification_delivery_uncertain',
+      cause: 'returned_false',
+    });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain('1. Yes, please');
+    expect(sent[0]).not.toContain('Enter');
+    expect(dependencies.sendWorker).not.toHaveBeenCalled();
+  });
+
   it('refuses CMUX leader input while a choice dialog is open', async () => {
     cmuxMocks.cmuxCaptureSurface.mockResolvedValueOnce(choiceDialog);
     const dependencies = effectDependencies();

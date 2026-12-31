@@ -1533,6 +1533,7 @@ export async function invokeDirectMailboxEffect(
         target.paneId,
         tmuxServerIdentity,
         dependencies.serverIdentityDependencies,
+        text,
       );
       if (postInputBlockReason) {
         return {
@@ -4364,7 +4365,8 @@ async function guardedSendLiteralAndEnter(
     tmuxCommandString(["send-keys", "-t", paneId, "-l", "--", text]),
   );
   if (literal.outcome !== "executed") return false;
-  if (await paneInputBlockReason(paneId, tmuxServerIdentity)) return false;
+  // The typed text is on the input line now: a numbered line that echoes it is not a choice dialog.
+  if (await paneInputBlockReason(paneId, tmuxServerIdentity, undefined, text)) return false;
   const enter = await runGuardedNativeTmuxCommand(
     tmuxServerIdentity,
     tmuxCommandString(["send-keys", "-t", paneId, "Enter"]),
@@ -4385,6 +4387,7 @@ async function paneInputBlockReason(
   paneId: string,
   tmuxServerIdentity: TmuxServerIdentity,
   serverIdentityDependencies?: TmuxServerIdentityDependencies,
+  typedText?: string,
 ): Promise<PaneInputBlockReason | undefined> {
   const observation = await capturePaneObservation(paneId, {
     operation: "guarded-notification",
@@ -4400,7 +4403,8 @@ async function paneInputBlockReason(
   if (trustPrompt === "cursor_workspace_trust")
     return "cursor_workspace_untrusted";
   if (trustPrompt) return "trust_prompt_pending";
-  if (paneShowsChoiceDialog(observation.captured)) return "choice_dialog_open";
+  if (paneShowsChoiceDialog(observation.captured, undefined, typedText))
+    return "choice_dialog_open";
   if (
     (await paneCopyModeObservation(
       paneId,
