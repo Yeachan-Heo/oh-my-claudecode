@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as readline from 'readline';
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { runSessionEndDeferredAction } from './callbacks.js';
 import { getOMCConfig } from '../../features/auto-update.js';
 import { buildConfigFromEnv, getEnabledPlatforms, getNotificationConfig } from '../../notifications/config.js';
@@ -1239,8 +1239,48 @@ export async function runSessionEndCallbacks(directory: string, sessionId: strin
   if (strict && outcome.status !== 'completed' && outcome.status !== 'skipped') throw new Error(`legacy-callback-${outcome.status}`);
 }
 
+/**
+ * Removes the queued questions and idle notices of the ending session from the chat queue (OMC_NOTIFY_OUTBOX=1 only).
+ * Never throws: a failure leaves the queue as it is and the session end goes on.
+ */
+async function dropEndingSessionQueuedChats(sessionId: string): Promise<void> {
+  try {
+    const { chatOutboxEnabled, dropQueuedChats } = await import('../../notifications/chat-outbox.js');
+    if (chatOutboxEnabled()) dropQueuedChats(sessionId);
+  } catch {
+    // Best effort: the queue keeps its entries.
+  }
+}
+
+/**
+ * Settles the open question of the ending session on the chat (OMC_NOTIFY_OUTBOX=1 only). The edit runs in a detached process,
+ * so the session end never waits for the network. Never throws.
+ */
+async function settleEndingSessionQuestion(sessionId: string): Promise<void> {
+  try {
+    const { chatOutboxEnabled } = await import('../../notifications/chat-outbox.js');
+    if (!chatOutboxEnabled()) return;
+    const openAlertsUrl = new URL('../../notifications/open-alerts.js', import.meta.url).href;
+    const childSource = `import(${JSON.stringify(openAlertsUrl)})\n` +
+      `  .then((alerts) => alerts.settleAlert(${JSON.stringify(`ask:${sessionId}`)}, "closed"))\n` +
+      `  .catch(() => {});`;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', childSource], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: process.env,
+    });
+    child.on('error', () => undefined);
+    child.unref();
+  } catch {
+    // Best effort: the open question stays as it is.
+  }
+}
+
 export async function runSessionEndNotifications(directory: string, sessionId: string, strict = false): Promise<void> {
+  await dropEndingSessionQueuedChats(sessionId);
   if (endsOffRecord(directory, sessionId)) return;
+  await settleEndingSessionQuestion(sessionId);
   const presence = sessionEndPresence(directory, sessionId);
   const profileName = sessionEndProfileName(presence);
   const config = getNotificationConfig(profileName);

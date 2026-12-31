@@ -32,6 +32,7 @@ import {
   createRemoteApprovalGate,
   listPendingApprovals,
   readRecordedApprovalDecision,
+  withQuestionSettlement,
   writeApprovalDecision,
   writeHumanAnswer,
 } from '../graph/runtime/remote-approval.js';
@@ -334,6 +335,8 @@ async function runAction(
 
   const approvalMode = approvalOptions.approvalMode ?? 'stdin';
   const timeoutPolicy = approvalOptions.approvalTimeoutPolicy ?? 'deny';
+  // Settles the chat message of an open question (open-alerts.ts); a question is open only with OMC_NOTIFY_OUTBOX=1.
+  const { settleAlert } = await import('../notifications/open-alerts.js');
 
   let prompter;
   if (approvalMode === 'remote') {
@@ -344,6 +347,7 @@ async function runAction(
         ? { timeoutMs: approvalOptions.approvalTimeout * 1000 }
         : {}),
       timeoutPolicy: timeoutPolicy === 'approve' ? 'approved' : 'denied',
+      onSettled: (request, outcome) => settleAlert(`approval:${request.run_id}:${request.activation_id}`, outcome),
       notifier: async (request, record) => {
         // Lazy import keeps `omc graph --help` free of the notifications stack.
         const { notify } = await import('../notifications/index.js');
@@ -390,12 +394,18 @@ async function runAction(
         message: questionMessage(request, record, runsRoot),
         projectPath: process.cwd(),
         reason: `graph question: ${record.node_id}`,
+        subject: `ask:${record.run_id}:${record.activation_id}`,
         // An empty pane and session opt out of the current-pane default: a chat reply must not be typed into a shell.
         tmuxPaneId: '',
         tmuxSession: '',
       });
     },
   });
+
+  // A question is settled `answered` when its answer was polled, `closed` otherwise, as the runner closes it.
+  const askSettlement = withQuestionSettlement(askPrompter, (request, outcome) =>
+    settleAlert(`ask:${request.run_id}:${request.activation_id}`, outcome),
+  );
 
   // Gates read files and gh; an escalating gate that fails or expires posts one line to the approval-request channel.
   const gatePrompter = createGatePrompter({
@@ -428,7 +438,7 @@ async function runAction(
       new AgentNodeExecutor(undefined, resolvedTarget?.workdir, spend),
     ],
     prompter,
-    askPrompter,
+    askPrompter: askSettlement.prompter,
     gatePrompter,
     suspendWhenBlocked: approvalOptions.suspendWhenBlocked,
     reporter: createAsciiProgressReporter(),
@@ -455,6 +465,7 @@ async function runAction(
   } finally {
     if (spend.wasRefused) writeGraphBudgetReport(stateRoot, sealed.run_id, spend);
     setGraphRunState(stateRoot, sealed.run_id, false, spend.spent, startedAt);
+    await askSettlement.settled();
   }
 }
 

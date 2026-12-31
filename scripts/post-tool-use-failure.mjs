@@ -387,6 +387,19 @@ async function main() {
       }
     }
 
+    // Open questions (OMC_NOTIFY_OUTBOX=1): a failed answer to an AskUserQuestion closes its note on the phone. Not part of the recovery switch.
+    if (process.env.OMC_NOTIFY_OUTBOX === '1') {
+      try {
+        const sessionId = data?.session_id || data?.sessionId;
+        if ((data?.tool_name || data?.toolName) === 'AskUserQuestion' && typeof sessionId === 'string' && sessionId) {
+          const { settleAskFromHook } = await import(new URL('./lib/settle-ask.mjs', import.meta.url));
+          settleAskFromHook(sessionId, 'closed');
+        }
+      } catch {
+        // Advisory: a phone note never blocks the hook.
+      }
+    }
+
     await runAgentPool(maskedData);
 
     // Opt-in shell checks (OMC_SHELL_CHECKS=1): record known Bash/PowerShell error classes. Never affects the hook.

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -222,6 +222,56 @@ describe('SessionEnd action runner', () => {
     expect(fetchCalls.filter((call) => call.url.startsWith('https://ntfy.sh/'))).toHaveLength(sent.includes('ntfy') ? 1 : 0);
     // The callback action never gets the ntfy topic: only the notification action delivers to ntfy.
     expect(callbackEnv.OMC_NTFY_TOPIC).toBeUndefined();
+  });
+
+  it('settles the ended session question in a detached process with the notification environment, and drops only its questions', async () => {
+    const configDir = mkdtempSync(join(tmpdir(), 'omc-action-config-settle-'));
+    directories.push(configDir);
+    writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify({}));
+    vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+    vi.stubEnv('OMC_NOTIFY_OUTBOX', '1');
+    vi.stubEnv('OMC_TELEGRAM', '1');
+    vi.stubEnv('OMC_TELEGRAM_BOT_TOKEN', '123:settle');
+    vi.stubEnv('OMC_TELEGRAM_CHAT_ID', '42');
+    const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-settle-'));
+    directories.push(directory);
+    const child = Object.assign(new EventEmitter(), { pid: 12352, unref: vi.fn() });
+    childProcess.spawn.mockReset();
+    childProcess.spawn.mockReturnValue(child);
+    const notificationEnv = runnerEnvironment(context(directory, 'notification'));
+
+    const queued = await withEnv(notificationEnv, async () => {
+      const chat = await import('../../../notifications/chat-outbox.js');
+      const { outboxRoot } = await import('../../../notifications/outbox.js');
+      const { runSessionEndNotifications } = await import('../index.js');
+      const alert = { purpose: 'alert' as const, platform: 'telegram' as const, target: '123:42' };
+      chat.enqueueChat({ ...alert, event: 'ask-user-question', ownerSessionId: 's1', sessionIds: ['s1'], parts: ['Which?'] });
+      chat.enqueueChat({ ...alert, event: 'turn-failed', ownerSessionId: 's1', sessionIds: ['s1'], parts: ['Failed'] });
+      chat.enqueueChat({ ...alert, event: 'approval-request', ownerSessionId: 'run1', sessionIds: ['run1', 's1'], parts: ['Approve?'] });
+      chat.enqueueChat({ ...alert, purpose: 'reply', event: 'channel-block', ownerSessionId: 's1', sessionIds: ['s1'], parts: ['Blocked'] });
+
+      await runSessionEndNotifications(directory, 's1');
+
+      const dir = join(outboxRoot(), 'chat');
+      return readdirSync(dir)
+        .filter((name) => name.endsWith('.json'))
+        .map((name) => JSON.parse(readFileSync(join(dir, name), 'utf8')) as { purpose: string; event: string; ownerSessionId: string; sessionIds: string[] });
+    });
+
+    expect(queued).toEqual(expect.arrayContaining([
+      expect.objectContaining({ purpose: 'alert', event: 'turn-failed', ownerSessionId: 's1' }),
+      expect.objectContaining({ purpose: 'alert', event: 'approval-request', ownerSessionId: 'run1', sessionIds: ['run1', 's1'] }),
+      expect.objectContaining({ purpose: 'reply', event: 'channel-block', ownerSessionId: 's1' }),
+    ]));
+    expect(queued.some((entry) => entry.event === 'ask-user-question' && entry.ownerSessionId === 's1')).toBe(false);
+
+    const settle = childProcess.spawn.mock.calls.find(([, args]) => (args as string[]).some((arg) => arg.includes('settleAlert')));
+    expect(settle).toBeDefined();
+    const [command, args, options] = settle as [string, string[], { detached: boolean; stdio: string; env: NodeJS.ProcessEnv }];
+    expect(command).toBe(process.execPath);
+    expect(args[2]).toContain('ask:s1');
+    expect(options).toMatchObject({ detached: true, stdio: 'ignore' });
+    expect(options.env).toMatchObject({ OMC_NOTIFY_OUTBOX: '1', OMC_TELEGRAM_BOT_TOKEN: '123:settle' });
   });
 
   it('tags the migrated legacy Telegram message on session-end only, not on session-idle', async () => {

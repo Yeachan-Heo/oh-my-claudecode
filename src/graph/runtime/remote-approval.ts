@@ -58,6 +58,33 @@ import type {
 
 type Decision = "approved" | "denied";
 
+/** How an open question ends: answered, or closed without an answer (timed out, aborted, or the run ended first). */
+export type SettleOutcome = "answered" | "closed";
+
+/**
+ * The longest a settlement may hold up the run. The gate and the command wait this long at most for the settlement of an
+ * open question; a settlement still running after that goes on in the background.
+ */
+const SETTLE_WAIT_MS = 5_000;
+
+/** Starts a settlement that never rejects: a failure is swallowed, so the run never stops for it. */
+function settleLater(settle: () => Promise<void>): Promise<void> {
+  return Promise.resolve().then(settle).catch(() => undefined);
+}
+
+/** Waits for the settlements (each one from settleLater), at most SETTLE_WAIT_MS in all. */
+export async function awaitSettlements(settlements: readonly Promise<void>[]): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, SETTLE_WAIT_MS);
+  });
+  try {
+    await Promise.race([Promise.all(settlements), expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Persisted pending-request artifact (one per activation). */
 export interface PendingApprovalRecord {
   readonly kind: "approval" | "answer";
@@ -124,6 +151,11 @@ export interface RemoteApprovalGateOptions {
     request: ApprovalRequest,
     record: PendingApprovalRecord,
   ) => void | Promise<void>;
+  /**
+   * Settles the chat message of the request once it is decided (`answered`), aborted or timed out (`closed`). Waited for at
+   * most 5 s; errors are swallowed.
+   */
+  readonly onSettled?: (request: ApprovalRequest, outcome: SettleOutcome) => Promise<void>;
   /** Injectable clock + sleep for tests. */
   readonly now?: () => number;
   readonly sleep?: (ms: number) => Promise<void>;
@@ -313,10 +345,14 @@ export function createRemoteApprovalGate(
   const timeoutPolicy = options.timeoutPolicy ?? DEFAULT_TIMEOUT_POLICY;
   const now = options.now ?? (() => Date.now());
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const onSettled = options.onSettled;
 
   return {
     async prompt(request: ApprovalRequest): Promise<Decision> {
       const runDir = resolveRunDirHandle(options.runsRoot, options.runId);
+      const settle = async (outcome: SettleOutcome): Promise<void> => {
+        if (onSettled !== undefined) await awaitSettlements([settleLater(() => onSettled(request, outcome))]);
+      };
       assertSafeContainedFileName(request.activation_id);
       assertSafeContainedFileName(request.node_id);
 
@@ -352,12 +388,14 @@ export function createRemoteApprovalGate(
           // Resolution observed: log the decision, approved or denied alike, then retire the pending artifact (best-effort).
           logAnswerEvent(runDir, { event: "accepted", run_id: request.run_id, activation_id: request.activation_id, decision: decision.decision });
           retirePendingArtifact(runDir, request.activation_id);
+          await settle("answered");
           return decision.decision;
         }
         // An aborted/killed run must not hang in the poll loop: resolve
         // denied (fail closed) and let the runner's fence settle ownership.
         if (options.signal?.aborted === true) {
           retirePendingArtifact(runDir, request.activation_id);
+          await settle("closed");
           return "denied";
         }
         if (
@@ -365,6 +403,7 @@ export function createRemoteApprovalGate(
           now() - startedAtMs >= options.timeoutMs
         ) {
           retirePendingArtifact(runDir, request.activation_id);
+          await settle("closed");
           return timeoutPolicy;
         }
         await sleep(pollIntervalMs);
@@ -605,6 +644,41 @@ export function createHumanAskPrompter(options: HumanAskPrompterOptions): HumanA
     close(request: HumanAskRequest): void {
       retirePendingArtifact(runDirFor(), request.activation_id);
     },
+  };
+}
+
+export interface SettlingAskPrompter {
+  readonly prompter: HumanAskPrompter;
+  /** Waits for the settlements that close started, at most 5 s in all. */
+  settled(): Promise<void>;
+}
+
+/**
+ * Settles each human-ask question when the runner closes it: `answered` for a question whose answer poll returned, `closed`
+ * for the rest (timed out, aborted, or the run ended first). The settlements run in the background; settled() waits for
+ * them at most 5 s in all.
+ */
+export function withQuestionSettlement(
+  prompter: HumanAskPrompter,
+  settle: (request: HumanAskRequest, outcome: SettleOutcome) => Promise<void>,
+): SettlingAskPrompter {
+  const answered = new Set<string>();
+  const settlements: Promise<void>[] = [];
+  return {
+    prompter: {
+      open: (request, nowMs) => prompter.open(request, nowMs),
+      poll(request) {
+        const answer = prompter.poll(request);
+        if (answer !== null) answered.add(request.activation_id);
+        return answer;
+      },
+      close(request) {
+        prompter.close(request);
+        const outcome: SettleOutcome = answered.has(request.activation_id) ? "answered" : "closed";
+        settlements.push(settleLater(() => settle(request, outcome)));
+      },
+    },
+    settled: () => awaitSettlements(settlements),
   };
 }
 
