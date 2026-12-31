@@ -161,7 +161,7 @@ describe('a recovery of an ACP worker', () => {
       program,
     ]);
     expect(pending.conversation).toBeUndefined();
-    expect(pending.gate.env).not.toHaveProperty('OMC_TEAM_WORKER_TRANSPORT');
+    expect(pending.gate.env?.OMC_TEAM_WORKER_TRANSPORT).toBe('acp');
     expect(resolveWorkerConversation).not.toHaveBeenCalled();
   });
 
