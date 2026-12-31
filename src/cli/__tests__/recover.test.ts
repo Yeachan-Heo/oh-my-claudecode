@@ -462,7 +462,7 @@ describe('omc recover', () => {
     process.env.OMC_RECOVER = '1';
     const io = captured();
     expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, io.out)).toBe(0);
-    expect(io.lines).toEqual([]);
+    expect(io.lines).toEqual([`mid: resumed in tmux session omc-recover-mid (cwd ${f.project})`]);
     expect(calls(f)).toHaveLength(1);
   });
 
