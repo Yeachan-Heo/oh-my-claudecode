@@ -438,6 +438,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_DAEMON_HANDOFF",
+      "class": "public"
+    },
+    {
       "name": "OMC_DAILY_CHAIN_LIMIT",
       "class": "internal"
     },
@@ -2196,6 +2200,18 @@
     {
       "name": "OMC_SERVE_TOKEN",
       "class": "public"
+    },
+    {
+      "name": "OMC_SERVICE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SERVICE_LAUNCHER",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SERVICE_NAME",
+      "class": "internal"
     },
     {
       "name": "OMC_SESSIONEND_CLEANUP_BUDGET_MS",

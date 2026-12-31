@@ -920,6 +920,29 @@ const features: FeatureEntry[] = [
     needs: [{ kind: 'program', anyOf: ['tmux'] }],
     docs: 'docs/REFERENCE.md',
   },
+  {
+    id: 'daemon-handoff',
+    group: 'long-running',
+    title: 'Keep omc wait up to date',
+    summary: 'After an OMC update, omc wait in the background switches to the installed version by itself.',
+    switch: { kind: 'env', env: 'OMC_DAEMON_HANDOFF', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'runs-program',
+        when: 'on',
+        text: 'After an update, omc wait checks that the new version loads, starts a new copy of itself and ends. If the new copy does not start, the old one keeps running.',
+      },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Two small files in the global state folder keep the installed version and the time of the last restart message.',
+      },
+    ],
+    surface: 'both',
+    needs: [],
+    docs: 'docs/REFERENCE.md',
+  },
 ];
 
 const settings: SettingEntry[] = [
@@ -1057,6 +1080,10 @@ const internal: GroupFile['internal'] = [
   {
     name: 'OMC_STOP_DISPATCH_CHILD',
     reason: 'Set by the Stop dispatcher on the hook child it starts again (stop-primary.mjs); the user does not set it.',
+  },
+  {
+    name: 'OMC_SERVICE',
+    reason: 'Set by the service file that runs the daemon, not by the user; the daemon asks the service launcher which code it would start.',
   },
 ];
 

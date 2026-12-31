@@ -331,6 +331,8 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'STALL_WARNING',
     'RALPH_LOOP_SESSION_TIMEOUT_SECONDS',
     'PRE_TOOL_ADVISORY_COOLDOWN_MS',
+    'DAEMON_HANDOFF',
+    'SERVICE',
   ],
   safety: [
     'GIT_GUARDRAILS',

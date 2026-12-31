@@ -45,6 +45,7 @@ export const OPTIONAL_GENERATED_PAYLOADS = new Set([
   'dist/hooks/memory-utility-bridge.cjs',
   'dist/hooks/wiki/wiki-evidence.js',
   'dist/lib/code-index/pointers.js',
+  'dist/lib/daemon-code.js',
   'dist/lib/memory-guard/blacklist.js',
   'dist/lib/memory-guard/config.js',
   'dist/lib/memory-guard/verdict.js',

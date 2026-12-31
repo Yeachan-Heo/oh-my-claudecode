@@ -491,4 +491,23 @@ describe('daemon child environment allowlist', () => {
     process.env = { ...originalEnv, TMUX_TMPDIR: '/custom/tmux-sockets' };
     expect(createMinimalDaemonEnv().TMUX_TMPDIR).toBe('/custom/tmux-sockets');
   });
+
+  it('forwards OMC_HOME, XDG_STATE_HOME and OMC_DAEMON_HANDOFF, and not the service variables', () => {
+    process.env = {
+      ...originalEnv,
+      OMC_HOME: '/custom/omc',
+      XDG_STATE_HOME: '/custom/state',
+      OMC_DAEMON_HANDOFF: '1',
+      OMC_SERVICE: '1',
+      OMC_SERVICE_NAME: 'omc',
+      OMC_SERVICE_LAUNCHER: '/custom/launcher.js',
+    };
+    const env = createMinimalDaemonEnv();
+    expect(env.OMC_HOME).toBe('/custom/omc');
+    expect(env.XDG_STATE_HOME).toBe('/custom/state');
+    expect(env.OMC_DAEMON_HANDOFF).toBe('1');
+    expect(env.OMC_SERVICE).toBeUndefined();
+    expect(env.OMC_SERVICE_NAME).toBeUndefined();
+    expect(env.OMC_SERVICE_LAUNCHER).toBeUndefined();
+  });
 });

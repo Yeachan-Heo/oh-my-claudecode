@@ -90,6 +90,8 @@ export interface DaemonState {
   isRunning: boolean;
   /** Process ID if running */
   pid: number | null;
+  /** omc version the daemon runs; recorded only while OMC_DAEMON_HANDOFF=1 */
+  version?: string;
   /** When daemon started */
   startedAt: Date | null;
   /** Last poll timestamp */
