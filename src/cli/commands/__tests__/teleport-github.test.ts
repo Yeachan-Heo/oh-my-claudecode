@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as providers from '../../../providers/index.js';
@@ -29,6 +29,14 @@ function publish(remote: string, ref = prRef): string {
   const sha = git('-C', remote, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', remote);
   git('-C', remote, 'update-ref', ref, sha);
   return sha;
+}
+
+// Put a gh stub first on PATH. It prints `output` and exits with `status`.
+function stubGh(output: string, status = 0): void {
+  const bin = join(root, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'gh'), `#!/bin/sh\nprintf '%s' '${output}'\nexit ${status}\n`, { mode: 0o755 });
+  vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
 }
 
 describe('teleport GitHub PR worktrees', () => {
@@ -204,9 +212,150 @@ describe('teleport GitHub PR worktrees', () => {
   ])('still creates %s from the requested base', async (ref, branch) => {
     vi.mocked(GitHubProvider.prototype.viewPR).mockReturnValue(null);
     vi.spyOn(GitHubProvider.prototype, 'viewIssue').mockReturnValue({ title: 'Issue' });
-    const base = publish(origin, 'refs/heads/release');
+    const base = publish(upstream, 'refs/heads/release');
     const result = await teleportCommand(ref, { worktreePath, base: 'release', json: true });
     expect(result).toMatchObject({ success: true, branch });
     expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(base);
+  });
+
+  describe('fork source', () => {
+    const forkParentJson = '{"isFork":true,"parent":{"owner":{"login":"parent"},"name":"repo"}}';
+
+    it('starts a feature from the default branch of the upstream remote', async () => {
+      const target = publish(upstream, 'refs/heads/main');
+
+      const result = await teleportCommand('search', { worktreePath, json: true });
+
+      expect(result).toEqual({
+        success: true,
+        worktreePath: join(worktreePath, 'feat/repo-search'),
+        branch: 'feat/search',
+        base: 'main',
+        baseRepository: 'parent/repo',
+        warnings: [],
+      });
+      expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(target);
+    });
+
+    it('starts from the default branch that the upstream HEAD names', async () => {
+      publish(upstream, 'refs/heads/main');
+      const dev = publish(upstream, 'refs/heads/dev');
+      git('-C', upstream, 'symbolic-ref', 'HEAD', 'refs/heads/dev');
+
+      const result = await teleportCommand('search', { worktreePath, json: true });
+
+      expect(result).toMatchObject({ success: true, base: 'dev', baseRepository: 'parent/repo' });
+      expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(dev);
+    });
+
+    it('starts from the requested upstream branch', async () => {
+      const main = publish(upstream, 'refs/heads/main');
+      publish(upstream, 'refs/heads/dev');
+      git('-C', upstream, 'symbolic-ref', 'HEAD', 'refs/heads/dev');
+
+      const result = await teleportCommand('search', { worktreePath, base: 'main', json: true });
+
+      expect(result).toMatchObject({ success: true, base: 'main', baseRepository: 'parent/repo' });
+      expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(main);
+    });
+
+    it('starts from the parent of a fork without an upstream remote', async () => {
+      const target = publish(upstream, 'refs/heads/main');
+      git('remote', 'remove', 'upstream');
+      stubGh(forkParentJson);
+
+      const result = await teleportCommand('search', { worktreePath, json: true });
+
+      expect(result).toMatchObject({ success: true, base: 'main', baseRepository: 'parent/repo', warnings: [] });
+      expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(target);
+    });
+
+    it('keeps origin for --base origin/<branch>, without asking gh', async () => {
+      const head = git('rev-parse', 'HEAD');
+      publish(upstream, 'refs/heads/main');
+      git('remote', 'remove', 'upstream');
+      stubGh(forkParentJson);
+
+      const result = await teleportCommand('search', { worktreePath, base: 'origin/main', json: true });
+
+      expect(result).toMatchObject({ success: true, base: 'main', baseRepository: 'fork/repo', warnings: [] });
+      expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(head);
+    });
+
+    it('keeps origin when omc.baseRemote is origin, before looking at upstream', async () => {
+      const head = git('rev-parse', 'HEAD');
+      publish(upstream, 'refs/heads/main');
+      git('config', 'omc.baseRemote', 'origin');
+      stubGh(forkParentJson);
+
+      const result = await teleportCommand('search', { worktreePath, json: true });
+
+      expect(result).toMatchObject({ success: true, base: 'main', baseRepository: 'fork/repo', warnings: [] });
+      expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(head);
+    });
+
+    it('warns when origin/<base> has commits the source does not', async () => {
+      for (const message of ['own 1', 'own 2']) {
+        const sha = git('-C', origin, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', message);
+        git('-C', origin, 'update-ref', 'refs/heads/main', sha);
+      }
+      git('fetch', 'origin');
+
+      const result = await teleportCommand('search', { worktreePath, json: true });
+
+      expect(result).toMatchObject({ success: true, base: 'main', baseRepository: 'parent/repo' });
+      expect(result.warnings).toEqual([
+        'origin/main has 2 commits that parent/repo does not. To start from it, use --base origin/main, or run git config omc.baseRemote origin to keep it for this project.',
+      ]);
+    });
+
+    it('starts from origin and warns when gh fails', async () => {
+      const head = git('rev-parse', 'HEAD');
+      publish(upstream, 'refs/heads/main');
+      git('remote', 'remove', 'upstream');
+      stubGh('', 1);
+
+      const result = await teleportCommand('search', { worktreePath, json: true });
+
+      expect(result).toMatchObject({ success: true, base: 'main', baseRepository: 'fork/repo' });
+      expect(result.warnings).toEqual(['Could not check whether fork/repo is a fork (gh failed). Starting from origin/main.']);
+      expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(head);
+    });
+
+    it('reuses an existing branch with a warning', async () => {
+      git('branch', 'feat/search');
+      publish(upstream, 'refs/heads/main');
+
+      const result = await teleportCommand('search', { worktreePath, json: true });
+
+      expect(result.success).toBe(true);
+      expect(result.warnings).toEqual(['Branch feat/search already exists and was reused; it may start from an older base.']);
+    });
+
+    it('fails without creating anything when the source cannot be fetched', async () => {
+      rmSync(upstream, { recursive: true });
+
+      const result = await teleportCommand('search', { worktreePath, json: true });
+
+      expect(result).toEqual({
+        success: false,
+        error: 'Could not fetch the default branch from parent/repo. No worktree was created.',
+      });
+      expect(existsSync(join(worktreePath, 'feat/repo-search'))).toBe(false);
+      expect(git('branch', '--list', 'feat/search')).toBe('');
+    });
+
+    it('finds a bare PR number in the fork source when origin does not have it', async () => {
+      const target = publish(upstream);
+      vi.spyOn(GitHubProvider.prototype, 'viewIssue').mockReturnValue(null);
+      vi.mocked(GitHubProvider.prototype.viewPR).mockImplementation((_number, owner) =>
+        owner === 'parent' ? { title: 'Review', headBranch: 'topic' } : null,
+      );
+
+      const result = await teleportCommand('#42', { worktreePath, json: true });
+
+      expect(result).toMatchObject({ success: true, branch: 'topic', base: null, baseRepository: null });
+      expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(target);
+    });
   });
 });
