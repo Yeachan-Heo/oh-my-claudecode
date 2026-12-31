@@ -318,11 +318,11 @@ describe('channel stream hook entry', () => {
 describe('channel stream hook registration', () => {
   const HOOKS_DOC = new URL('../../docs/HOOKS.md', import.meta.url);
 
-  it('registers the channel stream hook under StopFailure and not under Interrupt', () => {
+  it('registers the channel stream hook under StopFailure and Interrupt', () => {
     const hooks = JSON.parse(readFileSync(new URL('../../hooks/hooks.json', import.meta.url), 'utf8')).hooks;
     const registered = (event) => (hooks[event] ?? []).some((entry) => entry.hooks.some((hook) => hook.args.some((arg) => arg.endsWith('channel-stream-hook.mjs'))));
     expect(registered('StopFailure')).toBe(true);
-    expect(registered('Interrupt')).toBe(false);
+    expect(registered('Interrupt')).toBe(true);
   });
 
   it('the hooks reference documents StopFailure in the row of the stop-failure record', () => {

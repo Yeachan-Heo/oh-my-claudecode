@@ -146,9 +146,9 @@ export function recallAsyncDeliver(target: HookTarget): string | null {
 
 export { captureRemoteEvent, recallFailedLogPath, recallHandlePath, remoteSpoolPath };
 
-/** The external memory context of a session start (claude-mem), framed as untrusted data; null when none, or when the budget ends first. */
+/** The external memory context of a session start (claude-mem), framed as untrusted data; null when none, or when the budget ends first. The request itself ends at the budget too. */
 export function sessionStartExternal(input: { cwd: string; env?: NodeJS.ProcessEnv; budgetMs: number }): Promise<string | null> {
-  return within(externalSessionStartText(input.cwd, input.env ?? process.env), input.budgetMs, null);
+  return within(externalSessionStartText(input.cwd, input.env ?? process.env, input.budgetMs), input.budgetMs, null);
 }
 
 /** The list of items injected in this session, for the summary before a compaction. Only with OMC_MEMORY_RECALL=on. */

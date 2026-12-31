@@ -9,6 +9,7 @@
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
+import { pairRefusedSender } from "./webhook-channel.js";
 import { openWebSocket, type WsOptions } from "./ws-client.js";
 import {
   nip04Decrypt,
@@ -20,7 +21,12 @@ import {
 } from "./nostr-crypto.js";
 
 const DIRECT_MESSAGE_KIND = 4;
+const SUBSCRIPTION_ID = "omc-dm";
 const RETRY_MS = 5000;
+/** A resumed subscription asks for events from this long before its relay's last data, so a message sent during a break is not missed. */
+const RESUME_OVERLAP_S = 60;
+/** A subscription that hears nothing for this long is pinged, then dropped if it stays silent: a slept laptop or an expired NAT entry leaves a socket that never reports close. */
+export const NOSTR_IDLE_TIMEOUT_MS = 60_000;
 const PUBLISH_TIMEOUT_MS = 10_000;
 /** Ids of recent events, so a relay that sends one twice is handled once. */
 const SEEN_LIMIT = 5000;
@@ -68,20 +74,34 @@ export function nostrInbound(frame: string, ownPublicKey: string, secretKey: Buf
   };
 }
 
+/** True for the relay's end-of-stored-events mark of our subscription: the events before it are history replayed on connect. */
+function endOfStoredEvents(frame: string): boolean {
+  try {
+    const parts = JSON.parse(frame) as unknown;
+    return Array.isArray(parts) && parts[0] === "EOSE" && parts[1] === SUBSCRIPTION_ID;
+  } catch {
+    return false;
+  }
+}
+
 export interface NostrInboundOptions {
   settings: NostrSettings & { secretKey: Buffer; relays: string[] };
   onMessage: InboundHandler;
   signal: AbortSignal;
   log: (message: string) => void;
   senderAllowed: (senderId: string) => boolean;
+  /** Called with the sender id of each live message the gate refuses: the pairing hook. */
+  refused?: (senderId: string) => void;
   connect?: WsOptions["connect"];
 }
 
 /** Holds one subscription per relay until the signal aborts; a closed relay connection is reopened after RETRY_MS. */
 export async function runNostrInbound(options: NostrInboundOptions): Promise<void> {
-  const { settings, onMessage, signal, log, senderAllowed } = options;
+  const { settings, onMessage, signal, log, senderAllowed, refused } = options;
   const ownPublicKey = schnorrPublicKey(settings.secretKey).toString("hex");
   const seen = new Set<string>();
+  // Per relay, the time (Unix seconds) a reconnect resumes from: the last data it sent once its connection reached the EOSE.
+  const lastDataAt = new Map<string, number>();
   // A frame that is not JSON, or not a direct message to this key, is dropped without an error.
   const parseInbound = (frame: string): ReturnType<typeof nostrInbound> => {
     try {
@@ -93,20 +113,37 @@ export async function runNostrInbound(options: NostrInboundOptions): Promise<voi
   const serve = async (relay: string): Promise<void> => {
     while (!signal.aborted) {
       await new Promise<void>((resolve) => {
+        // Set by this connection's end-of-stored-events mark. Before it, a message is history replayed on connect and never starts pairing.
+        let live = false;
         openWebSocket({
           url: relay,
           connect: options.connect,
           signal,
+          idleTimeoutMs: NOSTR_IDLE_TIMEOUT_MS,
           onOpen: (client) => {
-            client.send(JSON.stringify(["REQ", "omc-dm", { kinds: [DIRECT_MESSAGE_KIND], "#p": [ownPublicKey], since: Math.floor(Date.now() / 1000) - 60 }]));
+            const now = Math.floor(Date.now() / 1000);
+            const resumeAt = Math.min(now, lastDataAt.get(relay) ?? now);
+            // Kept until this connection's EOSE moves it, so a drop during the replay resumes from the same point.
+            lastDataAt.set(relay, resumeAt);
+            const since = resumeAt - RESUME_OVERLAP_S;
+            client.send(JSON.stringify(["REQ", SUBSCRIPTION_ID, { kinds: [DIRECT_MESSAGE_KIND], "#p": [ownPublicKey], since }]));
           },
           onMessage: (frame) => {
             const inbound = parseInbound(frame);
-            if (!inbound || seen.has(inbound.event.id)) return;
-            if (!senderAllowed(inbound.message.senderId)) return;
-            seen.add(inbound.event.id);
+            if (!inbound && endOfStoredEvents(frame)) live = true;
+            // Only data after this connection's EOSE moves lastDataAt: the history replayed before it is sent again on resume.
+            if (live) lastDataAt.set(relay, Math.floor(Date.now() / 1000));
+            if (!inbound) return;
+            const { event, message } = inbound;
+            if (seen.has(event.id)) return;
+            seen.add(event.id);
             if (seen.size > SEEN_LIMIT) seen.delete(seen.values().next().value as string);
-            void onMessage(inbound.message);
+            if (!senderAllowed(message.senderId)) {
+              // The bot's own message never starts pairing for itself.
+              if (live && event.pubkey !== ownPublicKey) refused?.(message.senderId);
+              return;
+            }
+            void onMessage(message);
           },
           onClose: resolve,
         }).then(
@@ -119,11 +156,13 @@ export async function runNostrInbound(options: NostrInboundOptions): Promise<voi
       });
       if (signal.aborted) return;
       await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, RETRY_MS);
-        signal.addEventListener("abort", () => {
+        const wake = (): void => {
           clearTimeout(timer);
+          signal.removeEventListener("abort", wake);
           resolve();
-        }, { once: true });
+        };
+        const timer = setTimeout(wake, RETRY_MS);
+        signal.addEventListener("abort", wake, { once: true });
       });
     }
   };
@@ -217,6 +256,7 @@ export const nostrAdapter: PlatformAdapter = {
       signal,
       log,
       senderAllowed: (senderId) => senderAllowed("nostr", senderId),
+      refused: pairRefusedSender(nostrAdapter, log),
     });
   },
 };

@@ -205,7 +205,9 @@ export async function onPreTool({ sessionId, toolName, agentId, command, cwd, st
       writeState(path, state);
     }
 
-    if (turnCommitsOn() && process.env.OMC_AUTO_COMMIT_DIRTY !== 'off' && state.saved !== true) {
+    // The user's files are saved apart in the repository the turn started in only: a call from another repository (a worktree, a linked
+    // repository or a cd) saves nothing and leaves the flag for the first write in that repository.
+    if (turnCommitsOn() && process.env.OMC_AUTO_COMMIT_DIRTY !== 'off' && state.saved !== true && repoRoot(cwd) === (state.root ?? null)) {
       state.saved = true;
       writeState(path, state);
       const outcome = saveDirtyTracked(cwd);

@@ -129,7 +129,7 @@ function switchLabelOf(id: string): string {
  * cannot be read gives one warning line that names the file; the states shown may then be wrong.
  */
 function loadModel(): PanelModel | undefined {
-  const model = loadPanelWith(commandDeps());
+  const model = loadBundlePanelWith(commandDeps());
   if (model.problem !== undefined) {
     fail(model.problem, 1);
     return undefined;
@@ -471,7 +471,7 @@ function reportKeptBy(deps: PanelDeps, intent: Intent, after: SwitchView, wanted
 
 /** Prints the effects and what is missing, saves the change, then reports what was written and what still holds the state. */
 async function change(intent: Intent): Promise<void> {
-  const deps = commandDeps();
+  const deps = withoutOldSessionValues(commandDeps()).deps;
   // The code default reads no layer, so it is the same before the save and after it.
   const codeDefault = intent.to === 'reset' ? defaultStateOf(deps, intent.target) : undefined;
   say(previewLines(intent, codeDefault).join('\n'));
@@ -491,12 +491,15 @@ async function change(intent: Intent): Promise<void> {
     return;
   }
   reportWritten(result, intent, fileChangeOf(intent.sw, before, savedValueOf(name)));
-  const after = switchAfter(deps, intent.target);
+  // The report reads the environment as it is after the save: the shell value the session started with is an earlier value once the file
+  // holds another one, so it is dropped now. The deps before the save stay with applyChangesWith.
+  const savedDeps = withoutOldSessionValues(commandDeps()).deps;
+  const after = switchAfter(savedDeps, intent.target);
   // The state the change leads to: its own state, or for a reset the code default (unknown when it depends on something else).
   const wanted = intent.to === 'reset' ? codeDefault : intent.to;
   if (after === undefined || wanted === undefined) return;
   if (after.state !== wanted) {
-    reportKeptBy(deps, intent, after, wanted);
+    reportKeptBy(savedDeps, intent, after, wanted);
     return;
   }
   // A mode that was asked for is compared too: a shell or file value can keep another mode on.

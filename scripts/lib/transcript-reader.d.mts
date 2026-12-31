@@ -84,6 +84,13 @@ export function forEachTranscriptEntry(
   visit: (entry: TranscriptEntry) => void,
   options?: { agent?: string | null; withInput?: boolean; withHooks?: boolean },
 ): Promise<{ skipped: number; records: number }>;
+/** The entries of one parsed record (one JSONL line); `line` is set only by forEachTranscriptEntry. */
+export function entriesOf(
+  record: Record<string, unknown>,
+  agent?: string | null,
+  withInput?: boolean,
+  withHooks?: boolean,
+): Array<Omit<TranscriptEntry, 'line'>>;
 export function isHookAttachment(record: Record<string, unknown>): boolean;
 export function readBashCalls(file: string, options?: { agent?: string | null }): Promise<BashCall[]>;
 export function transcriptStats(file: string): Promise<TranscriptStats>;

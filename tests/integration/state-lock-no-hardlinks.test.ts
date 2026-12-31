@@ -5,12 +5,12 @@
  * make the next attempt report contention, not an unverifiable lock.
  */
 
-import { mkdtempSync, rmSync } from 'fs';
+import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { spawn, type ChildProcess } from 'child_process';
 import { pathToFileURL } from 'url';
-import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach, vi } from 'vitest';
 
 const linkFault = vi.hoisted(() => {
   const state = { enabled: false };
@@ -37,6 +37,7 @@ interface StateLockModule {
   acquireStateFileLockAtPathSync(path: string, attempts?: number): object | null;
   releaseStateFileLockSync(lock: object): boolean;
   getStateFileLockFailureKind(): string | null;
+  getStateFileLockFailureMessage(): string;
 }
 
 const STATE_LOCK_PATH = pathToFileURL(join(import.meta.dirname, '../../scripts/lib/state-lock.mjs')).href;
@@ -90,6 +91,59 @@ afterAll(() => {
   else process.env.OMC_TEST_FLOCK_AVAILABLE = savedFlockOverride;
   linkFault.state.enabled = false;
   rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+// Removes the empty lock publication a moment after the contender has started retrying.
+const RELEASE_SCRIPT = `
+const { unlinkSync } = require('fs');
+setTimeout(() => unlinkSync(process.argv[1]), 300);
+`;
+
+type Backend = 'owner-file' | 'sqlite';
+
+function selectBackend(backend: Backend) {
+  if (backend === 'owner-file') process.env.OMC_TEST_FLOCK_AVAILABLE = '0';
+  else delete process.env.OMC_TEST_FLOCK_AVAILABLE;
+}
+
+describe.each(['owner-file', 'sqlite'] as Backend[])('empty lock file on the %s backend', (backend) => {
+  beforeEach(() => {
+    selectBackend(backend);
+    linkFault.state.enabled = true;
+  });
+
+  afterEach(() => {
+    linkFault.state.enabled = false;
+    process.env.OMC_TEST_FLOCK_AVAILABLE = '0';
+  });
+
+  it('retries a fresh empty lock file and takes the lock once it is released', async () => {
+    const lockPath = join(tmpRoot, `${backend}-fresh.json.mutation.lock`);
+    writeFileSync(lockPath, '');
+    const releaser = spawn(process.execPath, ['-e', RELEASE_SCRIPT, lockPath], { stdio: 'ignore' });
+    const released = new Promise<number | null>((resolve) => releaser.on('exit', (code) => resolve(code)));
+
+    const lock = lib.acquireStateFileLockAtPathSync(lockPath, 1000);
+    expect(lock, 'a fresh empty publication is held, then free after its release').not.toBeNull();
+    expect(await released).toBe(0);
+    expect(lib.releaseStateFileLockSync(lock!)).toBe(true);
+  }, 30_000);
+
+  it('refuses a stale empty lock file with its path and leaves it in place', () => {
+    const lockPath = join(tmpRoot, `${backend}-stale.json.mutation.lock`);
+    writeFileSync(lockPath, '');
+    const longAgo = new Date(Date.now() - 60_000);
+    utimesSync(lockPath, longAgo, longAgo);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const lock = lib.acquireStateFileLockAtPathSync(lockPath, 3);
+    expect(lock).toBeNull();
+    expect(lib.getStateFileLockFailureKind()).toBe('unverifiable');
+    expect(lib.getStateFileLockFailureMessage()).toContain(lockPath);
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining(lockPath));
+    expect(existsSync(lockPath), 'a stale empty file is not reclaimed automatically').toBe(true);
+    errors.mockRestore();
+  });
 });
 
 describe('state lock on a file system without hard links', () => {

@@ -496,7 +496,7 @@ describe("whatsapp-cloud adapter startInbound (T5)", () => {
     expect(fake.calls.some((call) => call.url === "https://lookaside.example/media-1")).toBe(true);
   });
 
-  it("hands a listed sender's text to the handler, and a sender outside the list gets no message and no Graph call", async () => {
+  it("hands a listed sender's text to the handler, and a sender outside the list gets no message and only the pairing send", async () => {
     const controller = new AbortController();
     const received: InboundMessage[] = [];
     let bound: (port: number) => void = () => undefined;
@@ -514,16 +514,28 @@ describe("whatsapp-cloud adapter startInbound (T5)", () => {
       },
     );
     const port = await listening;
-    const spy = vi.spyOn(globalThis, "fetch");
+    const realFetch = globalThis.fetch;
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (url === `${GRAPH}/${PHONE}/messages`) return Promise.resolve(json({ messages: [{ id: "wamid-pair" }] }));
+      if (url.startsWith(GRAPH) || url.startsWith("https://lookaside.example")) return Promise.reject(new Error(`unexpected Graph call: ${url}`));
+      return realFetch(input, init);
+    });
+    /** The pairing message is the one Graph send whose body carries the code. */
+    const isPairing = (call: unknown[]): boolean =>
+      String(call[0]) === `${GRAPH}/${PHONE}/messages` && String((call[1] as RequestInit | undefined)?.body).includes("Pairing code");
     const owner = envelope([textMessage(OWNER, "wamid-adapter-1", "fix the bug")]);
     expect((await postBody(port, owner, signed(owner))).status).toBe(200);
     const foreign = envelope([imageMessage("15550123", "wamid-adapter-2")]);
     expect((await postBody(port, foreign, signed(foreign))).status).toBe(200);
+    // The pairing send runs after the webhook answers, so wait for it explicitly.
+    await vi.waitFor(() => expect(mediaCalls(spy.mock.calls).filter(isPairing)).toHaveLength(1), { timeout: 5000 });
     const graphCalls = mediaCalls(spy.mock.calls);
     spy.mockRestore();
     controller.abort();
     await started;
     expect(received.map((message) => message.text)).toEqual(["fix the bug"]);
-    expect(graphCalls).toHaveLength(0);
+    expect(graphCalls.filter(isPairing)).toHaveLength(1);
+    expect(graphCalls.filter((call) => !isPairing(call))).toHaveLength(0);
   });
 });

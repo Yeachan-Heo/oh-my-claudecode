@@ -274,6 +274,17 @@ function addWorkingMemoryEntry(notepadPath, content) {
   } catch {}
 }
 
+// The text of a tool result that <remember> tags are read from: a string as it is; an object only through the text blocks of its
+// content, never its prompt or other fields.
+function agentResultText(response) {
+  if (typeof response === 'string') return response;
+  if (!response || typeof response !== 'object' || !Array.isArray(response.content)) return '';
+  return response.content
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n');
+}
+
 // Process remember tags
 function processRememberTags(output, notepadPath, source) {
   if (!output) return;
@@ -374,7 +385,7 @@ async function main() {
     // Official SDK fields (snake_case) with legacy fallback
     const toolName = data.tool_name || data.toolName || '';
     const toolInput = data.tool_input || data.toolInput || {};
-    // tool_response may be string or object — normalize to string for .includes() check
+    // tool_response may be a string or an object (an agent result carries its text in content)
     const rawResponse = data.tool_response || data.toolOutput || '';
     // The stored secret values and, with OMC_REDACT_TOOL_OUTPUT=1, the credential patterns are masked, as the plugin masks a result.
     // They are masked in the result, and so in the notes and the state written from it. An unusable store withholds the result.
@@ -390,7 +401,6 @@ async function main() {
       return;
     }
     const maskedResponse = redacted.value;
-    const toolOutput = typeof maskedResponse === 'string' ? maskedResponse : JSON.stringify(maskedResponse);
     const replacement = redacted.changed ? maskedResponse : undefined;
     const redactNotice = redacted.changed && patterns
       ? `[REDACT] Masked credential values (tokens, keys, passwords) in this output; to read it unmasked, start the session without OMC_REDACT_TOOL_OUTPUT=1. ${MASKED_WRITE_WARNING}`
@@ -474,15 +484,16 @@ async function main() {
       return;
     }
 
-    // Check for remember tags
-    if (!toolOutput.includes('<remember')) {
+    // Check for remember tags in the agent's text (masked), never in the prompt of the result
+    const rememberText = agentResultText(maskedResponse);
+    if (!rememberText.includes('<remember')) {
       answerHook({ continue: true, suppressOutput: true }, answerNotice, replacement);
       return;
     }
 
     // Initialize notepad and process tags
     const notepadPath = await initNotepad(directory);
-    processRememberTags(toolOutput, notepadPath, toolName);
+    processRememberTags(rememberText, notepadPath, toolName);
 
     answerHook({ continue: true, suppressOutput: true }, answerNotice, replacement);
   } catch (error) {

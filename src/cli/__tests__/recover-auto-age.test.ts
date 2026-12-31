@@ -1,9 +1,24 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { recoverAutoCommand, recoverListCommand } from '../commands/recover.js';
 import type { ProcessLookup } from '../../features/session-recovery/scan.js';
+import { hostnameNow, machineIdNow } from '../../../scripts/lib/session-recover.mjs';
 import { type Fixture, GONE, calls, captured, fixture, roots, savedEnv, sessionRow, startedSessions, useFake } from './recover-offers-fixture.js';
+
+// Lets one test make reading the saved age cutoffs fail, as a transient I/O error does.
+const fsControl = vi.hoisted(() => ({ cutoffReadFault: null as (Error & { code?: string }) | null }));
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    readFileSync: ((...args: Parameters<typeof actual.readFileSync>) => {
+      if (fsControl.cutoffReadFault && String(args[0]).endsWith('age-cutoffs.json')) throw fsControl.cutoffReadFault;
+      return actual.readFileSync(...args);
+    }) as typeof actual.readFileSync,
+  };
+});
 
 afterAll(() => {
   for (const root of roots) rmSync(root, { recursive: true, force: true });
@@ -14,6 +29,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  fsControl.cutoffReadFault = null;
   process.env.PATH = savedEnv.PATH;
   process.env.OMC_FAKE_LOG = savedEnv.OMC_FAKE_LOG;
   process.env.OMC_RECOVER = savedEnv.OMC_RECOVER;
@@ -37,6 +53,14 @@ function savedCutoffs(f: Fixture): { schema_version: number; cutoffs: Array<Reco
     cutoffs: Array<Record<string, unknown>>;
     [field: string]: unknown;
   };
+}
+
+async function waitForFile(path: string, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(path)) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${path}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
 }
 
 describe('omc recover offers', () => {
@@ -94,6 +118,119 @@ describe('omc recover offers', () => {
     expect(startedSessions(f)).toEqual(['omc-recover-late']);
   });
 
+  it('auto resumes nothing when the saved age cutoffs cannot be read after the newest session left the scan', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'late', {}, boot - 3600);
+    sessionRow(f, 'early', {}, boot - 3600 - 60 * 60);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const settings = { globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE };
+    expect(await recoverAutoCommand(settings, captured().out)).toBe(0);
+    expect(startedSessions(f)).toEqual(['omc-recover-late']);
+
+    // SessionStart of the resumed session wrote a new host in this boot: it is no longer an interrupted candidate.
+    sessionRow(f, 'late', { hostPid: 4343, hostStart: 'HOST-4343', bootTime: boot }, boot - 1800);
+    const alive: ProcessLookup = (pid) => (pid === 4343 ? { ppid: 1, start: 'HOST-4343', args: 'claude --resume late' } : null);
+    fsControl.cutoffReadFault = Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' });
+    const failed = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: alive }, failed.out)).toBe(1);
+    expect(failed.lines).toEqual([expect.stringMatching(/^age cutoffs not available: .*EIO.*; nothing resumed$/)]);
+    expect(startedSessions(f)).toEqual(['omc-recover-late']);
+
+    // The next run reads the valid checkpoint again and still skips the older session of the same start.
+    fsControl.cutoffReadFault = null;
+    const retried = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: alive }, retried.out)).toBe(0);
+    expect(retried.lines.filter((line) => line.includes('skipped'))).toEqual([expect.stringContaining('early: skipped, stopped before the restart')]);
+    expect(startedSessions(f)).toEqual(['omc-recover-late']);
+  });
+
+  it('auto refuses an invalid saved age cutoffs file instead of starting from an empty checkpoint', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'late', {}, boot - 3600);
+    sessionRow(f, 'early', {}, boot - 3600 - 60 * 60);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const settings = { globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE };
+    const path = join(f.globalRoot, 'recover', 'age-cutoffs.json');
+    writeFileSync(path, '{not json');
+    const unparsable = captured();
+    expect(await recoverAutoCommand(settings, unparsable.out)).toBe(1);
+    expect(unparsable.lines).toEqual([expect.stringMatching(/^age cutoffs not available: .*; nothing resumed$/)]);
+    expect(startedSessions(f)).toEqual([]);
+
+    writeCutoffs(f, { schema_version: 1, cutoffs: [{ boot_time: 'yesterday', newest_ms: 0, at: 'not a date' }] });
+    const invalid = captured();
+    expect(await recoverAutoCommand(settings, invalid.out)).toBe(1);
+    expect(invalid.lines).toEqual([expect.stringMatching(/^age cutoffs not available: invalid age-cutoffs\.json: .*; nothing resumed$/)]);
+    expect(startedSessions(f)).toEqual([]);
+  });
+
+  it('auto resumes nothing while the age cutoff cannot be saved, and resumes only the newest session afterwards', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'late', {}, boot - 3600);
+    sessionRow(f, 'early', {}, boot - 3600 - 60 * 60);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const settings = { globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE };
+    const cutoffPath = join(f.globalRoot, 'recover', 'age-cutoffs.json');
+    mkdirSync(cutoffPath, { recursive: true });
+    const first = captured();
+    expect(await recoverAutoCommand(settings, first.out)).toBe(1);
+    expect(first.lines).toEqual([expect.stringMatching(/^age cutoffs not available: .*; nothing resumed$/)]);
+    expect(startedSessions(f)).toEqual([]);
+
+    rmSync(cutoffPath, { recursive: true });
+    const second = captured();
+    expect(await recoverAutoCommand(settings, second.out)).toBe(0);
+    expect(second.lines.filter((line) => line.includes('skipped'))).toEqual([expect.stringContaining('early: skipped, stopped before the restart')]);
+    expect(startedSessions(f)).toEqual(['omc-recover-late']);
+  });
+
+  it('auto reads the saved cutoffs under the lock a concurrent run saves them with', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    // A concurrent auto resumed `late`: SessionStart rewrote its record to the live host of this boot, and the run saved its
+    // cutoff before resuming it.
+    sessionRow(f, 'late', { hostPid: 4343, hostStart: 'HOST-4343', bootTime: boot }, boot - 1800);
+    sessionRow(f, 'early', {}, boot - 3600 - 60 * 60);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const alive: ProcessLookup = (pid) => (pid === 4343 ? { ppid: 1, start: 'HOST-4343', args: 'claude --resume late' } : null);
+    const lockPath = join(f.globalRoot, 'recover', 'age-cutoffs.json.lock');
+    const marker = join(f.globalRoot, 'lock-held');
+    const cutoffPath = join(f.globalRoot, 'recover', 'age-cutoffs.json');
+    const cutoff = JSON.stringify({
+      schema_version: 1,
+      cutoffs: [{ boot_time: 1000, newest_ms: (boot - 3600) * 1000, at: new Date().toISOString() }],
+    });
+    // Another auto holds the lock while it saves the cutoff of the start, then releases it.
+    const script = `
+      const { writeFileSync, unlinkSync } = require('node:fs');
+      const [lockPath, marker, cutoffPath, delayMs, content] = process.argv.slice(1);
+      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+      writeFileSync(marker, 'held');
+      setTimeout(() => {
+        writeFileSync(cutoffPath, content);
+        unlinkSync(lockPath);
+        process.exit(0);
+      }, Number(delayMs));
+    `;
+    const child = spawn(process.execPath, ['-e', script, lockPath, marker, cutoffPath, '200', cutoff], { stdio: 'ignore' });
+    try {
+      await waitForFile(marker);
+      const auto = captured();
+      expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: alive }, auto.out)).toBe(0);
+      expect(auto.lines.filter((line) => line.includes('skipped'))).toEqual([expect.stringContaining('early: skipped, stopped before the restart')]);
+      expect(startedSessions(f)).toEqual([]);
+    } finally {
+      child.kill();
+    }
+  });
+
   it('auto does not count the new activity of a session restarted after the scan toward the cohort verdicts', async () => {
     const f = fixture();
     const boot = 2_000_000_000;
@@ -106,7 +243,7 @@ describe('omc recover offers', () => {
       if (pid === 4242 && !changed) {
         changed = true;
         // Another window starts it with OMC_RECOVER off: the host is cleared, the old boot time stays, and its transcript is written.
-        sessionRow(f, 'restarted', { hostPid: null, hostStart: null }, boot - 60);
+        sessionRow(f, 'restarted', { hostPid: null, hostStart: null }, boot + 60);
       }
       return null;
     };
@@ -141,6 +278,23 @@ describe('omc recover offers', () => {
     expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: restart, processInfo: GONE }, afterRestart.out)).toBe(0);
     expect(afterRestart.lines.filter((line) => line.includes('skipped'))).toEqual([]);
     expect(startedSessions(f)).toEqual(['omc-recover-idle']);
+  });
+
+  it('auto does not let a host-exited session within the restart tolerance suppress a restart-interrupted session', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    // boot - 121 is boot-changed and boot - 1 is host-exited, yet the two estimates are 120 s apart (within tolerance).
+    sessionRow(f, 'victim', { bootTime: boot - 121 }, boot - 121);
+    sessionRow(f, 'crashed', { bootTime: boot - 1 }, boot + 3600);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(0);
+    expect(auto.lines.filter((line) => line.includes('skipped'))).toEqual([]);
+    expect(startedSessions(f)).toEqual(['omc-recover-victim']);
+    expect(savedCutoffs(f).cutoffs).toEqual([
+      expect.objectContaining({ boot_time: boot - 121, newest_ms: (boot - 121) * 1000 }),
+    ]);
   });
 
   it('auto groups boot times within the restart tolerance: a 1 s shift does not take a session out of the 30 minute limit', async () => {
@@ -267,6 +421,142 @@ describe('omc recover offers', () => {
     expect(Date.parse(savedCutoffs(f).cutoffs[0].at as string)).toBeGreaterThanOrEqual(now);
   });
 
+  it('auto refreshes an expired saved cutoff that still governs a nearby boot estimate, so pruning keeps it for the next run', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    const now = Date.now();
+    const day = 24 * 60 * 60_000;
+    // The remaining session's boot estimate is within the restart tolerance of the saved cutoff's boot time.
+    sessionRow(f, 'early', { bootTime: 1001 }, boot - 3600 - 60 * 60);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    writeCutoffs(f, { schema_version: 1, cutoffs: [{ boot_time: 1000, newest_ms: (boot - 3600) * 1000, at: new Date(now - 31 * day).toISOString() }] });
+    const first = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, first.out)).toBe(0);
+    expect(first.lines.filter((line) => line.includes('skipped'))).toEqual([expect.stringContaining('early: skipped, stopped before the restart')]);
+    expect(startedSessions(f)).toEqual([]);
+    const governing = savedCutoffs(f).cutoffs.find((entry) => entry.boot_time === 1000);
+    expect(governing).toMatchObject({ boot_time: 1000, newest_ms: (boot - 3600) * 1000 });
+    expect(Date.parse(governing?.at as string)).toBeGreaterThanOrEqual(now);
+
+    const second = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, second.out)).toBe(0);
+    expect(second.lines.filter((line) => line.includes('skipped'))).toEqual([expect.stringContaining('early: skipped, stopped before the restart')]);
+    expect(startedSessions(f)).toEqual([]);
+  });
+
+  it('auto refreshes every expired saved cutoff that matches a current row and keeps their distinct boot values', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    const now = Date.now();
+    const day = 24 * 60 * 60_000;
+    sessionRow(f, 'victim', { bootTime: 1001 }, boot - 3600);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    writeCutoffs(f, {
+      schema_version: 1,
+      cutoffs: [
+        { boot_time: 1000, newest_ms: (boot - 7200) * 1000, at: new Date(now - 31 * day).toISOString() },
+        { boot_time: 1001, newest_ms: (boot - 7200) * 1000, at: new Date(now - 31 * day).toISOString() },
+      ],
+    });
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, captured().out)).toBe(0);
+    const kept = savedCutoffs(f).cutoffs;
+    expect(kept.map(({ boot_time, newest_ms }) => ({ boot_time, newest_ms }))).toEqual([
+      { boot_time: 1000, newest_ms: (boot - 7200) * 1000 },
+      { boot_time: 1001, newest_ms: (boot - 3600) * 1000 },
+    ]);
+    for (const entry of kept) expect(Date.parse(entry.at as string)).toBeGreaterThanOrEqual(now);
+  });
+
+  it('auto ignores a saved age cutoff of another machine and leaves it untouched', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    const at = new Date(Date.now() - 60_000).toISOString();
+    // Its boot estimate is within tolerance of the saved cutoff's boot time, so only the machine identity separates them.
+    sessionRow(f, 'victim', { bootTime: 1001 }, boot - 3600 - 60 * 60);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    writeCutoffs(f, {
+      schema_version: 1,
+      cutoffs: [{
+        boot_time: 1000,
+        newest_ms: (boot - 3600) * 1000,
+        at,
+        machine_id: 'another-machine',
+        note: 'kept',
+      }],
+    });
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(0);
+    expect(auto.lines.filter((line) => line.includes('skipped'))).toEqual([]);
+    expect(startedSessions(f)).toEqual(['omc-recover-victim']);
+    expect(savedCutoffs(f).cutoffs.find((entry) => entry.boot_time === 1000)).toEqual({
+      boot_time: 1000,
+      newest_ms: (boot - 3600) * 1000,
+      at,
+      machine_id: 'another-machine',
+      note: 'kept',
+    });
+  });
+
+  it('auto ignores a saved age cutoff of the same machine id but another host name', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    const at = new Date(Date.now() - 60_000).toISOString();
+    // Containers can share a machine id: only the host name separates their cutoffs.
+    sessionRow(f, 'victim', { bootTime: 1001 }, boot - 3600 - 60 * 60);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    writeCutoffs(f, {
+      schema_version: 1,
+      cutoffs: [{
+        boot_time: 1000,
+        newest_ms: (boot - 3600) * 1000,
+        at,
+        machine_id: machineIdNow(),
+        hostname: `${hostnameNow()}-another-container`,
+      }],
+    });
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(0);
+    expect(auto.lines.filter((line) => line.includes('skipped'))).toEqual([]);
+    expect(startedSessions(f)).toEqual(['omc-recover-victim']);
+    expect(savedCutoffs(f).cutoffs.find((entry) => entry.boot_time === 1000)).toMatchObject({
+      boot_time: 1000,
+      newest_ms: (boot - 3600) * 1000,
+      machine_id: machineIdNow(),
+      hostname: `${hostnameNow()}-another-container`,
+    });
+  });
+
+  it('auto applies a saved age cutoff stamped with the current machine identity and stamps the cutoffs it writes', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    const now = Date.now();
+    const at = new Date(now - 60_000).toISOString();
+    sessionRow(f, 'early', { bootTime: 1001 }, boot - 3600 - 60 * 60);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    writeCutoffs(f, {
+      schema_version: 1,
+      cutoffs: [{
+        boot_time: 1000,
+        newest_ms: (boot - 3600) * 1000,
+        at,
+        machine_id: machineIdNow(),
+        hostname: hostnameNow(),
+      }],
+    });
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(0);
+    expect(auto.lines.filter((line) => line.includes('skipped'))).toEqual([expect.stringContaining('early: skipped, stopped before the restart')]);
+    expect(startedSessions(f)).toEqual([]);
+    expect(savedCutoffs(f).cutoffs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ boot_time: 1001, machine_id: machineIdNow(), hostname: hostnameNow() }),
+    ]));
+  });
+
   it('fields this code does not know in age-cutoffs.json are kept on the file and on a cutoff', async () => {
     const f = fixture();
     const boot = 2_000_000_000;
@@ -321,5 +611,62 @@ describe('omc recover offers', () => {
     expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(0);
     expect(auto.lines.filter((line) => line.includes('skipped'))).toEqual(resumed ? [] : [expect.stringContaining('lead: skipped, stopped before the restart')]);
     expect(startedSessions(f)).toEqual(resumed ? ['omc-recover-lead', 'omc-recover-newer'] : ['omc-recover-newer']);
+  });
+
+  it.each([
+    ['its team is active', { leader_session_id: 'lead', lifecycle_state: 'active' }, true],
+    ['its team is shutting down', { leader_session_id: 'lead', lifecycle_state: 'shutting_down' }, true],
+    ['its team was saved without a lifecycle', { leader_session_id: 'lead' }, true],
+    ['its team is stopped', { leader_session_id: 'lead', lifecycle_state: 'stopped' }, false],
+    ['another session leads the team', { leader_session_id: 'other', lifecycle_state: 'active' }, false],
+  ])('the age limits spare the leader of a team that omc team started: %s', async (_name, config, resumed) => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'lead', {}, boot - 3600 - 31 * 60);
+    sessionRow(f, 'newer', {}, boot - 3600);
+    // A team directory without a config and a stray file are not teams.
+    mkdirSync(join(f.omcRoot, 'state', 'team', 'empty'), { recursive: true });
+    writeFileSync(join(f.omcRoot, 'state', 'team', 'notes.txt'), '');
+    mkdirSync(join(f.omcRoot, 'state', 'team', 'alpha'));
+    writeFileSync(join(f.omcRoot, 'state', 'team', 'alpha', 'config.json'), JSON.stringify(config));
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(0);
+    expect(auto.lines.filter((line) => line.includes('skipped'))).toEqual(resumed ? [] : [expect.stringContaining('lead: skipped, stopped before the restart')]);
+    expect(startedSessions(f)).toEqual(resumed ? ['omc-recover-lead', 'omc-recover-newer'] : ['omc-recover-newer']);
+  });
+
+  it.each(['{', '[]', '{"leader_session_id":5}'])('auto resumes nothing while a team config is damaged: %s', async (text) => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'lead', {}, boot - 25 * 3600);
+    mkdirSync(join(f.omcRoot, 'state', 'team', 'alpha'), { recursive: true });
+    writeFileSync(join(f.omcRoot, 'state', 'team', 'alpha', 'config.json'), text);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(1);
+    expect(auto.lines.at(-1)).toMatch(/^age cutoffs not available: .*; nothing resumed$/);
+    expect(startedSessions(f)).toEqual([]);
+  });
+
+  it.each([
+    ['ralph-state.json', '{"active":"true"}', 'active'],
+    ['turn.json', '{"state":1}', 'state'],
+  ])('auto resumes nothing while %s of the newest session has a field of the wrong type', async (name, text, field) => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'late', {}, boot - 3600);
+    sessionRow(f, 'early', {}, boot - 2 * 3600);
+    const path = join(f.omcRoot, 'state', 'sessions', 'late', name);
+    writeFileSync(path, text);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(1);
+    expect(auto.lines).toEqual([expect.stringContaining(`could not be read: ${path}: not a valid state: ${field} is not `), 'the scan is not complete; nothing resumed']);
+    expect(startedSessions(f)).toEqual([]);
+    expect(existsSync(join(f.globalRoot, 'recover', 'age-cutoffs.json'))).toBe(false);
   });
 });

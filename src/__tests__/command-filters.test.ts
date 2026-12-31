@@ -629,6 +629,23 @@ describe('the default set, the refusals and the leading cd', () => {
   });
 });
 
+describe('go test -cover without -v keeps the coverage line of each package', () => {
+  it('keeps the ok lines that carry a coverage figure and cuts the ok line of a package without one', () => {
+    const text = [
+      'ok  \texample.com/a\t0.412s\tcoverage: 80.0% of statements',
+      'ok  \texample.com/b\t0.210s\tcoverage: 0.0% of statements',
+      'ok  \texample.com/c\t0.100s',
+      '',
+    ].join('\n');
+
+    expect(filterFor('go test -cover ./...').apply(text)).toBe([
+      'ok  \texample.com/a\t0.412s\tcoverage: 80.0% of statements',
+      'ok  \texample.com/b\t0.210s\tcoverage: 0.0% of statements',
+      '',
+    ].join('\n'));
+  });
+});
+
 describe('find with an action that reads its matches gets no filter', () => {
   it.each([
     'find src -name "*.ts" -exec grep -n import {} +',

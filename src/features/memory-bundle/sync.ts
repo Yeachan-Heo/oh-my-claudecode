@@ -17,6 +17,7 @@ import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { machineIdReading } from '../../utils/cache-occupancy.js';
 import {
   type BundleElement,
   elementsOf,
@@ -24,6 +25,7 @@ import {
   readBundleDir,
   refreshBundleIndex,
   renderConcept,
+  sha256,
   type UnreadableEntry,
   unreadableEntryNote,
   versionOf,
@@ -61,22 +63,45 @@ export interface DeviceIdentity {
 }
 
 /**
- * The random id of this device, created once under the state root and bound to the host it was made on. A project copied to another
- * host (with its state folder) gets a new id there, so the two devices do not share one folder.
+ * The binding a device record keeps instead of the machine id itself: a digest of the machine id, or of the host name where no machine id can be
+ * read. Written in the record and in the warning, so the raw id of the machine never reaches a shared folder.
+ */
+function bindingOf(kind: 'machine' | 'host', value: string): string {
+  return `${kind}:${sha256(value).slice(0, 16)}`;
+}
+
+/**
+ * The random id of this device, created once under the state root and bound to the machine it was made on: the digest of its machine id, or, where
+ * this machine has none, of the host name. A renamed host keeps the id. A record made under the host name (the binding of an earlier version, or
+ * of a run without a machine id) is kept while the host still has that name, and is then written with the machine binding. Where this machine has
+ * no machine id, a record that names neither this host name nor this host's binding is replaced by a new id. An unreadable machine id (a transient
+ * read error) keeps an existing record as it is and does not rewrite it. A project copied to another machine (with its state folder) gets a new id
+ * there, so the two devices do not share one folder.
  */
 export function deviceIdOf(projectRoot: string): DeviceIdentity {
-  const host = hostname();
+  const reading = machineIdReading();
+  const hostBinding = bindingOf('host', hostname());
+  const binding = reading.state === 'id' ? bindingOf('machine', reading.id) : hostBinding;
   const stateDir = join(getOmcRoot(projectRoot), 'state');
   const file = join(stateDir, 'device-id');
   let warning: string | undefined;
   if (existsSync(file)) {
-    const [id = '', recordedHost = ''] = readFileSync(file, 'utf8').split('\n');
-    if (id.trim() !== '' && recordedHost.trim() === host) return { id: id.trim() };
-    warning = `the device id was made on host "${recordedHost.trim() || 'unknown'}", not on this host "${host}"; a new device id is made`;
+    const [idLine = '', recorded = ''] = readFileSync(file, 'utf8').split('\n');
+    const id = idLine.trim();
+    const recordedBinding = recorded.trim();
+    if (id !== '') {
+      // A read error cannot tell this machine from another: the record stays as it is.
+      if (reading.state === 'unreadable' || recordedBinding === binding) return { id };
+      if (recordedBinding === hostBinding || recordedBinding === hostname()) {
+        atomicWriteFileSync(file, `${id}\n${binding}\n`);
+        return { id };
+      }
+      warning = `the device id was made on another machine ("${recordedBinding || 'unknown'}"), not on this one; a new device id is made`;
+    }
   }
   const id = randomUUID();
   mkdirSync(stateDir, { recursive: true });
-  atomicWriteFileSync(file, `${id}\n${host}\n`);
+  atomicWriteFileSync(file, `${id}\n${binding}\n`);
   return { id, warning };
 }
 

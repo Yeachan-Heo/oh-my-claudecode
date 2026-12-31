@@ -130,6 +130,8 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
     const sessionId = resume
       ? await withDeadline(connection.resumeSession(resume.agentSessionId!, cwd), options.timeoutMs, 'session/resume')
       : await withDeadline(connection.newSession(cwd), options.timeoutMs, 'session/new');
+    // A v1 session/load replays the earlier turns as session/update before it answers. That replay is not this turn's reply.
+    text = '';
     const adapterStartedAt = connection.pid !== undefined ? processStartedAt(connection.pid) : undefined;
     const controlEndpoint = isSession ? newControlEndpoint(cwd, base.id) : undefined;
     const running: SessionRecord = {

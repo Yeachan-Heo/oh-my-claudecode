@@ -295,6 +295,8 @@ async function runAction(
   const sealed = await loadSealedDescriptor(descriptorPath, runsRoot);
   if (sealed === null) return;
 
+  const stateRoot = budgetOmcRoot(process.cwd());
+
   // A named target runs command nodes on the committed revision; without one the run is local.
   let resolvedTarget: ResolvedGraphTarget | undefined;
   try {
@@ -305,6 +307,7 @@ async function runAction(
       runId: sealed.run_id,
       repoDir: process.cwd(),
       registryPath: graphTargetRegistryPath(process.cwd()),
+      stateRoot,
     });
   } catch (error) {
     fail(errorMessage(error), 1);
@@ -413,10 +416,8 @@ async function runAction(
     },
   });
 
-  const stateRoot = budgetOmcRoot(process.cwd());
   const startedAt = new Date().toISOString();
-  const limit = graphRunLimit(stateRoot, startedAt);
-  const spend = new GraphRunSpend(limit.enforce === 'hard' ? limit.usd : null, graphRunSpentBefore(stateRoot, sealed.run_id), (spentUsd) =>
+  const spend = new GraphRunSpend(stateRoot, startedAt, graphRunSpentBefore(stateRoot, sealed.run_id), (spentUsd) =>
     setGraphRunState(stateRoot, sealed.run_id, true, spentUsd, startedAt),
   );
   const signal = installGraphSignalCleanup();
@@ -452,7 +453,7 @@ async function runAction(
     }
     fail(`[crash] ${errorMessage(error)}`, CRASH_EXIT_CODE);
   } finally {
-    if (spend.exhausted()) writeGraphBudgetReport(stateRoot, sealed.run_id, spend);
+    if (spend.wasRefused) writeGraphBudgetReport(stateRoot, sealed.run_id, spend);
     setGraphRunState(stateRoot, sealed.run_id, false, spend.spent, startedAt);
   }
 }
@@ -509,24 +510,43 @@ function graphRunLimit(stateRoot: string, startedAt: string): { usd: number | nu
   };
 }
 
-/** Spend of one graph run. Agent nodes stop starting once it reaches the limit; a null limit is not enforced. */
-class GraphRunSpend implements AgentSpend {
+/**
+ * Spend of one graph run. Agent nodes stop starting once it reaches the limit; a null limit is not enforced.
+ * The limit is read on every check, so a limit set by `omc budget usd` in another terminal applies to the next node.
+ */
+export class GraphRunSpend implements AgentSpend {
   private spentUsd: number;
+  private refused = false;
 
   constructor(
-    readonly limitUsd: number | null,
+    private readonly stateRoot: string,
+    private readonly startedAt: string,
     spentUsd: number,
     private readonly persist: (spentUsd: number) => void,
   ) {
     this.spentUsd = spentUsd;
   }
 
+  /** The limit now, or null when it is not enforced. */
+  get limitUsd(): number | null {
+    const limit = graphRunLimit(this.stateRoot, this.startedAt);
+    return limit.enforce === 'hard' ? limit.usd : null;
+  }
+
   get spent(): number {
     return this.spentUsd;
   }
 
+  /** True once an agent node was refused for the limit; a later raise of the limit does not clear it. */
+  get wasRefused(): boolean {
+    return this.refused;
+  }
+
   exhausted(): boolean {
-    return this.limitUsd !== null && this.spentUsd >= this.limitUsd;
+    const limitUsd = this.limitUsd;
+    if (limitUsd === null || this.spentUsd < limitUsd) return false;
+    this.refused = true;
+    return true;
   }
 
   add(usd: number): void {
@@ -536,13 +556,13 @@ class GraphRunSpend implements AgentSpend {
 }
 
 /** The report the budget hooks point to. Agent nodes that had not started failed without a model call. */
-function writeGraphBudgetReport(stateRoot: string, runId: string, spend: GraphRunSpend): void {
+export function writeGraphBudgetReport(stateRoot: string, runId: string, spend: GraphRunSpend): void {
   const lines = [
     `# Budget report: graph run ${runId}`,
     '',
     `Spent ~${spend.spent.toFixed(4)} USD of ${spend.limitUsd} USD. Agent nodes that had not started failed without a model call; command nodes ran as usual.`,
     '',
-    'To continue: raise the limit with `omc budget usd <amount>`, then run the same run id again.',
+    'To continue: set OMC_RUN_BUDGET_USD to a higher amount, change run_id in the descriptor to a new one, and run `omc graph run` again. A new run_id starts the graph from the beginning, so command nodes run again.',
     '',
   ];
   writeFileSync(join(stateRoot, 'state', 'budget-report.md'), lines.join('\n'));

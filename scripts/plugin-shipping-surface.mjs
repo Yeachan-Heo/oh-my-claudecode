@@ -24,6 +24,25 @@ const OPTIONAL_BRIDGE_PAYLOADS = Object.freeze([
   'bridge/gyoshu_bridge.py',
   'bridge/run-mcp-server.sh',
 ]);
+// The optional phone feature (scripts/phone and its gate). Listed by hand, so a file added under scripts/phone is
+// shipped only once it is listed here; the npm package test fails for a tracked file that is missing from this list.
+// __pycache__ is never listed.
+export const PHONE_PAYLOADS = Object.freeze([
+  'scripts/phone-gate.mjs',
+  'scripts/phone/agent.py',
+  'scripts/phone/bridge.py',
+  'scripts/phone/config.py',
+  'scripts/phone/dial.py',
+  'scripts/phone/lang.py',
+  'scripts/phone/lang/en.json',
+  'scripts/phone/lang/pl.json',
+  'scripts/phone/metrics.py',
+  'scripts/phone/models.py',
+  'scripts/phone/phone_numbers.py',
+  'scripts/phone/requirements.lock',
+  'scripts/phone/session/CLAUDE.md.tpl',
+  'scripts/phone/twilio_trunk.py',
+]);
 // Runtime modules that hook scripts load through join(...) with literal segments after `dist`. The package takes every
 // built file of dist, so a listed module is included when it exists. A listed module that is missing is skipped; a
 // missing module that is not listed fails verify. A literal '../dist/...' import is a local dependency and is not affected
@@ -304,6 +323,7 @@ function collectManifestEntrypoints(root) {
   for (const repoPath of collectSkillScriptPaths(root)) paths.add(repoPath);
   if (existsSync(join(root, 'scripts', 'lib', 'config-dir.sh'))) paths.add('scripts/lib/config-dir.sh');
   if (existsSync(join(root, 'scripts', 'research_runner.py'))) paths.add('scripts/research_runner.py');
+  for (const path of PHONE_PAYLOADS) if (existsSync(join(root, path))) paths.add(path);
   for (const path of OPTIONAL_BRIDGE_PAYLOADS) if (existsSync(join(root, path))) paths.add(path);
   return { paths, pluginJson };
 }

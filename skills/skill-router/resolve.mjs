@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { skillStateDenialForName } from '../../scripts/lib/skill-state-gates.mjs';
@@ -58,7 +58,16 @@ export function main(argv = process.argv.slice(2)) {
   return resolveOnDemandSkill(name);
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Both sides are realpath'd: Node gives the main module its real path, while argv[1] keeps a symlink the user started it by.
+function isMain() {
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) {
   try {
     console.log(main());
   } catch (error) {

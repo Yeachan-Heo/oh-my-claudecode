@@ -634,6 +634,8 @@ export interface TeamLeaderProcess {
   boot_id: string | null;
   /** PID namespace of the process, or null outside Linux. */
   pid_namespace: string | null;
+  /** Machine id of the host, or null when it is unknown or needs a process to read (macOS). Absent on records written before this field. */
+  machine_id?: string | null;
 }
 
 /** A leader session the team had before the current one. */

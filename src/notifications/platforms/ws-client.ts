@@ -34,6 +34,12 @@ export interface WsOptions {
   onMessage?: (text: string) => void;
   /** Called once after the connection closes, whether or not the handshake completed. */
   onClose?: () => void;
+  /**
+   * The clock starts when the socket is created, so a peer that does not complete the handshake within this long is
+   * dropped (no ping is sent before the handshake). After the handshake, this long with no data from the peer sends a ping;
+   * if the next such period also passes silently, the socket is destroyed. Unset: the connection is never probed.
+   */
+  idleTimeoutMs?: number;
 }
 
 export interface WsClient {
@@ -127,6 +133,30 @@ export function openWebSocket(options: WsOptions): Promise<WsClient> {
       },
     };
 
+    // Idle probe: the clock runs from the socket's creation, so a silent handshake is dropped too. After the handshake, any
+    // data from the peer, a pong included, restarts the clock.
+    const idleTimeoutMs = options.idleTimeoutMs;
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let pingPending = false;
+    const armIdle = (timeoutMs: number): void => {
+      idleTimer = setTimeout(() => {
+        if (!upgraded || pingPending) {
+          socket.destroy();
+          return;
+        }
+        pingPending = true;
+        if (!closing && !socket.destroyed) socket.write(encodeClientFrame(OP_PING, Buffer.alloc(0)));
+        armIdle(timeoutMs);
+      }, timeoutMs);
+    };
+    const noteActivity = (): void => {
+      if (idleTimeoutMs === undefined) return;
+      pingPending = false;
+      clearTimeout(idleTimer);
+      armIdle(idleTimeoutMs);
+    };
+    if (idleTimeoutMs !== undefined) armIdle(idleTimeoutMs);
+
     const handleFrame = (fin: boolean, opcode: number, payload: Buffer): void => {
       if (opcode === OP_TEXT || opcode === OP_BINARY) {
         fragments = [payload];
@@ -199,6 +229,7 @@ export function openWebSocket(options: WsOptions): Promise<WsClient> {
         options.onOpen?.(client);
         resolve(client);
       }
+      noteActivity();
       readFrames();
     };
 
@@ -206,11 +237,14 @@ export function openWebSocket(options: WsOptions): Promise<WsClient> {
     socket.on("error", (error) => {
       if (!upgraded) reject(error);
     });
+    const onAbort = (): void => client.close();
     socket.on("close", () => {
+      clearTimeout(idleTimer);
+      options.signal?.removeEventListener("abort", onAbort);
       if (!upgraded) reject(new Error("connection closed before the WebSocket handshake"));
       options.onClose?.();
     });
-    options.signal?.addEventListener("abort", () => client.close(), { once: true });
+    options.signal?.addEventListener("abort", onAbort, { once: true });
     socket.once(socket instanceof TLSSocket ? "secureConnect" : "connect", onHandshake);
   });
 }

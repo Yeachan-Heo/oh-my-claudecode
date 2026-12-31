@@ -182,4 +182,24 @@ describe('annotate skill', () => {
     expect(source).toMatch(/^argument-hint: "<file\|--last-reply> <notes-file>"$/m);
     expect(bangLines).toEqual(['!`omc annotate render $ARGUMENTS --session ${CLAUDE_SESSION_ID}`']);
   });
+
+  it('allows the bang command in allowed-tools so the permission check does not abort the skill', () => {
+    const source = readFileSync(join(process.cwd(), 'skills', 'annotate', 'SKILL.md'), 'utf-8');
+    const frontmatter = source.split(/^---$/m)[1] ?? '';
+    const allowedToolsValue = frontmatter.match(/^allowed-tools: (.+)$/m)?.[1] ?? '';
+    const rules = Array.from(allowedToolsValue.matchAll(/Bash\(([^)]+)\)/g), (match) => match[1]);
+    const command =
+      source
+        .split(/\r?\n/)
+        .find((line) => line.startsWith('!'))
+        ?.match(/^!`(.+)`$/)?.[1] ?? '';
+    const covered = rules.some((rule) => {
+      const prefix = rule.replace(/ \*$/, '');
+      return command === prefix || command.startsWith(`${prefix} `);
+    });
+
+    expect(command).toBe('omc annotate render $ARGUMENTS --session ${CLAUDE_SESSION_ID}');
+    expect(rules).toEqual(['omc annotate render *']);
+    expect(covered).toBe(true);
+  });
 });

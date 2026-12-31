@@ -1305,6 +1305,15 @@ describe('omc memory export, lint and import', () => {
     expect(lines.indexOf('skipped: index.md')).toBeLessThan(lines.indexOf('holds files that are not a memory bundle'));
   });
 
+  it('parses a frontmatter line whose meta holds U+2028 and U+2029, which JSON.stringify writes unescaped', () => {
+    const meta = { title: 'first\u2028second\u2029third' };
+    const text = renderConcept({ kind: 'wiki', id: 'wiki--separators', updated: '2026-12-01T10:00:00.000Z', body: '# separators\n', meta }, 'test-bundle', '2026-12-01T10:00:00.000Z');
+    expect(text).toContain('\u2028');
+    const parsed = parseDocument(text);
+    expect(parsed.data.omc).toMatchObject({ id: 'wiki--separators', meta });
+    expect(parsed.body).toBe('# separators\n');
+  });
+
   it('reads the skills of the project root when OMC_STATE_DIR moves the state', async () => {
     vi.stubEnv('OMC_STATE_DIR', join(target, 'central'));
     try {

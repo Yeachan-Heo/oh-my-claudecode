@@ -10,6 +10,7 @@ const { createHash } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { callModel } = require('./model-call.cjs');
+const { bareModelId } = require('./wire.cjs');
 const { loadProfile, stateDirOf } = require('./profile.cjs');
 
 const PLACEHOLDER = '[image omitted: handled by the vision model in an earlier turn]';
@@ -145,9 +146,11 @@ function rewriteImages(messages, start, replace) {
 // Whether the model the client asked for reads images: a tier with vision true, or a vision extra model.
 function mainHasVision(profile, model) {
   if (typeof model !== 'string') return false;
-  const tier = TIER_NAMES.find((name) => isObject(profile.models[name]) && profile.models[name].id === model);
+  const wanted = bareModelId(model);
+  const named = (entry) => isObject(entry) && typeof entry.id === 'string' && bareModelId(entry.id) === wanted;
+  const tier = TIER_NAMES.find((name) => named(profile.models[name]));
   if (tier !== undefined) return profile.models[tier].vision === true;
-  return Object.values(profile.extraModels).some((entry) => entry.id === model && entry.vision === true);
+  return Object.values(profile.extraModels).some((entry) => named(entry) && entry.vision === true);
 }
 
 // Key of a cached description: the vision model and the image source (media type and data or url). The cache_control mark is

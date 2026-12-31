@@ -4268,25 +4268,44 @@ export async function captureOwnedTeamPane(
   ownership: WorkerPaneOwnership,
   options: { joinWrappedLines?: boolean } = {},
 ): Promise<string> {
+  return (await readOwnedTeamPane(ownership, options)) ?? "";
+}
+
+/**
+ * The text of an owned pane, or null when it cannot be read: its ownership is not proven for the original tmux incarnation,
+ * or the capture failed. An empty pane reads as "".
+ */
+export async function readOwnedTeamPane(
+  ownership: WorkerPaneOwnership,
+  options: { joinWrappedLines?: boolean } = {},
+): Promise<string | null> {
   if (ownership.provider === "cmux")
     return isCmuxSurfaceTarget(ownership.paneId)
-      ? captureTeamPane(ownership.paneId, options)
-      : "";
+      ? readTeamPane(ownership.paneId, options)
+      : null;
   // herdr ownership carries no tmux server identity and captures by pane id, as getOwnedWorkerLiveness
   // reads it. A pane id that is not a herdr id would reach the unguarded tmux capture of another pane.
   if (ownership.provider === "herdr")
     return isHerdrPaneId(ownership.paneId)
-      ? captureTeamPane(ownership.paneId, options)
-      : "";
+      ? readTeamPane(ownership.paneId, options)
+      : null;
   if (
     !isValidTmuxServerIdentity(ownership.tmuxServerIdentity) ||
     !TMUX_MAILBOX_PANE_ID.test(ownership.paneId)
   )
-    return "";
-  return captureTeamPane(ownership.paneId, {
+    return null;
+  return readTeamPane(ownership.paneId, {
     ...options,
     tmuxServerIdentity: ownership.tmuxServerIdentity,
   });
+}
+
+async function readTeamPane(
+  paneId: string,
+  options: { joinWrappedLines?: boolean; tmuxServerIdentity?: TmuxServerIdentity } = {},
+): Promise<string | null> {
+  const observation = await capturePaneObservation(paneId, options);
+  return observation.ok ? observation.captured : null;
 }
 
 export async function sendTeamPaneKey(

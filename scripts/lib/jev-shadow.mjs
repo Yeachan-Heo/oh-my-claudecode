@@ -39,6 +39,8 @@ import {
 import { privatePathMask } from "./jev-private-paths.mjs";
 import { noulProbability } from "./jev-answers.mjs";
 import { offRecordMarkedSync } from "./off-record-gate.mjs";
+import { jevEnvWithProfile, jevRegistryText, selectJevProfile } from "./jev-profile.mjs";
+import { externalLlmDisabled } from "./external-llm.mjs";
 
 const SWEEP_THROTTLE_MS = 60 * 60 * 1000; // 1 hour
 const ACTIVE_RESOLVER_TIMEOUT_BUFFER_MS = 500;
@@ -168,11 +170,26 @@ function recordResolverEnded(point, result, durationMs) {
   }
 }
 
-/** Breaker settings for this hook process, or undefined without OMC_JEV_BREAKER=1. */
-function hookBreakerSettings() {
+/**
+ * The environment of the Jev request as the resolver applies it: with OMC_JEV_ENDPOINT_PROFILE or OMC_JEV_FALLBACK_PROFILE set,
+ * the address and key of the selected profile (the selection withEndpointProfile takes); otherwise the process environment.
+ */
+function hookJevEnv() {
+  const env = process.env;
+  const hasProfile = String(env.OMC_JEV_ENDPOINT_PROFILE ?? "").trim() !== "" || String(env.OMC_JEV_FALLBACK_PROFILE ?? "").trim() !== "";
+  if (!hasProfile) return env;
+  return jevEnvWithProfile(env, selectJevProfile(env, jevRegistryText(env), externalLlmDisabled(process.cwd(), env)));
+}
+
+/**
+ * Breaker settings for this hook process, or undefined without OMC_JEV_BREAKER=1. The endpoint and key are those the resolver
+ * writes its breaker state under, so the hook reads the same state. Exported for tests.
+ */
+export function hookBreakerSettings() {
   if (!jevBreaker) return undefined;
   try {
-    return jevBreaker.breakerSettings(process.env, resolveJevEndpoint(process.env), process.env.TYPESAFE_API_KEY);
+    const env = hookJevEnv();
+    return jevBreaker.breakerSettings(env, resolveJevEndpoint(env), env.TYPESAFE_API_KEY);
   } catch {
     return undefined;
   }

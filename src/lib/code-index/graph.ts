@@ -229,9 +229,9 @@ function insideEnclosed(inner: ChunkRow, outer: ChunkRow, startLine: number, end
   return enclosed && within(inner) && !within(outer);
 }
 
-/** A path as the index stores it: no leading `./`, forward slashes. */
+/** A path as the index stores it: no leading `./`, forward slashes. The root `.` is the empty prefix, which selects every file. */
 export function relativePath(path: string): string {
-  return path.replace(/\\/g, '/').replace(/^(\.\/)+/, '');
+  return path.replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\.$/, '');
 }
 
 /** A path given to a tool, absolute or relative to root, as the index stores it. */

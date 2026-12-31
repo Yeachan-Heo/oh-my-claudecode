@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -14,6 +14,7 @@ import {
   type OfferTarget,
   offersPath,
   offersUnreadableMessage,
+  readOffers,
   type ReservationOwner,
   type ReserveResult,
   reserveOffer,
@@ -22,6 +23,26 @@ import {
 import type { ProcessLookup } from '../../features/session-recovery/scan.js';
 import { recordSessionForRecovery } from '../../../scripts/lib/session-recover.mjs';
 import { type Fixture, BOOT, GONE, calls, captured, fixture, roots, savedEnv, sessionRow, startedSessions, useFake } from './recover-offers-fixture.js';
+
+// Lets one test make the existence probe of offers.json fail, as existsSync() does on a transient I/O error, or make its read fail.
+const fsControl = vi.hoisted(() => ({
+  offersExistsFault: false,
+  offersReadFault: null as (Error & { code?: string }) | null,
+}));
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    existsSync: ((...args: Parameters<typeof actual.existsSync>) => {
+      if (fsControl.offersExistsFault && String(args[0]).endsWith('offers.json')) return false;
+      return actual.existsSync(...args);
+    }) as typeof actual.existsSync,
+    readFileSync: ((...args: Parameters<typeof actual.readFileSync>) => {
+      if (fsControl.offersReadFault && String(args[0]).endsWith('offers.json')) throw fsControl.offersReadFault;
+      return actual.readFileSync(...args);
+    }) as typeof actual.readFileSync,
+  };
+});
 
 afterAll(() => {
   for (const root of roots) rmSync(root, { recursive: true, force: true });
@@ -32,6 +53,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  fsControl.offersExistsFault = false;
+  fsControl.offersReadFault = null;
   process.env.PATH = savedEnv.PATH;
   process.env.OMC_FAKE_LOG = savedEnv.OMC_FAKE_LOG;
   process.env.OMC_RECOVER = savedEnv.OMC_RECOVER;
@@ -219,6 +242,31 @@ describe('omc recover offers', () => {
     expect(await recoverAutoCommand(settings, captured().out)).toBe(1);
     expect(await recoverResumeCommand(['abc'], settings, captured().out)).toBe(1);
     expect(calls(f)).toHaveLength(0);
+  });
+
+  it('a failed existence probe does not report an existing offers file as empty and discard its reservation', () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const target = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
+    const now = Date.now();
+    writeReservation(f, target, now);
+    fsControl.offersExistsFault = true;
+    expect(reserveOffer(f.globalRoot, f.omcRoot, target, OWNER_ALIVE, now).outcome).toBe('held');
+    expect(savedOffers(f)).toMatchObject([{ session_id: 'abc', state: 'reserved' }]);
+  });
+
+  it('an offers file whose read fails with EIO is unreadable, not empty, and refuses a write', () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const target = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
+    const now = Date.now();
+    writeReservation(f, target, now);
+    const text = readFileSync(offersPath(f.globalRoot), 'utf-8');
+    fsControl.offersReadFault = Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' });
+    expect(readOffers(f.globalRoot)).toEqual({ ok: false });
+    expect(() => reserveOffer(f.globalRoot, f.omcRoot, target, OWNER_ALIVE, now)).toThrow(offersUnreadableMessage(f.globalRoot));
+    fsControl.offersReadFault = null;
+    expect(readFileSync(offersPath(f.globalRoot), 'utf-8')).toBe(text);
   });
 
   it('an offers file with an unreadable date refuses dismiss and auto, and is left byte for byte', async () => {
@@ -611,20 +659,20 @@ describe('omc recover offers', () => {
     expect(savedOffers(f)).toMatchObject([{ session_id: 'abc', state: 'dismissed' }]);
   });
 
-  it('a team worker writes no recovery record, while an ordinary session with the same switch does', () => {
+  it.each(['OMC_TEAM_WORKER', 'OMX_TEAM_WORKER'])('a team worker (%s) writes no recovery record, while an ordinary session with the same switch does', (marker) => {
     const f = fixture();
     const base = { omcRoot: f.omcRoot, directory: f.project, data: {}, lookup: GONE };
-    recordSessionForRecovery({ ...base, sessionId: 'worker', env: { OMC_RECOVER: '1', OMC_STATE_DIR: f.globalRoot, OMC_TEAM_WORKER: 'team/worker-1' } });
+    recordSessionForRecovery({ ...base, sessionId: 'worker', env: { OMC_RECOVER: '1', OMC_STATE_DIR: f.globalRoot, [marker]: 'team/worker-1' } });
     expect(existsSync(join(f.omcRoot, 'state', 'sessions', 'worker', 'recover.json'))).toBe(false);
     recordSessionForRecovery({ ...base, sessionId: 'lead', env: { OMC_RECOVER: '1', OMC_STATE_DIR: f.globalRoot } });
     expect(existsSync(join(f.omcRoot, 'state', 'sessions', 'lead', 'recover.json'))).toBe(true);
   });
 
-  it('a team worker starting an existing session id clears its old host so the live worker is not listed', async () => {
+  it.each(['OMC_TEAM_WORKER', 'OMX_TEAM_WORKER'])('a team worker (%s) starting an existing session id clears its old host so the live worker is not listed', async (marker) => {
     const f = fixture();
     sessionRow(f, 'worker');
     const base = { omcRoot: f.omcRoot, directory: f.project, data: {}, lookup: GONE };
-    recordSessionForRecovery({ ...base, sessionId: 'worker', env: { OMC_RECOVER: '1', OMC_STATE_DIR: f.globalRoot, OMC_TEAM_WORKER: 'team/worker-1' } });
+    recordSessionForRecovery({ ...base, sessionId: 'worker', env: { OMC_RECOVER: '1', OMC_STATE_DIR: f.globalRoot, [marker]: 'team/worker-1' } });
     const record = JSON.parse(readFileSync(join(f.omcRoot, 'state', 'sessions', 'worker', 'recover.json'), 'utf-8')) as Record<string, unknown>;
     expect(record).toMatchObject({
       cwd: f.project,

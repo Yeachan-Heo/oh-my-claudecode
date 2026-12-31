@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { acpCommand } from '../../cli/commands/acp.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { adapterStartDir } from '../client.js';
+import type { AcpAgentSpec } from '../config.js';
 
 const STUB = join(import.meta.dirname, 'fixtures', 'stub-agent.mjs');
 
@@ -54,6 +56,24 @@ async function runAlias(cwd: string, extra: string[] = []): Promise<string[]> {
   }
   return logged;
 }
+
+describe('adapterStartDir', () => {
+  const home = '/home/user';
+  const projectCwd = '/work/repo';
+  const spec = (origin: AcpAgentSpec['origin']): AcpAgentSpec => ({ command: 'npx', args: ['-y', 'some-adapter'], envAllow: [], origin });
+
+  it('starts an adapter from the user config in the home directory, not in the project', () => {
+    expect(adapterStartDir(spec('user'), projectCwd, home)).toBe(home);
+  });
+
+  it('starts a built-in adapter in the home directory', () => {
+    expect(adapterStartDir(spec('default'), projectCwd, home)).toBe(home);
+  });
+
+  it('starts a project command in the project directory', () => {
+    expect(adapterStartDir(spec('project'), projectCwd, home)).toBe(projectCwd);
+  });
+});
 
 describe('omc acp run (end to end through the stub agent)', () => {
   let previousSwitch: string | undefined;

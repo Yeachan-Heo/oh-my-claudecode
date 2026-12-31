@@ -5,7 +5,7 @@
  */
 
 import { loadConfig } from '../config/loader.js';
-import { getReplyConfig, getReplyPlatforms, isFeishuReplyEnabled } from '../notifications/config.js';
+import { getReplyConfig, getReplyListenerConfig, getReplyPlatforms, isFeishuReplyEnabled } from '../notifications/config.js';
 import { isAdapterActivated, platformAdapters } from '../notifications/platforms/registry.js';
 import type { TeamRoleAssignmentSpec } from '../shared/types.js';
 import { getRoleRoutingSpec } from '../team/stage-router.js';
@@ -28,7 +28,7 @@ export interface OmcStateSource {
   roleRouting(): Record<string, string>;
   /** The permission profile a Claude team worker of this role gets under the current environment. */
   workerProfile(role: string): WorkerProfile;
-  /** The reply listening state; null when reply listening is off. */
+  /** The reply listening state; null when no input takes replies (reply listening is off and no relay runs). */
   reply(): ReplyState | null;
 }
 
@@ -86,7 +86,11 @@ export function defaultOmcState(cwd: string): OmcStateSource {
     },
     reply() {
       const config = getReplyConfig();
-      if (config === null) return null;
+      if (config === null) {
+        // Reply listening is off, but a relay-only daemon still takes the relay's inbound messages.
+        if (getReplyListenerConfig()?.relayOnly !== true) return null;
+        return { platforms: [], adapters: ['relay'], authorizedDiscordUserIds: [], authorizedSlackUserIds: [] };
+      }
       return {
         platforms: getReplyPlatforms(),
         feishu: isFeishuReplyEnabled(),

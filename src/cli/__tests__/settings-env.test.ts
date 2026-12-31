@@ -288,6 +288,76 @@ describe('switches of the both surface and readByOmc values that omc loads at st
     },
   );
 
+  it.each(['memory-guard', 'memory-publish', 'auto-memory', 'private-tags', 'secrets-helper', 'secrets-op', 'off-record'])(
+    'loads the %s switch from settings.json now that its surface is both, and a shell value wins',
+    (id) => {
+      const sw = envSwitchOf(id);
+      const dir = configDir(`both-moved-${id}`, { env: { [sw.env]: sw.on } });
+      expect(loadRegistry({}, dir).get(sw.env)).toBe(sw.on);
+
+      // Control: a value the registry does not know is not loaded.
+      const unknown = configDir(`both-moved-${id}-unknown`, { env: { [sw.env]: 'not-a-known-value' } });
+      expect(loadRegistry({}, unknown).has(sw.env)).toBe(false);
+
+      // A shell value wins over the file, also the off value.
+      const shell: NodeJS.ProcessEnv = { [sw.env]: sw.off };
+      expect(loadRegistry(shell, dir).has(sw.env)).toBe(false);
+      expect(shell[sw.env]).toBe(sw.off);
+    },
+  );
+
+  it('does not load a token of a both feature from settings.json, since it is not a readByOmc value', () => {
+    const dir = configDir('both-token', { env: { OMC_NOTION_TOKEN: 'ntn_invented_token' } });
+    const env: NodeJS.ProcessEnv = {};
+    expect(loadRegistry(env, dir).has('OMC_NOTION_TOKEN')).toBe(false);
+    expect(env.OMC_NOTION_TOKEN).toBeUndefined();
+  });
+
+  it('loads the publish switch, its targets and its exclude list for omc memory publish from settings.json, but not the Notion token', () => {
+    const values = {
+      OMC_MEMORY_PUBLISH: '1',
+      OMC_MEMORY_PUBLISH_GBRAIN: '1',
+      OMC_GBRAIN_BIN: '/invented/bin/gbrain',
+      OMC_GBRAIN_SLUG_PREFIX: 'invented',
+      OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT: '/invented/vault',
+      OMC_NOTION_DATABASE_ID: 'invented-database',
+      OMC_MEMORY_PUBLISH_EXCLUDE: 'invented-project',
+      OMC_MEMORY_CONFLICT_POLICY: 'newest_wins',
+    };
+    const dir = configDir('publish-drain', { env: { ...values, OMC_NOTION_TOKEN: 'ntn_invented_token' } });
+    const env: NodeJS.ProcessEnv = {};
+    const loaded = settingsEnv.loadSettingsSwitches({
+      env, argv: ['node', 'omc', 'memory', 'publish', 'drain'], configDir: dir, features: REGISTRY.features, settings: REGISTRY.settings, reportError: vi.fn(),
+    });
+    expect(Object.fromEntries(loaded)).toEqual(values);
+    expect(env).toMatchObject(values);
+    expect(env.OMC_NOTION_TOKEN).toBeUndefined();
+  });
+
+  it('a shell value wins over the exclude list, and the vault from settings.json is still loaded', () => {
+    const dir = configDir('publish-shell-wins', {
+      env: { OMC_MEMORY_PUBLISH: '1', OMC_MEMORY_PUBLISH_EXCLUDE: 'invented-project', OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT: '/invented/vault' },
+    });
+    const shell: NodeJS.ProcessEnv = { OMC_MEMORY_PUBLISH_EXCLUDE: 'shell-project' };
+    const loaded = loadRegistry(shell, dir);
+    expect(loaded.get('OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT')).toBe('/invented/vault');
+    expect(loaded.has('OMC_MEMORY_PUBLISH_EXCLUDE')).toBe(false);
+    expect(shell.OMC_MEMORY_PUBLISH_EXCLUDE).toBe('shell-project');
+  });
+
+  it('loads the public boundary switch and its rules file from settings.json, and a shell value wins', () => {
+    const dir = configDir('public-boundary', { env: { OMC_PUBLIC_BOUNDARY: '1', OMC_PUBLIC_BOUNDARY_CONFIG: '/invented/public-rules.json' } });
+    const env: NodeJS.ProcessEnv = {};
+    const loaded = loadRegistry(env, dir);
+    expect(loaded.get('OMC_PUBLIC_BOUNDARY')).toBe('1');
+    expect(loaded.get('OMC_PUBLIC_BOUNDARY_CONFIG')).toBe('/invented/public-rules.json');
+    expect(env.OMC_PUBLIC_BOUNDARY).toBe('1');
+
+    const shell: NodeJS.ProcessEnv = { OMC_PUBLIC_BOUNDARY: '0' };
+    expect(loadRegistry(shell, dir).has('OMC_PUBLIC_BOUNDARY')).toBe(false);
+    expect(shell.OMC_PUBLIC_BOUNDARY).toBe('0');
+  });
+
   it.each(['preserve-dirty', 'auto-checkpoint'])('passes an opt-out of %s in settings.json on to the container of a team worker', (id) => {
     const sw = envSwitchOf(id);
     const env: NodeJS.ProcessEnv = { OMC_TEAM_CONTAINER_IMAGE: 'worker:1' };
@@ -343,6 +413,20 @@ describe('switches of the both surface and readByOmc values that omc loads at st
     expect(loadRegistry({}, empty).has(name)).toBe(false);
     const blank = configDir('readbyomc-blank', { env: { [name]: '   ' } });
     expect(loadRegistry({}, blank).has(name)).toBe(false);
+  });
+
+  it('loads the Jev log directory from settings.json, so omc sees the off-record markers, and a shell value wins', () => {
+    const name = 'OMC_JEV_LOG_DIR';
+    const dir = configDir('jev-log-dir', { env: { [name]: '/invented/jev' } });
+    expect(loadRegistry({}, dir).get(name)).toBe('/invented/jev');
+
+    // Control: a blank value is not loaded.
+    const blank = configDir('jev-log-dir-blank', { env: { [name]: '   ' } });
+    expect(loadRegistry({}, blank).has(name)).toBe(false);
+
+    const shell: NodeJS.ProcessEnv = { [name]: '/invented/shell-jev' };
+    expect(loadRegistry(shell, dir).has(name)).toBe(false);
+    expect(shell[name]).toBe('/invented/shell-jev');
   });
 
   it('loads the engaged pane recheck limit of team-runtime from settings.json', () => {

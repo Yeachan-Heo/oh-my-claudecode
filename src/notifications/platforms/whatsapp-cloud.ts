@@ -22,7 +22,7 @@ import {
 } from "../inbound-media.js";
 import { deferInboundMedia, renderDeferredMedia, streamToFile, type DeferredFile } from "./deferred-media.js";
 import type { PlatformAdapter } from "./registry.js";
-import { safeEqual, serveWebhookUntil, type WebhookRoute } from "./webhook-channel.js";
+import { pairRefusedSender, safeEqual, serveWebhookUntil, type WebhookRoute } from "./webhook-channel.js";
 
 export const WHATSAPP_CLOUD_PATH = "/whatsapp/webhook";
 /** The Cloud API accepts text bodies of up to 4096 characters. */
@@ -270,6 +270,8 @@ interface CloudContext {
   allowed: (senderId: string) => boolean;
   /** Receives one line for each message of a sender the gate refuses. */
   log?: (line: string) => void;
+  /** Receives the sender id of each message the gate refuses, for pairing. */
+  refused?: (senderId: string) => void;
 }
 
 /**
@@ -281,6 +283,7 @@ function cloudInbound(message: CloudMessage, contacts: CloudContact[], context: 
   if (typeof message.id !== "string" || message.id === "") return null;
   if (!context.allowed(message.from)) {
     context.log?.("whatsapp-cloud message from a sender outside the allow list ignored");
+    context.refused?.(message.from);
     return null;
   }
   const typed = cloudText(message);
@@ -396,12 +399,14 @@ export interface WhatsAppCloudRouteOptions {
   allowed: (senderId: string) => boolean;
   /** Receives one line for each message of a sender the gate refuses. */
   log?: (line: string) => void;
+  /** Receives the sender id of each message the gate refuses, for pairing. The message itself is not passed on. */
+  refused?: (senderId: string) => void;
 }
 
 /** The Meta webhook: GET answers the subscription challenge, POST is checked by the app secret, then parsed. */
 export function whatsAppCloudRoute(options: WhatsAppCloudRouteOptions): WebhookRoute {
   const { settings } = options;
-  const context: CloudContext = { settings, allowed: options.allowed, log: options.log };
+  const context: CloudContext = { settings, allowed: options.allowed, log: options.log, refused: options.refused };
   return {
     path: WHATSAPP_CLOUD_PATH,
     ready: () => settings.appSecret !== undefined,
@@ -440,7 +445,12 @@ export const whatsAppCloudAdapter: PlatformAdapter = {
     const { senderAllowed } = await import("./inbound.js");
     await serveWebhookUntil(
       {
-        route: whatsAppCloudRoute({ settings, allowed: (senderId) => senderAllowed("whatsapp-cloud", senderId), log }),
+        route: whatsAppCloudRoute({
+          settings,
+          allowed: (senderId) => senderAllowed("whatsapp-cloud", senderId),
+          log,
+          refused: pairRefusedSender(whatsAppCloudAdapter, log),
+        }),
         host: settings.host,
         port: settings.port,
         allowed: (message) => senderAllowed("whatsapp-cloud", message.senderId),

@@ -96,7 +96,7 @@ export function scheduleTeamReport(options: ScheduleOptions, overrides: Partial<
 
   const name = jobNameFor(options.period);
   if (listCronJobs(options.cwd).some((job) => job.name === name)) {
-    return { exitCode: 1, message: `${name} is already scheduled; remove it first with omc cron remove ${name}` };
+    return { exitCode: 1, message: `${name} is already scheduled; remove it first with OMC_CRON=1 omc cron remove ${name}` };
   }
 
   const env = { ...defaultCronEnv(), ...overrides };

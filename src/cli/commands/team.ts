@@ -19,6 +19,7 @@ import { inferDelegationPlanForTeamTask } from '../../team/delegation-evidence.j
 import type { CliAgentType } from '../../team/model-contract.js';
 import type { PreflightFinding, PreflightWorker } from '../../team/start-preflight.js';
 import type { TeamWaitResult } from '../../team/team-wait.js';
+import type { WorkerReadEntry, WorkerReadResult } from '../../team/worker-read.js';
 import { isValidTeamInstanceId, type TeamTaskDelegationPlan } from '../../team/types.js';
 import { loadConfig } from '../../config/loader.js';
 import { isKnownProvider, listKnownProviders } from '../../team/providers.js';
@@ -61,6 +62,7 @@ const TEAM_HELP = `
 Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decompose] [--dry-run] "<task description>"
        omc team [N:agent-type[:role]] --task "<task description>"
        omc team status <team-name>
+       omc team read <team-name> <worker> [--cursor <value>] [--limit <1-200>] [--json]
        omc team wait <team-name> [--timeout <minutes>] [--silence <minutes>] [--json]
        omc team shutdown <team-name> [--force]
        omc team list|ls [--all] [--json]
@@ -85,6 +87,8 @@ Examples:
   omc team api send-message --input '{"team_name":"my-team","from_worker":"worker-1","to_worker":"leader-fixed","body":"ACK"}' --json
 
 Without a worker spec, quote a multi-word positional task as one shell argument. Use --task for single-word tasks.
+
+omc team wait without --timeout ends after 90 minutes with reason timeout; run it again while tasks remain open.
 
 Worktrees (opt-in): set team.ops.worktreeMode or OMC_TEAM_WORKTREE_MODE=detached|branch to launch workers from .omc/team/<team>/worktrees/<worker>. Status includes workspace/worktree metadata.
 
@@ -1194,14 +1198,109 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Team read
+// ---------------------------------------------------------------------------
+
+const TEAM_READ_USAGE = 'Usage: omc team read <team-name> <worker> [--cursor <value>] [--limit <1-200>] [--json]';
+const TEAM_READ_MAX_LIMIT = 200;
+
+interface TeamReadArgs {
+  team: string;
+  worker: string;
+  cursor?: string;
+  limit?: number;
+  json: boolean;
+}
+
+function parseTeamReadArgs(args: string[]): TeamReadArgs {
+  const positional: string[] = [];
+  let cursor: string | undefined;
+  let limit: number | undefined;
+  let json = false;
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === '--json') json = true;
+    else if (arg === '--cursor') {
+      cursor = args[++index];
+      if (cursor === undefined) throw new Error(TEAM_READ_USAGE);
+    } else if (arg === '--limit') {
+      const value = args[++index];
+      limit = value !== undefined && /^\d+$/.test(value) ? Number(value) : Number.NaN;
+      if (!(limit >= 1 && limit <= TEAM_READ_MAX_LIMIT)) throw new Error(TEAM_READ_USAGE);
+    } else if (!arg.startsWith('--')) positional.push(arg);
+    else throw new Error(TEAM_READ_USAGE);
+  }
+  const [team, worker, ...extra] = positional;
+  if (team === undefined || worker === undefined || extra.length > 0) throw new Error(TEAM_READ_USAGE);
+  return { team, worker, cursor, limit, json };
+}
+
+function sourceLineOf(result: WorkerReadResult): string {
+  if (result.source === 'terminal') return `source: terminal panel (${result.source_note ?? 'n/a'})`;
+  return `source: ${result.source} transcript (session ${result.session_id ?? 'n/a'})`;
+}
+
+/** HH:MM in local time; `--:--` for an entry without a usable timestamp. */
+function clockOf(iso: string | null): string {
+  if (iso === null) return '--:--';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '--:--';
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/** Prints an entry: its first line after the time and kind; each further line of its text is indented under that. */
+function printEntry(entry: WorkerReadEntry): void {
+  const head = `${clockOf(entry.ts)} ${entry.kind.padEnd(Math.max(8, entry.kind.length + 1))}`;
+  entry.text.split(/\r?\n/).forEach((line, index) => printSafe(`${index === 0 ? head : ' '.repeat(head.length)}${line}`));
+}
+
+async function handleTeamRead(args: string[], cwd: string): Promise<void> {
+  const parsed = parseTeamReadArgs(args);
+  const { readTeamConfig } = await import('../../team/monitor.js');
+  const { readWorkerEntries } = await import('../../team/worker-read.js');
+  const config = await readTeamConfig(parsed.team, cwd);
+  if (!config) throw new Error(`No team state found for ${parsed.team}`);
+  const worker = config.workers.find((entry) => entry.name === parsed.worker);
+  if (!worker) {
+    const names = config.workers.map((entry) => entry.name).join(', ');
+    throw new Error(`No worker named ${parsed.worker} in team ${parsed.team}. Workers: ${names}`);
+  }
+  const result = await readWorkerEntries({ config, cwd, worker, cursor: parsed.cursor, limit: parsed.limit, discover: true });
+  // A parked worker has no panel, so a read that falls back to one shows nothing and exits 1.
+  const parkedPanel = worker.parked !== undefined && result.source === 'terminal';
+  if (parkedPanel) process.exitCode = 1;
+  if (parsed.json) {
+    console.log(JSON.stringify(safeJson(result), null, 2));
+    return;
+  }
+  if (worker.parked !== undefined) {
+    const state = worker.parked.reason === 'sleep' ? 'is asleep' : 'was stopped by a restart';
+    printSafe(`${worker.name} ${state}. Wake it: omc team wake ${parsed.team}`);
+  }
+  if (parkedPanel && result.session_id === null) {
+    printSafe('No conversation is recorded.');
+    return;
+  }
+  printSafe(sourceLineOf(result));
+  for (const entry of result.entries) printEntry(entry);
+  if (result.entries.length === 0) printSafe('(no new entries)');
+  if (result.restarted) printSafe('The conversation changed since this cursor; showing the latest entries.');
+  if (result.more) printSafe('more entries follow');
+  printSafe(`next: omc team read ${parsed.team} ${worker.name} --cursor ${result.cursor}`);
+}
+
+// ---------------------------------------------------------------------------
 // Team wait
 // ---------------------------------------------------------------------------
 
 const TEAM_WAIT_USAGE = 'Usage: omc team wait <team-name> [--timeout <minutes>] [--silence <minutes>] [--json]';
+/** Time limit of `omc team wait` when --timeout is not given; kept under the 2 h after which the Stop hook treats an unrefreshed leader mode state as dead. */
+const TEAM_WAIT_DEFAULT_TIMEOUT_MINUTES = 90;
 
 interface TeamWaitArgs {
   team: string;
-  timeoutMs?: number;
+  timeoutMs: number;
   silenceMs?: number;
   json: boolean;
 }
@@ -1226,7 +1325,7 @@ function parseTeamWaitArgs(args: string[]): TeamWaitArgs {
     else throw new Error(TEAM_WAIT_USAGE);
   }
   if (team === undefined) throw new Error(TEAM_WAIT_USAGE);
-  return { team, timeoutMs, silenceMs, json };
+  return { team, timeoutMs: timeoutMs ?? TEAM_WAIT_DEFAULT_TIMEOUT_MINUTES * 60_000, silenceMs, json };
 }
 
 async function handleTeamWait(args: string[], cwd: string): Promise<void> {
@@ -1353,9 +1452,15 @@ function printSafe(line: string): void {
   console.log(terminalText(line));
 }
 
-/** JSON keeps its structure; every string value is made safe like the text output. */
+/**
+ * JSON keeps its structure, and its line breaks (a CRLF pair whole) and tabs, which JSON escapes itself; every other run of
+ * characters in a string value is made safe like the text output.
+ */
 function safeJson(value: unknown): unknown {
-  if (typeof value === 'string') return terminalText(value);
+  // The capturing group makes the odd parts the breaks and tabs, kept as they are; the even parts are made safe.
+  if (typeof value === 'string') {
+    return value.split(/(\r\n|[\n\t])/).map((part, index) => (index % 2 === 1 ? part : terminalText(part))).join('');
+  }
   if (Array.isArray(value)) return value.map(safeJson);
   if (value !== null && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, safeJson(item)]));
@@ -1576,6 +1681,7 @@ async function handleTeamApi(args: string[], cwd: string): Promise<void> {
  * Routes:
  *   omc team [N:agent-type] "task"          -> Start team
  *   omc team status <team-name>             -> Monitor
+ *   omc team read <team-name> <worker>      -> What a worker did, from its conversation
  *   omc team wait <team-name> [options]     -> Block until the team needs attention
  *   omc team shutdown <team-name> [--force] -> Shutdown
  *   omc team api <operation> [--input] ...  -> Worker CLI API
@@ -1617,6 +1723,17 @@ export async function teamCommand(args: string[]): Promise<void> {
     console.error(`Unsupported team command "${subcommand}".`);
     console.log(TEAM_HELP.trim());
     process.exitCode = 1;
+    return;
+  }
+
+  // omc team read <team-name> <worker> [--cursor <value>] [--limit <1-200>] [--json]
+  if (subcommand === 'read') {
+    try {
+      await handleTeamRead(args.slice(1), cwd);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
     return;
   }
 
