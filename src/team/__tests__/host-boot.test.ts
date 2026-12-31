@@ -39,6 +39,10 @@ describe('isTeamFromEarlierBoot', () => {
     expect(isTeamFromEarlierBoot({ host_boot: LINUX_HOST }, { ...LINUX_HOST, machine_id: 'machine-b', boot_id: 'boot-2' })).toBe(false);
   });
 
+  it('is false for another host name with the same machine id, as on a cloned machine', () => {
+    expect(isTeamFromEarlierBoot({ host_boot: LINUX_HOST }, { ...LINUX_HOST, hostname: 'host-b', boot_id: 'boot-2' })).toBe(false);
+  });
+
   it('is false for the same boot id, whatever the boot time', () => {
     expect(isTeamFromEarlierBoot({ host_boot: LINUX_HOST }, { ...LINUX_HOST, boot_time: 1_000_900 })).toBe(false);
   });
