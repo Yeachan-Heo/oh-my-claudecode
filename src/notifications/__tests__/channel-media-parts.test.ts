@@ -72,6 +72,29 @@ describe("every part of a split message is registered", () => {
     else process.env.OMC_CHANNEL_MEDIA = previousChannelMedia;
   });
 
+  it("returns the text of the last of three parts, exactly as it was sent", async () => {
+    const result = await sendTelegram(TELEGRAM as never, { message: threeParts } as never);
+
+    const texts = telegram.bodies.map((body) => (JSON.parse(body) as { text: string }).text);
+    expect(texts).toHaveLength(3);
+    expect(result.success).toBe(true);
+    expect(result.lastText).toBe(texts[2]);
+    expect(threeParts.endsWith(`\n${result.lastText}`)).toBe(true);
+    expect(result.lastText).not.toBe(texts[1]);
+  });
+
+  it.each([
+    ["first", [500]],
+    ["last", [200, 200, 500]],
+  ])("returns no last text when the %s part failed", async (_name, statuses) => {
+    telegram.statuses.push(...statuses);
+    const result = await sendTelegram(TELEGRAM as never, { message: threeParts } as never);
+
+    expect(telegram.bodies).toHaveLength(statuses.length);
+    expect(result.success).toBe(false);
+    expect(result).not.toHaveProperty("lastText");
+  });
+
   it("returns the id of each part sent, so a reply to any part is correlated", async () => {
     const result = await sendTelegram(TELEGRAM as never, { message: longText } as never);
 
