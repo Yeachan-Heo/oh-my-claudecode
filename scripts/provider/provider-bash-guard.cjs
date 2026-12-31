@@ -428,7 +428,8 @@ const decodeAnsiCUtf8 = (body) => {
 };
 // The worker channel of the team mode, as OMC renders it to a worker (src/team/worker-bootstrap.ts, src/team/runtime-v2.ts): the whole instruction is `omc` or `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs`,
 // `team api`, one verb of the closed list of the verbs a worker is told to call, `--input` with ONE word (in single quotes, or in double quotes without $ and backtick, a backslash only before " or \) and
-// optionally `--json`, and nothing else. Only that instruction is exempt from the kill text rule and the tmux rule; every other rule reads it.
+// optionally `--json`, and nothing else; or the two rendered stdin forms whose payload is a quoted here-document of the marker OMC_TEXT (src/cli/commands/team.ts, scripts/lib/team-api-text-command.mjs).
+// Only that instruction is exempt from the kill text rule and the tmux rule; every other rule reads it.
 const TEAM_API_VERBS = ['claim-task', 'transition-task-status', 'mailbox-list', 'mailbox-mark-delivered', 'read-task', 'release-task-claim', 'renew-task-claim', 'send-message', 'write-task-checkpoint'];
 const TEAM_API_CHANNEL = new RegExp(`^(?:omc|node "\\$CLAUDE_PLUGIN_ROOT"/bridge/cli\\.cjs) team api (?:${TEAM_API_VERBS.join('|')}) --input (?:'[^']*'|"(?:[^"\\\\$\`]|\\\\["\\\\])*")(?: --json)?$`);
 // The free-text form of the same channel (scripts/lib/team-api-text-command.mjs renders it): the first line is the channel with its JSON in single quotes and `--text-stdin <field>`,

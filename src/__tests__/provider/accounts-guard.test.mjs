@@ -7,6 +7,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { makeTmp } from './_helpers.mjs';
+import { renderTeamApiJsonStdin, renderTeamApiText } from '../../../scripts/lib/team-api-text-command.mjs';
 
 const require = createRequire(import.meta.url);
 const GUARD = join(process.cwd(), 'scripts', 'provider', 'provider-bash-guard.cjs');
@@ -83,6 +84,24 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
     // Single quotes: no substitution, but the key file path is still in the text, and the file rules keep applying to the channel form.
     const literal = { team_name: 't', body: `$(cat ${keyFile})` };
     expect(denied(bash(`omc team api send-message --input '${js(literal)}' --json`))).toBe(true);
+  });
+
+  it('the stdin channel forms pass a here-document payload with the word export, keep the credential rules on it, and refuse an appended command', () => {
+    const keyFile = join(tmp.dir, 'keys', 'acme', 'main', 'token');
+    const message = { team_name: 't', from_worker: 'worker-1', to_worker: 'leader-fixed' };
+    const literal = `$(cat ${keyFile})`;
+    for (const prefix of ['omc', 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs']) {
+      const text = renderTeamApiText({ prefix, operation: 'send-message', input: message, field: 'body', text: 'Added export of loadConfig' });
+      const json = renderTeamApiJsonStdin({ prefix, operation: 'send-message', json: { ...message, body: 'Added export of loadConfig' } });
+      expect(bash(text), text).toBeNull();
+      expect(bash(json), json).toBeNull();
+      const textCred = renderTeamApiText({ prefix, operation: 'send-message', input: message, field: 'body', text: literal });
+      const jsonCred = renderTeamApiJsonStdin({ prefix, operation: 'send-message', json: { ...message, body: literal } });
+      expect(denied(bash(textCred)), textCred).toBe(true);
+      expect(denied(bash(jsonCred)), jsonCred).toBe(true);
+      expect(denied(bash(`${text}\necho export`))).toBe(true);
+      expect(denied(bash(`${json}\necho export`))).toBe(true);
+    }
   });
 
   it('refuses a channel-shaped command whose tail carries the word export: the channel form does not match, so the account backstop refuses it by the word', () => {
