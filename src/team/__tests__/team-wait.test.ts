@@ -1,0 +1,531 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { TeamSnapshotV2 } from '../runtime-v2.js';
+import { absPath, TeamPaths } from '../state-paths.js';
+import { reserveTeamInstance } from '../team-instance.js';
+import { currentProcessStartIdentity } from '../team-owner-epoch.js';
+import {
+  isTeamWaitRunning,
+  TEAM_WAIT_POLL_MS,
+  TEAM_WAIT_REMIND_MS,
+  waitForTeam,
+  type TeamWaitResult,
+} from '../team-wait.js';
+import type { TeamConfig, TeamTask } from '../types.js';
+
+// A failed write stands in for a busy lifecycle lock: the write returns false and the wait goes on.
+const writeFaults = vi.hoisted(() => ({ failNext: 0 }));
+
+vi.mock('../../lib/atomic-write.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteJson: async (...args: Parameters<typeof actual.atomicWriteJson>) => {
+      if (writeFaults.failNext > 0) {
+        writeFaults.failNext -= 1;
+        throw new Error('lifecycle lock busy');
+      }
+      return actual.atomicWriteJson(...args);
+    },
+  };
+});
+
+const TEAM = 'demo';
+const INSTANCE = '11111111-1111-4111-8111-111111111111';
+const MINUTE = 60_000;
+const T0 = Date.UTC(2026, 11, 31, 8, 0, 0);
+
+type SnapshotWorker = TeamSnapshotV2['workers'][number];
+
+const iso = (ms: number): string => new Date(ms).toISOString();
+
+function worker(name: string, extra: Partial<SnapshotWorker> = {}): SnapshotWorker {
+  return {
+    name,
+    alive: true,
+    liveness: 'alive',
+    providerLiveness: 'alive',
+    status: { state: 'working', updated_at: iso(T0) },
+    heartbeat: null,
+    assignedTasks: [],
+    turnsWithoutProgress: 0,
+    paneState: 'busy',
+    unchangedSince: iso(T0),
+    ...extra,
+  };
+}
+
+function dead(name: string, extra: Partial<SnapshotWorker> = {}): SnapshotWorker {
+  return worker(name, { alive: false, liveness: 'dead', providerLiveness: 'dead', paneState: undefined, ...extra });
+}
+
+function task(id: string, status: TeamTask['status'], owner?: string): TeamTask {
+  return { id, subject: `task ${id}`, description: '', status, owner, created_at: iso(T0) };
+}
+
+function snapshotOf(workers: SnapshotWorker[], items: TeamTask[]): TeamSnapshotV2 {
+  const count = (status: TeamTask['status']): number => items.filter((item) => item.status === status).length;
+  return {
+    teamName: TEAM,
+    phase: 'team-exec',
+    workers,
+    tasks: {
+      total: items.length,
+      pending: count('pending'),
+      blocked: count('blocked'),
+      in_progress: count('in_progress'),
+      completed: count('completed'),
+      failed: count('failed'),
+      items,
+    },
+    allTasksTerminal: items.every((item) => item.status === 'completed' || item.status === 'failed'),
+    deadWorkers: [],
+    nonReportingWorkers: [],
+    recommendations: [],
+    performance: { list_tasks_ms: 0, worker_scan_ms: 0, total_ms: 0, updated_at: iso(T0) },
+  };
+}
+
+function config(names: string[], extra: Partial<TeamConfig> = {}): TeamConfig {
+  return {
+    name: TEAM,
+    instance_id: INSTANCE,
+    workers: names.map((name) => ({ name })),
+    ...extra,
+  } as unknown as TeamConfig;
+}
+
+interface RunInput {
+  snapshot: (at: number) => TeamSnapshotV2 | Error;
+  workers?: string[];
+  config?: (at: number) => TeamConfig | null;
+  start?: number;
+  timeoutMinutes?: number;
+  silenceMinutes?: number;
+  onSleep?: (at: number) => void;
+}
+
+/** Runs one wait on a fake clock: every sleep advances the clock by one poll interval. */
+async function runWait(cwd: string, input: RunInput): Promise<TeamWaitResult> {
+  let clock = input.start ?? T0;
+  const names = input.workers ?? ['worker-1', 'worker-2'];
+  return waitForTeam(TEAM, cwd, {
+    timeoutMs: input.timeoutMinutes === undefined ? undefined : input.timeoutMinutes * MINUTE,
+    silenceMs: input.silenceMinutes === undefined ? undefined : input.silenceMinutes * MINUTE,
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms;
+      input.onSleep?.(clock);
+    },
+    monitor: async () => {
+      const value = input.snapshot(clock);
+      if (value instanceof Error) throw value;
+      return value;
+    },
+    readConfig: async () => (input.config ? input.config(clock) : config(names)),
+  });
+}
+
+function waitedMs(result: TeamWaitResult): number {
+  return result.ok ? result.waited_ms : Number.NaN;
+}
+
+let cwd = '';
+let root = '';
+
+beforeEach(async () => {
+  cwd = mkdtempSync(join(tmpdir(), 'team-wait-'));
+  root = absPath(cwd, TeamPaths.root(TEAM));
+  await reserveTeamInstance({ teamName: TEAM, cwd, instanceId: INSTANCE });
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, 'config.json'), JSON.stringify({ name: TEAM, instance_id: INSTANCE }));
+});
+
+afterEach(() => {
+  rmSync(cwd, { recursive: true, force: true });
+});
+
+function seedWaitState(state: Record<string, unknown>): void {
+  writeFileSync(absPath(cwd, TeamPaths.waitState(TEAM)), JSON.stringify({ schema_version: 1, reported: {}, ...state }));
+}
+
+function readWaitStateFile(): { reported: Record<string, string>; waiter?: unknown } {
+  return JSON.parse(readFileSync(absPath(cwd, TeamPaths.waitState(TEAM)), 'utf8'));
+}
+
+describe('team wait: dead workers', () => {
+  it('ends with worker_dead once a dead worker with an open task is seen in two rounds', async () => {
+    const items = [task('1', 'in_progress', 'worker-1'), task('2', 'in_progress', 'worker-2')];
+    const busy = snapshotOf([worker('worker-1'), worker('worker-2')], items);
+    const gone = snapshotOf([worker('worker-1'), dead('worker-2')], items);
+
+    const result = await runWait(cwd, { snapshot: (at) => (at === T0 ? busy : gone) });
+
+    expect(result).toMatchObject({
+      ok: true,
+      reason: 'worker_dead',
+      waited_ms: 2 * TEAM_WAIT_POLL_MS,
+      workers: [{ worker: 'worker-2', kind: 'dead', task_ids: ['2'], new: true }],
+    });
+  });
+
+  it('does not end on a dead worker whose task is completed in the next round', async () => {
+    const first = snapshotOf([worker('worker-1'), dead('worker-2')], [
+      task('2', 'in_progress', 'worker-2'),
+      task('3', 'in_progress', 'worker-1'),
+    ]);
+    const later = snapshotOf([worker('worker-1'), dead('worker-2')], [
+      task('2', 'completed', 'worker-2'),
+      task('3', 'in_progress', 'worker-1'),
+    ]);
+
+    const result = await runWait(cwd, { snapshot: (at) => (at === T0 ? first : later), timeoutMinutes: 1 });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout' });
+  });
+
+  it('does not repeat worker_dead for a reported dead worker before two hours have passed', async () => {
+    // worker-1 keeps a task of its own, so it is not free; silence is off so only worker_dead can end the wait.
+    const gone = snapshotOf(
+      [worker('worker-1'), dead('worker-2')],
+      [task('1', 'in_progress', 'worker-1'), task('2', 'in_progress', 'worker-2')],
+    );
+    const first = await runWait(cwd, { snapshot: () => gone });
+    expect(first).toMatchObject({ ok: true, reason: 'worker_dead' });
+
+    const second = await runWait(cwd, { snapshot: () => gone, silenceMinutes: 0 });
+
+    expect(second).toMatchObject({ ok: true, reason: 'worker_dead', workers: [{ worker: 'worker-2', new: true }] });
+    expect(waitedMs(second)).toBeGreaterThanOrEqual(TEAM_WAIT_REMIND_MS);
+  });
+
+  it('ends the second wait with worker_dead in its second round when every worker is dead', async () => {
+    const allGone = snapshotOf(
+      [dead('worker-1'), dead('worker-2')],
+      [task('1', 'in_progress', 'worker-1'), task('2', 'pending', 'worker-2')],
+    );
+    const first = await runWait(cwd, { snapshot: () => allGone });
+    expect(first).toMatchObject({ ok: true, reason: 'worker_dead', waited_ms: TEAM_WAIT_POLL_MS });
+
+    const second = await runWait(cwd, { snapshot: () => allGone });
+
+    expect(second).toMatchObject({ ok: true, reason: 'worker_dead', waited_ms: TEAM_WAIT_POLL_MS });
+  });
+
+  it('ends all_tasks_finished for a dead worker when every task is terminal', async () => {
+    const result = await runWait(cwd, {
+      workers: ['worker-1'],
+      snapshot: () => snapshotOf([dead('worker-1')], [task('1', 'completed', 'worker-1')]),
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'all_tasks_finished', tasks: { completed: 1 }, workers: [] });
+  });
+});
+
+describe('team wait: idle teams and blocked workers', () => {
+  const idleAfterThreeMinutes = 3 * MINUTE;
+
+  it('reports team_idle for a reported dead worker and a free partner after three minutes', async () => {
+    seedWaitState({ reported: { 'dead:worker-1:1': iso(T0) } });
+    const items = [task('1', 'in_progress', 'worker-1'), task('2', 'completed', 'worker-2')];
+    const idle = snapshotOf([dead('worker-1'), worker('worker-2', { paneState: 'idle' })], items);
+
+    const first = await runWait(cwd, { snapshot: () => idle });
+
+    expect(first).toMatchObject({ ok: true, reason: 'team_idle', waited_ms: idleAfterThreeMinutes });
+    expect(readWaitStateFile().reported).toHaveProperty('team_idle:1');
+
+    const second = await runWait(cwd, { snapshot: () => idle, timeoutMinutes: 10 });
+    expect(second).toMatchObject({ ok: true, reason: 'timeout' });
+  });
+
+  it('reports team_idle after three minutes when two working workers sit at an empty prompt', async () => {
+    const items = [task('1', 'pending')];
+    const snap = snapshotOf(
+      [worker('worker-1', { status: { state: 'working', updated_at: iso(T0) }, paneState: 'idle' }),
+        worker('worker-2', { status: { state: 'working', updated_at: iso(T0) }, paneState: 'idle' })],
+      items,
+    );
+
+    const result = await runWait(cwd, { snapshot: () => snap });
+
+    expect(result).toMatchObject({ ok: true, reason: 'team_idle', waited_ms: idleAfterThreeMinutes });
+  });
+
+  it('keeps a reported blocked worker with a busy pane out of team_idle', async () => {
+    seedWaitState({ reported: { 'blocked:worker-1:needs an answer': iso(T0) } });
+    const blocked = worker('worker-1', {
+      status: { state: 'blocked', reason: 'needs an answer', updated_at: iso(T0) },
+      paneState: 'busy',
+    });
+    const snap = snapshotOf([blocked], [task('1', 'in_progress', 'worker-1')]);
+
+    const result = await runWait(cwd, { snapshot: () => snap, workers: ['worker-1'], timeoutMinutes: 10 });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout' });
+  });
+
+  it('counts a reported blocked worker with an idle pane as free, so team_idle ends the wait', async () => {
+    seedWaitState({ reported: { 'blocked:worker-1:needs an answer': iso(T0) } });
+    const blocked = worker('worker-1', {
+      status: { state: 'blocked', reason: 'needs an answer', updated_at: iso(T0) },
+      paneState: 'idle',
+    });
+    const snap = snapshotOf([blocked, worker('worker-2', { paneState: 'idle' })], [task('1', 'in_progress', 'worker-1')]);
+
+    const result = await runWait(cwd, { snapshot: () => snap });
+
+    expect(result).toMatchObject({ ok: true, reason: 'team_idle', waited_ms: idleAfterThreeMinutes });
+  });
+
+  it('does not end a lone worker with an unknown pane and no tasks before its screen has been still for 30 minutes', async () => {
+    const unknownPane = worker('worker-1', { paneState: 'unknown' });
+    const snap = snapshotOf([unknownPane], [task('1', 'pending')]);
+
+    const result = await runWait(cwd, { snapshot: () => snap, workers: ['worker-1'], timeoutMinutes: 10 });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout' });
+  });
+
+  it('reports team_idle 33 minutes after the last screen change for a lone worker with an unknown pane', async () => {
+    const snap = snapshotOf([worker('worker-1', { paneState: 'unknown' })], [task('1', 'pending')]);
+
+    const result = await runWait(cwd, { snapshot: () => snap, workers: ['worker-1'] });
+
+    expect(result).toMatchObject({ ok: true, reason: 'team_idle', waited_ms: 33 * MINUTE });
+  });
+
+  it('does not treat a worker with unknown liveness and no screen history as free', async () => {
+    const unknown = worker('worker-1', {
+      liveness: 'unknown',
+      providerLiveness: 'unknown',
+      paneState: undefined,
+      unchangedSince: undefined,
+    });
+    const snap = snapshotOf([unknown], [task('1', 'pending')]);
+
+    const result = await runWait(cwd, { snapshot: () => snap, workers: ['worker-1'], timeoutMinutes: 40 });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout' });
+  });
+});
+
+describe('team wait: recovery, silence and closing', () => {
+  const recovery = (workerName: string, updatedAt: number): Partial<TeamConfig> => ({
+    active_recovery: {
+      request_id: 'request-1',
+      recovery_id: 'recovery-1',
+      worker_name: workerName,
+      owner_epoch: 1,
+      owner_nonce: 'nonce',
+      phase: 'active',
+      state_revision: 1,
+      created_at: iso(updatedAt),
+      updated_at: iso(updatedAt),
+    },
+  });
+
+  it('does not end while the worker under a fresh recovery is dead and no other worker is', async () => {
+    const snap = snapshotOf([dead('worker-1'), worker('worker-2')], [task('1', 'in_progress', 'worker-1')]);
+
+    const result = await runWait(cwd, {
+      snapshot: () => snap,
+      config: () => config(['worker-1', 'worker-2'], recovery('worker-1', T0)),
+      timeoutMinutes: 1,
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout' });
+  });
+
+  it('still reports a second dead worker while the recovery of the first is fresh', async () => {
+    const snap = snapshotOf(
+      [dead('worker-1'), dead('worker-2')],
+      [task('1', 'in_progress', 'worker-1'), task('2', 'in_progress', 'worker-2')],
+    );
+
+    const result = await runWait(cwd, {
+      snapshot: () => snap,
+      config: () => config(['worker-1', 'worker-2'], recovery('worker-1', T0)),
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'worker_dead', waited_ms: TEAM_WAIT_POLL_MS });
+    if (!result.ok) throw new Error('expected a reason');
+    expect(result.workers.map((entry) => entry.worker)).toEqual(['worker-2']);
+  });
+
+  it('counts a recovery record older than five minutes as no recovery', async () => {
+    const snap = snapshotOf([dead('worker-1'), worker('worker-2')], [task('1', 'in_progress', 'worker-1')]);
+
+    const result = await runWait(cwd, {
+      snapshot: () => snap,
+      config: () => config(['worker-1', 'worker-2'], recovery('worker-1', T0 - 6 * MINUTE)),
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'worker_dead', workers: [{ worker: 'worker-1' }] });
+  });
+
+  it('reports worker_silent after 30 minutes without a screen change, and never with a silence of zero', async () => {
+    const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
+
+    const silent = await runWait(cwd, { snapshot: () => busy, workers: ['worker-1'] });
+    expect(silent).toMatchObject({ ok: true, reason: 'worker_silent', waited_ms: 30 * MINUTE });
+
+    const muted = await runWait(cwd, { snapshot: () => busy, workers: ['worker-1'], silenceMinutes: 0, timeoutMinutes: 40 });
+    expect(muted).toMatchObject({ ok: true, reason: 'timeout' });
+  });
+
+  it('ends a wait that a newer wait superseded', async () => {
+    const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
+
+    const result = await runWait(cwd, {
+      snapshot: () => busy,
+      workers: ['worker-1'],
+      onSleep: () => seedWaitState({ waiter: { token: 'newer-wait', pid: process.pid, process_started_at: null } }),
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'superseded', waited_ms: TEAM_WAIT_POLL_MS });
+  });
+
+  it('ends with team_closed when the config says the team is shutting down', async () => {
+    const snap = snapshotOf([dead('worker-1')], [task('1', 'in_progress', 'worker-1')]);
+
+    const result = await runWait(cwd, {
+      snapshot: () => snap,
+      workers: ['worker-1'],
+      config: () => config(['worker-1'], { lifecycle_state: 'shutting_down' }),
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'team_closed', tasks: null, workers: [] });
+  });
+
+  it('ends with team_closed and does not recreate the team root when the team is removed mid-wait', async () => {
+    const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
+
+    const result = await runWait(cwd, {
+      snapshot: (at) => {
+        if (at > T0) rmSync(root, { recursive: true, force: true });
+        return busy;
+      },
+      workers: ['worker-1'],
+      config: (at) => (at > T0 ? null : config(['worker-1'])),
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'team_closed', tasks: null, workers: [] });
+    expect(existsSync(root)).toBe(false);
+  });
+});
+
+describe('team wait: takeover and state', () => {
+  it('does not report superseded when the first takeover fails over a dead waiter', async () => {
+    seedWaitState({ waiter: { token: 'dead-wait', pid: 999_999, process_started_at: null } });
+    const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
+    const seen: unknown[] = [];
+    writeFaults.failNext = 1;
+
+    const result = await runWait(cwd, {
+      snapshot: () => busy,
+      workers: ['worker-1'],
+      timeoutMinutes: 1,
+      onSleep: () => seen.push(readWaitStateFile().waiter),
+    });
+
+    expect(writeFaults.failNext).toBe(0);
+    expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: MINUTE });
+    expect(seen[0]).toMatchObject({ pid: process.pid });
+  });
+
+  it('does not let an older wait overwrite a newer waiter written during its round', async () => {
+    // The stale reported key is dropped in the second round, so that round really tries to write.
+    seedWaitState({ reported: { 'silent:worker-1': iso(T0) } });
+    const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
+
+    const result = await runWait(cwd, {
+      snapshot: (at) => {
+        if (at === T0 + TEAM_WAIT_POLL_MS) {
+          seedWaitState({ waiter: { token: 'newer-wait', pid: process.pid, process_started_at: null } });
+        }
+        return busy;
+      },
+      workers: ['worker-1'],
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'superseded', waited_ms: 2 * TEAM_WAIT_POLL_MS });
+    expect(readWaitStateFile().waiter).toMatchObject({ token: 'newer-wait' });
+  });
+
+  it('reports state_unreadable when the team config cannot be read', async () => {
+    const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
+
+    const result = await runWait(cwd, {
+      snapshot: () => busy,
+      config: () => {
+        throw new Error('invalid_persisted_state');
+      },
+    });
+
+    expect(result).toEqual({
+      ok: false,
+      error: { code: 'state_unreadable', message: `Team state for ${TEAM} cannot be read: invalid_persisted_state` },
+    });
+  });
+});
+
+describe('team wait: monitor failures, state and errors', () => {
+  const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
+
+  it('keeps waiting through eleven monitor failures and fails on the twelfth', async () => {
+    const failing = await runWait(cwd, {
+      workers: ['worker-1'],
+      snapshot: () => new Error('boom'),
+    });
+    expect(failing).toMatchObject({ ok: false, error: { code: 'monitor_failed', message: 'boom' } });
+
+    const recovering = await runWait(cwd, {
+      workers: ['worker-1'],
+      snapshot: (at) => (at < T0 + 11 * TEAM_WAIT_POLL_MS ? new Error('boom') : busy),
+      timeoutMinutes: 1,
+    });
+    expect(recovering).toMatchObject({ ok: true, reason: 'timeout' });
+  });
+
+  it('reports a running wait only for a waiter with a valid process identity', async () => {
+    seedWaitState({ waiter: { token: 'without-identity', pid: process.pid, process_started_at: null } });
+    expect(await isTeamWaitRunning(TEAM, cwd)).toBe(false);
+
+    const identity = currentProcessStartIdentity(process.pid);
+    seedWaitState({ waiter: { token: 'with-identity', pid: process.pid, process_started_at: identity } });
+    expect(await isTeamWaitRunning(TEAM, cwd)).toBe(identity !== null);
+  });
+
+  it('removes its own waiter when it ends and drops a reported key absent for two rounds', async () => {
+    seedWaitState({ reported: { 'silent:worker-1': iso(T0 - 3 * 60 * MINUTE) } });
+    const result = await runWait(cwd, { snapshot: () => busy, workers: ['worker-1'], timeoutMinutes: 1 });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout' });
+    expect(readWaitStateFile().waiter).toBeUndefined();
+    expect(readWaitStateFile().reported).toEqual({});
+  });
+
+  it('reports team_not_found when the team has no config', async () => {
+    const result = await runWait(cwd, { snapshot: () => busy, config: () => null });
+
+    expect(result).toMatchObject({
+      ok: false,
+      error: { code: 'team_not_found', message: `No team state found for ${TEAM}` },
+    });
+  });
+
+  it('reports runtime_v2_required when runtime v2 is switched off', async () => {
+    const previous = process.env.OMC_RUNTIME_V2;
+    process.env.OMC_RUNTIME_V2 = '0';
+    try {
+      const result = await runWait(cwd, { snapshot: () => busy });
+      expect(result).toMatchObject({ ok: false, error: { code: 'runtime_v2_required' } });
+    } finally {
+      if (previous === undefined) delete process.env.OMC_RUNTIME_V2;
+      else process.env.OMC_RUNTIME_V2 = previous;
+    }
+  });
+});
