@@ -603,10 +603,23 @@ function removeStaleIndexCopies(persisted: string): void {
 }
 
 /**
+ * The persisted index a private copy starts from: its own when it exists. A work point's index that does not exist yet starts from the
+ * default one, which holds the same files without the size limit, so the first limited snapshot does not hash the whole repository.
+ * A turn point's index never starts from the work points' one.
+ */
+function seedIndexFile(repo: Repo, name: SnapshotIndexName): string | undefined {
+  const own = snapshotIndexFile(repo, name);
+  if (existsSync(own)) return own;
+  if (name === "omc-checkpoint-index") return undefined;
+  const fallback = snapshotIndexFile(repo, "omc-checkpoint-index");
+  return existsSync(fallback) ? fallback : undefined;
+}
+
+/**
  * Runs one snapshot on a private copy of the persisted snapshot index. The copy replaces the persisted index only when the snapshot
  * succeeds. A snapshot that fails or is killed removes its copy and the copy's lock, so no lock outlives it and two sessions never
  * write one index file. A persisted index with unmerged entries (a merge or rebase in progress) or with assume-unchanged entries is
- * not reused: the snapshot starts from the real index.
+ * not reused: the snapshot starts from the real index. The copy starts from the seed (see seedIndexFile); the seed is never written.
  */
 function withPrivateIndex<T>(repo: Repo, name: SnapshotIndexName, run: (indexEnv: NodeJS.ProcessEnv) => T): T {
   const persisted = snapshotIndexFile(repo, name);
@@ -614,12 +627,13 @@ function withPrivateIndex<T>(repo: Repo, name: SnapshotIndexName, run: (indexEnv
   const copy = `${persisted}.${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2)}.tmp`;
   const indexEnv = { ...repo.env, GIT_INDEX_FILE: copy };
   try {
-    if (existsSync(persisted)) {
+    const seed = seedIndexFile(repo, name);
+    if (seed !== undefined) {
       // Git decides which entries are racily clean from the index file's mtime. copyFileSync stamps the copy with now, which
-      // would hide a same-size edit made in the same second as the snapshot; keep the persisted time, rounded down so the copy
+      // would hide a same-size edit made in the same second as the snapshot; keep the seed's time, rounded down so the copy
       // is never later than the original, before git reads it.
-      const { atimeMs, mtimeMs } = statSync(persisted);
-      copyFileSync(persisted, copy);
+      const { atimeMs, mtimeMs } = statSync(seed);
+      copyFileSync(seed, copy);
       utimesSync(copy, Math.floor(atimeMs / 1000), Math.floor(mtimeMs / 1000));
       if (!reusableIndex(repo, indexEnv)) rmSync(copy, { force: true });
     }

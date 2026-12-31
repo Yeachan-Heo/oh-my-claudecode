@@ -1625,6 +1625,50 @@ describe("background warm-up of the snapshot index", () => {
     expect(indexPaths(dir, "omc-checkpoint-index-work")).not.toContain("big.txt");
   });
 
+  /** The blob the index `name` of `dir` holds for `path`. */
+  function indexBlob(dir: string, name: string, path: string): string {
+    const index = join(dir, git(dir, ["rev-parse", "--git-path", name]));
+    return execFileSync("git", ["ls-files", "-s", "--", path], { cwd: dir, encoding: "utf8", env: { ...process.env, GIT_INDEX_FILE: index } }).split(" ")[1];
+  }
+
+  it("seeds the first work point index from the default one and leaves the default one as it is", () => {
+    const dir = makeRepo();
+    // Git trusts the stat data of an entry it has not seen change. With core.trustctime off, an entry whose content changed
+    // at the same size and mtime keeps its old blob, so a seeded copy names "aaaa" where a fresh hash would name "bbbb".
+    git(dir, ["config", "core.trustctime", "false"]);
+    const past = new Date((Math.floor(Date.now() / 1000) - 60) * 1000);
+    writeFileSync(join(dir, "stale.txt"), "aaaa");
+    utimesSync(join(dir, "stale.txt"), past, past);
+    const oldBlob = git(dir, ["hash-object", "stale.txt"]);
+    recordTurnPoint(dir, "sess1", 1, "auto t1 sess1/main: first");
+    const defaultIndex = readFileSync(checkpointIndex(dir));
+    writeFileSync(join(dir, "stale.txt"), "bbbb");
+    utimesSync(join(dir, "stale.txt"), past, past);
+
+    expect(recordWorkPoint(dir, "work x", { maxFileBytes: 1000 })).toEqual([]);
+    expect(indexBlob(dir, "omc-checkpoint-index-work", "stale.txt")).toBe(oldBlob);
+    expect(readFileSync(checkpointIndex(dir))).toEqual(defaultIndex);
+  });
+
+  it("starts the first work point index from nothing when the default one is missing too", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "big.txt"), "x".repeat(100));
+
+    expect(recordWorkPoint(dir, "work x", { maxFileBytes: 10 })).toEqual(["big.txt"]);
+    expect(indexPaths(dir, "omc-checkpoint-index-work")).toContain("base.txt");
+    expect(indexPaths(dir, "omc-checkpoint-index-work")).not.toContain("big.txt");
+    expect(existsSync(checkpointIndex(dir))).toBe(false);
+  });
+
+  it("does not seed a turn point's index from the work point index", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "big.txt"), "x".repeat(100));
+    expect(recordWorkPoint(dir, "work x", { maxFileBytes: 10 })).toEqual(["big.txt"]);
+
+    recordTurnPoint(dir, "sess1", 1, "auto t1 sess1/main: first");
+    expect(indexPaths(dir, "omc-checkpoint-index")).toContain("big.txt");
+  });
+
   it("skips the warm-up where a local clean filter runs", () => {
     const dir = makeRepo();
     git(dir, ["config", "filter.x.clean", "cat"]);
