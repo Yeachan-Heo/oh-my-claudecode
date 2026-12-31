@@ -1859,9 +1859,10 @@ async function getWorkerExecutionLiveness(
     {
       // A team whose host restarted cannot still run the recorded pre-reboot provider;
       // prove it ended with that boot before the provider probe sees a reused pid.
-      fromEarlierBoot:
-        teamConfig !== undefined && isTeamFromEarlierBoot(teamConfig, nowBoot),
-      currentBootTime: nowBoot.boot_time,
+      earlierBoot:
+        teamConfig !== undefined && isTeamFromEarlierBoot(teamConfig, nowBoot)
+          ? { currentBootTime: nowBoot.boot_time }
+          : undefined,
     },
   );
   return providerLiveness;
