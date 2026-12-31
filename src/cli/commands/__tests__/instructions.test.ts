@@ -1,9 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
+import { OPENAI_PROJECT_KEY } from '../../../__tests__/helpers/credential-shapes.js';
 import { getRuntimePackageRoot } from '../../../utils/package-dir.js';
 import { instructionsInstallWorkflowCommand, instructionsPlanCommand } from '../instructions.js';
+import { INSTRUCTIONS_END, INSTRUCTIONS_START } from '../../../lib/instructions/file.js';
 import {
   captureLogger,
   createSandbox,
@@ -118,6 +120,32 @@ describe('omc instructions plan', () => {
     const output = logger.logs.join('\n');
     expect(output).toContain('ghp_****');
     expect(output).not.toContain(token);
+  });
+
+  it.each(['- ', '  - ', '* ', ''].map((bullet) => [bullet, OPENAI_PROJECT_KEY.value]))('masks a secret in the old line of a rule that it replaces: %j%s', async (bullet, secret) => {
+    await writeMemory(sandbox.root, [directiveFixture(`${secret} is the key`, 'dir-1a2b3c4d')], []);
+    const block = [INSTRUCTIONS_START, `${bullet}${secret} is the key <!-- omc:dir-1a2b3c4d -->`, INSTRUCTIONS_END, ''].join('\n');
+    writeFileSync(join(sandbox.root, 'AGENTS.md'), block);
+    const logger = captureLogger();
+
+    const code = await instructionsPlanCommand({ cwd: sandbox.root }, logger);
+
+    expect(code).toBe(0);
+    expect(logger.logs.some((line) => line.startsWith(`-${bullet}`))).toBe(true);
+    expect(logger.logs.join('\n')).not.toContain(secret);
+  });
+
+  it.each(['', '1'])('refuses a rule with a private key after a token name with exit 3 (OMC_REDACT_KEY_SHAPES=%s)', async (shapes) => {
+    vi.stubEnv('OMC_REDACT_KEY_SHAPES', shapes);
+    const key = 'a'.repeat(64);
+    await writeMemory(sandbox.root, [directiveFixture(`SIGNING_TOKEN=-----BEGIN ${'PRIVATE'} KEY----- ${key}`, 'dir-1a2b3c4d')], []);
+    const logger = captureLogger();
+
+    const code = await instructionsPlanCommand({ cwd: sandbox.root }, logger);
+
+    vi.unstubAllEnvs();
+    expect(code).toBe(3);
+    expect([...logger.logs, ...logger.errors].join('\n')).not.toContain(key);
   });
 
   it('exits 2 outside a git repository', async () => {

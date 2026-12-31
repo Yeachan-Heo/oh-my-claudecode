@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
-const { mask } = require(fileURLToPath(new URL('../../../scripts/provider/lib/redact.cjs', import.meta.url)));
+const { mask, maskKeyShapes } = require(fileURLToPath(new URL('../../../scripts/provider/lib/redact.cjs', import.meta.url)));
 
 describe('PEM private key blocks are masked without losing the text around them', () => {
   it('a header quoted in prose without a key line after it is not masked', () => {
@@ -38,6 +38,13 @@ describe('PEM private key blocks are masked without losing the text around them'
     const masked = mask(text);
     expect(masked).toBe('[REDACTED]\n\n\n\nafter\n');
     expect(masked.split('\n')).toHaveLength(text.split('\n').length);
+  });
+
+  it('the mask of key shapes alone treats a complete and a truncated block the same way', () => {
+    // The lines are put together here, so no key-shaped block sits in this file.
+    const line = (word) => ['-----', word, ' PRIVATE KEY-----'].join('');
+    expect(maskKeyShapes([line('BEGIN'), 'AAAA', 'BBBB', line('END'), 'after', ''].join('\n'))).toBe('[REDACTED]\n\n\n\nafter\n');
+    expect(maskKeyShapes([line('BEGIN'), 'MIIBOgIBAAJBAKj34GkxFhD9'.repeat(2), 'after the key', ''].join('\n'))).toBe('[REDACTED]\n\nafter the key\n');
   });
 
   it('a PEM header, a line break, 80 000 spaces and an exclamation mark are scanned in under one second and not masked', () => {
