@@ -52,6 +52,12 @@ function readRawConfig(): Record<string, unknown> | null {
   }
 }
 
+/** The names of the profiles in notificationProfiles, in file order. Empty when the file has none. */
+export function notificationProfileNames(): string[] {
+  const profiles = readRawConfig()?.notificationProfiles;
+  return typeof profiles === "object" && profiles !== null && !Array.isArray(profiles) ? Object.keys(profiles) : [];
+}
+
 /**
  * Whether the notifications file passes JSON.parse, the way the sender reads it: a file that does not is read as if it had no sections.
  * A missing file passes. A file that cannot be read passes too, since it has no text to fail; its read problem is reported elsewhere.
