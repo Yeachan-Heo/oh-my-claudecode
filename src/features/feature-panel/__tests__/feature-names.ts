@@ -219,6 +219,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'TEAM_PREFLIGHT',
     'TEAM_PREFLIGHT_SKIP',
     'TEAM_TASK_FAILURE_LIMIT',
+    'TEAM_WORKER_REPORTS',
     'FILE_LOCKS',
     'SUBAGENT_QUESTIONS',
     'SUBAGENT_STOP_GATE',

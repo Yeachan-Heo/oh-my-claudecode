@@ -2646,6 +2646,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TEAM_WORKER_REPORTS",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_WORKTREE_MODE",
       "class": "public"
     },

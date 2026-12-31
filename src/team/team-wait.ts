@@ -43,6 +43,7 @@ export const TEAM_WAIT_REASONS = [
   'team_closed',
   'all_tasks_finished',
   'worker_dead',
+  'worker_provider_error',
   'worker_blocked',
   'worker_not_reporting',
   'worker_silent',
@@ -62,6 +63,7 @@ export type TeamWaitErrorCode =
 /** Attention kinds that end a wait, mapped to the reason they end it with. */
 const ATTENTION_REASON: Partial<Record<WorkerAttentionKind, TeamWaitReason>> = {
   dead: 'worker_dead',
+  provider_error: 'worker_provider_error',
   blocked: 'worker_blocked',
   not_reporting: 'worker_not_reporting',
   silent: 'worker_silent',
@@ -70,6 +72,7 @@ const ATTENTION_REASON: Partial<Record<WorkerAttentionKind, TeamWaitReason>> = {
 /** Attention reasons in table order; the first new one ends the wait. */
 const ATTENTION_REASON_ORDER: readonly TeamWaitReason[] = [
   'worker_dead',
+  'worker_provider_error',
   'worker_blocked',
   'worker_not_reporting',
   'worker_silent',
@@ -251,6 +254,8 @@ function isFreeWorker(
   now: number,
 ): boolean {
   if (isWorkerDead(worker)) return true;
+  // A provider error stops the worker, so its idle pane does not mean it is free while it has open tasks.
+  if (attention?.kind === 'provider_error') return false;
   if (attention && attention.kind !== 'silent' && worker.paneState !== 'busy') return true;
   if (worker.paneState === 'idle' || worker.paneState === 'trust') return true;
   const unchangedMs = now - (worker.unchangedSince === undefined ? Number.NaN : Date.parse(worker.unchangedSince));
@@ -284,6 +289,8 @@ function nextStep(reason: TeamWaitReason, team: string): string {
       return `Review the results and any failed tasks, then run: ${formatOmcCliInvocation(`team shutdown ${team}`)}`;
     case 'worker_dead':
       return `Recover the worker with ${formatOmcCliInvocation('team api recover-worker')} or finish its tasks yourself, then run ${waitAgain()}.`;
+    case 'worker_provider_error':
+      return `Open the worker pane and check its provider limit or login, then run ${waitAgain()}.`;
     case 'worker_blocked':
       return `Send the worker an answer with ${formatOmcCliInvocation('team api send-message')}, then run ${waitAgain()}.`;
     case 'worker_not_reporting':

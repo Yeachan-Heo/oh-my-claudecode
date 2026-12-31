@@ -411,6 +411,10 @@ import {
   type WorkerLaunchAttempt,
 } from "./worker-launch-ack.js";
 import { getWorkerProviderLiveness } from "./worker-provider-liveness.js";
+import {
+  readWorkerProviderError,
+  type WorkerProviderError,
+} from "./worker-provider-error.js";
 import { isProcessIdentityLive } from "../platform/process-utils.js";
 import {
   activateTeamInstanceUnderLock,
@@ -1513,6 +1517,8 @@ export interface TeamSnapshotV2 {
      * Absent when the worker is not alive, its provider is dead, or no current state file exists.
      */
     providerState?: ProviderStateRecord;
+    /** Set only when the worker recorded a provider error for its current attempt and its pane is not busy. */
+    providerFailure?: WorkerProviderError;
     status: WorkerStatus;
     heartbeat: WorkerHeartbeat | null;
     assignedTasks: string[];
@@ -11302,13 +11308,14 @@ export async function monitorTeamV2(
         worker,
       );
       const paneAlive = liveness === "alive";
-      const [status, heartbeat, paneCapture, providerRecord] = await Promise.all([
+      const [status, heartbeat, paneCapture, providerRecord, providerFailure] = await Promise.all([
         readWorkerStatus(sanitized, worker.name, cwd),
         readWorkerHeartbeat(sanitized, worker.name, cwd),
         paneAlive && ownership
           ? captureOwnedTeamPane(ownership)
           : Promise.resolve(""),
         readProviderState(sanitized, worker.name, cwd, worker.launch_attempt_id),
+        readWorkerProviderError(sanitized, cwd, worker),
       ]);
       return {
         worker,
@@ -11319,6 +11326,7 @@ export async function monitorTeamV2(
         heartbeat,
         paneCapture,
         providerRecord,
+        providerFailure,
       };
     }),
   );
@@ -11333,6 +11341,7 @@ export async function monitorTeamV2(
     heartbeat,
     paneCapture,
     providerRecord,
+    providerFailure,
   } of workerSignals) {
     const currentTask = status.current_task_id
       ? (taskById.get(status.current_task_id) ?? null)
@@ -11395,6 +11404,8 @@ export async function monitorTeamV2(
       paneCapture,
       w.launch_descriptor?.provider ?? w.worker_cli,
     );
+    // A busy pane means the work has resumed, so the recorded error no longer describes the worker.
+    if (providerFailure && !paneSignals.busy) entry.providerFailure = providerFailure;
     const paneState = classifyPane(paneSignals);
     const paneWaitsAtTrust = paneState.kind === "trust" && !paneSignals.busy;
     // The provider's own state decides over the screen for a worker that is alive and not dead.

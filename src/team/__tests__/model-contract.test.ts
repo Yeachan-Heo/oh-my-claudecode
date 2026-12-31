@@ -1407,3 +1407,15 @@ describe('worker environment: saving work before a program call', () => {
     }
   });
 });
+
+describe('worker environment: team worker reports', () => {
+  it('gives the worker OMC_TEAM_WORKER_REPORTS=1 of the leader', () => {
+    expect(getWorkerEnv('report-team', 'worker-1', 'claude', { OMC_TEAM_WORKER_REPORTS: '1' }).OMC_TEAM_WORKER_REPORTS).toBe('1');
+  });
+
+  it('leaves it unset in the worker for no value, 0 and any other value of the leader', () => {
+    for (const env of [{}, { OMC_TEAM_WORKER_REPORTS: '' }, { OMC_TEAM_WORKER_REPORTS: '0' }, { OMC_TEAM_WORKER_REPORTS: 'true' }]) {
+      expect(getWorkerEnv('report-team', 'worker-1', 'claude', env)).not.toHaveProperty('OMC_TEAM_WORKER_REPORTS');
+    }
+  });
+});

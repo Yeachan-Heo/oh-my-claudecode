@@ -247,6 +247,51 @@ describe('team wait: dead workers', () => {
   });
 });
 
+describe('team wait: provider errors', () => {
+  const providerError = (error: string): NonNullable<SnapshotWorker['providerFailure']> => ({
+    error,
+    at: iso(T0),
+    launch_attempt_id: null,
+  });
+
+  it('ends with worker_provider_error for a worker with an open task and a recorded provider error', async () => {
+    // The provider error stopped the worker, so its pane is idle; the wait must not read that as a free worker first.
+    const snap = snapshotOf(
+      [worker('worker-1', { paneState: 'idle', providerFailure: providerError('rate_limit') })],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+
+    const result = await runWait(cwd, { snapshot: () => snap, workers: ['worker-1'] });
+
+    expect(result).toMatchObject({
+      ok: true,
+      reason: 'worker_provider_error',
+      waited_ms: 0,
+      workers: [
+        {
+          worker: 'worker-1',
+          kind: 'provider_error',
+          reason: 'the provider returned rate_limit',
+          task_ids: ['1'],
+          new: true,
+        },
+      ],
+    });
+  });
+
+  it('does not report team_idle while a reported provider-error worker still has an open task', async () => {
+    seedWaitState({ reported: { 'provider_error:worker-1:rate_limit': iso(T0) } });
+    const snap = snapshotOf(
+      [worker('worker-1', { paneState: 'idle', providerFailure: providerError('rate_limit') }), worker('worker-2', { paneState: 'idle' })],
+      [task('1', 'in_progress', 'worker-1'), task('2', 'completed', 'worker-2')],
+    );
+
+    const result = await runWait(cwd, { snapshot: () => snap, timeoutMinutes: 10 });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout', workers: [{ worker: 'worker-1', new: false }] });
+  });
+});
+
 describe('team wait: idle teams and blocked workers', () => {
   const idleAfterThreeMinutes = 3 * MINUTE;
 

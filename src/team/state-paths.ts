@@ -144,6 +144,9 @@ export const TeamPaths = {
   shutdownAck: (teamName: string, workerName: string) =>
     `.omc/state/team/${teamName}/workers/${workerName}/shutdown-ack.json`,
 
+  providerFailure: (teamName: string, workerName: string) =>
+    `.omc/state/team/${teamName}/workers/${workerName}/provider-failure.json`,
+
   workerLaunchAttemptRoot: (teamName: string, workerName: string, attemptId: string) =>
     `.omc/state/team/${teamName}/workers/${workerName}/launch-attempts/${attemptId}`,
 
