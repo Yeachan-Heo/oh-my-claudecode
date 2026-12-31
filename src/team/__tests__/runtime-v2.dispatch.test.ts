@@ -211,7 +211,7 @@ const mocks = vi.hoisted(() => {
     const [command, argv] = args;
     return command === 'git' && Array.isArray(argv) && argv.includes('--git-common-dir')
       ? { status: 0, stdout: '/fake-team-repo/.git\n', stderr: '' }
-      : { status: 0 };
+      : { status: 0, stdout: '', stderr: '' };
   };
   return {
     tmuxServerIdentity,
@@ -1525,6 +1525,14 @@ describe('runtime v2 startup inbox dispatch', () => {
     restoreFixtureEnv = undefined;
     process.chdir(originalCwd);
     if (cwd) await removeWithPushGuardsAsync(cwd);
+  });
+
+  it('reads a project with no GitHub account when the git probe prints nothing', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-account-probe-');
+    const { readGithubAccount } = await import('../../../scripts/lib/github-account.mjs');
+
+    expect(readGithubAccount(cwd)).toBeNull();
+    expect(mocks.spawnSync).toHaveBeenCalledWith('git', expect.arrayContaining(['--get-regexp']), expect.objectContaining({ cwd }));
   });
 
   it('starts a team from the repository root with its work and state in the root', async () => {
