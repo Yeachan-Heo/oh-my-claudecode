@@ -18,6 +18,7 @@ import {
   machineIdNow,
   processInfo,
   readJsonLinesFile,
+  readMachineId,
   resumeLogPath,
 } from '../../../scripts/lib/session-recover.mjs';
 import { type ProcessLookup, type RecoverCandidate, type SessionScan, scanSessions } from '../../features/session-recovery/scan.js';
@@ -519,6 +520,13 @@ export async function recoverAutoCommand(
   const offers = readOffers(globalRoot);
   if (!offers.ok) {
     out(offersUnreadableMessage(globalRoot));
+    return 1;
+  }
+  try {
+    // The scan and the saved cutoffs compare it. Once read it stays the same for this run.
+    readMachineId();
+  } catch (error) {
+    out(`machine id could not be read: ${errorMessage(error)}; nothing resumed`);
     return 1;
   }
   const { candidates, unknown, ageOnly, unreadable } = scanAll(options);

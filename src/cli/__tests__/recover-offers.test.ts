@@ -659,20 +659,20 @@ describe('omc recover offers', () => {
     expect(savedOffers(f)).toMatchObject([{ session_id: 'abc', state: 'dismissed' }]);
   });
 
-  it('a team worker writes no recovery record, while an ordinary session with the same switch does', () => {
+  it.each(['OMC_TEAM_WORKER', 'OMX_TEAM_WORKER'])('a team worker (%s) writes no recovery record, while an ordinary session with the same switch does', (marker) => {
     const f = fixture();
     const base = { omcRoot: f.omcRoot, directory: f.project, data: {}, lookup: GONE };
-    recordSessionForRecovery({ ...base, sessionId: 'worker', env: { OMC_RECOVER: '1', OMC_STATE_DIR: f.globalRoot, OMC_TEAM_WORKER: 'team/worker-1' } });
+    recordSessionForRecovery({ ...base, sessionId: 'worker', env: { OMC_RECOVER: '1', OMC_STATE_DIR: f.globalRoot, [marker]: 'team/worker-1' } });
     expect(existsSync(join(f.omcRoot, 'state', 'sessions', 'worker', 'recover.json'))).toBe(false);
     recordSessionForRecovery({ ...base, sessionId: 'lead', env: { OMC_RECOVER: '1', OMC_STATE_DIR: f.globalRoot } });
     expect(existsSync(join(f.omcRoot, 'state', 'sessions', 'lead', 'recover.json'))).toBe(true);
   });
 
-  it('a team worker starting an existing session id clears its old host so the live worker is not listed', async () => {
+  it.each(['OMC_TEAM_WORKER', 'OMX_TEAM_WORKER'])('a team worker (%s) starting an existing session id clears its old host so the live worker is not listed', async (marker) => {
     const f = fixture();
     sessionRow(f, 'worker');
     const base = { omcRoot: f.omcRoot, directory: f.project, data: {}, lookup: GONE };
-    recordSessionForRecovery({ ...base, sessionId: 'worker', env: { OMC_RECOVER: '1', OMC_STATE_DIR: f.globalRoot, OMC_TEAM_WORKER: 'team/worker-1' } });
+    recordSessionForRecovery({ ...base, sessionId: 'worker', env: { OMC_RECOVER: '1', OMC_STATE_DIR: f.globalRoot, [marker]: 'team/worker-1' } });
     const record = JSON.parse(readFileSync(join(f.omcRoot, 'state', 'sessions', 'worker', 'recover.json'), 'utf-8')) as Record<string, unknown>;
     expect(record).toMatchObject({
       cwd: f.project,

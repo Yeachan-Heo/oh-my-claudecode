@@ -12,7 +12,7 @@ The switch is off by default. With it off, no recovery file is written and no pe
   time, permission mode (when the host sends it), model, plugin root, config directory, and the claude host process (its
   pid and start time), the machine id, the host name and the pid namespace (Linux, when readable).
 - `<global state root>/recover/projects.jsonl`: one row per project state root (no duplicates).
-- Nothing for a team worker: when `OMC_TEAM_WORKER` is set, SessionStart writes no record, and an existing record of the same session id keeps its files but loses its host fields, so a live worker is not listed. The team's leader is the session that is resumed.
+- Nothing for a team worker: when `OMC_TEAM_WORKER` or `OMX_TEAM_WORKER` is set, SessionStart writes no record, and an existing record of the same session id keeps its files but loses its host fields, so a live worker is not listed. The team's leader is the session that is resumed.
 - `<omc state root>/state/sessions/<session id>/pending-ask.json` while an `AskUserQuestion` waits for an answer. It is
   removed by the answer (PostToolUse with the same tool use id), by an interrupt (Interrupt hook), or shown once on resume.
 
@@ -172,4 +172,4 @@ transcript time against the boot time, so this limit stands. The JSON output lis
 - How the host answers an unclosed `tool_use` on resume is not verified on a live host.
 - A session resumed by hand without the OMC hooks (for example with `DISABLE_OMC=1`, or with the plugin not loaded) is listed while it runs, as described above. Not verified on a live host.
 - A container restart (devcontainer, WSL2) keeps the machine id and gets a new pid namespace. That namespace is not compared after a boot-time change, so the host start time decides. The identifiers after a restart are not verified on a live container.
-- Where `/etc/machine-id` cannot be read, the host name is the machine id; a host name change makes the records foreign, so they are not listed. Records written before this change have no machine id or host name and are not listed until the session starts again.
+- Where there is no `/etc/machine-id` or `/var/lib/dbus/machine-id`, the host name is the machine id. If one exists but cannot be read, `auto` resumes nothing, and SessionStart records the host name; a host name change makes the records foreign, so they are not listed. Records written before this change have no machine id or host name and are not listed until the session starts again.

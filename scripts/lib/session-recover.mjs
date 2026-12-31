@@ -386,17 +386,34 @@ export function hostAlive(record, lookup = processInfo) {
   return sameStart;
 }
 
-/** The machine id of this process: /etc/machine-id, else the dbus copy, else the host name. Never null, so a record always names its machine. */
-export function machineIdNow() {
+/** The machine id once it was read: it does not change while a process runs, but a later read of it can fail. */
+let knownMachineId = null;
+
+/** The machine id: /etc/machine-id, else the dbus copy, else the host name. Throws when a file that exists cannot be read. */
+export function readMachineId() {
+  if (knownMachineId) return knownMachineId;
   for (const file of ['/etc/machine-id', '/var/lib/dbus/machine-id']) {
+    let id = '';
     try {
-      const id = readFileSync(file, 'utf8').trim();
-      if (id) return id;
-    } catch {
-      // the next file, if any
+      id = readFileSync(file, 'utf8').trim();
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+    if (id) {
+      knownMachineId = id;
+      return id;
     }
   }
   return hostname();
+}
+
+/** readMachineId(), or the host name where that fails. Never null, so a record always names its machine. */
+export function machineIdNow() {
+  try {
+    return readMachineId();
+  } catch {
+    return hostname();
+  }
 }
 
 /** The host name of this process. With the machine id it names the machine a record comes from. */
@@ -475,10 +492,10 @@ function forgetHostOfRecord(omcRoot, sid) {
 
 /**
  * SessionStart: index the project and write where this session runs and which claude host runs it. Without OMC_RECOVER=1 it only forgets the host of an existing record.
- * A team worker (OMC_TEAM_WORKER set) writes nothing: its team's leader is the session to resume, and a worker recorded here would be opened a second time. An existing record keeps its files but loses its host, so a live worker started with an old host identity is not listed.
+ * A team worker (OMC_TEAM_WORKER or OMX_TEAM_WORKER set) writes nothing: its team's leader is the session to resume, and a worker recorded here would be opened a second time. An existing record keeps its files but loses its host, so a live worker started with an old host identity is not listed.
  */
 export function recordSessionForRecovery({ omcRoot, directory, data, sessionId, env = process.env, lookup }) {
-  if (env.OMC_TEAM_WORKER) {
+  if (env.OMC_TEAM_WORKER?.trim() || env.OMX_TEAM_WORKER?.trim()) {
     forgetHostOfRecord(omcRoot, sessionId);
     return;
   }
