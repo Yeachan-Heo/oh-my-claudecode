@@ -87,9 +87,9 @@ function writeHoldingTicket(pid: number, start: string | null): void {
 }
 
 // The digest the queue keeps for the command of a call: the whole command with quotes, backslashes and `< /dev/null` removed and each run of
-// whitespace as one space, as length and SHA-256.
+// whitespace as one space, as length and SHA-256. A newline and a tab that ps on macOS shows as `\012` and `\011` count as whitespace first.
 function commandDigest(command: string): { length: number; sha256: string } {
-  const text = command.replace(/["'\\]/g, '').replace(/<\s*\/dev\/null/g, ' ').replace(/\s+/g, ' ').trim();
+  const text = command.replace(/\\01[12]/g, ' ').replace(/["'\\]/g, '').replace(/<\s*\/dev\/null/g, ' ').replace(/\s+/g, ' ').trim();
   return { length: text.length, sha256: createHash('sha256').update(text).digest('hex') };
 }
 
@@ -249,6 +249,14 @@ describe('acquireCheckSlot', () => {
     writeToolHoldingTicket({ pid: process.pid, start: linuxStart(process.pid), command: call });
     expect(runCallShell(call)).toEqual({ status: 'bypassed', reason: 'held by this session' });
     expect(runCallShell('omc queue run -- npm test &&\ntrue')).toEqual({ status: 'bypassed', reason: 'wait limit reached' });
+  });
+
+  it.skipIf(process.platform !== 'linux')('runs at once for a multi-line call whose shell line shows its newline as \\012, as ps does on macOS', () => {
+    // The ticket has a real newline. The eval text has the literal text \012 where ps prints that newline; the shell reads it as the word npm012test.
+    const call = 'omc queue run -- npm\ntest && true';
+    writeToolHoldingTicket({ pid: process.pid, start: linuxStart(process.pid), command: call });
+    expect(runCallShell(call, 'omc queue run -- npm\\012test && true')).toEqual({ status: 'bypassed', reason: 'held by this session' });
+    expect(runCallShell('omc queue run -- npm\\012build && true')).toEqual({ status: 'bypassed', reason: 'wait limit reached' });
   });
 
   it.skipIf(process.platform !== 'linux')('makes a parallel call of the same session wait for the slot of the other call', () => {

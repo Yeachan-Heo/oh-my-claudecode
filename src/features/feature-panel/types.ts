@@ -282,15 +282,19 @@ export function modeOfChange(view: SwitchView, to: ViewState | Change['to'], mod
 }
 
 /**
- * The effects of the state that a change leads to. A reset leads to the default, where the variable is not set: its `on` state has the
- * mode of the on value, as a plain `on` does. An effect of one mode is left out when the state has another mode; no mode keeps all.
+ * The effects of the state that a change leads to. A reset leads to the default, where the variable is not set. A default that is on has
+ * the mode of the on value, as a plain `on` does, so the effects of its other modes are left out. A default that depends on something may
+ * be on in any mode, so the effects of every mode are shown. An effect of one mode is left out when the state has another mode; no mode
+ * keeps all.
  */
 export function effectsOfChange(view: SwitchView, to: Change['to'], mode: string | undefined): Effect[] {
   const states: Array<'on' | 'off'> =
     to === 'reset' ? (view.whenUnset.state === 'depends' ? ['on', 'off'] : [view.whenUnset.state]) : [to];
   const named = to === 'reset' ? undefined : mode;
+  // Only a reset to a default that is on names the mode of the on value; `depends` names none.
+  const onValueNamed = to !== 'reset' || view.whenUnset.state === 'on';
   return states.flatMap((when) => {
-    const shown = named ?? (when === 'on' ? view.onValue : undefined);
+    const shown = named ?? (when === 'on' && onValueNamed ? view.onValue : undefined);
     return effectsWhen(view, when).filter((effect) => effect.mode === undefined || shown === undefined || effect.mode === shown);
   });
 }

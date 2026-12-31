@@ -440,9 +440,10 @@ function sha256Of(text) {
 }
 
 // The command as the shell line of a Bash call shows it, for matching. The shell of the call quotes the command in eval and adds `< /dev/null`
-// after it, so quotes, backslashes and that redirection are dropped, and every run of whitespace is one space. Both sides are normalized alike.
+// after it, so quotes, backslashes and that redirection are dropped, and every run of whitespace is one space. ps on macOS writes a newline and
+// a tab in an argument as `\012` and `\011`, so those count as whitespace too, before the backslashes are dropped. Both sides are normalized alike.
 function normalizeCommand(text) {
-  return String(text ?? '').replace(/["'\\]/g, '').replace(/<\s*\/dev\/null/g, ' ').replace(/\s+/g, ' ').trim();
+  return String(text ?? '').replace(/\\01[12]/g, ' ').replace(/["'\\]/g, '').replace(/<\s*\/dev\/null/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
 // The length and SHA-256 of the normalized command, without the text. Null for an empty command.

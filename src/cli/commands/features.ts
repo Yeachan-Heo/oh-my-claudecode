@@ -490,6 +490,13 @@ async function change(intent: Intent): Promise<void> {
     reportKeptBy(deps, intent, after, wanted);
     return;
   }
+  // A reset removes the variable, so a mode that is still on comes from the shell or a project file: the command says which one.
+  if (intent.to === 'reset') {
+    if (after.mode !== undefined && (after.source === 'shell' || after.source === 'project')) {
+      say(`${intent.label}: the mode stays ${after.mode}, from ${SOURCE_TEXT[after.source]}.`);
+    }
+    return;
+  }
   // The mode that the change leaves on is compared too: a shell or file value can keep another mode on, also after a plain `on`.
   const named = modeOfChange(intent.view, intent.to, intent.mode);
   if (named !== undefined && after.mode !== named) {

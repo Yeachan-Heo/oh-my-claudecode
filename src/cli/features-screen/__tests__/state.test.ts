@@ -421,7 +421,8 @@ describe('features screen: details', () => {
     expect(menu).not.toContain('On, standard mode');
     expect(menu).toContain('On, queue: only omc queue run commands wait');
     expect(menu).toContain("On, 1: also Claude's heavy commands wait");
-    driver.press('home', 'enter', 's');
+    // The cursor starts on Off, the state the switch has now. `home` only scrolls, so the cursor goes up to `On, queue`.
+    driver.press('up', 'up', 'enter', 's');
     const confirm = flat(driver.wholeText());
     expect(confirm).toContain('Commands run with omc queue run wait for a free check slot.');
     expect(confirm).not.toContain('wait too.');
@@ -431,18 +432,19 @@ describe('features screen: details', () => {
 
   it('saves mode 1 as 1, and shows the effects of mode 1', () => {
     const driver = new Driver(sample({ features: [...sample().features, CHECK_QUEUE] })).find('check-queue').press(' ');
-    driver.press('home', 'down', 'enter', 's');
+    // The cursor starts on Off; one `up` goes to `On, 1`.
+    driver.press('up', 'enter', 's');
     expect(flat(driver.wholeText())).toContain("Claude's heavy commands wait too.");
     driver.press('y');
     expect(driver.saves()[0].changes).toEqual([{ target: { feature: 'check-queue' }, to: 'on', mode: '1', expected: SECRET }]);
   });
 
-  it('puts the cursor and the (now) mark on the mode that a switch on by default gives, and choosing it saves nothing', () => {
+  it('puts the cursor and the mark on the mode that a switch on by default gives, and choosing it saves that mode', () => {
     const driver = new Driver(withFeatures(QUEUE_BY_DEFAULT)).find('queue-default').press('enter', 'enter');
-    expect(cursorLine(driver)).toContain('On, queue: only omc queue run commands wait (now)');
-    driver.press('enter');
-    expect(driver.state.pending.size).toBe(0);
-    expect(driver.saves()).toEqual([]);
+    expect(cursorLine(driver)).toContain('On, queue: only omc queue run commands wait (now, not set)');
+    driver.press('enter', 's');
+    expect(flat(driver.wholeText())).toContain('→ on, queue');
+    expect(driver.press('y').saves()[0].changes).toEqual([{ target: { feature: 'queue-default' }, to: 'on', mode: 'queue', expected: SECRET }]);
   });
 
   it('puts the cursor on the on value of a switch that depends on something, not on its first mode', () => {
@@ -469,7 +471,8 @@ describe('features screen: details', () => {
   });
 
   it('shows only the effects of the mode that a reset gives, when the default is on', () => {
-    const driver = new Driver(withFeatures(QUEUE_RESET)).find('queue-reset').press('enter', 'enter', 'home', 'down', 'down', 'down', 'enter', 's');
+    // The cursor starts on `On, 1`; two `down` go to the reset. `home` would only scroll, and a third `down` would reach `Leave it as it is`.
+    const driver = new Driver(withFeatures(QUEUE_RESET)).find('queue-reset').press('enter', 'enter', 'down', 'down', 'enter', 's');
     const text = flat(driver.wholeText());
     expect(text).toContain('default (on)');
     expect(text).toContain('Commands run with omc queue run wait for a free check slot.');

@@ -20,10 +20,10 @@ import type {
   PanelModel,
   StandaloneEntry,
 } from '../../features/feature-panel/types.js';
+import { EFFECT_ORDER } from '../../features/feature-panel/types.js';
 import {
   changeText,
   controlsOf,
-  EFFECT_ORDER,
   EFFECT_TEXT,
   effectsOf,
   effectsWhen,

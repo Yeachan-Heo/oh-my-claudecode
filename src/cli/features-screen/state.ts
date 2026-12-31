@@ -795,11 +795,14 @@ function choose(
   const agreed = force || state.pending.get(control.key)?.force === true;
   if (holdsUnknown(control) && !agreed) return askReplace(state, control, to, mode, queue, declined);
   // Picking the state the switch already has is no change, so nothing waits for it. Agreeing to replace a stored unknown value always changes the file.
+  // A switch that is on by default has no variable yet: picking its state writes the variable, as the command `omc features enable` does.
   const unknownStored = control.view.storedCustom === true;
+  const unsetOn = control.view.source === 'default' && control.view.state === 'on';
   const sameAsNow =
     to === control.view.state &&
     modeOfChange(control.view, to, mode) === modeOfChange(control.view, control.view.state, control.view.mode) &&
-    !unknownStored;
+    !unknownStored &&
+    !unsetOn;
   const changed = sameAsNow ? forget(state, control) : put(state, control, to, mode, agreed);
   return to === 'on' ? propose(changed, queue, declined) : changed;
 }
@@ -904,17 +907,19 @@ function chooser(state: ScreenState, control: Control): ScreenState {
   const modeNow = modeOfChange(view, view.state, view.mode);
   const isNow = (choice: { to: Change['to']; mode?: string }): boolean =>
     choice.to === view.state && modeOfChange(view, choice.to, choice.mode) === modeNow;
+  // A state that comes from the default has no variable in settings.json, so the mark says so.
+  const nowMark = view.source === 'default' ? '(now, not set)' : '(now)';
   const held = waiting === undefined ? view.state : waiting.to;
   const heldMode = waiting === undefined ? modeNow : modeOfChange(view, waiting.to, waiting.mode);
   const atHeld = choices.findIndex((choice) => choice.to === held && modeOfChange(view, choice.to, choice.mode) === heldMode);
-  // Nothing matches a state that depends on something: the cursor goes to the entry of the on value, never to a weaker mode.
+  // Nothing matches a state that depends on something: the cursor goes to the entry of the on value, the mode that a plain `On` writes.
   const atOn = choices.findIndex((choice) => choice.to === 'on' && modeOfChange(view, 'on', choice.mode) === onMode);
   return openMenu(state, {
     title: control.title,
     text: [`Now: ${stateWord(view)}. Nothing is saved until you confirm it.`],
     options: [
       ...choices.map((choice) => ({
-        label: isNow(choice) ? `${choice.label} (now)` : choice.label,
+        label: isNow(choice) ? `${choice.label} ${nowMark}` : choice.label,
         action: pick(choice.to, choice.mode),
       })),
       { label: 'Leave it as it is', action: { kind: 'forget', control } },
