@@ -78,7 +78,7 @@ describe('omc team api next step', () => {
   });
 
   it('adds next from list-tasks when read-task reports task_not_found', async () => {
-    const envelope = await runApi(['read-task', '--input', JSON.stringify({ team_name: TEAM_NAME, task_id: 'missing' })]);
+    const envelope = await runApi(['read-task', '--input', JSON.stringify({ team_name: TEAM_NAME, task_id: '999' })]);
 
     expect(envelope.ok).toBe(false);
     expect(envelope.error.code).toBe('task_not_found');
