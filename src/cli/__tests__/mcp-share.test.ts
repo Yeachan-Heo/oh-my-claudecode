@@ -8,6 +8,7 @@ import * as net from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { syncUnifiedMcpRegistryTargets } from '../../installer/mcp-registry.js';
 import { MCP_SHARED_PROTOCOL_VERSION, WINDOWS_UNSUPPORTED_MESSAGE, resolveSharedPaths } from '../../mcp/shared/host.js';
 import { runMcpShare, runMcpSharedList, runMcpSharedRestart, runMcpUnshare } from '../commands/mcp-share.js';
 
@@ -232,6 +233,33 @@ describe.skipIf(!POSIX)('omc mcp share, unshare and shared', () => {
     expect(readJson(registryPath()).acme).toMatchObject({ command: 'acme', args: ['serve'], timeout: 30 });
     expect(claudeServers().acme).toMatchObject({ command: 'acme', args: ['serve'] });
     expect((readJson(sharedPath()).servers as Record<string, unknown>).acme).toBeUndefined();
+  });
+
+  it('unshare puts back the Claude entry of a server that a later sync moved into the registry', async () => {
+    writeJson(claudePath(), { mcpServers: { linear: LINEAR } });
+    expect(await share('linear')).toBe(0);
+    syncUnifiedMcpRegistryTargets({});
+    expect(readJson(registryPath()).linear).toEqual(LINEAR_BRIDGE);
+
+    expect(await runMcpUnshare('linear')).toBe(0);
+
+    expect(claudeServers().linear).toEqual(LINEAR);
+    expect(readJson(registryPath()).linear).toBeUndefined();
+    expect(errors.join('\n')).not.toContain('changed outside omc');
+  });
+
+  it('unshare restores the Claude copy that differed from the registry entry, and the registry entry as well', async () => {
+    const registryEntry = { command: 'acme', args: ['serve'], env: { ACME_TOKEN: 'token-a' }, timeout: 30 };
+    const claudeEntry = { command: 'acme', args: ['serve'], env: { ACME_TOKEN: 'token-b' }, timeout: 30 };
+    writeJson(registryPath(), { acme: registryEntry });
+    writeJson(claudePath(), { mcpServers: { acme: claudeEntry } });
+
+    expect(await share('acme')).toBe(0);
+    syncUnifiedMcpRegistryTargets({});
+    expect(await runMcpUnshare('acme')).toBe(0);
+
+    expect(readJson(registryPath()).acme).toEqual(registryEntry);
+    expect(claudeServers().acme).toEqual(claudeEntry);
   });
 
   it('unshare leaves the entry and its definition when the entry was changed outside omc', async () => {

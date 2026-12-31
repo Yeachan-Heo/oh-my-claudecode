@@ -1485,6 +1485,24 @@ export function removeUnifiedMcpRegistryEntry(name: string): UnifiedMcpRegistryS
 }
 
 /**
+ * Removes one entry from the unified MCP registry and syncs the Codex config, but leaves the Claude MCP config entry of the same
+ * name where it is. The name leaves the managed set first, so the sync does not remove it from the Claude config. The caller
+ * restores that entry.
+ */
+export function removeUnifiedMcpRegistryEntryKeepingClaude(name: string): UnifiedMcpRegistrySyncResult {
+  const claudeConfigPath = getClaudeMcpConfigPath();
+  const managedServerState = readManagedServerState(
+    claudeConfigPath,
+    Object.keys(extractClaudeMcpRegistry(readJsonObject(claudeConfigPath))),
+  );
+  const digests = { ...managedServerState.syncedByClaudeConfig.get(resolve(claudeConfigPath)) };
+  delete digests[name];
+  const names = getManagedServerNamesForClaudeConfig(managedServerState, claudeConfigPath).filter((managed) => managed !== name);
+  writeManagedServerState(managedServerState, claudeConfigPath, names, digests);
+  return removeUnifiedMcpRegistryEntry(name);
+}
+
+/**
  * Whether the registry holds this name, read the way the add and remove functions read it and without writing: the
  * registry file as written (a corrupt file throws), or the Claude config the registry would be bootstrapped from.
  */

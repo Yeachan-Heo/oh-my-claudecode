@@ -17,6 +17,7 @@ import type { Command } from 'commander';
 import {
   getClaudeMcpConfigPath,
   getUnifiedMcpRegistryEntry,
+  removeUnifiedMcpRegistryEntryKeepingClaude,
   replaceClaudeMcpEntry,
   type UnifiedMcpRegistryEntry,
 } from '../../installer/mcp-registry.js';
@@ -33,7 +34,7 @@ import { assertSocketOwner } from '../../tools/lsp/daemon/ensure.js';
 import { readPidRecord } from '../../tools/lsp/daemon/server.js';
 import { isProcessAlive } from '../../tools/python-repl/session-lock.js';
 import { getGlobalOmcConfigRoot, getGlobalOmcStatePath } from '../../utils/paths.js';
-import { removeMcpServer, writeMcpServer } from './mcp-registry.js';
+import { writeMcpServer } from './mcp-registry.js';
 import { findStaleSessions } from './mcp-stale.js';
 
 const BRIDGE_COMMAND = 'omc-mcp-shared';
@@ -52,6 +53,8 @@ const NOT_ANSWERING_MS = 2 * 60_000;
 
 type SharedPlace = 'registry' | 'claude';
 
+const SHARED_PLACES: readonly SharedPlace[] = ['registry', 'claude'];
+
 /** What shared-mcp.json keeps per server: the original entry of each place it came from, and the places themselves. */
 interface SharedRecord {
   original: Partial<Record<SharedPlace, Record<string, unknown>>>;
@@ -60,8 +63,10 @@ interface SharedRecord {
 }
 
 interface ShareSource {
-  place: SharedPlace;
+  /** The entry the bridge is built from: the registry entry when the server is in the registry, else the Claude entry. */
   entry: Record<string, unknown>;
+  /** The original entry of each place the server is in. */
+  original: SharedRecord['original'];
 }
 
 /** A live shared process that serves one server name, with the pid record it was started with. */
@@ -192,6 +197,7 @@ function bridgeOf(name: string, entry: Record<string, unknown>): Record<string, 
   return { ...kept, command: BRIDGE_COMMAND, args: ['connect', name] };
 }
 
+/** The original entry of every place the server is in: the registry, and the Claude config when it has its own copy there. */
 function sourceOf(name: string): ShareSource {
   const registry = getUnifiedMcpRegistryEntry(name);
   const claude = ownEntry(claudeServers(), name);
@@ -205,9 +211,11 @@ function sourceOf(name: string): ShareSource {
         throw new Error(`"${name}" has the field "${field}", which the OMC registry cannot keep. Remove the field or the registry entry first.`);
       }
     }
-    return { place: 'registry', entry: { ...registry } };
+    const original: SharedRecord['original'] = { registry: { ...registry } };
+    if (isRecord(claude)) original.claude = claude;
+    return { entry: { ...registry }, original };
   }
-  if (isRecord(claude)) return { place: 'claude', entry: claude };
+  if (isRecord(claude)) return { entry: claude, original: { claude } };
   throw new Error('Only user-scope servers can be shared.');
 }
 
@@ -283,18 +291,20 @@ export async function runMcpShare(name: string, options: McpShareOptions, io: Mc
     }
 
     const bridge = bridgeOf(name, source.entry);
-    const original: SharedRecord['original'] = source.place === 'registry' ? { registry: source.entry } : { claude: source.entry };
-    writeSharedServers({ ...servers, [name]: { original, places: [source.place], pass_env: passEnv } });
+    const places = SHARED_PLACES.filter((place) => source.original[place] !== undefined);
+    // The registry write also rewrites the Claude copy through the sync, so the Claude copy is written here only without a registry entry.
+    const primary: SharedPlace = source.original.registry !== undefined ? 'registry' : 'claude';
+    writeSharedServers({ ...servers, [name]: { original: source.original, places, pass_env: passEnv } });
     try {
-      if (source.place === 'registry') {
+      if (primary === 'registry') {
         console.log(await writeMcpServer('user', name, bridge as unknown as UnifiedMcpRegistryEntry, true));
       } else {
         if (replaceClaudeMcpEntry(name, source.entry, bridge) === 'changed') throw new Error(CHANGED_OUTSIDE);
         console.log(`Shared ${name}: its entry in ${getClaudeMcpConfigPath()} now starts the shared bridge.`);
       }
     } catch (error) {
-      // Nothing was written: the definition goes back. A partial sync keeps it, so unshare can restore the place.
-      if (!bridgeWritten(source.place, name)) writeSharedServers(servers);
+      // Nothing was written: the definition goes back. A partial sync keeps it, so unshare can restore the places.
+      if (!bridgeWritten(primary, name)) writeSharedServers(servers);
       throw error;
     }
     await reportOpenSessions();
@@ -305,23 +315,34 @@ export async function runMcpShare(name: string, options: McpShareOptions, io: Mc
   }
 }
 
-/** Restores one place to its original entry. Returns the problem when the place was not restored. */
+function placeLabel(place: SharedPlace, name: string): string {
+  return place === 'registry' ? `${name} in the OMC MCP registry` : `${name} in ${getClaudeMcpConfigPath()}`;
+}
+
+/** Whether a place still holds what share left there: the bridge, or the original entry when the share did not reach it. */
+function placeHoldsOurs(place: SharedPlace, name: string, original: Record<string, unknown> | undefined): boolean {
+  const current = place === 'registry' ? getUnifiedMcpRegistryEntry(name) : ownEntry(claudeServers(), name);
+  return isBridgeEntry(current, name) || (original !== undefined && sameJson(current, original));
+}
+
+/**
+ * Restores one place to its original entry. Returns the problem when the place was not restored. The registry comes first: its
+ * write syncs the Claude copy, so the Claude entry is restored after it, from the entry the Claude config holds then.
+ */
 async function restorePlace(place: SharedPlace, name: string, original: Record<string, unknown> | undefined): Promise<string | undefined> {
   if (original === undefined) return `${name}: no original entry for ${place} in ${sharedFile()}.`;
-  if (place === 'registry') {
-    if (!isBridgeEntry(getUnifiedMcpRegistryEntry(name), name)) return `${name} in the OMC MCP registry: ${CHANGED_OUTSIDE}`;
-    try {
+  try {
+    if (place === 'registry') {
       await writeMcpServer('user', name, original as unknown as UnifiedMcpRegistryEntry, true);
       return undefined;
-    } catch (error) {
-      return errorMessage(error);
     }
+    const current = ownEntry(claudeServers(), name);
+    if (current === undefined) return `${placeLabel(place, name)}: ${CHANGED_OUTSIDE}`;
+    if (sameJson(current, original)) return undefined;
+    return replaceClaudeMcpEntry(name, current, original) === 'written' ? undefined : `${placeLabel(place, name)}: ${CHANGED_OUTSIDE}`;
+  } catch (error) {
+    return errorMessage(error);
   }
-  const bridge = bridgeOf(name, original);
-  if (!sameJson(ownEntry(claudeServers(), name), bridge) || replaceClaudeMcpEntry(name, bridge, original) === 'changed') {
-    return `${name} in ${getClaudeMcpConfigPath()}: ${CHANGED_OUTSIDE}`;
-  }
-  return undefined;
 }
 
 export async function runMcpUnshare(name: string): Promise<number> {
@@ -330,10 +351,17 @@ export async function runMcpUnshare(name: string): Promise<number> {
     checkName(name);
     const servers = readSharedServers();
     const record = recordOf(servers, name);
+    // Nothing is written while a place holds neither its bridge nor its original entry: a change made outside omc stays.
+    const changed = record.places.filter((place) => !placeHoldsOurs(place, name, record.original[place]));
+    if (changed.length > 0) {
+      for (const place of changed) console.error(chalk.red(`${placeLabel(place, name)}: ${CHANGED_OUTSIDE}`));
+      return 1;
+    }
     const owners = await liveOwnersOf(name);
-    // A bridge that reached the OMC registry from a place share did not record is removed first, so no bridge stays behind.
+    // A bridge that reached the OMC registry from a place share did not record is removed first. The Claude copy of that bridge
+    // stays, and the Claude place is restored from its original below.
     if (!record.places.includes('registry') && isBridgeEntry(getUnifiedMcpRegistryEntry(name), name)) {
-      await removeMcpServer('user', name);
+      removeUnifiedMcpRegistryEntryKeepingClaude(name);
       console.log(`Removed the shared bridge of ${name} from the OMC MCP registry; it was not a place share recorded.`);
     }
 
