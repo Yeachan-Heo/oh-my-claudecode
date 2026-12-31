@@ -114,6 +114,11 @@ function initializeTimeoutOf(env: NodeJS.ProcessEnv): number {
   return Math.max(configured - INITIALIZE_TIMEOUT_MARGIN_MS, MIN_INITIALIZE_TIMEOUT_MS);
 }
 
+/** The wait before the retry that follows `index + 1` failed attempts: RECONNECT_DELAYS_MS, then RECONNECT_INTERVAL_MS. */
+function reconnectDelayOf(index: number): number {
+  return index < RECONNECT_DELAYS_MS.length ? RECONNECT_DELAYS_MS[index] : RECONNECT_INTERVAL_MS;
+}
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -132,8 +137,12 @@ class Bridge {
   private initializedNotification: string | null = null;
   /** True from the moment open starts a shared process until open settles. */
   private starting = false;
-  /** The message of the last failed connection attempt, for the client when the first connection is never made. */
+  /** The message of the last failed connection attempt or refusal, for the client when the first connection is never made. */
   private lastCause: string | null = null;
+  /** True when the current connection was refused: the shared process answered it with an error that has no request id. */
+  private refused = false;
+  /** Refused connections in a row. Each reconnect after a refusal waits by RECONNECT_DELAYS_MS. */
+  private refusals = 0;
   private closed = false;
   private readonly initializeTimeoutMs: number;
   private readonly onStart = (): void => {
@@ -185,11 +194,14 @@ class Bridge {
   }
 
   /**
-   * Opens a connection, retrying with the reconnect delays until one succeeds or the bridge stops. A permanent refusal
-   * ends the bridge; a retryable failure is retried, and a first connection is bounded by the initialize deadline.
+   * Opens a connection, retrying until one succeeds or the bridge stops. After `failures` failures in a row, the attempt
+   * waits by reconnectDelayOf. A permanent refusal ends the bridge; a retryable failure is retried, and a first connection
+   * is bounded by the initialize deadline.
    */
-  private async connectLoop(): Promise<void> {
-    for (let failures = 0; !this.closed; failures += 1) {
+  private async connectLoop(failures = 0): Promise<void> {
+    for (let attempt = failures; !this.closed; attempt += 1) {
+      if (attempt > 0) await delay(reconnectDelayOf(attempt - 1));
+      if (this.closed) return;
       try {
         const socket = await this.options.open(this.onStart);
         this.starting = false;
@@ -206,7 +218,6 @@ class Bridge {
           return;
         }
         this.lastCause = error instanceof Error ? error.message : String(error);
-        await delay(failures < RECONNECT_DELAYS_MS.length ? RECONNECT_DELAYS_MS[failures] : RECONNECT_INTERVAL_MS);
       }
     }
   }
@@ -232,6 +243,9 @@ class Bridge {
     if (socket !== this.socket) return;
     this.socket = null;
     this.replaying = false;
+    // A refused connection counts as a failed attempt, so its reconnect waits; a connection that broke reconnects at once.
+    this.refusals = this.refused ? this.refusals + 1 : 0;
+    this.refused = false;
     const repeat: Pending[] = [];
     for (const item of this.inFlight.values()) {
       // A repeated request keeps its deadline: it was made when the client sent it, not when it is repeated.
@@ -258,7 +272,7 @@ class Bridge {
     }
     this.inFlight.clear();
     this.queue.unshift(...repeat);
-    if (!this.closed) void this.connectLoop();
+    if (!this.closed) void this.connectLoop(this.refusals);
   }
 
   private send(socket: Duplex, item: Pending): void {
@@ -345,7 +359,8 @@ class Bridge {
    */
   private onInitializeTimeout(): void {
     const name = this.options.name;
-    const starting = this.socket !== null || this.starting;
+    // A connection that was refused is not one the shared server accepted.
+    const starting = (this.socket !== null && !this.refused) || this.starting;
     this.fail(
       new SharedMcpError(
         starting
@@ -384,6 +399,13 @@ class Bridge {
   private onDaemonLine(line: string): void {
     const message = parseObject(line);
     if (message === null) return;
+    if (typeof message.method !== 'string' && !isId(message.id) && isObject(message.error)) {
+      // An error without an id refuses this connection, for example when the shared process has too many sessions. The client
+      // has no request to answer with it, so the reason waits in lastCause and the connection is retried after a delay.
+      this.refused = true;
+      this.lastCause = typeof message.error.message === 'string' ? message.error.message : 'the connection was refused';
+      return;
+    }
     if (typeof message.method === 'string' || !isId(message.id)) {
       this.write(line);
       return;

@@ -1,7 +1,7 @@
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import * as net from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sharedDefinitionHash, type ResolvedSharedDefinition } from '../definition.js';
 import {
@@ -15,9 +15,30 @@ import {
   type SharedTarget,
 } from '../host.js';
 
+const linkFault = vi.hoisted(() => {
+  const state = { code: null as string | null };
+  const withLinkFault = async (importOriginal: () => Promise<Record<string, unknown>>) => {
+    const actual = await importOriginal();
+    const realLinkSync = actual.linkSync as (existing: string, path: string) => void;
+    return {
+      ...actual,
+      linkSync: (existing: string, path: string) => {
+        if (state.code !== null) {
+          throw Object.assign(new Error(`${state.code}: link refused, link '${path}'`), { code: state.code });
+        }
+        return realLinkSync(existing, path);
+      },
+    };
+  };
+  return { state, withLinkFault };
+});
+
+vi.mock('node:fs', linkFault.withLinkFault);
+
 const POSIX = process.platform !== 'win32';
 const NAME = 'linear';
 const OK_REPLY = '{"ok":true}';
+const DEAD_PID = 2_147_483_646;
 const uid = process.getuid?.() ?? 0;
 
 let home: string;
@@ -66,6 +87,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  linkFault.state.code = null;
   for (const server of servers.splice(0)) {
     server.close();
     server.closeAllConnections();
@@ -84,6 +106,27 @@ describe.skipIf(!POSIX)('shared MCP host', () => {
       expect(statSync(join(home, 'mcp-shared.key')).mode & 0o777).toBe(0o600);
       expect(readdirSync(home)).toEqual(['mcp-shared.key']);
       expect(loadSharedKey().equals(key)).toBe(true);
+    });
+
+    it.each(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL'])(
+      'creates the key where the filesystem refuses hard links (%s)',
+      (code) => {
+        linkFault.state.code = code;
+
+        const key = loadSharedKey();
+
+        expect(key.length).toBe(32);
+        expect(statSync(join(home, 'mcp-shared.key')).mode & 0o777).toBe(0o600);
+        expect(readdirSync(home)).toEqual(['mcp-shared.key']);
+        expect(loadSharedKey().equals(key)).toBe(true);
+      },
+    );
+
+    it('creates no key when the link fails for another reason', () => {
+      linkFault.state.code = 'EIO';
+
+      expect(() => loadSharedKey()).toThrow(/EIO/);
+      expect(readdirSync(home)).toEqual([]);
     });
 
     it('refuses a key file of the wrong length instead of replacing it', () => {
@@ -209,6 +252,33 @@ describe.skipIf(!POSIX)('shared MCP host', () => {
 
       expect(spawn).toHaveBeenCalledTimes(1);
       socket.destroy();
+    });
+
+    it('refuses a parent directory that is a link before it touches any file under it', async () => {
+      const runtime = join(home, 'runtime');
+      mkdirSync(runtime, { mode: 0o700 });
+      chmodSync(runtime, 0o700);
+      vi.stubEnv('XDG_RUNTIME_DIR', runtime);
+      const target = targetOf();
+      const hash = sharedDefinitionHash(target.key, target.name, target.definition);
+      const paths = resolveSharedPaths(hash);
+      // The innermost parent: the directory of this protocol version sits in it.
+      const parent = paths.parents[paths.parents.length - 1];
+      const planted = join(home, 'planted');
+      mkdirSync(join(planted, `v${MCP_SHARED_PROTOCOL_VERSION}`), { recursive: true, mode: 0o755 });
+      chmodSync(planted, 0o755);
+      // A dead process's pid file: the old flow would remove it through the link before refusing the directory.
+      const pidPath = join(planted, `v${MCP_SHARED_PROTOCOL_VERSION}`, `${hash}.pid`);
+      writeFileSync(pidPath, JSON.stringify({ pid: DEAD_PID }));
+      mkdirSync(dirname(parent), { recursive: true, mode: 0o700 });
+      rmSync(parent, { recursive: true, force: true });
+      symlinkSync(planted, parent, 'dir');
+      const spawn = vi.fn();
+
+      await expect(openSharedSocket(target, { entryPath: 'unused.cjs', spawn })).rejects.toThrow(SharedMcpError);
+      expect(spawn).not.toHaveBeenCalled();
+      expect(existsSync(pidPath)).toBe(true);
+      expect(statSync(planted).mode & 0o777).toBe(0o755);
     });
 
     it('does not start a second process beside a live one that does not answer', async () => {

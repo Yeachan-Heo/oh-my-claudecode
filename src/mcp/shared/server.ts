@@ -396,6 +396,8 @@ export class SharedMcpServer {
         if (capabilities[kind] !== undefined) this.broadcast(`notifications/${kind}/list_changed`);
       }
     }
+    // A child that exited in the drain window after its last stdout lines takes no calls; the queue waits for the next child.
+    if (this.exitedChildren.has(child)) return;
     for (const item of this.queue.splice(0)) {
       if (!item.session.closed) this.dispatch(item.session, item.request);
     }
@@ -629,7 +631,10 @@ export class SharedMcpServer {
     }, STALL_TIMEOUT_MS);
   }
 
-  /** Resumes the paused sessions. Any read by the child, or its exit, stops the stall clock. */
+  /**
+   * Resumes the paused sessions. The stall clock stops when the child's stdin drains completely or the child is gone; a
+   * child that reads only part of its buffer leaves the clock running.
+   */
   private resumeThrottled(): void {
     clearTimeout(this.stallTimer);
     this.stallTimer = undefined;

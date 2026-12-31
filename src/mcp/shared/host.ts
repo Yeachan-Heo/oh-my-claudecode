@@ -114,26 +114,53 @@ function readKeyIfPresent(keyPath: string): Buffer | null {
   return key;
 }
 
+// Errno codes meaning the filesystem has no hard links (DrvFs, exFAT, some shares).
+const LINK_UNSUPPORTED_CODES = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL']);
+
+/**
+ * Publishes the key at keyPath, which must not exist. The temp file is hard-linked into place when the filesystem supports
+ * links. Where it refuses them, the key is written under an exclusive create. EEXIST always means another process published first.
+ */
+function publishKey(tempPath: string, keyPath: string, key: Buffer): void {
+  try {
+    fs.linkSync(tempPath, keyPath);
+    return;
+  } catch (error) {
+    if (!LINK_UNSUPPORTED_CODES.has(String(codeOf(error)))) throw error;
+  }
+  const fd = fs.openSync(keyPath, 'wx', 0o600);
+  try {
+    fs.writeFileSync(fd, key);
+    fs.fsyncSync(fd);
+  } catch (error) {
+    try { fs.closeSync(fd); } catch { /* best effort */ }
+    fs.rmSync(keyPath, { force: true });
+    throw error;
+  }
+  fs.closeSync(fd);
+}
+
 /** The per-user key that names shared processes. It is created once: 32 random bytes in a file only this user can read. */
 export function loadSharedKey(): Buffer {
   const keyPath = path.join(getGlobalOmcConfigRoot(), KEY_FILE);
   const existing = readKeyIfPresent(keyPath);
   if (existing) return existing;
   fs.mkdirSync(path.dirname(keyPath), { recursive: true });
-  // The key is written in full under a temporary name and published with link, so no reader sees a partial key.
-  // When another process published its key first, EEXIST leaves that key in place.
+  // The key is written in full under a temporary name and published with link, so no reader sees a partial key where
+  // links work. When another process published its key first, EEXIST leaves that key in place.
+  const key = randomBytes(KEY_BYTES);
   const tempPath = `${keyPath}.${randomBytes(8).toString('hex')}.tmp`;
   try {
-    fs.writeFileSync(tempPath, randomBytes(KEY_BYTES), { flag: 'wx', mode: 0o600 });
-    fs.linkSync(tempPath, keyPath);
+    fs.writeFileSync(tempPath, key, { flag: 'wx', mode: 0o600 });
+    publishKey(tempPath, keyPath, key);
   } catch (error) {
     if (codeOf(error) !== 'EEXIST') throw error;
   } finally {
     fs.rmSync(tempPath, { force: true });
   }
-  const key = readKeyIfPresent(keyPath);
-  if (!key) throw new SharedMcpError(`${keyPath} disappeared while it was created`);
-  return key;
+  const published = readKeyIfPresent(keyPath);
+  if (!published) throw new SharedMcpError(`${keyPath} disappeared while it was created`);
+  return published;
 }
 
 function sharedPathsIn(dir: string, parents: string[], hash: string): SharedPaths {
@@ -289,6 +316,8 @@ function serveInputOf(target: SharedTarget): SharedServeInput {
 export async function openSharedSocket(target: SharedTarget, options: OpenSharedOptions): Promise<net.Socket> {
   const hash = sharedDefinitionHash(target.key, target.name, target.definition);
   const paths = resolveSharedPaths(hash);
+  // Checked before any file under these directories is read or removed: a link planted at one of them is refused here.
+  for (const dir of [...paths.parents, paths.dir]) ensurePrivateDir(dir);
   const attached = await attachShared(target.name, paths, options.stat);
   if (attached) return attached;
   const lock = new SessionLock(`mcp-shared-${hash}`);
@@ -298,7 +327,6 @@ export async function openSharedSocket(target: SharedTarget, options: OpenShared
     const raced = await attachShared(target.name, paths, options.stat);
     if (raced) return raced;
     await removeStaleShared(paths);
-    for (const dir of [...paths.parents, paths.dir]) ensurePrivateDir(dir);
     options.onStart?.();
     (options.spawn ?? spawnServe(options.entryPath))(paths, serveInputOf(target));
     return await waitForShared(target.name, paths, options.stat);
