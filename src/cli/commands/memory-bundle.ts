@@ -301,6 +301,9 @@ export async function memoryImportFromCommand(from: string, options: MemoryImpor
         return 0;
       }
       console.log(`wrote ${report.wikiPagesWritten} wiki pages, ${report.skippedEmpty} empty skipped, ${report.failed} could not be read, ${report.titleTaken} skipped: title held by another page`);
+      if (report.mayHoldPrivate.length > 0) {
+        console.error(`warning: gbrain marks text as private that an earlier import may have stored. Check these wiki pages, and delete what must not stay: ${report.mayHoldPrivate.join(', ')}`);
+      }
       return 0;
     }
     throw new Error(`unknown source: ${from}`);
