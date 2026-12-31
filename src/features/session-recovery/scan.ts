@@ -118,6 +118,19 @@ class ScanReader {
       return value;
     });
   }
+
+  /**
+   * The field of a state file that this scan judges by. One of the wrong type is noted: it does not say that nothing is open.
+   * Checked here without zod, which this module must not load.
+   */
+  field(path: string, name: string, type: 'boolean' | 'string'): unknown {
+    return this.read(path, (file) => {
+      const value = asObject(JSON.parse(readFileSync(file, 'utf8')));
+      if (!value) throw new Error('not a JSON object');
+      if (value[name] !== undefined && typeof value[name] !== type) throw new Error(`not a valid state: ${name} is not a ${type}`);
+      return value[name];
+    });
+  }
 }
 
 interface OpenStart {
@@ -141,7 +154,7 @@ function openStarts(reader: ScanReader, omcRoot: string): OpenStart[] {
 
 /** The mode state of the session for this run is still active. A mode switched off by a direct write leaves no end edge. */
 function modeStillActive(reader: ScanReader, omcRoot: string, open: OpenStart): boolean {
-  return reader.object(join(sessionDir(omcRoot, open.sessionId), `${open.run}-state.json`))?.active === true;
+  return reader.field(join(sessionDir(omcRoot, open.sessionId), `${open.run}-state.json`), 'active', 'boolean') === true;
 }
 
 function lastTranscriptRow(path: string | undefined): JsonObject | undefined {
@@ -191,7 +204,7 @@ function openSessions(reader: ScanReader, omcRoot: string): string[] {
   const sessions = new Set<string>();
   for (const open of openStarts(reader, omcRoot)) if (modeStillActive(reader, omcRoot, open)) sessions.add(open.sessionId);
   for (const sessionId of sessionDirNames(reader, omcRoot)) {
-    if (reader.object(turnStatePath(omcRoot, sessionId))?.state === 'started') sessions.add(sessionId);
+    if (reader.field(turnStatePath(omcRoot, sessionId), 'state', 'string') === 'started') sessions.add(sessionId);
   }
   return [...sessions];
 }

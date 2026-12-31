@@ -6,7 +6,7 @@
  * flag only with --allow-bypass. A session resumed three times within five minutes is not resumed again (exit 3).
  */
 
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import {
@@ -133,23 +133,43 @@ function lastActivityMs(candidate: RecoverCandidate): number | undefined {
 /** The part of a team mode state that is read here. A state without `active` is not active, as in the scan. */
 const TeamStateSchema = z.object({ active: z.boolean().optional() });
 
+/** The part of an `omc team` config that says who leads the team and whether it was shut down. */
+const TeamConfigSchema = z.object({ leader_session_id: z.string().optional(), lifecycle_state: z.string().optional() });
+
+/** What `read` gives, or undefined where the path does not exist. Any other failure throws. */
+function ifExists<T>(read: () => T): T | undefined {
+  try {
+    return read();
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+    throw error;
+  }
+}
+
+/** The validated content of a JSON file, or undefined without the file. An unreadable or invalid one throws. */
+function readValid<T extends z.ZodTypeAny>(path: string, schema: T, what: string): z.infer<T> | undefined {
+  const text = ifExists(() => readFileSync(path, 'utf8'));
+  if (text === undefined) return undefined;
+  const parsed = schema.safeParse(JSON.parse(text));
+  if (!parsed.success) throw new Error(`${path} is not a ${what}: ${parsed.error.issues.map((issue) => [...issue.path, issue.message].join(': ')).join('; ')}`);
+  return parsed.data as z.infer<T>;
+}
+
 /**
- * A session that leads an active team (its team mode state is active). The age limits do not apply to it. Only the session's own
- * state counts: the project-wide legacy file does not say which session leads, so it would lift the limits for every session.
+ * A session that leads an active team. The age limits do not apply to it. Its own team mode state says so, or the config of a team
+ * that `omc team` started: that writes no mode state, and a shutdown removes the config or marks it stopped. The project-wide legacy
+ * mode state does not count: it does not say which session leads, so it would lift the limits for every session.
  * Only a missing file means no team; any other failure throws, because the limits would then apply to a leader.
  */
 function isActiveTeamLeader(candidate: RecoverCandidate): boolean {
   const { sessionScoped } = resolveSessionStatePaths('team', candidate.sessionId, undefined, { omcRoot: candidate.omcRoot });
-  let text: string;
-  try {
-    text = readFileSync(sessionScoped, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-    throw error;
-  }
-  const parsed = TeamStateSchema.safeParse(JSON.parse(text));
-  if (!parsed.success) throw new Error(`${sessionScoped} is not a team state: ${parsed.error.issues.map((issue) => issue.message).join('; ')}`);
-  return parsed.data.active === true;
+  if (readValid(sessionScoped, TeamStateSchema, 'team state')?.active === true) return true;
+  const teams = join(candidate.omcRoot, 'state', 'team');
+  return (ifExists(() => readdirSync(teams)) ?? []).some((name) => {
+    const team = readValid(join(teams, name, 'config.json'), TeamConfigSchema, 'team config');
+    return team?.leader_session_id === candidate.sessionId && team.lifecycle_state !== 'stopped';
+  });
 }
 
 interface AgeVerdict {
