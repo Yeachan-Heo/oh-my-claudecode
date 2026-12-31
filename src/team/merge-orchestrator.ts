@@ -2109,17 +2109,17 @@ export async function startMergeOrchestrator(
   }
 
   /**
-   * Whether a rebase, merge or reset may have moved the worker. Git then saves the tip from before in the worktree's
-   * ORIG_HEAD, also without reflogs, and commits alone never create it. Only a missing ORIG_HEAD proves that the worker did
-   * not move: a later reset, also one on another branch, overwrites the entry, so the commit it names proves nothing.
-   * `git stash` and an earlier rebase leave one too, so they also hold the worker until a manual merge.
+   * Whether a rebase, merge, reset or checkout may have moved the worker. Git writes ORIG_HEAD for a rebase, merge or
+   * reset, also without reflogs, but `git checkout -B` resets a branch without creating it. Then only a present
+   * ORIG_HEAD is direct evidence; a missing one stays inconclusive when a checkout can have moved the worker onto the
+   * shape being checked (`checkoutPossible`), while commits alone never create it.
    */
-  function workerMayHaveMoved(worktreePath: string): boolean {
+  function workerMayHaveMoved(worktreePath: string, checkoutPossible = false): boolean {
     try {
       gitOutput(worktreePath, 'rev-parse', '--verify', '--quiet', 'ORIG_HEAD');
       return true;
     } catch (err) {
-      if ((err as { status?: number }).status === 1) return false;
+      if ((err as { status?: number }).status === 1) return checkoutPossible;
       throw err;
     }
   }
@@ -2142,16 +2142,17 @@ export async function startMergeOrchestrator(
       // A worker rebased onto leader work that included its saved tip after an unseen publication cycle keeps that
       // tip in its history while the leader rewound; the rebase left an ORIG_HEAD.
       return (originalInLeader && !truncated) || !isAncestor(leaderTip, originalSha)
-        || (isAncestor(originalSha, workerSha) && workerMayHaveMoved(worktreePath));
+        || (isAncestor(originalSha, workerSha) && workerMayHaveMoved(worktreePath, true));
     }
     // An amended, replaced or rebased leader commit does not contain leaderTip and looks like the worker's own commit.
     return originalInLeader && workerMayHaveMoved(worktreePath);
   }
 
   /**
-   * Whether the worker tip is the result of the one rebase of originalSha onto target, with at most new commits on top.
-   * Without reflogs, a later rebase onto a newer leader version looks alike, because that version contains target too.
-   * It leaves another tip in ORIG_HEAD, or puts the newer leader commits below the copies of the worker's commits.
+   * Whether the worker tip is the result of the one rebase of originalSha onto target, with no commits beyond the
+   * copied prefix. Without reflogs, a later rebase onto a newer leader version looks alike, because that version
+   * contains target too. It leaves another tip in ORIG_HEAD, puts the newer leader commits below the copies, or
+   * leaves the newer leader's own commits after the copied prefix.
    */
   function isResultOfRebase(target: string, originalSha: string, workerSha: string, leaderSha: string, worktreePath: string): boolean {
     if (workerSha === target) return true;
@@ -2184,12 +2185,10 @@ export async function startMergeOrchestrator(
     const workerPatches = patchSetNotIn(workerSha, target);
     if (originalIds.some((id, index) => workerPatches.byCommit.get(workerCommits[index]!) !== id)) return false;
     if (originalCommits.some((sha, index) => !isReplayOf(config.repoRoot, sha, workerCommits[index]!))) return false;
-    const originalIdSet = new Set(originalIds);
-    return !workerCommits.slice(originalCommits.length)
-      .some((sha) => {
-        const id = workerPatches.byCommit.get(sha);
-        return id !== undefined && originalIdSet.has(id);
-      });
+    // Commits after the copied prefix are unproven without a reflog: a rebase onto a newer leader can leave them
+    // there while skipping the worker commits that leader already contains, so they may be leader work the leader
+    // later dropped. Fence them instead of accepting any patch that merely differs from an original commit.
+    return workerCommits.length === originalCommits.length;
   }
 
   /**

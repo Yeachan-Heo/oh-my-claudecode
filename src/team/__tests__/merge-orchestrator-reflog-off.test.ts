@@ -182,6 +182,52 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
   }, 30_000);
 
+  it('holds a saved unmerged worker tip moved onto the leader by checkout -B without ORIG_HEAD', async () => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `no-reflog-checkout-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    disableHeadReflogs(repoRoot);
+    const leaderLog = git(repoRoot, 'rev-parse', '--git-path', `logs/refs/heads/${fixture.leaderBranch}`);
+    rmSync(isAbsolute(leaderLog) ? leaderLog : join(repoRoot, leaderLog), { force: true });
+    const leaderRef = `refs/heads/${fixture.leaderBranch}`;
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const worker = fixture.workers[0]!;
+    const config = {
+      teamName, instanceId: randomUUID(), repoRoot, leaderBranch: fixture.leaderBranch, cwd: repoRoot,
+      pollIntervalMs: 60_000, drainTimeoutMs: 5_000,
+    };
+    const original = await fixture.commitFile(worker.name, 'removed.txt', 'removed\n');
+    const first = await startMergeOrchestrator({ ...config, drainTimeoutMs: 0 });
+    active = first;
+    await first.registerWorker(worker.name, base);
+    await first.drainAndStop();
+    active = undefined;
+
+    git(repoRoot, 'update-ref', leaderRef, original);
+    const newer = commitWithFile(repoRoot, original, [original], { path: 'leader.txt', content: 'leader\n' }, 'leader after publish');
+    git(repoRoot, 'update-ref', leaderRef, newer);
+    git(worker.worktreePath, 'checkout', '-q', '-B', worker.branch, newer);
+    expect(() => git(worker.worktreePath, 'rev-parse', '--verify', '--quiet', 'ORIG_HEAD')).toThrow();
+    git(repoRoot, 'update-ref', leaderRef, base);
+
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name, base);
+    for (let poll = 0; poll < 5; poll += 1) await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(isAncestor(repoRoot, original, leaderSha(repoRoot, fixture.leaderBranch))).toBe(false);
+    expect(existsSync(join(repoRoot, 'removed.txt'))).toBe(false);
+    expect(existsSync(join(repoRoot, 'leader.txt'))).toBe(false);
+    expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+  }, 30_000);
+
   it.each([
     ['no worker reflog', false],
     ['a worker reflog that starts after the saved tip', true],
