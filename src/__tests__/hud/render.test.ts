@@ -1187,7 +1187,7 @@ describe('Jev element', () => {
   const beforeJevMain = [
     'omcLabel', 'model', 'effort', 'claudeLabel', 'accountPool', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
     'promptTime', 'session', 'tokens', 'ralph', 'autopilot', 'prd',
-    'skills', 'lastSkill', 'contextBar', 'agents', 'background',
+    'skills', 'lastSkill', 'contextBar', 'agents', 'background', 'checkQueue',
     'callCounts', 'lastTool', 'sessionSummary',
   ];
   const beforeJevLayout: HudConfig['layout'] = {

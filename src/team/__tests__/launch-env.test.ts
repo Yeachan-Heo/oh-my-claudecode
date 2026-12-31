@@ -183,6 +183,12 @@ describe('recordableLaunchEnv', () => {
     expect(recordableLaunchEnv('claude', env)).toEqual({ stored: {}, namesOnly: ['ANTHROPIC_BASE_URL'] });
   });
 
+  it('stores the check queue switch and slot count for every provider', () => {
+    const env = { OMC_CHECK_QUEUE: '1', OMC_CHECK_QUEUE_SLOTS: '2' };
+    expect(recordableLaunchEnv('claude', env)).toEqual({ stored: env, namesOnly: [] });
+    expect(recordableLaunchEnv('codex', env)).toEqual({ stored: env, namesOnly: [] });
+  });
+
   it('records the team worker reports switch only at 1', () => {
     expect(recordableLaunchEnv('claude', { OMC_TEAM_WORKER_REPORTS: '1' }).stored).toEqual({ OMC_TEAM_WORKER_REPORTS: '1' });
     for (const value of ['0', 'true']) {

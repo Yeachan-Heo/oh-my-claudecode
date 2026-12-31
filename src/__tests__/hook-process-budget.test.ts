@@ -35,6 +35,8 @@ interface RunnerExports {
   prWatchWakePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   codeSimplifierPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   budgetGuardPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  checkQueuePreCheck(targetPath: string, env: Record<string, string | undefined>, platform: NodeJS.Platform): number | null;
+  checkQueueReleasePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   resolveHookTimeoutMs(targetPath: string, extraArgs: string[]): { event: string; timeoutMs: number } | null;
   memoryHookPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
 }
@@ -70,12 +72,15 @@ afterAll(() => rmSync(EMPTY_OMC_HOME, { recursive: true, force: true }));
 // OMC_RUN_BUDGET_USD or OMC_BUDGET_ENFORCE=hard), OMC_AGENT_MAX_STEPS or OMC_LOOP_ACTION is set, but the process still
 // starts for every tool call. git-guardrails.mjs is a trusted Worker registered on both the Bash and PowerShell matchers,
 // so each registration is 1 process.
+// PreToolUse counts check-queue-hook.mjs: 1 process, it exits in run.cjs unless OMC_CHECK_QUEUE=1 with no CI and not on Windows.
+// PermissionDenied, PostToolBatch and Stop count check-queue-release.mjs: 1 process each, it exits in run.cjs without a tool ticket file.
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 5,
   UserPromptExpansion: 1,
   SessionStart: 6,
-  PreToolUse: 9,
+  PreToolUse: 10,
   PermissionRequest: 3,
+  PermissionDenied: 1,
   Notification: 2,
   PostToolUse: 13, // project hooks as workers plus four children: the grep context hook, memory-utility-posttool.mjs, media-wake.mjs and auto-check.mjs; vision-bridge.mjs and observation-capture.mjs stop in run.cjs
   PostToolUseFailure: 4,
@@ -84,18 +89,20 @@ const EXPECTED_LINUX: Record<string, number> = {
   PreCompact: 3,
   PostCompact: 2,
   InstructionsLoaded: 2,
-  Stop: 18, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and auto-commit.mjs run as children so they can be killed on timeout; code-simplifier.mjs is a child only with codeSimplifier enabled in the global config (one process otherwise); budget-guard.mjs is a child only with a positive OMC_RUN_BUDGET_TOKENS, OMC_STOP_PRIMARY=1 or a persistent-mode skip (one process otherwise); auto-check.mjs stop child; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; memory-capture.mjs child (2); pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1
+  PostToolBatch: 1, // check-queue-release.mjs, exits in run.cjs without a tool ticket file
+  Stop: 19, // check-queue-release.mjs (1, exits in run.cjs without a tool ticket file); text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and auto-commit.mjs run as children so they can be killed on timeout; code-simplifier.mjs is a child only with codeSimplifier enabled in the global config (one process otherwise); budget-guard.mjs is a child only with a positive OMC_RUN_BUDGET_TOKENS, OMC_STOP_PRIMARY=1 or a persistent-mode skip (one process otherwise); auto-check.mjs stop child; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; memory-capture.mjs child (2); pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1
   StopFailure: 3, // accounts-notice.mjs (1, outside an account session), channel-stream-hook.mjs (1, OMC_CHANNEL_STREAM unset) and stop-failure-record.mjs (1, OMC_JEV_STOP_FAILURE unset): each only run.cjs
   SessionEnd: 1,
-  Interrupt: 3, // pending-ask.mjs runs as a spawned child (2); channel-stream-hook.mjs (1, OMC_CHANNEL_STREAM unset) exits in run.cjs
+  Interrupt: 4, // pending-ask.mjs runs as a spawned child (2); channel-stream-hook.mjs (1, OMC_CHANNEL_STREAM unset) and check-queue-release.mjs (1) exit in run.cjs
 };
 
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 6,
   UserPromptExpansion: 1,
   SessionStart: 9,
-  PreToolUse: 9,
+  PreToolUse: 10,
   PermissionRequest: 4,
+  PermissionDenied: 1,
   Notification: 3,
   PostToolUse: 17, // project hooks as workers plus four children: the grep context hook, memory-utility-posttool.mjs, media-wake.mjs and auto-check.mjs; vision-bridge.mjs and observation-capture.mjs stop in run.cjs
   PostToolUseFailure: 6,
@@ -104,10 +111,11 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   PreCompact: 4,
   PostCompact: 3,
   InstructionsLoaded: 3,
-  Stop: 24, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and auto-commit.mjs run as children so they can be killed on timeout; code-simplifier.mjs is a child only with codeSimplifier enabled in the global config (one process otherwise); budget-guard.mjs is a child only with a positive OMC_RUN_BUDGET_TOKENS, OMC_STOP_PRIMARY=1 or a persistent-mode skip (one process otherwise); auto-check.mjs stop child; stop-dispatch.mjs (3 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; memory-capture.mjs child (3); pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1
+  PostToolBatch: 1,
+  Stop: 25, // check-queue-release.mjs (1, exits in run.cjs without a tool ticket file); text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and auto-commit.mjs run as children so they can be killed on timeout; code-simplifier.mjs is a child only with codeSimplifier enabled in the global config (one process otherwise); budget-guard.mjs is a child only with a positive OMC_RUN_BUDGET_TOKENS, OMC_STOP_PRIMARY=1 or a persistent-mode skip (one process otherwise); auto-check.mjs stop child; stop-dispatch.mjs (3 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; memory-capture.mjs child (3); pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1
   StopFailure: 3, // the three StopFailure scripts exit in run.cjs with their switches off, one process each (as on Linux)
   SessionEnd: 1,
-  Interrupt: 4, // pending-ask.mjs runs as a spawned child behind the Windows supervisor (3); channel-stream-hook.mjs (1, OMC_CHANNEL_STREAM unset) exits in run.cjs
+  Interrupt: 5, // pending-ask.mjs runs as a spawned child behind the Windows supervisor (3); channel-stream-hook.mjs (1, OMC_CHANNEL_STREAM unset) and check-queue-release.mjs (1) exit in run.cjs
 };
 
 // Mirrors the branch order of run.cjs main (Worker, SessionEnd, spawned child). Keep in sync with run.cjs.
@@ -137,6 +145,9 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   // The budget guard exits in run.cjs unless it has a job (a positive OMC_RUN_BUDGET_TOKENS, OMC_STOP_PRIMARY=1 or a persistent-mode skip);
   // with the default env it stops in run.cjs, and persistent-mode.mjs keeps the usage ledger.
   if (runner.budgetGuardPreCheck(targetPath, { OMC_HOME: EMPTY_OMC_HOME }) === 0) return 1;
+  // The check queue hook exits in run.cjs without OMC_CHECK_QUEUE=1, and the release hook without a tool ticket in the queue directory.
+  if (runner.checkQueuePreCheck(targetPath, { OMC_HOME: EMPTY_OMC_HOME }, platform) === 0) return 1;
+  if (runner.checkQueueReleasePreCheck(targetPath, { OMC_HOME: EMPTY_OMC_HOME }) === 0) return 1;
 
   const resolution: Resolution = { targetPath, trustedPluginRoot: REPO_ROOT };
   if (runner.resolveWorkerTarget(resolution, extraArgs)) return 1;

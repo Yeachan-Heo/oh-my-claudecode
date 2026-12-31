@@ -6,12 +6,13 @@
  * read, or whose process is in another PID namespace, is live only for UNKNOWN_LIFE_MS. Dead tickets are removed; no process is ever
  * signalled.
  *
- * Nothing calls acquireCheckSlot by default: it is used by the explicit queue command. OMC_CHECK_QUEUE=0 turns it off.
+ * acquireCheckSlot serves the explicit queue command. The tool tickets of Bash and Monitor calls (enqueueToolTicket and the functions
+ * after it) serve the PreToolUse and PostToolUse hooks. OMC_CHECK_QUEUE=0 turns acquireCheckSlot off.
  */
 
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { readdirSync, readFileSync, readlinkSync, rmSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, readlinkSync, rmSync } from 'node:fs';
 import { cpus, totalmem } from 'node:os';
 import { basename, join } from 'node:path';
 import { atomicWriteFileSync, ensureDirSync } from './atomic-write.mjs';
@@ -32,6 +33,8 @@ const DEFAULT_MAX_WAIT_MS = 600_000;
 const LOCK_WAIT_MS = 3000;
 // A waiting run whose queue lock stays busy this long in a row gives up its ticket and starts without a slot.
 const BROKEN_LOCK_MS = 30_000;
+// A start time from ps etime is whole seconds, so a start up to this long before a grant still counts as after it.
+const CLOCK_TOLERANCE_MS = 1000;
 
 // A pid names a process only in the PID namespace it was read in, so a ticket from another namespace is not checked by pid.
 const PID_NAMESPACE = currentPidNamespace();
@@ -108,11 +111,12 @@ function readTicket(path, name) {
   return null;
 }
 
-// Whether a ticket still holds its place (or waits for one) at time `now`. Under the lock only.
+// Whether a ticket still holds its place (or waits for one) at time `now`. Under the lock only. A holding tool ticket ends after
+// UNKNOWN_LIFE_MS, also when a background command holds it now. A tool holder also ends with its session.
 function ticketLive(ticket, now) {
   const holding = ticket.state === 'holding';
   const bounded = now - (holding ? ticket.granted_at : ticket.created_at) < UNKNOWN_LIFE_MS;
-  if (holding && ticket.holder.kind === 'tool') return bounded;
+  if (holding && ticket.tool_use_id !== null && !bounded) return false;
   if (ticket.pid_namespace !== PID_NAMESPACE) return bounded;
   const who = holding ? ticket.holder : ticket.owner;
   if (processStartIdentity(who.pid) === 'absent') return false;
@@ -190,32 +194,57 @@ function parentPidOf(pid) {
   return ps.status === 0 ? Number(ps.stdout.trim()) : null;
 }
 
-// True when a holding ticket belongs to a process above this one: a command started by a run that holds a slot does not wait for it.
+// The start of a process in ms, from ps etime. Null when ps cannot read it.
+function processStartedAt(pid) {
+  const ps = spawnSync('ps', ['-o', 'etime=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000 });
+  const seconds = ps.status === 0 ? elapsedSeconds(ps.stdout.trim()) : null;
+  return seconds === null ? null : Date.now() - seconds * 1000;
+}
+
+// Whether a holding ticket holds a slot for a process above this one. A process holder is such a process. A tool holder is the session process
+// of a Bash or Monitor call: the shell of that call is its child, starts after the grant, and its command line runs the call's command, so a
+// command run by that shell is the call's own command and does not wait. A child that started before the grant, whose command line does not
+// run the call's command (a parallel call of the same session), or whose command line cannot be read, belongs to another run and waits.
+function holdsAbove(ticket, ancestors) {
+  const index = ancestors.indexOf(ticket.holder.pid);
+  if (index < 0 || compareStartIdentity(ticket.holder.pid, ticket.holder.start) !== 'same') return false;
+  if (ticket.holder.kind === 'process') return true;
+  // Index 0: the session process is this process's parent, so this process is the child of the call and its own command line is read.
+  const child = index === 0 ? process.pid : ancestors[index - 1];
+  const started = processStartedAt(child);
+  return started !== null && started >= ticket.granted_at - CLOCK_TOLERANCE_MS && isCommandDigest(ticket.command_digest) &&
+    runsDigestedCommand(child, ticket.command_digest);
+}
+
+// True when a holding ticket above this process holds the slot this command would wait for. See holdsAbove.
 function heldByAncestor() {
   const ancestors = ancestorPids();
   if (ancestors.length === 0) return false;
   const dir = queueDir();
-  const locked = withQueueLock(() => readLiveTickets(dir, Date.now()).some((t) =>
-    t.state === 'holding' && ancestors.includes(t.holder.pid) && compareStartIdentity(t.holder.pid, t.holder.start) === 'same'));
+  const locked = withQueueLock(() => readLiveTickets(dir, Date.now()).some((t) => t.state === 'holding' && holdsAbove(t, ancestors)));
   if (!locked.acquired) throw new QueueBusyError('The check queue is busy.');
   return locked.value;
 }
 
-/** Adds a waiting ticket for this process to the queue and returns it. */
-export function enqueueCheckTicket({ label, cwd }) {
+/**
+ * Adds a waiting ticket for this process to the queue and returns it. With `tool`, the ticket is the tool ticket of that call; it keeps a digest
+ * of the command of the call, never the command.
+ */
+export function enqueueCheckTicket({ label, cwd, tool = null }) {
   // Tickets of one process keep the order of their creation even within one millisecond.
   const createdAt = Math.max(Date.now(), lastCreatedAt + 1);
   lastCreatedAt = createdAt;
   const ticket = {
     version: TICKET_VERSION,
-    id: randomUUID(),
+    id: tool === null ? randomUUID() : toolTicketId(tool.sessionId, tool.toolUseId),
     state: 'waiting',
     label,
     cwd,
     pid_namespace: PID_NAMESPACE,
-    session_id: null,
-    agent_id: null,
-    tool_use_id: null,
+    session_id: tool?.sessionId ?? null,
+    agent_id: tool?.agentId || null,
+    tool_use_id: tool?.toolUseId ?? null,
+    command_digest: tool === null ? null : commandDigest(tool.command),
     owner: ownIdentity(),
     holder: null,
     created_at: createdAt,
@@ -354,6 +383,244 @@ export async function acquireCheckSlot({ command, cwd = process.cwd(), onWait, s
     if (error?.name === 'AbortError') throw error;
     return bypass(`error: ${error instanceof Error ? error.message : String(error)}`);
   }
+}
+
+// Tool tickets: one per Bash or Monitor call that runs a heavy check. The file id comes from the call, so the hooks of the call find it.
+const TOOL_PREFIX = 'tool-';
+const TOOL_ID_HEX = 32;
+// A row of `ps -axo pid=,ppid=,etime=`: the command line is read separately, since it can span several lines.
+const PS_ROW = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*$/;
+const PS_ELAPSED = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d{2})$/;
+// The `eval ` of a command line: at the start, or after a space, a bracket or an operator. APOSTROPHE_ESCAPE is how the Bash tool writes an
+// apostrophe inside its single-quoted eval argument.
+const EVAL_WORD = /(?:^|[\s;&|(])eval /g;
+const APOSTROPHE_ESCAPE = `'"'"'`;
+
+/** The file id of the tool ticket of a call: `tool-` and 32 hex digits of SHA-256 over the session id and the tool use id. */
+export function toolTicketId(sessionId, toolUseId) {
+  return `${TOOL_PREFIX}${createHash('sha256').update(`${sessionId}:${toolUseId}`).digest('hex').slice(0, TOOL_ID_HEX)}`;
+}
+
+/** Adds the waiting tool ticket of a Bash or Monitor call. A busy queue lock is retried for LOCK_WAIT_MS, then this rejects. */
+export async function enqueueToolTicket({ label, cwd, sessionId, agentId, toolUseId, command }) {
+  return retryWhileBusy(
+    () => enqueueCheckTicket({ label, cwd, tool: { sessionId, agentId, toolUseId, command } }),
+    Date.now() + LOCK_WAIT_MS,
+  );
+}
+
+/**
+ * Gives a granted tool ticket to the session process, which holds the slot until the call settles. Resolves false when the ticket is no
+ * longer granted. A busy queue lock is retried for LOCK_WAIT_MS, then this rejects.
+ */
+export async function holdToolTicket(id, sessionPid) {
+  return retryWhileBusy(() => {
+    const path = ticketPath(queueDir(), id);
+    const locked = withQueueLock(() => {
+      const ticket = readTicket(path, `${id}.json`);
+      if (ticket?.state !== 'holding') return false;
+      const holder = { kind: 'tool', pid: sessionPid, start: recordedStartIdentity(sessionPid) };
+      atomicWriteFileSync(path, `${JSON.stringify({ ...ticket, holder }, null, 2)}\n`);
+      return true;
+    });
+    if (!locked.acquired) throw new QueueBusyError('The check queue is busy.');
+    return locked.value;
+  }, Date.now() + LOCK_WAIT_MS);
+}
+
+// The seconds of a ps elapsed time ([[dd-]hh:]mm:ss), or null for another shape.
+function elapsedSeconds(text) {
+  const match = PS_ELAPSED.exec(text);
+  if (match === null) return null;
+  return Number(match[1] ?? 0) * 86400 + Number(match[2] ?? 0) * 3600 + Number(match[3]) * 60 + Number(match[4]);
+}
+
+function sha256Of(text) {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+// The command as the shell line of a Bash call shows it, for matching. The shell of the call quotes the command in eval and adds `< /dev/null`
+// after it, so quotes, backslashes and that redirection are dropped, and every run of whitespace is one space. ps on macOS writes a newline and
+// a tab in an argument as `\012` and `\011`, so those count as whitespace too, before the backslashes are dropped. Both sides are normalized alike.
+function normalizeCommand(text) {
+  return String(text ?? '').replace(/\\01[12]/g, ' ').replace(/["'\\]/g, '').replace(/<\s*\/dev\/null/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+// The length and SHA-256 of the normalized command, without the text. Null for an empty command.
+function commandDigest(command) {
+  const text = normalizeCommand(command);
+  return text === '' ? null : { length: text.length, sha256: sha256Of(text) };
+}
+
+function isCommandDigest(value) {
+  return value !== null && typeof value === 'object' && Number.isSafeInteger(value.length) && value.length > 0 &&
+    typeof value.sha256 === 'string' && /^[0-9a-f]{64}$/.test(value.sha256);
+}
+
+// The command line of a process, or null when it cannot be read. Linux reads /proc, elsewhere ps.
+function commandLineOf(pid) {
+  if (process.platform === 'linux') {
+    try {
+      return readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ');
+    } catch {
+      return null;
+    }
+  }
+  const ps = spawnSync('ps', ['-ww', '-o', 'args=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000 });
+  return ps.status === 0 && typeof ps.stdout === 'string' ? ps.stdout : null;
+}
+
+// The index of the apostrophe that closes single-quoted text whose content starts at `from`, or -1. An apostrophe written as APOSTROPHE_ESCAPE
+// is part of the text.
+function singleQuoteEnd(line, from) {
+  for (let i = from; i < line.length; i++) {
+    if (line.startsWith(APOSTROPHE_ESCAPE, i)) i += APOSTROPHE_ESCAPE.length - 1;
+    else if (line[i] === "'") return i;
+  }
+  return -1;
+}
+
+// The index of the double quote that closes double-quoted text whose content starts at `from`, or -1.
+function doubleQuoteEnd(line, from) {
+  for (let i = from; i < line.length; i++) {
+    if (line[i] === '\\') i += 1;
+    else if (line[i] === '"') return i;
+  }
+  return -1;
+}
+
+// The end of the eval argument that starts at `start`, read the way the shell reads a word: quoted text is kept as it is, and an unquoted
+// argument ends at the first `;`, `|`, `<`, `>` (not `>&`), `&` (not `>&` or `<&`) or newline. Null when a quote is not closed.
+function evalArgumentEnd(line, start) {
+  for (let i = start; i < line.length;) {
+    const c = line[i];
+    if (c === "'") {
+      const close = singleQuoteEnd(line, i + 1);
+      if (close < 0) return null;
+      i = close + 1;
+    } else if (c === '"') {
+      const close = doubleQuoteEnd(line, i + 1);
+      if (close < 0) return null;
+      i = close + 1;
+    } else if (c === '\\') {
+      i += 2;
+    } else if (c === ';' || c === '|' || c === '<' || c === '\n' || (c === '>' && line[i + 1] !== '&') ||
+      (c === '&' && line[i - 1] !== '>' && line[i - 1] !== '<')) {
+      return i;
+    } else {
+      i += 1;
+    }
+  }
+  return line.length;
+}
+
+// Whether a command line runs the command of the digest: the argument of an `eval ` in the raw line, normalized, is that command, compared
+// whole. A command that only begins with the digested text does not match.
+function lineRunsDigest(line, digest) {
+  for (const match of line.matchAll(EVAL_WORD)) {
+    const start = match.index + match[0].length;
+    const end = evalArgumentEnd(line, start);
+    if (end === null) continue;
+    const text = normalizeCommand(line.slice(start, end));
+    if (text.length === digest.length && sha256Of(text) === digest.sha256) return true;
+  }
+  return false;
+}
+
+// Whether the command line of pid runs the command of the digest. Unreadable text counts as no.
+function runsDigestedCommand(pid, digest) {
+  const line = commandLineOf(pid);
+  return line !== null && lineRunsDigest(line, digest);
+}
+
+// The one child of sessionPid that started at or after `since` and whose command line runs the command, as runsDigestedCommand decides. Null
+// when there is not exactly one such child, when the command is empty, or when ps fails. ps lists the children without their command lines,
+// since a command line can span several lines; each one is read on its own.
+function soleCommandChild(sessionPid, since, command) {
+  const digest = commandDigest(command);
+  if (digest === null) return null;
+  const ps = spawnSync('ps', ['-axo', 'pid=,ppid=,etime='], { encoding: 'utf8', timeout: 2000 });
+  if (ps.status !== 0 || typeof ps.stdout !== 'string') return null;
+  const now = Date.now();
+  const found = [];
+  for (const row of ps.stdout.split('\n')) {
+    const match = PS_ROW.exec(row);
+    if (match === null || Number(match[2]) !== sessionPid) continue;
+    const seconds = elapsedSeconds(match[3]);
+    if (seconds === null || now - seconds * 1000 < since - CLOCK_TOLERANCE_MS) continue;
+    if (runsDigestedCommand(Number(match[1]), digest)) found.push(Number(match[1]));
+  }
+  return found.length === 1 ? found[0] : null;
+}
+
+/**
+ * Settles the tool ticket of a Bash or Monitor call when the call returns. A foreground call frees its slot. A background call keeps the
+ * slot for the one command it started: the single child of the session that started after the grant and whose command line runs this
+ * command (see commandDigest). That child then holds the slot as a process. Any other outcome frees the slot.
+ */
+export function settleToolTicket({ sessionId, toolUseId, command, background }) {
+  const id = toolTicketId(sessionId, toolUseId);
+  const path = ticketPath(queueDir(), id);
+  if (!existsSync(path)) return;
+  const ticket = readTicket(path, `${id}.json`);
+  const toolHolding = ticket?.state === 'holding' && ticket.holder.kind === 'tool';
+  const child = background && toolHolding ? soleCommandChild(ticket.holder.pid, ticket.granted_at, command) : null;
+  if (child === null) {
+    removeCheckTicket({ id });
+    return;
+  }
+  // The lock is taken for the write only. When it stays busy the slot is freed: the same outcome as a call whose command is not found.
+  const locked = withQueueLock(() => {
+    const current = readTicket(path, `${id}.json`);
+    if (current?.state !== 'holding' || current.holder.kind !== 'tool') return;
+    const holder = { kind: 'process', pid: child, start: recordedStartIdentity(child) };
+    atomicWriteFileSync(path, `${JSON.stringify({ ...current, holder }, null, 2)}\n`);
+  });
+  if (!locked.acquired) removeCheckTicket({ id });
+}
+
+// Removes the tool tickets that match and returns how many. A process holder is not a tool ticket: its command keeps the slot. Without the
+// lock the matching files are removed as they are.
+function releaseToolTickets(match) {
+  const dir = queueDir();
+  let names;
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return 0;
+  }
+  const files = names.filter((name) => name.startsWith(TOOL_PREFIX) && name.endsWith('.json'));
+  if (files.length === 0) return 0;
+  const remove = () => {
+    let removed = 0;
+    for (const name of files) {
+      const path = join(dir, name);
+      const ticket = readTicket(path, name);
+      if (ticket === null || !(ticket.state === 'waiting' || ticket.holder.kind === 'tool') || !match(ticket)) continue;
+      rmSync(path, { force: true });
+      removed += 1;
+    }
+    return removed;
+  };
+  const locked = withQueueLock(remove);
+  return locked.acquired ? locked.value : remove();
+}
+
+/** Frees the tool ticket of one call. Returns how many tickets were freed (0 or 1). */
+export function releaseToolTicket({ sessionId, toolUseId }) {
+  const id = toolTicketId(sessionId, toolUseId);
+  if (!existsSync(ticketPath(queueDir(), id))) return 0;
+  return releaseToolTickets((ticket) => ticket.id === id);
+}
+
+/** Frees the tool tickets of a session: those of the main agent only (Stop), or those of its subagents too (Interrupt). */
+export function releaseSessionToolTickets({ sessionId, includeAgents }) {
+  return releaseToolTickets((ticket) => ticket.session_id === sessionId && (includeAgents || ticket.agent_id === null));
+}
+
+/** Frees the tool tickets of one subagent of a session (SubagentStop). */
+export function releaseAgentToolTickets({ sessionId, agentId }) {
+  return releaseToolTickets((ticket) => ticket.session_id === sessionId && ticket.agent_id === agentId);
 }
 
 /** The check slots and the tickets that hold them or wait for one, after the dead tickets are removed. */

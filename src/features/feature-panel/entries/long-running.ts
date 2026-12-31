@@ -294,13 +294,28 @@ const features: FeatureEntry[] = [
     group: 'long-running',
     title: 'Take turns on heavy checks',
     summary: 'Commands run with omc queue run wait for a free check slot, so test runs on one computer take turns.',
-    switch: { kind: 'env', env: 'OMC_CHECK_QUEUE', on: '1', off: '0' },
+    switch: {
+      kind: 'env',
+      env: 'OMC_CHECK_QUEUE',
+      on: 'queue',
+      off: '0',
+      modes: [
+        { value: 'queue', label: 'only omc queue run commands wait' },
+        { value: '1', label: 'also Claude\'s heavy test, build and type-check commands wait' },
+      ],
+    },
     whenUnset: { state: 'on' },
     effects: [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'A command run with omc queue run waits for a free check slot, up to 10 minutes, before it starts.',
+        text: 'A command run with omc queue run waits for a free check slot, up to 10 minutes, before it starts. Claude\'s heavy commands wait only in mode 1.',
+      },
+      {
+        kind: 'blocks',
+        when: 'on',
+        mode: '1',
+        text: 'Claude\'s heavy test, build and type-check commands wait too, up to 9 minutes.',
       },
       {
         kind: 'writes-files',
@@ -310,7 +325,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'removes-protection',
         when: 'off',
-        text: 'Off, a command run with omc queue run starts at once, so full test runs of several sessions can overlap.',
+        text: 'Off (0), no command waits: commands run with omc queue run start at once, and Claude\'s heavy commands do not wait either, so full test runs of several sessions can overlap.',
       },
     ],
     surface: 'session',
