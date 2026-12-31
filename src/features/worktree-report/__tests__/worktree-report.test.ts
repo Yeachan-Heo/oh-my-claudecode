@@ -13,8 +13,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { removeTaskFolder } from '../../task-folder/index.js';
 import {
   formatWorktreeReport,
   runWorktreeReport,
@@ -565,6 +566,152 @@ describe('worktree report safety', () => {
 
   it('throws a usage error for a --repo that is not a directory', () => {
     expect(() => runWorktreeReport({ repos: [join(root, 'missing')], cwd: root })).toThrow(WorktreeReportError);
+  });
+});
+
+/**
+ * A task folder with one detached copy per repository and a `.omc-workspace` marker that lists them, as `omc worktree create`
+ * writes it. Returns the folder and the copies in the order of `repos`.
+ */
+function taskFolder(name: string, repos: string[]): { folder: string; copies: string[] } {
+  const folder = join(root, 'tasks', name);
+  mkdirSync(folder, { recursive: true });
+  const copies = repos.map((repo) => {
+    const copy = join(folder, basename(repo));
+    git(repo, 'worktree', 'add', '-q', '--detach', copy, 'main');
+    ageCopy(copy);
+    return copy;
+  });
+  const task = {
+    schemaVersion: 1,
+    name,
+    workspaceRoot: root,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    copies: repos.map((repo, index) => ({
+      name: basename(repo),
+      repoRoot: repo,
+      path: copies[index],
+      branch: null,
+      baseCommit: git(repo, 'rev-parse', 'main'),
+    })),
+  };
+  write(join(folder, '.omc-workspace'), `${JSON.stringify({ id: name, task })}\n`);
+  return { folder, copies };
+}
+
+describe('worktree report task folders', () => {
+  it('gives a clean, merged task folder one command for all its copies, and that command removes the folder', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    const task = taskFolder('login', [frontend, backend]);
+
+    const result = runWorktreeReport({ repos: [frontend, backend], cwd: root });
+    const [first, second] = task.copies.map((copy) => entryAt(result, copy));
+    expect(first.verdict).toBe('removable');
+    expect(second.verdict).toBe('removable');
+    expect(first.groupFolder).toBe(task.folder);
+    expect(first.commands).toEqual([`omc worktree remove ${quoted(task.folder)}`]);
+    expect(second.commands).toEqual(first.commands);
+    expect(formatWorktreeReport(result).split('\n').filter((line) => line.includes('omc worktree remove'))).toHaveLength(1);
+
+    expect(removeTaskFolder({ target: task.folder, cwd: root }).removed).toBe(true);
+    expect(existsSync(task.folder)).toBe(false);
+  });
+
+  it('keeps a clean copy when another copy of its task folder is changed, even if that copy is in another repository', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    const task = taskFolder('login', [frontend, backend]);
+    write(join(task.copies[0], 'draft.txt'), 'draft\n');
+
+    const result = runWorktreeReport({ repos: [backend], cwd: root });
+    expect(result.report.entries.map((entry) => entry.path)).toEqual([task.copies[1]]);
+    const entry = entryAt(result, task.copies[1]);
+    expect(entry.verdict).toBe('keep');
+    expect(entry.reason).toBe('grouped');
+    expect(entry.detail).toBe('another copy in this folder must stay: frontend');
+    expect(entry.commands).toEqual([]);
+    expect(entry.groupFolder).toBe(task.folder);
+  });
+
+  it('keeps both copies when one of them is changed', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    const task = taskFolder('login', [frontend, backend]);
+    write(join(task.copies[0], 'draft.txt'), 'draft\n');
+
+    const result = runWorktreeReport({ repos: [frontend, backend], cwd: root });
+    expect(entryAt(result, task.copies[0]).reason).toBe('dirty');
+    expect(entryAt(result, task.copies[1]).verdict).toBe('keep');
+    expect(entryAt(result, task.copies[1]).reason).toBe('grouped');
+    expect(formatWorktreeReport(result)).not.toContain('omc worktree remove');
+  });
+
+  it('keeps both copies when the task folder holds a file that removing it would lose', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    const task = taskFolder('login', [frontend, backend]);
+    write(join(task.folder, '.omc', 'plans', 'x.md'), '# plan\n');
+
+    const result = runWorktreeReport({ repos: [frontend, backend], cwd: root });
+    for (const copy of task.copies) {
+      expect(entryAt(result, copy).verdict).toBe('keep');
+      expect(entryAt(result, copy).reason).toBe('grouped');
+      expect(entryAt(result, copy).detail).toBe('task folder: .omc/plans/x.md exists only here');
+    }
+  });
+
+  it('keeps both copies as unreadable when the task marker is damaged', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    const task = taskFolder('login', [frontend, backend]);
+    write(join(task.folder, '.omc-workspace'), '{"id": ');
+
+    const result = runWorktreeReport({ repos: [frontend, backend], cwd: root });
+    for (const copy of task.copies) {
+      expect(entryAt(result, copy).verdict).toBe('keep');
+      expect(entryAt(result, copy).reason).toBe('unreadable');
+    }
+  });
+
+  it('keeps a copy when a copy of its task folder sits in a repository that cannot be read', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    const task = taskFolder('login', [frontend, backend]);
+    rmSync(frontend, { recursive: true, force: true });
+
+    const result = runWorktreeReport({ repos: [backend], cwd: root });
+    const entry = entryAt(result, task.copies[1]);
+    expect(entry.verdict).toBe('keep');
+    expect(entry.reason).toBe('grouped');
+    expect(entry.detail).toBe('another copy in this folder could not be checked: frontend');
+  });
+
+  it('keeps clean copies as in_use when a process works in their task folder, not in either copy', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    const task = taskFolder('login', [frontend, backend]);
+    processState.cwds = [task.folder];
+
+    const result = runWorktreeReport({ repos: [frontend, backend], cwd: root });
+    for (const copy of task.copies) {
+      expect(entryAt(result, copy).verdict).toBe('keep');
+      expect(entryAt(result, copy).reason).toBe('in_use');
+      expect(entryAt(result, copy).detail).toBe('a running process works in this task folder');
+    }
+  });
+
+  it('keeps clean copies as current when the report runs from their task folder', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    const task = taskFolder('login', [frontend, backend]);
+
+    const result = runWorktreeReport({ repos: [frontend, backend], cwd: task.folder });
+    for (const copy of task.copies) {
+      expect(entryAt(result, copy).verdict).toBe('keep');
+      expect(entryAt(result, copy).reason).toBe('current');
+      expect(entryAt(result, copy).detail).toBe('the current directory is inside this task folder');
+    }
   });
 });
 

@@ -1884,11 +1884,11 @@ Options (default in brackets):
 | `locked` | keep | git reports the copy as locked; the lock reason is shown |
 | `missing` | removable | the directory is gone and its HEAD is reachable from a branch, tag or remote-tracking ref; see the note below |
 | `only_copy_commits` | keep | the copy's commits are on no branch, tag or remote, so only the copy holds them |
-| `current` | keep | the directory the report runs from is inside the copy |
-| `in_use` | keep | a process you can inspect has its working directory in the copy |
+| `current` | keep | the directory the report runs from is inside the copy; for a copy in a task folder, inside the task folder |
+| `in_use` | keep | a process you can inspect has its working directory in the copy; for a copy in a task folder, in the task folder |
 | `team_active` | keep | the copy is under `<omc>/team/<team>/worktrees/` (the OMC state root of the main repository) and its team's state still exists |
 | `contains_worktree` | keep | another known copy, or a team worktree with a `.git` entry, lies inside it |
-| `unreadable` | keep | a git read of the copy failed or took more than 15 s |
+| `unreadable` | keep | a git read of the copy failed or took more than 15 s; or the `.omc-workspace` marker of its task folder cannot be read |
 | `operation_in_progress` | keep | a rebase, merge, cherry-pick, revert or bisect is in progress |
 | `dirty` | keep | uncommitted or untracked changes, or a file marked skip-worktree or assume-unchanged (`git status` does not show it; the mark blocks even when the content is unchanged); ignored files do not count, and neither does a `node_modules` link to the main repository's `node_modules` |
 | `submodules` | keep | a submodule is checked out in the copy; its git directory has a `modules` folder, or that path cannot be read; `git submodule status` fails, or prints a line that cannot be read, such as a name that is not valid UTF-8 (shown with U+FFFD); a submodule that is not checked out has a folder that is not empty, is a file or a link, or cannot be read; an empty folder does not count |
@@ -1896,9 +1896,12 @@ Options (default in brackets):
 | `not_merged` | keep | not merged into the base, but its commits are on a branch, tag or remote ref |
 | `recent` | keep | merged, but used within `--idle-days` |
 | `local_files` | keep | ignored files or `.omc` content that the main repository does not have (see below) |
+| `grouped` | keep | another copy in the same task folder must stay or could not be checked, or the folder holds files that exist only there; see Task folders below |
 | `merged` | removable | merged into the base |
 
 A copy counts as merged when its HEAD is an ancestor of the base; or it has no merge commit since the base and each of its commits has an equal patch on the base; or its whole change equals one commit on the base that touches the same files. Patches are compared with whitespace, so a commit that differs from the base only in indentation is not merged. The base side is the last 300 base commits after the fork point. A check that fails or times out counts as not merged.
+
+**Task folders.** The copies that a task folder lists in its `.omc-workspace` marker, as `omc worktree create` writes it, are judged together. This includes copies in repositories that are not in `--repo` or the starting points: they are judged but not printed. A copy is `grouped` when another copy of its folder must stay or could not be checked, or when the folder holds a file that `omc worktree remove` would not delete; the detail names it (`task folder: .omc/plans/x.md exists only here`). When every copy of the folder can be removed, each copy gets the same command, `omc worktree remove <folder>`, and the text output prints it once. In JSON output these copies have a `groupFolder` field with the folder path.
 
 **`local_files`.** Ignored files of the copy that are missing from the main repository or differ from it in bytes, and ignored `.omc/` content that cannot be rebuilt from the repository, such as plans, notes, specifications, and the state of a team or ralph plan. Build and cache names (`node_modules`, `dist`, `build`, `target`, `coverage`, `__pycache__`, `*.log`, `*.pyc` and similar), symbolic links, and tracked `.omc` files do not count. The detail lists up to 5 paths and then `and more`. File contents are never shown.
 
