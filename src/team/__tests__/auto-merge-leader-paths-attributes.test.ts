@@ -698,4 +698,28 @@ describe('auto-merge leader path settings', () => {
     const lines = readFileSync(log, 'utf-8').trim().split('\n');
     expect(lines.filter((line) => !line.startsWith('1 S:'))).toEqual([]);
   });
+
+  it.skipIf(process.platform === 'win32')('uses a core.attributesFile that a tracked link leads to and only the leader has', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    symlinkSync('private-attrs', join(repoRoot, 'attr-link'));
+    git(repoRoot, 'add', '--', 'data.txt', 'attr-link');
+    git(repoRoot, 'commit', '-m', 'add data and a link to private attributes');
+    writeFileSync(join(repoRoot, 'private-attrs'), 'data.txt filter=omcsmudge\n');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', 'filter.omcsmudge.smudge', "sed 's/^/S:/'");
+    git(repoRoot, 'config', 'filter.omcsmudge.clean', "sed 's/^S://'");
+    git(repoRoot, 'config', 'core.attributesFile', join(repoRoot, 'attr-link'));
+    installGitHook('pre-merge-commit', '[ "$(cat data.txt)" = "S:base" ] || exit 1');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+  });
 });

@@ -821,7 +821,7 @@ function absoluteLeaderTreePath(cwd: string, path: string, incomingTree?: string
   return undefined;
 }
 
-type LeaderPathKind = 'tree-path' | 'leader-path' | 'hooks-path' | 'program-path' | 'signing-key' | 'filter-command' | 'merge-driver' | 'default-key-command';
+type LeaderPathKind = 'tree-path' | 'leader-path' | 'hooks-path' | 'program-path' | 'signing-key' | 'filter-command' | 'filter-process' | 'merge-driver' | 'default-key-command';
 
 /**
  * Git settings forwarded by readMergeConfig() whose values are paths or
@@ -840,7 +840,8 @@ function leaderPathKind(key: string, gpgFormat: string): LeaderPathKind | undefi
   if (key === 'gpg.program' || /^gpg\.(?:[^.]+\.)?program$/.test(key)) return 'program-path';
   if (key === 'gpg.ssh.defaultkeycommand') return 'default-key-command';
   if (key === 'user.signingkey' && gpgFormat === 'ssh') return 'signing-key';
-  if (/^filter\..+\.(?:clean|smudge|process)$/.test(key)) return 'filter-command';
+  if (/^filter\..+\.(?:clean|smudge)$/.test(key)) return 'filter-command';
+  if (/^filter\..+\.process$/.test(key)) return 'filter-process';
   if (/^merge\..+\.driver$/.test(key)) return 'merge-driver';
   return undefined;
 }
@@ -1095,7 +1096,7 @@ function leaderConfigPath(
     if (!path || isAbsolute(path) || !hasPathSeparator(path) || gitExpandsConfigPath(path)) return undefined;
     return `${optional}${cleanCheckoutPath(cwd, path).absolute}`;
   }
-  if (kind === 'default-key-command' || kind === 'filter-command' || kind === 'merge-driver') {
+  if (kind === 'default-key-command' || kind === 'filter-command' || kind === 'filter-process' || kind === 'merge-driver') {
     const runsInLeader = commandDirectory === 'leader'
       || (commandDirectory === 'auto' && commandMentionsLeaderLiteralPath(cwd, value, incomingTree));
     if (!runsInLeader) return undefined;
@@ -1109,7 +1110,9 @@ function leaderConfigPath(
       if (merger === undefined) return undefined;
       command = prefixMergeDriverTemporaries(value, merger);
     }
-    return `${enterLeaderCommandPrefix(cwd)}${command}`;
+    const prefix = enterLeaderCommandPrefix(cwd);
+    // Git replaces placeholders such as %f in these commands, but not in a process filter, before a shell sees the quotes.
+    return `${kind === 'filter-process' ? prefix : prefix.replace(/%/g, '%%')}${command}`;
   }
   if (kind === 'signing-key') {
     if (value.startsWith('ssh-') || value.startsWith('key::') || isAbsolute(value) || gitExpandsConfigPath(value)) return undefined;
@@ -1143,7 +1146,9 @@ function leaderConfigPath(
     if ([incomingTree, 'HEAD'].some(tree => treeResolvesPath(cwd, tree, unresolved, symlinksEnabled))) return `${optional}${unresolved}`;
     const resolved = cleanCheckoutPath(cwd, path);
     const tracked = resolved.tracked.find(name => leaderTracksName(cwd, name) || treeTracksName(cwd, incomingTree, name));
-    if (tracked !== undefined) return `${optional}${tracked}`;
+    // A tracked link can lead to a file that only the leader has.
+    const inTree = tracked === '.' || [incomingTree, 'HEAD'].some(tree => treeResolvesPath(cwd, tree, tracked, symlinksEnabled));
+    if (tracked !== undefined && (inTree || !existsSync(resolved.absolute))) return `${optional}${tracked}`;
     if (existsSync(resolved.absolute)) return `${optional}${resolved.absolute}`;
     return undefined;
   }
@@ -2866,6 +2871,15 @@ export async function startMergeOrchestrator(
     persistState();
   }
 
+  /** Whether the worker has a commit that the leader dropped. A failed read counts as one. */
+  function hasFormerLeaderCommit(tips: WorkerTips): boolean {
+    try {
+      return formerLeaderCommit(tips) !== undefined;
+    } catch {
+      return true;
+    }
+  }
+
   async function applyWithdrawnStatus(
     entry: WorkerEntry,
     status: 'integrated' | 'inherited' | 'withdrawn' | 'eligible' | 'unknown' | 'unreadable',
@@ -2885,7 +2899,8 @@ export async function startMergeOrchestrator(
     }
     if (status !== 'withdrawn') {
       entry.withdrawnReported = false;
-      entry.withdrawnBaseSha = undefined;
+      // The leader can restore the worker's work first and its own dropped commit in a later poll.
+      if (status !== 'unknown' || !hasFormerLeaderCommit(tips)) entry.withdrawnBaseSha = undefined;
       if (status !== 'unknown' && heldWorkers.delete(sanitizeName(entry.workerName))) {
         unpinHeldWorker(config.repoRoot, config.teamName, entry.workerName);
       }

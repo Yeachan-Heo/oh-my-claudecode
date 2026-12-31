@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
-import { createCommandCwdHelpers, nativeDiffQuiet } from './helpers/leader-command-cwd-fixture.js';
+import { createCommandCwdHelpers, nativeDiffQuiet, writeProcessFilterScript } from './helpers/leader-command-cwd-fixture.js';
 
 describe('auto-merge leader command working directory', () => {
   const context = useMergeFixture();
@@ -171,6 +171,47 @@ describe('auto-merge leader command working directory with a space and quote', (
     const handle = await start();
     await handle.registerWorker(worker.name, base);
     const sha = await fixture.commitFile(worker.name, 'data.txt', 'worker\n');
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+  });
+});
+
+describe('auto-merge leader command in a directory with a Git placeholder in its name', () => {
+  const context = useMergeFixture({ repoDir: 'repo%f' });
+  const { start, events, ancestryStatus, leaderPolicy } = context;
+
+  it.each(['filter', 'process filter', 'merge driver'])('runs a %s from the leader checkout', async (kind) => {
+    const { repoRoot, leaderBranch } = context.config;
+    const worker = context.fixture.workers[0];
+    const policy = leaderPolicy();
+    const configure = (key: string, value: string): string => git(repoRoot, 'config', '--file', policy, key, value);
+    configure('omc.autoMergeCommandDirectory', 'leader');
+    if (kind === 'filter') {
+      for (const direction of ['clean', 'smudge']) configure(`filter.custom.${direction}`, 'cat');
+    } else if (kind === 'process filter') {
+      writeProcessFilterScript(repoRoot, join(repoRoot, '..', 'process.log'));
+      configure('filter.custom.process', 'node .git/process-filter.cjs');
+    } else {
+      configure('merge.custom.driver', 'cp %B %A');
+    }
+    configure('filter.custom.required', String(kind !== 'merge driver'));
+    writeFileSync(join(repoRoot, '.gitattributes'), `data.txt ${kind === 'merge driver' ? 'merge' : 'filter'}=custom\n`);
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    if (kind === 'merge driver') {
+      writeFileSync(join(repoRoot, 'data.txt'), 'leader\n');
+      git(repoRoot, 'commit', '-am', 'leader data');
+    }
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await context.fixture.commitFile(worker.name, 'data.txt', 'worker\n');
+
     await handle.pollOnce();
 
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));

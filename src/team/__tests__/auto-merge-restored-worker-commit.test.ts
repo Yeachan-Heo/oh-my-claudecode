@@ -117,4 +117,18 @@ describe('a leader commit that was dropped together with restored worker work', 
     expect(leaderHasFile('newer.txt')).toBe(false);
     expect((await handle.drainAndStop()).unmerged).toContainEqual({ workerName: worker.name, reason: 'worker-base-unknown' });
   });
+
+  it.each(['worker commit', 'leader commit'])('merges the worker when the leader restores both commits between polls, the %s first', async (first) => {
+    const { handle, merged, dropped } = await dropBoth();
+    const order = first === 'worker commit' ? [merged, dropped] : [dropped, merged];
+    git(config.repoRoot, 'cherry-pick', order[0]);
+    await handle.pollOnce();
+    await handle.pollOnce();
+    expect(leaderHasFile('newer.txt')).toBe(false);
+    git(config.repoRoot, 'cherry-pick', order[1]);
+    await handle.pollOnce();
+
+    expect(leaderHasFile('newer.txt')).toBe(true);
+    expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
+  });
 });
