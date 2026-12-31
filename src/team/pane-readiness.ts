@@ -1,5 +1,6 @@
 import type { CliAgentType } from './model-contract.js';
 import { isBuiltinAgentType, type BuiltinAgentType } from './providers.js';
+import type { WorkerTransport } from './types.js';
 import {
   BUNDLED_PANE_RULES,
   RULES_FILE_LINE_LIMIT,
@@ -675,7 +676,10 @@ export function paneHasStartupBanner(
 
 export function startupActivitySignal(
   provider?: CliAgentType,
+  transport?: WorkerTransport,
 ): StartupActivitySignal | null {
+  // An ACP worker's pane shows the busy line of the program it hosts, whichever provider that is.
+  if (transport === 'acp') return 'busy_line';
   return patternsFor(provider).startupActivity;
 }
 

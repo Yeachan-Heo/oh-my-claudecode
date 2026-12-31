@@ -15,6 +15,7 @@ import { mkdir, readFile, rm } from "fs/promises";
 import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import {
+  buildAcpWorkerLaunchDescriptor,
   buildValidatedWorkerLaunchDescriptor,
   buildWorkerArgv,
   clearResolvedPathCache,
@@ -30,6 +31,7 @@ import {
   hostLaunchBinary,
   assertSandboxAllowsWorktreeFlow,
   type CliAgentType,
+  type WorkerLaunchConfig,
 } from "./model-contract.js";
 import {
   assertWorkerBinaryAttested,
@@ -108,6 +110,8 @@ import {
   teamStateRoot as resolveTeamStateRoot,
 } from "./state-paths.js";
 import { isReadOnlyTeamWorker, parseWorkerPermissionSwitch } from "./worker-permissions.js";
+import { parseTeamAcpSwitch, resolveWorkerTransport } from "./worker-transport.js";
+import type { AcpWorkerProvider } from "./acp-worker.js";
 import { packagesNeedInstallNote, writeWorkerOverlay } from "./worker-bootstrap.js";
 import {
   prFlowPublishBase,
@@ -449,9 +453,10 @@ export async function scaleUpOwned(
     };
   }
 
-  // An invalid permission switch fails here, before any worker is reserved or launched.
+  // An invalid permission or ACP switch fails here, before any worker is reserved or launched.
   try {
     parseWorkerPermissionSwitch(process.env.OMC_TEAM_WORKER_PERMISSIONS);
+    parseTeamAcpSwitch(env.OMC_TEAM_ACP);
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
@@ -1540,26 +1545,42 @@ export async function scaleUpOwned(
           }
           const workerCwd = worktree?.path ?? workCwd;
 
+          const launchConfig: WorkerLaunchConfig = {
+            teamName: sanitized,
+            workerName,
+            cwd: workerCwd,
+            leaderCwd: workCwd,
+            resolvedBinaryPath: launchBinary,
+            // Only a role that all owned tasks name explicitly selects the permission profile.
+            ...(permissionRole ? { role: permissionRole } : {}),
+            ...(workerCliHome ? { cliHome: workerCliHome } : {}),
+            stateRoot: teamStateRoot,
+            ...(env.OMC_SANDBOX_MODE ? { sandboxMode: env.OMC_SANDBOX_MODE } : {}),
+            ...(workerModel ? { model: workerModel } : {}),
+            ...(workerReasoningEffort
+              ? { reasoningEffort: workerReasoningEffort }
+              : {}),
+          };
+          const workerTransport = resolveWorkerTransport(workerAgentType, env, workCwd).transport;
+
           let launchDescriptor;
-          if (resolveExecutionBackend(env) === "host") {
+          if (workerTransport === "acp") {
+            // The pane runs the runtime CLI in its --acp-worker mode; the provider's own argv is not the pane's command.
+            try {
+              launchDescriptor = buildAcpWorkerLaunchDescriptor(
+                workerAgentType as AcpWorkerProvider,
+                launchConfig,
+                env,
+              );
+            } catch (error) {
+              return await rollbackScaleUp(
+                `Invalid worker launch descriptor for ${workerName}: ${error instanceof Error ? error.message : String(error)}`,
+              );
+            }
+          } else if (resolveExecutionBackend(env) === "host") {
             let launchArgs: string[];
             try {
-              const [, ...args] = buildWorkerArgv(workerAgentType, {
-                teamName: sanitized,
-                workerName,
-                cwd: workerCwd,
-                leaderCwd: workCwd,
-                resolvedBinaryPath: launchBinary,
-                // Only a role that all owned tasks name explicitly selects the permission profile.
-                ...(permissionRole ? { role: permissionRole } : {}),
-                ...(workerCliHome ? { cliHome: workerCliHome } : {}),
-                stateRoot: teamStateRoot,
-                ...(env.OMC_SANDBOX_MODE ? { sandboxMode: env.OMC_SANDBOX_MODE } : {}),
-                ...(workerModel ? { model: workerModel } : {}),
-                ...(workerReasoningEffort
-                  ? { reasoningEffort: workerReasoningEffort }
-                  : {}),
-              });
+              const [, ...args] = buildWorkerArgv(workerAgentType, launchConfig);
               launchArgs = args;
             } catch (error) {
               return await rollbackScaleUp(
@@ -1588,21 +1609,7 @@ export async function scaleUpOwned(
             try {
               const builtDescriptor = buildValidatedWorkerLaunchDescriptor(
                 workerAgentType,
-                {
-                  teamName: sanitized,
-                  workerName,
-                  cwd: workerCwd,
-                  leaderCwd: workCwd,
-                  resolvedBinaryPath: launchBinary,
-                  ...(permissionRole ? { role: permissionRole } : {}),
-                  ...(workerCliHome ? { cliHome: workerCliHome } : {}),
-                  stateRoot: teamStateRoot,
-                  ...(env.OMC_SANDBOX_MODE ? { sandboxMode: env.OMC_SANDBOX_MODE } : {}),
-                  ...(workerModel ? { model: workerModel } : {}),
-                  ...(workerReasoningEffort
-                    ? { reasoningEffort: workerReasoningEffort }
-                    : {}),
-                },
+                launchConfig,
                 [],
                 env,
               );
@@ -1697,6 +1704,7 @@ export async function scaleUpOwned(
               readGuard,
             ),
             ...cliHomeEnv(workerCliHome),
+            ...(launchDescriptor.transport === "acp" ? { OMC_TEAM_WORKER_TRANSPORT: "acp" } : {}),
             OMC_TEAM_STATE_ROOT: teamStateRoot,
             OMC_TEAM_LEADER_CWD: workCwd,
             ...(worktree

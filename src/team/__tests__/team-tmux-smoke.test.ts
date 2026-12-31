@@ -25,6 +25,7 @@ const SMOKE_ENABLED = process.env.OMC_TEAM_TMUX_SMOKE === '1'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const FAKE_PROVIDER = join(REPO_ROOT, 'src', 'team', '__tests__', 'fixtures', 'fake-team-provider.mjs');
+const FAKE_ACP_AGENT = join(REPO_ROOT, 'src', 'team', '__tests__', 'fixtures', 'fake-acp-team-agent.mjs');
 const OMC_CLI_ENTRY = join(REPO_ROOT, 'src', 'cli', 'index.ts');
 const TSX_LOADER_URL = pathToFileURL(join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs')).href;
 // Outside /tmp because provider preflight rejects binaries resolved there,
@@ -250,6 +251,8 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
       OMC_TEAM_WORKER_ENV_PASSTHROUGH: undefined,
       OMC_TEAM_WORKER: undefined,
       OMC_TEAM_NAME: undefined,
+      // The ACP lane sets this itself; a shell value must not change the other lanes.
+      OMC_TEAM_ACP: undefined,
       CLAUDE_SESSION_ID: undefined,
       OMC_SESSION_ID: undefined,
     };
@@ -431,6 +434,57 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
       10_000,
     );
   }, 180_000);
+  it.skipIf(STOP_SCENARIO)('runs a gemini worker over ACP from start to completed, then shuts it down', async () => {
+    await writeExecutable(join(binDir, 'gemini'), [
+      '#!/bin/sh',
+      `export PATH=${shellQuote(binDir)}:"$PATH"`,
+      `exec ${shellQuote(process.execPath)} --import ${shellQuote(TSX_LOADER_URL)} ${shellQuote(FAKE_ACP_AGENT)} --trace ${shellQuote(tracePath)} "$@"`,
+    ]);
+    process.env.OMC_TEAM_ACP = 'gemini';
+    const runtime = await startTeamV2({
+      teamName: `tmux-smoke-${randomUUID().slice(0, 8)}`,
+      workerCount: 1,
+      agentTypes: ['gemini'],
+      tasks: [{ subject: 'Smoke task', description: 'Claim this task, complete it, then wait for shutdown.' }],
+      pluginConfig: {},
+      cwd,
+    });
+    const leaderCwd = runtime.cwd;
+
+    expect(runtime.startupFailures, await traceDiagnostics()).toEqual([]);
+    const [worker] = runtime.config.workers;
+    expect(worker, await traceDiagnostics()).toMatchObject({ name: 'worker-1', launch_descriptor: { transport: 'acp' } });
+
+    await waitFor(
+      'task 1 to be completed through the worker API',
+      async () => {
+        const envelope = await executeTeamApiOperation('read-task', { team_name: runtime.teamName, task_id: '1' }, leaderCwd);
+        return envelope.ok ? (envelope.data.task as { status?: string }).status : null;
+      },
+      status => status === 'completed',
+      60_000,
+      traceDiagnostics,
+    );
+
+    const statePath = absPath(leaderCwd, TeamPaths.providerState(runtime.teamName, 'worker-1'));
+    const providerState = await waitFor(
+      'the ACP host to record provider state',
+      async () => JSON.parse(await readFile(statePath, 'utf8').catch(() => 'null')) as { source?: string } | null,
+      state => state?.source === 'acp',
+      10_000,
+      traceDiagnostics,
+    );
+    expect(providerState).toMatchObject({ source: 'acp' });
+
+    const shutdown = await shutdownTeamV2(runtime.teamName, leaderCwd, {
+      instanceId: runtime.instanceId,
+      timeoutMs: SHUTDOWN_ACK_TIMEOUT_MS,
+    });
+    expect(shutdown, await traceDiagnostics()).toEqual({ outcome: 'cleaned' });
+    const claims = (await readTrace()).filter(entry => entry.step === 'claim-task');
+    expect(claims, await traceDiagnostics()).toHaveLength(1);
+  }, 180_000);
+
   it('ends a recovery whose worker liveness stays unknown, so shutdown is not blocked', async () => {
     await writeExecutable(join(binDir, 'claude'), [
       '#!/bin/sh',

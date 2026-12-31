@@ -193,6 +193,7 @@ export const guide: GuideFile = {
   options: {
     OMC_HOST_LOAD_GATE_DISABLED: 'For a start that must go through although the check is set to refuse. Set OMC_HOST_LOAD_GATE_DISABLED=1 in your terminal; any value counts, even 0. Remove it afterwards, or no later start is checked.',
     OMC_KEEP_TEAMS_AFTER_RESTART: 'Off by default. Set it to 1 and the cleanup of an old session leaves its team in place while the computer shuts down and after it restarted. Off, the team is shut down. On macOS and Windows it works only after the restart.',
+    OMC_TEAM_ACP: 'For teams whose workers should talk over an ACP session. Set a list such as gemini,codex before omc team starts. Unset or 0 keeps every worker as its own CLI. A worker whose launch needs what only its own CLI gives stays that way.',
     OMC_TEAM_ALLOW_KILL_CURRENT_SESSION: 'For people who work inside the team\'s own tmux session and want cleanup to close it. Your terminal there closes as well, with everything that runs in it. Off, cleanup refuses to end the session you are in.',
     OMC_TEAM_AUTO_INTERRUPT_RETRY: 'On by default, and only for teams in the terminal app cmux. A message left unsent in the input line of a busy worker is sent once more when the worker is free. Turn it off if you want to send such messages yourself.',
     OMC_TEAM_KILL_PANE_TREE: 'Turn it on if test servers or other programs keep running after a team has ended. OMC then ends every program started in the tmux pane of a worker before it closes the pane, also one you wanted to keep.',

@@ -365,6 +365,7 @@ describe('runAcpWorker', () => {
     run.input.write('boom\n');
     expect(await run.done).toBe(1);
     expect(run.states().at(-1)).toBe('failed:acp_adapter_exited');
+    expect(run.screen()).not.toContain('Set OMC_TEAM_ACP=0');
   }, 20_000);
 
   it('ends the worker and closes the adapter when the pane fails to take a write during a turn', async () => {
@@ -595,6 +596,7 @@ describe('runAcpWorker', () => {
     expect(await run.done).toBe(1);
     expect(run.states()).toEqual(['failed:acp_start_failed']);
     expect(run.screen()).toContain('The agent did not start: ACP_TURN_TIMEOUT');
+    expect(run.screen()).toContain('Set OMC_TEAM_ACP=0 to run this worker in its own screen.');
     expect(isAlive(adapterPid(run.log))).toBe(false);
   }, 20_000);
 
@@ -603,6 +605,7 @@ describe('runAcpWorker', () => {
     expect(await run.done).toBe(1);
     expect(run.states()).toEqual(['failed:acp_start_failed']);
     expect(run.screen()).toContain('The agent did not start:');
+    expect(run.screen()).toContain('Set OMC_TEAM_ACP=0 to run this worker in its own screen.');
     expect(run.screen()).not.toContain('The agent exited.');
     expect(isAlive(adapterPid(run.log))).toBe(false);
   }, 20_000);
