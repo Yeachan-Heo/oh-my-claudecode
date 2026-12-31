@@ -4849,7 +4849,8 @@ async function pollLoop(): Promise<void> {
     // A busy listener keeps its turn and moves on a later poll.
     if (next === null || listenerBusy()) return null;
     const modulePath = join(next.root, "dist", "notifications", "reply-listener.js");
-    if (!(await loadsInChild(modulePath))) {
+    // Running code needs no load check: a settings change restarts the same version.
+    if (next.version !== RUNNING_VERSION && !(await loadsInChild(modulePath))) {
       log(`OMC ${next.version} does not load; staying on ${RUNNING_VERSION}`);
       rejectDaemonCode(next.version);
       return null;
@@ -4910,8 +4911,8 @@ async function pollLoop(): Promise<void> {
   while (state.isRunning) {
     try {
       // Newer code is acted on before any poll, so a listener that moves never polls again. Every path needs
-      // OMC_DAEMON_HANDOFF=1; with it unset the loop takes no extra await.
-      if (handoffEnabled()) {
+      // OMC_DAEMON_HANDOFF=1 or a service run; otherwise the loop takes no extra await.
+      if (handoffEnabled() || process.env.OMC_SERVICE === "1") {
         const exitCode = await takeNewerCode();
         if (exitCode !== null) {
           process.exit(exitCode);

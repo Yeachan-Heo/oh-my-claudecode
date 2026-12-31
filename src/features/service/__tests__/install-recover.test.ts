@@ -1,19 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { serviceCommand } from '../../../cli/commands/service.js';
-import { runReplyListenerForeground } from '../../../notifications/reply-listener.js';
 import { stopDaemon } from '../../rate-limit-wait/daemon.js';
 
 vi.mock('../../rate-limit-wait/daemon.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../rate-limit-wait/daemon.js')>()),
   stopDaemon: vi.fn(),
 }));
-vi.mock('../../../notifications/reply-listener.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../../notifications/reply-listener.js')>()),
-  runReplyListenerForeground: vi.fn(async () => 0),
-}));
+// The real module would read the settings.json of the machine running the tests when it loads.
+vi.mock('../../../cli/settings-env.js', () => ({ loadedFromSettings: new Map<string, string>() }));
 
 /*
  * `omc service install recover` and its neighbours, on Linux. Every command runs against a temporary home, state root and
@@ -25,11 +23,16 @@ const ENV_KEYS = [
   'USERPROFILE',
   'PATH',
   'OMC_STATE_DIR',
+  'OMC_HOME',
+  'XDG_CONFIG_HOME',
+  'XDG_STATE_HOME',
+  'XDG_DATA_HOME',
+  'CLAUDECODE',
   'CLAUDE_CONFIG_DIR',
   'OMC_RECOVER',
   'OMC_EVENT_WATCH',
   'OMC_TELEGRAM',
-  'OMC_REPLY_ENABLED',
+  'OMC_PANEL_QUOTA_WAIT',
   'FAKE_LOG',
   'FAKE_LINGER',
 ] as const;
@@ -91,10 +94,9 @@ beforeEach(() => {
   process.env.CLAUDE_CONFIG_DIR = configDir;
   process.env.FAKE_LOG = callLog;
   process.env.FAKE_LINGER = 'no';
-  delete process.env.OMC_RECOVER;
-  delete process.env.OMC_EVENT_WATCH;
-  delete process.env.OMC_TELEGRAM;
-  delete process.env.OMC_REPLY_ENABLED;
+  for (const key of ['OMC_HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_DATA_HOME', 'CLAUDECODE', 'OMC_RECOVER', 'OMC_EVENT_WATCH', 'OMC_TELEGRAM', 'OMC_PANEL_QUOTA_WAIT']) {
+    delete process.env[key];
+  }
   vi.mocked(stopDaemon).mockClear();
   writeSettings({});
   logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -121,8 +123,9 @@ describe.runIf(process.platform === 'linux')('omc service install recover', () =
     const unit = readFileSync(unitPath('recover'), 'utf8');
     expect(unit).toContain(UNIT_MARKER_LINE);
     expect(unit).toContain('Type=oneshot');
-    expect(unit).toContain('OMC_RECOVER=1');
-    expect(existsSync(join(stateDir, 'services', 'launch.mjs'))).toBe(true);
+    // The switch lives in settings.json, which the program start reads at every start; the unit never stores it.
+    expect(unit).not.toContain('OMC_RECOVER');
+    expect(existsSync(join(home, '.omc', 'services', 'launch.mjs'))).toBe(true);
     expect(calls()).toContain('systemctl --user daemon-reload');
     expect(calls()).toContain('systemctl --user enable --now omc-recover.service');
     expect(printed(logSpy)).toContain('Session recording is on (OMC_RECOVER=1 in settings.json).');
@@ -190,7 +193,7 @@ describe.runIf(process.platform === 'linux')('omc service install over a unit th
     expect(readFileSync(unitPath('wait'), 'utf8')).toBe(foreign);
     expect(stopDaemon).not.toHaveBeenCalled();
     expect(calls()).toEqual([]);
-    expect(existsSync(join(stateDir, 'services', 'launch.mjs'))).toBe(false);
+    expect(existsSync(join(home, '.omc', 'services', 'launch.mjs'))).toBe(false);
     expect(printed(errorSpy)).toContain(`${unitPath('wait')} was not written by omc service`);
   });
 
@@ -215,33 +218,114 @@ describe.runIf(process.platform === 'linux')('omc service platform switches', ()
   });
 });
 
-describe.runIf(process.platform === 'linux')('omc service run-reply-listener', () => {
-  it('starts the listener with OMC_REPLY_ENABLED that only settings.json sets', async () => {
-    writeSettings({ OMC_REPLY_ENABLED: '1' });
-    let seen: string | undefined;
-    vi.mocked(runReplyListenerForeground).mockImplementationOnce(async () => {
-      seen = process.env.OMC_REPLY_ENABLED;
-      return 0;
-    });
+describe.runIf(process.platform === 'linux')('omc service install in a Claude Code session', () => {
+  it('refuses a shell switch that settings.json does not set, and changes nothing', async () => {
+    process.env.CLAUDECODE = '1';
+    process.env.OMC_TELEGRAM = '1';
 
-    const code = await serviceCommand(['run-reply-listener']);
+    const code = await serviceCommand(['install', 'wait']);
 
-    expect(code).toBe(0);
-    expect(seen).toBe('1');
+    expect(code).toBe(2);
+    expect(existsSync(unitPath('wait'))).toBe(false);
+    expect(calls()).toEqual([]);
+    expect(stopDaemon).not.toHaveBeenCalled();
+    expect(printed(errorSpy)).toContain('OMC_TELEGRAM');
   });
 
-  it('keeps the value the shell sets over the one in settings.json', async () => {
-    writeSettings({ OMC_REPLY_ENABLED: '1' });
-    process.env.OMC_REPLY_ENABLED = '0';
-    let seen: string | undefined;
-    vi.mocked(runReplyListenerForeground).mockImplementationOnce(async () => {
-      seen = process.env.OMC_REPLY_ENABLED;
-      return 0;
+  it('installs when settings.json sets that switch', async () => {
+    process.env.CLAUDECODE = '1';
+    process.env.OMC_TELEGRAM = '1';
+    writeSettings({ OMC_TELEGRAM: '1' });
+
+    const code = await serviceCommand(['install', 'wait']);
+
+    expect(code).toBe(0);
+    expect(existsSync(unitPath('wait'))).toBe(true);
+  });
+});
+
+describe.runIf(process.platform === 'linux')('omc service install and settings.json', () => {
+  it('sets OMC_RECOVER to 1 in settings.json when it holds 0, and installs recover', async () => {
+    writeSettings({ OMC_RECOVER: '0' });
+
+    const code = await serviceCommand(['install', 'recover']);
+
+    expect(code).toBe(0);
+    expect(JSON.parse(readFileSync(join(configDir, 'settings.json'), 'utf8')).env.OMC_RECOVER).toBe('1');
+    expect(existsSync(unitPath('recover'))).toBe(true);
+  });
+
+  it('refuses event-watch when settings.json turns OMC_EVENT_WATCH off, and stops nothing', async () => {
+    writeSettings({ OMC_EVENT_WATCH: '0' });
+
+    const code = await serviceCommand(['install', 'event-watch']);
+
+    expect(code).toBe(2);
+    expect(existsSync(unitPath('event-watch'))).toBe(false);
+    expect(calls()).toEqual([]);
+    expect(printed(errorSpy)).toContain('omc features enable event-watch');
+  });
+
+  it('writes no unit when settings.json cannot be read', async () => {
+    writeFileSync(join(configDir, 'settings.json'), '{');
+
+    const code = await serviceCommand(['install', 'wait']);
+
+    expect(code).toBe(2);
+    expect(existsSync(unitPath('wait'))).toBe(false);
+    expect(calls()).toEqual([]);
+    expect(printed(errorSpy)).toContain('settings.json is not valid JSON');
+  });
+});
+
+describe.runIf(process.platform === 'linux')('omc service install over an installed service', () => {
+  it('stops the installed unit before it enables the new one, and clears its failures', async () => {
+    await serviceCommand(['install', 'wait']);
+    const record = join(home, '.omc', 'services', 'wait.json');
+    writeFileSync(record, `${JSON.stringify({ failures: ['2026-01-01T00:00:00.000Z'] })}\n`);
+    rmSync(callLog, { force: true });
+
+    const code = await serviceCommand(['install', 'wait']);
+
+    expect(code).toBe(0);
+    const log = calls();
+    const stop = log.indexOf('systemctl --user stop omc-wait.service');
+    const enable = log.indexOf('systemctl --user enable --now omc-wait.service');
+    expect(stop).toBeGreaterThanOrEqual(0);
+    expect(stop).toBeLessThan(enable);
+    expect(existsSync(record)).toBe(false);
+  });
+});
+
+describe.runIf(process.platform === 'linux')('omc service start with the unit environment', () => {
+  it('keeps a switch that settings.json sets out of the unit, and the next start reads the new value from settings.json', async () => {
+    process.env.OMC_PANEL_QUOTA_WAIT = '1';
+    writeSettings({ OMC_PANEL_QUOTA_WAIT: '1' });
+    // The plugin cache is the code root the start runs: its bridge only writes the value it was started with.
+    const pluginDir = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '9.0.0');
+    mkdirSync(join(pluginDir, 'bridge'), { recursive: true });
+    writeFileSync(join(pluginDir, 'package.json'), '{"name":"oh-my-claudecode","version":"9.0.0"}\n');
+    const seen = join(root, 'child-value.txt');
+    writeFileSync(
+      join(pluginDir, 'bridge', 'cli.cjs'),
+      `require('node:fs').writeFileSync(${JSON.stringify(seen)}, process.env.OMC_PANEL_QUOTA_WAIT ?? 'unset');\n`,
+    );
+
+    expect(await serviceCommand(['install', 'wait'])).toBe(0);
+    const unit = readFileSync(unitPath('wait'), 'utf8');
+    expect(unit).not.toContain('OMC_PANEL_QUOTA_WAIT');
+
+    // Install recorded the npm package it ran from; this test runs the plugin cache copy instead.
+    rmSync(join(home, '.omc', 'services', 'wait.install.json'), { force: true });
+    writeSettings({ OMC_PANEL_QUOTA_WAIT: '0' });
+    const unitEnv = Object.fromEntries([...unit.matchAll(/^Environment="([^=]+)=(.*)"$/gm)].map((match) => [match[1], match[2]]));
+    const started = spawnSync(process.execPath, [join(home, '.omc', 'services', 'launch.mjs'), 'wait'], {
+      env: { ...unitEnv, HOME: home },
+      encoding: 'utf8',
     });
 
-    await serviceCommand(['run-reply-listener']);
-
-    expect(seen).toBe('0');
+    expect(started.status).toBe(0);
+    expect(readFileSync(seen, 'utf8')).toBe('0');
   });
 });
 

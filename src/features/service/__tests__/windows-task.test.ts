@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -159,42 +159,11 @@ describe('renderTaskXml', () => {
 });
 
 describe('renderTaskEnv', () => {
-  const markers = { OMC_SERVICE: '1', OMC_SERVICE_NAME: 'recover', OMC_SERVICE_LAUNCHER: 'launch.mjs' };
-
-  it('keeps the variables of the unit only, with the markers and the service switch', () => {
-    const env = renderTaskEnv('recover', 'launch.mjs', {
-      PATH: '/bin',
-      OMC_STATE_DIR: '/state',
-      OMC_NOTIFY: '1',
-      OMC_TELEGRAM: '1',
-      OMC_DISCORD: '0',
-      SECRET_TOKEN: 'x',
-    });
-    expect(JSON.parse(env)).toEqual({
-      ...markers,
-      PATH: '/bin',
-      OMC_STATE_DIR: '/state',
-      OMC_TELEGRAM: '1',
-      OMC_RECOVER: '1',
-    });
-  });
-
-  it('gives reply-listener the notification variables and no switch', () => {
-    const env = renderTaskEnv('reply-listener', 'launch.mjs', { OMC_NOTIFY: '1', OMC_RECOVER: '1' });
-    expect(JSON.parse(env)).toEqual({
-      OMC_SERVICE: '1',
-      OMC_SERVICE_NAME: 'reply-listener',
-      OMC_SERVICE_LAUNCHER: 'launch.mjs',
-      OMC_NOTIFY: '1',
-    });
-  });
-
-  it('skips empty values', () => {
-    expect(JSON.parse(renderTaskEnv('wait', 'launch.mjs', { OMC_STATE_DIR: '' }))).toEqual({
-      OMC_SERVICE: '1',
-      OMC_SERVICE_NAME: 'wait',
-      OMC_SERVICE_LAUNCHER: 'launch.mjs',
-    });
+  it('writes the variables it is given as JSON, in order, and adds none', () => {
+    expect(renderTaskEnv({ OMC_SERVICE: '1', PATH: '/bin', OMC_STATE_DIR: '/state' })).toBe(
+      '{\n  "OMC_SERVICE": "1",\n  "PATH": "/bin",\n  "OMC_STATE_DIR": "/state"\n}\n',
+    );
+    expect(renderTaskEnv({})).toBe('{}\n');
   });
 });
 
@@ -216,7 +185,7 @@ describe('installTask', () => {
         node: 'node.exe',
         launcher: 'launch.mjs',
         args: [],
-        env: { PATH: 'C:\\bin', OMC_STATE_DIR: dir, SECRET_TOKEN: 'x' },
+        env: { PATH: 'C:\\bin', OMC_STATE_DIR: dir },
       },
       fake.schtasks,
     );
@@ -232,14 +201,26 @@ describe('installTask', () => {
     expect(xml).toContain(join(dir, 'recover.env.json'));
     expect(xml).toContain('<Description>Installed by omc service</Description>');
     expect(existsSync(join(dir, 'recover.task.xml'))).toBe(false);
-    expect(JSON.parse(readFileSync(join(dir, 'recover.env.json'), 'utf8'))).toEqual({
-      OMC_SERVICE: '1',
-      OMC_SERVICE_NAME: 'recover',
-      OMC_SERVICE_LAUNCHER: 'launch.mjs',
-      PATH: 'C:\\bin',
-      OMC_STATE_DIR: dir,
-      OMC_RECOVER: '1',
-    });
+    expect(JSON.parse(readFileSync(join(dir, 'recover.env.json'), 'utf8'))).toEqual({ PATH: 'C:\\bin', OMC_STATE_DIR: dir });
+  });
+
+  it('takes the account domain from the USERDOMAIN of this process', () => {
+    const saved = process.env.USERDOMAIN;
+    process.env.USERDOMAIN = 'DESK';
+    try {
+      const fake = fakeTasks(null);
+      installTask({ name: 'wait', dir, node: 'node.exe', launcher: 'launch.mjs', args: [], env: {} }, fake.schtasks);
+      const xml = fake.created[0].subarray(2).toString('utf16le');
+      expect(xml).toContain(`<UserId>DESK\\${userInfo().username}</UserId>`);
+    } finally {
+      if (saved === undefined) delete process.env.USERDOMAIN;
+      else process.env.USERDOMAIN = saved;
+    }
+  });
+
+  it.runIf(process.platform !== 'win32')('writes the environment file readable by its owner only', () => {
+    installTask({ name: 'wait', dir, node: 'node.exe', launcher: 'launch.mjs', args: [], env: {} }, fakeTasks(null).schtasks);
+    expect(statSync(join(dir, 'wait.env.json')).mode & 0o777).toBe(0o600);
   });
 
   it('replaces a task that omc service wrote: ends it, then overwrites it', () => {

@@ -5,7 +5,7 @@ status page and websocket subscriptions, and sends one notification per change
 through the notification platforms in `.omc-config.json`.
 
 It is off unless `OMC_EVENT_WATCH=1` is set. Without it the command exits with
-code 1 and starts no process.
+code 1 and starts no process. For `omc` commands run in a terminal, a value in your shell wins over settings.json; for a service, settings.json wins.
 
 ## Usage
 
@@ -467,7 +467,9 @@ the watcher keeps running.
 omc service install event-watch -- --git /home/you/src/app --gh owner/app --gh-status
 ```
 
-`omc service install event-watch` writes the user service (the systemd unit `omc-event-watch.service` on Linux, the launchd agent `com.oh-my-claudecode.event-watch` on macOS), starts it, and sets `OMC_EVENT_WATCH=1` in it. Words after `--` are the watcher options. Write each path in full: the unit runs without a shell, so `~` is not expanded. Repeat `--git` for each repository to watch.
+`omc service install event-watch` writes the user service (the systemd unit `omc-event-watch.service` on Linux, the launchd agent `com.oh-my-claudecode.event-watch` on macOS), starts it, and sets `OMC_EVENT_WATCH=1` in it; a value in settings.json wins over that. Words after `--` are the watcher options. Write each path in full: the unit runs without a shell, so `~` is not expanded. Repeat `--git` for each repository to watch.
+
+`omc features disable event-watch` pauses the service. It turns the switch off in settings.json. Within about 30 seconds the running watcher exits, or, while a rule session runs, when that session ends. The service then checks settings.json every 30 seconds and starts no watcher while the switch is off. `omc features enable event-watch` starts it again, without an install. `omc service install event-watch` refuses with exit code 2 while the switch is off in settings.json, and tells you to run `omc features enable event-watch`.
 
 `omc service status` shows whether the service runs. `omc service uninstall event-watch` stops it and removes the unit. Restart rules and logs: see [Services](REFERENCE.md#services-omc-service).
 
@@ -509,7 +511,7 @@ successor exits with an error.
 
 Under a service (`OMC_SERVICE=1` with the service launcher) the daemon saves the
 GitHub state and the GitHub Actions status and exits with code 75, so the service
-manager starts the newer code. A detached daemon does not inherit the `OMC_SERVICE`,
+manager starts it again with the newer code or the changed settings. A detached daemon does not inherit the `OMC_SERVICE`,
 `OMC_SERVICE_NAME` and `OMC_SERVICE_LAUNCHER` variables, so a daemon started from a
 service process runs as a daemon.
 

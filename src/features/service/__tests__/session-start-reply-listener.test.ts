@@ -49,8 +49,9 @@ function makeFixture(options: { statusModule: boolean }): Fixture {
   return { home, work, plugin, stateDir: join(home, 'state'), startLog: join(home, 'reply-starts.log') };
 }
 
+/** The service record lives in <home>/.omc/services whatever OMC_STATE_DIR says; the hook runs with a different OMC_STATE_DIR. */
 function writeServiceState(fixture: Fixture, record: Record<string, unknown> | string): void {
-  const dir = join(fixture.stateDir, 'services');
+  const dir = join(fixture.home, '.omc', 'services');
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'reply-listener.json'), typeof record === 'string' ? record : JSON.stringify(record));
 }

@@ -65,7 +65,7 @@ function plain(text: string): string {
  * The deps of a command. The shell values are the process values, but the switches that `omc` loaded from settings.json are
  * removed: they are not shell values, and a change of the file must not be reported as a shell value that wins.
  */
-function commandDeps(): PanelDeps {
+export function commandDeps(): PanelDeps {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const [name, value] of loadedFromSettings) {
     if (env[name] === value) delete env[name];

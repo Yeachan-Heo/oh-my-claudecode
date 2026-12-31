@@ -1,20 +1,22 @@
 /**
- * Program start of an OMC service. `omc service install` copies this file to <globalRoot>/services/launch.mjs and the service
+ * Program start of an OMC service. `omc service install` copies this file to <home>/.omc/services/launch.mjs and the service
  * manager runs `node launch.mjs <name>`. It uses Node built-ins only, so it still starts when the OMC install is broken.
  *
  * Each start picks the newest usable code (chooseRoot), runs its bridge/cli.cjs in the foreground with the service variables
- * set, forwards SIGTERM to it, and keeps its state in <globalRoot>/services/<name>.json. The exit status of the child decides
- * what follows: 75 starts the newer code at once, and the same version again counts as a failure and waits 10 s; 76 waits
- * 30 s; 0 ends the service; any other exit, or no usable code, is a failure. The sixth failure within 15 minutes gives up:
+ * set, forwards SIGTERM to it, and keeps its state in <home>/.omc/services/<name>.json. The exit status of the child decides
+ * what follows: 75 starts the newer code at once, and the same version again counts as a failure and waits 10 s, unless the
+ * OMC_* values in settings.json changed since the last start, when it starts at once; 76 waits 30 s; 0 ends the service;
+ * any other exit, or no usable code, is a failure. The sixth failure within 15 minutes gives up:
  * the service then exits with 0, so the manager does not start it again.
  *
- * The OMC_* strings of the env block of settings.json fill in the names that neither the shell nor --env-file sets, so the
- * launcher and its child read the values the omc commands read. The shell always wins.
+ * The env block of settings.json is read at every start and wins over the values the unit or --env-file carry; those win over
+ * the service manager's environment. Only the names that a service takes (takes) are read from it. A settings.json that cannot
+ * be read keeps the last good values, and the launcher says so once on stderr.
  *
  * Options after the name: --which prints {"version","root"} of the code that would run and changes nothing; --restart-self
  * keeps this process alive after a failure (it waits 10 s and runs the child again) on hosts whose manager does not restart
  * it; --env-file <path> merges the string values of that JSON file over the environment before anything else is decided, so
- * the Windows task can carry its variables. On Windows the child's output goes to <globalRoot>/services/<name>.log (moved to
+ * the Windows task can carry its variables. On Windows the child's output goes to <home>/.omc/services/<name>.log (moved to
  * <name>.log.1 at 1 MiB), because the task runs in a window-less console. Any other argument is passed to the child, and only
  * event-watch takes one.
  */
@@ -32,7 +34,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const SERVICE_RESTART_EXIT = 75;
@@ -43,6 +45,14 @@ const FAILURE_WINDOW_MS = 15 * 60_000;
 const FAILURE_LIMIT = 6;
 const PROBE_TIMEOUT_MS = 3000;
 const NOTIFY_TIMEOUT_MS = 60_000;
+const SWITCH_POLL_MS = 30_000;
+
+/** The variable that switches a service on: without it the launcher does not run the child (recover exits 0, event-watch waits). */
+const SWITCH = { recover: 'OMC_RECOVER', 'event-watch': 'OMC_EVENT_WATCH' };
+
+const PROXY_NAMES = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'];
+const CA_NAMES = ['NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR'];
+const PATH_NAMES = ['HERDR_BIN_PATH', 'TMUX_TMPDIR'];
 
 /** The arguments of bridge/cli.cjs that each service runs, in front of the arguments given after the name. */
 const SERVICES = {
@@ -74,13 +84,9 @@ function userHome(env) {
   return env.HOME || homedir();
 }
 
-/** The machine-wide OMC state root that the hooks and `omc service status` use (OMC_STATE_DIR, else ~/.omc). */
-function globalRootOf(env) {
-  return env.OMC_STATE_DIR ? resolve(env.OMC_STATE_DIR) : join(userHome(env), '.omc');
-}
-
+/** Service files always live in <home>/.omc/services, whatever OMC_STATE_DIR says: the unit, status and hooks find them there. */
 function servicesDirOf(env) {
-  return join(globalRootOf(env), 'services');
+  return join(userHome(env), '.omc', 'services');
 }
 
 /** The file where the daemons announce the code to run; it lives in the OMC state root of the config (src/lib/daemon-code.ts). */
@@ -137,11 +143,50 @@ function readEnvFile(path) {
   return Object.fromEntries(Object.entries(parsed).filter(([, value]) => typeof value === 'string'));
 }
 
-/** The OMC_* strings of the env block of the settings.json in the config directory, which the omc commands read too. */
-function settingsOmcOf(env) {
-  const parsed = readJson(join(configDirOf(env), 'settings.json'));
-  const block = isRecord(parsed) && isRecord(parsed.env) ? parsed.env : {};
-  return Object.fromEntries(Object.entries(block).filter(([key, value]) => key.startsWith('OMC_') && typeof value === 'string'));
+/** Whether the service `name` takes the variable `key` from settings.json; the rest of the settings is not its environment. */
+function takes(name, key) {
+  if (key.startsWith('OMC_') || /^XDG_(CONFIG|STATE|DATA)_HOME$/.test(key)) return true;
+  if (name === 'recover') return false;
+  if (PATH_NAMES.includes(key) || PROXY_NAMES.includes(key) || CA_NAMES.includes(key)) return true;
+  if (name === 'event-watch') return key.startsWith('GH_') || key === 'GITHUB_TOKEN';
+  if (name === 'reply-listener') {
+    return (
+      key.startsWith('ANTHROPIC_') ||
+      key.startsWith('AWS_') ||
+      key === 'CLAUDE_CODE_OAUTH_TOKEN' ||
+      key.startsWith('CLAUDE_CODE_USE_') ||
+      key === 'CLOUD_ML_REGION' ||
+      key === 'GOOGLE_APPLICATION_CREDENTIALS'
+    );
+  }
+  return false;
+}
+
+/**
+ * The string values that service `name` takes from the env block of settings.json in the config directory of `env`, sorted by
+ * name. No file gives {}; a file that is not a regular file, is not a JSON object or cannot be read gives null.
+ */
+function settingsEnvOf(env, name) {
+  const path = join(configDirOf(env), 'settings.json');
+  if (!existsSync(path)) return {};
+  try {
+    if (!statSync(path).isFile()) return null;
+    const parsed = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
+    if (!isRecord(parsed)) return null;
+    const block = isRecord(parsed.env) ? parsed.env : {};
+    return Object.fromEntries(
+      Object.entries(block)
+        .filter(([key, value]) => typeof value === 'string' && takes(name, key))
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+    );
+  } catch {
+    return null;
+  }
+}
+
+/** The OMC_* part of settings as text, so that two readings can be compared. */
+function omcTextOf(settings) {
+  return JSON.stringify(Object.entries(settings).filter(([key]) => key.startsWith('OMC_')));
 }
 
 function childEnvOf(env, name, launcher) {
@@ -354,16 +399,14 @@ export async function runLaunch(argv, deps) {
     err('--env-file takes a path\n');
     return 2;
   }
-  // The shell with the environment file merged over it. The settings.json values only fill the OMC_* names it does not set.
-  const shellEnv = envFileAt === -1 ? processEnv : { ...processEnv, ...readEnvFile(given[envFileAt + 1]) };
-  // Merged before anything else, so the state directory, the code and the child all see the same variables.
-  const env = { ...settingsOmcOf(shellEnv), ...shellEnv };
+  // The unit's environment with the environment file merged over it. settings.json is read over it at every start.
+  const recorded = envFileAt === -1 ? processEnv : { ...processEnv, ...readEnvFile(given[envFileAt + 1]) };
   const rest = envFileAt === -1 ? given : given.filter((_, index) => index !== envFileAt && index !== envFileAt + 1);
   const which = rest.includes('--which');
   const restartSelf = rest.includes('--restart-self');
   const childArgs = rest.filter((arg) => arg !== '--which' && arg !== '--restart-self');
   if (which) {
-    const found = chooseRoot(name, env);
+    const found = chooseRoot(name, { ...recorded, ...(settingsEnvOf(recorded, name) ?? {}) });
     if (found === null) return 1;
     out(`${JSON.stringify({ version: found.version, root: found.root })}\n`);
     return 0;
@@ -375,7 +418,7 @@ export async function runLaunch(argv, deps) {
 
   const launcher = fileURLToPath(import.meta.url);
   const logToFile = (deps.platform ?? process.platform) === 'win32';
-  const statePath = join(servicesDirOf(env), `${name}.json`);
+  const statePath = join(servicesDirOf(recorded), `${name}.json`);
   const state = readState(statePath);
   Object.assign(state, {
     pid: process.pid,
@@ -391,7 +434,7 @@ export async function runLaunch(argv, deps) {
     writeJsonAtomic(statePath, state);
     return gaveUp;
   };
-  const giveUp = () => {
+  const giveUp = (env) => {
     state.gave_up_at = nowIso();
     writeJsonAtomic(statePath, state);
     const notifier = chooseRoot(name, env);
@@ -426,17 +469,45 @@ export async function runLaunch(argv, deps) {
   process.on('SIGTERM', onTerm);
   try {
     let last = null;
+    let settings = {};
+    let unreadable = false;
     for (;;) {
       if (stopping) return 0;
+      // settings.json is read at every start and its values win. Only its OMC_* part decides whether the child restarts.
+      const before = omcTextOf(settings);
+      const read = settingsEnvOf(recorded, name);
+      if (read === null) {
+        if (!unreadable) err('settings.json could not be read; the last values stay\n');
+        unreadable = true;
+      } else {
+        settings = read;
+        unreadable = false;
+      }
+      const changed = omcTextOf(settings) !== before;
+      const env = { ...recorded, ...settings };
+
+      const sw = SWITCH[name];
+      if (sw !== undefined && env[sw] !== '1') {
+        // recover runs once per start, so a switch that is off ends it with 0. event-watch is checked again every 30 s.
+        if (name === 'recover') {
+          Object.assign(state, { last_exit: 0, last_exit_at: nowIso() });
+          writeJsonAtomic(statePath, state);
+          return 0;
+        }
+        if (!(await pause(SWITCH_POLL_MS))) return 0;
+        continue;
+      }
+
       const found = chooseRoot(name, env);
       if (found === null) {
-        if (fail('no usable code')) return giveUp();
+        if (fail('no usable code')) return giveUp(env);
         if (!restartSelf) return 1;
         if (!(await pause(RESTART_DELAY_MS))) return 0;
         continue;
       }
-      if (last !== null && last.code === SERVICE_RESTART_EXIT && found.version === last.version) {
-        if (fail(`version ${found.version} is still the newest code after a request for newer code`)) return giveUp();
+      // The same version after 75 is a failure, unless settings.json changed: then the child asked for the new values.
+      if (last !== null && last.code === SERVICE_RESTART_EXIT && found.version === last.version && !changed) {
+        if (fail(`version ${found.version} is still the newest code after a request for newer code`)) return giveUp(env);
         if (!(await pause(RESTART_DELAY_MS))) return 0;
       }
 
@@ -448,7 +519,7 @@ export async function runLaunch(argv, deps) {
         windowsHide: true,
       });
       if (logToFile) {
-        const log = childLogOf(join(servicesDirOf(env), `${name}.log`));
+        const log = childLogOf(join(servicesDirOf(recorded), `${name}.log`));
         child.stdout.on('data', log);
         child.stderr.on('data', log);
       }
@@ -472,7 +543,7 @@ export async function runLaunch(argv, deps) {
         continue;
       }
       const reason = exit.code === null ? `stopped by ${exit.signal ?? 'a start error'}` : `exited with code ${exit.code}`;
-      if (fail(reason)) return giveUp();
+      if (fail(reason)) return giveUp(env);
       if (!restartSelf) return exit.code ?? 1;
       if (!(await pause(RESTART_DELAY_MS))) return 0;
     }

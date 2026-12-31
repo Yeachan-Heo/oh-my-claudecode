@@ -524,7 +524,7 @@ program
  */
 program
   .command('service [args...]')
-  .description('Run wait, recover, event-watch or the reply listener as user services (systemd on Linux, launchd on macOS)')
+  .description('Run wait, recover, event-watch or the reply listener as user services (systemd on Linux, launchd on macOS, Task Scheduler on Windows)')
   .helpOption(false)
   .allowUnknownOption()
   .passThroughOptions()

@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { setTimeout as realSleep } from "node:timers/promises";
 import type { DiscordVoiceSession } from "../../meetings/discord-voice.js";
 import { RUNNING_VERSION } from "../../lib/daemon-code.js";
+import { getPackageDir } from "../../utils/package-dir.js";
 import { sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
 import { busyChatCount, queueChatTurn } from "../chat-state.js";
 import { parseReplyRoutes, type InboundMessage } from "../inbound-router.js";
@@ -422,10 +423,25 @@ describe("the poll loop's handoff to newer code", () => {
     expect(readState()).toMatchObject({ isRunning: false, pid: null });
   });
 
-  it("checks no newer code without OMC_DAEMON_HANDOFF=1", async () => {
+  it("exits with code 75 under the service without OMC_DAEMON_HANDOFF=1 when the settings change", async () => {
     delete process.env.OMC_DAEMON_HANDOFF;
     process.env.OMC_SERVICE = "1";
+    // A settings change makes the service start the same version from the installed package.
+    mocks.serviceUpdate.mockResolvedValue({ version: RUNNING_VERSION, root: getPackageDir() });
 
+    const run = pollLoop();
+    await runUntil(() => vi.mocked(process.exit).mock.calls.length > 0);
+    await run;
+
+    expect(process.exit).toHaveBeenCalledWith(75);
+    expect(mocks.serviceUpdate).toHaveBeenCalled();
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(readLog()).toContain(`OMC ${RUNNING_VERSION} is installed; exiting with code 75 so the service starts it`);
+    expect(readState()).toMatchObject({ isRunning: false, pid: null });
+  });
+
+  it("checks no newer code without OMC_DAEMON_HANDOFF=1", async () => {
+    delete process.env.OMC_DAEMON_HANDOFF;
     void pollLoop();
     await runUntil(() => readState()?.lastPollAt != null);
     await rounds(3);

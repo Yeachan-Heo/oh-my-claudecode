@@ -90,6 +90,16 @@ const TMUX_ENV_PROBE = [
   '',
 ].join('\n');
 
+// Fake tmux that records the environment it is started with, for the new-session call only: a "--" line, then the variables.
+const TMUX_ENV_DUMP = [
+  '#!/bin/sh',
+  'for a in "$@"; do',
+  '  if [ "$a" = new-session ]; then { echo "--"; env; } >> "$OMC_FAKE_LOG.env"; fi',
+  'done',
+  'exit 0',
+  '',
+].join('\n');
+
 function fixture(): Fixture {
   const base = mkdtempSync(join(tmpdir(), 'omc-recover-cli-'));
   roots.push(base);
@@ -204,6 +214,34 @@ afterEach(() => {
 function useFake(f: Fixture): void {
   process.env.PATH = `${f.bin}:${savedEnv.PATH ?? ''}`;
   process.env.OMC_FAKE_LOG = f.log;
+}
+
+/** Sets each variable, deleting one given as undefined. The returned function puts the values back as they were. */
+function setEnv(vars: Record<string, string | undefined>): () => void {
+  const before = Object.fromEntries(Object.keys(vars).map((name) => [name, process.env[name]]));
+  const put = (values: Record<string, string | undefined>): void => {
+    for (const [name, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+  put(vars);
+  return () => put(before);
+}
+
+/** The environment of each new-session call that the fake tmux recorded, one object per call. */
+function tmuxEnvBlocks(f: Fixture): Array<Record<string, string>> {
+  return readFileSync(`${f.log}.env`, 'utf-8')
+    .split('--\n')
+    .filter((block) => block !== '')
+    .map((block) => {
+      const env: Record<string, string> = {};
+      for (const line of block.split('\n')) {
+        const at = line.indexOf('=');
+        if (at > 0) env[line.slice(0, at)] = line.slice(at + 1);
+      }
+      return env;
+    });
 }
 
 const BOOT = 5000;
@@ -437,6 +475,74 @@ describe('omc recover', () => {
       else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
       if (savedHeadroom === undefined) delete process.env.OMC_HEADROOM;
       else process.env.OMC_HEADROOM = savedHeadroom;
+    }
+  });
+
+  it('under a service, the tmux server gets no token, switch or service marker of settings.json, and keeps the shell variables', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const configDir = join(f.project, 'claude-config');
+    const stateDir = join(f.project, 'service-state');
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(
+      join(configDir, 'settings.json'),
+      JSON.stringify({ env: { OMC_HEADROOM: '1', OMC_STATE_DIR: stateDir, OMC_INVENTED_SERVICE_TOKEN: 'token-from-settings' } }),
+    );
+    writeFileSync(join(f.bin, 'tmux'), TMUX_ENV_DUMP);
+    useFake(f);
+    // The service launcher has put the settings.json values into the environment of this process.
+    const restore = setEnv({
+      CLAUDE_CONFIG_DIR: configDir,
+      OMC_SERVICE: '1',
+      OMC_SERVICE_NAME: 'recover',
+      OMC_HEADROOM: '1',
+      OMC_STATE_DIR: stateDir,
+      OMC_INVENTED_SERVICE_TOKEN: 'token-from-settings',
+      OMC_INVENTED_SHELL_VAR: 'from-shell',
+    });
+    try {
+      // The switches are read when settings-env.ts loads, so both modules are loaded again after the environment is set.
+      vi.resetModules();
+      const recover = await import('../commands/recover.js');
+      const settings = await import('../settings-env.js');
+      expect(settings.loadedFromSettings.get('OMC_INVENTED_SERVICE_TOKEN')).toBe('token-from-settings');
+      expect(await recover.recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, captured().out)).toBe(0);
+      const [seen] = tmuxEnvBlocks(f);
+      expect(seen.OMC_HEADROOM).toBeUndefined();
+      expect(seen.OMC_STATE_DIR).toBeUndefined();
+      expect(seen.OMC_INVENTED_SERVICE_TOKEN).toBeUndefined();
+      expect(seen.OMC_SERVICE).toBeUndefined();
+      expect(seen.OMC_SERVICE_NAME).toBeUndefined();
+      expect(seen.OMC_INVENTED_SHELL_VAR).toBe('from-shell');
+    } finally {
+      restore();
+    }
+  });
+
+  it('under a service, after a resume this process has its settings.json values again, so the next resume keeps them from tmux', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    sessionRow(f, 'def');
+    const configDir = join(f.project, 'claude-config');
+    const stateDir = join(f.project, 'service-state');
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, 'settings.json'), JSON.stringify({ env: { OMC_STATE_DIR: stateDir } }));
+    writeFileSync(join(f.bin, 'tmux'), TMUX_ENV_DUMP);
+    useFake(f);
+    const restore = setEnv({ CLAUDE_CONFIG_DIR: configDir, OMC_SERVICE: '1', OMC_STATE_DIR: stateDir });
+    try {
+      vi.resetModules();
+      const recover = await import('../commands/recover.js');
+      const options = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE };
+      expect(await recover.recoverResumeCommand(['abc'], options, captured().out)).toBe(0);
+      expect(process.env.OMC_STATE_DIR).toBe(stateDir);
+      expect(await recover.recoverResumeCommand(['def'], options, captured().out)).toBe(0);
+      expect(process.env.OMC_STATE_DIR).toBe(stateDir);
+      const blocks = tmuxEnvBlocks(f);
+      expect(blocks).toHaveLength(2);
+      for (const seen of blocks) expect(seen.OMC_STATE_DIR).toBeUndefined();
+    } finally {
+      restore();
     }
   });
 

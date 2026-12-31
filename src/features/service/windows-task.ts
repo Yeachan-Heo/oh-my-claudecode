@@ -1,10 +1,10 @@
 /**
  * The Windows service of `omc service`: a Task Scheduler task `\OMC\<name>` that runs the program start
- * (scripts/service-launch.mjs, copied to <globalRoot>/services/launch.mjs) when the current user logs on. The task runs
+ * (scripts/service-launch.mjs, copied to <home>/.omc/services/launch.mjs) when the current user logs on. The task runs
  * without elevation and has no time limit; the program start keeps running and restarts its child itself (--restart-self).
  *
  * A task has no environment of its own, so the variables that the unit files carry on Linux and macOS go to
- * <globalRoot>/services/<name>.env.json. The task passes that file with --env-file, and the program start merges it before
+ * <home>/.omc/services/<name>.env.json. The task passes that file with --env-file, and the program start merges it before
  * it picks the code or the state directory.
  */
 
@@ -12,7 +12,7 @@ import { execFileSync } from 'node:child_process';
 import { rmSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
-import { type ServiceName, serviceEnv, UNIT_MARKER } from './units.js';
+import { type ServiceName, UNIT_MARKER } from './units.js';
 
 /** Runs schtasks with the given arguments and returns its output as bytes; throws when it exits non-zero. */
 export type Schtasks = (args: readonly string[]) => Buffer;
@@ -59,9 +59,9 @@ export function taskUser(env: NodeJS.ProcessEnv): string {
   return env.USERDOMAIN ? `${env.USERDOMAIN}\\${username}` : username;
 }
 
-/** The environment file the program start reads for a service: the same variables a unit carries (serviceEnv), as JSON. */
-export function renderTaskEnv(name: ServiceName, launcher: string, env: NodeJS.ProcessEnv): string {
-  return `${JSON.stringify(serviceEnv(name, launcher, env), null, 2)}\n`;
+/** The environment file the program start reads for a service: the variables it is given, written as JSON. */
+export function renderTaskEnv(env: Readonly<Record<string, string>>): string {
+  return `${JSON.stringify(env, null, 2)}\n`;
 }
 
 export interface TaskXmlInput {
@@ -70,9 +70,9 @@ export interface TaskXmlInput {
   user: string;
   /** node.exe that runs the program start. */
   node: string;
-  /** Path of the program start, <globalRoot>/services/launch.mjs. */
+  /** Path of the program start, <home>/.omc/services/launch.mjs. */
   launcher: string;
-  /** Path of the environment file the program start merges first, <globalRoot>/services/<name>.env.json. */
+  /** Path of the environment file the program start merges first, <home>/.omc/services/<name>.env.json. */
   envFile: string;
   /** Arguments after the service name; only event-watch takes any. */
   args: readonly string[];
@@ -144,7 +144,7 @@ function utf16File(text: string): Buffer {
 }
 
 /** Ends the running instance of the task; a task that is not running is not an error. */
-function endTask(path: string, schtasks: Schtasks): void {
+export function endTask(path: string, schtasks: Schtasks = runSchtasks): void {
   try {
     schtasks(['/End', '/TN', path]);
   } catch {
@@ -175,12 +175,13 @@ export function taskInstalled(name: string, schtasks: Schtasks = runSchtasks): b
 
 export interface TaskInstall {
   name: ServiceName;
-  /** <globalRoot>/services: where the environment file and the task file are written. */
+  /** <home>/.omc/services: where the environment file and the task file are written. */
   dir: string;
   node: string;
   launcher: string;
   args: readonly string[];
-  env: NodeJS.ProcessEnv;
+  /** The variables the task carries, written as given to <home>/.omc/services/<name>.env.json. */
+  env: Readonly<Record<string, string>>;
 }
 
 /**
@@ -194,14 +195,15 @@ export function installTask(input: TaskInstall, schtasks: Schtasks = runSchtasks
     throw new Error(`${path} was not written by omc service`);
   }
   const envFile = join(input.dir, `${input.name}.env.json`);
-  writeFileSync(envFile, renderTaskEnv(input.name, input.launcher, input.env));
+  rmSync(envFile, { force: true });
+  writeFileSync(envFile, renderTaskEnv(input.env), { mode: 0o600 });
   const xmlPath = join(input.dir, `${input.name}.task.xml`);
   writeFileSync(
     xmlPath,
     utf16File(
       renderTaskXml({
         name: input.name,
-        user: taskUser(input.env),
+        user: taskUser(process.env),
         node: input.node,
         launcher: input.launcher,
         envFile,

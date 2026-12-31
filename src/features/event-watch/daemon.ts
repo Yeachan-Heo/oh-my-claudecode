@@ -372,7 +372,8 @@ function discardHandoffs(): void {
 async function takeServiceCode(observer: Observer): Promise<boolean> {
   const update = await serviceUpdate();
   if (update === null || ruleRunOpen()) return false;
-  if (!(await loadsInChild(bridgeCli(update.root)))) {
+  // Running code needs no load check: a settings change restarts the same version.
+  if (update.version !== RUNNING_VERSION && !(await loadsInChild(bridgeCli(update.root)))) {
     console.error(`[event-watch] OMC ${update.version} does not load; staying on ${RUNNING_VERSION}`);
     rejectDaemonCode(update.version);
     return false;
@@ -539,8 +540,7 @@ export async function runForeground(options: WatchOptions, deps: WatchDeps = {})
         resolve();
       };
       const codeCheckDue = (): boolean =>
-        process.env.OMC_DAEMON_HANDOFF === '1' &&
-        (detached || process.env.OMC_SERVICE === '1') &&
+        ((process.env.OMC_DAEMON_HANDOFF === '1' && detached) || process.env.OMC_SERVICE === '1') &&
         Date.now() - lastCodeCheck >= CODE_CHECK_MS;
       const step = async (): Promise<void> => {
         if (codeCheckDue()) {

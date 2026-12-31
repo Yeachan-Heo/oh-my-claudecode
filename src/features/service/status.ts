@@ -1,6 +1,6 @@
 /**
  * State of the OMC services installed by `omc service install`: the unit file that the service manager runs, and the record
- * the program start (scripts/service-launch.mjs) keeps in <globalRoot>/services/<name>.json.
+ * the program start (scripts/service-launch.mjs) keeps in <home>/.omc/services/<name>.json.
  *
  * serviceOwns() answers the session-start hook: a service that runs a daemon owns it, so the hook does not start a second one.
  * Every read failure answers as if the service did not exist, which is the behaviour before services existed.
@@ -9,7 +9,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { globalStateRoot } from '../../../scripts/lib/session-recover.mjs';
 import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
 import { UNIT_MARKER } from './units.js';
 import { taskInstalled } from './windows-task.js';
@@ -38,8 +37,19 @@ export interface ServiceStatus {
   log: string | null;
 }
 
+/** The user's home directory as the environment names it: USERPROFILE then HOME on Windows, HOME elsewhere. Mirrors getUserHomeDir() in src/utils/paths.ts. */
+function userHomeDir(env: NodeJS.ProcessEnv): string {
+  if (process.platform === 'win32') return env.USERPROFILE || env.HOME || homedir();
+  return env.HOME || homedir();
+}
+
+/** The directory of the service records and logs: <home>/.omc/services, whatever OMC_STATE_DIR says. */
+export function servicesDir(env: NodeJS.ProcessEnv = process.env): string {
+  return join(userHomeDir(env), '.omc', 'services');
+}
+
 export function serviceStatePath(name: string): string {
-  return join(globalStateRoot(), 'services', `${name}.json`);
+  return join(servicesDir(), `${name}.json`);
 }
 
 function unitPath(name: string): string | null {
@@ -115,9 +125,11 @@ export function serviceOwns(name: string): boolean {
   }
 }
 
-/** The command that shows the log of a service. Linux has a journal; elsewhere the state record lists the failures. */
+/** The command or file that shows the log of a service. Linux has a journal, Windows writes a log file next to the records, elsewhere the state record lists the failures. */
 function logOf(name: string): string {
-  return process.platform === 'linux' ? `journalctl --user -u omc-${name}` : serviceStatePath(name);
+  if (process.platform === 'linux') return `journalctl --user -u omc-${name}`;
+  if (process.platform === 'win32') return join(servicesDir(), `${name}.log`);
+  return serviceStatePath(name);
 }
 
 export function serviceStatus(name: string): ServiceStatus {

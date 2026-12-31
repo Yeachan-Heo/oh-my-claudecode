@@ -1,10 +1,16 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../../team/team-owner-epoch.js';
-import { serviceInstalled, serviceOwns, serviceStatePath, serviceStatus } from '../status.js';
+import { serviceInstalled, serviceOwns, serviceStatePath, serviceStatus, servicesDir } from '../status.js';
+import { taskInstalled } from '../windows-task.js';
+
+vi.mock('../windows-task.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../windows-task.js')>()),
+  taskInstalled: vi.fn(() => false),
+}));
 
 const ENV_KEYS = ['HOME', 'USERPROFILE', 'OMC_STATE_DIR'] as const;
 const MINUTE_MS = 60_000;
@@ -130,6 +136,32 @@ describe('serviceOwns', () => {
   it('does not own the daemon when the record is not a JSON object', () => {
     writeState('reply-listener', '[1, 2, 3]');
     expect(serviceOwns('reply-listener')).toBe(false);
+  });
+});
+
+describe('service location', () => {
+  it('keeps the service records in <home>/.omc/services, whatever OMC_STATE_DIR says', () => {
+    expect(servicesDir()).toBe(join(home, '.omc', 'services'));
+    expect(serviceStatePath('wait')).toBe(join(home, '.omc', 'services', 'wait.json'));
+  });
+
+  it('reads a record kept in <home>/.omc/services while OMC_STATE_DIR points elsewhere', () => {
+    const path = join(home, '.omc', 'services', 'reply-listener.json');
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(serviceState({ pid: process.pid, start_identity: aliveIdentity(), started_at: isoAgo(0) })));
+    expect(serviceOwns('reply-listener')).toBe(true);
+  });
+
+  it('shows the log file next to the records on Windows', () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    vi.mocked(taskInstalled).mockReturnValue(true);
+    try {
+      expect(serviceStatus('reply-listener').log).toBe(join(home, '.omc', 'services', 'reply-listener.log'));
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+      vi.mocked(taskInstalled).mockReturnValue(false);
+    }
   });
 });
 

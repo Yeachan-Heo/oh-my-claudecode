@@ -6,16 +6,19 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
-import { globalStateRoot } from '../../../scripts/lib/session-recover.mjs';
-import { applyChanges, loadPanel } from '../../features/feature-panel/panel.js';
-import { serviceInstalled, serviceStatePath, serviceStatus } from '../../features/service/status.js';
+import { applyChangesWith, loadPanelWith, withoutOldSessionValues } from '../../features/feature-panel/panel.js';
+import { recordedEnv, type RecordedEnv } from '../../features/service/environment.js';
+import { serviceInstalled, serviceStatePath, serviceStatus, servicesDir } from '../../features/service/status.js';
 import { renderUnit, type ServiceName, UNIT_MARKER } from '../../features/service/units.js';
-import { installTask, queryTaskXml, taskPath, uninstallTask } from '../../features/service/windows-task.js';
-import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { endTask, installTask, queryTaskXml, taskPath, uninstallTask } from '../../features/service/windows-task.js';
+import type { NotificationPayload } from '../../notifications/types.js';
 import { getPackageDir } from '../../utils/package-dir.js';
+import { getPluginCacheBase } from '../../utils/paths.js';
+import { userSettingsEnv } from '../../utils/user-settings-env.js';
+import { commandDeps } from './features.js';
 
 const NAMES: readonly ServiceName[] = ['wait', 'recover', 'event-watch', 'reply-listener'];
 const COMMAND_TIMEOUT_MS = 30_000;
@@ -51,16 +54,6 @@ function unitLabel(name: ServiceName, platform: UnitPlatform): string {
   return platform === 'linux' ? `omc-${name}.service` : `com.oh-my-claudecode.${name}`;
 }
 
-function servicesDir(): string {
-  return join(globalStateRoot(), 'services');
-}
-
-/** The Claude Code plugin cache: a package installed there is not recorded for the services. */
-function pluginBase(): string {
-  const configDir = process.env.CLAUDE_CONFIG_DIR?.trim() || process.env.OMC_CLAUDE_CONFIG_DIR?.trim() || join(homedir(), '.claude');
-  return join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
-}
-
 function run(file: string, args: string[]): void {
   execFileSync(file, args, { stdio: 'pipe', timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
 }
@@ -83,7 +76,7 @@ function lingerOff(): boolean {
 
 function sessionRecordingOn(): boolean {
   try {
-    return loadPanel().features.find((view) => view.id === 'recover')?.state === 'on';
+    return loadPanelWith(withoutOldSessionValues(commandDeps()).deps).features.find((view) => view.id === 'recover')?.state === 'on';
   } catch {
     return false;
   }
@@ -94,13 +87,14 @@ function sessionRecordingOn(): boolean {
  * does. Returns false, after printing why, when recording is still off, so that no unit is written.
  */
 async function enableSessionRecording(): Promise<boolean> {
-  const before = loadPanel().features.find((view) => view.id === 'recover');
+  const deps = withoutOldSessionValues(commandDeps()).deps;
+  const before = loadPanelWith(deps).features.find((view) => view.id === 'recover');
   if (before === undefined) {
     console.error('The recover feature is not in the feature panel.');
     return false;
   }
   if (before.state !== 'on') {
-    const [result] = await applyChanges([{ target: { feature: 'recover' }, to: 'on', expected: before.revision }]);
+    const [result] = await applyChangesWith(deps, [{ target: { feature: 'recover' }, to: 'on', expected: before.revision }]);
     if (result.status === 'refused' || result.status === 'failed' || result.status === 'skipped') {
       console.error(result.message);
       return false;
@@ -125,6 +119,22 @@ async function stopRunning(name: ServiceName): Promise<void> {
   } else if (name === 'reply-listener') {
     const { stopReplyListener } = await import('../../notifications/reply-listener.js');
     await stopReplyListener();
+  }
+}
+
+/** Stops the installed service of this name, so that the unit or task written next starts the only process. Nothing happens when none is installed. */
+function stopService(name: ServiceName, platform: Platform): void {
+  if (!serviceInstalled(name)) return;
+  if (platform === 'win32') {
+    endTask(taskPath(name));
+  } else if (platform === 'linux') {
+    run('systemctl', ['--user', 'stop', `omc-${name}.service`]);
+  } else {
+    try {
+      run('launchctl', ['bootout', `gui/${process.getuid?.() ?? 0}/com.oh-my-claudecode.${name}`]);
+    } catch {
+      // Not loaded: nothing is running under this label.
+    }
   }
 }
 
@@ -165,6 +175,26 @@ function foreignUnitOf(name: ServiceName, platform: Platform): string | null {
   return existsSync(path) && !serviceInstalled(name) ? path : null;
 }
 
+/** The settings.json env block that install reads: its problem stops install, so that nothing is written from a broken file. */
+function settingsForInstall(): { env: Record<string, unknown> } | null {
+  const { env, problem } = userSettingsEnv();
+  if (problem !== undefined) {
+    console.error(problem);
+    return null;
+  }
+  return { env };
+}
+
+/** What each name records, from the shell and from settings.json as it is now. */
+function plansFor(names: readonly ServiceName[], launcher: string, settings: Record<string, unknown>): { name: ServiceName; env: RecordedEnv }[] {
+  return names.map((name) => ({ name, env: recordedEnv(name, launcher, process.env, settings) }));
+}
+
+/** settings.json holds OMC_EVENT_WATCH with a value other than 1: the switch is off, and the service would not run. */
+function eventWatchOffIn(settings: Record<string, unknown>): boolean {
+  return settings.OMC_EVENT_WATCH !== undefined && settings.OMC_EVENT_WATCH !== '1';
+}
+
 async function installServices(names: ServiceName[], childArgs: string[]): Promise<number> {
   const platform = currentPlatform();
   if (platform === null) {
@@ -184,7 +214,25 @@ async function installServices(names: ServiceName[], childArgs: string[]): Promi
       return 2;
     }
   }
+  const launcher = join(servicesDir(), 'launch.mjs');
+  const before = settingsForInstall();
+  if (before === null) return 2;
+  const fromShell = [...new Set(plansFor(names, launcher, before.env).flatMap(({ env }) => env.fromShell))];
+  if (process.env.CLAUDECODE === '1' && fromShell.length > 0) {
+    console.error(
+      `This is a Claude Code session, so the source of these values is not known: ${fromShell.join(', ')}. Nothing was changed. Put them in env of settings.json, or run the command in a terminal.`,
+    );
+    return 2;
+  }
+  if (names.includes('event-watch') && eventWatchOffIn(before.env)) {
+    console.error('event-watch is turned off in settings.json. Nothing was changed. Run: omc features enable event-watch');
+    return 2;
+  }
   if (names.includes('recover') && !(await enableSessionRecording())) return 2;
+  // Session recording may have just been written to settings.json, so the values are read again.
+  const after = settingsForInstall();
+  if (after === null) return 2;
+  const plans = plansFor(names, launcher, after.env);
 
   const source = join(getPackageDir(), 'scripts', 'service-launch.mjs');
   if (!existsSync(source)) {
@@ -193,16 +241,21 @@ async function installServices(names: ServiceName[], childArgs: string[]): Promi
   }
   const dir = servicesDir();
   mkdirSync(dir, { recursive: true });
-  const launcher = join(dir, 'launch.mjs');
   copyFileSync(source, launcher);
 
   const packageDir = getPackageDir();
-  for (const name of names) {
+  for (const { name, env } of plans) {
+    try {
+      stopService(name, platform);
+    } catch (error) {
+      console.error(`cannot stop the running ${name} service: ${(error as Error).message}`);
+      return 1;
+    }
     await stopRunning(name);
     // A new install starts with no failures on record.
     rmSync(serviceStatePath(name), { force: true });
     const recordPath = join(dir, `${name}.install.json`);
-    if (packageDir.startsWith(pluginBase())) {
+    if (packageDir.startsWith(getPluginCacheBase())) {
       rmSync(recordPath, { force: true });
     } else {
       writeFileSync(recordPath, `${JSON.stringify({ npmRoot: packageDir }, null, 2)}\n`);
@@ -216,7 +269,7 @@ async function installServices(names: ServiceName[], childArgs: string[]): Promi
           node: process.execPath,
           launcher,
           args: name === 'event-watch' ? childArgs : [],
-          env: process.env,
+          env: env.values,
         });
       } catch (error) {
         console.error(`cannot start ${taskPath(name)}: ${(error as Error).message}`);
@@ -231,11 +284,12 @@ async function installServices(names: ServiceName[], childArgs: string[]): Promi
       platform,
       node: process.execPath,
       launcher,
-      env: process.env,
+      env: env.values,
       args: name === 'event-watch' ? childArgs : [],
     });
     mkdirSync(dirname(unit.path), { recursive: true });
-    writeFileSync(unit.path, unit.content);
+    rmSync(unit.path, { force: true });
+    writeFileSync(unit.path, unit.content, { mode: 0o600 });
     try {
       activate(name, platform, unit.path);
     } catch (error) {
@@ -243,6 +297,15 @@ async function installServices(names: ServiceName[], childArgs: string[]): Promi
       return 1;
     }
     console.log(`Installed ${unitLabel(name, platform)}: ${unit.path}`);
+  }
+
+  // Names only: install never prints a value. A value that settings.json sets wins, so the shell value is only reported.
+  const overridden = new Set(plans.flatMap(({ env }) => env.overridden));
+  const notSaved = new Set(plans.flatMap(({ env }) => env.notSaved));
+  if (overridden.size > 0) console.log(`settings.json wins over this shell for: ${[...overridden].join(', ')}.`);
+  if (notSaved.size > 0) {
+    console.log(`Not copied from this shell: ${[...notSaved].join(', ')}. Put them in env of settings.json; the service reads it at every start.`);
+    console.log('Secrets are not copied into the service. Keep notification settings in .omc-config.json.');
   }
   if (lingerOff()) {
     console.log(`Services start at login. To start them at boot, run: loginctl enable-linger ${userInfo().username}`);
@@ -300,10 +363,14 @@ function uninstallServices(names: ServiceName[]): number {
 
 function statusServices(json: boolean): number {
   const recording = sessionRecordingOn();
+  const eventWatchOff = eventWatchOffIn(userSettingsEnv().env);
   const rows = NAMES.map((name) => {
     const status = serviceStatus(name);
     if (name === 'recover' && status.state !== 'not installed' && !recording) {
       return { name, ...status, reason: 'session recording is off; run omc features enable recover' };
+    }
+    if (name === 'event-watch' && status.state !== 'not installed' && eventWatchOff) {
+      return { name, ...status, reason: 'turned off in settings.json; run omc features enable event-watch' };
     }
     return { name, ...status };
   });
@@ -321,44 +388,8 @@ function statusServices(json: boolean): number {
   return 0;
 }
 
-/** The env block of settings.json in the config directory; {} when the file is missing or cannot be read. */
-function settingsEnvBlock(): Record<string, unknown> {
-  const path = join(getClaudeConfigDir(), 'settings.json');
-  try {
-    if (!statSync(path).isFile()) return {};
-    const data: unknown = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
-    const env = typeof data === 'object' && data !== null ? (data as { env?: unknown }).env : undefined;
-    return typeof env === 'object' && env !== null && !Array.isArray(env) ? (env as Record<string, unknown>) : {};
-  } catch {
-    return {};
-  }
-}
-
-/**
- * Sets in process.env each string value of the settings.json env block that `wanted` accepts and that the shell does not set. A
- * service child gets these from the program start, and a listener that a hook starts gets them from the session, since Claude Code
- * passes the settings.json env to hooks.
- */
-function loadSettingsEnv(wanted: (name: string) => boolean): void {
-  for (const [name, value] of Object.entries(settingsEnvBlock())) {
-    if (wanted(name) && typeof value === 'string' && process.env[name] === undefined) process.env[name] = value;
-  }
-}
-
-/** The variables that name the state root. A unit file carries them, so the services and the hooks see the same state root. */
-const STATE_ROOT_ENV = ['OMC_STATE_DIR', 'OMC_HOME'];
-
-/**
- * Before install, uninstall or status picks the state root, sets OMC_STATE_DIR and OMC_HOME from settings.json when the shell does
- * not set them. The unit files and the Windows task then carry them.
- */
-function loadStateRootFromSettings(): void {
-  loadSettingsEnv((name) => STATE_ROOT_ENV.includes(name));
-}
-
 /** Hidden: the reply listener's service child. A run that finds a live listener exits with SERVICE_BUSY_EXIT. */
 async function runReplyListener(): Promise<number> {
-  loadSettingsEnv((name) => name.startsWith('OMC_'));
   const { runReplyListenerForeground } = await import('../../notifications/reply-listener.js');
   return runReplyListenerForeground();
 }
@@ -374,12 +405,18 @@ async function notifyGaveUp(name: string): Promise<number> {
   if (config === null) return 0;
   const { dispatchNotifications } = await import('../../notifications/dispatcher.js');
   const log = serviceStatus(name).log ?? serviceStatePath(name);
-  await dispatchNotifications(config, 'script-message', {
+  const payload: NotificationPayload = {
     event: 'script-message',
     sessionId: `omc-${name}`,
     message: `Service omc-${name} gave up after repeated failures. See: ${log}`,
     timestamp: new Date().toISOString(),
-  });
+  };
+  const result = await dispatchNotifications(config, 'script-message', payload);
+  const chatQueue = await import('../../notifications/chat-outbox.js');
+  if (chatQueue.chatOutboxEnabled()) {
+    chatQueue.queueFailedChats(config, 'script-message', payload, undefined, result.results);
+    chatQueue.ensureChatWorker();
+  }
   return 0;
 }
 
@@ -416,14 +453,12 @@ export async function serviceCommand(args: readonly string[]): Promise<number> {
       console.log(USAGE);
       return 0;
     case 'install': {
-      loadStateRootFromSettings();
       const { names: words, childArgs } = splitAtDash(rest);
       const names = namesOf(words);
       if (names === null) return 2;
       return installServices(names, childArgs);
     }
     case 'uninstall': {
-      loadStateRootFromSettings();
       const names = namesOf(rest);
       if (names === null) return 2;
       return uninstallServices(names);
@@ -433,7 +468,6 @@ export async function serviceCommand(args: readonly string[]): Promise<number> {
         console.error(USAGE);
         return 2;
       }
-      loadStateRootFromSettings();
       return statusServices(rest.includes('--json'));
     case 'run-reply-listener':
       return runReplyListener();

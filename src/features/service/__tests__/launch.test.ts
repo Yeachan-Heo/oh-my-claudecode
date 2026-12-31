@@ -43,6 +43,9 @@ fs.appendFileSync(log, JSON.stringify({
   launcher: process.env.OMC_SERVICE_LAUNCHER ?? null,
   telegram: process.env.OMC_TELEGRAM ?? null,
   quotaWait: process.env.OMC_PANEL_QUOTA_WAIT ?? null,
+  proxy: process.env.HTTPS_PROXY ?? null,
+  anthropic: process.env.ANTHROPIC_API_KEY ?? null,
+  stateDir: process.env.OMC_STATE_DIR ?? null,
 }) + '\n');
 const planFile = process.env.LAUNCH_TEST_PLAN;
 const plan = JSON.parse(fs.readFileSync(planFile, 'utf8'));
@@ -54,6 +57,7 @@ if (step.bumpTo) {
   fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ version: step.bumpTo }));
   fs.copyFileSync(__filename, path.join(root, 'bridge', 'cli.cjs'));
 }
+if (step.settings !== undefined) fs.writeFileSync(path.join(process.env.CLAUDE_CONFIG_DIR, 'settings.json'), step.settings);
 if (step.wait) {
   process.on('SIGTERM', () => { fs.appendFileSync(log, 'term\n'); process.exit(0); });
   fs.appendFileSync(log, 'ready\n');
@@ -82,6 +86,9 @@ interface ChildRun {
   launcher: string | null;
   telegram: string | null;
   quotaWait: string | null;
+  proxy: string | null;
+  anthropic: string | null;
+  stateDir: string | null;
 }
 
 interface ServiceRecord {
@@ -109,6 +116,7 @@ beforeAll(async () => {
 let tmp: string;
 let env: NodeJS.ProcessEnv;
 let stateDir: string;
+let servicesDir: string;
 let configDir: string;
 let planFile: string;
 let logFile: string;
@@ -119,6 +127,7 @@ let stderr: string;
 beforeEach(() => {
   tmp = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-service-launch-')));
   stateDir = join(tmp, 'state');
+  servicesDir = join(tmp, '.omc', 'services');
   configDir = join(tmp, 'claude');
   planFile = join(tmp, 'plan.json');
   logFile = join(tmp, 'runs.log');
@@ -141,6 +150,10 @@ beforeEach(() => {
   delete env.OMC_CLAUDE_CONFIG_DIR;
   delete env.OMC_TELEGRAM;
   delete env.OMC_PANEL_QUOTA_WAIT;
+  delete env.OMC_RECOVER;
+  delete env.HTTPS_PROXY;
+  delete env.ANTHROPIC_API_KEY;
+  env.OMC_EVENT_WATCH = '1';
 });
 
 afterEach(() => {
@@ -182,8 +195,8 @@ function announce(root: string, version: string): void {
 }
 
 function recordNpm(root: string, name = 'wait'): void {
-  mkdirSync(join(stateDir, 'services'), { recursive: true });
-  writeFileSync(join(stateDir, 'services', `${name}.install.json`), JSON.stringify({ npmRoot: root }));
+  mkdirSync(servicesDir, { recursive: true });
+  writeFileSync(join(servicesDir, `${name}.install.json`), JSON.stringify({ npmRoot: root }));
 }
 
 function setPlan(steps: object[]): void {
@@ -206,7 +219,7 @@ function notifications(): string[] {
 }
 
 function statePath(name = 'wait'): string {
-  return join(stateDir, 'services', `${name}.json`);
+  return join(servicesDir, `${name}.json`);
 }
 
 function record(name = 'wait'): ServiceRecord {
@@ -254,7 +267,7 @@ describe('which code the program start runs', () => {
 });
 
 describe('the environment file and the way the program start is run', () => {
-  it('finds the code and the state directory from the environment file alone', async () => {
+  it('finds the code from the environment file alone, and keeps the service file in the home', async () => {
     const plugin = pluginRoot('5.32.0');
     const envFile = join(tmp, 'wait.env.json');
     writeFileSync(envFile, JSON.stringify({ CLAUDE_CONFIG_DIR: configDir, OMC_STATE_DIR: stateDir }));
@@ -342,7 +355,7 @@ describe('the arguments after the name', () => {
 });
 
 describe('settings.json and the program start', () => {
-  it('gives the child the OMC_* values of settings.json, and the shell value wins', async () => {
+  it('gives the child the OMC_* values of settings.json, and settings.json wins over the shell', async () => {
     pluginRoot('5.32.0');
     writeFileSync(
       join(configDir, 'settings.json'),
@@ -352,7 +365,7 @@ describe('settings.json and the program start', () => {
     setPlan([{ exit: 0 }]);
 
     expect(await runLaunch(['wait'], deps())).toBe(0);
-    expect(childRuns()[0]).toMatchObject({ telegram: '1', quotaWait: '1', example: null });
+    expect(childRuns()[0]).toMatchObject({ telegram: '1', quotaWait: '0', example: null });
   });
 
   it('reads the state directory from settings.json when the shell does not set it', async () => {
@@ -363,7 +376,115 @@ describe('settings.json and the program start', () => {
 
     expect(await runLaunch(['wait'], deps())).toBe(0);
     expect(record().version).toBe('5.32.0');
-    expect(existsSync(join(tmp, '.omc', 'services', 'wait.json'))).toBe(false);
+    expect(childRuns()[0].stateDir).toBe(stateDir);
+    expect(existsSync(join(servicesDir, 'wait.json'))).toBe(true);
+  });
+
+  it('gives the child the OMC_STATE_DIR of settings.json over the shell, and keeps the service file in the home', async () => {
+    pluginRoot('5.32.0');
+    const otherState = join(tmp, 'other-state');
+    writeFileSync(join(configDir, 'settings.json'), JSON.stringify({ env: { OMC_STATE_DIR: otherState } }));
+    setPlan([{ exit: 0 }]);
+
+    expect(await runLaunch(['wait'], deps())).toBe(0);
+    expect(childRuns()[0].stateDir).toBe(otherState);
+    expect(record().version).toBe('5.32.0');
+    expect(existsSync(join(stateDir, 'services', 'wait.json'))).toBe(false);
+  });
+
+  it('lets settings.json win over --env-file, and uses the file value when settings.json has no entry', async () => {
+    pluginRoot('5.32.0');
+    const envFile = join(tmp, 'wait.env.json');
+    writeFileSync(envFile, JSON.stringify({ OMC_TELEGRAM: '1' }));
+    writeFileSync(join(configDir, 'settings.json'), JSON.stringify({ env: { OMC_TELEGRAM: '0' } }));
+    setPlan([{ exit: 0 }, { exit: 0 }]);
+
+    expect(await runLaunch(['wait', '--env-file', envFile], deps())).toBe(0);
+    expect(childRuns()[0].telegram).toBe('0');
+
+    rmSync(join(configDir, 'settings.json'));
+    expect(await runLaunch(['wait', '--env-file', envFile], deps())).toBe(0);
+    expect(childRuns()[1].telegram).toBe('1');
+  });
+
+  it('starts the child again at once with the new settings after it exits 75 on the same version, with no failure', async () => {
+    pluginRoot('5.32.0');
+    writeFileSync(join(configDir, 'settings.json'), JSON.stringify({ env: { OMC_TELEGRAM: '1' } }));
+    setPlan([{ exit: 75, settings: JSON.stringify({ env: { OMC_TELEGRAM: '0' } }) }, { exit: 0 }]);
+
+    expect(await runLaunch(['wait'], deps())).toBe(0);
+    expect(childRuns().map((run) => run.telegram)).toEqual(['1', '0']);
+    expect(sleeps).toEqual([]);
+    expect(record().failures).toEqual([]);
+  });
+
+  it('keeps the last good settings while settings.json is broken between children, and reports it once', async () => {
+    pluginRoot('5.32.0');
+    writeFileSync(join(configDir, 'settings.json'), JSON.stringify({ env: { OMC_TELEGRAM: '1' } }));
+    setPlan([{ exit: 75, settings: '{ "env": ' }, { exit: 75 }, { exit: 0 }]);
+
+    expect(await runLaunch(['wait'], deps())).toBe(0);
+    expect(childRuns().map((run) => run.telegram)).toEqual(['1', '1', '1']);
+    expect(sleeps).toEqual([10_000, 10_000]);
+    expect(stderr.split('\n').filter((line) => line.includes('settings.json'))).toHaveLength(1);
+  });
+
+  it('starts without settings.json values when it is broken from the first start, and reports it once', async () => {
+    pluginRoot('5.32.0');
+    writeFileSync(join(configDir, 'settings.json'), '{ "env": ');
+    const envFile = join(tmp, 'wait.env.json');
+    writeFileSync(envFile, JSON.stringify({ OMC_TELEGRAM: '1' }));
+    setPlan([{ exit: 0 }]);
+
+    expect(await runLaunch(['wait', '--env-file', envFile], deps())).toBe(0);
+    expect(childRuns()[0].telegram).toBe('1');
+    expect(stderr.split('\n').filter((line) => line.includes('settings.json'))).toHaveLength(1);
+  });
+
+  it('does not run event-watch while OMC_EVENT_WATCH is not 1, and starts it when settings.json turns it on', async () => {
+    pluginRoot('5.32.0');
+    env.OMC_EVENT_WATCH = '0';
+    setPlan([{ exit: 0 }]);
+    const turnOn = async (ms: number): Promise<void> => {
+      sleeps.push(ms);
+      writeFileSync(join(configDir, 'settings.json'), JSON.stringify({ env: { OMC_EVENT_WATCH: '1' } }));
+    };
+
+    expect(await runLaunch(['event-watch'], { ...deps(), sleep: turnOn })).toBe(0);
+    expect(sleeps).toEqual([30_000]);
+    expect(childRuns().map((run) => run.args)).toEqual([['event-watch', '--foreground']]);
+  });
+
+  it('runs no recover child while settings.json sets OMC_RECOVER to 0, and exits 0', async () => {
+    pluginRoot('5.32.0');
+    env.OMC_RECOVER = '1';
+    writeFileSync(join(configDir, 'settings.json'), JSON.stringify({ env: { OMC_RECOVER: '0' } }));
+    setPlan([{ exit: 0 }]);
+
+    expect(await runLaunch(['recover'], deps())).toBe(0);
+    expect(childRuns()).toEqual([]);
+    expect(sleeps).toEqual([]);
+    expect(record('recover').last_exit).toBe(0);
+  });
+
+  it('gives the proxy to event-watch and reply-listener but not to recover, and the API key to reply-listener only', async () => {
+    pluginRoot('5.32.0');
+    writeFileSync(
+      join(configDir, 'settings.json'),
+      JSON.stringify({
+        env: { OMC_RECOVER: '1', HTTPS_PROXY: 'http://user:pass@proxy:3128', ANTHROPIC_API_KEY: 'key-from-settings' },
+      }),
+    );
+    for (const name of ['recover', 'event-watch', 'reply-listener']) {
+      setPlan([{ exit: 0 }]);
+      expect(await runLaunch([name], deps())).toBe(0);
+    }
+
+    expect(childRuns().map((run) => [run.args[0], run.proxy, run.anthropic])).toEqual([
+      ['recover', null, null],
+      ['event-watch', 'http://user:pass@proxy:3128', null],
+      ['service', 'http://user:pass@proxy:3128', 'key-from-settings'],
+    ]);
   });
 });
 
@@ -413,6 +534,18 @@ describe('failures, restarts and the give-up rule', () => {
     expect(childRuns()[0].root).toBe(plugin);
   });
 
+  it('counts 75 on the same version while settings.json is unchanged, and gives up at the sixth', async () => {
+    pluginRoot('5.32.0');
+    writeFileSync(join(configDir, 'settings.json'), JSON.stringify({ env: { OMC_TELEGRAM: '1' } }));
+    setPlan(Array.from({ length: 6 }, () => ({ exit: 75 })));
+
+    expect(await runLaunch(['wait'], deps())).toBe(0);
+    expect(childRuns()).toHaveLength(6);
+    expect(sleeps).toEqual([10_000, 10_000, 10_000, 10_000, 10_000]);
+    expect(record().failures).toHaveLength(6);
+    expect(record().gave_up_at).not.toBeNull();
+  });
+
   it('waits 30 s on 76 and records no failure', async () => {
     pluginRoot('5.32.0');
     setPlan([{ exit: 76 }, { exit: 0 }]);
@@ -456,6 +589,9 @@ describe('what the child gets', () => {
         launcher: LAUNCHER,
         telegram: null,
         quotaWait: null,
+        proxy: null,
+        anthropic: null,
+        stateDir,
       },
     ]);
   });
@@ -465,7 +601,7 @@ describe('what the child gets', () => {
     setPlan([{ bytes: 2 * 1024 * 1024, exit: 0 }]);
 
     expect(await runLaunch(['wait'], { ...deps(), platform: 'win32' })).toBe(0);
-    const log = join(stateDir, 'services', 'wait.log');
+    const log = join(servicesDir, 'wait.log');
     expect(statSync(log).size).toBeLessThanOrEqual(1024 * 1024);
     expect(statSync(`${log}.1`).size).toBeGreaterThan(0);
   });
@@ -475,8 +611,8 @@ describe('what the child gets', () => {
     setPlan([{ bytes: 5, exit: 0 }]);
 
     expect(await runLaunch(['wait'], { ...deps(), platform: 'win32' })).toBe(0);
-    expect(readFileSync(join(stateDir, 'services', 'wait.log'), 'utf8')).toBe('xxxxx');
-    expect(existsSync(join(stateDir, 'services', 'wait.log.1'))).toBe(false);
+    expect(readFileSync(join(servicesDir, 'wait.log'), 'utf8')).toBe('xxxxx');
+    expect(existsSync(join(servicesDir, 'wait.log.1'))).toBe(false);
   });
 
   it('leaves the child output on the inherited streams outside Windows, and writes no log', async () => {
@@ -484,7 +620,7 @@ describe('what the child gets', () => {
     setPlan([{ bytes: 5, exit: 0 }]);
 
     expect(await runLaunch(['wait'], deps())).toBe(0);
-    expect(existsSync(join(stateDir, 'services', 'wait.log'))).toBe(false);
+    expect(existsSync(join(servicesDir, 'wait.log'))).toBe(false);
   });
 
   it('passes the arguments given after event-watch to its foreground command', async () => {

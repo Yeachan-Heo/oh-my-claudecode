@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
-import { serviceOwns, serviceStatePath } from '../../../features/service/status.js';
+import { serviceOwns } from '../../../features/service/status.js';
 import { stopReplyListener } from '../../../notifications/reply-listener.js';
 import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../../team/team-owner-epoch.js';
 import { cleanupSessionReplies } from '../index.js';
@@ -41,9 +41,9 @@ afterEach(() => {
   rmSync(home, { recursive: true, force: true });
 });
 
-/** Writes the record of the reply-listener service, as the program start keeps it. */
+/** Writes the record of the reply-listener service, as the program start keeps it in <home>/.omc/services, not under OMC_STATE_DIR. */
 function writeServiceRecord(content: string | Record<string, unknown>): void {
-  const path = serviceStatePath('reply-listener');
+  const path = join(home, '.omc', 'services', 'reply-listener.json');
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, typeof content === 'string' ? content : JSON.stringify(content));
 }

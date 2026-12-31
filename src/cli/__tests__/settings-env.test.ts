@@ -142,6 +142,39 @@ describe('settings.json switches of the omc commands', () => {
     load({}, broken, reportError, ['node', 'omc', '--hook=stop-continuation']);
     expect(reportError).not.toHaveBeenCalled();
   });
+
+  it('under a service, a settings.json value the environment already holds is loaded, and a different one is not', () => {
+    const dir = configDir('service-owned', { env: { OMC_INVENTED_SERVICE_TOKEN: 'token-1', OMC_INVENTED_SERVICE_OTHER: 'file-value' } });
+    const env: NodeJS.ProcessEnv = {
+      OMC_SERVICE: '1',
+      OMC_SERVICE_NAME: 'wait',
+      OMC_SERVICE_LAUNCHER: '/invented/launch.mjs',
+      OMC_INVENTED_SERVICE_TOKEN: 'token-1',
+      OMC_INVENTED_SERVICE_OTHER: 'shell-value',
+    };
+    const loaded = load(env, dir);
+    expect(loaded.get('OMC_INVENTED_SERVICE_TOKEN')).toBe('token-1');
+    expect(loaded.has('OMC_INVENTED_SERVICE_OTHER')).toBe(false);
+    expect(loaded.get('OMC_SERVICE')).toBe('1');
+    expect(loaded.get('OMC_SERVICE_NAME')).toBe('wait');
+    expect(loaded.get('OMC_SERVICE_LAUNCHER')).toBe('/invented/launch.mjs');
+    expect(env.OMC_INVENTED_SERVICE_OTHER).toBe('shell-value');
+
+    // Control: outside a service the same equal value is not loaded.
+    const plain: NodeJS.ProcessEnv = { OMC_INVENTED_SERVICE_TOKEN: 'token-1' };
+    expect(load(plain, dir).has('OMC_INVENTED_SERVICE_TOKEN')).toBe(false);
+  });
+
+  it('the service command takes OMC_HOME from settings.json over the shell, and the other commands keep the shell value', () => {
+    const dir = configDir('service-home', { env: { OMC_HOME: '/invented/from-settings' } });
+    const service: NodeJS.ProcessEnv = { OMC_HOME: '/invented/from-shell' };
+    expect(load(service, dir, vi.fn(), ['node', 'omc', 'service', 'install', 'wait']).has('OMC_HOME')).toBe(false);
+    expect(service.OMC_HOME).toBe('/invented/from-settings');
+
+    const wait: NodeJS.ProcessEnv = { OMC_HOME: '/invented/from-shell' };
+    expect(load(wait, dir, vi.fn(), ['node', 'omc', 'wait']).has('OMC_HOME')).toBe(false);
+    expect(wait.OMC_HOME).toBe('/invented/from-shell');
+  });
 });
 
 describe('a settings.json that is not a regular file', () => {

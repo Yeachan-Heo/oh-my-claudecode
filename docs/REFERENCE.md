@@ -195,7 +195,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_DISABLE_MULTIREPO`    | _(unset)_            | Set to `1` to disable workspace-marker resolution and fall back to git-root + cwd resolution order. `OMC_STATE_DIR` is still honoured. See [Rollback / disable multi-repo](#rollback--disable-multi-repo-omc_disable_multirepo) below.                                       |
 | `OMC_SERVICE` | _(unset)_ | Set to `1` by the user service that `omc service install` writes, not by you. A foreground daemon run under it asks the service launcher which code it would start, and a run that finds its daemon already running exits with 76 without a message, so the service retries it without counting a failure. |
 | `OMC_SERVICE_NAME` | _(unset)_ | Name of the service (`wait`, `recover`, `event-watch` or `reply-listener`), set by the service together with `OMC_SERVICE`; the user does not set it. |
-| `OMC_SERVICE_LAUNCHER` | _(unset)_ | Path of the program start `launch.mjs` in the `services` folder of the OMC state directory, set by the service together with `OMC_SERVICE`; the user does not set it. |
+| `OMC_SERVICE_LAUNCHER` | _(unset)_ | Path of the program start `launch.mjs` in `~/.omc/services`, set by the service together with `OMC_SERVICE`; the user does not set it. |
 | `OMC_STATE_TMP_ROOTS_SENSITIVE` | _(unset)_ | Set to `1` to treat subdirectories of `/tmp` and `/private/tmp` as sensitive locations for non-git state and workspace markers, as `/var` and `/usr` already are. The hook scripts (`scripts/lib/state-root.mjs` and `.cjs`) read it the same way, so a hook without a built `dist` picks the same state root as the CLI. Unset, only the exact paths `/tmp` and `/private/tmp` are refused; the directory named by `TMPDIR` is refused either way. The difference shows only when `TMPDIR` is not `/tmp` (always on macOS). |
 | `OMC_JEV_LOCAL_BACKEND` | _(unset)_ | Base URL of the OpenAI-compatible engine for the local Jev server (`node scripts/jev-local-server.mjs --port <N>`). Required to start it. See [Local engine on loopback](JEV.md#local-engine-on-loopback). |
 | `OMC_JEV_LOCAL_MODEL` | `gemma3:1b` | Model the local Jev server asks the engine for. |
@@ -3432,11 +3432,40 @@ omc service uninstall wait
 ```
 
 - `install recover` first turns session recording on, as `omc features enable recover` does. When recording stays off, it writes no unit and exits 2. Sessions that are already open are covered after a restart.
-- The program start (`scripts/service-launch.mjs`, copied to `<state>/services/launch.mjs`) runs the newest usable code. Exit 75 restarts it at once with newer code; exit 76 waits 30 s; any other failure waits 10 s. Six failures within 15 minutes make it give up: it then exits 0, the service stays stopped and a `script-message` notification is sent. Its state is `<state>/services/<name>.json`.
-- `status` reports `running`, `done` (recover after a successful run), `exited`, `gave up`, `not installed` or `unknown`, with the reason and the log command.
+- The program start (`scripts/service-launch.mjs`, copied to `~/.omc/services/launch.mjs`) runs the newest usable code. Exit 75 restarts it at once when newer code is installed or when the `OMC_*` values in settings.json changed; a change of settings does not count as a failure. Exit 76 waits 30 s; any other failure waits 10 s. Six failures within 15 minutes make it give up: it then exits 0, the service stays stopped and a `script-message` notification is sent. Its state is `~/.omc/services/<name>.json`.
+- `status` reports `running`, `done` (recover after a successful run), `exited`, `gave up`, `not installed` or `unknown`, with the reason and the log command. For event-watch switched off in settings.json, the reason is `turned off in settings.json; run omc features enable event-watch`. The log command is `journalctl --user -u omc-<name>` on Linux, the log file on Windows, and the state file elsewhere.
 - Linux: a user service starts at login. `install` prints `loginctl enable-linger <user>` when Linger is off; it does not run it.
 - `uninstall` removes only unit files that carry the OMC marker (`# Installed by omc service`, or the same text in the plist). Other files with the same name are left as they are.
-- Windows: the task runs at logon of the current user, without elevation and with no time limit, and restarts its child itself. A task has no environment of its own, so the service variables are kept in `<state>/services/<name>.env.json` (the `services` folder of the OMC state directory), which the program start reads. `uninstall` removes only tasks that carry the OMC marker.
+- Windows: the task runs at logon of the current user, without elevation and with no time limit, and restarts its child itself. A task has no environment of its own, so the service variables are kept in `~/.omc/services/<name>.env.json`, which the program start reads. The child's output goes to `~/.omc/services/<name>.log`; at 1 MiB the file is moved to `<name>.log.1`. `uninstall` removes only tasks that carry the OMC marker.
+
+### Settings and saved values
+
+The `env` block of `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) wins over every other source. A service reads it each time it starts. The other sources are the values that `omc service install` saved, and the environment of the service manager. Install reads your shell only when it runs, so after you change a value in your shell, run `omc service install` again.
+
+- The wait, event-watch and reply-listener services also read settings.json while they run. When an `OMC_*` value there changes, the service starts again with the new values: about every minute for wait, every 30 seconds for event-watch (not during a rule run), and at a poll of reply-listener, only while it is idle. Changes to proxy, certificate or provider-login values take effect the next time the service starts its process. recover reads its values only when it starts.
+- To pause a service without uninstalling it, turn its switch off: `omc features disable event-watch` (see [EVENT-WATCH.md](EVENT-WATCH.md)) or `omc features disable recover` (see [RECOVER.md](RECOVER.md)).
+- Install saves these values from your shell into the unit, the plist or the env file. Every service gets the same set:
+  - feature switches (`OMC_*`) that the feature registry knows;
+  - short text settings: `OMC_HOME`, `OMC_STATE_DIR`, `OMC_NOTIFY_PROFILE`, `OMC_TEAM_MULTIPLEXER` and the `OMC_PANEL_*` settings. A value that contains `@`, or a `?` after `://`, is not saved;
+  - `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, also in lower case, unless the value contains `@`;
+  - `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`, `HERDR_BIN_PATH` and `TMUX_TMPDIR`;
+  - `PATH`, `GH_HOST`, `GH_CONFIG_DIR` and `CLAUDE_CONFIG_DIR` (saved as a full path, without `~`).
+- Install does not save these from your shell. For each one it finds there, it prints the name under `Not copied from this shell`:
+  - tokens, webhook addresses and other secret text, such as `OMC_TELEGRAM_BOT_TOKEN`, `OMC_TLON_CODE` and `OMC_DISCORD_WEBHOOK_URL`;
+  - the provider login variables that reply-listener uses, such as `ANTHROPIC_API_KEY`, and `GH_TOKEN`, `GITHUB_TOKEN` and `GH_ENTERPRISE_TOKEN` for event-watch;
+  - a proxy or other address with a credential in it.
+
+  Put these names in the `env` block of settings.json; the service reads it at each start. Secrets are not copied into the service: keep notification settings in `.omc-config.json`.
+- `HOME`, `USERPROFILE`, `USER` and `SHELL` come from the service manager and are never saved. `OMC_*` variables that the feature registry does not know are skipped.
+- A name that is set in the `env` block of settings.json is never saved from your shell. When the two values differ, install prints the name under `settings.json wins over this shell for:`.
+- In a Claude Code session (`CLAUDECODE=1`), install refuses with exit code 2 when it would save a value that is not in settings.json, because the source of that value is unknown there. It prints the names and changes nothing. When every value is already in settings.json, install works as usual.
+- If settings.json cannot be read or is not valid JSON, install exits with code 2 and writes no unit. A running service keeps its last good values. A service with no good values, such as one on its first start, runs without them and writes one line to stderr.
+- Service files always go in `~/.omc/services`, on every platform, whatever `OMC_STATE_DIR` and `OMC_HOME` say. Those two variables decide only where the daemons keep their data.
+- Install refuses to replace a unit or plist that was not written by OMC: a file of that name without the OMC marker. It checks every name before it changes anything.
+- A new install stops the running service before it writes the new unit, so the new values apply at once. It also clears the failure count.
+- `OMC_HOME` in settings.json is read only by `omc service`. An `omc` command run in a terminal, such as `omc wait`, uses the default directory unless `OMC_HOME` is also set in your shell. Install does not stop a daemon started that way.
+- The services give their processes the same proxy variables as the hooks. Node's `fetch` does not read `HTTPS_PROXY` unless `NODE_USE_ENV_PROXY` is set, and the services do not add proxy support where the code has none.
+- The macOS and Windows paths are not verified on a live host.
 
 ## Shell Sessions (`omc term`)
 
