@@ -196,6 +196,7 @@ function sameStart(a: unknown, b: unknown): boolean {
 /**
  * Records the newest activity of each start among the sessions a restart interrupted (`boot-changed`), so a later `auto` run keeps its
  * cutoff after the newest of them resumed. A host-exited session did not end with a restart, so its activity is not recorded.
+ * Each row is activity from before a resume (ageVerdicts checks that), so it is saved even when its session resumed since.
  * The caller holds the age-cutoffs lock.
  */
 function writeAgeCutoffs(globalRoot: string, rows: AgeRow[]): void {
@@ -204,8 +205,6 @@ function writeAgeCutoffs(globalRoot: string, rows: AgeRow[]): void {
   const file = readAgeCutoffs(globalRoot);
   const cutoffs = file.cutoffs;
   for (const row of rows) {
-    // A resume by another window can update the record after the scan judged it: its new boot and activity are not this candidate.
-    if (interruptionOf(row.candidate.omcRoot, row.candidate.sessionId) !== row.candidate.interruption) continue;
     // Each distinct boot estimate is kept on its own: tolerance matches pairwise at verdict time, so merging into one entry would
     // hide the estimate from sessions that are not within tolerance of it.
     const existing = cutoffs.find((entry) => entry.boot_time === row.boot);
@@ -238,6 +237,8 @@ function ageVerdicts(
     const record = readSessionRecoverRecord(candidate.omcRoot, candidate.sessionId);
     if (interruptionOfRecord(record) !== candidate.interruption) return [];
     const at = lastActivityMs(candidate);
+    // A resume before the activity was read can have changed it.
+    if (interruptionOf(candidate.omcRoot, candidate.sessionId) !== candidate.interruption) return [];
     const recordedBoot = record?.bootTime;
     const boot = typeof recordedBoot === 'number' ? recordedBoot : null;
     return at === undefined ? [] : [{ candidate, at, boot }];

@@ -1,0 +1,80 @@
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import type { ProcessLookup } from '../../features/session-recovery/scan.js';
+
+/** Runs once, just before the state path of this mode is looked up for this session. */
+const race = vi.hoisted(() => ({ mode: '', sessionId: '', resume: null as (() => void) | null }));
+
+vi.mock('../../lib/worktree-paths.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/worktree-paths.js')>();
+  return {
+    ...actual,
+    resolveSessionStatePaths: (...args: Parameters<typeof actual.resolveSessionStatePaths>) => {
+      if (race.resume && args[0] === race.mode && args[1] === race.sessionId) {
+        const resume = race.resume;
+        race.resume = null;
+        resume();
+      }
+      return actual.resolveSessionStatePaths(...args);
+    },
+  };
+});
+
+import { recoverAutoCommand } from '../commands/recover.js';
+import { captured, fixture, roots, savedEnv, sessionRow, startedSessions, useFake } from './recover-offers-fixture.js';
+
+const BOOT = 2_000_000_000;
+const alive: ProcessLookup = (pid) => (pid === 4343 ? { ppid: 1, start: 'HOST-4343', args: 'claude --resume late' } : null);
+
+afterAll(() => {
+  for (const root of roots) rmSync(root, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  process.env.OMC_RECOVER = '1';
+});
+
+afterEach(() => {
+  race.resume = null;
+  process.env.PATH = savedEnv.PATH;
+  process.env.OMC_FAKE_LOG = savedEnv.OMC_FAKE_LOG;
+  process.env.OMC_RECOVER = savedEnv.OMC_RECOVER;
+});
+
+/** `late` is resumed by hand in another window when `auto` looks up its state path of `mode`. */
+function lateResumesAt(mode: string) {
+  const f = fixture();
+  sessionRow(f, 'late', {}, BOOT - 3600);
+  sessionRow(f, 'early', {}, BOOT - 3600 - 60 * 60);
+  useFake(f);
+  Object.assign(race, {
+    mode,
+    sessionId: 'late',
+    resume: () => sessionRow(f, 'late', { hostPid: 4343, hostStart: 'HOST-4343', bootTime: BOOT }, BOOT + 60),
+  });
+  return f;
+}
+
+describe('omc recover auto while another window resumes the newest session', () => {
+  it('keeps the cutoff it judged by when the resume comes after the activity was read', async () => {
+    const f = lateResumesAt('team');
+    const settings = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: alive };
+    for (let run = 0; run < 2; run += 1) {
+      const auto = captured();
+      await recoverAutoCommand(settings, auto.out);
+      expect(race.resume).toBeNull();
+      expect(auto.lines).toContainEqual(expect.stringContaining('early: skipped, stopped before the restart'));
+    }
+    expect(startedSessions(f)).toEqual([]);
+  });
+
+  it('does not save the activity of the resumed session as a cutoff of the earlier start', async () => {
+    const f = lateResumesAt('turn');
+    await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: alive }, captured().out);
+    expect(race.resume).toBeNull();
+    const path = join(f.globalRoot, 'recover', 'age-cutoffs.json');
+    const saved = existsSync(path) ? (JSON.parse(readFileSync(path, 'utf-8')) as { cutoffs: Array<{ newest_ms: number }> }).cutoffs : [];
+    expect(saved.filter((entry) => entry.newest_ms > (BOOT - 3600) * 1000)).toEqual([]);
+  });
+});
