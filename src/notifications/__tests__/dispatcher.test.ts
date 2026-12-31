@@ -1399,6 +1399,27 @@ describe("sendSlackBot ambiguous 2xx replies", () => {
       retry: { delivered: "unknown" },
     });
   });
+
+  it.each([
+    ["ratelimited", { "Retry-After": "7" }, { delivered: "no", afterMs: 7000 }],
+    ["invalid_auth", {}, { delivered: "no", refusedKey: true }],
+    ["internal_error", {}, { delivered: "unknown" }],
+    ["channel_not_found", { "Retry-After": "7" }, undefined],
+  ])("passes on the retry hint of a 200 reply that refuses with %s", async (error, headers, retry) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: new Headers(headers as Record<string, string>),
+        json: async () => ({ ok: false, error }),
+      }),
+    );
+
+    const result = await sendSlackBot({ enabled: true, botToken: "xoxb-test", channelId: "C1" }, basePayload);
+
+    expect(result).toStrictEqual({ platform: "slack-bot", success: false, error, ...(retry ? { retry } : {}) });
+  });
 });
 
 describe("sendSlack input sanitization", () => {
