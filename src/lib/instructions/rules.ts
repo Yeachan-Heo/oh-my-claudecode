@@ -24,14 +24,14 @@ function sha1(text: string): string {
 }
 
 /**
- * `line` with secrets masked. A Bearer or Bot word is masked only before a token-shaped value, so prose such as `The Bot
+ * `text` with secrets masked. A Bearer or Bot word is masked only before a token-shaped value, so prose such as `The Bot
  * account must not push` stays. Other secrets are found by the shape of a known key, not by a name before them: `Tests must
- * pass: run npm test` stays. A line with a private key block skips the shapes: they could mask the header alone, and
- * checkInstructionBytes would then let the key through.
+ * pass: run npm test` stays. Text with a private key block is returned as it is: a mask could hide the header alone, and
+ * checkInstructionBytes, which refuses the file, would then let the key through.
  */
-export function maskRuleSecrets(line: string): string {
-  const masked = redactTokens(line, { tokenShapedAuthorization: true });
-  return PRIVATE_KEY_BLOCK.test(masked) ? masked : maskCredentialShapesExceptBearer(masked);
+function maskRuleSecrets(text: string): string {
+  if (PRIVATE_KEY_BLOCK.test(text)) return text;
+  return maskCredentialShapesExceptBearer(redactTokens(text, { tokenShapedAuthorization: true }));
 }
 
 /**
@@ -80,4 +80,9 @@ export function collectRules(memory: ProjectMemory | null, now: number): Instruc
 /** The block lines for `rules`: one bullet per rule, marked with its id. */
 export function renderRuleLines(rules: InstructionRule[]): string[] {
   return rules.map((rule) => `- ${rule.text} <!-- omc:${rule.id} -->`);
+}
+
+/** A block line of an instruction file with its secrets masked as in a rule, for output. */
+export function maskRuleLine(line: string): string {
+  return line.startsWith('- ') ? `- ${maskRuleSecrets(line.slice(2))}` : maskRuleSecrets(line);
 }

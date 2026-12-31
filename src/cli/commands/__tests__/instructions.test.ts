@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
@@ -122,26 +122,28 @@ describe('omc instructions plan', () => {
     expect(output).not.toContain(token);
   });
 
-  it('masks a key in the old line of a rule that it replaces', async () => {
-    await writeMemory(sandbox.root, [directiveFixture(`Use ${OPENAI_PROJECT_KEY.value} only`, 'dir-1a2b3c4d')], []);
-    const block = [INSTRUCTIONS_START, `- Use ${OPENAI_PROJECT_KEY.value} only <!-- omc:dir-1a2b3c4d -->`, INSTRUCTIONS_END, ''].join('\n');
+  it.each([OPENAI_PROJECT_KEY.value, 'token=examplevalue'])('masks a secret in the old line of a rule that it replaces: %s', async (secret) => {
+    await writeMemory(sandbox.root, [directiveFixture(`${secret} is the key`, 'dir-1a2b3c4d')], []);
+    const block = [INSTRUCTIONS_START, `- ${secret} is the key <!-- omc:dir-1a2b3c4d -->`, INSTRUCTIONS_END, ''].join('\n');
     writeFileSync(join(sandbox.root, 'AGENTS.md'), block);
     const logger = captureLogger();
 
     const code = await instructionsPlanCommand({ cwd: sandbox.root }, logger);
 
     expect(code).toBe(0);
-    expect(logger.logs.some((line) => line.startsWith('-- Use '))).toBe(true);
-    expect(logger.logs.join('\n')).not.toContain(OPENAI_PROJECT_KEY.value);
+    expect(logger.logs.some((line) => line.startsWith('-- '))).toBe(true);
+    expect(logger.logs.join('\n')).not.toContain(secret);
   });
 
-  it('refuses a rule with a private key after a token name with exit 3', async () => {
+  it.each(['', '1'])('refuses a rule with a private key after a token name with exit 3 (OMC_REDACT_KEY_SHAPES=%s)', async (shapes) => {
+    vi.stubEnv('OMC_REDACT_KEY_SHAPES', shapes);
     const key = 'a'.repeat(64);
     await writeMemory(sandbox.root, [directiveFixture(`SIGNING_TOKEN=-----BEGIN ${'PRIVATE'} KEY----- ${key}`, 'dir-1a2b3c4d')], []);
     const logger = captureLogger();
 
     const code = await instructionsPlanCommand({ cwd: sandbox.root }, logger);
 
+    vi.unstubAllEnvs();
     expect(code).toBe(3);
     expect([...logger.logs, ...logger.errors].join('\n')).not.toContain(key);
   });
