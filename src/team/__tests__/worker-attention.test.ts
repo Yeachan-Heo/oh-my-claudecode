@@ -1,0 +1,320 @@
+import { describe, expect, it } from 'vitest';
+import type { TeamSnapshotV2 } from '../runtime-v2.js';
+import type { TeamTask } from '../types.js';
+import {
+  deriveWorkerAttention,
+  formatWorkerAttention,
+  isWorkerDead,
+  workableTaskIds,
+  type WorkerAttention,
+} from '../worker-attention.js';
+
+type SnapshotWorker = TeamSnapshotV2['workers'][number];
+
+const NOW = Date.parse('2026-12-30T21:00:00.000Z');
+const minutesAgo = (minutes: number): string => new Date(NOW - minutes * 60_000).toISOString();
+
+function worker(overrides: Partial<SnapshotWorker> & Pick<SnapshotWorker, 'name'>): SnapshotWorker {
+  return {
+    alive: true,
+    liveness: 'alive',
+    providerLiveness: 'alive',
+    status: { state: 'working', updated_at: minutesAgo(1) },
+    heartbeat: null,
+    assignedTasks: [],
+    turnsWithoutProgress: 0,
+    ...overrides,
+  };
+}
+
+function task(id: string, status: TeamTask['status'], extra: Partial<TeamTask> = {}): TeamTask {
+  return { id, subject: `task ${id}`, description: '', status, created_at: minutesAgo(120), ...extra };
+}
+
+function snapshotOf(
+  workers: SnapshotWorker[],
+  items: TeamTask[],
+): Pick<TeamSnapshotV2, 'workers' | 'tasks'> {
+  const count = (status: TeamTask['status']) => items.filter((item) => item.status === status).length;
+  return {
+    workers,
+    tasks: {
+      total: items.length,
+      pending: count('pending'),
+      blocked: count('blocked'),
+      in_progress: count('in_progress'),
+      completed: count('completed'),
+      failed: count('failed'),
+      items,
+    },
+  };
+}
+
+describe('deriveWorkerAttention', () => {
+  it('dead row: the process exited while it still has an open task', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-1', liveness: 'dead', providerLiveness: 'dead', assignedTasks: ['1'], unchangedSince: minutesAgo(5) })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-1',
+        kind: 'dead',
+        reason: 'the worker process has exited',
+        since: minutesAgo(5),
+        task_ids: ['1'],
+        key: 'dead:worker-1:1',
+      },
+    ]);
+  });
+
+  it('blocked row: the worker reported blocked with a reason', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-2', status: { state: 'blocked', reason: 'needs API decision', updated_at: minutesAgo(10) }, assignedTasks: ['2'] })],
+      [task('2', 'blocked', { owner: 'worker-2' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-2',
+        kind: 'blocked',
+        reason: 'needs API decision',
+        since: minutesAgo(10),
+        task_ids: ['2'],
+        key: 'blocked:worker-2:needs API decision',
+      },
+    ]);
+  });
+
+  it('blocked row: a failed report without a reason or time gets the fixed text and no since', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-2', status: { state: 'failed', updated_at: '' }, assignedTasks: ['2'] })],
+      [task('2', 'in_progress', { owner: 'worker-2' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-2',
+        kind: 'blocked',
+        reason: 'the worker reported failed without a reason',
+        since: null,
+        task_ids: ['2'],
+        key: 'blocked:worker-2:the worker reported failed without a reason',
+      },
+    ]);
+  });
+
+  it('not_reporting row: the screen has stalled, and the worker reports nothing new', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-3',
+          stallReason: 'no_work_start_evidence',
+          stallDetail: 'worker-3 has not started task 4',
+          unchangedSince: minutesAgo(10),
+          status: { state: 'working', updated_at: minutesAgo(12) },
+          heartbeat: { pid: 1, last_turn_at: minutesAgo(15), turn_count: 3, alive: true },
+          assignedTasks: ['4'],
+        }),
+      ],
+      [task('4', 'pending', { owner: 'worker-3' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-3',
+        kind: 'not_reporting',
+        reason: 'worker-3 has not started task 4',
+        since: minutesAgo(12),
+        task_ids: ['4'],
+        key: 'not_reporting:worker-3:no_work_start_evidence',
+      },
+    ]);
+  });
+
+  it('not_reporting row: a missing dependency counts open tasks, not only workable ones', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-3b',
+          stallReason: 'missing_dependency',
+          stallDetail: 'task 5 waits for a missing task',
+          unchangedSince: minutesAgo(10),
+          status: { state: 'working', updated_at: minutesAgo(10) },
+          assignedTasks: ['5'],
+        }),
+      ],
+      [task('5', 'pending', { owner: 'worker-3b', depends_on: ['missing'] })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-3b',
+        kind: 'not_reporting',
+        reason: 'task 5 waits for a missing task',
+        since: minutesAgo(10),
+        task_ids: ['5'],
+        key: 'not_reporting:worker-3b:missing_dependency',
+      },
+    ]);
+  });
+
+  it('silent row: the screen is unchanged for 31 minutes and the worker has runnable work', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-4', unchangedSince: minutesAgo(31), status: { state: 'working', updated_at: minutesAgo(31) }, assignedTasks: ['5'] })],
+      [task('5', 'in_progress', { owner: 'worker-4' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-4',
+        kind: 'silent',
+        reason: 'no change on screen for 31m',
+        since: minutesAgo(31),
+        task_ids: ['5'],
+        key: 'silent:worker-4',
+      },
+    ]);
+  });
+
+  it('a dead worker with no open task gives no entry', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-5', liveness: 'dead', providerLiveness: 'dead', assignedTasks: ['6'] })],
+      [task('6', 'completed', { owner: 'worker-5' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('a worker whose liveness is unknown gives no entry, however long the screen is unchanged', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-6', liveness: 'unknown', providerLiveness: 'unknown', unchangedSince: minutesAgo(60), assignedTasks: ['7'] })],
+      [task('7', 'in_progress', { owner: 'worker-6' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('a dead worker that is also blocked gives only the dead entry', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-7',
+          liveness: 'dead',
+          providerLiveness: 'dead',
+          status: { state: 'blocked', reason: 'waiting', updated_at: minutesAgo(5) },
+          assignedTasks: ['8'],
+        }),
+      ],
+      [task('8', 'in_progress', { owner: 'worker-7' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual(['dead']);
+  });
+
+  it('a screen unchanged for 29 minutes gives no entry; 30 minutes gives silent', () => {
+    const snapshotAt = (minutes: number) =>
+      snapshotOf(
+        [worker({ name: 'worker-8', unchangedSince: minutesAgo(minutes), assignedTasks: ['9'] })],
+        [task('9', 'in_progress', { owner: 'worker-8' })],
+      );
+    expect(deriveWorkerAttention(snapshotAt(29), { now: NOW })).toEqual([]);
+    expect(deriveWorkerAttention(snapshotAt(30), { now: NOW })).toEqual([
+      {
+        worker: 'worker-8',
+        kind: 'silent',
+        reason: 'no change on screen for 30m',
+        since: minutesAgo(30),
+        task_ids: ['9'],
+        key: 'silent:worker-8',
+      },
+    ]);
+  });
+
+  it('a pending task waiting on an unfinished dependency is not runnable until the dependency completes', () => {
+    const waiting = snapshotOf(
+      [worker({ name: 'worker-2', unchangedSince: minutesAgo(40), assignedTasks: ['3'] })],
+      [task('2', 'in_progress', { owner: 'worker-1' }), task('3', 'pending', { owner: 'worker-2', depends_on: ['2'] })],
+    );
+    expect(deriveWorkerAttention(waiting, { now: NOW })).toEqual([]);
+
+    const unblocked = snapshotOf(
+      [worker({ name: 'worker-2', unchangedSince: minutesAgo(40), assignedTasks: ['3'] })],
+      [task('2', 'completed', { owner: 'worker-1' }), task('3', 'pending', { owner: 'worker-2', depends_on: ['2'] })],
+    );
+    expect(deriveWorkerAttention(unblocked, { now: NOW })).toEqual([
+      {
+        worker: 'worker-2',
+        kind: 'silent',
+        reason: 'no change on screen for 40m',
+        since: minutesAgo(40),
+        task_ids: ['3'],
+        key: 'silent:worker-2',
+      },
+    ]);
+  });
+
+  it('a first read keeps the old report time, but the grace period counts from the screen', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-9',
+          stallReason: 'no_meaningful_turn_progress',
+          stallDetail: 'no turn progress',
+          unchangedSince: minutesAgo(0),
+          status: { state: 'working', updated_at: minutesAgo(60) },
+          assignedTasks: ['10'],
+        }),
+      ],
+      [task('10', 'pending', { owner: 'worker-9' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW, stallGraceMs: 0 }).map((entry) => formatWorkerAttention(entry, NOW))).toEqual([
+      `attention worker=worker-9 kind=not_reporting tasks=1 since=${minutesAgo(60)} for=60m reason="no turn progress"`,
+    ]);
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+});
+
+describe('isWorkerDead', () => {
+  it('needs provider death, or pane death without a provider that is still alive', () => {
+    expect(isWorkerDead(worker({ name: 'w', liveness: 'dead', providerLiveness: 'alive' }))).toBe(false);
+    expect(isWorkerDead(worker({ name: 'w', liveness: 'dead', providerLiveness: 'unknown' }))).toBe(true);
+    expect(isWorkerDead(worker({ name: 'w', liveness: 'alive', providerLiveness: 'dead' }))).toBe(true);
+  });
+});
+
+describe('workableTaskIds', () => {
+  it('lists in_progress tasks, and pending tasks only once every dependency is completed', () => {
+    const tasks = snapshotOf(
+      [],
+      [
+        task('1', 'in_progress', { owner: 'w' }),
+        task('2', 'pending', { owner: 'w', depends_on: ['1'] }),
+        task('3', 'pending', { owner: 'w', depends_on: ['missing'] }),
+        task('4', 'pending', { owner: 'other' }),
+      ],
+    ).tasks;
+    expect(workableTaskIds(worker({ name: 'w', assignedTasks: ['1', '2', '3'] }), tasks)).toEqual(['1']);
+  });
+});
+
+describe('formatWorkerAttention', () => {
+  it('writes one line with the since time and how long it has lasted', () => {
+    const entry: WorkerAttention = {
+      worker: 'worker-2',
+      kind: 'silent',
+      reason: 'no change on screen for 34m',
+      since: minutesAgo(34),
+      task_ids: ['1', '2'],
+      key: 'silent:worker-2',
+    };
+    expect(formatWorkerAttention(entry, NOW)).toBe(
+      `attention worker=worker-2 kind=silent tasks=2 since=${minutesAgo(34)} for=34m reason="no change on screen for 34m"`,
+    );
+  });
+
+  it('writes since=unknown and no duration when the time is missing', () => {
+    const entry: WorkerAttention = { worker: 'w', kind: 'dead', reason: 'gone', since: null, task_ids: ['1'], key: 'dead:w:1' };
+    expect(formatWorkerAttention(entry, NOW)).toBe('attention worker=w kind=dead tasks=1 since=unknown reason="gone"');
+  });
+
+  it('turns whitespace into spaces, double quotes into apostrophes, and cuts the reason at 300 characters', () => {
+    const multiline: WorkerAttention = { worker: 'w', kind: 'blocked', reason: 'line one\nsay "hi"', since: null, task_ids: [], key: 'k' };
+    expect(formatWorkerAttention(multiline, NOW)).toContain(`reason="line one say 'hi'"`);
+
+    const long: WorkerAttention = { worker: 'w', kind: 'blocked', reason: 'x'.repeat(400), since: null, task_ids: [], key: 'k' };
+    expect(formatWorkerAttention(long, NOW).endsWith(`reason="${'x'.repeat(300)}"`)).toBe(true);
+  });
+});

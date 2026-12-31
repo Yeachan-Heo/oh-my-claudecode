@@ -199,7 +199,9 @@ import { herdrWorkspaceIdFromSessionTarget, herdrCloseWorkspace } from "./herdr-
 import {
   classifyPane,
   observePane,
+  paneActivityText,
   startupActivitySignal,
+  type PaneState,
 } from "./pane-readiness.js";
 import {
   composeInitialInbox,
@@ -1471,6 +1473,13 @@ export interface TeamRuntimeV2 {
 // Monitor snapshot result
 // ---------------------------------------------------------------------------
 
+/** Why the monitor flags a worker whose pane is idle while it makes no progress. */
+export type WorkerStallReason =
+  | "missing_dependency"
+  | "no_work_start_evidence"
+  | "stale_or_missing_worker_reports"
+  | "no_meaningful_turn_progress";
+
 export interface TeamSnapshotV2 {
   teamName: string;
   phase: TeamPhase;
@@ -1491,6 +1500,11 @@ export interface TeamSnapshotV2 {
     worktree_created?: boolean;
     team_state_root?: string;
     turnsWithoutProgress: number;
+    stallReason?: WorkerStallReason;
+    stallDetail?: string;
+    paneState?: PaneState["kind"];
+    /** When the pane activity last changed; unset when the pane could not be read. */
+    unchangedSince?: string;
   }>;
   tasks: {
     total: number;
@@ -11186,6 +11200,7 @@ export async function monitorTeamV2(
   const deadWorkers: string[] = [];
   const nonReportingWorkers: string[] = [];
   const recommendations: string[] = [];
+  const workerActivityByName: Record<string, { digest: string; changed_at: string }> = {};
 
   const workerScanStartMs = performance.now();
   const workerSignals = await Promise.all(
@@ -11257,7 +11272,7 @@ export async function monitorTeamV2(
         ? Math.max(0, heartbeat.turn_count - previousTurns)
         : 0;
 
-    workers.push({
+    const entry: TeamSnapshotV2["workers"][number] = {
       name: w.name,
       alive,
       liveness,
@@ -11273,7 +11288,8 @@ export async function monitorTeamV2(
       worktree_created: w.worktree_created,
       team_state_root: w.team_state_root,
       turnsWithoutProgress,
-    });
+    };
+    workers.push(entry);
 
     if (providerLiveness === "dead") {
       deadWorkers.push(w.name);
@@ -11299,6 +11315,37 @@ export async function monitorTeamV2(
       : paneState.trust === "cursor_workspace_trust"
         ? "stopped at the Cursor workspace trust notice"
         : "waiting at a trust dialog";
+    // Pane activity: the digest covers what the pane shows and what the worker reports.
+    // An unchanged digest keeps its first-seen time across cycles. A failed read (empty capture)
+    // carries the previous entry forward and sets no paneState or unchangedSince.
+    const previousActivity = previousSnapshot?.workerActivityByName?.[w.name];
+    if (paneCapture !== "") {
+      entry.paneState = paneSignals.busy ? "busy" : paneState.kind;
+      const activityText = paneActivityText(
+        paneCapture,
+        w.launch_descriptor?.provider ?? w.worker_cli,
+      );
+      const digest = createHash("sha256")
+        .update(
+          JSON.stringify([
+            w.launch_attempt_id ?? "",
+            activityText,
+            status.state,
+            status.updated_at,
+            heartbeat?.last_turn_at ?? "",
+            heartbeat?.turn_count ?? 0,
+          ]),
+        )
+        .digest("hex");
+      const changedAt =
+        previousActivity?.digest === digest
+          ? previousActivity.changed_at
+          : new Date().toISOString();
+      workerActivityByName[w.name] = { digest, changed_at: changedAt };
+      entry.unchangedSince = changedAt;
+    } else if (previousActivity) {
+      workerActivityByName[w.name] = previousActivity;
+    }
     const statusFresh = isFreshTimestamp(status.updated_at);
     const heartbeatFresh = isFreshTimestamp(heartbeat?.last_turn_at);
     const hasWorkStartEvidence =
@@ -11307,7 +11354,7 @@ export async function monitorTeamV2(
       ? getMissingDependencyIds(outstandingTask, taskById)
       : [];
 
-    let stallReason: string | null = null;
+    let stallReason: WorkerStallReason | null = null;
     if (paneSuggestsIdle && missingDependencyIds.length > 0) {
       stallReason = "missing_dependency";
     } else if (
@@ -11327,24 +11374,20 @@ export async function monitorTeamV2(
     }
 
     if (stallReason) {
-      nonReportingWorkers.push(w.name);
+      let stallDetail: string;
       if (stallReason === "missing_dependency") {
-        recommendations.push(
-          `Investigate ${w.name}: task-${outstandingTask?.id ?? expectedTaskId} is blocked by missing task ids [${missingDependencyIds.join(", ")}]; pane is ${paneWaitsAt}`,
-        );
+        stallDetail = `task-${outstandingTask?.id ?? expectedTaskId} is blocked by missing task ids [${missingDependencyIds.join(", ")}]; pane is ${paneWaitsAt}`;
       } else if (stallReason === "no_work_start_evidence") {
-        recommendations.push(
-          `Investigate ${w.name}: assigned work but no work-start evidence; pane is ${paneWaitsAt}`,
-        );
+        stallDetail = `assigned work but no work-start evidence; pane is ${paneWaitsAt}`;
       } else if (stallReason === "stale_or_missing_worker_reports") {
-        recommendations.push(
-          `Investigate ${w.name}: pane is ${paneWaitsAtTrust ? paneWaitsAt : "idle"} while status/heartbeat are stale or missing`,
-        );
+        stallDetail = `pane is ${paneWaitsAtTrust ? paneWaitsAt : "idle"} while status/heartbeat are stale or missing`;
       } else {
-        recommendations.push(
-          `Investigate ${w.name}: no meaningful turn progress and pane is ${paneWaitsAt}`,
-        );
+        stallDetail = `no meaningful turn progress and pane is ${paneWaitsAt}`;
       }
+      nonReportingWorkers.push(w.name);
+      entry.stallReason = stallReason;
+      entry.stallDetail = stallDetail;
+      recommendations.push(`Investigate ${w.name}: ${stallDetail}`);
     }
   }
 
@@ -11431,6 +11474,7 @@ export async function monitorTeamV2(
           workerTaskIdByName: Object.fromEntries(
             workers.map((w) => [w.name, w.status.current_task_id ?? ""]),
           ),
+          workerActivityByName,
           mailboxNotifiedByMessageId:
             previousSnapshot?.mailboxNotifiedByMessageId ?? {},
           completedEventTaskIds: previousSnapshot?.completedEventTaskIds ?? {},

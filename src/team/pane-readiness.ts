@@ -463,6 +463,16 @@ export function classifyPane(signals: PaneSignals): PaneState {
   return { kind: 'unknown' };
 }
 
+const DURATION = /\b\d+(?:\.\d+)?\s*(?:ms|s|sec|m|min|h)\b/gi;
+
+/** Pane text for change detection: no input box, status line, timers or spinner glyphs. */
+export function paneActivityText(captured: string, provider?: CliAgentType): string {
+  const lines = paneLines(captured);
+  const prompt = lines.findLastIndex((line) => patternsFor(provider).idlePromptLine.test(line));
+  const body = prompt > 0 ? lines.slice(0, prompt) : lines;
+  return body.join('\n').replace(DURATION, ' ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
 export function detectPaneTrustPromptKind(
   captured: string,
   provider?: CliAgentType,
