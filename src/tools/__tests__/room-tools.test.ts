@@ -43,6 +43,7 @@ vi.mock("https", async () => {
         setImmediate(() => {
           const res = new EventEmitter() as import("events").EventEmitter & Record<string, unknown>;
           res.statusCode = telegram.status;
+          res.headers = {};
           callback(res);
           res.emit("data", Buffer.from(telegram.responseBody));
           res.emit("end");

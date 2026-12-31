@@ -133,12 +133,14 @@ export interface RecoveryContinuationInstruction {
 /** Render owner-adopted continuation data only after the activation gate opens. */
 export function renderRecoveryContinuationInstruction(instruction: RecoveryContinuationInstruction): string {
   const checkpoint = formatOmcCliInvocation(`team api write-task-checkpoint --input "{\\"team_name\\":\\"${instruction.teamName}\\",\\"task_id\\":\\"${instruction.taskId}\\",\\"worker\\":\\"${instruction.workerName}\\",\\"claim_token\\":\\"${instruction.claimToken}\\",\\"task_version\\":${instruction.taskVersion},\\"sequence\\":<next_sequence>,\\"resume_payload\\":<safe_boundary_json>}" --json`);
+  const renew = formatOmcCliInvocation(`team api renew-task-claim --input "{\\"team_name\\":\\"${instruction.teamName}\\",\\"task_id\\":\\"${instruction.taskId}\\",\\"claim_token\\":\\"${instruction.claimToken}\\",\\"worker\\":\\"${instruction.workerName}\\"}" --json`);
   return [
     '## Recovery Continuation',
     `You own adopted task ${instruction.taskId} at checkpoint sequence ${instruction.sequence}.`,
     'Resume only from this owner-provided safe boundary; do not claim the task again or alter its lifecycle ownership.',
     `Checkpoint payload: \`${JSON.stringify(instruction.resumePayload)}\``,
     `Before a risky boundary and before yielding, publish the next authenticated checkpoint: \`${checkpoint}\`.`,
+    `Renew the lease before it expires, at least every 10 minutes: \`${renew}\`.`,
   ].join('\n');
 }
 
@@ -260,7 +262,7 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
   const sendHelpCommand = formatOmcCliInvocation(`team api send-message --input "{\\"team_name\\":\\"${teamName}\\",\\"from_worker\\":\\"${workerName}\\",\\"to_worker\\":\\"leader-fixed\\",\\"body\\":\\"HELP: gh pr create failed: <stderr>\\"}" --json`);
   const prResultLine = prFlowBaseBranch === undefined ? '' : '\\\\nPR: <url>';
   const completeTaskCommand = formatOmcCliInvocation(`team api transition-task-status --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"from\\":\\"in_progress\\",\\"to\\":\\"completed\\",\\"claim_token\\":\\"<claim_token>\\",\\"result\\":\\"Summary: <what changed>\\\\nVerification: <tests/checks run>\\\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session${prResultLine}\\"}" --json`);
-  const failTaskCommand = formatOmcCliInvocation(`team api transition-task-status --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"from\\":\\"in_progress\\",\\"to\\":\\"failed\\",\\"claim_token\\":\\"<claim_token>\\"}" --json`);
+  const failTaskCommand = formatOmcCliInvocation(`team api transition-task-status --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"from\\":\\"in_progress\\",\\"to\\":\\"failed\\",\\"claim_token\\":\\"<claim_token>\\",\\"error\\":\\"<why it failed, what you tried>\\"}" --json`);
   const readTaskCommand = formatOmcCliInvocation(`team api read-task --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\"}" --json`);
   const releaseClaimCommand = formatOmcCliInvocation(`team api release-task-claim --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"claim_token\\":\\"<claim_token>\\",\\"worker\\":\\"${workerName}\\"}" --json`);
   const renewClaimCommand = formatOmcCliInvocation(`team api renew-task-claim --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"claim_token\\":\\"<claim_token>\\",\\"worker\\":\\"${workerName}\\"}" --json`);

@@ -111,6 +111,9 @@ export const TeamPaths = {
   shutdown: (teamName: string) =>
     `.omc/state/team/${teamName}/shutdown.json`,
 
+  waitState: (teamName: string) =>
+    `.omc/state/team/${teamName}/wait-state.json`,
+
   tasks: (teamName: string) =>
     `.omc/state/team/${teamName}/tasks`,
 
@@ -140,6 +143,9 @@ export const TeamPaths = {
 
   shutdownAck: (teamName: string, workerName: string) =>
     `.omc/state/team/${teamName}/workers/${workerName}/shutdown-ack.json`,
+
+  providerFailure: (teamName: string, workerName: string) =>
+    `.omc/state/team/${teamName}/workers/${workerName}/provider-failure.json`,
 
   workerLaunchAttemptRoot: (teamName: string, workerName: string, attemptId: string) =>
     `.omc/state/team/${teamName}/workers/${workerName}/launch-attempts/${attemptId}`,
@@ -226,6 +232,9 @@ export const TeamPaths = {
   workerIdentity: (teamName: string, workerName: string) =>
     `.omc/state/team/${teamName}/workers/${workerName}/identity.json`,
 
+  providerState: (teamName: string, workerName: string) =>
+    `.omc/state/team/${teamName}/workers/${workerName}/provider-state.json`,
+
   workerAgentsMd: (teamName: string) =>
     `.omc/state/team/${teamName}/worker-agents.md`,
 
@@ -261,6 +270,8 @@ export const TeamPaths = {
     `.omc/state/team/${teamName}/recovery/intents`,
   recoveryIntent: (teamName: string, recoveryId: string) =>
     `.omc/state/team/${teamName}/recovery/intents/${recoveryId}.json`,
+  recoveryConversation: (teamName: string, recoveryId: string) =>
+    `.omc/state/team/${teamName}/recovery/conversations/${recoveryId}.json`,
   recoveryAttempts: (teamName: string) =>
     `.omc/state/team/${teamName}/recovery/attempts`,
   recoveryAttempt: (teamName: string, recoveryId: string) =>

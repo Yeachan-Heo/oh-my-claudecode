@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'crypto';
 import { atomicWriteFileSync, atomicWriteJsonSync } from '../../lib/atomic-write.js';
@@ -16,6 +17,8 @@ export interface SessionEndActionState {
   claimantNonce?: string; claimedAt?: string;
   runner?: { attempt: number; runnerNonce: string; phase: 'reserved' | 'started' | 'armed' | 'result-recorded' | 'terminal'; deadlineAt: string };
   lastOutcomeCode?: string; completedAt?: string;
+  /** The job was refreshed while this action was claimed, so the result of that run does not count. */
+  refreshed?: boolean;
 }
 export interface ProducerSlot { state: 'absent' | 'prepared' | 'sealed' | 'no-op'; intentKey?: string; payloadDigest?: string; sealedAt?: string; sealedBy?: 'foreground' | 'recovery' | 'wiki-producer'; }
 export interface WorkerOwner { nonce: string; pid: number; processStartIdentity: string; claimedAt: string; heartbeatAt: string; leaseExpiresAt: string; runDeadlineAt: string; leaseGeneration: number; claimedFromRevision: number; }
@@ -25,6 +28,10 @@ export interface SessionEndJobV1 {
   actions: Record<SessionEndActionName, SessionEndActionState>; owner: WorkerOwner | null;
   phase: 'collecting' | 'ready' | 'processing' | 'recoverable-failure' | 'complete';
   completion?: { completedAt: string; terminalDigest: string; terminalRevision: number };
+  /** The started_at of last-start.json that the job was created or last refreshed after, normalized to ISO. Absent when no valid record existed then, and in jobs of older builds. */
+  sessionStartedAt?: string;
+  /** The boot this job was created or last refreshed in. Absent in jobs of older builds; see isJobFromEarlierBoot. */
+  boot?: RecordedBoot;
   /** The job's one presence reading, recorded by its owner before the callback or notification action; absent when no switch needed it. */
   presence?: { state: 'active' | 'away' | 'unknown'; idleSeconds?: number; source: string };
   /**
@@ -89,6 +96,10 @@ function lockIsReclaimable(lock: string): boolean {
     return Date.now() - Date.parse(parsed.createdAt) > 30_000;
   } catch { try { return Date.now() - fs.statSync(lock).mtimeMs > 30_000; } catch { return false; } }
 }
+/** Another process held the lock of `file` until the wait ended. */
+class ManifestLockTimeout extends Error {
+  constructor(readonly file: string) { super('session-end-manifest-lock-timeout'); }
+}
 function withLock<T>(file: string, body: () => T): T {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const lock = lockPath(file); const reclaim = `${lock}.reclaim`; let fd: number | undefined; const nonce = randomUUID();
@@ -112,7 +123,7 @@ function withLock<T>(file: string, body: () => T): T {
       Atomics.wait(LOCK_WAIT, 0, 0, Math.min(20, attempt + 1));
     }
   }
-  if (fd === undefined) throw new Error('session-end-manifest-lock-timeout');
+  if (fd === undefined) throw new ManifestLockTimeout(file);
   try { return body(); } finally { fs.closeSync(fd); try { const holder = JSON.parse(fs.readFileSync(lock, 'utf8')) as ManifestLock; if (holder.nonce === nonce) fs.unlinkSync(lock); } catch { /* missing or replaced lock is not ours to remove */ } }
 }
 const PROVENANCE_KEY_FILE = 'session-end-job.key';
@@ -249,7 +260,7 @@ export function updateSessionEndActionPayload(directory: string, sessionId: stri
   return mutateLatest(directory, sessionId, (job) => {
     if (job.jobId !== authority.jobId || !job.owner || job.owner.nonce !== authority.ownerNonce) throw new Error('owner-conflict');
     const claimed = job.actions[authority.actionName];
-    if (claimed.status !== 'claimed' || claimed.attempts !== authority.attempt || claimed.claimantNonce !== authority.ownerNonce || claimed.runner?.runnerNonce !== authority.runnerNonce || claimed.runner.phase !== 'armed') throw new Error('runner-conflict');
+    if (claimed.status !== 'claimed' || claimed.refreshed || claimed.attempts !== authority.attempt || claimed.claimantNonce !== authority.ownerNonce || claimed.runner?.runnerNonce !== authority.runnerNonce || claimed.runner.phase !== 'armed') throw new Error('runner-conflict');
     for (const name of actionNames) job.actions[name].payload = { ...job.actions[name].payload, ...payload };
   });
 }
@@ -264,16 +275,129 @@ export function setSessionEndOffRecord(directory: string, sessionId: string, off
 // resume stays visible after the marker of the session-end path is gone.
 const LAST_START_FILE = 'last-start.json';
 /**
- * True when SessionStart ran after the job was created, i.e. the session was resumed and this end is a new end.
- * A missing record means no start after the job: the repeated end gets the completed manifest back.
+ * True when SessionStart ran after the job was created or last refreshed, i.e. the session was resumed since the job's end.
+ * A job that stores the start it was created after is resumed by a valid start that differs from it, so a start written ahead of the
+ * clock stays comparable. A job without a stored start (an older build, or no record then) is resumed by a start later than its createdAt.
+ * A missing record means no start after the job: a repeated end reuses the job, completed or not.
  */
-function sessionStartedAfterJob(directory: string, sessionId: string, job: SessionEndJobV1): boolean {
+export function sessionStartedAfterJob(directory: string, sessionId: string, job: SessionEndJobV1): boolean {
+  const started = lastStartedAt(directory, sessionId);
+  if (started === undefined) return false;
+  if (job.sessionStartedAt !== undefined) return started !== Date.parse(job.sessionStartedAt);
+  return started > Date.parse(job.createdAt);
+}
+
+/** The started_at of last-start.json in epoch milliseconds; undefined when the record is missing, unreadable or has no valid time. */
+function lastStartedAt(directory: string, sessionId: string): number | undefined {
   try {
     const record = JSON.parse(fs.readFileSync(path.join(getOmcRoot(directory), 'state', 'sessions', sessionId, LAST_START_FILE), 'utf8')) as { started_at?: unknown };
-    return typeof record.started_at === 'string' && Date.parse(record.started_at) > Date.parse(job.createdAt);
+    const started = typeof record.started_at === 'string' ? Date.parse(record.started_at) : NaN;
+    return Number.isNaN(started) ? undefined : started;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+/** The start a new job is created after, as the job's sessionStartedAt; left out when the record is missing or has no valid time. */
+function startedAtField(directory: string, sessionId: string): { sessionStartedAt?: string } {
+  const started = lastStartedAt(directory, sessionId);
+  return started === undefined ? {} : { sessionStartedAt: new Date(started).toISOString() };
+}
+
+/** The kernel boot id of this machine; Linux only, null elsewhere or when unreadable. */
+function readLinuxBootId(): string | null {
+  if (process.platform !== 'linux') return null;
+  try { return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || null; } catch { return null; }
+}
+
+/** The boot a job was recorded in: `id` is the kernel boot id (null outside Linux), `time` the start of the boot in epoch seconds. */
+export interface BootIdentity { id: string | null; time: number; }
+/** The boot field of a job: the boot, and the job's sessionStartedAt when the field was written (null when it had none). */
+interface RecordedBoot extends BootIdentity { sessionStartedAt: string | null; }
+const TEST_BOOT_ID_ENV = 'OMC_SESSION_END_TEST_BOOT_ID';
+/** The current boot. Under test, OMC_SESSION_END_TEST_BOOT_ID replaces the id, since a test cannot restart the machine. */
+export function currentBootIdentity(): BootIdentity {
+  const testId = process.env.NODE_ENV === 'test' ? process.env[TEST_BOOT_ID_ENV] : undefined;
+  return { id: testId || readLinuxBootId(), time: Math.round(Date.now() / 1000 - os.uptime()) };
+}
+
+function recordedBoot(sessionStartedAt: string | undefined): RecordedBoot {
+  return { ...currentBootIdentity(), sessionStartedAt: sessionStartedAt ?? null };
+}
+
+/**
+ * Boot-time tolerance in seconds. Two starts of one machine cannot be this close together, so a boot-time difference above it is a restart.
+ * A clock correction above it only leaves a team alone, which is the safer error.
+ */
+const BOOT_TIME_TOLERANCE_SECONDS = 5;
+
+/**
+ * Whether the job was recorded before the last restart. A job without the boot field is from an older build: it counts as an earlier boot
+ * when the latest of its createdAt and sessionStartedAt is before this boot began plus BOOT_TIME_TOLERANCE_SECONDS. The session start is
+ * the later time when an older build refreshed an unfinished manifest after a restart, since that refresh updates sessionStartedAt but
+ * leaves createdAt on the previous boot. The boot start is estimated, so a job recorded within that
+ * tolerance after it is kept as an earlier boot too: the team is left alone, which is the safer error.
+ * The same refresh by an older build keeps the boot field of a newer job, which then names another session start than the job does. Only
+ * then does a start after this boot began outweigh the boot field: the wall clock can go back at a restart, so a start alone proves nothing.
+ */
+export function isJobFromEarlierBoot(job: SessionEndJobV1): boolean {
+  const current = currentBootIdentity();
+  const bootBegan = (current.time + BOOT_TIME_TOLERANCE_SECONDS) * 1000;
+  const started = job.sessionStartedAt === undefined ? NaN : Date.parse(job.sessionStartedAt);
+  const refreshedByOlderBuild = !job.boot || job.boot.sessionStartedAt !== (job.sessionStartedAt ?? null);
+  if (refreshedByOlderBuild && started >= bootBegan) return false;
+  if (!job.boot) return Date.parse(job.createdAt) < bootBegan;
+  if (job.boot.id !== null && current.id !== null) return job.boot.id !== current.id;
+  return Math.abs(job.boot.time - current.time) > BOOT_TIME_TOLERANCE_SECONDS;
+}
+
+/**
+ * Off unless OMC_KEEP_TEAMS_AFTER_RESTART is exactly 1. Then a team a restart left behind is kept. Any other value, or no value, shuts it down as before.
+ */
+export function keepTeamsAfterRestart(): boolean {
+  return process.env.OMC_KEEP_TEAMS_AFTER_RESTART === '1';
+}
+
+/** The cleanup actions a resumed session's worker runs again, with the payload of the new end. */
+const RESUME_CLEANUP_ACTIONS: readonly SessionEndActionName[] = ['foreground-cleanup', 'team-cleanup', 'python-cleanup', 'reply-cleanup'];
+
+/**
+ * Refreshes an unfinished job in place when its session was resumed. The job keeps its id, owner, producers and every action that is not a cleanup
+ * (wiki capture, chain, callback, notification, openclaw), so the chain and the wiki intent still run once. Its start is the start recorded now, so it
+ * no longer counts as resumed, and its deadlines are set anew, so its pending actions can run. Each cleanup action takes the payload of the new end.
+ * A claimed cleanup action keeps its claim but is marked refreshed: the result its worker reports does not count, and finishSessionEndAction puts it back to pending.
+ * Its attempts restart at 0 as well, so the new end gets all of them whichever way that claim ends.
+ */
+function refreshResumedJob(job: SessionEndJobV1, directory: string, payload: Record<string, unknown>): void {
+  Object.assign(job, { ...initialDeadlines(), ...startedAtField(directory, job.sessionId) });
+  job.boot = recordedBoot(job.sessionStartedAt);
+  for (const name of RESUME_CLEANUP_ACTIONS) {
+    const action = job.actions[name];
+    if (action.status === 'claimed') {
+      action.payload = payload;
+      action.refreshed = true;
+      // A reaped or released claim hands the action back with these attempts, and the old runner, which is not armed yet,
+      // compares them and does not start.
+      action.attempts = 0;
+      continue;
+    }
+    resetCleanupAction(job, name, payload);
+  }
+}
+
+/** Puts a cleanup action back to a fresh pending state for the payload of the new end; its claim, result and refresh mark are cleared. */
+function resetCleanupAction(job: SessionEndJobV1, name: SessionEndActionName, payload: Record<string, unknown>): void {
+  const action = job.actions[name];
+  action.payload = payload;
+  action.status = 'pending';
+  action.attempts = 0;
+  action.lastOutcomeCode = undefined;
+  action.claimantNonce = undefined;
+  action.claimedAt = undefined;
+  action.runner = undefined;
+  action.completedAt = undefined;
+  action.refreshed = undefined;
+  action.idempotencyKey = digest([name, job.sessionId, payload, job.jobId]);
 }
 
 /** Retries the CAS only on revision drift; a conflict thrown by `mutate` is final. */
@@ -281,12 +405,20 @@ function mutateLatest(directory: string, sessionId: string, mutate: (job: Sessio
 
 /**
  * Prepares the core manifest of a session end and returns it. The off-record flag is read here, where the hook still has the
- * real environment: the deferred actions run in children without OMC_OFF_RECORD. A repeated end of an unfinished round gets that round's job
- * back, and a completed job is replaced only for a resumed session, so the flag of this end is written to the egress actions when it differs.
+ * real environment: the deferred actions run in children without OMC_OFF_RECORD. A repeated end of the same round gets that round's job
+ * back, completed or not. A resumed session gets a new job when its job completed, and otherwise its unfinished job is refreshed; either way
+ * the flag of this end is written to the egress actions when it differs.
+ * 'busy' means that another process holds the job and does the cleanup; null means that there is no job, so nobody else does it.
  */
-export function prepareSessionEndManifest(directory: string, sessionId: string, payload: Record<string, unknown>): SessionEndJobV1 | null {
+export function prepareSessionEndManifest(directory: string, sessionId: string, payload: Record<string, unknown>): SessionEndJobV1 | 'busy' | null {
   const offRecord = isOffRecordEgress({ sessionId });
-  const manifest = prepareCoreManifest(directory, sessionId, offRecord ? { ...payload, offRecord: true } : payload);
+  let manifest: SessionEndJobV1 | null;
+  try {
+    manifest = prepareCoreManifest(directory, sessionId, offRecord ? { ...payload, offRecord: true } : payload);
+  } catch (error) {
+    if (error instanceof ManifestLockTimeout) return 'busy';
+    throw error;
+  }
   if (manifest && (manifest.actions.callback.payload?.offRecord === true) !== offRecord) setSessionEndOffRecord(directory, sessionId, offRecord);
   return manifest;
 }
@@ -300,9 +432,11 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
     let written = false;
     const result = withLock(jobPath, () => {
       const existing = readPath(jobPath);
-      // A completed manifest is final for the end that finished it: a repeated end returns it and sends nothing twice.
-      // Only a session that started again after the job was created (a resume) gets a new job.
-      if (existing?.phase === 'complete' && !sessionStartedAfterJob(directory, sessionId, existing)) return existing;
+      // A repeated end of the same round reuses its job, completed or not: a completed one sends nothing twice, an unfinished one keeps its actions.
+      // A session that started again after the job was created or last refreshed (a resume) is a new end. A completed job then gets a new job;
+      // an unfinished one is refreshed in place, so its id, owner, producers, chain and wiki intent stay with it.
+      const resumed = existing !== null && sessionStartedAfterJob(directory, sessionId, existing);
+      if (existing?.phase === 'complete' && !resumed) return existing;
       if (existing && existing.phase !== 'complete') {
         // Coexistence: a manifest created by an older OMC build (e.g. a plugin
         // install predating this version) carries a stale action list. Seed any
@@ -310,25 +444,28 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
         // deferred actions (spawn-next chain enqueue) are silently dropped and
         // the chain halts despite a recorded 'enqueued' decision.
         const missing = ACTIONS.filter(([name]) => !(name in existing.actions));
-        if (existing.producers.core.state !== 'absent') {
-          if (missing.length === 0) return existing;
-          const next: SessionEndJobV1 = { ...existing, actions: { ...existing.actions }, revision: existing.revision + 1, updatedAt: nowIso() };
-          for (const [name, klass] of missing) next.actions[name] = newAction(name, klass, payloadFor(name), sessionId, existing.jobId);
-          writeSignedJob(jobPath, next); written = true; const reread = readPath(jobPath); if (!reread || reread.revision !== next.revision) throw new Error('session-end-manifest-reread-mismatch'); return reread;
-        }
-        const next = { ...existing, producers: { ...existing.producers, core: { state: 'prepared' as const, intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) } }, actions: { ...existing.actions }, revision: existing.revision + 1, updatedAt: nowIso() };
+        if (existing.producers.core.state !== 'absent' && missing.length === 0 && !resumed) return existing;
+        const next: SessionEndJobV1 = { ...existing, actions: { ...existing.actions }, revision: existing.revision + 1, updatedAt: nowIso(), boot: recordedBoot(existing.sessionStartedAt) };
         for (const [name, klass] of missing) next.actions[name] = newAction(name, klass, payloadFor(name), sessionId, existing.jobId);
-        // A wiki-first manifest seeded these actions with an empty payload, so their key must follow the merged payload and session.
-        for (const [name, action] of Object.entries(next.actions)) if (name !== 'wiki-capture') { action.payload = payloadFor(name); action.idempotencyKey = digest([name, sessionId, action.payload, existing.jobId]); }
+        if (existing.producers.core.state === 'absent') {
+          next.producers = { ...existing.producers, core: { state: 'prepared' as const, intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) } };
+          // A wiki-first manifest seeded these actions with an empty payload, so their key must follow the merged payload and session.
+          for (const [name, action] of Object.entries(next.actions)) if (name !== 'wiki-capture') { action.payload = payloadFor(name); action.idempotencyKey = digest([name, sessionId, action.payload, existing.jobId]); }
+        }
+        if (resumed) refreshResumedJob(next, directory, durablePayload);
         writeSignedJob(jobPath, next); written = true; const reread = readPath(jobPath); if (!reread || reread.revision !== next.revision) throw new Error('session-end-manifest-reread-mismatch'); return reread;
       }
       const now = nowIso(); const jobId = randomUUID(); const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, payloadFor(name), sessionId, jobId)])) as SessionEndJobV1['actions'];
-      const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'prepared', intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) }, wiki: { state: 'absent' } }, actions, owner: null, phase: 'collecting' };
+      const started = startedAtField(directory, sessionId);
+      const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, ...started, boot: recordedBoot(started.sessionStartedAt), updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'prepared', intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) }, wiki: { state: 'absent' } }, actions, owner: null, phase: 'collecting' };
       writeSignedJob(jobPath, job); written = true; return readPath(jobPath);
     });
     if (result && written) updateTicket(directory, sessionId, true);
     return result;
-  } catch { return null; }
+  } catch (error) {
+    if (error instanceof ManifestLockTimeout && error.file === jobPath) throw error;
+    return null;
+  }
 }
 /** Foreground cleanup is idempotent local work; its durable result is the prerequisite for producer-grace sealing. */
 export function completeForegroundCleanup(directory: string, sessionId: string, outcome: Record<string, unknown>): SessionEndJobV1 | null {
@@ -366,14 +503,17 @@ export function sealWikiManifest(directory: string, sessionId: string, payload?:
     let written = false;
     const result = withLock(jobPath, () => {
       const existing = readPath(jobPath);
-      // A completed manifest is final for its end; a session that started again after it (a resume) seals its wiki intent into a new manifest.
-      if (existing?.phase === 'complete' && !sessionStartedAfterJob(directory, sessionId, existing)) return existing;
+      // Same rule as prepareCoreManifest: a completed job is final unless its session started again (a resume), which seals the wiki intent
+      // into a new job. An unfinished job is sealed into, resumed or not; prepareCoreManifest then refreshes it.
+      const resumed = existing !== null && sessionStartedAfterJob(directory, sessionId, existing);
+      if (existing?.phase === 'complete' && !resumed) return existing;
       if (!existing || existing.phase === 'complete') {
         const now = nowIso();
         const jobId = randomUUID(); const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, {}, sessionId, jobId)])) as SessionEndJobV1['actions'];
         const wiki = payload ? { state: 'sealed' as const, intentKey: digest(payload), payloadDigest: digest(payload), sealedAt: now, sealedBy: 'wiki-producer' as const } : { state: 'no-op' as const, sealedAt: now, sealedBy: 'wiki-producer' as const };
         if (payload) actions['wiki-capture'].payload = payload; else { actions['wiki-capture'].status = 'completed'; actions['wiki-capture'].completedAt = now; }
-        const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'absent' }, wiki }, actions, owner: null, phase: 'collecting' };
+        const started = startedAtField(directory, sessionId);
+        const job: SessionEndJobV1 = { version: 1, jobId, sessionId, scopeKey: digest(directory), revision: 0, createdAt: now, ...started, boot: recordedBoot(started.sessionStartedAt), updatedAt: now, ...initialDeadlines(), producers: { core: { state: 'absent' }, wiki }, actions, owner: null, phase: 'collecting' };
         writeSignedJob(jobPath, job); written = true; return readPath(jobPath);
       }
       if (['sealed', 'no-op'].includes(existing.producers.wiki.state)) return existing;
@@ -394,14 +534,14 @@ export function reapStaleSessionEndOwner(directory: string, sessionId: string, e
  * Releasing ownership without reaching `complete` is the one path that leaves a
  * job non-terminal, so the caller's reason is persisted with it (issue #4076).
  */
-export function releaseSessionEndJob(directory: string, sessionId: string, nonce: string, generation: number, reason = 'worker-released'): SessionEndJobV1 | null { return mutateLatest(directory, sessionId, (job) => { if (!job.owner || job.owner.nonce !== nonce || job.owner.leaseGeneration !== generation) throw new Error('release-conflict'); for (const action of Object.values(job.actions)) { if (action.status !== 'claimed' || !action.runner || action.runner.phase !== 'reserved') continue; action.status = 'pending'; action.attempts--; action.claimantNonce = undefined; action.runner = undefined; } job.owner = null; if (job.phase !== 'complete') { job.phase = 'recoverable-failure'; job.recoverableFailure = { reason, releasedAt: nowIso(), ownerNonce: nonce }; } }); }
+export function releaseSessionEndJob(directory: string, sessionId: string, nonce: string, generation: number, reason = 'worker-released'): SessionEndJobV1 | null { return mutateLatest(directory, sessionId, (job) => { if (!job.owner || job.owner.nonce !== nonce || job.owner.leaseGeneration !== generation) throw new Error('release-conflict'); for (const action of Object.values(job.actions)) { if (action.status !== 'claimed' || !action.runner || action.runner.phase !== 'reserved') continue; action.status = 'pending'; action.attempts = Math.max(0, action.attempts - 1); action.claimantNonce = undefined; action.runner = undefined; } job.owner = null; if (job.phase !== 'complete') { job.phase = 'recoverable-failure'; job.recoverableFailure = { reason, releasedAt: nowIso(), ownerNonce: nonce }; } }); }
 /** Evidence for a worker that exits still owning its job: it cannot be written to the manifest it failed to release (#4844). */
 function appendWorkerRecord(jobsDirectory: string, entry: Record<string, unknown>): void { try { fs.mkdirSync(jobsDirectory, { recursive: true }); fs.appendFileSync(path.join(jobsDirectory, WORKER_EXITS_FILE), `${JSON.stringify({ at: nowIso(), ...entry })}\n`); } catch { /* best effort evidence only */ } }
 export function recordSessionEndWorkerExit(directory: string, entry: Record<string, unknown>): void { try { appendWorkerRecord(sessionEndJobsDirectory(directory), entry); } catch { /* best effort evidence only */ } }
 export function updateSessionEndJob(directory: string, sessionId: string, expectedOwner: string, mutate: (job: SessionEndJobV1) => void): SessionEndJobV1 | null { return mutateLatest(directory, sessionId, (job) => { if (job.owner?.nonce !== expectedOwner || job.phase === 'complete') throw new Error('owner-conflict'); mutate(job); }); }
-export function claimSessionEndAction(directory: string, sessionId: string, ownerNonce: string, name: SessionEndActionName, deadlineAt: number): SessionEndJobV1 | null { return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => { const action = job.actions[name]; if (!action || !['pending', 'retryable'].includes(action.status) || action.claimantNonce) throw new Error('action-claim-conflict'); if (action.class === 'best-effort' && action.attempts > 0) { action.status = 'expired'; action.lastOutcomeCode = 'delivery-attempted'; return; } if ((action.class === 'required' && (action.attempts >= REQUIRED_ACTION_MAX_ATTEMPTS || Date.now() >= Date.parse(job.bestEffortDeadlineAt))) || (action.class === 'best-effort' && Date.now() >= Date.parse(job.bestEffortDeadlineAt))) { action.status = 'expired'; action.lastOutcomeCode = action.class === 'required' ? action.attempts >= REQUIRED_ACTION_MAX_ATTEMPTS ? 'required-attempt-limit' : 'required-deadline-expired' : 'deadline-expired'; return; } action.status = 'claimed'; action.attempts++; action.claimantNonce = ownerNonce; action.claimedAt = nowIso(); action.runner = { attempt: action.attempts, runnerNonce: randomUUID(), phase: 'reserved', deadlineAt: new Date(deadlineAt).toISOString() }; }); }
+export function claimSessionEndAction(directory: string, sessionId: string, ownerNonce: string, name: SessionEndActionName, deadlineAt: number): SessionEndJobV1 | null { return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => { const action = job.actions[name]; if (!action || !['pending', 'retryable'].includes(action.status) || action.claimantNonce) throw new Error('action-claim-conflict'); if (action.class === 'best-effort' && action.attempts > 0) { action.status = 'expired'; action.lastOutcomeCode = 'delivery-attempted'; return; } if ((action.class === 'required' && (action.attempts >= REQUIRED_ACTION_MAX_ATTEMPTS || Date.now() >= Date.parse(job.bestEffortDeadlineAt))) || (action.class === 'best-effort' && Date.now() >= Date.parse(job.bestEffortDeadlineAt))) { action.status = 'expired'; action.lastOutcomeCode = action.class === 'required' ? action.attempts >= REQUIRED_ACTION_MAX_ATTEMPTS ? 'required-attempt-limit' : 'required-deadline-expired' : 'deadline-expired'; return; } action.status = 'claimed'; action.attempts++; action.claimantNonce = ownerNonce; action.refreshed = undefined; action.claimedAt = nowIso(); action.runner = { attempt: action.attempts, runnerNonce: randomUUID(), phase: 'reserved', deadlineAt: new Date(deadlineAt).toISOString() }; }); }
 export function markSessionEndActionRunner(directory: string, sessionId: string, ownerNonce: string, name: SessionEndActionName, runnerNonce: string, phase: 'started' | 'armed' | 'result-recorded'): SessionEndJobV1 | null { return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => { const action = job.actions[name]; if (action.status !== 'claimed' || action.runner?.runnerNonce !== runnerNonce) throw new Error('runner-phase-conflict'); action.runner.phase = phase; }); }
-export function finishSessionEndAction(directory: string, sessionId: string, ownerNonce: string, name: SessionEndActionName, runnerNonce: string, completed: boolean, code: string): SessionEndJobV1 | null { return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => { const action = job.actions[name]; if (action.status !== 'claimed' || action.claimantNonce !== ownerNonce || action.runner?.runnerNonce !== runnerNonce) throw new Error('action-result-conflict'); action.status = completed ? 'completed' : action.class === 'best-effort' ? 'expired' : 'retryable'; action.lastOutcomeCode = code; action.completedAt = completed ? nowIso() : undefined; action.claimantNonce = undefined; action.runner.phase = 'terminal'; }); }
+export function finishSessionEndAction(directory: string, sessionId: string, ownerNonce: string, name: SessionEndActionName, runnerNonce: string, completed: boolean, code: string): SessionEndJobV1 | null { return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => { const action = job.actions[name]; if (action.status !== 'claimed' || action.claimantNonce !== ownerNonce || action.runner?.runnerNonce !== runnerNonce) throw new Error('action-result-conflict'); if (action.refreshed) { resetCleanupAction(job, name, action.payload); return; } action.status = completed ? 'completed' : action.class === 'best-effort' ? 'expired' : 'retryable'; action.lastOutcomeCode = code; action.completedAt = completed ? nowIso() : undefined; action.claimantNonce = undefined; action.runner.phase = 'terminal'; }); }
 /** Records the job's presence reading under its owner's nonce; the notification actions read it from the manifest. */
 export function recordSessionEndPresence(directory: string, sessionId: string, ownerNonce: string, presence: { state: 'active' | 'away' | 'unknown'; idleSeconds?: number; source: string }): SessionEndJobV1 | null { return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => { job.presence = presence; }); }
 /** Claims fair durable discovery tickets and retires tickets whose manifests are terminal. */

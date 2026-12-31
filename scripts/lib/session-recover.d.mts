@@ -48,3 +48,21 @@ export function isClaudeHost(args: string): boolean;
 export function hostProcess(startPid?: number, lookup?: ProcessLookup): { pid: number; start: string } | null;
 export function hostAlive(record: RecoverRecord | null, lookup?: ProcessLookup): boolean | null;
 export function foreignHost(record: RecoverRecord): boolean;
+
+export interface RecoverHookData {
+  cwd?: unknown;
+  transcript_path?: unknown;
+  permission_mode?: unknown;
+  model?: unknown;
+  [key: string]: unknown;
+}
+
+/** SessionStart: writes the recover record of the session. Writes no record for a team worker (an existing record keeps its files but loses its host) or without OMC_RECOVER=1. */
+export function recordSessionForRecovery(args: {
+  omcRoot: string;
+  directory: string;
+  data: RecoverHookData;
+  sessionId: string;
+  env?: Record<string, string | undefined>;
+  lookup?: ProcessLookup;
+}): void;

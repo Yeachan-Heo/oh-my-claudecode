@@ -63,6 +63,8 @@ export interface RecoverDeadWorkerOwnerInput {
   requestId: string;
   instanceId: string;
   timeoutMs?: number;
+  /** Re-open the worker's provider conversation when it was recorded; absent means a fresh start. */
+  resumeConversation?: boolean;
   bootstrap?: RecoveryOwnerBootstrap;
 }
 
@@ -170,6 +172,8 @@ export interface RecoveryIntentRecord {
   operation: 'recover-worker';
   workspace_hash: string;
   payload_hash: string;
+  /** Present only for requests that resume the conversation; never part of payload_hash. */
+  resume_conversation?: true;
   created_at: string;
 }
 
@@ -189,6 +193,7 @@ export function parseRecoveryIntent(raw: string): RecoveryIntentRecord {
     || typeof intent.team_name !== 'string' || intent.team_name.length === 0
     || typeof intent.worker_name !== 'string' || intent.worker_name.length === 0
     || !isValidTeamInstanceId(intent.instance_id)
+    || (intent.resume_conversation !== undefined && intent.resume_conversation !== true)
     || intent.payload_hash !== canonicalRecoveryPayloadHash({ operation: intent.operation,
       workspaceHash: intent.workspace_hash, teamName: intent.team_name, workerName: intent.worker_name,
       instanceId: intent.instance_id })
@@ -205,11 +210,27 @@ function validateRecoveryIntent(intent: RecoveryIntentRecord, input: RecoverDead
   if (intent.request_id !== input.requestId || intent.recovery_id !== recoveryId || intent.operation !== 'recover-worker'
     || intent.workspace_hash !== expectedWorkspaceHash || intent.payload_hash !== expectedPayloadHash
     || intent.team_name !== input.teamName || intent.worker_name !== input.workerName
-    || intent.instance_id.toLowerCase() !== normalizeRecoveryInstanceId(input.instanceId)) {
+    || intent.instance_id.toLowerCase() !== normalizeRecoveryInstanceId(input.instanceId)
+    || (intent.resume_conversation === true) !== (input.resumeConversation === true)) {
     throw new Error('invalid_persisted_state');
   }
 }
 
+/** Conversation mode of the intent published for a recovery; null while the reservation has no intent yet. */
+async function intentResumeMode(cwd: string, teamName: string, recoveryId: string): Promise<boolean | null> {
+  try {
+    return parseRecoveryIntent(await readFile(absPath(cwd, TeamPaths.recoveryIntent(teamName, recoveryId)), 'utf8'))
+      .resume_conversation === true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+/**
+ * Publishes the intent by hard link, so an existing intent is never replaced. Callers hold the team lifecycle lock,
+ * and a request that finds an intent of another conversation mode fails validation instead of overwriting it.
+ */
 async function publishIntent(input: RecoverDeadWorkerOwnerInput, recoveryId: string): Promise<void> {
   const path = absPath(input.cwd, TeamPaths.recoveryIntent(input.teamName, recoveryId));
   try {
@@ -225,6 +246,7 @@ async function publishIntent(input: RecoverDeadWorkerOwnerInput, recoveryId: str
     recovery_id: recoveryId, operation: intentPayload.operation, workspace_hash: intentPayload.workspaceHash,
     payload_hash: canonicalRecoveryPayloadHash(intentPayload), team_name: input.teamName, worker_name: input.workerName,
     instance_id: intentPayload.instanceId,
+    ...(input.resumeConversation === true ? { resume_conversation: true as const } : {}),
     created_at: new Date().toISOString() };
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const candidate = `${path}.candidate.${process.pid}.${randomUUID()}`;
@@ -560,6 +582,35 @@ export function createRecoveryOwnerClient(
   timing: { minTimeoutMs?: number; maxTimeoutMs?: number; pollIntervalMs?: number; persistentOwnerBootstrap?: boolean;
     bootstrapOwner?: (input: RecoverDeadWorkerOwnerInput, priorEpoch: number | null) => Promise<boolean> } = {},
 ): RecoveryOwnerClient {
+  /**
+   * Makes a live owner serve an intent of this team. A missing or dead owner is bootstrapped for that intent's
+   * own request; a live or unknown owner is left alone.
+   */
+  const raiseOwner = async (ownerInput: RecoverDeadWorkerOwnerInput): Promise<void> => {
+    if (await teamRecoveryState(ownerInput.cwd, ownerInput.teamName) !== 'v2') return;
+    const availability = await ownerAvailability(ownerInput.cwd, ownerInput.teamName, ownerInput.instanceId);
+    if (availability === 'unknown' || availability === 'live') return;
+    let priorEpoch: number | null = null;
+    try { priorEpoch = readLatestOwnerEpoch(ownerInput.cwd, ownerInput.teamName)?.epoch ?? null; } catch { priorEpoch = null; }
+    const bootstrapOwner = timing.bootstrapOwner ?? bootstrapPersistentOwner;
+    // Custom test/integration hooks do not perform the child election
+    // handshake; still preflight their intended instance before any
+    // callback effect.  The real bootstrap acquires the lifecycle lock
+    // only for setup, then waits outside it.
+    if (bootstrapOwner !== bootstrapPersistentOwner) {
+      try {
+        const binding = recoveryInstanceBinding(ownerInput);
+        await withTeamInstanceLifecycleLock(binding.cwd, binding.team_name, async () => {
+          await assertRecoveryInstanceUnderLock(ownerInput);
+          await bootstrapOwner(ownerInput, priorEpoch);
+        });
+      } catch {
+        // The request stays pending; no owner was raised for it.
+      }
+    } else {
+      await bootstrapOwner(ownerInput, priorEpoch);
+    }
+  };
   return {
     async recoverDeadWorker(input: RecoverDeadWorkerOwnerInput): Promise<RecoverDeadWorkerV2Result> {
       const requestId = input.requestId || randomUUID();
@@ -613,6 +664,13 @@ export function createRecoveryOwnerClient(
             }
           }
           const active = findActiveIdenticalReservation(normalized.cwd, payload);
+          // An identical request in flight is joined only when it asks for the same conversation mode. A reservation
+          // without a published intent has no mode yet, so the joiner publishes its own intent below.
+          const activeMode = active ? await intentResumeMode(normalized.cwd, normalized.teamName, active.recovery_id) : null;
+          if (active && activeMode !== null && activeMode !== (normalized.resumeConversation === true)) {
+            return { kind: 'busy' as const, recoveryId: active.recovery_id,
+              ownerInput: { ...normalized, requestId: active.request_id, resumeConversation: activeMode } };
+          }
           // Any reservation/intent publication must first prove that the
           // caller's intended instance still owns the canonical name.  A
           // stale request from instance A therefore remains pending when B
@@ -656,6 +714,14 @@ export function createRecoveryOwnerClient(
       if (admitted.kind === 'blocked') {
         return timeoutResult(normalized, admitted.recoveryId);
       }
+      if (admitted.kind === 'busy') {
+        // The intent in flight keeps its mode; its missing or dead owner is raised before the conflict is reported.
+        if (timing.persistentOwnerBootstrap) await raiseOwner(admitted.ownerInput);
+        return { outcome: 'failed', committed: false, error: 'team_mutation_busy', requestId,
+          recoveryId: admitted.recoveryId, teamName: normalized.teamName, workerName: normalized.workerName,
+          updatedAt: new Date().toISOString(),
+          message: 'An identical recovery request with a different conversation mode is already in progress.' };
+      }
       if (admitted.kind === 'terminal') return admitted.result;
       if (admitted.kind === 'conflict') {
         return { outcome: 'failed', committed: false, error: 'recovery_attempt_conflict', requestId,
@@ -665,42 +731,11 @@ export function createRecoveryOwnerClient(
       if (admitted.kind === 'final') return admitted.result;
       const { admission, canonical, canonicalInput } = admitted;
       const outcomeRequestId = canonical.request_id;
+      // Bootstrap publication/rebind is intentionally transient. A child may have
+      // published the immutable successor epoch but lost its config CAS; the same
+      // canonical request must remain replayable rather than being terminalized.
       if (timing.persistentOwnerBootstrap) {
-        const state = await teamRecoveryState(normalized.cwd, normalized.teamName);
-        let ownerReady: boolean | null = false;
-        if (state === 'v2') {
-          const availability = await ownerAvailability(normalized.cwd, normalized.teamName, normalized.instanceId);
-          if (availability === 'unknown') ownerReady = null;
-          else if (availability === 'live') ownerReady = true;
-          else {
-            let priorEpoch: number | null = null;
-            try { priorEpoch = readLatestOwnerEpoch(normalized.cwd, normalized.teamName)?.epoch ?? null; } catch { priorEpoch = null; }
-            const bootstrapOwner = timing.bootstrapOwner ?? bootstrapPersistentOwner;
-            // Custom test/integration hooks do not perform the child election
-            // handshake; still preflight their intended instance before any
-            // callback effect.  The real bootstrap acquires the lifecycle lock
-            // only for setup, then waits outside it.
-            if (bootstrapOwner !== bootstrapPersistentOwner) {
-              try {
-                const binding = recoveryInstanceBinding(canonicalInput);
-                ownerReady = await withTeamInstanceLifecycleLock(binding.cwd, binding.team_name, async () => {
-                  await assertRecoveryInstanceUnderLock(canonicalInput);
-                  return bootstrapOwner(canonicalInput, priorEpoch);
-                });
-              } catch {
-                ownerReady = false;
-              }
-            } else {
-              ownerReady = await bootstrapOwner(canonicalInput, priorEpoch);
-            }
-          }
-        }
-        // Bootstrap publication/rebind is intentionally transient. A child may have
-        // published the immutable successor epoch but lost its config CAS; the same
-        // canonical request must remain replayable rather than being terminalized.
-        if (ownerReady === null || ownerReady === false) {
-          // Leave the intent/reservation intact and wait for a subsequent owner or retry.
-        }
+        await raiseOwner(canonicalInput);
       } else if (admission.kind === 'created') {
         void (async () => {
           if (!await assertRecoveryInstance(canonicalInput)) return;

@@ -1574,6 +1574,7 @@ describe('team-server artifact convergence + scoped cleanup', () => {
       instanceId: INSTANCE_ID,
       force: true,
       timeoutMs: 0,
+      closedBy: 'mcp',
     });
     expect(runtimeMocks.shutdownTeam).not.toHaveBeenCalled();
     expect(existsSync(teamDir)).toBe(true);

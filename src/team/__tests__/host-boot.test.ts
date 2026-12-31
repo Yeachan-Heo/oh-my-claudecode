@@ -1,0 +1,122 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { isTeamFromEarlierBoot } from '../host-boot.js';
+import { machineIdNow } from '../../../scripts/lib/session-recover.mjs';
+import type { TeamConfig } from '../types.js';
+
+type HostBoot = NonNullable<TeamConfig['host_boot']>;
+
+const LINUX_HOST: HostBoot = { machine_id: 'machine-a', hostname: 'host-a', boot_id: 'boot-1', boot_time: 1_000_000 };
+const MAC_HOST: HostBoot = { machine_id: 'ioplatform:UUID-1', hostname: 'mac-a', boot_id: null, boot_time: 1_000_000 };
+
+const realPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+
+function setPlatform(value: NodeJS.Platform): void {
+  Object.defineProperty(process, 'platform', { value });
+}
+
+// A fresh module per case, so the IOPlatformUUID kept for the process starts empty, and a spy stands in for ioreg.
+async function loadHostBootWithIoreg(spawnSync: (...args: unknown[]) => unknown) {
+  vi.resetModules();
+  vi.doMock('node:child_process', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('node:child_process')>()),
+    spawnSync,
+  }));
+  return import('../host-boot.js');
+}
+
+afterEach(() => {
+  Object.defineProperty(process, 'platform', realPlatform);
+  vi.doUnmock('node:child_process');
+  vi.resetModules();
+});
+
+describe('isTeamFromEarlierBoot', () => {
+  it('is true for another boot id of the same machine and host', () => {
+    expect(isTeamFromEarlierBoot({ host_boot: LINUX_HOST }, { ...LINUX_HOST, boot_id: 'boot-2' })).toBe(true);
+  });
+
+  it('is false for another machine', () => {
+    expect(isTeamFromEarlierBoot({ host_boot: LINUX_HOST }, { ...LINUX_HOST, machine_id: 'machine-b', boot_id: 'boot-2' })).toBe(false);
+  });
+
+  it('is false for another host name with the same machine id, as on a cloned machine', () => {
+    expect(isTeamFromEarlierBoot({ host_boot: LINUX_HOST }, { ...LINUX_HOST, hostname: 'host-b', boot_id: 'boot-2' })).toBe(false);
+  });
+
+  it('is false for the same boot id, whatever the boot time', () => {
+    expect(isTeamFromEarlierBoot({ host_boot: LINUX_HOST }, { ...LINUX_HOST, boot_time: 1_000_900 })).toBe(false);
+  });
+
+  it('is false for a team with no host record', () => {
+    expect(isTeamFromEarlierBoot({}, LINUX_HOST)).toBe(false);
+  });
+
+  it('compares boot times where no boot id is known: 60 s is the same boot, 600 s another one', () => {
+    expect(isTeamFromEarlierBoot({ host_boot: MAC_HOST }, { ...MAC_HOST, boot_time: 1_000_060 })).toBe(false);
+    expect(isTeamFromEarlierBoot({ host_boot: MAC_HOST }, { ...MAC_HOST, boot_time: 1_000_600 })).toBe(true);
+  });
+
+  it('ignores a renamed host when both machine ids are the same IOPlatformUUID', () => {
+    expect(isTeamFromEarlierBoot({ host_boot: MAC_HOST }, { ...MAC_HOST, hostname: 'mac-renamed', boot_time: 1_000_600 })).toBe(true);
+  });
+
+  it('is false for another IOPlatformUUID', () => {
+    expect(isTeamFromEarlierBoot({ host_boot: MAC_HOST }, { ...MAC_HOST, machine_id: 'ioplatform:UUID-2', boot_time: 1_000_600 })).toBe(false);
+  });
+});
+
+describe('hostBootNow', () => {
+  it('reads the IOPlatformUUID and boot session UUID on macOS once and keeps them for the process', async () => {
+    const spawnSync = vi.fn((...args: unknown[]) => {
+      const [command, commandArgs] = args as [string, string[]];
+      if (command === '/usr/sbin/ioreg') return { status: 0, stdout: '{\n  "IOPlatformUUID" = "ABC-123"\n}' };
+      if (command === '/usr/sbin/sysctl' && commandArgs.join(' ') === '-n kern.bootsessionuuid') {
+        return { status: 0, stdout: '11111111-1111-4111-8111-111111111111\n' };
+      }
+      return { status: 1, stdout: '' };
+    });
+    const { hostBootNow } = await loadHostBootWithIoreg(spawnSync);
+    setPlatform('darwin');
+    expect(hostBootNow().machine_id).toBe('ioplatform:ABC-123');
+    expect(hostBootNow().boot_id).toBe('11111111-1111-4111-8111-111111111111');
+    expect(hostBootNow().machine_id).toBe('ioplatform:ABC-123');
+    expect(hostBootNow().boot_id).toBe('11111111-1111-4111-8111-111111111111');
+    expect(spawnSync).toHaveBeenCalledTimes(2);
+  });
+
+  it('falls back to machineIdNow and no boot id when macOS probes fail', async () => {
+    const spawnSync = vi.fn(() => ({ status: 1, stdout: '' }));
+    const { hostBootNow } = await loadHostBootWithIoreg(spawnSync);
+    setPlatform('darwin');
+    expect(hostBootNow().machine_id).toBe(machineIdNow());
+    expect(hostBootNow().boot_id).toBeNull();
+  });
+
+  it('reads the macOS boot session id again after a failed read', async () => {
+    const id = '11111111-1111-4111-8111-111111111111';
+    const spawnSync = vi.fn()
+      .mockReturnValueOnce({ status: null, stdout: '' })
+      .mockReturnValue({ status: 0, stdout: `${id}\n` });
+    const { readBootId } = await loadHostBootWithIoreg(spawnSync);
+    setPlatform('darwin');
+    expect([readBootId(), readBootId(), readBootId()]).toEqual([null, id, id]);
+    expect(spawnSync).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores a malformed macOS boot session id', async () => {
+    const spawnSync = vi.fn((...args: unknown[]) => (args[0] === '/usr/sbin/sysctl'
+      ? { status: 0, stdout: 'boot-earlier\n' }
+      : { status: 1, stdout: '' }));
+    const { readBootId } = await loadHostBootWithIoreg(spawnSync);
+    setPlatform('darwin');
+    expect(readBootId()).toBeNull();
+  });
+
+  it('does not run macOS probes outside macOS', async () => {
+    const spawnSync = vi.fn(() => ({ status: 0, stdout: '"IOPlatformUUID" = "ABC-123"' }));
+    const { hostBootNow } = await loadHostBootWithIoreg(spawnSync);
+    setPlatform('linux');
+    expect(hostBootNow().machine_id).toBe(machineIdNow());
+    expect(spawnSync).not.toHaveBeenCalled();
+  });
+});

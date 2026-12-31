@@ -10,6 +10,7 @@ import { captureOwnedProcessGroup, getProcessStartIdentitySync, isProcessAlive, 
 import type { CliAgentType } from './model-contract.js';
 import { isProviderName } from './providers.js';
 import { isValidTeamInstanceId, type TeamInstanceId } from './types.js';
+import { readBootId } from './host-boot.js';
 import { absPath, TeamPaths } from './state-paths.js';
 import { atomicWriteJson } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLock } from '../lib/file-lock.js';
@@ -256,6 +257,8 @@ interface WorkerLaunchProviderStarted extends WorkerLaunchIdentity {
   authority_digest?: string;
   supervisor_completion_path?: string;
   process_group_id?: number;
+  /** Boot id of the host the provider started in; absent where the platform has none. */
+  boot_id?: string;
 }
 
 /** Completion evidence emitted by the launch-owned POSIX supervisor wrapper. */
@@ -392,10 +395,36 @@ function isValidProviderEnvironment(value: unknown, platform: NodeJS.Platform = 
   try { normalizeProviderEnvironment(value as Record<string, string>, platform); return true; } catch { return false; }
 }
 
-function parseEnvPassthrough(value: string | undefined): string[] {
+export function parseEnvPassthrough(value: string | undefined): string[] {
   if (!value || value.trim().length === 0) return [];
   // Split by comma and trim each key
   return value.split(',').map(k => k.trim()).filter(k => k.length > 0);
+}
+
+/** The account identity keys a worker keeps. claude finds its macOS keychain login through USER; without it the worker starts logged out. */
+function identityEnvKeys(platform: NodeJS.Platform): readonly string[] {
+  return platform === 'win32' ? ['USERPROFILE'] : ['HOME', 'USER'];
+}
+
+/**
+ * Whether a worker started on this host receives the variable `name`, whatever its value in the leader: it is a baseline key,
+ * an identity key, a key of the worker's provider environment, or named in OMC_TEAM_WORKER_ENV_PASSTHROUGH. Compared without
+ * case on Windows, as buildProviderEnvironment does.
+ */
+export function workerReceivesEnvName(
+  name: string,
+  providerEnv: Readonly<Record<string, string>>,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const received = [
+    ...SAFE_BASELINE_ENV_KEYS,
+    ...identityEnvKeys(platform),
+    ...Object.keys(providerEnv),
+    ...parseEnvPassthrough(env.OMC_TEAM_WORKER_ENV_PASSTHROUGH),
+  ];
+  if (platform === 'win32') return received.some(key => key.toUpperCase() === name.toUpperCase());
+  return received.includes(name);
 }
 
 export function buildProviderEnvironment(
@@ -406,9 +435,7 @@ export function buildProviderEnvironment(
 ): Record<string, string> {
   const normalized = normalizeProviderEnvironment(providerEnv, platform);
   const baseline: Record<string, string> = {};
-  // claude finds its macOS keychain login through USER; without it the worker starts logged out.
-  const identityKeys = platform === 'win32' ? ['USERPROFILE'] : ['HOME', 'USER'];
-  for (const key of [...SAFE_BASELINE_ENV_KEYS, ...identityKeys]) {
+  for (const key of [...SAFE_BASELINE_ENV_KEYS, ...identityEnvKeys(platform)]) {
     const value = sourceEnv[key];
     if (typeof value === 'string' && value.length > 0) baseline[key] = value;
   }
@@ -1930,6 +1957,56 @@ export async function terminateWorkerLaunchProvider(
   return false;
 }
 
+const BOOT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/** The boot id the provider start was recorded in; a value the kernel cannot have written counts as absent, so it proves no restart. */
+function recordedBootIdOf(record: Partial<WorkerLaunchProviderStarted>): string | undefined {
+  return typeof record.boot_id === 'string' && BOOT_ID.test(record.boot_id) ? record.boot_id : undefined;
+}
+
+/**
+ * Records that the provider of this attempt ended with an earlier boot of the machine: its termination proof is written without any signal,
+ * because the process of the record is gone or its pid may belong to another process now. Call it only after isTeamFromEarlierBoot has
+ * judged the team's host, or for a helper with parked.cleanup_pending. Safe to repeat.
+ * Only a valid boot id stored with the provider start and a different valid boot id of this boot prove the restart: a clock reading is
+ * not boot evidence (it can be corrected, and a detached descendant outlives a recorded process group that appears absent). Equal ids,
+ * a missing or malformed id on either side, and a platform without boot ids write nothing. The identity decides the rest: a live or
+ * inconclusive identity writes nothing, only a dead or reused pid ended.
+ * Returns false when there is no start record or no process group in it, the boot ids do not prove a restart, the identity is live or
+ * inconclusive, or the proof cannot be written.
+ */
+export async function recordWorkerLaunchEndedByReboot(
+  attempt: WorkerLaunchAttempt,
+): Promise<boolean> {
+  const currentBootId = readBootId();
+  try {
+    return await withFileLock(lockPathFor(attempt.currentPath), async () => {
+      const started = await readJson(attempt.startedPath);
+      if (started.kind !== 'value' || !started.value || typeof started.value !== 'object' || Array.isArray(started.value)) return false;
+      const record = started.value as Partial<WorkerLaunchProviderStarted>;
+      if (!identityMatches(record, attempt)
+        || record.kind !== 'worker_launch_provider_started'
+        || !isPositiveProcessId(record.pid)
+        || !isValidProcessStartIdentity(record.process_start_identity)) return false;
+      if (process.platform !== 'win32' && !isPositiveProcessId(record.process_group_id)) return false;
+      const recordedBootId = recordedBootIdOf(record);
+      if (recordedBootId === undefined || currentBootId === null || !BOOT_ID.test(currentBootId)
+        || recordedBootId === currentBootId) return false;
+      // A live process with the recorded identity is still the provider, whatever the boot ids say; only a dead or reused pid ended.
+      const liveness = await isProcessIdentityLive(record.pid, record.process_start_identity, Date.now() + 1_000);
+      if (liveness !== 'dead' && liveness !== 'mismatch') return false;
+      return await publishWorkerLaunchTerminationComplete(
+        `${attempt.startedPath}.termination-complete`,
+        attempt,
+        record,
+        'previous_boot',
+      );
+    }, { timeoutMs: 10_000, retryDelayMs: 10 });
+  } catch {
+    return false;
+  }
+}
+
 function isProcessGroupAbsent(processGroupId: unknown): boolean {
   if (process.platform === 'win32' || !Number.isSafeInteger(processGroupId) || Number(processGroupId) <= 0) return false;
   try {
@@ -1952,6 +2029,7 @@ async function publishWorkerLaunchTerminationComplete(
   terminationCompletePath: string,
   attempt: WorkerLaunchAttempt,
   record: Partial<WorkerLaunchProviderStarted>,
+  reason?: string,
 ): Promise<boolean> {
   const existingComplete = await readJson(terminationCompletePath);
   if (existingComplete.kind === 'absent') {
@@ -1960,6 +2038,7 @@ async function publishWorkerLaunchTerminationComplete(
         ...identityOf(attempt), kind: 'worker_launch_termination_complete', cleanup_verified: true,
         pid: record.pid, process_start_identity: record.process_start_identity,
         ...(process.platform !== 'win32' ? { process_group_id: record.process_group_id } : {}),
+        ...(reason !== undefined ? { reason } : {}),
         written_at: new Date().toISOString(),
       });
       return true;
@@ -2403,6 +2482,7 @@ async function publishProviderStarted(
   supervisorCompletionPath?: string,
   processGroupId?: number,
 ): Promise<boolean> {
+  const bootId = readBootId();
   const record: WorkerLaunchProviderStarted = {
     schema_version: spec.schema_version,
     attempt_id: spec.attempt_id,
@@ -2421,6 +2501,7 @@ async function publishProviderStarted(
     written_at: new Date().toISOString(),
     authority_digest: spec.authority_digest,
     ...(processGroupId !== undefined ? { process_group_id: processGroupId } : {}),
+    ...(bootId !== null ? { boot_id: bootId } : {}),
   };
   try {
     await writeExclusiveAtomic(spec.started_path, record);

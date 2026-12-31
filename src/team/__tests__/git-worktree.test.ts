@@ -13,6 +13,7 @@ import {
   restoreWorktreeRootAgents,
   prepareWorkerWorktreeForRemoval,
   workerWorktreeChanged,
+  composeRootAgents,
 } from '../git-worktree.js';
 
 describe('git-worktree', () => {
@@ -194,7 +195,7 @@ describe('git-worktree', () => {
       const agentsPath = join(info.path, 'AGENTS.md');
 
       installWorktreeRootAgents(teamName, 'worker-agents-existing', repoDir, info.path, 'managed overlay\n');
-      expect(readFileSync(agentsPath, 'utf-8')).toBe('managed overlay\n');
+      expect(readFileSync(agentsPath, 'utf-8')).toBe(composeRootAgents('managed overlay\n', 'original root instructions\n'));
 
       removeWorkerWorktree(teamName, 'worker-agents-existing', repoDir);
       expect(existsSync(info.path)).toBe(false);
@@ -216,7 +217,7 @@ describe('git-worktree', () => {
       expect(result.preserved).toHaveLength(1);
       expect(result.preserved[0]?.reason).toMatch(/worktree_dirty/);
       expect(existsSync(info.path)).toBe(true);
-      expect(readFileSync(agentsPath, 'utf-8')).toBe('managed overlay\n');
+      expect(readFileSync(agentsPath, 'utf-8')).toBe(composeRootAgents('managed overlay\n', 'original root instructions\n'));
       expect(existsSync(backupPath)).toBe(true);
       expect(listTeamWorktrees(teamName, repoDir).map(w => w.workerName)).toContain(workerName);
     });
@@ -272,6 +273,59 @@ describe('git-worktree', () => {
       expect(() => removeWorkerWorktree(teamName, 'worker-agents-edited', repoDir)).toThrow(/agents_dirty/);
       expect(existsSync(info.path)).toBe(true);
       expect(readFileSync(agentsPath, 'utf-8')).toBe('worker edited instructions\n');
+    });
+
+    it('puts the worker block before the repository AGENTS.md and restores the original byte for byte', () => {
+      writeFileSync(join(repoDir, 'AGENTS.md'), 'original root instructions\n');
+      execFileSync('git', ['add', 'AGENTS.md'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Add root agents'], { cwd: repoDir, stdio: 'pipe' });
+      const info = createWorkerWorktree(teamName, 'worker-agents-block', repoDir);
+      const agentsPath = join(info.path, 'AGENTS.md');
+
+      installWorktreeRootAgents(teamName, 'worker-agents-block', repoDir, info.path, 'managed overlay\n');
+      const installed = readFileSync(agentsPath, 'utf-8');
+      expect(installed.startsWith('<!-- OMC:TEAM:WORKER:START -->\nmanaged overlay')).toBe(true);
+      expect(installed.endsWith('original root instructions\n')).toBe(true);
+
+      expect(restoreWorktreeRootAgents(teamName, 'worker-agents-block', repoDir, info.path)).toEqual({ restored: true });
+      expect(readFileSync(agentsPath, 'utf-8')).toBe('original root instructions\n');
+      expect(execFileSync('git', ['status', '--porcelain'], { cwd: info.path, encoding: 'utf-8', stdio: 'pipe' })).toBe('');
+    });
+
+    it('keeps one worker block and one copy of the original when the overlay is installed again', () => {
+      writeFileSync(join(repoDir, 'AGENTS.md'), 'original root instructions\n');
+      execFileSync('git', ['add', 'AGENTS.md'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Add root agents'], { cwd: repoDir, stdio: 'pipe' });
+      const info = createWorkerWorktree(teamName, 'worker-agents-reinstall', repoDir);
+      const agentsPath = join(info.path, 'AGENTS.md');
+
+      installWorktreeRootAgents(teamName, 'worker-agents-reinstall', repoDir, info.path, 'managed overlay\n');
+      installWorktreeRootAgents(teamName, 'worker-agents-reinstall', repoDir, info.path, 'managed overlay 2\n');
+      const installed = readFileSync(agentsPath, 'utf-8');
+      expect(installed).toBe(composeRootAgents('managed overlay 2\n', 'original root instructions\n'));
+      expect(installed.split('<!-- OMC:TEAM:WORKER:START -->')).toHaveLength(2);
+      expect(installed.split('original root instructions')).toHaveLength(2);
+
+      expect(restoreWorktreeRootAgents(teamName, 'worker-agents-reinstall', repoDir, info.path)).toEqual({ restored: true });
+      expect(readFileSync(agentsPath, 'utf-8')).toBe('original root instructions\n');
+    });
+
+    it('keeps the whole worker block within the first 32 KiB of a 40 KiB original', () => {
+      const original = 'rule\n'.repeat(8192);
+      expect(Buffer.byteLength(original)).toBe(40 * 1024);
+      writeFileSync(join(repoDir, 'AGENTS.md'), original);
+      execFileSync('git', ['add', 'AGENTS.md'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Add large root agents'], { cwd: repoDir, stdio: 'pipe' });
+      const info = createWorkerWorktree(teamName, 'worker-agents-large', repoDir);
+      const agentsPath = join(info.path, 'AGENTS.md');
+
+      installWorktreeRootAgents(teamName, 'worker-agents-large', repoDir, info.path, 'managed overlay\n');
+      const installed = readFileSync(agentsPath);
+      const endMarker = Buffer.from('<!-- OMC:TEAM:WORKER:END -->');
+      const endAt = installed.indexOf(endMarker);
+      expect(endAt).toBeGreaterThanOrEqual(0);
+      expect(endAt + endMarker.length).toBeLessThanOrEqual(32 * 1024);
+      expect(installed.toString('utf-8').endsWith(original)).toBe(true);
     });
   });
 
@@ -486,7 +540,7 @@ describe('git-worktree', () => {
       const agentsPath = join(info.path, 'AGENTS.md');
 
       installWorktreeRootAgents(teamName, 'worker-agents', repoDir, info.path, 'managed worker overlay');
-      expect(readFileSync(agentsPath, 'utf-8')).toBe('managed worker overlay');
+      expect(readFileSync(agentsPath, 'utf-8')).toBe(composeRootAgents('managed worker overlay', 'original instructions'));
 
       restoreWorktreeRootAgents(teamName, 'worker-agents', repoDir, info.path);
       expect(readFileSync(agentsPath, 'utf-8')).toBe('original instructions');

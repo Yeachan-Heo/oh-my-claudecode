@@ -1,0 +1,488 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { atomicWriteJson, safeReadJson } from '../lib/atomic-write.js';
+import { formatOmcCliInvocation } from '../utils/omc-cli-rendering.js';
+import { absPath, TeamPaths } from './state-paths.js';
+import { isRuntimeV2Enabled } from './runtime-flags.js';
+import {
+  assertTeamInstanceUnderLock,
+  createTeamInstanceBinding,
+  withTeamInstanceLifecycleLock,
+} from './team-instance.js';
+import {
+  currentProcessStartIdentity,
+  isProcessIdentityDead,
+  isValidProcessStartIdentity,
+} from './team-owner-epoch.js';
+import {
+  DEFAULT_SILENCE_MS,
+  STALL_GRACE_MS,
+  deriveWorkerAttention,
+  isWorkerDead,
+  workableTaskIds,
+  type WorkerAttention,
+  type WorkerAttentionKind,
+} from './worker-attention.js';
+import type { TeamSnapshotV2 } from './runtime-v2.js';
+import type { TeamConfig } from './types.js';
+
+/** Pause between monitor rounds while nothing needs attention. */
+export const TEAM_WAIT_POLL_MS = 5_000;
+/** A reported condition stays quiet for this long before it may end a wait again. */
+export const TEAM_WAIT_REMIND_MS = 2 * 60 * 60_000;
+/** A recovery record younger than this hides the dead entry of the worker it replaces. */
+export const RECOVERY_QUIET_MS = 5 * 60_000;
+
+const MONITOR_FAILURE_LIMIT = 12;
+const WAIT_STATE_SCHEMA_VERSION = 1;
+const OPEN_TASK_STATUSES: ReadonlySet<string> = new Set(['pending', 'blocked', 'in_progress']);
+
+/** Reasons that end a wait, in the order they are checked. */
+export const TEAM_WAIT_REASONS = [
+  'superseded',
+  'team_closed',
+  'all_tasks_finished',
+  'worker_dead',
+  'worker_provider_error',
+  'worker_blocked',
+  'worker_waiting',
+  'worker_not_reporting',
+  'worker_silent',
+  'team_idle',
+  'timeout',
+] as const;
+export type TeamWaitReason = (typeof TEAM_WAIT_REASONS)[number];
+
+/** `state_unreadable`: the team config exists but cannot be read. `wait_failed`: an unexpected error reached the command. */
+export type TeamWaitErrorCode =
+  | 'runtime_v2_required'
+  | 'team_not_found'
+  | 'state_unreadable'
+  | 'monitor_failed'
+  | 'wait_failed';
+
+/** Attention kinds that end a wait, mapped to the reason they end it with. */
+const ATTENTION_REASON: Partial<Record<WorkerAttentionKind, TeamWaitReason>> = {
+  dead: 'worker_dead',
+  waiting: 'worker_waiting',
+  provider_error: 'worker_provider_error',
+  blocked: 'worker_blocked',
+  not_reporting: 'worker_not_reporting',
+  silent: 'worker_silent',
+};
+
+/** Attention reasons in table order; the first new one ends the wait. */
+const ATTENTION_REASON_ORDER: readonly TeamWaitReason[] = [
+  'worker_dead',
+  'worker_provider_error',
+  'worker_blocked',
+  'worker_waiting',
+  'worker_not_reporting',
+  'worker_silent',
+];
+
+type SnapshotWorker = TeamSnapshotV2['workers'][number];
+type SnapshotTasks = TeamSnapshotV2['tasks'];
+type ReadConfig = (teamName: string, cwd: string) => Promise<TeamConfig | null>;
+
+export interface TeamWaitTasks {
+  total: number;
+  pending: number;
+  blocked: number;
+  in_progress: number;
+  completed: number;
+  failed: number;
+}
+
+/** One current attention entry. `new` is false when the same entry was reported within TEAM_WAIT_REMIND_MS. */
+export type TeamWaitWorker = WorkerAttention & { new: boolean };
+
+export interface TeamWaitOptions {
+  /** Ends the wait with reason `timeout` once this many milliseconds have passed. */
+  timeoutMs?: number;
+  /** Silence alarm threshold in milliseconds; 0 turns the alarm off. Default: DEFAULT_SILENCE_MS. */
+  silenceMs?: number;
+  /** Test seams: production uses the runtime monitor, config reader, real sleep and clock. */
+  monitor?: (teamName: string, cwd: string, instanceId: string) => Promise<TeamSnapshotV2 | null>;
+  readConfig?: ReadConfig;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+}
+
+export type TeamWaitResult =
+  | {
+      ok: true;
+      team: string;
+      instance_id: string;
+      reason: TeamWaitReason;
+      at: string;
+      waited_ms: number;
+      tasks: TeamWaitTasks | null;
+      workers: TeamWaitWorker[];
+      next: string;
+    }
+  | { ok: false; error: { code: TeamWaitErrorCode; message: string } };
+
+interface TeamWaitWaiter {
+  token: string;
+  pid: number;
+  process_started_at: string | null;
+}
+
+/** `wait-state.json`: the current waiter and the time each condition was last reported. */
+interface TeamWaitState {
+  schema_version: number;
+  waiter?: TeamWaitWaiter;
+  reported: Record<string, string>;
+}
+
+function failure(code: TeamWaitErrorCode, message: string): TeamWaitResult {
+  return { ok: false, error: { code, message } };
+}
+
+/** Same rule as the monitor's team name, so the wait state sits beside the team it watches. */
+function waitTeamName(name: string): string | null {
+  const sanitized = name.toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 30);
+  return sanitized === '' ? null : sanitized;
+}
+
+function ownWaiter(token: string): TeamWaitWaiter {
+  return { token, pid: process.pid, process_started_at: currentProcessStartIdentity(process.pid) };
+}
+
+function isWaiter(value: unknown): value is TeamWaitWaiter {
+  if (!value || typeof value !== 'object') return false;
+  const waiter = value as Partial<TeamWaitWaiter>;
+  return typeof waiter.token === 'string'
+    && Number.isSafeInteger(waiter.pid)
+    && (waiter.process_started_at === null || typeof waiter.process_started_at === 'string');
+}
+
+/** An unreadable or malformed file is an empty state; it does not name a superseding waiter. */
+async function readWaitState(cwd: string, team: string): Promise<TeamWaitState> {
+  const value = await safeReadJson<Partial<TeamWaitState>>(absPath(cwd, TeamPaths.waitState(team)));
+  const waiter = value?.waiter;
+  const reported: Record<string, string> = value?.reported && typeof value.reported === 'object' ? value.reported : {};
+  return {
+    schema_version: WAIT_STATE_SCHEMA_VERSION,
+    waiter: isWaiter(waiter) ? waiter : undefined,
+    reported,
+  };
+}
+
+/** A waiter with a missing or dead process holds nothing; an unknown identity counts as dead. */
+function isWaiterRunning(waiter: TeamWaitWaiter): boolean {
+  return isValidProcessStartIdentity(waiter.process_started_at)
+    && !isProcessIdentityDead({ pid: waiter.pid, process_started_at: waiter.process_started_at });
+}
+
+/**
+ * Writes under the lifecycle lock. A team root that is gone is never recreated, and a
+ * replaced instance is never written to. A normal write leaves a waiter of another token
+ * in place; only a takeover replaces it. Returns false when nothing was written.
+ */
+async function saveWaitState(
+  cwd: string,
+  team: string,
+  instanceId: string,
+  token: string,
+  state: TeamWaitState,
+  takeover: boolean,
+): Promise<boolean> {
+  try {
+    return await withTeamInstanceLifecycleLock(cwd, team, async () => {
+      if (!existsSync(absPath(cwd, TeamPaths.root(team)))) return false;
+      await assertTeamInstanceUnderLock(createTeamInstanceBinding({ teamName: team, cwd, instanceId }));
+      if (!takeover) {
+        const latest = await readWaitState(cwd, team);
+        if (latest.waiter && latest.waiter.token !== token) return false;
+      }
+      await atomicWriteJson(absPath(cwd, TeamPaths.waitState(team)), state);
+      return true;
+    });
+  } catch {
+    // A failed write never ends the wait; the next round tries again.
+    return false;
+  }
+}
+
+/** True while a live process holds the wait of this team. */
+export async function isTeamWaitRunning(teamName: string, cwd: string): Promise<boolean> {
+  const team = waitTeamName(teamName);
+  if (team === null) return false;
+  const waiter = (await readWaitState(cwd, team)).waiter;
+  return waiter !== undefined && isWaiterRunning(waiter);
+}
+
+async function defaultMonitor(team: string, cwd: string, instanceId: string): Promise<TeamSnapshotV2 | null> {
+  const { monitorTeamV2 } = await import('./runtime-v2.js');
+  return monitorTeamV2(team, cwd, instanceId);
+}
+
+async function defaultReadConfig(team: string, cwd: string): Promise<TeamConfig | null> {
+  const { readTeamConfig } = await import('./monitor.js');
+  return readTeamConfig(team, cwd);
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function readConfigOrUndefined(readConfig: ReadConfig, team: string, cwd: string): Promise<TeamConfig | null | undefined> {
+  try {
+    return await readConfig(team, cwd);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The same team incarnation is still there and is not shutting down. */
+function isOpenTeam(config: TeamConfig | null, instanceId: string): config is TeamConfig {
+  if (!config?.instance_id || config.instance_id.toLowerCase() !== instanceId.toLowerCase()) return false;
+  return config.lifecycle_state !== 'shutting_down' && config.lifecycle_state !== 'stopped';
+}
+
+/** The worker a recovery is replacing while its record is still fresh; null otherwise. */
+function recoveringWorker(config: TeamConfig, now: number): string | null {
+  const recovery = config.active_recovery;
+  if (!recovery) return null;
+  return now - Date.parse(recovery.updated_at) < RECOVERY_QUIET_MS ? recovery.worker_name : null;
+}
+
+/** A free worker is not working on anything now: it is dead, or its pane says so, or its screen has been still. */
+function isFreeWorker(
+  worker: SnapshotWorker,
+  tasks: SnapshotTasks,
+  attention: WorkerAttention | undefined,
+  now: number,
+): boolean {
+  if (isWorkerDead(worker)) return true;
+  // A provider error stops the worker, and a waiting one needs an answer: its idle pane does not mean it is free.
+  if (attention?.kind === 'provider_error' || attention?.kind === 'waiting') return false;
+  if (attention && attention.kind !== 'silent' && worker.paneState !== 'busy') return true;
+  if (worker.paneState === 'idle' || worker.paneState === 'trust') return true;
+  const unchangedMs = now - (worker.unchangedSince === undefined ? Number.NaN : Date.parse(worker.unchangedSince));
+  return workableTaskIds(worker, tasks).length === 0 && unchangedMs >= DEFAULT_SILENCE_MS;
+}
+
+function countTasks(tasks: SnapshotTasks): TeamWaitTasks {
+  return {
+    total: tasks.total,
+    pending: tasks.pending,
+    blocked: tasks.blocked,
+    in_progress: tasks.in_progress,
+    completed: tasks.completed,
+    failed: tasks.failed,
+  };
+}
+
+function openTaskIds(tasks: SnapshotTasks): string[] {
+  return tasks.items.filter((task) => OPEN_TASK_STATUSES.has(task.status)).map((task) => task.id).sort();
+}
+
+/** The sentence `omc team wait` prints as `next`; the commands are rendered for the caller's install. */
+function nextStep(reason: TeamWaitReason, team: string): string {
+  const waitAgain = (): string => `${formatOmcCliInvocation(`team wait ${team}`)} again in the background`;
+  switch (reason) {
+    case 'superseded':
+      return 'A newer wait is running for this team. Nothing to do here.';
+    case 'team_closed':
+      return 'The team is closed or closing. Nothing to wait for.';
+    case 'all_tasks_finished':
+      return `Review the results and any failed tasks, then run: ${formatOmcCliInvocation(`team shutdown ${team}`)}`;
+    case 'worker_dead':
+      return `Recover the worker with ${formatOmcCliInvocation('team api recover-worker')} or finish its tasks yourself, then run ${waitAgain()}.`;
+    case 'worker_provider_error':
+      return `Open the worker pane and check its provider limit or login, then run ${waitAgain()}.`;
+    case 'worker_blocked':
+      return `Send the worker an answer with ${formatOmcCliInvocation('team api send-message')}, then run ${waitAgain()}.`;
+    case 'worker_waiting':
+      return `Open the worker pane and answer the question, then run ${waitAgain()}.`;
+    case 'worker_not_reporting':
+    case 'worker_silent':
+      return `Look at the worker pane before you act; nothing was stopped. Then run ${waitAgain()}.`;
+    case 'team_idle':
+      return 'Open tasks remain but no worker is on them. Assign, unblock or recover them before you wait again.';
+    case 'timeout':
+      return `Nothing needs you yet. Run ${waitAgain()}.`;
+  }
+}
+
+/**
+ * Blocks (through the injected sleep) until a reason ends the wait. Errors come back as values;
+ * nothing is printed while waiting. The waiter is removed on every exit except `superseded`.
+ */
+export async function waitForTeam(
+  teamName: string,
+  cwd: string,
+  options: TeamWaitOptions = {},
+): Promise<TeamWaitResult> {
+  if (!isRuntimeV2Enabled()) {
+    return failure('runtime_v2_required', 'omc team wait needs runtime v2; OMC_RUNTIME_V2 is turned off');
+  }
+  const monitor = options.monitor ?? defaultMonitor;
+  const readConfig = options.readConfig ?? defaultReadConfig;
+  const sleep = options.sleep ?? defaultSleep;
+  const now = options.now ?? Date.now;
+
+  const team = waitTeamName(teamName);
+  if (team === null) return failure('team_not_found', `No team state found for ${teamName}`);
+  let first: TeamConfig | null;
+  try {
+    first = await readConfig(team, cwd);
+  } catch (error: unknown) {
+    return failure('state_unreadable', `Team state for ${teamName} cannot be read: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!first?.instance_id) {
+    return failure('team_not_found', `No team state found for ${teamName}`);
+  }
+  const instanceId = first.instance_id;
+  const token = randomUUID();
+  const waiter = ownWaiter(token);
+  const startedAt = now();
+
+  const done = (reason: TeamWaitReason, at: number, tasks: TeamWaitTasks | null, workers: TeamWaitWorker[]): TeamWaitResult => ({
+    ok: true,
+    team,
+    instance_id: instanceId,
+    reason,
+    at: new Date(at).toISOString(),
+    waited_ms: at - startedAt,
+    tasks,
+    workers,
+    next: nextStep(reason, team),
+  });
+
+  // Writes only when the content changes from the last write of this wait. Returns true when
+  // this wait's waiter is in the file.
+  let saved = '';
+  const write = async (next: TeamWaitState, takeover: boolean): Promise<boolean> => {
+    const json = JSON.stringify(next);
+    if (json === saved) return true;
+    if (!(await saveWaitState(cwd, team, instanceId, token, next, takeover))) return false;
+    saved = json;
+    return true;
+  };
+  // The reported map of the last round; kept when this wait drops its waiter.
+  let reported: Record<string, string> = {};
+  // Drops this wait's waiter. A waiter of another token is left in place, with its record.
+  const release = async (): Promise<void> => {
+    await saveWaitState(cwd, team, instanceId, token, { schema_version: WAIT_STATE_SCHEMA_VERSION, reported }, false);
+  };
+
+  const claimed = await readWaitState(cwd, team);
+  reported = claimed.reported;
+  // The startup takeover is the only write that replaces a waiter of another token.
+  let holding = await write({ ...claimed, waiter }, true);
+
+  let failures = 0;
+  let lastError = '';
+  // Keys and dead keys of the previous successful round; null or empty after a failed round.
+  let previousKeys: Set<string> | null = null;
+  let previousDeadKeys = new Set<string>();
+  let previousAllDead = false;
+  let idleSince: number | null = null;
+
+  for (;;) {
+    const current = await readWaitState(cwd, team);
+    if (current.waiter && current.waiter.token !== token) {
+      // Superseded only after this wait held the file; until then, take over from a stopped waiter.
+      if (holding) return done('superseded', now(), null, []);
+      if (!isWaiterRunning(current.waiter)) holding = await write({ ...current, waiter }, true);
+    }
+
+    let snapshot: TeamSnapshotV2 | null;
+    let config: TeamConfig | null;
+    try {
+      snapshot = await monitor(team, cwd, instanceId);
+      config = await readConfig(team, cwd);
+    } catch (error: unknown) {
+      const after = await readConfigOrUndefined(readConfig, team, cwd);
+      if (after !== undefined && !isOpenTeam(after, instanceId)) {
+        await release();
+        return done('team_closed', now(), null, []);
+      }
+      failures += 1;
+      lastError = error instanceof Error ? error.message : String(error);
+      previousKeys = null;
+      previousDeadKeys = new Set<string>();
+      previousAllDead = false;
+      idleSince = null;
+      if (failures >= MONITOR_FAILURE_LIMIT) {
+        await release();
+        return failure('monitor_failed', lastError);
+      }
+      await sleep(TEAM_WAIT_POLL_MS);
+      continue;
+    }
+    if (!snapshot || !isOpenTeam(config, instanceId)) {
+      await release();
+      return done('team_closed', now(), null, []);
+    }
+    failures = 0;
+    const at = now();
+    const snap = snapshot;
+    const cfg = config;
+
+    const recovering = recoveringWorker(cfg, at);
+    const attention = deriveWorkerAttention(snap, { now: at, silenceMs: options.silenceMs }).filter(
+      (entry) => !(entry.kind === 'dead' && entry.worker === recovering),
+    );
+    const attentionByWorker = new Map(attention.map((entry) => [entry.worker, entry] as const));
+    const deadKeys = new Set(attention.filter((entry) => entry.kind === 'dead').map((entry) => entry.key));
+    // A dead entry counts only when the same key was also seen in the previous successful round.
+    const visible = attention.filter((entry) => entry.kind !== 'dead' || previousDeadKeys.has(entry.key));
+
+    const tasks = countTasks(snap.tasks);
+    const tasksOpen = !snap.allTasksTerminal;
+    const allDead = tasksOpen && recovering === null && snap.workers.length > 0
+      && snap.workers.every((worker) => isWorkerDead(worker));
+    const allDeadConfirmed = allDead && previousAllDead;
+    previousAllDead = allDead;
+    previousDeadKeys = deadKeys;
+
+    // Workers with no configured entry count as idle at once; the rest after STALL_GRACE_MS.
+    const noWorkers = cfg.workers.length === 0;
+    const idleCondition = tasksOpen && recovering === null && (noWorkers || snap.workers.every(
+      (worker) => isFreeWorker(worker, snap.tasks, attentionByWorker.get(worker.name), at),
+    ));
+    if (!idleCondition) idleSince = null;
+    else if (idleSince === null) idleSince = at;
+    const idleKey = idleCondition ? `team_idle:${openTaskIds(snap.tasks).join(',')}` : null;
+    const idleReady = idleCondition && (noWorkers || (idleSince !== null && at - idleSince >= STALL_GRACE_MS));
+
+    // Keys of the full condition list, including unconfirmed dead entries and team_idle before its grace ends.
+    reported = { ...current.reported };
+    const currentKeys = new Set<string>([...attention.map((entry) => entry.key), ...(idleKey === null ? [] : [idleKey])]);
+    if (previousKeys !== null) {
+      for (const key of Object.keys(reported)) {
+        if (!currentKeys.has(key) && !previousKeys.has(key)) delete reported[key];
+      }
+    }
+    previousKeys = currentKeys;
+    const isNew = (key: string): boolean => {
+      const last = Date.parse(reported[key] ?? '');
+      return !Number.isFinite(last) || at - last >= TEAM_WAIT_REMIND_MS;
+    };
+
+    const finish = async (reason: TeamWaitReason, ...extraKeys: string[]): Promise<TeamWaitResult> => {
+      const workers: TeamWaitWorker[] = visible.map((entry) => ({ ...entry, new: isNew(entry.key) }));
+      for (const key of [...visible.map((entry) => entry.key), ...extraKeys]) {
+        if (isNew(key)) reported[key] = new Date(at).toISOString();
+      }
+      await release();
+      return done(reason, at, tasks, workers);
+    };
+
+    if (snap.allTasksTerminal) return finish('all_tasks_finished');
+    if (allDeadConfirmed) return finish('worker_dead');
+    for (const reason of ATTENTION_REASON_ORDER) {
+      if (visible.some((entry) => ATTENTION_REASON[entry.kind] === reason && isNew(entry.key))) return finish(reason);
+    }
+    if (idleReady && idleKey !== null && isNew(idleKey)) return finish('team_idle', idleKey);
+    if (options.timeoutMs !== undefined && at - startedAt >= options.timeoutMs) return finish('timeout');
+
+    if (await write({ schema_version: WAIT_STATE_SCHEMA_VERSION, waiter, reported }, false)) holding = true;
+    await sleep(TEAM_WAIT_POLL_MS);
+  }
+}

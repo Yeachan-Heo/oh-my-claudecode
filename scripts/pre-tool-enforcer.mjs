@@ -16,6 +16,7 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { createRequire } from 'module';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { offRecordMarkedSync, offRecordSwitchOn } from './lib/off-record-gate.mjs';
+import { dispatchNotificationAndHandOver } from './lib/notify-background.mjs';
 import { privatePathEntries, privatePathMask } from './lib/jev-private-paths.mjs';
 import { downscaledReadInput, downscaledSourceStateName, isDownscaleCandidate, rememberDownscaledSource } from './lib/png-resize.mjs';
 import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
@@ -4937,6 +4938,17 @@ async function main() {
     const toolName = extractJsonField(input, 'tool_name') || extractJsonField(input, 'toolName', 'unknown');
     const directory = extractJsonField(input, 'cwd') || extractJsonField(input, 'directory', process.cwd());
 
+    // The shared checkout guard (OMC_SHARED_CHECKOUT_GUARD=1) records the checkout this session works in. A subagent has its own copy and leaves the
+    // session's entry alone. A failure here does not change the verdict of this hook.
+    if (process.env.OMC_SHARED_CHECKOUT_GUARD === '1' && isValidSessionId(data?.session_id) && !(data?.agent_id || data?.agentId)) {
+      try {
+        const { recordSessionCheckout } = await import('./lib/shared-checkout-guard.mjs');
+        recordSessionCheckout({ sessionId: data.session_id, cwd: directory });
+      } catch {
+        // The entry is a hint: the previous one stays.
+      }
+    }
+
     // Resolve the .omc state root once, honoring OMC_STATE_DIR.
     // All helpers receive stateDir so they stay in sync with the centralized
     // resolver used by session-start.mjs and persistent-mode (issue #2518, PR #2532).
@@ -5853,25 +5865,17 @@ async function main() {
     // Fires in PreToolUse so users get notified BEFORE the tool blocks for input (#597)
     if (toolName === 'AskUserQuestion') {
       try {
-        const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
         const notifySessionId = data.session_id || data.sessionId || '';
-        // An off-record session sends nothing out. The built notification module is the file this hook loads, so the
-        // check is made here, before the question text is handed to it.
-        if (pluginRoot && !offRecordMarkedSync(notifySessionId)) {
-          const { notify } = await import(pathToFileURL(join(pluginRoot, 'dist', 'notifications', 'index.js')).href);
-
-          const toolInput = data.toolInput || data.tool_input || {};
-          const questions = toolInput.questions || [];
-          const questionText = questions.map(q => q.question || '').filter(Boolean).join('; ') || 'User input requested';
-          const sessionId = notifySessionId;
-
-          // Fire and forget - don't block tool execution
-          notify('ask-user-question', {
-            sessionId,
-            projectPath: directory,
-            question: questionText,
-          }).catch(() => {});
-        }
+        const toolInput = data.toolInput || data.tool_input || {};
+        const questions = toolInput.questions || [];
+        const questionText = questions.map(q => q.question || '').filter(Boolean).join('; ') || 'User input requested';
+        // A detached child sends it. This hook waits only until the child has the payload on stdin, never for the network.
+        // An off-record session and OMC_NOTIFY=0 send nothing.
+        await dispatchNotificationAndHandOver('ask-user-question', {
+          sessionId: notifySessionId,
+          projectPath: directory,
+          question: questionText,
+        });
       } catch {
         // Notification not available, skip
       }

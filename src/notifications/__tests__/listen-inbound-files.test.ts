@@ -500,6 +500,17 @@ describe("a reply to a progress draft the channel stream sent reaches the projec
 });
 
 describe("a sender's text cannot pass maxMessageLength through the separator when the mapping has no project path", () => {
+  // These tests check the cut, so OMC_REPLY_TEXT_FILE is 0 here. Only the value 1 saves a long reply to a file instead.
+  let savedTextFile: string | undefined;
+  beforeEach(() => {
+    savedTextFile = process.env.OMC_REPLY_TEXT_FILE;
+    process.env.OMC_REPLY_TEXT_FILE = "0";
+  });
+  afterEach(() => {
+    if (savedTextFile === undefined) delete process.env.OMC_REPLY_TEXT_FILE;
+    else process.env.OMC_REPLY_TEXT_FILE = savedTextFile;
+  });
+
   it("cuts a Discord message with a file at maxMessageLength", async () => {
     registry.registerMessage({
       platform: "discord-bot",

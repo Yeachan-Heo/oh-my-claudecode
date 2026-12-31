@@ -18,6 +18,7 @@ import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
 import { skillStateDenialForName } from './lib/skill-state-gates.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { MASKED_WRITE_TOOLS, maskedLineWriteRefusal } from './lib/tool-output-redact.mjs';
+import { teamApiCommandHead } from './lib/team-api-text-command.mjs';
 
 hardenWindowsExeSearch();
 
@@ -585,6 +586,8 @@ function isShellCommandCall(toolName, toolInput) {
 }
 
 function workerCommandViolation(command) {
+  // The text between the OMC_TEXT markers of a team API text form is data: only its command line is checked.
+  command = teamApiCommandHead(command);
   if (!command) return null;
   if (workerRunsTmux(command)) {
     return 'Team worker cannot run tmux pane/session orchestration commands.';

@@ -14,7 +14,7 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { atomicWriteFileSync } from "../lib/atomic-write.js";
 import { getGlobalOmcStatePath } from "../utils/paths.js";
@@ -232,20 +232,29 @@ export function queueObservation(event: Record<string, unknown>, env: NodeJS.Pro
  * the sibling CLI bundle, since importing that bundle would start another MCP
  * server without exporting drainOutbox. Elsewhere (the dist build) the child
  * imports the module and drains it.
+ *
+ * With chat, the child is the chat queue worker: `relay flush --chat-worker` in the
+ * bundles, and elsewhere it imports the sibling chat-outbox module (same extension)
+ * and runs its runChatOutbox().
  */
-export function flushChildArgs(moduleUrl: string): string[] {
+export function flushChildArgs(moduleUrl: string, chat = false): string[] {
   const file = fileURLToPath(moduleUrl);
   const base = basename(file);
   if (basename(dirname(file)) === "bridge" && (base === "cli.cjs" || base === "mcp-server.cjs")) {
     const cli = base === "cli.cjs" ? file : join(dirname(file), "cli.cjs");
-    return [cli, "relay", "flush"];
+    return chat ? [cli, "relay", "flush", "--chat-worker"] : [cli, "relay", "flush"];
+  }
+  if (chat) {
+    const worker = new URL(`chat-outbox${extname(file)}`, moduleUrl).href;
+    return ["-e", `import(${JSON.stringify(worker)}).then((m) => m.runChatOutbox()).catch(() => {});`];
   }
   return ["-e", `import(${JSON.stringify(moduleUrl)}).then((m) => m.drainOutbox()).catch(() => {});`];
 }
 
-function spawnOutboxFlush(): void {
+/** Starts the flush child detached: the delivery drain, or with chat the chat queue worker. Never throws. */
+export function spawnOutboxFlush(chat = false): void {
   try {
-    const child = spawn(process.execPath, flushChildArgs(import.meta.url), {
+    const child = spawn(process.execPath, flushChildArgs(import.meta.url, chat), {
       detached: true,
       stdio: "ignore",
       windowsHide: true,

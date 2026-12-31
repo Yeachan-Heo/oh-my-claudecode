@@ -1285,6 +1285,35 @@ function hasStructuredWriteFailure(rawResponse) {
   return hasExplicitStructuredFailureIndicator(rawResponse);
 }
 
+// Memory history (OMC_MEMORY_HISTORY=1, scripts/lib/memory-history.mjs): a call that can change Claude's memory files is recorded after it
+// ran. A Write or Edit that the result reports as written, to a file directly in the memory directory, gives the text before the write (from
+// the result) and the text after it (from the input); any other call is recorded as an uncertain change. The switch is read first, so with it
+// off no file is loaded. Best-effort, and the detached child of a hook writes nothing.
+const MEMORY_HISTORY_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'Bash', 'PowerShell']);
+async function recordMemoryHistoryAfterTool({ directory, sessionId, toolName, toolInput, rawResponse, structuredWriteSuccess }) {
+  if (process.env.OMC_MEMORY_HISTORY !== '1' || process.env.OMC_HOOK_BACKGROUND_CHILD === '1' || !MEMORY_HISTORY_TOOLS.has(toolName)) return;
+  try {
+    const { nativeMemoryDir } = await import(pathToFileURL(join(__dirname, 'lib', 'native-memory-dir.mjs')).href);
+    const memoryDir = nativeMemoryDir(process.env.CLAUDE_PROJECT_DIR || directory);
+    if (!memoryDir) return;
+    const { recordMemoryChanges, textAfterWrite } = await import(pathToFileURL(join(__dirname, 'lib', 'memory-history.mjs')).href);
+    const own = {};
+    const filePath = typeof toolInput.file_path === 'string' ? resolve(toolInput.file_path) : '';
+    if ((toolName === 'Write' || toolName === 'Edit') && structuredWriteSuccess && filePath && dirname(filePath) === resolve(memoryDir)) {
+      const { textBeforeWrite } = await import(pathToFileURL(join(__dirname, 'lib', 'write-before.mjs')).href);
+      const before = textBeforeWrite(rawResponse);
+      if (before !== undefined) {
+        // The text after comes from the input; without it the write is recorded as uncertain (the text before alone).
+        const after = textAfterWrite(toolName, toolInput, before);
+        own[basename(filePath)] = after === undefined ? before : { before, after };
+      }
+    }
+    recordMemoryChanges({ memoryDir, sessionId, event: 'tool', own });
+  } catch {
+    // best-effort: never breaks the hook
+  }
+}
+
 // Get agent completion summary from tracking state.
 // Checks session-scoped path first (Wave A migration), falls back to legacy path.
 // sessionId is extracted from the hook payload; when absent only the legacy path is tried.
@@ -2114,6 +2143,25 @@ async function settleBackgroundLimitPost(payload) {
   } catch { /* fail-open: the record ends at the next Stop or its expiry */ }
 }
 
+// The requires notice of a run that starts through the Skill tool (ralph, autopilot, team). It is shown once per session: keyword-detector
+// records the notice it shows under the same name, so a run started by /team is not named again here. Without a valid session id the
+// notice is shown and nothing is recorded. Returns '' when there is nothing to show. Never throws.
+async function requirementsSkillNotice(directory, rawSessionId) {
+  try {
+    const { projectRequirementsNotice, noticeShown, recordNotice } = await import('./lib/project-requirements.mjs');
+    const text = projectRequirementsNotice(directory, process.env, process.platform);
+    if (!text) return '';
+    if (typeof rawSessionId !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(rawSessionId)) return text;
+    const { writePath } = await resolveSessionStatePathsForHook(directory, 'requirements-notice', rawSessionId);
+    const now = Date.now();
+    if (noticeShown(writePath, text, now)) return '';
+    recordNotice(writePath, text, now);
+    return text;
+  } catch {
+    return '';
+  }
+}
+
 async function main() {
   if (HOOK_DISABLED) {
     console.log(JSON.stringify({ continue: true }));
@@ -2271,6 +2319,8 @@ async function main() {
       } catch { /* best-effort: never breaks the hook */ }
     }
 
+    await recordMemoryHistoryAfterTool({ directory, sessionId: data.session_id || data.sessionId || '', toolName, toolInput, rawResponse, structuredWriteSuccess });
+
     // Opt-in temp tracking (OMC_TEMP_CLEANUP=track|clean): record the test and temp files this call created. The module loads only when the switch is set.
     if (process.env.OMC_TEMP_CLEANUP && sessionId !== 'unknown') {
       try {
@@ -2367,11 +2417,17 @@ async function main() {
       if (!offRecordMarkedSync(sessionId)) processRememberTags(clippedToolOutput, directory, toolName);
     }
 
+    let requirementsText = '';
     if (toolName === 'Skill' || toolName === 'skill') {
       const skillName = getInvokedSkillName(toolInput);
       const normalizedSkillName = (skillName ?? '')
         .toLowerCase()
         .replace(/^oh-my-claudecode:/, '');
+
+      // A run that starts here names the project's missing requirements once per session (see requirementsSkillNotice).
+      if (['ralph', 'autopilot', 'team'].includes(normalizedSkillName)) {
+        requirementsText = await requirementsSkillNotice(directory, data.session_id || data.sessionId || '');
+      }
 
       // Initialize ralph state with PRD mode when Skill(ralph) is invoked
       if (normalizedSkillName === 'ralph') {
@@ -2563,12 +2619,14 @@ async function main() {
     );
 
     const response = { continue: true };
-    if (stallWarning?.systemMessage) response.systemMessage = stallWarning.systemMessage;
+    const systemMessage = [stallWarning?.systemMessage, requirementsText].filter(Boolean).join('\n');
+    if (systemMessage) response.systemMessage = systemMessage;
     const hookOutput = {};
     // The items of the background recall worker (async delivery), once: they follow the message of this tool call. A call inside a
     // subagent never takes them: the answer belongs to the main thread.
     const pendingRecall = data.agent_id || data.agentId ? null : await takePendingRecall(directory, sessionId);
-    const additionalContext = [combineMessages(composed.message, listOutput?.additionalContext), yieldMessage, pendingRecall].filter(Boolean).join('\n\n');
+    const requirementsContext = requirementsText ? `[OMC CHECK] ${requirementsText} Tell the user this first, before other work.` : '';
+    const additionalContext = [requirementsContext, combineMessages(composed.message, listOutput?.additionalContext), yieldMessage, pendingRecall].filter(Boolean).join('\n\n');
     if (additionalContext) hookOutput.additionalContext = additionalContext;
 
     if (composed.updatedToolOutput !== undefined) hookOutput.updatedToolOutput = composed.updatedToolOutput;

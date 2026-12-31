@@ -200,8 +200,9 @@ psm_word_is_relative() {
     [[ "$word" == */* && "$word" != /* && "$word" != '~'* ]]
 }
 
-# Prints the key of the first smudge or process filter of the clone whose command has a relative path, and returns 0; returns 1
-# when none has. worktree add runs those filters on the PR tree (it skips only the hooks), so a relative command is a file of the PR.
+# Prints the key of the first smudge, clean or process filter of the clone whose command has a relative path, and returns 0; returns 1
+# when none has. worktree add runs the smudge and process filters on the PR tree (it skips only the hooks), and git status in that worktree
+# runs the clean filter, so a relative command is a file of the PR.
 # A word of the command counts as relative as psm_word_is_relative decides. A command that starts with env or NAME=value and has a quote
 # or a backslash is refused, because the word split cannot see the bounds of its arguments. A command whose first word is an interpreter
 # (sh, bash, dash, zsh, python, python3, python3.*, node, perl, ruby), after any env with its options and NAME=value words, is also relative
@@ -322,7 +323,7 @@ psm_relative_filter() {
             psm_option_takes_operand "$interp" "${words[k - 1]}" && continue
             break
         done
-    done < <(git -C "$local_repo" config -z --get-regexp '^filter\..+\.(smudge|process)$' 2>/dev/null)
+    done < <(git -C "$local_repo" config -z --get-regexp '^filter\..+\.(smudge|clean|process)$' 2>/dev/null)
     return 1
 }
 
@@ -359,7 +360,8 @@ psm_create_pr_worktree() {
         return 1
     }
 
-    # worktree add runs the clone's smudge and process filters on the PR tree. A relative command would be a file of that tree.
+    # worktree add runs the clone's smudge and process filters on the PR tree, and git status later runs its clean filter there.
+    # A relative command would be a file of that tree.
     local relative_key=""
     if relative_key="$(psm_relative_filter "$local_repo")"; then
         echo "error|A git filter (${relative_key}) uses a relative path, or a quote or backslash in a command that starts with env or NAME=value, and would run code from the PR; review refused."

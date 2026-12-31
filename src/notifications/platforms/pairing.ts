@@ -1,17 +1,18 @@
 /**
  * Pairing of an unknown chat sender. The first message from a sender that is not allowed gets a pairing code; the
- * code is sent through the adapter's send to the owner. `omc notify pair approve <platform> <code>` adds the sender to
- * the platform's allow file (0600) and drops the code. A wrong code changes nothing.
+ * the code is sent through the adapter's send to the owner. `omc notify pair approve <platform> <code>` adds the sender to
+ * the platform's allow file (0600), records the grant date under `granted`, and drops the code. A wrong code changes nothing.
  *
  * Limits per platform: at most PAIRING_MAX_PENDING pending codes, each valid for PAIRING_WINDOW_MS; a sender gets at
  * most one pairing message per PAIRING_WINDOW_MS. A full list refuses new senders until a code expires or is approved.
  */
 
 import { randomInt } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
 import type { NotificationResult } from "../types.js";
-import { allowFilePath } from "./inbound.js";
+import { allowFilePath, senderKey } from "./inbound.js";
 import type { PlatformAdapter } from "./registry.js";
 import { writeSecureJson } from "./secure-json.js";
 
@@ -23,6 +24,10 @@ export const PAIRING_MAX_PENDING = 10;
 export const PAIRING_WINDOW_MS = 60 * 60 * 1000;
 /** Longest sender id shown to the owner. */
 const MAX_SHOWN_SENDER_CHARS = 64;
+/** The last-used mark of a sender is rewritten at most once within this window (milliseconds). */
+const LAST_USED_WRITE_MS = 60 * 60 * 1000;
+/** Sender ids made only of these characters are shown as they are; any other id is shown as a JSON string. */
+const PLAIN_SENDER = /^[A-Za-z0-9._:@+-]+$/;
 
 export interface PairingPaths {
   pendingFile: string;
@@ -131,7 +136,8 @@ export function approvePairing(
   }
   const allowed = [...allow.senders];
   if (!allowed.includes(entry.senderId)) allowed.push(entry.senderId);
-  writeSecureJson(paths.allowFile, { ...allow.rest, senders: allowed });
+  const granted = { ...stringMarks(allow.rest.granted), [entry.senderId]: new Date(now).toISOString() };
+  writeSecureJson(paths.allowFile, { ...allow.rest, senders: allowed, granted });
 
   delete pending.codes[key];
   writeSecureJson(paths.pendingFile, pending);
@@ -146,6 +152,162 @@ function readAllowFile(file: string): { senders: string[]; rest: Record<string, 
     return { senders: Array.isArray(senders) ? senders.filter((item): item is string => typeof item === "string") : [], rest };
   } catch {
     return undefined;
+  }
+}
+
+/** The string values of a JSON object such as `granted` or `seen`; anything else reads as no marks. */
+function stringMarks(value: unknown): Record<string, string> {
+  const marks: Record<string, string> = {};
+  for (const [senderId, at] of Object.entries(recordOf(value))) {
+    if (typeof at === "string") marks[senderId] = at;
+  }
+  return marks;
+}
+
+/** The mark stored for a sender, matched the way the sender gate matches (IRC ignores case); null when none. */
+function markFor(marks: Record<string, string>, platform: string, senderId: string): string | null {
+  const key = senderKey(platform, senderId);
+  const found = Object.keys(marks).find((id) => senderKey(platform, id) === key);
+  return found === undefined ? null : marks[found];
+}
+
+/** Directory of the notify state. `env.OMC_HOME` picks the root, the same way the state root does. */
+function notifyDir(env: NodeJS.ProcessEnv): string {
+  const home = env.OMC_HOME?.trim();
+  return home ? join(home, "state", "notify") : getGlobalOmcStatePath("notify");
+}
+
+/** The object in a JSON file; undefined when the file exists but does not parse. A missing file reads as an empty object. */
+function readObject(file: string): Record<string, unknown> | undefined {
+  if (!existsSync(file)) return {};
+  try {
+    return recordOf(JSON.parse(readFileSync(file, "utf-8")));
+  } catch {
+    return undefined;
+  }
+}
+
+/** The last-used marks of a platform; undefined when the file exists but does not parse. */
+function readSeen(file: string): Record<string, string> | undefined {
+  const parsed = readObject(file);
+  return parsed === undefined ? undefined : stringMarks(parsed);
+}
+
+/** Shown by the owner's pairing list: one allowed sender of a platform. */
+export interface PairedSender {
+  platform: string;
+  sender: string;
+  /** ISO time the sender was granted; null for an entry written before the grant date was recorded. */
+  granted: string | null;
+  /** ISO time the sender's last accepted message was recorded; null when none was recorded. */
+  lastUsed: string | null;
+}
+
+/** Every allowed sender in the allow files, and the files that do not parse. */
+export function listPairings(env: NodeJS.ProcessEnv = process.env): { entries: PairedSender[]; unreadable: string[] } {
+  const dir = notifyDir(env);
+  const entries: PairedSender[] = [];
+  const unreadable: string[] = [];
+  if (!existsSync(dir)) return { entries, unreadable };
+  for (const name of readdirSync(dir).sort()) {
+    const match = /^allow-(.+)\.json$/.exec(name);
+    if (match === null) continue;
+    const platform = match[1];
+    const allowFile = join(dir, name);
+    const allow = readAllowFile(allowFile);
+    if (allow === undefined) {
+      unreadable.push(allowFile);
+      continue;
+    }
+    const seenFile = join(dir, `seen-${platform}.json`);
+    const seen = readSeen(seenFile);
+    if (seen === undefined) unreadable.push(seenFile);
+    const granted = stringMarks(allow.rest.granted);
+    for (const sender of allow.senders) {
+      entries.push({
+        platform,
+        sender,
+        granted: markFor(granted, platform, sender),
+        lastUsed: seen === undefined ? null : markFor(seen, platform, sender),
+      });
+    }
+  }
+  return { entries, unreadable };
+}
+
+/**
+ * Remove a sender from the platform's allow file, with its grant date and last-used mark. Nothing is written when a file
+ * does not parse, or when the sender is not in the allow file.
+ */
+export function revokePairing(
+  platform: string,
+  senderId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): "revoked" | "not-found" | "unreadable" {
+  const dir = notifyDir(env);
+  const allowFile = join(dir, `allow-${platform}.json`);
+  const seenFile = join(dir, `seen-${platform}.json`);
+  const allow = readAllowFile(allowFile);
+  const seen = readSeen(seenFile);
+  if (allow === undefined || seen === undefined) return "unreadable";
+  const key = senderKey(platform, senderId);
+  const same = (id: string): boolean => senderKey(platform, id) === key;
+  if (!allow.senders.some(same)) return "not-found";
+
+  const granted = stringMarks(allow.rest.granted);
+  const kept = Object.fromEntries(Object.entries(granted).filter(([id]) => !same(id)));
+  const next: Record<string, unknown> = { ...allow.rest, senders: allow.senders.filter((id) => !same(id)) };
+  if (Object.keys(kept).length > 0) next.granted = kept;
+  else delete next.granted;
+  writeSecureJson(allowFile, next);
+
+  if (Object.keys(seen).some(same)) {
+    writeSecureJson(seenFile, Object.fromEntries(Object.entries(seen).filter(([id]) => !same(id))));
+  }
+  return "revoked";
+}
+
+/** The last time a sender's message was recorded on a platform, as an ISO string; null when none or the file is unreadable. */
+export function lastUsedOf(platform: string, senderId: string, env: NodeJS.ProcessEnv = process.env): string | null {
+  const seen = readSeen(join(notifyDir(env), `seen-${platform}.json`));
+  return seen === undefined ? null : markFor(seen, platform, senderId);
+}
+
+/**
+ * Record that a sender's message was accepted. The mark is rewritten at most once per hour per sender. Throws when the
+ * seen file exists but does not parse, so the caller can log it: the message itself is not affected.
+ */
+export function recordSenderUse(
+  platform: string,
+  senderId: string,
+  now: number = Date.now(),
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  const file = join(notifyDir(env), `seen-${platform}.json`);
+  const seen = readSeen(file);
+  if (seen === undefined) throw new Error(`${file} does not parse`);
+  const last = markFor(seen, platform, senderId);
+  const age = last === null ? Number.NaN : now - Date.parse(last);
+  if (age >= 0 && age < LAST_USED_WRITE_MS) return;
+  const key = senderKey(platform, senderId);
+  const next = Object.fromEntries(Object.entries(seen).filter(([id]) => senderKey(platform, id) !== key));
+  next[senderId] = new Date(now).toISOString();
+  writeSecureJson(file, next);
+}
+
+/** The sender id as typed or listed: a plain id is shown as it is, any other id as a JSON string with non-ASCII escaped. */
+export function formatSender(id: string): string {
+  if (PLAIN_SENDER.test(id)) return id;
+  return JSON.stringify(id).replace(/[\u0080-\uffff]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+/** Reads what formatSender wrote. Text that starts with a quote is a JSON string; other text is taken as it is. */
+export function parseSender(text: string): string {
+  if (!text.startsWith('"')) return text;
+  try {
+    return JSON.parse(text) as string;
+  } catch {
+    return text;
   }
 }
 

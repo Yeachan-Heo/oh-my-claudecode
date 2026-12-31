@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -154,6 +154,16 @@ function calls(f: Fixture, name = 'tmux', sub = 'new-session'): string[][] {
     .filter((line) => line.length > 0)
     .map((line) => line.split('\t'))
     .filter((argv) => argv[0] === name && argv.includes(sub));
+}
+
+/**
+ * A new launch of the session writes a new host into its record. That changes the interruption, so the reservation of the earlier
+ * resume no longer holds it.
+ */
+function relaunch(f: Fixture, sid: string, hostPid: number): void {
+  const path = join(f.omcRoot, 'state', 'sessions', sid, 'recover.json');
+  const record = JSON.parse(readFileSync(path, 'utf-8')) as Record<string, unknown>;
+  writeFileSync(path, JSON.stringify({ ...record, hostPid, hostStart: `HOST-${hostPid}` }));
 }
 
 /** A plain session (no OMC mode): a recover record with the host gone, and the state of its turn. */
@@ -344,6 +354,7 @@ describe('omc recover', () => {
     useFake(f);
     const codes: number[] = [];
     for (let i = 0; i < 4; i += 1) {
+      if (i > 0) relaunch(f, 'abc', 4242 + i);
       codes.push(await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, captured().out));
     }
     expect(codes).toEqual([0, 0, 0, 3]);
@@ -439,6 +450,19 @@ describe('omc recover', () => {
     process.env.OMC_RECOVER = '1';
     const code = await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, captured().out);
     expect(code).toBe(0);
+    expect(calls(f)).toHaveLength(1);
+  });
+
+  it('auto takes the last activity of a plain session from its turn state: a fresh turn keeps an old transcript inside the 24 h limit', async () => {
+    const f = fixture();
+    const boot = Math.floor(Date.now() / 1000);
+    plainSession(f, 'mid', 'started');
+    utimesSync(join(f.project, 'mid.jsonl'), boot - 25 * 3600, boot - 25 * 3600);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const io = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, io.out)).toBe(0);
+    expect(io.lines).toEqual([`mid: resumed in tmux session omc-recover-mid (cwd ${f.project})`]);
     expect(calls(f)).toHaveLength(1);
   });
 

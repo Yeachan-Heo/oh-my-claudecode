@@ -92,6 +92,16 @@ describe('stop-failure-record.mjs through scripts/run.cjs', () => {
     expect(runner.stopFailureRecordPreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
   });
 
+  it('run.cjs starts the record for a team worker only when OMC_TEAM_WORKER_REPORTS is exactly 1', () => {
+    const worker = { OMC_TEAM_WORKER: 't/worker-1' };
+    expect(runner.stopFailureRecordPreCheck(HOOK, worker)).toBe(0);
+    expect(runner.stopFailureRecordPreCheck(HOOK, { ...worker, OMC_TEAM_WORKER_REPORTS: '1' })).toBeNull();
+    expect(runner.stopFailureRecordPreCheck(HOOK, { ...worker, OMC_TEAM_WORKER_REPORTS: '0' })).toBe(0);
+    expect(runner.stopFailureRecordPreCheck(HOOK, { ...worker, OMC_TEAM_WORKER_REPORTS: 'true' })).toBe(0);
+    expect(runner.stopFailureRecordPreCheck(HOOK, { OMC_TEAM_WORKER_REPORTS: '1' })).toBe(0);
+    expect(runner.stopFailureRecordPreCheck(HOOK, {})).toBe(0);
+  });
+
   it.each(['', '0', 'yes'])('writes nothing and prints nothing with OMC_JEV_STOP_FAILURE=%j', (value) => {
     const dir = freshDir(`off-${value || 'unset'}`);
     const env: Record<string, string> = value === '' ? {} : { OMC_JEV_STOP_FAILURE: value };

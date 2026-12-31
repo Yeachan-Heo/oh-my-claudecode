@@ -174,9 +174,18 @@ export const bundles: readonly BundleEntry[] = [
         without: 'No restore point is saved for a turn, and the copies before programs stop too.',
       },
       {
+        feature: 'checkpoint-warmup',
+        without: 'A turn with a slow snapshot gets no background index, so the next turn may have no restore point either.',
+      },
+      {
         feature: 'auto-commit',
         without: 'Claude\'s changes stay uncommitted until you or Claude commit them.',
         startsOff: 'It commits to your current branch after every turn, including changes you made yourself.',
+      },
+      {
+        feature: 'shared-checkout-guard',
+        without: 'Claude can switch the branch or remove a worktree while another session works in it.',
+        startsOff: 'It matters only when several sessions share a folder, and it then refuses the first branch switch.',
       },
     ],
     uses: [],

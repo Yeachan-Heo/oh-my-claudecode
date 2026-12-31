@@ -1527,8 +1527,6 @@ export const stateWriteTool: ToolDefinition<{
         }
       }
 
-      // A ralph state records its project, so state_clear from another directory can find it (see clearRalphSessionStateInProjectRoots).
-      if (mode === 'ralph' && typeof builtState.project_path !== 'string') builtState.project_path = resolve(root);
       if (isRetiredWorkflowMode(mode) && builtState.active === true) {
         throw new Error('ultrawork is retired and cannot be activated via state_write; use state_clear to remove legacy state');
       }
@@ -1652,6 +1650,9 @@ export const stateWriteTool: ToolDefinition<{
               ? !startsNewRalphRun(current, stateWithMeta, Boolean(sessionId))
               : getStateSessionOwner(current) === sessionId);
             writtenState = { ...(sameActiveRun ? current : {}), ...omitUndefinedFields(stateWithMeta) };
+            // A ralph state records its project, so state_clear from another directory can find it (see clearRalphSessionStateInProjectRoots).
+            // An active run keeps the project_path it already has; only a state without one records the repository root.
+            if (mode === 'ralph' && typeof writtenState.project_path !== 'string') writtenState.project_path = resolve(root);
             if (writtenState.active === true) {
               // An active run always records when it started and which session owns it.
               if (writtenState.started_at === undefined) writtenState.started_at = new Date().toISOString();

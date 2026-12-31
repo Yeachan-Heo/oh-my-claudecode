@@ -112,7 +112,7 @@ describe('team api cleanup', () => {
     const result = await executeTeamApiOperation('cleanup', { team_name: teamName }, cwd);
 
     expect(result).toEqual({ ok: true, operation: 'cleanup', data: { team_name: teamName } });
-    expect(shutdownTeamV2Mock).toHaveBeenCalledWith(teamName, cwd, { instanceId: INSTANCE_A });
+    expect(shutdownTeamV2Mock).toHaveBeenCalledWith(teamName, cwd, { instanceId: INSTANCE_A, closedBy: 'api' });
   });
 
   it('surfaces shutdown gate failures instead of deleting team state directly', async () => {
@@ -164,7 +164,7 @@ describe('team api cleanup', () => {
     expect(result.error.code).toBe('operation_failed');
     expect(result.error.message).toContain('shutdown_gate_blocked');
     await expect(readFile(join(teamRoot, 'config.json'), 'utf-8')).resolves.toContain(teamName);
-    expect(shutdownTeamV2Mock).toHaveBeenCalledWith(teamName, cwd, { instanceId: INSTANCE_A });
+    expect(shutdownTeamV2Mock).toHaveBeenCalledWith(teamName, cwd, { instanceId: INSTANCE_A, closedBy: 'api' });
   });
 
   it('preserves state when provider cleanup cannot be verified', async () => {
@@ -203,7 +203,7 @@ describe('team api cleanup', () => {
     expect(result.error.code).toBe('operation_failed');
     expect(result.error.message).toContain('team_shutdown_preserved:provider_cleanup_unverified');
     await expect(readFile(join(teamRoot, 'orphan.txt'), 'utf-8')).resolves.toBe('stale');
-    expect(shutdownTeamV2Mock).toHaveBeenCalledWith(teamName, cwd, { instanceId: INSTANCE_A });
+    expect(shutdownTeamV2Mock).toHaveBeenCalledWith(teamName, cwd, { instanceId: INSTANCE_A, closedBy: 'api' });
   });
 
   it('preserves legacy cleanup state without invoking the retired shutdown path', async () => {
@@ -308,6 +308,7 @@ describe('team api cleanup', () => {
       instanceId: INSTANCE_A,
       force: true,
       timeoutMs: 0,
+      closedBy: 'api',
     });
   });
 

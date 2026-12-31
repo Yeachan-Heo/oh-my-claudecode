@@ -1,10 +1,12 @@
+import { formatOmcCliInvocation } from '../utils/omc-cli-rendering.js';
 import type { TeamSnapshotV2 } from './runtime-v2.js';
 
 export type TeamLeaderNextAction =
   | 'shutdown'
   | 'reuse-current-team'
   | 'launch-new-team'
-  | 'keep-checking-status';
+  | 'check-attention'
+  | 'wait-for-team';
 
 export interface TeamLeaderGuidanceInput {
   tasks: {
@@ -19,7 +21,13 @@ export interface TeamLeaderGuidanceInput {
     alive: number;
     idle: number;
     nonReporting: number;
+    /** Workers stopped on purpose (sleep or parked). Absent means 0. */
+    stopped?: number;
   };
+  /** Number of workers listed under attention by the team status. */
+  attention?: number;
+  /** Team whose `omc team wait` the leader may run in the background instead of polling. */
+  wait?: { teamName: string; running: boolean };
 }
 
 export interface TeamLeaderGuidance {
@@ -33,9 +41,21 @@ function activeTaskCount(input: TeamLeaderGuidanceInput): number {
 }
 
 /**
+ * Advice to wait for a team with `omc team wait`. A running wait only needs the leader to end its turn.
+ */
+export function teamWaitGuidance(teamName: string, running: boolean): string {
+  const waitCommand = formatOmcCliInvocation(`team wait ${teamName}`);
+  if (running) {
+    return `Workers are active and ${waitCommand} is already running. End your turn; it wakes you when the team needs you. Do not poll the status.`;
+  }
+  return `Workers are active. Run ${waitCommand} as a background command, then end your turn. Do not poll the status.`;
+}
+
+/**
  * Builds the guidance input from a team snapshot. With OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS=1,
  * a worker whose provider is dead is neither alive nor idle, even if its pane still exists.
  * Dead providers never reach nonReportingWorkers, so that count needs no filter.
+ * A worker stopped on purpose is neither alive nor idle; `stopped` counts all such workers.
  */
 export function buildTeamLeaderGuidanceInput(
   snapshot: Pick<TeamSnapshotV2, 'tasks' | 'workers' | 'nonReportingWorkers'>,
@@ -54,9 +74,13 @@ export function buildTeamLeaderGuidanceInput(
     },
     workers: {
       total: snapshot.workers.length,
-      alive: countedWorkers.filter((worker) => worker.alive).length,
-      idle: countedWorkers.filter((worker) => worker.alive && (worker.status.state === 'idle' || worker.status.state === 'done')).length,
+      alive: countedWorkers.filter((worker) => worker.alive && !worker.stoppedOnPurpose).length,
+      idle: countedWorkers.filter(
+        (worker) =>
+          worker.alive && !worker.stoppedOnPurpose && (worker.status.state === 'idle' || worker.status.state === 'done'),
+      ).length,
       nonReporting: snapshot.nonReportingWorkers.length,
+      stopped: snapshot.workers.filter((worker) => worker.stoppedOnPurpose).length,
     },
   };
 }
@@ -67,6 +91,8 @@ export function deriveTeamLeaderGuidance(input: TeamLeaderGuidanceInput): TeamLe
   const aliveWorkers = Math.max(0, input.workers.alive);
   const idleWorkers = Math.max(0, input.workers.idle);
   const nonReportingWorkers = Math.max(0, input.workers.nonReporting);
+  const stoppedWorkers = Math.max(0, input.workers.stopped ?? 0);
+  const attentionWorkers = Math.max(0, input.attention ?? 0);
 
   if (activeTasks === 0) {
     return {
@@ -77,12 +103,29 @@ export function deriveTeamLeaderGuidance(input: TeamLeaderGuidanceInput): TeamLe
     };
   }
 
+  if (aliveWorkers === 0 && stoppedWorkers > 0 && stoppedWorkers === totalWorkers) {
+    return {
+      nextAction: 'wait-for-team',
+      reason: `workers_stopped_on_purpose:active=${activeTasks},stopped=${stoppedWorkers}`,
+      message:
+        'Workers are stopped on purpose. Their tasks stay assigned; do not launch a new team or recover the workers.',
+    };
+  }
+
   if (aliveWorkers === 0) {
     return {
       nextAction: 'launch-new-team',
       reason: `no_alive_workers:active=${activeTasks},total_workers=${totalWorkers}`,
       message:
         'Active tasks remain, but no workers appear alive. Launch a new team, replace the dead workers, or recover them with `omc team api recover-worker`.',
+    };
+  }
+
+  if (attentionWorkers > 0) {
+    return {
+      nextAction: 'check-attention',
+      reason: `workers_need_attention:count=${attentionWorkers}`,
+      message: 'Check the workers listed under attention first. Healthy workers keep running.',
     };
   }
 
@@ -105,9 +148,8 @@ export function deriveTeamLeaderGuidance(input: TeamLeaderGuidanceInput): TeamLe
   }
 
   return {
-    nextAction: 'keep-checking-status',
+    nextAction: 'wait-for-team',
     reason: `workers_still_active:active=${activeTasks},alive=${aliveWorkers},idle=${idleWorkers},non_reporting=${nonReportingWorkers}`,
-    message:
-      'Workers still appear active. Keep checking team status before intervening.',
+    message: teamWaitGuidance(input.wait?.teamName ?? '<team-name>', input.wait?.running ?? false),
   };
 }

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { runTuneCommand } from '../../../cli/commands/tune.js';
 import { SCHEMA_VERSION } from '../../../hooks/project-memory/constants.js';
@@ -12,7 +12,7 @@ import { acquireFileLockSync, releaseFileLockSync } from '../../../lib/file-lock
 import { askTunerModel } from '../model.js';
 import { tunePreferences } from '../preferences.js';
 import { scheduleTunerRun, type TunerSpawn } from '../schedule.js';
-import { readTunerState, tunerLockPath } from '../state.js';
+import { isTunerOn, readTunerState, setTunerMode, tunerLockPath, tunerStatePath, writeTunerState } from '../state.js';
 import { HOUR, readCalls, sandbox, setAnswer, skillText, writeTranscript, type Sandbox } from './helpers.js';
 
 const NOW = Date.parse('2026-12-18T12:00:00.000Z');
@@ -267,6 +267,35 @@ describe('tune commands on corrections and skills', () => {
   });
 });
 
+describe('tuner mode is per user, not per repository', () => {
+  it('a tuner.json with mode on in the repository does not turn the tuners on', () => {
+    const file = tunerStatePath(box.project);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ mode: 'on', calls: { skills: [], preferences: [] }, skillTunedAt: {} }));
+
+    expect(isTunerOn(box.project)).toBe(false);
+    expect(readTunerState(box.project).mode).toBe('off');
+  });
+
+  it('setTunerMode on turns on this project only', () => {
+    const other = join(box.root, 'other');
+    mkdirSync(other);
+
+    setTunerMode(box.project, 'on');
+
+    expect(isTunerOn(box.project)).toBe(true);
+    expect(isTunerOn(other)).toBe(false);
+  });
+
+  it('the repository state keeps no mode, and the mode survives a write of that state', () => {
+    setTunerMode(box.project, 'on');
+    writeTunerState(box.project, { ...readTunerState(box.project), lastRunAt: NOW });
+
+    expect(isTunerOn(box.project)).toBe(true);
+    expect(JSON.parse(readFileSync(tunerStatePath(box.project), 'utf8')).mode).toBeUndefined();
+  });
+});
+
 describe('tuner state from a subdirectory of a git repository', () => {
   let repo: string;
   let sub: string;
@@ -282,13 +311,14 @@ describe('tuner state from a subdirectory of a git repository', () => {
     mkdirSync(sub, { recursive: true });
   });
 
-  it('tune on from a subdirectory writes the state file to the repository root only', async () => {
+  it('tune on from a subdirectory sets the switch of the repository root and writes no mode into the repository', async () => {
     const code = await runTuneCommand(['on'], { cwd: sub, now: NOW, log: () => {}, error: () => {} });
 
     expect(code).toBe(0);
-    expect(existsSync(join(repo, '.omc', 'state', 'tuner.json'))).toBe(true);
+    expect(existsSync(tunerStatePath(repo))).toBe(false);
     expect(existsSync(join(sub, '.omc'))).toBe(false);
     expect(readTunerState(repo).mode).toBe('on');
+    expect(isTunerOn(sub)).toBe(true);
   });
 
   it('status from the subdirectory reads the switch set at the repository root', async () => {

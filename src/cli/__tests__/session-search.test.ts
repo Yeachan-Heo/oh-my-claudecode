@@ -6,6 +6,7 @@ import {
   formatSessionSearchReport,
   sessionSearchCommand,
 } from '../commands/session-search.js';
+import type { SessionHistoryMatch } from '../../features/session-history-search/index.js';
 import {
   formatSessionFrictionReport,
   sessionFrictionReportCommand,
@@ -84,6 +85,60 @@ describe('session search cli command', () => {
     expect(text).toContain('session-current');
     expect(text).toContain('notify-hook');
     expect(text).toContain('/tmp/session-current.jsonl:3');
+  });
+
+  describe('return command for a hit', () => {
+    const UUID = '11111111-2222-4333-8444-555555555555';
+
+    function formatHit(hit: Partial<SessionHistoryMatch>): string {
+      return formatSessionSearchReport({
+        query: 'notify-hook',
+        scope: { mode: 'current', caseSensitive: false, workingDirectory: repoRoot },
+        searchedFiles: 1,
+        totalMatches: 1,
+        results: [{
+          sessionId: 'session-current',
+          timestamp: '2026-03-09T10:05:00.000Z',
+          sourcePath: '/tmp/session-current.jsonl',
+          sourceType: 'project-transcript',
+          line: 3,
+          role: 'assistant',
+          entryType: 'assistant',
+          excerpt: 'notify-hook regression to stale team leader state',
+          ...hit,
+        }],
+      });
+    }
+
+    it('prints the resume command from a transcript file named by a UUID', () => {
+      const text = formatHit({ sourcePath: `/tmp/${UUID}.jsonl` });
+      expect(text).toContain(`Resume: claude --resume ${UUID}`);
+      expect(text.indexOf(`/tmp/${UUID}.jsonl:3`)).toBeLessThan(text.indexOf('Resume: claude --resume'));
+    });
+
+    it('falls back to the session id when the file name is not a UUID (subagent)', () => {
+      const text = formatHit({ sourcePath: '/tmp/agent-abc.jsonl', agentId: 'abc', sessionId: UUID });
+      expect(text).toContain(`Resume: claude --resume ${UUID}`);
+    });
+
+    it('prints the open command for an archived session and no resume command', () => {
+      const text = formatHit({ sourcePath: `/tmp/${UUID}.jsonl.gz`, sourceType: 'session-archive' });
+      expect(text).toContain(`Open: omc session open ${UUID}`);
+      expect(text).not.toContain('claude --resume');
+    });
+
+    it('prints no command when the id is not a full UUID', () => {
+      const text = formatHit({ sourcePath: '/tmp/x.jsonl', sessionId: 'x; rm -rf ~' });
+      expect(text).not.toContain('claude --resume');
+      expect(text).not.toContain('omc session open');
+      expect(text).not.toContain('Resume:');
+    });
+
+    it('prints no command for a legacy transcript even with a valid UUID', () => {
+      const text = formatHit({ sourcePath: `/tmp/${UUID}.jsonl`, sourceType: 'legacy-transcript', sessionId: UUID });
+      expect(text).not.toContain('claude --resume');
+      expect(text).not.toContain('omc session open');
+    });
   });
 
   async function runFrictionReport(options: SessionFrictionReportCommandOptions = {}) {

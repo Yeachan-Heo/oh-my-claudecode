@@ -234,4 +234,9 @@ export const standalone: readonly StandaloneEntry[] = [
     kind: 'ONE_COMMAND',
     reason: 'It has its own command and skill, and needs nothing but git.',
   },
+  {
+    feature: 'work-refs',
+    kind: 'GENERAL_RULE',
+    reason: 'Needs no GitHub login and no other feature; it shows a message and blocks nothing.',
+  },
 ];

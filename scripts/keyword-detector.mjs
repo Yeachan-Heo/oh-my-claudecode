@@ -42,7 +42,7 @@ import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, is
 import { detectWorkContext, projectScanDirectory, readWorkContextMode, scanProjectFiles, stageHintNoteFor, suggestStageSkill, workContextNoteFor } from './lib/work-context.mjs';
 import { prWatchInboxText } from './lib/pr-watch-inbox.mjs';
 import { quotaHorizonNote } from './lib/quota-horizon.mjs';
-import { offRecordCommand, offRecordMarkedSync, offRecordNearMiss, offRecordSwitchOn, parseRecordSwitch, setOffRecord } from './lib/off-record-gate.mjs';
+import { offRecordCommand, offRecordEverSync, offRecordMarkedSync, offRecordNearMiss, offRecordSwitchOn, parseRecordSwitch, setOffRecord } from './lib/off-record-gate.mjs';
 import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
@@ -281,6 +281,10 @@ function replanHintsBlockFor(omcRoot) {
 
 function isExplicitRalphSlashInvocation(prompt) {
   return /^\s*\/(?:oh-my-claudecode:)?ralph(?:\s|$|:)/i.test(prompt);
+}
+
+function isExplicitTeamSlashInvocation(prompt) {
+  return /^\s*\/(?:oh-my-claudecode:)?team(?:\s|$)/i.test(prompt);
 }
 
 // RALPLAN gate for `ralph` (issue #997). Mirrors applyRalplanGate and
@@ -2830,6 +2834,63 @@ async function attachAliasWarning(prompt, sessionId, directory) {
   } catch { /* the warning never breaks the hook */ }
 }
 
+/** A value for a message: control characters become spaces and the ends are trimmed. */
+function plainText(value) {
+  return String(value).replace(/\p{Cc}+/gu, ' ').trim();
+}
+
+/**
+ * Work refs (opt-in: OMC_WORK_REFS=1). Records the issue or PR number that the prompt names and the one of the checked-out branch
+ * for this session. When another live session holds the same number, the user gets one system message per pair; nothing is blocked.
+ * An off-record session, and a prompt that is the off-record command, record nothing. The module loads only while the switch is on.
+ * Any failure leaves the hook unchanged.
+ */
+async function attachWorkRefNotice(prompt, sessionId, directory) {
+  // The rule of workRefsOn() in lib/work-refs.mjs, checked here so the module is not loaded while the switch is off.
+  if (process.env.OMC_WORK_REFS !== '1') return;
+  if (!sessionId) return;
+  try {
+    if (offRecordEverSync(sessionId) || offRecordCommand(prompt)) return;
+    const work = await import('./lib/work-refs.mjs');
+    const { checkedOutBranch } = await import('./lib/branch-note.mjs');
+    const pid = resolveHostPid(process.env);
+    const fromPrompt = work.refFromPrompt(prompt);
+    const fromBranch = work.refFromBranch(checkedOutBranch(directory)?.branch ?? '');
+    const asked = [
+      fromPrompt && { ...fromPrompt, source: 'prompt' },
+      fromBranch && { ...fromBranch, source: 'branch' },
+    ].filter(Boolean);
+    if (asked.length === 0) {
+      work.touchWorkSession({ sessionId, cwd: directory, pid });
+      return;
+    }
+    const stored = asked.map((ref) => work.recordWorkRef({ sessionId, cwd: directory, pid, ref })).filter(Boolean);
+    const conflicts = stored.length === 0 ? [] : work.claimConflicts({ sessionId, refs: stored });
+    if (conflicts.length === 0) return;
+    const names = await otherSessionNames(new Set(conflicts.map((conflict) => conflict.sessionId)));
+    for (const conflict of conflicts) {
+      const name = plainText(names.get(conflict.sessionId) ?? conflict.sessionId.slice(0, 8));
+      const place = `session "${name}" (${plainText(conflict.cwd)})`;
+      attachSystemMessage(conflict.theirIntent === 'work'
+        ? `OMC: #${conflict.number} is already being worked on in ${place}. Nothing is blocked.`
+        : `OMC: #${conflict.number} also came up in ${place}. Nothing is blocked.`);
+    }
+  } catch { /* the work refs never break the hook */ }
+}
+
+// The names of the sessions in `ids` from `claude agents --json`, read only for a conflict. A session that does not answer in time keeps its id prefix.
+async function otherSessionNames(ids) {
+  const names = new Map();
+  const { readClaudeAgents } = await import('./lib/jev-pool.mjs');
+  const read = readClaudeAgents({ env: process.env, timeoutMs: 1500 });
+  if (read.error !== undefined) return names;
+  for (const row of read.agents) {
+    if (row === null || typeof row !== 'object' || !ids.has(row.sessionId)) continue;
+    if (typeof row.name === 'string' && row.name.trim() !== '') names.set(row.sessionId, row.name.trim());
+  }
+  return names;
+}
+
 /** True when the user (project or Claude config dir) defined a command or skill with this bare name. */
 function userDefinedCommandOrSkill(name, projectRoots) {
   if (!/^[A-Za-z0-9_-]+$/.test(name)) return false;
@@ -3143,6 +3204,48 @@ async function startPromptPrerequisites(directory, sessionId, prompt, keywords) 
   } catch { /* fail-open: a prerequisite never breaks the hook */ }
 }
 
+const REQUIREMENT_NOTICE_MODES = new Set(['ralph', 'autopilot', 'team']);
+
+// Notices for the runs that start, as a text for the additionalContext ("" when there is none). Each part has its own try/catch, so a
+// failing part is empty and the others still run. The notice is also set as systemMessage and its shown time is recorded per session.
+// Never throws.
+async function startNotices(directory, sessionId, modes, prompt) {
+  const parts = [];
+  try {
+    if (modes.some(mode => REQUIREMENT_NOTICE_MODES.has(mode))) {
+      const { projectRequirementsNotice } = await import('./lib/project-requirements.mjs');
+      parts.push(projectRequirementsNotice(directory, process.env, process.platform));
+    }
+  } catch { /* fail-open: this part is empty */ }
+  const notice = parts.filter(Boolean).join('\n');
+  if (!notice) return '';
+  attachSystemMessage(notice);
+  try {
+    if (typeof sessionId === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId)) {
+      const { recordNotice } = await import('./lib/project-requirements.mjs');
+      const { writePath } = await resolveSessionStatePathsForHook(directory, 'requirements-notice', sessionId);
+      recordNotice(writePath, notice, Date.now());
+    }
+  } catch { /* fail-open: the notice is shown again next time */ }
+  return `[OMC CHECK] ${notice} Tell the user this first, before other work.\n\n`;
+}
+
+// Memory history (OMC_MEMORY_HISTORY=1, scripts/lib/memory-history.mjs). The switch is read here, before any module loads, so with the
+// switch off no file is loaded. The rule is the one of memoryHistoryOn in that module. Best-effort: a failure never changes the answer,
+// and the detached child of a hook writes nothing.
+async function recordMemoryHistoryAtPrompt(directory, sessionId) {
+  if (process.env.OMC_MEMORY_HISTORY !== '1' || process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  try {
+    const { nativeMemoryDir } = await import(new URL('./lib/native-memory-dir.mjs', import.meta.url));
+    const memoryDir = nativeMemoryDir(process.env.CLAUDE_PROJECT_DIR || directory);
+    if (!memoryDir) return;
+    const { recordMemoryChanges } = await import(new URL('./lib/memory-history.mjs', import.meta.url));
+    recordMemoryChanges({ memoryDir, sessionId, event: 'prompt' });
+  } catch {
+    // best-effort: the prompt goes on
+  }
+}
+
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -3226,12 +3329,14 @@ async function main() {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
+    await recordMemoryHistoryAtPrompt(directory, sessionId);
     // A cancel ends this session's prompt prerequisites before any early return below. Without the key there is no state file, and nothing is read.
     try {
       const { endPromptPrerequisitesOnExit } = await import('./lib/prompt-prerequisites.mjs');
       await endPromptPrerequisitesOnExit({ omcRoot, directory, sessionId, prompt });
     } catch { /* fail-open: the exit never breaks the hook */ }
     await attachAliasWarning(prompt, sessionId, directory);
+    await attachWorkRefNotice(prompt, sessionId, directory);
     // The off-record switch is written here; the session's later hooks read it. A failed write never breaks the hook.
     const recordCommand = offRecordCommand(prompt);
     // A near miss of the command (`omc: off-record.`) records nothing, so it is said out loud like an off command that recorded nothing.
@@ -3344,8 +3449,9 @@ async function main() {
         if (resumedPrompt) {
           // A paused named run is active again: it saves the prompt's prerequisites as a new start does.
           await startPromptPrerequisites(directory, sessionId, prompt, ['autopilot']);
+          const requirementsNotice = await startNotices(directory, sessionId, ['autopilot'], prompt);
           commitWorkContextNote();
-          console.log(JSON.stringify(createHookOutput(workContextNoteText + resumedPrompt)));
+          console.log(JSON.stringify(createHookOutput(requirementsNotice + workContextNoteText + resumedPrompt)));
           return;
         }
         const workflow = selectWorkflowProfile(directory, workflowInvocation.workflowName);
@@ -3355,8 +3461,9 @@ async function main() {
         }
         // A new named autopilot run starts here, so it saves the prompt's prerequisites.
         await startPromptPrerequisites(directory, sessionId, prompt, ['autopilot']);
+        const requirementsNotice = await startNotices(directory, sessionId, ['autopilot'], prompt);
         commitWorkContextNote();
-        console.log(JSON.stringify(createHookOutput(workContextNoteText + stagePrompt)));
+        console.log(JSON.stringify(createHookOutput(requirementsNotice + workContextNoteText + stagePrompt)));
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Workflow activation failed.';
         console.log(JSON.stringify(createHookOutput(
@@ -3609,13 +3716,15 @@ async function main() {
         });
 
         if (isTeamFollowup && !keywordSkillOff('team', directory)) {
+          const requirementsNotice = await startNotices(directory, sessionId, ['team'], prompt);
           commitWorkContextNote();
-          console.log(JSON.stringify(createHookOutput(workContextNoteText + createSkillInvocation('team', prompt, '', directory))));
+          console.log(JSON.stringify(createHookOutput(requirementsNotice + workContextNoteText + createSkillInvocation('team', prompt, '', directory))));
           return;
         }
         if (isRalphFollowup && !keywordSkillOff('ralph', directory)) {
+          const requirementsNotice = await startNotices(directory, sessionId, ['ralph'], prompt);
           commitWorkContextNote();
-          console.log(JSON.stringify(createHookOutput(workContextNoteText + createSkillInvocation('ralph', prompt, '', directory))));
+          console.log(JSON.stringify(createHookOutput(requirementsNotice + workContextNoteText + createSkillInvocation('ralph', prompt, '', directory))));
           return;
         }
 
@@ -3641,6 +3750,11 @@ async function main() {
     // the workflow-stage, ralplan and approved follow-up outputs above return earlier and do not carry them.
     const referenceNotes = referenceMentionNotes(prompt, directory);
     if (resolved.length === 0) {
+      // An explicit /team starts the team skill without a keyword: its requires notice goes with this answer.
+      if (isExplicitTeamSlashInvocation(prompt) && !keywordSkillOff('team', directory)) {
+        const requirementsNotice = await startNotices(directory, sessionId, ['team'], prompt);
+        if (requirementsNotice) hookNotes.push(requirementsNotice);
+      }
       // Stage hint (OMC_STAGE_HINTS=1): one line naming the skill that fits a plain prompt, once per session and skill.
       // It needs a valid session id to record the shown skills. A failure gives no hint and leaves the output as it is.
       const stageSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : undefined;
@@ -3725,6 +3839,10 @@ async function main() {
     // first tool call is checked. A mode whose state was kept (a named workflow run) starts nothing. A ralph the gate redirected or the size
     // filter dropped is not in stateModes and starts nothing either.
     await startPromptPrerequisites(directory, sessionId, prompt, activatedModes);
+    // The requires notice for the modes that started, and for an explicit /team.
+    const noticeModes = isExplicitTeamSlashInvocation(prompt) && !keywordSkillOff('team', directory) ? [...activatedModes, 'team'] : activatedModes;
+    const requirementsNotice = await startNotices(directory, sessionId, noticeModes, prompt);
+    if (requirementsNotice) hookNotes.push(requirementsNotice);
 
     // Record mode changes to flow trace
     if (tracer) {

@@ -63,9 +63,12 @@ import {
   resolveSecret,
 } from "./outbox.js";
 import { renderBodyTemplate } from "./template-engine.js";
+import { httpRetry, networkRetry, slackRetry, type RetryHint } from "./send-failure.js";
 
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
+/** Fetch limit of the Discord and Slack sends. Above SEND_TIMEOUT_MS, so the connection's own limit reports first. */
+const CHAT_FETCH_TIMEOUT_MS = 12_000;
 /** Idle limit for the answer to a document upload, which starts once the whole file is sent. */
 const DOCUMENT_RESPONSE_TIMEOUT_MS = 60_000;
 
@@ -418,6 +421,20 @@ function validateWebhookUrl(url: string): boolean {
   return isAcceptedWebhookUrl(url);
 }
 
+/** The result with its retry hint, when the failure allows a retry. */
+function withRetry(result: NotificationResult, retry: RetryHint | undefined): NotificationResult {
+  return retry ? { ...result, retry } : result;
+}
+
+/** A failed HTTP answer of a chat API, with the retry its status and body allow. */
+async function httpFailure(platform: NotificationPlatform, response: Response): Promise<NotificationResult> {
+  const body = await response.text().catch(() => undefined);
+  return withRetry(
+    { platform, success: false, error: `HTTP ${response.status}` },
+    httpRetry(response.status, { retryAfter: response.headers.get("Retry-After"), body }),
+  );
+}
+
 /**
  * Send notification via Discord webhook.
  */
@@ -453,15 +470,11 @@ export async function sendDiscord(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+      signal: AbortSignal.timeout(CHAT_FETCH_TIMEOUT_MS),
     });
 
     if (!response.ok) {
-      return {
-        platform: "discord",
-        success: false,
-        error: `HTTP ${response.status}`,
-      };
+      return await httpFailure("discord", response);
     }
 
     return { platform: "discord", success: true };
@@ -470,6 +483,7 @@ export async function sendDiscord(
       platform: "discord",
       success: false,
       error: error instanceof Error ? error.message : "Unknown error",
+      retry: networkRetry(error),
     };
   }
 }
@@ -557,15 +571,11 @@ async function sendDiscordBotText(
         Authorization: `Bot ${botToken}`,
       },
       body: JSON.stringify({ content, allowed_mentions }),
-      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+      signal: AbortSignal.timeout(CHAT_FETCH_TIMEOUT_MS),
     });
 
     if (!response.ok) {
-      return {
-        platform: "discord-bot",
-        success: false,
-        error: `HTTP ${response.status}`,
-      };
+      return await httpFailure("discord-bot", response);
     }
 
     // NEW: Parse response to extract message ID
@@ -583,6 +593,7 @@ async function sendDiscordBotText(
       platform: "discord-bot",
       success: false,
       error: error instanceof Error ? error.message : "Unknown error",
+      retry: networkRetry(error),
     };
   }
 }
@@ -597,11 +608,34 @@ interface TelegramPost {
 function postTelegram(botToken: string, message: Record<string, unknown>, timeoutMs: number = SEND_TIMEOUT_MS): Promise<TelegramPost> {
   const body = JSON.stringify(message);
   return new Promise<TelegramPost>((resolve) => {
+    let connected = false;
+    // The answer's status and headers, kept as soon as they arrive, so a timeout or abort mid-body still classifies by them.
+    let responseStatus: number | undefined;
+    let responseRetryAfter: string | undefined;
+    // Buffered body bytes, so an interrupted non-2xx reply keeps a retry delay Telegram sent only in its body.
+    const chunks: Buffer[] = [];
+    const transportRetry = (): RetryHint => ({ delivered: connected || responseStatus !== undefined ? "unknown" : "no" });
+    // A non-2xx answer whose body never finishes is still a refusal: keep the status, headers and buffered body it carried.
+    const settle = (error: string, fallback: RetryHint): void => {
+      if (responseStatus !== undefined && (responseStatus < 200 || responseStatus >= 300)) {
+        resolve({
+          result: withRetry(
+            { platform: "telegram", success: false, error: `HTTP ${responseStatus}` },
+            httpRetry(responseStatus, { retryAfter: responseRetryAfter, body: Buffer.concat(chunks).toString("utf-8") }),
+          ),
+          status: responseStatus,
+        });
+        return;
+      }
+      resolve({ result: { platform: "telegram", success: false, error, retry: fallback } });
+    };
     const req = httpsRequest(
       telegramRequestOptions(Buffer.byteLength(body), botToken, timeoutMs),
       (res) => {
+        responseStatus = res.statusCode;
+        const retryAfterHeader = res.headers?.["retry-after"];
+        responseRetryAfter = typeof retryAfterHeader === "string" ? retryAfterHeader : undefined;
         // Collect response chunks to parse message_id
-        const chunks: Buffer[] = [];
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
         res.on("end", () => {
           const text = Buffer.concat(chunks).toString("utf-8");
@@ -625,24 +659,49 @@ function postTelegram(botToken: string, message: Record<string, unknown>, timeou
             } catch {
               // Non-JSON error body: no description
             }
+            const retryAfter = res.headers?.["retry-after"];
             resolve({
-              result: { platform: "telegram", success: false, error: `HTTP ${res.statusCode}` },
+              result: withRetry(
+                { platform: "telegram", success: false, error: `HTTP ${res.statusCode}` },
+                httpRetry(res.statusCode ?? 0, {
+                  retryAfter: typeof retryAfter === "string" ? retryAfter : undefined,
+                  body: text,
+                }),
+              ),
               status: res.statusCode,
               description,
             });
           }
         });
+        // A response that ends before its body is complete never emits end: resolve on the abort instead.
+        const onResponseAborted = (): void => {
+          req.destroy();
+          settle("Response aborted", transportRetry());
+        };
+        res.on("aborted", onResponseAborted);
+        res.on("error", onResponseAborted);
+        res.on("close", () => {
+          if (!res.complete) onResponseAborted();
+        });
       },
     );
 
+    // Before the connection is up the message cannot have arrived; after it, the answer may have been lost.
+    req.on("socket", (s) => {
+      if (!s.connecting) {
+        connected = true;
+      } else {
+        s.once("secureConnect", () => {
+          connected = true;
+        });
+      }
+    });
     req.on("error", (e) => {
-      resolve({ result: { platform: "telegram", success: false, error: e.message } });
+      settle(e.message, transportRetry());
     });
     req.on("timeout", () => {
       req.destroy();
-      resolve({
-        result: { platform: "telegram", success: false, error: "Request timeout" },
-      });
+      settle("Request timeout", transportRetry());
     });
 
     req.write(body);
@@ -662,7 +721,8 @@ function withinBudget(pending: Promise<NotificationResult>, ms: number): Promise
 /**
  * Sends the parts of one text in order and stops at the first failure. The result lists the id of every part that went
  * out, also when a later part failed, so each one can be registered for reply correlation. The parts share one
- * CHUNK_SERIES_BUDGET_MS, so the series ends before the dispatch deadline.
+ * CHUNK_SERIES_BUDGET_MS, so the series ends before the dispatch deadline. The parts carry no mention (the send adds
+ * it), so the parts named in `retry.uncertain` and `retry.unsent` are the bare text.
  */
 async function sendChunks(
   platform: NotificationPlatform,
@@ -671,22 +731,53 @@ async function sendChunks(
 ): Promise<NotificationResult> {
   const deadline = Date.now() + CHUNK_SERIES_BUDGET_MS;
   const messageIds: string[] = [];
-  for (const text of chunks) {
+  for (const [index, text] of chunks.entries()) {
     const remaining = deadline - Date.now();
-    const sent = remaining > 0 ? await withinBudget(send(text), remaining) : undefined;
+    if (remaining <= 0) {
+      // The deadline passed before this part was tried, so it did not go out.
+      return withRetry(
+        {
+          platform,
+          success: false,
+          error: "Chunk series timeout",
+          messageId: messageIds[messageIds.length - 1],
+          messageIds,
+        },
+        { delivered: "no", unsent: chunks.slice(index) },
+      );
+    }
+    const sent = await withinBudget(send(text), remaining);
     if (sent?.success) {
       if (sent.messageId) messageIds.push(sent.messageId);
       continue;
     }
-    return {
-      platform,
-      success: false,
-      error: sent?.error ?? "Chunk series timeout",
-      messageId: messageIds[messageIds.length - 1],
-      messageIds,
+    // A part that ran out of series time or failed with an unknown outcome may already be in the chat: it is the
+    // uncertain part, and only the parts after it are unsent. A part the platform refused outright is unsent too.
+    const ambiguous = sent === undefined || sent.retry?.delivered === "unknown";
+    const unsent = chunks.slice(index + (ambiguous ? 1 : 0));
+    const fields: Pick<RetryHint, "uncertain" | "unsent"> = {
+      ...(ambiguous && chunks.length > 1 ? { uncertain: chunks[index] } : {}),
+      ...(unsent.length > 0 ? { unsent } : {}),
     };
+    const retry: RetryHint | undefined = sent ? sent.retry && { ...sent.retry, ...fields } : { delivered: "unknown", ...fields };
+    return withRetry(
+      {
+        platform,
+        success: false,
+        error: sent?.error ?? "Chunk series timeout",
+        messageId: messageIds[messageIds.length - 1],
+        messageIds,
+      },
+      retry,
+    );
   }
-  return { platform, success: true, messageId: messageIds[messageIds.length - 1], messageIds };
+  return {
+    platform,
+    success: true,
+    messageId: messageIds[messageIds.length - 1],
+    messageIds,
+    lastText: chunks.at(-1),
+  };
 }
 
 /** The message ids that reply correlation registers for a result: every part of a split message, also a partial one. */
@@ -753,7 +844,10 @@ async function sendTelegramText(
     const sendWithinDeadline = (body: Record<string, unknown>): Promise<TelegramPost> => {
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
-        return Promise.resolve<TelegramPost>({ result: { platform: "telegram", success: false, error: "Request timeout" } });
+        // No request was made: the deadline passed before this attempt could connect.
+        return Promise.resolve<TelegramPost>({
+          result: { platform: "telegram", success: false, error: "Request timeout", retry: { delivered: "no" } },
+        });
       }
       return postTelegram(config.botToken, body, remaining);
     };
@@ -850,10 +944,11 @@ async function uploadTelegramFile(
   config: TelegramNotificationConfig,
   upload: TelegramFileUpload,
 ): Promise<NotificationResult> {
-  const fail = (error: string): NotificationResult => ({
+  const fail = (error: string, retry?: RetryHint): NotificationResult => ({
     platform: "telegram",
     success: false,
     error: config.botToken ? error.split(config.botToken).join("****") : error,
+    ...(retry ? { retry } : {}),
   });
 
   if (!config.enabled || !config.botToken || !config.chatId) {
@@ -890,6 +985,12 @@ async function uploadTelegramFile(
   return new Promise<NotificationResult>((resolve) => {
     let settled = false;
     let fileSent = false;
+    let connected = false;
+    // The answer's status and headers, kept as soon as they arrive, so a timeout or abort mid-body still classifies by them.
+    let responseStatus: number | undefined;
+    let responseRetryAfter: string | undefined;
+    // Buffered body bytes, so an interrupted non-2xx reply keeps a retry delay Telegram sent only in its body.
+    const chunks: Buffer[] = [];
 
     const req = httpsRequest(
       telegramRequestOptions(
@@ -900,7 +1001,10 @@ async function uploadTelegramFile(
         `multipart/form-data; boundary=${boundary}`,
       ),
       (res) => {
-        const chunks: Buffer[] = [];
+        connected = true;
+        responseStatus = res.statusCode;
+        const retryAfterHeader = res.headers?.["retry-after"];
+        responseRetryAfter = typeof retryAfterHeader === "string" ? retryAfterHeader : undefined;
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
         res.on("end", () => {
           const text = Buffer.concat(chunks).toString("utf-8");
@@ -922,7 +1026,16 @@ async function uploadTelegramFile(
           } catch {
             // Keep the status line only
           }
-          finish(fail(`HTTP ${res.statusCode}${description ? `: ${description}` : ""}`));
+          const retryAfter = res.headers?.["retry-after"];
+          finish(
+            withRetry(
+              fail(`HTTP ${res.statusCode}${description ? `: ${description}` : ""}`),
+              httpRetry(res.statusCode ?? 0, {
+                retryAfter: typeof retryAfter === "string" ? retryAfter : undefined,
+                body: text,
+              }),
+            ),
+          );
         });
       },
     );
@@ -943,19 +1056,41 @@ async function uploadTelegramFile(
       resolve(result);
     }
 
+    // Once the whole file is sent over a live connection Telegram may accept it and lose the response;
+    // before the connection is up (DNS, connect) nothing can have reached the chat.
+    const transportRetry = (): RetryHint => ({
+      delivered: connected && (fileSent || responseStatus !== undefined) ? "unknown" : "no",
+    });
+    // A non-2xx answer whose body never finishes is still a refusal: keep the status, headers and buffered body it carried.
+    const receivedRefusal = (): NotificationResult | undefined =>
+      responseStatus !== undefined && (responseStatus < 200 || responseStatus >= 300)
+        ? withRetry(
+            fail(`HTTP ${responseStatus}`),
+            httpRetry(responseStatus, { retryAfter: responseRetryAfter, body: Buffer.concat(chunks).toString("utf-8") }),
+          )
+        : undefined;
+    req.on("socket", (s) => {
+      if (!s.connecting) {
+        connected = true;
+      } else {
+        s.once("secureConnect", () => {
+          connected = true;
+        });
+      }
+    });
     req.on("error", (e) => {
-      finish(fail(e.message));
+      finish(receivedRefusal() ?? fail(e.message, transportRetry()));
     });
     req.on("timeout", () => {
       req.destroy();
-      finish(fail("Request timeout"));
+      finish(receivedRefusal() ?? fail("Request timeout", transportRetry()));
     });
     // A response that ends before its body is complete never emits end: resolve on the abort instead.
-    const onResponseAborted = (): void => {
-      req.destroy();
-      finish(fail("Response aborted"));
-    };
     req.on("response", (res) => {
+      const onResponseAborted = (): void => {
+        req.destroy();
+        finish(receivedRefusal() ?? fail("Response aborted", transportRetry()));
+      };
       res.on("aborted", onResponseAborted);
       res.on("error", onResponseAborted);
       res.on("close", () => {
@@ -1059,15 +1194,11 @@ export async function sendSlack(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+      signal: AbortSignal.timeout(CHAT_FETCH_TIMEOUT_MS),
     });
 
     if (!response.ok) {
-      return {
-        platform: "slack",
-        success: false,
-        error: `HTTP ${response.status}`,
-      };
+      return await httpFailure("slack", response);
     }
 
     return { platform: "slack", success: true };
@@ -1076,6 +1207,7 @@ export async function sendSlack(
       platform: "slack",
       success: false,
       error: error instanceof Error ? error.message : "Unknown error",
+      retry: networkRetry(error),
     };
   }
 }
@@ -1125,24 +1257,21 @@ async function sendSlackBotText(
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ channel: channelId, text }),
-      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+      signal: AbortSignal.timeout(CHAT_FETCH_TIMEOUT_MS),
     });
 
     if (!response.ok) {
-      return {
-        platform: "slack-bot",
-        success: false,
-        error: `HTTP ${response.status}`,
-      };
+      return await httpFailure("slack-bot", response);
     }
 
     const data = await response.json() as { ok: boolean; ts?: string; error?: string };
-    if (!data.ok) {
-      return {
-        platform: "slack-bot",
-        success: false,
-        error: data.error || "Slack API error",
-      };
+    if (data.ok !== true) {
+      const retry = slackRetry(data.error, response.headers.get("Retry-After"))
+        ?? (typeof data.ok !== "boolean" ? { delivered: "unknown" as const } : undefined);
+      return withRetry(
+        { platform: "slack-bot", success: false, error: data.error || "Slack API error" },
+        retry,
+      );
     }
 
     return { platform: "slack-bot", success: true, messageId: data.ts };
@@ -1151,6 +1280,7 @@ async function sendSlackBotText(
       platform: "slack-bot",
       success: false,
       error: error instanceof Error ? error.message : "Unknown error",
+      retry: networkRetry(error),
     };
   }
 }
@@ -1306,24 +1436,24 @@ export async function sendWebhook(
         });
 
     if (!response.ok) {
-      if (outbox && shouldQueueWebhookStatus(response.status)) {
-        queueWebhook(requestId, config, body, createdAt, payload.sessionId);
-      }
+      const queued = outbox && shouldQueueWebhookStatus(response.status) && queueWebhook(requestId, config, body, createdAt, payload.sessionId);
       return {
         platform: "webhook",
         success: false,
         error: `HTTP ${response.status}`,
+        ...(queued ? { queued: true as const } : {}),
       };
     }
 
     if (outbox) drainAfterSuccess();
     return { platform: "webhook", success: true };
   } catch (error) {
-    if (outbox) queueWebhook(requestId, config, body, createdAt, payload.sessionId);
+    const queued = outbox && queueWebhook(requestId, config, body, createdAt, payload.sessionId);
     return {
       platform: "webhook",
       success: false,
       error: error instanceof Error ? error.message : "Unknown error",
+      ...(queued ? { queued: true as const } : {}),
     };
   }
 }
@@ -1339,14 +1469,14 @@ function queueWebhook(
   body: Record<string, unknown>,
   createdAt: string,
   sessionId: string,
-): void {
-  if (config.retry === false) return;
+): boolean {
+  if (config.retry === false) return false;
   // Custom headers may carry credentials, so the queue never stores them (see outbox.ts). A
   // delivery queued without them would be refused on every try and expire silently.
-  if (config.headers !== undefined && Object.keys(config.headers).length > 0) return;
+  if (config.headers !== undefined && Object.keys(config.headers).length > 0) return false;
   const queued = maskedQueueBody(body);
-  if (queued === undefined) return;
-  queueDelivery(requestId, {
+  if (queued === undefined) return false;
+  return queueDelivery(requestId, {
     kind: "notify",
     url: config.url,
     method: config.method === "PUT" ? "PUT" : "POST",
@@ -1388,6 +1518,15 @@ export function getEffectivePlatformConfig<T>(
 
   // Top-level default
   return topLevel;
+}
+
+/** Platforms whose send may already have reached the chat when the dispatch deadline passes: their retry is unknown. */
+const TIMED_OUT_CHAT_PLATFORMS = new Set<NotificationPlatform>(["telegram", "discord", "discord-bot", "slack", "slack-bot"]);
+
+/** The result of a send still pending at the dispatch deadline. */
+function dispatchTimeout(platform: NotificationPlatform): NotificationResult {
+  const result: NotificationResult = { platform, success: false, error: "Dispatch timeout" };
+  return TIMED_OUT_CHAT_PLATFORMS.has(platform) ? { ...result, retry: { delivered: "unknown" } } : result;
 }
 
 /**
@@ -1528,9 +1667,7 @@ export async function dispatchNotifications(
     if (timer) clearTimeout(timer);
   }
 
-  const results = [...sends.keys()].map(
-    (platform) => settled.get(platform) ?? { platform, success: false, error: "Dispatch timeout" },
-  );
+  const results = [...sends.keys()].map((platform) => settled.get(platform) ?? dispatchTimeout(platform));
   return {
     event,
     results,

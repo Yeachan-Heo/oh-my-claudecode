@@ -9,10 +9,10 @@ export const guide: GuideFile = {
       youNeed: 'Some saved notes, rules or wiki pages in the project, and OMC installed as a Claude Code plugin.',
     },
     'memory-copies': {
-      does: 'Your project notes no longer exist in one place only. You choose one or more of four ways: dated copies on this computer, sync with your other computers through git, copies in Obsidian, Notion or gbrain, or one HTML page to read in the browser.',
+      does: 'You can keep dated copies of your project notes, sync them with your other computers through git, send them to Obsidian, Notion or gbrain, or put them on one HTML page. A fifth choice records changes in Claude Code\'s own memory, so you can undo one; it does not copy your notes.',
       when: 'You work on the same project on a laptop and a desktop, and each of them has different notes.',
-      after: 'Nothing is switched on until you choose. Git sync and Notion send notes out of this computer, and gbrain or a synced Obsidian vault may too. Dated copies and the HTML page stay on it. Dated copies are made at session start, app copies after each save. Git sync and the HTML page run only when you type their command.',
-      youNeed: 'For dated copies, the OMC plugin. For sync, git, gh and a private GitHub repository. For other apps, an Obsidian vault, a Notion token or the gbrain program.',
+      after: 'Nothing is on until you choose. Git sync and Notion send notes out of this computer; gbrain or a synced Obsidian vault may too. The rest stays here; the record of changes also keeps text you deleted. Dated copies are made at session start, app copies after each save. Git sync and the HTML page run only on command.',
+      youNeed: 'For dated copies and the record of memory changes, the OMC plugin. For sync, git, gh and a private GitHub repository. For other apps, an Obsidian vault, a Notion token or the gbrain program.',
     },
     'wiki-upkeep': {
       does: 'You can check what a wiki statement is based on and what a page said before. The wiki is a folder of pages where Claude keeps knowledge about the project. This bundle saves old versions, evidence for statements, and named links between pages.',
@@ -129,6 +129,15 @@ export const guide: GuideFile = {
       after: 'Restoring replaces all current notes, not just one page; OMC saves the current state first. The copies are kept in the project\'s OMC folder, so they are lost if that folder is lost. By default seven stay. Wiki claims, evidence and skills in subfolders are left out. Copies are made only with the OMC plugin.',
       with: [
         { feature: 'memory-sync-git', why: 'Also keeps the notes outside this computer.' },
+      ],
+    },
+    'memory-history': {
+      does: 'Claude Code rewrites its own memory files as it works. OMC keeps a copy of those files and the lines added and removed in each change it notices, including text you deleted on purpose. You can see what went missing and undo one change while keeping the later ones.',
+      when: 'Claude shortened its memory file overnight, and a rule you rely on is gone.',
+      example: 'omc memory changes lists each change with its id and session, or writer unknown. omc memory changes --undo <id> takes one back, or refuses and writes nothing if a later change touches the same lines.',
+      after: 'Changes older than 90 days are not shown. They leave the disk at the next Claude Code event with the switch on, at most once a day. omc memory changes --clear deletes this project\'s whole history at once, also with the switch off. If project settings choose the memory folder, nothing is recorded. Needs the OMC plugin.',
+      with: [
+        { feature: 'memory-backup', why: 'Copies the project notes OMC keeps; this history covers Claude Code\'s memory files.' },
       ],
     },
     'memory-sync-git': {

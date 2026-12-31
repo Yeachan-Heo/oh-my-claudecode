@@ -109,3 +109,147 @@ describe('omc team --dry-run', () => {
     expect(readFileSync(recordPath, 'utf-8')).toBe(record);
   });
 });
+
+describe('omc team --dry-run start check', () => {
+  // The root refusal of Claude Code is a POSIX rule; the check itself does not run on win32.
+  it.skipIf(process.platform === 'win32')('reports a Claude worker on a root host as not ok and starts nothing', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-team-dry-root-'));
+    vi.stubEnv('OMC_TEAM_PREFLIGHT', '1');
+    vi.stubEnv('OMC_TEAM_WORKER_PERMISSIONS', '');
+    vi.stubEnv('OMC_TEAM_EXECUTION_BACKEND', '');
+    vi.stubEnv('IS_SANDBOX', '');
+    vi.stubEnv('CLAUDE_CODE_BUBBLEWRAP', '');
+    vi.spyOn(process, 'getuid').mockReturnValue(0);
+    vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    const logs = captureConsoleLog();
+
+    await teamCommand(['1:claude:executor', '--dry-run', '--json', '--task', 'fix sql migration']);
+
+    const preview = JSON.parse(logs.join('\n'));
+    expect(preview.status_projection.ok).toBe(false);
+    expect(preview).toHaveProperty('preflight');
+    expect(preview.preflight.findings).toEqual([
+      expect.objectContaining({ level: 'problem', code: 'claude_root_bypass' }),
+    ]);
+    expect(readdirSync(process.env.OMC_STATE_DIR!)).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')('does not refuse a Claude worker on a root host when OMC_TEAM_PREFLIGHT is unset', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-team-dry-unset-'));
+    // vitest.config.ts pins OMC_TEAM_PREFLIGHT=0 for the whole run. Stub it first so unstubAllEnvs restores that value,
+    // then remove it so the start runs with the variable unset.
+    vi.stubEnv('OMC_TEAM_PREFLIGHT', '0');
+    delete process.env.OMC_TEAM_PREFLIGHT;
+    vi.stubEnv('OMC_TEAM_PREFLIGHT_SKIP', '');
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', '');
+    vi.stubEnv('OMC_TEAM_WORKER_PERMISSIONS', '');
+    vi.stubEnv('OMC_TEAM_EXECUTION_BACKEND', '');
+    vi.stubEnv('IS_SANDBOX', '');
+    vi.stubEnv('CLAUDE_CODE_BUBBLEWRAP', '');
+    vi.spyOn(process, 'getuid').mockReturnValue(0);
+    vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    const logs = captureConsoleLog();
+
+    await teamCommand(['1:claude:executor', '--dry-run', '--json', '--task', 'fix sql migration']);
+
+    const preview = JSON.parse(logs.join('\n'));
+    expect(preview.status_projection.ok).toBe(true);
+    expect(preview).not.toHaveProperty('preflight');
+    expect(readdirSync(process.env.OMC_STATE_DIR!)).toEqual([]);
+  });
+
+  it('omits the preflight field and keeps an ok status when the check is off, even on a root host', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-team-dry-off-'));
+    vi.stubEnv('OMC_TEAM_PREFLIGHT', '0');
+    vi.stubEnv('OMC_TEAM_WORKER_PERMISSIONS', '');
+    vi.spyOn(process, 'getuid').mockReturnValue(0);
+    vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    const logs = captureConsoleLog();
+
+    await teamCommand(['1:claude:executor', '--dry-run', '--json', '--task', 'fix sql migration']);
+
+    const preview = JSON.parse(logs.join('\n'));
+    expect(preview.status_projection.ok).toBe(true);
+    expect(preview).not.toHaveProperty('preflight');
+    expect(readdirSync(process.env.OMC_STATE_DIR!)).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')('reports no findings for a Claude worker on a non-root host', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-team-dry-user-'));
+    vi.stubEnv('OMC_TEAM_PREFLIGHT', '1');
+    vi.stubEnv('OMC_TEAM_WORKER_PERMISSIONS', '');
+    vi.stubEnv('OMC_TEAM_EXECUTION_BACKEND', '');
+    vi.spyOn(process, 'getuid').mockReturnValue(1000);
+    vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    const logs = captureConsoleLog();
+
+    await teamCommand(['1:claude:executor', '--dry-run', '--json', '--task', 'fix sql migration']);
+
+    const preview = JSON.parse(logs.join('\n'));
+    expect(preview.status_projection.ok).toBe(true);
+    expect(preview.preflight).toEqual({ findings: [], not_run: [] });
+  });
+});
+
+describe('omc team --dry-run worker model and effort', () => {
+  it('names the model of a Codex worker in configured_agents when the check is on', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-team-dry-model-on-'));
+    vi.stubEnv('OMC_TEAM_PREFLIGHT', '1');
+    vi.stubEnv('OMC_CODEX_DEFAULT_MODEL', 'gpt-5.5');
+    vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    const logs = captureConsoleLog();
+
+    await teamCommand(['1:codex:executor', '--dry-run', '--json', '--task', 'fix sql migration']);
+
+    const preview = JSON.parse(logs.join('\n'));
+    expect(preview.configured_agents[0]).toMatchObject({ agent_type: 'codex', model: 'gpt-5.5' });
+    expect(preview.configured_agents[0]).toHaveProperty('effort');
+    expect(preview.configured_agents[0]).toHaveProperty('effort_source');
+    expect(readdirSync(process.env.OMC_STATE_DIR!)).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')('takes the effort of a Claude worker from CLAUDE_CODE_EFFORT_LEVEL when the check is on', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-team-dry-effort-on-'));
+    const home = mkdtempSync(join(tmpdir(), 'omc-team-dry-effort-home-'));
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('CLAUDE_CONFIG_DIR', join(home, '.claude'));
+    vi.stubEnv('OMC_TEAM_PREFLIGHT', '1');
+    vi.stubEnv('OMC_TEAM_WORKER_PERMISSIONS', '');
+    vi.stubEnv('OMC_TEAM_EXECUTION_BACKEND', '');
+    vi.stubEnv('CLAUDE_CODE_EFFORT_LEVEL', 'low');
+    vi.spyOn(process, 'getuid').mockReturnValue(1000);
+    vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    const logs = captureConsoleLog();
+
+    await teamCommand(['1:claude:executor', '--dry-run', '--json', '--task', 'fix sql migration']);
+
+    const preview = JSON.parse(logs.join('\n'));
+    expect(preview.configured_agents[0]).toMatchObject({
+      agent_type: 'claude',
+      effort: 'low',
+      effort_source: 'CLAUDE_CODE_EFFORT_LEVEL',
+    });
+  });
+
+  it('leaves model, effort and effort_source out of configured_agents when the check is off', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-team-dry-model-off-'));
+    vi.stubEnv('OMC_TEAM_PREFLIGHT', '0');
+    vi.stubEnv('OMC_CODEX_DEFAULT_MODEL', 'gpt-5.5');
+    vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    const logs = captureConsoleLog();
+
+    await teamCommand(['1:codex:executor', '--dry-run', '--json', '--task', 'fix sql migration']);
+
+    const preview = JSON.parse(logs.join('\n'));
+    expect(Object.keys(preview.configured_agents[0]).sort()).toEqual([
+      'agent_type',
+      'binary_error',
+      'binary_path',
+      'role',
+      'trust_level',
+      'worker',
+    ]);
+    expect(preview).not.toHaveProperty('preflight');
+    expect(readdirSync(process.env.OMC_STATE_DIR!)).toEqual([]);
+  });
+});

@@ -14,6 +14,7 @@ import { basename, join } from 'path';
 import type { TeamConfig as PersistedTeamConfig } from './types.js';
 import { appendTeamEvent } from './events.js';
 import { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance } from './leader-nudge-guidance.js';
+import { deriveWorkerAttention, formatWorkerAttention } from './worker-attention.js';
 import { waitForSentinelReadiness } from './sentinel-gate.js';
 import { sentinelLogPath } from '../hooks/factcheck/sentinel.js';
 import { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, shutdownTeamV2, executeRecoverDeadWorkerV2Owner, prepareRecoveryOwnerBootstrap, reconcileCommittedTeamServices, runAutoMergeServiceLoop, type AutoMergeServiceInput } from './runtime-v2.js';
@@ -136,11 +137,15 @@ export function classifyAllDeadRecoveryEvidence(
   hasOutstanding: boolean,
 ): AllDeadRecoveryEvidence {
   if (!hasOutstanding) return 'clear';
+  // A worker stopped on purpose by a sleep or a parked record has no provider by design: it does not vote.
+  // A team where every worker is stopped on purpose is not all-dead either, so any grace is released before the pane checks.
+  if (workers.length > 0 && workers.every(worker => worker.stoppedOnPurpose)) return 'clear';
   if (!refresh.allWorkerPaneIdsKnown || refresh.authoritativePaneIds.length === 0
     || workers.length !== refresh.authoritativePaneIds.length) return 'unknown';
+  const voting = workers.filter(worker => !worker.stoppedOnPurpose);
   // The pane is an interactive shell that outlives its provider, so a known
   // provider state outranks pane liveness; unknown falls back to the pane.
-  const liveness = workers.map(worker =>
+  const liveness = voting.map(worker =>
     worker.providerLiveness === 'alive' || worker.providerLiveness === 'dead'
       ? worker.providerLiveness
       : worker.liveness);
@@ -216,6 +221,7 @@ export async function processPendingRecoveryIntents(
         workerName: intent.worker_name,
         requestId: intent.request_id,
         instanceId: intent.instance_id,
+        ...(intent.resume_conversation === true ? { resumeConversation: true } : {}),
       };
       const finalState = readRecoveryFinalState(cwd, intent.request_id);
       if (finalState.kind === 'invalid') throw new Error('invalid_persisted_state');
@@ -453,6 +459,8 @@ export async function fenceAllDeadRecoveryExpiry(teamName: string, cwd: string, 
     if (!current || (expectedRevision !== undefined && current.stateRevision !== expectedRevision)
       || Date.parse(current.config.all_dead_recovery?.deadline_at ?? '') !== deadlineAt
       || Date.now() < deadlineAt || current.config.lifecycle_state === 'shutting_down' || current.config.lifecycle_state === 'stopped') return false;
+    // The team may have started sleeping after the monitor read its evidence; its stopped workers are parked on purpose, not dead.
+    if (current.config.sleep !== undefined) return false;
     if (hasPendingRecoveryAdmissionBeforeDeadline(teamName, cwd, deadlineAt, normalized)
       || hasPendingRecoveryIntentBeforeDeadline(teamName, cwd, deadlineAt, normalized)) return false;
     const nextRevision = current.stateRevision + 1;
@@ -492,7 +500,7 @@ export interface PersistentRecoveryOwnerLoopOptions {
   monitor?: (teamName: string, cwd: string, expectedInstanceId: string) => Promise<TeamSnapshotV2 | null>;
   verifyFence?: (input: OwnerLoopInput, fence: OwnerFence, expectedEpoch?: number) => boolean | ServiceOwnershipStatus;
   shouldContinue?: (iteration: number) => boolean;
-  shutdown?: (teamName: string, cwd: string, options: { force: boolean; instanceId: string; timeoutMs?: number }) => Promise<void>;
+  shutdown?: (teamName: string, cwd: string, options: { force: boolean; instanceId: string; timeoutMs?: number; closedBy: 'runtime-exit' }) => Promise<void>;
 }
 
 function ownsPersistentRecoveryFence(input: OwnerLoopInput, fence: OwnerFence, expectedEpoch?: number): ServiceOwnershipStatus {
@@ -546,6 +554,7 @@ export async function runPersistentRecoveryOwnerLoop(
         force: attempt?.force ?? true,
         ...(attempt?.timeout_ms !== undefined ? { timeoutMs: attempt.timeout_ms } : {}),
         instanceId: expectedInstanceId,
+        closedBy: 'runtime-exit',
       });
     } catch (error) {
       process.stderr.write(`[runtime-cli/v2] recovery owner terminal cleanup failed: ${error}\n`);
@@ -1138,6 +1147,7 @@ export async function main(): Promise<void> {
             instanceId,
             force: true,
             timeoutMs: 2_000,
+            closedBy: 'runtime-exit',
           });
           if (shutdown.outcome !== 'cleaned') {
             throw new Error(`team_shutdown_${shutdown.outcome}:${shutdown.reason}`);
@@ -1309,11 +1319,14 @@ export async function main(): Promise<void> {
       for (const recommendation of snap.recommendations) {
         process.stderr.write(`[runtime-cli/v2] recommendation=${recommendation}\n`);
       }
-      if (leaderGuidance.nextAction === 'keep-checking-status') {
+      for (const entry of deriveWorkerAttention(snap)) {
+        process.stderr.write(`[runtime-cli/v2] ${formatWorkerAttention(entry)}\n`);
+      }
+      if (leaderGuidance.nextAction === 'wait-for-team') {
         lastLeaderNudgeReason = '';
       }
       if (
-        leaderGuidance.nextAction !== 'keep-checking-status'
+        leaderGuidance.nextAction !== 'wait-for-team'
         && leaderGuidance.reason !== lastLeaderNudgeReason
       ) {
         const binding = runtimeInstanceBinding(teamName, cwd, instanceId);

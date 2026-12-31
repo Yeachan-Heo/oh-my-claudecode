@@ -33,6 +33,10 @@ export const bundles: readonly BundleEntry[] = [
         without: 'No record shows which program and role finished its tasks.',
       },
       {
+        feature: 'team-history',
+        without: 'Closed teams leave no record for omc team list and show.',
+      },
+      {
         feature: 'file-locks',
         without: 'Claude gets no warning when another agent is editing the same file.',
       },

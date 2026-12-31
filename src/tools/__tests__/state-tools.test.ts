@@ -3110,6 +3110,62 @@ describe('state-tools', () => {
       expect(JSON.parse(readFileSync(statePath, 'utf8')).project_path).toBe(TEST_DIR);
     });
 
+    it('keeps the project_path of an active ralph run when a later write does not name one', async () => {
+      const sessionId = 'ralph-project-path-keep';
+      const subdir = join(TEST_DIR, 'packages', 'x');
+      const statePath = join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json');
+      mkdirSync(dirname(statePath), { recursive: true });
+      writeFileSync(statePath, JSON.stringify({ active: true, iteration: 1, session_id: sessionId, project_path: subdir }));
+
+      const written = await stateWriteTool.handler({ mode: 'ralph', active: true, iteration: 2, session_id: sessionId, workingDirectory: TEST_DIR });
+
+      expect(written.isError).toBeFalsy();
+      expect(JSON.parse(readFileSync(statePath, 'utf8')).project_path).toBe(subdir);
+    });
+
+    it('records the repository root on an active ralph run that has no project_path', async () => {
+      const sessionId = 'ralph-project-path-root-continue';
+      const statePath = join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json');
+      mkdirSync(dirname(statePath), { recursive: true });
+      writeFileSync(statePath, JSON.stringify({ active: true, iteration: 1, session_id: sessionId }));
+
+      const written = await stateWriteTool.handler({ mode: 'ralph', active: true, iteration: 2, session_id: sessionId, workingDirectory: TEST_DIR });
+
+      expect(written.isError).toBeFalsy();
+      expect(JSON.parse(readFileSync(statePath, 'utf8')).project_path).toBe(TEST_DIR);
+    });
+
+    it('takes an explicit project_path over the one an active ralph run records', async () => {
+      const sessionId = 'ralph-project-path-explicit';
+      const subdir = join(TEST_DIR, 'packages', 'x');
+      const statePath = join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json');
+      mkdirSync(dirname(statePath), { recursive: true });
+      writeFileSync(statePath, JSON.stringify({ active: true, iteration: 1, session_id: sessionId, project_path: subdir }));
+
+      const written = await stateWriteTool.handler({
+        mode: 'ralph', active: true, iteration: 2, session_id: sessionId, workingDirectory: TEST_DIR,
+        state: { project_path: TEST_DIR },
+      });
+
+      expect(written.isError).toBeFalsy();
+      expect(JSON.parse(readFileSync(statePath, 'utf8')).project_path).toBe(TEST_DIR);
+    });
+
+    it('does not carry the project_path of a finished ralph run into a new run', async () => {
+      const sessionId = 'ralph-project-path-new-run';
+      const subdir = join(TEST_DIR, 'packages', 'x');
+      const statePath = join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json');
+      mkdirSync(dirname(statePath), { recursive: true });
+      writeFileSync(statePath, JSON.stringify({ active: true, iteration: 1, session_id: sessionId, task_description: 'first', project_path: subdir }));
+
+      const written = await stateWriteTool.handler({
+        mode: 'ralph', active: true, iteration: 1, task_description: 'second', session_id: sessionId, workingDirectory: TEST_DIR,
+      });
+
+      expect(written.isError).toBeFalsy();
+      expect(JSON.parse(readFileSync(statePath, 'utf8')).project_path).toBe(TEST_DIR);
+    });
+
     it('should clear ralph stop-hook runtime artifacts with session-scoped cancel cleanup', async () => {
       const sessionId = 'ralph-stop-artifact-session';
       const stateDir = join(TEST_DIR, '.omc', 'state');

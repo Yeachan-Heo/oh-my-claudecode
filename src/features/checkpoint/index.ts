@@ -411,11 +411,22 @@ function resolveRepo(cwd: string, shadowFallback: boolean, deadline?: number): R
   }
 }
 
-/** The index file of the snapshots of a repository: one per repository, in its git directory, kept between snapshots. */
-function snapshotIndexFile(repo: Repo): string {
+/**
+ * The persisted snapshot indexes. The default one holds every file a snapshot takes. The work points' one leaves out the untracked files
+ * over their size limit, so a limited work point never removes from the index a file the default one keeps.
+ */
+type SnapshotIndexName = "omc-checkpoint-index" | "omc-checkpoint-index-work";
+
+/** The index of a snapshot: the work points' one when a size limit leaves files out, the default one otherwise. */
+function indexNameFor(limited: boolean): SnapshotIndexName {
+  return limited ? "omc-checkpoint-index-work" : "omc-checkpoint-index";
+}
+
+/** The index file of the snapshots of a repository: one per repository and name, in its git directory, kept between snapshots. */
+function snapshotIndexFile(repo: Repo, name: SnapshotIndexName = "omc-checkpoint-index"): string {
   const env = { ...repo.env };
   delete env.GIT_INDEX_FILE;
-  return resolve(repo.cwd, git({ ...repo, env }, ["rev-parse", "--git-path", "omc-checkpoint-index"]));
+  return resolve(repo.cwd, git({ ...repo, env }, ["rev-parse", "--git-path", name]));
 }
 
 interface IndexRecord {
@@ -559,7 +570,9 @@ function snapshotTree(
   excludeSecrets = false,
   oversized?: OversizedLimit,
 ): string {
-  return withPrivateIndex(repo, (indexEnv) => snapshotTreeOn(repo, indexEnv, exclude, nested, includeOmcState, excludeSecrets, oversized));
+  return withPrivateIndex(repo, indexNameFor(oversized !== undefined), (indexEnv) =>
+    snapshotTreeOn(repo, indexEnv, exclude, nested, includeOmcState, excludeSecrets, oversized),
+  );
 }
 
 /** Untracked files over `maxBytes` that a snapshot leaves out; `omitted` receives their paths. */
@@ -568,8 +581,8 @@ interface OversizedLimit {
   readonly omitted: string[];
 }
 
-/** Name of a private index copy or its lock: `omc-checkpoint-index.<pid>.<base36 time>.<random>.tmp`, with `.lock` when git holds it. */
-const INDEX_COPY_NAME = /^omc-checkpoint-index\.\d+\.([0-9a-z]+)\.[0-9a-z]+\.tmp(?:\.lock)?$/;
+/** Name of a private index copy or its lock: `omc-checkpoint-index[-work].<pid>.<base36 time>.<random>.tmp`, with `.lock` when git holds it. */
+const INDEX_COPY_NAME = /^omc-checkpoint-index(?:-work)?\.\d+\.([0-9a-z]+)\.[0-9a-z]+\.tmp(?:\.lock)?$/;
 /** A copy older than this was left by a killed snapshot; a live snapshot finishes in seconds (its timeout is 8 s). */
 const STALE_INDEX_COPY_MS = 10 * 60 * 1000;
 
@@ -590,23 +603,37 @@ function removeStaleIndexCopies(persisted: string): void {
 }
 
 /**
+ * The persisted index a private copy starts from: its own when it exists. A work point's index that does not exist yet starts from the
+ * default one, which holds the same files without the size limit, so the first limited snapshot does not hash the whole repository.
+ * A turn point's index never starts from the work points' one.
+ */
+function seedIndexFile(repo: Repo, name: SnapshotIndexName): string | undefined {
+  const own = snapshotIndexFile(repo, name);
+  if (existsSync(own)) return own;
+  if (name === "omc-checkpoint-index") return undefined;
+  const fallback = snapshotIndexFile(repo, "omc-checkpoint-index");
+  return existsSync(fallback) ? fallback : undefined;
+}
+
+/**
  * Runs one snapshot on a private copy of the persisted snapshot index. The copy replaces the persisted index only when the snapshot
  * succeeds. A snapshot that fails or is killed removes its copy and the copy's lock, so no lock outlives it and two sessions never
  * write one index file. A persisted index with unmerged entries (a merge or rebase in progress) or with assume-unchanged entries is
- * not reused: the snapshot starts from the real index.
+ * not reused: the snapshot starts from the real index. The copy starts from the seed (see seedIndexFile); the seed is never written.
  */
-function withPrivateIndex<T>(repo: Repo, run: (indexEnv: NodeJS.ProcessEnv) => T): T {
-  const persisted = snapshotIndexFile(repo);
+function withPrivateIndex<T>(repo: Repo, name: SnapshotIndexName, run: (indexEnv: NodeJS.ProcessEnv) => T): T {
+  const persisted = snapshotIndexFile(repo, name);
   removeStaleIndexCopies(persisted);
   const copy = `${persisted}.${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2)}.tmp`;
   const indexEnv = { ...repo.env, GIT_INDEX_FILE: copy };
   try {
-    if (existsSync(persisted)) {
+    const seed = seedIndexFile(repo, name);
+    if (seed !== undefined) {
       // Git decides which entries are racily clean from the index file's mtime. copyFileSync stamps the copy with now, which
-      // would hide a same-size edit made in the same second as the snapshot; keep the persisted time, rounded down so the copy
+      // would hide a same-size edit made in the same second as the snapshot; keep the seed's time, rounded down so the copy
       // is never later than the original, before git reads it.
-      const { atimeMs, mtimeMs } = statSync(persisted);
-      copyFileSync(persisted, copy);
+      const { atimeMs, mtimeMs } = statSync(seed);
+      copyFileSync(seed, copy);
       utimesSync(copy, Math.floor(atimeMs / 1000), Math.floor(mtimeMs / 1000));
       if (!reusableIndex(repo, indexEnv)) rmSync(copy, { force: true });
     }
@@ -1020,6 +1047,8 @@ function automaticTree(cwd: string, label: string, options: WorkPointOptions) {
   // The automatic point leaves untracked secrets out (see snapshotSecretPath), and with a size limit the files over it too.
   const oversized = options.maxFileBytes === undefined ? undefined : { maxBytes: options.maxFileBytes, omitted: [] as string[] };
   const tree = snapshotTree(repo, exclude, "skip", false, true, oversized);
+  // A snapshot that completes ends the warm-up attempts of its index: the next warm-up of that index counts from zero.
+  rmSync(warmupFiles(repo, indexNameFor(options.maxFileBytes !== undefined)).attempts, { force: true });
   return { repo, exclude, tree, omitted: oversized?.omitted ?? [] };
 }
 
@@ -1061,6 +1090,108 @@ export function pruneWorkPoints(cwd: string, options: { shadowFallback?: boolean
 function pruneWorkEntries(repo: Repo, saved?: string): number {
   const points = workPoints(repo).sort((a, b) => Number(a.sha === saved) - Number(b.sha === saved));
   return pruneEntries(repo, points, { keep: WORK_POINTS_KEPT, maxAgeMs: autoCheckpointLimits().maxAgeMs });
+}
+
+/** Budget of a background warm-up of a snapshot index, and the age from which its lock counts as left by a dead warm-up. */
+const WARMUP_BUDGET_MS = 5 * 60_000;
+const WARMUP_LOCK_STALE_MS = 6 * 60_000;
+/** Warm-ups of one index that leave no point before they stop: a repository the snapshot cannot finish gets no more processes. */
+const WARMUP_MAX_ATTEMPTS = 2;
+/** Attempts older than this no longer count. */
+const WARMUP_RETRY_MS = 24 * 60 * 60_000;
+
+export type WarmupState = "free" | "busy" | "given-up";
+export type WarmupResult = "done" | "busy" | "given-up" | "skipped";
+
+/** The lock directory and the attempt file that sit beside a persisted index. */
+function warmupFiles(repo: Repo, name: SnapshotIndexName): { lock: string; attempts: string } {
+  const base = snapshotIndexFile(repo, name);
+  return { lock: `${base}.warmup.lock`, attempts: `${base}.warmup.json` };
+}
+
+interface WarmupAttempts {
+  readonly attempts: number;
+  readonly lastAt: number;
+}
+
+/** The attempts in a warm-up file. A missing or unreadable file counts as none. */
+function readWarmupAttempts(file: string): WarmupAttempts {
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as Partial<WarmupAttempts>;
+    return { attempts: Number(parsed.attempts) || 0, lastAt: Number(parsed.lastAt) || 0 };
+  } catch {
+    return { attempts: 0, lastAt: 0 };
+  }
+}
+
+/** The attempts that still count now. */
+function recentAttempts(state: WarmupAttempts, now: number): number {
+  return now - state.lastAt < WARMUP_RETRY_MS ? state.attempts : 0;
+}
+
+/** Whether a warm-up holds the lock: a lock younger than WARMUP_LOCK_STALE_MS. */
+function warmupLockHeld(lock: string): boolean {
+  const stats = statSync(lock, { throwIfNoEntry: false });
+  return stats !== undefined && Date.now() - stats.mtimeMs < WARMUP_LOCK_STALE_MS;
+}
+
+/** Takes the warm-up lock, taking over a stale one. Returns false while a live warm-up holds it. */
+function takeWarmupLock(lock: string): boolean {
+  for (let round = 0; round < 2; round += 1) {
+    try {
+      mkdirSync(lock);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    if (warmupLockHeld(lock)) return false;
+    rmSync(lock, { recursive: true, force: true });
+  }
+  return false;
+}
+
+/**
+ * Whether a background warm-up of `cwd` may start: `busy` while one holds the lock, `given-up` when the directory has no repository to
+ * warm or its attempts have used up the limit, and `free` otherwise.
+ */
+export function snapshotWarmupState(cwd: string, options: WorkPointOptions = {}): WarmupState {
+  let files: { lock: string; attempts: string };
+  try {
+    const repo = resolveRepo(cwd, options.shadowFallback === true, Date.now() + 2000);
+    files = warmupFiles(repo, indexNameFor(options.maxFileBytes !== undefined));
+  } catch {
+    return "given-up";
+  }
+  if (warmupLockHeld(files.lock)) return "busy";
+  return recentAttempts(readWarmupAttempts(files.attempts), Date.now()) >= WARMUP_MAX_ATTEMPTS ? "given-up" : "free";
+}
+
+/**
+ * Takes the snapshot of the working tree on the persisted index, with no commit and no ref, so the next snapshot of that index hashes only
+ * the files that changed since. It runs in the background (scripts/checkpoint-warmup.mjs), where a snapshot too slow for its turn can
+ * finish. Returns `busy` while another warm-up holds the lock, `given-up` once the attempts have used up the limit, and `skipped` where
+ * no snapshot is taken: a directory no checkpoint takes, or a repository with a clean or process filter.
+ */
+export function warmSnapshotIndex(cwd: string, options: WorkPointOptions = {}): WarmupResult {
+  const timeoutMs = options.timeoutMs ?? WARMUP_BUDGET_MS;
+  return withCheckpointGitTimeout(timeoutMs, (): WarmupResult => {
+    const repo = resolveRepo(cwd, options.shadowFallback === true, Date.now() + timeoutMs);
+    if (unsafeCheckpointRoot(repo.cwd) || filtersIn(repo).length > 0) return "skipped";
+    const { lock, attempts } = warmupFiles(repo, indexNameFor(options.maxFileBytes !== undefined));
+    if (!takeWarmupLock(lock)) return "busy";
+    try {
+      const now = Date.now();
+      const used = recentAttempts(readWarmupAttempts(attempts), now);
+      if (used >= WARMUP_MAX_ATTEMPTS) return "given-up";
+      // Counted before the work, so a warm-up that is killed or fails still used its attempt.
+      writeFileSync(attempts, JSON.stringify({ attempts: used + 1, lastAt: now }));
+      const oversized = options.maxFileBytes === undefined ? undefined : { maxBytes: options.maxFileBytes, omitted: [] as string[] };
+      snapshotTree(repo, [], "skip", false, true, oversized);
+      return "done";
+    } finally {
+      rmSync(lock, { recursive: true, force: true });
+    }
+  });
 }
 
 /**
@@ -1173,7 +1304,11 @@ export function isWorktreeDirty(cwd: string, options: { shadowFallback?: boolean
  */
 export function snapshotFilters(cwd: string, options: AutomaticPointOptions = {}): string[] {
   const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
-  const repo = resolveRepo(cwd, options.shadowFallback === true, deadline);
+  return filtersIn(resolveRepo(cwd, options.shadowFallback === true, deadline));
+}
+
+/** The clean and process filters that `repo` configures itself, see snapshotFilters. */
+function filtersIn(repo: Repo): string[] {
   // --includes follows include.path. With --show-scope each value is preceded by its scope, both NUL-terminated.
   const fields = nulRecords(
     gitBytes(repo, ["config", "--includes", "--show-scope", "-z", "--name-only", "--get-regexp", "^filter\\..+\\.(clean|process)$"], { noMatchStatus: 1 }),
@@ -1456,14 +1591,16 @@ function indexFlagsOf(repo: Repo, names: ReadonlySet<string>): IndexFlags {
  * Sets intent-to-add entries for files that git cannot reach, for example under a directory without search permission. `git add -N`
  * needs a file only for its name and mode, so it runs in a temporary work tree that holds an empty file for each record, or a link for
  * each symbolic link. Each mode has its own try: a failure puts that mode's records back without the flag, and the other modes still run.
+ * Returns false when some records could not be put back at all.
  */
 function addUnreachable(
   repo: Repo,
   records: readonly Buffer[],
   nameOf: (record: Buffer) => string,
   put: (records: readonly Buffer[]) => void,
-): void {
+): boolean {
   const workTree = mkdtempSync(join(tmpdir(), "omc-git-"));
+  let complete = true;
   try {
     const gitDir = git(repo, ["rev-parse", "--absolute-git-dir"], { detached: false });
     // git runs in the temporary work tree, so a relative GIT_INDEX_FILE is resolved against the repository here.
@@ -1490,21 +1627,23 @@ function addUnreachable(
         try {
           put(modeRecords);
         } catch {
-          /* the first error is the one to report */
+          complete = false;
         }
       }
     }
   } finally {
     rmSync(workTree, { recursive: true, force: true });
   }
+  return complete;
 }
 
 /**
  * Puts the dropped `ls-files --stage` records back in the index with their flags. An intent-to-add entry whose file is gone (ENOENT,
- * ENOTDIR, or in `removed`, the files this rollback deleted) stays out: it would come back as a staged empty file. Each step after the
- * first has its own try, so a failure of one does not skip the others.
+ * ENOTDIR, or in `removed`, the files this rollback deleted) stays out: it would come back as a staged empty file. Each step has its own
+ * try, so a failure of one does not skip the others. Returns false when an entry, or its flags, could not be put back.
  */
-function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: IndexFlags, removed: ReadonlySet<string>): void {
+function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: IndexFlags, removed: ReadonlySet<string>): boolean {
+  let complete = true;
   const put = (records: readonly Buffer[]): void => {
     if (records.length === 0) return;
     gitBytes(repo, ["update-index", "-z", "--index-info"], {
@@ -1516,7 +1655,8 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
   try {
     put(dropped.filter((record) => !flags.intentToAdd.has(nameOf(record))));
   } catch {
-    /* the first error is the one to report; the intent-to-add entries below can still go back */
+    // The intent-to-add entries below can still go back.
+    complete = false;
   }
   // `git add -N` takes the mode from the file, so the executable bit of the record is given to it. Git refuses that option for a link.
   const intentToAdd = new Map<string, Buffer[]>();
@@ -1538,9 +1678,9 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
     intentToAdd.set(chmod, [...(intentToAdd.get(chmod) ?? []), record]);
   }
   try {
-    if (unreachable.length > 0) addUnreachable(repo, unreachable, nameOf, put);
+    if (unreachable.length > 0 && !addUnreachable(repo, unreachable, nameOf, put)) complete = false;
   } catch {
-    /* the first error is the one to report */
+    complete = false;
   }
   for (const [chmod, records] of intentToAdd) {
     try {
@@ -1552,7 +1692,7 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
       try {
         put(records);
       } catch {
-        /* the first error is the one to report */
+        complete = false;
       }
     }
   }
@@ -1564,8 +1704,9 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
       });
     }
   } catch {
-    /* the first error is the one to report */
+    complete = false;
   }
+  return complete;
 }
 
 /**
@@ -1618,11 +1759,11 @@ function applyRestore(repo: Repo, plan: RestorePlan, restore: () => void): void 
     restore();
   } catch (error) {
     // Deleted files are not restored: the pre-rollback point holds them. Only the index entries go back, with their flags.
+    // The pre-rollback point holds the worktree's files, not the index, so the message names the files only.
     if (dropped.length > 0) {
-      try {
-        restoreIndexEntries(repo, dropped, flags, removed);
-      } catch {
-        /* the first error is the one to report */
+      const complete = restoreIndexEntries(repo, dropped, flags, removed);
+      if (!complete && error instanceof Error) {
+        error.message += " Some staged entries could not be put back in the index; check git status. The files as they were are in the pre-rollback checkpoint.";
       }
     }
     throw error;

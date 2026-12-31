@@ -223,9 +223,15 @@ export interface ReescalationChange {
   to: EscalationSeverity;
   /**
    * Whether the raise reached its level: the level's route names the inbox and has no platform (so the inbox view shows the
-   * entry), or a platform accepted the message. A raise that did not reach its level is undone in the store. Null with dryRun.
+   * entry), or a platform accepted the message, either sent or held by the chat queue. A raise that did not reach its level
+   * is undone in the store. Null with dryRun.
    */
   delivered: boolean | null;
+  /**
+   * The platforms' answer to the raise, for the CLI to say what happened. Null when nothing was sent: dryRun, an inbox-only
+   * route, or notifications off. Not written to the escalation store.
+   */
+  dispatch: DispatchResult | null;
 }
 
 interface PendingSettlement {
@@ -370,7 +376,7 @@ export async function reescalateStale(
       escalations[index] = options.dryRun ? updated : { ...updated, pending_raise: marker };
       raises.push({
         before: record,
-        change: { record: updated, from: record.severity, to, delivered: options.dryRun ? null : false },
+        change: { record: updated, from: record.severity, to, delivered: options.dryRun ? null : false, dispatch: null },
       });
     });
     if (!options.dryRun && (reconciled || raises.length > 0)) writeEscalations(file, escalations);
@@ -383,7 +389,9 @@ export async function reescalateStale(
       continue;
     }
     try {
-      raise.change.delivered = await raiseReachedLevel(raise.change.record, settings);
+      const outcome = await raiseReachedLevel(raise.change.record, settings);
+      raise.change.delivered = outcome.delivered;
+      raise.change.dispatch = outcome.dispatch;
     } catch {
       raise.change.delivered = false;
     }
@@ -393,12 +401,18 @@ export async function reescalateStale(
   return pending.map((raise) => raise.change);
 }
 
-/** A raise reached its level when the level's route names the inbox and has no platform, or a platform accepted the message. */
-async function raiseReachedLevel(record: EscalationRecord, settings: EscalationSettings): Promise<boolean> {
+/**
+ * A raise reached its level when the level's route names the inbox and has no platform, or a platform accepted the message:
+ * sent, or held by the chat queue. The platforms' answer is returned with it.
+ */
+async function raiseReachedLevel(
+  record: EscalationRecord,
+  settings: EscalationSettings,
+): Promise<Pick<ReescalationChange, "delivered" | "dispatch">> {
   const routes = settings.routes[record.severity] ?? [];
-  if (routes.includes("inbox") && escalationPlatforms(routes).length === 0) return true;
-  const result = await routeEscalation(record, settings);
-  return result?.anySuccess === true;
+  if (routes.includes("inbox") && escalationPlatforms(routes).length === 0) return { delivered: true, dispatch: null };
+  const dispatch = await routeEscalation(record, settings);
+  return { delivered: dispatch?.anySuccess === true, dispatch };
 }
 
 /** Claims one raise for delivery and renews the lease of every queued raise of this batch under the store lock. */

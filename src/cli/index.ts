@@ -125,12 +125,13 @@ import {
 } from './commands/backup.js';
 import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand, type InboxKind } from './commands/memory-inbox.js';
 import { resolveMemoryUtilityRoot, resolveProjectMemoryRoot, resolveReportRoot } from '../hooks/project-memory/root.js';
-import { recoverAutoCommand, recoverListCommand, recoverResumeCommand } from './commands/recover.js';
+import { recoverAutoCommand, recoverDismissCommand, recoverListCommand, recoverResumeCommand } from './commands/recover.js';
 import { annotateRenderCommand } from './commands/annotate.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
 import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
 import { registerMemoryPublishCommands } from './commands/memory-publish.js';
 import { registerMemoryBackupCommands } from './commands/memory-backup.js';
+import { registerMemoryChangesCommand } from './commands/memory-changes.js';
 import { registerMemoryModeCommand } from './commands/memory-mode.js';
 import { registerMediaMemoryCommand } from './commands/media-memory.js';
 import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
@@ -233,6 +234,7 @@ import { adaptCommand, ADAPT_OPS, ADAPT_TARGETS } from './commands/adapt.js';
 import { graphCommand } from './graph.js';
 import { semanticIndexCommand } from './semantic-index.js';
 import { checkpointCommand } from './checkpoint.js';
+import { worktreeCommand } from './commands/worktree.js';
 import { undoCommand } from './undo.js';
 import { rollbackPacketCommand } from './rollback-packet.js';
 import { sandboxCommand } from './sandbox.js';
@@ -257,6 +259,7 @@ import { referencesCommand } from './commands/references.js';
 import { webchatCommand } from './commands/webchat.js';
 import { watchCommand } from './commands/watch.js';
 import { eventWatchCommand } from './commands/event-watch.js';
+import { eventRulesCommand } from './commands/event-rules.js';
 import { a2aCommand } from './commands/a2a.js';
 import { sshCommand } from './commands/ssh.js';
 import { egressTunnelCommand } from './commands/egress-tunnel.js';
@@ -1187,6 +1190,7 @@ Examples:
         if (!options.quiet) {
           console.log(chalk.green(`\n✓ You are running the latest version (${checkResult.currentVersion})`));
         }
+        for (const note of await announceInstalledDaemonCode()) console.error(note);
         return;
       }
 
@@ -1269,6 +1273,26 @@ Examples:
   });
 
 /**
+ * Announces the installed code to the background daemons and returns the notes about daemons still on older code.
+ * Does nothing and imports nothing unless OMC_DAEMON_HANDOFF=1. Never throws: an update must not fail on it.
+ */
+async function announceInstalledDaemonCode(): Promise<string[]> {
+  if (process.env.OMC_DAEMON_HANDOFF !== '1') return [];
+  const daemonCode = await import('../lib/daemon-code.js').catch(() => null);
+  if (daemonCode === null) return [];
+  try {
+    daemonCode.announceDaemonCode(getPackageDir());
+  } catch {
+    // The announcement is advisory: a state file that cannot be written must not fail the update.
+  }
+  try {
+    return daemonCode.unversionedDaemons();
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Update reconcile command - Internal command for post-update reconciliation
  * Called automatically after npm install to ensure hooks/settings are updated with NEW code
  */
@@ -1290,6 +1314,7 @@ program
       if (options.verbose) {
         console.log(chalk.green(reconcileResult.message));
       }
+      for (const note of await announceInstalledDaemonCode()) console.error(note);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.error(chalk.red(`Reconciliation error: ${message}`));
@@ -1522,7 +1547,7 @@ const teleportCmd = program
   .description("Create git worktree for isolated development (e.g., omc teleport '#123')")
   .option('--worktree', 'Create worktree (default behavior, flag kept for compatibility)')
   .option('-p, --path <path>', 'Custom worktree path (default: ~/Workspace/omc-worktrees/)')
-  .option('-b, --base <branch>', 'Base branch to create from (default: main)')
+  .option('-b, --base <branch>', 'Base branch (default: the default branch of the fork\'s source, else main). Use origin/<branch> to start from your fork')
   .option('--json', 'Output as JSON')
   .addHelpText('after', `
 Examples:
@@ -1906,7 +1931,7 @@ sessionCmd
  */
 const recoverCmd = program
   .command('recover')
-  .description('List and resume sessions with an active mode that a restart or a crash interrupted');
+  .description('List, resume and dismiss sessions with an active mode that a restart or a crash interrupted');
 
 recoverCmd
   .command('list')
@@ -1930,6 +1955,19 @@ recoverCmd
       allowBypass: options.allowBypass,
       dryRun: options.dryRun,
     });
+  });
+
+recoverCmd
+  .command('dismiss [sessionIds...]')
+  .description('Drop sessions from list and auto until their record changes (resume <session-id> still works)')
+  .option('--all', 'Dismiss every interrupted session')
+  .action(async (sessionIds: string[] = [], options: { all?: boolean }) => {
+    if (sessionIds.length === 0 && !options.all) {
+      console.error(chalk.red('Error: give session ids to dismiss, or --all'));
+      process.exitCode = 2;
+      return;
+    }
+    process.exitCode = await recoverDismissCommand(sessionIds, { all: options.all });
   });
 
 recoverCmd
@@ -2153,6 +2191,7 @@ registerMemoryCorpusCommand(memoryCmd);
 registerMemoryBundleCommands(memoryCmd);
 registerMemoryPublishCommands(memoryCmd);
 registerMemoryBackupCommands(memoryCmd);
+registerMemoryChangesCommand(memoryCmd);
 registerMemoryModeCommand(memoryCmd);
 
 memorySkillsCmd
@@ -4444,6 +4483,7 @@ program.addCommand(graphCommand());
 program.addCommand(locksCommand());
 program.addCommand(semanticIndexCommand());
 program.addCommand(checkpointCommand());
+program.addCommand(worktreeCommand());
 program.addCommand(undoCommand());
 program.addCommand(rollbackPacketCommand());
 program.addCommand(sandboxCommand());
@@ -4467,6 +4507,7 @@ program.addCommand(secretCommand());
 program.addCommand(webchatCommand());
 program.addCommand(watchCommand());
 program.addCommand(eventWatchCommand());
+program.addCommand(eventRulesCommand());
 program.addCommand(channelCommand());
 program.addCommand(commitmentsCommand());
 program.addCommand(prWatchCommand());

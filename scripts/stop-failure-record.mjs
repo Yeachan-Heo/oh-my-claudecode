@@ -3,7 +3,8 @@
 /**
  * StopFailure hook that records the session's last API error.
  *
- * Opt-in (OMC_JEV_STOP_FAILURE=1; off by default). Claude Code sends the
+ * Opt-in (OMC_JEV_STOP_FAILURE=1; off by default), plus the team worker report
+ * (OMC_TEAM_WORKER_REPORTS=1, below). Claude Code sends the
  * StopFailure event when a session ended with an error instead of a normal
  * Stop; the hook records the error code and its class so API-failure data
  * (rate limits, billing errors, misconfiguration) is available outside the
@@ -13,8 +14,9 @@
  * Input: the JSON object on stdin (StopFailure): the common hook fields
  * (session_id, transcript_path, cwd) plus error (one of the known error
  * codes), error_details and last_assistant_message (optional strings). The
- * only data source is stdin; the only directory the hook uses is its own
- * state directory (transcript_path is never opened).
+The only data source is stdin; the directories the hook writes to are its own
+ * state directory and, for a team worker, that worker's directory (transcript_path
+ * is never opened).
  *
  * Error classes: a code is transient (the session can resume), configuration
  * (the account or settings need a person; the session alone cannot fix it),
@@ -51,6 +53,13 @@
  *                                     errors.jsonl.1 (one copy) before the
  *                                     append.
  *
+ * Team worker (OMC_TEAM_WORKER set and OMC_TEAM_WORKER_REPORTS exactly 1): the
+ * worker's provider-failure.json (scripts/lib/team-worker-reports.mjs) gets the
+ * error code and class, never error_details or the response text. A first
+ * report, or one after NOTIFY_WINDOW_MS, also sends the leader a message through
+ * the team API (dist/team/api-interop.js). This runs before the OMC_JEV_STOP_FAILURE
+ * check and is independent of it.
+ *
  * The state directory (the one of errors.jsonl) is created with mode 0700 and
  * checked (lstat): it must be a directory (not a symlink) owned by the current
  * user; wider modes are reduced with chmod to 0700. A failure here means
@@ -66,6 +75,8 @@
  *                                  and the session state path for the error file.
  *   OMC_JEV_STOP_FAILURE_MAX_B     errors.jsonl rotation threshold in bytes
  *                                  (default 1048576).
+ *   OMC_TEAM_WORKER_REPORTS        "1" enables the team worker report above;
+ *                                  anything else keeps it off (default).
  *
  * Fail-open: every error (bad JSON, missing fields, a write error, the time
  * limit of 4 s) ends the hook with code 0 and at most one stderr line; the
@@ -77,6 +88,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { recordProviderFailure } from './lib/team-worker-reports.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 
 /** Error codes per class: transient, configuration, task-content. Anything else is unknown. */
@@ -267,6 +279,27 @@ export function appendErrorsJsonl(dir, record, threshold) {
   }
 }
 
+/**
+ * Team worker report: write the provider-failure file, then (on a first report or one after the window) message the leader.
+ * The message goes through the team API, the same path as the worker's other messages. The file is written first, so the
+ * leader sees the stop even when the import fails (no dist/) or the message cannot be sent. Fail-open: nothing escapes.
+ */
+async function reportWorkerProviderFailure(data, env, cwd) {
+  try {
+    const report = recordProviderFailure(data, classifyError(data.error), env);
+    if (!report || !report.notify) return;
+    const { executeTeamApiOperation } = await import('../dist/team/api-interop.js');
+    await executeTeamApiOperation('send-message', {
+      team_name: report.team,
+      from_worker: report.worker,
+      to_worker: 'leader-fixed',
+      body: `Worker ${report.worker} stopped on a provider error: ${report.error}. Its open tasks are not finished.`,
+    }, env.OMC_TEAM_LEADER_CWD || data.cwd || cwd);
+  } catch {
+    // fail-open: the team report never changes the hook's exit code or output
+  }
+}
+
 // --- main ---------------------------------------------------------------------
 
 export async function main(argv, stdin, env = process.env, cwd = process.cwd()) {
@@ -278,6 +311,7 @@ export async function main(argv, stdin, env = process.env, cwd = process.cwd()) 
   }
   if (!data || typeof data !== 'object' || Array.isArray(data)) return 0;
   if (data.hook_event_name !== 'StopFailure') return 0;
+  await reportWorkerProviderFailure(data, env, cwd);
   if (!stopFailureEnabled(env)) return 0;
   try {
     const session = cleanSessionId(data.session_id);
