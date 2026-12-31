@@ -215,6 +215,9 @@ function locateCodexField(rows: Cell[][], claudeBottom: number | undefined): Loc
   const boundary = codexContentEnd(lines, prompt);
   if (boundary === 'unknown') return 'unknown';
   if (boundary.end - prompt - 1 > CODEX_MAX_LINES) return 'unknown';
+  // Codex indents every further row of a draft. A flush row below the prompt is output, so the › row is an earlier request
+  // and the capture ended before the live input box.
+  if (lines.slice(prompt + 1, boundary.end).some(line => line.trim() !== '' && !/^\s{2}/u.test(line))) return 'unknown';
   return {
     agent: 'codex',
     shell: false,

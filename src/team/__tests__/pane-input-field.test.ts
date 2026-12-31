@@ -531,6 +531,22 @@ describe('readPaneInputField other escapes', () => {
   });
 });
 
+describe('readPaneInputField on a capture that ends before the live Codex input box', () => {
+  it('reads an earlier request with output below it as unknown', () => {
+    const rows = frame('codex', '0.167.0', 'done.txt').split('\n').slice(0, 11);
+    expect(rows.some(row => row.includes('• OK'))).toBe(true);
+    const field = readPaneInputField(rows.join('\n'));
+    expect(field).toEqual({ kind: 'unknown' });
+    expect(inputFieldHolds(field, 'OK')).toBe(false);
+    expect(inputFieldHolds(field, 'Reply with exactly the word OK')).toBe(false);
+  });
+
+  it('still reads a draft whose further rows are indented', () => {
+    expect(readPaneInputField('› first row\n\n  second row')).toMatchObject({ kind: 'text', agent: 'codex' });
+    expect(readPaneInputField('› first row\nsecond row')).toEqual({ kind: 'unknown' });
+  });
+});
+
 describe('readPaneInputField grey placeholder SGR', () => {
   it.each(GREY_CASES)('%s', (_name, sgr, text) => {
     const field = readPaneInputField(`${RULE}\n❯ ${sgr}\n${RULE}`);
