@@ -456,8 +456,11 @@ function samePlace(mine: Place, theirs: Place): boolean {
 
 const wordsOf = (text: string): Set<string> => new Set(text.match(/[\p{L}\p{N}_$]+/gu));
 
-/** The line without its numbers and quoted texts: what is left of `const limit = 100;` when only the value may differ. */
-const withoutValues = (line: string): string => line.replace(/"[^"]*"|'[^']*'|`[^`]*`|(?<![\p{L}\p{N}_$])\d[\p{L}\p{N}_.]*/gu, '#');
+/** The line without its numbers and quoted values: what is left of `const limit = 100;` when only the value may differ. A quoted property name before `:` stays, so `"timeout": 100,` and `"retries": 3,` differ. */
+const withoutValues = (line: string): string => line.replace(
+  /(^\s*|[{,]\s*)("[^"]*"|'[^']*')(?=\s*:)|"[^"]*"|'[^']*'|`[^`]*`|(?<![\p{L}\p{N}_$])\d[\p{L}\p{N}_.]*/gu,
+  (match, property?: string) => (property === undefined ? '#' : match),
+);
 
 /**
  * Whether `mine` has an edited form of a line that `theirs` adds: only a value differs, or more than half of its words are

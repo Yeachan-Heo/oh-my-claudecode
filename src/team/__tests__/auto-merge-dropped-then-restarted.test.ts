@@ -178,6 +178,25 @@ describe('dropped leader commits that a worker still has', () => {
     });
   });
 
+  it('releases a worker that adds another JSON property where the leader added and removed one', async () => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const body = (property?: string): string => `{\n  "name": "app",${property ? `\n  ${property}` : ''}\n  "enabled": true\n}\n`;
+    commit(config.repoRoot, 'config.json', body());
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'config.json', body('"timeout": 100,'));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(config.repoRoot, 'config.json', body());
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'config.json', body('"retries": 3,'));
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:config.json`)).toBe(body('"retries": 3,').trim());
+    expect((await handle.drainAndStop()).unmerged).toEqual([]);
+  });
+
   it.each([
     ['and the amend adds a file', true, false],
     ['and the worker edits the line after it', false, true],

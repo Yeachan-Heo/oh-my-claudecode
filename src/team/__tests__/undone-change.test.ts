@@ -211,6 +211,19 @@ describe('remerge', () => {
     expect(editsPlaceOf(repo, dropped, git('rev-parse', 'lead'), base, tip)).toBe(expected);
   });
 
+  it.each([
+    ['keeps an edited value of the same JSON property', '"timeout": 250,', true],
+    ['adds another JSON property in its place', '"retries": 3,', false],
+  ])('judges a dropped JSON property that the worker %s', (_name, line, expected) => {
+    const body = (property?: string): string => `{\n  "name": "app",${property ? `\n  ${property}` : ''}\n  "enabled": true\n}\n`;
+    base = commit({ 'config.json': body() });
+    const dropped = commit({ 'config.json': body('"timeout": 100,') });
+    commit({ 'config.json': body() });
+    git('checkout', '-q', '-b', 'worker', base);
+    const tip = commit({ 'config.json': body(line) });
+    expect(editsPlaceOf(repo, dropped, git('rev-parse', 'lead'), base, tip)).toBe(expected);
+  });
+
   it('scopes inherited blank-line provenance to the file of the dropped commit', () => {
     base = commit({ 'x.txt': 'alpha\nbeta\n', 'y.txt': 'gamma\ndelta\n' });
     const dropped = commit({ 'x.txt': 'alpha\n\nbeta\n', 'y.txt': 'gamma\n\ndelta\n' });
