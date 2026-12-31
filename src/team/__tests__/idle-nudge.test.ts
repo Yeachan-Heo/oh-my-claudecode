@@ -277,6 +277,21 @@ describe('NudgeTracker', () => {
     expect(vi.mocked(sendToWorker)).not.toHaveBeenCalled();
   });
 
+  it('reads a Cursor pane with the Cursor patterns and does not nudge it while it works', async () => {
+    mockCaptureOutput('❯ \nctrl+c to stop');
+    const tracker = new NudgeTracker({ delayMs: 0 });
+    const authority: NudgeAuthority = {
+      ...TEST_AUTHORITY,
+      getWorkerProvider: () => 'cursor',
+    };
+
+    vi.advanceTimersByTime(6_000);
+    const nudged = await tracker.checkAndNudge(['%2'], '%1', authority);
+
+    expect(nudged).toEqual([]);
+    expect(vi.mocked(sendToWorker)).not.toHaveBeenCalled();
+  });
+
   it('nudges after delay has elapsed', async () => {
     mockCaptureOutput(IDLE_PANE_CONTENT);
     const tracker = new NudgeTracker({ delayMs: 10_000 });

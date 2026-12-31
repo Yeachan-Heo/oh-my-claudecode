@@ -245,6 +245,10 @@ async function resolveNudgeAuthorityUnderLock(
     provider,
     ...(tmuxServerIdentity ? { tmuxServerIdentity } : {}),
     getPaneOwnership: (paneId: string) => ownershipByPane.get(paneId),
+    getWorkerProvider: (paneId: string) => {
+      const worker = workerByPane.get(paneId);
+      return worker ? (worker.launch_descriptor?.provider ?? worker.worker_cli) : undefined;
+    },
     getProviderLiveness: async (paneId: string) => {
       const worker = workerByPane.get(paneId);
       return worker

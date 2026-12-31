@@ -18,6 +18,7 @@ import {
   paneHasActiveTask,
   paneLooksReady,
 } from './pane-readiness.js';
+import type { CliAgentType } from './model-contract.js';
 import {
   captureOwnedTeamPane,
   type WorkerPaneOwnership,
@@ -59,6 +60,11 @@ export interface NudgeAuthority {
    */
   getPaneOwnership: (paneId: string) => WorkerPaneOwnership | undefined;
   /**
+   * Provider of one persisted worker pane. Without it the pane is read with
+   * the shared screen patterns only, which miss some providers' prompts.
+   */
+  getWorkerProvider?: (paneId: string) => CliAgentType | undefined;
+  /**
    * Provider liveness for one persisted worker pane. A `dead` provider leaves
    * a shell prompt that reads as idle, so it is never nudged.
    */
@@ -95,14 +101,18 @@ export async function capturePane(ownership: WorkerPaneOwnership): Promise<strin
  * dialog, no active task and no startup status line. A nudge types into the
  * pane, so it also needs the pane to look ready the way the checks that send
  * keys have always read it: a draft that mentions "loading" stays untouched.
+ * The provider's own screen patterns are used when it is known.
  */
-export async function isPaneIdle(ownership: WorkerPaneOwnership): Promise<boolean> {
+export async function isPaneIdle(
+  ownership: WorkerPaneOwnership,
+  provider?: CliAgentType,
+): Promise<boolean> {
   const captured = await capturePane(ownership);
   if (!captured) return false;
   return (
-    classifyPane(observePane(captured)).kind === 'idle' &&
-    paneLooksReady(captured) &&
-    !paneHasActiveTask(captured)
+    classifyPane(observePane(captured, provider)).kind === 'idle' &&
+    paneLooksReady(captured, provider) &&
+    !paneHasActiveTask(captured, provider)
   );
 }
 
@@ -200,7 +210,7 @@ export class NudgeTracker {
       }
 
       const idle = (await authority.getProviderLiveness(paneId)) !== 'dead'
-        && await isPaneIdle(ownership);
+        && await isPaneIdle(ownership, authority.getWorkerProvider?.(paneId));
 
       if (!idle) {
         // Pane is active — reset idle tracking
