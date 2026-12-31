@@ -262,6 +262,7 @@ async function handOff(root: string, env: NodeJS.ProcessEnv, next: DaemonCode): 
   const lock = acquireFileLockSync(join(root, START_LOCK_FILE));
   // A start is spawning a daemon now: the next pass checks again.
   if (lock === null) return false;
+  let ownRecordLost = false;
   try {
     const child = launchDaemon(root, env, modulePath);
     const pid = child.pid;
@@ -286,19 +287,20 @@ async function handOff(root: string, env: NodeJS.ProcessEnv, next: DaemonCode): 
     try {
       writePidRecord(root, { pid: process.pid, startToken: ownStartToken, version: RUNNING_VERSION });
     } catch (error) {
-      // Without a record that names this process nothing can find the daemon, so it ends here rather than run on unrecorded.
+      ownRecordLost = true;
       try {
         appendDaemonLog(root, { event: 'own_record_restore_failed', version: next.version, error: error instanceof Error ? error.message : String(error) });
       } catch {
         // The exit below still runs.
       }
-      process.exit(1);
     }
-    appendDaemonLog(root, { event: 'handoff_failed', version: next.version, ...(recordError === undefined ? {} : { error: recordError }) });
-    return false;
+    if (!ownRecordLost) appendDaemonLog(root, { event: 'handoff_failed', version: next.version, ...(recordError === undefined ? {} : { error: recordError }) });
   } finally {
     releaseFileLockSync(lock);
   }
+  // Exits only after the lock is released: process.exit skips the finally above, and the lock would stay until it went stale.
+  if (ownRecordLost) process.exit(1);
+  return false;
 }
 
 /** Entry point of the detached process: the root and the environment are the ones it was started with. */

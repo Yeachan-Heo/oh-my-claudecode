@@ -29,7 +29,7 @@ export const guide: GuideFile = {
     'unattended-runs': {
       does: 'The computer does not fall asleep while a Claude session is working. When you open a new session, Claude is told about long runs that a crash left marked as active, so you can continue or cancel them. It can also resume work after a usage limit or a restart.',
       when: 'You start a long task in the evening and want to find it finished, not cut short because the laptop went to sleep.',
-      after: 'Closing a laptop lid can still put it to sleep. The report on abandoned runs is always on. Off at first: Resume after a usage limit, Keep background daemons up to date, Reopen long runs after a restart, Wait for quota in team workers, Repeat problems nobody confirmed, and Approve exact requests in advance, which skips prompts.',
+      after: 'Closing a laptop lid can still put it to sleep. Abandoned-run reports are always on. Off at first: Resume after a usage limit, Keep background daemons up to date, Reopen long runs after a restart, Wait for quota in team workers, Repeat problems nobody confirmed, and Approve exact requests in advance, skipping prompts.',
       youNeed: 'OMC installed as a Claude Code plugin, and the system tool that prevents sleep: caffeinate on macOS, systemd-inhibit on Linux, PowerShell on Windows.',
     },
   },

@@ -168,11 +168,17 @@ describe('pr-watch daemon handoff to newer installed code', () => {
     expect(announceDaemonCode(newerRoot('999.0.5', RUNS), { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
     // The first write (the successor's record) and the write that restores this process's record both fail.
     pidWrites.failures = 2;
-    const exit = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
+    // process.exit skips the finally that releases the start lock, so the lock must be gone by the time the exit is called.
+    let lockHeldAtExit: boolean | undefined;
+    const exit = vi.spyOn(process, 'exit').mockImplementation(() => {
+      lockHeldAtExit = existsSync(join(root, 'daemon.lock'));
+      return undefined as never;
+    });
 
     try {
       await expect(handOffToNewerCode(root, process.env)).resolves.toBe(false);
       expect(exit).toHaveBeenCalledWith(1);
+      expect(lockHeldAtExit).toBe(false);
     } finally {
       exit.mockRestore();
     }

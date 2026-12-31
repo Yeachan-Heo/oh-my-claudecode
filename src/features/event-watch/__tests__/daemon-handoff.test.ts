@@ -1,14 +1,31 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { announceDaemonCode } from '../../../lib/daemon-code.js';
 import { getGlobalOmcStatePath } from '../../../utils/paths.js';
 import { isProcessAlive, runForeground, runningDaemon, startBackground, stopBackground } from '../daemon.js';
 import { createGithubState, observeGithub, saveGithubHandoff, type GhExec } from '../github.js';
 import type { WatchDeps, WatchOptions } from '../loop.js';
+import { subscriptionStateFile } from '../paths.js';
 import { createStatusState, observeGithubStatus, saveStatusHandoff } from '../statuspage.js';
 import type { WatchEvent } from '../types.js';
+
+// Counts the writes of a daemon record and makes the write numbered `failAt` throw; 0 makes none fail.
+const recordWrites = vi.hoisted(() => ({ count: 0, failAt: 0 }));
+vi.mock('../../../lib/atomic-write.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteFileSync: (...args: Parameters<typeof actual.atomicWriteFileSync>) => {
+      if (args[0].endsWith('daemon.json')) {
+        recordWrites.count += 1;
+        if (recordWrites.count === recordWrites.failAt) throw new Error('daemon record write failed');
+      }
+      return actual.atomicWriteFileSync(...args);
+    },
+  };
+});
 
 const REPO = 'owner/app';
 const HANDOFF_FILE_NAME = 'github-handoff.json';
@@ -141,8 +158,8 @@ describe('event-watch GitHub Actions status across a handoff', () => {
 /**
  * A stand-in for `bridge/cli.cjs` of an installed omc. Loading it starts nothing; it writes `loading` at the install
  * root, and waits a second first when a `slow-load` file exists. Run as the entry point it ends with code 1 on SIGTERM,
- * as a terminated process does on Windows, records its pid and arguments in started.json, then either exits with an
- * error a second later (when a `fail` file exists at the install root) or keeps running.
+ * as a terminated process does on Windows, records its pid, its arguments and the successor marker in started.json, then
+ * either exits with an error a second later (when a `fail` file exists at the install root) or keeps running.
  */
 const CLI_STUB = `const { existsSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
@@ -152,7 +169,7 @@ if (require.main !== module) {
   if (existsSync(join(root, 'slow-load'))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
 } else {
   process.on('SIGTERM', () => process.exit(1));
-  writeFileSync(join(root, 'started.json'), JSON.stringify({ pid: process.pid, argv: process.argv.slice(2) }));
+  writeFileSync(join(root, 'started.json'), JSON.stringify({ pid: process.pid, argv: process.argv.slice(2), successor: process.env.OMC_DAEMON_SUCCESSOR ?? null }));
   if (existsSync(join(root, 'fail'))) setTimeout(() => process.exit(1), 1000);
   else setInterval(() => {}, 1000);
 }
@@ -167,6 +184,7 @@ const ENV_STUB = [
   '  service: process.env.OMC_SERVICE ?? null,',
   '  name: process.env.OMC_SERVICE_NAME ?? null,',
   '  launcher: process.env.OMC_SERVICE_LAUNCHER ?? null,',
+  '  successor: process.env.OMC_DAEMON_SUCCESSOR ?? null,',
   '}));',
 ].join('\n');
 
@@ -198,12 +216,14 @@ describe('background daemon handoff to newer installed code', () => {
     savedEnv = {
       OMC_DAEMON_HANDOFF: process.env.OMC_DAEMON_HANDOFF,
       OMC_DAEMON_DETACHED: process.env.OMC_DAEMON_DETACHED,
+      OMC_DAEMON_SUCCESSOR: process.env.OMC_DAEMON_SUCCESSOR,
       OMC_SERVICE: process.env.OMC_SERVICE,
       OMC_SERVICE_NAME: process.env.OMC_SERVICE_NAME,
       OMC_SERVICE_LAUNCHER: process.env.OMC_SERVICE_LAUNCHER,
     };
     process.env.OMC_DAEMON_HANDOFF = '1';
     delete process.env.OMC_DAEMON_DETACHED;
+    delete process.env.OMC_DAEMON_SUCCESSOR;
     delete process.env.OMC_SERVICE;
     delete process.env.OMC_SERVICE_NAME;
     delete process.env.OMC_SERVICE_LAUNCHER;
@@ -222,6 +242,7 @@ describe('background daemon handoff to newer installed code', () => {
       }
     }
     process.argv = savedArgv;
+    recordWrites.failAt = 0;
     for (const [name, value] of Object.entries(savedEnv)) {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
@@ -395,6 +416,32 @@ describe('background daemon handoff to newer installed code', () => {
     expect(runningDaemon()).toBeNull();
   }, TEST_MS);
 
+  it('ends this process when it cannot take its own record back after the successor fails', async () => {
+    writeNewerRoot('999.0.10');
+    writeFileSync(join(newRoot, 'fail'), '');
+    expect(announceDaemonCode(newRoot, { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
+    process.env.OMC_DAEMON_DETACHED = '1';
+    // Daemon record writes: this process's own at start, the successor's, then the restore of this process's record.
+    recordWrites.count = 0;
+    recordWrites.failAt = 3;
+
+    let ended = false;
+    const run = runForeground(OPTIONS, DEPS).finally(() => {
+      ended = true;
+    });
+    try {
+      // The run must end by itself: it may not go on watching without a record.
+      await vi.waitFor(() => expect(ended).toBe(true), { timeout: WAIT_MS });
+    } finally {
+      // Only when the run did not end: a stop ends it, so the test does not leak a running watch.
+      if (!ended) process.emit('SIGINT');
+    }
+
+    expect(await run).toBe(0);
+    expect(recordWrites.count).toBe(3);
+    expect(runningDaemon()).toBeNull();
+  }, TEST_MS);
+
   it('does not pass the service variables to a detached process', async () => {
     writeFileSync(join(newRoot, 'env.cjs'), ENV_STUB);
     process.env.OMC_SERVICE = '1';
@@ -405,7 +452,53 @@ describe('background daemon handoff to newer installed code', () => {
 
     const envFile = join(newRoot, 'env.json');
     await vi.waitFor(() => {
-      expect(JSON.parse(readFileSync(envFile, 'utf8'))).toEqual({ detached: '1', service: null, name: null, launcher: null });
+      expect(JSON.parse(readFileSync(envFile, 'utf8'))).toEqual({ detached: '1', service: null, name: null, launcher: null, successor: null });
+    }, { timeout: WAIT_MS });
+  }, TEST_MS);
+
+  it('a successor keeps the subscription states of its predecessor and takes the marker out of the environment', async () => {
+    const states = subscriptionStateFile();
+    const before = JSON.stringify({ kept: { cursor: 1 } });
+    mkdirSync(dirname(states), { recursive: true });
+    writeFileSync(states, before);
+    process.env.OMC_DAEMON_SUCCESSOR = '1';
+
+    const run = runForeground(OPTIONS, DEPS);
+
+    // Both happen before the first await of the run.
+    expect(process.env.OMC_DAEMON_SUCCESSOR).toBeUndefined();
+    expect(readFileSync(states, 'utf8')).toBe(before);
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    process.emit('SIGINT');
+    expect(await run).toBe(0);
+  }, TEST_MS);
+
+  it('a plain background start drops the subscription states of an earlier run', () => {
+    const states = subscriptionStateFile();
+    mkdirSync(dirname(states), { recursive: true });
+    writeFileSync(states, JSON.stringify({ stale: { cursor: 1 } }));
+    writeFileSync(join(newRoot, 'env.cjs'), ENV_STUB);
+
+    startBackground([join(newRoot, 'env.cjs')]);
+
+    expect(existsSync(states)).toBe(false);
+  });
+
+  it('the successor gets the marker from its predecessor, and a background start does not pass it on', async () => {
+    writeNewerRoot('999.0.11');
+    expect(announceDaemonCode(newRoot, { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
+    process.env.OMC_DAEMON_DETACHED = '1';
+
+    expect(await runForeground(OPTIONS, DEPS)).toBe(0);
+    const started = JSON.parse(readFileSync(join(newRoot, 'started.json'), 'utf8')) as { successor: string | null };
+    expect(started.successor).toBe('1');
+
+    // The successor is the live daemon now; stop it, or the background start would find it running and spawn nothing.
+    expect(stopBackground()).toBe('stopped');
+    writeFileSync(join(newRoot, 'env.cjs'), ENV_STUB);
+    startBackground([join(newRoot, 'env.cjs')]);
+    await vi.waitFor(() => {
+      expect(JSON.parse(readFileSync(join(newRoot, 'env.json'), 'utf8'))).toMatchObject({ successor: null });
     }, { timeout: WAIT_MS });
   }, TEST_MS);
 });

@@ -268,7 +268,8 @@ async function takeServiceCode(observer: Observer): Promise<boolean> {
 /**
  * Starts the newer installed code as this process's successor and waits for it. 'up' and 'stopped' end this process
  * (returns true). 'failed' takes this process's record back and resumes the watch with its own collectors, and the code
- * is rejected for a while (returns false). A stop during the handoff ends this process instead, so none resumes, and
+ * is rejected for a while (returns false). If this process cannot take its record back, it ends (returns true), so no
+ * daemon runs without a record. A stop during the handoff ends this process instead, so none resumes, and
  * it ends a successor that came up meanwhile, with its record and the handoff files, so no daemon is left behind.
  */
 async function handOff(observer: Observer, next: { version: string; root: string }): Promise<boolean> {
@@ -294,7 +295,14 @@ async function handOff(observer: Observer, next: { version: string; root: string
     child?.kill();
   }
   if (outcome === 'failed') {
-    writeDaemonRecord(recordFor(process.pid));
+    try {
+      writeDaemonRecord(recordFor(process.pid));
+    } catch (error) {
+      // Without a record that names this process nothing can find the daemon, so it ends here rather than run on unrecorded.
+      console.error(`[event-watch] could not take back its record: ${errorText(error)}`);
+      discardHandoffs();
+      return true;
+    }
     discardHandoffs();
     // A stop during the handoff ends this process too. On Windows the stop ends the successor with an error, which looks
     // like a failed start, so the stop time decides.
