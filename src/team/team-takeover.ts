@@ -2,11 +2,12 @@ import { tmuxExecAsync } from '../cli/tmux-utils.js';
 import { isTeamFromEarlierBoot } from './host-boot.js';
 import { migrateTeamConfigRevision, readRevisionedTeamConfig, readTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
 import { scaleUpFenceBlocks } from './scaling.js';
-import { isProcessIdentityDead, observeProcessIdentity } from './team-owner-epoch.js';
+import { currentLeaderProcess, observeTeamLeader } from './team-leader.js';
+import { isProcessIdentityDead } from './team-owner-epoch.js';
 import { withTeamInstanceLifecycleLock } from './team-instance.js';
 import { teamListMailbox } from './team-ops.js';
 import { captureTmuxServerIdentity, observeTmuxServerIdentity, providerForTeamTarget } from './tmux-session.js';
-import type { TeamConfig, TeamLeaderProcess, TeamMailboxMessage, TmuxServerIdentity } from './types.js';
+import type { TeamConfig, TeamMailboxMessage, TmuxServerIdentity } from './types.js';
 
 /** Undelivered `leader-fixed` messages a takeover lists: the newest ones. */
 const TAKEOVER_MESSAGE_LIMIT = 20;
@@ -22,8 +23,6 @@ export interface TakeoverTeamOptions {
   sessionId: string | undefined;
   /** The caller's own tmux pane (`TMUX_PANE`), or null when it has none: a borrowed pane, or no tmux. */
   paneId: string | null;
-  /** The process that runs the new leader session. Recorded as the team's `leader_process`; absent when unknown. */
-  leaderProcess?: TeamLeaderProcess;
   /** The first 8 characters of the leader this takeover replaces, or `unknown` when none was recorded. */
   confirm?: string;
 }
@@ -79,13 +78,7 @@ function ownerDead(config: TeamConfig): boolean {
 function previousLeaderState(config: TeamConfig, sessionId: string): PreviousLeaderState {
   if (config.leader_session_id === sessionId) return 'same';
   if (config.leader_session_id === undefined && config.leader_process === undefined) return 'none';
-  if (config.leader_process === undefined) return 'unknown';
-  const observed = observeProcessIdentity({
-    pid: config.leader_process.pid,
-    process_started_at: config.leader_process.start_identity,
-  });
-  if (observed === 'dead') return 'dead';
-  return observed === 'matching' ? 'alive' : 'unknown';
+  return observeTeamLeader(config);
 }
 
 /**
@@ -228,7 +221,9 @@ async function takeOverLocked(
   const next: TeamConfig = { ...config, leader_session_id: sessionId, state_revision: revision + 1 };
   if (former.length > 0) next.former_leaders = former.slice(-FORMER_LEADERS_LIMIT);
   else delete next.former_leaders;
-  if (options.leaderProcess) next.leader_process = options.leaderProcess;
+  // The new session's process; a read that fails drops the old record, so it never names another process.
+  const leaderProcess = currentLeaderProcess();
+  if (leaderProcess) next.leader_process = leaderProcess;
   else delete next.leader_process;
   if (leaderWindow !== null) {
     next.leader_pane_id = leaderWindow.pane;

@@ -447,6 +447,7 @@ import {
   withTeamInstanceLifecycleLock,
 } from "./team-instance.js";
 import { hostBootNow, isTeamFromEarlierBoot } from "./host-boot.js";
+import { currentLeaderProcess } from "./team-leader.js";
 import {
   teamHistoryEnabled,
   writeTeamHistory,
@@ -10219,6 +10220,7 @@ export async function startTeamV2(
 
     // Write initial v2 config
     const hostBoot = hostBootNow();
+    const leaderProcess = currentLeaderProcess();
     const teamConfig: TeamConfig = {
       name: sanitized,
       instance_id: instance.instance_id,
@@ -10240,6 +10242,7 @@ export async function startTeamV2(
       tmux_window_owned: ownsWindow,
       next_task_id: config.tasks.length + 1,
       ...(leaderSessionId ? { leader_session_id: leaderSessionId } : {}),
+      ...(leaderProcess ? { leader_process: leaderProcess } : {}),
       leader_cwd: leaderCwd,
       team_state_root: teamStateRoot(leaderCwd, sanitized),
       leader_pane_id: leaderPaneId,

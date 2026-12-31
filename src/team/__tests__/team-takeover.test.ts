@@ -19,6 +19,8 @@ const state = vi.hoisted(() => ({
   failJoinFrom: new Set<string>(),
   /** Observed state of the leader process, keyed by pid; a pid not listed is dead. */
   processes: new Map<number, 'matching' | 'dead' | 'unknown'>(),
+  /** The leader process of the calling session as currentLeaderProcess reads it; undefined when it cannot be read. */
+  leaderProcess: undefined as TeamLeaderProcess | undefined,
   /** Observed state of the team's tmux server. */
   serverObservation: 'matching' as 'matching' | 'dead' | 'unknown',
   /** The tmux server the caller is on, or null when it cannot be read. */
@@ -60,6 +62,11 @@ vi.mock('../tmux-session.js', async (importOriginal) => ({
 vi.mock('../team-owner-epoch.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../team-owner-epoch.js')>()),
   observeProcessIdentity: vi.fn((record: { pid: number }) => state.processes.get(record.pid) ?? 'dead'),
+}));
+
+vi.mock('../team-leader.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../team-leader.js')>()),
+  currentLeaderProcess: () => state.leaderProcess,
 }));
 
 vi.mock('../team-ops.js', async (importOriginal) => ({
@@ -161,6 +168,7 @@ beforeEach(() => {
   state.joins = [];
   state.failJoinFrom = new Set();
   state.processes = new Map([[OLD_PID, 'dead']]);
+  state.leaderProcess = NEW_PROCESS;
   state.serverObservation = 'matching';
   state.currentServer = SERVER;
   state.mailbox = [];
@@ -182,7 +190,7 @@ describe('takeoverTeam', () => {
   it('moves two live worker panes into the caller window and records the new leader, its pane and window', async () => {
     writeConfig(baseConfig());
 
-    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9', leaderProcess: NEW_PROCESS });
+    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
 
     expect(result).toMatchObject({
       outcome: 'taken_over',
@@ -207,6 +215,17 @@ describe('takeoverTeam', () => {
       state_revision: 2,
     });
     expect(saved.former_leaders).toEqual([expect.objectContaining({ session_id: OLD_SESSION })]);
+  });
+
+  it('drops the old leader record when the caller process cannot be read', async () => {
+    state.leaderProcess = undefined;
+    writeConfig(baseConfig({ sleep: sleepingState(), workers: [worker('worker-1', undefined), worker('worker-2', undefined)] }));
+
+    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: null });
+
+    expect(result).toMatchObject({ outcome: 'taken_over', wake_next: true, moved_panes: [] });
+    expect(readConfigFile()).toMatchObject({ leader_session_id: NEW_SESSION, state_revision: 2 });
+    expect(readConfigFile().leader_process).toBeUndefined();
   });
 
   it('refuses a live leader without --confirm and writes nothing; a wrong id is refused the same way', async () => {
@@ -271,7 +290,7 @@ describe('takeoverTeam', () => {
       host_boot: { ...now, boot_id: now.boot_id === null ? null : 'earlier-boot-id', boot_time: now.boot_time - 86_400 },
     }));
 
-    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: null, leaderProcess: NEW_PROCESS });
+    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: null });
 
     expect(result).toMatchObject({ outcome: 'taken_over', wake_next: true, moved_panes: [] });
     expect(state.joins).toEqual([]);
@@ -287,7 +306,7 @@ describe('takeoverTeam', () => {
   it('takes over an asleep team without a pane: new session and process, pane and window kept, no join-pane', async () => {
     writeConfig(baseConfig({ sleep: sleepingState(), workers: [worker('worker-1', undefined), worker('worker-2', undefined)] }));
 
-    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: null, leaderProcess: NEW_PROCESS });
+    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: null });
 
     expect(result).toMatchObject({ outcome: 'taken_over', wake_next: true, moved_panes: [] });
     expect(state.joins).toEqual([]);
@@ -319,7 +338,7 @@ describe('takeoverTeam', () => {
 
   it('lets the replaced session be refused by the team API and still reads the task list', async () => {
     writeConfig(baseConfig());
-    await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: null, leaderProcess: NEW_PROCESS });
+    await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: null });
     process.env.CLAUDE_SESSION_ID = OLD_SESSION;
 
     const write = await executeTeamApiOperation('create-task', { team_name: TEAM, subject: 'late', description: 'late' }, cwd);

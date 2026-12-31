@@ -940,9 +940,29 @@ async function waitForTransitionMarkerChange(markerPath: string, before: string 
   }
 }
 
+/**
+ * SessionStart side, source resume: a /resume keeps the session id and starts a new process, so the teams this session already leads
+ * record the new process. The session id does not change, and the marker is not involved.
+ */
+async function refreshLedTeamLeaderProcesses(root: string, sessionId: string): Promise<void> {
+  const { teamNames } = await scanSessionOwnedTeams(root, sessionId);
+  if (teamNames.length === 0) return;
+  const { refreshTeamLeaderProcess } = await import('../../team/monitor.js');
+  const { currentLeaderProcess } = await import('../../team/team-leader.js');
+  const leaderProcess = currentLeaderProcess();
+  for (const teamName of teamNames) {
+    try {
+      await refreshTeamLeaderProcess(teamName, root, sessionId, leaderProcess);
+    } catch (error) {
+      process.stderr.write(`[omc] team ${teamName}: leader process refresh failed: ${error instanceof Error ? error.message : String(error)}\n`);
+    }
+  }
+}
+
 export async function rebindSessionOwnedTeamsOnTransition(directory: string, sessionId: string, source: string): Promise<string[]> {
   if (source !== 'clear' && source !== 'resume') return [];
   const root = teamTransitionRoot(directory);
+  if (source === 'resume') await refreshLedTeamLeaderProcesses(root, sessionId);
   const hostPid = teamTransitionHostPid();
   const markerPath = teamTransitionMarkerPath(root, hostPid);
   // The probe comes first: a probe that fails keeps the marker for a later SessionStart of this host.
@@ -964,6 +984,8 @@ export async function rebindSessionOwnedTeamsOnTransition(directory: string, ses
   // The marker is released only when every predecessor's teams are handed over. A failed hand-over leaves it whole for the next
   // SessionStart of this host, which repeats the hand-over; a hand-over that moved a team already finds no team to move then.
   const { rebindTeamLeaderSession } = await import('../../team/monitor.js');
+  const { currentLeaderProcess } = await import('../../team/team-leader.js');
+  const leaderProcess = currentLeaderProcess();
   const predecessors = marker.sessions.map((end) => end.session_id);
   const moved: string[] = [];
   let complete = true;
@@ -976,7 +998,7 @@ export async function rebindSessionOwnedTeamsOnTransition(directory: string, ses
     }
     for (const teamName of teamNames) {
       try {
-        if (await rebindTeamLeaderSession(teamName, root, predecessorSessionId, sessionId)) moved.push(teamName);
+        if (await rebindTeamLeaderSession(teamName, root, predecessorSessionId, sessionId, leaderProcess)) moved.push(teamName);
       } catch (error) {
         complete = false;
         process.stderr.write(`[omc] team ${teamName}: leader hand-over from session ${predecessorSessionId} failed: ${error instanceof Error ? error.message : String(error)}; the marker stays for the next SessionStart of this host.\n`);

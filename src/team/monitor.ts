@@ -26,6 +26,7 @@ import type {
   TeamConfig,
   TeamInstanceBinding,
   TeamInstancePendingConfig,
+  TeamLeaderProcess,
   TeamManifestV2,
   TmuxServerIdentity,
   WorkerStatus,
@@ -904,19 +905,47 @@ export async function saveTeamConfigAtRevision(
  */
 const REBIND_LEADER_ATTEMPTS = 3;
 
-export async function rebindTeamLeaderSession(teamName: string, cwd: string, fromSessionId: string, toSessionId: string): Promise<boolean> {
+export async function rebindTeamLeaderSession(
+  teamName: string,
+  cwd: string,
+  fromSessionId: string,
+  toSessionId: string,
+  leaderProcess?: TeamLeaderProcess,
+): Promise<boolean> {
+  return writeTeamLeaderRecord(teamName, cwd, fromSessionId, toSessionId, leaderProcess, { leaderSessionRebind: { from: fromSessionId } });
+}
+
+/**
+ * Replaces the leader process of a team that `sessionId` already leads, in one revision: a /resume keeps the session id and starts
+ * a new process. Returns false when the team has another leader. Same lock, revision CAS and retries as rebindTeamLeaderSession.
+ */
+export async function refreshTeamLeaderProcess(teamName: string, cwd: string, sessionId: string, leaderProcess?: TeamLeaderProcess): Promise<boolean> {
+  return writeTeamLeaderRecord(teamName, cwd, sessionId, sessionId, leaderProcess, {});
+}
+
+async function writeTeamLeaderRecord(
+  teamName: string,
+  cwd: string,
+  fromSessionId: string,
+  toSessionId: string,
+  leaderProcess: TeamLeaderProcess | undefined,
+  authorization: Pick<SaveTeamConfigAtRevisionOptions, 'leaderSessionRebind'>,
+): Promise<boolean> {
   for (let attempt = 1; attempt <= REBIND_LEADER_ATTEMPTS; attempt++) {
     // Each attempt reads the config again: another writer may have moved the revision between the read and the write.
     const current = await readRevisionedTeamConfig(teamName, cwd);
-    if (!current) throw new Error('team config is missing or not revisioned; the leader was not moved');
+    if (!current) throw new Error('team config is missing or not revisioned; the leader record was not written');
     if (current.config.leader_session_id !== fromSessionId) return false;
     const proposed: TeamConfig = { ...current.config, leader_session_id: toSessionId, state_revision: current.stateRevision + 1 };
+    // The process of the leader moves with the session, in this same revision. An undefined process drops the old record.
+    if (leaderProcess) proposed.leader_process = leaderProcess;
+    else delete proposed.leader_process;
     if (await saveTeamConfigAtRevision(proposed, current.stateRevision, cwd, undefined, {
-      leaderSessionRebind: { from: fromSessionId },
+      ...authorization,
       lockBound: { waitMs: PROCESS_START_PROBE_TIMEOUT_MS, probeTimeoutMs: PROCESS_START_PROBE_TIMEOUT_MS },
     })) return true;
   }
-  throw new Error(`lost ${REBIND_LEADER_ATTEMPTS} revision races; the leader was not moved`);
+  throw new Error(`lost ${REBIND_LEADER_ATTEMPTS} revision races; the leader record was not written`);
 }
 
 /**

@@ -65,6 +65,16 @@ vi.mock('../../../team/team-owner-epoch.js', async () => {
   };
 });
 
+const leaderMocks = vi.hoisted(() => ({
+  process: undefined as TeamLeaderProcess | undefined,
+}));
+
+vi.mock('../../../team/team-leader.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../team/team-leader.js')>()),
+  currentLeaderProcess: () => leaderMocks.process,
+}));
+
+import type { TeamLeaderProcess } from '../../../team/types.js';
 import { absPath, TeamPaths } from '../../../team/state-paths.js';
 import { PROCESS_START_PROBE_TIMEOUT_MS } from '../../../team/team-owner-epoch.js';
 import { cleanupSessionOwnedTeams, rebindSessionOwnedTeamsOnTransition } from '../index.js';
@@ -77,6 +87,8 @@ const INSTANCE = '11111111-1111-4111-8111-111111111111';
 const OLD_SESSION = '22222222-2222-4222-8222-222222222221';
 const NEW_SESSION = '22222222-2222-4222-8222-222222222222';
 const SUCCESSOR_SESSION = '22222222-2222-4222-8222-222222222223';
+const PREVIOUS_PROCESS: TeamLeaderProcess = { pid: 4444, start_identity: 'linux:4444', boot_id: null, pid_namespace: null };
+const NEW_PROCESS: TeamLeaderProcess = { pid: 5555, start_identity: 'linux:5555', boot_id: null, pid_namespace: null };
 
 let dir: string;
 let previousOwnerPid: string | undefined;
@@ -85,11 +97,11 @@ function markerPath(): string {
   return path.join(dir, '.omc', 'state', 'team-leader-transition', `${process.pid}.json`);
 }
 
-function readConfig(): { leader_session_id?: string; state_revision: number } {
+function readConfig(): { leader_session_id?: string; leader_process?: TeamLeaderProcess; state_revision: number } {
   return JSON.parse(fs.readFileSync(absPath(dir, TeamPaths.config(TEAM)), 'utf8'));
 }
 
-function writeTeam(leaderSessionId: string): void {
+function writeTeam(leaderSessionId: string, leaderProcess?: TeamLeaderProcess): void {
   const configPath = absPath(dir, TeamPaths.config(TEAM));
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   fs.writeFileSync(configPath, JSON.stringify({
@@ -110,6 +122,7 @@ function writeTeam(leaderSessionId: string): void {
     state_revision: 1,
     instance_id: INSTANCE,
     leader_session_id: leaderSessionId,
+    ...(leaderProcess ? { leader_process: leaderProcess } : {}),
   }));
   const manifestPath = absPath(dir, TeamPaths.manifest(TEAM));
   fs.writeFileSync(manifestPath, JSON.stringify({
@@ -125,6 +138,7 @@ beforeEach(() => {
   previousOwnerPid = process.env.OMC_SESSION_OWNER_PID;
   process.env.OMC_SESSION_OWNER_PID = String(process.pid);
   runtimeMocks.shutdownTeamV2.mockClear();
+  leaderMocks.process = NEW_PROCESS;
 });
 
 afterEach(() => {
@@ -139,17 +153,35 @@ describe('team leader handover on /clear and /resume', () => {
     recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
 
     await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
-    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, state_revision: 2 });
+    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, leader_process: NEW_PROCESS, state_revision: 2 });
     expect(JSON.parse(fs.readFileSync(absPath(dir, TeamPaths.manifest(TEAM)), 'utf8')).leader.session_id).toBe(NEW_SESSION);
     expect(fs.existsSync(markerPath())).toBe(false);
   });
 
-  it('resume moves the team the same way', async () => {
-    writeTeam(OLD_SESSION);
+  it('clear drops the old process record when the new process cannot be read', async () => {
+    writeTeam(OLD_SESSION, PREVIOUS_PROCESS);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    leaderMocks.process = undefined;
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
+    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, state_revision: 2 });
+    expect(readConfig().leader_process).toBeUndefined();
+  });
+
+  it('resume moves the team the same way and records the new process with it', async () => {
+    writeTeam(OLD_SESSION, PREVIOUS_PROCESS);
     recordTeamLeaderTransition(dir, OLD_SESSION, 'resume');
 
     await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'resume')).resolves.toEqual([TEAM]);
-    expect(readConfig().leader_session_id).toBe(NEW_SESSION);
+    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, leader_process: NEW_PROCESS, state_revision: 2 });
+  });
+
+  it('resume of the session that already leads the team changes only the process, not the session', async () => {
+    writeTeam(NEW_SESSION, PREVIOUS_PROCESS);
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'resume')).resolves.toEqual([]);
+    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, leader_process: NEW_PROCESS, state_revision: 2 });
+    expect(fs.existsSync(markerPath())).toBe(false);
   });
 
   it('the successor session can close the team that was moved to it', async () => {
