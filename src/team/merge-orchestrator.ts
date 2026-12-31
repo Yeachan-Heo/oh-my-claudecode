@@ -1766,8 +1766,8 @@ export async function startMergeOrchestrator(
         && provenAmendOnlyChain(entries.slice(0, startIndex), boundary, originalSha, startedFrom, true));
       if (removed || !originalWasFirst || !own) allProven = false;
     }
-    if (allProven && !leaderReflogIsComplete(leaderSha)
-      && movedOntoUnknownCommit(entries.slice(first.newSha === originalSha ? boundary + 1 : boundary), originalSha, leaderSha, workerBranch)) allProven = false;
+    // The leader's reflog cannot settle this: Git can expire a dropped commit and the reset that dropped it without a gap.
+    if (allProven && movedOntoUnknownCommit(entries.slice(first.newSha === originalSha ? boundary + 1 : boundary), originalSha, leaderSha, workerBranch)) allProven = false;
     if (counted === 0 && !isAncestor(originalSha, workerSha)) {
       if (!provenAmendOnlyChain(entries, boundary, originalSha, workerSha)) return undefined;
       return { fromLeader, allProven, amended: true };
@@ -1779,29 +1779,47 @@ export async function startMergeOrchestrator(
 
   /**
    * Whether a reset, checkout or merge brought the worker branch a commit that is neither its own nor in the leader. It
-   * can be a leader commit that was dropped since, which only a complete leader reflog could show. Rebases are judged
-   * by their targets. A later return to an own or current commit discards it again.
+   * can be a leader commit that was dropped since. The target of a rebase
+   * is judged elsewhere, but its exec steps can move HEAD as well, and that counts for the worker branch once the rebase
+   * finishes there. A later return to an own or current commit discards it again.
    */
   function movedOntoUnknownCommit(entries: HeadReflogEntry[], originalSha: string, leaderSha: string, workerBranch: string): boolean {
     const own = [originalSha];
-    const isKnown = (sha: string): boolean => isAncestor(sha, leaderSha) || own.some((head) => isAncestor(sha, head));
     let onBranch = true;
     let unknown = false;
+    let rebase: { made: string[]; onBranchBefore: boolean; unknownBefore: boolean } | undefined;
+    const isKnown = (sha: string): boolean => isAncestor(sha, leaderSha) || [...own, ...(rebase?.made ?? [])].some((head) => isAncestor(sha, head));
     for (const { oldSha, newSha, message } of entries) {
       const phase = parseRebaseReflogPhase(message);
       const checkedOut = /^checkout: moving from \S+ to (.+)$/.exec(message)?.[1];
-      if (phase === 'start') onBranch = false;
-      else if (phase === 'abort') onBranch = true;
-      else if (phase === 'finish') onBranch = [undefined, `refs/heads/${workerBranch}`].includes(parseRebaseFinishReturn(message));
-      else if (checkedOut !== undefined) onBranch = checkedOut === workerBranch;
-      if (!onBranch || phase === 'abort' || phase === 'other' || (oldSha === newSha && checkedOut === undefined)) continue;
+      if (phase === 'start') {
+        rebase = { made: [newSha], onBranchBefore: rebase?.onBranchBefore ?? onBranch, unknownBefore: rebase?.unknownBefore ?? unknown };
+        unknown = false;
+        continue;
+      }
+      if (phase === 'abort') {
+        if (rebase) ({ onBranchBefore: onBranch, unknownBefore: unknown } = rebase);
+        rebase = undefined;
+        continue;
+      }
+      if (phase === 'finish' || (checkedOut !== undefined && (!rebase || checkedOut === workerBranch))) {
+        onBranch = checkedOut !== undefined ? checkedOut === workerBranch
+          : [undefined, `refs/heads/${workerBranch}`].includes(parseRebaseFinishReturn(message));
+        if (checkedOut !== undefined && onBranch) unknown = !isKnown(newSha);
+        if (onBranch) own.push(...(rebase?.made ?? []), ...(unknown ? [] : [newSha]));
+        rebase = undefined;
+        continue;
+      }
+      if ((!onBranch && !rebase) || oldSha === newSha) continue;
       if (/^(?:merge |pull|commit \(merge\):)/.test(message)) {
         const parents = gitOutput(config.repoRoot, 'rev-list', '--max-count=1', '--parents', newSha).trim().split(/\s+/).slice(1);
         if (!isKnown(newSha) && (parents.length < 2 || !parents.filter((parent) => parent !== oldSha).every(isKnown))) unknown = true;
-      } else if (phase !== 'finish' && !/^(?:commit|cherry-pick|revert)\b/.test(message)) {
+      } else if (/: (?:updating HEAD|Fast-forward)$/.test(message)
+        || (phase !== 'other' && !/^(?:commit|cherry-pick|revert)\b/.test(message))) {
+        // A reset or merge in an exec step can carry the name of a rebase step.
         unknown = !isKnown(newSha);
       }
-      if (!unknown) own.push(newSha);
+      if (!unknown) (rebase?.made ?? own).push(newSha);
     }
     return unknown;
   }
@@ -2158,23 +2176,27 @@ export async function startMergeOrchestrator(
   ): { base?: string; unproven?: true } {
     if (!isAncestor(evidence.ontoSha, leaderSha)) return {};
     if (!isAncestor(evidence.baseSha, workerSha) || !isAncestor(evidence.baseSha, leaderSha)) return {};
-    if (isAncestor(evidence.originalSha, leaderSha)) {
+    const published = isAncestor(evidence.originalSha, leaderSha);
+    if (published) {
       // The leader already contains the worker tip this base was retired for: the merge
       // was published. Never restore the older base; anchor the worker at the published
       // tip so a later leader rewind cannot bring deliberately removed work back.
-      return isAncestor(evidence.originalSha, workerSha) ? { base: evidence.originalSha } : {};
-    }
-    if (publishedInProcess !== false && workerWasPublishedAndRemoved(evidence, leaderSha)) {
+      if (!isAncestor(evidence.originalSha, workerSha)) return {};
+      evidence = { ...evidence, baseSha: evidence.originalSha };
+    } else if (publishedInProcess !== false && workerWasPublishedAndRemoved(evidence, leaderSha)) {
       return {};
     }
     if (workerSha === evidence.originalSha) return { base: evidence.baseSha };
     // The worker tip changed while no owner watched. A worker that gained a commit the leader has since
     // removed must not restore the base; merging it would bring that removed work back.
     if (formerLeaderCommit({ workerSha, leaderSha }) || workerMergedOutsideLeader(evidence.originalSha, workerSha, leaderSha)) {
-      return {};
+      // The leader can restore such a commit, so the published tip is kept for a later check.
+      return published ? { unproven: true } : {};
     }
     if (isAncestor(evidence.originalSha, workerSha)) {
       const plain = workerOnlyPlainCommits(evidence.originalSha, wtPath);
+      if (plain && published && readReflog(wtPath)?.length === 0
+        && mayHaveTakenNewerLeader(evidence.ontoSha, evidence.originalSha, workerSha, leaderSha, wtPath)) return { unproven: true };
       if (plain) return { base: evidence.baseSha };
       if (plain === false) return { unproven: true };
     }

@@ -3,7 +3,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -270,4 +270,110 @@ describe('worker rebases between two owners', () => {
     expect(files).toEqual(expect.arrayContaining(fixture.workers.map((worker) => `${worker.name}-${commits}.txt`)));
     expect((await handle.drainAndStop()).unmerged).toEqual([]);
   }, 60_000);
+
+  it.each([['--soft'], ['--hard']])('merges a worker without a leader reflog that rebased onto the current leader and ran reset %s', async (mode) => {
+    const { repoRoot, worker, config } = await setup(`rebase-reset-${randomUUID().slice(0, 12)}`);
+    await integrate(config, worker);
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-q', '-m', 'leader work');
+    const saved = fixture.getBranchSha(fixture.workers[0]!.branch);
+    await fixture.commitFile(worker.name, 'one.txt', 'one\n');
+    await fixture.commitFile(worker.name, 'two.txt', 'two\n');
+    git(worker.worktreePath, 'rebase', '-q', fixture.leaderBranch);
+    git(worker.worktreePath, 'reset', '-q', mode, 'HEAD~1');
+    const tip = await fixture.commitFile(worker.name, 'later.txt', 'later\n');
+    removeLeaderReflog(repoRoot);
+    const { unmerged } = await runSuccessor(config, worker.name, saved);
+    expect(unmerged).toEqual([]);
+    expect(isAncestorOfLeader(tip)).toBe(true);
+  }, 30_000);
+
+  it.each([
+    ['ran reset --soft', [['--soft', 'HEAD~1']]],
+    ['went back and then reset to the dropped commit', [['--hard', '<own>'], ['--hard', '<dropped>']]],
+    ['went back and then reset to the rebased tip', [['--hard', '<own>'], ['--hard', '<rebased>']]],
+  ])('keeps a dropped leader commit out without a leader reflog when the worker rebased onto it and %s', async (_name, resets) => {
+    const { repoRoot, worker, config } = await setup(`rebase-dropped-${randomUUID().slice(0, 12)}`);
+    const saved = await integrate(config, worker);
+    const own = await fixture.commitFile(worker.name, 'own.txt', 'own\n');
+    takeDroppedCommit(repoRoot, saved, worker.worktreePath, 'rebase', '-q');
+    const rebased = fixture.getBranchSha(worker.branch);
+    const shas: Record<string, string> = { '<own>': own, '<rebased>': rebased, '<dropped>': git(repoRoot, 'rev-parse', `${rebased}~1`) };
+    for (const [mode, target] of resets) git(worker.worktreePath, 'reset', '-q', mode!, shas[target!] ?? target!);
+    await fixture.commitFile(worker.name, 'later.txt', 'later\n');
+    removeLeaderReflog(repoRoot);
+    const { unmerged } = await runSuccessor(config, worker.name, saved);
+    expect(existsSync(join(repoRoot, 'removed.txt'))).toBe(false);
+    expect(unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+  }, 30_000);
+
+  it.each([
+    ['and commits', [], false],
+    ['and runs reset --soft', ['reset', '-q', '--soft', 'HEAD~1'], false],
+    ['but returns to its own commit', ['reset', '-q', '--hard', '<own>'], true],
+  ] as [string, string[], boolean][])('without a leader reflog, checks a reset to a dropped leader commit inside a rebase when the worker finishes it %s', async (_name, after, merges) => {
+    const { repoRoot, worker, config } = await setup(`exec-reset-${randomUUID().slice(0, 12)}`);
+    const saved = await integrate(config, worker);
+    const own = await fixture.commitFile(worker.name, 'own.txt', 'own\n');
+    for (const name of ['removed.txt', 'removed-too.txt']) {
+      writeFileSync(join(repoRoot, name), 'removed leader work\n');
+      git(repoRoot, 'add', name);
+      git(repoRoot, 'commit', '-qm', 'leader commit later removed');
+    }
+    git(worker.worktreePath, 'rebase', '-q', '--force-rebase', '--exec', `git reset -q --hard ${fixture.leaderBranch}`, saved);
+    git(repoRoot, 'reset', '-q', '--hard', saved);
+    if (after.length > 0) git(worker.worktreePath, ...after.map((part) => (part === '<own>' ? own : part)));
+    const tip = await fixture.commitFile(worker.name, 'later.txt', 'later\n');
+    removeLeaderReflog(repoRoot);
+    const { unmerged } = await runSuccessor(config, worker.name, saved);
+    expect(existsSync(join(repoRoot, 'removed.txt'))).toBe(false);
+    expect(isAncestorOfLeader(tip)).toBe(merges);
+    expect(unmerged).toEqual(merges ? [] : [{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+  }, 30_000);
+
+  it('merges a worker whose rebase ran reset --soft on its own commits', async () => {
+    const { repoRoot, worker, config } = await setup(`exec-own-${randomUUID().slice(0, 12)}`);
+    const saved = await integrate(config, worker);
+    await fixture.commitFile(worker.name, 'one.txt', 'one\n');
+    await fixture.commitFile(worker.name, 'two.txt', 'two\n');
+    git(worker.worktreePath, 'rebase', '-q', '--force-rebase', '--exec', 'git reset -q --soft HEAD~1 && git commit -q -m squashed', saved);
+    const tip = await fixture.commitFile(worker.name, 'later.txt', 'later\n');
+    removeLeaderReflog(repoRoot);
+    const { unmerged } = await runSuccessor(config, worker.name, saved);
+    expect(unmerged).toEqual([]);
+    expect(isAncestorOfLeader(tip)).toBe(true);
+  }, 30_000);
+
+  it.each([
+    ['rebased onto a leader commit that was dropped', 'dropped', false],
+    ['only committed', 'none', true],
+    ['rebased onto the current leader', 'current', true],
+  ])('after the saved tip of a crashed merge was integrated by hand, handles a worker that %s', async (_name, target, merges) => {
+    const { repoRoot, base, worker, config } = await setup(`integrated-retired-${randomUUID().slice(0, 12)}`);
+    const integrated = await fixture.commitFile(worker.name, 'worker.txt', 'integrated\n');
+    git(repoRoot, 'merge', '-q', '--no-ff', '-m', 'merge the worker by hand', worker.branch);
+    const leader = fixture.getBranchSha(fixture.leaderBranch);
+    await fixture.commitFile(worker.name, 'own.txt', 'own\n');
+    if (target === 'dropped') takeDroppedCommit(repoRoot, leader, worker.worktreePath, 'rebase', '-q');
+    if (target === 'current') git(worker.worktreePath, 'rebase', '-q', fixture.leaderBranch);
+    const tip = fixture.getBranchSha(worker.branch);
+    git(repoRoot, 'reflog', 'expire', '--expire-unreachable=now', `refs/heads/${fixture.leaderBranch}`);
+    const stateDir = join(repoRoot, '.omc', 'state', 'team', config.teamName);
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'auto-merge-state.json'), JSON.stringify({
+      lastShas: { [worker.name]: integrated },
+      verified: {
+        instanceId: config.instanceId, leaderBranch: fixture.leaderBranch, bases: {},
+        retiredBases: { [worker.name]: { baseSha: base, originalSha: integrated, ontoSha: base, kind: 'merge' } },
+      },
+    }));
+    const successor = active = await startMergeOrchestrator(config);
+    await successor.registerWorker(worker.name);
+    for (let poll = 0; poll < 5; poll += 1) await successor.pollOnce();
+    const { unmerged } = await successor.drainAndStop();
+    expect(existsSync(join(repoRoot, 'removed.txt'))).toBe(false);
+    expect(isAncestorOfLeader(tip)).toBe(merges);
+    expect(unmerged).toEqual(merges ? [] : [{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+  }, 30_000);
 });
