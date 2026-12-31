@@ -525,7 +525,7 @@ describe('monitorTeamV2 pane-based stall inference', () => {
     }
   });
 
-  it('keeps the unchanged time while only the heartbeat time moves on', async () => {
+  it('keeps the unchanged time while only the heartbeat time moves on or the heartbeat is missing', async () => {
     cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-heartbeat-only-'));
     isolateFixtureRoot(cwd);
     await writeConfigAndTask('in_progress');
@@ -542,15 +542,18 @@ describe('monitorTeamV2 pane-based stall inference', () => {
     const { monitorTeamV2 } = await import('../runtime-v2.js');
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
-      const pollAt = async (time: string, turnCount: number): Promise<string | undefined> => {
+      const pollAt = async (time: string, turnCount: number | null): Promise<string | undefined> => {
         vi.setSystemTime(new Date(time));
-        await writeFile(join(workerDir, 'heartbeat.json'), JSON.stringify({
+        if (turnCount === null) await rm(join(workerDir, 'heartbeat.json'), { force: true });
+        else await writeFile(join(workerDir, 'heartbeat.json'), JSON.stringify({
           pid: 1, last_turn_at: time, turn_count: turnCount, alive: true,
         }), 'utf-8');
         return (await monitorTeamV2('demo-team', cwd))?.workers[0]?.unchangedSince;
       };
       expect(await pollAt('2026-12-31T11:00:00.000Z', 1)).toBe('2026-12-31T11:00:00.000Z');
       expect(await pollAt('2026-12-31T11:02:00.000Z', 1)).toBe('2026-12-31T11:00:00.000Z');
+      expect(await pollAt('2026-12-31T11:03:00.000Z', null)).toBe('2026-12-31T11:00:00.000Z');
+      expect(await pollAt('2026-12-31T11:03:30.000Z', 1)).toBe('2026-12-31T11:00:00.000Z');
       expect(await pollAt('2026-12-31T11:04:00.000Z', 2)).toBe('2026-12-31T11:04:00.000Z');
     } finally {
       vi.useRealTimers();

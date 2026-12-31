@@ -11344,7 +11344,8 @@ export async function monitorTeamV2(
             activityText,
             status.state,
             status.updated_at,
-            heartbeat?.turn_count ?? 0,
+            // The kept count: a heartbeat that cannot be read for one poll is not activity.
+            turnProgress.turnCount ?? 0,
           ]),
         )
         .digest("hex");
