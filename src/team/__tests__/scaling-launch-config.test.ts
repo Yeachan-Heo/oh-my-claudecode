@@ -5,6 +5,7 @@ import { join, resolve } from 'path';
 import { tmpdir } from 'os';
 import type { CliAgentType } from '../model-contract.js';
 import type { TeamConfig, TmuxServerIdentity } from '../types.js';
+import type { PaneProcessTree, PaneTreeTermination } from '../tmux-session.js';
 import { removeWithPushGuards } from './push-guard-cleanup.js';
 import { absPath, teamStateRoot, TeamPaths } from '../state-paths.js';
 import {
@@ -126,8 +127,12 @@ const tmuxSessionMocks = vi.hoisted(() => {
       provider: cfg.provider,
       attempt: { attempt_id: `attempt-${ownership.paneId}`, instance_id: cfg.instanceId, currentPath: '/tmp/current', decisionPath: '/tmp/decision', startedPath: '/tmp/started' },
     })),
-    killOwnedWorkerPane: vi.fn(),
+    killOwnedWorkerPane: vi.fn(async (): Promise<PaneTreeTermination | null> => null),
     waitForPaneReady: vi.fn(),
+    capturePaneProcessTree: vi.fn(async (): Promise<PaneProcessTree | null> => null),
+    terminatePaneProcessTree: vi.fn(async (): Promise<PaneTreeTermination> => ({ outcome: 'exited', survivors: [] })),
+    warnPaneTreeSurvivors: vi.fn(),
+    verifyTeamTargetOwnership: vi.fn(async (): Promise<{ kind: 'owned' }> => ({ kind: 'owned' })),
   };
 });
 
@@ -214,6 +219,10 @@ vi.mock('../tmux-session.js', () => ({
   spawnOwnedWorkerInPane: tmuxSessionMocks.spawnOwnedWorkerInPane,
   killOwnedWorkerPane: tmuxSessionMocks.killOwnedWorkerPane,
   waitForPaneReady: tmuxSessionMocks.waitForPaneReady,
+  capturePaneProcessTree: tmuxSessionMocks.capturePaneProcessTree,
+  terminatePaneProcessTree: tmuxSessionMocks.terminatePaneProcessTree,
+  warnPaneTreeSurvivors: tmuxSessionMocks.warnPaneTreeSurvivors,
+  verifyTeamTargetOwnership: tmuxSessionMocks.verifyTeamTargetOwnership,
 }));
 
 vi.mock('../git-worktree.js', () => ({

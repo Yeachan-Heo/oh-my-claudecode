@@ -20,10 +20,25 @@ vi.mock("../../cli/tmux-utils.js", async (importOriginal) => ({
   tmuxCmdAsync: tmuxUtilsMocks.tmuxCmdAsync,
 }));
 
+// Defaults to the real check; the warning tests replace it so that no real PID decides their result.
+const processUtilsMocks = vi.hoisted(() => ({
+  hasProcessEnded: null as ((pid: number) => boolean) | null,
+}));
+
+vi.mock("../../platform/process-utils.js", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../../platform/process-utils.js")>();
+  return {
+    ...original,
+    hasProcessEnded: (pid: number) => (processUtilsMocks.hasProcessEnded ?? original.hasProcessEnded)(pid),
+  };
+});
+
 import {
   capturePaneProcessTree,
   killOwnedWorkerPane,
   terminatePaneProcessTree,
+  warnPaneTreeSurvivors,
+  type PaneProcessTree,
   type PaneProcessTreeDependencies,
   type WorkerPaneOwnership,
 } from "../tmux-session.js";
@@ -254,6 +269,8 @@ describe("captureThenTerminatePaneTree SIGKILL identity check (injected dependen
   const CHILD = 4_000_001;
   const GRANDCHILD = 4_000_002;
   const sleepArgs: number[] = [];
+  // How many waits had been taken when each SIGKILL was sent.
+  const sleepsAtKill: number[] = [];
 
   /** Runs the tree kill against a fake process table; every signal goes to the recorder. */
   async function run(options: {
@@ -264,6 +281,8 @@ describe("captureThenTerminatePaneTree SIGKILL identity check (injected dependen
     mockPanePid(FAKE_PANE_PID);
     const calls: Array<[number, NodeJS.Signals | 0]> = [];
     sleepArgs.length = 0;
+    sleepsAtKill.length = 0;
+    const termed = new Set<number>();
     let waited = false;
     await captureThenTerminatePaneTree(IDENTITY, "%7", {
       readProcessRecords: async () =>
@@ -272,11 +291,11 @@ describe("captureThenTerminatePaneTree SIGKILL identity check (injected dependen
           [GRANDCHILD, { ppid: CHILD }],
         ]),
       processIdentity: (pid) => (waited ? options.identityAfterTerm(pid) : `start-${pid}`),
+      hasEnded: (pid) => termed.has(pid) && !(options.aliveAfterTerm?.(pid) ?? true),
       killProcess: (pid, signal) => {
         calls.push([pid, signal]);
-        if (signal === 0 && !(options.aliveAfterTerm?.(pid) ?? true)) {
-          throw Object.assign(new Error("no such process"), { code: "ESRCH" });
-        }
+        if (signal === "SIGTERM") termed.add(pid);
+        if (signal === "SIGKILL") sleepsAtKill.push(sleepArgs.length);
       },
       sleep: async (ms) => {
         sleepArgs.push(ms);
@@ -297,10 +316,11 @@ describe("captureThenTerminatePaneTree SIGKILL identity check (injected dependen
     expect(calls.some(([pid]) => pid === FAKE_PANE_PID)).toBe(false);
   });
 
-  it("waits 2000 ms between SIGTERM and SIGKILL when the pane root has descendants", async () => {
+  it("checks 40 times after SIGTERM and 20 times after SIGKILL, 50 ms apart, when the survivors never end", async () => {
     await run({ identityAfterTerm: (pid) => `start-${pid}` });
 
-    expect(sleepArgs).toEqual([2000]);
+    expect(sleepArgs).toEqual(Array(60).fill(50));
+    expect(sleepsAtKill).toEqual([40, 40]);
   });
 
   it("does not wait when the pane root has no descendants", async () => {
@@ -367,6 +387,7 @@ describe("captureThenTerminatePaneTree SIGKILL identity check (injected dependen
     await captureThenTerminatePaneTree(IDENTITY, "%7", {
       readProcessRecords: async () => new Map([[CHILD, { ppid: FAKE_PANE_PID }]]),
       processIdentity: (pid) => (pid === FAKE_PANE_PID ? "root-incarnation" : null),
+      hasEnded: () => false,
       killProcess: (pid, signal) => {
         calls.push([pid, signal]);
       },
@@ -520,9 +541,9 @@ describe("pane process tree captured first and terminated later (injected depend
       await captureThenTerminatePaneTree(IDENTITY, "%7", {
         readProcessRecords: async () => (++reads === 1 ? first : second),
         processIdentity: (pid) => `identity-${pid}`,
+        hasEnded: () => false,
         killProcess: (pid, signal) => {
           calls.push([pid, signal]);
-          if (signal === 0) throw Object.assign(new Error("gone"), { code: "ESRCH" });
         },
         sleep: async () => undefined,
       });
@@ -586,13 +607,12 @@ describe("pane process tree captured first and terminated later (injected depend
         .fn()
         .mockResolvedValueOnce(firstRead())
         .mockResolvedValue(secondRead((table) => table.set(B, { ppid: UNRELATED })));
-      const killProcess = vi.fn((_pid: number, signal: NodeJS.Signals | 0) => {
-        if (signal === 0) throw Object.assign(new Error("gone"), { code: "ESRCH" });
-      });
+      const killProcess = vi.fn();
 
       await captureThenTerminatePaneTree(IDENTITY, "%7", {
         readProcessRecords,
         processIdentity: (pid) => `start-${pid}`,
+        hasEnded: () => false,
         killProcess,
         sleep: async () => undefined,
       });
@@ -744,28 +764,33 @@ describe("pane process tree captured first and terminated later (injected depend
     });
     const calls: Array<[number, NodeJS.Signals | 0]> = [];
     const waits: number[] = [];
+    const sleepsAtKill: number[] = [];
     let waited = false;
-    await terminatePaneProcessTree(tree, {
+    const result = await terminatePaneProcessTree(tree, {
       processIdentity: (pid) => identityNow(pid, waited),
+      hasEnded: () => false,
       killProcess: (pid, signal) => {
         calls.push([pid, signal]);
+        if (signal === "SIGKILL") sleepsAtKill.push(waits.length);
       },
       sleep: async (ms) => {
         waits.push(ms);
         waited = true;
       },
     });
-    return { calls, waits };
+    return { calls, waits, sleepsAtKill, result };
   }
   const withSignal = (calls: Array<[number, NodeJS.Signals | 0]>, signal: NodeJS.Signals): number[] =>
     calls.filter(([, s]) => s === signal).map(([pid]) => pid);
 
   it("signals the descendants deepest first when their identities are unchanged", async () => {
-    const { calls, waits } = await captureThenTerminate((pid) => `start-${pid}`);
+    const { calls, waits, sleepsAtKill, result } = await captureThenTerminate((pid) => `start-${pid}`);
 
     expect(withSignal(calls, "SIGTERM")).toEqual([GRANDCHILD, CHILD]);
     expect(withSignal(calls, "SIGKILL")).toEqual([GRANDCHILD, CHILD]);
-    expect(waits).toEqual([2000]);
+    expect(sleepsAtKill).toEqual([40, 40]);
+    expect(waits).toEqual(Array(60).fill(50));
+    expect(result).toEqual({ outcome: "unverifiable", survivors: [CHILD, GRANDCHILD] });
   });
 
   it("sends no SIGTERM, and later no SIGKILL, to a PID that was reused after the capture", async () => {
@@ -777,10 +802,12 @@ describe("pane process tree captured first and terminated later (injected depend
   });
 
   it("sends nothing and does not wait when no identity can be read at termination time", async () => {
-    const { calls, waits } = await captureThenTerminate(() => null);
+    const { calls, waits, result } = await captureThenTerminate(() => null);
 
     expect(calls).toEqual([]);
     expect(waits).toEqual([]);
+    // An identity that cannot be read is never taken as a sign that the process ended.
+    expect(result).toEqual({ outcome: "unverifiable", survivors: [CHILD, GRANDCHILD] });
   });
 
   it("a descendant that left the pane tree after the capture is still terminated, and a fresh read no longer finds it", async () => {
@@ -804,6 +831,107 @@ describe("pane process tree captured first and terminated later (injected depend
     expect((await taggedSleeps("240")).length).toBe(0);
     expect((await taggedSleeps("241")).length).toBe(0);
   }, 30_000);
+});
+
+describe("pane process tree termination result (injected dependencies, no real signals)", () => {
+  const FAKE_PANE_PID = 4_000_000;
+  const CHILD = 4_000_001;
+  const GRANDCHILD = 4_000_002;
+  const start = (pid: number): string => `start-${pid}`;
+  const oneChild: PaneProcessTree = {
+    panePid: FAKE_PANE_PID,
+    pids: [CHILD],
+    startIdentities: new Map([[CHILD, start(CHILD)]]),
+  };
+
+  afterEach(() => {
+    processUtilsMocks.hasProcessEnded = null;
+  });
+
+  it("is unverifiable, with the PID as a survivor, when the signal does nothing and the identity is unchanged", async () => {
+    const result = await terminatePaneProcessTree(oneChild, {
+      processIdentity: start,
+      hasEnded: () => false,
+      killProcess: () => undefined,
+      sleep: async () => undefined,
+    });
+
+    expect(result).toEqual({ outcome: "unverifiable", survivors: [CHILD] });
+  });
+
+  it("is exited after one 50 ms wait when the process ends on SIGTERM, with no SIGKILL", async () => {
+    const ended = new Set<number>();
+    const killProcess = vi.fn((pid: number, signal: NodeJS.Signals) => {
+      if (signal === "SIGTERM") ended.add(pid);
+    });
+    const waits: number[] = [];
+
+    const result = await terminatePaneProcessTree(oneChild, {
+      processIdentity: start,
+      hasEnded: (pid) => ended.has(pid),
+      killProcess,
+      sleep: async (ms) => {
+        waits.push(ms);
+      },
+    });
+
+    expect(result).toEqual({ outcome: "exited", survivors: [] });
+    expect(waits).toEqual([50]);
+    expect(killProcess.mock.calls.filter(([, signal]) => signal === "SIGKILL")).toEqual([]);
+  });
+
+  it("is exited for a zombie, which is neither signalled nor waited for", async () => {
+    const killProcess = vi.fn();
+    const sleep = vi.fn(async () => undefined);
+
+    const result = await terminatePaneProcessTree(oneChild, {
+      processIdentity: start,
+      hasEnded: () => true,
+      killProcess,
+      sleep,
+    });
+
+    expect(result).toEqual({ outcome: "exited", survivors: [] });
+    expect(killProcess).not.toHaveBeenCalled();
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it("writes no warning when there is no tree", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    const result = await terminatePaneProcessTree(null);
+    warnPaneTreeSurvivors("worker-1", [result]);
+
+    expect(result).toEqual({ outcome: "unverifiable", survivors: [] });
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("writes one warning line when two results name the same PID", async () => {
+    processUtilsMocks.hasProcessEnded = () => false;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    warnPaneTreeSurvivors("worker-1", [
+      { outcome: "unverifiable", survivors: [CHILD] },
+      { outcome: "unverifiable", survivors: [CHILD, GRANDCHILD] },
+    ]);
+
+    const list = `${CHILD},${GRANDCHILD}`;
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(
+      `[OMC] worker-1 was closed, but these processes may still be running: ${list}. Check them with: ps -p ${list}`,
+    );
+  });
+
+  it("leaves out a survivor that has ended since the termination", async () => {
+    processUtilsMocks.hasProcessEnded = (pid) => pid === CHILD;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    warnPaneTreeSurvivors("worker-1", [{ outcome: "unverifiable", survivors: [CHILD, GRANDCHILD] }]);
+
+    expect(warn).toHaveBeenCalledWith(
+      `[OMC] worker-1 was closed, but these processes may still be running: ${GRANDCHILD}. Check them with: ps -p ${GRANDCHILD}`,
+    );
+  });
 });
 
 describe("pane process tree on native Windows (platform win32; powershell is a fake on PATH, no readProcessRecords injected)", () => {
@@ -852,7 +980,7 @@ describe("pane process tree on native Windows (platform win32; powershell is a f
     const sleep = vi.fn(async () => {});
 
     const tree = await capturePaneProcessTree(IDENTITY, "%7", { processIdentity });
-    await terminatePaneProcessTree(tree, { processIdentity, killProcess, sleep });
+    await terminatePaneProcessTree(tree, { processIdentity, hasEnded: () => false, killProcess, sleep });
 
     expect(tree?.pids).toEqual([4243]);
     expect(new Set(killProcess.mock.calls.map(([pid]) => pid))).toEqual(new Set([4243]));

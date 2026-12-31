@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { isProcessAlive } from '../../platform/process-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { resolveRuntimeCliPath } from '../runtime-owner-client.js';
+import type { PaneTreeTermination } from '../tmux-session.js';
 import { reserveTeamInstance } from '../team-instance.js';
 import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 import { serializePaneTree } from '../pane-tree-read.js';
@@ -39,12 +40,13 @@ const tmuxSessionMocks = vi.hoisted(() => ({
   getOwnedWorkerLiveness: vi.fn(async (): Promise<'alive' | 'dead' | 'unknown'> => (paneState.killed || paneState.rootGone ? 'dead' : 'alive')),
   observeTeamSessionTargetPresence: vi.fn(async () => ({ kind: 'owned' as const })),
   workerPaneBelongsToOwnedProviderTarget: vi.fn(async () => true),
-  killOwnedWorkerPane: vi.fn(async () => {
+  killOwnedWorkerPane: vi.fn(async (): Promise<PaneTreeTermination> => {
     paneState.events.push('kill-pane');
     paneState.killed = true;
+    return { outcome: 'exited', survivors: [] };
   }),
   capturePaneProcessTree: vi.fn<(identity: unknown, paneId: string) => Promise<unknown>>(async () => null),
-  terminatePaneProcessTree: vi.fn<(tree: unknown) => Promise<void>>(async () => undefined),
+  terminatePaneProcessTree: vi.fn<(tree: unknown) => Promise<PaneTreeTermination>>(async () => ({ outcome: 'exited', survivors: [] })),
   killTeamSession: vi.fn(async () => true),
 }));
 
@@ -120,6 +122,7 @@ describe.skipIf(currentStrictProcessStartIdentity(process.pid) === null)('shutdo
     });
     tmuxSessionMocks.terminatePaneProcessTree.mockImplementation(async () => {
       paneState.events.push('terminate');
+      return { outcome: 'exited', survivors: [] };
     });
 
     // The pane membership proof lists the panes of the team window; the identity probe answers with this process.
@@ -296,6 +299,7 @@ describe.skipIf(currentStrictProcessStartIdentity(process.pid) === null)('shutdo
       tmuxSessionMocks.terminatePaneProcessTree.mockImplementation(async () => {
         paneState.events.push('terminate');
         providerAliveAtTerminate = isProcessAlive(provider.pid);
+        return { outcome: 'exited', survivors: [] };
       });
 
       const { shutdownTeamV2 } = await import('../runtime-v2.js');
@@ -348,6 +352,7 @@ describe.skipIf(currentStrictProcessStartIdentity(process.pid) === null)('shutdo
       tmuxSessionMocks.terminatePaneProcessTree.mockImplementation(async () => {
         paneState.events.push('terminate');
         providerAliveAtTerminate = isProcessAlive(provider.pid);
+        return { outcome: 'exited', survivors: [] };
       });
       const { shutdownTeamV2 } = await import('../runtime-v2.js');
       await shutdownTeamV2('pane-tree-fence-team', cwd, { timeoutMs: 0, force: true });
@@ -406,6 +411,28 @@ describe.skipIf(currentStrictProcessStartIdentity(process.pid) === null)('shutdo
     });
   }, 60_000);
 
+  // A descendant that survives its termination is named once for the worker, after all of its trees are terminated, and the team's shutdown
+  // outcome is the same as when every descendant ends.
+  it('warns once for a worker whose descendant survives, and the shutdown outcome does not change', async () => {
+    process.env.OMC_TEAM_KILL_PANE_TREE = '1';
+    // This process is alive for as long as the test runs, so the warning keeps it as a survivor.
+    const survivor = process.pid;
+    tmuxSessionMocks.terminatePaneProcessTree.mockImplementation(async () => ({ outcome: 'unverifiable', survivors: [survivor] }));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await withAcceptedProvider('pane-tree-survivor-team', async () => {
+        const { shutdownTeamV2 } = await import('../runtime-v2.js');
+        await expect(shutdownTeamV2('pane-tree-survivor-team', cwd, { timeoutMs: 0, force: true })).resolves.toMatchObject({ outcome: 'cleaned' });
+      });
+      expect(tmuxSessionMocks.terminatePaneProcessTree.mock.calls.length).toBeGreaterThan(1);
+      const survivorWarnings = warn.mock.calls.filter(([message]) => String(message).includes('may still be running'));
+      expect(survivorWarnings).toHaveLength(1);
+      expect(String(survivorWarnings[0]?.[0])).toContain(`${survivor}`);
+    } finally {
+      warn.mockRestore();
+    }
+  }, 60_000);
+
   // The tree read at the fence is persisted with the retirement before the provider is terminated. A shutdown that ends after the provider is gone
   // and before the pane is confirmed gone is retried, and its read at the fence then finds nothing below the pane's root: the descendants that
   // left the provider's process group are named only by the capture the first run persisted.
@@ -414,16 +441,22 @@ describe.skipIf(currentStrictProcessStartIdentity(process.pid) === null)('shutdo
     await withAcceptedProvider('pane-tree-retry-team', async () => {
       let providerGone = false;
       tmuxSessionMocks.capturePaneProcessTree.mockImplementation(async () => (providerGone ? null : FIXTURE_TREE));
-      tmuxSessionMocks.terminatePaneProcessTree.mockImplementation(async () => { providerGone = true; });
+      tmuxSessionMocks.terminatePaneProcessTree.mockImplementation(async () => {
+        providerGone = true;
+        return { outcome: 'exited', survivors: [] };
+      });
       // the pane stays alive after the kill: the first shutdown ends preserved, with the provider terminated and the tree signalled
-      tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(async () => undefined);
+      tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(async () => ({ outcome: 'exited', survivors: [] }));
       const { shutdownTeamV2 } = await import('../runtime-v2.js');
       await expect(shutdownTeamV2('pane-tree-retry-team', cwd, { timeoutMs: 0, force: true })).resolves.toMatchObject({ outcome: 'preserved' });
       expect(tmuxSessionMocks.terminatePaneProcessTree.mock.calls.map((call) => call[0])).toEqual([FIXTURE_TREE, FIXTURE_TREE, FIXTURE_TREE]);
 
       tmuxSessionMocks.terminatePaneProcessTree.mockClear();
       tmuxSessionMocks.capturePaneProcessTree.mockClear();
-      tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(async () => { paneState.killed = true; });
+      tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(async () => {
+        paneState.killed = true;
+        return { outcome: 'exited', survivors: [] };
+      });
       await shutdownTeamV2('pane-tree-retry-team', cwd, { timeoutMs: 0, force: true });
 
       // the provider is gone: the reads of the retry find no tree below the pane's root; the one persisted by the first run is signalled
@@ -440,13 +473,16 @@ describe.skipIf(currentStrictProcessStartIdentity(process.pid) === null)('shutdo
       let reads = 0;
       let retry = false;
       tmuxSessionMocks.capturePaneProcessTree.mockImplementation(async () => (retry || ++reads > 2 ? null : FIXTURE_TREE)); // the two reads before the fence see it; the fence does not
-      tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(async () => undefined);
+      tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(async () => ({ outcome: 'exited', survivors: [] }));
       const { shutdownTeamV2 } = await import('../runtime-v2.js');
       await expect(shutdownTeamV2('pane-tree-early-retry-team', cwd, { timeoutMs: 0, force: true })).resolves.toMatchObject({ outcome: 'preserved' });
 
       retry = true;
       tmuxSessionMocks.terminatePaneProcessTree.mockClear();
-      tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(async () => { paneState.killed = true; });
+      tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(async () => {
+        paneState.killed = true;
+        return { outcome: 'exited', survivors: [] };
+      });
       await shutdownTeamV2('pane-tree-early-retry-team', cwd, { timeoutMs: 0, force: true });
 
       expect(tmuxSessionMocks.terminatePaneProcessTree.mock.calls.map((call) => call[0])).toContainEqual(FIXTURE_TREE);

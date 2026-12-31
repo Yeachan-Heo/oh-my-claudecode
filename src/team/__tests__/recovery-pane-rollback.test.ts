@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { getProcessStartIdentity, isProcessAlive } from '../../platform/process-utils.js';
 import { hostBootNow } from '../host-boot.js';
 import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+import type { PaneTreeTermination } from '../tmux-session.js';
 import { removeWithPushGuards } from './push-guard-cleanup.js';
 
 const paneMocks = vi.hoisted(() => {
@@ -36,14 +37,14 @@ const paneMocks = vi.hoisted(() => {
     state.serverIdentity = identity;
   },
   capturePaneProcessTree: vi.fn(async (_identity: unknown, _paneId: string): Promise<unknown> => null),
-  terminatePaneProcessTree: vi.fn(async (_tree: unknown): Promise<void> => undefined),
+  terminatePaneProcessTree: vi.fn(async (_tree: unknown): Promise<PaneTreeTermination> => ({ outcome: 'exited', survivors: [] })),
   splitTeamWorkerPaneWithEvidence: vi.fn(async () => ({ commandSucceeded: true, provider: 'tmux' as const,
     splitTarget: '%0', direction: 'right' as const, rawOutput: '%2\n', stderr: '', paneId: '%2' as string | null,
     ...(state.serverIdentity ? { tmuxServerIdentity: state.serverIdentity } : {}) })),
   spawnWorkerInPane: vi.fn(async (_sessionName: string, _paneId: string, _config: unknown) => { throw new Error('spawn failed --api-key SUPERSECRET after pane creation'); }),
   spawnOwnedWorkerInPane: vi.fn(),
   killTeamPane: vi.fn(async (_paneId: string) => { throw new Error('pane still alive'); }),
-  killOwnedWorkerPane: vi.fn(),
+  killOwnedWorkerPane: vi.fn(async (_ownership: { paneId: string }): Promise<PaneTreeTermination | null> => null),
   applyMainVerticalLayout: vi.fn(async () => undefined),
   workerPaneBelongsToProviderTarget: vi.fn(async () => true),
   adoptWorkerPaneOwnership: vi.fn(async (input: { provider: 'tmux' | 'cmux'; providerTarget: string; paneId: string }) => ({
@@ -93,6 +94,7 @@ paneMocks.spawnOwnedWorkerInPane.mockImplementation(async (sessionName: string, 
 });
 paneMocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
   await paneMocks.killTeamPane(ownership.paneId);
+  return null;
 });
 
 import { canonicalRecoveryPayloadHash, readRecoveryOutcome, reserveRecoveryRequest as persistRecoveryRequest } from '../recovery-request-store.js';
@@ -544,10 +546,12 @@ describe('recovery pane rollback evidence', () => {
     paneMocks.terminatePaneProcessTree.mockImplementation(async (captured: unknown) => {
       events.push(`terminate:${providerState()}${captured === detached ? '' : ':other'}`);
       if (paneDiesWithProvider) paneMocks.setPaneLiveness('%2', 'dead');
+      return { outcome: 'exited', survivors: [] };
     });
     paneMocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
       events.push('kill-pane');
       paneMocks.setPaneLiveness(ownership.paneId, 'dead');
+      return null;
     });
     try {
       await expect(executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID }))
@@ -732,6 +736,7 @@ describe('recovery pane rollback evidence', () => {
         paneMocks.setPaneLiveness('%1', 'dead');
       }
       // Successful owned kill of the legacy pane — do not throw
+      return null;
     });
 
     await expect(executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID }))
@@ -848,7 +853,7 @@ describe('recovery pane rollback evidence', () => {
     reserveRecoveryRequest(cwd, requestId, { operation: 'recover-worker',
       workspaceHash: createHash('sha256').update(cwd).digest('hex'), teamName, workerName: 'worker-1', instanceId: TEAM_INSTANCE_ID }, recoveryId);
     paneMocks.setPaneLiveness('%1', 'alive');
-    paneMocks.killOwnedWorkerPane.mockResolvedValue(undefined);
+    paneMocks.killOwnedWorkerPane.mockResolvedValue(null);
 
     await expect(executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID }))
       .resolves.toMatchObject({ outcome: 'failed', error: 'worker_cleanup_incomplete', recoveryId });
@@ -1298,9 +1303,11 @@ describe('recovery pane rollback evidence', () => {
   function killPanesCleanly(): () => void {
     paneMocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
       paneMocks.setPaneLiveness(ownership.paneId, 'dead');
+      return null;
     });
     return () => paneMocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
       await paneMocks.killTeamPane(ownership.paneId);
+      return null;
     });
   }
 

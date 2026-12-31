@@ -10,7 +10,6 @@
  * Recording is on only with OMC_PROCESS_REGISTRY=1; records written earlier are listed either way.
  */
 
-import { readFileSync } from 'node:fs';
 import {
   groupAlive,
   listOwned,
@@ -20,7 +19,7 @@ import {
 import {
   captureOwnedProcessGroup,
   getProcessStartIdentity,
-  isProcessAlive,
+  hasProcessEnded,
   terminateOwnedProcessGroup,
   terminateOwnedProcessTree,
 } from '../../platform/process-utils.js';
@@ -50,30 +49,10 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/**
- * True when the pid no longer runs: gone, or on Linux a dead (X) process or a zombie (Z) with no other thread left.
- * A zombie whose leader thread ended while another thread still runs (num_threads above 1) is still running.
- */
-function hasEnded(pid: number): boolean {
-  if (!isProcessAlive(pid)) return true;
-  if (process.platform !== 'linux') return false;
-  try {
-    // The command name may contain ') '; the fields follow the closing ')' at the last such delimiter.
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    const close = stat.lastIndexOf(')');
-    const fields = close === -1 ? [] : stat.slice(close + 1).trimStart().split(' ');
-    // num_threads is stat field 20: index 17 here, since the state is index 0.
-    if (fields[0] === 'X') return true;
-    return fields[0] === 'Z' && !(Number(fields[17]) > 1);
-  } catch {
-    return true;
-  }
-}
-
 /** Waits until the leader has ended and, for a group record, no member of its group is left, or the deadline passes. */
 async function waitForEnd(pid: number, group: boolean): Promise<void> {
   const until = Date.now() + STOP_DEADLINE_MS;
-  while (!hasEnded(pid) || (group && groupAlive(pid))) {
+  while (!hasProcessEnded(pid) || (group && groupAlive(pid))) {
     if (Date.now() >= until) return;
     await sleep(ENDED_POLL_MS);
   }
@@ -105,7 +84,7 @@ async function stopRecord(text: string): Promise<StopResult> {
     return refusal(text, `the record is ${record.state}; only an orphan record is stopped`);
   }
   // A leader that has ended with no thread left (a zombie) is not signalled again: the record is dropped instead.
-  if (hasEnded(pid)) {
+  if (hasProcessEnded(pid)) {
     if (record.group && groupAlive(pid)) return refusal(text, GROUP_MEMBERS_KEPT);
     unregisterOwned({ id: record.id, pid, group: record.group });
     return { pid: text, outcome: 'already-ended', reason: 'the process had already ended' };
@@ -117,7 +96,7 @@ async function stopRecord(text: string): Promise<StopResult> {
     const captured = captureOwnedProcessGroup(pid);
     if (!captured) {
       // The leader has ended and its group still has members: they are not stopped, and the refusal says so.
-      if (hasEnded(pid) && groupAlive(pid)) {
+      if (hasProcessEnded(pid) && groupAlive(pid)) {
         return refusal(text, GROUP_MEMBERS_KEPT);
       }
       return refusal(text, 'the start identity or process group cannot be read now');
@@ -146,9 +125,9 @@ async function stopRecord(text: string): Promise<StopResult> {
 
   await waitForEnd(pid, record.group);
   // unregisterOwned keeps a group record while the group has members, so the record outlives a leader that ended first.
-  if (hasEnded(pid)) unregisterOwned({ id: record.id, pid, group: record.group });
+  if (hasProcessEnded(pid)) unregisterOwned({ id: record.id, pid, group: record.group });
   let reason = 'SIGTERM sent; the process has not ended yet';
-  if (hasEnded(pid)) {
+  if (hasProcessEnded(pid)) {
     reason = record.group && groupAlive(pid)
       ? 'SIGTERM sent; the process has ended, but other members of its process group are still running'
       : 'SIGTERM sent; the process has ended';
