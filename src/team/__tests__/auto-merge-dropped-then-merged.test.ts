@@ -198,6 +198,43 @@ describe('dropped leader commits that a worker still has', () => {
   });
 
   it.each([
+    ['keeps the removal', 'ours', undefined, false, false],
+    ['keeps the removal, after a restart', 'ours', undefined, true, false],
+    ['keeps the removal and edits the line next to it', 'edit', undefined, false, false],
+    ['keeps the removal but takes out another dropped commit', 'ours', 'extra', false, false],
+    ['takes the line back', 'take', undefined, false, true],
+    ['takes the line back and takes out another dropped commit', 'take', 'extra', false, true],
+  ])('when the leader drops its removal of a line together with the commit that restored it, handles a worker that %s', async (_name, resolve, extra, restart, expected) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const lines = Array.from({ length: 12 }, (_, i) => `const line${i} = ${i};`);
+    const body = (...without: number[]): string => `${lines.filter((_, i) => !without.includes(i)).join('\n')}\n`;
+    commit(config.repoRoot, 'x.ts', body());
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    let handle = await start(base);
+    commit(config.repoRoot, 'x.ts', body(5));
+    mergeLeader(cwd);
+    commit(cwd, 'newer.txt', 'newer work\n');
+    commit(config.repoRoot, 'x.ts', body());
+    const other = extra ? commit(config.repoRoot, 'extra.txt', 'another dropped commit\n') : undefined;
+    git(cwd, 'merge', '--no-edit', '--no-commit', config.leaderBranch);
+    if (resolve !== 'take') writeFileSync(join(cwd, 'x.ts'), resolve === 'edit' ? body(5).replace('line6 = 6', 'line6 = 66') : body(5));
+    git(cwd, 'commit', '--no-edit', '-a');
+    if (other) git(cwd, 'revert', '--no-edit', other);
+    git(config.repoRoot, 'reset', '--hard', base);
+    if (restart) {
+      await handle.drainAndStop();
+      handle = await start(base);
+    }
+    await poll(handle);
+
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe(body().trim());
+    expect(leaderFiles().includes('newer.txt')).toBe(expected);
+    expect(leaderFiles()).not.toContain('extra.txt');
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+  });
+
+  it.each([
     ['reverted the dropped work', false, true, false, false, undefined, true],
     ['reverted the dropped work, after a restart', false, true, false, true, undefined, true],
     ['did not revert the dropped work', false, false, false, false, undefined, false],

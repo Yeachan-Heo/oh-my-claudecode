@@ -166,9 +166,10 @@ export function remerge(repoRoot: string, base: string, commit: string, ontoSha:
 
 /**
  * The lines a diff adds, without surrounding space, as a list of files with their hunks. Binary files are read as text,
- * and a renamed file adds all its lines. Hunks with at most `gap` unchanged lines between them count as one.
+ * and a renamed file adds all its lines. Hunks with at most `gap` unchanged lines between them count as one. With
+ * `pure`, hunks that also remove lines are left out.
  */
-function addedLines(repoRoot: string, from: string, to: string, gap = 0): string[][][] {
+function addedLines(repoRoot: string, from: string, to: string, gap = 0, pure = false): string[][][] {
   const files: string[][][] = [];
   let inHunk = false;
   for (const line of git(
@@ -176,7 +177,7 @@ function addedLines(repoRoot: string, from: string, to: string, gap = 0): string
     '--no-color', '--ignore-submodules=none', from, to,
   ).toString('utf-8').split('\n')) {
     if (line.startsWith('@@')) {
-      inHunk = true;
+      inHunk = !pure || /^@@ -\d+,0 /.test(line);
       files.at(-1)!.push([]);
     } else if (line.startsWith('diff ')) {
       inHunk = false;
@@ -223,6 +224,19 @@ function hasLine(repoRoot: string, commit: string, line: string): boolean {
     if ((err as { status?: number }).status === 1) return false;
     throw err;
   }
+}
+
+/**
+ * Whether merging `tip` into the leader would remove a line that this commit removed without a replacement. Lines that
+ * `tip` still has in any file do not count, because it can have moved them.
+ */
+export function dropsLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
+  const removed = addedLines(repoRoot, commit, `${commit}^`, 0, true).flat(2);
+  if (removed.length === 0) return false;
+  const inLeader = new Set(addedLines(repoRoot, tip, leaderSha).flat(2));
+  const inBase = new Set(addedLines(repoRoot, tip, base).flat(2));
+  return (removed.some(isTelling) ? removed.filter(isTelling) : removed)
+    .some((line) => inLeader.has(line) && inBase.has(line) && !hasLine(repoRoot, tip, line));
 }
 
 /**
