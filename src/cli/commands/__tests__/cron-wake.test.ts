@@ -446,7 +446,10 @@ describe('cron wake: run', () => {
   });
 
   it('an expired job runs nothing, not even its script', async () => {
-    addWakeJob('expired', 'echo ran > ran.txt\nprintf "x\\n"\n', { until: '2000-01-01T00:00:00Z' });
+    addWakeJob('expired', 'echo ran > ran.txt\nprintf "x\\n"\n');
+    editJob('expired', (job) => {
+      job.wake!.until = '2000-01-01T00:00:00Z';
+    });
 
     const code = await runCli(['run', 'expired', '--cwd', cwd]);
 

@@ -27,16 +27,14 @@
  */
 
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { basename, dirname, join, sep } from 'node:path';
-import { costOf, loadPricing, millisOf, readUsageRows, scanTranscript, sessionKey, sumRows, sumSince, usageDir } from './usage-ledger.mjs';
+import { join, sep } from 'node:path';
+import { costOf, loadPricing, millisOf, readUsageRows, scanTranscript, sessionKey, SUBAGENT_FOLDER, subagentFolderOf, sumRows, sumSince, usageDir, walkSubagents } from './usage-ledger.mjs';
 
 const HOUR_MS = 60 * 60 * 1000;
 const WINDOW_MS = { '24h': 24 * HOUR_MS, '7d': 7 * 24 * HOUR_MS };
 const DEFAULT_MARGIN_TOKENS = 32000;
 const REASON_LIMIT_BYTES = 300;
 const SAFE_AGENT_ID = /^[A-Za-z0-9_-]{1,128}$/;
-const SUBAGENT_TRANSCRIPT = /^agent-[A-Za-z0-9_-]{1,128}\.jsonl$/;
-const SUBAGENT_FOLDER = 'subagents';
 const CURSOR_SUFFIX = '.cursor.json';
 
 const MESSAGES = {
@@ -157,28 +155,6 @@ export function admit({ ceiling, unit, mode, observed, reservations = [], bound 
   return verdict('allow', null, { spent, ceiling, reserve });
 }
 
-/** Folder of the subagent transcripts of a session: `<session>/subagents/`, next to `<session>.jsonl`. */
-function subagentFolder(transcriptPath) {
-  return join(dirname(transcriptPath), basename(transcriptPath, '.jsonl'), SUBAGENT_FOLDER);
-}
-
-/**
- * The subagent transcripts under a folder, at any depth, as {agent, path}. `agent` is the file name without `.jsonl`
- * (`agent-<id>`): the key the usage ledger stores the subagent under (scanSessionUsage in usage-ledger.mjs). A name that
- * looks like an agent transcript is taken as one even when it is a directory: reading it then fails, and the caller refuses.
- * Throws when a folder cannot be read.
- */
-function walkSubagents(folder) {
-  if (!existsSync(folder)) return [];
-  const found = [];
-  for (const entry of readdirSync(folder, { withFileTypes: true })) {
-    const path = join(folder, entry.name);
-    if (SUBAGENT_TRANSCRIPT.test(entry.name)) found.push({ agent: basename(entry.name, '.jsonl'), path });
-    else if (entry.isDirectory()) found.push(...walkSubagents(path));
-  }
-  return found;
-}
-
 /** The main transcript a recorded transcript belongs to: a subagent transcript maps to its session transcript. */
 function mainTranscriptOf(path) {
   if (typeof path !== 'string' || !path) return null;
@@ -247,8 +223,8 @@ function scanLedger({ stateRoot, sessionId, transcriptPath }) {
   }
   for (const { key, path, required } of entries) {
     if (required || existsSync(path)) scanOrUnreadable({ stateRoot, key, transcriptPath: path });
-    for (const { agent, path: file } of walkSubagents(subagentFolder(path))) {
-      scanOrUnreadable({ stateRoot, key, transcriptPath: file, agent });
+    for (const { agent, path: file, cursor } of walkSubagents(subagentFolderOf(path))) {
+      scanOrUnreadable({ stateRoot, key, transcriptPath: file, agent, cursorKey: cursor });
     }
   }
 }
@@ -257,10 +233,10 @@ function scanLedger({ stateRoot, sessionId, transcriptPath }) {
  * Scans one transcript into the ledger. It is unreadable at its own path when scanTranscript returns null or throws
  * (a ledger file it cannot write throws), so the refusal names the transcript that was not measured, not the ledger.
  */
-function scanOrUnreadable({ stateRoot, key, transcriptPath, agent }) {
+function scanOrUnreadable({ stateRoot, key, transcriptPath, agent, cursorKey }) {
   let scanned = null;
   try {
-    scanned = scanTranscript({ stateRoot, key, transcriptPath, agent });
+    scanned = scanTranscript({ stateRoot, key, transcriptPath, agent, cursorKey });
   } catch {
     scanned = null;
   }
@@ -307,7 +283,7 @@ export function measureSpend({ stateRoot, policy, sessionId = null, transcriptPa
 
 /** Transcript of one subagent: `<session>/subagents/agent-<id>.jsonl` next to `<session>.jsonl`. */
 export function subagentTranscriptPath(transcriptPath, agentId) {
-  return join(subagentFolder(transcriptPath), `agent-${agentId}.jsonl`);
+  return join(subagentFolderOf(transcriptPath), `agent-${agentId}.jsonl`);
 }
 
 /**
@@ -325,8 +301,9 @@ export function subagentLaunchStop({ stateRoot, sessionId = null, transcriptPath
   let rows;
   try {
     const key = keyOfTranscript(stateRoot, sessionId, transcriptPath);
-    const file = walkSubagents(subagentFolder(transcriptPath)).find((entry) => entry.agent === agent);
-    if (file && scanTranscript({ stateRoot, key, transcriptPath: file.path, agent }) === null) return unavailable;
+    for (const file of walkSubagents(subagentFolderOf(transcriptPath))) {
+      if (file.agent === agent && scanTranscript({ stateRoot, key, transcriptPath: file.path, agent, cursorKey: file.cursor }) === null) return unavailable;
+    }
     rows = readUsageRows(stateRoot, { key }).filter((row) => row.agent === agent);
   } catch {
     return unavailable;

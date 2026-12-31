@@ -228,7 +228,12 @@ export function processStartToken(pid: number): string | undefined {
     }
     const output = process.platform === 'win32'
       ? execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid}).StartTime.ToUniversalTime().ToString('o')`], { encoding: 'utf8', windowsHide: true, timeout: 15_000 })
-      : execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 15_000 });
+      : execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+        encoding: 'utf8',
+        timeout: 15_000,
+        // lstart is printed in the caller's zone and language; a fixed one keeps the token equal between start and check.
+        env: { ...process.env, TZ: 'UTC', LC_ALL: 'C', LANG: 'C' },
+      });
     return output.trim() || undefined;
   } catch {
     return undefined;

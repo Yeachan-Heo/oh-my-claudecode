@@ -11,7 +11,8 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { createInterface } from 'readline';
 import { untrustedEnvelopeAround } from '../../../scripts/lib/context-text-sanitize.mjs';
-import { isolatedClaudeArgs } from '../../lib/isolated-claude.js';
+import { type SystemPrompt, isolatedClaudeArgs, systemPromptArg } from '../../lib/isolated-claude.js';
+import { buildClaudeSpawn } from '../speech-text.js';
 import type { CallPolicy } from './config.js';
 import { MAX_SPOKEN_CHARS, POLICY_LINES } from './turn.js';
 
@@ -688,7 +689,7 @@ function turnText(input: FastTurnInput, task: string | undefined, instructions: 
   return lines.join('\n');
 }
 
-/** The rules stay in the system prompt, which is in argv. The task, the owner's instructions and the callee's words never go there. */
+/** The rules stay in the system prompt, which is in argv, or in a file on Windows (see systemPromptArg). The task, the owner's instructions and the callee's words never go there. */
 function systemPrompt(policy: FastAgentOptions['policy']): string {
   return [
     'You speak for the owner on a phone call. Each message you get is the next turn of that call.',
@@ -699,10 +700,10 @@ function systemPrompt(policy: FastAgentOptions['policy']): string {
   ].join('\n');
 }
 
-function claudeArgs(options: FastAgentOptions): string[] {
+function claudeArgs(options: FastAgentOptions, prompt: SystemPrompt): string[] {
   return [
     // No --max-turns: the limit would count every turn of the call, and this agent has no tools to limit.
-    ...isolatedClaudeArgs(systemPrompt(options.policy), options.model, null),
+    ...isolatedClaudeArgs(prompt, options.model, null),
     '--input-format',
     'stream-json',
     '--output-format',
@@ -723,11 +724,14 @@ export const startFastAgent: StartFastAgent = (options) => {
   const removeDir = (): void => rmSync(dir, { recursive: true, force: true });
   let spawned: ChildProcessWithoutNullStreams;
   try {
+    // On Windows claude is an npm .cmd shim: buildClaudeSpawn starts it through cmd.exe.
+    const launch = buildClaudeSpawn(claudeArgs(options, systemPromptArg(dir, systemPrompt(options.policy))));
     // The callee is a stranger: the owner's CLAUDE.md files must not reach this session, or it could repeat them.
-    spawned = spawn('claude', claudeArgs(options), {
+    spawned = spawn(launch.command, launch.args, {
       cwd: dir,
       env: { ...process.env, DISABLE_OMC: '1', CLAUDE_CODE_EFFORT_LEVEL: 'low', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1' },
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsVerbatimArguments: launch.windowsVerbatimArguments === true,
     });
   } catch (error) {
     removeDir();

@@ -9,6 +9,7 @@ import { createInterface } from 'node:readline/promises';
 import { Command } from 'commander';
 import { listBoardTaskIds, parseMaxUsd, runBoardDispatcher, terminalText } from '../../features/board/dispatcher.js';
 import { openBoard, type AddTaskInput, type Board, type BoardLease } from '../../features/board/store.js';
+import { getWorktreeRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import type { TeamTaskV2 } from '../../team/types.js';
 import { afkFeedbackCommands } from './ralph.js';
 
@@ -46,6 +47,15 @@ async function run(json: boolean | undefined, action: () => Promise<void>): Prom
   } catch (error) {
     refuse(json, error instanceof Error ? error.message : String(error));
   }
+}
+
+/**
+ * The board is shared by the whole working tree: a command run from a subdirectory uses the root's board.
+ * Outside git there is no root to climb to, so the directory itself is used (no worktree warning).
+ */
+function boardCwd(): string {
+  const cwd = process.cwd();
+  return getWorktreeRoot(cwd) === null ? cwd : resolveToWorktreeRoot(cwd);
 }
 
 /** Asks on the terminal. Only y or yes answers yes. */
@@ -87,7 +97,7 @@ export function boardCommand(): Command {
         depends_on: options.after === undefined ? undefined : [options.after],
         verify: options.verify,
       };
-      const task = await openBoard(process.cwd()).addTask(input);
+      const task = await openBoard(boardCwd()).addTask(input);
       emit(options.json, printedTask(task), `added task ${task.id}`);
     }));
 
@@ -96,7 +106,7 @@ export function boardCommand(): Command {
     .description('List the tasks. Tokens are never printed')
     .option('--json', 'Print the tasks as JSON')
     .action((options: JsonOption) => run(options.json, async () => {
-      const cwd = process.cwd();
+      const cwd = boardCwd();
       const board = openBoard(cwd);
       const tasks: PrintedTask[] = [];
       for (const id of await listBoardTaskIds(cwd)) {
@@ -122,7 +132,7 @@ Notes:
         return;
       }
       process.exitCode = await runBoardDispatcher({
-        cwd: process.cwd(),
+        cwd: boardCwd(),
         maxUsd,
         yes: options.yes === true,
         interactive: process.stdin.isTTY === true && process.stdout.isTTY === true,
@@ -135,7 +145,7 @@ Notes:
     .description('Put a blocked task back to pending: its failed attempts and error are cleared. Other statuses are refused')
     .option('--json', 'Print the task as JSON')
     .action((id: string, options: JsonOption) => run(options.json, async () => {
-      const result = await openBoard(process.cwd()).retry(id);
+      const result = await openBoard(boardCwd()).retry(id);
       if (!result.ok) {
         if (result.error === 'not_blocked') {
           refuse(
@@ -158,7 +168,7 @@ Notes:
     .requiredOption('--as <name>', 'the worker that takes the task')
     .option('--json', 'Print the task and the token as JSON')
     .action((id: string, options: JsonOption & { as: string }) => run(options.json, async () => {
-      const result = await openBoard(process.cwd()).claim(id, options.as);
+      const result = await openBoard(boardCwd()).claim(id, options.as);
       if (!result.ok) {
         refuse(options.json, result.error, { status: result.status, dependencies: result.dependencies });
         return;
@@ -176,7 +186,7 @@ Notes:
     .requiredOption('--token <token>', 'the token claim printed')
     .option('--json', 'Print the task as JSON')
     .action((id: string, options: JsonOption & { token: string }) => run(options.json, async () => {
-      const board = openBoard(process.cwd());
+      const board = openBoard(boardCwd());
       const lease = await leaseFor(board, id, options.token);
       if (typeof lease === 'string') {
         refuse(options.json, lease);
@@ -196,7 +206,7 @@ Notes:
     .requiredOption('--token <token>', 'the token claim printed')
     .option('--json', 'Print the task as JSON')
     .action((id: string, options: JsonOption & { token: string }) => run(options.json, async () => {
-      const board = openBoard(process.cwd());
+      const board = openBoard(boardCwd());
       const lease = await leaseFor(board, id, options.token);
       if (typeof lease === 'string') {
         refuse(options.json, lease);
@@ -219,7 +229,7 @@ Notes:
     .option('--reason <text>', 'why the attempt failed', 'failed')
     .option('--json', 'Print the task as JSON')
     .action((id: string, options: JsonOption & { token: string; reason: string }) => run(options.json, async () => {
-      const board = openBoard(process.cwd());
+      const board = openBoard(boardCwd());
       const lease = await leaseFor(board, id, options.token);
       if (typeof lease === 'string') {
         refuse(options.json, lease);
@@ -239,7 +249,7 @@ Notes:
     .requiredOption('--token <token>', 'the token claim printed')
     .option('--json', 'Print the task as JSON')
     .action((id: string, options: JsonOption & { token: string }) => run(options.json, async () => {
-      const board = openBoard(process.cwd());
+      const board = openBoard(boardCwd());
       const lease = await leaseFor(board, id, options.token);
       if (typeof lease === 'string') {
         refuse(options.json, lease);

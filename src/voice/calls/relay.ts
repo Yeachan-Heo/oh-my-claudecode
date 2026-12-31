@@ -149,6 +149,8 @@ class FastSession implements LiveCall {
   private unrecorded: Reply | undefined = undefined;
   /** Callee words that have no reply yet. */
   private owed: string | null = null;
+  /** Set by an owner line. When that line's speech ends, the owed words are answered. Cleared by a new turn and by an interrupt. */
+  private ownerLinePending = false;
   /** True while the greeting is still open: not spoken, and no later turn has started. */
   private greetingOpen = false;
   /** Owner lines said since the last agent turn started. */
@@ -228,6 +230,7 @@ class FastSession implements LiveCall {
     this.openingOwed = false;
     this.silentPeriods = 0;
     this.ownerLines.push(text);
+    this.ownerLinePending = true;
     this.offAfterText = false;
     this.speechSeenAfterText = false;
     this.send({ type: 'text', token: text, last: true, interruptible: false });
@@ -338,6 +341,7 @@ class FastSession implements LiveCall {
     if (current !== undefined) this.stop(current, false);
     this.stopSpeech();
     this.speaking = false;
+    this.ownerLinePending = false;
     const cut = this.unrecorded;
     if (cut !== undefined) {
       this.unrecorded = undefined;
@@ -372,9 +376,25 @@ class FastSession implements LiveCall {
       this.stopSpeech();
       // A farewell keeps its lines unrecorded through the grace time, so an interrupt that follows can cut them.
       if (this.turn === undefined && !this.hangupPending) this.flushUnrecorded();
+      this.answerOwedAfterLine();
       this.endAfterFarewell();
     }
     this.refresh();
+  }
+
+  /**
+   * Answers the callee words that a reply gave back when an owner line cut it. Once that line has finished nothing else starts
+   * their turn, so the end of the line does. The owed words are taken here, so a second end of speech answers nothing.
+   */
+  private answerOwedAfterLine(): void {
+    if (!this.ownerLinePending) return;
+    this.ownerLinePending = false;
+    const agent = this.agent;
+    if (agent === undefined || this.owed === null || this.turn !== undefined) return;
+    if (this.closed || this.ending || this.failure !== undefined) return;
+    const heard = this.owed;
+    this.owed = null;
+    this.startTurn(agent, heard, false);
   }
 
   private onConnectionClosed(): void {
@@ -386,6 +406,7 @@ class FastSession implements LiveCall {
   }
 
   private startTurn(agent: FastAgent, heard: string | null, first: boolean): void {
+    this.ownerLinePending = false;
     this.flushUnrecorded();
     const record = this.manager.get(this.callId);
     const opening = first || this.openingOwed;
@@ -644,6 +665,7 @@ class FastSession implements LiveCall {
       // the close, because the callee may still cut in until then.
       this.speaking = false;
       if (this.hangupPending) this.scheduleHangup(this.limits.hangupMarginMs);
+      this.answerOwedAfterLine();
       this.refresh();
     }, this.speechDeadline - now);
   }

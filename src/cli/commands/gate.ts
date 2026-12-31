@@ -30,6 +30,12 @@ export interface GateRef {
   readonly activation_id: string;
 }
 
+/** A gated task whose gh check was inconclusive: the task text and the reason. The list keeps the state it had. */
+export interface TaskDiagnosis {
+  readonly task: string;
+  readonly diagnosis: string;
+}
+
 export interface GateCheckResult {
   readonly satisfied: GateRef[];
   /** Graph gates whose event ended without it (a run concluded otherwise, a pull request closed unmerged). */
@@ -40,7 +46,7 @@ export interface GateCheckResult {
   readonly still_open: number;
   /** Open graph gates whose check was inconclusive, with the reason (gh unavailable, gh call failed, unreadable output). */
   readonly diagnoses: (GateRef & { readonly diagnosis: string })[];
-  readonly tasks?: { file: string; satisfied: number; open: number };
+  readonly tasks?: { file: string; satisfied: number; open: number; diagnoses?: TaskDiagnosis[] };
 }
 
 /** The gate of a task list item: the `gate` field of `task_list` (`timer` with `until`, `gh_run` with `id`, `gh_pr` with `number`). */
@@ -52,14 +58,19 @@ type TaskGate =
 /** Satisfied when the event happened, failed when a run or a pull request ended without it, open otherwise. */
 type TaskGateState = "satisfied" | "failed" | "open";
 
-/** The state of a gate now, or null when the check was inconclusive (gh gave a diagnosis): the state the list holds then stays. */
-function taskGateState(gate: TaskGate, now: number, ghRunner: GhRunner): TaskGateState | null {
-  if (gate.type === "timer") return Date.parse(gate.until) <= now ? "satisfied" : "open";
+/** The check of a gate now. A null state means the check was inconclusive (gh gave a diagnosis): the state the list holds then stays. */
+interface TaskGateCheck {
+  readonly state: TaskGateState | null;
+  readonly diagnosis?: string;
+}
+
+function taskGateState(gate: TaskGate, now: number, ghRunner: GhRunner): TaskGateCheck {
+  if (gate.type === "timer") return { state: Date.parse(gate.until) <= now ? "satisfied" : "open" };
   const spec: GateSpec =
     gate.type === "gh_run" ? { type: "gh_run", run_id: gate.id } : { type: "gh_pr", number: gate.number };
   const evaluation = evaluateGate({ gate: spec, timeout_ms: Number.MAX_SAFE_INTEGER }, now, now, ghRunner);
-  if (evaluation.diagnosis !== undefined) return null;
-  return evaluation.status === "satisfied" || evaluation.status === "failed" ? evaluation.status : "open";
+  if (evaluation.diagnosis !== undefined) return { state: null, diagnosis: evaluation.diagnosis };
+  return { state: evaluation.status === "satisfied" || evaluation.status === "failed" ? evaluation.status : "open" };
 }
 
 // The state a gate has in the list, when an earlier check wrote one.
@@ -74,24 +85,31 @@ const gateKey = (gate: object): string => JSON.stringify({ ...gate, state: undef
 const gateOfItem = (item: { gate?: unknown }): object | null =>
   typeof item.gate === "object" && item.gate !== null ? item.gate : null;
 
-function checkTasks(file: string, now: number, ghRunner: GhRunner): { file: string; satisfied: number; open: number } {
+function checkTasks(
+  file: string,
+  now: number,
+  ghRunner: GhRunner,
+): { file: string; satisfied: number; open: number; diagnoses?: TaskDiagnosis[] } {
   const record = readListFile(file);
   if (record === null || !Array.isArray(record.items)) throw new Error(`task list ${file} has no items array`);
-  const items = record.items as { gate?: unknown }[];
-  const checked = new Map<string, TaskGateState | null>();
+  const items = record.items as { content?: unknown; gate?: unknown }[];
+  const checked = new Map<string, TaskGateCheck>();
   for (const item of items) {
     const gate = gateOfItem(item);
     if (gate !== null && !checked.has(gateKey(gate))) checked.set(gateKey(gate), taskGateState(gate as TaskGate, now, ghRunner));
   }
   // An inconclusive check (null) writes nothing: a broken gh call does not reopen a gate that was satisfied or failed.
-  const stateOf = (gate: object): TaskGateState | undefined => checked.get(gateKey(gate)) ?? undefined;
+  const stateOf = (gate: object): TaskGateState | undefined => checked.get(gateKey(gate))?.state ?? undefined;
   let satisfied = 0;
   let open = 0;
+  const diagnoses: TaskDiagnosis[] = [];
   for (const item of items) {
     const gate = gateOfItem(item);
     if (gate === null) continue;
     if ((stateOf(gate) ?? storedState(gate) ?? "open") === "satisfied") satisfied += 1;
     else open += 1;
+    const diagnosis = checked.get(gateKey(gate))?.diagnosis;
+    if (diagnosis !== undefined) diagnoses.push({ task: String(item.content ?? ""), diagnosis });
   }
   const missing = items.some((item) => {
     const gate = gateOfItem(item);
@@ -102,7 +120,7 @@ function checkTasks(file: string, now: number, ghRunner: GhRunner): { file: stri
   if (missing && !written) {
     throw new Error(`the gate states of ${file} were not written: the list is locked or changed, run the check again`);
   }
-  return { file, satisfied, open };
+  return { file, satisfied, open, ...(diagnoses.length > 0 && { diagnoses }) };
 }
 
 /** Checks every open graph gate once and writes a decision for each satisfied one. */
@@ -152,6 +170,9 @@ export function renderGateCheck(result: GateCheckResult): string {
   }
   for (const gate of result.diagnoses) {
     lines.push(`open, check failed: run ${gate.run_id}, activation ${gate.activation_id}: ${gate.diagnosis}`);
+  }
+  for (const task of result.tasks?.diagnoses ?? []) {
+    lines.push(`open, check failed: task ${task.task}: ${task.diagnosis}`);
   }
   if (result.tasks !== undefined) {
     lines.push(`tasks ${result.tasks.file}: satisfied ${result.tasks.satisfied}, open ${result.tasks.open}`);

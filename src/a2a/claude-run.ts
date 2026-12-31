@@ -9,12 +9,31 @@
 import { spawn } from 'node:child_process';
 import { providerLib } from '../../scripts/lib/provider-lib.mjs';
 
-let claudeChild: { childEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv } | null = null;
+interface ClaudeChild {
+  childEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
+  childBinary(env: NodeJS.ProcessEnv): string;
+}
+
+interface Settings {
+  starterCommand(program: string, args: string[], options: { env: NodeJS.ProcessEnv }): { file: string; args: string[] };
+}
+
+let claudeChild: ClaudeChild | null = null;
+let settings: Settings | null = null;
 
 // Loaded on first use: a bundle running alone has no scripts/provider/lib beside it.
+function claudeChildLib(): ClaudeChild {
+  claudeChild ??= providerLib('claude-child.cjs') as ClaudeChild;
+  return claudeChild;
+}
+
 function childEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  claudeChild ??= providerLib('claude-child.cjs') as { childEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv };
-  return claudeChild.childEnv(env);
+  return claudeChildLib().childEnv(env);
+}
+
+function starterCommand(program: string, args: string[], env: NodeJS.ProcessEnv): { file: string; args: string[] } {
+  settings ??= providerLib('settings.cjs') as Settings;
+  return settings.starterCommand(program, args, { env });
 }
 
 /** Arguments every A2A run shares; the caller adds its tools, permission mode and session flags. */
@@ -55,7 +74,10 @@ export function runClaude(run: ClaudeRun): Promise<{ code: number | null; stdout
       if (timer) clearTimeout(timer);
       action();
     };
-    const child = spawn('claude', run.args, { env: runEnv(run.env), cwd: run.cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+    const env = runEnv(run.env);
+    // Windows: claude installed by npm is only claude.cmd, which spawn cannot start; starterCommand runs its script with node.
+    const invocation = starterCommand(claudeChildLib().childBinary(run.env), run.args, env);
+    const child = spawn(invocation.file, invocation.args, { env, cwd: run.cwd, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     timer = setTimeout(() => {
