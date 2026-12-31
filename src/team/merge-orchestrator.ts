@@ -1920,19 +1920,19 @@ export async function startMergeOrchestrator(
   }
 
   /**
-   * Whether a rebase, merge or reset moved the worker after originalSha was its tip. Git then saves the tip from before in
-   * the worktree's ORIG_HEAD, also without reflogs. Commits alone leave it unchanged. `git stash` and
-   * `git reset --hard HEAD` set it too and look the same as a move, so they also hold the worker until a manual merge.
+   * Whether a rebase, merge or reset may have moved the worker. Git then saves the tip from before in the worktree's
+   * ORIG_HEAD, also without reflogs, and commits alone never create it. Only a missing ORIG_HEAD proves that the worker did
+   * not move: a later reset, also one on another branch, overwrites the entry, so the commit it names proves nothing.
+   * `git stash` and an earlier rebase leave one too, so they also hold the worker until a manual merge.
    */
-  function workerMovedAfter(originalSha: string, worktreePath: string): boolean {
-    let before: string;
+  function workerMayHaveMoved(worktreePath: string): boolean {
     try {
-      before = gitOutput(worktreePath, 'rev-parse', '--verify', '--quiet', 'ORIG_HEAD').trim();
+      gitOutput(worktreePath, 'rev-parse', '--verify', '--quiet', 'ORIG_HEAD');
+      return true;
     } catch (err) {
       if ((err as { status?: number }).status === 1) return false;
       throw err;
     }
-    return isMissingObject(before) || isAncestor(originalSha, before);
   }
 
   /**
@@ -1951,12 +1951,12 @@ export async function startMergeOrchestrator(
     const originalInLeader = isAncestor(originalSha, leaderSha);
     if (isAncestor(leaderTip, workerSha)) {
       // A worker rebased onto leader work that included its saved tip after an unseen publication cycle keeps that
-      // tip in its history while the leader rewound; ORIG_HEAD still names the saved tip it moved away from.
+      // tip in its history while the leader rewound; the rebase left an ORIG_HEAD.
       return (originalInLeader && !truncated) || !isAncestor(leaderTip, originalSha)
-        || (isAncestor(originalSha, workerSha) && workerMovedAfter(originalSha, worktreePath));
+        || (isAncestor(originalSha, workerSha) && workerMayHaveMoved(worktreePath));
     }
     // An amended, replaced or rebased leader commit does not contain leaderTip and looks like the worker's own commit.
-    return originalInLeader && workerMovedAfter(originalSha, worktreePath);
+    return originalInLeader && workerMayHaveMoved(worktreePath);
   }
 
   /**

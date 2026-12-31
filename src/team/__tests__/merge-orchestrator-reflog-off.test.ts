@@ -129,7 +129,10 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     expect(drained.unmerged.map(({ reason }) => reason)).toEqual(rewind ? ['worker-base-unknown'] : []);
   }, 30_000);
 
-  it('holds a saved unmerged worker tip after the leader published and withdrew it between owners', async () => {
+  it.each([
+    ['', false],
+    [', and a reset on another commit overwrote ORIG_HEAD', true],
+  ])('holds a saved unmerged worker tip after the leader published and withdrew it between owners%s', async (_name, overwritten) => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
     vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
@@ -159,6 +162,12 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     const newer = commitWithFile(repoRoot, original, [original], { path: 'leader.txt', content: 'leader\n' }, 'leader after publish');
     git(repoRoot, 'update-ref', leaderRef, newer);
     git(worker.worktreePath, 'rebase', '-q', newer);
+    if (overwritten) {
+      git(worker.worktreePath, 'checkout', '-q', '--detach', base);
+      git(worker.worktreePath, 'reset', '-q', '--hard', 'HEAD');
+      git(worker.worktreePath, 'checkout', '-q', worker.branch);
+      expect(git(worker.worktreePath, 'rev-parse', 'ORIG_HEAD')).toBe(base);
+    }
     git(repoRoot, 'update-ref', leaderRef, base);
 
     const successor = await startMergeOrchestrator(config);
