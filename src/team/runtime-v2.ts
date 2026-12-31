@@ -4185,6 +4185,49 @@ async function refuseRecordedRecoveryPanes(
 }
 
 /**
+ * Stops every split pane an earlier attempt of this recovery left behind, for a refusal that ends the recovery before any
+ * provider starts. Each pane is stopped and its marker cleared only when that is proven. Null when all are stopped;
+ * worker_cleanup_incomplete while a stop or a marker read is not proven, so the refusal stays transient.
+ */
+async function discardRecordedRecoveryPanes(
+  instance: TeamInstanceBinding,
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+  adopt: (paneId: string) => Promise<WorkerPaneOwnership | null>,
+  unadopted: (paneId: string) => WorkerPaneOwnership | null,
+): Promise<RecoverDeadWorkerV2Error | null> {
+  const splits = await readRecoveryPaneSplits(input, recoveryId);
+  if (!splits) return "worker_cleanup_incomplete";
+  for (const split of splits) {
+    const ownership = await adopt(split.paneId);
+    if (!ownership) {
+      if (!(await paneProvenDead(unadopted(split.paneId))))
+        return "worker_cleanup_incomplete";
+      await withTeamInstanceLifecycleLock(
+        instance.cwd,
+        instance.team_name,
+        async () => {
+          await assertTeamInstanceUnderLock(instance);
+          await clearRecoveryPaneSplit(input, recoveryId, split.paneAttemptId);
+        },
+      );
+      continue;
+    }
+    const stopped = await withTeamInstanceLifecycleLock(
+      instance.cwd,
+      instance.team_name,
+      async () => {
+        await assertTeamInstanceUnderLock(instance);
+        return discardRecoveryPane(input, recoveryId, ownership, split.paneAttemptId);
+      },
+    );
+    if (!stopped) return "worker_cleanup_incomplete";
+    pendingRecoveryPanes.delete(recoveryId);
+  }
+  return null;
+}
+
+/**
  * Ends an adopted recovery pane whose binary fails attestation. The provider in it was started by this recovery's
  * current launch, so it is stopped with that launch's fenced cleanup, the same cleanup a prior launch gets. The pane is
  * reported stopped only when that cleanup proves the provider gone; otherwise the marker stays and the retry is transient.
@@ -6998,38 +7041,42 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           .filter((paneId): paneId is string => Boolean(paneId));
         const leaderPaneId = config.leader_pane_id ?? "";
         if (!leaderPaneId) return { ok: false, error: "spawn_failed" };
+        const adoptRecordedPane = async (
+          paneId: string,
+        ): Promise<WorkerPaneOwnership | null> => {
+          const adopted = await adoptWorkerPaneOwnership({
+            provider: providerForTeamTarget(
+              owner.config.tmux_session!,
+              paneId,
+            ),
+            providerTarget: owner.config.tmux_session!,
+            paneId,
+            leaderPaneId,
+            reservedPaneIds,
+            ...(tmuxServerIdentityForTarget(
+              owner.config.tmux_session!,
+              owner.config.tmux_server_identity,
+            )
+              ? {
+                  tmuxServerIdentity: tmuxServerIdentityForTarget(
+                    owner.config.tmux_session!,
+                    owner.config.tmux_server_identity,
+                  ),
+                }
+              : {}),
+          });
+          return adopted.ok ? adopted.ownership : null;
+        };
+        const unadoptedRecordedPane = (paneId: string) =>
+          configuredPaneOwnership(owner.config, { pane_id: paneId });
         const settleRecordedRecoveryPanes = (error: unknown) =>
           refuseRecordedRecoveryPanes(
             instance,
             input,
             sagaInput.recoveryId,
             error,
-            async (paneId) => {
-              const adopted = await adoptWorkerPaneOwnership({
-                provider: providerForTeamTarget(
-                  owner.config.tmux_session!,
-                  paneId,
-                ),
-                providerTarget: owner.config.tmux_session!,
-                paneId,
-                leaderPaneId,
-                reservedPaneIds,
-                ...(tmuxServerIdentityForTarget(
-                  owner.config.tmux_session!,
-                  owner.config.tmux_server_identity,
-                )
-                  ? {
-                      tmuxServerIdentity: tmuxServerIdentityForTarget(
-                        owner.config.tmux_session!,
-                        owner.config.tmux_server_identity,
-                      ),
-                    }
-                  : {}),
-              });
-              return adopted.ok ? adopted.ownership : null;
-            },
-            (paneId) =>
-              configuredPaneOwnership(owner.config, { pane_id: paneId }),
+            adoptRecordedPane,
+            unadoptedRecordedPane,
           );
         const latchRefusal = async (error: unknown): Promise<void> => {
           if (!isWorkerBinaryAttestationRefusal(error)) return;
@@ -7514,6 +7561,32 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           }))
         )
           return { ok: false, error: "worker_activation_failed" };
+        // The decision record is read before any pane is split for this recovery. One that cannot be read ends the recovery
+        // here, and the panes an earlier attempt of it split are stopped.
+        if (input.resumeConversation === true) {
+          let readable = true;
+          try {
+            await readRecoveryConversation(
+              input.cwd,
+              input.teamName,
+              sagaInput.recoveryId,
+            );
+          } catch {
+            readable = false;
+          }
+          if (!readable)
+            return {
+              ok: false,
+              error:
+                (await discardRecordedRecoveryPanes(
+                  instance,
+                  input,
+                  sagaInput.recoveryId,
+                  adoptRecordedPane,
+                  unadoptedRecordedPane,
+                )) ?? "invalid_persisted_state",
+            };
+        }
         try {
           await recordRecoveryPaneSplit(
             input,

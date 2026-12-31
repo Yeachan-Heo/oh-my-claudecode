@@ -335,6 +335,34 @@ describe('a recovery that resumes the worker conversation', () => {
     expect(deps.current().config.last_recovery).toMatchObject({ recovery_id: RECOVERY, phase: 'failed' });
     expect(deps.publishFinal).toHaveBeenCalledWith(expect.anything(), RECOVERY, finalized);
   });
+
+  it('finalizes a refusal of an unreadable decision record without a reservation and releases active_recovery', async () => {
+    await mkdir(join(decisionFile(), '..'), { recursive: true });
+    await writeFile(decisionFile(), '{"schema_version":1,', 'utf8');
+    const { finalizeRecoveryOwnerResult } = await import('../runtime-v2.js');
+    const deps = statefulOwnerDeps(ownerConfig(cwd, [worker('claude')]));
+    const refusal = {
+      outcome: 'failed',
+      committed: false,
+      error: 'invalid_persisted_state',
+      requestId: 'request-1',
+      recoveryId: RECOVERY,
+      teamName: TEAM,
+      workerName: WORKER,
+      updatedAt: NOW,
+    };
+    const finalized = await finalizeRecoveryOwnerResult(
+      ownerInput(cwd, true) as never,
+      RECOVERY,
+      refusal as never,
+      deps as never,
+    );
+    expect(finalized).toMatchObject({ outcome: 'failed', error: 'invalid_persisted_state' });
+    expect(finalized).not.toHaveProperty('reservationsWritten');
+    expect(finalized).not.toHaveProperty('conversation');
+    expect(deps.current().config.active_recovery).toBeUndefined();
+    expect(deps.current().config.last_recovery).toMatchObject({ recovery_id: RECOVERY, phase: 'failed' });
+  });
 });
 
 /** The result of a recovery attempt whose replacement could not be built: final, with no reservation left to retry. */
