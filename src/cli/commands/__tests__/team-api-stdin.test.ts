@@ -1,0 +1,157 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = join(__dirname, '..', '..', '..', '..');
+const CLI_ENTRY = join(REPO_ROOT, 'src', 'cli', 'index.ts');
+const TSX_LOADER = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
+// Each call loads the whole CLI through tsx, so a loaded runner can take several seconds per call.
+const CLI_TIMEOUT_MS = 60_000;
+const TEAM = 'stdin-team';
+const SENDER = { team_name: TEAM, from_worker: 'worker-1', to_worker: 'leader-fixed' };
+
+interface CliRun {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+interface Envelope {
+  ok: boolean;
+  error?: { code: string; message: string };
+  data: { task?: { id: string; result?: string }; claimToken?: string };
+}
+
+let wd: string;
+
+function runTeamApi(args: string[], stdin?: string): CliRun {
+  const { CLAUDECODE: _cc, OMC_SECURITY: _sec, OMC_STATE_DIR: _state, ...cleanEnv } = process.env;
+  const result = spawnSync(process.execPath, ['--import', TSX_LOADER, CLI_ENTRY, 'team', 'api', ...args], {
+    cwd: wd,
+    input: stdin,
+    encoding: 'utf-8',
+    timeout: CLI_TIMEOUT_MS,
+    env: { ...cleanEnv, HOME: wd, USERPROFILE: wd },
+  });
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+}
+
+/** The JSON envelope is the last line the command prints. */
+function envelopeOf(run: CliRun): Envelope {
+  return JSON.parse(run.stdout.trim().split('\n').at(-1) ?? '') as Envelope;
+}
+
+function mailboxPath(worker: string): string {
+  return join(wd, '.omc', 'state', 'team', TEAM, 'mailbox', `${worker}.json`);
+}
+
+function initTeamState(): void {
+  const base = join(wd, '.omc', 'state', 'team', TEAM);
+  for (const dir of ['tasks', 'workers/worker-1', 'mailbox', 'events']) {
+    mkdirSync(join(base, dir), { recursive: true });
+  }
+  writeFileSync(join(base, 'config.json'), JSON.stringify({
+    name: TEAM,
+    task: 'test',
+    agent_type: 'executor',
+    worker_count: 1,
+    workers: [{ name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [] }],
+    created_at: new Date().toISOString(),
+    tmux_session: 'test-session:0',
+  }));
+}
+
+describe('omc team api standard input', () => {
+  beforeEach(() => {
+    wd = mkdtempSync(join(tmpdir(), 'omc-team-api-stdin-'));
+    initTeamState();
+  });
+
+  afterEach(() => {
+    rmSync(wd, { recursive: true, force: true });
+  });
+
+  it('stores a body typed on standard input exactly, leading spaces and shell syntax included', () => {
+    const body = [
+      "  run `id`, $(id), it's \"done\", /\\bfoo\\b/, 'a\\n'",
+      '    indented second line   ',
+    ].join('\n');
+
+    const run = runTeamApi(
+      ['send-message', '--input', JSON.stringify(SENDER), '--text-stdin', 'body', '--json'],
+      `${body}\n`,
+    );
+
+    expect(run.status).toBe(0);
+    expect(envelopeOf(run).ok).toBe(true);
+    const mailbox = JSON.parse(readFileSync(mailboxPath('leader-fixed'), 'utf-8')) as { messages: Array<{ body: string }> };
+    expect(mailbox.messages[0].body).toBe(body);
+  });
+
+  it('exits 1 with invalid_input and writes no mailbox for empty input, a repeated body, or a field the operation lacks', () => {
+    const cases = [
+      { input: SENDER, flags: ['--text-stdin', 'body'], stdin: '', message: 'standard input is empty' },
+      { input: { ...SENDER, body: 'typed' }, flags: ['--text-stdin', 'body'], stdin: 'text\n', message: 'body is given twice' },
+      { input: SENDER, flags: ['--text-stdin', 'subject'], stdin: 'text\n', message: '--text-stdin subject is not supported for send-message' },
+    ];
+
+    for (const testCase of cases) {
+      const run = runTeamApi(
+        ['send-message', '--input', JSON.stringify(testCase.input), ...testCase.flags, '--json'],
+        testCase.stdin,
+      );
+
+      expect(run.status).toBe(1);
+      const envelope = envelopeOf(run);
+      expect(envelope.ok).toBe(false);
+      expect(envelope.error?.code).toBe('invalid_input');
+      expect(envelope.error?.message).toContain(testCase.message);
+      expect(existsSync(mailboxPath('leader-fixed'))).toBe(false);
+    }
+  });
+
+  it('stores a task result typed on standard input exactly', () => {
+    const result = '  result line one\n    result line two   ';
+
+    const created = runTeamApi([
+      'create-task',
+      '--input', JSON.stringify({ team_name: TEAM, subject: 'Stdin task', description: 'CLI stdin test' }),
+      '--json',
+    ]);
+    expect(created.status).toBe(0);
+    const taskId = envelopeOf(created).data.task?.id;
+    expect(typeof taskId).toBe('string');
+
+    const claimed = runTeamApi([
+      'claim-task',
+      '--input', JSON.stringify({ team_name: TEAM, task_id: taskId, worker: 'worker-1' }),
+      '--json',
+    ]);
+    expect(claimed.status).toBe(0);
+    const claimToken = envelopeOf(claimed).data.claimToken;
+    expect(typeof claimToken).toBe('string');
+
+    const transitioned = runTeamApi(
+      [
+        'transition-task-status',
+        '--input', JSON.stringify({
+          team_name: TEAM,
+          task_id: taskId,
+          from: 'in_progress',
+          to: 'completed',
+          claim_token: claimToken,
+        }),
+        '--text-stdin', 'result',
+        '--json',
+      ],
+      `${result}\n`,
+    );
+
+    expect(transitioned.status).toBe(0);
+    expect(envelopeOf(transitioned).data.task?.result).toBe(result);
+  });
+});

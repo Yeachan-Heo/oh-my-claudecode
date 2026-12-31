@@ -1,0 +1,42 @@
+// Free-text form of `omc team api`: the text reaches the command through a quoted here-document, so the shell never expands it.
+const MARKER = 'OMC_TEXT';
+const HEREDOC = `<<'${MARKER}'`;
+
+/** `prefix team api <operation> --input '<json>' --text-stdin <field>`, then the text as a here-document. */
+export function renderTeamApiText({ prefix, operation, input, field, text }) {
+  if (text.split('\n').includes(MARKER)) throw new Error(`text must not contain a line equal to ${MARKER}`);
+  // The JSON sits inside single quotes, so its apostrophes become the equivalent JSON escape.
+  const json = JSON.stringify(input).replace(/'/g, '\\u0027');
+  return `${prefix} team api ${operation} --input '${json}' --text-stdin ${field} ${HEREDOC}\n${text}\n${MARKER}`;
+}
+
+/** `prefix team api <operation> --input - --json`, with the whole JSON object as the here-document. */
+export function renderTeamApiJsonStdin({ prefix, operation, json }) {
+  return `${prefix} team api ${operation} --input - --json ${HEREDOC}\n${JSON.stringify(json)}\n${MARKER}`;
+}
+
+const TEXT_FORM = /^(.+?) team api ([a-z-]+) --input '([^']*)' --text-stdin ([a-z_]+) <<'OMC_TEXT'$/;
+const JSON_FORM = /^(.+?) team api ([a-z-]+) --input - --json <<'OMC_TEXT'$/;
+
+/**
+ * The command line of a text-form command, without its here-document. Any other command comes back unchanged.
+ * A command counts as a text form only when re-rendering its parts gives back the same text.
+ */
+export function teamApiCommandHead(command) {
+  const lines = command.split('\n');
+  if (lines.length < 2 || lines.at(-1) !== MARKER) return command;
+  const first = lines[0];
+  const textMatch = TEXT_FORM.exec(first);
+  const jsonMatch = textMatch ? null : JSON_FORM.exec(first);
+  if (!textMatch && !jsonMatch) return command;
+  const body = lines.slice(1, -1).join('\n');
+  let rendered;
+  try {
+    rendered = textMatch
+      ? renderTeamApiText({ prefix: textMatch[1], operation: textMatch[2], input: JSON.parse(textMatch[3]), field: textMatch[4], text: body })
+      : renderTeamApiJsonStdin({ prefix: jsonMatch[1], operation: jsonMatch[2], json: JSON.parse(body) });
+  } catch {
+    return command;
+  }
+  return rendered === command ? first.slice(0, -` ${HEREDOC}`.length) : command;
+}
