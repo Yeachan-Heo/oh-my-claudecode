@@ -71,7 +71,7 @@ const CONTENT_INTRODUCER = new RegExp(String.raw`^\s*(?:(?:that|to|że|dass|que|
 // Final punctuation does not change a word, so it is removed before REMEMBER_END is matched.
 const FINAL_PUNCTUATION = /[\s.!。．！…]+$/;
 // Arabic vowel marks and tatweel do not change a word, so they are removed before matching.
-const ARABIC_MARKS = /[\u0640\u064B-\u065F\u0670]/g;
+const ARABIC_MARKS = /\u0640|[\u064B-\u065F\u0670]/g;
 // A question mark inside a word, as in a URL (?limit=10) or user?.name, does not make a question. A question mark followed by a closing
 // quote or bracket makes a question only when that closer ends the line: "Delete?" or (?) inside a line does not.
 const QUESTION_MARK = /[?؟](?=[\s?!]|$|\p{Script=Han})|[?؟](?=["'”’»)\]]+$)|？/u;
