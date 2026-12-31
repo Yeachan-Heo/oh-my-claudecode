@@ -57,7 +57,7 @@ const GIT_REPOSITORY_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_
 function gitStdout(dir: string, args: string[]): string | null {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of GIT_REPOSITORY_VARS) delete env[key];
-  const run = spawnSync('git', ['-C', dir, ...args], {
+  const run = spawnSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', dir, ...args], {
     env,
     encoding: 'utf8',
     timeout: GIT_TIMEOUT_MS,
@@ -102,6 +102,8 @@ export function submoduleBlocker(copy: string): string | null {
     const space = body.indexOf(' ');
     if (space < 0) return `git submodule status printed an unreadable line in ${copy}; check this copy by hand`;
     const rest = body.slice(space + 1);
+    // A name that is not valid UTF-8 comes back with U+FFFD in its place, so its path cannot be checked: it blocks.
+    if (rest.includes('\uFFFD')) return `submodule path in ${copy} is not valid UTF-8; check this copy by hand`;
     if (!line.startsWith('-')) {
       // A checked-out submodule may end with " (describe)"; that suffix is not part of the path.
       const checkedOut = resolve(copy, rest.replace(/ \([^()]*\)$/, ''));
@@ -190,4 +192,13 @@ export function validateWorktreeRemovalTarget(
   }
 
   return { resolvedPath, matchedRoot };
+}
+
+/**
+ * A path as one shell word, so that a printed command can be pasted as it is. Windows gets double quotes, which both
+ * PowerShell and cmd read as one argument; POSIX shells get single quotes.
+ */
+export function shellQuote(path: string): string {
+  if (process.platform === 'win32') return `"${path}"`;
+  return `'${path.replace(/'/g, "'\\''")}'`;
 }

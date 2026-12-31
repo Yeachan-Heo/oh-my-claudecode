@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TaskFolderRemoveResult } from '../../../features/task-folder/index.js';
-import { shellQuote, worktreeCommand } from '../worktree.js';
+import { shellQuote } from '../../../lib/worktree-cleanup-safety.js';
+import { worktreeCommand } from '../worktree.js';
 
 // A removal result set by one test; the removal runs for real unless a test sets one.
 const removeOverride = vi.hoisted(() => ({ next: undefined as TaskFolderRemoveResult | undefined }));
@@ -110,6 +111,15 @@ function captureLog(): string[] {
     lines.push(String(line));
   });
   return lines;
+}
+
+/** Creates task folder `shop-login` in the default root, with one copy of `backend`, and returns its path. */
+async function createLogin(): Promise<string> {
+  const workspace = makeWorkspace(['backend']);
+  useHome();
+  captureLog();
+  await runFrom(workspace, ['create', 'login', '--repos', 'backend']);
+  return join(root, 'home', 'Workspace', 'omc-worktrees', 'task', 'shop-login');
 }
 
 describe('omc worktree report', () => {
@@ -218,15 +228,6 @@ describe('omc worktree create', () => {
 });
 
 describe('omc worktree remove', () => {
-  /** Creates task folder `shop-login` in the default root, with one copy of `backend`, and returns its path. */
-  async function createLogin(): Promise<string> {
-    const workspace = makeWorkspace(['backend']);
-    useHome();
-    captureLog();
-    await runFrom(workspace, ['create', 'login', '--repos', 'backend']);
-    return join(root, 'home', 'Workspace', 'omc-worktrees', 'task', 'shop-login');
-  }
-
   it('blocks a folder whose copy holds uncommitted files: exit 1, blockers in JSON, nothing removed', async () => {
     const folder = await createLogin();
     const backend = join(folder, 'backend');
@@ -238,6 +239,7 @@ describe('omc worktree remove', () => {
     const result = JSON.parse(lines.join('\n'));
     expect(result.success).toBe(false);
     expect(result.error).toBe('Nothing was removed.');
+    expect(result.removalStarted).toBe(false);
     expect(result.blockers).toContain('backend: 1 uncommitted or untracked file');
     expect(existsSync(backend)).toBe(true);
     expect(process.exitCode).toBe(1);
@@ -266,6 +268,7 @@ describe('omc worktree remove', () => {
 
     const result = JSON.parse(lines.join('\n'));
     expect(result).toMatchObject({ success: true, folder });
+    expect(result).not.toHaveProperty('removalStarted');
     expect(existsSync(folder)).toBe(false);
     expect(existsSync(join(folder, 'backend'))).toBe(false);
     expect(() => git(join(root, 'shop', 'backend'), 'show-ref', '--verify', '--quiet', 'refs/heads/feat/login')).toThrow();
@@ -289,6 +292,46 @@ describe('omc worktree remove', () => {
   });
 });
 
+describe('omc worktree remove stopped while removing', () => {
+  /** Makes the branch deletion of `backend` fail: git cannot take the lock of its branch. */
+  function lockBranch(): void {
+    writeFileSync(join(root, 'shop', 'backend', '.git', 'refs', 'heads', 'feat', 'login.lock'), '');
+  }
+
+  it('prints that the removal stopped partway, not that nothing was removed, and exits 1', async () => {
+    await createLogin();
+    lockBranch();
+    const errors: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((line?: unknown) => {
+      errors.push(String(line));
+    });
+
+    await runFrom(root, ['remove', 'shop-login']);
+
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('Removal stopped partway; see the blockers.');
+    expect(errors.join('\n')).not.toContain('Nothing was removed.');
+    expect(errors.join('\n')).toContain('backend: could not delete branch feat/login');
+  });
+
+  it('reports the same stop in JSON with removalStarted and the blocker, and exits 1', async () => {
+    await createLogin();
+    lockBranch();
+    const lines = captureLog();
+
+    await runFrom(root, ['remove', 'shop-login', '--json']);
+
+    const result = JSON.parse(lines.join('\n'));
+    expect(result).toMatchObject({
+      success: false,
+      error: 'Removal stopped partway; see the blockers.',
+      removalStarted: true,
+    });
+    expect(result.blockers).toContainEqual(expect.stringContaining('backend: could not delete branch feat/login'));
+    expect(process.exitCode).toBe(1);
+  });
+});
+
 describe('omc worktree remove stopped by a blocker', () => {
   const note = 'Kept branch feat/login in backend: it has commits';
   const warning = "backend: commit 1234567 is only in this copy's reflog; removing the copy drops it";
@@ -296,7 +339,15 @@ describe('omc worktree remove stopped by a blocker', () => {
 
   /** A removal that removed the first copy (with its note and warning) and then found a blocker in the second. */
   function stoppedRemoval(folder: string): TaskFolderRemoveResult {
-    return { folder, removed: false, blockers: [blocker], copiesRemoved: 1, notes: [note], warnings: [warning] };
+    return {
+      folder,
+      removed: false,
+      blockers: [blocker],
+      copiesRemoved: 1,
+      removalStarted: true,
+      notes: [note],
+      warnings: [warning],
+    };
   }
 
   it('keeps the notes and warnings with the blockers in the JSON output, and exits 1', async () => {
@@ -311,6 +362,7 @@ describe('omc worktree remove stopped by a blocker', () => {
       folder,
       error: 'Some copies were removed; the task folder stays.',
       blockers: [blocker],
+      removalStarted: true,
       notes: [note],
       warnings: [warning],
     });
@@ -320,22 +372,25 @@ describe('omc worktree remove stopped by a blocker', () => {
   it('prints the notes and warnings before the blockers in text mode, and exits 1', async () => {
     const folder = join(root, 'home', 'Workspace', 'omc-worktrees', 'task', 'shop-login');
     removeOverride.next = stoppedRemoval(folder);
-    const logs = captureLog();
-    const warnings: string[] = [];
-    vi.spyOn(console, 'warn').mockImplementation((line?: unknown) => {
-      warnings.push(String(line));
+    const output: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((line?: unknown) => {
+      output.push(String(line));
     });
-    const errors: string[] = [];
+    vi.spyOn(console, 'warn').mockImplementation((line?: unknown) => {
+      output.push(String(line));
+    });
     vi.spyOn(console, 'error').mockImplementation((line?: unknown) => {
-      errors.push(String(line));
+      output.push(String(line));
     });
 
     await runFrom(root, ['remove', 'shop-login']);
 
-    expect(logs.join('\n')).toContain(note);
-    expect(warnings.join('\n')).toContain(warning);
-    expect(errors.join('\n')).toContain('Some copies were removed; the task folder stays.');
-    expect(errors.join('\n')).toContain(blocker);
+    const at = (text: string): number => output.findIndex((line) => line.includes(text));
+    const stop = 'Some copies were removed; the task folder stays.';
+    expect(at(note)).toBeGreaterThanOrEqual(0);
+    expect(at(warning)).toBeGreaterThan(at(note));
+    expect(at(stop)).toBeGreaterThan(at(warning));
+    expect(at(blocker)).toBeGreaterThan(at(stop));
     expect(process.exitCode).toBe(1);
   });
 });

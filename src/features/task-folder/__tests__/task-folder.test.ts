@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as providers from '../../../providers/index.js';
 import { getOmcRoot, readWorkspaceMarkerConfig } from '../../../lib/worktree-paths.js';
@@ -131,6 +131,11 @@ function createTask(workspace: string, options: Partial<TaskFolderCreateOptions>
     repos: ['backend', 'frontend'],
     ...options,
   });
+}
+
+/** A path quoted as the commands of a copy print it on this platform. */
+function quotedPath(path: string): string {
+  return process.platform === 'win32' ? `"${path}"` : `'${path}'`;
 }
 
 function folderOf(workspace: string, name: string): string {
@@ -382,7 +387,7 @@ describe('task folder removal: blockers', () => {
     },
   );
 
-  it('keeps every copy when a copy has a checked-out submodule', () => {
+  it('keeps every copy when a copy has submodule data in its git directory', () => {
     const workspace = makeWorkspace();
     const submodule = join(root, 'submodule');
     makeRepo(submodule);
@@ -396,9 +401,29 @@ describe('task folder removal: blockers', () => {
     const result = removeFrom(workspace, created.folder);
 
     expect(result.removed).toBe(false);
-    expect(result.blockers).toContain(`frontend: submodule ${join(copy, 'libsub')} is checked out; git cannot remove this copy`);
+    expect(result.blockers).toContainEqual(expect.stringMatching(/^frontend: git keeps submodule data in .*; git cannot remove this copy$/));
     expect(existsSync(join(created.folder, 'backend'))).toBe(true);
     expect(existsSync(copy)).toBe(true);
+  });
+
+  it('keeps every copy when a submodule is checked out without git submodule update', () => {
+    const workspace = makeWorkspace();
+    const submodule = join(root, 'submodule');
+    makeRepo(submodule);
+    const frontend = join(workspace, 'frontend');
+    git(frontend, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', submodule, 'libsub');
+    git(frontend, 'commit', '-q', '-m', 'add submodule');
+    const created = createTask(workspace);
+    const copy = join(created.folder, 'frontend');
+    git(copy, 'clone', '-q', submodule, 'libsub');
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(false);
+    expect(result.copiesRemoved).toBe(0);
+    expect(result.blockers).toContain(`frontend: submodule ${join(copy, 'libsub')} is checked out; git cannot remove this copy`);
+    expect(existsSync(join(created.folder, 'backend'))).toBe(true);
+    expect(existsSync(join(copy, 'libsub', '.git'))).toBe(true);
   });
 
   it('keeps every copy when a file sits in an uninitialized submodule, which git status does not show', () => {
@@ -679,8 +704,25 @@ describe('task folder removal: commits, branches and copies removed by hand', ()
 
     expect(result.removed).toBe(true);
     expect(result.warnings).toContain(
-      `backend: commit ${detached} is only in this copy's reflog; removing the copy drops it. To keep it, run: git -C "${join(workspace, 'backend')}" branch <name> <sha>`,
+      `backend: commit ${detached} is only in this copy's reflog; removing the copy drops it. To keep it, run: git -C ${quotedPath(join(workspace, 'backend'))} branch <name> <sha>`,
     );
+  });
+
+  it('finds the reflog of a copy whose gitdir file holds a relative path', () => {
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    const copy = join(created.folder, 'backend');
+    git(copy, 'checkout', '-q', '--detach');
+    git(copy, 'commit', '-q', '--allow-empty', '-m', 'detached work');
+    const detached = git(copy, 'rev-parse', 'HEAD');
+    git(copy, 'checkout', '-q', 'feat/login');
+    const admin = resolve(copy, git(copy, 'rev-parse', '--git-dir'));
+    write(join(admin, 'gitdir'), `${relative(admin, join(copy, '.git'))}\n`);
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(true);
+    expect(result.warnings).toEqual([expect.stringContaining(`backend: commit ${detached} is only in this copy's reflog`)]);
   });
 
   it('lists every commit that only the copy reflog holds, with the command that keeps one', () => {
@@ -703,7 +745,7 @@ describe('task folder removal: commits, branches and copies removed by hand', ()
     expect(warning).toContain(first);
     expect(warning).toContain(second);
     expect(warning).toContain(
-      `are only in this copy's reflog; removing the copy drops them. To keep one, run: git -C "${join(workspace, 'backend')}" branch <name> <sha>`,
+      `are only in this copy's reflog; removing the copy drops them. To keep one, run: git -C ${quotedPath(join(workspace, 'backend'))} branch <name> <sha>`,
     );
   });
 
@@ -884,6 +926,7 @@ describe('task folder removal: interrupted', () => {
 
     expect(result.removed).toBe(false);
     expect(result.copiesRemoved).toBe(0);
+    expect(result.removalStarted).toBe(false);
     expect(result.blockers).toEqual(['backend: node_modules links could not be removed: node_modules']);
     expect(existsSync(backend)).toBe(true);
     expect(readWorkspaceMarkerConfig(created.folder).task?.copies.map((copy) => copy.name)).toEqual(['backend', 'frontend']);
@@ -907,6 +950,22 @@ describe('task folder removal: interrupted', () => {
     expect(result.blockers).toEqual(['frontend: node_modules links could not be removed: node_modules']);
     expect(result.warnings).toEqual([expect.stringContaining(`backend: commit ${detached} is only in this copy's reflog`)]);
     expect(existsSync(backend)).toBe(false);
+  });
+
+  it('reports that removal started when the branch of the first copy cannot be deleted', () => {
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    // A stale lock on the branch makes git update-ref fail after the first copy is already removed.
+    write(join(workspace, 'backend', '.git', 'refs', 'heads', 'feat', 'login.lock'), '');
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(false);
+    expect(result.removalStarted).toBe(true);
+    expect(result.copiesRemoved).toBe(0);
+    expect(result.blockers).toEqual([expect.stringContaining('backend: could not delete branch feat/login')]);
+    expect(existsSync(join(created.folder, 'backend'))).toBe(false);
+    expect(existsSync(join(created.folder, 'frontend'))).toBe(true);
   });
 
   it('keeps the folder when a file appears in it during the removal', () => {

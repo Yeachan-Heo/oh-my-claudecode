@@ -22,6 +22,7 @@ import {
   type TaskFolderCreateResult,
   type TaskFolderRemoveResult,
 } from '../../features/task-folder/index.js';
+import { shellQuote } from '../../lib/worktree-cleanup-safety.js';
 
 function collectRepo(value: string, previous: string[]): string[] {
   return [...previous, value];
@@ -36,15 +37,6 @@ function parseRepos(value: string): string[] {
   const names = splitList(value);
   if (names.length === 0) throw new InvalidArgumentError(`--repos needs at least one repository folder name, got "${value}"`);
   return names;
-}
-
-/**
- * A path as one shell word, so that a printed command can be pasted as it is. Windows gets double quotes, which both
- * PowerShell and cmd read as one argument; POSIX shells get single quotes.
- */
-export function shellQuote(path: string): string {
-  if (process.platform === 'win32') return `"${path}"`;
-  return `'${path.replace(/'/g, "'\\''")}'`;
 }
 
 /** The argument that `omc worktree remove` takes for a folder: its name in the default root, else its quoted path. */
@@ -67,6 +59,12 @@ function printCreated(result: TaskFolderCreateResult): void {
   console.log(`  omc worktree remove ${removeArgument(result.folder)}`);
 }
 
+/** Why a removal did not finish: nothing if it never began, the stop if it began without a copy removed. */
+function stoppedMessage(result: TaskFolderRemoveResult): string {
+  if (result.copiesRemoved > 0) return 'Some copies were removed; the task folder stays.';
+  return result.removalStarted ? 'Removal stopped partway; see the blockers.' : 'Nothing was removed.';
+}
+
 function printRemoved(result: TaskFolderRemoveResult): void {
   for (const note of result.notes) console.log(chalk.gray(note));
   for (const warning of result.warnings) console.warn(chalk.yellow(warning));
@@ -74,7 +72,7 @@ function printRemoved(result: TaskFolderRemoveResult): void {
     console.log(`Removed task folder: ${result.folder}`);
     return;
   }
-  console.error(chalk.red(result.copiesRemoved === 0 ? 'Nothing was removed.' : 'Some copies were removed; the task folder stays.'));
+  console.error(chalk.red(stoppedMessage(result)));
   for (const blocker of result.blockers) console.error(`  ${blocker}`);
 }
 
@@ -179,7 +177,7 @@ export function worktreeCommand(): Command {
           console.log(JSON.stringify({
             success: result.removed,
             folder: result.folder,
-            ...(result.removed ? {} : { error: result.copiesRemoved === 0 ? 'Nothing was removed.' : 'Some copies were removed; the task folder stays.', blockers: result.blockers }),
+            ...(result.removed ? {} : { error: stoppedMessage(result), removalStarted: result.removalStarted, blockers: result.blockers }),
             notes: result.notes,
             warnings: result.warnings,
           }, null, 2));

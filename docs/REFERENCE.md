@@ -1750,7 +1750,7 @@ Options (default in brackets):
 | `unreadable` | keep | a git read of the copy failed or took more than 15 s |
 | `operation_in_progress` | keep | a rebase, merge, cherry-pick, revert or bisect is in progress |
 | `dirty` | keep | uncommitted or untracked changes, or a file marked skip-worktree or assume-unchanged (`git status` does not show it; the mark blocks even when the content is unchanged); ignored files do not count, and neither does a `node_modules` link to the main repository's `node_modules` |
-| `submodules` | keep | a submodule is checked out in the copy, its git directory has a `modules` folder, or a submodule that is not checked out has files in its folder; an empty folder does not count |
+| `submodules` | keep | a submodule is checked out in the copy, its git directory has a `modules` folder, a submodule that is not checked out has a folder that is not empty, is a file or a link, or cannot be read, or `git submodule status` fails; an empty folder does not count |
 | `no_base` | keep | no base branch was found; pass `--base` |
 | `not_merged` | keep | not merged into the base, but its commits are on a branch, tag or remote ref |
 | `recent` | keep | merged, but used within `--idle-days` |
@@ -1830,7 +1830,7 @@ A copy is blocked when any of these holds:
 
 - It has uncommitted or untracked files, or `git status` fails.
 - A file marked skip-worktree or assume-unchanged blocks, even when its content is unchanged. `git status` does not show it, so the command checks the marks separately; a skip-worktree file that is not on disk does not block. Clear a mark with `git update-index --no-assume-unchanged <path>` or `git update-index --no-skip-worktree <path>`.
-- It holds an initialized submodule: its git directory has a `modules` folder, or `git submodule status` shows a submodule that is checked out (a line that does not start with `-`). Git refuses to remove such a worktree. An uninitialized submodule blocks only when its folder holds files, since removing the copy would delete them; an empty folder does not block.
+- It holds a submodule that git cannot remove safely: its git directory has a `modules` folder; `git submodule status` shows a submodule that is checked out (a line that does not start with `-`), fails, or prints a line that cannot be read (a name that is not valid UTF-8 counts as unreadable); or a submodule that is not checked out has a path that is a file or a link, cannot be read, or is a folder that is not empty. Git refuses to remove a worktree with a checked-out submodule, and removing the copy would delete what such a folder holds. A submodule path that does not exist, or is an empty folder, does not block.
 - It has an ignored file that the main repository lacks or holds with different content. Build and cache names (`node_modules`, `dist`, `build`, `target`, `*.log` and similar) are not checked and are removed with the copy.
 - Its HEAD commit is on no branch, tag or remote-tracking ref.
 - A rebase, merge, cherry-pick, revert or bisect is in progress.
@@ -1848,11 +1848,13 @@ Then each copy is removed in turn:
 2. Its worktree is removed with `git worktree remove`, without `--force`.
 3. Its branch (`feat/<name>` by default) is deleted only while it still points at the commit the copy started from. A branch with commits stays, and the command prints `Kept branch <branch> in <repo>: it has commits`.
 
-Before a copy is removed, the command warns when a commit exists only in that copy's reflog, since removing the copy drops the reflog. The warning names every such commit, not only the newest, and a `git branch` command that keeps each one.
+Before a copy is removed, the command warns when a commit exists only in that copy's reflog, since removing the copy drops the reflog. The warning names the newest commit of each line of such commits (a commit is named only when no other such commit is built on it), and one `git -C <repo> branch <name> <sha>` command that keeps one of them. `<repo>` is the repository path quoted as one shell word (single quotes on Linux and macOS, double quotes on Windows), so only `<name>` and `<sha>` need filling in.
 
 The marker drops each copy after it is gone, so an interrupted removal is finished by running the same command again. A failure while a copy is removed is listed among the blockers, not thrown: the copies already removed stay removed, and the command exits 1. If git drops a copy's registration but its directory stays, the directory is left in place, since it may hold work written after the checks: the blocker names it, so delete it by hand, then run the command again. The output says `Some copies were removed; the task folder stays.` when a check before a later copy finds a blocker, when a later copy fails to be removed, or when the folder still holds entries of its own after every copy is gone.
 
-Exit codes: `0` removed, `1` blocked, failed or stopped partway, `2` usage error. Once the command reaches a result, `--json` prints `success`, `folder`, `notes` and `warnings`, and when the folder stays also `error` and `blockers`; notes and warnings found before a blocker are kept in both the text and the JSON output. A refusal before any check, such as running from inside the folder, prints only `success: false` and `error`.
+The message depends on how far the removal got. `Nothing was removed.` means the command stopped before its first removal step, so `removalStarted` is `false`. `Removal stopped partway; see the blockers.` means a removal step started (a `node_modules` link was removed, or the `git worktree remove` or the branch deletion was started) and the command then stopped, so `removalStarted` is `true` and `copiesRemoved` is `0`. The links and worktrees removed before the stop stay removed. `copiesRemoved` counts only the copies whose removal finished, so a copy that stopped at its branch step is not counted. `Some copies were removed; the task folder stays.` is printed when `copiesRemoved` is above `0`.
+
+Exit codes: `0` removed, `1` blocked, failed or stopped partway, `2` usage error. Once the command reaches a result, `--json` prints `success`, `folder`, `notes` and `warnings`, and when the folder stays also `error`, `blockers` and `removalStarted`; notes and warnings found before a blocker are kept in both the text and the JSON output. A refusal before any check, such as running from inside the folder, prints only `success: false` and `error`.
 
 ### `omc ci-evidence`
 

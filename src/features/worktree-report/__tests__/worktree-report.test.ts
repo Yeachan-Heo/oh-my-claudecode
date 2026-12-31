@@ -1,5 +1,6 @@
 import { execFileSync, execSync } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -409,6 +410,25 @@ describe('worktree report safety', () => {
     const result = report(repo);
     expect(entryAt(result, busy).reason).toBe('in_use');
     expect(result.report.processCheck).toBe('unavailable');
+  });
+
+  it.skipIf(process.platform === 'win32')('does not run a core.fsmonitor program of the repository while it checks a submodule', () => {
+    const sub = makeRepo('lib');
+    const repo = makeRepo('app');
+    git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'libsub');
+    git(repo, 'commit', '-q', '-m', 'add submodule');
+    const copy = detachedCopy(repo, 'fsmonitor');
+    ageCopy(copy);
+    // Set after the copy exists, so only the report's own git calls could run the program.
+    const marker = join(root, 'fsmonitor-ran');
+    const program = join(root, 'fsmonitor.sh');
+    writeFileSync(program, `#!/bin/sh\ntouch "${marker}"\n`);
+    chmodSync(program, 0o755);
+    git(repo, 'config', 'core.fsmonitor', program);
+
+    report(repo);
+
+    expect(existsSync(marker)).toBe(false);
   });
 
   it('keeps a copy whose submodule is checked out', () => {

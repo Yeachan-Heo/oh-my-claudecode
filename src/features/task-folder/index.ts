@@ -37,7 +37,7 @@ import {
   type WorkspaceCopyPlan,
   type WorkspaceRepo,
 } from '../../lib/workspace-copies.js';
-import { submoduleBlocker, validateWorktreeRemovalTarget } from '../../lib/worktree-cleanup-safety.js';
+import { shellQuote, submoduleBlocker, validateWorktreeRemovalTarget } from '../../lib/worktree-cleanup-safety.js';
 import {
   getOmcRoot,
   findWorkspaceRoot,
@@ -98,6 +98,8 @@ export interface TaskFolderRemoveResult {
   blockers: string[];
   /** Copies removed by this call. Non-zero only when a check made during the removal stopped it. */
   copiesRemoved: number;
+  /** False when the removal stopped before its first change: a node_modules link removed, a copy's worktree, or a branch. */
+  removalStarted: boolean;
   notes: string[];
   warnings: string[];
 }
@@ -691,7 +693,8 @@ function copyAdminDir(repoRoot: string, copyPath: string): string | null {
     } catch {
       continue;
     }
-    if (samePath(dirname(link), copyPath)) return dir;
+    // A relative gitdir (worktree.useRelativePaths) is relative to the admin directory.
+    if (samePath(dirname(resolve(dir, link)), copyPath)) return dir;
   }
   return null;
 }
@@ -722,7 +725,7 @@ function reflogWarning(label: string, repoRoot: string, copyPath: string): strin
   const many = tips.length > 1;
   return (
     `${label}: ${many ? 'commits' : 'commit'} ${tips.join(', ')} ${many ? 'are' : 'is'} only in this copy's reflog; ` +
-    `removing the copy drops ${many ? 'them' : 'it'}. To keep ${many ? 'one' : 'it'}, run: git -C "${repoRoot}" branch <name> <sha>`
+    `removing the copy drops ${many ? 'them' : 'it'}. To keep ${many ? 'one' : 'it'}, run: git -C ${shellQuote(repoRoot)} branch <name> <sha>`
   );
 }
 
@@ -817,7 +820,7 @@ function deleteBranch(repoRoot: string, name: string, branch: string, baseCommit
 }
 
 /** Removes one copy: its node_modules links, its worktree without --force, then its branch. */
-function removeCopy(folder: string, workspace: string, copy: TaskCopy, out: Notices): void {
+function removeCopy(folder: string, workspace: string, copy: TaskCopy, out: Notices, progress: { started: boolean }): void {
   const repoRoot = resolve(workspace, copy.repoRoot);
   if (existsOnDisk(copy.path)) {
     try {
@@ -826,6 +829,7 @@ function removeCopy(folder: string, workspace: string, copy: TaskCopy, out: Noti
       throw new TaskFolderError(`${copy.name}: ${errorMessage(error)}`);
     }
     const unlinked = unlinkNodeModules(repoRoot, copy.path);
+    if (unlinked.removed > 0) progress.started = true;
     if (unlinked.remaining.length > 0) {
       throw new TaskFolderError(`${copy.name}: node_modules links could not be removed: ${unlinked.remaining.join(', ')}`);
     }
@@ -836,10 +840,12 @@ function removeCopy(folder: string, workspace: string, copy: TaskCopy, out: Noti
     const lost = reflogWarning(copy.name, repoRoot, copy.path);
     if (lost !== null) out.warnings.push(lost);
     // No time limit: removing a copy with installed packages can take longer than the limit of the other git calls.
+    progress.started = true;
     const run = runGit(repoRoot, ['worktree', 'remove', copy.path], { timeout: 0 });
     if (!run.ok) failedRemoval(copy, repoRoot, run.stderr);
   }
   if (copy.branch !== null) {
+    progress.started = true;
     const note = deleteBranch(repoRoot, copy.name, copy.branch, copy.baseCommit);
     if (note !== null) out.notes.push(note);
   }
@@ -899,9 +905,10 @@ export function removeTaskFolder(options: TaskFolderRemoveOptions): TaskFolderRe
 
   const blockers = blockersOf(folder, task, out.warnings);
   if (blockers.length > 0) {
-    return { folder, removed: false, blockers, copiesRemoved: 0, notes: out.notes, warnings: out.warnings };
+    return { folder, removed: false, blockers, copiesRemoved: 0, removalStarted: false, notes: out.notes, warnings: out.warnings };
   }
 
+  const progress = { started: false };
   let remaining = task.copies;
   for (const [index, copy] of task.copies.entries()) {
     if (index > 0) {
@@ -912,13 +919,14 @@ export function removeTaskFolder(options: TaskFolderRemoveOptions): TaskFolderRe
           removed: false,
           blockers: late,
           copiesRemoved: task.copies.length - remaining.length,
+          removalStarted: progress.started,
           notes: out.notes,
           warnings: out.warnings,
         };
       }
     }
     try {
-      removeCopy(folder, task.workspaceRoot, copy, out);
+      removeCopy(folder, task.workspaceRoot, copy, out, progress);
     } catch (error) {
       if (!(error instanceof TaskFolderError)) throw error;
       return {
@@ -926,10 +934,12 @@ export function removeTaskFolder(options: TaskFolderRemoveOptions): TaskFolderRe
         removed: false,
         blockers: [error.message],
         copiesRemoved: task.copies.length - remaining.length,
+        removalStarted: progress.started,
         notes: out.notes,
         warnings: out.warnings,
       };
     }
+    progress.started = true;
     remaining = remaining.filter((other) => other !== copy);
     writeTaskMarker(folder, { ...marker, task: { ...task, copies: remaining } });
   }
@@ -941,10 +951,19 @@ export function removeTaskFolder(options: TaskFolderRemoveOptions): TaskFolderRe
       removed: false,
       blockers: leftovers,
       copiesRemoved: task.copies.length,
+      removalStarted: progress.started,
       notes: out.notes,
       warnings: out.warnings,
     };
   }
   removeFolderContents(folder);
-  return { folder, removed: true, blockers: [], copiesRemoved: task.copies.length, notes: out.notes, warnings: out.warnings };
+  return {
+    folder,
+    removed: true,
+    blockers: [],
+    copiesRemoved: task.copies.length,
+    removalStarted: progress.started,
+    notes: out.notes,
+    warnings: out.warnings,
+  };
 }
