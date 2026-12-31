@@ -64,6 +64,7 @@ const DEAD_OWNER_PID = 2_147_483_647;
 
 const children: ChildProcess[] = [];
 const dirs: string[] = [];
+const hiddenPids: number[] = [];
 
 function track(child: ChildProcess): ChildProcess {
   children.push(child);
@@ -103,6 +104,13 @@ async function killChild(child: ChildProcess): Promise<void> {
 }
 
 afterEach(async () => {
+  for (const pid of hiddenPids.splice(0)) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // It has ended.
+    }
+  }
   fault.environOnce.clear();
   fault.environAlways.clear();
   fault.environDenied.clear();
@@ -432,4 +440,70 @@ while True:
       ]);
     }
   }, 20_000);
+
+  // A process that really hides (PR_SET_DUMPABLE=0) also looks unreadable to the test files that run at the same time.
+  it.each([
+    ['is the hook file, also after Git has ended', 'hook'],
+    ['is a program that the hook became, while Git waits for it', 'helper'],
+  ])('waits for a process that hides its directory and environment and %s', async (_name, kind) => {
+    const root = tempDir('omc-hidden-root-');
+    const outside = tempDir('omc-hidden-outside-');
+    const pidFile = join(outside, 'pid');
+    const program = [
+      'import os, time',
+      'os.setsid()',
+      `os.chdir(${JSON.stringify(outside)})`,
+      `with open(${JSON.stringify(pidFile)}, 'w') as handle:`,
+      '    handle.write(str(os.getpid()))',
+      'while True:',
+      '    time.sleep(1)',
+      '',
+    ].join('\n');
+    const env: NodeJS.ProcessEnv = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: 'outside-instance' };
+    delete env.GIT_PREFIX;
+    const identity = ['-c', 'user.name=t', '-c', 'user.email=t@t'];
+    for (const args of [['init'], ['commit', '--allow-empty', '-m', 'base']]) execFileSync('git', [...identity, ...args], { cwd: root, env, stdio: 'ignore' });
+    const hook = join(root, '.git', 'hooks', 'post-checkout');
+    mkdirSync(join(root, '.git', 'hooks'), { recursive: true });
+    if (kind === 'hook') writeFileSync(hook, `#!/usr/bin/env python3\n${program}`);
+    else {
+      writeFileSync(join(root, 'helper.py'), program);
+      writeFileSync(hook, `#!/bin/sh\nexec python3 '${join(root, 'helper.py')}'\n`);
+    }
+    chmodSync(hook, 0o755);
+    const gitChild = track(spawn('git', [...identity, 'checkout', '-b', 'next'], { cwd: root, env, stdio: 'ignore' }));
+    const gitEnded = new Promise((done) => gitChild.once('exit', done));
+    let pid = 0;
+    await waitFor(() => {
+      try {
+        pid = Number(readFileSync(pidFile, 'utf8'));
+      } catch {
+        return false;
+      }
+      return pid > 0;
+    });
+    hiddenPids.push(pid);
+    fault.environDenied.add(pid);
+    fault.cwdDenied.add(pid);
+    const { processStartedAt, strictStartedAt } = startTicksForDeadOwner();
+    const inspect = () => inspectServiceOwnerGroup(DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], 'outside-instance');
+    const waits = async (): Promise<void> => {
+      expect(inspect().status).toBe('unknown');
+      await expect(terminateServiceOwnerProcessGroup(
+        DEAD_OWNER_PID, processStartedAt, strictStartedAt, 1_000, [root], 'outside-instance',
+      )).resolves.toBe('unknown');
+      expect(readLinuxProcStat(pid)?.state).toMatch(/^[^ZX]$/);
+    };
+
+    await waits();
+    expect(gitChild.exitCode).toBeNull();
+    if (kind === 'hook') {
+      gitChild.kill('SIGKILL');
+      await gitEnded;
+      await waits();
+    }
+    process.kill(pid, 'SIGKILL');
+    await gitEnded;
+    await waitFor(() => inspect().status === 'stopped');
+  }, 30_000);
 });

@@ -363,7 +363,7 @@ describe('runtime-cli persistent owner bootstrap', () => {
     expect(observe).toHaveBeenCalledWith(expect.objectContaining({
       sessionName: `${TEAM}:0`, leaderPaneId: '%0', tmuxServerIdentity: expect.objectContaining({ server_pid: 7 }),
     }));
-    expect(shutdown).toHaveBeenCalledExactlyOnceWith(TEAM, cwd, { force: true, instanceId: INSTANCE_ID });
+    expect(shutdown).toHaveBeenCalledExactlyOnceWith(TEAM, cwd, { force: true, instanceId: INSTANCE_ID, closedBy: 'runtime-exit' });
   });
 
   function successorInput() {
