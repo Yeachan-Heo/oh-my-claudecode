@@ -304,6 +304,43 @@ describe('readPaneInputField', () => {
       .toEqual({ kind: 'text', agent: 'claude', shell: false, text: 'first\n› quoted\n  second', styled: false });
   });
 
+  const CODEX_SCREEN_FOOTER = ' \n  GPT-6-Astra medium · /private/tmp/work\n  ← for agents · ? for shortcuts';
+
+  it.each([
+    ['with a > row', `› first\n  ${RULE}\n  > quoted\n  ${RULE}\n${CODEX_SCREEN_FOOTER}`],
+    ['with a ❯ row below a blank row', `› Explain this example:\n\n  ${RULE}\n  ❯ quoted\n  ${RULE}\n${CODEX_SCREEN_FOOTER}`],
+    ['without a footer', `› first\n  ${RULE}\n  ❯ quoted\n  ${RULE}`],
+  ])('does not read a Claude-shaped example inside a Codex draft as the field, %s', (_name, captured) => {
+    expect(readPaneInputField(captured)).toEqual({ kind: 'unknown' });
+  });
+
+  it('reads an indented Claude field when other output separates it from a Codex-shaped row', () => {
+    expect(readPaneInputField(`› old question\nanswer\n  ${RULE}\n  ❯ hello\n  ${RULE}`))
+      .toEqual({ kind: 'text', agent: 'claude', shell: false, text: 'hello', styled: false });
+  });
+
+  it.each([
+    ['directly below', '› first\n  esc to interrupt the test runner', 'first\n  esc to interrupt the test runner'],
+    ['below a blank row', '› first\n\n  ⌃c quit the runner', 'first\n\n  ⌃c quit the runner'],
+  ])('keeps a last Codex draft row that only starts like a status hint, %s', (_name, captured, text) => {
+    const field = readPaneInputField(captured);
+    expect(field).toEqual({ kind: 'text', agent: 'codex', shell: false, text, styled: false });
+    expect(inputFieldIsExactly(field, 'first')).toBe(false);
+  });
+
+  it('cuts a status hint that is followed by a gap and more status text', () => {
+    expect(readPaneInputField('› first\n  ? for shortcuts      98% context left'))
+      .toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'first', styled: false });
+  });
+
+  it('reports a Claude prompt below a divider but without a lower one as unknown', () => {
+    expect(readPaneInputField(`output\n${RULE}\n❯ quoted`)).toEqual({ kind: 'unknown' });
+  });
+
+  it.each(['❯', '>'])('reads a bare %s marker with no space after it as an empty field', (marker) => {
+    expect(readPaneInputField(`${RULE}\n${marker}\n${RULE}`)).toEqual({ kind: 'empty', agent: 'claude', shell: false });
+  });
+
   it('reports a plain shell line as unknown', () => {
     expect(readPaneInputField('user@host:~$ ls')).toEqual({ kind: 'unknown' });
   });
@@ -378,6 +415,39 @@ const GREY_CASES: [name: string, sgr: string, text: string | null][] = [
   ['48;2 background is not grey', '\x1b[48;2;100;100;100mhello', 'hello'],
   ['48;2 does not swallow a following grey 38;2', '\x1b[48;2;1;2;3;38;2;100;100;100mtry this\x1b[0m', null],
 ];
+
+/** Escapes other than colours. `text` is the expected field text, or null when the field is empty. */
+const ESCAPE_CASES: [name: string, content: string, text: string | null][] = [
+  ['22 ends faint', '\x1b[2mhint\x1b[22m hello', 'hello'],
+  ['27 does not end faint', '\x1b[2mhint\x1b[27m hello', null],
+  ['27 ends inverse, so a cell before a hint stays', '\x1b[7mh\x1b[27mi\x1b[2m hint\x1b[0m', 'hi'],
+  ['22 does not end inverse, so the cursor before a hint is dropped', 'hello \x1b[7m\x1b[22mt\x1b[2mry\x1b[0m', 'hello'],
+  ['an OSC title ended by BEL is skipped', 'he\x1b]0;title\x07llo', 'hello'],
+  ['an OSC link ended by ESC \\ is skipped', '\x1b]8;;https://example.com\x1b\\hello\x1b]8;;\x1b\\', 'hello'],
+  ['a charset designation takes one more character', '\x1b(Bhello\x1b)0', 'hello'],
+  ['a two-character escape takes no more', '\x1b=hello', 'hello'],
+  ['a CSI sequence that is not SGR is skipped', 'hel\x1b[Klo', 'hello'],
+];
+
+describe('readPaneInputField other escapes', () => {
+  it.each(ESCAPE_CASES)('%s', (_name, content, text) => {
+    const field = readPaneInputField(`${RULE}\n❯ ${content}\n${RULE}`);
+    expect(field).toEqual(text === null
+      ? { kind: 'empty', agent: 'claude', shell: false }
+      : { kind: 'text', agent: 'claude', shell: false, text, styled: true });
+  });
+
+  it.each([
+    ['ESC alone', '\x1b'],
+    ['a CSI sequence', '\x1b[38;5'],
+    ['an OSC sequence', '\x1b]0;title'],
+  ])('drops an escape cut off at the end of the capture: %s', (_name, tail) => {
+    expect(readPaneInputField(`${RULE}\n❯ hello\n${RULE}\n${tail}`))
+      .toEqual({ kind: 'text', agent: 'claude', shell: false, text: 'hello', styled: true });
+    expect(readPaneInputField(`› hello${tail}`))
+      .toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'hello', styled: true });
+  });
+});
 
 describe('readPaneInputField grey placeholder SGR', () => {
   it.each(GREY_CASES)('%s', (_name, sgr, text) => {

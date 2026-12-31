@@ -38,9 +38,10 @@ const CODEX_PROMPT = /^›(?:\s|$)/u;
 // directory, then the key hints. A draft can hold blank rows and rows that look
 // like a footer, so only a footer block confirmed by a known footer row at the
 // bottom of the screen is cut off, and trimming stops at the blank separator.
-const CODEX_STATUS_HINT = /^\s*(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt)/u;
-const CODEX_FOOTER = /^\s*(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt|(?:GPT-|gpt-).*·|.*\s·\s(?:\/|~|<|[A-Za-z]:[\\/]))/u;
-const CODEX_FOOTER_ANCHOR = /^\s*(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt|(?:GPT-|gpt-).*·)/u;
+// A hint ends its row or is followed by a gap or a dot: `esc to interrupt the run` is draft text.
+const CODEX_STATUS_HINT = /^\s*(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt)(?=\s*$|\s{2}|\s+·)/u;
+const CODEX_FOOTER = /^\s*(?:(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt)(?=\s*$|\s{2}|\s+·)|(?:GPT-|gpt-).*·|.*\s·\s(?:\/|~|<|[A-Za-z]:[\\/]))/u;
+const CODEX_FOOTER_ANCHOR = /^\s*(?:(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt)(?=\s*$|\s{2}|\s+·)|(?:GPT-|gpt-).*·)/u;
 const CODEX_MAX_LINES = 6;
 
 export function readPaneInputField(captured: string): PaneInputField {
@@ -168,6 +169,7 @@ function locateClaudeField(rows: Cell[][]): Located | 'unknown' | undefined {
     // This row may itself be a quoted line below a divider in the draft of a prompt further up.
     if (lines.slice(1, prompt).some((line, index) => CLAUDE_PROMPT.test(line) && RULE.test(lines[index]))) return 'unknown';
     if (lines.slice(bottom + 1).some(line => CLAUDE_CHOICE_FOOTER.test(line))) return 'unknown';
+    if (isInCodexDraft(lines, prompt - 1)) return 'unknown';
     const marker = markerIndex(rows[prompt]);
     return {
       agent: 'claude',
@@ -176,6 +178,15 @@ function locateClaudeField(rows: Cell[][]): Located | 'unknown' | undefined {
     };
   }
   return undefined;
+}
+
+/** Whether the divider at `rule` can be a row of a Codex draft: every row from it up to a flush › is blank or indented as a continuation. */
+function isInCodexDraft(lines: string[], rule: number): boolean {
+  for (let row = rule; row >= 0; row -= 1) {
+    if (CODEX_PROMPT.test(lines[row])) return true;
+    if (lines[row].trim() !== '' && !/^\s{2}/u.test(lines[row])) return false;
+  }
+  return false;
 }
 
 function locateCodexField(rows: Cell[][], claudeBottom: number | undefined): Located | 'unknown' | undefined {
