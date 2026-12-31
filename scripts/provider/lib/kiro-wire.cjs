@@ -456,6 +456,8 @@ class KiroStream extends wire.AnthropicEvents {
     this.failure = null;
     this.failStatus = null;
     this.done = false;
+    this.cacheReadInputTokens = null;
+    this.cacheCreationInputTokens = null;
   }
 
   push(chunk) {
@@ -495,7 +497,17 @@ class KiroStream extends wire.AnthropicEvents {
       const usage = isObject(payload.tokenUsage) ? payload.tokenUsage : {};
       this.inputTokens = Number.isFinite(usage.uncachedInputTokens) ? usage.uncachedInputTokens : this.inputTokens;
       this.outputTokens = Number.isFinite(usage.outputTokens) ? usage.outputTokens : this.outputTokens;
+      if (Number.isFinite(usage.cacheReadInputTokens)) this.cacheReadInputTokens = usage.cacheReadInputTokens;
+      if (Number.isFinite(usage.cacheWriteInputTokens)) this.cacheCreationInputTokens = usage.cacheWriteInputTokens;
     }
+  }
+
+  // Kiro reports its cached input apart from uncachedInputTokens; the cache counts go out only when Kiro reported them.
+  usage() {
+    const usage = super.usage();
+    if (this.cacheReadInputTokens !== null) usage.cache_read_input_tokens = this.cacheReadInputTokens;
+    if (this.cacheCreationInputTokens !== null) usage.cache_creation_input_tokens = this.cacheCreationInputTokens;
+    return usage;
   }
 
   toolEvent(payload) {
@@ -558,7 +570,7 @@ function aggregate(buffer, model, ids, mask) {
       message.content.push(block);
     } else if (event.type === 'message_delta') {
       message.stop_reason = event.delta.stop_reason;
-      message.usage = { input_tokens: event.usage.input_tokens, output_tokens: event.usage.output_tokens };
+      message.usage = { ...event.usage };
     } else if (event.type === 'error') {
       throw new wire.WireError(event.error.message, stream.failStatus ?? 502);
     }

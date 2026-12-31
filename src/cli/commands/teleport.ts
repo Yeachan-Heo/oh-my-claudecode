@@ -12,9 +12,9 @@ import { homedir } from 'os';
 import { join, basename, isAbsolute, relative } from 'path';
 import { loadConfig } from '../../config/loader.js';
 import { parseRemoteUrl, getProvider } from '../../providers/index.js';
-import type { ProviderName, GitProvider } from '../../providers/types.js';
+import type { ProviderName, GitProvider, PRInfo } from '../../providers/types.js';
 import { validateWorktreeRemovalTarget } from '../../lib/worktree-cleanup-safety.js';
-import { githubReviewRemote, resolveBaseCommit, resolveForkSource } from './fork-source.js';
+import { githubRepositoryUrl, githubReviewRemote, matchingGitHubRemote, resolveBaseCommit, resolveForkSource } from './fork-source.js';
 import type { ForkBase, ForkSource, ForkSourceResult } from './fork-source.js';
 import {
   preserveDirtyWorktree,
@@ -43,6 +43,14 @@ export interface TeleportResult {
   baseRepository?: string | null;
   /** GitHub origins only: notes that do not stop the command. */
   warnings?: string[];
+  /** GitHub pull requests only: where `git push` from this worktree goes. null when it is not set. */
+  pushTarget?: PushTarget | null;
+}
+
+/** A GitHub repository and the branch in it that `git push` from a pull request's worktree sends to. */
+export interface PushTarget {
+  repository: string;
+  branch: string;
 }
 
 // Default worktree root directory
@@ -383,10 +391,10 @@ async function fetchProviderInfo(
   provider: GitProvider,
   owner?: string,
   repo?: string
-): Promise<{ title: string; branch?: string } | null> {
+): Promise<{ title: string; branch?: string; head?: PRInfo['head'] } | null> {
   if (type === 'pr') {
     const pr = await provider.viewPR(number, owner, repo);
-    return pr ? { title: pr.title, branch: pr.headBranch } : null;
+    return pr ? { title: pr.title, branch: pr.headBranch, head: pr.head } : null;
   }
   const issue = await provider.viewIssue(number, owner, repo);
   return issue ? { title: issue.title } : null;
@@ -396,6 +404,10 @@ interface GitHubReview {
   target: string;
   isOrigin: boolean;
   number: number;
+  /** The pull request's source repository as GitHub reports it. */
+  head?: PRInfo['head'];
+  /** The pull request's branch name in its source repository. */
+  headBranch: string;
 }
 
 function isForkSource(lookup: ForkSourceResult | undefined): lookup is ForkSource {
@@ -528,6 +540,164 @@ function createWorktree(
   }
 }
 
+// Keeps owner/repo names safe for a gh API path and a remote URL.
+const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+/** The value of a git config key, or null when the key is not set. */
+function gitConfigValue(repoRoot: string, key: string): string | null {
+  try {
+    return execFileSync('git', ['config', '--get', key], {
+      cwd: repoRoot,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+    }).trim();
+  } catch {
+    return null; // git config --get exits 1 when the key is not set
+  }
+}
+
+/** Every value of a multi-valued git config key, in file order. No values when the key is not set. */
+function gitConfigValues(repoRoot: string, key: string): string[] {
+  try {
+    return execFileSync('git', ['config', '--get-all', key], {
+      cwd: repoRoot,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+    }).split('\n').filter(value => value !== '');
+  } catch {
+    return []; // git config --get-all exits 1 when the key is not set
+  }
+}
+
+/** Whether git resolves `address` to a GitHub repository named `target`. insteadOf applies; nothing is fetched. */
+function namesTarget(repoRoot: string, address: string, target: string): boolean {
+  let resolved: string;
+  try {
+    resolved = execFileSync('git', ['ls-remote', '--get-url', '--', address], {
+      cwd: repoRoot,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+    });
+  } catch {
+    return false;
+  }
+  return namesGitHubRepository(withoutCredentials(resolved.trim()), target);
+}
+
+/**
+ * The address of a GitHub repository. A remote that already fetches from it gives an address read from its
+ * config, so the result is an address and never a remote name. git push uses the pushurl values when there are
+ * any, so they are tried first. Each raw address is kept as written, so insteadOf still applies to the new remote.
+ */
+function githubRemoteUrl(repoRoot: string, target: string): string {
+  const remotes = execFileSync('git', ['remote', '-v'], {
+    cwd: repoRoot,
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    windowsHide: true,
+  });
+  const remote = matchingGitHubRemote(target, remotes);
+  if (remote === null) return githubRepositoryUrl(target, remotes);
+
+  for (const key of [`remote.${remote}.pushurl`, `remote.${remote}.url`]) {
+    const address = gitConfigValues(repoRoot, key).find(value => namesTarget(repoRoot, value, target));
+    if (address !== undefined) return address;
+  }
+  return githubRepositoryUrl(target, remotes);
+}
+
+/** Whether an address names the GitHub repository `target`. */
+function namesGitHubRepository(address: string, target: string): boolean {
+  const parsed = parseRemoteUrl(address);
+  return parsed?.provider === 'github' && `${parsed.owner}/${parsed.repo}`.toLowerCase() === target.toLowerCase();
+}
+
+/** The address without the user name and password of an http(s) or ssh URL. Credentials stay with the credential helper. */
+function withoutCredentials(address: string): string {
+  return address.replace(/^(https?:\/\/)[^/]*@/i, '$1').replace(/^(ssh:\/\/[^/:@]+):[^/@]*@/i, '$1@');
+}
+
+/** Whether gh reports that the account can push to a repository. null when gh cannot say. */
+function canPushTo(repository: string): boolean | null {
+  try {
+    const answer = execFileSync('gh', ['api', `repos/${repository}`, '--jq', '.permissions.push'], {
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: 10000,
+      windowsHide: true,
+    });
+    return answer.trim() === 'true';
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Point `git push` in a pull request's worktree at the repository that takes its fixes. Pushes nothing.
+ * A refusal is a warning that leaves no push target. It never fails the checkout.
+ */
+function configurePrPush(request: {
+  repoRoot: string;
+  branch: string;
+  number: number;
+  target: string;
+  headBranch: string;
+  head: PRInfo['head'];
+}): { pushTarget: PushTarget | null; warnings: string[] } {
+  const { repoRoot, branch, number, target, headBranch, head } = request;
+  const refused = (warning: string) => ({ pushTarget: null, warnings: [warning] });
+  if (!head) return { pushTarget: null, warnings: [] };
+
+  // Without crossRepository the pull request's branch lives in the target repository.
+  const repository = head.crossRepository ? head.repository : target;
+  if (!repository) return refused('You cannot push to this pull request: its source repository is gone.');
+
+  const sourceAccess = canPushTo(repository);
+  if (sourceAccess === null) return refused(`Could not check push access to ${repository}. No push target was set.`);
+  if (!sourceAccess) {
+    if (head.crossRepository && !head.maintainerCanModify) {
+      return refused('You cannot push to this pull request: the author did not allow edits by maintainers.');
+    }
+    // Without an author fork the branch is in the target repository, so its access is the one that counts.
+    const targetAccess = head.crossRepository ? canPushTo(target) : sourceAccess;
+    if (targetAccess === null) return refused(`Could not check push access to ${target}. No push target was set.`);
+    if (!targetAccess) {
+      return refused(`You cannot push to this pull request: your GitHub account has no write access to ${target}.`);
+    }
+  }
+
+  const remote = `omc-pr-${number}`;
+  try {
+    execFileSync('git', ['check-ref-format', `refs/heads/${headBranch}`], { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
+    if (!REPOSITORY_PATTERN.test(repository)) throw new Error(`${repository} is not a repository name`);
+
+    const url = withoutCredentials(githubRemoteUrl(repoRoot, repository));
+    const existing = gitConfigValue(repoRoot, `remote.${remote}.url`);
+    if (existing !== null && existing !== url) {
+      return refused(`Remote ${remote} already points to another address. It was not changed, and no push target was set.`);
+    }
+
+    // The push refspec names the local branch it sends from. Another branch that still exists keeps its target.
+    const previousPush = gitConfigValue(repoRoot, `remote.${remote}.push`);
+    const previousBranch = previousPush?.split(':')[0].replace(/^\+?(refs\/heads\/)?/, '');
+    if (previousBranch !== undefined && previousBranch !== branch && branchExists(repoRoot, previousBranch)) {
+      return refused(`Remote ${remote} already pushes from branch ${previousBranch}, which still exists. It was not changed, and no push target was set.`);
+    }
+
+    const options = { cwd: repoRoot, stdio: 'pipe', windowsHide: true } as const;
+    execFileSync('git', ['config', `remote.${remote}.url`, url], options);
+    execFileSync('git', ['config', `remote.${remote}.push`, `refs/heads/${branch}:refs/heads/${headBranch}`], options);
+    execFileSync('git', ['config', `branch.${branch}.pushRemote`, remote], options);
+  } catch {
+    // git's error text names the command and so the address it was given, so none of it is reported.
+    return refused(`Could not set the push target for PR #${number}. No push target was set.`);
+  }
+  return { pushTarget: { repository, branch: headBranch }, warnings: [] };
+}
+
 /**
  * Main teleport command
  */
@@ -649,8 +819,13 @@ export async function teleportCommand(
     const slug = sanitize(title, 20);
 
     if (isPR) {
-      // For PRs, use the PR's branch
-      branchName = info.branch || `pr-${parsed.number}-review`;
+      // For PRs, use the PR's branch. A branch whose name is already taken locally gets a PR-specific name, for a fork
+      // and for the target repository alike: `git worktree add -b` refuses an existing name either way.
+      const headBranch = info.branch || `pr-${parsed.number}-review`;
+      branchName = headBranch;
+      if (branchExists(repoRoot, headBranch)) {
+        branchName = `pr-${parsed.number}-${sanitize(headBranch)}`;
+      }
       worktreeDirName = `pr/${repoName}-${parsed.number}`;
 
       if (!options.json) {
@@ -660,7 +835,7 @@ export async function teleportCommand(
       if (effectiveProviderName === 'github') {
         const target = `${located.owner}/${located.repo}`;
         const isOrigin = currentRepo.provider === 'github' && target.toLowerCase() === `${owner}/${repo}`.toLowerCase();
-        review = { target, isOrigin, number: parsed.number };
+        review = { target, isOrigin, number: parsed.number, head: info.head, headBranch };
       } else if (provider.prRefspec) {
         try {
           const refspec = provider.prRefspec
@@ -739,6 +914,18 @@ export async function teleportCommand(
   }
 
   warnings.push(...(result.warnings ?? []));
+  // A pull request's pushes go where its fixes belong. A refusal is only a warning; the worktree stays.
+  const prPush = review
+    ? configurePrPush({
+      repoRoot,
+      branch: branchName,
+      number: review.number,
+      target: review.target,
+      headBranch: review.headBranch,
+      head: review.head,
+    })
+    : undefined;
+  warnings.push(...(prPush?.warnings ?? []));
   if (!options.json) {
     for (const warning of warnings) {
       console.warn(chalk.yellow(warning));
@@ -768,6 +955,9 @@ export async function teleportCommand(
     if (title) {
       console.log(chalk.gray(`Title: ${title}`));
     }
+    if (prPush?.pushTarget) {
+      console.log(chalk.gray(`git push from this worktree goes to ${prPush.pushTarget.repository}, branch ${prPush.pushTarget.branch}. Nothing was pushed.`));
+    }
   }
 
   // GitHub origins also report where the worktree started; other providers keep the same fields.
@@ -778,6 +968,7 @@ export async function teleportCommand(
       warnings,
     }
     : {};
+  const pushFields = prPush ? { pushTarget: prPush.pushTarget } : {};
 
   if (options.json) {
     console.log(JSON.stringify({
@@ -786,6 +977,7 @@ export async function teleportCommand(
       branch: branchName,
       title,
       ...startFields,
+      ...pushFields,
     }, null, 2));
   }
 
@@ -794,6 +986,7 @@ export async function teleportCommand(
     worktreePath,
     branch: branchName,
     ...startFields,
+    ...pushFields,
   };
 }
 

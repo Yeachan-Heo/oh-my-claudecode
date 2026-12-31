@@ -261,8 +261,11 @@ function runBuzz(
     let stdout = "";
     let stderr = "";
     const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
-    child.stdout?.on("data", (chunk: Buffer) => (stdout += chunk.toString("utf-8")));
-    child.stderr?.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf-8")));
+    // The stream decoder carries a multi-byte character split across two chunks; decoding each chunk alone would corrupt it.
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => (stdout += chunk));
+    child.stderr?.on("data", (chunk: string) => (stderr += chunk));
     child.on("error", (error) => {
       clearTimeout(timer);
       resolve({ code: null, stdout, stderr: String(error) });

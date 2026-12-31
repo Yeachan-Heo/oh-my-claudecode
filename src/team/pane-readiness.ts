@@ -1,5 +1,6 @@
 import type { CliAgentType } from './model-contract.js';
 import { isBuiltinAgentType, type BuiltinAgentType } from './providers.js';
+import { BUNDLED_PANE_RULES, compilePaneRules } from './pane-rules.js';
 
 export type PaneTrustPromptKind =
   | 'directory'
@@ -41,67 +42,35 @@ export interface ProviderPanePatterns {
 
 export type StartupActivitySignal = 'busy_line' | 'live_process';
 
-const LEGACY_IDLE_PROMPT_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?[›>❯]\s*/u;
-const CURSOR_IDLE_PROMPT_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?[›>❯→]\s*/u;
-
-const SHARED_BUSY_LINES: readonly RegExp[] = [
-  /esc to interrupt/i,
-  /\bbackground terminal running\b/i,
-  /^[·✻✢✳✶✽✺✹✸✷*]\s+[A-Za-z][A-Za-z0-9''-]*(?:\s+[A-Za-z][A-Za-z0-9''-]*){0,3}(?:…|\.{3})(?:\s*\(.*\))?$/u,
-];
+const PANE_RULES = compilePaneRules(BUNDLED_PANE_RULES);
+const LEGACY_IDLE_PROMPT_LINE = PANE_RULES.shared.idlePromptLine;
 
 // Every provider is checked against these today, not only the one that draws them.
-const SHARED_PATTERNS = {
-  idlePromptLine: LEGACY_IDLE_PROMPT_LINE,
-  busyLines: SHARED_BUSY_LINES,
-  startupBannerLines: [
-    /bypass\s+permissions\s+on/i,
-    /shift\+tab\s+to\s+cycle/i,
-    /^⏵⏵\s+/,
-  ],
-  loadingLines: [
-    /\b(loading|initializing|starting up)\b/i,
-    /\bconnecting\s+to\b/i,
-  ],
-  // A status line starts with the startup word, inside an optional box border.
-  // Behind a spinner it may be any length, since it names what loads or
-  // connects. A spinner is a braille frame or one of Claude's spinner glyphs;
-  // any other leading mark opens output, a list item, quoted text or an input
-  // prompt. Without a spinner the line is short, not counting the padding and
-  // border of a box. Gemini's own status lines are read in their exact form,
-  // with or without its spinner, since they can grow long: "Resuming
-  // session..." alone or opening its MCP progress, which wraps in a narrow pane,
-  // and "Connecting to MCP servers... (n/m)" alone or with the servers it waits for.
-  startupStatusLines: [
-    /^(?:[│┃║▌▐▏▕╎┆┊]\s*)?[\u2800-\u28FF·✻✢✳✶✽✺✹✸✷]\s*(?:model:\s*)?(?:loading|initializing|starting up|connecting\s+to)\b/iu,
-    /^(?:[│┃║▌▐▏▕╎┆┊]\s*)?(?:model:\s*)?(?:loading|initializing|starting up|connecting\s+to)\b.{0,40}?\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?$/iu,
-    /^(?:[│┃║▌▐▏▕╎┆┊]\s*)?(?:[\u2800-\u28FF]\s*)?(?:Resuming session\.\.\.(?: \(|\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?$)|Connecting to MCP servers\.\.\. \(\d+\/\d+\)(?: - Waiting for: .+)?\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?$)/u,
-  ],
+const SHARED_PATTERNS: ProviderPanePatterns = {
+  ...PANE_RULES.shared,
   trustKinds: ['directory', 'codex_hooks'],
-  verifiedVersion: null,
   startupActivity: null,
-} as const satisfies ProviderPanePatterns;
+};
+
+// A provider's rules in pane-rules.json replace the shared fields they name; its trust dialogs and startup activity are
+// set here.
+function providerPatterns(
+  provider: BuiltinAgentType,
+  trustKinds: readonly PaneTrustPromptKind[],
+  startupActivity: StartupActivitySignal | null,
+): ProviderPanePatterns {
+  return { ...SHARED_PATTERNS, ...PANE_RULES.providers[provider], trustKinds, startupActivity };
+}
 
 export const PANE_PATTERNS: Readonly<Record<BuiltinAgentType, ProviderPanePatterns>> = {
-  claude: {
-    ...SHARED_PATTERNS,
-    trustKinds: ['claude_directory', ...SHARED_PATTERNS.trustKinds],
-    verifiedVersion: '2.1.325',
-  },
-  codex: {
-    ...SHARED_PATTERNS,
-    trustKinds: ['codex_resume_picker', 'codex_directory', ...SHARED_PATTERNS.trustKinds],
-    verifiedVersion: '0.167.0',
-    startupActivity: 'busy_line',
-  },
+  claude: providerPatterns('claude', ['claude_directory', ...SHARED_PATTERNS.trustKinds], null),
+  codex: providerPatterns(
+    'codex',
+    ['codex_resume_picker', 'codex_directory', ...SHARED_PATTERNS.trustKinds],
+    'busy_line',
+  ),
   gemini: SHARED_PATTERNS,
-  cursor: {
-    ...SHARED_PATTERNS,
-    idlePromptLine: CURSOR_IDLE_PROMPT_LINE,
-    busyLines: [/ctrl\+c\s+to\s+stop/i, ...SHARED_BUSY_LINES],
-    trustKinds: ['cursor_workspace_trust', ...SHARED_PATTERNS.trustKinds],
-    startupActivity: 'busy_line',
-  },
+  cursor: providerPatterns('cursor', ['cursor_workspace_trust', ...SHARED_PATTERNS.trustKinds], 'busy_line'),
   // `grok -p` 2.0.13 at xhigh drew a blank pane for its whole ~20s run.
   grok: { ...SHARED_PATTERNS, startupActivity: 'live_process' },
   antigravity: SHARED_PATTERNS,

@@ -51,16 +51,19 @@ export interface WorkItemRef {
   rev: number;
 }
 
-/** A work item as the pull reads it: the revision, the title, the state and the time of the last change. */
+/** A work item as the pull reads it: the revision, the title, the description, the state and the time of the last change. */
 export interface WorkItemData extends WorkItemRef {
   title: string;
+  description: string;
   state: string;
   changed: string;
 }
 
 /** The most ids one batch read asks for (beads/docs/integrations/azure-devops.md: 200 work items per GET). */
 export const BATCH_MAX = 200;
-const READ_FIELDS = 'System.Title,System.State,System.ChangedDate';
+const READ_FIELDS = 'System.Title,System.Description,System.State,System.ChangedDate';
+/** The most characters a System.Title keeps; a longer text is cut to it, and its whole text goes to System.Description. */
+const TITLE_MAX = 255;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -82,6 +85,46 @@ function retryAfterOf(value: string | null): number | null {
   return Number(value.trim()) * 1000;
 }
 
+/** The title of a new Task: the text cut to TITLE_MAX UTF-16 units, never between the two halves of a surrogate pair. */
+export function titleOf(text: string): string {
+  if (text.length <= TITLE_MAX) return text;
+  const last = text.charCodeAt(TITLE_MAX - 1);
+  const end = last >= 0xd800 && last <= 0xdbff ? TITLE_MAX - 1 : TITLE_MAX;
+  return text.slice(0, end);
+}
+
+/** The whole text as System.Description, which the service reads as HTML: markup characters are escaped and line breaks kept. */
+const descriptionOf = (text: string): string =>
+  text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\r?\n/g, '<br>');
+
+const NAMED_ENTITIES: ReadonlyMap<string, string> = new Map([
+  ['amp', '&'],
+  ['lt', '<'],
+  ['gt', '>'],
+  ['quot', '"'],
+  ['apos', "'"],
+  ['nbsp', ' '],
+]);
+
+/** A System.Description read back to its text: line breaks as \n, markup removed, each entity decoded once. */
+function textOfDescription(description: string): string {
+  return description
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (entity: string, body: string) => {
+      if (body.startsWith('#')) {
+        const code = body[1] === 'x' || body[1] === 'X' ? Number.parseInt(body.slice(2), 16) : Number.parseInt(body.slice(1), 10);
+        return code <= 0x10ffff ? String.fromCodePoint(code) : entity;
+      }
+      return NAMED_ENTITIES.get(body.toLowerCase()) ?? entity;
+    })
+    .replace(/\r\n/g, '\n');
+}
+
+/** Whether a work item's System.Description is the description of this text: both sides are read back to text and compared. */
+export const sameDescription = (description: string, text: string): boolean =>
+  textOfDescription(description) === textOfDescription(descriptionOf(text));
+
 function itemRef(body: unknown, where: string): WorkItemRef {
   const id = (body as { id?: unknown } | null)?.id;
   const rev = (body as { rev?: unknown } | null)?.rev;
@@ -97,7 +140,14 @@ function workItemOf(raw: unknown): WorkItemData {
     const value = item.fields?.[name];
     return typeof value === 'string' ? value : '';
   };
-  return { id: item.id, rev: item.rev, title: field('System.Title'), state: field('System.State'), changed: field('System.ChangedDate') };
+  return {
+    id: item.id,
+    rev: item.rev,
+    title: field('System.Title'),
+    description: field('System.Description'),
+    state: field('System.State'),
+    changed: field('System.ChangedDate'),
+  };
 }
 
 export class AdoClient {
@@ -185,13 +235,18 @@ export class AdoClient {
     }
   }
 
-  /** A new Task with this title, in the initial state of the process template. */
-  async createTask(project: string, title: string): Promise<WorkItemRef> {
+  /**
+   * A new Task with this text, in the initial state of the process template. The title holds the start of the text; a text longer than
+   * the title keeps its whole text in the description.
+   */
+  async createTask(project: string, text: string): Promise<WorkItemRef> {
     const where = `POST /${project}/_apis/wit/workitems/$Task`;
+    const fields: Array<{ op: 'add'; path: string; value: string }> = [{ op: 'add', path: '/fields/System.Title', value: titleOf(text) }];
+    if (text.length > TITLE_MAX) fields.push({ op: 'add', path: '/fields/System.Description', value: descriptionOf(text) });
     const body = await this.send({
       method: 'POST',
       path: `/${encodeURIComponent(project)}/_apis/wit/workitems/$Task`,
-      body: [{ op: 'add', path: '/fields/System.Title', value: title }],
+      body: fields,
       contentType: JSON_PATCH,
     });
     return itemRef(body, where);

@@ -1,0 +1,720 @@
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getRuntimePackageVersion } from '../../lib/version.js';
+import { isExternalLLMDisabled } from '../../lib/security-config.js';
+import type { RunCommand } from '../python-env.js';
+import {
+  callActive,
+  startVoice,
+  stopVoice,
+  venvPythonOf,
+  voiceReadyPath,
+  voiceRunning,
+  voiceVersionDir,
+} from '../process.js';
+import { phonePaths } from '../paths.js';
+import { runVoiceSupervisor, type SessionStatus, superviseVoice, type SupervisorOptions } from '../supervisor.js';
+import { writeSecrets } from '../secrets.js';
+import { writePhoneConfig } from '../config.js';
+import type { SessionDriver } from '../session-driver.js';
+import { callsConfigPath } from '../../voice/calls/config.js';
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
+vi.mock('../../lib/security-config.js', () => ({ isExternalLLMDisabled: vi.fn(() => false) }));
+
+const real = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+const SLEEPER = 'setInterval(() => {}, 1000)';
+const LIVEKIT_KEY = 'lk-test-key-0001';
+const LIVEKIT_SECRET = 'lk-test-secret-0001';
+const OPENAI_KEY = 'sk-test-openai-0001';
+
+const ENV_KEYS = ['OMC_HOME', 'XDG_RUNTIME_DIR', 'CLAUDE_CONFIG_DIR'] as const;
+const saved: Record<string, string | undefined> = {};
+let root: string;
+/** Every real child a test starts; killed after the test so nothing outlives it. */
+const started: ChildProcess[] = [];
+
+/** Makes the next spawn of the phone run `script` in node instead of the real command; the arguments are recorded by spawn. */
+function nextSpawnRuns(script: string): void {
+  vi.mocked(spawn).mockImplementationOnce(((_command: string, _args: readonly string[], options: SpawnOptions) => {
+    const child = real.spawn(process.execPath, ['-e', script], options);
+    started.push(child);
+    return child;
+  }) as unknown as typeof spawn);
+}
+
+/** A real harmless child that stays alive until it is killed. */
+function sleeper(): ChildProcess {
+  const child = real.spawn(process.execPath, ['-e', SLEEPER], { stdio: 'ignore' });
+  started.push(child);
+  return child;
+}
+
+/** A supervisor stand-in that registers at once: it writes the voice-ready mark the start waits for, then stays alive. */
+function registeringSleeper(): string {
+  return `require('node:fs').writeFileSync(${JSON.stringify(voiceReadyPath())}, ''); ${SLEEPER}`;
+}
+
+/** A pid of a process that has exited, so nothing owns it. */
+async function deadPid(): Promise<number> {
+  const child = real.spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
+  await new Promise((resolve) => child.once('exit', resolve));
+  return child.pid as number;
+}
+
+/** The folder of this package's version. */
+const ownDir = (): string => phonePaths(getRuntimePackageVersion()).versionDir as string;
+
+/** A version folder with a finished install: a venv Python and the mark, which the tests need not run. */
+function installedVersion(version: string): string {
+  const dir = phonePaths(version).versionDir as string;
+  mkdirSync(join(dir, 'venv', 'bin'), { recursive: true });
+  writeFileSync(venvPythonOf(dir), '');
+  writeFileSync(join(dir, '.installed'), 'digest\n');
+  return dir;
+}
+
+/** This package's version, installed. */
+function installFixture(): string {
+  return installedVersion(getRuntimePackageVersion());
+}
+
+function writePidRecord(pid: number, start: string | null, dir: string = ownDir()): void {
+  mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
+  writeFileSync(phonePaths().pidFile, JSON.stringify({ pid, start, dir }));
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  for (const key of ENV_KEYS) saved[key] = process.env[key];
+  root = mkdtempSync(join(tmpdir(), 'omc-phone-process-'));
+  process.env.OMC_HOME = join(root, 'omc');
+  process.env.XDG_RUNTIME_DIR = join(root, 'runtime');
+  process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+  vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
+});
+
+afterEach(() => {
+  for (const child of started.splice(0)) {
+    if (child.pid !== undefined) {
+      try {
+        process.kill(child.pid, 'SIGKILL');
+      } catch {
+        // already gone
+      }
+    }
+  }
+  for (const key of ENV_KEYS) {
+    if (saved[key] === undefined) delete process.env[key];
+    else process.env[key] = saved[key];
+  }
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe('startVoice', () => {
+  it('starts a detached supervisor, keeps the keys out of its arguments, and records its pid', async () => {
+    const dir = installFixture();
+    writeSecrets({ LIVEKIT_API_KEY: LIVEKIT_KEY, LIVEKIT_API_SECRET: LIVEKIT_SECRET, OPENAI_API_KEY: OPENAI_KEY });
+    nextSpawnRuns(registeringSleeper());
+
+    const started = await startVoice();
+
+    expect(started.alreadyRunning).toBe(false);
+    const [command, args, options] = vi.mocked(spawn).mock.calls.at(-1) as unknown as [string, string[], SpawnOptions];
+    expect(command).toBe(process.execPath);
+    expect(options).toMatchObject({ detached: true, cwd: dir });
+    expect(args).toEqual([process.argv[1], 'phone', 'supervise']);
+    const argsText = JSON.stringify(args);
+    for (const secret of [LIVEKIT_KEY, LIVEKIT_SECRET, OPENAI_KEY]) expect(argsText).not.toContain(secret);
+    const record = JSON.parse(readFileSync(phonePaths().pidFile, 'utf8'));
+    expect(record).toMatchObject({ pid: started.pid, dir });
+    expect(voiceRunning()).toBe(true);
+  });
+
+  it('writes runtime.json without keys, mode 0600', async () => {
+    installFixture();
+    writeSecrets({ LIVEKIT_API_KEY: LIVEKIT_KEY, LIVEKIT_API_SECRET: LIVEKIT_SECRET });
+    nextSpawnRuns(registeringSleeper());
+
+    await startVoice();
+
+    const file = phonePaths().runtimeFile;
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(readFileSync(file, 'utf8')).not.toContain(LIVEKIT_SECRET);
+  });
+
+  it('starts nothing more while the voice process runs', async () => {
+    installFixture();
+    nextSpawnRuns(registeringSleeper());
+    const first = await startVoice();
+
+    const second = await startVoice();
+
+    expect(second).toEqual({ pid: first.pid, alreadyRunning: true });
+    expect(vi.mocked(spawn)).toHaveBeenCalledTimes(1);
+  });
+
+  it('ends at once when the supervisor exits before the voice process registers, and records nothing', async () => {
+    installFixture();
+    nextSpawnRuns('process.exit(3)');
+    const began = Date.now();
+
+    await expect(startVoice({ readyWaitMs: 60_000 })).rejects.toThrow('did not register with LiveKit');
+    expect(Date.now() - began).toBeLessThan(10_000);
+    expect(existsSync(phonePaths().pidFile)).toBe(false);
+  });
+
+  it('starts when the voice process registers inside the wait', async () => {
+    installFixture();
+    const ready = voiceReadyPath();
+    nextSpawnRuns(`setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(ready)}, ''), 50); ${SLEEPER}`);
+
+    const result = await startVoice({ readyWaitMs: 5_000, readyPollMs: 10 });
+
+    expect(result.alreadyRunning).toBe(false);
+    expect(voiceRunning()).toBe(true);
+  });
+
+  it('stops the supervisor and fails with the log when the voice process never registers', async () => {
+    installFixture();
+    nextSpawnRuns(SLEEPER);
+
+    await expect(startVoice({ readyWaitMs: 100, readyPollMs: 10 })).rejects.toThrow(
+      `did not register with LiveKit; its log is ${join(phonePaths().runDir, 'voice.log')}.`,
+    );
+    const child = started.at(-1) as ChildProcess;
+    await waitFor(() => child.signalCode !== null);
+    expect(child.signalCode).toBe('SIGTERM');
+    expect(voiceRunning()).toBe(false);
+    expect(existsSync(phonePaths().pidFile)).toBe(false);
+  });
+
+  it('does not count a voice-ready mark that an earlier run left', async () => {
+    installFixture();
+    mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
+    writeFileSync(voiceReadyPath(), '');
+    nextSpawnRuns(SLEEPER);
+
+    await expect(startVoice({ readyWaitMs: 100, readyPollMs: 10 })).rejects.toThrow('did not register with LiveKit');
+    expect(existsSync(voiceReadyPath())).toBe(false);
+  });
+
+  it('writes the pid file as soon as the supervisor is spawned, so a stop finds it inside the start window', async () => {
+    installFixture();
+    nextSpawnRuns(registeringSleeper());
+
+    const starting = startVoice();
+    try {
+      await waitFor(() => vi.mocked(spawn).mock.calls.length > 0);
+      expect(existsSync(phonePaths().pidFile)).toBe(true);
+      expect(voiceRunning()).toBe(true);
+    } finally {
+      await starting;
+    }
+  });
+
+  it('writes the launcher before a start, also when this version is installed already', async () => {
+    installFixture();
+    mkdirSync(dirname(phonePaths().bridgeLauncher), { recursive: true });
+    writeFileSync(phonePaths().bridgeLauncher, '#!/bin/sh\nexec /old/version/python\n');
+    nextSpawnRuns(registeringSleeper());
+
+    await startVoice();
+
+    expect(readFileSync(phonePaths().bridgeLauncher, 'utf8')).toContain(join(ownDir(), 'bridge.py'));
+  });
+
+  it('refuses when external models are disabled, and spawns nothing', async () => {
+    installFixture();
+    vi.mocked(isExternalLLMDisabled).mockReturnValueOnce(true);
+
+    await expect(startVoice()).rejects.toThrow('External models are disabled');
+    expect(vi.mocked(spawn)).not.toHaveBeenCalled();
+  });
+
+  it('refuses when only an unfinished install exists, and installs nothing', async () => {
+    mkdirSync(join(ownDir(), 'venv', 'bin'), { recursive: true });
+    writeFileSync(venvPythonOf(ownDir()), '');
+    const run = vi.fn();
+
+    await expect(startVoice({ run })).rejects.toThrow('not installed');
+    expect(run).not.toHaveBeenCalled();
+    expect(vi.mocked(spawn)).not.toHaveBeenCalled();
+  });
+
+  it('installs this version from an older finished install, writes the launcher, and starts it', async () => {
+    const older = installedVersion('1.0.0-older');
+    const run: RunCommand = async (_command, args) => {
+      if (args[0] === '-c') return { code: 0, stdout: '3.12\n', stderr: '' };
+      if (args[0] === '-m' && args[1] === 'venv') {
+        mkdirSync(join(args[2], 'bin'), { recursive: true });
+        writeFileSync(join(args[2], 'bin', 'python'), '');
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    nextSpawnRuns(registeringSleeper());
+
+    await startVoice({ run });
+
+    expect(existsSync(join(ownDir(), '.installed'))).toBe(true);
+    expect(existsSync(join(ownDir(), 'bridge.py'))).toBe(true);
+    expect(existsSync(phonePaths().bridgeLauncher)).toBe(true);
+    expect(existsSync(join(older, '.installed'))).toBe(true);
+    expect(vi.mocked(spawn).mock.calls.at(-1)?.[2]).toMatchObject({ cwd: ownDir() });
+    expect(JSON.parse(readFileSync(phonePaths().pidFile, 'utf8')).dir).toBe(ownDir());
+  });
+
+  it('refuses without the program path of the CLI, and starts nothing', async () => {
+    installFixture();
+    const argv = process.argv;
+    process.argv = [argv[0]];
+    try {
+      await expect(startVoice()).rejects.toThrow('program path is missing');
+    } finally {
+      process.argv = argv;
+    }
+    expect(vi.mocked(spawn)).not.toHaveBeenCalled();
+  });
+
+  it('clears what a call left in the bridge inbox, and keeps the turn numbers', async () => {
+    installFixture();
+    const inbox = phonePaths().bridgeDir;
+    mkdirSync(inbox, { recursive: true, mode: 0o700 });
+    for (const name of ['call', 'blocked', 'agent-waiting', 'later-5', 'part-3-1', 'answer-3', 'taken-3']) {
+      writeFileSync(join(inbox, name), '1');
+    }
+    writeFileSync(join(inbox, 'turn-3'), 'the owner spoke');
+    nextSpawnRuns(registeringSleeper());
+
+    await startVoice();
+
+    for (const name of ['call', 'blocked', 'agent-waiting', 'later-5', 'part-3-1', 'answer-3']) {
+      expect(existsSync(join(inbox, name))).toBe(false);
+    }
+    expect(readFileSync(join(inbox, 'turn-3'), 'utf8')).toBe('');
+    expect(existsSync(join(inbox, 'taken-3'))).toBe(true);
+  });
+
+  it('clears the incoming marker the session driver leaves before a start', async () => {
+    installFixture();
+    const inbox = phonePaths().bridgeDir;
+    mkdirSync(inbox, { recursive: true, mode: 0o700 });
+    writeFileSync(join(inbox, 'incoming'), '');
+    nextSpawnRuns(registeringSleeper());
+
+    await startVoice();
+
+    expect(existsSync(join(inbox, 'incoming'))).toBe(false);
+  });
+
+  it('leaves the bridge inbox alone while a voice process runs', async () => {
+    installFixture();
+    const child = sleeper();
+    writePidRecord(child.pid as number, null);
+    const inbox = phonePaths().bridgeDir;
+    mkdirSync(inbox, { recursive: true, mode: 0o700 });
+    writeFileSync(join(inbox, 'blocked'), 'blocked\n');
+
+    expect(await startVoice()).toEqual({ pid: child.pid, alreadyRunning: true });
+    expect(readFileSync(join(inbox, 'blocked'), 'utf8')).toBe('blocked\n');
+  });
+});
+
+describe('voiceVersionDir', () => {
+  it('is the folder the running voice process records', () => {
+    installFixture();
+    const older = installedVersion('1.0.0-older');
+    const child = sleeper();
+    writePidRecord(child.pid as number, null, older);
+
+    expect(voiceVersionDir()).toBe(older);
+  });
+
+  it('is this package folder when it has a finished install', () => {
+    installedVersion('1.0.0-older');
+    const own = installFixture();
+
+    expect(voiceVersionDir()).toBe(own);
+  });
+
+  it('is the newest finished install when this package is not installed, and skips an unfinished one', async () => {
+    installedVersion('1.0.0-older');
+    await sleep(20);
+    const newer = installedVersion('1.0.0-newer');
+    await sleep(20);
+    mkdirSync(join(phonePaths().versionsDir, '1.0.0-unfinished', 'venv', 'bin'), { recursive: true });
+    writeFileSync(venvPythonOf(join(phonePaths().versionsDir, '1.0.0-unfinished')), '');
+
+    expect(voiceVersionDir()).toBe(newer);
+  });
+
+  it('throws the refusal when only an unfinished install exists', () => {
+    mkdirSync(join(ownDir(), 'venv', 'bin'), { recursive: true });
+    writeFileSync(venvPythonOf(ownDir()), '');
+
+    expect(() => voiceVersionDir()).toThrow('not installed');
+  });
+});
+
+describe('voiceRunning', () => {
+  it('is false when the recorded pid is gone', async () => {
+    writePidRecord(await deadPid(), null);
+
+    expect(voiceRunning()).toBe(false);
+  });
+
+  it('is false when the start identity of the pid differs, so a reused pid is not the supervisor', () => {
+    const child = sleeper();
+    writePidRecord(child.pid as number, '0');
+
+    expect(voiceRunning()).toBe(false);
+  });
+
+  it('is true for a live pid whose start identity is unknown', () => {
+    const child = sleeper();
+    writePidRecord(child.pid as number, null);
+
+    expect(voiceRunning()).toBe(true);
+  });
+});
+
+describe('stopVoice', () => {
+  it('passes SIGTERM on, waits until the process is gone, and removes the pid file', async () => {
+    const child = sleeper();
+    const exited = new Promise((resolve) => child.once('exit', resolve));
+    writePidRecord(child.pid as number, null);
+
+    await stopVoice();
+
+    await exited;
+    expect(voiceRunning()).toBe(false);
+    expect(existsSync(phonePaths().pidFile)).toBe(false);
+  });
+
+  it('removes the voice-ready mark with the pid file', async () => {
+    const child = sleeper();
+    writePidRecord(child.pid as number, null);
+    writeFileSync(voiceReadyPath(), '');
+
+    await stopVoice();
+
+    expect(existsSync(voiceReadyPath())).toBe(false);
+  });
+});
+
+describe('bridge inbox', () => {
+  it('stays under the state root, whatever XDG_RUNTIME_DIR names', () => {
+    expect(process.env.XDG_RUNTIME_DIR).toBeTruthy();
+    expect(phonePaths().bridgeDir).toBe(join(phonePaths().runDir, 'bridge'));
+  });
+});
+
+describe('callActive', () => {
+  it('is false for a pid of another user, which exists but cannot be signalled', () => {
+    const child = sleeper();
+    mkdirSync(phonePaths().bridgeDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(phonePaths().bridgeDir, 'call'), String(child.pid));
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => {
+      throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+    });
+    try {
+      expect(callActive()).toBe(false);
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
+  it('is true while the bridge call file names a live process', () => {
+    const child = sleeper();
+    mkdirSync(phonePaths().bridgeDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(phonePaths().bridgeDir, 'call'), String(child.pid));
+
+    expect(callActive()).toBe(true);
+  });
+
+  it('is false when the named process is gone or there is no call file', async () => {
+    mkdirSync(phonePaths().bridgeDir, { recursive: true, mode: 0o700 });
+    expect(callActive()).toBe(false);
+
+    writeFileSync(join(phonePaths().bridgeDir, 'call'), String(await deadPid()));
+    expect(callActive()).toBe(false);
+  });
+});
+
+/** A child the supervisor sees as a process: it reports exit when signalled, unless `dieOn` says otherwise. */
+class FakeChild extends EventEmitter {
+  readonly kills: string[] = [];
+  constructor(private readonly dieOn: readonly string[] = ['SIGTERM']) {
+    super();
+  }
+  kill(signal: string): boolean {
+    this.kills.push(signal);
+    if (this.dieOn.includes(signal)) this.emit('exit', null, signal);
+    return true;
+  }
+}
+
+const asChild = (child: FakeChild): ChildProcess => child as unknown as ChildProcess;
+
+async function waitFor(check: () => boolean): Promise<void> {
+  const deadline = Date.now() + 2000;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('condition not reached in time');
+    await sleep(2);
+  }
+}
+
+function supervisorOptions(overrides: Partial<SupervisorOptions>): SupervisorOptions {
+  return {
+    spawnVoice: () => asChild(new FakeChild()),
+    callActive: () => false,
+    statusOf: async (): Promise<SessionStatus> => 'working',
+    markBlocked: () => {},
+    clearBlocked: () => {},
+    clearReady: () => {},
+    restartDelayMs: 10,
+    statusPollMs: 5,
+    stopWaitMs: 50,
+    ...overrides,
+  };
+}
+
+describe('superviseVoice', () => {
+  it('restarts the voice process after a clean exit, and passes SIGTERM on when stopped', async () => {
+    const children: FakeChild[] = [];
+    const spawnVoice = vi.fn(() => {
+      const child = new FakeChild();
+      children.push(child);
+      return asChild(child);
+    });
+    const stop = new AbortController();
+    const run = superviseVoice(supervisorOptions({ spawnVoice }), stop.signal);
+
+    await waitFor(() => children.length === 1);
+    children[0].emit('exit', 0, null);
+    await waitFor(() => children.length === 2);
+    stop.abort();
+    await run;
+
+    expect(spawnVoice).toHaveBeenCalledTimes(2);
+    expect(children[1].kills).toEqual(['SIGTERM']);
+  });
+
+  it('does not restart when stopped during the restart delay', async () => {
+    const children: FakeChild[] = [];
+    const spawnVoice = vi.fn(() => {
+      const child = new FakeChild();
+      children.push(child);
+      return asChild(child);
+    });
+    const stop = new AbortController();
+    const run = superviseVoice(supervisorOptions({ spawnVoice, restartDelayMs: 1000 }), stop.signal);
+
+    await waitFor(() => children.length === 1);
+    children[0].emit('exit', 1, null);
+    stop.abort();
+    await run;
+
+    expect(spawnVoice).toHaveBeenCalledTimes(1);
+  });
+
+  it('removes the voice-ready mark before each start and after each exit', async () => {
+    const events: string[] = [];
+    const children: FakeChild[] = [];
+    const spawnVoice = vi.fn(() => {
+      events.push('spawn');
+      const child = new FakeChild();
+      children.push(child);
+      return asChild(child);
+    });
+    const clearReady = vi.fn(() => events.push('clear'));
+    const stop = new AbortController();
+    const run = superviseVoice(supervisorOptions({ spawnVoice, clearReady }), stop.signal);
+
+    await waitFor(() => children.length === 1);
+    children[0].emit('exit', 0, null);
+    await waitFor(() => children.length === 2);
+    stop.abort();
+    await run;
+
+    expect(events).toEqual(['clear', 'spawn', 'clear', 'clear', 'spawn', 'clear']);
+  });
+
+  it('starts nothing when stopped before the first start', async () => {
+    const spawnVoice = vi.fn(() => asChild(new FakeChild()));
+    const stop = new AbortController();
+    stop.abort();
+
+    await superviseVoice(supervisorOptions({ spawnVoice }), stop.signal);
+
+    expect(spawnVoice).not.toHaveBeenCalled();
+  });
+
+  it('kills the voice process after stopWaitMs when it ignores SIGTERM', async () => {
+    const child = new FakeChild(['SIGKILL']);
+    const stop = new AbortController();
+    const run = superviseVoice(supervisorOptions({ spawnVoice: () => asChild(child), stopWaitMs: 30 }), stop.signal);
+
+    stop.abort();
+    await run;
+
+    expect(child.kills).toEqual(['SIGTERM', 'SIGKILL']);
+  });
+
+  it('asks the session only during a call, and marks the bridge blocked when it is blocked', async () => {
+    let inCall = false;
+    const statusOf = vi.fn(async (): Promise<SessionStatus> => 'blocked');
+    const markBlocked = vi.fn();
+    const child = new FakeChild();
+    const stop = new AbortController();
+    const run = superviseVoice(
+      supervisorOptions({ spawnVoice: () => asChild(child), callActive: () => inCall, statusOf, markBlocked }),
+      stop.signal,
+    );
+
+    await sleep(40);
+    expect(statusOf).not.toHaveBeenCalled();
+    expect(markBlocked).not.toHaveBeenCalled();
+
+    inCall = true;
+    await waitFor(() => markBlocked.mock.calls.length > 0);
+    stop.abort();
+    await run;
+  });
+
+  it('removes the blocked mark once the session is no longer blocked', async () => {
+    const states: SessionStatus[] = ['blocked'];
+    const statusOf = vi.fn(async (): Promise<SessionStatus> => states.shift() ?? 'working');
+    const markBlocked = vi.fn();
+    const clearBlocked = vi.fn();
+    const stop = new AbortController();
+    const run = superviseVoice(
+      supervisorOptions({
+        spawnVoice: () => asChild(new FakeChild()),
+        callActive: () => true,
+        statusOf,
+        markBlocked,
+        clearBlocked,
+      }),
+      stop.signal,
+    );
+
+    await waitFor(() => clearBlocked.mock.calls.length > 0);
+    stop.abort();
+    await run;
+
+    expect(markBlocked).toHaveBeenCalledTimes(1);
+    expect(markBlocked.mock.invocationCallOrder[0]).toBeLessThan(clearBlocked.mock.invocationCallOrder[0]);
+  });
+
+  it('a failed session check neither marks nor clears the bridge', async () => {
+    let inCall = true;
+    const markBlocked = vi.fn();
+    const clearBlocked = vi.fn();
+    const child = new FakeChild();
+    const stop = new AbortController();
+    const run = superviseVoice(
+      supervisorOptions({
+        spawnVoice: () => asChild(child),
+        callActive: () => inCall,
+        statusOf: async () => {
+          throw new Error('session query failed');
+        },
+        markBlocked,
+        clearBlocked,
+      }),
+      stop.signal,
+    );
+
+    await sleep(40);
+    inCall = false;
+    stop.abort();
+    await run;
+
+    expect(markBlocked).not.toHaveBeenCalled();
+    expect(clearBlocked).not.toHaveBeenCalled();
+  });
+
+  it('keeps the blocked mark when a later session check fails', async () => {
+    let checks = 0;
+    const statusOf = vi.fn(async (): Promise<SessionStatus> => {
+      checks += 1;
+      if (checks === 1) return 'blocked';
+      throw new Error('session query failed');
+    });
+    const markBlocked = vi.fn();
+    const clearBlocked = vi.fn();
+    const stop = new AbortController();
+    const run = superviseVoice(
+      supervisorOptions({
+        spawnVoice: () => asChild(new FakeChild()),
+        callActive: () => true,
+        statusOf,
+        markBlocked,
+        clearBlocked,
+      }),
+      stop.signal,
+    );
+
+    await waitFor(() => statusOf.mock.calls.length >= 3);
+    stop.abort();
+    await run;
+
+    expect(markBlocked).toHaveBeenCalledTimes(1);
+    expect(clearBlocked).not.toHaveBeenCalled();
+  });
+});
+
+describe('runVoiceSupervisor', () => {
+  it('passes every SIGTERM on as one stop, and returns only after the voice process has exited', async () => {
+    installFixture();
+    installPhoneConfig();
+    const ready = join(root, 'voice-ready');
+    const stopped = join(root, 'voice-stopped');
+    nextSpawnRuns(
+      `const fs = require('node:fs');` +
+        `process.on('SIGTERM', () => { fs.writeFileSync(${JSON.stringify(stopped)}, 'stop'); setTimeout(() => process.exit(0), 100); });` +
+        `fs.writeFileSync(${JSON.stringify(ready)}, 'ready'); setInterval(() => {}, 1000);`,
+    );
+    const driver: SessionDriver = {
+      prepare: vi.fn(async () => {}),
+      ensureWaiting: vi.fn(async () => ({ ok: true as const })),
+      status: vi.fn(async () => 'waiting' as const),
+      stop: vi.fn(async () => {}),
+    };
+
+    const run = runVoiceSupervisor({ driver });
+    await waitFor(() => existsSync(ready));
+    // The first SIGTERM asks for the stop; the second, while the call ends, must not kill this process.
+    process.kill(process.pid, 'SIGTERM');
+    await waitFor(() => existsSync(stopped));
+    process.kill(process.pid, 'SIGTERM');
+    await run;
+
+    expect(existsSync(stopped)).toBe(true);
+    expect(started.at(-1)?.exitCode).toBe(0);
+  });
+});
+
+/** A phone with its settings, as setup leaves it; the numbers are made up. */
+function installPhoneConfig(): void {
+  mkdirSync(dirname(callsConfigPath()), { recursive: true });
+  writeFileSync(callsConfigPath(), JSON.stringify({ defaultMode: 'classic', port: 8080 }));
+  writePhoneConfig({
+    accountId: `AC${'a'.repeat(32)}`,
+    from: '+48600300400',
+    ownerNumber: '+48500100200',
+    language: 'pl-PL',
+    fishVoiceId: 'voice-test-0001',
+    livekitUrl: 'wss://lk.test.invalid',
+    trunkId: 'ST_testtrunk1',
+  });
+}

@@ -388,15 +388,17 @@ async function reportFindingsHandler(args: unknown): Promise<ToolReply> {
   if (problem !== undefined) return fail(problem);
 
   const file = reviewFilePath(reviewId);
-  // The report path that `omc review save-artifact` attached belongs to the review, not to one list of findings: it carries over.
-  // A damaged file is reported and left as it is, so the path is not lost by an overwrite.
+  const headSha = input.headSha?.toLowerCase();
+  // The report path that `omc review save-artifact` attached belongs to the head of the saved review: it carries over only to a call for
+  // the same head, so a report of an earlier round is never published on a new commit. A damaged file is reported and left as it is, so
+  // the path is not lost by an overwrite.
   let reportPath: string | undefined;
   try {
-    reportPath = existsSync(file) ? readStoredReview(file).reportPath : undefined;
+    const stored = existsSync(file) ? readStoredReview(file) : undefined;
+    reportPath = stored !== undefined && stored.headSha === headSha ? stored.reportPath : undefined;
   } catch (error) {
     return fail(`${error instanceof Error ? error.message : String(error)}. The findings were not saved: fix or remove the file and call again.`);
   }
-  const headSha = input.headSha?.toLowerCase();
   // The profile exists only while the rounds are on: then a profile saved for this head stays when the call omits it.
   const profile = roundsOn && headSha !== undefined ? (input.profile ?? savedProfileOfHead(reviewId, headSha)) : undefined;
   // The stored secret literals are masked in the text fields before the save, and before the short summary is cut, so a cut cannot leave a part of a secret.

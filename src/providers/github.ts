@@ -19,7 +19,10 @@ export class GitHubProvider implements GitProvider {
     try {
       const args = ['pr', 'view', String(number)];
       if (owner && repo) args.push('--repo', `${owner}/${repo}`);
-      args.push('--json', 'title,headRefName,baseRefName,body,url,author');
+      args.push(
+        '--json',
+        'title,headRefName,baseRefName,body,url,author,isCrossRepository,headRepository,headRepositoryOwner,maintainerCanModify',
+      );
       const raw = execFileSync('gh', args, {
         encoding: 'utf-8',
         timeout: 10000,
@@ -27,6 +30,17 @@ export class GitHubProvider implements GitProvider {
         env: this.env,
       });
       const data = JSON.parse(raw);
+      // Without a boolean isCrossRepository the response does not say where the head branch lives.
+      const head =
+        typeof data.isCrossRepository === 'boolean'
+          ? {
+              ...(data.headRepositoryOwner?.login && data.headRepository?.name
+                ? { repository: `${data.headRepositoryOwner.login}/${data.headRepository.name}` }
+                : {}),
+              crossRepository: data.isCrossRepository,
+              maintainerCanModify: data.maintainerCanModify === true,
+            }
+          : undefined;
       return {
         title: data.title,
         headBranch: data.headRefName,
@@ -34,6 +48,7 @@ export class GitHubProvider implements GitProvider {
         body: data.body,
         url: data.url,
         author: data.author?.login,
+        head,
       };
     } catch {
       return null;

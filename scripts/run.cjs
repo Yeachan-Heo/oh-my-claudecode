@@ -141,7 +141,9 @@ const PROTOCOL_SOURCE_IDLE_MS = 80;
 // These hooks run synchronous git probes that a Worker cannot interrupt, so they are deliberately
 // absent and stay on the killable child path: budget-guard.mjs, workflow-drift-guard.mjs,
 // code-simplifier.mjs, persistent-mode.mjs, session-start.mjs, subagent-tracker.mjs and
-// post-tool-use-failure.mjs.
+// post-tool-use-failure.mjs. budget-gate.mjs is included: its state-root resolution reaches the
+// same bounded synchronous git probe (5 s) as git-guardrails.mjs and pre-tool-enforcer.mjs,
+// which already run as Workers.
 const TRUSTED_WORKER_HOOKS = new Map([
   ['keyword-detector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 8000 }],
   // The media step of skill-injector (OMC_MEDIA_UNDERSTANDING=1) can run for its whole media deadline, so the cap is lifted
@@ -149,6 +151,7 @@ const TRUSTED_WORKER_HOOKS = new Map([
   ['skill-injector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 12000, timeoutCapLiftedBy: 'OMC_MEDIA_UNDERSTANDING' }],
   ['git-guardrails.mjs', { event: 'PreToolUse' }],
   ['pre-tool-enforcer.mjs', { event: 'PreToolUse' }],
+  ['budget-gate.mjs', { event: 'PreToolUse' }],
   ['post-tool-verifier.mjs', { event: 'PostToolUse' }],
   ['project-memory-posttool.mjs', { event: 'PostToolUse' }],
   ['post-tool-rules-injector.mjs', { event: 'PostToolUse' }],
@@ -1115,8 +1118,8 @@ function grepContextPreCheck(targetPath, env = process.env) {
 }
 
 // channel-stream-hook.mjs does nothing unless OMC_CHANNEL_STREAM is set (the same test the script makes). Returns 0 to exit
-// without starting it, or null to run it. It is registered for StopFailure, so with the switch off only
-// run.cjs itself starts, not the script.
+// without starting it, or null to run it. It is registered for StopFailure and Interrupt, so with the switch off only
+// run.cjs itself starts, not the script. The check reads the script path only, so it applies to both events alike.
 function channelStreamPreCheck(targetPath, env = process.env) {
   if (basename(targetPath) !== 'channel-stream-hook.mjs') return null;
   return env.OMC_CHANNEL_STREAM ? null : 0;

@@ -101,6 +101,23 @@ export interface TelegramPollResult {
   nextOffset: number;
 }
 
+/**
+ * Tells Telegram that a button press was received, so the button stops waiting. Best effort: a failure is ignored,
+ * because the press is already recorded and an unanswered button only keeps its spinner.
+ */
+async function answerCallbackQuery(options: { token: string; fetchImpl?: FetchLike; signal?: AbortSignal }, callbackQueryId: string): Promise<void> {
+  try {
+    await (options.fetchImpl ?? fetch)(`${TELEGRAM_API}/bot${options.token}/answerCallbackQuery`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ callback_query_id: callbackQueryId }),
+      signal: requestSignal(options.signal),
+    });
+  } catch {
+    // Ignored on purpose, see above.
+  }
+}
+
 /** One getUpdates call from `offset`. nextOffset is one past the last update seen, so a restart does not repeat it. */
 export async function pollTelegram(options: {
   token: string;
@@ -119,12 +136,18 @@ export async function pollTelegram(options: {
     signal: requestSignal(options.signal),
   });
   if (!response.ok) throw new Error(`telegram getUpdates: HTTP ${response.status}`);
-  const body = (await response.json()) as { result?: Array<{ update_id: number }> };
+  const body = (await response.json()) as {
+    result?: Array<{ update_id: number; callback_query?: { id?: unknown; message?: { chat?: { id?: unknown } } } }>;
+  };
   const updates = Array.isArray(body.result) ? body.result : [];
   let nextOffset = options.offset;
   const records: NewInboundRecord[] = [];
   for (const update of updates) {
     nextOffset = Math.max(nextOffset, update.update_id + 1);
+    const press = update.callback_query;
+    if (press && press.id !== undefined && str(press.message?.chat?.id) === options.chatId) {
+      await answerCallbackQuery(options, str(press.id));
+    }
     const record = telegramRecord(update, options.chatId);
     if (record) records.push(record);
   }

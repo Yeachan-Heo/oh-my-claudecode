@@ -11,7 +11,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { createInterface } from 'readline';
 import { untrustedEnvelopeAround } from '../../../scripts/lib/context-text-sanitize.mjs';
-import { isolatedClaudeArgs } from '../../lib/isolated-claude.js';
+import { type SystemPrompt, claudeLaunch, isolatedClaudeArgs, killClaude, stopClaude } from '../../lib/isolated-claude.js';
 import type { CallPolicy } from './config.js';
 import { MAX_SPOKEN_CHARS, POLICY_LINES } from './turn.js';
 
@@ -60,8 +60,6 @@ export type StartFastAgent = (options: FastAgentOptions) => Promise<FastAgent>; 
 
 const DEFAULT_FIRST_TEXT_MS = 10_000;
 const DEFAULT_RESULT_MS = 10_000;
-/** After SIGTERM, a process that is still alive is killed this long later. */
-const KILL_GRACE_MS = 5_000;
 /** How much of claude's own text, its first stderr line or its error result, goes into an error message. */
 const DETAIL_CHARS = 200;
 const NOT_OBJECT = 'the reply does not start with a JSON object';
@@ -91,17 +89,17 @@ interface StreamLine {
 }
 
 /** Processes still running, with their temporary directories. They are removed at exit if their session was never closed. */
-const liveChildren = new Map<ChildProcessWithoutNullStreams, string>();
+const liveChildren = new Map<ChildProcessWithoutNullStreams, { dir: string; viaCmd: boolean }>();
 let exitHookInstalled = false;
 
-function trackChild(child: ChildProcessWithoutNullStreams, dir: string): void {
-  liveChildren.set(child, dir);
+function trackChild(child: ChildProcessWithoutNullStreams, dir: string, viaCmd: boolean): void {
+  liveChildren.set(child, { dir, viaCmd });
   if (exitHookInstalled) return;
   exitHookInstalled = true;
   process.once('exit', () => {
-    for (const [live, liveDir] of liveChildren) {
-      live.kill('SIGKILL');
-      rmSync(liveDir, { recursive: true, force: true });
+    for (const [live, entry] of liveChildren) {
+      killClaude(live, entry.viaCmd);
+      rmSync(entry.dir, { recursive: true, force: true });
     }
     liveChildren.clear();
   });
@@ -427,6 +425,7 @@ class FastSession implements FastAgent {
     private readonly child: ChildProcessWithoutNullStreams,
     private readonly dir: string,
     options: FastAgentOptions,
+    private readonly viaCmd: boolean,
   ) {
     this.task = options.task;
     this.instructions = options.instructions;
@@ -628,9 +627,7 @@ class FastSession implements FastAgent {
     for (const exchange of this.queue.splice(0)) exchange.reject(error);
     if (!this.exited) {
       this.child.stdin.end();
-      this.child.kill('SIGTERM');
-      this.killTimer = setTimeout(() => this.child.kill('SIGKILL'), KILL_GRACE_MS);
-      this.killTimer.unref();
+      this.killTimer = stopClaude(this.child, this.viaCmd);
     }
     if (notify) for (const listener of this.listeners) listener(reason);
   }
@@ -688,7 +685,7 @@ function turnText(input: FastTurnInput, task: string | undefined, instructions: 
   return lines.join('\n');
 }
 
-/** The rules stay in the system prompt, which is in argv. The task, the owner's instructions and the callee's words never go there. */
+/** The rules stay in the system prompt: in argv, or in a file when cmd.exe starts claude (see claudeLaunch). The task, the owner's instructions and the callee's words never go there. */
 function systemPrompt(policy: FastAgentOptions['policy']): string {
   return [
     'You speak for the owner on a phone call. Each message you get is the next turn of that call.',
@@ -699,10 +696,10 @@ function systemPrompt(policy: FastAgentOptions['policy']): string {
   ].join('\n');
 }
 
-function claudeArgs(options: FastAgentOptions): string[] {
+function claudeArgs(options: FastAgentOptions, prompt: SystemPrompt): string[] {
   return [
     // No --max-turns: the limit would count every turn of the call, and this agent has no tools to limit.
-    ...isolatedClaudeArgs(systemPrompt(options.policy), options.model, null),
+    ...isolatedClaudeArgs(prompt, options.model, null),
     '--input-format',
     'stream-json',
     '--output-format',
@@ -715,19 +712,23 @@ function claudeArgs(options: FastAgentOptions): string[] {
 }
 
 /**
- * Starts one `claude` process for a call. Resolves on spawn. A spawn failure, such as a missing claude program, rejects
- * with the error from spawn itself, so its `code` and `syscall` are kept for the caller.
+ * Starts one `claude` process for a call. Resolves on spawn. A failure to start, such as a missing claude program, rejects
+ * with an error whose `code` and `syscall` are kept for the caller (ENOENT, `spawn claude`), before any call is placed.
  */
 export const startFastAgent: StartFastAgent = (options) => {
   const dir = mkdtempSync(join(tmpdir(), 'omc-fast-claude-'));
   const removeDir = (): void => rmSync(dir, { recursive: true, force: true });
   let spawned: ChildProcessWithoutNullStreams;
+  let viaCmd: boolean;
   try {
+    const launch = claudeLaunch(dir, systemPrompt(options.policy), (prompt) => claudeArgs(options, prompt));
+    viaCmd = launch.viaCmd;
     // The callee is a stranger: the owner's CLAUDE.md files must not reach this session, or it could repeat them.
-    spawned = spawn('claude', claudeArgs(options), {
+    spawned = spawn(launch.file, launch.args, {
       cwd: dir,
       env: { ...process.env, DISABLE_OMC: '1', CLAUDE_CODE_EFFORT_LEVEL: 'low', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1' },
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsVerbatimArguments: launch.windowsVerbatimArguments === true,
     });
   } catch (error) {
     removeDir();
@@ -738,8 +739,8 @@ export const startFastAgent: StartFastAgent = (options) => {
     let started = false;
     child.once('spawn', () => {
       started = true;
-      trackChild(child, dir);
-      resolve(new FastSession(child, dir, options));
+      trackChild(child, dir, viaCmd);
+      resolve(new FastSession(child, dir, options, viaCmd));
     });
     child.once('error', (error: Error) => {
       if (started) return;

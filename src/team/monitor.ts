@@ -22,7 +22,7 @@ import { WORKER_NAME_SAFE_PATTERN } from './contracts.js';
 import { TeamPaths, absPath, canonicalTeamStatePath, teamIdentityCwd } from './state-paths.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
 import { isValidStrictProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from './team-owner-epoch.js';
-import { describeTeamLeader } from './team-leader.js';
+import { describeTeamLeader, nextLeaderProcess, type LeaderReading } from './team-leader.js';
 import type {
   TeamConfig,
   TeamInstanceBinding,
@@ -211,7 +211,8 @@ function isWorkerParked(value: unknown): boolean {
 function isLeaderProcess(value: unknown): boolean {
   return isRecord(value) && isSafeCounter(value.pid) && value.pid > 0 && isNonEmptyString(value.start_identity)
     && (value.boot_id === null || isNonEmptyString(value.boot_id))
-    && (value.pid_namespace === null || isNonEmptyString(value.pid_namespace));
+    && (value.pid_namespace === null || isNonEmptyString(value.pid_namespace))
+    && (value.machine_id === undefined || value.machine_id === null || isNonEmptyString(value.machine_id));
 }
 
 /** A takeover keeps at most this many former leader sessions. */
@@ -899,11 +900,23 @@ export async function saveTeamConfigAtRevision(
 const REBIND_LEADER_ATTEMPTS = 3;
 
 /**
- * Moves a team's leader_session_id from the session that ended with /clear or /resume to its successor.
+ * Whether two recorded leader processes name the same process: pid, start identity, boot and pid namespace equal, and the machine ids
+ * equal where both are known. A record without a machine id (or with null) is not compared on it, so an unchanged process writes nothing.
+ */
+function sameLeaderProcess(a: TeamLeaderProcess | undefined, b: TeamLeaderProcess | undefined): boolean {
+  if (!a || !b) return a === b;
+  return a.pid === b.pid && a.start_identity === b.start_identity && a.boot_id === b.boot_id && a.pid_namespace === b.pid_namespace
+    && (typeof a.machine_id !== 'string' || typeof b.machine_id !== 'string' || a.machine_id === b.machine_id);
+}
+
+/**
+ * Moves a team's leader_session_id from the session that ended with /clear or /resume to its successor, and records the leader
+ * process from `reading` in the same write. A same-session call (from === to) refreshes only that process; it moves nothing.
+ * A same-session call whose process is unchanged writes nothing and does not bump state_revision.
  * The write goes through saveTeamConfigAtRevision: the team config lock and the revision CAS both apply.
- * Returns false when the team already has another leader (nothing to move), or when its recorded process may still run and is not
- * `leaderProcess`, the process of this hook: a live leader of another pid is not taken over. Throws when the leader cannot be moved:
- * the config is missing or not revisioned, or every attempt lost a revision race.
+ * Returns false when the team already has another leader (nothing to move), when its recorded process may still run and is not the
+ * process of this hook (a live leader of another pid is not taken over), or when a same-session call has nothing to write.
+ * Throws when the leader cannot be moved: the config is missing or not revisioned, or every attempt lost a revision race.
  * The config lock is bounded by PROCESS_START_PROBE_TIMEOUT_MS for its wait and its process-start reads, so the SessionStart
  * hook finishes in its budget; a lock that cannot be checked in time throws and the caller keeps its marker.
  */
@@ -912,47 +925,39 @@ export async function rebindTeamLeaderSession(
   cwd: string,
   fromSessionId: string,
   toSessionId: string,
-  leaderProcess?: TeamLeaderProcess,
+  reading: LeaderReading,
 ): Promise<boolean> {
-  return writeTeamLeaderRecord(
-    teamName,
-    cwd,
-    fromSessionId,
-    toSessionId,
-    leaderProcess,
-    { leaderSessionRebind: { from: fromSessionId } },
-    (config) => !leaderHeldByOtherProcess(config, leaderProcess),
-  );
-}
-
-/**
- * Replaces the leader process of a team that `sessionId` already leads, in one revision: a /resume keeps the session id and starts
- * a new process. The record stays while the process it names still runs, so a second process that resumes the same session does not
- * take the record from a live leader. The check runs on the config of every write attempt. Returns false when the team has another
- * leader or its recorded process may still run. Same lock, revision CAS and retries as rebindTeamLeaderSession.
- */
-export async function refreshTeamLeaderProcess(teamName: string, cwd: string, sessionId: string, leaderProcess?: TeamLeaderProcess): Promise<boolean> {
-  return writeTeamLeaderRecord(teamName, cwd, sessionId, sessionId, leaderProcess, {}, (config) => !leaderRecordMayStillRun(config, leaderProcess));
+  return saveRevisedTeamConfig(teamName, cwd, { leaderSessionRebind: { from: fromSessionId } }, (config) => {
+    if (config.leader_session_id !== fromSessionId) return null;
+    if (leaderHeldByOtherProcess(config, reading)) return null;
+    let leaderProcess = nextLeaderProcess(config, reading, fromSessionId === toSessionId);
+    // Without a readable process the old record goes only when its process is gone: a failed probe never erases a record whose process may still run.
+    if (leaderProcess === undefined && leaderRecordMayStillRun(config)) leaderProcess = config.leader_process;
+    if (fromSessionId === toSessionId && sameLeaderProcess(config.leader_process, leaderProcess)) return null;
+    const proposed: TeamConfig = { ...config, leader_session_id: toSessionId };
+    if (leaderProcess) proposed.leader_process = leaderProcess;
+    else delete proposed.leader_process;
+    return proposed;
+  });
 }
 
 /**
  * Whether the leader process a config records may still run: it is alive, or its state is unreadable while its strict identity is well
- * formed (a probe that failed says nothing about the process). A dead, foreign or absent record may not. `host` is this hook's process
- * when it is known.
+ * formed (a probe that failed says nothing about the process). A dead, foreign or absent record may not.
  */
-function leaderRecordMayStillRun(config: TeamConfig, host?: TeamLeaderProcess): boolean {
-  const leader = describeTeamLeader(config, PROCESS_START_PROBE_TIMEOUT_MS, host);
+function leaderRecordMayStillRun(config: TeamConfig): boolean {
+  const leader = describeTeamLeader(config);
   if (leader.reason === 'same_process') return true;
   return leader.reason === 'unreadable' && isValidStrictProcessStartIdentity(config.leader_process?.start_identity);
 }
 
 /**
- * Whether the record of `config` names a process that may still run and is not `host`, the process of this hook. Without a readable
- * host there is nothing to compare, so the record does not block the write.
+ * Whether the record of `config` names another process that may still run. Without a readable process of this hook there is nothing to
+ * compare, so the record does not block the write.
  */
-function leaderHeldByOtherProcess(config: TeamConfig, host: TeamLeaderProcess | undefined): boolean {
-  if (host === undefined) return false;
-  return config.leader_process?.pid !== host.pid && leaderRecordMayStillRun(config, host);
+function leaderHeldByOtherProcess(config: TeamConfig, reading: LeaderReading): boolean {
+  if (reading.process === undefined) return false;
+  return config.leader_process !== undefined && config.leader_process.pid !== reading.pid && leaderRecordMayStillRun(config);
 }
 
 /**
@@ -978,27 +983,6 @@ async function saveRevisedTeamConfig(
     })) return true;
   }
   throw new Error(`lost ${REBIND_LEADER_ATTEMPTS} revision races; nothing was written`);
-}
-
-async function writeTeamLeaderRecord(
-  teamName: string,
-  cwd: string,
-  fromSessionId: string,
-  toSessionId: string,
-  leaderProcess: TeamLeaderProcess | undefined,
-  authorization: Pick<SaveTeamConfigAtRevisionOptions, 'leaderSessionRebind'>,
-  mayWrite: (config: TeamConfig) => boolean = () => true,
-): Promise<boolean> {
-  return saveRevisedTeamConfig(teamName, cwd, authorization, (config) => {
-    if (config.leader_session_id !== fromSessionId) return null;
-    if (!mayWrite(config)) return null;
-    const proposed: TeamConfig = { ...config, leader_session_id: toSessionId };
-    // The process of the leader moves with the session, in this same revision. Without a readable process the old record goes only
-    // when its process is gone: a failed probe never erases a record whose process may still run.
-    if (leaderProcess) proposed.leader_process = leaderProcess;
-    else if (!leaderRecordMayStillRun(config)) delete proposed.leader_process;
-    return proposed;
-  });
 }
 
 /**

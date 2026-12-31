@@ -104,6 +104,11 @@ interface Job {
   status?: string;
 }
 
+/** A trigger job; `downstream_pipeline` is the pipeline it started in another project, when GitLab created one. */
+interface Bridge extends Job {
+  downstream_pipeline?: { id?: number; project_id?: number; status?: string } | null;
+}
+
 interface Note {
   body?: string | null;
   system?: boolean;
@@ -257,18 +262,36 @@ async function pipelineId(target: GitlabTarget, input: ViewInput): Promise<numbe
   return pipelines[0].id;
 }
 
+/** A job line; a job with an id names it, the id that job_log takes. */
+function jobLine(job: Job): string {
+  const line = `  ${text(job.stage)}/${text(job.name)} ${text(job.status)}`;
+  return typeof job.id === 'number' ? `${line} (job_id ${job.id})` : line;
+}
+
+/** A trigger job line: its downstream pipeline's id and project, which pipeline_view takes. No job_id: job_log does not take it. */
+function bridgeLine(bridge: Bridge): string {
+  const line = `  ${text(bridge.stage)}/${text(bridge.name)} ${text(bridge.status)}`;
+  const downstream = bridge.downstream_pipeline;
+  if (!downstream) return `${line} (no downstream pipeline)`;
+  const parts = [
+    typeof downstream.id === 'number' ? `downstream pipeline_id ${downstream.id}` : 'downstream pipeline',
+  ];
+  if (typeof downstream.project_id === 'number') parts.push(`project ${downstream.project_id}`);
+  if (downstream.status) parts.push(downstream.status);
+  return `${line} (${parts.join(', ')})`;
+}
+
 /** The status and the text of a pipeline: its jobs and its trigger (bridge) jobs, every job whatever its allow_failure. */
 async function pipelineState(target: GitlabTarget, id: number): Promise<{ status: string; text: string }> {
   const base = `${projectEndpoint(target.project)}/pipelines/${id}`;
   const pipeline = await glabJson<Pipeline>(target, base);
   const jobs = await glabPages<Job>(target, `${base}/jobs`);
-  const bridges = await glabPages<Job>(target, `${base}/bridges`);
+  const bridges = await glabPages<Bridge>(target, `${base}/bridges`);
   const status = text(pipeline.status);
   const warnings = jobs.complete && bridges.complete ? [] : [listIncomplete('jobs and bridges')];
   const lines = [...warnings, pipelineLine(pipeline)];
-  for (const job of [...jobs.items, ...bridges.items]) {
-    lines.push(`  ${text(job.stage)}/${text(job.name)} ${text(job.status)}`);
-  }
+  for (const job of jobs.items) lines.push(jobLine(job));
+  for (const bridge of bridges.items) lines.push(bridgeLine(bridge));
   return { status, text: lines.join('\n') };
 }
 

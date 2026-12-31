@@ -4,7 +4,8 @@
 // At or above the stop threshold: PAUSE and STOP markers, plus termination of running processes whose command line matches
 // quota.stopPattern, together with their descendants (SIGTERM to the deepest descendants first, then the match; SIGKILL after
 // OMC_PROVIDER_STOP_KILL_MS, default 10 s, for survivors that keep their start time). The guard, its ancestors and PID 1 are never signalled.
-// Every signalled match is appended to aborted.tsv (time, pid, --settings file, cwd, session id for --resume).
+// Every signalled match is appended to aborted.tsv (time, pid, --settings file, cwd, session id for --resume); on Windows cwd and session
+// are empty (unknown) and quota-guard.log says so.
 // A read error or incomplete read leaves files and state unchanged. Below the pause threshold the markers are removed.
 // The pool directory (quota.pool.dir or OMC_PROVIDER_POOL_DIR) and the stop pattern (quota.stopPattern or OMC_PROVIDER_STOP_PATTERN)
 // have no defaults: without them the guard exits with code 2 and writes nothing.
@@ -40,8 +41,10 @@ function killDelayFromEnv(env) {
 }
 
 // Linux reads /proc and pgrep. macOS has no /proc, Windows has no pgrep and no ps: off Linux one process table gives pid, parent, start and command line
-// (`ps` on macOS, Win32_Process on Windows). The start is the text the table prints; it is compared only with itself. An unreadable table throws.
+// (`ps` on macOS, Win32_Process on Windows). The start is the text the table prints (Windows: UTC, see startedNotBefore); elsewhere it is compared only with itself. An unreadable table throws.
 const LINUX = process.platform === 'linux';
+const MACOS = process.platform === 'darwin';
+const WIN32 = process.platform === 'win32';
 function processTable() {
   const rows = new Map();
   if (process.platform === 'win32') {
@@ -62,9 +65,22 @@ function processTable() {
   if (rows.size === 0) throw new Error('ps process table has no readable rows');
   return rows;
 }
+// Windows keeps ParentProcessId of a child after its parent has died, and reuses pids: there a row is a child only when it did not start
+// before its parent. A start that does not parse proves nothing, so such a row is not taken. The Windows start is UTC text without a zone
+// (see processTable), so it is read as UTC: a local-time reading would reorder starts on the days the clocks change.
+const utcMs = (start) => (start ? Date.parse(`${start} UTC`) : NaN);
+const startedNotBefore = (childStart, parentStart) => {
+  const c = utcMs(childStart);
+  const q = utcMs(parentStart);
+  return Number.isFinite(c) && Number.isFinite(q) && c >= q;
+};
 // Child pids of `p`: from the table off Linux, else from /proc/<p>/task/*/children. null when the process is gone.
 function childPids(p, table) {
-  if (table) return table.has(p) ? [...table].filter(([, row]) => row.ppid === p).map(([pid]) => pid) : null;
+  if (table) {
+    if (!table.has(p)) return null;
+    const parentStart = table.get(p).start;
+    return [...table].filter(([, row]) => row.ppid === p && (!WIN32 || startedNotBefore(row.start, parentStart))).map(([pid]) => pid);
+  }
   let task;
   try { task = readdirSync(`/proc/${p}/task`); } catch { return null; }
   const pids = [];
@@ -118,8 +134,17 @@ function checkCandidate(pid, pattern, readers = {}, table = null) {
   return { pid, cmd, start };
 }
 
-// Working directory of a process from the /proc link; no access or process gone: ''.
-const cwdOf = (pid) => { try { return readlinkSync(`/proc/${pid}/cwd`); } catch { return ''; } };
+// Working directory of a process: the /proc link on Linux; `lsof` on macOS, with a time limit. '' when unknown (process gone, lsof missing,
+// timed out, no cwd row). Windows has no such read: '' there, and stopMatching logs that cwd and session are unknown.
+const LSOF_TIMEOUT_MS = 5_000;
+const cwdOf = (pid) => {
+  if (LINUX) { try { return readlinkSync(`/proc/${pid}/cwd`); } catch { return ''; } }
+  if (!MACOS) return '';
+  const r = spawnSync('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], { encoding: 'utf8', timeout: LSOF_TIMEOUT_MS });
+  if (r.error || r.status !== 0 || !r.stdout) return '';
+  const name = r.stdout.split('\n').find((line) => line.startsWith('n')); // -Fn: name fields start with n
+  return name ? name.slice(1) : '';
+};
 
 // Descendants of a pid (without the pid itself), post-order (deepest first), from /proc/<pid>/task/*/children.
 // Entries are {pid, start}; the start time of a child is read at the same moment as its children list,
@@ -223,7 +248,10 @@ function stopMatching(pattern, dir, env, inject = {}) {
     const sentToTarget = send([{ pid, start: target.start }], table);
     signals += sentToTarget;
     n += sentToTarget;
-    if (sentToTarget > 0) { try { appendFileSync(join(dir, ABORTED_FILE), `${timestamp()}\t${pid}\t${settings}\t${cwd}\t${session}\n`); } catch { /* writing the record does not block the signals */ } }
+    if (sentToTarget > 0) {
+      try { appendFileSync(join(dir, ABORTED_FILE), `${timestamp()}\t${pid}\t${settings}\t${cwd}\t${session}\n`); } catch { /* writing the record does not block the signals */ }
+      if (WIN32) { try { appendFileSync(join(dir, LOG_FILE), `${timestamp()} pid ${pid}: working directory and session unknown on Windows (aborted.tsv row has no cwd or session)\n`); } catch { /* log failure does not block the signals */ } }
+    }
     skipped += tree.filter((d) => typeof d.start !== 'string').length + (typeof target.start !== 'string' ? 1 : 0);
     collected.push({ pid, start: target.start }, ...tree);
   }

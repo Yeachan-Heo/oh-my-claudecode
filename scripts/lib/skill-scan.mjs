@@ -56,6 +56,8 @@ function severityOf(rule) {
 }
 
 const BANG_COMMAND = /!`[^`]*`/;
+// A fenced block that opens with ```! runs its lines as a command.
+const BANG_BLOCK = /^\s*```!/;
 
 // Names are printed, so control characters become '?'.
 const clean = (text) => text.replace(/[\u0000-\u001f\u007f-\u009f]/g, '?');
@@ -217,17 +219,19 @@ function collectRuns(rel, physical, state) {
     });
   };
   if (name.endsWith('.md')) {
-    if (physical[0]?.replace(/\r$/, '') === '---') {
-      for (let index = 1; index < physical.length; index += 1) {
-        const text = physical[index].replace(/\r$/, '');
-        if (text === '---') break;
-        const key = /^(hooks|allowed-tools)\s*:/.exec(text);
+    // A byte order mark before the opening delimiter and spaces after a delimiter do not hide the frontmatter.
+    const lines = physical.map((text) => text.replace(/^\uFEFF/, '').trimEnd());
+    if (lines[0] === '---') {
+      for (let index = 1; index < lines.length; index += 1) {
+        if (lines[index] === '---') break;
+        const key = /^(hooks|allowed-tools)\s*:/.exec(lines[index]);
         if (key) {
           state.runs.push({ path: rel, line: index + 1, kind: key[1] === 'hooks' ? 'frontmatter_hooks' : 'frontmatter_allowed_tools' });
         }
       }
     }
     each(BANG_COMMAND, 'bang_command');
+    each(BANG_BLOCK, 'bang_command');
   }
   if (name === 'hooks.json') each(/"command"\s*:/, 'hooks_json');
   if (name === 'settings.json') each(/"hooks"\s*:/, 'settings_hooks');

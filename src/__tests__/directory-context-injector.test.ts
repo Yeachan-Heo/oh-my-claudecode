@@ -640,3 +640,51 @@ describe('Directory Context Injector - node_modules', () => {
     expect(rules.map(rule => rule.content)).toContainEqual(expect.stringContaining('LINKED PROJECT RULE'));
   });
 });
+
+describe('Directory Context Injector - per subagent', () => {
+  let root: string;
+  let savedOmcHome: string | undefined;
+  const sessionId = 'subagent-session';
+
+  beforeEach(() => {
+    root = join(tmpdir(), `omc-test-subagent-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    mkdirSync(join(root, 'src'), { recursive: true });
+    writeFileSync(join(root, 'README.md'), 'subagent readme');
+    writeFileSync(join(root, 'src', 'a.ts'), 'export {};');
+    savedOmcHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = join(root, 'omc-home');
+  });
+
+  afterEach(() => {
+    if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = savedOmcHome;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const read = (hook: ReturnType<typeof createDirectoryReadmeInjectorHook>, agentId?: string) =>
+    hook.processToolExecution('read', join(root, 'src', 'a.ts'), sessionId, Infinity, undefined, agentId);
+
+  it('injects the context for the main session and another subagent after one subagent read it first', () => {
+    const hook = createDirectoryReadmeInjectorHook(root);
+    expect(read(hook, 'explore-1')).toContain('subagent readme');
+    expect(read(hook)).toContain('subagent readme');
+    expect(read(hook, 'explore-2')).toContain('subagent readme');
+  });
+
+  it('does not inject the context twice for the same subagent, also after a new hook instance', () => {
+    const hook = createDirectoryReadmeInjectorHook(root);
+    expect(read(hook, 'explore-1')).toContain('subagent readme');
+    expect(read(hook, 'explore-1')).toBe('');
+    expect(read(createDirectoryReadmeInjectorHook(root), 'explore-1')).toBe('');
+    expect(read(hook)).toContain('subagent readme');
+  });
+
+  it('clears the records of the subagents with the session', () => {
+    const hook = createDirectoryReadmeInjectorHook(root);
+    expect(read(hook, 'explore-1')).toContain('subagent readme');
+    expect(read(hook)).toContain('subagent readme');
+    hook.clearSession(sessionId);
+    expect(read(hook, 'explore-1')).toContain('subagent readme');
+    expect(read(hook)).toContain('subagent readme');
+  });
+});

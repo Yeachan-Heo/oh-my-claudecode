@@ -20,7 +20,7 @@ const GIT_STATUS_REFUSE = /\s--(?:porcelain|short)(?:=\S*)?(?=\s|$)|\s-[a-zA-Z]*
 const GIT_LOG_REFUSE = /\s--(?:format|pretty|word-diff|color-words|color)(?:=\S*)?(?=\s|$)|\s(?!-)\S*:\S/;
 
 // Long and short `git status`. Each state is one line with its directories; the hint lines go, the branch lines and the
-// rebase lines stay. A rename and a directory entry are kept whole, since their paths do not group.
+// rebase lines stay. A rename, a directory entry and a path with a space are kept whole, since their paths do not group.
 // A change keeps its side in the label (`staged modified`, `unstaged modified`); untracked and unmerged paths have their own.
 function gitStatus(text) {
   const header = [];
@@ -68,7 +68,7 @@ function gitStatus(text) {
   if (entries === 0) return null;
   const out = [...header];
   for (const [label, paths] of groups) {
-    const whole = (path) => path.includes(' -> ') || path.endsWith('/');
+    const whole = (path) => path.includes(' -> ') || path.endsWith('/') || /\s/.test(path);
     out.push(`${label} (${paths.length}):`, ...formatDirectoryGroups(groupByDirectory(paths.filter((path) => !whole(path)))), ...paths.filter(whole));
   }
   return [...out, ...footer].join('\n');

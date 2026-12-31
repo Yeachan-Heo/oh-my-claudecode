@@ -127,7 +127,7 @@ function scriptPanes(frames: Frame[]): void {
   });
 }
 
-function newState(overrides: { maxIterations?: number; maxRepairs?: number; noFinalize?: boolean; restart?: boolean; promptSent?: boolean; transcriptPath?: string | null } = {}): OperateState {
+function newState(overrides: { maxIterations?: number; maxRepairs?: number; noFinalize?: boolean; restart?: boolean; promptSent?: boolean; transcriptPath?: string | null; cwd?: string | null } = {}): OperateState {
   const state = createOperateState(
     {
       goal: 'Ship the parser fix',
@@ -136,6 +136,7 @@ function newState(overrides: { maxIterations?: number; maxRepairs?: number; noFi
       tmuxSocket: TEST_TMUX_SOCKET,
       sessionId: 'sess-loop',
       transcriptPath: overrides.transcriptPath === undefined ? ctx.transcript : overrides.transcriptPath,
+      cwd: overrides.cwd,
       maxIterations: overrides.maxIterations ?? 10,
       maxRepairsPerClass: 3,
       maxRepairs: overrides.maxRepairs ?? 8,
@@ -673,6 +674,30 @@ describe('limit, resume, restart and lock regressions', () => {
     expect(done.repairs.byClass.pane_dead).toBe(1);
     expect(vi.mocked(tmuxExec).mock.calls.some((call) => call[0].includes('respawn-pane'))).toBe(true);
     expect(sentTexts()).toEqual([REPAIR_PROMPTS.pane_dead]);
+  });
+
+  it('after a resume the pane is respawned in the directory its session ran in, with -c', async () => {
+    writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
+    vi.mocked(isPaneAlive).mockReturnValueOnce(false).mockReturnValue(true);
+    scriptPanes([{ content: IDLE_SCREEN }]);
+    await run(newState({ maxIterations: 2, restart: true, cwd: '/work/projekt' }));
+    const respawns = vi.mocked(tmuxExec).mock.calls.filter((call) => call[0].includes('respawn-pane'));
+    expect(respawns).toHaveLength(1);
+    expect(respawns[0][0].join(' ')).toContain('respawn-pane -k -c /work/projekt -t %7');
+  });
+
+  it('a state saved before cwd was recorded respawns without -c, as before', async () => {
+    writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
+    vi.mocked(isPaneAlive).mockReturnValueOnce(false).mockReturnValue(true);
+    scriptPanes([{ content: IDLE_SCREEN }]);
+    const state = newState({ maxIterations: 2, restart: true });
+    delete state.cwd;
+    saveOperateState(ctx.omcRoot, state);
+    const done = await run(state);
+    expect(done.repairs.byClass.pane_dead).toBe(1);
+    const respawns = vi.mocked(tmuxExec).mock.calls.filter((call) => call[0].includes('respawn-pane'));
+    expect(respawns).toHaveLength(1);
+    expect(respawns[0][0]).not.toContain('-c');
   });
 
   it('restarts a pane whose claude exited normally, when SessionEnd has removed the marker', async () => {

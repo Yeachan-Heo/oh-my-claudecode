@@ -33,9 +33,12 @@ function configOf(site: Site): PolicyConfig {
 
 /** Whether a project or local switch file enables one of `names`. The files are read and never written. */
 function projectEnables(site: Site, names: readonly string[]): boolean {
+  const userFile = scopePath('user', site.cwd, site.home) as string;
   return ['project', 'local'].some((scope) => {
     try {
       const path = scopePath(scope, site.cwd, site.home) as string;
+      // With the home directory as the project root, the project file is the user file: the user's own switch, not a project's.
+      if (path === userFile) return false;
       const data = JSON.parse(readFileSync(path, 'utf8')) as { enabledPolicies?: unknown };
       return Array.isArray(data.enabledPolicies) && data.enabledPolicies.some((name) => names.includes(name));
     } catch {

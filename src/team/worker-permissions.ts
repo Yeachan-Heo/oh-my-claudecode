@@ -10,6 +10,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { join, resolve } from 'path';
+import { absoluteDirRule } from '../lib/absolute-dir-rule.js';
 import { loadConfig } from '../config/loader.js';
 import { listAgentNames, parseDisallowedTools } from '../agents/utils.js';
 import { collectEvidence, settingValues, type EvidenceOptions } from '../policy/evidence.js';
@@ -211,7 +212,7 @@ function readOnlyClaudeProfile(request: WorkerPermissionRequest, prefix: string,
   const allowed = ['Read', 'Grep', 'Glob', `Bash(${prefix} team api:*)`];
   // The worker writes its protocol files (ready marker, status, heartbeat, shutdown ack) in its own directory only.
   if (request.stateRoot && request.workerName) {
-    allowed.push(`Edit(/${resolve(request.stateRoot, 'workers', request.workerName)}/**)`);
+    allowed.push(absoluteDirRule('Edit', resolve(request.stateRoot, 'workers', request.workerName)));
   }
   const restrict = restrictedSurfaceEnabled(env, true) ? claudeRestrictArgs(claudeMcpConfigArg(request)) : [];
   return {

@@ -14,3 +14,11 @@ export function writeTddGuardDefaults(projectDir: string): Promise<TddGuardDefau
 
 /** The test command of a Bash call: true when the command runs a test suite (see tdd-guard.mjs). */
 export function isTestCommand(command: string): boolean;
+
+/** The first write of a tool call or a Bash command that the TDD hardening refuses, as `{what, path}`, or null (see tdd-guard.mjs). */
+export function tddStateTarget(
+  toolName: string,
+  data: { tool_input?: Record<string, unknown> },
+  cwd: string,
+  options: { rulesDir: string; stateRoot: string },
+): { what: string; path: string } | null;

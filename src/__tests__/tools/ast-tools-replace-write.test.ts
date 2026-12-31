@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmodSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
+import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { astGrepReplaceTool } from '../../tools/ast-tools.js';
@@ -140,5 +141,19 @@ describe('ast_grep_replace write failures', () => {
 
     expect(text).toContain(`Written in place (rename refused): ${file}`);
     expect(readFileSync(file, 'utf-8')).toBe('bar(1)\n');
+  });
+
+  it('names at most 20 skipped files and counts the rest by reason', async () => {
+    execFileSync('git', ['init', '-q', dir]);
+    writeFileSync(join(dir, '.gitignore'), 'ignored/\n');
+    mkdirSync(join(dir, 'ignored'));
+    for (let i = 0; i < 25; i += 1) writeFileSync(join(dir, 'ignored', `f${i}.ts`), 'foo(2)\n');
+    writeFileSync(join(dir, 'tracked.ts'), 'foo(1)\n');
+
+    const text = await replace(dir);
+
+    expect(text.split('\n').filter(line => line.startsWith('Skipped '))).toHaveLength(20);
+    expect(text).toContain('... and 5 more skipped files: 5 ignored by git');
+    expect(text).toContain('Found 1 replacement(s) in 1 file(s)');
   });
 });

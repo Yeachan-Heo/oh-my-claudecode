@@ -64,17 +64,17 @@ afterAll(() => rmSync(EMPTY_OMC_HOME, { recursive: true, force: true }));
 // nor the detached --install-beads child that beads-prime.mjs starts in a remote web session.
 // The code-pointers block is added inside skill-injector (UserPromptSubmit) and pre-tool-enforcer (PreToolUse, Agent|Task),
 // so hooks/hooks.json starts no extra node process for it, with the switches off or on.
-// PreToolUse counts the run budget gate (scripts/budget-gate.mjs) on top of the other hooks: it is a separate process,
-// +2 on Linux and +3 on Windows. It reads its own stdin and writes its own decision, so it is not merged into
-// pre-tool-enforcer.mjs (a Worker that writes its PreToolUse output on several paths). The gate exits at once unless a run
-// budget (OMC_RUN_BUDGET_TOKENS, OMC_RUN_BUDGET_USD or OMC_BUDGET_ENFORCE=hard), OMC_AGENT_MAX_STEPS or OMC_LOOP_ACTION is
-// set, but the process still starts for every tool call. git-guardrails.mjs is a trusted Worker registered on both the
-// Bash and PowerShell matchers, so each registration is 1 process.
+// PreToolUse counts the run budget gate (scripts/budget-gate.mjs) as a trusted Worker: 1 process, on top of the other hooks.
+// It reads its own stdin and writes its own decision, so it is not merged into pre-tool-enforcer.mjs (a Worker that writes
+// its PreToolUse output on several paths). The gate exits at once unless a run budget (OMC_RUN_BUDGET_TOKENS,
+// OMC_RUN_BUDGET_USD or OMC_BUDGET_ENFORCE=hard), OMC_AGENT_MAX_STEPS or OMC_LOOP_ACTION is set, but the process still
+// starts for every tool call. git-guardrails.mjs is a trusted Worker registered on both the Bash and PowerShell matchers,
+// so each registration is 1 process.
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 5,
   UserPromptExpansion: 1,
   SessionStart: 6,
-  PreToolUse: 10,
+  PreToolUse: 9,
   PermissionRequest: 3,
   Notification: 2,
   PostToolUse: 13, // project hooks as workers plus four children: the grep context hook, memory-utility-posttool.mjs, media-wake.mjs and auto-check.mjs; vision-bridge.mjs and observation-capture.mjs stop in run.cjs
@@ -87,14 +87,14 @@ const EXPECTED_LINUX: Record<string, number> = {
   Stop: 18, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and auto-commit.mjs run as children so they can be killed on timeout; code-simplifier.mjs is a child only with codeSimplifier enabled in the global config (one process otherwise); budget-guard.mjs is a child only with a positive OMC_RUN_BUDGET_TOKENS, OMC_STOP_PRIMARY=1 or a persistent-mode skip (one process otherwise); auto-check.mjs stop child; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; memory-capture.mjs child (2); pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1
   StopFailure: 3, // accounts-notice.mjs (1, outside an account session), channel-stream-hook.mjs (1, OMC_CHANNEL_STREAM unset) and stop-failure-record.mjs (1, OMC_JEV_STOP_FAILURE unset): each only run.cjs
   SessionEnd: 1,
-  Interrupt: 2, // pending-ask.mjs runs as a spawned child
+  Interrupt: 3, // pending-ask.mjs runs as a spawned child (2); channel-stream-hook.mjs (1, OMC_CHANNEL_STREAM unset) exits in run.cjs
 };
 
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 6,
   UserPromptExpansion: 1,
   SessionStart: 9,
-  PreToolUse: 11,
+  PreToolUse: 9,
   PermissionRequest: 4,
   Notification: 3,
   PostToolUse: 17, // project hooks as workers plus four children: the grep context hook, memory-utility-posttool.mjs, media-wake.mjs and auto-check.mjs; vision-bridge.mjs and observation-capture.mjs stop in run.cjs
@@ -107,7 +107,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   Stop: 24, // text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and auto-commit.mjs run as children so they can be killed on timeout; code-simplifier.mjs is a child only with codeSimplifier enabled in the global config (one process otherwise); budget-guard.mjs is a child only with a positive OMC_RUN_BUDGET_TOKENS, OMC_STOP_PRIMARY=1 or a persistent-mode skip (one process otherwise); auto-check.mjs stop child; stop-dispatch.mjs (3 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; memory-capture.mjs child (3); pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1
   StopFailure: 3, // the three StopFailure scripts exit in run.cjs with their switches off, one process each (as on Linux)
   SessionEnd: 1,
-  Interrupt: 3, // pending-ask.mjs runs as a spawned child behind the Windows supervisor
+  Interrupt: 4, // pending-ask.mjs runs as a spawned child behind the Windows supervisor (3); channel-stream-hook.mjs (1, OMC_CHANNEL_STREAM unset) exits in run.cjs
 };
 
 // Mirrors the branch order of run.cjs main (Worker, SessionEnd, spawned child). Keep in sync with run.cjs.
@@ -120,7 +120,7 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   if (!existsSync(targetPath)) throw new Error(`hook target is missing: ${targetPath}`);
   // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) the account notice exits in run.cjs, before its own process starts.
   if (runner.accountsNoticePreCheck(targetPath, {}) === 0) return 1;
-  // With OMC_CHANNEL_STREAM unset the channel stream hook (StopFailure) exits in run.cjs before its script starts.
+  // With OMC_CHANNEL_STREAM unset the channel stream hook (StopFailure and Interrupt) exits in run.cjs before its script starts.
   if (runner.channelStreamPreCheck(targetPath, {}) === 0) return 1;
   // With OMC_JEV_STOP_FAILURE unset the StopFailure record exits in run.cjs before its script starts.
   if (runner.stopFailureRecordPreCheck(targetPath, {}) === 0) return 1;

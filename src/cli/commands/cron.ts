@@ -507,6 +507,7 @@ function planWake(cwd: string, options: AddCronOptions): { ok: true; wake?: Cron
   if (!claude) return { ok: false, reason: 'no usable claude binary (set OMC_PROVIDER_CLAUDE_BIN or profile.claudeBinary)' };
   const until = Date.parse(options.until ?? '');
   if (!Number.isFinite(until)) return { ok: false, reason: `--until is not a date: ${options.until}` };
+  if (until <= Date.now()) return { ok: false, reason: `--until is already past: ${options.until}; the job would run nothing` };
   const checked = checkWake({
     id: randomBytes(8).toString('hex'),
     promptFile: promptFile.relPath,

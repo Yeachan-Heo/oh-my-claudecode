@@ -70,11 +70,17 @@ import {
   type SessionMapping,
 } from "./session-registry.js";
 import {
+  addressee,
+  batchKey,
   ChatActivation,
   debounceMsFromEnv,
   InboundBatcher,
   resolveRoute,
+  toBatch,
+  type Consideration,
+  type InboundBatch,
   type InboundMessage,
+  type Injection,
   type RouteMatch,
 } from "./inbound-router.js";
 import { appendRoomEvent, roomsDir } from "./room-events.js";
@@ -827,6 +833,14 @@ class RateLimiter {
     return true;
   }
 
+  /** Epoch milliseconds when a slot is free: now when one is free already. Takes no slot. */
+  nextFreeAt(): number {
+    if (this.hasCapacity()) return Date.now();
+    // hasCapacity dropped the expired timestamps: a slot frees when the oldest of those that fill the limit leaves the window.
+    const blocking = this.timestamps[this.timestamps.length - this.maxPerMinute];
+    return (blocking ?? Date.now()) + this.windowMs;
+  }
+
   reset(): void {
     this.timestamps = [];
   }
@@ -1070,6 +1084,8 @@ interface AdapterActionResult {
   disposition: InboundDisposition;
   /** The message waits in the chat batcher: its queue row settles when the batcher injects or releases it. */
   held: boolean;
+  /** Set when the rate limit refused the message: the epoch time its window frees. A failed action with this set is not failed for good. */
+  deferUntil?: number;
 }
 
 /** Perform the action of a decided adapter message. A failed action reports the outcome that releases the message. */
@@ -1083,6 +1099,7 @@ async function actOnAdapterDecision(
   let outcome: AdapterMessageOutcome = "handled";
   let disposition: InboundDisposition = { accepted: false };
   let held = false;
+  let deferUntil: number | undefined;
   switch (decision.action) {
     case "drop":
       log(`REJECTED ${message.platform} message ${message.messageId}: ${decision.reason}`);
@@ -1125,9 +1142,10 @@ async function actOnAdapterDecision(
         break;
       }
       if (!rateLimiter.canProceed()) {
-        log(`WARN: Rate limit exceeded, dropping ${message.platform} message ${message.messageId}`);
+        log(`WARN: Rate limit exceeded, ${message.platform} message ${message.messageId} ${refusedFate(message)}`);
         state.errors++;
         outcome = "failed";
+        deferUntil = rateLimiter.nextFreeAt();
         break;
       }
       const success = await injectReply(mapping.tmuxPaneId, composeInboundText(message.text, []), message.platform, config, mapping);
@@ -1142,7 +1160,7 @@ async function actOnAdapterDecision(
       break;
     }
   }
-  return { outcome, disposition, held };
+  return { outcome, disposition, held, deferUntil };
 }
 
 /** True when chat routes can route a message: the switch is on and at least one route is configured. */
@@ -1220,19 +1238,30 @@ const ROUTE_PLATFORM_LABEL: Record<string, string> = {
 export async function deliverRoutedMessages(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
-  rateLimiter: { canProceed(): boolean },
+  rateLimiter: Pick<RateLimiter, "canProceed" | "nextFreeAt">,
 ): Promise<void> {
   if (!routing) return;
-  for (const batch of routing.batcher.flush()) {
+  const { batcher } = routing;
+  // When a batch goes back to the batcher, the later batches of its conversation in this pass go back too, in order.
+  const deferred = new Set<string>();
+  for (const batch of batcher.flush()) {
     const { route } = batch.match;
-    const [first] = batch.messages;
+    // The batch belongs to the sender of its addressee: for a put-back injection that is its mention, not its context.
+    const first = addressee(batch);
+    const conversation = batchKey(batch.match, first.senderId);
+    if (deferred.has(conversation)) {
+      batcher.requeue(batch, Date.now());
+      continue;
+    }
 
     const command = chatSessionsEnabled() ? parseSessionCommand(batch.text) : null;
     if (command) {
       if (!rateLimiter.canProceed()) {
         log(`WARN: Rate limit exceeded, chat command ${first.messageId} waits for a later attempt`);
         state.errors++;
-        retryRouted(batch.messages, "rate limit");
+        if (await retryRouted(config, batch, "rate limit", rateLimiter.nextFreeAt())) {
+          deferred.add(conversation);
+        }
         continue;
       }
       await runChatCommand(config, first, command, batch.match.paneId);
@@ -1256,7 +1285,8 @@ export async function deliverRoutedMessages(
     } catch (error) {
       state.errors++;
       log(`WARN: Chat tasks unreadable, routed message not delivered: ${errorText(error)}`);
-      retryRouted(batch.messages, "chat tasks unreadable");
+      const requeued = await retryRouted(config, batch, "chat tasks unreadable");
+      if (requeued) deferred.add(conversation);
       continue;
     }
     // routeMessage queues only matches that have a pane; a pane that is gone since then ends the messages here.
@@ -1266,17 +1296,29 @@ export async function deliverRoutedMessages(
     }
     const label = ROUTE_PLATFORM_LABEL[route.platform] ?? route.platform;
     const injectionConfig = { ...config, maxMessageLength: route.maxInjectChars };
+    // A put-back injection is typed as it was decided and is not considered again. Any other batch is considered now:
     // consider() decides first, so a batch that injects nothing takes no token; each injection takes one token below.
     // The budget counts the text without the separator a sender may type, as the pane receives it.
-    const { injections, released } = routing.activation.consider(batch.match, batch.messages, (text) =>
-      sanitizeReplyText(composeInboundText(text, []), label, injectionConfig),
-    );
+    const { injections, released }: Consideration = batch.decided
+      ? { injections: [batch.decided], released: [] }
+      : routing.activation.consider(batch.match, batch.messages, (text) =>
+          sanitizeReplyText(composeInboundText(text, []), label, injectionConfig),
+        );
     await settleRouted(released, "dropped");
+    // The injections from one on go back together, in order, each as it was decided.
+    const putBack = async (from: number, error: string, deferUntil?: number): Promise<boolean> => {
+      let held = false;
+      for (const injection of injections.slice(from)) {
+        if (await retryRouted(config, decidedBatch(batch, injection), error, deferUntil)) held = true;
+      }
+      return held;
+    };
     for (const [index, injection] of injections.entries()) {
       if (!rateLimiter.canProceed()) {
-        log(`WARN: Rate limit exceeded, routed message ${injection.messages[0].messageId} waits for a later injection`);
+        const trigger = addressee(decidedBatch(batch, injection));
+        log(`WARN: Rate limit exceeded, routed message ${trigger.messageId} waits for a later injection`);
         state.errors++;
-        for (const waiting of injections.slice(index)) retryRouted(waiting.messages, "rate limit");
+        if (await putBack(index, "rate limit", rateLimiter.nextFreeAt())) deferred.add(conversation);
         break;
       }
       const outcome = await injectReplyOutcome(
@@ -1290,8 +1332,10 @@ export async function deliverRoutedMessages(
       if (outcome === "delivered") {
         state.messagesInjected++;
         if (route.platform === "feishu" && route.appId !== undefined) {
+          // Only the messages this batch owns, decided with the injection: a mention injection also carries context from
+          // earlier messages, which this batch does not own.
           // Not awaited: the reaction request must not hold up the other routes of this poll tick
-          void markLarkProcessing(config, route.appId, route.chat, batch.messages);
+          void markLarkProcessing(config, route.appId, route.chat, injection.own);
         }
         if (paneId === batch.match.paneId) setImmediate(() => nameSessionPane(paneId, batch.text));
         await settleRouted(injection.messages, "delivered");
@@ -1302,7 +1346,13 @@ export async function deliverRoutedMessages(
         markDeadRouted(injection.messages, "typed, Enter unconfirmed, not retried");
       } else {
         state.errors++;
-        retryRouted(injection.messages, "pane injection failed");
+        // A message without a queue row cannot wait for the queue, and no later injection may overtake it:
+        // the rest of the batch goes back too.
+        if (injection.messages.some((message) => message.row === undefined)) {
+          if (await putBack(index, "pane injection failed")) deferred.add(conversation);
+          break;
+        }
+        await retryRouted(config, decidedBatch(batch, injection), "pane injection failed");
       }
     }
   }
@@ -1457,17 +1507,62 @@ async function settleRouted(messages: readonly InboundMessage[], outcome: Prompt
   }
 }
 
+/** Injection attempts of a routed message without a queue row; after the last one its sender is told it was not delivered. */
+const ROUTED_MAX_ATTEMPTS = 3;
+/** The wait before the next attempt of a routed message without a queue row: the rate limit counts a minute. */
+const ROUTED_RETRY_MS = 60_000;
+
 /**
- * Returns the queue rows of messages whose injection did not happen to the queue, which retries them by its own limits.
- * The message ids are forgotten first, so the retried copy is not taken for a duplicate.
+ * Puts back a batch whose delivery did not happen. A message with a queue row returns to the queue, which retries it by
+ * its own limits; its message id is forgotten first, so the retried copy is not taken for a duplicate. A message without a
+ * row goes back to the chat batcher and is released after ROUTED_RETRY_MS. A put-back injection stays whole, rows included:
+ * its text is typed as decided, and a row returned to the queue would type that text a second time. After the last attempt
+ * the sender of the addressed message gets one reply that it was not delivered. With `deferUntil` the rate limit refused the
+ * batch: its queue rows are due again at that time and no queue attempt is counted. Returns true when a batch went back to
+ * the batcher.
  */
-function retryRouted(messages: readonly InboundMessage[], error: string): void {
-  for (const message of messages) {
-    if (message.row === undefined) continue;
-    routing?.batcher.forget(message);
-    adapterDeduper.forget(adapterMessageKey(message.platform, message.messageId));
-    ingress().markFailed(message.row, error, Date.now());
+async function retryRouted(
+  config: ReplyListenerDaemonConfig,
+  batch: InboundBatch,
+  error: string,
+  deferUntil?: number,
+): Promise<boolean> {
+  const unqueued = batch.messages.filter((message) => message.row === undefined);
+  const again = batch.attempts + 1 < ROUTED_MAX_ATTEMPTS;
+  const waits = again && batch.decided !== undefined && unqueued.length > 0;
+  if (!waits) {
+    for (const message of batch.messages) {
+      if (message.row === undefined) continue;
+      routing?.batcher.forget(message);
+      adapterDeduper.forget(adapterMessageKey(message.platform, message.messageId));
+      if (deferUntil === undefined) ingress().markFailed(message.row, error, Date.now());
+      else ingress().defer(message.row, deferUntil);
+    }
   }
+  if (unqueued.length === 0) return false;
+  if (again) {
+    const back =
+      batch.decided !== undefined
+        ? { ...batch, attempts: batch.attempts + 1 }
+        : toBatch(batch.match, unqueued, batch.attempts + 1);
+    chatRouting().batcher.requeue(back, Date.now() + ROUTED_RETRY_MS);
+    return true;
+  }
+  const target = batch.decided !== undefined ? addressee(batch) : unqueued[0];
+  log(`WARN: ${target.platform} message ${target.messageId} not delivered after ${batch.attempts + 1} attempts: ${error}`);
+  // A message with a row is the queue's to retry, so only a message without one is told here.
+  if (target.row === undefined) await sendChatCommandReply(config, target, replyRefusalText("not_attempted"));
+  return false;
+}
+
+/** What the log says of a message the rate limit refused: a queue row waits for a free window, a message without one is dropped. */
+function refusedFate(message: InboundMessage): string {
+  return message.row === undefined ? "dropping" : "waits for a free window";
+}
+
+/** The batch of one injection that goes back: it is typed as decided, with the messages it carries. */
+function decidedBatch(batch: InboundBatch, injection: Injection): InboundBatch {
+  return { match: batch.match, messages: injection.messages, text: batch.text, attempts: batch.attempts, decided: injection };
 }
 
 /**
@@ -2451,7 +2546,7 @@ async function drainAdapterInbound(
   const adapter = platformAdapter(message.platform);
   if (adapter?.beforePrompt && !(await adapter.beforePrompt(message))) return "delivered";
   const result = await handleAdapterMessage(message, config, state, rateLimiter);
-  if (result.outcome === "failed") return "retry";
+  if (result.outcome === "failed") return result.deferUntil === undefined ? "retry" : { deferUntil: result.deferUntil };
   if (result.held) return "held";
   await runPromptHook(message, result.disposition.accepted ? "delivered" : "dropped");
   return "delivered";
@@ -4074,10 +4169,12 @@ function routeLark(message: InboundMessage, msg: FeishuMessage, config: ReplyLis
 async function markLarkProcessing(config: ReplyListenerDaemonConfig, appId: string, chat: string, messages: InboundMessage[]): Promise<void> {
   if (!larkProviderEnabled(process.env)) return;
   const route = larkRouteName(appId, chat);
-  try {
-    for (const message of messages) markProcessing(getGlobalOmcStateRoot(), route, message.messageId);
-  } catch (error) {
-    log(`WARN: Lark inbox update failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+  for (const message of messages) {
+    try {
+      markProcessing(getGlobalOmcStateRoot(), route, message.messageId);
+    } catch (error) {
+      log(`WARN: Lark inbox update failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+    }
   }
   if (!config.feishuAppId || !config.feishuAppSecret) return;
   const domain = config.feishuDomain ?? "feishu";

@@ -1,9 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { resolveSessionStatePaths } from '../../../lib/worktree-paths.js';
+import { hostBootNow } from '../../../team/host-boot.js';
+import { rebindTeamLeaderSession } from '../../../team/monitor.js';
+import type { LeaderReading } from '../../../team/team-leader.js';
+import { describeTeamLeader, leaderProcessOf, readLeaderReading } from '../../../team/team-leader.js';
+import { currentStrictProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../../team/team-owner-epoch.js';
+import type { TeamConfig, TeamLeaderProcess } from '../../../team/types.js';
+import { absPath, TeamPaths } from '../../../team/state-paths.js';
+import { cleanupSessionOwnedTeams, rebindSessionOwnedTeamsOnTransition } from '../index.js';
+import { recordTeamLeaderTransition, teamTransitionMarkerPath } from '../team-leader-transition.js';
+import { prepareCoreManifest } from '../cleanup-manifest.js';
+import { executeSessionEndAction } from '../worker.js';
 
 vi.mock('../callbacks.js', () => ({
   triggerStopCallbacks: vi.fn(async () => undefined),
@@ -40,10 +51,7 @@ const handoverMocks = vi.hoisted(() => ({
   failRebind: false,
   beforeRebind: null as null | (() => void),
   probe: vi.fn(),
-  /** When set, every pid's start identity is a Windows-style token, for the tests that stub the platform to win32. */
-  windowsIdentity: false,
-  /** When set, the start identity of the parent process cannot be read: a probe that failed says nothing about the process. */
-  strictUnreadable: false,
+  rebinds: [] as Array<{ team: string; from: string; to: string }>,
 }));
 
 vi.mock('../../../team/monitor.js', async () => {
@@ -51,10 +59,23 @@ vi.mock('../../../team/monitor.js', async () => {
   return {
     ...actual,
     rebindTeamLeaderSession: async (...args: Parameters<typeof actual.rebindTeamLeaderSession>) => {
+      handoverMocks.rebinds.push({ team: args[0], from: args[2], to: args[3] });
       if (handoverMocks.failRebind) throw new Error('rebind failed');
       handoverMocks.beforeRebind?.();
       return actual.rebindTeamLeaderSession(...args);
     },
+  };
+});
+
+const leaderMocks = vi.hoisted(() => ({
+  reading: null as null | (() => LeaderReading),
+}));
+
+vi.mock('../../../team/team-leader.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../team/team-leader.js')>();
+  return {
+    ...actual,
+    readLeaderReading: () => (leaderMocks.reading ? leaderMocks.reading() : actual.readLeaderReading()),
   };
 });
 
@@ -64,55 +85,22 @@ vi.mock('../../../team/team-owner-epoch.js', async () => {
     ...actual,
     currentProcessStartIdentity: (pid?: number, timeoutMs?: number) => {
       handoverMocks.probe(pid, timeoutMs);
-      if (handoverMocks.strictUnreadable && pid === process.ppid) return null;
-      if (handoverMocks.windowsIdentity) return `win32:${pid ?? process.pid}`;
       return actual.currentProcessStartIdentity(pid, timeoutMs);
     },
-    currentStrictProcessStartIdentity: (pid?: number) =>
-      handoverMocks.strictUnreadable ? null : actual.currentStrictProcessStartIdentity(pid),
   };
 });
-
-const leaderMocks = vi.hoisted(() => ({
-  process: undefined as TeamLeaderProcess | undefined,
-  /** The timeout of every currentLeaderProcess call, in call order. */
-  calls: [] as Array<number | undefined>,
-  /** The pid and start identity of every leaderProcessFromStart call, in call order: the hook's host read, taken as the leader. */
-  fromStart: [] as Array<[number, string | null]>,
-}));
-
-// The record of this hook's host is built by the same stub as the record of the current process: both answer leaderMocks.process.
-vi.mock('../../../team/team-leader.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../../team/team-leader.js')>()),
-  currentLeaderProcess: (timeoutMs?: number) => {
-    leaderMocks.calls.push(timeoutMs);
-    return leaderMocks.process;
-  },
-  leaderProcessFromStart: (pid: number, startIdentity: string | null) => {
-    leaderMocks.fromStart.push([pid, startIdentity]);
-    return leaderMocks.process;
-  },
-}));
-
-import type { TeamConfig, TeamLeaderProcess } from '../../../team/types.js';
-import { hostBootNow } from '../../../team/host-boot.js';
-import { describeTeamLeader } from '../../../team/team-leader.js';
-import { rebindTeamLeaderSession } from '../../../team/monitor.js';
-import { absPath, TeamPaths } from '../../../team/state-paths.js';
-import { currentStrictProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../../team/team-owner-epoch.js';
-import { cleanupSessionOwnedTeams, rebindSessionOwnedTeamsOnTransition } from '../index.js';
-import { recordTeamLeaderTransition, teamTransitionMarkerPath } from '../team-leader-transition.js';
-import { prepareCoreManifest } from '../cleanup-manifest.js';
-import { executeSessionEndAction } from '../worker.js';
 
 const TEAM = 'handover-team';
 const INSTANCE = '11111111-1111-4111-8111-111111111111';
 const OLD_SESSION = '22222222-2222-4222-8222-222222222221';
 const NEW_SESSION = '22222222-2222-4222-8222-222222222222';
 const SUCCESSOR_SESSION = '22222222-2222-4222-8222-222222222223';
-// Pids that do not exist: a record of a process that ended, whatever the test machine's process table holds.
+const LEADER_A: TeamLeaderProcess = { pid: 4101, start_identity: 'linux:900001', boot_id: 'boot-a', pid_namespace: 'pidns-a' };
+const LEADER_B: TeamLeaderProcess = { pid: 4202, start_identity: 'linux:900002', boot_id: 'boot-a', pid_namespace: 'pidns-a' };
+// A pid that does not exist: a record of a process that ended, whatever the test machine's process table holds.
 const PREVIOUS_PROCESS: TeamLeaderProcess = { pid: 2147483646, start_identity: 'linux:boot-1:2147483646', boot_id: null, pid_namespace: null };
-const NEW_PROCESS: TeamLeaderProcess = { pid: 2147483645, start_identity: 'linux:boot-1:2147483645', boot_id: null, pid_namespace: null };
+const OWN_TEAM = 'handover-own-team';
+const OWN_INSTANCE = '11111111-1111-4111-8111-111111111112';
 
 let dir: string;
 let previousOwnerPid: string | undefined;
@@ -137,11 +125,23 @@ function patchConfig(fields: Record<string, unknown>): void {
   fs.writeFileSync(configPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(configPath, 'utf8')), ...fields }));
 }
 
-function writeTeam(leaderSessionId: string, leaderProcess?: TeamLeaderProcess): void {
-  const configPath = absPath(dir, TeamPaths.config(TEAM));
+// The live record of a process on this host; fails the test when its start identity cannot be read.
+function liveRecord(pid: number): TeamLeaderProcess {
+  const record = leaderProcessOf(pid);
+  if (!record) throw new Error(`the start identity of pid ${pid} is not readable on this host`);
+  return record;
+}
+
+// The pid of a child process that has exited, so no process of that pid is running.
+function exitedPid(): number {
+  return spawnSync(process.execPath, ['-e', '0']).pid;
+}
+
+function writeTeam(leaderSessionId: string, leaderProcess?: TeamLeaderProcess, team: string = TEAM, instanceId: string = INSTANCE): void {
+  const configPath = absPath(dir, TeamPaths.config(team));
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   fs.writeFileSync(configPath, JSON.stringify({
-    name: TEAM,
+    name: team,
     task: 'handover',
     worker_count: 1,
     max_workers: 20,
@@ -149,21 +149,21 @@ function writeTeam(leaderSessionId: string, leaderProcess?: TeamLeaderProcess): 
     agent_type: 'claude',
     worker_launch_mode: 'interactive',
     created_at: new Date().toISOString(),
-    tmux_session: `${TEAM}:0`,
+    tmux_session: `${team}:0`,
     next_task_id: 1,
     leader_pane_id: null,
     hud_pane_id: null,
     resize_hook_name: null,
     resize_hook_target: null,
     state_revision: 1,
-    instance_id: INSTANCE,
+    instance_id: instanceId,
     leader_session_id: leaderSessionId,
     ...(leaderProcess ? { leader_process: leaderProcess } : {}),
   }));
-  const manifestPath = absPath(dir, TeamPaths.manifest(TEAM));
+  const manifestPath = absPath(dir, TeamPaths.manifest(team));
   fs.writeFileSync(manifestPath, JSON.stringify({
-    name: TEAM,
-    instance_id: INSTANCE,
+    name: team,
+    instance_id: instanceId,
     leader: { worker_id: 'leader', role: 'leader', session_id: leaderSessionId },
   }));
 }
@@ -174,11 +174,7 @@ beforeEach(() => {
   previousOwnerPid = process.env.OMC_SESSION_OWNER_PID;
   process.env.OMC_SESSION_OWNER_PID = String(process.pid);
   runtimeMocks.shutdownTeamV2.mockClear();
-  handoverMocks.windowsIdentity = false;
-  handoverMocks.strictUnreadable = false;
-  leaderMocks.process = NEW_PROCESS;
-  leaderMocks.calls.length = 0;
-  leaderMocks.fromStart.length = 0;
+  handoverMocks.rebinds.length = 0;
 });
 
 afterEach(() => {
@@ -193,115 +189,17 @@ describe('team leader handover on /clear and /resume', () => {
     recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
 
     await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
-    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, leader_process: NEW_PROCESS, state_revision: 2 });
+    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, state_revision: 2 });
     expect(JSON.parse(fs.readFileSync(absPath(dir, TeamPaths.manifest(TEAM)), 'utf8')).leader.session_id).toBe(NEW_SESSION);
     expect(fs.existsSync(markerPath())).toBe(false);
   });
 
-  it('clear drops the old process record when the new process cannot be read', async () => {
-    writeTeam(OLD_SESSION, PREVIOUS_PROCESS);
-    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
-    leaderMocks.process = undefined;
-
-    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
-    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, state_revision: 2 });
-    expect(readConfig().leader_process).toBeUndefined();
-  });
-
-  it('resume moves the team the same way and records the new process with it', async () => {
-    writeTeam(OLD_SESSION, PREVIOUS_PROCESS);
+  it('resume moves the team the same way', async () => {
+    writeTeam(OLD_SESSION);
     recordTeamLeaderTransition(dir, OLD_SESSION, 'resume');
 
     await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'resume')).resolves.toEqual([TEAM]);
-    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, leader_process: NEW_PROCESS, state_revision: 2 });
-  });
-
-  it('resume of the session that already leads the team changes only the process, not the session', async () => {
-    writeTeam(NEW_SESSION, PREVIOUS_PROCESS);
-
-    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'resume')).resolves.toEqual([]);
-    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, leader_process: NEW_PROCESS, state_revision: 2 });
-    expect(fs.existsSync(markerPath())).toBe(false);
-  });
-
-  it.skipIf(currentStrictProcessStartIdentity() === null)('resume keeps the recorded leader process of a team while that process still runs', async () => {
-    // The recorded process is this test process: its strict identity matches, so the record is alive and stays.
-    const live: TeamLeaderProcess = { pid: process.pid, start_identity: currentStrictProcessStartIdentity()!, boot_id: null, pid_namespace: null };
-    writeTeam(NEW_SESSION, live);
-
-    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'resume')).resolves.toEqual([]);
-    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, leader_process: live, state_revision: 1 });
-  });
-
-  it.skipIf(currentStrictProcessStartIdentity() === null)('clear keeps the record of a leader that still runs when the new process cannot be read', async () => {
-    const live: TeamLeaderProcess = { pid: process.pid, start_identity: currentStrictProcessStartIdentity()!, boot_id: null, pid_namespace: null };
-    writeTeam(OLD_SESSION, live);
-    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
-    leaderMocks.process = undefined;
-
-    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
-    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, leader_process: live, state_revision: 2 });
-  });
-
-  it.skipIf(currentStrictProcessStartIdentity(process.ppid) === null)('resume keeps the record of a leader whose start identity cannot be read', async () => {
-    // The recorded process is this test's parent. Its identity cannot be read, so the record may still run and stays.
-    const live: TeamLeaderProcess = { pid: process.ppid, start_identity: currentStrictProcessStartIdentity(process.ppid)!, boot_id: null, pid_namespace: null };
-    writeTeam(NEW_SESSION, live);
-    handoverMocks.strictUnreadable = true;
-    try {
-      await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'resume')).resolves.toEqual([]);
-    } finally {
-      handoverMocks.strictUnreadable = false;
-    }
-    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, leader_process: live, state_revision: 1 });
-  });
-
-  it('on Windows the leader record is built from the host start the hand-over read, not probed again', async () => {
-    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
-    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
-    handoverMocks.windowsIdentity = true;
-    try {
-      writeTeam(OLD_SESSION);
-      recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
-
-      await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
-      expect(readConfig().leader_process).toMatchObject(NEW_PROCESS);
-      expect(leaderMocks.calls).toEqual([]);
-      expect(leaderMocks.fromStart).toEqual([[process.pid, `win32:${process.pid}`]]);
-    } finally {
-      handoverMocks.windowsIdentity = false;
-      if (platform) Object.defineProperty(process, 'platform', platform);
-    }
-  });
-
-  it.skipIf(process.platform === 'win32')('resume reads the leader process once, with the hook timeout, for the team it writes', async () => {
-    writeTeam(NEW_SESSION, PREVIOUS_PROCESS);
-
-    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'resume')).resolves.toEqual([]);
-    expect(leaderMocks.calls).toEqual([PROCESS_START_PROBE_TIMEOUT_MS]);
-    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, leader_process: NEW_PROCESS, state_revision: 2 });
-  });
-
-  it('clear with no team to move reads no leader process', async () => {
-    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
-
-    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
-    expect(leaderMocks.calls).toEqual([]);
-    expect(fs.existsSync(markerPath())).toBe(false);
-  });
-
-  it('resume skips a team that only the mode state names and that has no config, without a message on stderr', async () => {
-    fs.mkdirSync(path.join(dir, '.omc', 'state', 'team', 'bare-team'), { recursive: true });
-    const teamStatePath = resolveSessionStatePaths('team', NEW_SESSION, dir).sessionScoped;
-    fs.mkdirSync(path.dirname(teamStatePath), { recursive: true });
-    fs.writeFileSync(teamStatePath, JSON.stringify({ active: true, session_id: NEW_SESSION, team_name: 'bare-team', current_phase: 'team-exec' }));
-    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-    try {
-      await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'resume')).resolves.toEqual([]);
-      expect(stderr).not.toHaveBeenCalled();
-    } finally {
-      stderr.mockRestore();
-    }
+    expect(readConfig().leader_session_id).toBe(NEW_SESSION);
   });
 
   it('the successor session can close the team that was moved to it', async () => {
@@ -388,6 +286,20 @@ describe('team leader handover on /clear and /resume', () => {
     expect(fs.existsSync(markerPath())).toBe(false);
   });
 
+  it('resume skips a team that only the mode state names and that has no config, without a message on stderr', async () => {
+    fs.mkdirSync(path.join(dir, '.omc', 'state', 'team', 'bare-team'), { recursive: true });
+    const teamStatePath = resolveSessionStatePaths('team', NEW_SESSION, dir).sessionScoped;
+    fs.mkdirSync(path.dirname(teamStatePath), { recursive: true });
+    fs.writeFileSync(teamStatePath, JSON.stringify({ active: true, session_id: NEW_SESSION, team_name: 'bare-team', current_phase: 'team-exec' }));
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'resume')).resolves.toEqual([]);
+      expect(stderr).not.toHaveBeenCalled();
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
   it('a team directory without config or manifest counts, so its hand-over fails and the marker stays', async () => {
     fs.mkdirSync(path.join(dir, '.omc', 'state', 'team', 'bare-team'), { recursive: true });
     const teamStatePath = resolveSessionStatePaths('team', OLD_SESSION, dir).sessionScoped;
@@ -418,6 +330,26 @@ describe('team leader handover on /clear and /resume', () => {
 
     await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
     expect(readConfig().leader_session_id).toBe(NEW_SESSION);
+    expect(fs.existsSync(markerPath())).toBe(false);
+  });
+
+  it('an abandoned hand-over moves no team and keeps the marker', async () => {
+    writeTeam(OLD_SESSION);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear', () => true)).resolves.toEqual([]);
+    expect(readConfig().leader_session_id).toBe(OLD_SESSION);
+    expect(fs.existsSync(markerPath())).toBe(true);
+  });
+
+  it('a /clear of a session that a takeover replaced puts its new session id on the former leaders too', async () => {
+    writeTeam(SUCCESSOR_SESSION, PREVIOUS_PROCESS);
+    patchConfig({ former_leaders: [{ session_id: OLD_SESSION, replaced_at: new Date().toISOString() }] });
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
+    expect(readConfig().leader_session_id).toBe(SUCCESSOR_SESSION);
+    expect(readConfig().former_leaders?.map((entry) => entry.session_id)).toEqual([OLD_SESSION, NEW_SESSION]);
     expect(fs.existsSync(markerPath())).toBe(false);
   });
 
@@ -561,16 +493,52 @@ describe('team leader handover on /clear and /resume', () => {
     expect(runtimeMocks.shutdownTeamV2).not.toHaveBeenCalled();
     expect(readConfig().leader_session_id).toBe(OLD_SESSION);
   });
+});
 
-  it('a /clear of a session that a takeover replaced puts its new session id on the former leaders too', async () => {
-    writeTeam(SUCCESSOR_SESSION, PREVIOUS_PROCESS);
-    patchConfig({ former_leaders: [{ session_id: OLD_SESSION, replaced_at: new Date().toISOString() }] });
+describe('team leader process on /clear and /resume', () => {
+  afterEach(() => {
+    leaderMocks.reading = null;
+  });
+
+  it('clear records the successor leader process in the same revision as its session id', async () => {
+    writeTeam(OLD_SESSION, LEADER_A);
+    leaderMocks.reading = () => ({ pid: LEADER_B.pid, process: LEADER_B });
     recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
 
-    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
-    expect(readConfig().leader_session_id).toBe(SUCCESSOR_SESSION);
-    expect(readConfig().former_leaders?.map((entry) => entry.session_id)).toEqual([OLD_SESSION, NEW_SESSION]);
-    expect(fs.existsSync(markerPath())).toBe(false);
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
+    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, leader_process: LEADER_B, state_revision: 2 });
+  });
+
+  it('a hand-over whose process cannot be read removes the old leader process', async () => {
+    writeTeam(OLD_SESSION, LEADER_A);
+    leaderMocks.reading = () => ({ pid: LEADER_A.pid });
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
+    expect(readConfig().leader_session_id).toBe(NEW_SESSION);
+    expect(readConfig().leader_process).toBeUndefined();
+    expect(readConfig().state_revision).toBe(2);
+  });
+
+  it('a hand-over to another session replaces a recorded leader that has ended', async () => {
+    writeTeam(OLD_SESSION, { ...liveRecord(process.pid), pid: exitedPid() });
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    const live = liveRecord(process.ppid);
+    leaderMocks.reading = () => ({ pid: process.ppid, process: live });
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
+    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, leader_process: live, state_revision: 2 });
+  });
+
+  it.skipIf(currentStrictProcessStartIdentity() === null)('a hand-over keeps a leader that still runs when the new process cannot be read', async () => {
+    // The recorded process is this test process: its strict identity matches, so the record still runs and stays.
+    const live: TeamLeaderProcess = { pid: process.pid, start_identity: currentStrictProcessStartIdentity()!, boot_id: null, pid_namespace: null };
+    writeTeam(OLD_SESSION, live);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    leaderMocks.reading = () => ({ pid: process.pid });
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
+    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, leader_process: live, state_revision: 2 });
   });
 
   it.skipIf(currentStrictProcessStartIdentity(process.ppid) === null)('a /clear does not take the record from a live leader of another pid', async () => {
@@ -582,34 +550,175 @@ describe('team leader handover on /clear and /resume', () => {
     expect(readConfig()).toMatchObject({ leader_session_id: OLD_SESSION, leader_process: otherHost, state_revision: 1 });
   });
 
-  it('an abandoned hand-over moves no team and keeps the marker', async () => {
-    writeTeam(OLD_SESSION);
-    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+  it('resume with an unreadable process of the same pid keeps the recorded one', async () => {
+    writeTeam(OLD_SESSION, LEADER_A);
+    leaderMocks.reading = () => ({ pid: LEADER_A.pid });
 
-    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear', () => true)).resolves.toEqual([]);
-    expect(readConfig().leader_session_id).toBe(OLD_SESSION);
-    expect(fs.existsSync(markerPath())).toBe(true);
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, OLD_SESSION, 'resume')).resolves.toEqual([]);
+    expect(readConfig()).toMatchObject({ leader_session_id: OLD_SESSION, leader_process: LEADER_A, state_revision: 1 });
   });
 
-  it.skipIf(currentStrictProcessStartIdentity() === null || currentStrictProcessStartIdentity(process.ppid) === null)(
-    'a leader taken over after a restart is seen alive, and a second leader cannot take the team from it',
-    async () => {
-      const live: TeamLeaderProcess = { pid: process.pid, start_identity: currentStrictProcessStartIdentity()!, boot_id: null, pid_namespace: null };
-      const now = hostBootNow();
-      writeTeam(OLD_SESSION, PREVIOUS_PROCESS);
-      // The team was written before a restart of this machine; the restart leaves host_boot as it was.
-      patchConfig({ host_boot: { ...now, boot_id: 'earlier-boot', boot_time: now.boot_time - 86_400 } });
-      recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
-      leaderMocks.process = live;
+  it('resume of the same session replaces an incomparable recorded one', async () => {
+    writeTeam(OLD_SESSION, LEADER_A);
+    leaderMocks.reading = () => ({ pid: LEADER_B.pid, process: LEADER_B });
 
-      await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
-      expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, leader_process: live });
-      expect(readConfig().host_boot?.boot_id).toBe('earlier-boot');
-      expect(describeTeamLeader(readConfig())).toEqual({ state: 'alive', reason: 'same_process' });
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, OLD_SESSION, 'resume')).resolves.toEqual([]);
+    expect(readConfig()).toMatchObject({ leader_session_id: OLD_SESSION, leader_process: LEADER_B, state_revision: 2 });
+  });
 
-      const second: TeamLeaderProcess = { pid: process.ppid, start_identity: currentStrictProcessStartIdentity(process.ppid)!, boot_id: null, pid_namespace: null };
-      await expect(rebindTeamLeaderSession(TEAM, dir, NEW_SESSION, SUCCESSOR_SESSION, second)).resolves.toBe(false);
-      expect(readConfig().leader_session_id).toBe(NEW_SESSION);
-    },
-  );
+  it('resume of the same session with the same process writes nothing and keeps the revision', async () => {
+    writeTeam(OLD_SESSION, LEADER_A);
+    const configPath = absPath(dir, TeamPaths.config(TEAM));
+    const before = fs.readFileSync(configPath, 'utf8');
+    leaderMocks.reading = () => ({ pid: LEADER_A.pid, process: { ...LEADER_A } });
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, OLD_SESSION, 'resume')).resolves.toEqual([]);
+    expect(fs.readFileSync(configPath, 'utf8')).toBe(before);
+    expect(readConfig().state_revision).toBe(1);
+  });
+
+  it('resume with an unreadable process of another pid removes an incomparable recorded one', async () => {
+    writeTeam(OLD_SESSION, LEADER_A);
+    leaderMocks.reading = () => ({ pid: LEADER_B.pid });
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, OLD_SESSION, 'resume')).resolves.toEqual([]);
+    expect(readConfig().leader_session_id).toBe(OLD_SESSION);
+    expect(readConfig().leader_process).toBeUndefined();
+    expect(readConfig().state_revision).toBe(2);
+  });
+
+  it.skipIf(currentStrictProcessStartIdentity() === null || currentStrictProcessStartIdentity(process.ppid) === null)('a leader taken over after a restart is seen alive, and a second leader cannot take the team from it', async () => {
+    const live: TeamLeaderProcess = { pid: process.pid, start_identity: currentStrictProcessStartIdentity()!, boot_id: null, pid_namespace: null };
+    const now = hostBootNow();
+    writeTeam(OLD_SESSION, PREVIOUS_PROCESS);
+    // The team was written before a restart of this machine; the restart leaves host_boot as it was.
+    patchConfig({ host_boot: { ...now, boot_id: 'earlier-boot', boot_time: now.boot_time - 86_400 } });
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    leaderMocks.reading = () => ({ pid: process.pid, process: live });
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
+    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, leader_process: live });
+    expect(readConfig().host_boot?.boot_id).toBe('earlier-boot');
+    expect(describeTeamLeader(readConfig())).toEqual({ state: 'alive', reason: 'same_process' });
+
+    const second: LeaderReading = { pid: process.ppid, process: { pid: process.ppid, start_identity: currentStrictProcessStartIdentity(process.ppid)!, boot_id: null, pid_namespace: null } };
+    await expect(rebindTeamLeaderSession(TEAM, dir, NEW_SESSION, SUCCESSOR_SESSION, second)).resolves.toBe(false);
+    expect(readConfig().leader_session_id).toBe(NEW_SESSION);
+  });
+
+  it('resume reads the leader process once for the hook, however many teams the session leads', async () => {
+    const reading = vi.fn((): LeaderReading => ({ pid: process.pid, process: liveRecord(process.pid) }));
+    leaderMocks.reading = reading;
+    writeTeam(NEW_SESSION);
+    writeTeam(NEW_SESSION, undefined, OWN_TEAM, OWN_INSTANCE);
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'resume')).resolves.toEqual([]);
+    expect(reading).toHaveBeenCalledTimes(1);
+  });
+
+  it('resume of the same session from another live process keeps the live recorded leader', async () => {
+    const recorded = liveRecord(process.pid);
+    writeTeam(OLD_SESSION, recorded);
+    leaderMocks.reading = () => ({ pid: process.ppid, process: liveRecord(process.ppid) });
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, OLD_SESSION, 'resume')).resolves.toEqual([]);
+    expect(readConfig().leader_process).toEqual(recorded);
+    expect(readConfig().state_revision).toBe(1);
+  });
+
+  it('resume of the same session with an unreadable process of another pid keeps the live recorded leader', async () => {
+    const recorded = liveRecord(process.pid);
+    writeTeam(OLD_SESSION, recorded);
+    leaderMocks.reading = () => ({ pid: process.ppid });
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, OLD_SESSION, 'resume')).resolves.toEqual([]);
+    expect(readConfig().leader_process).toEqual(recorded);
+    expect(readConfig().state_revision).toBe(1);
+  });
+
+  it('resume of the same session replaces a dead recorded leader', async () => {
+    writeTeam(OLD_SESSION, { ...liveRecord(process.pid), pid: exitedPid() });
+    const live = liveRecord(process.ppid);
+    leaderMocks.reading = () => ({ pid: process.ppid, process: live });
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, OLD_SESSION, 'resume')).resolves.toEqual([]);
+    expect(readConfig()).toMatchObject({ leader_session_id: OLD_SESSION, leader_process: live, state_revision: 2 });
+  });
+
+  it('resume refreshes the leader process of the teams the session leads when no marker is left', async () => {
+    writeTeam(OLD_SESSION, LEADER_A);
+    const live = liveRecord(process.ppid);
+    leaderMocks.reading = () => ({ pid: process.ppid, process: live });
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, OLD_SESSION, 'resume')).resolves.toEqual([]);
+    expect(readConfig()).toMatchObject({ leader_session_id: OLD_SESSION, leader_process: live, state_revision: 2 });
+  });
+
+  it('resume refreshes the leader process when the marker is of the other reason and returns early', async () => {
+    writeTeam(OLD_SESSION, LEADER_A);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    const live = liveRecord(process.ppid);
+    leaderMocks.reading = () => ({ pid: process.ppid, process: live });
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, OLD_SESSION, 'resume')).resolves.toEqual([]);
+    expect(readConfig()).toMatchObject({ leader_process: live, state_revision: 2 });
+    expect(fs.existsSync(markerPath())).toBe(true);
+  });
+});
+
+describe('team leader process: pid source, liveness and hand-over order', () => {
+  afterEach(() => {
+    leaderMocks.reading = null;
+  });
+
+  it('resume in a project without teams does not read the leader process', async () => {
+    const reading = vi.fn((): LeaderReading => ({ pid: process.pid }));
+    leaderMocks.reading = reading;
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, OLD_SESSION, 'resume')).resolves.toEqual([]);
+    expect(reading).not.toHaveBeenCalled();
+  });
+
+  it('a clear whose marker names no team to move does not read the leader process', async () => {
+    const reading = vi.fn((): LeaderReading => ({ pid: process.pid }));
+    leaderMocks.reading = reading;
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
+    expect(reading).not.toHaveBeenCalled();
+  });
+
+  it('the hand-over from the marker runs before the refresh of the teams the session already leads', async () => {
+    writeTeam(OLD_SESSION);
+    writeTeam(NEW_SESSION, undefined, OWN_TEAM, OWN_INSTANCE);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'resume');
+    leaderMocks.reading = () => ({ pid: process.pid, process: liveRecord(process.pid) });
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'resume')).resolves.toEqual([TEAM]);
+    const calls = handoverMocks.rebinds;
+    expect(calls[0]).toEqual({ team: TEAM, from: OLD_SESSION, to: NEW_SESSION });
+    expect(calls).toContainEqual({ team: OWN_TEAM, from: NEW_SESSION, to: NEW_SESSION });
+  });
+
+  it('readLeaderReading takes the leader pid from OMC_SESSION_OWNER_PID', () => {
+    process.env.OMC_SESSION_OWNER_PID = String(process.pid);
+    expect(readLeaderReading().pid).toBe(process.pid);
+  });
+
+  it('readLeaderReading falls back to the parent process without OMC_SESSION_OWNER_PID', () => {
+    delete process.env.OMC_SESSION_OWNER_PID;
+    try {
+      expect(readLeaderReading().pid).toBe(process.ppid);
+    } finally {
+      process.env.OMC_SESSION_OWNER_PID = String(process.pid);
+    }
+  });
+
+  it('resume records OMC_SESSION_OWNER_PID as the leader pid', async () => {
+    writeTeam(OLD_SESSION);
+    process.env.OMC_SESSION_OWNER_PID = String(process.ppid);
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, OLD_SESSION, 'resume')).resolves.toEqual([]);
+    expect(readConfig().leader_process?.pid).toBe(process.ppid);
+  });
 });

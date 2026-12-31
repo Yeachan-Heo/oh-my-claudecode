@@ -100,6 +100,13 @@ function defaultSdkAdb(host: NodeJS.Platform): string | null {
   return null;
 }
 
+/** The adb the mobile server finds on this host, or null. PATH is returned as the bare name `adb`, which the runner resolves. */
+function findAdb(host: NodeJS.Platform): string | null {
+  const androidHome = process.env.ANDROID_HOME;
+  if (androidHome) return sdkRootAdb(androidHome, host);
+  return defaultSdkAdb(host) ?? (commandExists('adb') ? 'adb' : null);
+}
+
 /**
  * Why enable cannot run on this host, or null when the mobile server can find a tool. The order follows getAdbPath in the
  * server (lib/android.js): $ANDROID_HOME alone when it is set, since the server never falls back to PATH then; otherwise the
@@ -108,10 +115,7 @@ function defaultSdkAdb(host: NodeJS.Platform): string | null {
  */
 function missingToolReason(host: NodeJS.Platform): string | null {
   const androidHome = process.env.ANDROID_HOME;
-  const androidFound = androidHome
-    ? sdkRootAdb(androidHome, host) !== null
-    : defaultSdkAdb(host) !== null || commandExists('adb');
-  if (androidFound) return null;
+  if (findAdb(host) !== null) return null;
   if (host === 'darwin' && commandExists('xcrun')) return null;
 
   if (androidHome) {
@@ -147,12 +151,13 @@ export function runMobileDoctor(
     return 1;
   }
 
-  const required: Array<{ label: string; cmd: string; args: string[] }> = platform === 'android'
-    ? [{ label: 'adb', cmd: 'adb', args: ['version'] }]
+  // adb is found as enable finds it (findAdb). Without one it is missing: the doctor does not fall back to PATH when the server would not.
+  const required: Array<{ label: string; cmd: string | null; args: string[] }> = platform === 'android'
+    ? [{ label: 'adb', cmd: findAdb(host), args: ['version'] }]
     : [{ label: 'xcrun simctl', cmd: 'xcrun', args: ['simctl', 'help'] }];
   let missingRequired = false;
   for (const { label, cmd, args } of required) {
-    const ok = toolAnswers(runner, cmd, args);
+    const ok = cmd !== null && toolAnswers(runner, cmd, args);
     console.log(`${label}: ${ok ? 'ok' : 'missing'}`);
     missingRequired ||= !ok;
   }

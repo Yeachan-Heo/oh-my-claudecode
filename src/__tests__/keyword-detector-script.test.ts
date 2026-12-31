@@ -323,6 +323,30 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
     expect(ctx('/oh-my-claudecode:ralph review src/auth.ts, no code changes')).toContain('RALPH');
   });
 
+  it('keeps ralph state off on the template detector for a read-only review, and writes it for a plain fix', () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-template-no-implement-'));
+    try {
+      const reviewSession = 'session-template-read-only-review';
+      const review = runKeywordDetector('ralph: review src/auth.ts, read-only review, no code changes', cwd, reviewSession, {}, TEMPLATE_PATH);
+      expect(review).toEqual({ continue: true, suppressOutput: true });
+      expect(review.hookSpecificOutput?.additionalContext ?? '').not.toContain('[MAGIC KEYWORD: RALPH]');
+      expect(existsSync(join(cwd, '.omc', 'state', 'sessions', reviewSession, 'ralph-state.json'))).toBe(false);
+
+      const fixSession = 'session-template-plain-fix';
+      const fix = runKeywordDetector('ralph: fix the cron in src/cron.ts.\nRead the workflow docs first.', cwd, fixSession, {}, TEMPLATE_PATH);
+      expect(fix.hookSpecificOutput?.additionalContext ?? '').toContain('[MAGIC KEYWORD: RALPH]');
+      expect(existsSync(join(cwd, '.omc', 'state', 'sessions', fixSession, 'ralph-state.json'))).toBe(true);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it.each([SCRIPT_PATH, TEMPLATE_PATH])('needs cleanup action and smell in one sentence for ai-slop-cleaner on %s', (detectorPath) => {
+    const ctx = (p: string) => runKeywordDetector(p, process.cwd(), 'session-slop-sentence', {}, detectorPath).hookSpecificOutput?.additionalContext ?? '';
+    expect(ctx('Duplicate execution is possible in utils. Please simplify the architecture later.')).not.toContain('AI-SLOP-CLEANER');
+    expect(ctx('clean up the duplicated code in utils')).toContain('[MAGIC KEYWORD: AI-SLOP-CLEANER]');
+  });
+
   it.each([
     ['ralph: fix the cron in src/cron.ts.\nRead the workflow docs first.', 'RALPH'],
     ['/oh-my-claudecode:ralph fix the cron in src/cron.ts.\nRead the workflow docs first.', 'RALPH'],

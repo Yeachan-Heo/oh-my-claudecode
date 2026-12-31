@@ -79,8 +79,15 @@ vi.mock('../team-owner-epoch.js', async (importOriginal) => ({
   observeProcessIdentity: vi.fn((record: { pid: number }) => state.processes.get(record.pid) ?? 'dead'),
 }));
 
+// The leader state of the replaced leader is read from state.processes, as the takeover sees it; describeTeamLeader's own readers are
+// covered by team-leader.test.ts. A record without a leader process reads as unknown, as describeTeamLeader reads it.
 vi.mock('../team-leader.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../team-leader.js')>()),
+  observeTeamLeader: (config: Pick<TeamConfig, 'leader_process'>) => {
+    if (config.leader_process === undefined) return 'unknown';
+    const observed = state.processes.get(config.leader_process.pid) ?? 'dead';
+    return observed === 'matching' ? 'alive' : observed;
+  },
   currentLeaderProcess: () => state.leaderProcess,
 }));
 

@@ -151,6 +151,9 @@ function firstUserText(content: unknown): string | undefined {
   return undefined;
 }
 
+// Text the host writes for local slash commands: their echo and their output. It is not a prompt the user typed.
+const HOST_TEXT_PREFIXES = ['<command-name>', '<local-command-'];
+
 // The first user prompt of a transcript, compacted and cut, as a human label for `archived`.
 function titleOf(transcript: string): string | null {
   for (const line of transcript.split('\n')) {
@@ -162,12 +165,14 @@ function titleOf(transcript: string): string | null {
       continue;
     }
     if (!row || typeof row !== 'object') continue;
-    const record = row as { type?: unknown; message?: { content?: unknown } };
+    const record = row as { type?: unknown; isMeta?: unknown; isCompactSummary?: unknown; isSidechain?: unknown; message?: { content?: unknown } };
     if (record.type !== 'user') continue;
+    if (record.isMeta === true || record.isCompactSummary === true || record.isSidechain === true) continue;
     const text = firstUserText(record.message?.content);
     if (text === undefined) continue;
     const compacted = text.replace(/\s+/g, ' ').trim();
-    if (compacted) return compacted.slice(0, TITLE_MAX_CHARS);
+    if (!compacted || HOST_TEXT_PREFIXES.some((prefix) => compacted.startsWith(prefix))) continue;
+    return compacted.slice(0, TITLE_MAX_CHARS);
   }
   return null;
 }

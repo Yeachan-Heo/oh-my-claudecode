@@ -981,6 +981,12 @@ function hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, dat
   );
 }
 
+// `omc team wait` running in the background wakes the leader when the team needs it, so the turn may end.
+function waitsOnTeam(data) {
+  return Array.isArray(data.background_tasks) && data.background_tasks.some((task) =>
+    task?.type === "shell" && task.status === "running" && /\bteam\s+wait\b/.test(String(task.command ?? "")));
+}
+
 // A Stop field the host fills in: a list, an object or a count (the shapes nonEmptyWait reads).
 function listsHostWork(value) {
   return (value !== null && typeof value === "object") || typeof value === "number";
@@ -1263,6 +1269,32 @@ async function refreshAutoresearchHeartbeat(directory, sessionId) {
     if (deadline !== null && Date.now() >= deadline) return;
     if (isSessionCancelInProgress(dirname(legacyPath), sessionId).active) return;
     stampAutoresearchHeartbeat(path, state);
+  } catch {
+    // Best-effort: the release does not depend on the heartbeat.
+  }
+}
+
+// The team-wait release keeps this session's live modes fresh, so a wait longer than STALE_STATE_THRESHOLD_MS does not leave the
+// leader with a state isStaleState() ends. A state is stamped only when it is active, not stale, not terminal, of this session and
+// this project, and no cancel signal is in progress. Counters are untouched; a failed write never changes the Stop answer.
+function refreshTeamWaitHeartbeats(directory, omcRoot, stateDir, globalStateDir, sessionId, hasValidSessionId) {
+  try {
+    const autopilot = readStateFileWithSession(stateDir, globalStateDir, "autopilot-state.json", sessionId);
+    if (isSessionCancelInProgress(stateDir, sessionId, autopilot.path, { directory, isGlobal: autopilot.isGlobal, hasValidSessionId }).active) return;
+    const liveChecks = {
+      "ralph-state.json": () => true,
+      "autopilot-state.json": () => true,
+      "ultragoal-state.json": (state) => !isUltragoalTerminalState(state, omcRoot),
+      "team-state.json": (state) => normalizeTeamPhase(state) !== null,
+      "omc-teams-state.json": (state) => normalizeTeamPhase(state) !== null,
+    };
+    for (const [file, isLive] of Object.entries(liveChecks)) {
+      const { state, path, isGlobal } = readStateFileWithSession(stateDir, globalStateDir, file, sessionId);
+      if (state?.active !== true || isStaleState(state) || !isLive(state)) continue;
+      if (!isStateForCurrentProject(state, directory, isGlobal)) continue;
+      const sessionMatches = hasValidSessionId ? state.session_id === sessionId : !state.session_id || state.session_id === sessionId;
+      if (sessionMatches) stampAutoresearchHeartbeat(path, state);
+    }
   } catch {
     // Best-effort: the release does not depend on the heartbeat.
   }
@@ -2504,11 +2536,20 @@ async function main() {
 
     if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data)) {
       await refreshAutoresearchHeartbeat(directory, stateSessionId);
+      // A running `omc team wait` counts as owned work here, so the team-wait refresh below must also run on this path.
+      if (waitsOnTeam(data)) refreshTeamWaitHeartbeats(directory, omcRoot, stateDir, globalStateDir, sessionId, hasValidSessionId);
       // With the cadence switch, a running subagent gets the wait note. A release carries no reason for the model, so the note
       // is a system message here.
       emit(cadenceHintEnabled() && hasRunningSubagent(subagentTrackingPath)
         ? { continue: true, suppressOutput: true, systemMessage: CADENCE_WAIT_MESSAGE }
         : { continue: true, suppressOutput: true }, { turnEnds: false });
+      return;
+    }
+
+    if (waitsOnTeam(data)) {
+      await refreshAutoresearchHeartbeat(directory, stateSessionId);
+      refreshTeamWaitHeartbeats(directory, omcRoot, stateDir, globalStateDir, sessionId, hasValidSessionId);
+      emit({ continue: true, suppressOutput: true }, { turnEnds: false });
       return;
     }
 
