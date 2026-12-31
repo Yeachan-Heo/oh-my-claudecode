@@ -654,7 +654,7 @@
           {
             "type": "command",
             "command": "node",
-            "timeout": 3600,
+            "timeout": 43200,
             "asyncRewake": true,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",

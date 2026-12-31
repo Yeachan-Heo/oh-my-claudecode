@@ -8,6 +8,8 @@ import { readJsonlRows } from '../../../lib/bounded-jsonl.js';
 import type { ClaudeOnce, ClaudeOnceResult } from '../../../lib/claude-once.js';
 import { getProcessStartIdentitySync } from '../../../platform/process-utils.js';
 import type { GhResult, GhRunner } from '../../pr-watch/gh.js';
+import { prWatchRoot } from '../../pr-watch/store.js';
+import { addMessage, claimMessage, markNoticed, peekMessages } from '../inbox.js';
 import { type RuleRow, ruleRunsFile } from '../journal.js';
 import { createRuleRunner, type RuleRunner, type RuleRunnerOptions } from '../run.js';
 import { type RuleStatus, ruleStatusFile } from '../repo-status.js';
@@ -634,16 +636,6 @@ describe('event rule runs', () => {
       Array.from({ length: 3 }, () => expect.objectContaining({ end: 'not-started', reason: 'cannot start claude (ENOENT)' })),
     );
     expect(notices).toEqual(['Rule review failed for #12: cannot start claude (ENOENT). Details: omc event-rules runs']);
-  });
-
-  it('a rule that resumes a session is named in the log and not run', async () => {
-    enable(readRule('resume', { target: { kind: 'session', sessionId: 'abc' } }), T - 60 * MIN);
-    const claude = fakeClaude();
-    const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: claude.run });
-    await runner.tick();
-    expect(claude.calls).toEqual([]);
-    expect(logs.some((line) => line.includes('resume') && line.includes('not run by the watcher'))).toBe(true);
-    await runner.close();
   });
 
   it.skipIf(!POSIX)('tick returns before a session ends, and close stops the session and writes stopped', async () => {
@@ -1409,5 +1401,119 @@ describe('event rule runs', () => {
     await runner.close();
     expect(processExists(grandchild)).toBe(true);
   }, 20_000);
+});
+
+// ---- rules that resume a session -----------------------------------------------------------------------------------
+
+describe('event rule inbox', () => {
+  const SESSION = 'sess-inbox';
+  let savedHome: string | undefined;
+
+  /** A rule that resumes SESSION for merged pull requests. */
+  function sessionRule(name: string): NewRule {
+    return {
+      name,
+      repo: 'acme/app',
+      on: 'pr-merged',
+      filter: {},
+      prompt: 'Review the change.',
+      target: { kind: 'session', sessionId: SESSION },
+      maxRunsPerDay: 5,
+    };
+  }
+
+  beforeEach(() => {
+    savedHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = join(dir, 'omc');
+  });
+
+  afterEach(() => {
+    if (savedHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = savedHome;
+  });
+
+  it('writes a merged pull request to the inbox of its session once, and starts no claude', async () => {
+    now = Date.now();
+    enable(sessionRule('ask'), now - 60 * MIN);
+    const claude = fakeClaude();
+    const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, now - 5 * MIN)] }), runClaude: claude.run });
+    await runner.tick();
+    now += MIN;
+    await runner.tick();
+    await runner.close();
+
+    const messages = peekMessages(SESSION, stateDir);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({ rule: 'ask', prompt: 'Review the change.' });
+    expect(messages[0]!.event).toContain('#12');
+    expect(claude.calls).toEqual([]);
+    expect(rowsOf('delivered')).toHaveLength(1);
+    expect(notices).toEqual([]);
+  });
+
+  it('a repeated write after a failed delivered row adds no second message', async () => {
+    now = Date.now();
+    enable(sessionRule('ask'), now - 60 * MIN);
+    const gh = fakeGh({ pulls: [pull(12, now - 5 * MIN)] });
+
+    // The message is written, then the delivered row fails: the watcher stops before the row is written.
+    faults.failTypes = ['delivered'];
+    const crashed = runnerWith({ gh });
+    await crashed.tick();
+    await crashed.close();
+    expect(peekMessages(SESSION, stateDir)).toHaveLength(1);
+    expect(rowsOf('delivered')).toEqual([]);
+
+    faults.failTypes = [];
+    const restarted = runnerWith({ gh });
+    await restarted.tick();
+    await restarted.close();
+    expect(peekMessages(SESSION, stateDir)).toHaveLength(1);
+    expect(rowsOf('delivered')).toHaveLength(1);
+  });
+
+  it('notices a message once, after two minutes, when its session is not listening', async () => {
+    now = Date.now();
+    enable(sessionRule('ask'), now - 60 * MIN);
+    const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, now - 5 * MIN)] }) });
+    await runner.tick();
+
+    now += 90_000;
+    await runner.tick();
+    expect(notices).toEqual([]);
+
+    now += 60_000;
+    await runner.tick();
+    expect(notices).toEqual([expect.stringContaining('The session is not listening; it gets this at its next prompt.')]);
+
+    now += 10 * MIN;
+    await runner.tick();
+    await runner.close();
+    expect(notices).toHaveLength(1);
+    expect(peekMessages(SESSION, stateDir)[0]!.noticedAt).toBeDefined();
+  });
+
+  it('marks a message noticed once, and not after it was claimed', () => {
+    addMessage(SESSION, { id: 'a', rule: 'ask', prompt: 'Review the change.', event: '#1 pr-merged' }, stateDir);
+    addMessage(SESSION, { id: 'b', rule: 'ask', prompt: 'Review the change.', event: '#2 pr-merged' }, stateDir);
+    expect(markNoticed(SESSION, 'a', iso(now), stateDir)).toBe(true);
+    expect(markNoticed(SESSION, 'a', iso(now), stateDir)).toBe(false);
+    expect(claimMessage(SESSION, 'b', stateDir)).toBeDefined();
+    expect(markNoticed(SESSION, 'b', iso(now), stateDir)).toBe(false);
+    expect(peekMessages(SESSION, stateDir).map((stored) => stored.noticedAt)).toEqual([iso(now)]);
+  });
+
+  it('does not notice a message while its session is listening', async () => {
+    now = Date.now();
+    enable(sessionRule('ask'), now - 60 * MIN);
+    mkdirSync(prWatchRoot(), { recursive: true });
+    writeFileSync(join(prWatchRoot(), `waiter-${SESSION}.json`), JSON.stringify({ pid: process.pid }));
+    const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, now - 5 * MIN)] }) });
+    await runner.tick();
+    now += 5 * MIN;
+    await runner.tick();
+    await runner.close();
+    expect(notices).toEqual([]);
+  });
 });
 

@@ -50,6 +50,7 @@ export const PHONE_PAYLOADS = Object.freeze([
 export const OPTIONAL_GENERATED_PAYLOADS = new Set([
   'dist/config/retired-keys.js',
   'dist/features/enclosing-symbol/index.js',
+  'dist/features/event-rules/inbox.js',
   'dist/features/pr-watch/daemon.js',
   'dist/features/pr-watch/store.js',
   'dist/features/semantic-index/background.js',
