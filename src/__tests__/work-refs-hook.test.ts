@@ -211,9 +211,25 @@ describe.skipIf(process.platform === 'win32')('keyword detector: work refs', () 
     expect(recordOf('work-refs-branch').refs).toEqual([expect.objectContaining({ number: 123, repo: 'other', intent: 'work', source: 'branch' })]);
   });
 
-  // Why this fails on the code before this change: the record of the session before /clear keeps its live pid, so the new session
-  // is told about itself, and the third session is told about both records.
-  it('gives no notice of the record before /clear in the same process, and a third session sees only the newer one', () => {
+  // Why this fails on the code before this change: the session before /clear keeps its record, so the watcher is told about it.
+  it('gives no notice of the session before /clear when the cleared session names no number', () => {
+    const host = peerPid('host-clear-quiet');
+    const dirOld = repo('clear-quiet-old', ORIGIN);
+    const dirNew = repo('clear-quiet-new', ORIGIN);
+    const dirWatch = repo('clear-quiet-watch', ORIGIN);
+    expect(runHook(dirOld, 'work-refs-clear-quiet-old', 'fix issue #111', { workRefs: '1', owner: host }).status).toBe(0);
+
+    const cleared = runHook(dirNew, 'work-refs-clear-quiet-new', 'hello', { workRefs: '1', owner: host });
+    expect(cleared.status).toBe(0);
+    expect(systemMessage(cleared)).toBe('');
+
+    const watcher = runHook(dirWatch, 'work-refs-clear-quiet-watch', 'work on issue 111', { workRefs: '1', owner: peerPid('clear-quiet-watch') });
+    expect(systemMessage(watcher)).toBe('');
+  });
+
+  // Guard: passes on the code before this change too. It pins that a /clear that names the number leaves one record of the process,
+  // so the watcher is told about the newer session only.
+  it('a third session sees only the newer of two sessions of one process after /clear with a number', () => {
     const host = peerPid('host-clear');
     const dirOld = repo('clear-old', ORIGIN);
     const dirNew = repo('clear-new', ORIGIN);
@@ -229,15 +245,15 @@ describe.skipIf(process.platform === 'win32')('keyword detector: work refs', () 
     expect(message).not.toContain(dirOld);
   });
 
-  // Why this fails on the code before this change: no prompt without a number writes the record, so the old session never becomes
-  // the newest record of its host process again, and the session replaced by /clear stays the one that is live.
-  it('makes an older session live again when it returns in the same process', () => {
+  // Guard: passes on the code before this change too. It pins that a return by /resume, at a prompt without a number, makes the
+  // session before /clear the one that is live again, and that the session cleared without a number is not named.
+  it('makes an older session live again when it returns by /resume at a prompt without a number', () => {
     const host = peerPid('host-return');
     const dirOld = repo('return-old', ORIGIN);
     const dirNew = repo('return-new', ORIGIN);
     const dirWatch = repo('return-watch', ORIGIN);
     expect(runHook(dirOld, 'work-refs-return-old', 'fix issue #222', { workRefs: '1', owner: host }).status).toBe(0);
-    expect(runHook(dirNew, 'work-refs-return-new', 'fix issue #222', { workRefs: '1', owner: host }).status).toBe(0);
+    expect(runHook(dirNew, 'work-refs-return-new', 'hello', { workRefs: '1', owner: host }).status).toBe(0);
 
     const back = runHook(dirOld, 'work-refs-return-old', 'hello', { workRefs: '1', owner: host });
     expect(back.status).toBe(0);
@@ -249,8 +265,7 @@ describe.skipIf(process.platform === 'win32')('keyword detector: work refs', () 
     expect(message).not.toContain(dirNew);
   });
 
-  // Why this fails on the code before this change: a prompt without a number leaves the record with the dead pid of the first run,
-  // so the watcher finds no live session for the number.
+  // Guard: passes on the code before this change too. It pins the new pid that a prompt without a number writes for a resumed session.
   it('refreshes the host pid of a session resumed in a new process, at a prompt that names no number', () => {
     const dirResume = repo('resume-shop', ORIGIN);
     const dirWatch = repo('resume-watch', ORIGIN);

@@ -312,22 +312,38 @@ export function recordWorkRef({ sessionId, cwd, pid, ref }) {
 
 /**
  * Keeps a session live at a prompt that names no number. Its record is written again only when its host pid or directory changed,
- * or when a newer record of the same host process exists (a return to this session by /resume). Returns true when it wrote.
- * A session without a record writes nothing.
+ * or when a newer record of the same host process exists (a return to this session by /resume). A session without a record of its
+ * own (after /clear) gets an empty one when another session record of its host process exists; otherwise it writes nothing.
+ * Returns true when it wrote.
  */
 export function touchWorkSession({ sessionId, cwd, pid }) {
   if (!isSafeSessionId(sessionId) || !Number.isSafeInteger(pid) || pid <= 0) return false;
   const path = sessionFile(sessionId);
   const own = readRecord(path);
-  if (own === null) return false;
   const dir = resolve(cwd);
-  const key = processKey(own);
-  const newerSibling = readAllRecords().some((record) => record.session_id !== null && record.session_id !== sessionId
-    && processKey(record) === key && Date.parse(record.written_at) > Date.parse(own.written_at));
-  if (own.pid === pid && own.cwd === dir && !newerSibling) return false;
-  writeSessionRecord(path, { sessionId, cwd: dir, pid, refs: own.refs, notified: own.notified });
+  const records = readAllRecords();
+  if (own === null) {
+    if (!hasSiblingOfProcess(records, sessionId, pid)) return false;
+  } else {
+    const key = processKey(own);
+    const newerSibling = records.some((record) => record.session_id !== null && record.session_id !== sessionId
+      && processKey(record) === key && Date.parse(record.written_at) > Date.parse(own.written_at));
+    if (own.pid === pid && own.cwd === dir && !newerSibling) return false;
+  }
+  writeSessionRecord(path, { sessionId, cwd: dir, pid, refs: own?.refs ?? [], notified: own?.notified ?? [] });
   removeStaleRecords();
   return true;
+}
+
+/**
+ * True when a session record other than `sessionId` names the host process that `pid` is now. The start identity is read only
+ * when a record has the same pid, so a prompt without a number costs no process check unless a sibling exists.
+ */
+function hasSiblingOfProcess(records, sessionId, pid) {
+  const others = records.filter((record) => record.session_id !== null && record.session_id !== sessionId && record.pid === pid);
+  if (others.length === 0) return false;
+  const pidStart = recordedStartIdentity(pid) ?? '';
+  return others.some((record) => (record.pid_start ?? '') === pidStart);
 }
 
 /**

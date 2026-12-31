@@ -238,8 +238,7 @@ describe('cleanup', () => {
   });
 });
 
-// Why these fail on the code before this change: every record of one host process counts as live, the newer one is not preferred,
-// and no touch function exists.
+// Records of one host process: a /clear or a /resume in the same process leaves several records with the same pid.
 describe('records of one host process', () => {
   it('reports only the record written last for one host process', () => {
     const host = livePid();
@@ -275,6 +274,42 @@ describe('records of one host process', () => {
   it('writes nothing when touched for a session without a record', () => {
     expect(touchWorkSession({ sessionId: 'nobody', cwd: home, pid: livePid() })).toBe(false);
     expect(existsSync(recordFile('nobody'))).toBe(false);
+  });
+
+  // Why this fails on the code before this change: touchWorkSession returns false for a session without a record, so the record of
+  // alpha stays the current one for its process and gamma is told about alpha.
+  it('gives no conflict from the record before /clear when the cleared session names no number', () => {
+    const host = livePid();
+    recordRef('alpha', host, 123, 'work');
+    expect(touchWorkSession({ sessionId: 'beta', cwd: join(home, 'beta'), pid: host })).toBe(true);
+
+    const stored = recordRef('gamma', livePid(), 123, 'work');
+    expect(claimConflicts({ sessionId: 'gamma', refs: [stored] })).toEqual([]);
+    expect(findWorkRefs({ number: 123 }).map((ref) => ref.sessionId)).toEqual(['gamma']);
+  });
+
+  // Why this fails on the code before this change: touchWorkSession writes nothing for a session without a record of its own.
+  it('writes an empty record for a session cleared without a number when another record of its process exists', () => {
+    const host = livePid();
+    recordRef('alpha', host, 123, 'work');
+    expect(touchWorkSession({ sessionId: 'beta', cwd: join(home, 'beta'), pid: host })).toBe(true);
+
+    const value = JSON.parse(readFileSync(recordFile('beta'), 'utf8'));
+    expect(value.pid).toBe(host);
+    expect(value.refs).toEqual([]);
+  });
+
+  // Guard: passes on the code before this change too. A record of the same pid with another start identity is another process,
+  // so it does not make a session without a record write one.
+  it('writes nothing for a session without a record when the same pid has another start identity', () => {
+    const host = livePid();
+    recordRef('alpha', host, 123, 'work');
+    const value = JSON.parse(readFileSync(recordFile('alpha'), 'utf8'));
+    value.pid_start = 'another-start';
+    writeFileSync(recordFile('alpha'), JSON.stringify(value));
+
+    expect(touchWorkSession({ sessionId: 'beta', cwd: join(home, 'beta'), pid: host })).toBe(false);
+    expect(existsSync(recordFile('beta'))).toBe(false);
   });
 
   it('writes the new pid of a session that runs in a new process', () => {
