@@ -25,6 +25,8 @@ const ITEMS = Array.from({ length: 14 }, (_, index) => line(`1_${index + 1}`, `l
 const withItem = (index, replacement) => ITEMS.map((item, i) => (i === index ? replacement : item));
 // Thirty unchanged links, so that a few changed lines stay under half the bytes of the section.
 const PAD = Array.from({ length: 30 }, (_, index) => line(`3_${index + 1}`, `link "pad ${index}"`));
+// Thirty more of them, for the reads whose changes are long.
+const MORE_PAD = Array.from({ length: 30 }, (_, index) => line(`4_${index + 1}`, `link "more ${index}"`));
 // The header of a change, after the snapshot number `number` of a page that was read as `since`.
 const changed = (number, since) => `Snapshot #${number} of page 1, changed since snapshot #${since} (- removed, + added). ${HINT}`;
 
@@ -77,6 +79,82 @@ describe('createSnapshotMemory: reads of a page', () => {
       `  ${line('2_3', 'group "Bob"')}`,
       `- ${line('2_4', 'button "Delete"', 2)}`,
       `+ ${line('2_8', 'button "Delete"', 2)}`,
+    ].join('\n'));
+  });
+
+  it('writes a changed parent again with its sign, so each change stands under its own parent', () => {
+    const memory = createSnapshotMemory();
+    const alice = line('2_1', 'group "Alice"');
+    const sText = line('2_2', 'StaticText "a"', 2);
+    const bob = line('2_4', 'group "Bob"');
+    const bobButton = line('2_5', 'button "Delete"', 2);
+    read(memory, snap(alice, sText, line('2_3', 'button "Delete"', 2), bob, bobButton, ...PAD));
+    expect(read(memory, snap(
+      line('2_1', 'group "Alice (edited)"'),
+      sText,
+      line('2_9', 'button "Delete"', 2),
+      line('2_4', 'group "Bob (edited)"'),
+      bobButton,
+      ...PAD,
+    ))).toBe([
+      HEADING,
+      changed(2, 1),
+      `  ${ROOT}`,
+      `- ${alice}`,
+      `+ ${line('2_1', 'group "Alice (edited)"')}`,
+      `- ${line('2_3', 'button "Delete"', 2)}`,
+      `- ${bob}`,
+      `+ ${line('2_1', 'group "Alice (edited)"')}`,
+      `+ ${line('2_9', 'button "Delete"', 2)}`,
+      `+ ${line('2_4', 'group "Bob (edited)"')}`,
+    ].join('\n'));
+  });
+
+  it('writes an ancestor again when the changes come back to its branch', () => {
+    const memory = createSnapshotMemory();
+    const alice = line('1_1', 'group "Alice"');
+    const a = line('1_2', 'link "a"', 2);
+    const b = line('1_3', 'group "B"');
+    const a2 = line('1_4', 'link "a2"', 2);
+    read(memory, snap(alice, a, b, ...PAD));
+    expect(read(memory, snap(alice, a2, ...PAD))).toBe([
+      HEADING,
+      changed(2, 1),
+      `  ${ROOT}`,
+      `  ${alice}`,
+      `- ${a}`,
+      `- ${b}`,
+      `  ${alice}`,
+      `+ ${a2}`,
+    ].join('\n'));
+  });
+
+  it('writes a subtree that moved under another parent with a changed node under it, each under its own parents', () => {
+    const memory = createSnapshotMemory();
+    const alice = line('1_1', 'group "Alice"');
+    const s = line('1_2', 'group "S"', 2);
+    const x1 = line('1_3', 'link "x1"', 3);
+    const y = line('1_4', 'link "y"', 4);
+    const x2 = line('1_5', 'link "x2"', 3);
+    const bob = line('1_6', 'group "Bob"');
+    const y2 = line('1_7', 'link "y new"', 4);
+    read(memory, snap(alice, s, x1, y, x2, ...PAD, ...MORE_PAD));
+    expect(read(memory, snap(alice, bob, s, x1, y2, x2, ...PAD, ...MORE_PAD))).toBe([
+      HEADING,
+      changed(2, 1),
+      `  ${ROOT}`,
+      `  ${alice}`,
+      `- ${s}`,
+      `+ ${bob}`,
+      `+ ${s}`,
+      `  ${alice}`,
+      `- ${s}`,
+      `  ${x1}`,
+      `- ${y}`,
+      `+ ${bob}`,
+      `+ ${s}`,
+      `  ${x1}`,
+      `+ ${y2}`,
     ].join('\n'));
   });
 

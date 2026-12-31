@@ -9,10 +9,12 @@
  *   - keeps, per page and view (verbose or not), the tree the agent was last given, and answers the next read with the changed
  *     lines only, or with "No change" when nothing changed. A node is the same node in two snapshots when its text is equal and its
  *     parent has the same uid: the uid, the depth and the rest of its line (a value that runs over several lines is part of its node).
- *     A node that moves under another parent is a `-` line where it was and a `+` line where it is;
- *   - writes the changes as one list in the order of the tree, and puts each unchanged ancestor of a change directly above the
- *     changes under it, with two spaces in place of the sign. An ancestor is written again when the changes have left its branch and
- *     come back to it, so each change is written under its own parent, not under the parent of the change before it;
+ *     A node that moves under another parent is a `-` line where it was and a `+` line where it is; its uid is on both lines, so the
+ *     element still exists;
+ *   - writes the changes as one list in the order of the tree, and writes above each change its ancestors in the tree it comes from:
+ *     an unchanged ancestor with two spaces in place of the sign, a changed one with its sign. An ancestor is written again when the
+ *     changes have left its branch and come back to it, so each change stands under its own parent, not under the parent of the
+ *     change before it;
  *   - adds `full` to the schema of take_snapshot in tools/list, and takes it out of the arguments of the calls.
  * The whole section is sent again when: the read is the first of its page and view, `full` is asked, the address differs or is
  * missing, the comparison would take more than COMPARE_LIMIT pairs of lines, or the changed lines are at least half the bytes of
@@ -87,14 +89,14 @@ function readSection(lines, heading) {
     // The key of a node is its text with the uid of its parent in front, so a node that moves under another parent has another key.
     // The fragment of the root's address does not count.
     const key = span.depth === 0 ? text.replace(/ url="([^"]*)"/, (_, value) => ` url="${value.split('#')[0]}"`) : `${spans[span.parent].uid}\n${text}`;
-    return { depth: span.depth, parent: span.parent, text, key };
+    return { depth: span.depth, parent: span.parent, text, key, uid: span.uid };
   });
   return { first, last: spans.at(-1).last, end, nodes, url };
 }
 
 // The difference of the tree the agent was given (`baseline`) and the new tree (`now`), as lines: the nodes that went (`-`) and came (`+`)
-// in the order of the changes, each preceded by its unchanged ancestors that are not written above it already. Null when the
-// comparison is larger than COMPARE_LIMIT.
+// in the order of the changes, each preceded by its ancestors that are not written above it already: an unchanged one with two spaces
+// in place of the sign, a changed one with its sign. Null when the comparison is larger than COMPARE_LIMIT.
 function compare(baseline, now) {
   const left = baseline.map((node) => node.key);
   const right = now.map((node) => node.key);
@@ -149,26 +151,23 @@ function compare(baseline, now) {
   }
   while (a < baseline.length) changes.push({ sign: '-', tree: baseline, index: a++ });
   while (b < now.length) changes.push({ sign: '+', tree: now, index: b++ });
-  // The unchanged ancestors written above the last change, top-down, as indexes in `now`.
+  // The uids of the path of the last line written: the ancestors of that line, top-down, and the line itself. Uids are compared, not
+  // indexes, because the path may hold a node of the baseline (`-`) and the same node of `now` (`+`).
   let shown = [];
   const lines = [];
   for (const { sign, tree, index } of changes) {
-    const ancestors = [];
-    for (let parent = tree[index].parent; parent !== -1; parent = tree[parent].parent) {
-      if (sign === '+') {
-        if (staysNow.has(parent)) ancestors.push(parent);
-      } else if (stays.has(parent)) {
-        ancestors.push(stays.get(parent));
-      }
-    }
-    ancestors.reverse();
-    // The ancestors that the change shares with the last one are above it already. The others come now, so that each of them stands
-    // directly above the changes under it.
+    const chain = [];
+    for (let parent = tree[index].parent; parent !== -1; parent = tree[parent].parent) chain.unshift(parent);
+    // The ancestors that the last line written has above it already. The others are written now, so that each stands directly above
+    // the changes under it.
     let shared = 0;
-    while (shared < shown.length && shared < ancestors.length && shown[shared] === ancestors[shared]) shared += 1;
-    for (const ancestor of ancestors.slice(shared)) lines.push(`  ${now[ancestor].text}`);
+    while (shared < shown.length && shared < chain.length && shown[shared] === tree[chain[shared]].uid) shared += 1;
+    for (const parent of chain.slice(shared)) {
+      const kept = sign === '+' ? (staysNow.has(parent) ? parent : undefined) : stays.get(parent);
+      lines.push(kept === undefined ? `${sign} ${tree[parent].text}` : `  ${now[kept].text}`);
+    }
     lines.push(`${sign} ${tree[index].text}`);
-    shown = ancestors;
+    shown = [...chain.map((parent) => tree[parent].uid), tree[index].uid];
   }
   return lines;
 }
