@@ -21,8 +21,9 @@ import {
   removeWorkerContainer,
   validateWorkerLaunchDescriptor,
 } from '../model-contract.js';
-import { assertHostRecordedLaunch, forgetContainerLaunches } from '../container-launch-record.js';
+import { assertHostRecordedLaunch, forgetContainerLaunches, recordContainerLaunch } from '../container-launch-record.js';
 import { teamStateRoot } from '../state-paths.js';
+import type { WorkerLaunchDescriptor } from '../types.js';
 import { rollbackStartedNativeWorktreeStartup } from '../runtime-v2.js';
 
 // Fake `docker` on PATH. It is not placed under the system temp dir, which the CLI path check refuses.
@@ -549,6 +550,36 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       expect(() => assertHostRecordedLaunch(hostShaped, 't1', 'worker-9', '/w/t1', {})).toThrow('team_container_launch_unrecorded');
       forgetContainerLaunches('/w/t1', 't1');
       expect(() => assertHostRecordedLaunch(hostShaped, 't1', 'worker-1', '/w/t1', {})).not.toThrow();
+    });
+
+    it('accepts the launch a record replaces and the new one, and a record without alsoAccept keeps only the new one', () => {
+      process.env.OMC_HOME = join(ROOT, 'omc-home');
+      const cwd = '/w/t2';
+      const docker = (name: string): WorkerLaunchDescriptor => ({
+        schema_version: 1,
+        provider: 'claude',
+        model: null,
+        binary: '/usr/bin/docker',
+        args: ['run', '--name', name],
+      });
+      const first = docker('a');
+      const second = docker('b');
+      const third = docker('c');
+      const accepted = (launch: WorkerLaunchDescriptor): boolean => {
+        try {
+          assertHostRecordedLaunch(launch, 't2', 'worker-1', cwd, {});
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      forgetContainerLaunches(cwd, 't2');
+      recordContainerLaunch(cwd, 't2', 'worker-1', first);
+      recordContainerLaunch(cwd, 't2', 'worker-1', second, first);
+      expect([accepted(first), accepted(second), accepted(third)]).toEqual([true, true, false]);
+      recordContainerLaunch(cwd, 't2', 'worker-1', third);
+      expect([accepted(first), accepted(second), accepted(third)]).toEqual([false, false, true]);
+      forgetContainerLaunches(cwd, 't2');
     });
 
     it('does not call the runtime for a host launch', () => {

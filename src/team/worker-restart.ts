@@ -145,11 +145,6 @@ export async function stopWorkerProvider(
     : { ok: false, error: 'worker_stop_unverified' };
 }
 
-function sameLaunch(a: WorkerLaunchDescriptor, b: WorkerLaunchDescriptor): boolean {
-  // The registry records binary and args only, so these are the fields that decide whether a launch is the same one.
-  return a.binary === b.binary && a.args.length === b.args.length && a.args.every((arg, i) => arg === b.args[i]);
-}
-
 /** Whether a start of the worker from this descriptor passes the host registry, which is the check a start runs. */
 function registryAccepts(
   teamName: string,
@@ -166,28 +161,13 @@ function registryAccepts(
 }
 
 /**
- * Whether the worker's current descriptor may be replaced by the change. It may when the registry accepts it, when it is
- * the same launch as the change, or when the registry accepts the change, which an earlier call that stopped before its
- * config write may have recorded.
- */
-function replaceableLaunch(
-  teamName: string,
-  workerName: string,
-  leaderCwd: string,
-  current: WorkerLaunchDescriptor,
-  change: WorkerLaunchDescriptor,
-): boolean {
-  return registryAccepts(teamName, workerName, leaderCwd, current)
-    || sameLaunch(current, change)
-    || registryAccepts(teamName, workerName, leaderCwd, change);
-}
-
-/**
  * Writes the launch fields of one worker under the config revision check, retrying a stale revision.
- * The current descriptor must be replaceable, or nothing is written. The launch registry is written only after the config
- * write has landed, and only for a container launch, so a host start that refuses an unrecorded container launch can run
- * it. A failed recording after the config write is reported as launch_descriptor_unresolvable; retrying the same change
- * passes the replaceable check, because the config then holds that launch.
+ * A launch change is refused when the worker has a current launch that the registry does not accept and the registry does not
+ * accept the change either. A container change is recorded before each config write: next to the current launch when the
+ * registry accepts it, or alone when the worker has no current launch. So a failed or refused config write leaves the
+ * current launch accepted. The config write is the only write that changes the config. After it lands, the change is recorded
+ * alone, which drops the replaced launch from the registry. A failure of that last record leaves the result ok: the record
+ * before the config write already accepts the change.
  */
 async function commitWorkerLaunch(
   teamName: string,
@@ -196,6 +176,7 @@ async function commitWorkerLaunch(
   change: WorkerLaunchChange,
 ): Promise<WorkerRestartResult> {
   const launched = change.launch_descriptor;
+  const containerChange = launched && containerRuntimeOfBinary(launched.binary) !== undefined ? launched : undefined;
   for (let attempt = 0; attempt < UPDATE_LAUNCH_ATTEMPTS; attempt += 1) {
     const current = await readRevisionedTeamConfig(teamName, cwd);
     if (!current) return { ok: false, error: 'team_not_found' };
@@ -207,8 +188,23 @@ async function commitWorkerLaunch(
 
     // The config is writable from inside a container, so a launch change is checked against the config read in this attempt.
     const oldDescriptor = existing.launch_descriptor;
-    if (launched && oldDescriptor && !replaceableLaunch(teamName, workerName, leaderCwd, oldDescriptor, launched)) {
-      return { ok: false, error: 'launch_descriptor_unresolvable' };
+    let currentAccepted = false;
+    if (launched && oldDescriptor) {
+      currentAccepted = registryAccepts(teamName, workerName, leaderCwd, oldDescriptor);
+      if (!currentAccepted && !registryAccepts(teamName, workerName, leaderCwd, launched)) {
+        return { ok: false, error: 'launch_descriptor_unresolvable' };
+      }
+    }
+    if (containerChange) {
+      try {
+        if (oldDescriptor === undefined) {
+          recordContainerLaunch(leaderCwd, teamName, workerName, containerChange);
+        } else if (currentAccepted) {
+          recordContainerLaunch(leaderCwd, teamName, workerName, containerChange, oldDescriptor);
+        }
+      } catch {
+        return { ok: false, error: 'launch_descriptor_unresolvable' };
+      }
     }
 
     const worker: WorkerInfo = {
@@ -230,11 +226,11 @@ async function commitWorkerLaunch(
     }
     if (!saved) continue;
 
-    if (launched && containerRuntimeOfBinary(launched.binary)) {
+    if (containerChange) {
       try {
-        recordContainerLaunch(leaderCwd, teamName, workerName, launched);
+        recordContainerLaunch(leaderCwd, teamName, workerName, containerChange);
       } catch {
-        return { ok: false, error: 'launch_descriptor_unresolvable' };
+        // The config holds the change, and the record before the config write already accepts it.
       }
     }
     return { ok: true };
