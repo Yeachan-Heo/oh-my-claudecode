@@ -87,6 +87,18 @@ function attentionFor(
     };
   }
 
+  if (worker.providerFailure && open.length > 0) {
+    const { error, at } = worker.providerFailure;
+    return {
+      worker: worker.name,
+      kind: 'provider_error',
+      reason: `the provider returned ${error}`,
+      since: at,
+      task_ids: open,
+      key: `provider_error:${worker.name}:${error}`,
+    };
+  }
+
   const { state, reason, updated_at } = worker.status;
   if ((state === 'blocked' || state === 'failed') && open.length > 0) {
     const blockedReason = textOrNull(reason) ?? `the worker reported ${state} without a reason`;
@@ -129,7 +141,7 @@ function attentionFor(
   return null;
 }
 
-/** At most one entry per worker, chosen in the order dead, blocked, not_reporting, silent. */
+/** At most one entry per worker, chosen in the order dead, provider_error, blocked, not_reporting, silent. */
 export function deriveWorkerAttention(
   snapshot: Pick<TeamSnapshotV2, 'workers' | 'tasks'>,
   options: { now?: number; silenceMs?: number; stallGraceMs?: number } = {},

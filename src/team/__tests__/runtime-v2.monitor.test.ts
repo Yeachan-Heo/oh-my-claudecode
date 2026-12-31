@@ -6,6 +6,7 @@ import { canonicalizeTeamConfigWorkers } from '../worker-canonicalization.js';
 import { awaitWorkerLaunchAcknowledgement, prepareWorkerLaunchAttempt } from '../worker-launch-ack.js';
 import { createTeamInstanceBinding, disposeTeamInstance, reserveTeamInstance } from '../team-instance.js';
 import { teamStateRoot } from '../state-paths.js';
+import { deriveWorkerAttention } from '../worker-attention.js';
 
 const TEAM_INSTANCE_ID = '33333333-3333-4333-8333-333333333333';
 const REPLACEMENT_INSTANCE_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -332,6 +333,159 @@ describe('monitorTeamV2 pane-based stall inference', () => {
     const snapshot = await monitorTeamV2('demo-team', cwd);
 
     expect(snapshot?.workers[0]?.unchangedSince).toEqual(expect.any(String));
+  });
+
+  const providerFailureRecord = (overrides: Record<string, unknown> = {}) => ({
+    schema_version: 1,
+    error: 'rate_limit',
+    error_class: 'transient',
+    launch_attempt_id: null,
+    at: '2026-12-31T10:00:00.000Z',
+    ...overrides,
+  });
+
+  const writeProviderFailure = async (content: string): Promise<void> => {
+    const workerDir = join(teamStateRoot(cwd, 'demo-team'), 'workers', 'worker-1');
+    await writeFile(join(workerDir, 'provider-failure.json'), content, 'utf-8');
+  };
+
+  const setWorkerLaunchAttempt = async (attemptId: string): Promise<void> => {
+    const configPath = join(teamStateRoot(cwd, 'demo-team'), 'config.json');
+    const config = JSON.parse(await readFile(configPath, 'utf-8'));
+    config.workers[0].launch_attempt_id = attemptId;
+    await writeFile(configPath, JSON.stringify(config, null, 2), 'utf-8');
+  };
+
+  it('reports the provider error recorded for an idle worker', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-provider-error-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    await writeProviderFailure(JSON.stringify(providerFailureRecord()));
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(snapshot?.workers[0]?.providerFailure).toEqual({
+      error: 'rate_limit',
+      at: '2026-12-31T10:00:00.000Z',
+      launch_attempt_id: null,
+    });
+  });
+
+  it('omits the provider error while the pane shows the worker busy', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-provider-busy-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('pending');
+    await writeProviderFailure(JSON.stringify(providerFailureRecord()));
+    mocks.tmuxExecAsync.mockImplementation(async (args: string[]) => (
+      {
+        stdout: args[0] === 'capture-pane'
+          ? 'Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No, quit\n· Thinking…\n❯ \n'
+          : '',
+        stderr: '',
+      }
+    ));
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(snapshot?.workers[0]?.paneState).toBe('busy');
+    expect(snapshot?.workers[0]?.providerFailure).toBeUndefined();
+  });
+
+  it.each([
+    ['the same launch attempt', 'attempt-a', 'attempt-a', { error: 'rate_limit', at: '2026-12-31T10:00:00.000Z', launch_attempt_id: 'attempt-a' }],
+    ['another launch attempt', 'attempt-b', 'attempt-a', undefined],
+  ])('reads a provider error only for %s', async (_label, workerAttempt, recordedAttempt, expected) => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-provider-attempt-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    await setWorkerLaunchAttempt(workerAttempt);
+    await writeProviderFailure(JSON.stringify(providerFailureRecord({ launch_attempt_id: recordedAttempt })));
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(snapshot?.workers[0]?.providerFailure).toEqual(expected);
+  });
+
+  it.each([
+    ['invalid JSON', '{"schema_version":1,'],
+    ['an unknown schema version', JSON.stringify(providerFailureRecord({ schema_version: 2 }))],
+    ['an error code outside the contract', JSON.stringify(providerFailureRecord({ error: 'Rate Limit' }))],
+    ['an unparseable timestamp', JSON.stringify(providerFailureRecord({ at: 'soon' }))],
+  ])('ignores a provider-failure file with %s and still returns the snapshot', async (_label, content) => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-provider-malformed-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    await writeProviderFailure(content);
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(snapshot?.workers[0]?.name).toBe('worker-1');
+    expect(snapshot?.workers[0]?.providerFailure).toBeUndefined();
+  });
+
+  it('derives a provider_error attention entry for a worker with an open task', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-provider-attention-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    await writeProviderFailure(JSON.stringify(providerFailureRecord()));
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+    const attention = snapshot
+      ? deriveWorkerAttention(snapshot, { now: Date.parse('2026-12-31T10:05:00.000Z') })
+      : null;
+
+    expect(attention).toEqual([{
+      worker: 'worker-1',
+      kind: 'provider_error',
+      reason: 'the provider returned rate_limit',
+      since: '2026-12-31T10:00:00.000Z',
+      task_ids: ['1'],
+      key: 'provider_error:worker-1:rate_limit',
+    }]);
+  });
+
+  it('keeps the dead kind over a recorded provider error', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-provider-dead-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    await writeProviderFailure(JSON.stringify(providerFailureRecord()));
+    mocks.getWorkerLiveness.mockResolvedValue('dead');
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+    const attention = snapshot
+      ? deriveWorkerAttention(snapshot, { now: Date.parse('2026-12-31T10:05:00.000Z') })
+      : null;
+
+    expect(attention?.map((entry) => entry.kind)).toEqual(['dead']);
+  });
+
+  it('derives no provider_error entry once the worker has no open task', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-provider-closed-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    await writeFile(join(teamStateRoot(cwd, 'demo-team'), 'tasks', '1.json'), JSON.stringify({
+      id: '1',
+      subject: 'Demo task',
+      description: 'Finished before the error',
+      status: 'completed',
+      owner: 'worker-1',
+      created_at: new Date().toISOString(),
+    }), 'utf-8');
+    await writeProviderFailure(JSON.stringify(providerFailureRecord()));
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+    const attention = snapshot
+      ? deriveWorkerAttention(snapshot, { now: Date.parse('2026-12-31T10:05:00.000Z') })
+      : null;
+
+    expect(attention).toEqual([]);
   });
 
   it('flags an idle worker whose earlier output mentions loading', async () => {

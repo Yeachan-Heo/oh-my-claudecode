@@ -2380,6 +2380,17 @@ async function reconcileBackgroundSlots(data) {
   } catch { /* fail-open: the stop decision does not depend on the limit */ }
 }
 
+// A team worker whose turn ends normally has no provider error left: its provider-failure file is removed
+// (scripts/lib/team-worker-reports.mjs). It runs only when OMC_TEAM_WORKER is set and OMC_TEAM_WORKER_REPORTS is exactly 1; the
+// library is imported only then. Fail-open: the stop decision does not depend on it.
+async function clearWorkerProviderFailure() {
+  if (!process.env.OMC_TEAM_WORKER || process.env.OMC_TEAM_WORKER_REPORTS !== "1") return;
+  try {
+    const { clearProviderFailure } = await import(pathToFileURL(join(__dirname, "lib", "team-worker-reports.mjs")).href);
+    clearProviderFailure(process.env);
+  } catch { /* fail-open */ }
+}
+
 async function main() {
   if (yieldToDispatcher()) return;
   try {
@@ -2397,6 +2408,7 @@ async function main() {
       return;
     }
     stopInput = data;
+    await clearWorkerProviderFailure();
     await reconcileBackgroundSlots(data);
     // The turn ended: no permission, question or idle prompt of it is pending any more, whether or not this Stop blocks.
     clearDeckEntry(data.session_id || data.sessionId);

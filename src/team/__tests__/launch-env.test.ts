@@ -182,4 +182,11 @@ describe('recordableLaunchEnv', () => {
     const env = { ANTHROPIC_BASE_URL: `https://gateway.example/${'a'.repeat(4096)}` };
     expect(recordableLaunchEnv('claude', env)).toEqual({ stored: {}, namesOnly: ['ANTHROPIC_BASE_URL'] });
   });
+
+  it('records the team worker reports switch only at 1', () => {
+    expect(recordableLaunchEnv('claude', { OMC_TEAM_WORKER_REPORTS: '1' }).stored).toEqual({ OMC_TEAM_WORKER_REPORTS: '1' });
+    for (const value of ['0', 'true']) {
+      expect(recordableLaunchEnv('claude', { OMC_TEAM_WORKER_REPORTS: value }).stored).toEqual({});
+    }
+  });
 });
