@@ -60,6 +60,12 @@ vi.mock('../../../team/monitor.js', async (importOriginal) => {
   };
 });
 
+// The start resolves each worker's CLI on this host. A fake path keeps the start independent of which programs the machine has.
+vi.mock('../../../team/cli-detection.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../team/cli-detection.js')>(),
+  resolvePreflightBinaryPath: (agentType: string) => ({ path: `/fake/bin/${agentType}` }),
+}));
+
 describe('teamCommand role-only shorthand', () => {
   const originalCwd = process.cwd();
   let logSpy: ReturnType<typeof vi.spyOn>;
