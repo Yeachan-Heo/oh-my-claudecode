@@ -185,7 +185,7 @@ export function telegramDestination(config: { botToken: string; chatId: string }
     });
     let reply: TelegramReply;
     try {
-      reply = JSON.parse(response.body) as TelegramReply;
+      reply = (JSON.parse(response.body) ?? {}) as TelegramReply;
     } catch {
       throw new ChannelApiError(`telegram ${method}: HTTP ${response.status}`, malformedReplyRetry(response.status, response));
     }
@@ -278,7 +278,7 @@ export function slackDestination(config: { botToken: string; channelId: string }
     });
     let reply: SlackReply;
     try {
-      reply = JSON.parse(response.body) as SlackReply;
+      reply = (JSON.parse(response.body) ?? {}) as SlackReply;
     } catch {
       throw new ChannelApiError(`slack ${method}: HTTP ${response.status}`, malformedReplyRetry(response.status, response));
     }
