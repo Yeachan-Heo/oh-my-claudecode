@@ -219,6 +219,26 @@ describe('remerge', () => {
     expect(editsPlaceOf(repo, dropped, restored, base, tip)).toBe(expected);
   });
 
+  it.each([
+    ['edited the target', 'lib/v2', true],
+    ['kept the same target', 'lib/v1', false],
+  ])('judges a dropped symlink addition the worker %s', (_name, target, expected) => {
+    const blob = (content: string): string => execFileSync('git', ['hash-object', '-w', '--stdin'], {
+      cwd: repo, input: content, encoding: 'utf-8', stdio: 'pipe',
+    }).trim();
+    git('update-index', '--add', '--cacheinfo', `120000,${blob('lib/v1')},current`);
+    git('commit', '-q', '-m', 'add link');
+    const dropped = git('rev-parse', 'HEAD');
+    git('update-index', '--force-remove', 'current');
+    git('commit', '-q', '-m', 'remove link');
+    const restored = git('rev-parse', 'HEAD');
+    git('checkout', '-q', '-b', 'worker', restored);
+    git('update-index', '--add', '--cacheinfo', `120000,${blob(target)},current`);
+    git('commit', '-q', '-m', 'keep link');
+    const tip = git('rev-parse', 'HEAD');
+    expect(editsPlaceOf(repo, dropped, restored, base, tip)).toBe(expected);
+  });
+
   describe('movesLinesOf', () => {
     const block = ['const first = 1;', 'const second = 2;', 'const third = 3;'];
     /** Whether a worker that adds these lines to src/b.txt, each after a line number, moved lines that a commit added. */

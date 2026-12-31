@@ -632,6 +632,34 @@ describe('dropped leader commits that a worker still has', () => {
     expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
   });
 
+  it.skipIf(process.platform === 'win32').each([
+    ['kept an edited link the leader added and removed', 'lib/v2', false],
+    ['kept the link the leader added and removed', 'lib/v1', false],
+  ])('when the leader drops a symlink together with its removal, handles a worker that %s', async (_name, target, expected) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    const blob = (content: string): string => execFileSync('git', ['hash-object', '-w', '--stdin'], {
+      cwd: config.repoRoot, input: content, encoding: 'utf-8', stdio: 'pipe',
+    }).trim();
+    git(config.repoRoot, 'update-index', '--add', '--cacheinfo', `120000,${blob('lib/v1')},current`);
+    git(config.repoRoot, 'commit', '-m', 'Add the link');
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'newer.txt', 'newer work\n');
+    git(config.repoRoot, 'update-index', '--force-remove', 'current');
+    git(config.repoRoot, 'commit', '-m', 'Remove the link');
+    git(cwd, 'merge', '--no-commit', '--no-ff', config.leaderBranch);
+    git(cwd, 'update-index', '--force-remove', 'current');
+    git(cwd, 'update-index', '--add', '--cacheinfo', `120000,${blob(target)},current`);
+    git(cwd, 'commit', '-m', 'Merge the leader');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(leaderFiles().includes('newer.txt')).toBe(expected);
+    expect(leaderFiles().includes('current')).toBe(expected);
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+  });
+
   it('holds a worker that kept the rename of a dropped commit which the leader had undone', async () => {
     const cwd = fixture.workers[0]!.worktreePath;
     commit(config.repoRoot, 'x.ts', restoredText());
@@ -656,7 +684,9 @@ describe('dropped leader commits that a worker still has', () => {
     ['keeps an edited form of the dropped line in the renamed file', 250, 1, false],
     ['keeps an edited form there and edits the file it made again', 250, 2, false],
     ['has the restored line in both files', 1, 1, true],
-  ])('handles a worker that renamed a file, made the old path again, and %s', async (_name, renamed, again, expected) => {
+    ['keeps an edited form there and renamed the file it made again', 250, 1, false, 'q.ts'],
+    ['has the restored line in both files, the second one renamed as well', 1, 1, true, 'q.ts'],
+  ] as Array<[string, number, number, boolean, string?]>)('handles a worker that renamed a file, made the old path again, and %s', async (_name, renamed, again, expected, movedTo) => {
     const cwd = fixture.workers[0]!.worktreePath;
     const body = (limit: number, last = 'last'): string => [
       `const limit = ${limit};`, ...Array.from({ length: 12 }, (_, i) => `const line${i} = ${i};`), `const end = '${last}';`, '',
@@ -673,6 +703,10 @@ describe('dropped leader commits that a worker still has', () => {
     git(cwd, 'merge', '--no-edit', '-X', 'ours', config.leaderBranch);
     commit(cwd, 'z.ts', body(renamed, 'mine again'));
     commit(cwd, 'x.ts', body(1, again === 1 ? 'last' : 'edited'));
+    if (movedTo) {
+      git(cwd, 'mv', 'x.ts', movedTo);
+      git(cwd, 'commit', '-m', 'Rename the new file');
+    }
     git(config.repoRoot, 'reset', '--hard', base);
     await poll(handle);
 

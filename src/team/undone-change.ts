@@ -14,6 +14,9 @@ const NO_FILE = '000000';
 /** A gitlink names a commit of another repository, not blob content in this one. */
 const GITLINK_MODE = '160000';
 
+/** A symlink names its target path in its blob content. */
+const SYMLINK_MODE = '120000';
+
 /** What merging a change again does: nothing, alter something without a conflict, or only conflict. */
 export type RemergeResult = 'same' | 'altered' | 'conflict';
 
@@ -311,10 +314,9 @@ export function renamedAfterRestore(repoRoot: string, commit: string, formerTip:
   )).map(([path]) => path);
   if (restored.length === 0) return new Set();
   const renames = renamesSince(repoRoot, formerTip, tip);
-  return new Set(restored.filter((path) => {
-    const target = renames.get(path);
-    return target !== undefined && changes.get(target)?.from.mode !== NO_FILE && hasPath(repoRoot, tip, target);
-  }));
+  return new Set(restored.filter((path) => Array.from(renames.get(path) ?? []).some((target) => (
+    changes.get(target)?.from.mode !== NO_FILE && hasPath(repoRoot, tip, target)
+  ))));
 }
 
 /**
@@ -484,24 +486,31 @@ function editsHunksOf(
 /**
  * Where the files of `commit` are in `tip` if its history renamed them. Each step is compared alone: a small file that was
  * renamed and then edited has nothing in common with its first version. A squash leaves only the first and last version.
- * A merge commit can rename a file too, so it is compared with each parent.
+ * A merge commit can rename a file too, so it is compared with each parent. A path that was made again after its file moved
+ * away can be renamed again: then both names count.
  */
-function renamesSince(repoRoot: string, commit: string, tip: string): Map<string, string> {
-  const renames = new Map<string, string>();
+function renamesSince(repoRoot: string, commit: string, tip: string): Map<string, Set<string>> {
+  const renames = new Map<string, Set<string>>();
   for (const args of [['log', '-m', '--reverse', '--topo-order', '--format=', `${commit}..${tip}`], ['diff-tree', '-r', commit, tip]]) {
     const fields = git(
       repoRoot, '-c', 'log.diffMerges=separate', args[0]!, '-M', '-l0', '--diff-filter=R', '--name-status', '-z', ...args.slice(1), '--',
     ).toString('utf-8').split('\0').filter(Boolean);
-    const steps = new Map<string, string>();
+    const steps = new Map<string, Set<string>>();
     for (let i = 0; i + 2 < fields.length; i += 3) {
       const [from, to] = [fields[i + 1]!, fields[i + 2]!];
-      const first = Array.from(steps).filter(([, path]) => path === from).map(([path]) => path);
-      for (const path of first.length > 0 ? first : [from]) steps.set(path, to);
+      const moved = Array.from(steps.values()).filter((names) => names.delete(from));
+      for (const names of moved) names.add(to);
+      if (moved.length === 0) steps.set(from, (steps.get(from) ?? new Set()).add(to));
     }
-    for (const [from, to] of steps) if (!renames.has(from)) renames.set(from, to);
+    for (const [from, names] of steps) if (!renames.has(from)) renames.set(from, names);
   }
   return renames;
 }
+
+/** A symlink whose target differs from a dropped commit's symlink entry is an edited form of it. */
+const editsSymlink = (mine: Side, theirs: Side): boolean => (
+  mine.mode === SYMLINK_MODE && theirs.mode === SYMLINK_MODE && mine.sha !== theirs.sha
+);
 
 /**
  * Whether `tip` differs from the leader in the place that this commit had changed, where a later commit up to `formerTip`
@@ -515,25 +524,27 @@ export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string
     const newer = new Set(hunksOf(repoRoot, leaderSha, formerTip, path).map(({ start, text }) => `${start} ${text}`));
     return hunksOf(repoRoot, leaderSha, commit, path).filter(({ start, text }) => !newer.has(`${start} ${text}`));
   };
-  let renames: Map<string, string> | undefined;
+  let renames: Map<string, Set<string>> | undefined;
   return Array.from(changedPaths(repoRoot, `${commit}^`, commit)).some(([path, { to }]) => {
     // A file that the worker has is no edited form of its deletion.
     if (to.mode === NO_FILE) return false;
     const own = edited.get(path);
     if (own && own.to.mode !== NO_FILE) {
       const undone = undoneIn(path);
-      if (undone.length > 0 && editsHunksOf(repoRoot, leaderSha, tip, path, undone)) return true;
+      if (undone.length > 0 && (editsSymlink(own.to, to) || editsHunksOf(repoRoot, leaderSha, tip, path, undone))) return true;
     }
     // The worker can have the file under another name, whatever is at the path now.
     renames ??= renamesSince(repoRoot, commit, tip);
-    const renamed = renames.get(path);
-    const target = renamed === undefined ? undefined : edited.get(renamed);
-    if (!target || target.to.mode === NO_FILE) return false;
+    const targets = Array.from(renames.get(path) ?? []).filter((name) => (edited.get(name)?.to.mode ?? NO_FILE) !== NO_FILE);
+    if (targets.length === 0) return false;
     const undone = undoneIn(path);
     if (undone.length === 0) return false;
     const leader = entryAt(repoRoot, leaderSha, path);
-    return editsHunksOf(repoRoot, leaderSha, tip, path, undone, leader
-      ? entryHunksOf(repoRoot, leader, target.to) : hunksOf(repoRoot, leaderSha, tip, renamed!));
+    return targets.some((name) => {
+      const target = edited.get(name)!.to;
+      return editsSymlink(target, to) || editsHunksOf(repoRoot, leaderSha, tip, path, undone, leader
+        ? entryHunksOf(repoRoot, leader, target) : hunksOf(repoRoot, leaderSha, tip, name));
+    });
   });
 }
 
