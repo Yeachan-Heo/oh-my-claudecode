@@ -86,7 +86,7 @@ function setOpCommand(name: string, op: string, allowed: boolean): number {
       'This key can now read, on this computer: the session names and directories, what each agent waits on, the questions of queue items, the last answers, ultragoal goal titles and failure reasons, the names of blocked missions and of teams, and the last three terminal lines of a team worker with no transcript answer, unless it is a Claude worker with no recorded conversation.',
     );
     console.log(
-      'Off-record sessions are left out, with their workers and mission items. Goal titles and team names are not filtered by off-record. A custom OMC_JEV_LOG_DIR must be in the env of the user settings.json, or the overview does not see the off-record markers.',
+      'Off-record sessions are left out, with their workers and mission items. Goal titles, goal failure reasons and team names are not filtered by off-record. A forced ssh command does not see CLAUDE_CONFIG_DIR, so the overview reads ~/.claude/settings.json; a custom OMC_JEV_LOG_DIR must be in the env block of that file, or the overview does not see the off-record markers.',
     );
   }
   return 0;

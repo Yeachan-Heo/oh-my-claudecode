@@ -8,7 +8,7 @@ import { closeSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, re
 import { homedir } from 'os';
 import { isAbsolute, join, relative, sep } from 'path';
 import { compareStartIdentity, recordedStartIdentity } from './state-lock.mjs';
-import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
+import { atomicWriteFileSync, getStateFileLockFailureKind, getStateFileLockFailureMessage, withStateFileLockSync } from './atomic-write.mjs';
 
 /** Run slots per grant. A run holds one slot until it settles. */
 export const REMOTE_SLOT_LIMIT = 16;
@@ -118,7 +118,9 @@ function changeGrants(change) {
   const locked = withStateFileLockSync(join(remoteRoot(), 'remote-grants.json'), change);
   if (locked.acquired) return locked.value;
   if (locked.callbackRan) throw new RemoteError('grants_locked', 'remote-grants.json was changed, but its lock could not be released; check the file');
-  throw new RemoteError('grants_locked', 'remote-grants.json is locked by another change; nothing was changed, run the command again');
+  // A busy lock is the only failure that a repeat of the command can fix. Any other failure is reported as it is.
+  if (getStateFileLockFailureKind() === 'contention') throw new RemoteError('grants_locked', 'remote-grants.json is locked by another change; nothing was changed, run the command again');
+  throw new RemoteError('grants_lock_failed', `${getStateFileLockFailureMessage()} remote-grants.json was not changed.`);
 }
 
 /** Allows or denies one operation of a grant. The entry is the full list, so it is written as a whole. Returns that list. */

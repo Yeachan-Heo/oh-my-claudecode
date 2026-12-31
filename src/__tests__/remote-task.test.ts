@@ -14,7 +14,7 @@ import { pathToFileURL } from 'url';
 import { buildOptInTools } from '../tools/opt-in-tools.js';
 import { addReplyPart, remoteTools, type ReplyParts } from '../tools/remote-tools.js';
 import { remoteCommand } from '../cli/commands/remote.js';
-import { acquireSlot, releaseSlot } from '../../scripts/lib/remote-runs.mjs';
+import { acquireSlot, releaseSlot, setGrantOp } from '../../scripts/lib/remote-runs.mjs';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 
 // The takeover lock is checked with statSync. A test sets afterLockStat to act between that check and the next step,
@@ -726,26 +726,17 @@ async function serveRequest(request: unknown, grant: string, script = REMOTE_SER
     .map((line) => JSON.parse(line) as RunnerEvent);
 }
 
-/** A copy of scripts/ with a stub bridge/cli.cjs beside it. The stub logs its arguments to the returned log and prints `output`. */
-function overviewPackage(output: string): { script: string; log: string } {
+/** A copy of scripts/ with a stub bridge/cli.cjs beside it. The stub logs its arguments to the returned log, prints `output` and exits with `exitCode`. */
+function overviewPackage(output: string, exitCode = 0): { script: string; log: string } {
   const pkg = join(root, 'pkg');
   cpSync(join(import.meta.dirname, '../../scripts'), join(pkg, 'scripts'), { recursive: true });
   mkdirSync(join(pkg, 'bridge'));
   const log = join(root, 'cli.log');
   writeFileSync(
     join(pkg, 'bridge', 'cli.cjs'),
-    `require('fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + '\\n');\nprocess.stdout.write(${JSON.stringify(output)});\n`,
+    `require('fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + '\\n');\nprocess.stdout.write(${JSON.stringify(output)});\nprocess.exitCode = ${exitCode};\n`,
   );
   return { script: join(pkg, 'scripts', 'remote-serve.mjs'), log };
-}
-
-/** Waits until `condition` holds, checking every 20 ms; fails when it does not hold within `ms`. */
-async function waitUntil(condition: () => boolean, ms = 10_000): Promise<void> {
-  const deadline = Date.now() + ms;
-  while (!condition()) {
-    if (Date.now() > deadline) throw new Error('the condition did not hold in time');
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
 }
 
 /** Whether a process has ended. On Linux a process that its parent did not reap stays a zombie, which counts as ended. */
@@ -889,6 +880,65 @@ describe.skipIf(!posix)('remote runner operations', () => {
     await closed;
     await waitUntil(() => processEnded(pid));
   }, 30_000);
+});
+
+describe('remote runner overview failures', () => {
+  it('an overview CLI that exits with code 1 gives one overview_failed and no part', async () => {
+    writeFileSync(join(home, 'remote-grants.json'), JSON.stringify({ laptop: { ops: ['task', 'overview'] } }));
+    const pkg = overviewPackage('', 1);
+    const events = await serveRequest({ op: 'overview' }, 'laptop', pkg.script);
+    expect(events).toEqual([
+      expect.objectContaining({ event: 'error', code: 'overview_failed', message: 'the attention command ended with exit 1' }),
+    ]);
+  });
+
+  it('an overview CLI whose output passes 4 MB gives one overview_failed and no part', async () => {
+    writeFileSync(join(home, 'remote-grants.json'), JSON.stringify({ laptop: { ops: ['task', 'overview'] } }));
+    const pkg = overviewPackage('x'.repeat(4 * 1024 * 1024 + 1));
+    const events = await serveRequest({ op: 'overview' }, 'laptop', pkg.script);
+    expect(events).toEqual([
+      expect.objectContaining({ event: 'error', code: 'overview_failed', message: 'the attention output is larger than 4 MB' }),
+    ]);
+  }, 30_000);
+});
+
+/** A process that holds the lock of the grants file until it is killed. It prints `locked` once it holds the lock. */
+function holdGrantsLockCode(grantsFile: string): string {
+  const modulePath = pathToFileURL(join(import.meta.dirname, '../../scripts/lib/atomic-write.mjs')).href;
+  return `const { acquireStateFileLockSync } = await import(${JSON.stringify(modulePath)});\nconst lock = acquireStateFileLockSync(${JSON.stringify(grantsFile)});\nif (!lock) process.exit(3);\nprocess.stdout.write('locked\\n');\nsetInterval(() => {}, 1000);`;
+}
+
+describe('remote grants file lock', () => {
+  it('a grant change finds the grants file locked by another process: grants_locked, and the file is unchanged', async () => {
+    const grantsFile = join(home, 'remote-grants.json');
+    const before = JSON.stringify({ laptop: { ops: ['task'] } });
+    writeFileSync(grantsFile, before);
+    const holder = spawn(process.execPath, ['--input-type=module', '-e', holdGrantsLockCode(grantsFile)], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let held = '';
+    holder.stdout?.setEncoding('utf8');
+    holder.stdout?.on('data', (chunk: string) => {
+      held += chunk;
+    });
+    try {
+      await waitUntil(() => held.includes('locked') || holder.exitCode !== null);
+      expect(held).toContain('locked');
+      let thrown: unknown;
+      try {
+        setGrantOp('laptop', 'overview', true);
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toMatchObject({
+        code: 'grants_locked',
+        message: 'remote-grants.json is locked by another change; nothing was changed, run the command again',
+      });
+      expect(readFileSync(grantsFile, 'utf8')).toBe(before);
+    } finally {
+      const exited = holder.exitCode === null && holder.signalCode === null ? once(holder, 'exit') : undefined;
+      holder.kill();
+      await exited;
+    }
+  });
 });
 
 describe('remote runner source', () => {
