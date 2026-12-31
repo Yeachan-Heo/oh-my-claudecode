@@ -231,11 +231,14 @@ function withoutPrivate(page: FetchedPage): FetchedPage {
   return {
     ...page,
     title: importText(page.title),
+    type: importText(page.type),
     tags: page.tags.map(tag => importText(tag)),
     compiledTruth,
     timeline: importText(`${page.compiledTruth}\n${page.timeline}`).slice(compiledTruth.length),
   };
 }
+
+const isEmpty = (page: FetchedPage): boolean => page.compiledTruth.trim() === '' && page.timeline.trim() === '';
 
 function pageText(page: FetchedPage, slug: string): string {
   const head = [`Slug: ${slug}`, `Type: ${page.type || 'page'}`];
@@ -257,6 +260,11 @@ function contentOf(title: string, body: string, previous: string | undefined): s
   const at = previous.indexOf(APPENDED_SEPARATOR);
   if (at === -1) return head;
   return `${head.trimEnd()}${previous.slice(at).trimEnd()}\n`;
+}
+
+/** Whether an earlier import wrote this gbrain page under the title, or under the title with the slug (see placePage). */
+function isImported(root: string, title: string, page: ListedPage): boolean {
+  return [title, `${title} (${page.slug})`].some(name => readPage(root, resolvePageFilename(root, name))?.frontmatter.sources.includes(sourceTagOf(page)));
 }
 
 /**
@@ -356,10 +364,12 @@ export async function importGbrainPages(options: GbrainImportOptions): Promise<G
     taken += 1;
     const key = keyOf(page);
     const content = withoutPrivate(fetched.page);
-    if (content.compiledTruth.trim() === '' && content.timeline.trim() === '') {
+    const title = [content.title, importText(page.title)].find(text => text.trim() !== '') ?? page.slug;
+    // A page that turned private as a whole still replaces the page an earlier import wrote: that one holds the text.
+    const turnedPrivate = isEmpty(content) && !isEmpty(fetched.page) && isImported(options.projectRoot, title, page);
+    if (isEmpty(content) && !turnedPrivate) {
       report.skippedEmpty += 1;
     } else {
-      const title = [content.title, importText(page.title)].find(text => text.trim() !== '') ?? page.slug;
       const body = pageText(content, page.slug);
       // Before the write: a text on the blacklist refuses the import, as it does for the other import sources.
       try {

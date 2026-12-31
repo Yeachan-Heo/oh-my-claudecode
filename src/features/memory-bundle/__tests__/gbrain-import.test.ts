@@ -268,6 +268,38 @@ describe('importGbrainPages', () => {
       expect(storedText()).not.toMatch(/hidden|private>/i);
     });
 
+    it('are kept out of the type line', async () => {
+      vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+      onePage('Ana runs the team.');
+      const file = join(fakeDir, 'people-ana.json');
+      writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), type: 'person<private>hidden [[X]]</private>' }));
+      await importGbrainPages({ ...base(), apply: true });
+      expect(wikiText()).toContain('Type: person\n');
+      expect(storedText()).not.toMatch(/hidden|private>/i);
+    });
+
+    it('leave the title of the listing when nothing is left of the title of the page', async () => {
+      vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+      onePage('Ana runs the team.', '', '<private>hidden title</private>');
+      listing([{ slug: 'people-ana', updated: '2026-12-01T10:00:00.000Z', title: 'Ana <private>hidden title</private>' }]);
+      await importGbrainPages({ ...base(), apply: true });
+      expect(readPage(project, resolvePageFilename(project, 'Ana'))?.frontmatter.title.trim()).toBe('Ana');
+      expect(storedText()).not.toMatch(/hidden|private>/i);
+    });
+
+    it('clear the page of an earlier import when the whole page turns private, and keep its updates', async () => {
+      vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+      onePage('Hidden body.', '- hidden event');
+      await importGbrainPages({ ...base(), apply: true });
+      ingestKnowledge(project, { title: 'Ana', content: 'A local update.', tags: [], category: 'reference', sources: [] });
+      pageFile('people-ana', '<private>Hidden body.</private>', '<private>- hidden event</private>', 'Ana');
+      listing([{ slug: 'people-ana', updated: '2026-12-05T10:00:00.000Z', title: 'Ana' }]);
+      const report = await importGbrainPages({ ...base(), apply: true });
+      expect(report).toMatchObject({ wikiPagesWritten: 1, skippedEmpty: 0 });
+      expect(wikiText()).toContain('A local update.');
+      expect(storedText()).not.toMatch(/hidden|private>/i);
+    });
+
     it('are kept out of the tags line', async () => {
       vi.stubEnv('OMC_PRIVATE_TAGS', '1');
       onePage('Ana runs the team.');
