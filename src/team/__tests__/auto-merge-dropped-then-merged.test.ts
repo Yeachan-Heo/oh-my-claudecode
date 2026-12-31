@@ -1,7 +1,7 @@
 // The leader drops commits that a worker still has. The worker must not bring them back, also after it merged the leader
 // again, but a worker that took them out itself must not stay held.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { startMergeOrchestrator, type OrchestratorConfig, type OrchestratorHandle } from '../merge-orchestrator.js';
@@ -198,10 +198,69 @@ describe('dropped leader commits that a worker still has', () => {
   });
 
   it.each([
+    ['edits the line next to the amended one before the merge', 'before', '200', false, true],
+    ['edits the line next to the amended one before the merge, and restarts', 'before', '200', true, true],
+    ['edits the line next to the amended one after the merge', 'after', '200', false, true],
+    ['edits the line next to the amended one but keeps the dropped value', 'before', '100', false, false],
+    ['edits the line next to the amended one but keeps a short dropped line', 'short', '200', false, false],
+    ['edits the file that the amend added', 'added', '200', false, true],
+    ['edits the file that the amend added but keeps the dropped value', 'added', '100', false, false],
+    ['edits the file that the amend added and the line next to the amended one', 'both', '200', false, true],
+    ['deletes the file that the amend added', 'delete', '200', false, true],
+    ['renames the file and keeps the dropped value', 'rename', '100', false, false],
+  ])('after the leader amended a commit, handles a worker that merges it and %s', async (_name, how, value, restart, expected) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const lines = Array.from({ length: 12 }, (_, i) => `const line${i} = ${i};`);
+    const body = (limit: string, next = lines[0]!, ...more: string[]): string => (
+      `${[`const limit = ${limit};`, ...more, next, ...lines.slice(1)].join('\n')}\n`
+    );
+    const extra = `${lines.map((line) => line.replace('line', 'extra')).join('\n')}\n`;
+    const own = 'const own = true;';
+    const short = how === 'short' ? ['x = 5;'] : [];
+    commit(config.repoRoot, 'x.ts', body('1'));
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    let handle = await start(base);
+    commit(config.repoRoot, 'x.ts', body('100', undefined, ...short));
+    mergeLeader(cwd);
+    commit(cwd, 'newer.txt', 'newer work\n');
+    if (how === 'before' || how === 'short') commit(cwd, 'x.ts', body('100', own, ...short));
+    writeFileSync(join(config.repoRoot, 'x.ts'), body('200'));
+    writeFileSync(join(config.repoRoot, 'extra.ts'), extra);
+    git(config.repoRoot, 'add', '-A', '.');
+    git(config.repoRoot, 'commit', '--amend', '--no-edit');
+    const amended = body('200');
+    expect(spawnSync('git', ['merge', '--no-edit', config.leaderBranch], { cwd }).status).not.toBe(0);
+    writeFileSync(join(cwd, 'x.ts'), body(value, how === 'before' || how === 'short' ? own : undefined, ...short));
+    git(cwd, 'commit', '--no-edit', '-a');
+    if (how === 'after' || how === 'both') commit(cwd, 'x.ts', body(value, own));
+    if (how === 'added' || how === 'both') commit(cwd, 'extra.ts', extra.replace('extra6 = 6', 'extra6 = 66'));
+    if (how === 'delete') git(cwd, 'rm', '-q', 'extra.ts');
+    if (how === 'rename') git(cwd, 'mv', 'x.ts', 'z.ts');
+    if (how === 'delete' || how === 'rename') git(cwd, 'commit', '-m', 'Change files');
+    if (restart) {
+      await handle.drainAndStop();
+      handle = await start(base);
+    }
+    await poll(handle);
+
+    expect(leaderFiles().includes('newer.txt')).toBe(expected);
+    const edits = expected && ['before', 'after', 'both'].includes(how);
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe((edits ? body('200', own) : amended).trim());
+    expect(leaderFiles().includes('extra.ts')).toBe(how !== 'delete');
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+  });
+
+  it.each([
     ['keeps the removal', 'ours', undefined, false, false],
     ['keeps the removal, after a restart', 'ours', undefined, true, false],
     ['keeps the removal and edits the line next to it', 'edit', undefined, false, false],
     ['keeps the removal and edits the line next to it, while another file has the same line', 'edit', 'copy', false, false],
+    ['keeps the removal and edits the line next to it, after it removed and restored the line itself', 'edit', 'restored', false, false],
+    ['keeps the removal, edits the line next to it and squashes', 'edit', 'squash', false, false],
+    ['keeps the removal, edits the line next to it and squashes, after a restart', 'edit', 'squash', true, false],
+    ['keeps the removal, edits the line next to it and rebases', 'edit', 'rebase', false, false],
+    ['takes the line back and squashes', 'take', 'squash', false, true],
     ['keeps the removal but takes out another dropped commit', 'ours', 'extra', false, false],
     ['takes the line back', 'take', undefined, false, true],
     ['takes the line back and takes out another dropped commit', 'take', 'extra', false, true],
@@ -214,14 +273,33 @@ describe('dropped leader commits that a worker still has', () => {
     git(cwd, 'reset', '--hard', config.leaderBranch);
     const base = fixture.getBranchSha(config.leaderBranch);
     let handle = await start(base);
+    const edited = body(5).replace('line6 = 6', 'line6 = 66');
+    if (extra === 'restored') {
+      // Without this commit, the next two could get the same SHAs as the leader's.
+      commit(cwd, 'own.txt', 'own work\n');
+      commit(cwd, 'x.ts', body(5));
+      commit(cwd, 'x.ts', body());
+    }
     commit(config.repoRoot, 'x.ts', body(5));
     mergeLeader(cwd);
+    if (extra === 'rebase') commit(cwd, 'x.ts', edited);
     commit(cwd, 'newer.txt', 'newer work\n');
     commit(config.repoRoot, 'x.ts', body());
     const other = extra === 'extra' ? commit(config.repoRoot, 'extra.txt', 'another dropped commit\n') : undefined;
-    git(cwd, 'merge', '--no-edit', '--no-commit', config.leaderBranch);
-    if (resolve !== 'take') writeFileSync(join(cwd, 'x.ts'), resolve === 'edit' ? body(5).replace('line6 = 6', 'line6 = 66') : body(5));
-    git(cwd, 'commit', '--no-edit', '-a');
+    if (extra === 'rebase') {
+      expect(spawnSync('git', ['rebase', config.leaderBranch], { cwd }).status).not.toBe(0);
+      writeFileSync(join(cwd, 'x.ts'), edited);
+      git(cwd, 'add', 'x.ts');
+      git(cwd, '-c', 'core.editor=true', 'rebase', '--continue');
+    } else {
+      git(cwd, 'merge', '--no-edit', '--no-commit', config.leaderBranch);
+      if (resolve !== 'take') writeFileSync(join(cwd, 'x.ts'), resolve === 'edit' ? edited : body(5));
+      git(cwd, 'commit', '--no-edit', '-a');
+    }
+    if (extra === 'squash') {
+      git(cwd, 'reset', '--soft', config.leaderBranch);
+      git(cwd, 'commit', '-m', 'Squash the work');
+    }
     if (other) git(cwd, 'revert', '--no-edit', other);
     git(config.repoRoot, 'reset', '--hard', base);
     if (restart) {
@@ -240,7 +318,8 @@ describe('dropped leader commits that a worker still has', () => {
     ['keeps the removal and edits the replaced line', 'merge', false],
     ['keeps the removal of a short line only', 'short', false],
     ['keeps the removal and adds the line to a new file', 'elsewhere', false],
-    ['takes the lines back and later removes them itself', 'own', true],
+    ['takes the lines back and later removes them itself, which looks the same after a squash', 'own', false],
+    ['takes the lines back', 'taken', true],
   ])('when the leader drops a commit that removed and replaced lines together with its undo, handles a worker that %s', async (_name, how, expected) => {
     const cwd = fixture.workers[0]!.worktreePath;
     const lines = Array.from({ length: 12 }, (_, i) => (i === 5 ? 'x = 5;' : `const line${i} = ${i};`));
@@ -255,7 +334,7 @@ describe('dropped leader commits that a worker still has', () => {
     commit(cwd, 'newer.txt', 'newer work\n');
     commit(config.repoRoot, 'x.ts', body());
     git(cwd, 'merge', '--no-edit', '--no-commit', config.leaderBranch);
-    const kept = { merge: body([4, 5], '66'), elsewhere: body([4, 5], '66'), short: body([5], '66'), own: body() }[how]!;
+    const kept = { merge: body([4, 5], '66'), elsewhere: body([4, 5], '66'), short: body([5], '66'), own: body(), taken: body() }[how]!;
     writeFileSync(join(cwd, 'x.ts'), kept);
     if (how === 'elsewhere') writeFileSync(join(cwd, 'y.ts'), 'const line4 = 4;\nx = 5;\n');
     git(cwd, 'add', '-A', '.');
@@ -264,7 +343,7 @@ describe('dropped leader commits that a worker still has', () => {
     git(config.repoRoot, 'reset', '--hard', base);
     await poll(handle);
 
-    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe(body(...(expected ? [[4, 5], '66'] as const : []) as [number[]?, string?]).trim());
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe(body().trim());
     expect(leaderFiles().includes('newer.txt')).toBe(expected);
     expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
   });
