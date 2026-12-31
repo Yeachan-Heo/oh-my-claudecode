@@ -2720,6 +2720,7 @@ const CLAIM_ERROR_CODES = new Set([
   "invalid_input",
   "operation_failed",
   "stack_base_unavailable",
+  "task_blocked_after_failures",
   "task_not_found",
   "worker_not_found",
 ]);

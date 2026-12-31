@@ -526,7 +526,7 @@ const KNOWN_AGENT_NAME_SET = new Set<string>(KNOWN_AGENT_NAMES);
 const TEAM_ROLE_TIERS = new Set(["HIGH", "MEDIUM", "LOW"]);
 // Only providers whose CLI has a verified effort flag (see model-contract.ts buildLaunchArgs).
 // Grok lists its CLI-wide levels; each grok model accepts a subset and grok rejects the rest at launch.
-const REASONING_EFFORT_BY_PROVIDER: Record<string, Set<string>> = {
+export const REASONING_EFFORT_BY_PROVIDER: Record<string, Set<string>> = {
   claude: new Set(["low", "medium", "high", "xhigh", "max"]),
   codex: new Set(["low", "medium", "high", "xhigh", "max", "ultra"]),
   antigravity: new Set(["low", "medium", "high", "max"]),
