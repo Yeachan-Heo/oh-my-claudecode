@@ -547,8 +547,9 @@ function finishTarget(target) {
 
 /**
  * Usage per goal and in total. A row goes to the goal whose window holds its
- * timestamp and always to the total. Cost: null for a row whose model has no
- * price (costPartial is then true); costUsd is null when no row of a target is priced.
+ * timestamp and always to the total. Cost: 0 for a row without tokens (such a
+ * row needs no price); null for a row whose model has no price (costPartial is
+ * then true); costUsd is null when no row of a target is priced.
  * @param {{ stateRoot: string, prices?: object|null, nowMs?: number, sinceMs?: number|null }} options
  */
 export function usageSummary({ stateRoot, prices = null, nowMs = Date.now(), sinceMs = null }) {
@@ -561,7 +562,8 @@ export function usageSummary({ stateRoot, prices = null, nowMs = Date.now(), sin
     const ms = millisOf(row.ts);
     if (sinceMs !== null && (ms === null || ms < sinceMs)) continue;
     const goalId = ms === null ? null : goalAt(windows, ms);
-    const cost = prices ? costOf(row, prices) : null;
+    let cost = null;
+    if (prices) cost = sumRows([row]).total === 0 ? 0 : costOf(row, prices);
     if (goalId === null) unattributed += 1;
     else addRow(goals[goalId], row, cost);
     addRow(total, row, cost);

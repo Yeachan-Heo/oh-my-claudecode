@@ -716,7 +716,7 @@ export function featuresCommand(): Command {
     .command('show <id>')
     .description('Show one feature: its state, effects, needs and settings')
     .option('--json', 'Output as JSON')
-    .action((id: string, options: { json?: boolean }) => run(() => show(id, options)));
+    .action((id: string, options: { json?: boolean }, command: Command) => run(() => show(id, { ...command.parent?.opts(), ...options })));
 
   cmd
     .command('enable <id>')
@@ -755,7 +755,9 @@ export function featuresCommand(): Command {
     .command('doctor [id]')
     .description('Check a feature, or every feature that is on, and say what to do about a problem')
     .option('--json', 'Output as JSON')
-    .action((id: string | undefined, options: { json?: boolean }) => run(() => doctor(id, options)));
+    .action((id: string | undefined, options: { json?: boolean }, command: Command) =>
+      run(() => doctor(id, { ...command.parent?.opts(), ...options })),
+    );
 
   cmd.addCommand(
     bundleCommand({

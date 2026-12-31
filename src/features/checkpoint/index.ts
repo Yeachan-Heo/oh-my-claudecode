@@ -1418,6 +1418,8 @@ export function diffCheckpoint(cwd: string, checkpointId: string, options: { sha
   const changes: CheckpointChange[] = [];
   for (let index = 0; index + 1 < fields.length; index += 2) {
     const path = fields[index + 1];
+    // The tree above leaves an untracked secret out, so the point's copy of one still on disk would read as deleted. It is not.
+    if (fields[index] === "D" && snapshotSecretPath(path) && lstatSync(join(repo.cwd, path), { throwIfNoEntry: false }) !== undefined) continue;
     const status = fields[index] === "A" && leftOut.has(path) ? "O" : fields[index];
     changes.push({ status, path });
   }

@@ -552,6 +552,19 @@ describe('test gate', () => {
     expect(gate.data.evidence).toContainEqual(expect.objectContaining({ kind: 'coverage', file: 'uploads/retry.ts' }));
   });
 
+  it('reads coverage when the report names the file with backslashes', () => {
+    write(root, 'coverage/lcov.info', 'SF:uploads\\retry.ts\nDA:3,1\nDA:6,4\nend_of_record\n');
+    const gate = testGate(root, db, ['uploads/retry.ts']);
+    expect(gate.data.evidence).toContainEqual(expect.objectContaining({ kind: 'coverage', file: 'uploads/retry.ts' }));
+  });
+
+  it('keeps a deleted test in changed, but not in tests or evidence', () => {
+    const gate = testGate(root, db, ['uploads/deleted.test.ts']);
+    expect(gate.data.changed).toContain('uploads/deleted.test.ts');
+    expect(gate.data.tests).not.toContain('uploads/deleted.test.ts');
+    expect(gate.data.evidence).not.toContainEqual(expect.objectContaining({ kind: 'changed_test', test: 'uploads/deleted.test.ts' }));
+  });
+
   it('reports changed files relative to a repository folder that is the index root', async () => {
     write(root, 'uploads/retry.ts', `${RETRY_TS}// local edit\n`);
     const sub = join(root, 'uploads');

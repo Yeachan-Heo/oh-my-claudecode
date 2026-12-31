@@ -240,7 +240,12 @@ export async function discoverAgent(ctx: A2aCommandContext, url: string, addName
   let card: Record<string, unknown>;
   let methods: ReturnType<typeof rpcMethods>;
   try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(DISCOVER_TIMEOUT_MS) });
+    const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(DISCOVER_TIMEOUT_MS) });
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel();
+      ctx.err(`agent card at ${url} redirected (HTTP ${response.status}); redirects are not followed, pass the final address`);
+      return 1;
+    }
     if (!response.ok) {
       ctx.err(`agent card at ${url} returned HTTP ${response.status}`);
       return 1;

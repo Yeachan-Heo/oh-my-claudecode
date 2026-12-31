@@ -23,7 +23,7 @@ export const PRIMARY_ORDER = Object.freeze([
  * Sources that write a one-time marker before their block can lose (code-simplifier). The dispatcher starts them only when no
  * other source blocks or stops, so a marker is written only for a block that reaches the host. A one-time source held back does
  * not run, writes no marker, and is asked again at the next Stop. The other sources have already written their state when they
- * block, so combineStopOutputs passes the reason of each deferred block on in full, except persistent-mode under a budget
+ * block, so combineStopOutputs passes the text (reason, or else hookSpecificOutput.additionalContext) of each deferred block on in full, except persistent-mode under a budget
  * stop, which is only named in the deferred line.
  */
 export const ONE_TIME_SOURCES = Object.freeze(['code-simplifier']);
@@ -44,6 +44,13 @@ export function yieldToDispatcher(env = process.env) {
   return true;
 }
 
+/** The text a block gives the host: its reason, or else the instruction in hookSpecificOutput.additionalContext. */
+function blockText(output) {
+  if (typeof output.reason === 'string' && output.reason.length > 0) return output.reason;
+  const additional = output.hookSpecificOutput?.additionalContext;
+  return typeof additional === 'string' ? additional : '';
+}
+
 /** The deferred line for the sources that lost the choice, cut to 200 bytes without splitting a character. */
 export function deferredLine(sources) {
   const line = `Deferred: ${sources.join(', ')}`;
@@ -57,7 +64,8 @@ export function deferredLine(sources) {
  * a stopReason, such as a workflow that failed its integrity check) wins over the blocks, so the agent does not go on; the
  * first such source in PRIMARY_ORDER is the one. Its own system message comes first, then the system messages of the other
  * sources, one per line. One block is passed through with the joined system messages of all sources. Several blocks give the
- * block of the highest-priority source, the reason of each other block in full, and the deferred line. A budget stop leaves out
+ * block of the highest-priority source, the text of each other block in full (its reason, or else its
+ * hookSpecificOutput.additionalContext), and the deferred line. A budget stop leaves out
  * the persistent-mode reason: that source is only named in the deferred line. System messages of all sources are joined.
  */
 export function combineStopOutputs(results) {
@@ -90,13 +98,13 @@ export function combineStopOutputs(results) {
   }
   const [winner, ...deferred] = blocks;
   const winnerReason = typeof winner.output.reason === 'string' ? winner.output.reason : '';
-  // A deferred block has already written its state, so its reason reaches the host with the winner's, except persistent-mode under
+  // A deferred block has already written its state, so its text reaches the host with the winner's, except persistent-mode under
   // a budget stop.
   const dropsPersistent = winner.source === 'budget-guard';
   const deferredReasons = deferred
     .filter((block) => !(dropsPersistent && block.source === 'persistent-mode'))
-    .map((block) => block.output.reason)
-    .filter((text) => typeof text === 'string' && text.length > 0);
+    .map(blockText)
+    .filter((text) => text.length > 0);
   const reason = [winnerReason, ...deferredReasons, deferredLine([...deferred.map((block) => block.source), ...held])].join('\n');
   // The winner's own fields stay, such as hookSpecificOutput, which can carry an instruction without a reason.
   return systemMessages.length > 0

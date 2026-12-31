@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -48,8 +48,8 @@ const actualAtomicReplace = async () =>
 let outside = '';
 
 beforeEach(() => {
-  sandbox.root = mkdtempSync(join(tmpdir(), 'edit-tools-'));
-  outside = mkdtempSync(join(tmpdir(), 'edit-outside-'));
+  sandbox.root = realpathSync.native(mkdtempSync(join(tmpdir(), 'edit-tools-')));
+  outside = realpathSync.native(mkdtempSync(join(tmpdir(), 'edit-outside-')));
 });
 
 afterEach(() => {
@@ -249,6 +249,35 @@ describe('edit_file', () => {
     expect(readFileSync(file('b.txt'), 'utf8')).toBe(text);
     expect(result.text).toContain('moved a.txt to ');
     expect(result.text).toContain('b.txt');
+  });
+
+  it('names a moved file by its new project path in the header, and the next edit takes that header', async () => {
+    const text = 'kept\n';
+    writeFileSync(file('a.txt'), text);
+    const moved = await edit(`[a.txt#${snapshotTag(text)}]\nMV b.txt`);
+    expect(moved.isError).toBe(false);
+    expect(moved.text).toContain(`[b.txt#${snapshotTag(text)}]`);
+    const next = await edit(`[b.txt#${snapshotTag(text)}]\nPUT 1.=1:\n+x`);
+    expect(next.isError, next.text).toBe(false);
+    expect(readFileSync(file('b.txt'), 'utf8')).toBe('x\n');
+  });
+
+  it('names a moved file with an edit by its new project path in the header, and the next edit takes that header', async () => {
+    const text = '1\n2\n';
+    writeFileSync(file('a.txt'), text);
+    const moved = await edit(`[a.txt#${snapshotTag(text)}]\nPUT 2.=2:\n+dwa\nMV b.txt`);
+    expect(moved.isError).toBe(false);
+    expect(moved.text).toContain(`[b.txt#${snapshotTag('1\ndwa\n')}]`);
+    const next = await edit(`[b.txt#${snapshotTag('1\ndwa\n')}]\nPUT 1.=1:\n+jeden`);
+    expect(next.isError, next.text).toBe(false);
+    expect(readFileSync(file('b.txt'), 'utf8')).toBe('jeden\ndwa\n');
+  });
+
+  it('keeps the path of the header when no file moves', async () => {
+    writeFileSync(file('a.txt'), '1\n');
+    const result = await edit(`[a.txt#${snapshotTag('1\n')}]\nPUT 1.=1:\n+x`);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain(`[a.txt#${snapshotTag('x\n')}]`);
   });
 
   it('renames a file after an edit in the same section, and the new file has the edit', async () => {

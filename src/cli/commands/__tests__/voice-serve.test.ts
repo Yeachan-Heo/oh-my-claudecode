@@ -66,6 +66,17 @@ describe('omc voice serve', () => {
     expect(process.exitCode).toBe(1);
   });
 
+  it('refuses to start with the mock provider, which opens no port, and builds no runtime', async () => {
+    const createRuntime = vi.fn(() => fakeRuntime(async () => undefined).runtime);
+    await voiceCommand({ env: ON, readConfig: () => config({ provider: 'mock' }), createRuntime }).parseAsync(['serve'], {
+      from: 'user',
+    });
+    expect(errors.join('\n')).toMatch(/mock provider does not open a port/);
+    expect(logs.join('\n')).not.toContain('listening');
+    expect(createRuntime).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+  });
+
   it('refuses to start without ownerNumber, and builds no runtime', async () => {
     const createRuntime = vi.fn(() => fakeRuntime(async () => undefined).runtime);
     await voiceCommand({ env: ON, readConfig: () => config({ ownerNumber: undefined }), createRuntime }).parseAsync(['serve'], {

@@ -190,11 +190,11 @@ export function sessionStartExternal(input: { cwd: string; env?: NodeJS.ProcessE
 }
 
 /** The list of items injected in this session, for the summary before a compaction. Only with OMC_MEMORY_RECALL=on. */
-export function recallPreCompact(target: HookTarget): string {
+export async function recallPreCompact(target: HookTarget): Promise<string> {
   if (recallMode() !== 'on') return '';
   try {
     const root = hookMemoryRoot(target.cwd);
-    return root === null ? '' : preCompactText(root, target.sessionId);
+    return root === null ? '' : await preCompactText(root, target.sessionId);
   } catch {
     return '';
   }

@@ -67,6 +67,8 @@ interface SessionOwnedTeamCleanupResult {
 
 type LegacyStopCallbackPlatform = 'file' | 'telegram' | 'discord' | 'slack';
 const SESSION_STARTED_MARKER_FILE = 'session-started.json';
+const LAST_START_FILE = 'last-start.json';
+const LAST_START_RETENTION_MS = 30 * 24 * 3600 * 1000;
 
 const DEFAULT_SESSION_END_CLEANUP_BUDGET_MS = 2_000;
 const MAX_SESSION_END_CLEANUP_BUDGET_MS = 10_000;
@@ -373,6 +375,21 @@ export function recordSessionMetrics(directory: string, input: SessionEndInput):
 }
 
 /**
+ * Removes last-start.json of a session whose file is older than LAST_START_RETENTION_MS. Returns 1 when it removed the file.
+ */
+function pruneStaleLastStart(sessionDir: string, nowMs: number): number {
+  const file = path.join(sessionDir, LAST_START_FILE);
+  try {
+    if (nowMs - fs.statSync(file).mtimeMs <= LAST_START_RETENTION_MS) return 0;
+    fs.unlinkSync(file);
+    return 1;
+  } catch (_error) {
+    // Missing or busy file: nothing to prune.
+    return 0;
+  }
+}
+
+/**
  * Clean up transient state files.
  *
  * @param directory - Worktree root (or any path under it).
@@ -535,6 +552,8 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
             // for 14 days go in every session.
             if (isEndingSession(sid)) removeSessionReportMetrics(sessionDir);
             pruneReportMetricFiles(sessionDir, Date.now());
+            // The ending session keeps its own start record; other sessions' records expire after 30 days.
+            if (!isEndingSession(sid)) filesRemoved += pruneStaleLastStart(sessionDir, Date.now());
 
             const activePatterns = isEndingSession(sid)
               ? [...crossSessionSafePatterns, ...endingSessionOnlyPatterns]

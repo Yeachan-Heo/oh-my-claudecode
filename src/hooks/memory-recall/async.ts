@@ -19,7 +19,7 @@ import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { strictProcessStartIdentityForPlatform } from '../../team/team-owner-epoch.js';
 import { memoryStateRoot } from '../../lib/memory-location.js';
 import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, wordsOf, type Candidate } from './candidates.js';
-import { recalledBlock, cpSlice, type MemoryItem } from './format.js';
+import { recalledBlock, recalledItemsFit, cpSlice, type MemoryItem } from './format.js';
 import { isPastQuestion, maskMemoryText, recallGate, recallMode, sanitizeQuery, userPromptWords } from './gate.js';
 import { appendRecallFailed } from './log.js';
 import { attenuatedIds, dedupedRecently, externalAutoRecallOn, MAX_ITEMS, MIN_HIT } from './recall.js';
@@ -222,7 +222,8 @@ function claimDelivery(path: string, runId: string): boolean {
 /**
  * The items of the session's worker that are due now, unframed, or null. Called after the synchronous part of the prompt
  * (the hook) and at PostToolUse. An item that was injected within the dedupe window is left out. The items that remain
- * are recorded as injected here, the only moment an item of the worker counts as injected.
+ * are recorded as injected here, the only moment an item of the worker counts as injected. Only the items the recalled
+ * block shows are recorded; one that does not fit stays eligible for a later turn.
  */
 export function deliverRecallAnswer(root: string, sessionId: string): string | null {
   const path = recallHandlePath(root, sessionId);
@@ -231,12 +232,12 @@ export function deliverRecallAnswer(root: string, sessionId: string): string | n
   if (!claimDelivery(path, handle.runId)) return null;
   const state = readState(root, sessionId);
   const fresh = handle.items.filter(item => !dedupedRecently(state, item.id));
-  if (fresh.length === 0) return null;
-  const block = recalledBlock(fresh.map((item): MemoryItem => ({ id: item.id, text: item.text })));
-  if (block === '') return null;
-  for (const item of fresh) state.injected[item.id] = { turn: state.turn, sha256: item.sha256, preview: item.preview };
+  const memoryItems = fresh.map((item): MemoryItem => ({ id: item.id, text: item.text }));
+  const shown = fresh.slice(0, recalledItemsFit(memoryItems).length);
+  if (shown.length === 0) return null;
+  for (const item of shown) state.injected[item.id] = { turn: state.turn, sha256: item.sha256, preview: item.preview };
   writeState(root, sessionId, state);
-  return block;
+  return recalledBlock(memoryItems.slice(0, shown.length));
 }
 
 // The approved items the worker may inject without a model: the pool scored by shared words.
