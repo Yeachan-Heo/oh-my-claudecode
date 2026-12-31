@@ -77,6 +77,7 @@ describe('readRtf fallback characters after a \\u escape', () => {
     { name: '\\uc2 with a control word as the first fallback', rtf: '\\uc2 Za\\u322\\lquote XY', text: 'ZałY' },
     { name: '\\uc2 with a control symbol as the first fallback', rtf: '\\uc2 Za\\u322\\-XY', text: 'ZałY' },
     { name: '\\uc2 with a byte as the first fallback', rtf: "\\uc2 Za\\u322\\'b3XY", text: 'ZałY' },
+    { name: 'a \\bin block whose payload is not fallback text', rtf: 'Za\\u322\\bin6 {\\par}Y', text: 'ZałY' },
   ])('$name', ({ rtf, text }) => {
     expect(rtfText(`{\\rtf1 ${rtf}}`)).toBe(text);
   });

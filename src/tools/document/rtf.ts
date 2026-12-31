@@ -234,8 +234,9 @@ function skipFallback(src: string, start: number, count: number): number {
       units++;
     } else if (/[a-zA-Z]/.test(src[i + 1] ?? '')) {
       CONTROL_WORD.lastIndex = i;
-      CONTROL_WORD.exec(src);
+      const match = CONTROL_WORD.exec(src);
       i = CONTROL_WORD.lastIndex;
+      if (match?.[1] === 'bin' && match[2] !== undefined) i += Math.max(0, Number(match[2]));
       units++;
     } else {
       i += 2;
