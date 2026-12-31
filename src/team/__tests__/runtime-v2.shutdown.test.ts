@@ -1515,7 +1515,7 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
       shouldContinue: iteration => iteration === 0,
       shutdown: async (team, cwd, options) => { await retry(team, cwd, options); },
     });
-    expect(retry).toHaveBeenCalledWith(name, repoDir, { instanceId: TEAM_INSTANCE_ID, force: false, timeoutMs: 1000 });
+    expect(retry).toHaveBeenCalledWith(name, repoDir, { instanceId: TEAM_INSTANCE_ID, force: false, timeoutMs: 1000, closedBy: 'runtime-exit' });
     expect((await readRevisionedTeamConfig(name, repoDir))?.config.lifecycle_state).toBe('active');
     expect(tmuxMocks.killTeamSession).not.toHaveBeenCalled();
   });

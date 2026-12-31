@@ -4,24 +4,29 @@ import { execFileSync } from 'node:child_process';
 import { statSync } from 'node:fs';
 import { resolve } from 'node:path';
 
-/** Identifies the reflog file, or undefined when there is none, for example with another ref storage format. */
+/** Stands for a file that could not be identified: nothing shows later that it is still the same one. */
+const UNKNOWN_FILE = 'unknown:0';
+
+/**
+ * Identifies the reflog file, or undefined when there is none, for example with another ref storage format. A failed read is not
+ * the same as no file: it gives an identity that no file matches.
+ */
 export function leaderReflogFileId(repoRoot: string, leaderBranch: string): string | undefined {
   try {
     const path = execFileSync('git', ['rev-parse', '--git-path', `logs/refs/heads/${leaderBranch}`], {
       cwd: repoRoot, encoding: 'utf-8', stdio: 'pipe', windowsHide: true,
     }).replace(/\r?\n$/, '');
-    const { ino, birthtimeNs, ctimeNs } = statSync(resolve(repoRoot, path), { bigint: true });
-    // A file system without creation times reports none, or the time of the last change.
-    return `${ino}:${birthtimeNs > 0n && birthtimeNs !== ctimeNs ? birthtimeNs : ''}`;
+    const { ino, birthtimeNs } = statSync(resolve(repoRoot, path), { bigint: true, throwIfNoEntry: false }) ?? {};
+    return ino === undefined ? undefined : `${ino}:${birthtimeNs}`;
   } catch {
-    return undefined;
+    return UNKNOWN_FILE;
   }
 }
 
-/** Whether the reflog is still the file that `saved` identifies. The inode of a deleted file can be used again, so its creation time counts too. */
+/**
+ * Whether the reflog is still the file that `saved` identifies. The inode of a deleted file can be used again, so only the creation
+ * time proves it. Without one the answer is no. A file system that reports the time of the last change instead gives no proof either.
+ */
 export function isSameReflogFile(saved: string, current: string | undefined): boolean {
-  if (current === undefined) return false;
-  const [inode, created] = saved.split(':');
-  const [currentInode, currentCreated] = current.split(':');
-  return inode === currentInode && (!created || !currentCreated || created === currentCreated);
+  return saved === current && !/:0*$/.test(saved);
 }
