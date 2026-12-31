@@ -333,12 +333,16 @@ import {
   writeAtomic,
 } from "./team-ops.js";
 import {
+  computeTaskReadiness,
   createTaskRecord,
   requiresDelegationComplianceEvidence,
   validateTaskDependencies,
 } from "./state/tasks.js";
 import {
+  isTaskBlockedAfterFailures,
+  readTaskFailureRecord,
   recordTaskFailure,
+  renderPreviousFailures,
   resolveTaskFailureLimit,
 } from "./state/task-failures.js";
 
@@ -2674,6 +2678,50 @@ export function promptModeRecoveryRequiresProgressEvidence(
   continuationCount: number,
 ): boolean {
   return promptMode && continuationCount > 0;
+}
+
+/**
+ * The pending task this worker owns and may take now: no claim or recovery reservation, every dependency
+ * completed, and the failure limit not reached. Tasks reopened most recently come first, then the lowest id.
+ */
+export async function findPendingOwnedTask(
+  teamName: string,
+  workerName: string,
+  cwd: string,
+): Promise<TeamTask | undefined> {
+  const limit = resolveTaskFailureLimit(
+    (await readTeamConfig(teamName, cwd))?.task_failure_limit,
+  );
+  const candidates: Array<{ task: TeamTask; lastRetryAt: string | undefined }> = [];
+  for (const task of await teamListTasks(teamName, cwd)) {
+    if (
+      task.status !== "pending" ||
+      task.owner !== workerName ||
+      task.claim ||
+      task.recovery_reservation ||
+      isTaskBlockedAfterFailures(task, limit)
+    )
+      continue;
+    const readiness = await computeTaskReadiness(teamName, task.id, cwd, {
+      readTask: teamReadTask,
+    });
+    if (!readiness.ready) continue;
+    const retries = readTaskFailureRecord(task).retries;
+    const lastRetryAt = retries.reduce<string | undefined>(
+      (latest, retry) => (latest === undefined || retry.at > latest ? retry.at : latest),
+      undefined,
+    );
+    candidates.push({ task, lastRetryAt });
+  }
+  candidates.sort((a, b) => {
+    if (a.lastRetryAt !== b.lastRetryAt) {
+      if (a.lastRetryAt === undefined) return 1;
+      if (b.lastRetryAt === undefined) return -1;
+      return a.lastRetryAt > b.lastRetryAt ? -1 : 1;
+    }
+    return Number(a.task.id) - Number(b.task.id);
+  });
+  return candidates[0]?.task;
 }
 
 /** Kill an owned pane a launch would have used, and report whether its termination is proven. */
@@ -7749,7 +7797,54 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         }
         const startupContext = pending.startupContext;
         const startupAttemptId = startupContext.attempt.attempt_id;
-        const primaryTaskId = continuations[0]?.taskId;
+        // An idle worker that still owns a pending task gets that task. A continuation takes precedence.
+        const ownedTask =
+          continuations.length === 0
+            ? await findPendingOwnedTask(
+                input.teamName,
+                sagaInput.workerName,
+                input.cwd,
+              )
+            : undefined;
+        const workCount = continuations.length + (ownedTask ? 1 : 0);
+        const primaryTaskId = continuations[0]?.taskId ?? ownedTask?.id;
+        let ownedTaskInstruction: string | undefined;
+        if (ownedTask) {
+          const recoveryRole = normalizeDelegationRole(
+            pending.worker.role,
+          ) as CanonicalTeamRole;
+          const teamConfig = await readTeamConfig(input.teamName, input.cwd);
+          const previousFailures = renderPreviousFailures(ownedTask);
+          const outputFile =
+            pending.agentType === "cursor"
+              ? cliWorkerOutputFilePath(
+                  teamStateRoot(input.cwd, input.teamName),
+                  sagaInput.workerName,
+                  {
+                    taskId: ownedTask.id,
+                    assignmentId: `${sagaInput.recoveryId}-${sagaInput.replacementGeneration}`,
+                  },
+                )
+              : pending.worker.output_file;
+          const contract =
+            outputFile && shouldInjectContract(recoveryRole, pending.agentType)
+              ? renderCliWorkerOutputContract(recoveryRole, outputFile)
+              : undefined;
+          ownedTaskInstruction = buildV2TaskInstruction(
+            input.teamName,
+            sagaInput.workerName,
+            {
+              subject: ownedTask.subject,
+              description: previousFailures
+                ? `${ownedTask.description}\n\n${previousFailures}`
+                : ownedTask.description,
+            },
+            ownedTask.id,
+            pending.agentType,
+            contract,
+            prFlowPublishBase(recoveryRole, teamConfig?.pr_flow_base_branch),
+          );
+        }
         const startupBaseline = primaryTaskId
           ? await captureWorkerStartupBaseline(
               input.teamName,
@@ -7847,7 +7942,8 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                   return `${continuationInstruction}${recoveryContract ? `\n${recoveryContract}` : ""}`;
                 })
                 .join("\n\n")
-            : "Recovery completed for this idle worker. Wait for a real team task assignment and do not create or claim fake work.";
+            : (ownedTaskInstruction ??
+              "Recovery completed for this idle worker. Wait for a real team task assignment and do not create or claim fake work.");
         const inboxPublished = await withWorkerLaunchAttemptFence(
           startupContext.attempt,
           async () => {
@@ -8084,7 +8180,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             if (
               promptModeRecoveryRequiresProgressEvidence(
                 pending.promptMode,
-                continuations.length,
+                workCount,
               )
             ) {
               const settlement = await waitForBoundedStartupEvidence();
@@ -8103,7 +8199,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               // the activation gate has published launched evidence and the provider
               // identity has been verified live, so waiting for fabricated progress
               // would turn a successful idle recovery into a deterministic timeout.
-            } else if (continuations.length === 0) {
+            } else if (workCount === 0) {
               // An idle interactive recovery has no progress to prove either: its
               // only instruction tells the worker to wait, so requiring task/status
               // evidence timed out forever. The pane must still reach its idle

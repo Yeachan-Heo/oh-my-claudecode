@@ -83,6 +83,9 @@ import {
   transitionTaskStatus as transitionTaskStatusImpl,
   releaseTaskClaim as releaseTaskClaimImpl,
   renewTaskClaim as renewTaskClaimImpl,
+  reopenFailedTask as reopenFailedTaskImpl,
+  type ReopenFailedTaskInput,
+  type ReopenFailedTaskResult,
   listTasks as listTasksImpl,
   createTaskRecord,
   validateTaskDependencies,
@@ -996,6 +999,25 @@ export async function teamReleaseTaskClaim(
   cwd: string,
 ): Promise<ReleaseTaskClaimResult> {
   return releaseTaskClaimImpl(taskId, claimToken, workerName, {
+    teamName,
+    cwd,
+    readTask: teamReadTask,
+    readTeamConfig: teamReadConfig as (tn: string, c: string) => Promise<{ workers: Array<{ name: string }> } | null>,
+    withTaskClaimLock,
+    normalizeTask,
+    isTerminalTaskStatus: isTerminalTeamTaskStatus,
+    taskFilePath: (tn: string, tid: string, c: string) => canonicalTaskFilePath(tn, tid, c),
+    writeAtomic,
+  });
+}
+
+export async function teamReopenFailedTask(
+  teamName: string,
+  taskId: string,
+  input: ReopenFailedTaskInput,
+  cwd: string,
+): Promise<ReopenFailedTaskResult> {
+  return reopenFailedTaskImpl(taskId, input, {
     teamName,
     cwd,
     readTask: teamReadTask,
