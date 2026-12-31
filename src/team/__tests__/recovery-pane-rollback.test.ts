@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync as createTempDir, readFileSync, readdirSync, writeFileSync, mkdirSync, unlinkSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync as createTempDir, readFileSync, readdirSync, realpathSync, writeFileSync, mkdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getProcessStartIdentity, isProcessAlive } from '../../platform/process-utils.js';
@@ -9,6 +9,8 @@ import { hostBootNow } from '../host-boot.js';
 import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 import type { PaneTreeTermination } from '../tmux-session.js';
 import { removeWithPushGuards } from './push-guard-cleanup.js';
+import { tmuxExecAsync } from '../../cli/tmux-utils.js';
+import { resolveValidatedBinaryPath } from '../model-contract.js';
 
 const paneMocks = vi.hoisted(() => {
   const state: {
@@ -107,6 +109,7 @@ import {
   withTeamInstanceLifecycleLock,
 } from '../team-instance.js';
 import { absPath, TeamPaths } from '../state-paths.js';
+import { teamCreateTask } from '../team-ops.js';
 import {
   awaitWorkerLaunchAcknowledgement,
   awaitWorkerLaunchProviderStarted,
@@ -2033,5 +2036,137 @@ describe('recovery of a parked worker', () => {
     expect(result).toMatchObject({ outcome: 'failed', error: 'worker_liveness_unknown', recoveryId });
     expect(paneMocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
     expect(JSON.parse(readFileSync(configPath, 'utf8')).active_recovery).toMatchObject({ recovery_id: recoveryId, worker_name: 'worker-1' });
+  });
+});
+
+describe('recovery onto a Codex folder trust dialog', () => {
+  const trustDialog = 'Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No, quit\n';
+
+  it('ends a worker with a pending task as worker_startup_not_ready, with one start and no active recovery', async () => {
+    cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'recovery-codex-trust-')));
+    const teamName = 'codex-trust-team';
+    const requestId = 'codex-trust-request';
+    const recoveryId = 'codex-trust-recovery';
+    const configPath = absPath(cwd, TeamPaths.config(teamName));
+    const stopPath = join(cwd, 'codex-trust-provider-stop');
+    const replacement: {
+      bootstrap?: ReturnType<typeof runWorkerLaunchBootstrap>;
+      attempt?: Awaited<ReturnType<typeof prepareWorkerLaunchAttempt>>;
+    } = {};
+    const providerScript = [
+      "const fs=require('node:fs')",
+      `const stopPath=${JSON.stringify(stopPath)}`,
+      'const deadline=Date.now()+10000',
+      'const timer=setInterval(()=>{if(fs.existsSync(stopPath)){clearInterval(timer);process.exit(0)}if(Date.now()>deadline){clearInterval(timer);process.exit(2)}},10)',
+    ].join(';');
+    await reservePersistedTeamInstance(teamName, cwd);
+    mkdirSync(join(configPath, '..'), { recursive: true });
+    writeFileSync(configPath, JSON.stringify({
+      name: teamName,
+      worker_count: 1,
+      next_task_id: 1,
+      workers: [{
+        name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], worker_cli: 'codex',
+        launch_descriptor: { schema_version: 1, provider: 'codex', model: null, binary: process.execPath, args: ['-e', providerScript] },
+        pane_id: '%1', replacement_generation: 1, working_dir: cwd,
+      }],
+      agent_type: 'codex', created_at: new Date().toISOString(), tmux_session: `${teamName}:0`,
+      lifecycle_state: 'active', state_revision: 1, leader_pane_id: '%9',
+    }));
+    await activatePersistedTeamInstance(teamName, cwd);
+    await attachPersistedPriorLaunch(teamName, configPath);
+    await teamCreateTask(teamName, { subject: 'Trust dialog', description: 'Runs once the folder is trusted', status: 'pending', owner: 'worker-1' }, cwd);
+    reserveRecoveryRequest(cwd, requestId, {
+      operation: 'recover-worker',
+      workspaceHash: createHash('sha256').update(cwd).digest('hex'),
+      teamName,
+      workerName: 'worker-1',
+      instanceId: TEAM_INSTANCE_ID,
+    }, recoveryId);
+    paneMocks.setPaneLiveness('%1', 'dead');
+    paneMocks.setPaneLiveness('%2', 'alive');
+
+    // The replacement's pane shows Codex's folder trust dialog for every capture; the startup wait reads it there.
+    const defaultTmuxExec = vi.mocked(tmuxExecAsync).getMockImplementation()!;
+    const defaultValidatedBinary = vi.mocked(resolveValidatedBinaryPath).getMockImplementation()!;
+    const defaultKill = paneMocks.killOwnedWorkerPane.getMockImplementation()!;
+    vi.mocked(tmuxExecAsync).mockImplementation((async (args: string[]) =>
+      args.includes('capture-pane') ? { stdout: trustDialog, stderr: '' } : defaultTmuxExec(args)) as never);
+    vi.mocked(resolveValidatedBinaryPath).mockImplementation(((agentType: string) =>
+      agentType === 'codex' ? process.execPath : defaultValidatedBinary(agentType as never)) as never);
+    paneMocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
+      paneMocks.setPaneLiveness(ownership.paneId, 'dead');
+      return null;
+    });
+    paneMocks.spawnOwnedWorkerInPane.mockImplementationOnce(async (
+      _sessionName: string,
+      ownership: { paneId: string },
+      config: {
+        cwd: string;
+        launchStateCwd: string;
+        teamName: string;
+        workerName: string;
+        provider: 'codex';
+        launchBootstrapPath: string;
+        launchBinary: string;
+        launchArgs: string[];
+        envVars: Record<string, string>;
+        instanceId: string;
+        launchContext?: { kind: 'recovery'; recovery_id: string; replacement_generation: number; pane_attempt_id: string };
+      },
+    ) => {
+      const attempt = await prepareWorkerLaunchAttempt({
+        cwd: config.launchStateCwd,
+        teamName: config.teamName,
+        workerName: config.workerName,
+        instanceId: config.instanceId,
+        paneId: ownership.paneId,
+        provider: config.provider,
+        runtimeCliPath: config.launchBootstrapPath,
+        context: config.launchContext,
+      });
+      replacement.attempt = attempt;
+      const gateSpec = JSON.parse(config.envVars.OMC_RECOVERY_GATE_SPEC);
+      const transport = await materializeWorkerLaunchTransport({
+        attempt,
+        providerArgv: [config.launchBinary, ...config.launchArgs],
+        cwd: config.cwd,
+        providerEnv: {
+          ...config.envVars,
+          OMC_WORKER_LAUNCH_ATTEMPT_ID: attempt.attempt_id,
+          OMC_RECOVERY_GATE_SPEC: JSON.stringify({ ...gateSpec, launchAttempt: attempt }),
+        },
+        releaseAfterSpawn: true,
+        windowsDelivery: false,
+      });
+      const bootstrapSpec = await readAndConsumeWorkerLaunchDescriptor(transport.bootstrapDescriptorPath);
+      replacement.bootstrap = runWorkerLaunchBootstrap(bootstrapSpec);
+      const accepted = await awaitWorkerLaunchAcknowledgement(attempt, { timeoutMs: 2_000, pollIntervalMs: 5 });
+      if (!accepted.ok) throw new Error(`launch acknowledgement failed: ${accepted.reason}`);
+      await expect(awaitWorkerLaunchProviderStarted(attempt, { timeoutMs: 10_000, pollIntervalMs: 5 })).resolves.toBe(true);
+      return { ownership, provider: config.provider, attempt };
+    });
+
+    let result: Awaited<ReturnType<typeof executeRecoverDeadWorkerV2Owner>> | undefined;
+    try {
+      result = await executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID });
+    } finally {
+      vi.mocked(tmuxExecAsync).mockImplementation(defaultTmuxExec);
+      vi.mocked(resolveValidatedBinaryPath).mockImplementation(defaultValidatedBinary);
+      paneMocks.killOwnedWorkerPane.mockImplementation(defaultKill);
+      writeFileSync(stopPath, 'stop');
+      await replacement.bootstrap?.catch(() => undefined);
+      if (replacement.attempt) await retireWorkerLaunchAttempt(replacement.attempt, 'test_cleanup').catch(() => false);
+    }
+    // One start: the trust dialog stops the worker's first start, and the failure is final rather than transient.
+    expect(result).toMatchObject({
+      outcome: 'failed',
+      committed: false,
+      error: 'worker_startup_not_ready',
+      message: 'worker_startup_not_ready:codex_workspace_untrusted',
+      recoveryId,
+    });
+    expect(paneMocks.spawnOwnedWorkerInPane).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(readFileSync(configPath, 'utf8')).active_recovery).toBeUndefined();
   });
 });

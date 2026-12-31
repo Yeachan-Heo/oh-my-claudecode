@@ -8941,7 +8941,10 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         if (!effects.ok) throw new Error("worker_activation_failed");
         if (!effects.value.ok)
           await failStartup(
-            effects.value.error,
+            // Codex stopped on its folder trust dialog: the pane is not ready, so failStartup cleans it up and frees active_recovery.
+            effects.value.error === "worker_notify_failed:codex_workspace_untrusted"
+              ? "worker_startup_not_ready:codex_workspace_untrusted"
+              : effects.value.error,
             conversationResumed
               ? PROVIDER_GONE_STARTUP_FAILURES.has(effects.value.error)
               : effects.value.error === "provider_exited",
