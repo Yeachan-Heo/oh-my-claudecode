@@ -1,6 +1,14 @@
 import type { CliAgentType } from './model-contract.js';
 import { isBuiltinAgentType, type BuiltinAgentType } from './providers.js';
-import { BUNDLED_PANE_RULES, compilePaneRules } from './pane-rules.js';
+import {
+  BUNDLED_PANE_RULES,
+  RULES_FILE_LINE_LIMIT,
+  activePaneRules,
+  compilePaneRules,
+  type CompiledPaneFields,
+  type CompiledPaneRules,
+  type PatternField,
+} from './pane-rules.js';
 
 export type PaneTrustPromptKind =
   | 'directory'
@@ -41,6 +49,18 @@ export interface ProviderPanePatterns {
 }
 
 export type StartupActivitySignal = 'busy_line' | 'live_process';
+
+/** One pattern as a reader matches it against a screen line. */
+type LineMatcher = Pick<RegExp, 'test' | 'exec'>;
+
+/** The patterns a reader matches a screen with: a program's built-in ones, or the ones of the rules files. */
+interface PaneReading {
+  readonly idlePromptLine: LineMatcher;
+  readonly busyLines: readonly LineMatcher[];
+  readonly startupBannerLines: readonly LineMatcher[];
+  readonly loadingLines: readonly LineMatcher[];
+  readonly startupStatusLines: readonly LineMatcher[];
+}
 
 const PANE_RULES = compilePaneRules(BUNDLED_PANE_RULES);
 const LEGACY_IDLE_PROMPT_LINE = PANE_RULES.shared.idlePromptLine;
@@ -99,6 +119,54 @@ function patternsFor(provider: CliAgentType | undefined): ProviderPanePatterns {
   return isBuiltinAgentType(provider) ? PANE_PATTERNS[provider] : SHARED_PATTERNS;
 }
 
+// A rule of a rules file reads only the start of a screen line, so a long line cannot make it slow.
+function withRuleLineLimit(pattern: RegExp): LineMatcher {
+  return {
+    test: (line) => pattern.test(line.slice(0, RULES_FILE_LINE_LIMIT)),
+    exec: (line) => pattern.exec(line.slice(0, RULES_FILE_LINE_LIMIT)),
+  };
+}
+
+function readingOf(fields: CompiledPaneFields | undefined): PaneReading | null {
+  if (fields === undefined || fields.external.length === 0) return null;
+  const external = (field: PatternField) => fields.external.includes(field);
+  const limited = (patterns: readonly RegExp[]) => patterns.map(withRuleLineLimit);
+  return {
+    idlePromptLine: external('idlePromptLine') ? withRuleLineLimit(fields.idlePromptLine) : fields.idlePromptLine,
+    busyLines: external('busyLines') ? limited(fields.busyLines) : fields.busyLines,
+    startupBannerLines: external('startupBannerLines')
+      ? limited(fields.startupBannerLines)
+      : fields.startupBannerLines,
+    loadingLines: external('loadingLines') ? limited(fields.loadingLines) : fields.loadingLines,
+    startupStatusLines: external('startupStatusLines')
+      ? limited(fields.startupStatusLines)
+      : fields.startupStatusLines,
+  };
+}
+
+// The readings of the rules files, rebuilt whenever the active rules are. A program none of whose fields a rules file
+// sets has no entry of its own: its readings are the built-in ones.
+let externalReadings: { rules: CompiledPaneRules; byProgram: Map<BuiltinAgentType, PaneReading | null> } | null = null;
+
+function externalReadingFor(provider: CliAgentType | undefined): PaneReading | null {
+  if (provider === undefined || !isBuiltinAgentType(provider)) return null;
+  const rules = activePaneRules();
+  if (externalReadings === null || externalReadings.rules !== rules) {
+    externalReadings = { rules, byProgram: new Map() };
+  }
+  let reading = externalReadings.byProgram.get(provider);
+  if (reading === undefined) {
+    reading = readingOf(rules.providers[provider]);
+    externalReadings.byProgram.set(provider, reading);
+  }
+  return reading;
+}
+
+// The patterns a reader matches a provider's screen with: the rules files' where they set them, else the built-in ones.
+function readingFor(provider: CliAgentType | undefined): PaneReading {
+  return externalReadingFor(provider) ?? patternsFor(provider);
+}
+
 function paneLines(captured: string): string[] {
   return captured
     .split('\n')
@@ -108,7 +176,7 @@ function paneLines(captured: string): string[] {
 
 function anyLineMatches(
   lines: readonly string[],
-  patterns: readonly RegExp[],
+  patterns: readonly LineMatcher[],
 ): boolean {
   return lines.some((line) => patterns.some((pattern) => pattern.test(line)));
 }
@@ -447,27 +515,34 @@ function detectTrustPrompt(
 // the banner is an idle mode indicator, not a startup signal.
 function hasStartupBanner(
   lines: readonly string[],
-  patterns: ProviderPanePatterns,
+  patterns: PaneReading,
 ): boolean {
   const tail = lines.slice(-20);
   if (tail.some((line) => patterns.idlePromptLine.test(line))) return false;
   return anyLineMatches(tail, patterns.startupBannerLines);
 }
 
-export function observePane(
+function observeWith(
   captured: string,
-  provider?: CliAgentType,
+  trustKinds: readonly PaneTrustPromptKind[],
+  patterns: PaneReading,
 ): PaneSignals {
-  const patterns = patternsFor(provider);
   const lines = paneLines(captured);
   const startupBanner = hasStartupBanner(lines, patterns);
   return {
-    trust: detectTrustPrompt(lines, patterns.trustKinds),
+    trust: detectTrustPrompt(lines, trustKinds),
     bootstrapping: startupBanner || anyLineMatches(lines, patterns.loadingLines),
     startupStatus: startupBanner || anyLineMatches(lines, patterns.startupStatusLines),
     idlePrompt: lines.some((line) => patterns.idlePromptLine.test(line)),
     busy: anyLineMatches(lines.slice(-40), patterns.busyLines),
   };
+}
+
+export function observePane(
+  captured: string,
+  provider?: CliAgentType,
+): PaneSignals {
+  return observeWith(captured, patternsFor(provider).trustKinds, readingFor(provider));
 }
 
 /**
@@ -520,7 +595,7 @@ const INPUT_FOOTER_LINES: readonly RegExp[] = [
  * submitted prompt has the same marker, but it has no frame or rule around it, and the worker's spinner or output is below it.
  * The blank row of a quote is a bare marker too, but it has another quoted row next to it or output below it.
  */
-function isInputRow(lines: readonly string[], index: number, patterns: ProviderPanePatterns): boolean {
+function isInputRow(lines: readonly string[], index: number, patterns: PaneReading): boolean {
   const match = patterns.idlePromptLine.exec(lines[index]!);
   if (!match) return false;
   if (BOXED_ROW.test(lines[index]!) || INPUT_BOX_RULE.test(lines[index - 1] ?? '')) return true;
@@ -536,7 +611,7 @@ function isInputRow(lines: readonly string[], index: number, patterns: ProviderP
 /** Pane text for change detection: no input box, status line, timers or spinner glyphs. */
 export function paneActivityText(captured: string, provider?: CliAgentType): string {
   const lines = paneLines(captured);
-  const patterns = patternsFor(provider);
+  const patterns = readingFor(provider);
   const prompt = lines.findLastIndex((_line, index) => isInputRow(lines, index, patterns));
   const body = prompt >= 0 ? lines.slice(0, prompt) : lines;
   return body.join('\n').replace(DURATION, ' ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
@@ -595,7 +670,7 @@ export function paneHasStartupBanner(
   captured: string,
   provider?: CliAgentType,
 ): boolean {
-  return hasStartupBanner(paneLines(captured), patternsFor(provider));
+  return hasStartupBanner(paneLines(captured), readingFor(provider));
 }
 
 export function startupActivitySignal(
@@ -610,7 +685,17 @@ export function paneHasActiveTask(
 ): boolean {
   return anyLineMatches(
     paneLines(captured).slice(-40),
-    patternsFor(provider).busyLines,
+    readingFor(provider).busyLines,
+  );
+}
+
+// The built-in reading of a choice dialog: a numbered choice that holds the focus, drawn above the input or in the last
+// 12 lines.
+function builtinChoiceDialogIsDrawn(captured: string, provider?: CliAgentType): boolean {
+  const lines = paneLines(captured);
+  return (
+    choiceDialogIsOpen(lines, patternsFor(provider).idlePromptLine) ||
+    lines.slice(-12).some((line) => FOCUSED_CHOICE_LINE.test(line))
   );
 }
 
@@ -618,7 +703,8 @@ export function paneLooksReady(
   captured: string,
   provider?: CliAgentType,
 ): boolean {
-  const signals = observePane(captured, provider);
+  const external = externalReadingFor(provider);
+  const signals = observeWith(captured, patternsFor(provider).trustKinds, external ?? patternsFor(provider));
   // Dismissible trust prompts are still interactive. Cursor has exited, while
   // Codex's folder-trust choice must be made by the user, so neither is ready.
   // Codex's resume picker also requires user choice and moves the worker
@@ -631,7 +717,10 @@ export function paneLooksReady(
     return false;
   if (signals.trust) return true;
   if (signals.bootstrapping) return false;
-  return signals.idlePrompt;
+  if (!signals.idlePrompt) return false;
+  // A rules file set the idle prompt that reads this screen as ready. A choice dialog that the built-in reading finds
+  // would take the typed command, so the screen is not ready while one is drawn.
+  return external === null || !builtinChoiceDialogIsDrawn(captured, provider);
 }
 
 // A numbered choice with its focus marker: "❯ 1. Yes" in Claude Code, "› 1. Trust" in Codex. A framed one counts too.
@@ -668,7 +757,7 @@ export function paneAcceptsReply(
   askUserQuestion: boolean,
   provider?: CliAgentType,
 ): boolean {
-  const signals = observePane(captured, provider);
+  const signals = observeWith(captured, patternsFor(provider).trustKinds, patternsFor(provider));
   if (signals.trust || signals.startupStatus) return false;
   // A Claude startup dialog still being drawn: a partial frame shows its choices or only its question.
   if (detectClaudeStartupDialog(captured) !== null) return false;
