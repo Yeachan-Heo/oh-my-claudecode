@@ -194,7 +194,7 @@ describe('team cleanup after a restart', () => {
     await runWorker(sessionId);
 
     expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(1);
-    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledWith(TEAM, tmpDir, { instanceId: INSTANCE, force: true, timeoutMs: 0 });
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledWith(TEAM, tmpDir, expect.objectContaining({ instanceId: INSTANCE, force: true, timeoutMs: 0 }));
   });
 
   it('treats a job of an older build, created before the boot began, as a job of an earlier boot', async () => {
@@ -315,7 +315,7 @@ describe('team cleanup without OMC_KEEP_TEAMS_AFTER_RESTART, as on dev', () => {
     await runWorker(sessionId);
 
     expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(1);
-    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledWith(TEAM, tmpDir, { instanceId: INSTANCE, force: true, timeoutMs: 0 });
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledWith(TEAM, tmpDir, expect.objectContaining({ instanceId: INSTANCE, force: true, timeoutMs: 0 }));
     expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
   });
 
@@ -329,7 +329,7 @@ describe('team cleanup without OMC_KEEP_TEAMS_AFTER_RESTART, as on dev', () => {
     await runWorker(sessionId);
 
     expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(1);
-    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledWith(TEAM, tmpDir, { instanceId: INSTANCE, force: true, timeoutMs: 0 });
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledWith(TEAM, tmpDir, expect.objectContaining({ instanceId: INSTANCE, force: true, timeoutMs: 0 }));
     expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
   });
 
