@@ -231,6 +231,12 @@ function hasPath(repoRoot: string, commit: string, path: string): boolean {
   return git(repoRoot, '--literal-pathspecs', 'ls-tree', '-z', '--full-tree', '--name-only', commit, '--', path).length > 0;
 }
 
+/** The entry of this path in the commit; undefined when it has none. */
+function entryAt(repoRoot: string, commit: string, path: string): Side | undefined {
+  const entry = /^(\d+) \w+ ([0-9a-f]+)\t/.exec(git(repoRoot, '--literal-pathspecs', 'ls-tree', '-z', '--full-tree', commit, '--', path).toString('utf-8'));
+  return entry ? { mode: entry[1]!, sha: entry[2]! } : undefined;
+}
+
 /** Whether a file of this commit has this line, without surrounding space. */
 function hasLine(repoRoot: string, commit: string, line: string): boolean {
   // An argument cannot have a NUL byte, and bytes that are not UTF-8 were replaced. Search for a part without them.
@@ -501,7 +507,7 @@ function renamesSince(repoRoot: string, commit: string, tip: string): Map<string
  * Whether `tip` differs from the leader in the place that this commit had changed, where a later commit up to `formerTip`
  * undid it. The worker can have kept an edited form of the change, which no comparison of lines finds. What differs
  * between the leader and `formerTip` as well is newer leader work and not a change of the commit. A file that the worker
- * renamed is compared under its new name.
+ * renamed is compared under its new name, also when the worker made the old path again.
  */
 export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string, leaderSha: string, tip: string): boolean {
   const edited = changedPaths(repoRoot, leaderSha, tip);
@@ -516,16 +522,18 @@ export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string
     const own = edited.get(path);
     if (own && own.to.mode !== NO_FILE) {
       const undone = undoneIn(path);
-      return undone.length > 0 && editsHunksOf(repoRoot, leaderSha, tip, path, undone);
+      if (undone.length > 0 && editsHunksOf(repoRoot, leaderSha, tip, path, undone)) return true;
     }
-    // The path is the same as on the leader, or gone. A file that both lack can still be in the worker under another name.
+    // The worker can have the file under another name, whatever is at the path now.
     renames ??= renamesSince(repoRoot, commit, tip);
     const renamed = renames.get(path);
     const target = renamed === undefined ? undefined : edited.get(renamed);
-    if (!target || target.to.mode === NO_FILE || (!own && hasPath(repoRoot, leaderSha, path))) return false;
+    if (!target || target.to.mode === NO_FILE) return false;
     const undone = undoneIn(path);
-    return undone.length > 0 && editsHunksOf(repoRoot, leaderSha, tip, path, undone, own
-      ? entryHunksOf(repoRoot, own.from, target.to) : hunksOf(repoRoot, leaderSha, tip, renamed!));
+    if (undone.length === 0) return false;
+    const leader = entryAt(repoRoot, leaderSha, path);
+    return editsHunksOf(repoRoot, leaderSha, tip, path, undone, leader
+      ? entryHunksOf(repoRoot, leader, target.to) : hunksOf(repoRoot, leaderSha, tip, renamed!));
   });
 }
 
