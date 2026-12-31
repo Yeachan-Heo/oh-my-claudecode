@@ -198,7 +198,7 @@ const HEX_SHA = /^[0-9a-f]+$/;
 // that delimiter makes the entry ambiguous and the caller fails closed instead of trusting it.
 const REBASE_PHASE_NAMES = new Set([
   'start', 'pick', 'reword', 'edit', 'squash', 'fixup', 'exec', 'abort',
-  'continue', 'skip', 'reset', 'finish',
+  'continue', 'skip', 'reset', 'merge', 'finish',
 ]);
 // Standard HEAD reflog actions that never carry a rebase phase token. Their first colon delimits
 // the action, so any `(<phase>):` text that follows is an ordinary commit or operation subject.
@@ -224,13 +224,16 @@ function parseRebaseReflogPhase(message: string): RebaseReflogPhase {
     if (phase === 'finish') return 'finish';
     // An interactive rebase `reset` step moves HEAD like a plain reset; its destination must be checked.
     if (phase === 'reset') return 'reset';
+    // An ordinary merge commit is `commit (merge):`, outside any rebase.
+    if (prefix === 'commit (merge)') return 'none';
     if (REBASE_PHASE_NAMES.has(phase)) return 'other';
     // Standard actions such as `commit (amend): ...` end in a parenthetical before the colon.
     return STANDARD_REFLOG_ACTION_PREFIX.test(prefix) ? 'none' : 'ambiguous';
   }
   // A standard `git reset` entry returns HEAD to the recorded destination.
   if (prefix === 'reset') return 'reset';
-  // A merge commit made by `git rebase --rebase-merges` is recorded as a plain `rebase:` entry.
+  // Older Git records a merge commit made by `git rebase --rebase-merges` as a plain `rebase:` entry,
+  // newer Git as `rebase (merge):`.
   if (prefix === 'rebase') return message.slice(colon + 1).startsWith(' ') ? 'other' : 'ambiguous';
   if (!STANDARD_REFLOG_ACTION_PREFIX.test(prefix) && /\([^()]+\): /.test(message.slice(colon + 1))) {
     return 'ambiguous';
