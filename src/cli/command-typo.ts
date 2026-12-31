@@ -35,6 +35,7 @@ export function editDistance(a: string, b: string): number {
 /**
  * Returns the command name that `args` (a single word) is a typo of, or null when `args` is not a single word that is close to one of `names`.
  * Threshold: distance 1 for words up to 5 characters, 2 from 6 characters. Ties go to the smaller distance, then to the alphabetically first name.
+ * A word that is `un` followed by a name is the opposite command (uninstall, install), not a typo of it.
  */
 export function suggestCommand(args: readonly string[], names: readonly string[]): string | null {
   if (args.length !== 1) return null;
@@ -49,6 +50,7 @@ export function suggestCommand(args: readonly string[], names: readonly string[]
   let bestDistance = Infinity;
   for (const name of names) {
     const key = name.toLowerCase();
+    if (typed === `un${key}`) continue;
     const distance = editDistance(typed, key);
     if (distance > threshold) continue;
     if (distance < bestDistance || (distance === bestDistance && key < bestKey)) {

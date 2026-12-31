@@ -374,7 +374,8 @@ async function defaultAction() {
   }
 
   // A single word close to a command name is a mistyped command, not a prompt for Claude.
-  const suggestion = suggestCommand(args, [...program.commands.flatMap((command) => [command.name(), ...command.aliases()]), 'help']);
+  const visibleNames = program.createHelp().visibleCommands(program).flatMap((command) => [command.name(), ...command.aliases()]);
+  const suggestion = suggestCommand(args, [...visibleNames, 'help']);
   if (suggestion) {
     console.error(`error: unknown command '${args[0]}'. Did you mean 'omc ${suggestion}'?`);
     console.error(`To start Claude with this word as the prompt, run: omc launch ${args[0]}`);

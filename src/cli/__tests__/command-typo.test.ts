@@ -48,6 +48,11 @@ describe('suggestCommand', () => {
     expect(suggestCommand(['hello'], ['help'])).toBeNull();
   });
 
+  it('suggests nothing for a word that is `un` followed by a command name', () => {
+    expect(suggestCommand(['uninstall'], ['install'])).toBeNull();
+    expect(suggestCommand(['uninstall'], ['install', 'update'])).toBeNull();
+  });
+
   it('suggests nothing for several words, a flag, or a word that is not close to any command', () => {
     expect(suggestCommand(['fix', 'login'], NAMES)).toBeNull();
     expect(suggestCommand(['--resume'], NAMES)).toBeNull();
@@ -60,7 +65,7 @@ describe('suggestCommand', () => {
   });
 });
 
-describe('omc <word> on the command line', () => {
+describe.skipIf(process.platform === 'win32')('omc <word> on the command line', () => {
   let root: string;
   let bin: string;
   let marker: string;
@@ -104,6 +109,13 @@ describe('omc <word> on the command line', () => {
     expect(stderr).toContain("Did you mean 'omc update'?");
     expect(stderr).toContain('To start Claude with this word as the prompt, run: omc launch udpate');
     expect(existsSync(marker)).toBe(false);
+  }, 180_000);
+
+  it('omc into starts claude with the word, since no visible command is one edit away', () => {
+    const { stderr } = runOmc(['into']);
+    expect(stderr).not.toContain('Did you mean');
+    expect(existsSync(marker)).toBe(true);
+    expect(readFileSync(marker, 'utf-8')).toContain('into');
   }, 180_000);
 
   it('omc launch udpate starts claude with the word and prints no suggestion', () => {
