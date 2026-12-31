@@ -96,6 +96,72 @@ describe('pending registration bases across reflog expiry and active rebases', (
     git(repoRoot, 'checkout', '-q', fixture.leaderBranch);
   }
 
+  it.each([
+    ['applies a patch with git am', 'am', true],
+    ['applies a patch with git am --3way', 'am --3way', true],
+    ['fast-forwards to its own side branch', 'merge --ff-only', true],
+    ['merges its own side branch', 'merge --no-ff --no-edit', true],
+    ['pulls its own side branch', 'pull --ff-only .', true],
+    ['fast-forwards to a side branch that merged another one', 'nested', true],
+    ['fast-forwards to a side branch on a dropped leader commit', 'dropped', false],
+    ['merges a side branch on a dropped leader commit', 'dropped --no-ff', false],
+  ])('registers a worker that %s', async (_name, step, expected) => {
+    const teamName = `side-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, worker, config } = await setup(teamName);
+    const wt = worker.worktreePath;
+    const integrated = await fixture.commitFile(worker.name, 'worker.txt', 'integrated\n');
+    git(repoRoot, 'merge', '-q', '--no-ff', '-m', 'merge integrated worker', worker.branch);
+    const merged = fixture.getBranchSha(fixture.leaderBranch);
+    const save = (cwd: string, file: string): void => {
+      writeFileSync(join(cwd, file), `${file}\n`);
+      git(cwd, 'add', file);
+      git(cwd, 'commit', '-qm', `Add ${file}`);
+    };
+    git(wt, 'checkout', '-q', '-b', 'worker-side');
+    if (!expected) {
+      git(wt, 'merge', '-q', '--ff-only', fixture.leaderBranch);
+      save(repoRoot, 'dropped.txt');
+      git(wt, 'merge', '-q', '--ff-only', fixture.leaderBranch);
+      git(repoRoot, 'reset', '-q', '--hard', merged);
+    }
+    save(wt, 'side.txt');
+    const patch = join(repoRoot, '..', `${teamName}.patch`);
+    git(wt, 'format-patch', '-q', '-1', '--output', patch);
+    if (step === 'nested') {
+      git(wt, 'checkout', '-q', '-b', 'worker-nested', integrated);
+      save(wt, 'nested.txt');
+      git(wt, 'merge', '-q', '--no-edit', 'worker-side');
+      git(wt, 'branch', '-f', 'worker-side', 'HEAD');
+    }
+    git(wt, 'checkout', '-q', worker.branch);
+    if (step.startsWith('am')) git(wt, ...step.split(' '), '-q', patch);
+    else if (step === 'dropped --no-ff') git(wt, 'merge', '-q', '--no-ff', '--no-edit', 'worker-side');
+    else git(wt, ...(step === 'nested' || step === 'dropped' ? ['merge', '--ff-only'] : step.split(' ')), 'worker-side');
+    await fixture.commitFile(worker.name, 'last.txt', 'last\n');
+    // Without the leader's reflog, only the worker's own can show where a commit came from.
+    git(repoRoot, 'reflog', 'expire', '--expire=now', `refs/heads/${fixture.leaderBranch}`);
+    const stateDir = join(repoRoot, '.omc', 'state', 'team', teamName);
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'auto-merge-state.json'), JSON.stringify({
+      lastShas: { [worker.name]: integrated },
+      verified: {
+        instanceId: config.instanceId, leaderBranch: fixture.leaderBranch,
+        bases: { [worker.name]: integrated }, leaderShas: { [worker.name]: merged },
+      },
+    }));
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name);
+    for (let poll = 0; poll < 3; poll += 1) await successor.pollOnce();
+    const files = git(repoRoot, 'ls-tree', '--name-only', fixture.leaderBranch).split('\n');
+    const { unmerged } = await successor.drainAndStop();
+    active = undefined;
+    expect(files).not.toContain('dropped.txt');
+    expect(files.includes('last.txt')).toBe(expected);
+    expect(files.includes('side.txt')).toBe(expected);
+    expect(unmerged).toEqual(expected ? [] : [{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+  }, 30_000);
+
   it('merges append-only commits when a partially expired reflog no longer reaches the saved tip', async () => {
     const teamName = `pending-expired-${randomUUID().slice(0, 12)}`;
     const { base, worker, config } = await setup(teamName);

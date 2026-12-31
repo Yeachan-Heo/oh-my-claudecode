@@ -1781,7 +1781,7 @@ export async function startMergeOrchestrator(
    * Whether a reset, checkout or merge brought the worker branch a commit that is neither its own nor in the leader. It
    * can be a leader commit that was dropped since. The target of a rebase is judged elsewhere, but its exec steps can
    * move HEAD as well, and that counts for the worker branch once the rebase finishes there. A later return to an own or
-   * current commit discards it again.
+   * current commit discards it again. Work that the worker made on another branch from such commits is its own too.
    */
   function movedOntoUnknownCommit(entries: HeadReflogEntry[], originalSha: string, leaderSha: string, workerBranch: string): boolean {
     const own = [originalSha];
@@ -1789,6 +1789,11 @@ export async function startMergeOrchestrator(
     let unknown = false;
     let rebase: { made: string[]; onBranchBefore: boolean; unknownBefore: boolean } | undefined;
     const isKnown = (sha: string): boolean => isAncestor(sha, leaderSha) || [...own, ...(rebase?.made ?? [])].some((head) => isAncestor(sha, head));
+    const mergesKnown = (oldSha: string, newSha: string): boolean => {
+      if (isKnown(newSha)) return true;
+      const parents = gitOutput(config.repoRoot, 'rev-list', '--max-count=1', '--parents', newSha).trim().split(/\s+/).slice(1);
+      return parents.length > 1 && parents.filter((parent) => parent !== oldSha).every(isKnown);
+    };
     for (const { oldSha, newSha, message } of entries) {
       const phase = parseRebaseReflogPhase(message);
       const checkedOut = /^checkout: moving from \S+ to (.+)$/.exec(message)?.[1];
@@ -1810,12 +1815,17 @@ export async function startMergeOrchestrator(
         rebase = undefined;
         continue;
       }
-      if ((!onBranch && !rebase) || oldSha === newSha) continue;
-      if (/^(?:merge |pull|commit \(merge\):)/.test(message)) {
-        const parents = gitOutput(config.repoRoot, 'rev-list', '--max-count=1', '--parents', newSha).trim().split(/\s+/).slice(1);
-        if (!isKnown(newSha) && (parents.length < 2 || !parents.filter((parent) => parent !== oldSha).every(isKnown))) unknown = true;
+      if (oldSha === newSha) continue;
+      const merges = /^(?:merge |pull|commit \(merge\):)/.test(message);
+      const makesCommit = !merges && /^(?:commit\b|cherry-pick\b|revert\b|am: )/.test(message);
+      if (!onBranch && !rebase) {
+        if (isKnown(oldSha) && (makesCommit || (merges && mergesKnown(oldSha, newSha)))) own.push(newSha);
+        continue;
+      }
+      if (merges) {
+        if (!mergesKnown(oldSha, newSha)) unknown = true;
       } else if (/: (?:updating HEAD|Fast-forward)$/.test(message)
-        || (phase !== 'other' && !/^(?:commit|cherry-pick|revert)\b/.test(message))) {
+        || (phase !== 'other' && !makesCommit)) {
         // A reset or merge in an exec step can carry the name of a rebase step.
         unknown = !isKnown(newSha);
       }
