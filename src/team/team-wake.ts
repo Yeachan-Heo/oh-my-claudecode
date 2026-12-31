@@ -7,7 +7,7 @@ import { atomicWriteJson } from './fs-utils.js';
 import { isTeamFromEarlierBoot } from './host-boot.js';
 import { migrateTeamConfigRevision, readRevisionedTeamConfig, readWorkerStatus, saveTeamConfigAtRevision } from './monitor.js';
 import { ensureRuntimeCheckpoints } from './runtime-checkpoint.js';
-import { findPendingRecovery } from './runtime-owner-client.js';
+import { findPendingRecovery, resolveRuntimeCliPath } from './runtime-owner-client.js';
 import { recoverDeadWorkerV2 } from './runtime-v2.js';
 import {
   assertNoPreflightProblems,
@@ -18,17 +18,19 @@ import {
   type PreflightInputWorker,
 } from './start-preflight.js';
 import { teamStateRoot } from './state-paths.js';
+import { selectTaskRecoveryCheckpoint } from './task-recovery-checkpoint.js';
 import { withTeamInstanceLifecycleLock } from './team-instance.js';
 import { currentProcessStartIdentity, isProcessIdentityDead } from './team-owner-epoch.js';
 import { teamListTasks } from './team-ops.js';
 import { observeTmuxServerIdentity, workerPaneBelongsToOwnedProviderTarget } from './tmux-session.js';
-import { loadCurrentWorkerLaunchAttempt, observeWorkerLaunchProvider } from './worker-launch-ack.js';
+import { loadWorkerLaunchAttempt, observeWorkerLaunchProvider } from './worker-launch-ack.js';
 import type {
   RecoverDeadWorkerV2Result,
   RecoverDeadWorkerV2Success,
   TeamConfig,
   TeamInstanceId,
   TeamSleepState,
+  TeamTask,
   WorkerInfo,
   WorkerParked,
 } from './types.js';
@@ -289,16 +291,27 @@ function writeReport(run: WakeRun): void {
   atomicWriteJson(wakeReportPath(run.cwd, run.teamName), run.report);
 }
 
+/** The latest checkpoint saved for a helper's task, as its payload text and the time it was saved; null when there is none. */
+async function checkpointSaved(run: WakeRun, task: TeamTask | undefined): Promise<{ text: string; at: string } | null> {
+  if (!task || task.version === undefined) return null;
+  const selected = await selectTaskRecoveryCheckpoint(run.teamName, { ...task, version: task.version }, run.cwd);
+  if (!selected.ok) return null;
+  const text = JSON.stringify(selected.checkpoint.resume_payload);
+  return text === undefined ? null : { text, at: selected.checkpoint.updated_at };
+}
+
 async function workerDetails(run: WakeRun, name: string): Promise<Pick<WakeReportWorker, 'task_id' | 'task_subject' | 'last_saved' | 'last_saved_at'>> {
   const tasks = await teamListTasks(run.teamName, run.cwd);
   const task = tasks.find((candidate) => candidate.owner === name && candidate.status === 'in_progress');
   const status = await readWorkerStatus(run.teamName, name, run.cwd).catch(() => null);
-  const lastSaved = status?.reason ? status.reason.slice(0, LAST_SAVED_MAX_LENGTH) : null;
+  const saved = status?.reason
+    ? { text: status.reason, at: status.updated_at || null }
+    : await checkpointSaved(run, task);
   return {
     task_id: task?.id ?? null,
     task_subject: task?.subject ?? null,
-    last_saved: lastSaved,
-    last_saved_at: lastSaved !== null && status?.updated_at ? status.updated_at : null,
+    last_saved: saved ? saved.text.slice(0, LAST_SAVED_MAX_LENGTH) : null,
+    last_saved_at: saved?.at ?? null,
   };
 }
 
@@ -350,13 +363,17 @@ async function recover(
 
 async function providerProvenDead(run: WakeRun, worker: WorkerInfo): Promise<boolean> {
   const provider = worker.launch_descriptor?.provider ?? worker.worker_cli;
-  if (!provider) return false;
-  const attempt = await loadCurrentWorkerLaunchAttempt({
+  if (!provider || !worker.pane_id || !worker.launch_attempt_id) return false;
+  // The record keeps its attempt after the cleanup of that attempt removed the current pointer, so the attempt is read from the record.
+  const attempt = await loadWorkerLaunchAttempt({
     cwd: run.cwd,
     teamName: run.teamName,
     workerName: worker.name,
     instanceId: run.instanceId,
+    paneId: worker.pane_id,
     provider,
+    attemptId: worker.launch_attempt_id,
+    runtimeCliPath: resolveRuntimeCliPath(),
   });
   return attempt !== null && (await observeWorkerLaunchProvider(attempt)) === 'dead';
 }
@@ -389,9 +406,19 @@ async function settleFailure(run: WakeRun, name: string, failed: RecoverDeadWork
 }
 
 /**
+ * The recovery that holds the loop after a failed return: the active one, or a request of this helper that is still waiting for its owner.
+ */
+async function blockingRecovery(run: WakeRun, name: string): Promise<string | null> {
+  const active = (await currentConfig(run)).active_recovery;
+  if (active) return active.worker_name;
+  return findPendingRecovery(run.cwd, run.teamName, name, run.instanceId) ? name : null;
+}
+
+/**
  * Returns the parked helpers one at a time. A recovery still in flight for a dead owner is joined first; then each helper gets its
  * own pending recovery if one exists, and otherwise one attempt with the conversation, plus one fresh retry when the resume did not
- * start. A busy recovery ends the loop, and the helpers after it are not attempted.
+ * start. A busy recovery, or a request still waiting for its owner after a failed return, ends the loop; the helpers after it are not
+ * attempted.
  */
 async function returnWorkers(run: WakeRun, claimed: TeamConfig): Promise<void> {
   const deadRecovery = claimed.active_recovery && ownerDead(claimed) ? claimed.active_recovery.worker_name : null;
@@ -430,10 +457,10 @@ async function returnWorkers(run: WakeRun, claimed: TeamConfig): Promise<void> {
         await settleBack(run, name, joined);
         continue;
       }
-      const after = (await currentConfig(run)).active_recovery;
-      if (after) {
+      const holder = await blockingRecovery(run, name);
+      if (holder !== null) {
         await settleFailure(run, name, joined);
-        blockedBy = after.worker_name;
+        blockedBy = holder;
         continue;
       }
     }
@@ -452,8 +479,7 @@ async function returnWorkers(run: WakeRun, claimed: TeamConfig): Promise<void> {
       result = second;
     }
     await settleFailure(run, name, result);
-    const after = (await currentConfig(run)).active_recovery;
-    if (after) blockedBy = after.worker_name;
+    blockedBy = await blockingRecovery(run, name);
   }
 }
 
@@ -466,13 +492,21 @@ async function finishWake(run: WakeRun): Promise<void> {
     }));
 }
 
-/** Puts back the sleep a wake that failed before it finished had, when the wake still owns it. */
-async function restoreSleep(run: WakeRun, previous: TeamSleepState | undefined): Promise<void> {
+/**
+ * Puts back the sleep a wake that failed before it finished had, when the wake still owns it. A helper that came back already runs
+ * again, so the team is then left partial rather than asleep. Returns whether a helper is back.
+ */
+async function restoreSleep(run: WakeRun, previous: TeamSleepState | undefined): Promise<boolean> {
+  let back = false;
   await withTeamInstanceLifecycleLock(run.cwd, run.teamName, () =>
     commitRevisioned(run.teamName, run.cwd, (config): Planned<null> => {
+      back = run.report.workers.some((worker) => worker.outcome === 'resumed' || worker.outcome === 'fresh')
+        || config.workers.some((worker) => !worker.parked && !!worker.pane_id);
       if (!config.sleep || !sameOwner(config.sleep.owner, run.owner)) return { unchanged: null };
-      return { config: withSleep(config, previous), info: null };
+      if (!back) return { config: withSleep(config, previous), info: null };
+      return { config: withSleep(config, { ...config.sleep, phase: 'partial', updated_at: new Date().toISOString() }), info: null };
     }));
+  return back;
 }
 
 function resultOf(report: WakeReport): WakeTeamResult {
@@ -593,16 +627,18 @@ export async function wakeTeam(teamName: string, cwd: string, options: WakeTeamO
     return resultOf(run.report);
   } catch (error) {
     const message = errorText(error);
+    let back = false;
     if (run) {
       run.report.error = message;
       run.report.finished_at = new Date().toISOString();
       try {
         writeReport(run);
-        await restoreSleep(run, previous);
+        back = await restoreSleep(run, previous);
       } catch {
         // The original failure is reported; a failed restore leaves the waking phase for the next wake to take over.
       }
     }
-    return { code: 2, reason: 'wake_failed', message: `Team "${teamName}" could not be woken: ${message}`, report: run?.report ?? null };
+    // A failure after a helper came back leaves the team partial, so the outcome is 4 rather than a refusal.
+    return { code: run && back ? 4 : 2, reason: 'wake_failed', message: `Team "${teamName}" could not be woken: ${message}`, report: run?.report ?? null };
   }
 }

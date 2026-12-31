@@ -9,26 +9,43 @@ import { setRuntimeOwnerRecoveryClient, type RuntimeOwnerRecoveryClient } from '
 import type { RecoverDeadWorkerV2Error, RecoverDeadWorkerV2Result, TeamConfig, WorkerInfo, WorkerParked } from '../types.js';
 
 const state = vi.hoisted(() => ({
-  /** Provider state read after a failed return, keyed by worker name. */
-  provider: new Map<string, 'alive' | 'dead' | 'unknown'>(),
   /** Tasks the task list reports. */
-  tasks: [] as Array<{ id: string; subject: string; owner?: string; status: string }>,
+  tasks: [] as Array<{ id: string; subject: string; owner?: string; status: string; version?: number }>,
+  /** Checkpoint the selector reports for a task; undefined when there is none. */
+  checkpoint: undefined as { resume_payload: unknown; updated_at: string } | undefined,
+  /** The helper whose checkpoint step throws before its recovery is asked. */
+  failCheckpointsFor: undefined as string | undefined,
+  /** A recovery request still waiting for its owner. With afterAttempt it appears only once its helper has been asked. */
+  pending: null as null | { workerName: string; requestId: string; resumeConversation: boolean; afterAttempt: boolean },
 }));
 
 vi.mock('../runtime-checkpoint.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../runtime-checkpoint.js')>()),
-  ensureRuntimeCheckpoints: vi.fn(async () => []),
+  ensureRuntimeCheckpoints: vi.fn(async (_teamName: string, workerName: string) => {
+    if (state.failCheckpointsFor === workerName) throw new Error('checkpoint_unreadable');
+    return [];
+  }),
+}));
+
+vi.mock('../runtime-owner-client.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../runtime-owner-client.js')>()),
+  findPendingRecovery: vi.fn((_cwd: string, _teamName: string, workerName: string) => {
+    const pending = state.pending;
+    if (!pending || pending.workerName !== workerName) return null;
+    if (pending.afterAttempt && !calls.some((call) => call.workerName === workerName)) return null;
+    return { requestId: pending.requestId, resumeConversation: pending.resumeConversation };
+  }),
+}));
+
+vi.mock('../task-recovery-checkpoint.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../task-recovery-checkpoint.js')>()),
+  selectTaskRecoveryCheckpoint: vi.fn(async () =>
+    state.checkpoint ? { ok: true, checkpoint: state.checkpoint, path: '/checkpoint.json' } : { ok: false, error: 'missing' }),
 }));
 
 vi.mock('../team-ops.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../team-ops.js')>()),
   teamListTasks: vi.fn(async () => state.tasks),
-}));
-
-vi.mock('../worker-launch-ack.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../worker-launch-ack.js')>()),
-  loadCurrentWorkerLaunchAttempt: vi.fn(async (input: { workerName: string }) => ({ workerName: input.workerName })),
-  observeWorkerLaunchProvider: vi.fn(async (attempt: { workerName: string }) => state.provider.get(attempt.workerName) ?? 'unknown'),
 }));
 
 vi.mock('../cli-detection.js', async (importOriginal) => ({
@@ -162,8 +179,10 @@ beforeEach(() => {
   inFlight = 0;
   maxInFlight = 0;
   answer = async (input) => back(input);
-  state.provider.clear();
   state.tasks = [];
+  state.checkpoint = undefined;
+  state.failCheckpointsFor = undefined;
+  state.pending = null;
   setRuntimeOwnerRecoveryClient(fakeClient);
 });
 
@@ -316,23 +335,8 @@ describe('wakeTeam', () => {
     expect(calls.map((call) => call.workerName)).toEqual(['worker-1']);
   });
 
-  it('a helper whose provider is proven dead gives its pane to the parked record and keeps its conversation', async () => {
-    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked({ pane_id: '%9' }), pane_id: '%5' })]));
-    state.provider.set('worker-1', 'dead');
-    answer = async (input) => failed(input, 'launch_descriptor_unresolvable');
-
-    const result = await wakeTeam(teamName, cwd);
-
-    expect(result.code).toBe(4);
-    const saved = readConfigFile().workers[0]!;
-    expect(saved).not.toHaveProperty('pane_id');
-    expect(saved.parked).toMatchObject({ pane_id: '%5', conversation: { provider: 'claude', session_id: 's-1', transcript_path: null } });
-    expect(result.report?.workers[0]).toMatchObject({ outcome: 'not_returned', reason: 'launch_descriptor_unresolvable' });
-  });
-
   it('a helper whose death is not proven keeps its pane and its parked record, with the reason worker_process_not_proven_dead', async () => {
     writeConfig(baseConfig([worker('worker-1', 1, { parked: parked({ pane_id: '%9' }), pane_id: '%5' })]));
-    state.provider.set('worker-1', 'unknown');
     answer = async (input) => failed(input, 'launch_descriptor_unresolvable');
 
     const result = await wakeTeam(teamName, cwd);
@@ -382,5 +386,69 @@ describe('wakeTeam', () => {
     expect(report?.finished_at).not.toBeNull();
     expect(report?.workers[0]).toMatchObject({ name: 'worker-1', outcome: 'resumed', task_id: '3', task_subject: 'Add retry' });
     expect(report?.workers[1]).toMatchObject({ name: 'worker-2', outcome: 'resumed', task_id: null });
+  });
+
+  it('a failure after a helper came back leaves the team partial rather than asleep, and the wake reports 4', async () => {
+    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked() }), worker('worker-2', 2, { parked: parked() })]));
+    state.failCheckpointsFor = 'worker-2';
+
+    const result = await wakeTeam(teamName, cwd);
+
+    expect(readConfigFile().sleep).toMatchObject({ phase: 'partial' });
+    expect(result).toMatchObject({ code: 4, reason: 'wake_failed' });
+    expect(result.report?.error).toContain('checkpoint_unreadable');
+    expect(result.report?.workers[0]).toMatchObject({ name: 'worker-1', outcome: 'resumed' });
+  });
+
+  it('a failure before any helper came back restores the sleep the wake found, and reports 2', async () => {
+    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked() })]));
+    state.failCheckpointsFor = 'worker-1';
+
+    const result = await wakeTeam(teamName, cwd);
+
+    expect(readConfigFile().sleep).toMatchObject({ phase: 'asleep' });
+    expect(result).toMatchObject({ code: 2, reason: 'wake_failed' });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('joins a recovery that is still waiting, with its own request ID and conversation mode', async () => {
+    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked() }), worker('worker-2', 2, { parked: parked() })]));
+    state.pending = { workerName: 'worker-1', requestId: 'waiting-request', resumeConversation: true, afterAttempt: false };
+
+    const result = await wakeTeam(teamName, cwd);
+
+    expect(result.code).toBe(0);
+    expect(calls.map((call) => [call.workerName, call.requestId, call.resumeConversation])).toEqual([
+      ['worker-1', 'waiting-request', true],
+      ['worker-2', expect.any(String), true],
+    ]);
+  });
+
+  it('a failed return whose request is still waiting holds the loop, and the helpers after it are not attempted', async () => {
+    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked() }), worker('worker-2', 2, { parked: parked() })]));
+    state.pending = { workerName: 'worker-1', requestId: 'waiting-request', resumeConversation: true, afterAttempt: true };
+    answer = async (input) => failed(input, 'recovery_request_timeout');
+
+    const result = await wakeTeam(teamName, cwd);
+
+    expect(calls.map((call) => call.workerName)).toEqual(['worker-1']);
+    expect(result.code).toBe(4);
+    expect(result.report?.workers.map((entry) => [entry.name, entry.outcome, entry.reason])).toEqual([
+      ['worker-1', 'not_returned', 'recovery_request_timeout'],
+      ['worker-2', 'not_attempted', 'blocked_by:worker-1'],
+    ]);
+  });
+
+  it('takes the last-saved text and its time from the task checkpoint when the status has no reason', async () => {
+    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked() })]));
+    state.tasks = [{ id: '3', subject: 'Add retry', owner: 'worker-1', status: 'in_progress', version: 2 }];
+    state.checkpoint = { resume_payload: { note: 'x'.repeat(400) }, updated_at: '2026-12-31T05:00:00.000Z' };
+
+    const result = await wakeTeam(teamName, cwd);
+    const entry = result.report?.workers[0];
+
+    expect(entry?.last_saved).toHaveLength(300);
+    expect(entry?.last_saved?.startsWith('{"note":"xxx')).toBe(true);
+    expect(entry?.last_saved_at).toBe('2026-12-31T05:00:00.000Z');
   });
 });
