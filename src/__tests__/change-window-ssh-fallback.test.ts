@@ -51,7 +51,7 @@ describe.skipIf(process.platform === "win32")("change window SSH wrapper without
     const looping = join(dir, "looping-ssh");
     writeFileSync(looping, render({ NODE: missingNode, ENTRY: missingEntry, COMMAND: '"${GIT_SSH:-ssh}" "$@"' }));
     chmodSync(looping, 0o755);
-    const env = { ...process.env, GIT_SSH: looping };
+    const env: NodeJS.ProcessEnv = { ...process.env, GIT_SSH: looping };
     delete env.OMC_CHANGE_WINDOW_SSH_FALLBACK;
     const loop = spawnSync("sh", [looping, "host", "git-upload-pack 'repo.git'"], { encoding: "utf8", timeout: RUN_TIMEOUT_MS, env });
     expect(loop.status).toBe(1);

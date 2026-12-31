@@ -44,7 +44,7 @@ describe('auto memory entry point', () => {
     mkdirSync(project, { recursive: true });
     const link = join(root, 'plugin-scripts');
     symlinkSync(SCRIPTS_DIR, link, 'junction');
-    const env = { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: join(home, '.claude') };
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: join(home, '.claude') };
     delete env.OMC_AUTO_MEMORY;
 
     const result = spawnSync(process.execPath, [join(link, 'auto-memory.mjs'), 'consent', 'on', '--project', project], { encoding: 'utf8', env });
