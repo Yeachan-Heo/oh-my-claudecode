@@ -347,6 +347,8 @@ state_write(mode="team", session_id="<current_session_id>", current_phase="team-
 })
 ```
 
+OMC counts the loops. Past the limit, show the user the failures and wait.
+
 This enables:
 
 - **Resume**: If the lead crashes, `state_read(mode="team", session_id="<current_session_id>")` reveals the last stage and team name for recovery

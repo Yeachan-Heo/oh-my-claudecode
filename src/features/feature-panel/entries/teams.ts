@@ -400,7 +400,7 @@ const features: FeatureEntry[] = [
     title: 'Keep team steps in order',
     summary: 'The team skill cannot begin its final check with open tasks or go on fixing without end.',
     switch: { kind: 'env', env: 'OMC_TEAM_PHASE_GUARD', on: '1', off: '0' },
-    whenUnset: { state: 'off' },
+    whenUnset: { state: 'depends', note: 'Unset limits the fix loops only. 1 also checks open tasks before team-verify. 0 turns both off.' },
     effects: [
       {
         kind: 'blocks',
