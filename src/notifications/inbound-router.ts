@@ -226,17 +226,32 @@ export function debounceMsFromEnv(): number {
   return Number(raw);
 }
 
-/** Texts of one conversation that are delivered together, joined by " / " (a sanitized reply has no newline). */
+/**
+ * Texts of one conversation that are delivered together, joined by " / " (a sanitized reply has no newline). `attempts`
+ * counts the failed injections of these messages before this batch; it is 0 for a batch that was never put back.
+ */
 export interface InboundBatch {
   match: RouteMatch;
   messages: InboundMessage[];
   text: string;
+  attempts: number;
+  /**
+   * Set on a batch put back after its injection failed: the injection decided then, typed as it is. `messages` are the
+   * messages it carries (its context, then its mention), so the batch is addressed by its mention, see `addressee`.
+   */
+  decided?: Injection;
 }
 
 interface PendingBatch {
   match: RouteMatch;
   messages: InboundMessage[];
   dueAt: number;
+}
+
+/** Batches put back after a failed delivery; they are released in order once `dueAt` has passed. */
+interface HeldBatch {
+  dueAt: number;
+  batches: InboundBatch[];
 }
 
 /**
@@ -248,6 +263,7 @@ export class InboundBatcher {
   private readonly seen = new Map<string, number>();
   private readonly pending = new Map<string, PendingBatch>();
   private readonly immediate: PendingBatch[] = [];
+  private readonly held = new Map<string, HeldBatch>();
 
   constructor(
     private readonly options: {
@@ -280,10 +296,28 @@ export class InboundBatcher {
     this.seen.delete(dedupKey(message));
   }
 
+  /**
+   * Puts back a batch whose delivery did not happen. Put-back batches of one sender and conversation are released in
+   * order once `dueAt` has passed, and nothing else of them is released before. A put-back injection keeps its decided
+   * text and is typed as it is: it is not considered again, so its context is not repeated, and a message that arrives
+   * meanwhile stays in the context of the next mention. The message ids stay remembered, so a redelivery of a put-back
+   * message is still a repeat.
+   */
+  requeue(batch: InboundBatch, dueAt: number): void {
+    const key = batchKey(batch.match, addressee(batch).senderId);
+    const held = this.held.get(key);
+    if (held === undefined) {
+      this.held.set(key, { dueAt, batches: [batch] });
+      return;
+    }
+    held.batches.push(batch);
+    held.dueAt = Math.max(held.dueAt, dueAt);
+  }
+
   /** Queues a message that was accepted: a command at once, a text after its debounce. */
   enqueue(message: InboundMessage, match: RouteMatch): void {
     const now = this.options.now();
-    const key = `${match.key}|${message.senderId}`;
+    const key = batchKey(match, message.senderId);
     if (message.text.startsWith("/")) {
       // A command runs after the texts this sender sent before it. Those texts are due now, so they reach the task
       // that was selected when they were sent.
@@ -306,21 +340,30 @@ export class InboundBatcher {
     }
   }
 
-  /** The batches that are due now: commands at once, texts once their debounce has passed. */
+  /**
+   * The batches that are due now: held messages once their wait has passed, commands at once, texts once their debounce
+   * has passed. While a conversation has held messages, nothing else of it is released: the held ones go first.
+   */
   flush(): InboundBatch[] {
     const now = this.options.now();
-    const due = this.immediate.splice(0);
-    for (const [key, batch] of this.pending) {
-      if (batch.dueAt <= now) {
-        due.push(batch);
-        this.pending.delete(key);
-      }
+    const blocked = new Set<string>();
+    const out: InboundBatch[] = [];
+    for (const [key, held] of this.held) {
+      blocked.add(key);
+      if (held.dueAt > now) continue;
+      this.held.delete(key);
+      out.push(...held.batches);
     }
-    return due.map(({ match, messages }) => ({
-      match,
-      messages,
-      text: messages.map((message) => message.text).join(" / "),
-    }));
+    for (const batch of this.immediate.splice(0)) {
+      if (blocked.has(batchKey(batch.match, batch.messages[0].senderId))) this.immediate.push(batch);
+      else out.push(toBatch(batch.match, batch.messages, 0));
+    }
+    for (const [key, batch] of this.pending) {
+      if (blocked.has(key) || batch.dueAt > now) continue;
+      this.pending.delete(key);
+      out.push(toBatch(batch.match, batch.messages, 0));
+    }
+    return out;
   }
 
   private remember(key: string, now: number): boolean {
@@ -339,6 +382,23 @@ export class InboundBatcher {
 
 function dedupKey(message: InboundMessage): string {
   return `${message.platform}|${message.chat}|${message.thread ?? ""}|${message.messageId}`;
+}
+
+/** The key of one sender's messages in one route: their texts and commands keep their order within it. */
+export function batchKey(match: RouteMatch, senderId: string): string {
+  return `${match.key}|${senderId}`;
+}
+
+export function toBatch(match: RouteMatch, messages: InboundMessage[], attempts: number): InboundBatch {
+  return { match, messages, text: messages.map((message) => message.text).join(" / "), attempts };
+}
+
+/**
+ * The message a batch is addressed by: its sender, its task and the refusal of its sender. A put-back injection is addressed
+ * by its last message, its mention; the messages before it are context and may come from any sender of the conversation.
+ */
+export function addressee(batch: InboundBatch): InboundMessage {
+  return batch.messages[batch.decided === undefined ? 0 : batch.messages.length - 1];
 }
 
 const COMMAND_ACTIVATION = /^\/activation (mention|always)$/;

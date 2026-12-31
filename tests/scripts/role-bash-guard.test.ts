@@ -463,6 +463,18 @@ describe('readonly profile: file writers, Monitor, PowerShell and the team worke
     expect(evaluateRoleToolCall('readonly', 'mcp__t__conflict_list', { path: 'src/a.ts' }).ok).toBe(true);
   });
 
+  it('refuses gitlab_write for the read profile, and still lets the read-only gitlab_view through', () => {
+    expect(roleGuardsTool('readonly', 'gitlab_write')).toBe(true);
+    expect(roleGuardsTool('readonly', 'mcp__t__gitlab_write')).toBe(true);
+    expect(evaluateRoleToolCall('readonly', 'gitlab_write', { op: 'mr_push' }).ok).toBe(false);
+    expect(evaluateRoleToolCall('readonly', 'mcp__t__gitlab_write', { op: 'mr_note' }).ok).toBe(false);
+    expect(roleGuardsTool('verify', 'gitlab_write')).toBe(false);
+    expect(evaluateRoleToolCall('verify', 'gitlab_write', { op: 'mr_push' }).ok).toBe(true);
+    expect(roleGuardsTool('readonly', 'gitlab_view')).toBe(false);
+    expect(evaluateRoleToolCall('readonly', 'gitlab_view', { op: 'mr' }).ok).toBe(true);
+    expect(evaluateRoleToolCall('readonly', 'mcp__t__gitlab_view', { op: 'mr' }).ok).toBe(true);
+  });
+
   it('judges Edit for the read profile only, and leaves Read, Grep and Glob unjudged', () => {
     expect(roleGuardsTool('readonly', 'Edit')).toBe(true);
     expect(roleGuardsTool('verify', 'Edit')).toBe(false);

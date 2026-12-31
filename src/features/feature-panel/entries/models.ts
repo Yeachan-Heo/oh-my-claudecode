@@ -552,7 +552,8 @@ const settings: SettingEntry[] = [
   val('OMC_JEV_EXCERPT_CHARS', JEV_FEATURE),
   val('OMC_JEV_MAX_REQUESTS', JEV_FEATURE),
   val('OMC_JEV_MAX_RPM', JEV_FEATURE),
-  val('OMC_JEV_LOG_DIR', JEV_FEATURE),
+  // Read by the omc commands too: the off-record markers are kept in this directory (feature off-record), so a command sees them.
+  { kind: 'value', name: 'OMC_JEV_LOG_DIR', feature: 'off-record', readByOmc: true },
   val('OMC_JEV_LOG_MAX_MB', JEV_FEATURE),
   val('OMC_JEV_BREAKER_DIR', JEV_FEATURE),
   val('OMC_JEV_SESSION_STARTER', JEV_FEATURE),

@@ -9,6 +9,7 @@ import { extname } from 'node:path';
 import { z } from 'zod';
 import type { ToolDef } from '../../mcp/tool-registry.js';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { lettaSettings } from '../../../scripts/lib/letta-client.mjs';
 import { lettaPost } from '../letta-http.js';
 import { maskSecrets } from '../tts/http.js';
@@ -68,6 +69,10 @@ export const generateMusicTool: ToolDef = {
   annotations: { openWorldHint: true },
   schema: musicShape,
   handler: async (args) => {
+    // The same off-record marker as the PreToolUse refusal (docs/JEV.md). The session id is the one this server read at its start.
+    if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+      return fail('generate_music is refused: this session is off-record.');
+    }
     try {
       const input = musicInput.safeParse(args);
       if (!input.success) {
