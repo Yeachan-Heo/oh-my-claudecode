@@ -576,7 +576,8 @@ describe('a parked helper whose new start was pending when the team was restarte
 
     expect(result.code).toBe(0);
     expect(mocks.state.pending.has('worker-2')).toBe(false);
-    expect(calls[calls.length - 1]).toMatchObject({ workerName: 'worker-2', requestId: 'interrupted-request' });
+    expect(calls[0]).toMatchObject({ workerName: 'worker-2', requestId: 'interrupted-request' });
+    expect(calls.map((call) => call.workerName)).toEqual(['worker-2', 'worker-1']);
     expect(readConfig().active_recovery).toBeUndefined();
   });
 
