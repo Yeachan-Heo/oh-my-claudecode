@@ -18,8 +18,16 @@ vi.mock('../provider-state.js', async (importOriginal) => {
 interface StartOptions {
   provider: AcpWorkerProvider;
   stub?: string[];
+  /** A test adapter given to node -e instead of the stub. */
+  script?: string;
   origin?: 'default' | 'user';
   cancelGraceMs?: number;
+  startTimeoutMs?: number;
+  /** The input is a terminal: readline puts it in raw mode. */
+  tty?: boolean;
+  /** The width of the pane. */
+  columns?: number;
+  env?: NodeJS.ProcessEnv;
 }
 
 interface Run {
@@ -50,8 +58,8 @@ afterEach(() => {
 });
 
 /**
- * The pane as a terminal shows it: the carriage return, the erase of a line, and the cursor moves the worker writes are applied,
- * so the lines are what a reader of the pane sees.
+ * The pane as a terminal shows it: the carriage return and the erase of a line that the worker writes are applied, so the lines are
+ * what a reader of the pane sees.
  */
 function renderScreen(raw: string): string {
   const rows: string[][] = [[]];
@@ -59,13 +67,9 @@ function renderScreen(raw: string): string {
   let column = 0;
   let at = 0;
   while (at < raw.length) {
-    const sequence = /^\x1b\[(\d*)([AC]|2K)/.exec(raw.slice(at, at + 12));
-    if (sequence) {
-      const count = Number(sequence[1] || '1');
-      if (sequence[2] === '2K') rows[row] = [];
-      else if (sequence[2] === 'A') row = Math.max(0, row - count);
-      else column += count;
-      at += sequence[0].length;
+    if (raw.startsWith('\x1b[2K', at)) {
+      rows[row] = [];
+      at += '\x1b[2K'.length;
       continue;
     }
     const character = raw[at] as string;
@@ -94,6 +98,7 @@ function start(options: StartOptions): Run {
   const log = join(proj, 'stub.log');
   mkdirSync(dirname(absPath(proj, TeamPaths.providerState('team-a', 'w1'))), { recursive: true });
   const input = new PassThrough();
+  if (options.tty) Object.assign(input, { isTTY: true, setRawMode: () => undefined });
   let raw = '';
   const output = new Writable({
     write(chunk, _encoding, callback) {
@@ -101,18 +106,21 @@ function start(options: StartOptions): Run {
       callback();
     },
   });
+  if (options.columns !== undefined) Object.assign(output, { columns: options.columns });
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: home,
     OMC_TEAM_WORKER: 'team-a/w1',
     OMC_WORKER_LAUNCH_ATTEMPT_ID: 'attempt-1',
     OMC_TEAM_LEADER_CWD: proj,
+    ...options.env,
   };
+  const args = options.script !== undefined ? ['-e', options.script] : [STUB, ...(options.stub ?? []), '--log', log];
   const done = runAcpWorker({
     provider: options.provider,
     spec: {
       command: process.execPath,
-      args: [STUB, ...(options.stub ?? []), '--log', log],
+      args,
       envAllow: [],
       origin: options.origin ?? 'default',
     },
@@ -122,6 +130,7 @@ function start(options: StartOptions): Run {
     input,
     output,
     ...(options.cancelGraceMs !== undefined ? { cancelGraceMs: options.cancelGraceMs } : {}),
+    ...(options.startTimeoutMs !== undefined ? { startTimeoutMs: options.startTimeoutMs } : {}),
   });
   return {
     done,
@@ -149,6 +158,83 @@ async function waitFor(check: () => boolean, what: string): Promise<void> {
 
 const count = (values: string[], value: string): number => values.filter((entry) => entry === value).length;
 const logText = (run: Run): string => (existsSync(run.log) ? readFileSync(run.log, 'utf8') : '');
+
+/**
+ * A test adapter for node -e. It answers the start, echoes each prompt as agent text, and for the prompt "two" asks two questions at
+ * once and echoes the two outcomes. With DIE_AT_REST set it exits shortly after the session starts.
+ */
+const SCRIPT = `
+const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
+const waiting = new Map();
+let nextId = 1000;
+const update = (sessionId, text) =>
+  send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+const ask = (sessionId, title) => {
+  const id = nextId++;
+  send({
+    jsonrpc: '2.0',
+    id,
+    method: 'session/request_permission',
+    params: {
+      sessionId,
+      toolCall: { toolCallId: title, kind: 'edit', title },
+      options: [
+        { optionId: 'allow', kind: 'allow_once', name: 'Allow' },
+        { optionId: 'reject', kind: 'reject_once', name: 'Reject' },
+      ],
+    },
+  });
+  return new Promise((resolve) => waiting.set(id, resolve));
+};
+const prompt = async (params) => {
+  const text = (params.prompt || []).map((block) => block.text || '').join('');
+  if (text === 'two') {
+    const answers = await Promise.all([ask(params.sessionId, 'first file'), ask(params.sessionId, 'second file')]);
+    update(params.sessionId, 'answers ' + JSON.stringify(answers.map((message) => message.result.outcome)));
+  } else {
+    update(params.sessionId, text);
+  }
+  return { stopReason: 'end_turn' };
+};
+const request = (message) => {
+  const reply = (result) => send({ jsonrpc: '2.0', id: message.id, result });
+  switch (message.method) {
+    case 'initialize':
+      return reply({ protocolVersion: 1, agentCapabilities: { loadSession: false } });
+    case 'session/new':
+      reply({ sessionId: 's1' });
+      if (process.env.DIE_AT_REST) setTimeout(() => process.exit(0), 50);
+      return;
+    case 'session/prompt':
+      prompt(message.params).then(reply);
+      return;
+    default:
+      return send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'method not found' } });
+  }
+};
+let buffered = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buffered += chunk;
+  let at = buffered.indexOf('\\n');
+  while (at !== -1) {
+    const line = buffered.slice(0, at);
+    buffered = buffered.slice(at + 1);
+    if (line.trim()) {
+      const message = JSON.parse(line);
+      if (message.id !== undefined && message.method) {
+        request(message);
+      } else if (message.id !== undefined) {
+        const resolve = waiting.get(message.id);
+        waiting.delete(message.id);
+        if (resolve) resolve(message);
+      }
+    }
+    at = buffered.indexOf('\\n');
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+`;
 
 describe('runAcpWorker', () => {
   it('keeps one adapter for two lines and writes idle, working, idle, working, idle', async () => {
@@ -274,6 +360,76 @@ describe('runAcpWorker', () => {
     expect(paneLooksReady(run.screen(), 'gemini')).toBe(true);
     run.input.end();
     expect(await run.done).toBe(0);
+  }, 20_000);
+
+  it('keeps the rows above when the pane is a terminal and another instruction arrives', async () => {
+    const run = start({ provider: 'gemini', stub: ['--mode', 'markdown'], tty: true });
+    run.input.write('hi\n');
+    await waitFor(() => count(run.states(), 'idle') >= 2, 'the first turn to end');
+    run.input.write('again\n');
+    await waitFor(() => count(run.states(), 'idle') >= 3, 'the second turn to end');
+    run.input.end();
+    expect(await run.done).toBe(0);
+    const lines = run.screen().split('\n');
+    expect(lines.filter((line) => line === '| > quote')).toHaveLength(2);
+    expect(lines).toContain('Instruction received (5 characters).');
+  }, 20_000);
+
+  it('wraps the agent text at the width of a narrow pane, behind "| "', async () => {
+    const run = start({ provider: 'gemini', script: SCRIPT, columns: 20 });
+    run.input.write('abcdefghijklmnopqrstuvwxyz0123456789\n');
+    await waitFor(() => count(run.states(), 'idle') >= 2, 'the turn to end');
+    run.input.end();
+    expect(await run.done).toBe(0);
+    const lines = run.screen().split('\n');
+    expect(lines).toContain('| abcdefghijklmnopqr');
+    expect(lines).toContain('| stuvwxyz0123456789');
+    expect(lines.filter((line) => line.startsWith('| ')).every((line) => line.length <= 20)).toBe(true);
+  }, 20_000);
+
+  it('ends with acp_start_failed when the adapter never answers the start, and closes it', async () => {
+    const run = start({ provider: 'gemini', stub: ['--mode', 'silent'], startTimeoutMs: 1_000 });
+    // The adapter must have started before its start times out, so that its pid is in the log.
+    await waitFor(() => /^pid \d+/m.test(logText(run)), 'the adapter to start');
+    expect(await run.done).toBe(1);
+    expect(run.states()).toEqual(['failed:acp_start_failed']);
+    expect(run.screen()).toContain('The agent did not start: ACP_TURN_TIMEOUT');
+    expect(isAlive(adapterPid(run.log))).toBe(false);
+  }, 20_000);
+
+  it('answers the question as cancelled when Esc is pressed, and the turn ends as interrupted', async () => {
+    const run = start({ provider: 'opencode', stub: ['--mode', 'write'] });
+    run.input.write('hello\n');
+    await waitFor(() => run.raw().includes('Permission needed: write file.'), 'the question');
+    run.input.write('\x1b');
+    await waitFor(() => run.states().at(-1) === 'idle:interrupted', 'the turn to end as interrupted');
+    run.input.end();
+    expect(await run.done).toBe(0);
+    expect(logText(run).match(/^permission \{.*$/gm)).toEqual(['permission {"outcome":"cancelled"}']);
+    expect(run.screen()).toContain('Stopping...');
+  }, 20_000);
+
+  it('shows two questions one after the other, and each answer goes to its own question', async () => {
+    const run = start({ provider: 'opencode', script: SCRIPT });
+    run.input.write('two\n');
+    await waitFor(() => run.raw().includes('Permission needed: first file.'), 'the first question');
+    expect(run.raw()).not.toContain('Permission needed: second file.');
+    run.input.write('y\n');
+    await waitFor(() => run.raw().includes('Permission needed: second file.'), 'the second question');
+    run.input.write('n\n');
+    await waitFor(() => count(run.states(), 'idle') >= 2, 'the turn to end');
+    run.input.end();
+    expect(await run.done).toBe(0);
+    expect(run.screen()).toContain(
+      '| answers [{"outcome":"selected","optionId":"allow"},{"outcome":"selected","optionId":"reject"}]',
+    );
+  }, 20_000);
+
+  it('exits 1 with acp_adapter_exited when the adapter exits while the worker waits for input', async () => {
+    const run = start({ provider: 'gemini', script: SCRIPT, env: { DIE_AT_REST: '1' } });
+    expect(await run.done).toBe(1);
+    expect(run.states().at(-1)).toBe('failed:acp_adapter_exited');
+    expect(run.screen()).toContain('The agent exited.');
   }, 20_000);
 });
 

@@ -31,7 +31,7 @@ export interface PermissionContext {
   /** A persistent session driven by a person: the ask policy holds the request instead of failing. */
   interactive: boolean;
   /** Answers a held request; without it a held request waits until the turn is cancelled. */
-  ask?: (params: PermissionParams) => Promise<'allow' | 'refuse'>;
+  ask?: (params: PermissionParams) => Promise<PermissionAnswer>;
 }
 
 /** The context of a run from the loaded acp config. */
@@ -55,6 +55,9 @@ export interface PermissionParams {
 
 export type PermissionVerdict = 'allow' | 'refuse' | 'hold';
 
+/** The answer of a person to a held request. 'cancel' answers cancelled, the outcome of a turn that is being stopped. */
+export type PermissionAnswer = 'allow' | 'refuse' | 'cancel';
+
 /** Verdict for one request. Throws PermissionPromptUnavailableError when the ask policy cannot be answered. */
 export function decidePermission(params: PermissionParams, context: PermissionContext): PermissionVerdict {
   switch (context.policy) {
@@ -73,8 +76,9 @@ export function decidePermission(params: PermissionParams, context: PermissionCo
 
 export const CANCELLED_PERMISSION_RESULT = { outcome: { outcome: 'cancelled' } };
 
-/** The JSON-RPC result for allow or refuse: the agent's matching option, or cancelled when it offers none. */
-function resultFor(verdict: 'allow' | 'refuse', params: PermissionParams): unknown {
+/** The JSON-RPC result for allow or refuse: the agent's matching option, or cancelled when it offers none. Cancel is always cancelled. */
+function resultFor(verdict: PermissionAnswer, params: PermissionParams): unknown {
+  if (verdict === 'cancel') return CANCELLED_PERMISSION_RESULT;
   const kinds = verdict === 'allow' ? ['allow_once', 'allow_always'] : ['reject_once', 'reject_always'];
   const option = (params.options ?? []).find((entry) => kinds.includes(entry.kind ?? ''));
   if (option) return { outcome: { outcome: 'selected', optionId: option.optionId } };

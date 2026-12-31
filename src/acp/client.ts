@@ -273,6 +273,8 @@ export interface OpenOptions {
   permission: PermissionContext;
   /** Limit for the spawn and the initialize handshake: the turn's timeout, so a silent adapter cannot block the start. */
   timeoutMs?: number;
+  /** Cancels a start still in progress: the adapter is stopped and open rejects. Has no effect once open has resolved. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -310,6 +312,9 @@ export class AcpConnection {
   /** The config options of the latest session result, read only when the agent has no session/set_model. */
   private configOptions: SessionResult['configOptions'];
 
+  /** Resolves when the adapter process exits, whatever the reason. */
+  readonly exited: Promise<void>;
+
   private constructor(
     private readonly child: ChildProcess,
     private readonly peer: JsonRpcPeer,
@@ -317,7 +322,9 @@ export class AcpConnection {
     readonly protocolVersion: number,
     readonly loadSession: boolean,
     private readonly stderrOf: () => string,
-  ) {}
+  ) {
+    this.exited = new Promise((resolve) => child.once('exit', () => resolve()));
+  }
 
   static async open(options: OpenOptions): Promise<AcpConnection> {
     const env = options.env ?? process.env;
@@ -374,6 +381,13 @@ export class AcpConnection {
     // exception that ends the host process. The listener fails the peer; the spawn outcome below is awaited before initialize is sent.
     const failure = (error: Error) => new AcpError('ACP_ADAPTER_FAILED', `cannot start the adapter "${options.spec.command}": ${error.message}`);
     child.on('error', (error) => peer.fail(failure(error)));
+    // Settles the start when the signal aborts; the catch below stops the adapter. Handled here so a late abort is not unhandled.
+    const cancelled = new Promise<never>((_, reject) => {
+      const onAbort = (): void => reject(new AcpError('ACP_ADAPTER_FAILED', 'the adapter start was cancelled'));
+      if (options.signal?.aborted) onAbort();
+      else options.signal?.addEventListener('abort', onAbort, { once: true });
+    });
+    void cancelled.catch(() => undefined);
     let stderrTail = '';
     child.stderr?.setEncoding('utf8');
     child.stderr?.on('data', (chunk: string) => {
@@ -382,18 +396,24 @@ export class AcpConnection {
     try {
       // Waits for the outcome of the spawn: stdout can end before 'error' is emitted, and that must not be the reported reason.
       await withDeadline(
-        new Promise<void>((resolve, reject) => {
-          child.once('spawn', () => resolve());
-          child.once('error', (error) => reject(failure(error)));
-        }),
+        Promise.race([
+          new Promise<void>((resolve, reject) => {
+            child.once('spawn', () => resolve());
+            child.once('error', (error) => reject(failure(error)));
+          }),
+          cancelled,
+        ]),
         options.timeoutMs,
         'the adapter to start',
       );
       const init = (await withDeadline(
-        peer.request('initialize', {
-          protocolVersion: PROTOCOL_VERSION,
-          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        }),
+        Promise.race([
+          peer.request('initialize', {
+            protocolVersion: PROTOCOL_VERSION,
+            clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+          }),
+          cancelled,
+        ]),
         options.timeoutMs,
         'initialize',
       )) as InitializeResult;
