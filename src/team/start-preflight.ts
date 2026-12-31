@@ -5,7 +5,7 @@
  * caller and the tests decide them explicitly instead of reading the account they run under.
  */
 import { getContract, getWorkerEnv, launchSelection, type CliAgentType } from './model-contract.js';
-import { resolveExecutionBackend } from './container-launch.js';
+import { resolveExecutionBackend, type ExecutionBackend } from './container-launch.js';
 import { resolveWorkerPermission } from './worker-permissions.js';
 import { cliHomeEnv } from './stage-router.js';
 import { workerRoleOf } from './track-record.js';
@@ -52,9 +52,10 @@ export interface PreflightWorker {
   role: string;
   /** Null when the CLI's own default applies. */
   model: string | null;
-  /** Null when the CLI's own default applies, or when CLAUDE_CODE_EFFORT_LEVEL holds a value that is not printed. */
+  /** Null when the CLI's own default applies, when CLAUDE_CODE_EFFORT_LEVEL holds a value that is not printed, or when the value's reach is unknown. */
   effort: string | null;
-  effort_source: 'role' | 'CLAUDE_CODE_EFFORT_LEVEL' | null;
+  /** 'unknown' when OMC_TEAM_EXECUTION_BACKEND is invalid: the start refuses that, so the check cannot tell what the worker gets. */
+  effort_source: 'role' | 'CLAUDE_CODE_EFFORT_LEVEL' | 'unknown' | null;
 }
 
 /** Codes an operator may list in OMC_TEAM_PREFLIGHT_SKIP. While the check is on, every other check blocks the start. */
@@ -167,6 +168,15 @@ function claudeRootBypassFinding(
 
 function isSet(value: string | undefined): boolean {
   return value !== undefined && value.length > 0;
+}
+
+/** The backend a launch uses, or undefined when OMC_TEAM_EXECUTION_BACKEND is invalid. The start refuses that value; a check reports what it cannot know. */
+function backendOf(env: NodeJS.ProcessEnv): ExecutionBackend | undefined {
+  try {
+    return resolveExecutionBackend(env);
+  } catch {
+    return undefined;
+  }
 }
 
 /** The entries of an OMC_TEAM_*_ENV list that are variable names. An entry written as NAME=value is left out of the advice. */
@@ -314,18 +324,28 @@ export async function runTeamStartPreflight(
 }
 
 /**
- * The variable's level for a Claude worker: the Claude settings first, then the leader's environment. Undefined when neither sets it.
+ * The variable's level for a Claude worker: the Claude settings first, then the leader's environment when the worker gets it there.
+ * Undefined when neither sets it; null when the backend is invalid, so the level the worker gets is not known.
  * Values from the settings are read here and never printed.
  */
-function effortLevelVariable(input: PreflightInput, worker: PreflightInputWorker, host: PreflightHost): string | undefined {
+function effortLevelVariable(input: PreflightInput, worker: PreflightInputWorker, host: PreflightHost): string | undefined | null {
+  const env = host.env ?? process.env;
+  const backend = backendOf(env);
+  if (backend === undefined) return null;
   const fromSettings = claudeSettingsEnv(input, worker, host)?.get('CLAUDE_CODE_EFFORT_LEVEL');
   if (fromSettings !== undefined) return fromSettings;
-  const value = (host.env ?? process.env).CLAUDE_CODE_EFFORT_LEVEL;
+  // A host worker gets the leader's value; a container worker gets it only when OMC_TEAM_CONTAINER_ENV names it.
+  if (backend !== 'host' && !parseEnvPassthrough(env.OMC_TEAM_CONTAINER_ENV).includes('CLAUDE_CODE_EFFORT_LEVEL')) return undefined;
+  const value = env.CLAUDE_CODE_EFFORT_LEVEL;
   return isSet(value) ? value : undefined;
 }
 
-/** The effort a worker launches with. A variable that holds an unknown value gives null, so the value is never printed. */
-function effortOf(variable: string | undefined, roleEffort: string | null): Pick<PreflightWorker, 'effort' | 'effort_source'> {
+/**
+ * The effort a worker launches with. A null variable means its level is not known (invalid backend). A value that is not a level gives
+ * a null effort, so the value is never printed.
+ */
+function effortOf(variable: string | undefined | null, roleEffort: string | null): Pick<PreflightWorker, 'effort' | 'effort_source'> {
+  if (variable === null) return { effort: null, effort_source: 'unknown' };
   if (variable === undefined) return { effort: roleEffort, effort_source: roleEffort === null ? null : 'role' };
   if (CLAUDE_EFFORT_LEVELS.includes(variable)) return { effort: variable, effort_source: 'CLAUDE_CODE_EFFORT_LEVEL' };
   if (variable === 'auto' || variable === 'unset') return { effort: 'auto', effort_source: 'CLAUDE_CODE_EFFORT_LEVEL' };
@@ -360,6 +380,7 @@ function workerLine(worker: PreflightWorker): string {
 }
 
 function effortText(worker: PreflightWorker): string {
+  if (worker.effort_source === 'unknown') return 'unknown, because OMC_TEAM_EXECUTION_BACKEND is invalid';
   if (worker.effort_source !== 'CLAUDE_CODE_EFFORT_LEVEL') return worker.effort ?? 'default of the CLI';
   if (worker.effort === null) return 'unknown value in CLAUDE_CODE_EFFORT_LEVEL';
   if (worker.effort === 'auto') return 'API default (CLAUDE_CODE_EFFORT_LEVEL)';

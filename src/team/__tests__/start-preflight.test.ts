@@ -415,6 +415,48 @@ describe('start preflight: model and effort of each worker', () => {
   });
 });
 
+describe('start preflight: effort of a Claude worker by backend', () => {
+  const highRole: LaunchWorker[] = [{ agentType: 'claude', role: 'critic', reasoningEffort: 'high' }];
+
+  it('gives a container worker the role effort when the leader shell level is not named in OMC_TEAM_CONTAINER_ENV', () => {
+    const dir = project({});
+    const env = hostEnv(dir, { OMC_TEAM_EXECUTION_BACKEND: 'docker', CLAUDE_CODE_EFFORT_LEVEL: 'low' });
+    const workers = launchWorkers(dir, highRole, env);
+    expect(workers[0]).toMatchObject({ effort: 'high', effort_source: 'role' });
+    expect(formatPreflight(1, [], env, workers)).toBe(
+      'Team check: 1 worker, ok\n  worker-1: claude critic, model default of the CLI, effort high',
+    );
+  });
+
+  it('gives a container worker the leader shell level when OMC_TEAM_CONTAINER_ENV names it', () => {
+    const dir = project({});
+    const env = hostEnv(dir, {
+      OMC_TEAM_EXECUTION_BACKEND: 'docker',
+      CLAUDE_CODE_EFFORT_LEVEL: 'low',
+      OMC_TEAM_CONTAINER_ENV: 'OTHER_NAME,CLAUDE_CODE_EFFORT_LEVEL',
+    });
+    expect(launchWorkers(dir, highRole, env)[0]).toMatchObject({ effort: 'low', effort_source: 'CLAUDE_CODE_EFFORT_LEVEL' });
+  });
+
+  it('does not give a container worker the user Claude settings level, which does not reach the container', () => {
+    const dir = project({ 'config/settings.json': JSON.stringify({ env: { CLAUDE_CODE_EFFORT_LEVEL: 'max' } }) });
+    const env = hostEnv(dir, { OMC_TEAM_EXECUTION_BACKEND: 'docker' });
+    expect(launchWorkers(dir, highRole, env)[0]).toMatchObject({ effort: 'high', effort_source: 'role' });
+  });
+
+  it('reports an unknown effort for a Claude worker under an invalid backend, without throwing', () => {
+    const dir = project({});
+    const env = hostEnv(dir, { OMC_TEAM_EXECUTION_BACKEND: 'kubernetes', CLAUDE_CODE_EFFORT_LEVEL: 'low' });
+    const workers = launchWorkers(dir, [...highRole, { agentType: 'codex', role: 'executor', model: 'gpt-5.5', reasoningEffort: 'high' }], env);
+    expect(workers).toMatchObject([
+      { agent_type: 'claude', effort: null, effort_source: 'unknown' },
+      { agent_type: 'codex', effort: 'high', effort_source: 'role' },
+    ]);
+    expect(formatPreflight(2, [], env, workers)).toContain('  worker-1: claude critic, model default of the CLI, effort unknown, because OMC_TEAM_EXECUTION_BACKEND is invalid');
+    expect(JSON.stringify(workers)).not.toContain('low');
+  });
+});
+
 describe('launchSelection', () => {
   it('gives the model and effort the contract passes, and null for those it does not pass', () => {
     expect(launchSelection('codex', 'gpt-5.5', 'high')).toEqual({ model: 'gpt-5.5', effort: 'high' });

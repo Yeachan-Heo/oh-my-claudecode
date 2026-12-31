@@ -597,6 +597,49 @@ describe('teamCommand role-only shorthand', () => {
     }
   });
 
+  it('lists the workers in the JSON start result when OMC_TEAM_PREFLIGHT=1', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-team-workers-json-'));
+    vi.stubEnv('OMC_TEAM_PREFLIGHT', '1');
+    vi.stubEnv('OMC_TEAM_PREFLIGHT_SKIP', '');
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', '');
+    vi.stubEnv('OMC_TEAM_WORKER_PERMISSIONS', '');
+    vi.stubEnv('OMC_TEAM_EXECUTION_BACKEND', '');
+    vi.stubEnv('CLAUDE_CONFIG_DIR', join(cwd, 'claude-config'));
+    const getuid = vi.spyOn(process, 'getuid').mockReturnValue(1000);
+    const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    try {
+      const { teamCommand } = await import('../team.js');
+
+      await teamCommand(['1:claude:executor', '--json', 'reply with exactly: PONG']);
+
+      const payload = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as { ok: boolean; workers?: Array<Record<string, unknown>> };
+      expect(payload.ok).toBe(true);
+      expect(payload.workers).toEqual([expect.objectContaining({ name: 'worker-1', agent_type: 'claude', role: 'executor' })]);
+      expect(process.exitCode).toBe(0);
+    } finally {
+      getuid.mockRestore();
+      cwdSpy.mockRestore();
+      vi.unstubAllEnvs();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves the workers and preflight keys out of the JSON start result without OMC_TEAM_PREFLIGHT=1', async () => {
+    vi.stubEnv('OMC_TEAM_PREFLIGHT', '0');
+    try {
+      const { teamCommand } = await import('../team.js');
+
+      await teamCommand(['1:claude:executor', '--json', 'reply with exactly: PONG']);
+
+      const payload = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as Record<string, unknown>;
+      expect(payload.ok).toBe(true);
+      expect(payload).not.toHaveProperty('workers');
+      expect(payload).not.toHaveProperty('preflight');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   describe('grok provider error hints', () => {
     const notSignedInHint = 'The grok CLI is not signed in for the worker shell.';
     const modelUnavailableHint = 'The grok CLI rejected the worker model.';
