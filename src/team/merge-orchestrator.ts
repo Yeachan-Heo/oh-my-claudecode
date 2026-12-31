@@ -140,6 +140,7 @@ interface HeldNotice {
   baseSha?: string;
   lookalikeSha?: string;
   tipSha?: string;
+  withdrawnBaseSha?: string;
 }
 
 interface PersistedState {
@@ -782,8 +783,13 @@ export async function startMergeOrchestrator(
   function persistState(): void {
     const heldNotices: Record<string, HeldNotice> = Object.fromEntries(savedNotices);
     for (const worker of workers.values()) {
-      const { rewrittenBaseReported: baseSha, lookalikeReported: lookalikeSha, heldTipSha: tipSha } = worker;
-      if (baseSha || lookalikeSha || tipSha) heldNotices[worker.workerName] = { baseSha, lookalikeSha, tipSha };
+      const {
+        rewrittenBaseReported: baseSha, lookalikeReported: lookalikeSha, heldTipSha: tipSha,
+        withdrawnBaseSha,
+      } = worker;
+      if (baseSha || lookalikeSha || tipSha || withdrawnBaseSha) {
+        heldNotices[worker.workerName] = { baseSha, lookalikeSha, tipSha, withdrawnBaseSha };
+      }
     }
     const payload: PersistedState = {
       lastShas: Object.fromEntries(
@@ -893,7 +899,10 @@ export async function startMergeOrchestrator(
     if (status !== 'withdrawn') {
       entry.withdrawnReported = false;
       // The leader can restore the worker's work first and its own dropped commit in a later poll.
-      if (status !== 'unknown' || !hasFormerLeaderCommit(tips)) entry.withdrawnBaseSha = undefined;
+      if ((status !== 'unknown' || !hasFormerLeaderCommit(tips)) && entry.withdrawnBaseSha !== undefined) {
+        entry.withdrawnBaseSha = undefined;
+        persistState();
+      }
       if (status !== 'unknown' && heldWorkers.delete(sanitizeName(entry.workerName))) {
         unpinHeldWorker(config.repoRoot, config.teamName, entry.workerName);
       }
@@ -910,7 +919,10 @@ export async function startMergeOrchestrator(
       }
       return;
     }
-    entry.withdrawnBaseSha = tips.leaderSha;
+    if (entry.withdrawnBaseSha !== tips.leaderSha) {
+      entry.withdrawnBaseSha = tips.leaderSha;
+      persistState();
+    }
     const heldName = sanitizeName(entry.workerName);
     if (!heldWorkers.get(heldName)) {
       const saved = pinHeldWorker(config.repoRoot, config.teamName, entry.workerName, tips.workerSha);
@@ -1479,7 +1491,10 @@ export async function startMergeOrchestrator(
           adoptRebase(entry, rebaseDir);
           if (isAncestor(workerSha, tips.leaderSha) || isInheritedTip(entry, workerSha)) {
             entry.withdrawnReported = false;
-            entry.withdrawnBaseSha = undefined;
+            if (entry.withdrawnBaseSha !== undefined) {
+              entry.withdrawnBaseSha = undefined;
+              persistState();
+            }
             return;
           }
           return 'rebase-in-progress';
@@ -1729,6 +1744,7 @@ export async function startMergeOrchestrator(
         rewrittenBaseReported: savedNotices.get(workerName)?.baseSha,
         lookalikeReported: savedNotices.get(workerName)?.lookalikeSha,
         heldTipSha: savedNotices.get(workerName)?.tipSha,
+        withdrawnBaseSha: savedNotices.get(workerName)?.withdrawnBaseSha,
         consecutiveFailures: 0,
       };
       try {

@@ -128,4 +128,54 @@ describe('a leader commit that was dropped together with restored worker work', 
     expect(leaderHasFile('newer.txt')).toBe(true);
     expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
   });
+
+  it('releases the worker after a restart between restoring the worker and leader commits', async () => {
+    const { handle: first, merged, dropped, base } = await dropBoth();
+    git(config.repoRoot, 'cherry-pick', merged);
+    await first.pollOnce();
+    await first.pollOnce();
+    expect(leaderHasFile('newer.txt')).toBe(false);
+    await first.drainAndStop();
+
+    const handle = await start();
+    await handle.registerWorker(fixture.workers[0].name, base);
+    await handle.pollOnce();
+    expect(leaderHasFile('newer.txt')).toBe(false);
+    git(config.repoRoot, 'cherry-pick', dropped);
+    await handle.pollOnce();
+
+    expect(leaderHasFile('newer.txt')).toBe(true);
+    expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
+  });
+
+  it('merges the worker when the leader restores a dropped executable mode and edits the file text', async () => {
+    const worker = fixture.workers[0];
+    commit(config.repoRoot, 'data.txt', lines('first', 'last'));
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const merged = commit(worker.worktreePath, 'worker.txt', 'worker work\n');
+    await handle.pollOnce();
+    expect(leaderHasFile('worker.txt')).toBe(true);
+    git(config.repoRoot, 'update-index', '--chmod=+x', 'data.txt');
+    git(config.repoRoot, 'commit', '-m', 'Make data.txt executable');
+    git(worker.worktreePath, 'merge', '--ff-only', config.leaderBranch);
+    await handle.pollOnce();
+    commit(worker.worktreePath, 'newer.txt', 'newer work\n');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await handle.pollOnce();
+    expect(leaderHasFile('newer.txt')).toBe(false);
+
+    git(config.repoRoot, 'cherry-pick', merged);
+    writeFileSync(join(config.repoRoot, 'data.txt'), lines('changed', 'leader edit'));
+    git(config.repoRoot, 'add', 'data.txt');
+    git(config.repoRoot, 'update-index', '--chmod=+x', 'data.txt');
+    git(config.repoRoot, 'commit', '-m', 'Restore executable mode and edit data');
+    await handle.pollOnce();
+    await handle.pollOnce();
+
+    expect(leaderHasFile('newer.txt')).toBe(true);
+    expect(await handle.drainAndStop()).toEqual({ unmerged: [] });
+  });
 });

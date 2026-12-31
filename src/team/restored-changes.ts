@@ -56,8 +56,8 @@ export function leaderHasChangesOf(repoRoot: string, droppedSha: string, bases: 
     for (const [path, change] of changedPaths(repoRoot, base, droppedSha)) {
       const leader = missing.get(path)?.from;
       if (!leader) continue;
-      const modes = [change.from.mode, change.to.mode, leader.mode];
-      if (!modes.every((mode) => mode === modes[0] && mode.startsWith('100'))) return false;
+      if (!change.from.mode.startsWith('100') || !change.to.mode.startsWith('100')
+        || leader.mode !== change.to.mode) return false;
       const ours = git(repoRoot, 'cat-file', 'blob', leader.sha);
       if (!mergeText(repoRoot, ours, change.from.sha, change.to.sha)?.equals(ours)) return false;
     }
