@@ -110,7 +110,7 @@ describe('checkQueueSlots', () => {
 });
 
 describe('acquireCheckSlot', () => {
-  it('bypasses at once when CI is set, even while the slot is taken', async () => {
+  it.skipIf(process.platform === 'win32')('bypasses at once when CI is set, even while the slot is taken', async () => {
     const holder = await acquireCheckSlot({ command: ['holder'], maxWaitMs: 1000 });
     expect(holder.status).toBe('acquired');
     process.env.CI = 'true';
@@ -135,7 +135,7 @@ describe('acquireCheckSlot', () => {
     expect(Date.now() - started).toBeLessThan(1000);
   });
 
-  it('lets waiters in the order they came, and never two at once', async () => {
+  it.skipIf(process.platform === 'win32')('lets waiters in the order they came, and never two at once', async () => {
     const order: string[] = [];
     let maxHolding = 0;
     const run = async (name: string): Promise<void> => {
@@ -163,6 +163,11 @@ describe('acquireCheckSlot', () => {
     slot.release();
   }, 30_000);
 
+  it.skipIf(process.platform !== 'win32')('bypasses on Windows, where the queue is not used', async () => {
+    const slot = await acquireCheckSlot({ command: ['check'], maxWaitMs: 60_000 });
+    expect(slot).toMatchObject({ status: 'bypassed', reason: 'unsupported platform' });
+  });
+
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('bypasses and runs when the state directory cannot be written', async () => {
     const dir = join(home, 'state', 'check-queue');
     mkdirSync(dir, { recursive: true });
@@ -176,7 +181,7 @@ describe('acquireCheckSlot', () => {
     }
   });
 
-  it('stops waiting after maxWaitMs and bypasses', async () => {
+  it.skipIf(process.platform === 'win32')('stops waiting after maxWaitMs and bypasses', async () => {
     const holder = await acquireCheckSlot({ command: ['holder'], maxWaitMs: 1000 });
     const started = Date.now();
     const slot = await acquireCheckSlot({ command: ['late'], maxWaitMs: 3000 });
@@ -188,7 +193,7 @@ describe('acquireCheckSlot', () => {
     holder.release();
   }, 20_000);
 
-  it('leaves the slot to the holder and removes its own ticket when aborted', async () => {
+  it.skipIf(process.platform === 'win32')('leaves the slot to the holder and removes its own ticket when aborted', async () => {
     const holder = await acquireCheckSlot({ command: ['holder'], maxWaitMs: 1000 });
     const controller = new AbortController();
     const first = acquireCheckSlot({ command: ['vitest'], cwd: home, signal: controller.signal, maxWaitMs: 60_000 });

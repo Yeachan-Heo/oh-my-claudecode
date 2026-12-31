@@ -42,6 +42,13 @@ export const guide: GuideFile = {
         { feature: 'ultragoal-boundary-review', why: 'Asks for the same approvals after every goal, so with it you do not need this one.' },
       ],
     },
+    'check-queue': {
+      does: 'Commands that you start with omc queue run wait for a free check slot on this computer, then run. The slots are shared by every session, so full test suites started at once take turns instead of all running together.',
+      when: 'Several Claude sessions or terminals run test suites or builds on the same computer at the same time, and the machine slows down or runs out of memory.',
+      example: 'omc queue run -- npx vitest run waits for a slot, prints its place in line, then runs the tests. omc queue lists the slots in use and the commands that wait.',
+      after: 'Nothing waits unless a command runs under omc queue run. A command that waits over 10 minutes starts without a slot. OMC_CHECK_QUEUE_SLOTS sets how many run at once (1 to 64); unset, it is one per 4 cores or 4 GiB of memory, whichever is less. With it off, on Windows or with CI set, commands start at once.',
+      with: [],
+    },
     'ultragoal-inspect': {
       does: 'You get the command omc ultragoal inspect. It compares the plan of an ultragoal run, the OMC mode that splits a big job into goals, with the log of what happened. It lists where the two disagree, for example a goal marked complete that the log does not confirm.',
       when: 'A crash ended a long run, and you want to know whether its saved plan can still be trusted.',

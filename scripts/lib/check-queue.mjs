@@ -33,6 +33,9 @@ const DEFAULT_MAX_WAIT_MS = 600_000;
 const PID_NAMESPACE = currentPidNamespace();
 let lastCreatedAt = 0;
 
+// The queue lock is held by another process. A waiting run tries again rather than giving up.
+class QueueBusyError extends Error {}
+
 function currentPidNamespace() {
   try {
     return readlinkSync('/proc/self/ns/pid');
@@ -190,7 +193,7 @@ function heldByAncestor() {
   const dir = queueDir();
   const locked = withQueueLock(() => readLiveTickets(dir, Date.now()).some((t) =>
     t.state === 'holding' && ancestors.includes(t.holder.pid) && compareStartIdentity(t.holder.pid, t.holder.start) === 'same'));
-  if (!locked.acquired) throw new Error('The check queue is busy.');
+  if (!locked.acquired) throw new QueueBusyError('The check queue is busy.');
   return locked.value;
 }
 
@@ -218,7 +221,7 @@ export function enqueueCheckTicket({ label, cwd }) {
   const locked = withQueueLock(() => {
     atomicWriteFileSync(ticketPath(dir, ticket.id), `${JSON.stringify(ticket, null, 2)}\n`);
   });
-  if (!locked.acquired) throw new Error('The check queue is busy.');
+  if (!locked.acquired) throw new QueueBusyError('The check queue is busy.');
   return ticket;
 }
 
@@ -252,6 +255,19 @@ function abortError() {
   const error = new Error('The wait for a check slot was aborted.');
   error.name = 'AbortError';
   return error;
+}
+
+// Runs attempt again every POLL_MS while it fails with a busy lock, until the deadline or the signal. Other errors are thrown at once.
+async function retryWhileBusy(attempt, deadline, signal) {
+  for (;;) {
+    if (signal?.aborted) throw abortError();
+    try {
+      return attempt();
+    } catch (error) {
+      if (!(error instanceof QueueBusyError) || Date.now() >= deadline) throw error;
+    }
+    await sleep(Math.min(POLL_MS, deadline - Date.now()), signal);
+  }
 }
 
 function sleep(ms, signal) {
@@ -311,9 +327,10 @@ export async function acquireCheckSlot({ command, cwd = process.cwd(), onWait, s
   if (process.env.OMC_CHECK_QUEUE === '0') return bypass('disabled');
   if (process.platform === 'win32') return bypass('unsupported platform');
   try {
-    if (heldByAncestor()) return bypass('held by this session');
-    const ticket = enqueueCheckTicket({ label: labelOf(command), cwd });
-    const outcome = await waitForCheckSlot({ ticket, maxWaitMs, onWait, signal });
+    const deadline = Date.now() + maxWaitMs;
+    if (await retryWhileBusy(heldByAncestor, deadline, signal)) return bypass('held by this session');
+    const ticket = await retryWhileBusy(() => enqueueCheckTicket({ label: labelOf(command), cwd }), deadline, signal);
+    const outcome = await waitForCheckSlot({ ticket, maxWaitMs: deadline - Date.now(), onWait, signal });
     if (outcome === 'timeout') return bypass('wait limit reached');
     return {
       status: 'acquired',

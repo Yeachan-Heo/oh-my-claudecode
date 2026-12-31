@@ -3190,6 +3190,8 @@ tail -20 .omc/state/agent-replay-*.jsonl
 ls .omc/sessions/*.json
 ```
 
+`omc queue run` takes one of the check slots shared by every session on this computer. `OMC_CHECK_QUEUE_SLOTS` sets how many slots there are (an integer from 1 to 64; otherwise one per 4 cores and one per 4 GiB of memory, whichever is less). Set it to the same value in every session: each run counts the slots from its own environment. `OMC_CHECK_QUEUE=0` makes the queue bypass. SIGTERM and SIGHUP sent to `omc queue run` are passed to the command; Ctrl+C reaches the command through the terminal, so it is not sent a second time.
+
 ### Team History
 
 A closed-team record is written only when `OMC_TEAM_HISTORY=1` is set while the team closes. The same variable must also be set during a scale-down, or the workers it removes are missing from the record. Without it at close, a closed team leaves no record: `omc team list` shows no closed section for the project, and `omc team show <name>` reports that no open or closed team has that name. A record keeps the team name, the workers and their branches, the tasks (up to 200 per team: a title, which is the start of the task text up to 200 characters, the status, the branch and commit, and the outcome), the close reason (`closed_by`) and the close time. Task descriptions and messages are not stored. The title and the outcome are masked like imported text, so a secret in either is replaced by `***`. The 50 newest records of a project are kept.

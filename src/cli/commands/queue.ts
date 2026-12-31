@@ -2,16 +2,31 @@
  * `omc queue`: the shared pool of check slots (scripts/lib/check-queue.mjs).
  *
  * `omc queue` lists the slots in use and the runs waiting for one. `omc queue run -- <command...>` waits for a free slot,
- * starts the command without a shell, forwards SIGINT, SIGTERM and SIGHUP to it, and returns its exit status. The slot is
- * released when the command ends, however it ends.
+ * starts the command without a shell, forwards SIGTERM and SIGHUP to it, and returns its exit status. Ctrl+C reaches the command
+ * through the terminal, so SIGINT is not forwarded again. The slot is released when the command ends, however it ends.
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
+import { delimiter, isAbsolute, join } from 'node:path';
 import { acquireCheckSlot, listCheckTickets, type CheckSlot } from '../../../scripts/lib/check-queue.mjs';
 import { commandInvocation, findWindowsCommand, type CommandInvocation } from '../../../scripts/lib/windows-shim.mjs';
 
+// SIGINT is listened for, so that it ends the wait or the run, but not sent on: the terminal already delivers it to the command.
 const FORWARDED_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+const COMMAND_FILE = /\.(?:com|exe|bat|cmd)$/i;
+
+// The file spawn starts for a Windows program name. A bare name with a command extension, such as npm.cmd, is looked up on PATH as it
+// is; any other name goes through findWindowsCommand, which tries each extension in turn.
+function windowsProgramFile(program: string, pathValue: string): string {
+  if (!COMMAND_FILE.test(program) || /[\\/]/.test(program)) return findWindowsCommand(program, pathValue) ?? program;
+  for (const entry of pathValue.split(delimiter)) {
+    const dir = entry.replace(/^"(.*)"$/, '$1');
+    if (isAbsolute(dir) && existsSync(join(dir, program))) return join(dir, program);
+  }
+  return program;
+}
 
 /** The command as spawn starts it. On Windows a bare name is looked up on PATH first, since spawn finds no .cmd shim by its bare name. */
 export function runInvocation(
@@ -20,7 +35,7 @@ export function runInvocation(
   pathValue: string = process.env.PATH ?? '',
 ): CommandInvocation {
   const [program = '', ...args] = argv;
-  const file = platform === 'win32' ? (findWindowsCommand(program, pathValue) ?? program) : program;
+  const file = platform === 'win32' ? windowsProgramFile(program, pathValue) : program;
   return commandInvocation(file, args, { platform });
 }
 
@@ -73,7 +88,7 @@ export async function queueRunCommand(argv: string[]): Promise<number> {
   const forward = (signal: NodeJS.Signals): void => {
     if (state.signal === undefined) state.signal = signal;
     controller.abort();
-    state.child?.kill(signal);
+    if (signal !== 'SIGINT') state.child?.kill(signal);
   };
   for (const signal of FORWARDED_SIGNALS) process.on(signal, forward);
 

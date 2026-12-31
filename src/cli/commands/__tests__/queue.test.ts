@@ -3,7 +3,7 @@
  * the Windows start of a command with a space in an argument, and the status listing. The queue state lives under a temporary
  * OMC_HOME, so the tests never touch the real one.
  */
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -51,6 +51,18 @@ describe('runInvocation', () => {
     });
   });
 
+  it('finds a Windows .cmd named with its extension on PATH and starts that file', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-queue-path-'));
+    try {
+      const shim = join(dir, 'npm.cmd');
+      writeFileSync(shim, '@echo off\r\n');
+      const invocation = runInvocation(['npm.cmd', 'run', 'lint all'], 'win32', dir);
+      expect(invocation.args.join(' ')).toContain(`"${shim}"`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('starts a Windows .cmd shim through cmd.exe, with an argument that has a space quoted', () => {
     const dir = mkdtempSync(join(tmpdir(), 'omc-queue-path-'));
     try {
@@ -93,8 +105,12 @@ describe('queueRunCommand', () => {
   });
 
   it.skipIf(process.platform === 'win32')('forwards SIGTERM to the command and returns 143 with the slot released', async () => {
-    const run = queueRunCommand(['node', '-e', 'setTimeout(() => {}, 60000)']);
-    await waitFor(() => listCheckTickets().holding.length === 1);
+    // The command writes a file once it runs, so SIGTERM is sent only after the command has started.
+    const started = join(home, 'started');
+    const run = queueRunCommand([
+      'node', '-e', 'require("node:fs").writeFileSync(process.argv[1], ""); setTimeout(() => {}, 60000)', started,
+    ]);
+    await waitFor(() => existsSync(started));
     process.emit('SIGTERM');
     expect(await run).toBe(143);
     expect(listCheckTickets().holding).toHaveLength(0);
@@ -102,7 +118,7 @@ describe('queueRunCommand', () => {
 });
 
 describe('queueStatusCommand', () => {
-  it('lists the slot in use', async () => {
+  it.skipIf(process.platform === 'win32')('lists the slot in use', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     const slot = await acquireCheckSlot({ command: ['vitest', 'run'], cwd: process.cwd() });
     expect(slot.status).toBe('acquired');
