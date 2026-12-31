@@ -21,6 +21,7 @@ import { type ProcessLookup, type RecoverCandidate, type SessionScan, scanSessio
 import {
   type DismissResult,
   dismissOffers,
+  interruptionOf,
   type OfferTarget,
   offerOfInterruption,
   offersUnreadableMessage,
@@ -199,7 +200,11 @@ function saveAgeCutoffs(globalRoot: string, rows: AgeRow[]): void {
   withFileLockSync(`${path}.lock`, () => {
     const cutoffs = readAgeCutoffs(globalRoot);
     for (const row of rows) {
-      const existing = cutoffs.find((entry) => sameStart(entry.boot_time, row.boot));
+      // A resume by another window can update the record after the scan judged it: its new boot and activity are not this candidate.
+      if (interruptionOf(row.candidate.omcRoot, row.candidate.sessionId) !== row.candidate.interruption) continue;
+      // Each distinct boot estimate is kept on its own: tolerance matches pairwise at verdict time, so merging into one entry would
+      // hide the estimate from sessions that are not within tolerance of it.
+      const existing = cutoffs.find((entry) => entry.boot_time === row.boot);
       if (existing) {
         existing.newest_ms = Math.max(existing.newest_ms, row.at);
         existing.at = new Date(nowMs).toISOString();
