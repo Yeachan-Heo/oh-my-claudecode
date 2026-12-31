@@ -18,6 +18,7 @@
     "companyContext": { "$ref": "#/definitions/companyContext" },
     "keywordDetector": { "$ref": "#/definitions/keywordDetector" },
     "permissions": { "$ref": "#/definitions/permissions" },
+    "requires": { "$ref": "#/definitions/requires" },
     "magicKeywords": { "$ref": "#/definitions/magicKeywords" },
     "routing": { "$ref": "#/definitions/routing" },
     "externalModels": { "$ref": "#/definitions/externalModels" },

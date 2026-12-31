@@ -80,3 +80,21 @@ describe('readProjectRequirements', () => {
     expect(skill).toBe(shared);
   });
 });
+
+describe('docs/schemas/omc.schema.json', () => {
+  it('reaches the requires section from the top-level properties and lists env and bin as string arrays', () => {
+    const schema = JSON.parse(readFileSync('docs/schemas/omc.schema.json', 'utf8')) as {
+      properties: Record<string, { $ref?: string }>;
+      definitions: Record<string, { properties?: Record<string, { type?: string; items?: { type?: string } }> }>;
+    };
+
+    const ref = schema.properties.requires?.$ref ?? '';
+    expect(ref).toBe('#/definitions/requires');
+
+    const section = schema.definitions[ref.replace('#/definitions/', '')]?.properties ?? {};
+    expect(Object.keys(section).sort()).toEqual(['bin', 'env']);
+    for (const key of ['env', 'bin']) {
+      expect(section[key]).toMatchObject({ type: 'array', items: { type: 'string' } });
+    }
+  });
+});
