@@ -4,8 +4,8 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join, posix, resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { join, posix, relative, resolve, sep } from 'node:path';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { parse as parseYaml } from 'yaml';
 import { detectAutoCheck, readAutoCheckConfig, repoOf } from '../../../scripts/lib/auto-check-config.mjs';
@@ -82,6 +82,8 @@ interface Repo {
 const KINDS: readonly CheckKind[] = ['lint', 'types', 'tests'];
 const BASE_CANDIDATES = ['origin/HEAD', 'origin/main', 'origin/master', 'main', 'master'];
 const MAX_RELATED_FILES = 200;
+const COMMIT_SHA = /^[0-9a-f]{40,64}$/;
+const TEST_SCRIPTS: readonly string[] = ['test', 'test:run'];
 // cmd.exe refuses a command line longer than 8191 characters, so a related run with a longer argv runs the whole command.
 const MAX_RELATED_ARGV_CHARS = 7000;
 const JS_TS = new Set(['js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'mts', 'cts', 'vue', 'svelte']);
@@ -714,7 +716,7 @@ function cargoTestCommand(repo: Repo, dir: string): Command {
 
 function testsCommand(repo: Repo, dir: string): Command | null {
   if (dir === '.' && repo.userTest !== null) return { full: repo.userTest, covers: isCode };
-  for (const name of ['test', 'test:run']) {
+  for (const name of TEST_SCRIPTS) {
     const text = scriptText(repo, dir, name);
     if (text !== null && !/no test specified/.test(text)) {
       return { ...scriptTestCommand(repo, dir, name, text), workspaces: dir === '.' };
@@ -770,6 +772,55 @@ function separateProjects(repo: Repo): string[] {
 }
 
 /**
+ * Whether a change is checked in full: a named file or a deleted file, a config file or a file that is neither JS/TS nor a document,
+ * or more files than a related run takes.
+ */
+function needsFullScope(changes: readonly ChangedPath[], pairs: readonly NamedByTest[]): boolean {
+  return (
+    pairs.length > 0 ||
+    changes.some(change => change.status === 'D') ||
+    changes.length > MAX_RELATED_FILES ||
+    changes.some(change => CHECK_CONFIG.test(posix.basename(change.path)) || !(isJsTs(change.path) || isDoc(change.path)))
+  );
+}
+
+/**
+ * The text of the command that runs only the tests related to the change since `head`, for the test script `script` of the package in
+ * `directory`, or null when the related tests cannot be told apart from the full run: no `head`, `head` is not an ancestor of HEAD, no
+ * change, a changed code file outside `directory`, a change that needs the full scope, or a script that is not plain Vitest or Jest.
+ * Only the script name and the short commit reach the command text.
+ */
+export function relatedTestCommand(directory: string, script: string, head: string | undefined): string | null {
+  if (head === undefined || !COMMIT_SHA.test(head) || !TEST_SCRIPTS.includes(script)) return null;
+  const path = resolve(directory);
+  if (!existsSync(path)) return null;
+  const dir = realpathSync.native(path);
+  const top = git(dir, ['rev-parse', '--show-toplevel']);
+  if (top.status !== 0) return null;
+  const root = top.stdout.trim();
+  if (git(root, ['merge-base', '--is-ancestor', head, 'HEAD']).status !== 0) return null;
+  const changes = changeSince(root, head);
+  if (changes.length === 0 || needsFullScope(changes, namedByTests(root, changes.map(change => change.path)))) return null;
+  const rel = (relative(root, dir) || '.').split(sep).join('/');
+  if (changes.some(change => isCode(change.path) && !under(change.path, rel))) return null;
+  const short = git(root, ['rev-parse', '--short', head]);
+  if (short.status !== 0) return null;
+  const repo: Repo = {
+    root,
+    sha: short.stdout.trim(),
+    userTest: null,
+    workspaces: workspaceMatchers(root),
+    packages: new Map(),
+    presets: new Map(),
+    commands: new Map(),
+  };
+  const text = scriptText(repo, rel, script);
+  if (text === null) return null;
+  const argv = scriptTestCommand(repo, rel, script, text).related?.([], rel);
+  return argv === undefined ? null : argv.join(' ');
+}
+
+/**
  * The checks for the change since the base. The root command runs once when the root covers a changed directory (or with `full`);
  * every other changed directory runs its own command, and so does a covered one whose root has no command of that kind.
  */
@@ -783,13 +834,7 @@ export function planChecks(root: string, options: { base?: string; full?: boolea
   }
 
   const pairs = namedByTests(repoRoot, changed);
-  const fullScope =
-    !!options.full ||
-    base.full ||
-    pairs.length > 0 ||
-    changes.some(change => change.status === 'D') ||
-    changed.length > MAX_RELATED_FILES ||
-    changed.some(path => CHECK_CONFIG.test(posix.basename(path)) || !(isJsTs(path) || isDoc(path)));
+  const fullScope = !!options.full || base.full || needsFullScope(changes, pairs);
 
   const userTestArgv = readAutoCheckConfig(repoOf(repoRoot).key)?.test ?? null;
   const isNpmTest = userTestArgv !== null && userTestArgv.length === 2 && userTestArgv[0] === 'npm' && userTestArgv[1] === 'test';
