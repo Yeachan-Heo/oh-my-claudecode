@@ -9,7 +9,8 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { withFileLockSync } from '../../lib/file-lock.js';
-import { readRecoverRecord, type RecoverRecord } from '../../../scripts/lib/session-recover.mjs';
+import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
+import { isSafeSessionId, type RecoverRecord } from '../../../scripts/lib/session-recover.mjs';
 import type { ProcessLookup } from './scan.js';
 
 export type OfferState = 'dismissed' | 'reserved' | 'failed';
@@ -53,9 +54,30 @@ export function interruptionOfRecord(record: RecoverRecord | null): string {
   return createHash('sha256').update(fields).digest('hex');
 }
 
+/**
+ * The recover record of a session, read from the path `resolveSessionStatePaths` gives; the hook writes the same file. Null when the
+ * file is missing or unreadable, when it is not a JSON object, or when the session id is rejected (by isSafeSessionId, the hook's rule,
+ * or by the state path).
+ */
+export function readSessionRecoverRecord(omcRoot: string, sessionId: string): RecoverRecord | null {
+  if (!isSafeSessionId(sessionId)) return null;
+  let path: string;
+  try {
+    path = resolveSessionStatePaths('recover', sessionId, undefined, { omcRoot, fileName: 'recover.json' }).sessionScoped;
+  } catch {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? (parsed as RecoverRecord) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The interruption the session record of this session names now (see interruptionOfRecord). */
 export function interruptionOf(omcRoot: string, sessionId: string): string {
-  return interruptionOfRecord(readRecoverRecord(omcRoot, sessionId));
+  return interruptionOfRecord(readSessionRecoverRecord(omcRoot, sessionId));
 }
 
 function isOffer(value: unknown): value is Offer {

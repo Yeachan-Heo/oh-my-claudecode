@@ -15,7 +15,6 @@ import {
   globalStateRoot,
   processInfo,
   readJsonLinesFile,
-  readRecoverRecord,
   resumeLogPath,
 } from '../../../scripts/lib/session-recover.mjs';
 import { type ProcessLookup, type RecoverCandidate, type SessionScan, scanSessions } from '../../features/session-recovery/scan.js';
@@ -26,6 +25,7 @@ import {
   offerOfInterruption,
   offersUnreadableMessage,
   readOffers,
+  readSessionRecoverRecord,
   type ReservationOwner,
   reserveOffer,
   type ReserveResult,
@@ -222,7 +222,7 @@ function ageVerdicts(
 ): { verdicts: Map<string, AgeVerdict>; rows: AgeRow[] } {
   const rows: AgeRow[] = candidates.flatMap((candidate) => {
     const at = lastActivityMs(candidate);
-    const recordedBoot = readRecoverRecord(candidate.omcRoot, candidate.sessionId)?.bootTime;
+    const recordedBoot = readSessionRecoverRecord(candidate.omcRoot, candidate.sessionId)?.bootTime;
     const boot = typeof recordedBoot === 'number' ? recordedBoot : null;
     return at === undefined ? [] : [{ candidate, at, boot }];
   });
