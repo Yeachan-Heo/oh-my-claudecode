@@ -8,11 +8,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { teamCommand } from '../../cli/commands/team.js';
 import { linkDir, stableAgentPath } from '../../../scripts/lib/ssh-agent-link.mjs';
 import { executeTeamApiOperation } from '../api-interop.js';
+import { readTeamConfig } from '../monitor.js';
 import { getWorkerEnv } from '../model-contract.js';
 import { monitorTeamV2 } from '../runtime-v2.js';
 import { refreshTeamAgentLink } from '../ssh-agent.js';
-import { absPath, TeamPaths } from '../state-paths.js';
+import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
 import type { TeamConfig } from '../types.js';
+
+// readTeamConfig is wrapped, not replaced: the real function runs, and the test counts the reads the refresh makes.
+vi.mock('../monitor.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../monitor.js')>();
+  return { ...actual, readTeamConfig: vi.fn(actual.readTeamConfig) };
+});
 
 const TEAM = 'ssh-team';
 const TMUX = '/tmp/tmux-1000/default,4242,0';
@@ -137,6 +144,28 @@ function withEnv(values: NodeJS.ProcessEnv): () => void {
       else process.env[name] = value;
     }
   };
+}
+
+// The environment the leader gives a worker: the team, its state root and the leader's cwd, with the agent socket it was given.
+function workerEnvOf(agent: string | undefined, leaderDir: string): NodeJS.ProcessEnv {
+  return sessionEnv(agent, {
+    OMC_TEAM_WORKER: `${TEAM}/worker-1`,
+    OMC_TEAM_NAME: TEAM,
+    OMC_TEAM_STATE_ROOT: teamStateRoot(leaderDir, TEAM),
+    OMC_TEAM_LEADER_CWD: leaderDir,
+  });
+}
+
+// Runs fn as a worker in cwd: its environment and working directory are in place while fn runs.
+async function asWorker<T>(workerEnv: NodeJS.ProcessEnv, cwd: string, fn: () => Promise<T>): Promise<T> {
+  const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+  const restoreEnv = withEnv(workerEnv);
+  try {
+    return await fn();
+  } finally {
+    restoreEnv();
+    cwdSpy.mockRestore();
+  }
 }
 
 // Runs `omc team api` as a worker in cwd and returns the lines it printed.
@@ -305,13 +334,18 @@ describe.skipIf(process.platform === 'win32')('team worker SSH agent socket', ()
     await closeServer(b);
   });
 
-  it('repoints a dead link before omc team api, from a worktree without team state, and answers as it does without the refresh', async () => {
+  it.each([
+    { place: 'a worktree without team state', shared: false },
+    { place: "the leader's own directory", shared: true },
+  ])('repoints a dead link before omc team api from $place, and answers as it does without the refresh', async ({ shared }) => {
     const aPath = join(root, 'agent-a.sock');
     const bPath = join(root, 'agent-b.sock');
     const leaderDir = join(root, 'leader');
-    const workerDir = join(root, 'worker-worktree');
-    mkdirSync(workerDir);
+    const workerDir = shared ? leaderDir : join(root, 'worker-worktree');
+    mkdirSync(workerDir, { recursive: true });
     writeLeaderTeamConfig(leaderDir);
+    const created = await executeTeamApiOperation('create-task', { team_name: TEAM, subject: 'ssh link', description: 'read after the refresh' }, leaderDir);
+    expect(created.ok).toBe(true);
     const a = await listen(aPath);
     const env = sessionEnv(aPath);
     const stable = getWorkerEnv(TEAM, 'worker-1', 'codex', env).SSH_AUTH_SOCK as string;
@@ -319,17 +353,34 @@ describe.skipIf(process.platform === 'win32')('team worker SSH agent socket', ()
     const b = await listen(bPath);
     writeFileSync(paneAnswer, '$7\n');
     writeFileSync(envAnswer, `SSH_AUTH_SOCK=${bPath}\n`);
+    const workerEnv = workerEnvOf(stable, leaderDir);
 
-    const direct = await executeTeamApiOperation('read-task', { team_name: TEAM, task_id: '1' }, workerDir);
-    const logs = await workerTeamApi(
-      sessionEnv(stable, { OMC_TEAM_WORKER: `${TEAM}/worker-1`, OMC_TEAM_NAME: TEAM, OMC_TEAM_LEADER_CWD: leaderDir }),
-      workerDir,
-      ['read-task', '--input', JSON.stringify({ team_name: TEAM, task_id: '1' })],
-    );
+    const direct = await asWorker(workerEnv, workerDir, () => executeTeamApiOperation('read-task', { team_name: TEAM, task_id: '1' }, workerDir));
+    if (!direct.ok) throw new Error(direct.error.message);
+    const logs = await workerTeamApi(workerEnv, workerDir, ['read-task', '--input', JSON.stringify({ team_name: TEAM, task_id: '1' })]);
 
     expect(readlinkSync(stable)).toBe(bPath);
-    expect(JSON.parse(logs[0]).ok).toBe(direct.ok);
+    const response = JSON.parse(logs[0]);
+    expect(response.ok).toBe(true);
+    expect(response.data).toEqual(direct.data);
     await closeServer(b);
+  });
+
+  it('reads no team config for the refresh without SSH_AUTH_SOCK, and reads it for the refresh with one', async () => {
+    const aPath = join(root, 'agent-a.sock');
+    const leaderDir = join(root, 'leader');
+    writeLeaderTeamConfig(leaderDir);
+    const readConfig = vi.mocked(readTeamConfig);
+    const readArgs = ['read-task', '--input', JSON.stringify({ team_name: TEAM, task_id: '1' })];
+
+    readConfig.mockClear();
+    await workerTeamApi(workerEnvOf(undefined, leaderDir), leaderDir, readArgs);
+    expect(readConfig).not.toHaveBeenCalled();
+
+    const a = await listen(aPath);
+    await workerTeamApi(workerEnvOf(aPath, leaderDir), leaderDir, readArgs);
+    expect(readConfig).toHaveBeenCalledWith(TEAM, leaderDir);
+    await closeServer(a);
   });
 
   it('asks tmux nothing from omc team api while the worker link answers', async () => {
