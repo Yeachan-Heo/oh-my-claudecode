@@ -319,8 +319,8 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_TEAM_HISTORY` | `0` | Set to `1` to keep a record of each team that closes, for `omc team list` and `omc team show`. |
 | `OMC_TEAM_SCALING_ENABLED` | _(unset)_ | Set to `1` (also `true`, `yes`, `on` or `enabled`) to enable dynamic team scaling. Off otherwise. |
 | `OMC_TEAM_DISPATCH_LOCK_TIMEOUT_MS` | `15000` | Time to wait for the team dispatch lock in milliseconds. Values are clamped to 1000 to 120000. |
-| `OMC_TEAM_PREFLIGHT` | `0` | Set to `1` to turn on the check that runs before a team starts. With it on, a start that would fail is refused before any pane opens, such as Claude workers under the root account. |
-| `OMC_TEAM_PREFLIGHT_SKIP` | _(unset)_ | Comma-separated codes of start checks to skip. Only `claude_root_bypass` can be skipped now; a missing program cannot. |
+| `OMC_TEAM_PREFLIGHT` | `0` | Set to `1` to turn on the check that runs before a team starts. With it on, a start that would fail is refused before any pane opens, such as Claude workers under the root account, or a worker that does not get a variable named in the `requires` section of `.claude/omc.jsonc`. With it off, team start does not check that section. |
+| `OMC_TEAM_PREFLIGHT_SKIP` | _(unset)_ | Comma-separated codes of start checks to skip, read only while `OMC_TEAM_PREFLIGHT=1`: `claude_root_bypass`, `env_missing`, `env_not_passed`, `bin_missing`, `requires_invalid`, `project_config_unreadable`. |
 | `OMC_KEEP_TEAMS_AFTER_RESTART` | `0` | Set to `1` to keep a team when the cleanup of its session would run during a computer shutdown or after the restart. Any other value, or unset, lets that cleanup shut the team down. On macOS and Windows only the check after the restart works. |
 | `OMC_TELEGRAM_NOTIFIER_BOT_TOKEN` | _(unset)_ | Telegram bot token for notifications (`OMC_TELEGRAM_BOT_TOKEN` is read too). |
 | `OMC_TELEGRAM_NOTIFIER_CHAT_ID` | _(unset)_ | Telegram chat ID for notifications. |

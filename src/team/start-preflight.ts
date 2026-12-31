@@ -4,9 +4,15 @@
  * The checks are pure over `PreflightInput`. Host facts (env, platform, uid) come in through `PreflightHost`, so the
  * caller and the tests decide them explicitly instead of reading the account they run under.
  */
-import { getContract, type CliAgentType } from './model-contract.js';
+import { getContract, getWorkerEnv, type CliAgentType } from './model-contract.js';
 import { resolveExecutionBackend } from './container-launch.js';
 import { resolveWorkerPermission } from './worker-permissions.js';
+import { cliHomeEnv } from './stage-router.js';
+import { parseEnvPassthrough, workerReceivesEnvName } from './worker-launch-ack.js';
+import { WORKER_LAUNCH_ENV_NAME_PATTERN } from './types.js';
+import { collectEvidence, type SettingsSource } from '../policy/evidence.js';
+import { readProjectRequirements } from '../../scripts/lib/project-requirements.mjs';
+import { missingBin } from '../../scripts/lib/requirement-names.mjs';
 import type { CanonicalTeamRole, CliHome } from '../shared/types.js';
 import type { TeamStartupPlan } from './runtime-v2.js';
 
@@ -39,10 +45,20 @@ export interface PreflightHost {
 }
 
 /** Codes an operator may list in OMC_TEAM_PREFLIGHT_SKIP. While the check is on, every other check blocks the start. */
-const SKIPPABLE_CODES: readonly string[] = ['claude_root_bypass'];
+const SKIPPABLE_CODES: readonly string[] = [
+  'claude_root_bypass',
+  'env_missing',
+  'env_not_passed',
+  'bin_missing',
+  'requires_invalid',
+  'project_config_unreadable',
+];
 
 /** Variables that tell Claude Code it runs inside a sandbox, where it accepts the bypass flag as root. */
 const SANDBOX_VARIABLES = ['IS_SANDBOX', 'CLAUDE_CODE_BUBBLEWRAP'] as const;
+
+/** Settings sources a container worker gets from the host: the project file, and the local one when there is no worktree. */
+const CONTAINER_SETTINGS_LABELS = ['settings.project', 'settings.local'];
 
 const CLAUDE_ROOT_FIX =
   'Start omc team as a regular user, or set OMC_TEAM_WORKER_PERMISSIONS=guarded (calls outside the profile are refused; allow more with team.workerAllow). If your claude command already handles root, set OMC_TEAM_PREFLIGHT_SKIP=claude_root_bypass.';
@@ -88,6 +104,7 @@ export function localFindings(input: PreflightInput, host: PreflightHost = {}): 
   );
   const rootBypass = claudeRootBypassFinding(input, env, platform, uid);
   if (rootBypass) findings.push(rootBypass);
+  findings.push(...requirementFindings(input, host));
   return applySkips(findings, env);
 }
 
@@ -114,7 +131,7 @@ function claudeRootBypassFinding(
     .map((worker) => worker.name);
   if (refused.length === 0) return undefined;
 
-  const passed = passthroughNames(env);
+  const passed = parseEnvPassthrough(env.OMC_TEAM_WORKER_ENV_PASSTHROUGH);
   const sandboxSet = SANDBOX_VARIABLES.filter((name) => isSet(env[name]));
   if (sandboxSet.some((name) => passed.includes(name))) return undefined;
 
@@ -123,7 +140,7 @@ function claudeRootBypassFinding(
       ? ''
       : `${sandboxSet.join(' and ')} ${sandboxSet.length === 1 ? 'is' : 'are'} set here but workers do not receive ${
           sandboxSet.length === 1 ? 'it' : 'them'
-        }: start with OMC_TEAM_WORKER_ENV_PASSTHROUGH=${[...passed, ...sandboxSet].join(',')}.`;
+        }: start with OMC_TEAM_WORKER_ENV_PASSTHROUGH=${[...adviceNames(passed), ...sandboxSet].join(',')}.`;
   return {
     level: 'problem',
     code: 'claude_root_bypass',
@@ -132,15 +149,13 @@ function claudeRootBypassFinding(
   };
 }
 
-function passthroughNames(env: NodeJS.ProcessEnv): string[] {
-  return (env.OMC_TEAM_WORKER_ENV_PASSTHROUGH ?? '')
-    .split(',')
-    .map((name) => name.trim())
-    .filter((name) => name.length > 0);
-}
-
 function isSet(value: string | undefined): boolean {
   return value !== undefined && value.length > 0;
+}
+
+/** The entries of an OMC_TEAM_*_ENV list that are variable names. An entry written as NAME=value is left out of the advice. */
+function adviceNames(names: string[]): string[] {
+  return names.filter((name) => WORKER_LAUNCH_ENV_NAME_PATTERN.test(name));
 }
 
 function applySkips(findings: PreflightFinding[], env: NodeJS.ProcessEnv): PreflightFinding[] {
@@ -160,6 +175,119 @@ function applySkips(findings: PreflightFinding[], env: NodeJS.ProcessEnv): Prefl
     });
   });
   return [...findings.filter((finding) => !skipped.has(finding.code)), ...unknown];
+}
+
+/**
+ * The variables the `env` block of the Claude settings that a worker reads gives it, by name only. Null when a settings file
+ * cannot be read, so what the worker gets is not known. Sources follow collectEvidence's order; the first non-empty value wins.
+ */
+function claudeSettingsEnv(input: PreflightInput, worker: PreflightInputWorker, host: PreflightHost): Map<string, string> | null {
+  const env = host.env ?? process.env;
+  const container = resolveExecutionBackend(env) !== 'host';
+  const claudeConfigDir = worker.cliHome?.variable === 'CLAUDE_CONFIG_DIR' ? worker.cliHome.dir : env.CLAUDE_CONFIG_DIR || undefined;
+  let sources: SettingsSource[];
+  try {
+    sources = collectEvidence({ cwd: input.cwd, claudeConfigDir }).settings;
+  } catch {
+    return null;
+  }
+  const values = new Map<string, string>();
+  for (const source of sources) {
+    if (source.label === 'settings.local' && input.worktrees) continue;
+    if (container && !CONTAINER_SETTINGS_LABELS.includes(source.label)) continue;
+    const block = source.data.env;
+    if (block === null || typeof block !== 'object' || Array.isArray(block)) continue;
+    for (const [name, value] of Object.entries(block)) {
+      if (typeof value === 'string' && value.length > 0 && !values.has(name)) values.set(name, value);
+    }
+  }
+  return values;
+}
+
+/**
+ * Findings of the requires section of .claude/omc.jsonc: the variables and programs the project declares. Only names are
+ * reported, never values. A worker that may get a variable only through Claude settings it could not read makes the finding
+ * a warning, not a problem, when no other worker is known to lack it.
+ */
+function requirementFindings(input: PreflightInput, host: PreflightHost): PreflightFinding[] {
+  const requirements = readProjectRequirements(input.cwd);
+  if (requirements.state === 'unreadable') {
+    return [{
+      level: 'warning',
+      code: 'project_config_unreadable',
+      message: `${requirements.path} is not a valid JSON object, so its requires list was not checked.`,
+      fix: 'Correct the file.',
+    }];
+  }
+  if (requirements.state === 'invalid') {
+    return [{
+      level: 'problem',
+      code: 'requires_invalid',
+      message: `${requirements.path}: ${requirements.problems.join('; ')}.`,
+      fix: 'Correct the requires section.',
+    }];
+  }
+  if (requirements.state !== 'ok') return [];
+
+  const env = host.env ?? process.env;
+  const platform = host.platform ?? process.platform;
+  const container = resolveExecutionBackend(env) !== 'host';
+  // A container worker gets only the names of OMC_TEAM_CONTAINER_ENV; a host worker gets the baseline, its identity and provider keys, and OMC_TEAM_WORKER_ENV_PASSTHROUGH.
+  const listVar = container ? 'OMC_TEAM_CONTAINER_ENV' : 'OMC_TEAM_WORKER_ENV_PASSTHROUGH';
+  const current = parseEnvPassthrough(env[listVar]);
+  const views = requirements.env.length === 0 ? [] : input.workers.map((worker) => ({
+    name: worker.name,
+    providerEnv: container
+      ? {}
+      : { ...getWorkerEnv(input.teamName, worker.name, worker.agentType, env, worker.permissionRole), ...cliHomeEnv(worker.cliHome) },
+    settings: worker.agentType === 'claude' ? claudeSettingsEnv(input, worker, host) : undefined,
+  }));
+
+  const gaps = requirements.env.flatMap((name) => {
+    const leaderHas = isSet(env[name]);
+    const sure: string[] = [];
+    const unsure: string[] = [];
+    for (const view of views) {
+      const receives = leaderHas && (container ? current.includes(name) : workerReceivesEnvName(name, view.providerEnv, env, platform));
+      if (receives || view.settings?.has(name)) continue;
+      if (view.settings === null) unsure.push(view.name);
+      else sure.push(view.name);
+    }
+    return sure.length + unsure.length > 0 ? [{ name, leaderHas, sure, unsure }] : [];
+  });
+
+  // One list to paste: the names already in the variable, then every name that is missing.
+  const list = [...new Set([...adviceNames(current), ...gaps.map((gap) => gap.name)])].join(',');
+  const findings: PreflightFinding[] = [];
+  for (const gap of gaps) {
+    const certain = gap.sure.length > 0;
+    const level = certain ? 'problem' : 'warning';
+    const suffix = certain ? '' : ' Claude settings could not be read, so this is not certain.';
+    if (!gap.leaderHas) {
+      findings.push({
+        level,
+        code: 'env_missing',
+        message: `${gap.name} is not set.${suffix}`,
+        fix: current.includes(gap.name)
+          ? 'Set it in the shell that starts omc team.'
+          : `Set it in the shell that starts omc team, with ${listVar}=${list}.`,
+      });
+    } else {
+      const who = certain ? gap.sure : gap.unsure;
+      findings.push({
+        level,
+        code: 'env_not_passed',
+        message: `${gap.name} is set here, but these workers do not receive it: ${who.join(', ')}.${suffix}`,
+        fix: `Start with ${listVar}=${list}.`,
+      });
+    }
+  }
+  if (!container) {
+    for (const name of missingBin(requirements.bin, env, platform)) {
+      findings.push({ level: 'problem', code: 'bin_missing', message: `${name} is not on PATH.`, fix: 'Install it or add its folder to PATH.' });
+    }
+  }
+  return findings;
 }
 
 export async function runTeamStartPreflight(
@@ -184,6 +312,10 @@ export function formatPreflight(workerCount: number, findings: PreflightFinding[
   const lines = [`Team check: ${counts.join(', ')}`];
   for (const finding of [...problems, ...warnings]) {
     lines.push(`${finding.level}: ${finding.message}`, `  fix: ${finding.fix}`);
+  }
+  const requiresCodes = ['env_missing', 'env_not_passed', 'bin_missing'].filter((code) => findings.some((finding) => finding.code === code));
+  if (requiresCodes.length > 0) {
+    lines.push(`The list is the requires section of .claude/omc.jsonc. To skip one check, set OMC_TEAM_PREFLIGHT_SKIP to its code: ${requiresCodes.join(', ')}.`);
   }
   if (warnings.length > 0 && env.CLAUDECODE === '1') lines.push('Tell the user about these warnings.');
   return lines.join('\n');
