@@ -315,6 +315,7 @@ describe('remerge', () => {
     ['accepts another returned switch', 'return true;', 'return false;', false],
     ['holds another text with escaped double quotes', '  message: "\\"hello\\"",', '  message: "\\"bye\\"",', true],
     ['holds another text with escaped single quotes', "  message: '\\'hello\\'',", "  message: '\\'bye\\'',", true],
+    ['holds another text that ends with a backslash', "path = 'one\\'", "path = 'two\\'", true],
     ['accepts another property', '  "timeout": 100,', '  "retries": 3,', false],
     ['accepts another property with the same value', '  "timeout": 3,', '  "retries": 3,', false],
     ['accepts another property in one line', '{ "timeout": 3 }', '{ "retries": 3 }', false],
