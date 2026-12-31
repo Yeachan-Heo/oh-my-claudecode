@@ -362,25 +362,26 @@ function isCommonLine(repoRoot: string, line: string, dropped: Set<string>, hunk
     && hasLine(repoRoot, leaderSha, line);
 }
 
-/** The lines, without surrounding space, that `tip` has from this commit of its history: it never wrote them itself. */
+/**
+ * The lines, without surrounding space, that `tip` has from this commit of its history: it never wrote them itself. By the
+ * header line of the file, because the same line in another file, such as a blank one, can be the worker's own.
+ */
 function inheritedLines(repoRoot: string, commit: string, tip: string): Map<string, Set<string>> {
-  const lines = new Map<string, Set<string>>();
+  const files = new Map<string, Set<string>>();
   for (const [path, { to }] of changedPaths(repoRoot, `${commit}^`, commit)) {
     if (!to.mode.startsWith('100') || !hasPath(repoRoot, tip, path)) continue;
-    const header = git(
-      repoRoot, '--literal-pathspecs', 'diff-tree', '-r', '-p', '--text', '--unified=0', '--inter-hunk-context=0', '--no-renames',
-      '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none', `${commit}^`, commit, '--', path,
-    ).toString('utf-8').split('\n')[0]!;
+    const lines = new Set<string>();
+    for (const file of addedByFile(repoRoot, `${commit}^`, commit, 0, [path]).keys()) files.set(file, lines);
     let mine = false;
     for (const line of git(
       repoRoot, 'blame', '--line-porcelain', '--no-textconv', '--ignore-revs-file=', `${commit}^..${tip}`, '--', path,
     ).toString('utf-8').split('\n')) {
       if (line.startsWith('\t')) {
-        if (mine) lines.set(header, (lines.get(header) ?? new Set()).add(line.trim()));
+        if (mine) lines.add(line.trim());
       } else if (/^[0-9a-f]{40,64} \d+ \d+/.test(line)) mine = line.startsWith(`${commit} `);
     }
   }
-  return lines;
+  return files;
 }
 
 /**
@@ -405,8 +406,7 @@ export function keepsLinesOf(repoRoot: string, commit: string, base: string, lea
     const lines = own.get(file)?.flat() ?? [];
     if (line !== '' && !word(line) && lines.some(word)) return false;
     return [added, notInLeader].every((byFile) => byFile.get(file)?.flat().includes(line))
-      && ((line !== '' && !isCommonLine(repoRoot, line, new Set(lines), notInLeader.get(file)!, leaderSha))
-        || isInherited(file, line, lines));
+      && ((line !== '' && !isCommonLine(repoRoot, line, new Set(lines), notInLeader.get(file)!, leaderSha)) || isInherited(file, line, lines));
   });
 }
 
@@ -456,17 +456,21 @@ function samePlace(mine: Place, theirs: Place): boolean {
 
 const wordsOf = (text: string): Set<string> => new Set(text.match(/[\p{L}\p{N}_$]+/gu));
 
+/** The line without its numbers and quoted texts: what is left of `const limit = 100;` when only the value may differ. */
+const withoutValues = (line: string): string => line.replace(/"[^"]*"|'[^']*'|`[^`]*`|(?<![\p{L}\p{N}_$])\d[\p{L}\p{N}_.]*/gu, '#');
+
 /**
- * Whether `mine` has an edited form of a line that `theirs` adds: more than half of its words are the same. Equal lines
- * are not edited. The shared words need not be new to the leader's file: an identifier such as `limit` can occur in
- * another function already.
+ * Whether `mine` has an edited form of a line that `theirs` adds: more than half of its words are the same, and one of
+ * them is not in the leader's file, which has only common words such as `const` in both. If the leader's file has all of
+ * them, for example another `const limit`, the lines must differ only in a value. Equal lines are not edited.
  */
-function editsLineOf(mine: Place, theirs: Place): boolean {
+function editsLineOf(mine: Place, theirs: Place, known: Set<string>): boolean {
   const added = ({ text }: Place): string[] => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!.trim());
   const lines = added(mine);
-  return added(theirs).filter((line) => !lines.includes(line)).map(wordsOf).some((words) => lines.map(wordsOf).some((own) => {
-    const shared = Array.from(words).filter((word) => own.has(word));
-    return shared.length * 2 > words.size;
+  return added(theirs).filter((line) => !lines.includes(line)).some((line) => lines.some((own) => {
+    const [words, ownWords] = [wordsOf(line), wordsOf(own)];
+    const shared = Array.from(words).filter((word) => ownWords.has(word));
+    return shared.length * 2 > words.size && (shared.some((word) => !known.has(word)) || withoutValues(line) === withoutValues(own));
   }));
 }
 
@@ -484,8 +488,10 @@ function editsHunksOf(
 ): boolean {
   const pairs = mine.flatMap((own) => hunks.filter((theirs) => samePlace(own, theirs)).map((theirs) => [own, theirs] as const));
   if (pairs.length === 0) return false;
+  const leader = changedPaths(repoRoot, leaderSha, tip).get(path)?.from;
+  const known = wordsOf(leader && /^100/.test(leader.mode) ? git(repoRoot, 'cat-file', 'blob', leader.sha).toString('utf-8') : '');
   // New work can be where the commits had only added lines, so its place alone says nothing.
-  return pairs.some(([own, theirs]) => theirs.start < theirs.end || editsLineOf(own, theirs) || editsWordless(own, theirs));
+  return pairs.some(([own, theirs]) => theirs.start < theirs.end || editsLineOf(own, theirs, known) || editsWordless(own, theirs));
 }
 
 /** The user's configuration must not change output that is parsed: log.showSignature adds the signature check of each commit. */
@@ -585,7 +591,9 @@ function addsEditedCopy(repoRoot: string, formerTip: string, base: string, tip: 
   const pairs = hunksOf(repoRoot, base, tip, path).flatMap((mine) => hunksOf(repoRoot, base, formerTip, path)
     .filter((theirs) => mine.start <= theirs.end && theirs.start <= mine.end).map((theirs) => [mine, theirs] as const));
   if (pairs.length === 0) return false;
-  return pairs.some(([mine, theirs]) => editsLineOf(mine, theirs));
+  const { mode, sha } = changedPaths(repoRoot, base, tip).get(path)!.from;
+  const known = wordsOf(/^100/.test(mode) ? git(repoRoot, 'cat-file', 'blob', sha).toString('utf-8') : '');
+  return pairs.some(([mine, theirs]) => editsLineOf(mine, theirs, known));
 }
 
 /**

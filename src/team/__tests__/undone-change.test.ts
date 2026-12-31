@@ -193,18 +193,21 @@ describe('remerge', () => {
     expect(git('count-objects', '-v')).toBe(objects);
   });
 
-  it('recognizes an edited dropped addition whose identifiers are already elsewhere in the leader file', () => {
+  it.each([
+    ['recognizes an edited dropped addition whose identifiers are already', 'const limit = 100;', 'const limit = 250;', true],
+    ['does not take a new line for an edit of a dropped addition whose shared words are already', 'const a = 5;', 'const b = 5;', false],
+  ])('%s elsewhere in the leader file', (_name, addition, own, expected) => {
     const body = (addition?: string): string => {
       const lines = text().trimEnd().split('\n');
       if (addition !== undefined) lines.splice(14, 0, addition);
       return `${lines.join('\n')}\nfunction other() {\n  const limit = 1;\n  return limit;\n}\n`;
     };
     base = commit({ 'src/a.txt': body() });
-    const dropped = commit({ 'src/a.txt': body('const limit = 100;') });
+    const dropped = commit({ 'src/a.txt': body(addition) });
     commit({ 'src/a.txt': body() });
     git('checkout', '-q', '-b', 'worker', base);
-    const tip = commit({ 'src/a.txt': body('const limit = 250;') });
-    expect(editsPlaceOf(repo, dropped, git('rev-parse', 'lead'), base, tip)).toBe(true);
+    const tip = commit({ 'src/a.txt': body(own) });
+    expect(editsPlaceOf(repo, dropped, git('rev-parse', 'lead'), base, tip)).toBe(expected);
   });
 
   it('scopes inherited blank-line provenance to the file of the dropped commit', () => {

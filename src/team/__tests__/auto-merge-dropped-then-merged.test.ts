@@ -374,6 +374,28 @@ describe('dropped leader commits that a worker still has', () => {
     expect((await handle.drainAndStop()).unmerged).toEqual([{ workerName: fixture.workers[0]!.name, reason: 'worker-base-unknown' }]);
   });
 
+  it('releases a worker that wrote a blank line itself, where it has another one of the dropped commit in another file', async () => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const body = (...lines: string[]): string => `top\n${lines.join('\n')}\nbottom\n`;
+    commit(config.repoRoot, 'x.ts', body('one', 'two'));
+    commit(config.repoRoot, 'y.ts', body('one', 'two'));
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    writeFileSync(join(config.repoRoot, 'x.ts'), body('one', '', 'two'));
+    writeFileSync(join(config.repoRoot, 'y.ts'), body('one', '', 'two'));
+    git(config.repoRoot, 'commit', '-am', 'Add blank lines');
+    commit(config.repoRoot, 'x.ts', body('one', 'two'));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'x.ts', body('one', '', 'two edited'));
+    git(config.repoRoot, 'reset', '--hard', base);
+    commit(config.repoRoot, 'y.ts', body('one', '', 'two'));
+    await poll(handle);
+
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe(body('one', '', 'two edited').trim());
+    expect((await handle.drainAndStop()).unmerged).toEqual([]);
+  });
+
   it('releases a worker that wrote the same blank line itself', async () => {
     const cwd = fixture.workers[0]!.worktreePath;
     const body = (...lines: string[]): string => `top\n${lines.join('\n')}\nbottom\n`;
