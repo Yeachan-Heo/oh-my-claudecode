@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance } from '../leader-nudge-guidance.js';
+import { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance, teamWaitGuidance } from '../leader-nudge-guidance.js';
 import type { TeamSnapshotV2 } from '../runtime-v2.js';
 
 type SnapshotWorker = TeamSnapshotV2['workers'][number];
@@ -49,14 +49,83 @@ describe('deriveTeamLeaderGuidance', () => {
     expect(guidance.message).toContain('omc team api recover-worker');
   });
 
-  it('returns keep-checking-status when workers are still active', () => {
+  it('returns wait-for-team when workers are still active', () => {
     const guidance = deriveTeamLeaderGuidance({
       tasks: { pending: 0, blocked: 0, inProgress: 2, completed: 0, failed: 0 },
       workers: { total: 2, alive: 2, idle: 0, nonReporting: 1 },
     });
 
-    expect(guidance.nextAction).toBe('keep-checking-status');
+    expect(guidance.nextAction).toBe('wait-for-team');
     expect(guidance.reason).toContain('workers_still_active');
+    expect(guidance.message).toContain('team wait <team-name>');
+    expect(guidance.message).not.toContain('Keep checking');
+  });
+
+  it('names the team wait command and does not suggest polling when a wait is given', () => {
+    const guidance = deriveTeamLeaderGuidance({
+      tasks: { pending: 0, blocked: 0, inProgress: 2, completed: 0, failed: 0 },
+      workers: { total: 2, alive: 2, idle: 0, nonReporting: 1 },
+      wait: { teamName: 'demo', running: false },
+    });
+
+    expect(guidance.nextAction).toBe('wait-for-team');
+    expect(guidance.message).toContain('team wait demo');
+    expect(guidance.message).toContain('as a background command');
+    expect(guidance.message).not.toContain('Keep checking');
+  });
+
+  it('tells the leader to end its turn when the wait is already running', () => {
+    const guidance = deriveTeamLeaderGuidance({
+      tasks: { pending: 0, blocked: 0, inProgress: 2, completed: 0, failed: 0 },
+      workers: { total: 2, alive: 2, idle: 0, nonReporting: 1 },
+      wait: { teamName: 'demo', running: true },
+    });
+
+    expect(guidance.nextAction).toBe('wait-for-team');
+    expect(guidance.message).toContain('End your turn');
+    expect(guidance.message).toContain('already running');
+  });
+
+  it('returns check-attention before launching a team when a worker needs attention', () => {
+    const guidance = deriveTeamLeaderGuidance({
+      tasks: { pending: 0, blocked: 0, inProgress: 2, completed: 0, failed: 0 },
+      workers: { total: 2, alive: 1, idle: 0, nonReporting: 1 },
+      attention: 1,
+    });
+
+    expect(guidance.nextAction).toBe('check-attention');
+    expect(guidance.reason).toBe('workers_need_attention:count=1');
+    expect(guidance.message).toContain('Check the workers listed under attention first');
+  });
+
+  it('launches a new team for the same pair without attention', () => {
+    const guidance = deriveTeamLeaderGuidance({
+      tasks: { pending: 0, blocked: 0, inProgress: 2, completed: 0, failed: 0 },
+      workers: { total: 2, alive: 1, idle: 0, nonReporting: 1 },
+    });
+
+    expect(guidance.nextAction).toBe('launch-new-team');
+    expect(guidance.reason).toContain('all_alive_workers_non_reporting');
+  });
+
+  it('launches a new team when no workers are alive even with attention', () => {
+    const guidance = deriveTeamLeaderGuidance({
+      tasks: { pending: 1, blocked: 0, inProgress: 0, completed: 0, failed: 0 },
+      workers: { total: 2, alive: 0, idle: 0, nonReporting: 0 },
+      attention: 1,
+    });
+
+    expect(guidance.nextAction).toBe('launch-new-team');
+    expect(guidance.reason).toContain('no_alive_workers');
+  });
+});
+
+describe('teamWaitGuidance', () => {
+  it('builds the running variant from the team name', () => {
+    const text = teamWaitGuidance('fix-the-bug', true);
+
+    expect(text).toContain('team wait fix-the-bug is already running');
+    expect(text).toContain('End your turn');
   });
 });
 
@@ -70,7 +139,7 @@ describe('buildTeamLeaderGuidanceInput', () => {
 
     const guidance = deriveTeamLeaderGuidance(buildTeamLeaderGuidanceInput(snapshotWith([worker('working', 'dead')])));
 
-    expect(guidance.nextAction).toBe('keep-checking-status');
+    expect(guidance.nextAction).toBe('wait-for-team');
   });
 
   it('does not count a live pane with a dead provider as alive with the switch', () => {
@@ -100,7 +169,7 @@ describe('buildTeamLeaderGuidanceInput', () => {
       buildTeamLeaderGuidanceInput(snapshotWith([worker('working', 'dead'), worker('idle', 'alive')])),
     );
 
-    expect(guidance.nextAction).toBe('keep-checking-status');
+    expect(guidance.nextAction).toBe('wait-for-team');
     expect(guidance.reason).toContain('alive=2,idle=1');
   });
 
@@ -109,7 +178,7 @@ describe('buildTeamLeaderGuidanceInput', () => {
 
     const guidance = deriveTeamLeaderGuidance(buildTeamLeaderGuidanceInput(snapshotWith([worker('working', 'unknown')])));
 
-    expect(guidance.nextAction).toBe('keep-checking-status');
+    expect(guidance.nextAction).toBe('wait-for-team');
     expect(guidance.reason).toContain('alive=1');
   });
 

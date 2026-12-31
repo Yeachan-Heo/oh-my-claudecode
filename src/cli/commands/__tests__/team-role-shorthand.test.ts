@@ -413,6 +413,44 @@ describe('teamCommand role-only shorthand', () => {
     expect(process.exitCode).toBe(1);
   });
 
+  it('gives the leader one next step after a successful start with --json', async () => {
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['1:claude:executor', '--json', 'reply with exactly: PONG']);
+
+    const payload = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as { ok: boolean; next?: string };
+    expect(payload.ok).toBe(true);
+    expect(payload.next).toContain('team wait fix-the-bug');
+  });
+
+  it('prints the wait step as leader_next_action and leader_guidance after a successful start', async () => {
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['1:claude:executor', 'reply with exactly: PONG']);
+
+    const lines = logSpy.mock.calls.flat() as string[];
+    expect(lines).toContain('leader_next_action=wait-for-team');
+    expect(lines.find((line) => line.startsWith('leader_guidance='))).toContain('team wait fix-the-bug');
+  });
+
+  it('gives no next step after a failed start with --json', async () => {
+    runtimeV2Mocks.startTeamV2.mockResolvedValueOnce({
+      teamName: 'fix-the-bug',
+      sessionName: 'team-session',
+      instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      config: { worker_count: 1 },
+      startupFailures: [{ worker: 'worker-1', reason: 'worker_startup_evidence_missing' }],
+    });
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['1:claude:executor', '--json', 'reply with exactly: PONG']);
+
+    const payload = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as Record<string, unknown>;
+    expect(payload.ok).toBe(false);
+    expect(payload).not.toHaveProperty('next');
+    expect(process.exitCode).toBe(1);
+  });
+
   it('prints observed instance_id on name-only status', async () => {
     const { teamCommand } = await import('../team.js');
 

@@ -1213,11 +1213,11 @@ export async function main(): Promise<void> {
       for (const entry of deriveWorkerAttention(snap)) {
         process.stderr.write(`[runtime-cli/v2] ${formatWorkerAttention(entry)}\n`);
       }
-      if (leaderGuidance.nextAction === 'keep-checking-status') {
+      if (leaderGuidance.nextAction === 'wait-for-team') {
         lastLeaderNudgeReason = '';
       }
       if (
-        leaderGuidance.nextAction !== 'keep-checking-status'
+        leaderGuidance.nextAction !== 'wait-for-team'
         && leaderGuidance.reason !== lastLeaderNudgeReason
       ) {
         const binding = runtimeInstanceBinding(teamName, cwd, instanceId);
