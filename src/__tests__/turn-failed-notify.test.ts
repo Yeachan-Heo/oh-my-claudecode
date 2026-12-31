@@ -241,6 +241,7 @@ describe('turn-failed-notify.mjs (StopFailure)', () => {
     const run = runScriptDirect();
     expect(run.status).toBe(0);
     expect(run.stdout).toBe('');
+    expect(run.stderr).toBe('');
     await waitForCalls(1, 10_000);
     expect(notifyCalls().map((call) => call.event)).toEqual(['turn-failed']);
     expect(notifyCalls()[0].payload).toMatchObject({ reason: SENTENCE });
@@ -252,6 +253,7 @@ describe('turn-failed-notify.mjs (StopFailure)', () => {
     const run = runScriptDirect(env);
     expect(run.status).toBe(0);
     expect(run.stdout).toBe('');
+    expect(run.stderr).toBe('');
     await settle();
     expect(notifyCalls()).toEqual([]);
     expect(existsSync(sentFile())).toBe(false);
@@ -262,6 +264,7 @@ describe('turn-failed-notify.mjs (StopFailure)', () => {
     const run = runScriptDirect();
     expect(run.status).toBe(0);
     expect(run.stdout).toBe('');
+    expect(run.stderr).toBe('');
     await settle();
     expect(notifyCalls()).toEqual([]);
     expect(existsSync(sentFile())).toBe(false);

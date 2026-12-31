@@ -27,7 +27,7 @@ import { describeTurnFailure } from './lib/turn-failure.mjs';
 
 // run.cjs holds the gate; the script loads it rather than keeping a second copy of the rule.
 const require = createRequire(import.meta.url);
-const { turnFailedPreCheck } = require('../run.cjs');
+const { turnFailedPreCheck } = require('./run.cjs');
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 
 /** A repeat of the same key inside this window is not sent. */
