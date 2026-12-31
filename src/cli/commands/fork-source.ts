@@ -26,23 +26,35 @@ export type ForkSourceResult = ForkSource | { unknown: true } | null;
 
 const SHA_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 
-/** Remote name or URL for fetching `target`, reusing an existing remote when one points at it. */
-export function githubReviewRemote(target: string, remotes: string): string {
+// teleport gives each pull request's push remote this name. Fetches must not go through it.
+const PULL_REQUEST_PUSH_REMOTE = /^omc-pr-\d+$/;
+
+/** The remote that already fetches from `target`, or null. Pull request push remotes are skipped. */
+export function matchingGitHubRemote(target: string, remotes: string): string | null {
+  for (const line of remotes.split(/\r?\n/)) {
+    const match = line.match(/^(\S+)\s+(\S+)\s+\(fetch\)(?:\s|$)/);
+    if (!match || PULL_REQUEST_PUSH_REMOTE.test(match[1])) continue;
+    const [, name, url] = match;
+    const parsed = parseRemoteUrl(url);
+    if (parsed?.provider === 'github' && `${parsed.owner}/${parsed.repo}`.toLowerCase() === target.toLowerCase()) return name;
+  }
+  return null;
+}
+
+/** The address that fetches `target` when no remote does. It reuses origin's SSH transport, never its HTTPS credentials. */
+export function githubRepositoryUrl(target: string, remotes: string): string {
   let prefix = 'https://github.com/';
   for (const line of remotes.split(/\r?\n/)) {
     const match = line.match(/^(\S+)\s+(\S+)\s+\(fetch\)(?:\s|$)/);
-    if (!match) continue;
-    const [, name, url] = match;
-    const parsed = parseRemoteUrl(url);
-    if (parsed?.provider !== 'github') continue;
-    if (`${parsed.owner}/${parsed.repo}`.toLowerCase() === target.toLowerCase()) return name;
-
-    // Reuse origin's SSH transport for an unconfigured fork, never its HTTPS credentials.
-    if (name === 'origin') {
-      prefix = url.match(/^(?:git@github\.com:|ssh:\/\/git@github\.com(?::\d+)?\/)/i)?.[0] ?? prefix;
-    }
+    if (!match || match[1] !== 'origin') continue;
+    prefix = match[2].match(/^(?:git@github\.com:|ssh:\/\/git@github\.com(?::\d+)?\/)/i)?.[0] ?? prefix;
   }
   return `${prefix}${target}.git`;
+}
+
+/** Remote name or URL for fetching `target`, reusing an existing remote when one points at it. */
+export function githubReviewRemote(target: string, remotes: string): string {
+  return matchingGitHubRemote(target, remotes) ?? githubRepositoryUrl(target, remotes);
 }
 
 function gitRemotes(repoRoot: string): string {
