@@ -6,8 +6,8 @@ import { teamCommand } from '../team.js';
 
 const LIST_TASKS_NEXT = 'Run omc team api list-tasks to see the task ids.';
 const CLAIM_CONFLICT_NEXT = 'Read the task with omc team api read-task. Do not work on a task that another worker holds.';
-const RENEW_INVALID_TRANSITION_NEXT = 'The task is no longer in progress, so this claim cannot be renewed. Read the task with omc team api read-task and do not keep working on it under the old claim.';
-const TRANSITION_INVALID_TRANSITION_NEXT = 'Read the task with omc team api read-task and use its current status as from. If it is no longer in_progress, your claim has ended: do not send this result again.';
+const RENEW_INVALID_TRANSITION_NEXT = 'The task is no longer in progress, so this claim cannot be renewed. Read the task with omc team api read-task and do not keep working on it under the old claim. Tell leader-fixed what you have done so far with omc team api send-message.';
+const TRANSITION_INVALID_TRANSITION_NEXT = 'Read the task with omc team api read-task. If it is still in_progress, send the transition again with from in_progress and to completed or failed. Otherwise your claim has ended: do not retry the transition; send your result to leader-fixed with omc team api send-message.';
 
 /** Helper: capture console.log output during a callback */
 async function captureLog(fn: () => Promise<void>): Promise<string[]> {
@@ -133,7 +133,7 @@ describe('omc team api next step', () => {
     expect(Object.keys(envelope)).not.toContain('next');
   });
 
-  it('gives the read-task step for renew-task-claim on a pending task, without as from', async () => {
+  it('gives the read-task step for renew-task-claim on a pending task, and tells leader-fixed what was done', async () => {
     const created = await runApi(['create-task', '--input', JSON.stringify({
       team_name: TEAM_NAME,
       subject: 'Renew pending task',
@@ -149,10 +149,10 @@ describe('omc team api next step', () => {
     expect(envelope.ok).toBe(true);
     expect(envelope.data).toEqual({ ok: false, error: 'invalid_transition' });
     expect(envelope.next).toBe(RENEW_INVALID_TRANSITION_NEXT);
-    expect(envelope.next).not.toContain('as from');
+    expect(envelope.next).toContain('Tell leader-fixed what you have done so far with omc team api send-message.');
   });
 
-  it('gives the read-task step for renew-task-claim on a blocked task, without as from', async () => {
+  it('gives the read-task step for renew-task-claim on a blocked task, and tells leader-fixed what was done', async () => {
     await writeFile(join(wd, '.omc', 'state', 'team', TEAM_NAME, 'tasks', 'task-1.json'), JSON.stringify({
       id: '1',
       subject: 'Blocked task',
@@ -172,10 +172,10 @@ describe('omc team api next step', () => {
     expect(envelope.ok).toBe(true);
     expect(envelope.data).toEqual({ ok: false, error: 'invalid_transition' });
     expect(envelope.next).toBe(RENEW_INVALID_TRANSITION_NEXT);
-    expect(envelope.next).not.toContain('as from');
+    expect(envelope.next).toContain('Tell leader-fixed what you have done so far with omc team api send-message.');
   });
 
-  it('keeps the as-from step for invalid_transition from transition-task-status', async () => {
+  it('gives the in-progress check for invalid_transition from transition-task-status', async () => {
     const created = await runApi(['create-task', '--input', JSON.stringify({
       team_name: TEAM_NAME,
       subject: 'Transition pending task',
@@ -192,7 +192,8 @@ describe('omc team api next step', () => {
     expect(envelope.ok).toBe(true);
     expect(envelope.data).toEqual({ ok: false, error: 'invalid_transition' });
     expect(envelope.next).toBe(TRANSITION_INVALID_TRANSITION_NEXT);
-    expect(envelope.next).toContain('use its current status as from');
+    expect(envelope.next).toContain('If it is still in_progress, send the transition again');
+    expect(envelope.next).toContain('send your result to leader-fixed with omc team api send-message.');
   });
 
   it('prints the next step to stderr only when read-task fails without --json', async () => {
@@ -214,7 +215,8 @@ describe('omc team api next step', () => {
 
     const { stdout, stderr } = await runApiText(['claim-task', '--input', claimInput]);
 
-    expect(JSON.parse(stdout)).toEqual({ ok: false, error: 'claim_conflict' });
+    expect(stdout.split('\n')[0]).toBe('ok operation=claim-task');
+    expect(JSON.parse(stdout.slice('ok operation=claim-task\n'.length))).toEqual({ ok: false, error: 'claim_conflict' });
     expect(stderr).toBe(`next: ${CLAIM_CONFLICT_NEXT}`);
     expect(process.exitCode ?? 0).toBe(0);
   });

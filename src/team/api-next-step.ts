@@ -11,7 +11,7 @@ const PARSE_FAILURE_NEXT_STEP =
   'Run omc team api --help to see the operations, then omc team api <operation> --help for the required fields and an example.';
 
 const RENEW_INVALID_TRANSITION_NEXT_STEP =
-  'The task is no longer in progress, so this claim cannot be renewed. Read the task with omc team api read-task and do not keep working on it under the old claim.';
+  'The task is no longer in progress, so this claim cannot be renewed. Read the task with omc team api read-task and do not keep working on it under the old claim. Tell leader-fixed what you have done so far with omc team api send-message.';
 
 const NEXT_STEP_BY_CODE = new Map<string, string>([
   ['team_not_found', 'Check team_name, and run the command from the project that started the team.'],
@@ -21,7 +21,10 @@ const NEXT_STEP_BY_CODE = new Map<string, string>([
   ['blocked_dependency', 'Wait until the listed dependencies are completed, then claim the task again.'],
   ['already_terminal', 'The task is already finished. Do not change it; take the next assigned task.'],
   ['lease_expired', 'Your claim ended and cannot be renewed. Send your result to leader-fixed with omc team api send-message.'],
-  ['invalid_transition', 'Read the task with omc team api read-task and use its current status as from. If it is no longer in_progress, your claim has ended: do not send this result again.'],
+  [
+    'invalid_transition',
+    'Read the task with omc team api read-task. If it is still in_progress, send the transition again with from in_progress and to completed or failed. Otherwise your claim has ended: do not retry the transition; send your result to leader-fixed with omc team api send-message.',
+  ],
   [
     'missing_delegation_compliance_evidence',
     'Send the transition again with a result that has a summary, verification and a line Subagent skip reason: <why>.',
