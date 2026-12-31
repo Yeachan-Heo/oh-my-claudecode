@@ -830,9 +830,10 @@ async function parseTeamApiArgs(args: string[]): Promise<{
     input = parseTeamApiInputJson(await readTeamApiStdin());
   } else if (stdinSource?.kind === 'text') {
     const field = stdinSource.field;
+    // Checked before reading, so a duplicate field never waits on a slow or open-ended pipe.
+    if (Object.hasOwn(input, field)) throw new Error(`${field} is given twice: in --input and on standard input`);
     const text = (await readTeamApiStdin()).replace(/\r?\n$/, '');
     if (text === '') throw new Error('--text-stdin: standard input is empty');
-    if (Object.hasOwn(input, field)) throw new Error(`${field} is given twice: in --input and on standard input`);
     input[field] = text;
   }
   return { operation, input, json };
