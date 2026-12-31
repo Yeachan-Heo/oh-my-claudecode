@@ -1059,7 +1059,9 @@ export async function startMergeOrchestrator(
       if (missing.some(([, parent]) => !parent)) return true;
       // The worker can have taken the commits out together, where one of them alone would conflict.
       const workerBases = mergeBases(workerSha, leaderSha);
-      if (bases.every((base) => remerge(repoRoot, tip, base, workerSha) === 'same')
+      // Or it merged the leader again and took the leader's version where the two conflicted.
+      const tookOut = (base: string): boolean => remerge(repoRoot, tip, base, workerSha) === 'same';
+      if ((bases.every(tookOut) || (workerBases.length > 0 && workerBases.every(tookOut)))
         && !workerBases.some((base) => addsLinesOf(repoRoot, missing.map(([sha]) => sha), base, workerSha))) return false;
       return missing.some(([sha, parent]) => (
         // Where the worker's files are the leader's, a merge changes nothing; only moved lines could still come back.

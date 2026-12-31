@@ -166,6 +166,38 @@ describe('dropped leader commits that a worker still has', () => {
   });
 
   it.each([
+    ['the new value', '200', false, true],
+    ['the new value, after a restart', '200', true, true],
+    ['the dropped value', '100', false, false],
+  ])('when the leader amends a line and the worker resolves the conflict to %s, merges it only if nothing comes back', async (_name, value, restart, expected) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const body = (limit: string, own = 'const last = 18;'): string => (
+      [`const limit = ${limit};`, ...Array.from({ length: 16 }, (_, i) => `const line${i} = ${i};`), own, ''].join('\n')
+    );
+    commit(config.repoRoot, 'x.ts', body('1'));
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    let handle = await start(base);
+    await handle.pollOnce();
+    commit(config.repoRoot, 'x.ts', body('100'));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'x.ts', body('100', 'const own = true;'));
+    writeFileSync(join(config.repoRoot, 'x.ts'), body('200'));
+    git(config.repoRoot, 'commit', '--amend', '-am', 'Amend x.ts');
+    expect(() => mergeLeader(cwd)).toThrow();
+    writeFileSync(join(cwd, 'x.ts'), body(value, 'const own = true;'));
+    git(cwd, 'commit', '--no-edit', '-a');
+    if (restart) {
+      await handle.drainAndStop();
+      handle = await start(base);
+    }
+    await poll(handle);
+
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe(body('200', expected ? 'const own = true;' : undefined).trim());
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+  });
+
+  it.each([
     ['reverted the dropped work', false, true, false, false, undefined, true],
     ['reverted the dropped work, after a restart', false, true, false, true, undefined, true],
     ['did not revert the dropped work', false, false, false, false, undefined, false],
