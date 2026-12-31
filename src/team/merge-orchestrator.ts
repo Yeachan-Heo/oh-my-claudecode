@@ -1903,7 +1903,13 @@ export async function startMergeOrchestrator(
       if (entry.oldSha !== cursor) return false;
       // `git stash` and `git reset --hard HEAD` record a reset that leaves HEAD where it was.
       if (isNoOpReflogEntry(entry)) continue;
-      const rebased = rebasesChecked && !['none', 'ambiguous', 'reset'].includes(parseRebaseReflogPhase(entry.message));
+      const phase = parseRebaseReflogPhase(entry.message);
+      // A `--rebase-merges` topology rebuild emits non-no-op `rebase (reset)` entries. Callers that pass
+      // `rebasesChecked` have already verified their destinations, so accept them unlike a plain reset.
+      const topologyReset = phase === 'reset'
+        && /(?:^| )\(reset\)$/.test(entry.message.slice(0, entry.message.indexOf(':')));
+      const rebased = rebasesChecked && !['none', 'ambiguous'].includes(phase)
+        && (phase !== 'reset' || topologyReset);
       if (!rebased && !/^commit(?::| \((?:initial|amend)\):)/.test(entry.message)) return false;
       if (entry.message.startsWith('commit (amend):') && isMergeCommit(entry.oldSha)) return false;
       cursor = entry.newSha;

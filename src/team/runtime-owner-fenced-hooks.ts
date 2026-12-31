@@ -160,11 +160,9 @@ export function classifyFencedOwnerHook(
       if (owner === 'gone') return { status: 'exited' };
       if (owner === 'other') return { status: 'skip' };
       if (owner === 'unknown') return { status: 'inconclusive' };
-      const terminal = hookTerminalMembership(pid);
-      if (terminal === 'terminal') return { status: 'skip' };
-      if (terminal === 'inconclusive') return { status: 'inconclusive' };
       // A permanently denied cwd (for example a non-dumpable ssh-agent) of this user is skipped only
-      // when nothing readable ties it to this team. A marker or an empty environment stays inconclusive.
+      // when nothing readable ties it to this team. Check a readable marker before letting terminal
+      // membership exempt a foreground Git hook that left the owner session and could still update refs.
       const environment = readLinuxHookEnvironment(pid);
       if (environment.kind === 'ok') {
         if (environment.value === '' || environment.value.split('\0').includes(context.marker)) {
@@ -173,6 +171,9 @@ export function classifyFencedOwnerHook(
         return { status: 'skip' };
       }
       if (environment.kind === 'gone') return { status: 'exited' };
+      const terminal = hookTerminalMembership(pid);
+      if (terminal === 'terminal') return { status: 'skip' };
+      if (terminal === 'inconclusive') return { status: 'inconclusive' };
       if (environment.kind === 'denied') return { status: 'skip' };
       return { status: 'inconclusive' };
     }

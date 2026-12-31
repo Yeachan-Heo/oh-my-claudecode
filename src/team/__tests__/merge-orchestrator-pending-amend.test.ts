@@ -203,6 +203,32 @@ describe('pending registration bases after worker amendments', () => {
     expect(existsSync(join(repoRoot, 'removed.txt'))).toBe(false);
   }, 30_000);
 
+  it('merges saved merge work that the worker rebased with --rebase-merges onto its own earlier commit', async () => {
+    const teamName = `pending-own-rebase-merges-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, worker, config } = await setup(teamName);
+    const first = await fixture.commitFile(worker.name, 'first.txt', 'first\n');
+    git(worker.worktreePath, 'checkout', '-qb', 'worker-side');
+    await fixture.commitFile(worker.name, 'side.txt', 'side\n');
+    git(worker.worktreePath, 'checkout', '-q', worker.branch);
+    await fixture.commitFile(worker.name, 'second.txt', 'second\n');
+    git(worker.worktreePath, 'merge', '-q', '--no-ff', '-m', 'worker merge', 'worker-side');
+    await saveUnmergedTip(config, worker.name, base);
+    git(worker.worktreePath, '-c', 'user.name=Rebased', 'rebase', '-q', '--force-rebase', '--rebase-merges', first);
+    expect(readFileSync(headReflogPath(worker.worktreePath), 'utf-8')).toMatch(/\(reset\): /);
+    const tip = fixture.getBranchSha(worker.branch);
+
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name, base);
+    for (let poll = 0; poll < 5; poll += 1) await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(drained.unmerged).toEqual([]);
+    expect(isAncestorOfLeader(tip)).toBe(true);
+    expect(pendingBases(repoRoot, teamName)[worker.name]).toBeUndefined();
+  }, 30_000);
+
   it('merges saved work that the worker force-rebased onto a newer worker commit', async () => {
     const teamName = `pending-own-newer-rebase-${randomUUID().slice(0, 12)}`;
     const { repoRoot, base, worker, config } = await setup(teamName);
