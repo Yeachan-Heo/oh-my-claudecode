@@ -1,13 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   awaitWorkerLaunchAcknowledgement,
   prepareWorkerLaunchAttempt,
+  retireAndCleanupCurrentWorkerLaunchAttempt,
   type WorkerLaunchAttempt,
 } from '../worker-launch-ack.js';
 import { getWorkerProviderLiveness } from '../worker-provider-liveness.js';
+import * as hostBoot from '../host-boot.js';
 import { hostBootNow, isTeamFromEarlierBoot } from '../host-boot.js';
 import * as processUtils from '../../platform/process-utils.js';
 
@@ -77,6 +80,28 @@ async function recordProviderExit(attempt: WorkerLaunchAttempt): Promise<void> {
 
 function worker(attemptId: string | undefined) {
   return { name: 'worker-1', pane_id: '%2', worker_cli: 'claude' as const, launch_attempt_id: attemptId };
+}
+
+async function spawnGroupWithLiveChild(): Promise<number> {
+  const leader = spawn(process.execPath, ['-e',
+    `const { spawn } = require('node:child_process');\n`
+    + `const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });\n`
+    + `child.unref();`,
+  ], { detached: true, stdio: 'ignore' });
+  const groupId = leader.pid!;
+  await new Promise<void>((resolve, reject) => {
+    leader.once('error', reject);
+    leader.once('exit', () => resolve());
+  });
+  return groupId;
+}
+
+async function reusedIdentityOfCurrentProcess(): Promise<string> {
+  const currentIdentity = await processUtils.getProcessStartIdentity(process.pid);
+  expect(currentIdentity).toBeTruthy();
+  return currentIdentity!.startsWith('ticks:')
+    ? `ticks:${BigInt(currentIdentity!.slice('ticks:'.length)) + 1n}`
+    : String(BigInt(currentIdentity!) + 1n);
 }
 
 describe('getWorkerProviderLiveness', () => {
@@ -199,6 +224,94 @@ describe('getWorkerProviderLiveness', () => {
     }
     await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
       .rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it.runIf(process.platform !== 'win32').each([
+    ['a dead provider', 999_999_999],
+    ['a reused provider', process.pid],
+  ])('does not prove %s ended by an earlier boot when its start is after the boot time', async (_name, pid) => {
+    const attempt = await acceptedAttempt();
+    const expected = JSON.parse(await readFile(attempt.expectedPath, 'utf8')) as Record<string, unknown>;
+    const nowBoot = hostBootNow();
+    await writeFile(attempt.startedPath, JSON.stringify({
+      ...expected, kind: 'worker_launch_provider_started', pid,
+      process_start_identity: pid === process.pid ? await reusedIdentityOfCurrentProcess() : '1',
+      process_group_id: 999_998,
+      written_at: new Date((nowBoot.boot_time + 600) * 1000).toISOString(),
+    }));
+
+    await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
+      earlierBoot: { currentBootTime: nowBoot.boot_time },
+    })).resolves.toBe(pid === process.pid ? 'unknown' : 'dead');
+    await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
+      .rejects.toMatchObject({ code: 'ENOENT' });
+    const cleanup = vi.fn(async () => true);
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(attempt, 'ended_by_reboot', cleanup))
+      .resolves.toBe(false);
+    expect(cleanup).not.toHaveBeenCalled();
+    expect(processUtils.isProcessAlive(pid)).toBe(pid === process.pid);
+  });
+
+  it.runIf(process.platform !== 'win32').each([
+    ['a dead provider with a missing start time', 999_999_999, undefined],
+    ['a dead provider with a malformed start time', 999_999_999, 'not-a-date'],
+    ['a reused provider with a missing start time', process.pid, undefined],
+    ['a reused provider with a malformed start time', process.pid, 'not-a-date'],
+  ])('does not prove %s ended by an earlier boot and keeps retirement refused', async (_name, pid, writtenAt) => {
+    const attempt = await acceptedAttempt();
+    const expected = JSON.parse(await readFile(attempt.expectedPath, 'utf8')) as Record<string, unknown>;
+    const nowBoot = hostBootNow();
+    await writeFile(attempt.startedPath, JSON.stringify({
+      ...expected, kind: 'worker_launch_provider_started', pid,
+      process_start_identity: pid === process.pid ? await reusedIdentityOfCurrentProcess() : '1',
+      process_group_id: 999_998,
+      written_at: writtenAt,
+    }));
+
+    await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
+      earlierBoot: { currentBootTime: nowBoot.boot_time },
+    })).resolves.toBe('unknown');
+    await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
+      .rejects.toMatchObject({ code: 'ENOENT' });
+    const cleanup = vi.fn(async () => true);
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(attempt, 'ended_by_reboot', cleanup))
+      .resolves.toBe(false);
+    expect(cleanup).not.toHaveBeenCalled();
+    expect(processUtils.isProcessAlive(pid)).toBe(pid === process.pid);
+  });
+
+  it.runIf(process.platform === 'linux').each([
+    ['the current boot id', 'boot-new'],
+    ['no boot id', undefined],
+  ])('does not let a forward clock step grant previous-boot cleanup to a launch with %s', async (_name, bootId) => {
+    const attempt = await acceptedAttempt();
+    const expected = JSON.parse(await readFile(attempt.expectedPath, 'utf8')) as Record<string, unknown>;
+    const groupId = await spawnGroupWithLiveChild();
+    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue('boot-new');
+    try {
+      // The provider launched now, then the wall clock stepped forward: its start looks pre-boot to the clock check.
+      const steppedBootTime = Math.floor(Date.now() / 1000) + 3_600;
+      await writeFile(attempt.startedPath, JSON.stringify({
+        ...expected, kind: 'worker_launch_provider_started', pid: groupId, process_start_identity: '1',
+        process_group_id: groupId,
+        ...(bootId !== undefined ? { boot_id: bootId } : {}),
+        written_at: new Date().toISOString(),
+      }));
+
+      await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
+        earlierBoot: { currentBootTime: steppedBootTime },
+      })).resolves.toBe('dead');
+      await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
+        .rejects.toMatchObject({ code: 'ENOENT' });
+      const cleanup = vi.fn(async () => true);
+      await expect(retireAndCleanupCurrentWorkerLaunchAttempt(attempt, 'ended_by_reboot', cleanup))
+        .resolves.toBe(false);
+      expect(cleanup).not.toHaveBeenCalled();
+      expect(() => process.kill(-groupId, 0)).not.toThrow();
+    } finally {
+      bootSpy.mockRestore();
+      try { process.kill(-groupId, 'SIGKILL'); } catch { /* already absent */ }
+    }
   });
 
   it.each([
