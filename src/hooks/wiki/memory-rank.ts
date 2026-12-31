@@ -297,9 +297,11 @@ function matchTerm(
 }
 
 /**
- * A title, alias or tag field. Each of its texts is judged alone: an exact word of a text admits the entry only when the
- * query's exact words make up at least half of that text's words, so the aliases of one entry do not dilute each other.
- * A word that no query term can be (see isQueryTerm) is left out of that half, and so is a CJK bigram: it repeats two
+ * A title, alias or tag field. Each of its texts is judged alone: an exact word of a text admits the entry only when
+ * the query's exact words make up enough of that text's words, so the aliases of one entry do not dilute each other.
+ * A text of three or more words with no CJK character needs more than half. In a longer title, half of the words
+ * can be common words alone, so a question that shares only those would admit the entry. Any other text needs half.
+ * A word that no query term can be (see isQueryTerm) is left out of the count, and so is a CJK bigram: it repeats two
  * characters of its run, so a CJK text is judged by its characters.
  */
 function headFieldOf(weight: number, texts: readonly string[], termTexts: ReadonlySet<string>): Field {
@@ -315,7 +317,8 @@ function headFieldOf(weight: number, texts: readonly string[], termTexts: Readon
       countable++;
       if (termTexts.has(word)) hits++;
     }
-    if (hits > 0 && hits * 2 >= countable) {
+    const needMore = countable >= 3 && !CJK_CHAR.test(text);
+    if (hits > 0 && (needMore ? hits * 2 > countable : hits * 2 >= countable)) {
       for (const word of own) if (termTexts.has(word)) headWords.add(word);
     }
   }
@@ -418,7 +421,8 @@ interface Row {
  * the weight of all query terms, including those no entry has. A term weighs by wordWeight, counting only the entries of
  * the current project, team and library, so another project's entries never change it. A term none of them has weighs as
  * the rarest. An entry is also returned when an exact title, alias or tag word of it weighs at least
- * HEAD_WORD_MIN_WEIGHT, and its exact words make up half of that text (see headFieldOf). The field weights and the age only
+ * HEAD_WORD_MIN_WEIGHT, and its exact words make up enough of that text: more than half for a text of three or
+ * more words with no CJK character, half for any other (see headFieldOf). The field weights and the age only
  * order the hits. A replaced entry is returned only for a date before its replacement.
  */
 export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRankCandidate[]): MemoryRankHit[] {

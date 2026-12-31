@@ -11,7 +11,7 @@ import path from 'path';
 import { secretsDir, setSecret } from '../../../../scripts/lib/secret-store.mjs';
 import { deletePage, getWikiDir, serializePage, writePage } from '../../wiki/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
-import { findMemoryDoc, globalWikiDir, searchMemoryWiki } from '../../wiki/memory-index.js';
+import { findMemoryDoc, globalWikiDir, refreshIndex, searchMemoryWiki } from '../../wiki/memory-index.js';
 import { listLiveClaims, serializeClaim } from '../../wiki/claims.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../wiki/types.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
@@ -1467,6 +1467,7 @@ describe('local gate (OMC_MEMORY=1)', () => {
   it('shows the title of an own unapproved page, and no title of a team page', async () => {
     writePage(root, wikiPage('team.md', 'Deploy team plan', 'Deploy team plan notes.', { origin: 'team', created: OLD }));
     writePage(root, wikiPage('own.md', 'Deploy own plan', 'Deploy own plan notes.', { created: OLD }));
+    await refreshIndex(root);
     const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: 'Jaki jest plan deploy na produkcji?', env: LOCAL, now: Date.now() });
     expect(result.context).toContain('Deploy own plan');
     expect(result.context ?? '').not.toContain('Deploy team plan');
@@ -1474,6 +1475,7 @@ describe('local gate (OMC_MEMORY=1)', () => {
 
   it('does not show the same title in the next turn', async () => {
     writePage(root, wikiPage('own.md', 'Deploy own plan', 'Deploy own plan notes.', { created: OLD }));
+    await refreshIndex(root);
     const prompt = 'Jaki jest plan deploy na produkcji?';
     const first = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt, env: LOCAL, now: Date.now() });
     expect(first.context).toContain('Deploy own plan');
@@ -1483,6 +1485,7 @@ describe('local gate (OMC_MEMORY=1)', () => {
 
   it('keeps a shown title out of the injected records, the pre-compaction list and the memory-utility observations', async () => {
     writePage(root, wikiPage('own.md', 'Deploy own plan', 'Deploy own plan notes.', { created: OLD }));
+    await refreshIndex(root);
     const prompt = 'Jaki jest plan deploy na produkcji?';
     await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt, env: LOCAL, now: Date.now() });
     const state = readState(root, SESSION);

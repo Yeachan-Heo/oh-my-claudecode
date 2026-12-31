@@ -382,6 +382,17 @@ describe('rankMemory admits by title words', () => {
     expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
   });
 
+  it('does not admit a four-word title of which only two common words are in the question', () => {
+    const candidate = entry({ id: 'e', title: 'Przypomnienie wysłane dwa razy' });
+    expect(rankMemory(query('Czy coś się dzieje dwa razy w tygodniu?'), [candidate])).toEqual([]);
+  });
+
+  it('admits a four-word title of which three words are in the question', () => {
+    const candidate = entry({ id: 'e', title: 'Przypomnienie wysłane dwa razy' });
+    const hits = rankMemory(query('Dlaczego ten efekt Reacta uruchamia się przypomnienie wysłane dwa?'), [candidate]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
+  });
+
   it('does not admit an entry by a title in which a quarter of the words are exact', () => {
     expect(rankMemory(query('alfa zeta eta theta'), [entry({ id: 'e', title: 'Alfa beta gamma delta' })])).toEqual([]);
   });
