@@ -471,7 +471,7 @@ function packAlways(messages: readonly InboundMessage[], maxChars: number, encod
     const joined = joinTexts(group);
     const text = group.length === 1 ? fitToBudget(joined, maxChars, encode) : joined;
     if (text === "") released.push(...group);
-    else injections.push({ text, messages: group });
+    else injections.push({ text, messages: group, own: group });
   }
   return { injections, released };
 }
@@ -479,7 +479,13 @@ function packAlways(messages: readonly InboundMessage[], maxChars: number, encod
 /** A text typed into a pane, with the messages it carries: their queue rows settle once the text is typed in. */
 export interface Injection {
   text: string;
+  /** Every message the text carries, its context included. */
   messages: InboundMessage[];
+  /**
+   * The messages of the batch that was considered; the rest of `messages` is context from earlier messages. Set when the
+   * text is decided, so a put-back injection keeps them.
+   */
+  own: InboundMessage[];
 }
 
 /** What the activation decided for one batch: the texts to type, and the messages that end without an injection. */
@@ -531,7 +537,7 @@ export class ChatActivation {
         const carried = [...history, message];
         history.length = 0;
         if (text === "") released.push(...carried);
-        else injections.push({ text, messages: carried });
+        else injections.push({ text, messages: carried, own: carried.filter((item) => messages.includes(item)) });
       } else {
         history.push(message);
         if (history.length > route.historyLimit) released.push(...history.splice(0, history.length - route.historyLimit));

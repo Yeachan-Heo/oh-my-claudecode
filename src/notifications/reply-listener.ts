@@ -1332,10 +1332,10 @@ export async function deliverRoutedMessages(
       if (outcome === "delivered") {
         state.messagesInjected++;
         if (route.platform === "feishu" && route.appId !== undefined) {
-          // Only this batch's messages: a mention injection also carries context from earlier batches, which this batch does not own.
+          // Only the messages this batch owns, decided with the injection: a mention injection also carries context from
+          // earlier messages, which this batch does not own.
           // Not awaited: the reaction request must not hold up the other routes of this poll tick
-          const current = injection.messages.filter((message) => batch.messages.includes(message));
-          void markLarkProcessing(config, route.appId, route.chat, current);
+          void markLarkProcessing(config, route.appId, route.chat, injection.own);
         }
         if (paneId === batch.match.paneId) setImmediate(() => nameSessionPane(paneId, batch.text));
         await settleRouted(injection.messages, "delivered");

@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { spawn } = vi.hoisted(() => ({ spawn: vi.fn() }));
@@ -27,8 +28,8 @@ beforeEach(() => {
   spawn.mockImplementation(() => {
     const child = Object.assign(new EventEmitter(), {
       stdin: { on: () => {}, end: () => {} },
-      stdout: new EventEmitter(),
-      stderr: new EventEmitter(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
     });
     setImmediate(() => child.emit('close', 0, null));
     return child;

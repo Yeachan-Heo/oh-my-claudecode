@@ -1239,9 +1239,12 @@ describe("routed messages without a queue row that the rate limit or a failed in
   /** A message that names the bot by its @username. */
   const mentionOf = (updateId: number, messageId: number, text: string, fromId: number, chat: string) =>
     withFields(update(updateId, messageId, text, fromId, Number(chat)), { entities: [{ type: "mention", offset: 0, length: 8 }] });
-  /** A rate limiter that refuses the first injection and admits the ones after it. */
+  /** A rate limiter that refuses the first injection and admits the ones after it; a refused injection waits one minute. */
   const refusesFirst = () =>
-    ({ canProceed: vi.fn().mockReturnValueOnce(false).mockReturnValue(true) }) as unknown as Parameters<typeof pollTelegram>[2];
+    ({
+      canProceed: vi.fn().mockReturnValueOnce(false).mockReturnValue(true),
+      nextFreeAt: () => Date.now() + 60_000,
+    }) as unknown as Parameters<typeof pollTelegram>[2];
   /** The texts typed into one pane, in order. */
   const sentTo = (pane: string): string[] =>
     vi.mocked(sendToPane).mock.calls.filter(([target]) => target === pane).map(([, text]) => String(text));
