@@ -21,7 +21,7 @@ import {
   readMachineId,
   resumeLogPath,
 } from '../../../scripts/lib/session-recover.mjs';
-import { type ProcessLookup, type RecoverCandidate, type SessionScan, scanSessions } from '../../features/session-recovery/scan.js';
+import { type AgeSession, type ProcessLookup, type RecoverCandidate, type SessionScan, scanSessions } from '../../features/session-recovery/scan.js';
 import {
   type DismissResult,
   dismissOffers,
@@ -102,7 +102,7 @@ function errorMessage(error: unknown): string {
 }
 
 /** The turn state file of the session; undefined when its session id is not valid for a state path. */
-function turnStateFileOf(candidate: RecoverCandidate): string | undefined {
+function turnStateFileOf(candidate: AgeSession): string | undefined {
   try {
     const { sessionScoped } = resolveSessionStatePaths('turn', candidate.sessionId, undefined, {
       omcRoot: candidate.omcRoot,
@@ -118,7 +118,7 @@ function turnStateFileOf(candidate: RecoverCandidate): string | undefined {
  * The newer mtime of the transcript and the turn state, in ms; undefined when neither exists. Any other failure throws: an
  * activity that only cannot be read now must not drop out of its start.
  */
-function lastActivityMs(candidate: RecoverCandidate): number | undefined {
+function lastActivityMs(candidate: AgeSession): number | undefined {
   const times = [candidate.transcriptPath, turnStateFileOf(candidate)].flatMap((path) => {
     if (!path) return [];
     try {
@@ -163,7 +163,7 @@ function readValid<T extends z.ZodTypeAny>(path: string, schema: T, what: string
  * mode state does not count: it does not say which session leads, so it would lift the limits for every session.
  * Only a missing file means no team; any other failure throws, because the limits would then apply to a leader.
  */
-function isActiveTeamLeader(candidate: RecoverCandidate): boolean {
+function isActiveTeamLeader(candidate: AgeSession): boolean {
   const { sessionScoped } = resolveSessionStatePaths('team', candidate.sessionId, undefined, { omcRoot: candidate.omcRoot });
   if (readValid(sessionScoped, TeamStateSchema, 'team state')?.active === true) return true;
   const teams = join(candidate.omcRoot, 'state', 'team');
@@ -190,7 +190,7 @@ interface AgeCutoff {
 }
 
 interface AgeRow {
-  candidate: RecoverCandidate;
+  candidate: AgeSession;
   at: number;
   boot: number | null;
 }
@@ -286,7 +286,7 @@ function writeAgeCutoffs(globalRoot: string, rows: AgeRow[]): void {
  * readable activity is not judged.
  */
 function ageVerdicts(
-  candidates: RecoverCandidate[],
+  candidates: AgeSession[],
   bootTime: number,
   savedCutoffs: readonly AgeCutoff[],
 ): { verdicts: Map<string, AgeVerdict>; rows: AgeRow[] } {
@@ -329,7 +329,7 @@ function ageVerdicts(
  */
 function ageVerdictsLocked(
   globalRoot: string,
-  candidates: RecoverCandidate[],
+  candidates: AgeSession[],
   bootTime: number,
 ): Map<string, AgeVerdict> {
   const path = ageCutoffsPath(globalRoot);
