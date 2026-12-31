@@ -22,7 +22,6 @@ import {
 import { type ProcessLookup, type RecoverCandidate, type SessionScan, scanSessions } from '../../features/session-recovery/scan.js';
 import {
   dismissOffers,
-  interruptionOf,
   type OfferTarget,
   offerOfInterruption,
   offersUnreadableMessage,
@@ -74,9 +73,14 @@ function scanAll(options: ScanSettings): SessionScan {
   return scanSessions({ globalRoot, bootTime, processInfo: options.processInfo });
 }
 
-/** The interruption of a candidate, as the offers file keys it. */
+/** The interruption of a candidate as the scan judged it, which is how the offers file keys it. */
 function targetOf(candidate: RecoverCandidate): OfferTarget {
-  return { sessionId: candidate.sessionId, interruption: interruptionOf(candidate.omcRoot, candidate.sessionId) };
+  return { sessionId: candidate.sessionId, interruption: candidate.interruption };
+}
+
+/** The fields `list --json` prints: the interruption is the offers key, not a field of the listing. */
+function listedFields({ interruption: _interruption, ...fields }: RecoverCandidate): Omit<RecoverCandidate, 'interruption'> {
+  return fields;
 }
 
 function errorMessage(error: unknown): string {
@@ -150,7 +154,7 @@ export async function recoverListCommand(options: ScanSettings & { json?: boolea
     .map((candidate) => ({ candidate, offer: offers.ok ? offerOfInterruption(offers.offers, targetOf(candidate)) : undefined }))
     .filter(({ offer }) => offer?.state !== 'dismissed');
   if (options.json) {
-    out(JSON.stringify(shown.map(({ candidate }) => candidate)));
+    out(JSON.stringify(shown.map(({ candidate }) => listedFields(candidate))));
     return 0;
   }
   if (!offers.ok) out(`${offersUnreadableMessage(globalRoot)}: dismissed and failed offers are not applied`);
@@ -256,10 +260,16 @@ function resumeOne(
   // Reserved before tmux starts: another process resuming the same interruption is refused until this one settles it.
   const target = targetOf(candidate);
   try {
-    const reserved = reserveOffer(globalRoot, target, options.processInfo ?? processInfo, Date.now(), { auto: options.auto });
+    const reserved = reserveOffer(globalRoot, candidate.omcRoot, target, options.processInfo ?? processInfo, Date.now(), {
+      auto: options.auto,
+    });
     if (reserved === 'settled') return 0;
     if (reserved === 'held') {
       out(`${sid}: another process is resuming it; not resumed`);
+      return 2;
+    }
+    if (reserved === 'changed') {
+      out(`${sid}: session record changed after the scan; not resumed`);
       return 2;
     }
   } catch (error) {
