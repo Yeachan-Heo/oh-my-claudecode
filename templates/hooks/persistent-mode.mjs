@@ -544,6 +544,12 @@ function hasPendingOwnedAsyncWork(stateDir, sessionId) {
   return hasPendingBackgroundTask(stateDir, sessionId) || hasPendingScheduledWakeup(stateDir, sessionId);
 }
 
+// `omc team wait` running in the background wakes the leader when the team needs it, so the turn may end.
+function waitsOnTeam(data) {
+  return Array.isArray(data.background_tasks) && data.background_tasks.some((task) =>
+    task?.type === "shell" && task.status === "running" && /\bteam\s+wait\b/.test(String(task.command ?? "")));
+}
+
 function normalizeTeamPhase(state) {
   if (!state || typeof state !== "object") return null;
 
@@ -1636,6 +1642,11 @@ async function main() {
 
     if (hasPendingOwnedAsyncWork(stateDir, sessionId)) {
       await refreshAutoresearchHeartbeat(directory, stateSessionId);
+      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
+
+    if (waitsOnTeam(data)) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }

@@ -1021,6 +1021,12 @@ function hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, dat
   );
 }
 
+// `omc team wait` running in the background wakes the leader when the team needs it, so the turn may end.
+function waitsOnTeam(data) {
+  return Array.isArray(data.background_tasks) && data.background_tasks.some((task) =>
+    task?.type === "shell" && task.status === "running" && /\bteam\s+wait\b/.test(String(task.command ?? "")));
+}
+
 // A Stop field the host fills in: a list, an object or a count (the shapes nonEmptyWait reads).
 function listsHostWork(value) {
   return (value !== null && typeof value === "object") || typeof value === "number";
@@ -2537,6 +2543,12 @@ async function main() {
       emit(cadenceHintEnabled() && hasRunningSubagent(subagentTrackingPath)
         ? { continue: true, suppressOutput: true, systemMessage: CADENCE_WAIT_MESSAGE }
         : { continue: true, suppressOutput: true }, { turnEnds: false });
+      return;
+    }
+
+    if (waitsOnTeam(data)) {
+      await refreshAutoresearchHeartbeat(directory, stateSessionId);
+      emit({ continue: true, suppressOutput: true }, { turnEnds: false });
       return;
     }
 

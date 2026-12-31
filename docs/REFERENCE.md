@@ -407,7 +407,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_TEAM_TASK_LEASE_MS` | _(unset: 15 min)_ | Team task claim lease length in milliseconds (claim, renewal, recovery adoption). Non-positive or non-numeric values use 15 min; values above 4 h are capped at 4 h. See [Team Task Claim Lease Length](FEATURES.md#team-task-claim-lease-length). |
 | `OMC_TEAM_PHASE_GUARD` | _(unset, off)_ | Set to `1` to check the team phase of each team state write (`state_write`): a move into `team-verify` is refused while a task is still open (in progress, or pending with an owner), or, with no task list, while `tasks_completed` is below `tasks_total`; each move into `team-fix` adds a fix loop, and the run moves to `failed` once the count passes `max_fix_loops` (default 3). Unset changes nothing. |
 | `OMC_TEAM_PHASE_STRICT_FAILURES` | _(unset)_ | Set to `1` to use the strict failure rules in `inferPhase` (`src/team/phase-controller.ts`), applied once no task is pending, blocked or in progress: a `permanentlyFailed` task never has retries left, and the team is `failed` once nothing is pending or in progress and no explicitly failed task has retries left, even when some tasks completed. A task whose metadata has no `maxRetries` has no retries left. Unset keeps the default rules. |
-| `OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS` | _(unset)_ | Set to `1` to count a worker whose provider is dead as neither alive nor idle in the leader hint that the team runtime writes to stderr and `omc team status` shows, even when its pane is still open. With no alive worker left the hint is to launch a new team; with only idle workers left, to reuse the team. Unset, a live pane counts as alive, and the hint can stay at keep checking status. |
+| `OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS` | _(unset)_ | Set to `1` to count a worker whose provider is dead as neither alive nor idle in the leader hint that the team runtime writes to stderr and `omc team status` shows, even when its pane is still open. With no alive worker left the hint is to launch a new team; with only idle workers left, to reuse the team. Unset, a live pane counts as alive, and the hint stays at waiting for the team with `omc team wait`. |
 | `OMC_TEAM_READY_TIMEOUT_MS` | _(unset)_ | Length in milliseconds of a worker's readiness wait. The startup wait (inbox delivery and recovery of an idle worker) is clamped to 30000..120000 and is 30000 when unset or not an integer. The wait of the deprecated `scaleUp` is 45000 when unset or below 5000, with no upper limit. Setting it does not turn a wait off. The retired `OMC_TEAM_SKIP_READY_WAIT` turned off only the `scaleUp` wait. |
 | `OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD` | _(unset)_ | Retired: the agent-spawn preflight context gate was removed, so the variable has no effect. Setting it prints one notice per session at SessionStart. Use `OMC_CONTEXT_GUARD_THRESHOLD` with `context-guard-stop.mjs` instead (see [HOOKS.md](HOOKS.md#pretooluse)). |
 | `OMC_STAGE_HINTS` | _(unset)_ | Set to `1` to get one line that names the skill fitting the stage of a plain prompt with no workflow keyword, chosen by work context (`dev` or `knowledge`): a stack trace suggests `debug`, a request to research sources suggests `research`. Each skill is hinted once per session; the line is at most 160 bytes. Unset changes nothing. |
@@ -1059,7 +1059,7 @@ omc team shutdown review-auth-flow --force
 omc team api claim-task --input '{"team_name":"auth-review","task_id":"1","worker":"worker-1"}' --json
 ```
 
-Supported entrypoints: direct start (`omc team [N:agent] "<task>"`), `status`, `shutdown`, and `api`.
+Supported entrypoints: direct start (`omc team [N:agent] "<task>"`), `status`, `wait`, `shutdown`, and `api`.
 
 Startup reserves the team name for an immutable instance. Shutdown and job cleanup
 require matching instance and worker-launch evidence; `--force` skips graceful
@@ -1072,6 +1072,38 @@ validates Claude-session ownership from config `leader_session_id` before
 delegating instance-bound shutdown.
 Tmux effects require the original socket and precise server process identity;
 reused pane IDs after a server restart do not grant ownership.
+
+#### `omc team wait`
+
+```bash
+omc team wait <team-name> [--timeout <minutes>] [--silence <minutes>] [--json]
+```
+
+Blocks until the team needs the leader, then prints the reason and a `next` line and exits. It prints nothing while it waits, so run it as a background command and end the turn. It needs runtime v2, which is on by default; setting `OMC_RUNTIME_V2` to a false value turns it off. With it off the command fails with `runtime_v2_required`.
+
+- `--timeout <minutes>` ends the wait with reason `timeout` after that many minutes. Without it the wait has no time limit. The value must be above zero.
+- `--silence <minutes>` is how long an alive worker's screen may stay unchanged before `worker_silent`. The default is 30; `0` turns that alarm off.
+- `--json` prints one envelope: `schema_version`, `ok`, `team`, `instance_id`, `reason`, `at`, `waited_ms`, `tasks`, `workers` (each with `worker`, `kind`, `reason`, `since`, `task_ids`, `new`) and `next`. A failed wait prints `{schema_version, ok: false, error: {code, message}}`.
+- The wait polls every 5 seconds. A condition that has been reported stays quiet for 2 hours; `new: false` marks an entry reported within that window. A newer wait on the same team ends an older one with `superseded`.
+- The first reading cannot tell how long a busy screen has been unchanged, so the silence clock starts at that reading.
+
+| Reason | Ends the wait when | Next step |
+| --- | --- | --- |
+| `superseded` | A newer `omc team wait` for this team took over. | Nothing to do. |
+| `team_closed` | The team is closed, shutting down, or no longer the same instance. | Nothing to wait for. |
+| `all_tasks_finished` | Every task is completed or failed. | Review the results, then `omc team shutdown`. |
+| `worker_dead` | A worker's process has exited, seen on two consecutive readings and not being recovered; or every worker is dead on two consecutive readings. | Recover the worker with `omc team api recover-worker` or finish its tasks yourself; then wait again. |
+| `worker_blocked` | A worker reports `blocked` or `failed` while it has open tasks. | Answer with `omc team api send-message`; then wait again. |
+| `worker_not_reporting` | A worker has been stalled for at least 3 minutes while it has tasks it can work on. | Look at the worker pane; nothing was stopped. Then wait again. |
+| `worker_silent` | An alive worker's screen has not changed for the `--silence` time while it has tasks it can work on. | Look at the worker pane; nothing was stopped. Then wait again. |
+| `team_idle` | Open tasks remain and no worker is on them for 3 minutes. | Assign, unblock or recover them before waiting again. |
+| `timeout` | The `--timeout` time is up. | Wait again. |
+
+The list of reasons can grow. Read `reason` and `next` together, and follow `next` for a reason you do not know.
+
+Exit codes: `0` when the wait ends with any reason in the table, including `superseded` and `team_closed`; `1` for a usage error (usage errors go to stderr even with `--json`) or a failed wait: `team_not_found`, `state_unreadable`, `monitor_failed` (12 failed monitor rounds in a row), `wait_failed` (an unexpected error) or `runtime_v2_required`.
+
+In an unattended session Claude Code limits a background command to 30 minutes by default, so pass a `--timeout` shorter than that.
 
 Native team worker worktrees are an opt-in/config-gated runtime-v2 rollout. See [Native Team Worktree Mode](TEAM-WORKTREE-MODE.md) for the worktree path contract, canonical `OMC_TEAM_STATE_ROOT` behavior, status fields, and dirty-worktree cleanup policy.
 
@@ -2023,7 +2055,7 @@ Use `omc team ...` replacements instead:
 | ---------------------- | ---------------------------------------------------------- |
 | `omc_run_team_start`   | **Deprecated** → `omc team [N:agent-type] "<task>"`        |
 | `omc_run_team_status`  | **Deprecated** → `omc team status <team-name>`             |
-| `omc_run_team_wait`    | **Deprecated** → monitor via `omc team status <team-name>` |
+| `omc_run_team_wait`    | **Deprecated** → `omc team wait <team-name>`              |
 | `omc_run_team_cleanup` | **Deprecated** → `omc team shutdown <team-name> [--force]` |
 
 Optional compatibility enablement (manual only):
@@ -3066,6 +3098,7 @@ For complete documentation, see **[Performance Monitoring Guide](./PERFORMANCE-M
 omc hud                              # Render the current HUD statusline
 OMC_RTK_CHECK=1 omc rtk-check git status   # Dry-run RTK's rewrite of a command (needs OMC_RTK_CHECK=1)
 omc team status <team-name>          # Inspect a running team job
+omc team wait <team-name> [--timeout <minutes>] [--silence <minutes>] [--json]   # Block until the team needs you; run in the background, then end your turn
 omc team list [--all] [--json]      # Open teams on this computer, then the closed teams of this project (10 newest; --all for all); `omc team ls` is the same command
 omc team show <team-name|instance-id> [--json]   # Status hint of an open team, or the record of a closed team
 omc moa list [--json]                # Show the mixture-of-agents presets of the provider profile (docs/PROVIDER-WORKERS.md)

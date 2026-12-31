@@ -1374,6 +1374,62 @@ describe('workflow profile runtime packaged artifacts (#3487)', () => {
 
 });
 
+describe('standalone persistent-mode template: a background omc team wait ends the turn', () => {
+  const templatePath = join(packageRoot, 'templates', 'hooks', 'persistent-mode.mjs');
+  const SESSION = 'standalone-team-wait';
+  const roots: string[] = [];
+
+  afterEach(() => {
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  // A project with a team in team-exec for the session; the Stop payload names the directory.
+  function teamProject(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'persistent-mode-team-wait-'));
+    roots.push(dir);
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    const sessionDir = join(dir, '.omc', 'state', 'sessions', SESSION);
+    mkdirSync(sessionDir, { recursive: true });
+    const now = new Date().toISOString();
+    writeFileSync(join(sessionDir, 'team-state.json'), JSON.stringify({
+      active: true,
+      session_id: SESSION,
+      current_phase: 'team-exec',
+      started_at: now,
+      last_checked_at: now,
+    }));
+    return dir;
+  }
+
+  function stopWith(dir: string, background_tasks: unknown[]) {
+    return runPersistentModeHook(templatePath, { cwd: dir, directory: dir, session_id: SESSION, background_tasks });
+  }
+
+  it('lets the turn end while a running omc team wait holds the background list', () => {
+    const dir = teamProject();
+    const output = stopWith(dir, [{ id: 'b1', type: 'shell', status: 'running', command: 'omc team wait alpha' }]);
+
+    expect(output.continue).toBe(true);
+    expect(output.decision).toBeUndefined();
+  });
+
+  it('blocks in team-exec when the only background job is a running npm test', () => {
+    const dir = teamProject();
+    const output = stopWith(dir, [{ id: 'b2', type: 'shell', status: 'running', command: 'npm test' }]);
+
+    expect(output.decision).toBe('block');
+    expect(String(output.reason)).toContain('[TEAM - Phase: team-exec]');
+  });
+
+  it('blocks in team-exec when the omc team wait has already completed', () => {
+    const dir = teamProject();
+    const output = stopWith(dir, [{ id: 'b3', type: 'shell', status: 'completed', command: 'omc team wait alpha' }]);
+
+    expect(output.decision).toBe('block');
+    expect(String(output.reason)).toContain('[TEAM - Phase: team-exec]');
+  });
+});
+
 describe('standalone state-lock bridge contract', () => {
   it('keeps the source template fail-closed and exposes installer provisioning separately', async () => {
     const template = readFileSync(join(packageRoot, 'templates', 'hooks', 'lib', 'state-lock.mjs'), 'utf8');

@@ -318,6 +318,60 @@ describe("main Stop: host background_tasks and session_crons decide (OMC_BG_JOBS
   });
 });
 
+describe("main Stop: a background omc team wait ends the turn (no switches)", () => {
+  let f: StopFixture;
+
+  beforeEach(() => {
+    f = makeStopFixture();
+    activeTeam(f);
+  });
+
+  afterEach(() => {
+    rmSync(join(f.project, ".."), { recursive: true, force: true });
+  });
+
+  it("lets the turn end while a running omc team wait is in background_tasks", () => {
+    const output = runStop(
+      f,
+      { background_tasks: [{ id: "b1", type: "shell", status: "running", command: "omc team wait alpha" }] },
+      {},
+    );
+
+    expect(output.continue).toBe(true);
+    expect(output.suppressOutput).toBe(true);
+    expect(output.decision).toBeUndefined();
+  });
+
+  it("blocks in team-exec once the omc team wait has completed", () => {
+    const output = runStop(
+      f,
+      { background_tasks: [{ id: "b1", type: "shell", status: "completed", command: "omc team wait alpha" }] },
+      {},
+    );
+
+    expect(output.decision).toBe("block");
+    expect(String(output.reason)).toContain("[TEAM - Phase: team-exec]");
+  });
+
+  it("blocks in team-exec when the only running background job is npm test", () => {
+    const output = runStop(
+      f,
+      { background_tasks: [{ id: "b2", type: "shell", status: "running", command: "npm test" }] },
+      {},
+    );
+
+    expect(output.decision).toBe("block");
+    expect(String(output.reason)).toContain("[TEAM - Phase: team-exec]");
+  });
+
+  it("blocks in team-exec when the payload has no background_tasks list", () => {
+    const output = runStop(f, {}, {});
+
+    expect(output.decision).toBe("block");
+    expect(String(output.reason)).toContain("[TEAM - Phase: team-exec]");
+  });
+});
+
 describe("team loop: stalled waiters (OMC_BG_JOBS_GATE=1)", () => {
   let f: StopFixture;
 

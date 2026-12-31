@@ -320,6 +320,12 @@ The lead orchestrator monitors progress through two channels:
 - **Reassign work:** If a teammate finishes early, update the task-list entry to assign pending work to them and notify through the active team surface
 - **Handle failures:** If a teammate reports failure, reassign the task or spawn a replacement
 
+#### CLI workers (`omc team`)
+
+The polling above is for native teammates. After `omc team` starts CLI workers, run `omc team wait <team-name>` with Bash `run_in_background: true`, then end your turn. Claude Code wakes you when the command exits. Read `reason` and `next`, act on them, and start the wait again while tasks remain open. Accept reasons you do not know and follow `next`. Do not poll `omc team status`.
+
+In an unattended session, pass `--timeout 25` and a Bash `timeout` of 1800000, because Claude Code limits background commands there.
+
 #### Task Watchdog Policy
 
 Monitor for stuck or failed teammates:
