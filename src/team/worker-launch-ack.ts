@@ -1957,10 +1957,14 @@ export async function terminateWorkerLaunchProvider(
 /**
  * Records that the provider of this attempt ended with an earlier boot of the machine: its termination proof is written without any signal,
  * because the process of the record is gone or its pid may belong to another process now. Call it only after isTeamFromEarlierBoot has
- * judged the team's host, or for a helper with parked.cleanup_pending. Safe to repeat. Returns false when there is no start record, no process
- * group in it, or the proof cannot be written.
+ * judged the team's host, or for a helper with parked.cleanup_pending. Safe to repeat. A live or inconclusive process identity writes nothing:
+ * the clock alone cannot tell that the provider ended. Returns false when there is no start record, no process group in it, the identity is live
+ * or inconclusive, or the proof cannot be written.
  */
-export async function recordWorkerLaunchEndedByReboot(attempt: WorkerLaunchAttempt): Promise<boolean> {
+export async function recordWorkerLaunchEndedByReboot(
+  attempt: WorkerLaunchAttempt,
+  options: { bootTime?: number } = {},
+): Promise<boolean> {
   try {
     return await withFileLock(lockPathFor(attempt.currentPath), async () => {
       const started = await readJson(attempt.startedPath);
@@ -1971,6 +1975,14 @@ export async function recordWorkerLaunchEndedByReboot(attempt: WorkerLaunchAttem
         || !isPositiveProcessId(record.pid)
         || !isValidProcessStartIdentity(record.process_start_identity)) return false;
       if (process.platform !== 'win32' && !isPositiveProcessId(record.process_group_id)) return false;
+      if (options.bootTime !== undefined) {
+        const writtenAt = typeof record.written_at === 'string' ? Date.parse(record.written_at) : NaN;
+        // A provider started after this boot cannot have been ended by it; only pre-boot starts are proven here.
+        if (!Number.isFinite(writtenAt) || writtenAt / 1000 > options.bootTime) return false;
+      }
+      // A live process with the recorded identity is still the provider, whatever the clock says; only a dead or reused pid ended.
+      const liveness = await isProcessIdentityLive(record.pid, record.process_start_identity, Date.now() + 1_000);
+      if (liveness !== 'dead' && liveness !== 'mismatch') return false;
       return await publishWorkerLaunchTerminationComplete(
         `${attempt.startedPath}.termination-complete`,
         attempt,

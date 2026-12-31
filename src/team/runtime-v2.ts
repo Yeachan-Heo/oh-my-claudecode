@@ -427,7 +427,7 @@ import {
   TeamInstanceError,
   withTeamInstanceLifecycleLock,
 } from "./team-instance.js";
-import { hostBootNow } from "./host-boot.js";
+import { hostBootNow, isTeamFromEarlierBoot } from "./host-boot.js";
 import {
   teamHistoryEnabled,
   writeTeamHistory,
@@ -1932,7 +1932,9 @@ async function getWorkerExecutionLiveness(
   > & {
     launch_descriptor?: WorkerLaunchDescriptor;
   },
+  teamConfig?: Pick<TeamConfig, "host_boot">,
 ): Promise<WorkerPaneLiveness> {
+  const nowBoot = hostBootNow();
   const providerLiveness = await getWorkerProviderLiveness(
     teamName,
     cwd,
@@ -1943,6 +1945,14 @@ async function getWorkerExecutionLiveness(
       worker_cli: worker.worker_cli,
       launch_attempt_id: worker.launch_attempt_id,
       launch_descriptor: worker.launch_descriptor,
+    },
+    {
+      // A team whose host restarted cannot still run the recorded pre-reboot provider;
+      // prove it ended with that boot before the provider probe sees a reused pid.
+      earlierBoot:
+        teamConfig !== undefined && isTeamFromEarlierBoot(teamConfig, nowBoot)
+          ? { currentBootTime: nowBoot.boot_time }
+          : undefined,
     },
   );
   return providerLiveness;
@@ -6809,6 +6819,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 launch_attempt_id: currentLaunch.attempt_id,
                 launch_descriptor: launchDescriptor,
               },
+              config,
             );
             if (
               currentLiveness === "unknown" &&
@@ -6832,6 +6843,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                   launch_attempt_id: currentLaunch.attempt_id,
                   launch_descriptor: launchDescriptor,
                 },
+                config,
               );
             }
             if (currentLaunch.context?.kind === "recovery") {
@@ -6932,6 +6944,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               launch_attempt_id: currentWorker.launch_attempt_id,
               launch_descriptor: launchDescriptor,
             },
+            config,
           );
         }
 
@@ -6941,6 +6954,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             input.cwd,
             instance.instance_id,
             currentWorker,
+            config,
           );
           if (committedReplacementLiveness === "unknown" && currentWorker.pane_id) {
             const launch =
@@ -6979,6 +6993,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 input.cwd,
                 instance.instance_id,
                 currentWorker,
+                config,
               );
             }
           }
@@ -7341,6 +7356,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               launch_attempt_id: currentLaunch.attempt_id,
               launch_descriptor: launchDescriptor,
             },
+            config,
           );
           if (currentLiveness !== "dead") {
             const context = currentLaunch.context;
