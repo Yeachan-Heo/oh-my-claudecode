@@ -41,7 +41,7 @@ import {
 import { cachedResultFor, isRememberable, readVerifyCache, verifyCachePath, writeVerifyCache, type VerifyCache } from '../../hooks/ralph/verify-cache.js';
 import { currentTreeBinding, TREE_BINDING_BUDGET_MS } from '../../lib/tree-binding.js';
 import { forgetPass, passKey, readPass, readRunPoint, reuseEnabled, writePass, type RunPoint } from '../../features/change-check/pass-store.js';
-import { treeId } from '../../features/change-check/tree-id.js';
+import { gitText, treeId } from '../../features/change-check/tree-id.js';
 import { findPrdPath, getPrdGoverningCriteriaRevision, getPrdStatus, readPrd, readPrdFromPath } from '../../hooks/ralph/prd.js';
 import { closeoutPath, deactivateRalphStateForCloseout, isCloseoutSatisfied, isDeslopStatus, readCloseout, writeCloseout } from '../../hooks/ralph/closeout.js';
 import { executePlanActions, loadMapRecords, parseMapRef, planFromMap, renderActionOutcomes, renderMapPlan } from '../../factory/map-ingest.js';
@@ -573,10 +573,12 @@ function hasUnfinishedStories(directory: string, sessionId: string): boolean {
 }
 
 /**
- * The pass key of a shared package check run in `directory` (see change-check/pass-store.ts). `point` is the run point the key names;
- * `startPoint` is the run point the run started from, for a pass that the run wrote. Null when no key can be made.
+ * The pass key of a shared package check run in `directory`, named by the repository at `root` (see change-check/pass-store.ts).
+ * `point` is the run point the key names; `startPoint` is the run point the run started from, for a pass that the run wrote.
+ * Null when no key can be made, `root` included.
  */
 function sharedPassKey(
+  root: string | null,
   directory: string,
   script: PackageCheckScript,
   tree: string | null,
@@ -584,7 +586,23 @@ function sharedPassKey(
   point: RunPoint | null,
   startPoint: RunPoint | null = null,
 ): string | null {
-  return passKey({ root: directory, treeId: tree, argv: ['npm', 'run', script], cwd: directory, earlier, point, startPoint });
+  if (root === null) return null;
+  return passKey({ root, treeId: tree, argv: ['npm', 'run', script], cwd: directory, earlier, point, startPoint });
+}
+
+/** The run point of `directory` in the repository at `root`. Null when there is no root, so no key can be made. */
+function sharedRunPoint(root: string | null, directory: string): RunPoint | null {
+  return root === null ? null : readRunPoint(root, directory);
+}
+
+/** The top of the git repository that holds `directory`. Null when git cannot say, which turns the shared passes off. */
+function repositoryRoot(directory: string): string | null {
+  try {
+    const top = gitText(directory, ['rev-parse', '--show-toplevel']).trim();
+    return top === '' ? null : top;
+  } catch {
+    return null;
+  }
 }
 
 interface FeedbackApprovalRecord {
@@ -1080,11 +1098,15 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     const reuse = !strictGate && process.env.OMC_RALPH_VERIFY_REUSE === '1' && Boolean(path) && !options.writeBaseline && !options.fresh && !closeout.required;
     const cachePath = path ? verifyCachePath(path) : '';
     const remembered: VerifyCache = reuse ? readVerifyCache(cachePath) : {};
+    // The cache file is shared by the packages of one repository, so an entry names the directory its command ran in.
+    const rememberedKey = (command: string): string => `${directory}\n${command}`;
     const reusedCommands: string[] = [];
     const sharedCommands: string[] = [];
     const current: Record<string, CommandBaseline> = {};
     // Shared passes of the package checks are read and written only with the same switch, and never by the loop's gate.
-    const shareMemory = !strictGate && process.env.OMC_RALPH_VERIFY_REUSE === '1' && reuseEnabled();
+    // The repository root is read once and names the shared passes, with the directory; a package never takes another package's pass.
+    const sharedRoot = !strictGate && process.env.OMC_RALPH_VERIFY_REUSE === '1' && reuseEnabled() ? repositoryRoot(directory) : null;
+    const shareMemory = sharedRoot !== null;
     // A read needs an open story: a complete PRD, --fresh and --write-baseline run every command. Their passes are still written.
     const sharedReuse = shareMemory && !options.writeBaseline && !options.fresh && hasUnfinishedStories(directory, sessionId);
     // Non-package commands that exited 0 earlier in this run, in order: a build may change ignored files that a check reads.
@@ -1094,7 +1116,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     for (const command of commands) {
       const script = packageCheckOf(command, directory);
       const before = reuse ? currentTreeBinding(directory, TREE_BINDING_BUDGET_MS) : null;
-      const cached = before ? cachedResultFor(remembered, command, before) : null;
+      const cached = before ? cachedResultFor(remembered, rememberedKey(command), before) : null;
       if (cached) {
         current[command] = cached;
         reusedCommands.push(command);
@@ -1102,8 +1124,8 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
         continue;
       }
       const tree = script !== null && sharedOpen ? treeId(directory) : null;
-      const startPoint = tree === null ? null : readRunPoint(directory, directory);
-      if (sharedReuse && script !== null && tree !== null && readPass(sharedPassKey(directory, script, tree, earlier, startPoint)) !== null) {
+      const startPoint = tree === null ? null : sharedRunPoint(sharedRoot, directory);
+      if (sharedReuse && script !== null && tree !== null && readPass(sharedPassKey(sharedRoot, directory, script, tree, earlier, startPoint)) !== null) {
         current[command] = { signatures: [], exitCode: 0 };
         reusedCommands.push(command);
         sharedCommands.push(command);
@@ -1117,7 +1139,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
       if (before && isRememberable(result)) {
         const after = currentTreeBinding(directory, TREE_BINDING_BUDGET_MS);
         if (after.head !== null && after.dirtyHash !== null && after.head === before.head && after.dirtyHash === before.dirtyHash) {
-          remembered[command] = { head: after.head, dirtyHash: after.dirtyHash, result, ts: now.toISOString() };
+          remembered[rememberedKey(command)] = { head: after.head, dirtyHash: after.dirtyHash, result, ts: now.toISOString() };
         }
       }
       if (script === null) {
@@ -1126,18 +1148,18 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
       } else if (tree !== null) {
         if (result.exitCode === 0) {
           // The pass is written only when the run left the tree and the state it reads as they were.
-          const endPoint = treeId(directory) === tree ? readRunPoint(directory, directory) : null;
+          const endPoint = treeId(directory) === tree ? sharedRunPoint(sharedRoot, directory) : null;
           if (startPoint !== null && endPoint !== null && endPoint.state === startPoint.state) {
-            writePass(sharedPassKey(directory, script, tree, earlier, endPoint, startPoint), durationMs);
+            writePass(sharedPassKey(sharedRoot, directory, script, tree, earlier, endPoint, startPoint), durationMs);
           }
         } else {
           // A failed run removes the passes of the state it started from and of the state it left.
           const endTree = treeId(directory);
-          const endPoint = endTree === null ? null : readRunPoint(directory, directory);
+          const endPoint = endTree === null ? null : sharedRunPoint(sharedRoot, directory);
           for (const key of [
-            sharedPassKey(directory, script, tree, earlier, startPoint),
-            sharedPassKey(directory, script, endTree, earlier, endPoint),
-            sharedPassKey(directory, script, endTree, earlier, endPoint, startPoint),
+            sharedPassKey(sharedRoot, directory, script, tree, earlier, startPoint),
+            sharedPassKey(sharedRoot, directory, script, endTree, earlier, endPoint),
+            sharedPassKey(sharedRoot, directory, script, endTree, earlier, endPoint, startPoint),
           ]) {
             forgetPass(key);
           }

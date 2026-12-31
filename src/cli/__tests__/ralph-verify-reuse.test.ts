@@ -199,6 +199,27 @@ function commitWithoutChange(directory: string): void {
   git(directory, ['commit', '--allow-empty', '--quiet', '-m', 'no content change']);
 }
 
+/**
+ * A repository with one commit: `rootScripts` in its root package.json, and a package under packages/ for each entry of `packages`,
+ * with its own scripts. `dist/` and `.omc/` are ignored, so build output and session state stay out of the tree.
+ */
+function monorepoWorkspace(packages: Record<string, Record<string, string>>, rootScripts: Record<string, string> = {}): string {
+  const directory = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-ralph-verify-mono-')));
+  tempRoots.push(directory);
+  git(directory, ['init', '--quiet']);
+  writeFileSync(join(directory, 'package.json'), JSON.stringify({ name: 'verify-reuse-root', version: '1.0.0', scripts: rootScripts }, null, 2));
+  writeFileSync(join(directory, '.gitignore'), 'dist/\n.omc/\n');
+  writeFileSync(join(directory, 'tracked.txt'), 'v1\n');
+  for (const [name, scripts] of Object.entries(packages)) {
+    const packageDir = join(directory, 'packages', name);
+    mkdirSync(packageDir, { recursive: true });
+    writeFileSync(join(packageDir, 'package.json'), JSON.stringify({ name: `verify-reuse-${name}`, version: '1.0.0', scripts }, null, 2));
+  }
+  git(directory, ['add', '-A']);
+  git(directory, ['commit', '--quiet', '-m', 'init']);
+  return directory;
+}
+
 /** A PRD of the session that has no story. */
 function writeEmptyPrd(directory: string): void {
   const prdDir = join(directory, '.omc', 'state', 'sessions', SESSION);
@@ -431,6 +452,41 @@ describe('omc ralph verify shared check passes', () => {
     const plain = capture(() => ralphVerify({ session: SESSION }, directory, NOW));
     expect(runCount(counter)).toBe(3);
     expect(plain.output).not.toContain('reused a pass');
+  }, PACKAGE_TEST_TIMEOUT_MS);
+
+  it('runs the test of a second package whose first package passed with the same command', () => {
+    const alphaCounter = counterFile();
+    const betaCounter = counterFile();
+    const directory = monorepoWorkspace({
+      alpha: { test: countingScript(alphaCounter) },
+      beta: { test: countingScript(betaCounter) },
+    });
+    writePrd(directory, null, false);
+
+    const alpha = capture(() => ralphVerify({ session: SESSION }, join(directory, 'packages', 'alpha'), NOW));
+    const beta = capture(() => ralphVerify({ session: SESSION }, join(directory, 'packages', 'beta'), NOW));
+
+    expect(alpha.code).toBe(0);
+    expect(beta.code).toBe(0);
+    expect(runCount(alphaCounter)).toBe(1);
+    expect(runCount(betaCounter)).toBe(1);
+    expect(beta.output).not.toContain('reused a pass');
+  }, PACKAGE_TEST_TIMEOUT_MS);
+
+  it('does not let a pass of a package stand for the test of the repository root in omc check', async () => {
+    const rootCounter = counterFile();
+    const alphaCounter = counterFile();
+    const directory = monorepoWorkspace({ alpha: { test: countingScript(alphaCounter) } }, { test: countingScript(rootCounter) });
+    writePrd(directory, null, false);
+    writeFileSync(join(directory, 'tracked.txt'), 'v2\n');
+
+    const ralph = capture(() => ralphVerify({ session: SESSION }, join(directory, 'packages', 'alpha'), NOW));
+    expect(ralph.code).toBe(0);
+    expect(runCount(alphaCounter)).toBe(1);
+
+    const check = await runChecks({ cwd: directory, full: true, fresh: false, timeoutMs: 600_000 }, () => {});
+    expect(check.status).toBe('passed');
+    expect(runCount(rootCounter)).toBe(1);
   }, PACKAGE_TEST_TIMEOUT_MS);
 });
 
