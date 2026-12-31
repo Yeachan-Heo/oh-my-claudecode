@@ -29,7 +29,7 @@ export const guide: GuideFile = {
     'unattended-runs': {
       does: 'The computer does not fall asleep while a Claude session is working. When you open a new session, Claude is told about long runs that a crash left marked as active, so you can continue or cancel them. It can also resume work after a usage limit or a restart.',
       when: 'You start a long task in the evening and want to find it finished, not cut short because the laptop went to sleep.',
-      after: 'Closing a laptop lid can still put it to sleep. Abandoned-run reports are always on. Off at first: Resume after a usage limit, Keep background daemons up to date, Reopen long runs after a restart, Wait for quota in team workers, Repeat problems nobody confirmed, and Approve exact requests in advance, skipping prompts.',
+      after: 'Closing the lid can still sleep it. Abandoned-run reports stay on. Off at first: Resume after a usage limit, Keep daemons up to date, Reopen long runs after a restart, Wait for quota in team workers, Clean up abandoned teams, Repeat problems nobody confirmed, and Approve exact requests in advance, skipping prompts.',
       youNeed: 'OMC installed as a Claude Code plugin, and the system tool that prevents sleep: caffeinate on macOS, systemd-inhibit on Linux, PowerShell on Windows.',
     },
   },
@@ -47,6 +47,12 @@ export const guide: GuideFile = {
       when: 'Several Claude sessions or terminals run test suites or builds on the same computer at the same time, and the machine slows down or runs out of memory.',
       example: 'omc queue run -- npx vitest run waits for a slot, prints its place in line, then runs the tests. omc queue lists the slots in use and the commands that wait.',
       after: 'Unless OMC_CHECK_QUEUE=1, only omc queue run commands wait; at 1, Claude\'s heavy ones too, up to 9 minutes. A command waiting over 10 minutes starts without a slot. OMC_CHECK_QUEUE_SLOTS sets how many run at once; unset, one per 4 cores or 4 GiB, whichever is less. With 0, on Windows or with CI set, they start at once.',
+      with: [],
+    },
+    'abandoned-cleanup': {
+      does: 'When a session ends without closing its agent teams, the teams lose their leader and keep their workers open. OMC finds them, and the programs the session started and left running, and tells you at the next session start.',
+      when: 'A Claude session crashed or was closed during a team run, and the team\'s workers are still open on this computer.',
+      after: 'Off at first. report only lists them, in omc doctor processes; programs need OMC_PROCESS_REGISTRY=1. stop sleeps an idle team, keeping its reports, tasks and worktrees, and stops an orphaned program. Busy or unknown ones are never stopped. OMC_ABANDONED_GRACE_MINUTES: 5 to 1440 minutes, else 30. Windows: report only.',
       with: [],
     },
     'ultragoal-inspect': {
