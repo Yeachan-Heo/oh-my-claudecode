@@ -46,6 +46,8 @@ export interface DrainOptions {
   sleep?: (ms: number) => Promise<void>;
   log?: (line: string) => void;
   maxRetries?: number;
+  /** Read for OMC_MEMORY_PUBLISH_EXCLUDE; process.env by default. */
+  env?: NodeJS.ProcessEnv;
 }
 
 export interface DrainReport {
@@ -73,7 +75,7 @@ export async function drainPublishQueue(project: string, sinks: PublishSink[], o
     const entry = readPublishEntry(dir, name);
     if (entry) {
       // Repositories of one workspace share a queue: an entry of an excluded one stays in it, whichever of them starts the drain.
-      if (publishExcludedBy(entry.project) === undefined) entries.set(name, entry);
+      if (publishExcludedBy(entry.project, options.env) === undefined) entries.set(name, entry);
     } else {
       rmSync(join(dir, name), { force: true });
       log(`[memory-publish] removed an unreadable queue file ${name}`);

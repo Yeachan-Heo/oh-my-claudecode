@@ -217,6 +217,15 @@ describe('OMC_MEMORY_PUBLISH_EXCLUDE', () => {
     }
   });
 
+  it('counts a removed project as excluded when the entry is a symlink to a missing folder', () => {
+    const link = join(base, 'link');
+    symlinkSync(secret, link, 'junction');
+    expect(enabledWith(link)).toBe(false);
+    rmSync(secret, { recursive: true });
+    expect(enabledWith(link)).toBe(false);
+    expect(enabledWith(link, join(base, 'work'))).toBe(true);
+  });
+
   it('counts the project as excluded when a path cannot be worked out', () => {
     const loop = join(base, 'loop');
     symlinkSync(loop, loop, 'junction');
@@ -456,9 +465,8 @@ describe('drainPublishQueue', () => {
     const [name] = listPublishQueue(project);
     const file = join(publishQueueDir(project), name);
     writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), project: '/work/secret' }));
-    vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', 'secret');
     const sink = fakeSink('obsidian');
-    await drainPublishQueue(project, [sink], { sleep: noSleep, log: () => {} });
+    await drainPublishQueue(project, [sink], { sleep: noSleep, log: () => {}, env: { OMC_MEMORY_PUBLISH_EXCLUDE: 'secret' } });
     expect(sink.calls).toEqual(['b.md']);
     expect(listPublishQueue(project)).toEqual([name]);
   });
