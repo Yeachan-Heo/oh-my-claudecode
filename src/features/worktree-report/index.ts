@@ -11,7 +11,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { hiddenChanges, localOnlyFiles } from '../../lib/local-only-files.js';
 import { processCwds } from '../../lib/process-cwd.js';
-import { submoduleBlocker } from '../../lib/worktree-cleanup-safety.js';
+import { shellQuote, submoduleBlocker } from '../../lib/worktree-cleanup-safety.js';
 import { getOmcRoot, getProjectOmcDir } from '../../lib/worktree-paths.js';
 
 export type WorktreeVerdict = 'keep' | 'removable';
@@ -332,13 +332,8 @@ interface CopyState {
   lastUsed: number | null;
 }
 
-function quote(value: string): string {
-  if (process.platform === 'win32') return `"${value}"`;
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
 function removeCommand(main: string, path: string): string {
-  return `git -C ${quote(main)} worktree remove ${quote(path)}`;
+  return `git -C ${shellQuote(main)} worktree remove ${shellQuote(path)}`;
 }
 
 /** True when the copy's node_modules is a symbolic link to the main repository's node_modules. */
@@ -354,7 +349,7 @@ function sharesNodeModules(copy: string, main: string): boolean {
 /** Removes the shared link only: the packages stay in the main repository. */
 function unlinkCommand(copy: string): string {
   const link = join(copy, 'node_modules');
-  return process.platform === 'win32' ? `cmd /c rmdir "${link}"` : `rm ${quote(link)}`;
+  return process.platform === 'win32' ? `cmd /c rmdir "${link}"` : `rm ${shellQuote(link)}`;
 }
 
 function ageText(time: number, now: number): string {

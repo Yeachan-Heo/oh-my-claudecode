@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -14,7 +15,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as providers from '../../../providers/index.js';
-import { getOmcRoot, readWorkspaceMarkerConfig } from '../../../lib/worktree-paths.js';
+import { getOmcRoot, readWorkspaceMarkerConfig, WORKSPACE_MARKER } from '../../../lib/worktree-paths.js';
 import {
   createTaskFolder,
   removeTaskFolder,
@@ -28,20 +29,25 @@ vi.mock('../../../lib/process-cwd.js', () => ({
   processCwds: () => ({ cwds: [...processState.cwds], complete: processState.complete }),
 }));
 
-// Replaces the link removal for one test: the hook returns what stays linked, or null for the real function.
+// Replaces the link removal for one test: the hook returns what was removed and what stays linked, or null for the real function.
 const linkState = vi.hoisted(() => ({
-  hook: null as null | ((repoRoot: string, path: string) => string[] | null),
+  hook: null as null | ((repoRoot: string, path: string) => LinkRemoval | null),
 }));
 vi.mock('../../../lib/node-modules-link.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../lib/node-modules-link.js')>();
   return {
     ...actual,
     unlinkNodeModules: (repoRoot: string, path: string) => {
-      const remaining = linkState.hook?.(repoRoot, path) ?? null;
-      return remaining === null ? actual.unlinkNodeModules(repoRoot, path) : { removed: 0, remaining };
+      const result = linkState.hook?.(repoRoot, path) ?? null;
+      return result === null ? actual.unlinkNodeModules(repoRoot, path) : result;
     },
   };
 });
+
+interface LinkRemoval {
+  removed: number;
+  remaining: string[];
+}
 
 // Counts resolveForkSource calls and can replace its answer; the default is the real function.
 const forkState = vi.hoisted(() => ({
@@ -152,6 +158,22 @@ function listedWorktrees(repo: string): string[] {
     .split('\n')
     .filter((line) => line.startsWith('worktree '))
     .map((line) => resolve(line.slice('worktree '.length)));
+}
+
+/** Whether the git on PATH is `major.minor` or later. */
+function gitVersionAtLeast(major: number, minor: number): boolean {
+  const match = /git version (\d+)\.(\d+)/.exec(execFileSync('git', ['--version'], { encoding: 'utf8' }));
+  if (match === null) return false;
+  const have = Number(match[1]);
+  const haveMinor = Number(match[2]);
+  return have > major || (have === major && haveMinor >= minor);
+}
+
+/** git before 2.48 keeps a relative `gitdir` path unresolved in `worktree list`, so the copy is not found there. */
+const RELATIVE_GITDIR_GIT = gitVersionAtLeast(2, 48);
+
+function linksLeft(remaining: string[], removed = 0): LinkRemoval {
+  return { removed, remaining };
 }
 
 describe('task folder creation', () => {
@@ -448,6 +470,25 @@ describe('task folder removal: blockers', () => {
     expect(existsSync(join(copy, 'my lib', 'notes.ts'))).toBe(true);
   });
 
+  it('keeps every copy when a submodule path holds U+FFFD, the mark git prints for a name that is not valid UTF-8', () => {
+    const workspace = makeWorkspace();
+    const submodule = join(root, 'submodule');
+    makeRepo(submodule);
+    const frontend = join(workspace, 'frontend');
+    git(frontend, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', submodule, 'lib\uFFFD');
+    git(frontend, 'commit', '-q', '-m', 'add submodule');
+    const created = createTask(workspace);
+    const copy = join(created.folder, 'frontend');
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(false);
+    expect(result.copiesRemoved).toBe(0);
+    expect(result.blockers).toContain(`frontend: submodule path in ${copy} is not valid UTF-8; check this copy by hand`);
+    expect(existsSync(join(created.folder, 'backend'))).toBe(true);
+    expect(existsSync(copy)).toBe(true);
+  });
+
   it('removes a copy whose submodule is not initialized', () => {
     const workspace = makeWorkspace();
     const submodule = join(root, 'submodule');
@@ -708,7 +749,7 @@ describe('task folder removal: commits, branches and copies removed by hand', ()
     );
   });
 
-  it('finds the reflog of a copy whose gitdir file holds a relative path', () => {
+  it.skipIf(!RELATIVE_GITDIR_GIT)('finds the reflog of a copy whose gitdir file holds a relative path', () => {
     const workspace = makeWorkspace();
     const created = createTask(workspace);
     const copy = join(created.folder, 'backend');
@@ -800,6 +841,21 @@ describe('task folder removal: safety', () => {
 
     expect(result.removed).toBe(false);
     expect(result.blockers).toContain(`task folder: a process works in ${join(created.folder, 'backend')}`);
+  });
+
+  it.skipIf(process.platform === 'win32')('does not run a core.fsmonitor program of the repository while it checks a copy', () => {
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    // Set after the copies exist, so only the calls of the removal could run the program.
+    const marker = join(root, 'fsmonitor-ran');
+    const program = join(root, 'fsmonitor.sh');
+    write(program, `#!/bin/sh\ntouch "${marker}"\n`);
+    chmodSync(program, 0o755);
+    git(join(workspace, 'backend'), 'config', 'core.fsmonitor', program);
+
+    removeFrom(workspace, created.folder);
+
+    expect(existsSync(marker)).toBe(false);
   });
 
   it('warns when processes cannot be checked and removes the folder anyway', () => {
@@ -901,7 +957,7 @@ describe('task folder removal: interrupted', () => {
     const workspace = makeWorkspace();
     const created = createTask(workspace);
     const frontend = join(created.folder, 'frontend');
-    linkState.hook = (_repoRoot, path) => (path === frontend ? ['node_modules'] : null);
+    linkState.hook = (_repoRoot, path) => (path === frontend ? linksLeft(['node_modules']) : null);
 
     const stopped = removeFrom(workspace, created.folder);
     expect(stopped.removed).toBe(false);
@@ -920,13 +976,29 @@ describe('task folder removal: interrupted', () => {
     const workspace = makeWorkspace();
     const created = createTask(workspace);
     const backend = join(created.folder, 'backend');
-    linkState.hook = (_repoRoot, path) => (path === backend ? ['node_modules'] : null);
+    linkState.hook = (_repoRoot, path) => (path === backend ? linksLeft(['node_modules']) : null);
 
     const result = removeFrom(workspace, created.folder);
 
     expect(result.removed).toBe(false);
     expect(result.copiesRemoved).toBe(0);
     expect(result.removalStarted).toBe(false);
+    expect(result.blockers).toEqual(['backend: node_modules links could not be removed: node_modules']);
+    expect(existsSync(backend)).toBe(true);
+    expect(readWorkspaceMarkerConfig(created.folder).task?.copies.map((copy) => copy.name)).toEqual(['backend', 'frontend']);
+  });
+
+  it('reports that removal started when a node_modules link was removed before the copy stopped', () => {
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    const backend = join(created.folder, 'backend');
+    linkState.hook = (_repoRoot, path) => (path === backend ? linksLeft(['node_modules'], 1) : null);
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(false);
+    expect(result.removalStarted).toBe(true);
+    expect(result.copiesRemoved).toBe(0);
     expect(result.blockers).toEqual(['backend: node_modules links could not be removed: node_modules']);
     expect(existsSync(backend)).toBe(true);
     expect(readWorkspaceMarkerConfig(created.folder).task?.copies.map((copy) => copy.name)).toEqual(['backend', 'frontend']);
@@ -941,7 +1013,7 @@ describe('task folder removal: interrupted', () => {
     const detached = git(backend, 'rev-parse', 'HEAD');
     git(backend, 'checkout', '-q', 'feat/login');
     const frontend = join(created.folder, 'frontend');
-    linkState.hook = (_repoRoot, path) => (path === frontend ? ['node_modules'] : null);
+    linkState.hook = (_repoRoot, path) => (path === frontend ? linksLeft(['node_modules']) : null);
 
     const result = removeFrom(workspace, created.folder);
 
@@ -1020,5 +1092,34 @@ describe('task folder removal: interrupted', () => {
     expect(result.blockers).toEqual([expect.stringContaining('frontend: git worktree remove failed:')]);
     expect(existsSync(join(frontend, 'late.txt'))).toBe(true);
     expect(readWorkspaceMarkerConfig(created.folder).task?.copies.map((copy) => copy.name)).toEqual(['frontend']);
+  });
+
+  it('returns the removed copy with its warning when the task marker cannot be written after it', () => {
+    const workspace = makeWorkspace();
+    const created = createTask(workspace);
+    const backend = join(created.folder, 'backend');
+    git(backend, 'checkout', '-q', '--detach');
+    git(backend, 'commit', '-q', '--allow-empty', '-m', 'detached work');
+    const detached = git(backend, 'rev-parse', 'HEAD');
+    git(backend, 'checkout', '-q', 'feat/login');
+    const marker = join(created.folder, WORKSPACE_MARKER);
+    // A folder where the marker file is: the write after the first copy fails, while that copy is removed.
+    linkState.hook = (_repoRoot, path) => {
+      if (path === backend) {
+        rmSync(marker);
+        mkdirSync(marker);
+      }
+      return null;
+    };
+
+    const result = removeFrom(workspace, created.folder);
+
+    expect(result.removed).toBe(false);
+    expect(result.removalStarted).toBe(true);
+    expect(result.copiesRemoved).toBe(1);
+    expect(result.blockers).toEqual([expect.stringContaining('backend: the copy is removed, but the task marker could not be written:')]);
+    expect(result.warnings).toEqual([expect.stringContaining(`backend: commit ${detached} is only in this copy's reflog`)]);
+    expect(existsSync(backend)).toBe(false);
+    expect(existsSync(join(created.folder, 'frontend'))).toBe(true);
   });
 });

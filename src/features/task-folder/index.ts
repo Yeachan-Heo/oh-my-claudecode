@@ -96,9 +96,9 @@ export interface TaskFolderRemoveResult {
   removed: boolean;
   /** Reasons that stopped the removal, one per row. Empty when removed. */
   blockers: string[];
-  /** Copies removed by this call. Non-zero only when a check made during the removal stopped it. */
+  /** Copies whose removal finished in this call: all of them when the folder is removed, the ones before the stop otherwise. */
   copiesRemoved: number;
-  /** False when the removal stopped before its first change: a node_modules link removed, a copy's worktree, or a branch. */
+  /** False only when the removal stopped before its first removal step: no node_modules link, copy worktree or branch was touched. */
   removalStarted: boolean;
   notes: string[];
   warnings: string[];
@@ -156,12 +156,16 @@ function gitEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   return env;
 }
 
+/**
+ * Every call runs without the repository's core.fsmonitor program, so no status check runs it. The setting also reaches
+ * the git processes that the call starts.
+ */
 function runGit(
   cwd: string,
   args: string[],
   options: { timeout?: number; env?: Record<string, string>; input?: string } = {},
 ): GitRun {
-  const run = spawnSync('git', args, {
+  const run = spawnSync('git', ['-c', 'core.fsmonitor=false', ...args], {
     cwd,
     env: gitEnv(options.env ?? {}),
     input: options.input,
@@ -889,8 +893,9 @@ function removeFolderContents(folder: string): void {
 /**
  * Removes a task folder and its copies. Every check runs before the first copy is touched: one blocker removes nothing
  * and returns the reasons. The checks run again before each later copy, so work that appears during an earlier removal
- * stops the rest. Copies are removed one by one; the marker drops each copy after it is gone. A copy whose removal fails
- * stops the run too: its error comes back as the blocker, with the notes and warnings collected so far.
+ * stops the rest. Copies are removed one by one; the marker drops each copy after it is gone. A copy whose removal fails,
+ * or whose marker cannot be written after it is gone, stops the run too: the error comes back as the blocker, with the
+ * notes and warnings collected so far.
  */
 export function removeTaskFolder(options: TaskFolderRemoveOptions): TaskFolderRemoveResult {
   const cwd = resolve(options.cwd);
@@ -941,7 +946,19 @@ export function removeTaskFolder(options: TaskFolderRemoveOptions): TaskFolderRe
     }
     progress.started = true;
     remaining = remaining.filter((other) => other !== copy);
-    writeTaskMarker(folder, { ...marker, task: { ...task, copies: remaining } });
+    try {
+      writeTaskMarker(folder, { ...marker, task: { ...task, copies: remaining } });
+    } catch (error) {
+      return {
+        folder,
+        removed: false,
+        blockers: [`${copy.name}: the copy is removed, but the task marker could not be written: ${errorMessage(error)}`],
+        copiesRemoved: task.copies.length - remaining.length,
+        removalStarted: progress.started,
+        notes: out.notes,
+        warnings: out.warnings,
+      };
+    }
   }
 
   const leftovers = contentRows(folder, [OMC_DIR, WORKSPACE_MARKER]);
