@@ -1,0 +1,62 @@
+import type { TeamApiEnvelope } from './api-interop.js';
+
+const APPROVAL_DEPENDENCY = 'approval-required';
+const TEAM_NOT_FOUND_MESSAGE = /^Team .+ not found/;
+const UNKNOWN_OPERATION = 'unknown';
+
+const APPROVAL_NEXT_STEP =
+  "The task needs the leader's approval. Ask leader-fixed with omc team api send-message, then claim it again after the approval.";
+
+const PARSE_FAILURE_NEXT_STEP =
+  'Run omc team api --help to see the operations, then omc team api <operation> --help for the required fields and an example.';
+
+const NEXT_STEP_BY_CODE = new Map<string, string>([
+  ['team_not_found', 'Check team_name, and run the command from the project that started the team.'],
+  ['task_not_found', 'Run omc team api list-tasks to see the task ids.'],
+  ['worker_not_found', 'Run omc team api read-config to see the worker names.'],
+  ['claim_conflict', 'Read the task with omc team api read-task. Do not work on a task that another worker holds.'],
+  ['blocked_dependency', 'Wait until the listed dependencies are completed, then claim the task again.'],
+  ['already_terminal', 'The task is already finished. Do not change it; take the next assigned task.'],
+  ['lease_expired', 'Your claim ended and cannot be renewed. Send your result to leader-fixed with omc team api send-message.'],
+  ['invalid_transition', 'Read the task with omc team api read-task and use its current status as from.'],
+  [
+    'missing_delegation_compliance_evidence',
+    'Send the transition again with a result that has a summary, verification and a line Subagent skip reason: <why>.',
+  ],
+]);
+
+interface TeamApiFailure {
+  code: string;
+  message: string;
+  dependencies: unknown;
+}
+
+// Operation results can fail inside an `ok: true` envelope as `data.ok === false` with `data.error`.
+function failureOf(envelope: TeamApiEnvelope): TeamApiFailure | undefined {
+  if (!envelope.ok) {
+    return { code: envelope.error.code, message: envelope.error.message, dependencies: undefined };
+  }
+  if (envelope.data.ok !== false || typeof envelope.data.error !== 'string') return undefined;
+  return { code: envelope.data.error, message: '', dependencies: envelope.data.dependencies };
+}
+
+/**
+ * Next step to suggest after a team API result, or undefined when the result needs none.
+ */
+export function teamApiNextStep(operation: string, envelope: TeamApiEnvelope): string | undefined {
+  const failure = failureOf(envelope);
+  if (!failure) return undefined;
+
+  let code = failure.code;
+  if (code === 'operation_failed' && TEAM_NOT_FOUND_MESSAGE.test(failure.message)) code = 'team_not_found';
+  if (code === 'blocked_dependency' && Array.isArray(failure.dependencies)
+    && failure.dependencies.includes(APPROVAL_DEPENDENCY)) {
+    return APPROVAL_NEXT_STEP;
+  }
+  if (code === 'invalid_input') {
+    return operation === UNKNOWN_OPERATION
+      ? PARSE_FAILURE_NEXT_STEP
+      : `Run omc team api ${operation} --help for the required fields and an example.`;
+  }
+  return NEXT_STEP_BY_CODE.get(code);
+}

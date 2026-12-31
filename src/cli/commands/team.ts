@@ -14,6 +14,7 @@ import {
   executeTeamApiOperation,
   type TeamApiOperation,
 } from '../../team/api-interop.js';
+import { teamApiNextStep } from '../../team/api-next-step.js';
 import { inferDelegationPlanForTeamTask } from '../../team/delegation-evidence.js';
 import type { CliAgentType } from '../../team/model-contract.js';
 import { isValidTeamInstanceId, type TeamTaskDelegationPlan } from '../../team/types.js';
@@ -1154,15 +1155,22 @@ async function handleTeamApi(args: string[], cwd: string): Promise<void> {
     parsedApi = parseTeamApiArgs(args);
   } catch (error) {
     if (wantsJson) {
+      const parseFailure = {
+        ok: false as const,
+        operation: 'unknown' as const,
+        error: {
+          code: 'invalid_input',
+          message: error instanceof Error ? error.message : String(error),
+        },
+      };
+      const parseNext = teamApiNextStep('unknown', parseFailure);
       console.log(JSON.stringify({
         ...jsonBase,
         ok: false,
         command: 'omc team api',
         operation: 'unknown',
-        error: {
-          code: 'invalid_input',
-          message: error instanceof Error ? error.message : String(error),
-        },
+        error: parseFailure.error,
+        ...(parseNext ? { next: parseNext } : {}),
       }));
       process.exitCode = 1;
       return;
@@ -1171,11 +1179,13 @@ async function handleTeamApi(args: string[], cwd: string): Promise<void> {
   }
 
   const envelope = await executeTeamApiOperation(parsedApi.operation, parsedApi.input, cwd);
+  const next = teamApiNextStep(parsedApi.operation, envelope);
   if (parsedApi.json) {
     console.log(JSON.stringify({
       ...jsonBase,
       command: `omc team api ${parsedApi.operation}`,
       ...envelope,
+      ...(next ? { next } : {}),
     }));
     if (!envelope.ok) process.exitCode = 1;
     return;
@@ -1183,9 +1193,11 @@ async function handleTeamApi(args: string[], cwd: string): Promise<void> {
   if (envelope.ok) {
     console.log(`ok operation=${envelope.operation}`);
     console.log(JSON.stringify(envelope.data, null, 2));
+    if (next) console.error(`next: ${next}`);
     return;
   }
   console.error(`error operation=${envelope.operation} code=${envelope.error.code}: ${envelope.error.message}`);
+  if (next) console.error(`next: ${next}`);
   process.exitCode = 1;
 }
 
