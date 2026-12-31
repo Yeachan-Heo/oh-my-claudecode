@@ -3,7 +3,11 @@
  */
 
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
-import { getTopHotPaths, trackAccess } from "../hot-path-tracker.js";
+import { execFileSync } from "child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import { getTopHotPaths, hotPathRootOf, hotPathScopeOf, trackAccess } from "../hot-path-tracker.js";
 import { HotPath, ProjectMemoryContext } from "../types.js";
 
 const NOW = Date.parse("2026-03-24T15:00:00Z");
@@ -155,6 +159,144 @@ describe("hot paths follow the current work", () => {
     }
 
     expect(topPaths(hotPaths, NOW + 16 * DAY)).toEqual([...newArea].sort());
+  });
+});
+
+describe("hot paths of linked worktrees and symlinks", () => {
+  let base: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  const itUnlessWindows = process.platform === "win32" ? it.skip : it;
+
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), "hot-path-")));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    mkdirSync(join(base, "home"));
+    process.env.HOME = join(base, "home");
+    process.env.USERPROFILE = join(base, "home");
+  });
+
+  afterEach(() => {
+    rmSync(base, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+  });
+
+  function git(cwd: string, ...args: string[]): void {
+    execFileSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", ...args], { cwd, stdio: "ignore" });
+  }
+
+  function repoWithWorktree(): { repo: string; worktree: string } {
+    const repo = join(base, "repo");
+    mkdirSync(repo);
+    git(repo, "init", "-q");
+    git(repo, "commit", "-q", "--allow-empty", "-m", "init");
+    mkdirSync(join(repo, "src"));
+    const worktree = join(base, "worktree");
+    git(repo, "worktree", "add", "-q", worktree, "-b", "feature");
+    mkdirSync(join(worktree, "src"));
+    return { repo, worktree };
+  }
+
+  it("counts the paths of a linked worktree from its own top level, and those of the main checkout from the project", () => {
+    const { repo, worktree } = repoWithWorktree();
+    expect(hotPathRootOf(repo, join(repo, "src"))).toBe(repo);
+    const root = hotPathRootOf(repo, join(worktree, "src"));
+    expect(root).toBe(worktree);
+    expect(trackAccess([], join(worktree, "src", "app.ts"), root, "file").map((hp) => hp.path)).toEqual(["src/app.ts"]);
+  });
+
+  it("gives the entries of the working subdirectory of a linked worktree their scope bonus", () => {
+    const { repo, worktree } = repoWithWorktree();
+    mkdirSync(join(worktree, "docs"));
+    const workingDirectory = join(worktree, "src");
+    const root = hotPathRootOf(repo, workingDirectory);
+    expect(hotPathScopeOf(repo, workingDirectory)).toBe("src");
+
+    let hotPaths: HotPath[] = [];
+    for (let i = 0; i < 5; i++) hotPaths = trackAccess(hotPaths, join(worktree, "docs", "guide.md"), root, "file");
+    for (let i = 0; i < 3; i++) hotPaths = trackAccess(hotPaths, join(worktree, "src", "app.ts"), root, "file");
+
+    const [first] = getTopHotPaths(hotPaths, 1, { workingDirectory: hotPathScopeOf(repo, workingDirectory), now: Date.now() });
+    expect(first.path).toBe("src/app.ts");
+  });
+
+  it("counts the paths of a submodule checkout in a linked worktree of its superproject from that checkout, as its memory does", () => {
+    const origin = join(base, "origin");
+    mkdirSync(origin);
+    git(origin, "init", "-q");
+    git(origin, "commit", "-q", "--allow-empty", "-m", "init");
+    const superproject = join(base, "super");
+    mkdirSync(superproject);
+    git(superproject, "init", "-q");
+    git(superproject, "commit", "-q", "--allow-empty", "-m", "init");
+    execFileSync("git", ["-c", "protocol.file.allow=always", "-c", "user.email=t@example.com", "-c", "user.name=t", "submodule", "add", "-q", origin, "sub"], { cwd: superproject, stdio: "ignore" });
+    git(superproject, "commit", "-q", "-m", "add sub");
+    const superWorktree = join(base, "super-worktree");
+    git(superproject, "worktree", "add", "-q", superWorktree, "-b", "feature");
+    execFileSync("git", ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q"], { cwd: superWorktree, stdio: "ignore" });
+    const sub = join(superproject, "sub");
+    const subWorktree = join(superWorktree, "sub");
+    mkdirSync(join(subWorktree, "src"));
+
+    const root = hotPathRootOf(sub, join(subWorktree, "src"));
+    expect(root).toBe(subWorktree);
+    expect(trackAccess([], join(subWorktree, "src", "a.ts"), root, "file").map((hp) => hp.path)).toEqual(["src/a.ts"]);
+  });
+
+  it("counts the paths of a linked worktree of a repository whose git directory lies elsewhere from its own top level", () => {
+    const separate = join(base, "separate");
+    execFileSync("git", ["init", "-q", "--separate-git-dir", join(base, "separate.git-dir"), separate]);
+    git(separate, "commit", "-q", "--allow-empty", "-m", "init");
+    git(separate, "config", "core.worktree", separate);
+    const separateWorktree = join(base, "separate-worktree");
+    git(separate, "worktree", "add", "-q", separateWorktree, "-b", "feature");
+    mkdirSync(join(separateWorktree, "src"));
+
+    const root = hotPathRootOf(separate, join(separateWorktree, "src"));
+    expect(root).toBe(separateWorktree);
+  });
+
+  it("does not count a linked worktree of a --separate-git-dir repository without core.worktree from its own top level, since its memory is refused", () => {
+    const separate = join(base, "unnamed");
+    execFileSync("git", ["init", "-q", "--separate-git-dir", join(base, "unnamed.git-dir"), separate]);
+    git(separate, "commit", "-q", "--allow-empty", "-m", "init");
+    const linked = join(base, "unnamed-worktree");
+    git(separate, "worktree", "add", "-q", linked, "-b", "unnamed-feature");
+    mkdirSync(join(linked, "src"));
+
+    const root = hotPathRootOf(separate, join(linked, "src"));
+    expect(root).toBe(separate);
+    expect(trackAccess([], join(linked, "src", "a.ts"), root, "file")).toEqual([]);
+  });
+
+  itUnlessWindows("tracks a symlink inside the project under the name it has there", () => {
+    const project = join(base, "project");
+    mkdirSync(join(project, "real"), { recursive: true });
+    writeFileSync(join(project, "real", "a.ts"), "x");
+    symlinkSync(join(project, "real", "a.ts"), join(project, "link.ts"));
+    expect(trackAccess([], join(project, "link.ts"), project, "file").map((hp) => hp.path)).toEqual(["link.ts"]);
+  });
+
+  itUnlessWindows("tracks a symlink that leads out of the project under its name in the project", () => {
+    const project = join(base, "project");
+    const outside = join(base, "outside");
+    mkdirSync(project);
+    mkdirSync(outside);
+    writeFileSync(join(outside, "out.ts"), "x");
+    symlinkSync(join(outside, "out.ts"), join(project, "out.ts"));
+    expect(trackAccess([], join(project, "out.ts"), project, "file").map((hp) => hp.path)).toEqual(["out.ts"]);
+  });
+
+  itUnlessWindows("stores a file under a symlinked root by its path inside the real root", () => {
+    const real = join(base, "real");
+    const link = join(base, "link");
+    mkdirSync(real);
+    symlinkSync(real, link);
+    expect(trackAccess([], join(real, "a.ts"), link, "file").map((hp) => hp.path)).toEqual(["a.ts"]);
   });
 });
 

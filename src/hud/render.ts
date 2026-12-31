@@ -9,7 +9,7 @@ import { DEFAULT_HUD_CONFIG, DEFAULT_ELEMENT_ORDER, DEFAULT_HUD_LABELS } from ".
 import { bold, dim } from "./colors.js";
 import { renderMetrics } from "./elements/metrics.js";
 import { isRuntimePackageLocal } from "../lib/version.js";
-import { stringWidth, getCharWidth } from "../utils/string-width.js";
+import { stringWidth, getCharWidth, characterAt } from "../utils/string-width.js";
 import { renderRalph } from "./elements/ralph.js";
 import {
   renderAgentsByFormat,
@@ -55,12 +55,49 @@ import { renderSessionSummary } from "./elements/session-summary.js";
 import { renderLastTool } from "./elements/last-tool.js";
 import { renderJev } from "./elements/jev.js";
 import { renderAttention } from "./elements/attention.js";
+import { renderCheckQueue } from "./elements/check-queue.js";
 
 /**
- * ANSI escape sequence regex (matches SGR and other CSI sequences).
+ * ANSI escape sequence regex (matches the sequences stripped by stringWidth).
  * Used to skip escape codes when measuring/truncating visible width.
  */
-const ANSI_REGEX = /\x1b\[[0-9;]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/;
+const ANSI_REGEX = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[0-~]/;
+const ANSI_STICKY = new RegExp(ANSI_REGEX.source, "y");
+
+interface VisibleUnit {
+  /** Escape sequences right before the character. */
+  ansi: string;
+  char: string;
+}
+
+/**
+ * Split a line into visible code points while attaching any preceding ANSI
+ * escape sequences, so emoji sequences can be matched across escapes.
+ */
+function scanVisibleUnits(line: string): VisibleUnit[] {
+  const units: VisibleUnit[] = [];
+  let pendingAnsi = "";
+  let i = 0;
+
+  while (i < line.length) {
+    ANSI_STICKY.lastIndex = i;
+    const ansiMatch = ANSI_STICKY.exec(line);
+    if (ansiMatch) {
+      pendingAnsi += ansiMatch[0];
+      i += ansiMatch[0].length;
+      continue;
+    }
+
+    const codePoint = line.codePointAt(i);
+    if (codePoint === undefined) break;
+    const char = String.fromCodePoint(codePoint);
+    units.push({ ansi: pendingAnsi, char });
+    pendingAnsi = "";
+    i += char.length;
+  }
+
+  return units;
+}
 
 const PLAIN_SEPARATOR = " | ";
 const DIM_SEPARATOR = dim(PLAIN_SEPARATOR);
@@ -103,35 +140,40 @@ export function truncateLineToMaxWidth(line: string, maxWidth: number): string {
   const ellipsisWidth = 3;
   const targetWidth = Math.max(0, maxWidth - ellipsisWidth);
 
+  const units = scanVisibleUnits(line);
+  const visible = units.map((unit) => unit.char).join("");
+
   let visibleWidth = 0;
   let result = "";
   let hasAnsi = false;
-  let i = 0;
+  let unitIndex = 0;
+  let visibleIndex = 0;
 
-  while (i < line.length) {
-    // Check for ANSI escape sequence at current position
-    const remaining = line.slice(i);
-    const ansiMatch = remaining.match(ANSI_REGEX);
-
-    if (ansiMatch && ansiMatch.index === 0) {
-      // Pass through the entire ANSI sequence without counting width
-      result += ansiMatch[0];
-      hasAnsi = true;
-      i += ansiMatch[0].length;
-      continue;
-    }
-
-    // Read the full code point (handles surrogate pairs for astral-plane chars like emoji)
-    const codePoint = line.codePointAt(i)!;
-    const codeUnits = codePoint > 0xffff ? 2 : 1;
-    const char = line.slice(i, i + codeUnits);
+  while (visibleIndex < visible.length) {
+    // Read the full character (handles surrogate pairs and emoji sequences)
+    const char = characterAt(visible, visibleIndex);
     const charWidth = getCharWidth(char);
 
     if (visibleWidth + charWidth > targetWidth) break;
 
-    result += char;
+    let consumed = 0;
+    while (consumed < char.length && unitIndex < units.length) {
+      const unit = units[unitIndex];
+      result += unit.ansi + unit.char;
+      if (unit.ansi) hasAnsi = true;
+      consumed += unit.char.length;
+      unitIndex += 1;
+    }
+
     visibleWidth += charWidth;
-    i += codeUnits;
+    visibleIndex += char.length;
+  }
+
+  // Keep the escape codes right before the cut: they can close a hyperlink.
+  const ansiAtCut = units[unitIndex]?.ansi;
+  if (ansiAtCut) {
+    result += ansiAtCut;
+    hasAnsi = true;
   }
 
   // Append ANSI reset before ellipsis if any escape codes were seen,
@@ -534,6 +576,11 @@ export async function render(
     if (bg) rendered.set("background", bg);
   }
 
+  if (enabledElements.checkQueue) {
+    const queue = renderCheckQueue(context.checkQueue ?? null, hudLabels);
+    if (queue) rendered.set("checkQueue", queue);
+  }
+
   const showCounts = enabledElements.showCallCounts ?? true;
   if (showCounts) {
     const counts = renderCallCounts(
@@ -608,6 +655,7 @@ export async function render(
       claudeCodeUpdateAvailable: context.claudeCodeUpdateAvailable ?? null,
       omcUnbuiltVersion: context.omcUnbuiltVersion ?? null,
       omcVersion: context.omcVersion ?? null,
+      agentCliUpdates: context.agentCliUpdates ?? null,
     });
     if (updateHints.length > 0) renderedDetail.set("updateHint", updateHints);
   }

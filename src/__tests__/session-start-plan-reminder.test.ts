@@ -527,4 +527,59 @@ describe("plan reminder (on by default, OMC_PLAN_REMINDER=0 turns it off)", () =
     expect(block).toContain("Title: Open behind");
     expect(block).not.toContain("Finished newest");
   });
+
+  it("reminds of the plan, not of a newer open-questions.md beside it", () => {
+    const plan = join(fx.plansDir, "plan.md");
+    writePlan(plan, "# Real plan\n\n- [ ] BODY-PLAN step\n", 2 * HOUR_MS);
+    writePlan(join(fx.plansDir, "open-questions.md"), "# Open questions\n\n- [ ] BODY-QUESTION\n", HOUR_MS);
+
+    const json = start(fx, "s-questions-beside", "startup");
+    const block = planBlockOf(json);
+    expect(block).toContain(plan);
+    expect(block).toContain("Title: Real plan");
+    expect(additionalContextOf(json)).not.toContain("BODY-QUESTION");
+  });
+
+  it("gives no reminder for open-questions.md alone", () => {
+    writePlan(join(fx.plansDir, "open-questions.md"), "# Open questions\n\n- [ ] BODY-QUESTION\n");
+
+    const json = start(fx, "s-questions-only", "startup");
+    expect(planBlockOf(json)).toBe("");
+    expect(additionalContextOf(json)).not.toContain("BODY-QUESTION");
+  });
+
+  it("does not record open-questions.md as a plan pointer from Write or ExitPlanMode", () => {
+    const questions = join(fx.plansDir, "open-questions.md");
+    runHook(
+      POST_TOOL_VERIFIER,
+      {
+        hook_event_name: "PostToolUse",
+        session_id: "s-questions-write",
+        cwd: fx.project,
+        tool_name: "Write",
+        tool_input: { file_path: questions },
+        tool_response: {},
+      },
+      fx,
+      ON,
+    );
+    exitPlanMode(fx, "s-questions-exit", { filePath: questions });
+    const pointers = existsSync(fx.pointer) ? readFileSync(fx.pointer, "utf-8") : "";
+    expect(pointers).not.toContain("open-questions.md");
+  });
+
+  it("does not offer open-questions.md that an earlier pointer names", () => {
+    const plan = join(fx.plansDir, "plan.md");
+    writePlan(plan, "# Real plan\n\n- [ ] BODY-PLAN step\n", 2 * HOUR_MS);
+    writePlan(join(fx.plansDir, "open-questions.md"), "# Open questions\n\n- [ ] BODY-QUESTION\n", HOUR_MS);
+    mkdirSync(join(fx.project, ".omc", "state"), { recursive: true });
+    writeFileSync(
+      fx.pointer,
+      `${JSON.stringify({ path: join(fx.plansDir, "open-questions.md"), session_id: "s-earlier", branch: "main", recorded_at: new Date().toISOString() })}\n`,
+    );
+
+    const json = start(fx, "s-earlier-pointer", "startup");
+    expect(planBlockOf(json)).toContain(plan);
+    expect(additionalContextOf(json)).not.toContain("BODY-QUESTION");
+  });
 });

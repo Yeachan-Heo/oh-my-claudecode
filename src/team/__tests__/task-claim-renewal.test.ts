@@ -280,7 +280,7 @@ describe('teamRenewTaskClaim', () => {
     }
   });
 
-  it('still rejects renewal for a live recovery-adopted claim', async () => {
+  it('renews a live recovery-adopted claim', async () => {
     await writeTeamConfig(cwd);
     await writeTask(cwd, task('1', 'in_progress', {
       owner: 'worker-2',
@@ -297,7 +297,80 @@ describe('teamRenewTaskClaim', () => {
       },
     }));
     const result = await teamRenewTaskClaim(teamName, 'task-1', 'token-2', 'worker-2', cwd);
-    expect(result).toEqual({ ok: false, error: 'claim_conflict' });
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.task.claim?.token).toBe('token-2');
+  });
+
+  it('fences a recovery-adopted claim against a stale token or its worker\'s active recovery', async () => {
+    await writeTeamConfig(cwd);
+    await writeTask(cwd, task('1', 'in_progress', {
+      owner: 'worker-2',
+      claim: { owner: 'worker-2', token: 'token-2', leased_until: '2099-01-01T00:00:00.000Z' },
+      recovery_adoption: {
+        recovery_id: 'rec-1',
+        request_id: 'req-1',
+        continuation_sequence: 4,
+        checkpoint_path: '/tmp/checkpoint.json',
+        checkpoint_hash: 'hash',
+        replacement_worker: 'worker-2',
+        replacement_generation: 2,
+        adopted_at: timestamp,
+      },
+    }));
+    const stale = await teamRenewTaskClaim(teamName, 'task-1', 'token-1', 'worker-2', cwd);
+    expect(stale).toEqual({ ok: false, error: 'claim_conflict' });
+
+    const teamConfigPath = join(teamRoot(cwd), 'config.json');
+    const cfg = JSON.parse(await readFile(teamConfigPath, 'utf8')) as Record<string, unknown>;
+    cfg.active_recovery = {
+      request_id: 'req-recovery-2',
+      recovery_id: 'rec-2',
+      worker_name: 'worker-2',
+      owner_epoch: 2,
+      owner_nonce: 'nonce-2',
+      phase: 'reserved',
+      state_revision: 2,
+      created_at: timestamp,
+      updated_at: timestamp,
+    };
+    await writeFile(teamConfigPath, JSON.stringify(cfg, null, 2));
+    const fencedStale = await teamRenewTaskClaim(teamName, 'task-1', 'token-1', 'worker-2', cwd);
+    expect(fencedStale).toEqual({ ok: false, error: 'claim_conflict' });
+    const fenced = await teamRenewTaskClaim(teamName, 'task-1', 'token-2', 'worker-2', cwd);
+    expect(fenced).toEqual({ ok: false, error: 'claim_conflict' });
+  });
+
+  it('lets a recovery-adopted claim renewed at 10 minutes complete at 20', async () => {
+    await writeTeamConfig(cwd);
+    const start = Date.parse(timestamp);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(start);
+      await writeTask(cwd, task('1', 'in_progress', {
+        owner: 'worker-2',
+        claim: { owner: 'worker-2', token: 'token-2', leased_until: new Date(start + 15 * 60_000).toISOString() },
+        recovery_adoption: {
+          recovery_id: 'rec-1',
+          request_id: 'req-1',
+          continuation_sequence: 4,
+          checkpoint_path: '/tmp/checkpoint.json',
+          checkpoint_hash: 'hash',
+          replacement_worker: 'worker-2',
+          replacement_generation: 2,
+          adopted_at: timestamp,
+        },
+      }));
+
+      vi.setSystemTime(start + 10 * 60_000);
+      const renewed = await teamRenewTaskClaim(teamName, 'task-1', 'token-2', 'worker-2', cwd);
+      expect(renewed.ok).toBe(true);
+
+      vi.setSystemTime(start + 20 * 60_000);
+      const completed = await teamTransitionTaskStatus(teamName, 'task-1', 'in_progress', 'completed', 'token-2', cwd);
+      expect(completed).toEqual({ ok: true, task: expect.objectContaining({ status: 'completed' }) });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('still rejects renewal once the released adoption task is reserved for recovery', async () => {

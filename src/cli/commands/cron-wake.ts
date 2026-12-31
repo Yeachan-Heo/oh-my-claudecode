@@ -7,12 +7,12 @@
  * cron.ts decides when a run happens and where its result goes; this module starts the model and keeps the books.
  */
 
-import { spawn } from 'child_process';
 import { appendFileSync, existsSync, readFileSync } from 'fs';
 import { delimiter, dirname } from 'path';
 import { untrustedEnvelope } from '../../../scripts/lib/context-text-sanitize.mjs';
 import { providerLib } from '../../../scripts/lib/provider-lib.mjs';
 import { ISOLATED_ARGS } from '../../a2a/claude-run.js';
+import { runClaudeOnce, type ClaudeOnceResult } from '../../lib/claude-once.js';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../lib/file-lock.js';
 
 export const WAKE_TOOLS = ['Read', 'Grep', 'Glob'] as const;
@@ -21,6 +21,12 @@ const WAKE_MAX_TURNS_LIMIT = 50;
 /** Time limit of one model call: the child is killed when it is reached. */
 const WAKE_TIMEOUT_MS = 600_000;
 const WAKE_ID = /^[0-9a-f]{16}$/;
+/** A model name as `claude --model` takes it. It starts with a letter or digit, so it can never read as an option. */
+export const CLAUDE_MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:\/@\[\]-]{0,99}$/;
+/** The whole answer of a model with nothing to report; a quiet job sends nothing for it. */
+export const WAKE_QUIET_REPLY = 'NOTHING_TO_REPORT';
+const QUIET_REPLY = new RegExp(`^[\`*"']*${WAKE_QUIET_REPLY}[\`*"'.]*$`);
+const QUIET_INSTRUCTION = `If the output holds nothing the user needs to know, answer with exactly ${WAKE_QUIET_REPLY} and nothing else. No message is sent then.`;
 
 export interface CronWake {
   /** Random id of this wake job. The cost ledger counts the runs of this id, so a job removed and added again starts with a new budget. */
@@ -39,6 +45,10 @@ export interface CronWake {
   maxTurns: number;
   /** The claude binary that `add` found; a run starts this file, not whatever is on PATH then. */
   claude: string;
+  /** The model of each call (claude --model), e.g. haiku. Absent means the default model of claude. */
+  model?: string;
+  /** With true, a model answer that is only WAKE_QUIET_REPLY is not sent (`cron add --allow-silence`). Absent means every answer is sent. */
+  quiet?: boolean;
 }
 
 export type WakeCheck = { ok: true; wake: CronWake } | { ok: false; reason: string };
@@ -88,6 +98,10 @@ export function checkWake(value: unknown): WakeCheck {
     return no(`wake maxTurns must be a whole number from 1 to ${WAKE_MAX_TURNS_LIMIT}`);
   }
   if (typeof w.claude !== 'string' || w.claude.trim() === '') return no('wake claude binary is missing');
+  const model = w.model;
+  if (model !== undefined && (typeof model !== 'string' || !CLAUDE_MODEL_NAME.test(model))) return no('wake model is not a model name');
+  const quiet = w.quiet;
+  if (quiet !== undefined && typeof quiet !== 'boolean') return no('wake quiet must be true or false');
   return {
     ok: true,
     wake: {
@@ -99,6 +113,8 @@ export function checkWake(value: unknown): WakeCheck {
       tools: tools as string[],
       maxTurns: w.maxTurns,
       claude: w.claude,
+      ...(typeof model === 'string' ? { model } : {}),
+      ...(typeof quiet === 'boolean' ? { quiet } : {}),
     },
   };
 }
@@ -123,6 +139,7 @@ export function wakeArgs(wake: CronWake): string[] {
     '-p',
     '--output-format',
     'json',
+    ...(wake.model === undefined ? [] : ['--model', wake.model]),
     '--tools',
     wake.tools.join(','),
     '--disallowedTools',
@@ -138,9 +155,18 @@ export function wakeArgs(wake: CronWake): string[] {
   ];
 }
 
-/** The stdin of one call: the prompt file's text, then the script output inside the untrusted-content envelope. */
-export function wakeInput(prompt: string, output: string): string {
-  return `${prompt}\n\n${untrustedEnvelope(output, 'file-content')}\n`;
+/** Whether a whole model answer is the quiet marker (trimmed; quotes, emphasis and a period around it are allowed). */
+export function isQuietReply(text: string): boolean {
+  return QUIET_REPLY.test(text.trim());
+}
+
+/**
+ * The stdin of one call: the prompt file's text, then the script output inside the untrusted-content envelope. A quiet job adds
+ * the instruction that the marker is the answer when nothing needs saying.
+ */
+export function wakeInput(prompt: string, output: string, quiet = false): string {
+  const silence = quiet ? `${QUIET_INSTRUCTION}\n\n` : '';
+  return `${prompt}\n\n${silence}${untrustedEnvelope(output, 'file-content')}\n`;
 }
 
 /** The program and arguments that start the claude of a wake job on `platform`; a Windows .cmd shim is started through node. */
@@ -261,40 +287,19 @@ function readReply(stdout: string, status: number | null, signal: NodeJS.Signals
  * One model call in `cwd`, with `input` on stdin. Never rejects: a start error, a timeout and a failed run all come back as a
  * failed reply, which the caller sends as an alert.
  */
-export function callWake(wake: CronWake, input: string, cwd: string): Promise<WakeReply> {
-  return new Promise((resolve) => {
-    let settled = false;
-    let timedOut = false;
-    let timer: NodeJS.Timeout | undefined;
-    let stdout = '';
-    const finish = (reply: WakeReply): void => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      resolve(reply);
-    };
-    const env = wakeEnv(process.env, process.execPath);
-    let child: ReturnType<typeof spawn>;
-    try {
-      const invocation = wakeInvocation(wake, process.platform, env);
-      child = spawn(invocation.file, invocation.args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-    } catch (error) {
-      finish({ ok: false, reason: `cannot start claude (${errorCode(error)})` });
-      return;
-    }
-    timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGKILL');
-    }, WAKE_TIMEOUT_MS);
-    child.stdout?.setEncoding('utf8');
-    child.stdout?.on('data', (chunk: string) => {
-      stdout += chunk;
-    });
-    child.stdin?.on('error', () => {
-      // EPIPE when claude exits before it reads its input: the exit decides the outcome.
-    });
-    child.on('error', (error) => finish({ ok: false, reason: `cannot start claude (${errorCode(error)})` }));
-    child.on('close', (status, signal) => finish(readReply(stdout, status, signal, timedOut)));
-    child.stdin?.end(input);
-  });
+export async function callWake(wake: CronWake, input: string, cwd: string): Promise<WakeReply> {
+  const env = wakeEnv(process.env, process.execPath);
+  let invocation: { file: string; args: string[] };
+  try {
+    invocation = wakeInvocation(wake, process.platform, env);
+  } catch (error) {
+    return { ok: false, reason: `cannot start claude (${errorCode(error)})` };
+  }
+  let run: ClaudeOnceResult;
+  try {
+    run = await runClaudeOnce({ file: invocation.file, args: invocation.args, env, cwd, input, timeoutMs: WAKE_TIMEOUT_MS });
+  } catch (error) {
+    return { ok: false, reason: `cannot start claude (${errorCode(error)})` };
+  }
+  return readReply(run.stdout, run.code, run.signal, run.timedOut);
 }

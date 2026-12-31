@@ -43,6 +43,7 @@ import {
 import { SESSION_END_MODE_STATE_FILES } from "../lib/mode-names.js";
 import { formatOmcCliInvocation } from "../utils/omc-cli-rendering.js";
 import { decodedWordValue, tokenizeBash, walkParts, type Part, type Token } from "../../scripts/lib/shell-parse.mjs";
+import { teamApiCommandHead } from "../../scripts/lib/team-api-text-command.mjs";
 import { dispatchNotificationInBackground } from "./background-notifications.js";
 import { readCanonicalTeamStateCandidate } from "./team-canonical-state.js";
 
@@ -1137,6 +1138,17 @@ function teamWorkerIdentityFromEnv(
   return omx;
 }
 
+/**
+ * Whether this process is a team worker whose leader set OMC_TEAM_WORKER_NOTIFY=0: it sends no session-idle notice,
+ * so it must not record the shared idle cooldown either (teamWorkerQuiet in notifications/index.ts).
+ */
+function teamWorkerIdleNoticeOff(): boolean {
+  return (
+    process.env.OMC_TEAM_WORKER_NOTIFY === "0" &&
+    Boolean(process.env.OMC_TEAM_WORKER || process.env.OMX_TEAM_WORKER)
+  );
+}
+
 // Stands for a word whose value the shell parser cannot decode (an ANSI-C escape it does not read). Such a word may spell tmux, so
 // a command that starts with it is refused.
 const UNREADABLE_WORD = "\u0000";
@@ -1366,6 +1378,8 @@ function isShellCommandCall(toolName: string | undefined, toolInput: unknown): b
  * checked in full.
  */
 function workerBashBlockReason(command: string, depth = 0, quotedWord = false): string | null {
+  // At depth 0, the text between the OMC_TEXT markers of a team API text form is data: only its command line is checked.
+  if (depth === 0) command = teamApiCommandHead(command);
   if (!command.trim()) return null;
   if (depth > WORKER_BASH_MAX_DEPTH) {
     return "Team worker cannot run a command nested this deeply; the guard cannot read it.";
@@ -2273,7 +2287,7 @@ async function processPersistentMode(input: HookInput): Promise<HookOutput> {
           _openclaw.wake("stop", { sessionId, projectPath: directory });
         }
         // An off-record session sends no idle notification and records no cooldown for it.
-        if (!isOffRecordEgress({ sessionId }) && shouldSendIdleNotification(stateDir, sessionId, idleRepoState)) {
+        if (!isOffRecordEgress({ sessionId }) && !teamWorkerIdleNoticeOff() && shouldSendIdleNotification(stateDir, sessionId, idleRepoState)) {
           recordIdleNotificationSent(stateDir, sessionId, idleRepoState);
           dispatchNotificationInBackground("session-idle", {
             sessionId,

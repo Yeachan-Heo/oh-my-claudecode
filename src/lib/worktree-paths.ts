@@ -19,6 +19,9 @@ import { pathToFileURL } from 'url';
 import { openRegularFile, readRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
+import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
+import { memoryStateRoot } from './memory-location.js';
+import type { WorkspaceCopy } from './workspace-copies.js';
 
 /**
  * Workspace marker filename. A directory containing this file is treated as
@@ -105,8 +108,21 @@ function gitProbeEnvironmentSignature(): string {
  */
 const workspaceCacheMap = new Map<string, string | null>();
 
-interface WorkspaceMarkerConfig {
+/**
+ * Parsed `.omc-workspace` marker. Every field is optional; a marker with only `id` stays valid.
+ */
+export interface WorkspaceMarkerConfig {
   id?: string;
+  /** Folder names, relative to the marker folder, of the repositories a task copies. */
+  repos?: string[];
+  /** Task folder last created in this workspace, with the copies it holds. */
+  task?: {
+    schemaVersion: 1;
+    name: string;
+    workspaceRoot: string;
+    createdAt: string;
+    copies: WorkspaceCopy[];
+  };
 }
 
 /**
@@ -206,7 +222,7 @@ function isDefinitiveNonGitError(error: unknown): boolean {
   return /not a git repository/i.test(output);
 }
 
-function resolveSuperprojectRoot(cwd: string): string | null {
+export function resolveSuperprojectRoot(cwd: string): string | null {
   const cacheKey = resolve(cwd);
   if (superprojectCacheMap.has(cacheKey)) {
     const cached = superprojectCacheMap.get(cacheKey)!;
@@ -1544,15 +1560,6 @@ export function ensureOmcDir(relativePath: string, worktreeRoot?: string): strin
 }
 
 /**
- * Get the absolute path to the notepad file.
- * NOTE: Named differently from hooks/notepad/getNotepadPath which takes `directory` (required).
- * This version auto-detects worktree root.
- */
-export function getWorktreeNotepadPath(worktreeRoot?: string): string {
-  return join(getOmcRoot(worktreeRoot), 'notepad.md');
-}
-
-/**
  * Get the absolute path to the project memory file.
  *
  * A directory outside git with no workspace marker has no repository to key
@@ -1560,13 +1567,21 @@ export function getWorktreeNotepadPath(worktreeRoot?: string): string {
  * non-git state anchor do not read each other's notes.
  */
 export function getWorktreeProjectMemoryPath(worktreeRoot?: string): string {
-  if (worktreeRoot && !getGitTopLevel(worktreeRoot) && !findWorkspaceRoot(worktreeRoot)) {
-    const realRoot = canonicalizeExistingPath(worktreeRoot) ?? resolve(worktreeRoot);
-    const hash = createHash('sha256').update(realRoot).digest('hex').slice(0, 16);
-    const name = basename(realRoot).replace(/[^a-zA-Z0-9_-]/g, '_') || 'root';
-    return join(getOmcRoot(worktreeRoot), 'project-memory', `${name}-${hash}.json`);
-  }
+  if (memorySwitch('memory', process.env)) return join(memoryStateRoot(worktreeRoot ?? process.cwd()), 'project-memory.json');
+  if (worktreeRoot && !getGitTopLevel(worktreeRoot) && !findWorkspaceRoot(worktreeRoot)) return folderProjectMemoryPath(worktreeRoot);
   return join(getOmcRoot(worktreeRoot), 'project-memory.json');
+}
+
+/**
+ * The per-folder project memory file of a folder outside git with no workspace marker: `project-memory/<name>-<hash>.json` under
+ * its omc root. It is the path getWorktreeProjectMemoryPath gave such a folder before OMC_MEMORY=1 (see legacyProjectMemoryPath
+ * in src/lib/memory-location.ts).
+ */
+export function folderProjectMemoryPath(folder: string): string {
+  const realRoot = canonicalizeExistingPath(folder) ?? resolve(folder);
+  const hash = createHash('sha256').update(realRoot).digest('hex').slice(0, 16);
+  const name = basename(realRoot).replace(/[^a-zA-Z0-9_-]/g, '_') || 'root';
+  return join(getOmcRoot(folder), 'project-memory', `${name}-${hash}.json`);
 }
 
 /**

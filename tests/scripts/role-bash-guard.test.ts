@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { evaluateRoleBash, evaluateRoleToolCall, parseRoleBashRoles, roleGuardsTool } from '../../scripts/lib/role-bash-guard.mjs';
+import { renderTeamApiJsonStdin, renderTeamApiText } from '../../scripts/lib/team-api-text-command.mjs';
 import { formatOmcCliInvocation } from '../../src/utils/omc-cli-rendering.js';
 
 const ro = (command: string) => evaluateRoleBash(command, 'readonly').ok;
@@ -462,12 +463,84 @@ describe('readonly profile: file writers, Monitor, PowerShell and the team worke
     expect(evaluateRoleToolCall('readonly', 'mcp__t__conflict_list', { path: 'src/a.ts' }).ok).toBe(true);
   });
 
+  it('refuses gitlab_write for the read profile, and still lets the read-only gitlab_view through', () => {
+    expect(roleGuardsTool('readonly', 'gitlab_write')).toBe(true);
+    expect(roleGuardsTool('readonly', 'mcp__t__gitlab_write')).toBe(true);
+    expect(evaluateRoleToolCall('readonly', 'gitlab_write', { op: 'mr_push' }).ok).toBe(false);
+    expect(evaluateRoleToolCall('readonly', 'mcp__t__gitlab_write', { op: 'mr_note' }).ok).toBe(false);
+    expect(roleGuardsTool('verify', 'gitlab_write')).toBe(false);
+    expect(evaluateRoleToolCall('verify', 'gitlab_write', { op: 'mr_push' }).ok).toBe(true);
+    expect(roleGuardsTool('readonly', 'gitlab_view')).toBe(false);
+    expect(evaluateRoleToolCall('readonly', 'gitlab_view', { op: 'mr' }).ok).toBe(true);
+    expect(evaluateRoleToolCall('readonly', 'mcp__t__gitlab_view', { op: 'mr' }).ok).toBe(true);
+  });
+
   it('judges Edit for the read profile only, and leaves Read, Grep and Glob unjudged', () => {
     expect(roleGuardsTool('readonly', 'Edit')).toBe(true);
     expect(roleGuardsTool('verify', 'Edit')).toBe(false);
     expect(roleGuardsTool('readonly', 'Read')).toBe(false);
     expect(roleGuardsTool('readonly', 'Grep')).toBe(false);
     expect(roleGuardsTool('readonly', 'Glob')).toBe(false);
+  });
+});
+
+describe('readonly profile: rendered stdin forms of the team API', () => {
+  const team = { teamApi: true };
+  const prefixes = ['omc', 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs'];
+  const input = { team_name: 'demo', from_worker: 'worker-1', to_worker: 'leader-fixed' };
+  const textForm = (prefix: string, text = 'hello') =>
+    renderTeamApiText({ prefix, operation: 'send-message', input, field: 'body', text });
+  const jsonForm = (prefix: string, body = 'hi') =>
+    renderTeamApiJsonStdin({ prefix, operation: 'send-message', json: { ...input, body } });
+  const formsFor = (prefix: string): Array<[string, string]> => [
+    ['text form', textForm(prefix)],
+    ['JSON form', jsonForm(prefix)],
+  ];
+
+  const refusedMutations: Array<[string, (command: string) => string]> = [
+    ['an unquoted delimiter', (command) => command.replace("<<'OMC_TEXT'", '<<OMC_TEXT')],
+    ['a command before it joined by &&', (command) => `echo x && ${command}`],
+    ['a command before it on an earlier line', (command) => `echo x\n${command}`],
+    ['a command after it on a later line', (command) => `${command}\necho x`],
+    ['a pipe before it', (command) => `echo x | ${command}`],
+    ['a pipe after the command line', (command) => command.replace('\n', ' | cat\n')],
+    ['a pipe after the closing delimiter', (command) => `${command} | cat`],
+    ['a redirection after the command', (command) => command.replace('\n', ' > out.txt\n')],
+    ['a redirection after the closing delimiter', (command) => `${command} > out.txt`],
+    ['a command substitution before it', (command) => `$(echo x) ${command}`],
+    ['a command substitution in the delimiter', (command) => command.replace("<<'OMC_TEXT'", "<<'$(id)'")],
+    ['text after the closing delimiter', (command) => command.replace(/\nOMC_TEXT$/, '\nOMC_TEXT trailing')],
+    ['a trailing space on the closing delimiter', (command) => command.replace(/\nOMC_TEXT$/, '\nOMC_TEXT ')],
+  ];
+
+  it.each(prefixes)('allows both rendered stdin forms for %s only when the call is a team API of a team worker', (prefix) => {
+    for (const [name, command] of formsFor(prefix)) {
+      expect(evaluateRoleBash(command, 'readonly', team).ok, `${name}: ${command}`).toBe(true);
+      expect(evaluateRoleBash(command, 'readonly').ok, `${name} without teamApi`).toBe(false);
+    }
+  });
+
+  it.each(prefixes)('allows shell syntax in the quoted here-document body for %s', (prefix) => {
+    const command = textForm(prefix, '$(touch pwned)\n`id`\n$HOME');
+
+    expect(evaluateRoleBash(command, 'readonly', team).ok).toBe(true);
+  });
+
+  it.each(prefixes)('refuses every other here-document and mutation of a rendered form for %s', (prefix) => {
+    for (const [formName, base] of formsFor(prefix)) {
+      for (const [change, mutate] of refusedMutations) {
+        const command = mutate(base);
+        expect(evaluateRoleBash(command, 'readonly', team).ok, `${change} in the ${formName}`).toBe(false);
+      }
+    }
+    for (const command of [
+      `${prefix} team api send-message --input - --json <<EOF\n{"team_name":"demo"}\nEOF`,
+      `${prefix} team api send-message --text-stdin body <<'EOF'\nhello\nEOF`,
+      textForm(prefix, '$(touch pwned)').replace("<<'OMC_TEXT'", '<<OMC_TEXT'),
+      jsonForm(prefix, '$(touch pwned)').replace("<<'OMC_TEXT'", '<<OMC_TEXT'),
+    ]) {
+      expect(evaluateRoleBash(command, 'readonly', team).ok, command).toBe(false);
+    }
   });
 });
 

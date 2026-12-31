@@ -25,11 +25,11 @@ import { recordTurnCompleted } from './lib/coordinator-events.mjs';
 import { recordTurnEnd as recordRecoveryTurnEnd } from './lib/session-recover.mjs';
 import { clearDeckEntry } from './lib/deck-events.mjs';
 import { createHash } from "node:crypto";
-import { spawn, spawnSync } from "child_process";
+import { spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
 import { homedir } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
-import { offRecordMarkedSync } from "./lib/off-record-gate.mjs";
+import { dispatchNotificationInBackground } from "./lib/notify-background.mjs";
 import { isJevShadowOptedIn, jevLastModel, jevLastRequestId, jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from "./lib/jev-shadow.mjs";
 import { ProgressState, classifyTranscript, isAcknowledgedBlockedExit, MAX_BLOCKS_WITHOUT_PROGRESS } from "./lib/jev-progress.mjs";
 import { CADENCE_WINDOW, cadenceHint, trailingThinStreak } from "./lib/cadence-hint.mjs";
@@ -670,6 +670,12 @@ function getIdleCooldownSeconds() {
   return typeof val === "number" ? val : 60;
 }
 
+// A team worker whose leader set OMC_TEAM_WORKER_NOTIFY=0 sends no session-idle notice (teamWorkerQuiet in notifications/index.ts).
+// It must not record the shared cooldown either, or the leader's own notice within that window is skipped.
+function teamWorkerIdleNoticeOff() {
+  return process.env.OMC_TEAM_WORKER_NOTIFY === "0" && Boolean(process.env.OMC_TEAM_WORKER || process.env.OMX_TEAM_WORKER);
+}
+
 function shouldSendIdleNotification(stateDir) {
   const cooldownSecs = getIdleCooldownSeconds();
   const cooldownPath = join(stateDir, "idle-notif-cooldown.json");
@@ -690,46 +696,6 @@ function recordIdleNotificationSent(stateDir) {
   const stored = readJsonFile(cooldownPath);
   const kept = stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
   writeJsonFile(cooldownPath, { ...kept, lastSentAt: new Date().toISOString() });
-}
-
-// Hands one notification to a detached child that loads the built notification module and calls notify(event).
-// The payload travels on stdin, never in the child's argv, so a secret in it cannot be read from process arguments
-// before notify() redacts it.
-function dispatchNotificationInBackground(event, payload) {
-  if (process.env.OMC_NOTIFY === "0") return false;
-  // An off-record session sends nothing out; the built notification module this child loads does not check it.
-  if (offRecordMarkedSync(payload.sessionId)) return false;
-
-  const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
-  if (!pluginRoot) return false;
-
-  const notificationsModuleUrl = pathToFileURL(join(pluginRoot, "dist", "notifications", "index.js")).href;
-  const childSource = `import(${JSON.stringify(notificationsModuleUrl)})\n` +
-    `  .then(async ({ notify }) => {\n` +
-    `    let raw = "";\n` +
-    `    process.stdin.setEncoding("utf8");\n` +
-    `    for await (const chunk of process.stdin) raw += chunk;\n` +
-    `    await notify(${JSON.stringify(event)}, JSON.parse(raw));\n` +
-    `  })\n` +
-    `  .catch(() => {});`;
-
-  try {
-    const child = spawn(process.execPath, ["--input-type=module", "-e", childSource], {
-      detached: true,
-      stdio: ["pipe", "ignore", "ignore"],
-      windowsHide: true,
-      env: {
-        ...process.env,
-        OMC_HOOK_BACKGROUND_CHILD: "1",
-      },
-    });
-    child.stdin.on("error", () => {});
-    child.stdin.end(JSON.stringify(payload));
-    child.unref();
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function dispatchIdleNotificationInBackground(sessionId, directory, lastMessage) {
@@ -1021,6 +987,12 @@ function hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, dat
   );
 }
 
+// `omc team wait` running in the background wakes the leader when the team needs it, so the turn may end.
+function waitsOnTeam(data) {
+  return Array.isArray(data.background_tasks) && data.background_tasks.some((task) =>
+    task?.type === "shell" && task.status === "running" && /\bteam\s+wait\b/.test(String(task.command ?? "")));
+}
+
 // A Stop field the host fills in: a list, an object or a count (the shapes nonEmptyWait reads).
 function listsHostWork(value) {
   return (value !== null && typeof value === "object") || typeof value === "number";
@@ -1303,6 +1275,32 @@ async function refreshAutoresearchHeartbeat(directory, sessionId) {
     if (deadline !== null && Date.now() >= deadline) return;
     if (isSessionCancelInProgress(dirname(legacyPath), sessionId).active) return;
     stampAutoresearchHeartbeat(path, state);
+  } catch {
+    // Best-effort: the release does not depend on the heartbeat.
+  }
+}
+
+// The team-wait release keeps this session's live modes fresh, so a wait longer than STALE_STATE_THRESHOLD_MS does not leave the
+// leader with a state isStaleState() ends. A state is stamped only when it is active, not stale, not terminal, of this session and
+// this project, and no cancel signal is in progress. Counters are untouched; a failed write never changes the Stop answer.
+function refreshTeamWaitHeartbeats(directory, omcRoot, stateDir, globalStateDir, sessionId, hasValidSessionId) {
+  try {
+    const autopilot = readStateFileWithSession(stateDir, globalStateDir, "autopilot-state.json", sessionId);
+    if (isSessionCancelInProgress(stateDir, sessionId, autopilot.path, { directory, isGlobal: autopilot.isGlobal, hasValidSessionId }).active) return;
+    const liveChecks = {
+      "ralph-state.json": () => true,
+      "autopilot-state.json": () => true,
+      "ultragoal-state.json": (state) => !isUltragoalTerminalState(state, omcRoot),
+      "team-state.json": (state) => normalizeTeamPhase(state) !== null,
+      "omc-teams-state.json": (state) => normalizeTeamPhase(state) !== null,
+    };
+    for (const [file, isLive] of Object.entries(liveChecks)) {
+      const { state, path, isGlobal } = readStateFileWithSession(stateDir, globalStateDir, file, sessionId);
+      if (state?.active !== true || isStaleState(state) || !isLive(state)) continue;
+      if (!isStateForCurrentProject(state, directory, isGlobal)) continue;
+      const sessionMatches = hasValidSessionId ? state.session_id === sessionId : !state.session_id || state.session_id === sessionId;
+      if (sessionMatches) stampAutoresearchHeartbeat(path, state);
+    }
   } catch {
     // Best-effort: the release does not depend on the heartbeat.
   }
@@ -2420,6 +2418,17 @@ async function reconcileBackgroundSlots(data) {
   } catch { /* fail-open: the stop decision does not depend on the limit */ }
 }
 
+// A team worker whose turn ends normally has no provider error left: its provider-failure file is removed
+// (scripts/lib/team-worker-reports.mjs). It runs only when OMC_TEAM_WORKER is set and OMC_TEAM_WORKER_REPORTS is exactly 1; the
+// library is imported only then. Fail-open: the stop decision does not depend on it.
+async function clearWorkerProviderFailure() {
+  if (!process.env.OMC_TEAM_WORKER || process.env.OMC_TEAM_WORKER_REPORTS !== "1") return;
+  try {
+    const { clearProviderFailure } = await import(pathToFileURL(join(__dirname, "lib", "team-worker-reports.mjs")).href);
+    clearProviderFailure(process.env);
+  } catch { /* fail-open */ }
+}
+
 async function main() {
   if (yieldToDispatcher()) return;
   try {
@@ -2437,6 +2446,7 @@ async function main() {
       return;
     }
     stopInput = data;
+    await clearWorkerProviderFailure();
     await reconcileBackgroundSlots(data);
     // The turn ended: no permission, question or idle prompt of it is pending any more, whether or not this Stop blocks.
     clearDeckEntry(data.session_id || data.sessionId);
@@ -2532,12 +2542,36 @@ async function main() {
 
     if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data)) {
       await refreshAutoresearchHeartbeat(directory, stateSessionId);
+      // A running `omc team wait` counts as owned work here, so the team-wait refresh below must also run on this path.
+      if (waitsOnTeam(data)) refreshTeamWaitHeartbeats(directory, omcRoot, stateDir, globalStateDir, sessionId, hasValidSessionId);
       // With the cadence switch, a running subagent gets the wait note. A release carries no reason for the model, so the note
       // is a system message here.
       emit(cadenceHintEnabled() && hasRunningSubagent(subagentTrackingPath)
         ? { continue: true, suppressOutput: true, systemMessage: CADENCE_WAIT_MESSAGE }
         : { continue: true, suppressOutput: true }, { turnEnds: false });
       return;
+    }
+
+    if (waitsOnTeam(data)) {
+      await refreshAutoresearchHeartbeat(directory, stateSessionId);
+      refreshTeamWaitHeartbeats(directory, omcRoot, stateDir, globalStateDir, sessionId, hasValidSessionId);
+      emit({ continue: true, suppressOutput: true }, { turnEnds: false });
+      return;
+    }
+
+    // A team worker that ends its turn with a claimed task still in progress and no report to the leader is sent back once
+    // (scripts/lib/team-worker-reports.mjs). It runs only when OMC_TEAM_WORKER is set and OMC_TEAM_WORKER_REPORTS is exactly 1; the
+    // library is imported only then. Fail-open: a failed import or read releases the Stop.
+    if (process.env.OMC_TEAM_WORKER && process.env.OMC_TEAM_WORKER_REPORTS === "1") {
+      let report = null;
+      try {
+        const { workerStopReport } = await import(pathToFileURL(join(__dirname, "lib", "team-worker-reports.mjs")).href);
+        report = workerStopReport(data, process.env);
+      } catch { /* never breaks the Stop */ }
+      if (report) {
+        emit({ decision: "block", reason: report });
+        return;
+      }
     }
 
     // Read all mode states (session-scoped when sessionId provided)
@@ -3441,7 +3475,7 @@ async function main() {
     // OpenClaw wake for stop (non-blocking; loaded only when OMC_OPENCLAW=1, never awaited). The bridge rule runs in the
     // sender, so the idle cooldown below does not gate it.
     if (sessionId && process.env.OMC_OPENCLAW === '1') import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('stop', { sessionId, projectPath: directory, stateDir }), () => {});
-    if (sessionId && shouldSendIdleNotification(stateDir)) {
+    if (sessionId && !teamWorkerIdleNoticeOff() && shouldSendIdleNotification(stateDir)) {
       if (dispatchIdleNotificationInBackground(sessionId, directory, data.last_assistant_message)) {
         recordIdleNotificationSent(stateDir);
       }

@@ -35,6 +35,7 @@ import { openFirefoxHubSession } from './lib/firefox-hub-client.mjs';
 import { openGeckodriverCache } from './lib/geckodriver-cache.mjs';
 import { closeTarget, listTargets, openSessionWindow, popupsOf } from './lib/browser-window.mjs';
 import { relayStdio } from './lib/browser-relay.mjs';
+import { createSnapshotMemory } from './lib/browser-snapshot-delta.mjs';
 import { startDialogGuard } from './lib/browser-dialog-guard.mjs';
 import { loadBrowserPackage } from './lib/browser-packages.mjs';
 import {
@@ -94,6 +95,12 @@ function serverEnv(profile, env) {
 // Only Chrome with the native driver gets a window per session. A playwright session keeps the tabs it already had.
 function opensWindow(profile) {
   return profile.driver === 'native' && profile.browser === 'chrome';
+}
+
+// The snapshot memory of the relay (browser-snapshot-delta.mjs) is on only with OMC_BROWSER_SNAPSHOT_DELTA=1. It reads the snapshot
+// format of the native Chrome server, the one this launcher pins (CHROME_DEVTOOLS_MCP_VERSION), and no other server.
+function snapshotMemoryFor(env) {
+  return env.OMC_BROWSER_SNAPSHOT_DELTA === '1' ? createSnapshotMemory() : null;
 }
 
 // The window a session opened, with the endpoint it was opened on and the pages the session opens in it (tabs, filled by the
@@ -232,7 +239,7 @@ async function runSession({ profile, env }) {
       stdio: relayed ? ['pipe', 'pipe', 'inherit'] : 'inherit',
       env: childEnv,
     });
-    if (relayed) relay = relayStdio({ server: child, input: process.stdin, output: process.stdout, sessionWindow });
+    if (relayed) relay = relayStdio({ server: child, input: process.stdin, output: process.stdout, sessionWindow, snapshots: snapshotMemoryFor(env) });
     const code = await new Promise((resolveExit) => {
       child.on('error', (error) => {
         console.error(`omc-browser: cannot start npx: ${error.message}`);

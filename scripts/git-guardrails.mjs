@@ -35,15 +35,18 @@
  */
 
 import process from 'node:process';
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'fs';
 import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { readStdin } from './lib/stdin.mjs';
+import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { SANDBOX_TOOL_PATTERN, sandboxRuns } from './lib/sandbox-guard.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
+import { teamApiCommandHead } from './lib/team-api-text-command.mjs';
 import {
   branchPresence,
   preserveBranchTips,
@@ -525,7 +528,8 @@ export function normalizePowerShell(command, depth = 0, argumentPosition = false
 }
 
 // The commands of a hook input: the command of a Bash or PowerShell call, or the bash runs of a sandbox call. A sandbox tool of this server is
-// judged only while the sandbox-run group is enabled; a sandbox tool of another server is not ours to judge.
+// judged only while the sandbox-run group is enabled; a sandbox tool of another server is not ours to judge. The here-document of a rendered
+// team API command is report text that no shell runs, so only its command line is judged.
 function commandsFromPayload(payload) {
   if (!payload || typeof payload !== 'object') return [];
   const toolName = typeof payload.tool_name === 'string' ? payload.tool_name : '';
@@ -537,7 +541,8 @@ function commandsFromPayload(payload) {
   }
   const toolInput = payload.tool_input;
   if (!toolInput || typeof toolInput !== 'object') return [];
-  return typeof toolInput.command === 'string' && toolInput.command !== '' ? [toolInput.command] : [];
+  if (typeof toolInput.command !== 'string' || toolInput.command === '') return [];
+  return [toolName === 'Bash' ? teamApiCommandHead(toolInput.command) : toolInput.command];
 }
 
 async function activeUnattendedMode(directory, sessionId) {
@@ -3716,7 +3721,7 @@ function snapshotTarget(target, directory, cleanLabel, deadline) {
     // snapshot budget and refuse every removal. The note names the directories it leaves out.
     const path = worktreePathOf(target);
     if (path === null) return { path: null, stashRef: null, snapshotComplete: false, incompleteReasons: ['target-unknown'] };
-    return preserveDirtyWorktree(resolve(target.dir, path), {
+    return preserveDirtyWorktree(path, {
       maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
       cleanArgs: ['-ffdx'],
       // A named directory that is not a work tree top is copied alone, not as the work tree around it.
@@ -3799,12 +3804,31 @@ function branchMayExist(target) {
   return presence !== 'absent';
 }
 
-// The path of the work tree that git worktree remove names (the last word after remove that is not an option), or null when that path is not
-// read as written or the directory of the command is not known.
+// The absolute path of the work tree that git worktree remove names (the last word after remove that is not an option), or null when that word is
+// not read as written or the directory of the command is not known. git names a work tree by its full path or by the end of its path (feature for
+// ../wt/feature): the work tree git lists for that name is the one copied, and the word as written is copied when git lists none or several.
 function worktreePathOf(target) {
   const words = (target.gitArgs ?? []).slice(1).filter((arg) => arg !== '--' && !arg.startsWith('-'));
-  const path = words.at(-1);
-  return path !== undefined && !target.targetUncertain && LITERAL_PATH.test(path) ? path : null;
+  const word = words.at(-1);
+  if (word === undefined || target.targetUncertain || !LITERAL_PATH.test(word)) return null;
+  const written = resolve(target.dir, word);
+  return namedWorktree(listedWorktrees(target.dir), written, word) ?? written;
+}
+
+// The paths of the work trees of the repository at dir, as git worktree list --porcelain prints them; null when git cannot list them.
+function listedWorktrees(dir) {
+  const result = spawnSync('git', ['-C', dir, 'worktree', 'list', '--porcelain'], { encoding: 'utf8', timeout: BOUNDED_GIT_TIMEOUT_MS, windowsHide: true });
+  if (result.status !== 0) return null;
+  return result.stdout.split('\n').filter((line) => line.startsWith('worktree ')).map((line) => line.slice('worktree '.length));
+}
+
+// The listed work tree that git worktree remove names: the one at the full path written (resolved against the directory of the command), else the
+// only one whose path ends with the word on whole path segments. Null when git lists none, or when none or several match.
+function namedWorktree(listed, written, word) {
+  if (listed === null) return null;
+  if (listed.includes(written)) return written;
+  const suffixed = listed.filter((path) => path.endsWith(`/${word}`));
+  return suffixed.length === 1 ? suffixed[0] : null;
 }
 
 /**
@@ -3816,19 +3840,153 @@ function guardModeOf(value) {
   return value === '0' ? 'off' : 'unattended';
 }
 
+// The shared checkout guard (scripts/lib/shared-checkout-guard.mjs) is opt-in and independent of OMC_GIT_GUARDRAILS. This is the same rule as its
+// sharedCheckoutGuardOn, read here so that a hook without the switch does not load the module.
+const sharedGuardRequested = () => process.env.OMC_SHARED_CHECKOUT_GUARD === '1';
+
+// The branch names of git switch and git checkout options that take a value as the next word.
+const BRANCH_VALUE_OPTIONS = new Set(['--conflict']);
+// The options of git switch and git checkout that create or detach a branch: the branch they move is not one that exists.
+const SWITCH_CREATES = new Set(['-c', '-C', '--create', '--force-create', '--orphan', '--detach', '-d']);
+const CHECKOUT_CREATES = new Set(['-b', '-B', '--orphan', '--detach', '-d']);
+// An alias name git reads (a plain word). Other names are not looked up with git config.
+const ALIAS_NAME = /^[A-Za-z][\w-]*$/;
+const ALIAS_CONFIG_LIMIT_MS = 1_000;
+
+// The operands of git arguments: the words that are not options. A bare - (the previous branch) is one, and so is every word after --. A value option
+// (BRANCH_VALUE_OPTIONS) takes the word after it.
+function operandsOf(args) {
+  const operands = [];
+  let literal = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (!literal && arg === '--') literal = true;
+    else if (literal || arg === '-' || !arg.startsWith('-')) operands.push(arg);
+    else if (BRANCH_VALUE_OPTIONS.has(arg)) index += 1;
+  }
+  return operands;
+}
+
+// The branch a git switch or git checkout moves: { ref } with the branch it names (null when it creates or detaches one), or null when the command
+// moves no branch (a file restore, a patch, no operand).
+function branchChangeOf(subcommand, args) {
+  const creates = subcommand === 'switch' ? SWITCH_CREATES : CHECKOUT_CREATES;
+  if (args.some((arg) => creates.has(arg))) return { ref: null };
+  if (subcommand === 'switch') {
+    const [ref] = operandsOf(args);
+    return ref === undefined ? null : { ref };
+  }
+  // checkout -p and a checkout with a word after -- restore files: HEAD does not move.
+  if (args.includes('-p') || args.includes('--patch')) return null;
+  const dashes = args.indexOf('--');
+  if (dashes !== -1 && dashes < args.length - 1) return null;
+  const operands = operandsOf(args);
+  return operands.length === 1 ? { ref: operands[0] } : null;
+}
+
+// The change one git command makes, as {kind, dir, ref, path} (see CheckoutChange in scripts/lib/shared-checkout-guard.d.mts), or null. The words
+// are the command as it stands or as an alias expands it.
+function checkoutChangeOf(words, dir) {
+  const invocation = gitInvocation(words);
+  if (!invocation || invocation.label || invocation.subcommand === undefined) return null;
+  const { subcommand, args } = invocation;
+  if (subcommand === 'switch' || subcommand === 'checkout') {
+    const change = branchChangeOf(subcommand, args);
+    return change === null ? null : { kind: 'switch', dir, ref: change.ref, path: null };
+  }
+  if (subcommand === 'worktree') {
+    const at = args.findIndex((arg) => !arg.startsWith('-'));
+    if (at === -1 || args[at] !== 'remove') return null;
+    const [path] = operandsOf(args.slice(at + 1));
+    return path === undefined ? null : { kind: 'remove', dir, ref: null, path: resolve(dir, path) };
+  }
+  return null;
+}
+
+// The words of the alias a git config names, split as git splits them. Null when git cannot answer in time, the alias is not set, or its value is a
+// shell text (a leading !), which is not read.
+function configAliasWords(name, dir) {
+  const result = spawnSync('git', ['config', '--get', `alias.${name}`], { cwd: dir, encoding: 'utf8', timeout: ALIAS_CONFIG_LIMIT_MS, windowsHide: true });
+  if (result.error || result.status !== 0) return null;
+  const value = String(result.stdout).replace(/\r?\n$/, '');
+  return value.startsWith('!') ? null : splitAliasValue(value);
+}
+
+// The branch changes and worktree removals of a command text, each with the checkout it touches: [{kind, dir, ref, path}] (see checkoutChangeOf).
+// The text is read as deliveryTargets reads it: each simple command at the directory the shell is in when it runs (topLevelSegments), its git
+// directory (destructiveTarget), and the command of an alias it names. A git command with an uncertain directory, a git command under a wrapper that
+// changes the directory, and a shell text are not read. A gh pr checkout changes the branch of its directory. Throws when the reading runs past its
+// time budget; the caller then lets the command pass.
+export function checkoutChanges(command, cwd) {
+  const found = [];
+  const previousBudget = activeBudget;
+  activeBudget = commandBudget(command);
+  try {
+    const segments = topLevelSegments(command, cwd);
+    if (segments === null) return found;
+    const assigned = assignedValues(segments.map((segment) => segment.words));
+    for (const { words, before } of segments) {
+      if (ghPrAction(words) === 'checkout') {
+        if (!before.uncertain && !chdirWrapped(words)) found.push({ kind: 'switch', dir: before.dir, ref: null, path: null });
+        continue;
+      }
+      if (commandStart(words)?.executable !== 'git') continue;
+      const target = destructiveTarget('checkout change', words, before);
+      if (target.targetUncertain || chdirWrapped(words)) continue;
+      let candidates = expandGitAliases(words, ownAssigned(words, assigned));
+      // A subcommand that is no builtin may be an alias of the repository's config, which expandGitAliases does not read.
+      const invocation = gitInvocation(words);
+      if (candidates.length === 1 && invocation?.subcommand !== undefined && !invocation.xargs && !runsBeforeAlias(invocation.subcommand) && ALIAS_NAME.test(invocation.subcommand)) {
+        const aliased = configAliasWords(invocation.subcommand, target.dir);
+        if (aliased !== null) candidates = [words, spliceWords(words, invocation.index, aliased)];
+      }
+      for (const candidate of candidates) {
+        const change = checkoutChangeOf(candidate, target.dir);
+        if (change !== null) found.push(change);
+      }
+    }
+    return found;
+  } finally {
+    activeBudget = previousBudget;
+  }
+}
+
+// The refusal of the shared checkout guard for one command of a call, or null to let it through. A text the guard cannot read, a budget limit and any
+// error let the command through.
+async function sharedCheckoutRefusalOf(command, payload) {
+  try {
+    const text = payload.tool_name === 'PowerShell' ? normalizePowerShell(command) : command;
+    if (!/\b(?:git|gh)\b/.test(text)) return null;
+    const directory = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd();
+    const changes = checkoutChanges(text, directory);
+    if (changes.length === 0) return null;
+    const { sharedCheckoutRefusal } = await import('./lib/shared-checkout-guard.mjs');
+    return await sharedCheckoutRefusal({ changes, sessionId: payload.session_id, directory, env: process.env });
+  } catch {
+    return null;
+  }
+}
+
 // The verdict on the commands of a hook input: { deny } with the text that refuses the first refused command, { note } with the
 // context line of the snapshot that the calls leave, or null. The hook below prints it. A Bash or PowerShell call has one command; a sandbox call
-// (sandbox_run, sandbox_batch of this server) has its bash runs, each judged by the rules of a Bash call, in order.
+// (sandbox_run, sandbox_batch of this server) has its bash runs, each judged by the rules of a Bash call, in order. The shared checkout refusal of
+// a command comes after the rules above: their refusal wins.
 export async function guardrailsVerdict(payload) {
   const guard = guardModeOf(process.env.OMC_GIT_GUARDRAILS);
   const preserve = preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY);
   const prFlowRequested = process.env.OMC_TEAM_PR_FLOW === '1';
-  if (guard === 'off' && preserve === 'off' && !prFlowRequested) return null;
+  const rulesOn = !(guard === 'off' && preserve === 'off' && !prFlowRequested);
+  const sharedGuard = sharedGuardRequested();
+  if (!rulesOn && !sharedGuard) return null;
 
   const notes = [];
   for (const command of commandsFromPayload(payload)) {
-    const verdict = await commandVerdict(command, payload, guard, preserve);
+    const verdict = rulesOn ? await commandVerdict(command, payload, guard, preserve) : null;
     if (verdict?.deny) return verdict;
+    if (sharedGuard) {
+      const refusal = await sharedCheckoutRefusalOf(command, payload);
+      if (refusal !== null) return { deny: `${refusal}\n` };
+    }
     if (verdict?.note) notes.push(verdict.note);
   }
   return notes.length > 0 ? { note: notes.join('\n') } : null;
@@ -3933,7 +4091,7 @@ async function commandVerdict(command, payload, guard, preserve) {
 
 async function main() {
   // With the guard off and no snapshot, the hook exits before it reads its input.
-  if (guardModeOf(process.env.OMC_GIT_GUARDRAILS) === 'off' && preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY) === 'off' && process.env.OMC_TEAM_PR_FLOW !== '1') {
+  if (guardModeOf(process.env.OMC_GIT_GUARDRAILS) === 'off' && preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY) === 'off' && process.env.OMC_TEAM_PR_FLOW !== '1' && !sharedGuardRequested()) {
     process.exit(0);
   }
 

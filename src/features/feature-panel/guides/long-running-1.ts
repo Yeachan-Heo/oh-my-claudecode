@@ -29,7 +29,7 @@ export const guide: GuideFile = {
     'unattended-runs': {
       does: 'The computer does not fall asleep while a Claude session is working. When you open a new session, Claude is told about long runs that a crash left marked as active, so you can continue or cancel them. It can also resume work after a usage limit or a restart.',
       when: 'You start a long task in the evening and want to find it finished, not cut short because the laptop went to sleep.',
-      after: 'Closing a laptop lid can still put it to sleep. The report on abandoned runs is always on, also without this bundle. Off at first: Resume after a usage limit, Reopen long runs after a restart, Wait for quota in team workers, Repeat problems nobody confirmed, and Approve exact requests in advance, which skips prompts.',
+      after: 'Closing a laptop lid can still put it to sleep. Abandoned-run reports are always on. Off at first: Resume after a usage limit, Keep background daemons up to date, Reopen long runs after a restart, Wait for quota in team workers, Repeat problems nobody confirmed, and Approve exact requests in advance, skipping prompts.',
       youNeed: 'OMC installed as a Claude Code plugin, and the system tool that prevents sleep: caffeinate on macOS, systemd-inhibit on Linux, PowerShell on Windows.',
     },
   },
@@ -41,6 +41,13 @@ export const guide: GuideFile = {
       with: [
         { feature: 'ultragoal-boundary-review', why: 'Asks for the same approvals after every goal, so with it you do not need this one.' },
       ],
+    },
+    'check-queue': {
+      does: 'Commands that you start with omc queue run wait for a free check slot on this computer, then run. Every session shares the slots, so full test suites started at once take turns. With OMC_CHECK_QUEUE=1, heavy test, build and type-check commands Claude runs wait too.',
+      when: 'Several Claude sessions or terminals run test suites or builds on the same computer at the same time, and the machine slows down or runs out of memory.',
+      example: 'omc queue run -- npx vitest run waits for a slot, prints its place in line, then runs the tests. omc queue lists the slots in use and the commands that wait.',
+      after: 'Unless OMC_CHECK_QUEUE=1, only omc queue run commands wait; at 1, Claude\'s heavy ones too, up to 9 minutes. A command waiting over 10 minutes starts without a slot. OMC_CHECK_QUEUE_SLOTS sets how many run at once; unset, one per 4 cores or 4 GiB, whichever is less. With 0, on Windows or with CI set, they start at once.',
+      with: [],
     },
     'ultragoal-inspect': {
       does: 'You get the command omc ultragoal inspect. It compares the plan of an ultragoal run, the OMC mode that splits a big job into goals, with the log of what happened. It lists where the two disagree, for example a goal marked complete that the log does not confirm.',
@@ -97,6 +104,13 @@ export const guide: GuideFile = {
       when: 'Your tests take ten minutes, and Ralph starts them again although no file has changed.',
       example: 'omc ralph verify says "reused the remembered result" and names the command. omc ralph verify --fresh runs everything anyway.',
       after: 'The saved result can be wrong if a test depends on something git does not track, such as an ignored file, a server or the date. A saved failure is reused too. Once all parts of the task are marked done, every check runs for real. It does not speed up omc ralph loop. Needs a project in git.',
+      with: [],
+    },
+    'check-reuse': {
+      does: 'omc check runs the lint, type and test checks of your change. When a command passed on the same files within the last 24 hours, omc check reports it as reused and does not start it again. A failure is never stored.',
+      when: 'Your test suite takes minutes, and you run omc check again on files that have not changed since the last pass.',
+      example: 'omc check prints the status reused and "same files passed" with the time. omc check --fresh runs every check again and still stores a pass.',
+      after: 'Only passes are stored. The record does not see every environment variable, so a check that depends on a server, the date or ignored build output can pass here while it would fail now. Use --fresh after you rebuild ignored output such as dist/. Set OMC_CHECK_REUSE=0 to turn the reuse off.',
       with: [],
     },
     'afk-user-settings': {
@@ -207,12 +221,24 @@ export const guide: GuideFile = {
       with: [
         { feature: 'panel-quota-wait', why: 'Adds team workers that run on the quota of another provider.' },
         { feature: 'five-hour-guard', why: 'Pauses sessions before the limit and releases them itself; omc wait feeds it usage data.' },
+        { feature: 'daemon-handoff', why: 'Switches omc wait to the new version after an OMC update.' },
+      ],
+    },
+    'daemon-handoff': {
+      does: 'Background programs keep up with OMC updates: omc wait, and the detached omc event-watch and omc pr-watch daemons. Each checks that the new version loads, starts a copy with the same settings and ends. Without this they stay on the old version.',
+      when: 'You leave omc wait running for weeks and update OMC in between, but the running program still has a bug that the update fixed.',
+      example: 'omc wait --start runs the program in the background. After the next omc update it changes to the new version, and you do not have to restart it.',
+      after: 'Restart each daemon once after you turn this on: one started without the switch never moves. If the new copy does not start, the old one keeps running. Foreground runs (omc wait --foreground, event-watch in a terminal) do not move. Session start names each daemon that has no version on record, at most once a day.',
+      with: [
+        { feature: 'wait', why: 'The program that this keeps up to date.' },
+        { feature: 'event-watch', why: 'Its detached daemon switches to the new version too.' },
+        { feature: 'pr-watch', why: 'Its detached daemon switches to the new version too.' },
       ],
     },
     recover: {
       does: 'After a restart or a crash you can list the sessions that were cut off and open them again with omc recover. OMC remembers the folder and the model of each. It lists only sessions that were running ralph, autopilot, team or ultragoal, the OMC modes for long work.',
       when: 'The computer restarted for an update at night, and three runs were in the middle of their work.',
-      example: 'omc recover list shows the interrupted sessions. omc recover resume <session-id> opens one again in tmux and tells it to continue.',
+      example: 'omc recover list shows the interrupted sessions. omc recover resume <session-id> opens one again in tmux and tells it to continue. Use omc recover dismiss to drop a session from the list.',
       after: 'Each resumed session uses tokens. Nothing resumes by itself unless you set up omc recover auto to run at login. Sessions started before you turned this on are unknown to it. You need tmux, a program that keeps terminals running. A mode that skips permission prompts comes back only with --allow-bypass.',
       with: [],
     },
@@ -236,6 +262,13 @@ export const guide: GuideFile = {
       when: 'A nightly script reported a failed backup to the chat, and the message got lost among the others.',
       example: 'omc escalate -s high "Backup failed" reports a problem. omc escalate ack <id> confirms it and ends the reminders.',
       after: 'The problem\'s text goes to chat apps set up for notifications and switched on in that session, for example with OMC_TELEGRAM=1; otherwise it stays in the project. OMC sends a reminder only when a session starts, and at most twice per problem. omc escalate itself also works while this is off.',
+      with: [],
+    },
+    resources: {
+      does: 'Adds the command omc resources. It prints one row for each Claude Code session and team worker on this computer, with its memory, CPU use, process count and folder, the largest first. It only reads the process table, team files and claude agents --json, so no program is stopped.',
+      when: 'A session or a team worker feels slow, and you want to see which one uses the memory or the CPU before you stop anything.',
+      example: 'omc resources prints the table. omc resources --json prints the whole report as JSON for a script.',
+      after: 'Read-only, and a detached program is not listed. It runs on Linux and macOS only; on Windows it says so and exits with code 2. CPU is measured over half a second, so it is a snapshot. A worker whose process cannot be confirmed is listed with unknown values.',
       with: [],
     },
   },

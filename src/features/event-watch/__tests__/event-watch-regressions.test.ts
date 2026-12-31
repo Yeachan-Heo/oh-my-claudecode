@@ -1,11 +1,17 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { dirname, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { withFileLockSync } from '../../../lib/file-lock.js';
 import { isEventWatchEvent } from '../../../notifications/config.js';
+import * as processUtils from '../../../platform/process-utils.js';
+import { ruleRunsFile } from '../../event-rules/journal.js';
+import { ruleNotice } from '../../event-rules/notice.js';
+import { stopBackground } from '../daemon.js';
 import { emitWatchEvent } from '../emit.js';
 import { createGithubState, githubWebhookEvent, observeGithub } from '../github.js';
+import { eventWatchDaemonFile } from '../paths.js';
 import { claimEventId } from '../register.js';
 import { FatalWatchError, type WatchEvent } from '../types.js';
 import { runAdapter } from '../websocket.js';
@@ -13,6 +19,20 @@ import { runAdapter } from '../websocket.js';
 vi.mock('../../../lib/file-lock.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../lib/file-lock.js')>();
   return { ...actual, withFileLockSync: vi.fn(actual.withFileLockSync) };
+});
+
+vi.mock('../../../platform/process-utils.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../platform/process-utils.js')>();
+  return {
+    ...actual,
+    getProcessStartIdentitySync: vi.fn(actual.getProcessStartIdentitySync),
+    killProcessTreeSync: vi.fn(actual.killProcessTreeSync),
+  };
+});
+
+vi.mock('../../event-rules/notice.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../event-rules/notice.js')>();
+  return { ...actual, ruleNotice: vi.fn(actual.ruleNotice) };
 });
 
 /** Ids are unique per run: the claimed-ids file lives in the isolated state directory and persists across tests. */
@@ -327,6 +347,163 @@ describe('websocket adapter exit status', () => {
     const hang = [process.execPath, '-e', 'setTimeout(() => {}, 60000)'];
     expect(await runAdapter(hang, {})).toEqual({ ok: false, reason: 'did not finish within 10 s' });
   }, 20_000);
+});
+
+describe('stopBackground on Windows', () => {
+  let home: string;
+  let previousHome: string | undefined;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'omc-event-watch-stop-'));
+    previousHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = home;
+    vi.mocked(ruleNotice).mockClear();
+  });
+
+  afterEach(() => {
+    if (previousHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = previousHome;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  /** Runs `action` with process.platform reported as win32; the real value comes back afterwards. */
+  function asWindows<T>(action: () => T): T {
+    const real = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      return action();
+    } finally {
+      if (real !== undefined) Object.defineProperty(process, 'platform', real);
+    }
+  }
+
+  /**
+   * A node process that sleeps, started without a shell and with no inherited pipes. Its pid must be a live positive pid,
+   * checked here, before a test uses it.
+   */
+  function sleeper(): number {
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', windowsHide: true });
+    child.unref();
+    const pid = child.pid;
+    if (pid === undefined || !Number.isInteger(pid) || pid <= 0 || !processUtils.isProcessAlive(pid)) {
+      throw new Error(`the sleeper did not start: pid ${String(pid)}`);
+    }
+    return pid;
+  }
+
+  /**
+   * Kills the sleeper the way the Windows tree kill does, then makes its pid read as gone. A killed child stays a zombie until
+   * its parent reaps it, and the stop must not depend on that. Returns the function that restores process.kill.
+   */
+  function killedAsWindowsTree(pid: number): () => void {
+    const realKill = process.kill.bind(process);
+    let killed = false;
+    const kill = vi.spyOn(process, 'kill').mockImplementation((target: number, signal?: string | number) => {
+      if (killed && target === pid && signal === 0) throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+      return realKill(target, signal);
+    });
+    vi.mocked(processUtils.killProcessTreeSync).mockImplementationOnce((target: number) => {
+      realKill(target, 'SIGKILL');
+      killed = true;
+      return true;
+    });
+    return () => kill.mockRestore();
+  }
+
+  function writeRecord(pid: number): void {
+    mkdirSync(dirname(eventWatchDaemonFile()), { recursive: true });
+    writeFileSync(eventWatchDaemonFile(), JSON.stringify({ pid, startedAt: new Date().toISOString() }));
+  }
+
+  /** Writes rule-runs.jsonl with exactly these rows. */
+  function writeRuleRows(rows: object[]): void {
+    mkdirSync(dirname(ruleRunsFile()), { recursive: true });
+    writeFileSync(ruleRunsFile(), rows.map((row) => `${JSON.stringify(row)}\n`).join(''));
+  }
+
+  function ruleRows(): Record<string, unknown>[] {
+    return readFileSync(ruleRunsFile(), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+  }
+
+  it('keeps the record and fails when the daemon is still alive after the kill', () => {
+    const pid = sleeper();
+    try {
+      writeRecord(pid);
+      vi.mocked(processUtils.killProcessTreeSync).mockImplementationOnce(() => false);
+      expect(() => asWindows(() => stopBackground())).toThrow(/still running/);
+      expect(existsSync(eventWatchDaemonFile())).toBe(true);
+      expect(processUtils.isProcessAlive(pid)).toBe(true);
+    } finally {
+      process.kill(pid, 'SIGKILL');
+    }
+  }, 10_000);
+
+  it('removes the record once the daemon is gone', () => {
+    const pid = sleeper();
+    writeRecord(pid);
+    const restore = killedAsWindowsTree(pid);
+    try {
+      expect(asWindows(() => stopBackground())).toBe('stopped');
+      expect(existsSync(eventWatchDaemonFile())).toBe(false);
+    } finally {
+      restore();
+    }
+  }, 10_000);
+
+  it('closes a run of this watcher that only had a spawning row as unknown, and gives its notice', () => {
+    const pid = sleeper();
+    writeRecord(pid);
+    const at = new Date().toISOString();
+    writeRuleRows([
+      { type: 'copying', at, run: 'run-1', watcher: { pid, start: null }, ruleId: 'rule-1', rule: 'r', key: 'pr:7', subject: '#7' },
+      { type: 'spawning', at, run: 'run-1', ruleId: 'rule-1', rule: 'r', key: 'pr:7', subject: '#7' },
+    ]);
+    const restore = killedAsWindowsTree(pid);
+    try {
+      expect(asWindows(() => stopBackground())).toBe('stopped');
+      expect(ruleRows()).toContainEqual(
+        expect.objectContaining({ type: 'done', run: 'run-1', end: 'unknown', reason: 'may not have started; it is not run again' }),
+      );
+      expect(ruleNotice).toHaveBeenCalledWith('Rule r failed for #7: may not have started; it is not run again. Details: omc event-rules runs');
+    } finally {
+      restore();
+    }
+  }, 10_000);
+
+  it('leaves the open runs of another watcher open', () => {
+    const pid = sleeper();
+    writeRecord(pid);
+    // The copy belongs to the test process, not to the watcher that is stopped.
+    writeRuleRows([
+      { type: 'copying', at: new Date().toISOString(), run: 'run-2', watcher: { pid: process.pid, start: null }, ruleId: 'rule-2', rule: 'r', key: 'pr:8', subject: '#8' },
+    ]);
+    const restore = killedAsWindowsTree(pid);
+    try {
+      expect(asWindows(() => stopBackground())).toBe('stopped');
+      expect(ruleRows()).toEqual([expect.objectContaining({ type: 'copying', run: 'run-2' })]);
+      expect(ruleNotice).not.toHaveBeenCalled();
+    } finally {
+      restore();
+    }
+  }, 10_000);
+
+  it('says the watcher has stopped when the stop of its rule runs cannot be written', () => {
+    const pid = sleeper();
+    writeRecord(pid);
+    // A directory where the rule file is: reading the open rows fails, so the stop cannot be written.
+    mkdirSync(ruleRunsFile(), { recursive: true });
+    const restore = killedAsWindowsTree(pid);
+    try {
+      expect(() => asWindows(() => stopBackground())).toThrow(/event-watch has stopped \(pid \d+\), but could not write the stop of/);
+      expect(existsSync(eventWatchDaemonFile())).toBe(false);
+    } finally {
+      restore();
+      rmSync(ruleRunsFile(), { recursive: true, force: true });
+    }
+  }, 10_000);
 });
 
 describe('event-watch chat replies', () => {

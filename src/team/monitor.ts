@@ -21,11 +21,13 @@ import { WORKER_NAME_SAFE_PATTERN } from './contracts.js';
 
 import { TeamPaths, absPath, canonicalTeamStatePath, teamIdentityCwd } from './state-paths.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
-import { PROCESS_START_PROBE_TIMEOUT_MS } from './team-owner-epoch.js';
+import { isValidStrictProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from './team-owner-epoch.js';
+import { describeTeamLeader, nextLeaderProcess, type LeaderReading } from './team-leader.js';
 import type {
   TeamConfig,
   TeamInstanceBinding,
   TeamInstancePendingConfig,
+  TeamLeaderProcess,
   TeamManifestV2,
   TmuxServerIdentity,
   WorkerStatus,
@@ -33,8 +35,9 @@ import type {
 } from './types.js';
 import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
+import { resolveTaskFailureLimit } from './state/task-failures.js';
 import { assertTeamInstanceUnderLock } from './team-instance.js';
-import { isValidLeaderSessionId, isValidTeamInstanceId, isValidTmuxServerIdentity } from './types.js';
+import { isValidLeaderSessionId, isValidTeamHostBoot, isValidTeamInstanceId, isValidTmuxServerIdentity, isValidWorkerLaunchEnv } from './types.js';
 import { mergeWorkerInboxPreservingNotices, readExistingInbox, withWorkerInboxLock } from './worker-inbox.js';
 
 // ---------------------------------------------------------------------------
@@ -93,6 +96,7 @@ function configFromManifest(manifest: TeamManifestV2): TeamConfig {
     name: manifest.name,
     instance_id: manifest.instance_id,
     tmux_server_identity: manifest.tmux_server_identity,
+    ...(manifest.host_boot !== undefined ? { host_boot: manifest.host_boot } : {}),
     task: manifest.task,
     agent_type: 'claude',
     policy: manifest.policy,
@@ -110,6 +114,7 @@ function configFromManifest(manifest: TeamManifestV2): TeamConfig {
     worktree_mode: manifest.worktree_mode,
     ...(manifest.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: manifest.pr_flow_base_branch } : {}),
     ...(manifest.track_record_enabled !== undefined ? { track_record_enabled: manifest.track_record_enabled } : {}),
+    ...(manifest.task_failure_limit !== undefined ? { task_failure_limit: resolveTaskFailureLimit(manifest.task_failure_limit) } : {}),
     ...(manifest.stack_base === true ? { stack_base: true } : {}),
     leader_pane_id: manifest.leader_pane_id,
     hud_pane_id: manifest.hud_pane_id,
@@ -187,7 +192,44 @@ function isWorkerInfo(value: unknown): boolean {
     && (value.launch_attempt_id === undefined || isNonEmptyString(value.launch_attempt_id))
     && (value.proven_unspawned_pane === undefined || typeof value.proven_unspawned_pane === 'boolean')
     && (value.launch_descriptor === undefined || isLaunchDescriptor(value.launch_descriptor))
-    && (value.cli_home === undefined || (isRecord(value.launch_descriptor) && isCliHome(value.cli_home, value.launch_descriptor.provider)));
+    && (value.cli_home === undefined || (isRecord(value.launch_descriptor) && isCliHome(value.cli_home, value.launch_descriptor.provider)))
+    && (value.parked === undefined || isWorkerParked(value.parked))
+    && isValidWorkerLaunchEnv(value);
+}
+
+/** A worker parked by a sleep or a restart. The worker's own pane_id is checked by isWorkerInfo. */
+function isWorkerParked(value: unknown): boolean {
+  return isRecord(value) && isNonEmptyString(value.pane_id)
+    && ['sleep', 'restart'].includes(value.reason as string)
+    && typeof value.interrupted === 'boolean' && isTimestamp(value.parked_at)
+    && (value.conversation === null || (isRecord(value.conversation)
+      && isNonEmptyString(value.conversation.provider) && isNonEmptyString(value.conversation.session_id)
+      && (value.conversation.transcript_path === null || typeof value.conversation.transcript_path === 'string')))
+    && (value.cleanup_pending === undefined || value.cleanup_pending === true);
+}
+
+function isLeaderProcess(value: unknown): boolean {
+  return isRecord(value) && isSafeCounter(value.pid) && value.pid > 0 && isNonEmptyString(value.start_identity)
+    && (value.boot_id === null || isNonEmptyString(value.boot_id))
+    && (value.pid_namespace === null || isNonEmptyString(value.pid_namespace))
+    && (value.machine_id === undefined || value.machine_id === null || isNonEmptyString(value.machine_id));
+}
+
+/** A takeover keeps at most this many former leader sessions. */
+const FORMER_LEADERS_LIMIT = 10;
+
+function isFormerLeaders(value: unknown): boolean {
+  return Array.isArray(value) && value.length <= FORMER_LEADERS_LIMIT
+    && value.every(leader => isRecord(leader) && isValidLeaderSessionId(leader.session_id) && isTimestamp(leader.replaced_at));
+}
+
+function isTeamSleep(value: unknown): boolean {
+  return isRecord(value)
+    && ['stopping', 'partial', 'asleep', 'waking'].includes(value.phase as string)
+    && ['user', 'leader_gone', 'restart'].includes(value.reason as string)
+    && isRecord(value.owner) && isSafeCounter(value.owner.pid) && value.owner.pid > 0
+    && isNonEmptyString(value.owner.process_started_at)
+    && isTimestamp(value.requested_at) && isTimestamp(value.updated_at);
 }
 
 /** A CLI home names the account directory under the variable that its provider reads its home from. */
@@ -262,6 +304,7 @@ function isTeamConfig(value: unknown, requireRevision: boolean, expectedTeamName
   if (!isRecord(value) || !isNonEmptyString(value.name) || (expectedTeamName !== undefined && value.name !== expectedTeamName)
     || (value.instance_id !== undefined && !isValidTeamInstanceId(value.instance_id))
     || (value.tmux_server_identity !== undefined && !isValidTmuxServerIdentity(value.tmux_server_identity))
+    || (value.host_boot !== undefined && !isValidTeamHostBoot(value.host_boot))
     || !isNonEmptyString(value.agent_type)
     || (value.task !== undefined && typeof value.task !== 'string')
     || (value.worker_launch_mode !== undefined && !['interactive', 'prompt'].includes(value.worker_launch_mode as string))
@@ -288,6 +331,9 @@ function isTeamConfig(value: unknown, requireRevision: boolean, expectedTeamName
     && (value.service_descriptor === undefined || isServiceDescriptor(value.service_descriptor))
     && (value.shutdown_attempt === undefined || isShutdownAttempt(value.shutdown_attempt))
     && (value.all_dead_recovery === undefined || isAllDeadRecovery(value.all_dead_recovery))
+    && (value.leader_process === undefined || isLeaderProcess(value.leader_process))
+    && (value.former_leaders === undefined || isFormerLeaders(value.former_leaders))
+    && (value.sleep === undefined || isTeamSleep(value.sleep))
     && hasMatchingLifecycleInstanceIdentity(value)
     && hasMatchingActiveFenceRevisions(value);
 }
@@ -420,11 +466,12 @@ function isPendingTeamInstanceConfig(
  * Instance and tmux-server identities are immutable once they appear in
  * authoritative state. Legacy state with no identity remains readable, but it
  * cannot be upgraded by a CAS writer because that would turn unknown
- * ownership into delete authority.
+ * ownership into delete authority. The one exception is the host rebind authorized by SaveTeamConfigAtRevisionOptions.hostRebind.
  */
 function assertTeamInstanceConfigImmutable(
   current: Pick<TeamConfig, 'instance_id' | 'tmux_server_identity'>,
-  proposed: Pick<TeamConfig, 'instance_id' | 'tmux_server_identity'>,
+  proposed: Pick<TeamConfig, 'instance_id' | 'tmux_server_identity' | 'workers'>,
+  options: Pick<SaveTeamConfigAtRevisionOptions, 'hostRebind'> = {},
 ): void {
   const currentId = current.instance_id;
   const proposedId = proposed.instance_id;
@@ -445,12 +492,16 @@ function assertTeamInstanceConfigImmutable(
   if (currentServerIdentity === undefined || proposedServerIdentity === undefined) {
     throw new Error('tmux_server_identity_immutable');
   }
-  if (!sameTmuxServerIdentity(currentServerIdentity, proposedServerIdentity)) {
-    throw new Error('tmux_server_identity_immutable');
-  }
+  if (sameTmuxServerIdentity(currentServerIdentity, proposedServerIdentity)) return;
+  // A rebind moves the team only from the server it names, and only while no worker still holds a pane on the old server.
+  const rebindAllowed = options.hostRebind !== undefined
+    && sameTmuxServerIdentity(currentServerIdentity, options.hostRebind.from)
+    && proposed.workers.every(worker => worker.pane_id === undefined);
+  if (!rebindAllowed) throw new Error('tmux_server_identity_immutable');
 }
 
-// The leader session is immutable except for the rebind that a /clear or /resume authorizes, from the ending session.
+// The leader session is immutable except for the rebind that a /clear or /resume authorizes, from the ending session, and the takeover that
+// moves it from the session the caller read.
 function assertLeaderSessionIdTransition(
   current: Pick<TeamConfig, 'leader_session_id'>,
   proposed: Pick<TeamConfig, 'leader_session_id'>,
@@ -460,6 +511,7 @@ function assertLeaderSessionIdTransition(
   const proposedId = proposed.leader_session_id;
   if (currentId === undefined && proposedId === undefined) return;
   if (currentId !== undefined && currentId === options.leaderSessionRebind?.from && proposedId !== undefined && proposedId !== currentId) return;
+  if (options.leaderTakeover !== undefined && currentId === options.leaderTakeover.from && proposedId !== undefined && proposedId !== currentId) return;
   if (currentId === undefined || proposedId === undefined || currentId !== proposedId) {
     throw new Error('leader_session_id_immutable');
   }
@@ -472,10 +524,14 @@ function sameTmuxServerIdentity(a: TmuxServerIdentity, b: TmuxServerIdentity): b
 }
 
 function assertMatchingProjectionIdentity(
-  config: Pick<TeamConfig, 'instance_id' | 'tmux_server_identity'> | null,
-  manifest: Pick<TeamManifestV2, 'instance_id' | 'tmux_server_identity'> | null,
+  config: Pick<TeamConfig, 'instance_id' | 'tmux_server_identity' | 'host_boot'> | null,
+  manifest: Pick<TeamManifestV2, 'instance_id' | 'tmux_server_identity' | 'host_boot'> | null,
 ): void {
   if (!config || !manifest) return;
+  if ((config.host_boot !== undefined && !isValidTeamHostBoot(config.host_boot))
+    || (manifest.host_boot !== undefined && !isValidTeamHostBoot(manifest.host_boot))) {
+    throw new Error('invalid_persisted_state');
+  }
   if ((config.instance_id !== undefined && !isValidTeamInstanceId(config.instance_id))
     || (manifest.instance_id !== undefined && !isValidTeamInstanceId(manifest.instance_id))) {
     throw new Error('invalid_persisted_state');
@@ -646,6 +702,14 @@ export interface SaveTeamConfigAtRevisionOptions {
    * Authorizes the one leader_session_id change a /clear or /resume makes: from the ending session to its successor.
    */
   leaderSessionRebind?: { from: string };
+  /**
+   * Authorizes the one leader_session_id change of a takeover: from the session the caller read (undefined when none was recorded).
+   */
+  leaderTakeover?: { from: string | undefined };
+  /**
+   * Authorizes the one tmux server change of a host rebind: from the server the caller read. Refused while any worker still has a pane_id.
+   */
+  hostRebind?: { from: TmuxServerIdentity };
   /**
    * Bounds the config lock for a caller that must finish inside a hook budget: the wait for the lock and every process-start
    * read it makes. A read that does not answer in time is unknown; the lock is neither taken nor released, and the call throws.
@@ -818,13 +882,13 @@ export async function saveTeamConfigAtRevision(
     if (!current || current.stateRevision !== expectedRevision) return false;
 
     // Trust boundary: compare ownership/phase against authoritative fences BEFORE rebasing.
-    assertTeamInstanceConfigImmutable(current.config, config);
+    assertTeamInstanceConfigImmutable(current.config, config, options);
     assertLeaderSessionIdTransition(current.config, config, options);
     assertActiveFenceOwnershipTransition(current.config, config, options);
 
     const locked = alignActiveFenceRevisions(config, config.state_revision!);
     if (!validateRevisionedTeamConfig(locked, locked.name)) throw new Error('invalid_persisted_state');
-    await saveTeamConfigUnlocked(locked, cwd);
+    await saveTeamConfigUnlocked(locked, cwd, options);
     const verified = await readRevisionedTeamConfig(locked.name, cwd);
     if (verified?.stateRevision !== locked.state_revision) return false;
     Object.assign(config, locked);
@@ -833,29 +897,149 @@ export async function saveTeamConfigAtRevision(
   }, options.lockBound);
 }
 
+const REBIND_LEADER_ATTEMPTS = 3;
+
 /**
- * Moves a team's leader_session_id from the session that ended with /clear or /resume to its successor.
+ * Whether two recorded leader processes name the same process: pid, start identity, boot and pid namespace equal, and the machine ids
+ * equal where both are known. A record without a machine id (or with null) is not compared on it, so an unchanged process writes nothing.
+ */
+function sameLeaderProcess(a: TeamLeaderProcess | undefined, b: TeamLeaderProcess | undefined): boolean {
+  if (!a || !b) return a === b;
+  return a.pid === b.pid && a.start_identity === b.start_identity && a.boot_id === b.boot_id && a.pid_namespace === b.pid_namespace
+    && (typeof a.machine_id !== 'string' || typeof b.machine_id !== 'string' || a.machine_id === b.machine_id);
+}
+
+/**
+ * Moves a team's leader_session_id from the session that ended with /clear or /resume to its successor, and records the leader
+ * process from `reading` in the same write. A same-session call (from === to) refreshes only that process; it moves nothing.
+ * A same-session call whose process is unchanged writes nothing and does not bump state_revision.
  * The write goes through saveTeamConfigAtRevision: the team config lock and the revision CAS both apply.
- * Returns false when the team already has another leader (nothing to move). Throws when the leader cannot be moved:
- * the config is missing or not revisioned, or every attempt lost a revision race.
+ * Returns false when the team already has another leader (nothing to move), when its recorded process may still run and is not the
+ * process of this hook (a live leader of another pid is not taken over), or when a same-session call has nothing to write.
+ * Throws when the leader cannot be moved: the config is missing or not revisioned, or every attempt lost a revision race.
  * The config lock is bounded by PROCESS_START_PROBE_TIMEOUT_MS for its wait and its process-start reads, so the SessionStart
  * hook finishes in its budget; a lock that cannot be checked in time throws and the caller keeps its marker.
  */
-const REBIND_LEADER_ATTEMPTS = 3;
+export async function rebindTeamLeaderSession(
+  teamName: string,
+  cwd: string,
+  fromSessionId: string,
+  toSessionId: string,
+  reading: LeaderReading,
+): Promise<boolean> {
+  return saveRevisedTeamConfig(teamName, cwd, { leaderSessionRebind: { from: fromSessionId } }, (config) => {
+    if (config.leader_session_id !== fromSessionId) return null;
+    if (leaderHeldByOtherProcess(config, reading)) return null;
+    let leaderProcess = nextLeaderProcess(config, reading, fromSessionId === toSessionId);
+    // Without a readable process the old record goes only when its process is gone: a failed probe never erases a record whose process may still run.
+    if (leaderProcess === undefined && leaderRecordMayStillRun(config)) leaderProcess = config.leader_process;
+    if (fromSessionId === toSessionId && sameLeaderProcess(config.leader_process, leaderProcess)) return null;
+    const proposed: TeamConfig = { ...config, leader_session_id: toSessionId };
+    if (leaderProcess) proposed.leader_process = leaderProcess;
+    else delete proposed.leader_process;
+    return proposed;
+  });
+}
 
-export async function rebindTeamLeaderSession(teamName: string, cwd: string, fromSessionId: string, toSessionId: string): Promise<boolean> {
+/**
+ * Whether the leader process a config records may still run: it is alive, or its state is unreadable while its strict identity is well
+ * formed (a probe that failed says nothing about the process). A dead, foreign or absent record may not.
+ */
+function leaderRecordMayStillRun(config: TeamConfig): boolean {
+  const leader = describeTeamLeader(config);
+  if (leader.reason === 'same_process') return true;
+  return leader.reason === 'unreadable' && isValidStrictProcessStartIdentity(config.leader_process?.start_identity);
+}
+
+/**
+ * Whether the record of `config` names another process that may still run. Without a readable process of this hook there is nothing to
+ * compare, so the record does not block the write.
+ */
+function leaderHeldByOtherProcess(config: TeamConfig, reading: LeaderReading): boolean {
+  if (reading.process === undefined) return false;
+  return config.leader_process !== undefined && config.leader_process.pid !== reading.pid && leaderRecordMayStillRun(config);
+}
+
+/**
+ * Saves the config that `propose` builds from the current revisioned config, at the next revision; `propose` returns null when nothing is
+ * to be written, and the result is then false. Each attempt reads the config again: another writer may have moved the revision between
+ * the read and the write. The config lock, the revision CAS and the retries are the same for every leader write.
+ */
+async function saveRevisedTeamConfig(
+  teamName: string,
+  cwd: string,
+  authorization: Pick<SaveTeamConfigAtRevisionOptions, 'leaderSessionRebind'>,
+  propose: (config: TeamConfig) => TeamConfig | null,
+): Promise<boolean> {
   for (let attempt = 1; attempt <= REBIND_LEADER_ATTEMPTS; attempt++) {
-    // Each attempt reads the config again: another writer may have moved the revision between the read and the write.
     const current = await readRevisionedTeamConfig(teamName, cwd);
-    if (!current) throw new Error('team config is missing or not revisioned; the leader was not moved');
-    if (current.config.leader_session_id !== fromSessionId) return false;
-    const proposed: TeamConfig = { ...current.config, leader_session_id: toSessionId, state_revision: current.stateRevision + 1 };
+    if (!current) throw new Error('team config is missing or not revisioned; nothing was written');
+    const proposed = propose(current.config);
+    if (!proposed) return false;
+    proposed.state_revision = current.stateRevision + 1;
     if (await saveTeamConfigAtRevision(proposed, current.stateRevision, cwd, undefined, {
-      leaderSessionRebind: { from: fromSessionId },
+      ...authorization,
       lockBound: { waitMs: PROCESS_START_PROBE_TIMEOUT_MS, probeTimeoutMs: PROCESS_START_PROBE_TIMEOUT_MS },
     })) return true;
   }
-  throw new Error(`lost ${REBIND_LEADER_ATTEMPTS} revision races; the leader was not moved`);
+  throw new Error(`lost ${REBIND_LEADER_ATTEMPTS} revision races; nothing was written`);
+}
+
+/**
+ * Adds `successorSessionId` to the former leaders of a team that already lists `replacedSessionId`: a session that /clear gave a new id
+ * then stays cut off from the team's writes. Returns false when the team does not list `replacedSessionId` or already lists the successor.
+ * Same config lock, revision CAS and retries as the leader record.
+ */
+export async function addFormerLeaderSession(
+  teamName: string,
+  cwd: string,
+  replacedSessionId: string,
+  successorSessionId: string,
+): Promise<boolean> {
+  return saveRevisedTeamConfig(teamName, cwd, {}, (config) => {
+    const former = config.former_leaders ?? [];
+    if (!former.some((entry) => entry.session_id === replacedSessionId)) return null;
+    if (former.some((entry) => entry.session_id === successorSessionId)) return null;
+    const replacedAt = new Date().toISOString();
+    return {
+      ...config,
+      former_leaders: [...former, { session_id: successorSessionId, replaced_at: replacedAt }].slice(-FORMER_LEADERS_LIMIT),
+    };
+  });
+}
+
+/**
+ * Re-projects a manifest that an interrupted host rebind left on the old tmux server. Under the config lock, and only when the config's
+ * server is observed dead, the config's server identity, session, leader pane and workers replace the manifest's. A live or unknown
+ * server changes nothing.
+ */
+export async function realignManifestHost(teamName: string, cwd: string): Promise<void> {
+  // Loaded lazily: monitor.ts sits on hook paths and tmux-session is heavy.
+  const { observeTmuxServerIdentity } = await import('./tmux-session.js');
+  await withTeamConfigMutationLock(teamName, cwd, async () => {
+    const configState = await readJsonFileState<TeamConfig>(absPath(cwd, TeamPaths.config(teamName)));
+    if (configState.kind === 'invalid') throw new Error('invalid_persisted_state');
+    if (configState.kind === 'missing') return;
+    const config = Object.hasOwn(configState.value, 'state_revision')
+      ? validateRevisionedTeamConfig(configState.value, teamName)
+      : validateLegacyTeamConfig(configState.value, teamName);
+    if (!config) throw new Error('invalid_persisted_state');
+    const identity = config.tmux_server_identity;
+    if (!isValidTmuxServerIdentity(identity) || (await observeTmuxServerIdentity(identity)) !== 'dead') return;
+
+    const manifestPath = absPath(cwd, TeamPaths.manifest(teamName));
+    const manifestState = await readManifestFileState(manifestPath);
+    if (manifestState.kind === 'invalid') throw new Error('invalid_persisted_state');
+    if (manifestState.kind === 'missing') return;
+    const realigned = normalizeTeamManifest({
+      ...manifestState.value,
+      tmux_server_identity: identity,
+      tmux_session: config.tmux_session,
+      leader_pane_id: config.leader_pane_id,
+      workers: config.workers,
+    });
+    await writeAtomic(manifestPath, JSON.stringify(realigned, null, 2));
+  });
 }
 
 export async function readTeamManifest(teamName: string, cwd: string): Promise<TeamManifestV2 | null> {
@@ -949,13 +1133,17 @@ export async function writeWorkerInbox(
 // Team config save
 // ---------------------------------------------------------------------------
 
-async function saveTeamConfigUnlocked(config: TeamConfig, cwd: string): Promise<void> {
+async function saveTeamConfigUnlocked(
+  config: TeamConfig,
+  cwd: string,
+  options: Pick<SaveTeamConfigAtRevisionOptions, 'hostRebind'> = {},
+): Promise<void> {
   const manifestPath = absPath(cwd, TeamPaths.manifest(config.name));
   const manifestState = await readJsonFileState<TeamManifestV2>(manifestPath);
   if (manifestState.kind === 'invalid') throw new Error('invalid_persisted_state');
   const existingManifest = manifestState.kind === 'value' ? manifestState.value : null;
   if (existingManifest) {
-    assertTeamInstanceConfigImmutable(existingManifest, config);
+    assertTeamInstanceConfigImmutable(existingManifest, config, options);
     const nextManifest = normalizeTeamManifest({
       ...existingManifest,
       instance_id: config.instance_id ?? existingManifest.instance_id,

@@ -132,7 +132,7 @@ export function prepareRalphSkill(directory: string): SkillMaterialization | nul
 
 // The hard budget gate is a PreToolUse hook. A headless session loads hooks from user-level settings only
 // when they are opted in, so a hard budget without that opt-in would not run: refuse to start instead.
-function hardBudgetRefusal(): string | null {
+export function hardBudgetRefusal(): string | null {
   if (process.env.OMC_BUDGET_ENFORCE !== 'hard' || process.env[AFK_INCLUDE_USER_SETTINGS_ENV] === '1') return null;
   return `OMC_BUDGET_ENFORCE=hard needs the budget hooks in the headless session, which load only with ${AFK_INCLUDE_USER_SETTINGS_ENV}=1 (user-level settings are then loaded).`;
 }
@@ -210,6 +210,7 @@ Examples:
     ralphLoopCommand(cmd, {
       workerArgv: (task, sessionId) => ralphAfkArgv(task, [], sessionId),
       prepareSkill: prepareRalphSkill,
+      hardBudgetRefusal,
       gateCommands: (directory, approve) => loopGateCommands(directory, { approve }),
       // loopGateCommands rejects an invalid timeout before the first session, so the fallback is never taken.
       verify: (sessionId, directory, commands) => ralphVerify({ session: sessionId, trustedCommands: commands, timeoutMs: resolveFeedbackTimeoutMs() ?? undefined }, directory),

@@ -388,4 +388,21 @@ describe('recovery saga ordering and rollback contract', () => {
     expect(result).toMatchObject({ outcome: 'failed', error: 'launch_metadata_incomplete' });
     expect(result).not.toHaveProperty('reservationsWritten');
   });
+
+  it('releases the reserved task and ends with a final refusal when the pane refuses an unreadable decision record', async () => {
+    const order: string[] = [];
+    const released: string[] = [];
+    const result = await runRecoverySaga(input, dependencies(order, {
+      spawnGatedPane: async () => { order.push('spawn'); return { ok: false, error: 'invalid_persisted_state' }; },
+      releaseReservation: async (_sagaInput, taskId) => { order.push('release'); released.push(taskId); return true; },
+    }));
+
+    expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'invalid_persisted_state' });
+    expect(result).not.toHaveProperty('reservationsWritten');
+    expect(released).toEqual(['1']);
+    expect(order).not.toContain('persist');
+    expect(readRecoveryOutcome(cwd, input.requestId)).toMatchObject({
+      kind: 'phase', phase: 'reserved', continuation: 'none',
+    });
+  });
 });

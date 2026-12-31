@@ -111,6 +111,7 @@ function linkOf(state: OperateState): SessionLink {
     tmuxSocket: state.tmuxSocket,
     sessionId: state.sessionId,
     transcriptPath: state.transcriptPath,
+    cwd: state.cwd ?? null,
   };
 }
 
@@ -384,7 +385,7 @@ async function driveOperate(initial: OperateState, options: RunOperateOptions): 
       const receipt = writeRestartReceipt(options.omcRoot, restartReceipt);
       if (!receipt.ok) return finish('blocked', receipt.reason);
       try {
-        respawnPane(state.paneId, state.sessionId, state.tmuxSocket);
+        respawnPane(state.paneId, state.sessionId, state.tmuxSocket, state.cwd ?? null);
       } catch (error) {
         return finish('blocked', `the pane could not be restarted: ${error instanceof Error ? error.message : String(error)}`);
       }

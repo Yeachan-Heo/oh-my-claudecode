@@ -25,7 +25,7 @@ import {
   type PluginJson,
 } from "./npm-package-surface-helpers.js";
 // @ts-expect-error The shipping transaction is an ESM maintainer script without declarations.
-import { collectPluginRuntimeClosure } from "../../scripts/plugin-shipping-surface.mjs";
+import { PHONE_PAYLOADS, collectPluginRuntimeClosure } from "../../scripts/plugin-shipping-surface.mjs";
 
 const PACKAGE_ROOT = process.cwd();
 const PACKAGE_JSON_PATH = join(PACKAGE_ROOT, "package.json");
@@ -57,6 +57,7 @@ const GENERATED_RUNTIME_ENTRYPOINTS = new Set([
   "bridge/claude-md-coordinator.cjs",
   "bridge/cli.cjs",
   "bridge/mcp-server.cjs",
+  "bridge/mcp-shared.cjs",
   "bridge/runtime-cli.cjs",
   "bridge/team-mcp.cjs",
   "dist/hooks/skill-bridge.cjs",
@@ -367,6 +368,7 @@ describe("npm package bin surface regression", () => {
     expect(apiHelp).toContain("recover-worker");
     expect(apiHelp).toContain("write-task-checkpoint");
     expect(apiHelp).toContain("read-recovery-result");
+    expect(apiHelp).toContain("retry-task");
 
     const resultHelp = execFileSync(
       process.execPath,
@@ -408,6 +410,34 @@ describe("npm package bin surface regression", () => {
     );
 
     expect(missing).toEqual([]);
+  });
+
+  it("lists every phone payload file by hand and packs the tracked ones without bytecode caches", () => {
+    const phonePaths = ["scripts/phone", "scripts/phone-gate.mjs"];
+    // Tracked and untracked files that a checkout would ship; .gitignore drops __pycache__.
+    const checkoutFiles = execFileSync(
+      "git",
+      ["ls-files", "--cached", "--others", "--exclude-standard", "--", ...phonePaths],
+      { cwd: PACKAGE_ROOT, encoding: "utf-8" },
+    )
+      .split("\n")
+      .filter(Boolean);
+    expect(checkoutFiles.filter((file) => !PHONE_PAYLOADS.includes(file))).toEqual([]);
+
+    // The packed fixture is built from the git index, so only committed files can be in the tarball.
+    const committedFiles = execFileSync(
+      "git",
+      ["ls-files", "--", ...phonePaths],
+      { cwd: PACKAGE_ROOT, encoding: "utf-8" },
+    )
+      .split("\n")
+      .filter(Boolean);
+    expect(committedFiles.filter((file) => !packedPackageFixture.files.has(file))).toEqual([]);
+    expect(
+      [...packedPackageFixture.files].filter(
+        (file) => file.startsWith("scripts/phone/") && /(^|\/)__pycache__\/|\.pyc$/.test(file),
+      ),
+    ).toEqual([]);
   });
 
   it("keeps packed plugin and MCP manifests wired to exact standard entrypoints", () => {

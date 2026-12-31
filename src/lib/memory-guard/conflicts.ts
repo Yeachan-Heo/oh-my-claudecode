@@ -12,8 +12,8 @@ import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { atomicWriteFileSync } from '../atomic-write.js';
 import { getOmcRoot } from '../worktree-paths.js';
+import { maskForStorage } from '../../../scripts/lib/tool-output-redact.mjs';
 import { assertNotBlacklisted, blacklistRootOf } from './blacklist.js';
-import { resolveAnchoredProjectMemoryRoot } from '../../hooks/project-memory/root.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
 import { isActivePage, readPage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
@@ -29,7 +29,7 @@ import {
   wikiBody,
   wikiFilenameOf,
 } from './items.js';
-import { openConflicts, readMemorySync, sortedPair, type OpenConflict } from './open-conflicts.js';
+import { openConflicts, readMemorySync, sessionMemoryRootOf, sortedPair, type OpenConflict } from './open-conflicts.js';
 
 export { openConflicts, type OpenConflict };
 
@@ -200,7 +200,7 @@ async function replaceSide(root: string, memoryRoot: string, kept: string, repla
 export async function resolveConflict(
   root: string,
   input: ResolveConflictInput,
-  memoryRoot: string = resolveAnchoredProjectMemoryRoot(root),
+  memoryRoot: string = sessionMemoryRootOf(root),
 ): Promise<string> {
   const { id, other, resolution } = input;
   if (textOf(root, memoryRoot, id) === null || textOf(root, memoryRoot, other) === null) {
@@ -235,19 +235,20 @@ export async function resolveConflict(
     case 'revise': {
       if (input.content === undefined) throw new Error('revise needs content');
       assertNotBlacklisted(root, [input.title ?? '', input.content]);
+      // The replacement is stored as the other memory writes store theirs: masked when OMC_REDACT_TOOL_OUTPUT is on.
+      const content = maskForStorage(input.content);
       if (isWikiId(id)) {
         if (input.title === undefined) throw new Error('revise of a wiki page needs a title for the replacement');
         runWikiLifecycle(root, {
           action: 'correct',
           page: wikiFilenameOf(id),
-          title: input.title,
-          content: input.content,
+          title: maskForStorage(input.title),
+          content,
           expectedRevision: revisionOf(root, id),
           requestId: newRequestId(),
           reason: 'memory conflict revised',
         });
       } else {
-        const content = input.content;
         await updateMemory(memoryRoot, memory => {
           const entry = memoryItemsOf(memory).find(candidate => candidate.id === id);
           if (!entry) throw new Error(`${id} is gone; nothing was revised`);

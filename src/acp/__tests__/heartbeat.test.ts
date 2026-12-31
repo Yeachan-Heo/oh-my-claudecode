@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { readSession, saveSession, type SessionRecord } from '../registry.js';
-import { beatSession } from '../turn.js';
+import { beatSession } from '../session-record.js';
 
 // The record is written through fs.renameSync: the spy shows it, with the real behaviour kept.
 vi.mock('fs', async (importOriginal) => {

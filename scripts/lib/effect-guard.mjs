@@ -684,11 +684,27 @@ function isDirectoryWideCleanup(c, dirs, stateRoots) {
   let directories = false;
   let ignored = false;
   let namedPath = false;
-  for (const arg of c.args.slice(sub + 1)) {
-    if (arg.startsWith('-')) {
-      if (arg.includes('f') || arg === '--force') force = true;
-      if (arg.includes('d')) directories = true;
-      if (arg.includes('x')) ignored = true;
+  let optionsEnded = false;
+  for (let i = sub + 1; i < c.args.length; i++) {
+    const arg = c.args[i];
+    if (!optionsEnded && arg === '--') {
+      optionsEnded = true;
+    } else if (!optionsEnded && arg.startsWith('--')) {
+      // `--exclude <pattern>` takes the next word; `--exclude=<pattern>` carries its value, which is read as no flag.
+      if (arg === '--exclude') i += 1;
+      else if (!arg.startsWith('--exclude=')) {
+        if (arg.includes('f') || arg === '--force') force = true;
+        if (arg.includes('d')) directories = true;
+        if (arg.includes('x')) ignored = true;
+      }
+    } else if (!optionsEnded && arg.startsWith('-')) {
+      // In a short cluster, `e` takes the rest of the cluster as its pattern, or the next word when it ends the cluster.
+      const e = arg.indexOf('e');
+      const flags = e < 0 ? arg : arg.slice(0, e);
+      if (flags.includes('f')) force = true;
+      if (flags.includes('d')) directories = true;
+      if (flags.includes('x')) ignored = true;
+      if (e >= 0 && e === arg.length - 1) i += 1;
     } else {
       const path = arg.replace(/\/+$/, '');
       if (path !== '' && path !== '.' && !coversState(arg, dirs, stateRoots)) namedPath = true;

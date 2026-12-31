@@ -37,6 +37,22 @@ function readCachedClientVersion(): string | undefined {
 }
 
 /**
+ * When every exhausted window has reset; null when one of them has no known reset time.
+ * Windows that are not exhausted are ignored, with or without a reset time.
+ */
+export function latestReset(windows: ReadonlyArray<{ limited: boolean; resetsAt: Date | null | undefined }>): Date | null {
+  const spent = windows.filter((window) => window.limited);
+  if (spent.length === 0) return null;
+  let latest = Number.NEGATIVE_INFINITY;
+  for (const { resetsAt } of spent) {
+    const at = resetsAt ? resetsAt.getTime() : Number.NaN;
+    if (!Number.isFinite(at)) return null;
+    latest = Math.max(latest, at);
+  }
+  return new Date(latest);
+}
+
+/**
  * Check current rate limit status using the OAuth API
  *
  * @returns Rate limit status or null if API unavailable
@@ -65,30 +81,18 @@ export async function checkRateLimitStatus(): Promise<RateLimitStatus | null> {
     const isLimited = fiveHourLimited || weeklyLimited || monthlyLimited;
     const usingStaleData = result.stale === true;
 
-    // Determine next reset time
+    // Determine next reset time: the moment every exhausted window has reset
     let nextResetAt: Date | null = null;
     let timeUntilResetMs: number | null = null;
 
     if (isLimited) {
-      const now = Date.now();
-      const resets: Date[] = [];
-
-      if (fiveHourLimited && usage.fiveHourResetsAt) {
-        resets.push(usage.fiveHourResetsAt);
-      }
-      if (weeklyLimited && usage.weeklyResetsAt) {
-        resets.push(usage.weeklyResetsAt);
-      }
-      if (monthlyLimited && usage.monthlyResetsAt) {
-        resets.push(usage.monthlyResetsAt);
-      }
-
-      if (resets.length > 0) {
-        // Find earliest reset
-        nextResetAt = resets.reduce((earliest, current) =>
-          current < earliest ? current : earliest
-        );
-        timeUntilResetMs = Math.max(0, nextResetAt.getTime() - now);
+      nextResetAt = latestReset([
+        { limited: fiveHourLimited, resetsAt: usage.fiveHourResetsAt },
+        { limited: weeklyLimited, resetsAt: usage.weeklyResetsAt },
+        { limited: monthlyLimited, resetsAt: usage.monthlyResetsAt },
+      ]);
+      if (nextResetAt) {
+        timeUntilResetMs = Math.max(0, nextResetAt.getTime() - Date.now());
       }
     }
 

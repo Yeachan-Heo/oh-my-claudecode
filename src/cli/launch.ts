@@ -433,7 +433,13 @@ function refreshRuntimeClaudeJson(
   }
 
 
-  const sourceMcpServers = mcpServersSourceJson?.mcpServers;
+  // A readable base file without an mcpServers key has no servers, so the servers the last start took from it are removed.
+  // Without a record of that start (null) the session servers cannot be told apart, so nothing is removed. A missing or
+  // unreadable base file (null) changes nothing.
+  const baseWithoutServerMap = mcpServersSourceJson !== null && !hasOwn(mcpServersSourceJson, 'mcpServers');
+  const sourceMcpServers = baseWithoutServerMap
+    ? (previousMcpServerNames === null ? undefined : {})
+    : mcpServersSourceJson?.mcpServers;
   if (isJsonObject(sourceMcpServers)) {
     // Servers the session added survive. A base server wins over a runtime server with the same name, and a server
     // the base dropped since the last start is removed rather than kept from the runtime copy.
@@ -441,8 +447,12 @@ function refreshRuntimeClaudeJson(
     const sessionMcpServers = Object.fromEntries(
       Object.entries(runtimeMcpServers).filter(([name]) => previousMcpServerNames !== null && !previousMcpServerNames.includes(name)),
     );
-    runtimeClaudeJson.mcpServers = { ...sessionMcpServers, ...sourceMcpServers };
-    changed = true;
+    const mergedMcpServers = { ...sessionMcpServers, ...sourceMcpServers };
+    // A base without the key adds no server map to a runtime file that has none, unless a server is left to keep.
+    if (!baseWithoutServerMap || isJsonObject(runtimeClaudeJson.mcpServers) || Object.keys(mergedMcpServers).length > 0) {
+      runtimeClaudeJson.mcpServers = mergedMcpServers;
+      changed = true;
+    }
   }
 
   // A project entry the session changed survives while the base entry is the one the last start took. A base entry
@@ -1023,7 +1033,8 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
           baseHadCredentials,
           sourceConfigDir: baseConfigDir,
           sourceClaudeMd: companionPath,
-          sourceMcpServerNames: mcpServerNames(mcpServersSourceJson),
+          // An unreadable base keeps the record of the last start, so its servers are not later taken for session servers.
+          sourceMcpServerNames: mcpServersSourceJson ? mcpServerNames(mcpServersSourceJson) : previousMcpServerNames,
           sourceProjectSha256: Object.fromEntries(
             Object.entries(jsonObjectField(sourceClaudeJson, 'projects')).map(([path, entry]) => [path, sha256Json(entry)]),
           ),
@@ -2147,6 +2158,24 @@ export function parsePluginDirArg(args: string[]): string | null {
   return null;
 }
 
+/**
+ * loadConfig reads the switches from process.env, and launchCommand has already taken the settings.json switches out of it.
+ * With `restore`, each taken switch the launch has not set since is put back for the load and taken out again after it,
+ * also when the load throws.
+ */
+function loadConfigWithSettingsSwitches(loaded: Record<string, string>, restore: boolean): ReturnType<typeof loadConfig> {
+  if (!restore) return loadConfig(process.cwd());
+  const restored = Object.keys(loaded).filter((name) => process.env[name] === undefined);
+  for (const name of restored) process.env[name] = loaded[name];
+  try {
+    return loadConfig(process.cwd());
+  } finally {
+    for (const name of restored) {
+      if (process.env[name] === loaded[name]) delete process.env[name];
+    }
+  }
+}
+
 export async function launchCommand(args: string[]): Promise<void> {
   // Switches from the user's settings.json are used by this launch only; the session gets them from Claude Code.
   const loaded = takeLoadedSwitches();
@@ -2273,7 +2302,7 @@ export async function launchCommand(args: string[]): Promise<void> {
     process.env.OMC_MODEL_PROFILE = modelProfile;
     // A name that no config defines is refused here: the loader only warns about an unknown name it is given by the environment,
     // and the launch would then run on the default models without the user noticing.
-    const config = loadConfig(process.cwd());
+    const config = loadConfigWithSettingsSwitches(loaded, profileDir === undefined);
     const defined = listModelProfileNames(config);
     if (!defined.includes(modelProfile)) {
       if (envBefore === undefined) delete process.env.OMC_MODEL_PROFILE;

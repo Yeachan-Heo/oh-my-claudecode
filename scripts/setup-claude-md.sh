@@ -318,19 +318,33 @@ EOF
 
 install_reference_skill() {
   local source="$1"
+  local marker_path digest_cmd target_sha256 source_sha256 recorded_sha256 skill_sha256
   [ -s "$source" ] || { echo "Skipped wiki skill install (canonical skill source unavailable)"; return 0; }
   mkdir -p "$(dirname "$SKILL_TARGET_PATH")"
+  marker_path="$(dirname "$SKILL_TARGET_PATH")/.omc-managed"
+  if command -v sha256sum >/dev/null 2>&1; then digest_cmd="sha256sum"; else digest_cmd="shasum -a 256"; fi
   # Without OMC's marker the existing skill is the user's own: replace it only when it already matches the bundled copy.
-  if [ -e "$SKILL_TARGET_PATH" ] && [ ! -e "$(dirname "$SKILL_TARGET_PATH")/.omc-managed" ] && ! cmp -s "$source" "$SKILL_TARGET_PATH"; then
+  if [ -e "$SKILL_TARGET_PATH" ] && [ ! -e "$marker_path" ] && ! cmp -s "$source" "$SKILL_TARGET_PATH"; then
     echo "Warning: $(dirname "$SKILL_TARGET_PATH") has no OMC marker and differs from the bundled wiki skill, so it was kept as a user-managed entry. If it is an old OMC copy and not your own, remove or rename it and run setup again to get the current version."
     return 0
+  fi
+  # With the marker, a copy that differs from the bundled one is OMC's only while its digest equals the one recorded at
+  # install time, or the bundled copy's digest (the installer accepts both). A marker without a SKILL.md digest line records
+  # nothing, so an edited copy is kept, as the installer keeps it. Digests read CRLF as LF, as the installer does.
+  if [ -e "$SKILL_TARGET_PATH" ] && [ -e "$marker_path" ] && ! cmp -s "$source" "$SKILL_TARGET_PATH"; then
+    target_sha256=$(sed "s/$(printf '\r')\$//" < "$SKILL_TARGET_PATH" | $digest_cmd | cut -d' ' -f1)
+    source_sha256=$(sed "s/$(printf '\r')\$//" < "$source" | $digest_cmd | cut -d' ' -f1)
+    recorded_sha256=$(sed -n 's/^\([0-9a-f]*\)  SKILL\.md$/\1/p' "$marker_path" || true)
+    if [ "$target_sha256" != "$source_sha256" ] && [ "$target_sha256" != "$recorded_sha256" ]; then
+      echo "Warning: $SKILL_TARGET_PATH has user edits, so it was kept and the bundled wiki skill was not installed over it. Remove or rename it to enable OMC's version."
+      return 0
+    fi
   fi
   cp "$source" "$SKILL_TARGET_PATH"
   # The marker tells the installer that this copy is OMC's. Its digest line lets later installs tell an unedited copy
   # from one the user changed. The digest is read from stdin with CRLF read as LF, the same form the installer uses.
-  if command -v sha256sum >/dev/null 2>&1; then digest_cmd="sha256sum"; else digest_cmd="shasum -a 256"; fi
   skill_sha256=$(sed "s/$(printf '\r')\$//" < "$SKILL_TARGET_PATH" | $digest_cmd | cut -d' ' -f1)
-  printf 'omc-managed\n%s  SKILL.md\n' "$skill_sha256" > "$(dirname "$SKILL_TARGET_PATH")/.omc-managed"
+  printf 'omc-managed\n%s  SKILL.md\n' "$skill_sha256" > "$marker_path"
   echo "Installed wiki skill to $SKILL_TARGET_PATH"
 }
 

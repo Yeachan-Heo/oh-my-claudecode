@@ -534,6 +534,8 @@ describe("notify() -> session-registry integration", () => {
       vi.fn().mockResolvedValue({
         ok: false,
         status: 500,
+        headers: new Headers(),
+        text: async () => "",
       }),
     );
 

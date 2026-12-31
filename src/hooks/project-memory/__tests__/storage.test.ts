@@ -336,6 +336,72 @@ describe('Project Memory Storage', () => {
     });
   });
 
+  describe('partial and unexpected memory keeps its data', () => {
+    it('keeps the fields a partial memory adds to its sections, on load and on the next save', async () => {
+      const memoryPath = getMemoryPath(projectRoot);
+      await fs.mkdir(path.dirname(memoryPath), { recursive: true });
+      const persisted = {
+        ...createBaseMemory(projectRoot),
+        probe: 'top',
+        techStack: {
+          languages: [{ name: 'Go', version: null, confidence: 'high', markers: ['go.mod'], probe: 'lang' }],
+          frameworks: [{ name: 'gin', version: null, category: 'backend', probe: 'framework' }],
+          packageManager: null,
+          runtime: null,
+          probe: 'tech',
+        },
+        build: { buildCommand: 'go build', testCommand: null, lintCommand: null, devCommand: null, scripts: {}, probe: 'build' },
+      };
+      await fs.writeFile(memoryPath, JSON.stringify(persisted), 'utf-8');
+
+      const loaded = await loadProjectMemory(projectRoot);
+      await saveProjectMemory(projectRoot, loaded!);
+
+      const saved = JSON.parse(await fs.readFile(memoryPath, 'utf-8'));
+      expect(saved.probe).toBe('top');
+      expect(saved.techStack.probe).toBe('tech');
+      expect(saved.techStack.languages[0].probe).toBe('lang');
+      expect(saved.techStack.frameworks[0].probe).toBe('framework');
+      expect(saved.build.probe).toBe('build');
+      expect(saved.build.buildCommand).toBe('go build');
+    });
+
+    it('reads a language and a framework written as a name, and a text section without splitting it into characters', async () => {
+      const memoryPath = getMemoryPath(projectRoot);
+      await fs.mkdir(path.dirname(memoryPath), { recursive: true });
+      await fs.writeFile(memoryPath, JSON.stringify({
+        ...createBaseMemory(projectRoot),
+        techStack: { languages: 'TypeScript', frameworks: 'react', packageManager: 'pnpm', runtime: null },
+        conventions: '2 spaces',
+      }), 'utf-8');
+
+      const loaded = await loadProjectMemory(projectRoot);
+
+      expect(loaded?.techStack.languages.map(language => language.name)).toEqual(['TypeScript']);
+      expect(loaded?.techStack.frameworks.map(framework => framework.name)).toEqual(['react']);
+      expect(Object.keys(loaded!.conventions).sort()).toEqual(['fileOrganization', 'importStyle', 'namingStyle', 'testPattern']);
+    });
+
+    it('keeps a value of an unexpected type as it was written, on load and on the next save', async () => {
+      const memoryPath = getMemoryPath(projectRoot);
+      await fs.mkdir(path.dirname(memoryPath), { recursive: true });
+      await fs.writeFile(memoryPath, JSON.stringify({
+        ...createBaseMemory(projectRoot),
+        techStack: { languages: [], frameworks: [], packageManager: 42, runtime: null },
+        build: { ...createBaseMemory(projectRoot).build, buildCommand: ['make'] },
+      }), 'utf-8');
+
+      const loaded = await loadProjectMemory(projectRoot);
+      expect(loaded?.techStack.packageManager).toBe(42);
+      expect(loaded?.build.buildCommand).toEqual(['make']);
+
+      await saveProjectMemory(projectRoot, loaded!);
+      const saved = JSON.parse(await fs.readFile(memoryPath, 'utf-8'));
+      expect(saved.techStack.packageManager).toBe(42);
+      expect(saved.build.buildCommand).toEqual(['make']);
+    });
+  });
+
   describe('deleteProjectMemory', () => {
     it('should delete memory file if it exists', async () => {
       const memory = createBaseMemory(projectRoot, {

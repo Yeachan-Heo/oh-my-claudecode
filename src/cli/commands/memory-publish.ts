@@ -5,18 +5,33 @@
 import { resolve } from 'node:path';
 import type { Command } from 'commander';
 import { listPages, readPage } from '../../hooks/wiki/storage.js';
+import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
+import { resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { claimDrain, releaseDrain } from '../../features/memory-publish/drainer.js';
 import { outwardEntry, publishOffRecord } from '../../features/memory-publish/guard.js';
 import { OBSIDIAN_MAX_PAGES, publishObsidianPages, type ObsidianPage, type ObsidianPublishResult } from '../../features/memory-publish/obsidian.js';
 import { projectSegment } from '../../features/memory-publish/queue.js';
 import { runMemoryPublishDrain } from '../../features/memory-publish/run.js';
+import { commandMemoryRoot } from './memory.js';
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function projectRootOf(project: string | undefined): string {
-  return resolve(project ?? process.cwd());
+/**
+ * The memory root a publish command addresses: the one the stores queue into, as every other memory command resolves it. Without
+ * --project that is commandMemoryRoot; with --project it is the same resolution for that directory. A refused location prints its
+ * reason and gives null, so the caller stops before it creates any file.
+ */
+function publishRootOf(project: string | undefined): string | null {
+  if (project === undefined) return commandMemoryRoot(() => resolveSessionStateAnchor(process.cwd()));
+  const directory = resolve(project);
+  if (!memorySwitch('memory', process.env)) return resolveSessionStateAnchor(directory);
+  const session = resolveSessionMemoryRoot(directory);
+  if (session.ok) return session.root;
+  console.error(`Memory location refused: ${session.reason}`);
+  return null;
 }
 
 export interface MemoryPublishObsidianOptions {
@@ -32,15 +47,23 @@ export async function memoryPublishObsidianCommand(options: MemoryPublishObsidia
   try {
     if (options.vault === undefined) throw new Error('--vault <absolute path> is required');
     if (options.source === undefined) throw new Error('--source <label> is required');
-    const project = projectRootOf(options.project);
+    const project = publishRootOf(options.project);
+    if (project === null) return 1;
     if (publishOffRecord()) throw new Error('this session is off-record: nothing is published');
     const vault = options.vault;
     const source = options.source;
     const projectName = project.split(/[\\/]/).filter(Boolean).pop() ?? project;
     const projectFolder = projectSegment(project);
-    const pagesOf = (names: string[]): ObsidianPage[] => names.flatMap(name => {
+    // skipUnreadable: a page without readable frontmatter is left out with a warning; otherwise it fails the call.
+    const pagesOf = (names: string[], skipUnreadable: boolean): ObsidianPage[] => names.flatMap(name => {
       const page = readPage(project, name);
-      if (page === null) throw new Error(`no readable wiki page ${name}`);
+      if (page === null) {
+        if (skipUnreadable) {
+          console.error(`skipped ${name}: it has no readable frontmatter`);
+          return [];
+        }
+        throw new Error(`no readable wiki page ${name}`);
+      }
       const note = outwardEntry(project, {
         key: page.filename,
         title: page.frontmatter.title,
@@ -58,8 +81,8 @@ export async function memoryPublishObsidianCommand(options: MemoryPublishObsidia
       return [note];
     });
     const result: ObsidianPublishResult = { created: [], skipped: [] };
-    const publish = (names: string[]): void => {
-      const pages = pagesOf(names);
+    const publish = (names: string[], skipUnreadable: boolean): void => {
+      const pages = pagesOf(names, skipUnreadable);
       if (pages.length === 0) return;
       const part = publishObsidianPages(vault, source, pages);
       result.created.push(...part.created);
@@ -69,13 +92,13 @@ export async function memoryPublishObsidianCommand(options: MemoryPublishObsidia
       // Without --pages every page of the project is published, in batches of the most one call takes.
       const names = listPages(project);
       if (names.length === 0) throw new Error('the project has no wiki pages to publish');
-      for (let start = 0; start < names.length; start += OBSIDIAN_MAX_PAGES) publish(names.slice(start, start + OBSIDIAN_MAX_PAGES));
+      for (let start = 0; start < names.length; start += OBSIDIAN_MAX_PAGES) publish(names.slice(start, start + OBSIDIAN_MAX_PAGES), true);
     } else {
       const names = options.pages.split(',').map(name => name.trim()).filter(Boolean);
       if (names.length < 1 || names.length > OBSIDIAN_MAX_PAGES) {
         throw new Error(`publish 1 to ${OBSIDIAN_MAX_PAGES} pages per call (got ${names.length})`);
       }
-      publish(names);
+      publish(names, false);
     }
     console.log(JSON.stringify(result));
     return 0;
@@ -89,16 +112,23 @@ export interface MemoryPublishDrainOptions {
   project?: string;
 }
 
-/** `omc memory publish drain`: drains the queue of the project now, in this process. */
+/**
+ * `omc memory publish drain`: drains the queue of the project now, in this process. The external switch is read for the directory the drain
+ * runs for: --project when it is given, else the process directory.
+ */
 export async function memoryPublishDrainCommand(options: MemoryPublishDrainOptions): Promise<number> {
-  const project = projectRootOf(options.project);
+  const project = publishRootOf(options.project);
+  if (project === null) return 1;
   if (!claimDrain(project)) {
     console.log('another publish drain of this project is running');
     return 0;
   }
   try {
-    const report = await runMemoryPublishDrain(project, process.env);
+    const report = await runMemoryPublishDrain(project, process.env, resolve(options.project ?? process.cwd()));
     console.log(`published ${report.published}, skipped ${report.skipped}`);
+    // A held entry is a security hold, not a failure: it stays queued and the exit code stays 0.
+    if (report.held.length > 0) console.log(`held ${report.held.length}, they stay queued`);
+    for (const hold of report.held) console.log(`${hold.sink} held ${hold.key}: ${hold.reason}`);
     for (const [sink, reason] of Object.entries(report.stopped)) console.log(`${sink} stopped: ${reason}`);
     return Object.keys(report.stopped).length > 0 ? 1 : 0;
   } catch (error) {

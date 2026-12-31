@@ -31,6 +31,12 @@ export interface PRInfo {
   url?: string;
   body?: string;
   author?: string;
+  /** Source repository of the PR branch; undefined when the provider did not report it */
+  head?: {
+    repository?: string;
+    crossRepository: boolean;
+    maintainerCanModify: boolean;
+  };
 }
 
 /** Issue / work item information */

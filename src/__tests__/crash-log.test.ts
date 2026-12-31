@@ -147,6 +147,7 @@ describe('package.json lookup in a bundle', () => {
         repository: { url: 'git+https://github.com/owner/repo.git' },
       }));
       copyFileSync(CRASH_LOG_PATH, join(root, 'bridge', 'crash-log.cjs'));
+      copyFileSync(join(process.cwd(), 'scripts', 'lib', 'memory-switch.cjs'), join(root, 'bridge', 'memory-switch.cjs'));
       const bundled = createRequire(import.meta.url)(join(root, 'bridge', 'crash-log.cjs')) as {
         packageVersion(): string;
         packageRepository(): string | undefined;

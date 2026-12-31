@@ -108,6 +108,8 @@ import {
 const SQLITE_CONTENTION_BUSY_TIMEOUT_MS = 75;
 const SQLITE_CONTENTION_MIN_WAIT_MS = 50;
 const SQLITE_CONTENTION_RUNNER_MARGIN_MS = 1000;
+// Matches the state-lock default busy timeout (2000 ms), so the early-BUSY retry does not depend on how long the first database open takes on a slow runner.
+const SQLITE_EARLY_BUSY_RETRY_TIMEOUT_MS = 2000;
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
   let resolve!: () => void;
@@ -633,21 +635,21 @@ describe('atomicWriteJson', () => {
         return pragma.call(this, source, ...rest);
       };
       const { acquireStateFileLockAtPathSync, getStateFileLockFailureKind, releaseStateFileLockSync } = await import(process.argv[1]);
-      const lock = acquireStateFileLockAtPathSync(process.argv[2], Number(process.argv[4]), true, false, ${SQLITE_CONTENTION_BUSY_TIMEOUT_MS});
+      const lock = acquireStateFileLockAtPathSync(process.argv[2], Number(process.argv[4]), true, false, Number(process.argv[5]));
       const failure = getStateFileLockFailureKind();
       if (lock) releaseStateFileLockSync(lock);
       process.stdout.write(JSON.stringify({ lockAcquired: Boolean(lock), failure, journalModeCalls }));
     `;
-    const run = (busyDelayMs: number, name: string, attempts = 2) => JSON.parse(execFileSync(
+    const run = (busyDelayMs: number, name: string, attempts = 2, busyTimeoutMs = SQLITE_CONTENTION_BUSY_TIMEOUT_MS) => JSON.parse(execFileSync(
       process.execPath,
-      ['--input-type=module', '-e', script, stateLockUrl, join(directory, name), String(busyDelayMs), String(attempts)],
+      ['--input-type=module', '-e', script, stateLockUrl, join(directory, name), String(busyDelayMs), String(attempts), String(busyTimeoutMs)],
       { encoding: 'utf8', env: { ...process.env, NODE_ENV: 'test' } },
     ));
 
-    expect(run(0, 'early-busy.json.lock')).toEqual({ lockAcquired: true, failure: null, journalModeCalls: 2 });
+    expect(run(0, 'early-busy.json.lock', 2, SQLITE_EARLY_BUSY_RETRY_TIMEOUT_MS)).toEqual({ lockAcquired: true, failure: null, journalModeCalls: 2 });
     expect(run(SQLITE_CONTENTION_BUSY_TIMEOUT_MS + 25, 'timed-out-busy.json.lock'))
       .toEqual({ lockAcquired: false, failure: 'contention', journalModeCalls: 1 });
-    expect(run(0, 'last-attempt-busy.json.lock', 1))
+    expect(run(0, 'last-attempt-busy.json.lock', 1, SQLITE_EARLY_BUSY_RETRY_TIMEOUT_MS))
       .toEqual({ lockAcquired: false, failure: 'contention', journalModeCalls: 1 });
   });
 

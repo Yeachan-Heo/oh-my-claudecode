@@ -129,6 +129,9 @@ export interface PluginConfig {
     maxBackgroundTasks?: number;
   };
 
+  /** Names of the variables and programs the project needs. Read from the project config only; never values. */
+  requires?: { env?: string[]; bin?: string[] };
+
   // Magic keyword customization
   magicKeywords?: {
     search?: string[];
@@ -553,6 +556,11 @@ export interface TeamOpsConfig {
   costMode?: TeamCostMode;
   /** Opt-in native team worker worktrees. Disabled unless explicitly set. */
   worktreeMode?: 'disabled' | 'off' | 'detached' | 'branch' | 'named';
+  /**
+   * Link the leader's node_modules packages into new worker worktrees. Host execution only.
+   * Default: false.
+   */
+  linkNodeModules?: boolean;
   /**
    * Multiplexer backend for team worker panes. Default (and unset) is tmux.
    * 'herdr' runs workers as tabs/agents inside a Herdr workspace instead.

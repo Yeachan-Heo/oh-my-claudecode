@@ -385,12 +385,12 @@ export const refusalText = (occupied, limit) =>
  * Read the rows of `claude agents --json` (the reader behind the session counter and the session coordinator).
  * The three supported shapes: a top-level array, or an object with an `agents` or a `sessions` array. The rows are returned
  * as the host wrote them. A missing command, a non-zero exit, a non-JSON output or an unknown shape is a read error ({error}).
- * `argv` is the command split into its arguments (default: `claude agents --json`).
+ * `argv` is the command split into its arguments (default: `claude agents --json`). `timeoutMs` bounds the command (default 10 s).
  */
-export function readClaudeAgents({ argv = ['claude', 'agents', '--json'], env = process.env } = {}) {
+export function readClaudeAgents({ argv = ['claude', 'agents', '--json'], env = process.env, timeoutMs = 10_000 } = {}) {
   let result;
   try {
-    result = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', timeout: 10_000, env });
+    result = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', timeout: timeoutMs, env });
   } catch (error) {
     return { error: `command: ${String(error?.code || error?.message || error).slice(0, 80)}` };
   }
@@ -403,6 +403,18 @@ export function readClaudeAgents({ argv = ['claude', 'agents', '--json'], env = 
   } catch {
     return { error: 'not JSON' };
   }
+}
+
+/**
+ * True when the process `pid` was started as `claude -p` or `claude --print`: its cmdline (`/proc/<pid>/cmdline`, NUL-separated)
+ * has `-p` or `--print` as an exact argument. An unreadable cmdline is false, so such a process is not headless.
+ * The /proc read goes through an injectable function so a test can pass a fake.
+ */
+export function isHeadlessClaude(pid, readCmdline = readFileSync) {
+  let cmdline;
+  try { cmdline = readCmdline(`/proc/${pid}/cmdline`, 'utf8'); } catch { return false; }
+  const args = String(cmdline).split('\0');
+  return args.includes('-p') || args.includes('--print');
 }
 
 /**
@@ -423,11 +435,8 @@ export function countSessions({ env = process.env, readCmdline = readFileSync } 
   for (const item of read.agents) {
     const pid = item && typeof item === 'object' ? item.pid : undefined;
     if (!(typeof pid === 'number' && Number.isInteger(pid) && pid > 0)) { sessions += 1; continue; } // no pid: counts
-    let cmdline;
-    try { cmdline = readCmdline(`/proc/${pid}/cmdline`, 'utf8'); } catch { sessions += 1; continue; } // unreadable: counts
-    const args = String(cmdline).split('\0');
-    if (args.includes('-p') || args.includes('--print')) continue; // headless `claude -p`: the agent pool, not sessions
-    sessions += 1;
+    if (isHeadlessClaude(pid, readCmdline)) continue; // headless `claude -p`: the agent pool, not sessions
+    sessions += 1; // includes an unreadable cmdline: overcounting is safer
   }
   return { sessions };
 }

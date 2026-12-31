@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Command } from 'commander';
@@ -10,6 +10,12 @@ import { registerMemoryCorpusCommand } from '../memory-corpus.js';
 
 // The flags that keep a corpus session free of tools, MCP servers and settings. Each call must carry them as one block.
 const NO_TOOLS_SESSION = ['--tools', '', '--disable-slash-commands', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', '', '--permission-mode', 'plan', '--output-format', 'json'];
+
+async function omc(...args: string[]): Promise<void> {
+  const program = new Command();
+  registerMemoryCorpusCommand(program.command('memory'));
+  await program.parseAsync(['memory', 'corpus', ...args], { from: 'user' });
+}
 
 // The command runs the real way: commander parses the arguments, the corpus functions read and write the store of the worktree
 // root, and the model calls go to a fake claude binary (OMC_CLAUDE_CHILD_BIN) that records its arguments.
@@ -46,12 +52,6 @@ describe('omc memory corpus (command)', () => {
     process.exitCode = undefined;
     rmSync(root, { recursive: true, force: true });
   });
-
-  async function omc(...args: string[]): Promise<void> {
-    const program = new Command();
-    registerMemoryCorpusCommand(program.command('memory'));
-    await program.parseAsync(['memory', 'corpus', ...args], { from: 'user' });
-  }
 
   // A stand-in for claude: appends each call's arguments (one per line, after a marker line) and answers with a JSON reply.
   function fakeClaude(answer: string): void {
@@ -138,5 +138,78 @@ describe('omc memory corpus (command)', () => {
 
     expect(errorLog).toHaveBeenCalledWith(expect.stringContaining('not primed'));
     expect(process.exitCode).toBe(1);
+  });
+});
+
+// Under OMC_MEMORY=1 the events of a linked worktree stay in the worktree, while its corpora go to the memory of the repository.
+// They must stay visible from the main worktree and survive the removal of the linked worktree.
+describe('omc memory corpus in a linked worktree (OMC_MEMORY=1)', () => {
+  let base: string;
+  let repo: string;
+  let worktree: string;
+  let log: MockInstance<typeof console.log>;
+  let errorLog: MockInstance<typeof console.error>;
+
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, stdio: 'ignore' });
+
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(homedir(), 'omc-corpus-wt-')));
+    repo = join(base, 'repo');
+    worktree = join(base, 'worktree');
+    mkdirSync(repo);
+    git(repo, 'init', '-q');
+    git(repo, '-c', 'user.name=omc', '-c', 'user.email=omc@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'init');
+    git(repo, 'worktree', 'add', '-q', worktree);
+    vi.stubEnv('OMC_OBSERVATIONS', '1');
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_STATE_DIR', '');
+    const db = openEvents(getOmcRoot(worktree))!;
+    try {
+      insertObservation(db, 's1', Date.UTC(2026, 11, 21, 9), { type: 'decision', title: 'auth jwt', narrative: 'n', files: 'src/auth.ts', concepts: 'auth' });
+      insertObservation(db, 's1', Date.UTC(2026, 11, 22, 10), { type: 'bugfix', title: 'cache crash', narrative: 'n', files: 'src/cache.ts', concepts: 'cache' });
+      insertObservation(db, 's1', Date.UTC(2026, 11, 23, 0), { type: 'decision', title: 'auth crash', narrative: 'n', files: 'src/auth.ts', concepts: 'auth' });
+    } finally {
+      closeEvents(db);
+    }
+    log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    process.exitCode = undefined;
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  function fakeClaude(answer: string): void {
+    const bin = join(base, 'fake-claude');
+    writeFileSync(bin, `#!/bin/sh\nprintf '%s' '${JSON.stringify({ is_error: false, result: answer })}'\n`);
+    chmodSync(bin, 0o755);
+    vi.stubEnv('OMC_CLAUDE_CHILD_BIN', bin);
+  }
+
+  it('builds the events of the worktree into the memory of the repository, which the main worktree lists and keeps after removal', async () => {
+    expect(getOmcRoot(worktree)).not.toBe(join(repo, '.omc'));
+    await omc('build', '--name', 'auth', '--project', worktree);
+
+    expect(log).toHaveBeenCalledWith('corpus auth: 3 observations');
+    expect(existsSync(join(repo, '.omc', 'corpora', 'auth.json'))).toBe(true);
+    expect(existsSync(join(worktree, '.omc', 'corpora'))).toBe(false);
+
+    log.mockClear();
+    await omc('list', '--project', repo);
+    expect(log).toHaveBeenCalledWith('auth\t3 observations\tnot primed');
+
+    git(repo, 'worktree', 'remove', '--force', worktree);
+    expect(existsSync(worktree)).toBe(false);
+
+    fakeClaude('answer after removal');
+    await omc('prime', 'auth', '--project', repo);
+    await omc('query', 'auth', 'why?', '--project', repo);
+
+    expect(log).toHaveBeenCalledWith('answer after removal');
+    expect(errorLog).not.toHaveBeenCalled();
+    expect(process.exitCode).toBeUndefined();
   });
 });

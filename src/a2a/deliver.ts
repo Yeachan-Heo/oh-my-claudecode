@@ -15,9 +15,10 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { beginEffect, readEffectRecord, sha256Hex, transitionEffect } from '../features/effect-journal/journal.js';
 import type { EffectState } from '../features/effect-journal/types.js';
+import { buildAuthHeaders } from './auth.js';
 import { A2aRefusal, fetchAgentCard, fetchWithAuthRetry, isAllowedEndpoint } from './card.js';
 import type { A2aAgentEntry } from './registry.js';
-import { rpcMethods, type RpcMethods } from './rpc.js';
+import { a2aVersionHeader, rpcMethods, type RpcMethods } from './rpc.js';
 
 export type DeliverStatus =
   | 'accepted'
@@ -75,6 +76,8 @@ interface Delivery {
   agent: A2aAgentEntry;
   endpoint: string;
   methods: RpcMethods;
+  /** The A2A-Version header of every request under this record; undefined for a pre-1.0 card. */
+  a2aVersion: string | undefined;
   env: NodeJS.ProcessEnv;
   stateDir: string;
   scope: string;
@@ -113,7 +116,7 @@ export async function deliverOnce(input: DeliverInput): Promise<DeliverResult> {
   if (!target) return { status: 'a2a_url_not_https' };
 
   // The card's methods come first: a card that cannot be read must leave no record behind.
-  const methods = rpcMethods(target.card);
+  const { methods, a2aVersion } = target;
   const scope = scopeOf(input.agent, target.endpoint.href);
   const bindingSha256 = sha256Hex(JSON.stringify([input.agent.name, input.message, input.contextId ?? null]));
   const begun = beginEffect({ stateDir: input.stateDir, scope, key: input.idempotencyKey, bindingSha256 });
@@ -124,6 +127,7 @@ export async function deliverOnce(input: DeliverInput): Promise<DeliverResult> {
     agent: input.agent,
     endpoint: target.endpoint.href,
     methods,
+    a2aVersion,
     env,
     stateDir: input.stateDir,
     scope,
@@ -132,16 +136,21 @@ export async function deliverOnce(input: DeliverInput): Promise<DeliverResult> {
   };
   const storedTaskId = begun.record.receipt?.receipt_id;
   if (storedTaskId) return readStoredTask(delivery, storedTaskId);
+  // A key that has left intent and may not be sent again answers from the record, before any credential is read.
+  if (begun.record.state !== 'intent' && !declaresMessageIdIdempotency(target.card)) return { status: 'outcome_unknown' };
+  // The credential is built before the claim and before any send. A failure here sends nothing and leaves the intent
+  // record, so the same key sends once the credential works. It is then sent on the first attempt, so a successful send
+  // builds it once.
+  const auth = await buildAuthHeaders(input.agent, delivery.endpoint, env);
   // Scoped to this state dir: two instances that send one key send two messages.
   const messageId = sha256Hex(JSON.stringify([instanceId(input.stateDir), input.idempotencyKey]));
   if (begun.record.state === 'intent') {
     // Nothing has left for the remote agent under an intent record: it is written before the send. This call claims it,
     // and a call that loses the claim does not send.
     if (!claimIntent(delivery)) return { status: 'outcome_unknown' };
-    return sendMessage(delivery, messageId, input.message, input.contextId, true);
+    return sendMessage(delivery, messageId, input.message, input.contextId, true, auth);
   }
-  if (begun.status === 'existing' && !declaresMessageIdIdempotency(target.card)) return { status: 'outcome_unknown' };
-  return sendMessage(delivery, messageId, input.message, input.contextId, false);
+  return sendMessage(delivery, messageId, input.message, input.contextId, false, auth);
 }
 
 /** The status of the task stored under a key, read from the remote agent. Never sends the message. */
@@ -178,12 +187,15 @@ async function storedTask(input: StoredDeliveryInput): Promise<StoredTask> {
   const record = readEffectRecord(input.stateDir, scope, input.idempotencyKey);
   if (!record) return { status: 'not_found' };
   if (record.state === 'rejected') return { status: 'failed' };
+  // An intent record is written before the claim: nothing has been sent under it.
+  if (record.state === 'intent') return { status: 'not_found' };
   const taskId = record.receipt?.receipt_id;
   if (!taskId) return { status: 'outcome_unknown' };
   const delivery: Delivery = {
     agent: input.agent,
     endpoint: target.endpoint.href,
-    methods: rpcMethods(target.card),
+    methods: target.methods,
+    a2aVersion: target.a2aVersion,
     env,
     stateDir: input.stateDir,
     scope,
@@ -218,21 +230,37 @@ function instanceId(stateDir: string): string {
   return readFileSync(file, 'utf8').trim();
 }
 
-/** The agent card and its endpoint; undefined when the card's url is not an allowed endpoint. */
+/**
+ * The agent card, its endpoint, its RPC methods and its A2A-Version header; undefined when the endpoint is not an allowed
+ * address. A card with no url names its address in supportedInterfaces (A2A 1.0), and the methods and the version follow
+ * that interface's protocolVersion.
+ */
 async function cardEndpoint(
   agent: A2aAgentEntry,
   env: NodeJS.ProcessEnv,
-): Promise<{ card: Record<string, unknown>; endpoint: URL } | undefined> {
+): Promise<{ card: Record<string, unknown>; endpoint: URL; methods: RpcMethods; a2aVersion: string | undefined } | undefined> {
   const card = await fetchAgentCard(agent, env);
   if (!isRecord(card)) throw new Error(`agent card for "${agent.name}" is not a JSON object`);
-  if (typeof card.url !== 'string') throw new Error(`agent card for "${agent.name}" has no url`);
-  const endpoint = new URL(card.url);
-  return isAllowedEndpoint(endpoint) ? { card, endpoint } : undefined;
+  const iface = typeof card.url === 'string' ? undefined : jsonRpcInterface(card);
+  const address = typeof card.url === 'string' ? card.url : iface?.url;
+  if (typeof address !== 'string') throw new Error(`agent card for "${agent.name}" has no url`);
+  const endpoint = new URL(address);
+  if (!isAllowedEndpoint(endpoint)) return undefined;
+  const protocol = iface ?? card;
+  return { card, endpoint, methods: rpcMethods(protocol), a2aVersion: a2aVersionHeader(protocol) };
+}
+
+/** The first JSONRPC interface of a card that lists its addresses in supportedInterfaces (A2A 1.0). */
+function jsonRpcInterface(card: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (!Array.isArray(card.supportedInterfaces)) return undefined;
+  return card.supportedInterfaces.find(
+    (item): item is Record<string, unknown> => isRecord(item) && item.protocolBinding === 'JSONRPC' && typeof item.url === 'string',
+  );
 }
 
 /**
  * One send. `fresh` is true when this call holds the record in intent, so no earlier call has dispatched the key; only a
- * fresh send may settle the key as rejected.
+ * fresh send may settle the key as rejected. `auth` is the credential built for this send, sent on its first attempt.
  */
 async function sendMessage(
   delivery: Delivery,
@@ -240,10 +268,11 @@ async function sendMessage(
   text: string,
   contextId: string | undefined,
   fresh: boolean,
+  auth: Record<string, string>,
 ): Promise<DeliverResult> {
   let envelope: RpcEnvelope;
   try {
-    envelope = await rpcCall(delivery, delivery.methods.send, messageParams(delivery.methods, text, messageId, contextId));
+    envelope = await rpcCall(delivery, delivery.methods.send, messageParams(delivery.methods, text, messageId, contextId), auth);
   } catch (error) {
     if (error instanceof A2aRefusal) return { status: error.code };
     markOutcomeUnknown(delivery);
@@ -346,17 +375,29 @@ function advance(delivery: Delivery, from: EffectState, to: EffectState): void {
   }
 }
 
-/** One JSON-RPC call through the authenticated send. Throws on transport errors and non-2xx answers. */
-async function rpcCall(delivery: Delivery, method: string, params: Record<string, unknown>): Promise<RpcEnvelope> {
+/**
+ * One JSON-RPC call through the authenticated send. `prebuiltAuth` is the credential built for this call, if any. Throws on
+ * transport errors and non-2xx answers.
+ */
+async function rpcCall(
+  delivery: Delivery,
+  method: string,
+  params: Record<string, unknown>,
+  prebuiltAuth?: Record<string, string>,
+): Promise<RpcEnvelope> {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (delivery.a2aVersion !== undefined) headers['A2A-Version'] = delivery.a2aVersion;
   const response = await fetchWithAuthRetry(
     delivery.agent,
     delivery.endpoint,
     {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers,
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
     },
     delivery.env,
+    true,
+    prebuiltAuth,
   );
   if (!response.ok) {
     await response.body?.cancel();
@@ -388,10 +429,12 @@ function declaresMessageIdIdempotency(card: Record<string, unknown>): boolean {
 }
 
 function taskOf(result: unknown): RemoteTask | undefined {
-  if (!isRecord(result) || typeof result.id !== 'string' || !TASK_ID.test(result.id)) return undefined;
-  if (!isRecord(result.status) || typeof result.status.state !== 'string') return undefined;
-  const artifactCount = Array.isArray(result.artifacts) ? result.artifacts.length : 0;
-  return { id: result.id, state: result.status.state, artifactCount };
+  // A 1.0 SendMessage answer carries the task under `task`; a pre-1.0 answer, and GetTask, carry the task itself.
+  const task = isRecord(result) && isRecord(result.task) ? result.task : result;
+  if (!isRecord(task) || typeof task.id !== 'string' || !TASK_ID.test(task.id)) return undefined;
+  if (!isRecord(task.status) || typeof task.status.state !== 'string') return undefined;
+  const artifactCount = Array.isArray(task.artifacts) ? task.artifacts.length : 0;
+  return { id: task.id, state: task.status.state, artifactCount };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

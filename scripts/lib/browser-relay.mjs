@@ -1,7 +1,7 @@
 /* global setTimeout */
 /**
  * Stdio relay of one native Chrome session. The launcher starts the MCP server with pipes and passes every message between the
- * client and the server, in order, as newline-delimited JSON. Two results change, and nothing else does:
+ * client and the server, in order, as newline-delimited JSON. These things change, and nothing else does:
  *   - new_page without isolatedContext opens its page in the session's window (openTabInWindow). The page is found in
  *     Target.getTargets by its tag and recorded in `sessionWindow.tabs`, then its number is read from list_pages and
  *     navigate_page moves it to the URL, keeping the request's _meta. When the number is not found, the marked page is closed.
@@ -12,6 +12,10 @@
  *     A cancelled one is closed only when its page is the one new page at the time of the cancel and has the URL asked for.
  *   - A window that was closed by someone else is opened again, and that is reported on stderr.
  *   - list_pages names the pages this session opened.
+ *   - The answer to initialize carries the sign-in rule (SIGN_IN_RULE) at the end of its `instructions`.
+ *   - With `snapshots` (OMC_BROWSER_SNAPSHOT_DELTA=1), the answer to tools/list describes `full` for take_snapshot, the calls go through
+ *     the memory of browser-snapshot-delta.mjs (which takes `full` out of their arguments), and the snapshot section of a read is
+ *     shaped by it. A read that the client cancels is not kept. Without `snapshots` no message is changed.
  * While a new_page is being opened, tools/call messages from the client wait behind it. A waiting call the client cancelled is
  * dropped, and so is a waiting new_page once the client's input has ended. Everything else passes at once.
  * Answers to the relay's own requests never reach the client.
@@ -26,6 +30,13 @@ const OWN_ID_PREFIX = 'omc-relay:';
 const TARGET_WAIT_MS = 5_000;
 const PAGE_POLL_MS = 250;
 const LIST_MISS_LIMIT = 5;
+const SIGN_IN_RULE = [
+  'Sign-in pages: when a page shows a sign-in form, stop. Do not type, guess or look for a password, code or token, do not ask for one',
+  'in the chat, and do not go around the login. Ask the user to sign in once in a visible browser window, then take a fresh snapshot',
+  'and continue; if the form is still shown, say so and stop. With no visible window (the default profile is headless), tell the user',
+  'to set headless: false for this profile and restart Claude Code. Not for a sign-in or sign-up test with a test account the user',
+  'gave or the task creates: use only those values.',
+].join(' ');
 
 const keyOf = (id) => JSON.stringify(id);
 
@@ -83,6 +94,12 @@ const pause = (ms, signal) => sleep(ms, undefined, { signal }).catch(() => {});
 // A wait ends when `answers` answers have come and TARGET_WAIT_MS has passed since `startedAt`, both.
 const patienceOver = (answers, startedAt) => answers >= LIST_MISS_LIMIT && Date.now() - startedAt >= TARGET_WAIT_MS;
 
+// The answer to initialize with the sign-in rule added after the server's own instructions.
+function withSignInRule(result) {
+  const own = typeof result.instructions === 'string' && result.instructions !== '' ? `${result.instructions}\n\n` : '';
+  return { ...result, instructions: own + SIGN_IN_RULE };
+}
+
 // A tools/call that asks for a new page in this session's window.
 function isOpenable(message) {
   const args = message.params?.arguments ?? {};
@@ -93,11 +110,13 @@ function isOpenable(message) {
  * Relays the messages of one session between its client (`input`, `output`) and its server (`server`: a child process with
  * pipes for stdin and stdout). `sessionWindow` is `{ wsUrl, targetId, tabs }`: the window the session opened, and the array of
  * the pages it opened in it, which this relay fills and the launcher closes. With `sessionWindow` null every message is passed
- * on unchanged.
+ * on unchanged, except that the answer to initialize still carries the sign-in rule, and that the answer to tools/list and the calls
+ * go through `snapshots`.
+ * `snapshots` is a memory from createSnapshotMemory (browser-snapshot-delta.mjs), or null for no snapshot change.
  *
  * Returns `{ drained }`, a promise that resolves once the server has exited and no new_page is being opened.
  */
-export function relayStdio({ server, input, output, sessionWindow = null }) {
+export function relayStdio({ server, input, output, sessionWindow = null, snapshots = null }) {
   // Answers to the relay's own requests, keyed by the JSON of their id. Each one takes the answer, or an error when it ends.
   const ownPending = new Map();
   // The client's requests whose answer changes, keyed the same way.
@@ -128,6 +147,32 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
   };
   const toClient = (text) => {
     if (!clientGone) output.write(`${text}\n`);
+  };
+  // The snapshot read that each call sent to the server asks for, by the key of its id (see sendCall).
+  const reads = new Map();
+
+  // Sends a tools/call to the server. With snapshots, `full` is taken out of its arguments and a read is remembered by its id.
+  const sendCall = (line, message) => {
+    if (snapshots === null) {
+      toServer(line);
+      return;
+    }
+    const prepared = snapshots.prepareCall(message);
+    if (prepared.read !== null) reads.set(keyOf(message.id), prepared.read);
+    toServer(prepared.message === message ? line : JSON.stringify(prepared.message));
+  };
+
+  // The answer to a call that read a snapshot, with its snapshot section shaped by the memory. Other answers pass unchanged.
+  const shapeAnswer = (line) => {
+    if (snapshots === null) return line;
+    const message = parse(line);
+    if (message === null || message.id === undefined || message.method !== undefined) return line;
+    const key = keyOf(message.id);
+    const read = reads.get(key);
+    if (read === undefined) return line;
+    reads.delete(key);
+    const shaped = snapshots.answer(read, message);
+    return shaped === message ? line : JSON.stringify(shaped);
   };
 
   // The server's answer to a tools/call of the relay: a result, or an error when the search ends or the server exits first.
@@ -295,12 +340,16 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
     }));
   };
 
-  // The URLs that a list_pages-style answer names (its lines `N: url`).
+  // The URLs that a list_pages-style answer names. A page line is `N: url` or `N: title (url)`, and chrome-devtools-mcp may
+  // append ` [selected]` and ` isolatedContext=<name>` after the URL. Those trailers are cut first. Then, when the line ends in
+  // brackets, the URL is the word in them, so a title may hold brackets of its own and a URL may hold brackets in its middle.
+  const PAGE_TRAILERS = /(?:\s+(?:\[selected\]|isolatedContext=\S+))+\s*$/;
   const urlsNamed = (result) => {
     const text = (result.content ?? []).filter((block) => block.type === 'text').map((block) => block.text).join('\n');
     const urls = new Set();
-    for (const line of text.split('\n')) {
-      const match = /^\s*\d+:\s*(\S+)/.exec(line);
+    for (const raw of text.split('\n')) {
+      const line = raw.replace(PAGE_TRAILERS, '');
+      const match = /^\s*\d+:\s*(?:.*\s)?\((\S+)\)\s*$/.exec(line) ?? /^\s*\d+:\s*(\S+)/.exec(line);
       if (match) urls.add(match[1]);
     }
     return urls;
@@ -356,7 +405,7 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
     if (serverClosed) return;
     if (!isOpenable(message)) {
       if (message.params?.name === 'list_pages') clientPending.set(keyOf(message.id), {});
-      toServer(line);
+      sendCall(line, message);
       return;
     }
     if (inputEnded) return;
@@ -382,6 +431,8 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
   const cancelRequest = (requestId) => {
     if (requestId === undefined) return;
     const key = keyOf(requestId);
+    // A read that the client cancelled is not kept: its answer is not the base of the next read.
+    reads.delete(key);
     const pending = clientPending.get(key);
     // A call that was sent is dropped at once: nothing waits for its answer, and an answer that comes later is ignored.
     if (pending !== undefined && 'opened' in pending) {
@@ -402,11 +453,17 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
 
   const handle = (line) => {
     if (inputEnded) return;
-    const message = sessionWindow === null ? null : parse(line);
+    const message = parse(line);
     if (message?.method === 'notifications/cancelled') cancelRequest(message.params?.requestId);
-    // Only requests (tools/call with an id) wait behind a new_page. Notifications, ping and answers pass at once.
+    if (message?.method === 'initialize' && message.id !== undefined) clientPending.set(keyOf(message.id), { initialize: true });
+    if (message?.method === 'tools/list' && message.id !== undefined && snapshots !== null) clientPending.set(keyOf(message.id), { toolsList: true });
+    // Only requests (tools/call with an id) wait behind a new_page, and only with a window. Notifications, ping and answers pass at once.
     if (message?.method !== 'tools/call' || message.id === undefined) {
       toServer(line);
+      return;
+    }
+    if (sessionWindow === null) {
+      sendCall(line, message);
       return;
     }
     if (opening !== null) waiting.push({ line, message });
@@ -445,9 +502,18 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
       return;
     }
     clientPending.delete(id);
+    if ('initialize' in pending) {
+      const answered = message.result !== null && typeof message.result === 'object';
+      toClient(answered ? JSON.stringify({ ...message, result: withSignInRule(message.result) }) : line);
+      return;
+    }
     if ('fallback' in pending) {
       toClient(line);
       track(finishFallback(pending, message.result ?? { isError: true }));
+      return;
+    }
+    if ('toolsList' in pending) {
+      toClient(message.result === undefined ? line : JSON.stringify({ ...message, result: snapshots.describeTools(message.result) }));
       return;
     }
     if (message.result === undefined || message.result.isError) {
@@ -477,7 +543,7 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
     });
   });
 
-  splitLines(server.stdout, fromServer);
+  splitLines(server.stdout, (line) => fromServer(shapeAnswer(line)));
   splitLines(input, handle, endInput);
   return { drained };
 }

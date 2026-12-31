@@ -98,11 +98,12 @@ export function parseBackup(text: string): ParsedBackup {
   const headerLine = lines[0] ?? '';
   const headerObject = parseObject(headerLine, 'header');
   if (headerObject.format !== BACKUP_FORMAT) throw new BackupFormatError('header has an unsupported format');
-  const { createdAt, omcVersion, projectId } = headerObject;
+  const { createdAt, omcVersion, projectId, checkout } = headerObject;
   if (typeof createdAt !== 'string' || typeof omcVersion !== 'string' || typeof projectId !== 'string') {
     throw new BackupFormatError('header is incomplete');
   }
-  const header: BackupHeader = { createdAt, omcVersion, projectId };
+  if (checkout !== undefined && typeof checkout !== 'string') throw new BackupFormatError('header is incomplete');
+  const header: BackupHeader = { createdAt, omcVersion, projectId, ...(typeof checkout === 'string' ? { checkout } : {}) };
 
   const files: BackupFile[] = [];
   const done = new Set<string>();

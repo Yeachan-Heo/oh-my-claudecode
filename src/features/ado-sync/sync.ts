@@ -12,7 +12,7 @@ import {
   updateRejection,
   type TaskListItem,
 } from '../../../scripts/lib/jev-task-list.mjs';
-import { AdoClient, AdoError } from './client.js';
+import { AdoClient, AdoError, sameDescription, titleOf, type WorkItemData } from './client.js';
 import { type AdoConnection, type LocalStatus, type StateMap, type Resolved } from './config.js';
 import { contentKey, linksPath, readLinks, writeLinks, type LinkFile } from './links.js';
 
@@ -53,6 +53,14 @@ function alignLinkStatuses(file: LinkFile, saved: TaskListItem[], sessionId: str
     link.status = item.status as LocalStatus;
   }
 }
+
+/**
+ * A title the service cut from a longer task text links that task only when the work item's description is the task's own text. The title
+ * alone is no proof, so a foreign work item with the same cut title never takes the status of the task. A text that is not cut keeps
+ * the link by its title, as before.
+ */
+const titleLinks = (work: WorkItemData, content: string): boolean =>
+  titleOf(content) === work.title && (titleOf(content) === content || sameDescription(work.description, content));
 
 export interface PushOptions {
   dryRun: boolean;
@@ -216,7 +224,8 @@ export function parseFilters(flags: {
 }
 
 /**
- * Brings the work items of the query into the main list. A new work item becomes a task of the list and is linked. A linked task that
+ * Brings the work items of the query into the main list. A new work item becomes a task of the list and is linked; a work item whose title is
+ * the cut of the text of one task of the list, and whose description is that text, is linked to that task instead. A linked task that
  * changed only on the service takes the status of its state; one that changed only here waits for the next push. A change on both sides
  * is a conflict: with `prefer` 'ado' the service wins, with 'local' this list wins, with 'newer' the later change wins (the list's time
  * of its last call against the service's ChangedDate). A linked task whose text the list no longer has is not brought back.
@@ -282,13 +291,29 @@ export async function pullList(
         lines.push(`skipped #${work.id}: no title`);
         continue;
       }
-      const textKey = contentKey(text);
+      let textKey = contentKey(text);
       if (file.links[textKey] !== undefined) {
         lines.push(`skipped #${work.id}: "${work.title}" is linked to another work item`);
         continue;
       }
+      let at = indexByKey.get(textKey);
+      if (at === undefined) {
+        // a longer text is created with its title cut (titleOf): the task of the list with this title and this description is the one the work item was made from
+        const sameTitle = [...indexByKey.values()].filter((index) => titleLinks(work, next[index].content));
+        if (sameTitle.length > 1) {
+          lines.push(`skipped #${work.id}: "${work.title}" matches ${sameTitle.length} tasks of the list, so it is linked to none`);
+          continue;
+        }
+        if (sameTitle.length === 1) {
+          textKey = contentKey(next[sameTitle[0]].content);
+          if (file.links[textKey] !== undefined) {
+            lines.push(`skipped #${work.id}: "${work.title}" is linked to another work item`);
+            continue;
+          }
+          at = sameTitle[0];
+        }
+      }
       const linked = { id: work.id, rev: work.rev, status, state: work.state };
-      const at = indexByKey.get(textKey);
       if (at === undefined) {
         next.push({ content: text, status });
         indexByKey.set(textKey, next.length - 1);

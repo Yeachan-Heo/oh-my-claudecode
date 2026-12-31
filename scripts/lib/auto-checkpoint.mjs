@@ -9,6 +9,10 @@
 //   saved       the user's dirty tracked files were saved apart in this turn
 //   notified    the commit failure notice was already shown in this session
 //   snapshotNotified, filterNotified  the timeout and the filter notices were already shown in this session
+//   snapshotTimeoutTurns  the turns in a row whose snapshot timed out; a turn that gets its point ends the row
+//   lastTimeoutTurn       the turn last counted in snapshotTimeoutTurns, so a turn with several timed-out calls counts once
+//   The last two fields, the reset of snapshotNotified after a point, and the background indexing after a timeout are all on only with
+//   OMC_CHECKPOINT_WARMUP=1 (warmupOn). Without it the state and the notices are those of the hook without warm-up.
 //
 // The work points of OMC_PRESERVE_DIRTY (saveWork) do not use that state: a team worker, or a call in another worktree than the
 // prompt's, has no turn. Their own file, work-point.json next to it, holds for each repository, by its root:
@@ -23,6 +27,7 @@ import { maskSecrets } from './jev-mask.mjs';
 import { commitTurnChanges, dirtySnapshot, repoRoot, saveDirtyTracked } from './auto-commit.mjs';
 import { TOOLPRUNE_MCP_PREFIX } from './toolprune.mjs';
 import { autoCheckpointsOn, gitRoot, workPointsOn } from './auto-checkpoint-switch.mjs';
+import { startCheckpointWarmup } from './checkpoint-warmup-launch.mjs';
 import { bashOnlyReads } from './effect-guard.mjs';
 import { preserveMaxBytesFromEnv } from './preserve-worktree.mjs';
 import { resolveSessionStatePathsForHook } from './state-root.mjs';
@@ -42,6 +47,10 @@ const PROMPT_CHARS = 80;
 const SNAPSHOT_TIMEOUT_MS = 8000;
 const SNAPSHOT_TIMED_OUT = /timed out|time limit reached/;
 export const AUTO_CHECKPOINT_TIMEOUT_NOTICE = `OMC auto checkpoint skipped: the snapshot of this turn took longer than ${SNAPSHOT_TIMEOUT_MS / 1000} s, so this turn has no checkpoint and undo cannot restore its files from one.`;
+// A timed-out snapshot starts the indexing in the background, so that a later turn can have a point. The first notice says so when it did.
+const WARMUP_NOTICE = ' OMC now indexes the files in the background, so that a later turn can have a checkpoint.';
+const SNAPSHOT_STREAK_TURNS = 3;
+export const AUTO_CHECKPOINT_STREAK_NOTICE = `OMC auto checkpoint skipped again: the snapshot still takes longer than ${SNAPSHOT_TIMEOUT_MS / 1000} s, so the last ${SNAPSHOT_STREAK_TURNS} turns have no checkpoint. To save a restore point now, run: omc checkpoint create --label before-changes`;
 export const AUTO_CHECKPOINT_FILTER_NOTICE = 'OMC auto checkpoint skipped: this repository configures a git clean or process filter (filter.<name>.clean or .process). A snapshot would run that program before you approve anything, so automatic checkpoints stay off here while it is configured. Undo cannot restore the files of this turn.';
 // A failed snapshot can take SNAPSHOT_TIMEOUT_MS, so the calls after it do not each try again.
 const WORK_POINT_PAUSE_MS = 5 * 60 * 1000;
@@ -136,6 +145,11 @@ function turnCommitsOn() {
   return process.env.OMC_AUTO_COMMIT === '1' && !skipHooks.includes('auto-commit');
 }
 
+/** The background indexing after a timed-out snapshot is on only with OMC_CHECKPOINT_WARMUP=1. */
+function warmupOn() {
+  return process.env.OMC_CHECKPOINT_WARMUP === '1';
+}
+
 /**
  * UserPromptSubmit: start a new turn of the session. Records the prompt and, when turn commits are on, the dirty files
  * at this point, so that the turn commit later leaves out what the user had changed before the turn.
@@ -159,6 +173,10 @@ export async function onTurn({ sessionId, prompt, cwd, stateDir }) {
     snapshotNotified: previous?.snapshotNotified === true,
     filterNotified: previous?.filterNotified === true,
   };
+  if (warmupOn()) {
+    state.snapshotTimeoutTurns = Number.isInteger(previous?.snapshotTimeoutTurns) ? previous.snapshotTimeoutTurns : 0;
+    state.lastTimeoutTurn = Number.isInteger(previous?.lastTimeoutTurn) ? previous.lastTimeoutTurn : 0;
+  }
   if (commits) {
     // Until the snapshot of the dirty files is taken, the previous turn's state must not stand: a turn whose snapshot fails commits nothing.
     writeState(path, { ...state, commitFailed: true });
@@ -173,7 +191,7 @@ export async function onTurn({ sessionId, prompt, cwd, stateDir }) {
  * Parallel tool calls run this hook at once; the state is read, changed and written under the session lock, so a call
  * that starts while the save or the checkpoint runs waits for it and writes after it.
  */
-export async function onPreTool({ sessionId, toolName, agentId, command, cwd, stateDir, timeoutMs = SNAPSHOT_TIMEOUT_MS }) {
+export async function onPreTool({ sessionId, toolName, agentId, command, cwd, stateDir, timeoutMs = SNAPSHOT_TIMEOUT_MS, startWarmup = startCheckpointWarmup }) {
   if (!SESSION_ID.test(sessionId) || typeof toolName !== 'string' || !WRITE_TOOLS.has(bareToolName(toolName))) return undefined;
   // A Bash call that only reads writes nothing: it takes no point, and its turn takes its first point at a later write.
   if (bareToolName(toolName) === 'Bash' && bashOnlyReads(command)) return undefined;
@@ -187,7 +205,9 @@ export async function onPreTool({ sessionId, toolName, agentId, command, cwd, st
       writeState(path, state);
     }
 
-    if (turnCommitsOn() && process.env.OMC_AUTO_COMMIT_DIRTY !== 'off' && state.saved !== true) {
+    // The user's files are saved apart in the repository the turn started in only: a call from another repository (a worktree, a linked
+    // repository or a cd) saves nothing and leaves the flag for the first write in that repository.
+    if (turnCommitsOn() && process.env.OMC_AUTO_COMMIT_DIRTY !== 'off' && state.saved !== true && repoRoot(cwd) === (state.root ?? null)) {
       state.saved = true;
       writeState(path, state);
       const outcome = saveDirtyTracked(cwd);
@@ -220,17 +240,59 @@ export async function onPreTool({ sessionId, toolName, agentId, command, cwd, st
         return AUTO_CHECKPOINT_FILTER_NOTICE;
       }
       checkpoint.recordTurnPoint(cwd, sessionId, state.turn, label, { shadowFallback: true, timeoutMs: deadline - Date.now() });
+      // A turn with its point ends the streak of timed-out turns; the timeout notice comes back at the next timeout.
+      if (warmupOn() && (state.snapshotTimeoutTurns > 0 || state.snapshotNotified === true)) {
+        state.snapshotTimeoutTurns = 0;
+        state.snapshotNotified = false;
+        writeState(path, state);
+      }
       checkpoint.pruneCheckpoints(cwd, { prefix: 'auto ', ...checkpoint.autoCheckpointLimits(), shadowFallback: true });
     } catch (error) {
       if (!SNAPSHOT_TIMED_OUT.test(String(error?.message ?? ''))) throw error;
-      // The notice comes once per session. This turn keeps no point; the next turn of the session tries again.
-      if (state.snapshotNotified === true) return undefined;
-      state.snapshotNotified = true;
-      writeState(path, state);
-      return AUTO_CHECKPOINT_TIMEOUT_NOTICE;
+      return timedOutSnapshot(path, state, checkpoint, cwd, startWarmup);
     }
     return undefined;
   });
+}
+
+/**
+ * Starts the indexing of a directory in the background, for a snapshot that timed out. Returns whether the indexing is under way. A warm-up that
+ * another call started counts as under way; a repository that gave up, or one that cannot be read, gives false.
+ */
+function warmInBackground(checkpoint, directory, maxFileBytes, startWarmup) {
+  if (!warmupOn()) return false;
+  try {
+    const warmup = checkpoint.snapshotWarmupState(directory, { shadowFallback: true, maxFileBytes });
+    if (warmup === 'busy') return true;
+    if (warmup === 'given-up') return false;
+    return startWarmup(directory, { maxFileBytes });
+  } catch {
+    // A failed warm-up never stops the hook: without it the turn simply gets no point, as it does without warm-up.
+    return false;
+  }
+}
+
+/**
+ * The snapshot of this turn timed out, so the turn keeps no point, and the indexing starts in the background for the turns after it. Each turn
+ * counts once in the streak of timed-out turns. The first timeout of a session gets the timeout notice, and the third turn of a streak gets the
+ * streak notice, once. Returns the notice, if any.
+ */
+function timedOutSnapshot(path, state, checkpoint, cwd, startWarmup) {
+  const warmed = warmInBackground(checkpoint, cwd, undefined, startWarmup);
+  if (warmupOn()) {
+    const counted = state.lastTimeoutTurn !== state.turn;
+    if (counted) {
+      state.snapshotTimeoutTurns = (state.snapshotTimeoutTurns ?? 0) + 1;
+      state.lastTimeoutTurn = state.turn;
+      writeState(path, state);
+    }
+    if (counted && state.snapshotTimeoutTurns === SNAPSHOT_STREAK_TURNS) return AUTO_CHECKPOINT_STREAK_NOTICE;
+  }
+  // The notice comes once per session. The next turn of the session tries again.
+  if (state.snapshotNotified === true) return undefined;
+  state.snapshotNotified = true;
+  writeState(path, state);
+  return warmed ? `${AUTO_CHECKPOINT_TIMEOUT_NOTICE}${WARMUP_NOTICE}` : AUTO_CHECKPOINT_TIMEOUT_NOTICE;
 }
 
 function canEnter(directory) {
@@ -290,7 +352,7 @@ function omittedNotice(paths, maxBytes) {
  * The work point of one directory of a program call. A pause (pausedUntil) is written at once, so it never drops the change of another
  * directory. A filter result is returned without a notice: saveWork decides whether the session has shown it already.
  */
-async function workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline, mayPause }) {
+async function workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline, mayPause, startWarmup }) {
   const repository = gitRoot(directory) ?? directory;
   const state = states[repository] ?? {};
   const remember = (change) => {
@@ -298,13 +360,13 @@ async function workPointIn(directory, { sessionId, tool, agentId, states, path, 
     writeState(path, states);
   };
   if (state.pausedUntil > Date.now()) return undefined;
+  const maxFileBytes = preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES);
   try {
     if (checkpoint.snapshotFilters(directory, { shadowFallback: true, timeoutMs: deadline - Date.now() }).length > 0) {
       return { repository, filter: true };
     }
     // The label names the tool and not its command: a command can hold a secret, and `git push --mirror` sends the labels out.
     // The name of the work tree tells the points of several worktrees apart.
-    const maxFileBytes = preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES);
     const label = `work ${sessionId}/${agentLabel(agentId)} in ${basename(repository)}: before ${tool}`;
     const omitted = checkpoint.recordWorkPoint(directory, label, { shadowFallback: true, timeoutMs: deadline - Date.now(), maxFileBytes });
     // The notice names the files this call finds newly left out; the ones already named are kept in the state, not named again.
@@ -313,7 +375,9 @@ async function workPointIn(directory, { sessionId, tool, agentId, states, path, 
     if (!(named.length === omitted.length && fresh.length === 0)) remember({ reported: omitted });
     return fresh.length > 0 ? { repository, notice: omittedNotice(fresh, maxFileBytes) } : undefined;
   } catch (error) {
-    const reason = String(error?.message ?? error).split('\n')[0].slice(0, 300);
+    const message = String(error?.message ?? error);
+    if (SNAPSHOT_TIMED_OUT.test(message)) warmInBackground(checkpoint, directory, maxFileBytes, startWarmup);
+    const reason = message.split('\n')[0].slice(0, 300);
     if (!mayPause) return { repository, notice: `${WORK_POINT_FAILED_BRIEF_NOTICE} ${reason}` };
     // A full disk can refuse the pause too. The notice of the failed copy comes anyway, but without the pause it promised.
     try {
@@ -345,7 +409,7 @@ async function takeFilterNotice(stateDir, sessionId) {
  * workDirectories; they share one time limit, the program directory first. A failure in one of them does not stop the work point of the
  * other, and each failure is reported.
  */
-export async function saveWork({ sessionId, toolName, agentId, command, input, cwd, stateDir, timeoutMs = SNAPSHOT_TIMEOUT_MS }) {
+export async function saveWork({ sessionId, toolName, agentId, command, input, cwd, stateDir, timeoutMs = SNAPSHOT_TIMEOUT_MS, startWarmup = startCheckpointWarmup }) {
   if (!SESSION_ID.test(sessionId) || typeof toolName !== 'string') return undefined;
   const tool = bareToolName(toolName);
   if (!PROGRAM_TOOLS.has(tool)) return undefined;
@@ -373,7 +437,7 @@ export async function saveWork({ sessionId, toolName, agentId, command, input, c
       if (index > 0 && left <= 0) break;
       const mayPause = index === 0 || left > timeoutMs / 2;
       // Every directory gets its point, and each failure is reported.
-      const result = await workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline, mayPause });
+      const result = await workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline, mayPause, startWarmup });
       if (result) results.push(result);
     }
     const notices = [];

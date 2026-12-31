@@ -124,13 +124,49 @@ function frameError(text: string, tool: string): ToolResult {
   return { content: [{ type: 'text', text: frameProxiedResult(text, tool) }], isError: true };
 }
 
+/** A ${NAME} or ${NAME:-default} reference: a name of letters, digits and underscores, and a default with no closing brace. */
+const ENV_REFERENCE_PATTERN = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g;
+
+/**
+ * Expands the ${VAR} and ${VAR:-default} references of a registry value from this process's environment, as Claude Code does
+ * for its own config. A variable that is unset or empty takes the default. Without a default, an unset variable is an error
+ * that names the variable; its value never appears in a message.
+ */
+function expandEnvReferences(text: string): string {
+  return text.replace(ENV_REFERENCE_PATTERN, (_reference, name: string, fallback: string | undefined) => {
+    const value = process.env[name];
+    if (value) return value;
+    if (fallback !== undefined) return fallback;
+    if (value === undefined) throw new Error(`environment variable ${name} is not set and has no default`);
+    return '';
+  });
+}
+
+/** The registry entry with its references expanded in the command, the arguments and the env values. */
+function expandEntry(entry: UnifiedMcpRegistryEntry): UnifiedMcpRegistryEntry {
+  return {
+    ...entry,
+    command: expandEnvReferences(entry.command as string),
+    args: (entry.args ?? []).map((arg) => expandEnvReferences(arg)),
+    ...(entry.env
+      ? { env: Object.fromEntries(Object.entries(entry.env).map(([key, value]) => [key, expandEnvReferences(value)])) }
+      : {}),
+  };
+}
+
+/** Whether a registry entry has a ${ reference in its command, its arguments or its env values. */
+function hasEnvReference(entry: UnifiedMcpRegistryEntry): boolean {
+  const values = [entry.command ?? '', ...(entry.args ?? []), ...Object.values(entry.env ?? {})];
+  return values.some((value) => value.includes('${'));
+}
+
 /**
  * The reason a server did not start. A spawn error repeats the command it was given, and a command with a space may carry
- * arguments or secrets. A server's refusal or a timeout can repeat anything too: for such a command only the error code is
- * given, never the message.
+ * arguments or secrets. A server's refusal or a timeout can repeat anything too. An entry with a space in its command, or
+ * with a ${VAR} reference, may carry such a secret, so for it only the error code is given, never the message.
  */
-function startFailure(command: string, error: unknown): string {
-  if (!/\s/.test(command)) return errorMessage(error);
+function startFailure(entry: UnifiedMcpRegistryEntry, error: unknown): string {
+  if (!/\s/.test(entry.command ?? '') && !hasEnvReference(entry)) return errorMessage(error);
   const code = (error as { code?: unknown }).code;
   if (typeof code === 'string' || typeof code === 'number') return `the command of this server failed with error code ${code}`;
   return 'the command of this server failed without an error code';
@@ -257,12 +293,18 @@ const extEnableTool: ToolDef = {
     if (!entry || entry.dormant !== true) return errorResult(`no dormant server named ${name} in the MCP registry`);
     if (!entry.command) return errorResult(`${name} has no command: only stdio servers can be enabled`);
     if (starting.has(name)) return errorResult(`${name} is already starting`);
+    let resolved: UnifiedMcpRegistryEntry;
+    try {
+      resolved = expandEntry(entry);
+    } catch (error) {
+      return errorResult(`${name}: ${errorMessage(error)}`);
+    }
     let server: ActiveServer;
     starting.add(name);
     try {
-      server = await startServer(name, entry);
+      server = await startServer(name, resolved);
     } catch (error) {
-      return frameError(`Error: ${name} did not start: ${startFailure(entry.command, error)}`, 'ext_enable');
+      return frameError(`Error: ${name} did not start: ${startFailure(entry, error)}`, 'ext_enable');
     } finally {
       starting.delete(name);
     }

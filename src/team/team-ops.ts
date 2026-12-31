@@ -51,6 +51,7 @@ import type {
   WorkerHeartbeat,
   TeamEvent,
   TeamMailboxMessage,
+  TeamMessageKind,
   TeamMailbox,
   TaskApprovalRecord,
   ClaimTaskResult,
@@ -74,6 +75,7 @@ import type {
   RecoverDeadWorkerV2Result,
   RecoverDeadWorkerV2Warning,
 } from './types.js';
+import { isValidTeamHostBoot, TEAM_MESSAGE_KINDS } from './types.js';
 
 import {
   adoptRecoveryReservations as adoptRecoveryReservationsImpl,
@@ -84,6 +86,10 @@ import {
   releaseTaskClaim as releaseTaskClaimImpl,
   renewTaskClaim as renewTaskClaimImpl,
   returnTasksOfReleasedWorker as returnTasksOfReleasedWorkerImpl,
+  reopenFailedTask as reopenFailedTaskImpl,
+  type ReopenFailedTaskInput,
+  type ReopenFailedTaskResult,
+  extendClaimForQuestion as extendClaimForQuestionImpl,
   listTasks as listTasksImpl,
   createTaskRecord,
   validateTaskDependencies,
@@ -96,6 +102,7 @@ import {
 } from './task-recovery-checkpoint.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
 import { isTeamRoutingEnabled } from './routing-state.js';
+import { readTaskFailureRecord, recordTaskInterruption, resolveTaskFailureLimit } from './state/task-failures.js';
 import { recordTrackRecordOutcome, trackRecordKey } from './track-record.js';
 
 // Re-export types for consumers
@@ -377,6 +384,7 @@ function configFromManifest(manifest: TeamManifestV2): TeamConfig {
     name: manifest.name,
     ...(manifest.instance_id ? { instance_id: manifest.instance_id } : {}),
     ...(manifest.tmux_server_identity ? { tmux_server_identity: manifest.tmux_server_identity } : {}),
+    ...(manifest.host_boot !== undefined ? { host_boot: manifest.host_boot } : {}),
     task: manifest.task,
     agent_type: 'claude',
     policy: manifest.policy,
@@ -394,6 +402,7 @@ function configFromManifest(manifest: TeamManifestV2): TeamConfig {
     worktree_mode: manifest.worktree_mode,
     ...(manifest.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: manifest.pr_flow_base_branch } : {}),
     ...(manifest.track_record_enabled !== undefined ? { track_record_enabled: manifest.track_record_enabled } : {}),
+    ...(manifest.task_failure_limit !== undefined ? { task_failure_limit: resolveTaskFailureLimit(manifest.task_failure_limit) } : {}),
     ...(manifest.stack_base === true ? { stack_base: true } : {}),
     leader_pane_id: manifest.leader_pane_id,
     hud_pane_id: manifest.hud_pane_id,
@@ -433,6 +442,7 @@ export async function teamReadConfig(teamName: string, cwd: string): Promise<Tea
   ]);
   if (!config && existsSync(configPath)) throw new Error('invalid_persisted_state');
   if (config && !isValidPersistedMaxWorkers(config.max_workers)) throw new Error('invalid_persisted_state');
+  if (config && config.host_boot !== undefined && !isValidTeamHostBoot(config.host_boot)) throw new Error('invalid_persisted_state');
   // Preserve raw V1 agentTypes provenance before any worker canonicalization.
   // Canonicalization must not erase the only signal used to route legacy cleanup.
   if (config && Array.isArray((config as { agentTypes?: unknown[] }).agentTypes)) {
@@ -458,6 +468,7 @@ export async function teamReadManifest(teamName: string, cwd: string): Promise<T
   const manifestPath = absPath(cwd, TeamPaths.manifest(teamName));
   const manifest = await readJsonSafe<TeamManifestV2>(manifestPath);
   if (!manifest && existsSync(manifestPath)) throw new Error('invalid_persisted_state');
+  if (manifest && manifest.host_boot !== undefined && !isValidTeamHostBoot(manifest.host_boot)) throw new Error('invalid_persisted_state');
   return manifest ? normalizeTeamManifest(manifest) : null;
 }
 
@@ -740,6 +751,37 @@ async function readStackBase(teamName: string, taskId: string, cwd: string): Pro
 }
 
 /**
+ * The commit a stacked task starts from, or the reason its base cannot supply one. Pure: it reads only the base's record.
+ * The claim applies this rule before its worktree step, and so does the owned-task choice of a recovery.
+ */
+function stackBaseCommit(stackBase: StackBase): { ok: true; commit: string } | { ok: false; reason: string } {
+  if (stackBase.owner === null) return { ok: false, reason: 'the base task has no owner yet' };
+  if (stackBase.completionCommit === undefined) {
+    if (stackBase.completionRefusal !== undefined) {
+      return {
+        ok: false,
+        reason: `the base task ${stackBase.id} has no completion commit: ${stackBase.completionRefusal}. `
+          + 'Create a new base task, or create this task without base_task_id.',
+      };
+    }
+    return {
+      ok: false,
+      reason: `the base task ${stackBase.id} has no completion commit: its worker had no worktree when it completed. `
+        + 'Create a new base task, or create this task without base_task_id.',
+    };
+  }
+  return { ok: true, commit: stackBase.completionCommit };
+}
+
+/** The reason the stacked base refuses a claim of this task, undefined when the base does not refuse it. */
+export async function teamStackBaseRefusal(teamName: string, taskId: string, cwd: string): Promise<string | undefined> {
+  const stackBase = await readStackBase(teamName, taskId, cwd);
+  if (stackBase === undefined) return undefined;
+  const base = stackBaseCommit(stackBase);
+  return base.ok ? undefined : base.reason;
+}
+
+/**
  * The roster a claim sees. While a team starts up the leader may have written worker_count but not
  * the workers array yet, so worker_count alone announces worker-1..N (without launch data).
  */
@@ -784,6 +826,20 @@ async function isTeamWorkerClaimFenced(
   return current?.attempt_id !== launchAttemptId;
 }
 
+/**
+ * Whether a claim refuses this task for want of an approved plan: the team requires plan approval and the task changes
+ * code. The claim applies it, and so does the owned-task choice of a recovery, so both refuse the same tasks.
+ */
+export async function claimRefusedForPlanApproval(
+  teamName: string,
+  cwd: string,
+  governance: { plan_approval_required: boolean },
+  task: Pick<TeamTask, 'id' | 'requires_code_change'>,
+): Promise<boolean> {
+  if (!governance.plan_approval_required || !task.requires_code_change) return false;
+  return (await teamReadTaskApproval(teamName, task.id, cwd))?.status !== 'approved';
+}
+
 export async function teamClaimTask(
   teamName: string,
   taskId: string,
@@ -794,14 +850,9 @@ export async function teamClaimTask(
   const stackBase = await readStackBase(teamName, taskId, cwd);
   const config = await teamReadConfig(teamName, cwd);
   const governance = normalizeTeamGovernance(config?.governance, config?.policy);
-  if (governance.plan_approval_required) {
-    const task = await teamReadTask(teamName, taskId, cwd);
-    if (task?.requires_code_change) {
-      const approval = await teamReadTaskApproval(teamName, taskId, cwd);
-      if (!approval || approval.status !== 'approved') {
-        return { ok: false, error: 'blocked_dependency', dependencies: ['approval-required'] };
-      }
-    }
+  const task = await teamReadTask(teamName, taskId, cwd);
+  if (task && await claimRefusedForPlanApproval(teamName, cwd, governance, task)) {
+    return { ok: false, error: 'blocked_dependency', dependencies: ['approval-required'] };
   }
 
   const launchAttemptId = process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID;
@@ -810,8 +861,7 @@ export async function teamClaimTask(
     cwd,
     readTask: teamReadTask,
     claimGate: governance.plan_approval_required
-      ? async (task) => !task.requires_code_change
-        || (await teamReadTaskApproval(teamName, task.id, cwd))?.status === 'approved'
+      ? async (claimed) => !(await claimRefusedForPlanApproval(teamName, cwd, governance, claimed))
       : undefined,
     readTeamConfig: async (tn: string, c: string) => {
       const cfg = await teamReadConfig(tn, c);
@@ -834,22 +884,15 @@ export async function teamClaimTask(
     },
     prepareWorktree: () => {
       if (stackBase === undefined) return undefined;
-      if (stackBase.owner === null) return 'the base task has no owner yet';
       // The claim runs in the worker pane, which does not carry the leader's switch. Creation is the gate.
-      if (stackBase.completionCommit === undefined) {
-        if (stackBase.completionRefusal !== undefined) {
-          return `the base task ${stackBase.id} has no completion commit: ${stackBase.completionRefusal}. `
-            + 'Create a new base task, or create this task without base_task_id.';
-        }
-        return `the base task ${stackBase.id} has no completion commit: its worker had no worktree when it completed. `
-          + 'Create a new base task, or create this task without base_task_id.';
-      }
+      const base = stackBaseCommit(stackBase);
+      if (!base.ok) return base.reason;
       try {
         // The base is the commit the base task completed with, never the owner's live HEAD, which moves on afterwards.
         if (stackBase.owner === workerName) {
-          assertWorkerWorktreeHasBase(teamName, workerName, cwd, stackBase.completionCommit);
+          assertWorkerWorktreeHasBase(teamName, workerName, cwd, base.commit);
         } else {
-          advanceWorkerWorktreeToBase(teamName, workerName, cwd, stackBase.completionCommit);
+          advanceWorkerWorktreeToBase(teamName, workerName, cwd, base.commit);
         }
         return undefined;
       } catch (error) {
@@ -1006,14 +1049,13 @@ export async function teamReleaseTaskClaim(
   });
 }
 
-export async function teamRenewTaskClaim(
+export async function teamReopenFailedTask(
   teamName: string,
   taskId: string,
-  claimToken: string,
-  workerName: string,
+  input: ReopenFailedTaskInput,
   cwd: string,
-): Promise<RenewTaskClaimResult> {
-  return renewTaskClaimImpl(taskId, claimToken, workerName, {
+): Promise<ReopenFailedTaskResult> {
+  return reopenFailedTaskImpl(taskId, input, {
     teamName,
     cwd,
     readTask: teamReadTask,
@@ -1024,6 +1066,43 @@ export async function teamRenewTaskClaim(
     taskFilePath: (tn: string, tid: string, c: string) => canonicalTaskFilePath(tn, tid, c),
     writeAtomic,
   });
+}
+
+function claimExtensionDeps(teamName: string, cwd: string) {
+  return {
+    teamName,
+    cwd,
+    readTask: teamReadTask,
+    readTeamConfig: teamReadConfig as (tn: string, c: string) => Promise<{ workers: Array<{ name: string }> } | null>,
+    withTaskClaimLock,
+    normalizeTask,
+    isTerminalTaskStatus: isTerminalTeamTaskStatus,
+    taskFilePath: (tn: string, tid: string, c: string) => canonicalTaskFilePath(tn, tid, c),
+    writeAtomic,
+  };
+}
+
+export async function teamRenewTaskClaim(
+  teamName: string,
+  taskId: string,
+  claimToken: string,
+  workerName: string,
+  cwd: string,
+): Promise<RenewTaskClaimResult> {
+  return renewTaskClaimImpl(taskId, claimToken, workerName, claimExtensionDeps(teamName, cwd));
+}
+
+/**
+ * Gives every task the worker holds in progress the question lease, so a claim
+ * survives the wait for the leader's answer. A refused extension (dead lease,
+ * recovery, lost ownership) leaves that task as it is and does not throw.
+ */
+export async function teamExtendClaimForQuestion(teamName: string, workerName: string, cwd: string): Promise<void> {
+  const tasks = await teamListTasks(teamName, cwd);
+  for (const task of tasks) {
+    if (task.status !== 'in_progress' || task.owner !== workerName) continue;
+    await extendClaimForQuestionImpl(task.id, workerName, claimExtensionDeps(teamName, cwd));
+  }
 }
 
 function recoveryTransitionDeps(teamName: string, cwd: string, launchAttemptId?: string) {
@@ -1080,9 +1159,43 @@ export async function teamReturnTasksOfReleasedWorker(teamName: string, workerNa
   });
 }
 
+/**
+ * Counts one worker death against a task that recovery `recoveryId` requeued or adopted. Only the recovery that
+ * holds the task's reservation or adoption counts, and a repeated call for the same recovery counts once. The
+ * version is kept: the recovery committed its checkpoint against it.
+ */
+export async function teamRecordTaskInterruption(teamName: string, taskId: string, recoveryId: string, cwd: string): Promise<void> {
+  const timeoutMs = 5_000;
+  const deadline = Date.now() + timeoutMs;
+  let delayMs = 20;
+
+  while (Date.now() < deadline) {
+    const result = await withTaskClaimLock(teamName, taskId, cwd, async () => {
+      const existing = await teamReadTask(teamName, taskId, cwd);
+      if (!existing) return;
+
+      const task = normalizeTask(existing);
+      const held = task.recovery_reservation?.recovery_id === recoveryId || task.recovery_adoption?.recovery_id === recoveryId;
+      if (!held || readTaskFailureRecord(task).interruptions?.last_recovery_id === recoveryId) return;
+
+      const updated = normalizeTaskRecord({ ...task, failure_record: recordTaskInterruption(task, recoveryId) });
+      await writeAtomic(canonicalTaskFilePath(teamName, taskId, cwd), JSON.stringify(updated, null, 2));
+    });
+    if (result.ok) return;
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    delayMs = Math.min(delayMs * 2, 200);
+  }
+
+  throw new Error(`Failed to acquire task update lock for task ${taskId} in team ${teamName} after ${timeoutMs}ms`);
+}
+
 // ---------------------------------------------------------------------------
 // Messaging
 // ---------------------------------------------------------------------------
+
+function parseMessageKind(value: unknown): TeamMessageKind | undefined {
+  return (TEAM_MESSAGE_KINDS as readonly unknown[]).includes(value) ? value as TeamMessageKind : undefined;
+}
 
 function normalizeLegacyMailboxMessage(raw: Record<string, unknown>): TeamMailboxMessage | null {
   if (raw.type === 'notified') return null;
@@ -1101,6 +1214,7 @@ function normalizeLegacyMailboxMessage(raw: Record<string, unknown>): TeamMailbo
     : (typeof raw.createdAt === 'string' ? raw.createdAt : '');
 
   if (!messageId || !fromWorker || !toWorker || !body || !createdAt) return null;
+  const kind = parseMessageKind(raw.kind);
   return {
     message_id: messageId,
     from_worker: fromWorker,
@@ -1111,6 +1225,8 @@ function normalizeLegacyMailboxMessage(raw: Record<string, unknown>): TeamMailbo
     ...(typeof raw.notifiedAt === 'string' ? { notified_at: raw.notifiedAt } : {}),
     ...(typeof raw.delivered_at === 'string' ? { delivered_at: raw.delivered_at } : {}),
     ...(typeof raw.deliveredAt === 'string' ? { delivered_at: raw.deliveredAt } : {}),
+    ...(kind ? { kind } : {}),
+    ...(typeof raw.answered_at === 'string' && raw.answered_at.trim() !== '' ? { answered_at: raw.answered_at } : {}),
   };
 }
 
@@ -1182,6 +1298,10 @@ function materializeStrictCanonicalMailboxMessage(raw: Record<string, unknown>):
   };
   if ('notified_at' in raw) message.notified_at = raw.notified_at as string;
   if ('delivered_at' in raw) message.delivered_at = raw.delivered_at as string;
+  // An unknown kind or a malformed answered_at is dropped; it does not reject the whole mailbox.
+  const kind = parseMessageKind(raw.kind);
+  if (kind) message.kind = kind;
+  if (isStrictCanonicalMailboxTimestamp(raw.answered_at)) message.answered_at = raw.answered_at;
   return message;
 }
 
@@ -1270,6 +1390,7 @@ export async function teamSendMessage(
   toWorker: string,
   body: string,
   cwd: string,
+  options: { kind?: TeamMessageKind } = {},
 ): Promise<TeamMailboxMessage> {
   return withMailboxLock(teamName, toWorker, cwd, async () => {
     const mailbox = await readMailbox(teamName, toWorker, cwd, { failClosed: true });
@@ -1279,6 +1400,7 @@ export async function teamSendMessage(
       to_worker: toWorker,
       body,
       created_at: new Date().toISOString(),
+      ...(options.kind ? { kind: options.kind } : {}),
     };
     mailbox.messages.push(message);
     await writeMailbox(teamName, toWorker, mailbox, cwd);
@@ -1349,6 +1471,33 @@ export async function teamMarkMessageNotified(
     msg.notified_at = new Date().toISOString();
     await writeMailbox(teamName, workerName, mailbox, cwd);
     return true;
+  });
+}
+
+/**
+ * Stamps answered_at on the questions workerName sent to leader-fixed that were
+ * created at or before answeredAt and are not yet answered. Returns how many were
+ * stamped; an existing answered_at is never moved.
+ */
+export async function teamMarkQuestionsAnswered(
+  teamName: string,
+  workerName: string,
+  answeredAt: string,
+  cwd: string,
+): Promise<number> {
+  const answeredMs = Date.parse(answeredAt);
+  return withMailboxLock(teamName, 'leader-fixed', cwd, async () => {
+    const mailbox = await readMailbox(teamName, 'leader-fixed', cwd, { failClosed: true });
+    let marked = 0;
+    for (const message of mailbox.messages) {
+      if (message.kind !== 'question' || message.from_worker !== workerName || message.answered_at) continue;
+      const createdMs = Date.parse(message.created_at);
+      if (!Number.isFinite(createdMs) || !Number.isFinite(answeredMs) || createdMs > answeredMs) continue;
+      message.answered_at = answeredAt;
+      marked += 1;
+    }
+    if (marked > 0) await writeMailbox(teamName, 'leader-fixed', mailbox, cwd);
+    return marked;
   });
 }
 
@@ -1544,9 +1693,14 @@ function isMonitorSnapshotState(value: unknown): value is TeamMonitorSnapshotSta
   if (!isPlainRecord(value.completedEventTaskIds)) return false;
   if (!mapFields.every((field) => value[field] === undefined || isPlainRecord(value[field]))) return false;
   if (value.workerLivenessByName !== undefined && !isPlainRecord(value.workerLivenessByName)) return false;
+  if (value.workerActivityByName !== undefined && !isPlainRecord(value.workerActivityByName)) return false;
+  if (value.workerTurnBaselineByName !== undefined && !isPlainRecord(value.workerTurnBaselineByName)) return false;
   if (!recordValuesAre('taskStatusById', (entry) => typeof entry === 'string')
     || !recordValuesAre('workerAliveByName', (entry) => typeof entry === 'boolean')
     || !recordValuesAre('workerLivenessByName', (entry) => entry === 'alive' || entry === 'dead' || entry === 'unknown')
+    || !recordValuesAre('workerActivityByName', (entry) => isPlainRecord(entry) && typeof entry.digest === 'string' && typeof entry.changed_at === 'string'
+      && (entry.status === undefined || typeof entry.status === 'string'))
+    || !recordValuesAre('workerTurnBaselineByName', (entry) => isPlainRecord(entry) && typeof entry.task_id === 'string' && typeof entry.turn_count === 'number' && Number.isFinite(entry.turn_count))
     || !recordValuesAre('workerStateByName', (entry) => typeof entry === 'string')
     || !recordValuesAre('workerTurnCountByName', (entry) => typeof entry === 'number' && Number.isFinite(entry))
     || !recordValuesAre('workerTaskIdByName', (entry) => typeof entry === 'string')
@@ -1585,6 +1739,8 @@ export async function teamReadMonitorSnapshot(
     workerStateByName: state.value.workerStateByName ?? {},
     workerTurnCountByName: state.value.workerTurnCountByName ?? {},
     workerTaskIdByName: state.value.workerTaskIdByName ?? {},
+    ...(state.value.workerTurnBaselineByName ? { workerTurnBaselineByName: state.value.workerTurnBaselineByName } : {}),
+    ...(state.value.workerActivityByName ? { workerActivityByName: state.value.workerActivityByName } : {}),
     mailboxNotifiedByMessageId: state.value.mailboxNotifiedByMessageId ?? {},
     completedEventTaskIds: state.value.completedEventTaskIds,
     ...(state.value.monitorTimings ? { monitorTimings: state.value.monitorTimings } : {}),

@@ -34,6 +34,7 @@ import {
   teamReleaseTaskClaim,
   teamRenewTaskClaim,
   teamReadConfig,
+  teamRecordTaskInterruption,
   teamReadManifest,
   teamReadWorkerStatus,
   teamReadWorkerHeartbeat,
@@ -50,6 +51,8 @@ import {
   teamWriteTaskApproval,
   teamPublishTaskRecoveryCheckpoint,
   teamReadCanonicalMailboxMessageStrict,
+  teamMarkQuestionsAnswered,
+  teamExtendClaimForQuestion,
   type TeamMonitorSnapshotState,
 } from './team-ops.js';
 import {
@@ -68,11 +71,24 @@ import {
 import { listDispatchRequests, markDispatchRequestDelivered, markDispatchRequestNotified } from './dispatch-queue.js';
 import { generateLeaderMailboxTriggerMessage, generateMailboxTriggerMessage } from './worker-bootstrap.js';
 import { shutdownTeamV2, recoverDeadWorkerV2, readRecoverDeadWorkerV2Outcome } from './runtime-v2.js';
+import { retryTeamTask } from './task-retry.js';
+import { notifyTaskBlocked } from './task-failure-notice.js';
+import { teamCommandErrorText } from './team-command-errors.js';
+import { readWorkerConversation, type WorkerConversation } from './worker-conversation.js';
 import { isSafeRecoveryRequestId } from './recovery-request-store.js';
 import { inspectTeamWorktreeCleanupSafety, workerWorktreeChanged } from './git-worktree.js';
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
-import { isValidTeamInstanceId } from './types.js';
-import type { RecoverDeadWorkerV2Result, TeamConfig, TeamTaskDelegationPlan } from './types.js';
+import { resolveHostBashSessionId } from '../lib/session-id.js';
+import { isFormerLeaderSession, leaderMovedMessage } from './team-takeover.js';
+import { isValidTeamInstanceId, TEAM_MESSAGE_KINDS } from './types.js';
+import type {
+  RecoverDeadWorkerV2Result,
+  TeamConfig,
+  TeamMailboxMessage,
+  TeamMessageKind,
+  TeamTaskDelegationPlan,
+  WorkerInfo,
+} from './types.js';
 
 const TEAM_UPDATE_TASK_MUTABLE_FIELDS = new Set(['subject', 'description', 'blocked_by', 'requires_code_change', 'delegation']);
 const TEAM_UPDATE_TASK_REQUEST_FIELDS = new Set(['team_name', 'task_id', 'workingDirectory', ...TEAM_UPDATE_TASK_MUTABLE_FIELDS]);
@@ -81,7 +97,9 @@ const WRITE_TASK_CHECKPOINT_REQUEST_FIELDS = new Set([
   'team_name', 'task_id', 'worker', 'claim_token', 'task_version', 'sequence', 'resume_payload',
 ]);
 const READ_RECOVERY_RESULT_REQUEST_FIELDS = new Set(['team_name', 'request_id']);
+const RETRY_TASK_REQUEST_FIELDS = new Set(['team_name', 'task_id', 'worker', 'model', 'reasoning_effort', 'override_reason']);
 const PR_RESULT_LINE = /^PR: https:\/\/\S+/m;
+const logRecordInterruptionFailure = createSwallowedErrorLogger('team.api recover-worker interruption not recorded');
 
 // Whether a task may have changed files: its owner's worktree changed since this task's baseline (the worktree HEAD when the task was
 // claimed), so commits from an earlier task in a persistent worker are not attributed to a later read-only task. A task whose worktree or
@@ -177,6 +195,7 @@ export const TEAM_API_OPERATIONS = [
   'recover-worker',
   'write-task-checkpoint',
   'read-recovery-result',
+  'retry-task',
 ] as const;
 
 export type TeamApiOperation = typeof TEAM_API_OPERATIONS[number];
@@ -381,6 +400,7 @@ async function executeTeamCleanupViaRuntime(
   const shutdown = await shutdownTeamV2(teamName, cwd, {
     ...options,
     instanceId,
+    closedBy: 'api',
   });
   if (shutdown.outcome !== 'cleaned') throw new Error(`team_shutdown_${shutdown.outcome}:${shutdown.reason}`);
 }
@@ -562,6 +582,42 @@ function resolveInstructionStateRoot(_worktreePath: string | null | undefined, c
   return WORKTREE_TRIGGER_STATE_ROOT;
 }
 
+/** The launch marker is ` [launch:<12 characters>]`; a trigger that would reach this length with it stays as it is. */
+const LAUNCH_MARKER_TRIGGER_LIMIT = 200;
+
+/**
+ * Adds the launch marker to the trigger of a Codex worker whose conversation is not recorded for its current launch attempt.
+ * The marker lands in the rollout, which is how the conversation is found later. Other providers and the leader keep the
+ * trigger as it is.
+ */
+export function withLaunchMarker(trigger: string, worker: WorkerInfo, conversation: WorkerConversation | null): string {
+  const attemptId = worker.launch_attempt_id;
+  if (worker.worker_cli !== 'codex' || !attemptId) return trigger;
+  if (conversation?.launch_attempt_id === attemptId) return trigger;
+  const marked = `${trigger} [launch:${attemptId.slice(0, 12)}]`;
+  return marked.length >= LAUNCH_MARKER_TRIGGER_LIMIT ? trigger : marked;
+}
+
+/**
+ * The mailbox trigger for a worker, with the launch marker where withLaunchMarker asks for it. The conversation is read only
+ * for a Codex worker with a launch attempt. A failed read counts as no recorded conversation, so the message is still sent.
+ */
+async function mailboxTriggerForWorker(
+  teamName: string,
+  worker: WorkerInfo | undefined,
+  trigger: string,
+  cwd: string,
+): Promise<string> {
+  if (!worker || worker.worker_cli !== 'codex' || !worker.launch_attempt_id) return trigger;
+  let conversation: WorkerConversation | null;
+  try {
+    conversation = await readWorkerConversation(teamName, worker.name, cwd);
+  } catch {
+    conversation = null;
+  }
+  return withLaunchMarker(trigger, worker, conversation);
+}
+
 function hasExactText(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value === value.trim();
 }
@@ -710,6 +766,32 @@ async function syncMailboxDispatchDelivered(
   ).catch(logDispatchSyncFailure);
 }
 
+function isTeamMessageKind(value: unknown): value is TeamMessageKind {
+  return (TEAM_MESSAGE_KINDS as readonly unknown[]).includes(value);
+}
+
+/**
+ * Runs the question bookkeeping after a direct message is saved. A leader message closes the helper's questions created up to it;
+ * a helper question extends the claims the helper holds. Each step logs its own failure, and the saved message stays sent.
+ */
+async function applyQuestionStateAfterSend(
+  teamName: string,
+  fromWorker: string,
+  toWorker: string,
+  kind: TeamMessageKind | undefined,
+  sent: TeamMailboxMessage,
+  cwd: string,
+): Promise<void> {
+  const logAnswerFailure = createSwallowedErrorLogger('team.api-interop send-message marking questions answered failed');
+  const logExtendFailure = createSwallowedErrorLogger('team.api-interop send-message extending question claims failed');
+  if (fromWorker === 'leader-fixed' && toWorker !== 'leader-fixed') {
+    await teamMarkQuestionsAnswered(teamName, toWorker, sent.created_at, cwd).catch(logAnswerFailure);
+  }
+  if (toWorker === 'leader-fixed' && kind === 'question') {
+    await teamExtendClaimForQuestion(teamName, fromWorker, cwd).catch(logExtendFailure);
+  }
+}
+
 function validateCommonFields(args: Record<string, unknown>): void {
   const teamName = String(args.team_name || '').trim();
   if (teamName && !TEAM_NAME_SAFE_PATTERN.test(teamName)) {
@@ -738,6 +820,17 @@ function requiredString(args: Record<string, unknown>, field: string): string | 
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
 }
 
+/**
+ * Writes made as the leader: a session that a takeover replaced may not make them any more. Workers never write these, and the
+ * current leader is never a former one, so neither is refused.
+ */
+function writesAsLeader(operation: TeamApiOperation, args: Record<string, unknown>): boolean {
+  if (operation === 'create-task' || operation === 'update-task' || operation === 'write-worker-inbox' || operation === 'recover-worker'
+    || operation === 'cleanup' || operation === 'orphan-cleanup' || operation === 'write-shutdown-request' || operation === 'write-task-approval') return true;
+  if (operation === 'mailbox-mark-delivered' || operation === 'mailbox-mark-notified') return String(args.worker || '').trim() === 'leader-fixed';
+  return (operation === 'send-message' || operation === 'broadcast') && String(args.from_worker || '').trim() === 'leader-fixed';
+}
+
 export async function executeTeamApiOperation(
   operation: TeamApiOperation,
   args: Record<string, unknown>,
@@ -747,6 +840,10 @@ export async function executeTeamApiOperation(
     validateCommonFields(args);
     const teamNameForCwd = String(args.team_name || '').trim();
     const cwd = teamNameForCwd ? resolveTeamWorkingDirectory(teamNameForCwd, fallbackCwd) : fallbackCwd;
+    if (teamNameForCwd && writesAsLeader(operation, args)
+      && await isFormerLeaderSession(teamNameForCwd, cwd, resolveHostBashSessionId())) {
+      return { ok: false, operation, error: { code: 'leader_moved', message: leaderMovedMessage(teamNameForCwd) } };
+    }
 
     switch (operation) {
       case 'recover-worker': {
@@ -776,6 +873,16 @@ export async function executeTeamApiOperation(
             return { ok: false, operation, error: { code: message, message } };
           }
           throw error;
+        }
+        if (result.outcome === 'recovered') {
+          // The recovery is committed; a counter that cannot be written must not turn it into an error.
+          for (const taskId of result.requeuedTaskIds) {
+            try {
+              await teamRecordTaskInterruption(teamName, taskId, result.recoveryId, cwd);
+            } catch (error) {
+              logRecordInterruptionFailure(error);
+            }
+          }
         }
         return { ok: true, operation, data: { result } };
       }
@@ -835,16 +942,64 @@ export async function executeTeamApiOperation(
           ? { ok: true, operation, data: { outcome } }
           : { ok: false, operation, error: { code: 'recovery_result_not_found', message: 'recovery_result_not_found' } };
       }
+      case 'retry-task': {
+        const unsupported = unsupportedFields(args, RETRY_TASK_REQUEST_FIELDS);
+        if (unsupported.length > 0) {
+          return { ok: false, operation, error: { code: 'invalid_input', message: `retry-task received unsupported fields: ${unsupported.join(', ')}` } };
+        }
+        const teamName = requiredString(args, 'team_name');
+        const taskId = requiredString(args, 'task_id');
+        const optional: { worker?: string; model?: string; reasoning_effort?: string; override_reason?: string } = {};
+        for (const field of ['worker', 'model', 'reasoning_effort', 'override_reason'] as const) {
+          if (args[field] === undefined) continue;
+          const value = requiredString(args, field);
+          if (value === null) {
+            return { ok: false, operation, error: { code: 'invalid_input', message: `${field} must be a non-empty string when provided` } };
+          }
+          optional[field] = value;
+        }
+        if (!teamName || !taskId) {
+          return { ok: false, operation, error: { code: 'invalid_input', message: 'team_name and task_id are required' } };
+        }
+        const result = await retryTeamTask({
+          teamName,
+          cwd,
+          taskId,
+          worker: optional.worker,
+          model: optional.model,
+          reasoningEffort: optional.reasoning_effort,
+          overrideReason: optional.override_reason,
+        });
+        if (!result.ok) {
+          return { ok: false, operation, error: { code: result.error, message: teamCommandErrorText(result.error, result.context) } };
+        }
+        return {
+          ok: true,
+          operation,
+          data: { task_id: result.taskId, worker: result.worker, attempt: result.attempt, model: result.model },
+        };
+      }
       case 'send-message': {
         const teamName = String(args.team_name || '').trim();
         const fromWorker = String(args.from_worker || '').trim();
         const toWorker = String(args.to_worker || '').trim();
-        const body = String(args.body || '').trim();
+        const body = String(args.body || '');
         if (!fromWorker) {
           return { ok: false, operation, error: { code: 'invalid_input', message: 'from_worker is required. You must identify yourself.' } };
         }
-        if (!teamName || !toWorker || !body) {
+        if (!teamName || !toWorker || !body.trim()) {
           return { ok: false, operation, error: { code: 'invalid_input', message: 'team_name, from_worker, to_worker, body are required' } };
+        }
+        let kind: TeamMessageKind | undefined;
+        if (args.kind !== undefined) {
+          if (!isTeamMessageKind(args.kind)) {
+            return {
+              ok: false,
+              operation,
+              error: { code: 'invalid_input', message: `kind must be one of: ${TEAM_MESSAGE_KINDS.join(', ')}` },
+            };
+          }
+          kind = args.kind;
         }
 
         const config = await teamReadConfig(teamName, cwd);
@@ -852,6 +1007,14 @@ export async function executeTeamApiOperation(
 
         let message: Awaited<ReturnType<typeof sendDirectMessage>> | null = null;
         const target = await findWorkerDispatchTarget(teamName, toWorker, cwd);
+        const triggerMessage = toWorker === 'leader-fixed'
+          ? generateLeaderMailboxTriggerMessage(teamName, target.instructionStateRoot)
+          : await mailboxTriggerForWorker(
+            teamName,
+            config.workers.find((worker) => worker.name === toWorker),
+            generateMailboxTriggerMessage(teamName, toWorker, 1, target.instructionStateRoot),
+            cwd,
+          );
         const notificationOutcome = await queueDirectMailboxMessage({
           teamName,
           fromWorker,
@@ -859,9 +1022,7 @@ export async function executeTeamApiOperation(
           toWorkerIndex: target.workerIndex,
           toPaneId: target.paneId,
           body,
-          triggerMessage: toWorker === 'leader-fixed'
-            ? generateLeaderMailboxTriggerMessage(teamName, target.instructionStateRoot)
-            : generateMailboxTriggerMessage(teamName, toWorker, 1, target.instructionStateRoot),
+          triggerMessage,
           cwd,
           notify: (_target, resolvedTriggerMessage, context) => notifyMailboxTarget({
             teamName,
@@ -873,8 +1034,17 @@ export async function executeTeamApiOperation(
           }),
           deps: {
             sendDirectMessage: async (resolvedTeamName, resolvedFromWorker, resolvedToWorker, resolvedBody, resolvedCwd) => {
-              message = await sendDirectMessage(resolvedTeamName, resolvedFromWorker, resolvedToWorker, resolvedBody, resolvedCwd);
-              return message;
+              const saved = await sendDirectMessage(
+                resolvedTeamName,
+                resolvedFromWorker,
+                resolvedToWorker,
+                resolvedBody,
+                resolvedCwd,
+                { kind },
+              );
+              message = saved;
+              await applyQuestionStateAfterSend(resolvedTeamName, resolvedFromWorker, resolvedToWorker, kind, saved, resolvedCwd);
+              return saved;
             },
             broadcastMessage,
             markMessageNotified: (resolvedTeamName, workerName, messageId, resolvedCwd) =>
@@ -887,8 +1057,8 @@ export async function executeTeamApiOperation(
       case 'broadcast': {
         const teamName = String(args.team_name || '').trim();
         const fromWorker = String(args.from_worker || '').trim();
-        const body = String(args.body || '').trim();
-        if (!teamName || !fromWorker || !body) {
+        const body = String(args.body || '');
+        if (!teamName || !fromWorker || !body.trim()) {
           return { ok: false, operation, error: { code: 'invalid_input', message: 'team_name, from_worker, body are required' } };
         }
 
@@ -903,6 +1073,16 @@ export async function executeTeamApiOperation(
             paneId: worker.pane_id,
             instructionStateRoot: resolveInstructionStateRoot(worker.worktree_path, cwd, teamName),
           }));
+        // Triggers are built before the broadcast is queued: the launch marker needs the conversation read, and triggerFor is synchronous.
+        const triggers = new Map<string, string>();
+        for (const recipient of recipients) {
+          triggers.set(recipient.workerName, await mailboxTriggerForWorker(
+            teamName,
+            config.workers.find((worker) => worker.name === recipient.workerName),
+            generateMailboxTriggerMessage(teamName, recipient.workerName, 1, recipient.instructionStateRoot),
+            cwd,
+          ));
+        }
 
         const notificationOutcomes = await queueBroadcastMailboxMessage({
           teamName,
@@ -910,12 +1090,11 @@ export async function executeTeamApiOperation(
           recipients,
           body,
           cwd,
-          triggerFor: (workerName) => generateMailboxTriggerMessage(
-            teamName,
-            workerName,
-            1,
-            recipients.find((recipient) => recipient.workerName === workerName)?.instructionStateRoot,
-          ),
+          triggerFor: (workerName) => {
+            const trigger = triggers.get(workerName);
+            if (trigger === undefined) throw new Error(`No mailbox trigger was built for broadcast recipient ${workerName}`);
+            return trigger;
+          },
           notify: (_target, resolvedTriggerMessage, context) => notifyMailboxTarget({
             teamName,
             toWorker: context.request.to_worker,
@@ -1148,6 +1327,7 @@ export async function executeTeamApiOperation(
             error: typeof transitionError === 'string' ? transitionError : undefined,
           },
         );
+        if (result.ok && to === 'failed') await notifyTaskBlocked(teamName, result.task, cwd);
         return { ok: true, operation, data: result as unknown as Record<string, unknown> };
       }
       case 'release-task-claim': {

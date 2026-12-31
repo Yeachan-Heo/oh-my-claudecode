@@ -33,7 +33,7 @@
 // set -e, env NAME=value command; the exact lower-case spelling only, so SET -e or EXPORT FOO=1 hits the rule and has no exception), alone or chained with && or ; with a command that holds none of the words. A program word built by an expansion, a glob or a brace is refused too.
 // A word that a glob, a brace or an expansion can spell from pieces and that matches one of the two lists (k?ll, print?nv, {printenv,}) is refused wherever it stands (builtWordDenial). A member of a word that only a glob or a brace builds (`dist/*`, `1*`, `{k,k}{i,i}`) is refused wherever it stands too (wildcardMemberDenial).
 // Refuse-on-doubt rules that remain: a command over MAX_COMMAND_CHARS (16384) characters is refused before the text scan (a long word can push the scan past the 10 s limit of the hook),
-// a NUL byte in the command text is refused (a shell may drop it), and the quiet exception `env NAME=value command` needs a real command (a first word without = and without a leading -).
+// an MCP string argument with more than MCP_MAX_VALUES (10000) distinct values to check is refused (mcpPathValues), a NUL byte in the command text is refused (a shell may drop it), and the quiet exception `env NAME=value command` needs a real command (a first word without = and without a leading -).
 // ANSI C quoting is decoded the way Bash joins the word: numeric escapes (\0 to \777, \xHH, \uHHHH, \UHHHHHHHH) and the control escape \cX; a NUL ends the span for the stop words, so $'kill\c@' is read as kill.
 // A program word that a glob, a brace or an expansion spells as a stop word or an environment word (k?ll, print?nv, {printenv,}, $CMD in the program position) is refused (programDenial).
 // A literal stop word is refused in any position, so a command holding one is refused whole. Generic refusals of globs, braces, expansions, pipes, xargs, find -exec, wrappers with an expansion
@@ -428,9 +428,39 @@ const decodeAnsiCUtf8 = (body) => {
 };
 // The worker channel of the team mode, as OMC renders it to a worker (src/team/worker-bootstrap.ts, src/team/runtime-v2.ts): the whole instruction is `omc` or `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs`,
 // `team api`, one verb of the closed list of the verbs a worker is told to call, `--input` with ONE word (in single quotes, or in double quotes without $ and backtick, a backslash only before " or \) and
-// optionally `--json`, and nothing else. Only that instruction is exempt from the kill text rule and the tmux rule; every other rule reads it.
+// optionally `--json`, and nothing else; or the two rendered stdin forms whose payload is a quoted here-document of the marker OMC_TEXT (src/cli/commands/team.ts, scripts/lib/team-api-text-command.mjs).
+// Only that instruction is exempt from the kill text rule and the tmux rule; every other rule reads it.
 const TEAM_API_VERBS = ['claim-task', 'transition-task-status', 'mailbox-list', 'mailbox-mark-delivered', 'read-task', 'release-task-claim', 'renew-task-claim', 'send-message', 'write-task-checkpoint'];
-const TEAM_API_CHANNEL = new RegExp(`^(?:omc|node "\\$CLAUDE_PLUGIN_ROOT"/bridge/cli\\.cjs) team api (?:${TEAM_API_VERBS.join('|')}) --input (?:'[^']*'|"(?:[^"\\\\$\`]|\\\\["\\\\])*")(?: --json)?$`);
+const TEAM_API_PREFIX_PATTERN = '(?:omc|node "\\$CLAUDE_PLUGIN_ROOT"/bridge/cli\\.cjs) team api';
+const TEAM_API_CHANNEL = new RegExp(`^${TEAM_API_PREFIX_PATTERN} (?:${TEAM_API_VERBS.join('|')}) --input (?:'[^']*'|"(?:[^"\\\\$\`]|\\\\["\\\\])*")(?: --json)?$`);
+const TEAM_API_STDIN_MARKER = 'OMC_TEXT';
+const TEAM_API_STDIN_HEREDOC = ` <<'${TEAM_API_STDIN_MARKER}'`;
+const TEAM_API_STDIN_TEXT_HEAD = new RegExp(`^${TEAM_API_PREFIX_PATTERN} (?:${TEAM_API_VERBS.join('|')}) --input '([^']*)' --text-stdin [a-z_]+(?: --json)?$`);
+const TEAM_API_STDIN_JSON_HEAD = new RegExp(`^${TEAM_API_PREFIX_PATTERN} (?:${TEAM_API_VERBS.join('|')}) --input - --json$`);
+// The same canonical spelling as scripts/lib/team-api-text-command.mjs: the header, the quoted here-document marker alone on the last line, no marker line inside the body,
+// and JSON that re-serializes to the exact text OMC renders. Anything else (an unquoted delimiter, a second command, trailing text on the marker line) is read as any other command.
+function teamApiStdinHead(raw) {
+  // Bash drops NUL bytes when it reads the script, so a command with NUL is never a rendered form.
+  if (raw.includes('\0')) return null;
+  const lines = raw.split('\n');
+  if (lines.length < 3 || lines[lines.length - 1] !== TEAM_API_STDIN_MARKER) return null;
+  const first = lines[0];
+  if (!first.endsWith(TEAM_API_STDIN_HEREDOC)) return null;
+  const head = first.slice(0, -TEAM_API_STDIN_HEREDOC.length);
+  const text = TEAM_API_STDIN_TEXT_HEAD.exec(head);
+  const json = text ? null : TEAM_API_STDIN_JSON_HEAD.exec(head);
+  if (!text && !json) return null;
+  const bodyLines = lines.slice(1, -1);
+  if (bodyLines.includes(TEAM_API_STDIN_MARKER)) return null;
+  try {
+    if (text) return JSON.stringify(JSON.parse(text[1])).replace(/'/g, '\\u0027') === text[1] ? head : null;
+    const body = bodyLines.join('\n');
+    return JSON.stringify(JSON.parse(body)) === body ? head : null;
+  } catch {
+    return null;
+  }
+}
+const isTeamApiChannel = (raw) => TEAM_API_CHANNEL.test(raw.trim()) || teamApiStdinHead(raw) !== null;
 // An instruction that starts like the worker channel but is not exactly its form: the refusal of the built program name gets the advice that fits `omc team api` (it takes the JSON as the --input word only, not as a file).
 const TEAM_API_PREFIX = /^(?:omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api(?![\w-])/;
 const TEAM_API_INPUT_MESSAGE = `this instruction starts like the worker channel (omc team api) but is not exactly its form, so the guard reads it as any other command and refuses a word that an expansion or a glob builds ($, backtick, * ? [ {, ~ inside the word); omc team api takes the JSON only as the word behind --input, not as a file; instead put the JSON in single quotes (omc team api <verb> --input '{"team_name":"t",...}' [--json], one verb of: ${TEAM_API_VERBS.join(', ')}) and run no other command in the same instruction; the JSON in double quotes passes only without $ and backtick`;
@@ -1116,9 +1146,10 @@ function reason(command, config = guardConfig(), depth = 0) {
   if (raw.length > MAX_COMMAND_CHARS) return COMMAND_TOO_LONG_MESSAGE; // the length rule first: a long command must not outlast the 10 s limit of the hook
   if (raw.includes('\u0000')) return NUL_MESSAGE; // before the channel exemption too: a NUL byte is refused in every command
   // The exact form of the worker channel is exempt from the word backstop only; the credential file and variable rules still apply to it.
-  if (config.scope === 'credentials') return credentialReason(raw, config, depth === 0 && TEAM_API_CHANNEL.test(raw.trim()));
+  if (config.scope === 'credentials') return credentialReason(raw, config, depth === 0 && isTeamApiChannel(raw));
   if (depth > 4) return 'command nesting deeper than the analysis limit of the guard (five nested command bodies); simplify the invocation'; // fail-closed
-  const channel = depth === 0 && (TEAM_API_CHANNEL.test(raw.trim()) || plainTmuxCall(raw, config)); // the worker channel and one plain read-only tmux call are exempt from the text rules
+  const stdinHead = depth === 0 ? teamApiStdinHead(raw) : null;
+  const channel = depth === 0 && (stdinHead !== null || TEAM_API_CHANNEL.test(raw.trim()) || plainTmuxCall(raw, config)); // the worker channel and one plain read-only tmux call are exempt from the text rules
   if (depth === 0 && !channel) { const t = tmuxRuleDenial(raw, config); if (t) return t; }
   if (!channel) { // a heredoc fed to a shell is a script, and so is the -c operand of a shell or the command of a find action, with its quoting kept
     for (const body of shellHeredocBodies(raw)) { const w = reason(body, config, depth + 1); if (w) return w; }
@@ -1155,9 +1186,11 @@ function reason(command, config = guardConfig(), depth = 0) {
     const program = programDenial(plain); if (program) return program; const anywhere = builtWordDenial(plain); if (anywhere) return anywhere; // a glob or a brace that spells a stop or environment word is refused in any position: echo 1 > /sys/fs/cgroup/cgroup.k?ll writes cgroup.kill // a program word that a glob, a brace or an expansion spells as kill, tmux, env or the like
   }
   // Only the rule that finds `claude` at the start of a statement reads the text without the message of git commit/tag (-m/-F/-C): a message line that starts with a blocked name is no command.
-  // Every rule above reads the whole text, message included.
-  const gitCommitTag = /\bgit\b[^;&|\n]*\b(?:commit|tag)\b/.test(plain);
-  const commandText = gitCommitTag ? decodeAnsiC(joined.replace(/(-m|--message|-F|--file|-C|--reuse-message|--reedit-message)(\s+(?:"[^"]*"|'[^']*'|[^\s;&|()`"\\]+))?/g, '$1')).replace(/["'\\]/g, '') : plain;
+  // Every rule above reads the whole text, message included. In a canonical stdin form the here-document body is data, so the command-position checks read only the validated command head.
+  const positionJoined = stdinHead === null ? joined : stdinHead.replace(/\\\n/g, '');
+  const positionPlain = stdinHead === null ? plain : decodeAnsiC(positionJoined).replace(/["'\\]/g, '');
+  const gitCommitTag = /\bgit\b[^;&|\n]*\b(?:commit|tag)\b/.test(positionPlain);
+  const commandText = gitCommitTag ? decodeAnsiC(positionJoined.replace(/(-m|--message|-F|--file|-C|--reuse-message|--reedit-message)(\s+(?:"[^"]*"|'[^']*'|[^\s;&|()`"\\]+))?/g, '$1')).replace(/["'\\]/g, '') : positionPlain;
   const segments = normalizeRedirects(commandText).split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   for (const segment of segments) {
     const t = segment.trim().split(/\s+/).filter(Boolean);
@@ -2329,19 +2362,19 @@ function hasEncodedCommandParameter(command) {
 }
 // The components a write must not name, however the path is built: the repository state and the session configuration.
 const PROTECTED_COMPONENTS = new Set(['.git', '.claude', '.claude.json']);
+// A text that cannot be a path: after path.posix.normalize (`..` is removed lexically, as PowerShell reads it) a component longer than 255 bytes
+// (NAME_MAX), or the whole text longer than 4095 bytes (PATH_MAX). The lookup of such a path fails with ENAMETOOLONG, so no path rule judges it.
+function longComponent(s) {
+  const p = nodePath.posix.normalize(s);
+  return Buffer.byteLength(p) > 4095 || p.split('/').some((c) => Buffer.byteLength(c) > 255);
+}
 function powershellWriteReason(command, config) {
   const bare = command.replace(/`/g, ''); // the escape character of PowerShell: `Set-Con`tent` is Set-Content
   if (hasEncodedCommandParameter(bare)) return 'PowerShell -EncodedCommand (write the command out in full so that the guard can read it)';
   if (!POWERSHELL_WRITE.test(bare.replace(/[\d*]*>>?\s*\$null\b/gi, ' ').replace(/[\d*]*>&\d+/g, ' '))) return null; // a stream sent to $null, or merged into another stream, writes nothing
   const text = bare.replace(/\$\{HOME\}|\$env:(?:USERPROFILE|HOME)\b/gi, '$HOME').replace(/\\/g, '/').replace(/["']\s*\+\s*["']/g, ''); // `'.g'+'it'` is glued before the split
   // Every word between separators is a candidate, and so is each quoted text whole, spaces included: `pwsh -c "Set-Content .git/x"` names its path inside the quotes.
-  // A candidate is measured after path.posix.normalize, as PowerShell reads it (`..` is removed lexically), so a long component that a `..` cancels is no obstacle.
-  // A candidate with a component longer than 255 bytes (NAME_MAX), or longer than 4095 bytes (PATH_MAX), after normalization is no path: the lookup fails with ENAMETOOLONG.
-  // Such a candidate is dropped here, for words and quoted texts alike; the other words of the same text are still checked.
-  const longComponent = (s) => {
-    const p = require('node:path').posix.normalize(s);
-    return Buffer.byteLength(p) > 4095 || p.split('/').some((c) => Buffer.byteLength(c) > 255);
-  };
+  // Such a candidate (see longComponent) is dropped here, for words and quoted texts alike; the other words of the same text are still checked.
   const quoted = (text.match(/"[^"]*"|'[^']*'/g) ?? []).map((q) => q.slice(1, -1));
   // A protected component (.git, .claude, .claude.json) in the text without quote characters: a path built from variables, Join-Path, concatenation or %USERPROFILE% names it too.
   // The task directory is cut off first (a worktree under .claude is no protected path); a component is compared in lower case, without its final dots.
@@ -2786,7 +2819,8 @@ function shellFragmentsOf(command, names, ambiguousAsShift) {
 function commandReason(command, config, powershellTool = false) {
   const w = reason(command, config) || (config.scope === 'worker' ? bashWritesSupervision(command, config) : null);
   if (w || config.scope !== 'worker') return w;
-  const fragments = windowsShellFragments(command);
+  // The here-document of a rendered stdin form is data, so only its command line can start a Windows shell (see reason()).
+  const fragments = windowsShellFragments(powershellTool ? command : (teamApiStdinHead(command) ?? command));
   if (powershellTool) { // the whole text is PowerShell; only the carets of the cmd fragments are removed
     let text = '';
     let last = 0;
@@ -2809,6 +2843,25 @@ function commandReason(command, config, powershellTool = false) {
 const mcpKeyName = (key) => String(key).toLowerCase().replace(/[_-]/g, '');
 const MCP_CONTENT_KEY = new Set(['content', 'contents', 'text', 'body', 'message', 'description', 'prompt', 'filetext', 'filecontent', 'newstring', 'oldstring', 'newtext', 'newcontent', 'replacement', 'patch', 'diff', 'commitmessage', 'title', 'summary', 'comment', 'sourcecode']);
 const MCP_COMMAND_KEY = new Set(['command', 'cmd', 'commandline', 'shellcommand', 'commands', 'argv', 'args']);
+// A line that cannot be one path is split into words the way powershellWriteReason splits its text: a space, a quote or a separator ends a word.
+const MCP_WORD_SPLIT = /[\s'"`;,()|&{}=<>]+/;
+// The most distinct values of one string argument that are checked as paths (see mcpPathValues). A value costs about 40 lstat calls (an estimate, not measured),
+// so 10000 values stay well under the 10 s limit of the hook. A long ordinary text (a source file of a few thousand lines, or prose) has far fewer values than that;
+// an argument with more is refused, since its values cannot all be checked in time.
+const MCP_MAX_VALUES = 10000;
+// The distinct values of a text that are checked as paths, or null when there are more than MCP_MAX_VALUES. The text is split into lines first: a line that
+// fits the path limits is one value and is checked whole, as a short argument is. A line that cannot be one path (longComponent) is split into words, and only
+// the words with a slash are values: a word without a slash is a name, not a path, so `.git` in prose or code passes. A word that cannot be a path is dropped.
+function mcpPathValues(text) {
+  const values = new Set();
+  for (const line of text.split(/\r?\n/)) {
+    if (!line) continue;
+    if (!longComponent(line)) values.add(line);
+    else for (const word of line.split(MCP_WORD_SPLIT)) if (word.includes('/') && !longComponent(word)) values.add(word);
+    if (values.size > MCP_MAX_VALUES) return null;
+  }
+  return [...values];
+}
 function mcpArgumentReason(value, config, key = '', depth = 0) {
   const name = mcpKeyName(key);
   if (typeof value === 'string') {
@@ -2818,8 +2871,14 @@ function mcpArgumentReason(value, config, key = '', depth = 0) {
       if (w) return w;
     }
     if (config.fileCredentials.some((re) => re.test(value))) return 'reading credential files (an argument of an MCP tool)';
-    if (config.scope === 'worker' && (writesSupervision(value) || writesGit(value) || inExtraPaths(value, config))) {
-      return 'a protected path (the supervision configuration or a .git component) named by an argument of an MCP tool';
+    // The path rules read the value with `\` as `/` on Windows (slashed). The value is split into lines (mcpPathValues): a line that fits the path limits is
+    // checked whole, and a long line contributes only its words with a slash, so long prose or code that names `.git` without a slash passes.
+    if (config.scope === 'worker') {
+      const values = mcpPathValues(slashed(value));
+      if (values === null) return `an argument of an MCP tool with more than ${MCP_MAX_VALUES} values to check (lines, and words with a slash in a long line); split it into several calls`;
+      if (values.some((word) => writesSupervision(word) || writesGit(word) || inExtraPaths(word, config))) {
+        return 'a protected path (the supervision configuration or a .git component) named by an argument of an MCP tool';
+      }
     }
     return null;
   }

@@ -4,12 +4,20 @@ import { lstat, readFile, readdir } from 'fs/promises';
 import { TASK_ID_SAFE_PATTERN } from '../contracts.js';
 import { createSwallowedErrorLogger } from '../../lib/swallowed-error.js';
 import { taskRecoveryClaimTokenHash } from '../task-recovery-checkpoint.js';
+import {
+  isTaskBlockedAfterFailures,
+  MAX_RECORDED_RETRIES,
+  readTaskFailureRecord,
+  recordTaskFailure,
+  resolveTaskFailureLimit,
+} from './task-failures.js';
 import type { Dirent } from 'fs';
 import type { TeamTaskStatus } from '../contracts.js';
 import type {
   TeamTask,
   TeamTaskDelegationComplianceEvidence,
   TeamTaskEscalation,
+  TeamTaskRetry,
   TeamTaskV2,
   TaskReadiness,
   ClaimTaskResult,
@@ -41,6 +49,9 @@ const logTrackRecordFailure = createSwallowedErrorLogger(
 
 /** Lease window granted by claim, renewal, and recovery adoption. */
 export const TASK_CLAIM_LEASE_MS = 15 * 60 * 1000;
+
+/** Lease a claim gets when its worker asks the leader a question and waits for the answer. */
+export const TEAM_QUESTION_LEASE_MS = 24 * 60 * 60 * 1000;
 
 /** Upper bound for OMC_TEAM_TASK_LEASE_MS. */
 const TASK_LEASE_CAP_MS = 4 * 60 * 60 * 1000;
@@ -184,6 +195,7 @@ interface ClaimTaskDeps extends TaskReadDeps {
   readTeamConfig: (teamName: string, cwd: string) => Promise<{
     workers: Array<{ name: string }>;
     active_recovery?: { recovery_id: string; worker_name: string };
+    task_failure_limit?: number;
   } | null>;
   withTaskClaimLock: <T>(teamName: string, taskId: string, cwd: string, fn: () => Promise<T>) => Promise<{ ok: true; value: T } | { ok: false }>;
   normalizeTask: (task: TeamTask) => TeamTaskV2;
@@ -232,6 +244,17 @@ export async function claimTask(
     if (expectedVersion !== null && v.version !== expectedVersion) return { ok: false as const, error: 'claim_conflict' as const };
     if (v.status === 'in_progress') return { ok: false as const, error: 'claim_conflict' as const };
     if (v.recovery_reservation) return { ok: false as const, error: 'claim_conflict' as const };
+    // Only a team that stored its failure limit refuses a claim; a team without the field claims as before.
+    if (cfg.task_failure_limit !== undefined) {
+      const limit = resolveTaskFailureLimit(cfg.task_failure_limit);
+      if (isTaskBlockedAfterFailures(v, limit)) {
+        return {
+          ok: false as const,
+          error: 'task_blocked_after_failures' as const,
+          reason: `Task ${taskId} failed ${readTaskFailureRecord(v).count} times; the leader decides with omc team retry --override.`,
+        };
+      }
+    }
 
     if (v.status === 'pending' || v.status === 'blocked') {
       if (v.claim) return { ok: false as const, error: 'claim_conflict' as const };
@@ -404,6 +427,16 @@ export async function transitionTaskStatus(
       completed_at: to === 'completed' ? new Date().toISOString() : v.completed_at,
       result: to === 'completed' ? normalizedResult : undefined,
       error: to === 'failed' ? normalizedError : undefined,
+      ...(to === 'failed'
+        ? {
+            failure_record: recordTaskFailure(v, {
+              at: new Date().toISOString(),
+              worker: v.owner,
+              reason: normalizedError ?? '',
+              source: terminalData?.metadata?.verdict_source === 'cli_worker_output_contract' ? 'verdict' : 'worker',
+            }),
+          }
+        : {}),
       delegation_compliance: to === 'completed' ? delegationCompliance ?? v.delegation_compliance : v.delegation_compliance,
       ...(escalation !== undefined ? { escalation: escalation ?? undefined } : {}),
       claim: undefined,
@@ -500,19 +533,109 @@ export async function releaseTaskClaim(
   return lock.value;
 }
 
+export interface ReopenFailedTaskInput {
+  worker: string;
+  /** Failures allowed before the task is blocked; 0 turns the limit off. */
+  limit: number;
+  overrideReason?: string;
+  model?: string;
+  reasoningEffort?: string;
+}
+
+export type ReopenFailedTaskResult =
+  | { ok: true; task: TeamTaskV2; replayed: boolean }
+  | { ok: false; error: 'task_not_found' | 'task_not_failed' | 'claim_conflict' }
+  | { ok: false; error: 'task_blocked_after_failures'; task: TeamTaskV2 };
+
+/**
+ * A reopen that already ran: the task is pending for this worker with no claim, and its
+ * newest retry is not older than its newest failure. A repeated request then writes nothing.
+ */
+export function isReplayedReopen(task: TeamTask, worker: string): boolean {
+  if (task.status !== 'pending' || task.owner !== worker || task.claim) return false;
+  const record = readTaskFailureRecord(task);
+  const lastRetry = record.retries[record.retries.length - 1];
+  if (!lastRetry) return false;
+  const lastFailure = record.failures[record.failures.length - 1];
+  return !lastFailure || Date.parse(lastRetry.at) >= Date.parse(lastFailure.at);
+}
+
+type ReopenDeps = ClaimTaskDeps;
+
+/**
+ * Moves a failed task back to pending for `input.worker`, the only way out of `failed`.
+ * Once the failure limit is reached, the task stays failed unless `overrideReason` is given;
+ * the override resets the count of failures since the last override and records the reason.
+ */
+export async function reopenFailedTask(
+  taskId: string,
+  input: ReopenFailedTaskInput,
+  deps: ReopenDeps,
+): Promise<ReopenFailedTaskResult> {
+  const lock = await deps.withTaskClaimLock(deps.teamName, taskId, deps.cwd, async (): Promise<ReopenFailedTaskResult> => {
+    const current = await deps.readTask(deps.teamName, taskId, deps.cwd);
+    if (!current) return { ok: false, error: 'task_not_found' };
+
+    const v = deps.normalizeTask(current);
+    if (isReplayedReopen(v, input.worker)) return { ok: true, task: v, replayed: true };
+    if (v.status !== 'failed') return { ok: false, error: 'task_not_failed' };
+
+    const overridden = isTaskBlockedAfterFailures(v, input.limit);
+    if (overridden && !input.overrideReason) return { ok: false, error: 'task_blocked_after_failures', task: v };
+
+    const record = readTaskFailureRecord(v);
+    const retry: TeamTaskRetry = {
+      at: new Date().toISOString(),
+      worker: input.worker,
+      after_failures: record.total,
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.reasoningEffort ? { reasoning_effort: input.reasoningEffort } : {}),
+      ...(input.overrideReason ? { override_reason: input.overrideReason } : {}),
+    };
+    const updated: TeamTaskV2 = {
+      ...v,
+      status: 'pending',
+      owner: input.worker,
+      claim: undefined,
+      error: undefined,
+      completed_at: undefined,
+      escalation: undefined,
+      recovery_adoption: undefined,
+      version: v.version + 1,
+      failure_record: {
+        ...record,
+        count: overridden ? 0 : record.count,
+        retries: [...record.retries, retry].slice(-MAX_RECORDED_RETRIES),
+      },
+    };
+    await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
+    return { ok: true, task: updated, replayed: false };
+  });
+  if (!lock.ok) return { ok: false, error: 'claim_conflict' };
+  return lock.value;
+}
+
 type RenewTaskClaimDeps = ClaimTaskDeps;
 
 /**
- * Extends the lease of a live claim so a worker on a long-running task can
- * still complete, release, or checkpoint it after the original 15-minute
- * window. Fencing is preserved: an expired lease is never renewed (dead-worker
- * recovery owns it), the claim token and owner must match, and a task with a
- * recovery reservation or adoption is never renewed.
+ * A renewal or question extension never shortens the lease: the later of the
+ * current end and now + window wins. Otherwise a routine renewal would cut a
+ * 24 h question lease back to 15 minutes.
  */
-export async function renewTaskClaim(
+function extendedLeaseUntil(currentLeasedUntil: string, windowMs: number): string {
+  return new Date(Math.max(Date.parse(currentLeasedUntil), Date.now() + windowMs)).toISOString();
+}
+
+/**
+ * Shared fencing for extending a live claim. When claimToken is given it must
+ * match the stored token; when it is undefined the stored claim is trusted as
+ * long as its owner is workerName. Refusals leave the task untouched.
+ */
+async function extendLiveClaim(
   taskId: string,
-  claimToken: string,
   workerName: string,
+  claimToken: string | undefined,
+  windowMs: number,
   deps: RenewTaskClaimDeps,
 ): Promise<RenewTaskClaimResult> {
   const lock = await deps.withTaskClaimLock(deps.teamName, taskId, deps.cwd, async () => {
@@ -520,8 +643,8 @@ export async function renewTaskClaim(
     if (!current) return { ok: false as const, error: 'task_not_found' as const };
 
     // Dead-worker recovery commits active_recovery before it reserves the task, so a
-    // delayed renewal from the old attempt must not move the lease the saga will requeue.
-    // Read under the claim lock: the reservation write needs the same lock, so a renewal
+    // delayed extension from the old attempt must not move the lease the saga will requeue.
+    // Read under the claim lock: the reservation write needs the same lock, so an extension
     // either finishes before recovery touches the task or sees the marker.
     const teamConfig = await deps.readTeamConfig(deps.teamName, deps.cwd);
     if (teamConfig?.active_recovery?.worker_name === workerName) {
@@ -532,9 +655,9 @@ export async function renewTaskClaim(
     if (v.status === 'completed' || v.status === 'failed') return { ok: false as const, error: 'already_terminal' as const };
     if (v.status !== 'in_progress') return { ok: false as const, error: 'invalid_transition' as const };
     if (v.recovery_reservation) return { ok: false as const, error: 'claim_conflict' as const };
-    if (v.recovery_adoption) return { ok: false as const, error: 'claim_conflict' as const };
 
-    if (!v.owner || !hasValidLease(v.claim) || v.claim.owner !== v.owner || v.claim.owner !== workerName || v.claim.token !== claimToken) {
+    if (!v.owner || !hasValidLease(v.claim) || v.claim.owner !== v.owner || v.claim.owner !== workerName
+      || (claimToken !== undefined && v.claim.token !== claimToken)) {
       return { ok: false as const, error: 'claim_conflict' as const };
     }
     if (Date.parse(v.claim.leased_until) <= Date.now()) return { ok: false as const, error: 'lease_expired' as const };
@@ -543,7 +666,7 @@ export async function renewTaskClaim(
       ...v,
       claim: {
         ...v.claim,
-        leased_until: new Date(Date.now() + (deps.leaseMs ?? taskLeaseMs())).toISOString(),
+        leased_until: extendedLeaseUntil(v.claim.leased_until, windowMs),
       },
     };
     await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
@@ -552,6 +675,38 @@ export async function renewTaskClaim(
 
   if (!lock.ok) return { ok: false, error: 'claim_conflict' };
   return lock.value;
+}
+
+/**
+ * Extends the lease of a live claim so a worker on a long-running task can
+ * still complete, release, or checkpoint it after the original 15-minute
+ * window. Fencing is preserved: an expired lease is never renewed (dead-worker
+ * recovery owns it), the claim token and owner must match, and a task with a
+ * recovery reservation is never renewed. An adopted claim is renewed like any
+ * other: adoption issues a new token, so the old attempt cannot renew it.
+ * The lease never shrinks: a renewal keeps a longer end set by a question.
+ */
+export async function renewTaskClaim(
+  taskId: string,
+  claimToken: string,
+  workerName: string,
+  deps: RenewTaskClaimDeps,
+): Promise<RenewTaskClaimResult> {
+  return extendLiveClaim(taskId, workerName, claimToken, deps.leaseMs ?? taskLeaseMs(), deps);
+}
+
+/**
+ * Gives a live claim the question lease while its worker waits for the leader's
+ * answer. Same refusals as renewTaskClaim, except the token is not supplied by the
+ * caller: the claim read under the lock is the one extended, so an adopted claim
+ * qualifies too.
+ */
+export async function extendClaimForQuestion(
+  taskId: string,
+  workerName: string,
+  deps: RenewTaskClaimDeps,
+): Promise<RenewTaskClaimResult> {
+  return extendLiveClaim(taskId, workerName, undefined, TEAM_QUESTION_LEASE_MS, deps);
 }
 
 export async function listTasks(

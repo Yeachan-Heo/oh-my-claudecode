@@ -16,7 +16,6 @@ export interface TranscriptEntry {
   targetKey: string | null;
   /** Set on tool_result entries: the is_error flag of the block. */
   isError?: boolean;
-  input: string | null;
   text: string | null;
   chars: number;
   usage: Record<string, unknown> | null;
@@ -29,6 +28,18 @@ export interface TranscriptEntry {
   isMeta: boolean;
   sessionId: string | null;
   cwd: string | null;
+}
+
+/** The usage of one record (`message.usage`), kept whatever its content blocks are. */
+export interface UsageRow {
+  usage: Record<string, unknown>;
+  ts: string | null;
+  model: string | null;
+  messageId: string | null;
+  sessionId: string | null;
+  cwd: string | null;
+  agent: string | null;
+  line: number;
 }
 
 export interface TranscriptRead {
@@ -84,7 +95,25 @@ export function forEachTranscriptEntry(
   visit: (entry: TranscriptEntry) => void,
   options?: { agent?: string | null; withInput?: boolean; withHooks?: boolean },
 ): Promise<{ skipped: number; records: number }>;
+/** The entries of one parsed record (one JSONL line); `line` is set only by forEachTranscriptEntry. */
+export function entriesOf(
+  record: Record<string, unknown>,
+  agent?: string | null,
+  withInput?: boolean,
+  withHooks?: boolean,
+): Array<Omit<TranscriptEntry, 'line'>>;
+
+export function forEachTranscriptUsage(
+  file: string,
+  visit: (row: UsageRow) => void,
+  options?: { agent?: string | null },
+): Promise<{ skipped: number; records: number }>;
 export function isHookAttachment(record: Record<string, unknown>): boolean;
+/** The entries of the last `maxBytes` of a transcript; the line the cut falls in is dropped. Throws when the file cannot be read. */
+export function readTranscriptTail(
+  file: string,
+  options?: { maxBytes?: number },
+): Promise<{ entries: TranscriptEntry[]; skipped: number; records: number; truncated: boolean }>;
 export function readBashCalls(file: string, options?: { agent?: string | null }): Promise<BashCall[]>;
 export function transcriptStats(file: string): Promise<TranscriptStats>;
 export function listTranscripts(options?: {

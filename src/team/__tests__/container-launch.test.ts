@@ -21,8 +21,9 @@ import {
   removeWorkerContainer,
   validateWorkerLaunchDescriptor,
 } from '../model-contract.js';
-import { assertHostRecordedLaunch, forgetContainerLaunches } from '../container-launch-record.js';
+import { assertHostRecordedLaunch, forgetContainerLaunches, recordContainerLaunch } from '../container-launch-record.js';
 import { teamStateRoot } from '../state-paths.js';
+import type { WorkerLaunchDescriptor } from '../types.js';
 import { rollbackStartedNativeWorktreeStartup } from '../runtime-v2.js';
 
 // Fake `docker` on PATH. It is not placed under the system temp dir, which the CLI path check refuses.
@@ -342,19 +343,32 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       };
       const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
       const runArgs = descriptor.args.slice(0, descriptor.args.indexOf('img:1'));
-      for (const name of ['OMC_TEAM_WORKER', 'OMC_TEAM_NAME', 'OMC_TEAM_ROLE', 'OMC_TEAM_STATE_ROOT', 'OMC_WORKER_LAUNCH_ATTEMPT_ID', 'ANTHROPIC_API_KEY']) {
+      for (const name of ['OMC_TEAM_WORKER', 'OMC_TEAM_NAME', 'OMC_WORKER_AGENT_TYPE', 'OMC_TEAM_ROLE', 'OMC_TEAM_STATE_ROOT', 'OMC_WORKER_LAUNCH_ATTEMPT_ID', 'ANTHROPIC_API_KEY']) {
         expect(runArgs.filter((arg, index) => arg === name && runArgs[index - 1] === '-e'), name).toHaveLength(1);
       }
       expect(descriptor.args.some((arg) => arg.includes('OMC_TEAM_STATE_ROOT='))).toBe(false);
       expect(runArgs.filter((arg, index) => arg === 'OMC_TEAM_IN_CONTAINER=1' && runArgs[index - 1] === '-e')).toHaveLength(1);
     });
 
-    it('forwards an opt-out of saved work only when it is set, because a bare -e NAME would unset the one of the image', () => {
+    it('forwards an opt-out only when it is set to 0, because a bare -e NAME would unset the one of the image', () => {
       const argsWith = (env: Record<string, string>) => buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], { PATH: process.env.PATH, ...CONTAINER_ENV, ...env }).args;
-      for (const name of ['OMC_PRESERVE_DIRTY', 'OMC_AUTO_CHECKPOINT']) {
+      for (const name of ['OMC_PRESERVE_DIRTY', 'OMC_AUTO_CHECKPOINT', 'OMC_TEAM_WORKER_NOTIFY']) {
         expect(argsWith({ [name]: '0' }).filter((arg) => arg === name)).toHaveLength(1);
         expect(argsWith({ [name]: '1' })).not.toContain(name);
         expect(argsWith({})).not.toContain(name);
+      }
+    });
+
+    it('forwards the team worker reports switch only at 1, by name and never with a value', () => {
+      const argsWith = (value: string | undefined) => buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], {
+        PATH: process.env.PATH,
+        ...CONTAINER_ENV,
+        ...(value === undefined ? {} : { OMC_TEAM_WORKER_REPORTS: value }),
+      }).args;
+      expect(argsWith('1').filter((arg) => arg === 'OMC_TEAM_WORKER_REPORTS')).toHaveLength(1);
+      expect(argsWith('1').join('\n')).not.toContain('OMC_TEAM_WORKER_REPORTS=');
+      for (const value of [undefined, '', '0', 'true']) {
+        expect(argsWith(value)).not.toContain('OMC_TEAM_WORKER_REPORTS');
       }
     });
 
@@ -482,6 +496,53 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
     });
   });
 
+  describe('git and ssh prompt pairs in the container', () => {
+    const PAIRS = ['GIT_TERMINAL_PROMPT=0', 'GCM_INTERACTIVE=never', 'GIT_ASKPASS=', 'SSH_ASKPASS=', 'SSH_ASKPASS_REQUIRE=force'];
+    const PROMPT_NAMES = ['GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE', 'GIT_ASKPASS', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE'];
+
+    // The host's own flag and prompt variables are removed, so only the values given here reach the launch.
+    function launchEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+      const env: NodeJS.ProcessEnv = { ...process.env, ...CONTAINER_ENV };
+      for (const name of ['OMC_GIT_NO_PROMPTS', ...PROMPT_NAMES]) delete env[name];
+      return { ...env, ...extra };
+    }
+
+    it('gives the container the five pairs as literal -e values when OMC_GIT_NO_PROMPTS is 1', () => {
+      const args = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], launchEnv({ OMC_GIT_NO_PROMPTS: '1' })).args;
+      expect(args.filter((arg) => PAIRS.includes(arg))).toEqual(PAIRS);
+      for (const pair of PAIRS) expect(args[args.indexOf(pair) - 1]).toBe('-e');
+    });
+
+    it('gives the same argv without the flag and with the flag set to 0, and no pair in either', () => {
+      const without = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], launchEnv()).args;
+      const zero = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], launchEnv({ OMC_GIT_NO_PROMPTS: '0' })).args;
+      expect(zero).toEqual(without);
+      expect(without.filter((arg) => PAIRS.includes(arg))).toEqual([]);
+    });
+
+    it('does not pass the leader askpass paths into the container', () => {
+      const args = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], launchEnv({
+        OMC_GIT_NO_PROMPTS: '1',
+        SSH_ASKPASS: '/home/leader/ssh-askpass.sh',
+        GIT_ASKPASS: '/home/leader/git-askpass.sh',
+      })).args;
+      expect(args.some((arg) => arg.includes('/home/leader'))).toBe(false);
+      expect(args).toContain('SSH_ASKPASS=');
+      expect(args).toContain('GIT_ASKPASS=');
+    });
+
+    it('writes a name listed in OMC_TEAM_CONTAINER_ENV once, as the forwarded name', () => {
+      const args = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], launchEnv({
+        OMC_GIT_NO_PROMPTS: '1',
+        OMC_TEAM_CONTAINER_ENV: 'ANTHROPIC_API_KEY,GIT_ASKPASS',
+        GIT_ASKPASS: '/home/leader/git-askpass.sh',
+      })).args;
+      expect(args.filter((arg) => arg === 'GIT_ASKPASS' || arg.startsWith('GIT_ASKPASS='))).toEqual(['GIT_ASKPASS']);
+      expect(args[args.indexOf('GIT_ASKPASS') - 1]).toBe('-e');
+      expect(args.filter((arg) => PAIRS.includes(arg))).toEqual(PAIRS.filter((pair) => !pair.startsWith('GIT_ASKPASS=')));
+    });
+  });
+
   describe('cleanup', () => {
     it('removes each worker container by name on scale-down and shutdown', () => {
       const env = { ...process.env, ...CONTAINER_ENV };
@@ -549,6 +610,36 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       expect(() => assertHostRecordedLaunch(hostShaped, 't1', 'worker-9', '/w/t1', {})).toThrow('team_container_launch_unrecorded');
       forgetContainerLaunches('/w/t1', 't1');
       expect(() => assertHostRecordedLaunch(hostShaped, 't1', 'worker-1', '/w/t1', {})).not.toThrow();
+    });
+
+    it('accepts the launch a record replaces and the new one, and a record without alsoAccept keeps only the new one', () => {
+      process.env.OMC_HOME = join(ROOT, 'omc-home');
+      const cwd = '/w/t2';
+      const docker = (name: string): WorkerLaunchDescriptor => ({
+        schema_version: 1,
+        provider: 'claude',
+        model: null,
+        binary: '/usr/bin/docker',
+        args: ['run', '--name', name],
+      });
+      const first = docker('a');
+      const second = docker('b');
+      const third = docker('c');
+      const accepted = (launch: WorkerLaunchDescriptor): boolean => {
+        try {
+          assertHostRecordedLaunch(launch, 't2', 'worker-1', cwd, {});
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      forgetContainerLaunches(cwd, 't2');
+      recordContainerLaunch(cwd, 't2', 'worker-1', first);
+      recordContainerLaunch(cwd, 't2', 'worker-1', second, first);
+      expect([accepted(first), accepted(second), accepted(third)]).toEqual([true, true, false]);
+      recordContainerLaunch(cwd, 't2', 'worker-1', third);
+      expect([accepted(first), accepted(second), accepted(third)]).toEqual([false, false, true]);
+      forgetContainerLaunches(cwd, 't2');
     });
 
     it('does not call the runtime for a host launch', () => {

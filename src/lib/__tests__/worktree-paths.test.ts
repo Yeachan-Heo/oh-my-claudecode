@@ -10,7 +10,6 @@ import {
   resolveOmcPath,
   resolveStatePath,
   ensureOmcDir,
-  getWorktreeNotepadPath,
   getWorktreeProjectMemoryPath,
   getOmcRoot,
   getProjectOmcDir,
@@ -174,11 +173,6 @@ describe('worktree-paths', () => {
   });
 
   describe('helper functions', () => {
-    it('getWorktreeNotepadPath returns correct path', () => {
-      const result = getWorktreeNotepadPath(TEST_DIR);
-      expect(result).toBe(join(TEST_DIR, '.omc', 'notepad.md'));
-    });
-
     it('getWorktreeProjectMemoryPath returns correct path', () => {
       const result = getWorktreeProjectMemoryPath(TEST_DIR);
       expect(dirname(result)).toBe(join(TEST_DIR, '.omc', 'project-memory'));
@@ -707,12 +701,6 @@ describe('worktree-paths', () => {
       const result = resolveStatePath('ralph', TEST_DIR);
       const projectId = 'non-git';
       expect(result).toBe(join(stateDir, projectId, 'state', 'ralph-state.json'));
-    });
-
-    it('getWorktreeNotepadPath should resolve under centralized dir', () => {
-      const result = getWorktreeNotepadPath(TEST_DIR);
-      const projectId = 'non-git';
-      expect(result).toBe(join(stateDir, projectId, 'notepad.md'));
     });
 
     it('getWorktreeProjectMemoryPath should resolve under centralized dir', () => {

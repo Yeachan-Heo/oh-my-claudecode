@@ -2,12 +2,14 @@ import { Command } from 'commander';
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
 import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
-import { approvePairing } from '../../notifications/platforms/pairing.js';
+import { allowFilePath, senderKey } from '../../notifications/platforms/inbound.js';
+import { approvePairing, formatSender, lastUsedOf, listPairings, parseSender, revokePairing } from '../../notifications/platforms/pairing.js';
 import { setupInstructions } from '../../notifications/platform-setup.js';
-import { platformAdapter, platformSwitchName } from '../../notifications/platforms/registry.js';
-import { getEnabledPlatforms, getNotificationConfig } from '../../notifications/config.js';
+import { platformAdapter, platformAdapters, platformSwitchName } from '../../notifications/platforms/registry.js';
+import { getEnabledPlatforms, getNotificationConfig, replyAccessSources } from '../../notifications/config.js';
 import { dispatchNotifications } from '../../notifications/dispatcher.js';
 import { redactTokens } from '../../notifications/redact.js';
+import { outboxEnabled } from '../../notifications/outbox.js';
 import { projectFile } from '../../notifications/channel-actions.js';
 import type { NotificationConfig, NotificationPayload, NotificationResult } from '../../notifications/types.js';
 
@@ -110,6 +112,13 @@ export async function runNotifySend(options: NotifySendOptions, deps: NotifySend
     timestamp: new Date().toISOString(),
   };
   const dispatch = await dispatchNotifications(deps.config, SEND_EVENT, payload, undefined, targets);
+  if (outboxEnabled()) {
+    // A failed chat send that may be repeated is queued for a later try, and the chat worker is started for it.
+    // Loaded here, not at import, so the queue stays out of the command while the switch is off.
+    const chatQueue = await import('../../notifications/chat-outbox.js');
+    chatQueue.queueFailedChats(deps.config, SEND_EVENT, payload, undefined, dispatch.results);
+    chatQueue.ensureChatWorker();
+  }
   // A target without a result was held by its handoff gate or did not run: it is reported as failed, never as sent.
   const answered = new Set(dispatch.results.map((result) => result.platform));
   const unanswered: NotificationResult[] = targets
@@ -120,27 +129,44 @@ export async function runNotifySend(options: NotifySendOptions, deps: NotifySend
       error: 'no result: the handoff gate held the send or the platform did not run',
     }));
   const results = [...dispatch.results, ...unanswered];
+  // Loaded here, not at import, so the notification index stays out of the CLI's startup.
+  const { willRetryByItself } = await import('../../notifications/index.js');
 
   const stdout: string[] = [];
   const stderr: string[] = [];
   for (const result of results) {
     if (result.success) {
       stdout.push(`${result.platform}: sent`);
+    } else if (willRetryByItself(result)) {
+      stdout.push(`${result.platform}: queued for retry`);
     } else {
-      stderr.push(`${result.platform}: ${redactTokens(result.error ?? 'unknown error')}`);
+      stderr.push(`${result.platform}: ${redactTokens(result.error ?? 'unknown error')}${waitNote(result)}`);
     }
   }
-  const sent = results.length > 0 && results.every((result) => result.success);
+  // Only a message that went out, or that the chat queue repeats by itself, is accepted: any other failure fails the command.
+  const sent = results.length > 0 && results.every((result) => result.success || willRetryByItself(result));
   if (options.json) {
     const jsonResults = results.map((result) => ({
       platform: result.platform,
       success: result.success,
       ...(result.messageId !== undefined && { messageId: result.messageId }),
+      ...(result.queued === true && { queued: true }),
       ...(result.error !== undefined && { error: redactTokens(result.error) }),
     }));
     return { code: sent ? 0 : 1, stdout: [JSON.stringify({ results: jsonResults })], stderr };
   }
   return { code: sent ? 0 : 1, stdout: options.quiet ? [] : stdout, stderr };
+}
+
+/**
+ * What a failed message kept in the queue waits for: a refused key waits for a new key; a webhook or relay message waits for
+ * the next notification or for `omc relay flush`. Empty when the queue did not keep the message.
+ */
+function waitNote(result: NotificationResult): string {
+  if (!result.queued) return '';
+  return result.retry?.refusedKey === true
+    ? '; the message waits for a new key'
+    : '; the message goes out at the next notification or with omc relay flush';
 }
 
 /** The --file path to read: checked against the project only when OMC_NOTIFY_SEND_FILE_IN_PROJECT=1, else read as given. */
@@ -183,6 +209,118 @@ function sendCommand(): Command {
     });
 }
 
+/** One chat sender with access: a pairing entry (source "paired") or a source listed outside the pairing file. */
+interface AccessRow {
+  platform: string;
+  sender: string;
+  granted: string | null;
+  lastUsed: string | null;
+  source: string;
+}
+
+const ENVIRONMENT_NOTE = 'Environment entries are read from this shell; a running reply listener keeps the values it started with.';
+
+/** Platform ids that name one chat: `discord` also covers discord-bot, and `slack` also covers slack-bot. */
+function platformAliases(platform: string): string[] {
+  if (platform === 'discord') return ['discord', 'discord-bot'];
+  if (platform === 'slack') return ['slack', 'slack-bot'];
+  return [platform];
+}
+
+function unpairedRow(platform: string, sender: string, source: string): AccessRow {
+  return { platform, sender, granted: null, lastUsed: lastUsedOf(platform, sender), source };
+}
+
+/** Every chat sender with access. Problems (files or config parts that do not parse) are appended to `problems`. */
+function accessRows(problems: string[]): AccessRow[] {
+  const pairing = listPairings();
+  problems.push(...pairing.unreadable.map((file) => `${file} does not parse`));
+  const rows: AccessRow[] = pairing.entries.map((entry) => ({
+    platform: entry.platform,
+    sender: entry.sender,
+    granted: entry.granted,
+    lastUsed: entry.lastUsed,
+    source: 'paired',
+  }));
+  for (const adapter of platformAdapters()) {
+    const variable = `${platformSwitchName(adapter.id)}_ALLOWED_USERS`;
+    for (const sender of (process.env[variable] ?? '').split(',').map((id) => id.trim()).filter((id) => id !== '')) {
+      rows.push(unpairedRow(adapter.id, sender, `environment: ${variable}`));
+    }
+  }
+  for (const access of replyAccessSources((problem) => problems.push(problem))) {
+    rows.push(unpairedRow(access.platform, access.sender, access.variable !== undefined ? `environment: ${access.variable}` : access.source));
+  }
+  return rows;
+}
+
+function renderRow(row: AccessRow): string {
+  return `${row.platform}  ${formatSender(row.sender)}  granted ${row.granted ?? 'unknown'}  last used ${row.lastUsed ?? 'never recorded'}  ${row.source}`;
+}
+
+/** `omc notify pair list`: prints every chat sender with access. Returns the exit code. */
+function printAccess(): number {
+  const problems: string[] = [];
+  const rows = accessRows(problems);
+  for (const problem of problems) console.error(problem);
+  if (rows.length === 0) {
+    if (problems.length === 0) console.log('No chat senders have access.');
+  } else {
+    for (const row of rows) console.log(renderRow(row));
+    console.log(ENVIRONMENT_NOTE);
+  }
+  return problems.length > 0 ? 1 : 0;
+}
+
+/**
+ * `omc notify pair revoke`: removes the sender from the pairing file and names every other place that still lists it.
+ * Exit 0 only when something was removed and no other place lists the sender. While a file or config part does not parse,
+ * the senders in it are unknown: nothing is removed, the places that still list the sender are named, and the exit is 1.
+ */
+function revokeAccess(platform: string, text: string): number {
+  const sender = parseSender(text);
+  const shown = formatSender(sender);
+  const problems: string[] = [];
+  const rows = accessRows(problems);
+  const aliases = platformAliases(platform);
+  const key = senderKey(platform, sender);
+  const matched = rows.filter((row) => aliases.includes(row.platform) && senderKey(row.platform, row.sender) === key);
+  if (problems.length > 0) {
+    for (const problem of problems) console.error(problem);
+    // Still-listing places are named even here; nothing is removed while a part does not parse.
+    for (const row of matched.filter((entry) => entry.source !== 'paired')) console.log(stillAllowedLine(row));
+    console.error('Nothing was removed.');
+    return 1;
+  }
+
+  if (matched.length === 0) {
+    console.error(`No access found for ${platform} sender ${shown}.`);
+    return 1;
+  }
+
+  let removed = false;
+  for (const alias of aliases) {
+    const result = revokePairing(alias, sender);
+    if (result === 'unreadable') {
+      console.error(`${allowFilePath(alias)} does not parse; nothing was removed.`);
+      return 1;
+    }
+    if (result === 'revoked') removed = true;
+  }
+  if (removed) console.log(`Revoked ${platform} sender ${shown}.`);
+
+  const remaining = matched.filter((row) => row.source !== 'paired');
+  for (const row of remaining) console.log(stillAllowedLine(row));
+  return removed && remaining.length === 0 ? 0 : 1;
+}
+
+/** The line that names one place that still allows a sender. */
+function stillAllowedLine(row: AccessRow): string {
+  return row.source === 'private chat'
+    ? 'Still allowed: this is the configured private Telegram chat. Change the chat id to remove it.'
+    : `Still allowed: ${formatSender(row.sender)} is listed in ${row.source}. Remove it there and restart the reply listener.`;
+}
+
 export function notifyCommand(): Command {
   const pair = new Command('pair').description('Pair a chat sender that is not allowed yet');
   pair
@@ -204,6 +342,22 @@ export function notifyCommand(): Command {
         return;
       }
       console.log(`Paired ${platform} sender ${result.senderId}`);
+    });
+  pair
+    .command('list')
+    .description('List the chat senders that have access, with the date each was granted and last used, and where each is listed')
+    .action(() => {
+      const code = printAccess();
+      if (code !== 0) process.exitCode = code;
+    });
+  pair
+    .command('revoke')
+    .description('Remove a chat sender, written as the list shows it, from the pairing file and name the other places that still list it')
+    .argument('<platform>', 'Chat platform id, as the list shows it')
+    .argument('<sender>', 'Sender, as the list shows it')
+    .action((platform: string, text: string) => {
+      const code = revokeAccess(platform, text);
+      if (code !== 0) process.exitCode = code;
     });
 
   const setup = new Command('setup')

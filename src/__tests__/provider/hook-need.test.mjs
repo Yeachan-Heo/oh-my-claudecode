@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
+import { renderTeamApiJsonStdin, renderTeamApiText } from '../../../scripts/lib/team-api-text-command.mjs';
 import { makeTmp } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
@@ -80,7 +81,7 @@ describe.skipIf(process.platform === 'win32')('provider hook need', () => {
     expect(denial(hookNeed(sessionInput, { OMC_PROVIDER_MAX_TOOL_CALLS: '1', OMC_PROVIDER_STATE_DIR: stateDirect })).permissionDecisionReason.includes('Summarize'), 'the second direct denial has no request for a summary').toBe(true);
   });
 
-  it('(need-5) lifecycle commands pass after the tool budget is exhausted and are not counted: a single `omc team api <operation>` command (also the plugin bridge form, with any characters inside the quoted JSON input); text that merely occurs in a longer command line, other operations, shell control operators, redirection and command substitution outside the command are denied like any call', () => {
+  it('(need-5) lifecycle commands pass after the tool budget is exhausted and are not counted: a single `omc team api <operation>` command (also the plugin bridge form, with any characters inside the quoted JSON input, and the two canonical rendered stdin forms); text that merely occurs in a longer command line, other operations, shell control operators, redirection, a non-canonical here-document and command substitution outside the command are denied like any call', () => {
     const state = join(tmp.dir, 'state-lifecycle');
     const session = '01890c5a-6c81-7d20-8000-000000000005';
     const bash = (command) => ({ tool_name: 'Bash', tool_input: { command }, session_id: session });
@@ -90,6 +91,11 @@ describe.skipIf(process.platform === 'win32')('provider hook need', () => {
     const counter = () => JSON.parse(readFileSync(join(state, 'tasks', `session-${session}`, 'calls.json'), 'utf8')).n;
     const before = counter();
     const input = '--input "{\\"team_name\\":\\"t\\",\\"result\\":\\"Summary: a; b && c | d > e\\"}" --json';
+    const transition = { team_name: 't', task_id: '1', from: 'in_progress', to: 'completed', claim_token: 'claim-token' };
+    const resultText = 'Summary: a; b && c | d > e `tick` $(sub)';
+    const prefixes = ['omc', 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs'];
+    const textForm = (prefix) => renderTeamApiText({ prefix, operation: 'transition-task-status', input: transition, field: 'result', text: resultText });
+    const jsonForm = (prefix) => renderTeamApiJsonStdin({ prefix, operation: 'transition-task-status', json: { ...transition, result: resultText } });
     const allowed = [
       `omc team api transition-task-status ${input}`,
       `  omc team api claim-task ${input}`,
@@ -97,6 +103,9 @@ describe.skipIf(process.platform === 'win32')('provider hook need', () => {
       `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api send-message ${input}`,
       "omc team api release-task-claim --input '{\"a\":\"x;y\"}' --json",
       'omc team api renew-task-claim',
+      ...prefixes.map(textForm),
+      ...prefixes.map((prefix) => textForm(prefix).replace("--text-stdin result <<", '--text-stdin result --json <<')),
+      ...prefixes.map(jsonForm),
     ];
     for (const command of allowed) expect(hookNeed(bash(command), env).stdout, command).toBe('');
     expect(counter(), 'lifecycle commands are not counted').toBe(before);
@@ -113,9 +122,41 @@ describe.skipIf(process.platform === 'win32')('provider hook need', () => {
       'omc team api claim-taskx',
       'xomc team api claim-task',
       'git log --grep "omc team api read-task"',
+      textForm('omc').replace("<<'OMC_TEXT'", '<<OMC_TEXT'),
+      jsonForm('omc').replace("<<'OMC_TEXT'", '<<OMC_TEXT'),
+      `${textForm('omc')}\nkill 4242`,
+      textForm('omc').replace(/\nOMC_TEXT$/, '\nOMC_TEXT\nkill 4242\nOMC_TEXT'),
+      renderTeamApiJsonStdin({ prefix: 'omc', operation: 'broadcast', json: { team_name: 't', body: 'x' } }),
+      renderTeamApiText({ prefix: 'omc', operation: 'broadcast', input: { team_name: 't' }, field: 'body', text: 'x' }),
     ];
     for (const command of denied) expect(denial(hookNeed(bash(command), env)), command).not.toBeNull();
     expect(denial(hookNeed({ tool_name: 'Read', tool_input: { command: 'omc team api read-task' }, session_id: session }, env)), 'only Bash calls are lifecycle commands').not.toBeNull();
+  });
+
+  // Red on the code before the NUL check: the first form was read as a canonical rendered form and allowed as a lifecycle command. The other forms are
+  // regression guards: a body or --input that does not re-serialize to the exact text OMC renders is denied as any other command (the here-document
+  // operator outside quotes), and the denial counts the call.
+  it('(need-6) a rendered stdin form the hook does not accept as canonical is denied like any call once the budget is exhausted, and each such call is counted: a NUL byte in a body line (bash drops it, so the here-document would end early), invalid JSON and JSON written with spaces, in the --text-stdin form and the --input - --json form', () => {
+    const state = join(tmp.dir, 'state-noncanonical');
+    const session = '01890c5a-6c81-7d20-8000-000000000006';
+    const bash = (command) => ({ tool_name: 'Bash', tool_input: { command }, session_id: session });
+    const env = { OMC_PROVIDER_MAX_TOOL_CALLS: '1', OMC_PROVIDER_STATE_DIR: state };
+    expect(hookNeed(bash('ls'), env).stdout).toBe('');
+    const counter = () => JSON.parse(readFileSync(join(state, 'tasks', `session-${session}`, 'calls.json'), 'utf8')).n;
+    const textHead = (input) => `omc team api send-message --input '${input}' --text-stdin body <<'OMC_TEXT'`;
+    const jsonHead = "omc team api send-message --input - --json <<'OMC_TEXT'";
+    const cases = [
+      ['a NUL byte in a body line', `${textHead('{"team_name":"t"}')}\nhello\nOMC_${'\0'}TEXT\ntouch x\nOMC_TEXT`],
+      ['invalid JSON in --input', `${textHead('{"team_name":"t"')}\nhello\nOMC_TEXT`],
+      ['JSON with spaces in --input', `${textHead('{ "team_name": "t" }')}\nhello\nOMC_TEXT`],
+      ['invalid JSON in the body', `${jsonHead}\n{"a":1\nOMC_TEXT`],
+      ['JSON with spaces in the body', `${jsonHead}\n{ "a": 1 }\nOMC_TEXT`],
+    ];
+    for (const [name, command] of cases) {
+      const before = counter();
+      expect(denial(hookNeed(bash(command), env)), name).not.toBeNull();
+      expect(counter(), name).toBe(before + 1);
+    }
   });
 
   it('addNeed appends the AskUserQuestion hook always and the counter hook only when asked, keeping existing PreToolUse entries; a damaged input is denied fail-closed', () => {

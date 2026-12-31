@@ -18,10 +18,22 @@ import { basename, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicWriteFileSync, ensureDirSync } from './atomic-write.mjs';
 import { offRecordMarkedSync } from './off-record-gate.mjs';
-import { sanitizeText } from './observation-store.mjs';
+import { stripPrivate } from './private-tags.mjs';
 import { packageRootOf, providerLib } from './provider-lib.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from './secret-literals.mjs';
 import { withStateFileLockAtPathSync } from './state-lock.mjs';
+
+// The credential patterns of scripts/provider/lib/redact.cjs (mask) plus the generic long-token pattern, so a commit SHA or a
+// long identifier in a stored text is masked as before. Private blocks are removed first. Loaded on first use, as observation-store.mjs does.
+let maskCredentials = null;
+function sanitizeText(text) {
+  if (maskCredentials === null) {
+    const redactor = providerLib('redact.cjs');
+    if (typeof redactor?.mask !== 'function') throw new Error('redaction library unavailable: scripts/provider/lib/redact.cjs has no mask');
+    maskCredentials = redactor.mask;
+  }
+  return maskCredentials(stripPrivate(String(text ?? '')));
+}
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const INVOCATION_ID = /^[A-Za-z0-9_-]{1,80}$/;

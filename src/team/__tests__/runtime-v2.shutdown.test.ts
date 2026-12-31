@@ -108,12 +108,17 @@ vi.mock('../tmux-session.js', async (importOriginal) => {
 
 });
 
-const monitorMocks = vi.hoisted(() => ({ readShutdownAck: vi.fn() }));
+const monitorMocks = vi.hoisted(() => ({ readShutdownAck: vi.fn(), writeShutdownRequest: vi.fn() }));
 
 vi.mock('../monitor.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../monitor.js')>();
   monitorMocks.readShutdownAck.mockImplementation(actual.readShutdownAck);
-  return { ...actual, readShutdownAck: monitorMocks.readShutdownAck };
+  monitorMocks.writeShutdownRequest.mockImplementation(actual.writeShutdownRequest);
+  return {
+    ...actual,
+    readShutdownAck: monitorMocks.readShutdownAck,
+    writeShutdownRequest: monitorMocks.writeShutdownRequest,
+  };
 });
 
 const activeLaunches: Array<{ attempt: WorkerLaunchAttempt; bootstrap: Promise<unknown> }> = [];
@@ -982,6 +987,131 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
     expect(tmuxMocks.killWorkerPanes).not.toHaveBeenCalled();
     expect(tmuxMocks.killTeamSession).not.toHaveBeenCalled();
     expect(JSON.parse(readFileSync(configPath, 'utf8')).lifecycle_state).toBe('active');
+  });
+
+  /** Writes an active team with the given workers and optional sleep; returns the config path. */
+  function writeTeamWithSleep(
+    teamName: string,
+    workers: Array<Record<string, unknown>>,
+    sleep?: Record<string, unknown>,
+  ): string {
+    const teamRoot = fixtureTeamRoot(repoDir, teamName);
+    mkdirSync(teamRoot, { recursive: true });
+    const configPath = join(teamRoot, 'config.json');
+    const now = new Date().toISOString();
+    writeFileSync(configPath, JSON.stringify({
+      name: teamName, instance_id: TEAM_INSTANCE_ID, tmux_server_identity: tmuxMocks.tmuxServerIdentity,
+      task: 'demo', agent_type: 'claude', worker_launch_mode: 'interactive',
+      worker_count: workers.length, max_workers: 20, workers,
+      created_at: now, tmux_session: `${teamName}:0`, lifecycle_state: 'active', state_revision: 4,
+      ...(sleep ? { sleep } : {}),
+      next_task_id: 1,
+    }));
+    return configPath;
+  }
+
+  const parkedWorker = (name: string, index: number, parkedPaneId: string): Record<string, unknown> => ({
+    name, index, role: 'executor', assigned_tasks: [],
+    parked: { pane_id: parkedPaneId, reason: 'sleep', interrupted: false, parked_at: new Date().toISOString(), conversation: null },
+  });
+
+  const sleepOf = (phase: 'stopping' | 'waking', owner: Record<string, unknown>): Record<string, unknown> => {
+    const now = new Date().toISOString();
+    return { phase, reason: 'user', owner, requested_at: now, updated_at: now };
+  };
+  const liveSleepOwner = (): Record<string, unknown> => ({ pid: process.pid, process_started_at: currentProcessStartIdentity() });
+  const deadSleepOwner = (): Record<string, unknown> => ({
+    pid: 999999,
+    process_started_at: process.platform === 'darwin' ? 'darwin:1700000000:123456' : 'linux:424242',
+  });
+
+  it.each([false, true])('counts parked workers without a pane as stopped and touches no pane (force=%s)', async force => {
+    const teamName = force ? 'shutdown-stopped-force' : 'shutdown-stopped-normal';
+    await reserveFixtureInstance(teamName, repoDir);
+    const configPath = writeTeamWithSleep(teamName, [parkedWorker('worker-1', 1, '%5'), parkedWorker('worker-2', 2, '%6')]);
+    tmuxMocks.killOwnedWorkerPane.mockClear();
+    tmuxMocks.killWorkerPanes.mockClear();
+    monitorMocks.writeShutdownRequest.mockClear();
+
+    const { shutdownTeamV2 } = await import('../runtime-v2.js');
+    await expect(shutdownTeamV2(teamName, repoDir, { timeoutMs: 25, force }))
+      .resolves.toEqual({ outcome: 'cleaned' });
+
+    // The parked pane numbers may belong to other panes now: none is killed, and no request is written to a stopped worker.
+    expect(tmuxMocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+    expect(tmuxMocks.killWorkerPanes).not.toHaveBeenCalled();
+    expect(JSON.stringify(tmuxMocks.killTeamSession.mock.calls)).not.toMatch(/%5|%6/);
+    expect(monitorMocks.writeShutdownRequest).not.toHaveBeenCalled();
+    expect(existsSync(configPath)).toBe(false);
+  });
+
+  it('keeps a worker with neither a pane nor a parked record unverified without --force', async () => {
+    // Guard for the rule without the new fields: this passes on the old code as well.
+    const teamName = 'shutdown-no-pane-plain';
+    await reserveFixtureInstance(teamName, repoDir);
+    const configPath = writeTeamWithSleep(teamName, [{ name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [] }]);
+    mkdirSync(join(fixtureTeamRoot(repoDir, teamName), 'workers', 'worker-1'), { recursive: true });
+
+    const { shutdownTeamV2 } = await import('../runtime-v2.js');
+    await expect(shutdownTeamV2(teamName, repoDir, { timeoutMs: 0 })).resolves.toEqual({
+      outcome: 'preserved',
+      reason: 'provider_cleanup_unverified',
+      workers: ['worker-1'],
+    });
+    expect(existsSync(configPath)).toBe(true);
+  });
+
+  it.each(['stopping', 'waking'] as const)('blocks shutdown before any effect while a %s sleep has a live owner', async phase => {
+    const teamName = `shutdown-sleep-live-${phase}`;
+    await reserveFixtureInstance(teamName, repoDir);
+    const configPath = writeTeamWithSleep(teamName, [parkedWorker('worker-1', 1, '%5')], sleepOf(phase, liveSleepOwner()));
+    tmuxMocks.killOwnedWorkerPane.mockClear();
+
+    const { shutdownTeamV2 } = await import('../runtime-v2.js');
+    await expect(shutdownTeamV2(teamName, repoDir, { timeoutMs: 0, force: true }))
+      .rejects.toThrow('shutdown_blocked:team_sleep');
+    expect(tmuxMocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+    expect(tmuxMocks.killTeamSession).not.toHaveBeenCalled();
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))).toMatchObject({ lifecycle_state: 'active', state_revision: 4 });
+  });
+
+  it.each(['stopping', 'waking'] as const)('does not block shutdown for a %s sleep whose owner is dead', async phase => {
+    // Guard that a dead owner never blocks: this passes on the old code as well.
+    const teamName = `shutdown-sleep-dead-${phase}`;
+    await reserveFixtureInstance(teamName, repoDir);
+    writeTeamWithSleep(teamName, [parkedWorker('worker-1', 1, '%5')], sleepOf(phase, deadSleepOwner()));
+
+    const { shutdownTeamV2 } = await import('../runtime-v2.js');
+    await expect(shutdownTeamV2(teamName, repoDir, { timeoutMs: 0 })).resolves.toEqual({ outcome: 'cleaned' });
+  });
+
+  it('rechecks the sleep under the lock after the wait and blocks the shutdown there', async () => {
+    const teamName = 'shutdown-sleep-during-wait';
+    await reserveFixtureInstance(teamName, repoDir);
+    const configPath = writeTeamWithSleep(teamName, [{ name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], pane_id: '%77' }]);
+    mkdirSync(join(fixtureTeamRoot(repoDir, teamName), 'workers', 'worker-1'), { recursive: true });
+    tmuxMocks.killOwnedWorkerPane.mockClear();
+    // The sleep starts while the worker is waited for, so only the check under the lock after the wait can see it.
+    const readAck = monitorMocks.readShutdownAck.getMockImplementation()!;
+    let sleepWritten = false;
+    monitorMocks.readShutdownAck.mockImplementation(async (...args: Parameters<typeof readAck>) => {
+      if (!sleepWritten) {
+        sleepWritten = true;
+        const persisted = JSON.parse(readFileSync(configPath, 'utf8'));
+        writeFileSync(configPath, JSON.stringify({ ...persisted, sleep: sleepOf('stopping', liveSleepOwner()) }));
+      }
+      return readAck(...args);
+    });
+
+    const { shutdownTeamV2 } = await import('../runtime-v2.js');
+    try {
+      await expect(shutdownTeamV2(teamName, repoDir, { timeoutMs: 25 })).rejects.toThrow('shutdown_blocked:team_sleep');
+      expect(sleepWritten).toBe(true);
+      expect(tmuxMocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+      expect(tmuxMocks.killTeamSession).not.toHaveBeenCalled();
+    } finally {
+      monitorMocks.readShutdownAck.mockImplementation(readAck);
+    }
   });
 
   it('does not promise survival to a rejecting worker when forced shutdown proceeds with cleanup', async () => {

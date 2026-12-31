@@ -14,6 +14,7 @@ import { gatherCandidates } from './candidates.js';
 import { assertNoBlacklistedField, assertNotBlacklisted } from './blacklist.js';
 import { isAllowedPair } from './conflicts.js';
 import { conflictPolicy, memoryGuardEnabled, type ConflictPolicy } from './config.js';
+import { writeOrigin } from '../write-origin.js';
 import {
   inputOf,
   isWikiId,
@@ -36,6 +37,7 @@ export interface GuardDecision {
 /**
  * Judge a write against the stored memory. `memory` is the project memory to compare with (undefined loads
  * it from memoryRoot, the root of the notes and directives); `exclude` is the id of an item that is being written and must not be compared with itself.
+ * `cwd` is the working directory of the write, writeOrigin() when omitted: its security switch applies to the remote embedding of the candidates (see memoryEgress).
  * Throws when the policy cannot be applied: newest_wins replaces a wiki page only with OMC_WIKI_HISTORY=1.
  */
 export async function judgeMemoryWrite(
@@ -44,10 +46,11 @@ export async function judgeMemoryWrite(
   input: WriteInput,
   memory?: ProjectMemory | null,
   exclude?: string,
+  cwd: string = writeOrigin(),
 ): Promise<GuardDecision | null> {
   if (!memoryGuardEnabled()) return null;
   assertNotBlacklisted(root, [input.title, input.text, ...input.tags, ...(input.aliases ?? []), ...(input.sources ?? [])]);
-  const candidates = (await gatherCandidates(root, memoryRoot, input, memory, exclude))
+  const candidates = (await gatherCandidates(root, memoryRoot, input, memory, exclude, cwd))
     .filter(candidate => !isAllowedPair(root, input.text, candidate.text));
   const judgement = judgeWrite(input, candidates);
   // A note or a wiki page never removes a user directive: when a directive is among the sides of a conflict, the write is
@@ -202,13 +205,14 @@ function canonicalJson(value: unknown): string {
  * Judge the notes and directives of `next` that are new or changed against `previous` (project memory
  * written as a whole). Each one is settled in `next`, which the caller saves.
  * Every refusal happens before any settlement: the changed items are all judged first, then settled, so a
- * refused write leaves the wiki pages and the memory as they were.
+ * refused write leaves the wiki pages and the memory as they were. `cwd` is the working directory of the write (see judgeMemoryWrite; writeOrigin() when omitted).
  */
 export async function settleChangedMemoryItems(
   root: string,
   memoryRoot: string,
   previous: ProjectMemory | null,
   next: ProjectMemory,
+  cwd: string = writeOrigin(),
 ): Promise<GuardDecision[]> {
   if (!memoryGuardEnabled()) return [];
   // An item is unchanged only when the same id and text were stored before, whatever order its keys were written in.
@@ -225,7 +229,7 @@ export async function settleChangedMemoryItems(
 
   const judged: Array<{ id: string; decision: GuardDecision | null }> = [];
   for (const { id, item } of changed) {
-    judged.push({ id, decision: await judgeMemoryWrite(root, memoryRoot, inputOf(item), next, id) });
+    judged.push({ id, decision: await judgeMemoryWrite(root, memoryRoot, inputOf(item), next, id, cwd) });
   }
   // Under newest_wins two changed items that conflict with each other would remove each other: the write is refused
   // before anything is settled, so the caller gets the error and nothing is removed.

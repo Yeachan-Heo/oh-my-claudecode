@@ -661,6 +661,26 @@ function extraCommand(name, args) {
 
 // The shell texts that unwrapCommand collects for flock and runuser (also): the first finding, else null.
 const writeAlso = (texts, depth) => { for (const t of texts) { const f = shellOf(t, depth); if (f) return f; } return null; };
+// The text a shell runs with -c, read as bash reads its arguments: a cluster -xyz or +xyz holds letters, o and O take the next word as their value,
+// c marks that the next operand is the text, -- or the first operand ends the options. Undefined when no text is given.
+function shellCommandText(args) {
+  let command = false;
+  let i = 0;
+  while (i < args.length) {
+    const a = args[i];
+    if (a === '--') { i++; break; }
+    if (a === '--rcfile' || a === '--init-file') { i += 2; continue; }
+    if (a.startsWith('--')) { i++; continue; }
+    if (!/^[-+][A-Za-z]+$/.test(a)) break;
+    let takesValue = false;
+    for (const ch of a.slice(1)) {
+      if (ch === 'c') command = true;
+      else if (ch === 'o' || ch === 'O') takesValue = true;
+    }
+    i += takesValue ? 2 : 1;
+  }
+  return command && i < args.length ? args[i] : undefined;
+}
 // The text of a shell (bash -c, eval, ssh, a here-document fed to a shell). A text the tokenizer cannot read to its end is refused whole.
 const shellOf = (text, depth) => {
   const t = tokenizeBash(text);
@@ -852,8 +872,8 @@ function writeCommand(name, args, fed, depth) {
   }
   for (const text of fed) { const found = shellOf(text, depth); if (found && WRITE_SHELLS.has(name)) return found; if (found && name === 'ssh') return found; }
   if (WRITE_SHELLS.has(name)) {
-    const { opts, operands } = splitArgs(args, ['-o', '-O', '--rcfile', '--init-file']);
-    if (opts.some((o) => /^-[A-Za-z]*c[A-Za-z]*$/.test(o))) return operands.length ? shellOf(operands[0], depth) : null;
+    const text = shellCommandText(args);
+    return text !== undefined ? shellOf(text, depth) : null;
   }
   return null;
 }

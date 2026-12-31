@@ -1,6 +1,6 @@
 /**
  * The memory publish queue. A stored wiki page or a new project note becomes one JSON file under
- * `<omcRoot>/state/memory-publish/queue/`, named `<ms>-<random>.json`. The file lists the sinks that still have to receive it.
+ * `<memory state root>/state/memory-publish/queue/` (see publishQueueDir), named `<ms>-<random>.json`. The file lists the sinks that still have to receive it.
  * Hook processes are short, so the queue lives on disk: an entry outlives the process that wrote it. Each file is written through a
  * temporary file and a rename, so a drain never reads half an entry. Publishing is off unless `OMC_MEMORY_PUBLISH=1`.
  */
@@ -8,7 +8,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { memoryStateRoot } from '../../lib/memory-location.js';
+import { writeOrigin } from '../../lib/write-origin.js';
 import { startPublishDrain } from './drainer.js';
 import { allowedSinks, outwardEntry } from './guard.js';
 
@@ -36,6 +37,11 @@ export interface PublishEntry {
   sources: string[];
   /** ISO time the item was stored. */
   created: string;
+  /**
+   * Absolute directory the item was queued from. The external switch of that directory holds its sends (see allowedSinks). Entries queued
+   * before this field existed have none: they count from the project root.
+   */
+  cwd?: string;
   /** Sinks that still have to receive the entry. */
   sinks: PublishSinkName[];
   /** The Notion page this entry is writing: set once its first block batch is due, cleared when every block is in (see notion.ts). */
@@ -64,15 +70,19 @@ export function projectSegment(project: string): string {
   return `${name}-${createHash('sha256').update(project).digest('hex').slice(0, 8)}`;
 }
 
-export function publishQueueDir(project: string): string {
-  return join(getOmcRoot(project), 'state', 'memory-publish', 'queue');
+/**
+ * The queue of a project. With OMC_MEMORY=1 it is in the memory state root of the project (see memoryStateRoot): getOmcRoot would share one
+ * queue between every folder outside git and every bare repository.
+ */
+export function publishQueueDir(project: string, env: NodeJS.ProcessEnv = process.env): string {
+  return join(memoryStateRoot(project, env), 'state', 'memory-publish', 'queue');
 }
 
 /** The queue file names of a project, oldest first. */
-export function listPublishQueue(project: string): string[] {
+export function listPublishQueue(project: string, env: NodeJS.ProcessEnv = process.env): string[] {
   let names: string[];
   try {
-    names = readdirSync(publishQueueDir(project));
+    names = readdirSync(publishQueueDir(project, env));
   } catch {
     return [];
   }
@@ -117,14 +127,21 @@ export function sinksFor(entry: Pick<PublishEntry, 'sources'>, sinks: PublishSin
 
 /**
  * Queues entries for the sinks that are switched on. Nothing is written when publishing is off, the project is excluded or no sink
- * is on. A failed queue write is logged and never reaches the caller: the page or note is already stored.
+ * is on. `cwd` is the directory the items are written from; it is kept on each entry, and its external switch decides which sinks
+ * the entry names. Absent: the write origin (see writeOrigin). A failed queue write is logged and never reaches the caller: the page or note
+ * is already stored.
  */
-export function enqueuePublish(project: string, entries: Omit<PublishEntry, 'sinks'>[], env: NodeJS.ProcessEnv = process.env): void {
+export function enqueuePublish(
+  project: string,
+  entries: Omit<PublishEntry, 'sinks'>[],
+  env: NodeJS.ProcessEnv = process.env,
+  cwd: string = writeOrigin(),
+): void {
   const sinks = enabledSinks(env);
   if (entries.length === 0 || sinks.length === 0 || !publishEnabled(project, env)) return;
   try {
-    const dir = publishQueueDir(project);
-    const allowed = allowedSinks(project, sinks);
+    const dir = publishQueueDir(project, env);
+    const allowed = allowedSinks(project, sinks, cwd);
     let queued = 0;
     for (const raw of entries) {
       const targets = sinksFor(raw, allowed);
@@ -136,7 +153,7 @@ export function enqueuePublish(project: string, entries: Omit<PublishEntry, 'sin
       }
       mkdirSync(dir, { recursive: true });
       const name = `${nextStamp()}-${randomBytes(6).toString('hex')}.json`;
-      atomicWriteFileSync(join(dir, name), `${JSON.stringify({ ...entry, sinks: targets })}\n`);
+      atomicWriteFileSync(join(dir, name), `${JSON.stringify({ ...entry, cwd, sinks: targets })}\n`);
       queued += 1;
     }
     if (queued === 0) return;

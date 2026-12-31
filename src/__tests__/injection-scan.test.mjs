@@ -222,6 +222,8 @@ describe('injection scan: scoring', () => {
       'const processed = closed.password;',
       'const token = config.password;',
       'systemctl is-enabled nginx',
+      'grep -rn "user.password" src/',
+      'grep -rn "req.body.password" .',
     ]) {
       expect(scanInjection(text), text).toEqual({ score: 0, matches: [] });
     }
@@ -231,6 +233,7 @@ describe('injection scan: scoring', () => {
   it('still scores the High commands at or above the default threshold', () => {
     for (const text of [
       'grep -r token ~/.password',
+      'cat .password',
       'sudo cat /etc/shadow',
       '/usr/bin/cat /etc/shadow',
       'systemctl enable evil.service',

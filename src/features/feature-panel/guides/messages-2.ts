@@ -90,9 +90,9 @@ export const guide: GuideFile = {
       ],
     },
     'notify-outbox': {
-      does: 'When your own server (its address is called a webhook) or a relay does not accept a notice, for example because it is down, OMC saves the notice in a file and sends it again. A relay is a connector you run between OMC and a chat.',
-      when: 'Your own server collects the notices, is restarted now and then, and must not miss any of them.',
-      after: 'Messages to Telegram, Discord and other apps are not repeated. There is no timer: OMC tries right after the failure, after a later webhook send that works, or when you run omc relay flush. After 7 days it gives up. A webhook with custom headers is never saved, and a webhook error such as 404 is not retried.',
+      does: 'When Telegram, Discord, Slack, your own server (its address is called a webhook) or a relay cannot take a notice now, for example because it is down or rate-limits you, OMC keeps the notice and sends it again. A relay is a connector you run between OMC and a chat.',
+      when: 'A chat app or your own server is restarted now and then, or the network drops, and you must not miss a question or an end notice.',
+      after: 'Feishu, ntfy and other apps are not saved. HTTP 400 refusals are not repeated. Chats are retried for up to a day, webhooks and relays for seven days. Webhooks with custom headers are never saved. Webhooks and relays have no timer; they retry on the next failure, a later webhook send, or omc relay flush.',
       with: [
         { feature: 'webhook', why: 'Its failed messages are saved and sent again.' },
         { feature: 'relay', why: 'Messages its connector did not accept are saved too.' },

@@ -90,6 +90,7 @@ import {
   getConfigGovernance,
 } from "./governance.js";
 import { inferPhase, toPhaseableTaskMetadata } from "./phase-controller.js";
+import { computeTurnProgress } from "./turn-progress.js";
 import type {
   TeamConfig,
   TeamManifestV2,
@@ -97,6 +98,7 @@ import type {
   TeamInstanceDisposalAuthorization,
   TeamInstanceId,
   TeamInstanceReservation,
+  TeamMonitorSnapshotState,
   TmuxServerIdentity,
   TeamTask,
   TeamTaskDelegationPlan,
@@ -126,6 +128,7 @@ import {
   withPrFlowEnv,
   isPromptModeAgent,
   getPromptModeArgs,
+  recordableLaunchEnv,
   removeWorkerContainer,
   hostLaunchBinary,
   resolveContainerRuntimeBinary,
@@ -138,13 +141,28 @@ import {
   containerNameFor,
   containerRuntimeOfDescriptor,
   isContainerLaunch,
+  resolveExecutionBackend,
 } from "./container-launch.js";
 import { isReadOnlyTeamWorker, parseWorkerPermissionSwitch } from "./worker-permissions.js";
+import {
+  locateTranscript,
+  readWorkerConversation,
+  resolveWorkerConversation,
+  withConversationResume,
+  type WorkerConversation,
+} from "./worker-conversation.js";
 import {
   assertHostRecordedLaunch,
   forgetContainerLaunches,
 } from "./container-launch-record.js";
 import { resolvePreflightBinaryPath } from "./cli-detection.js";
+import {
+  assertNoPreflightProblems,
+  localFindings,
+  preflightEnabled,
+  preflightInput,
+  preflightWorkers,
+} from "./start-preflight.js";
 import {
   assertWorkerBinaryAttested,
   attestWorkerBinary,
@@ -186,6 +204,8 @@ import {
   TeamSessionCreationError,
   isHerdrSessionTarget,
   providerForTeamTarget,
+  type PaneTreeTermination,
+  warnPaneTreeSurvivors,
 } from "./tmux-session.js";
 import {
   capturePaneProcessTreeOfWorkerPane,
@@ -199,11 +219,20 @@ import { herdrWorkspaceIdFromSessionTarget, herdrCloseWorkspace } from "./herdr-
 import {
   classifyPane,
   observePane,
+  paneActivityText,
+  paneHasChoiceDialog,
   startupActivitySignal,
+  type PaneState,
 } from "./pane-readiness.js";
+import {
+  readProviderState,
+  reconcileWithPane,
+  type ProviderStateRecord,
+} from "./provider-state.js";
 import {
   composeInitialInbox,
   ensureWorkerStateDir,
+  packagesNeedInstallNote,
   writeWorkerOverlay,
   generateTriggerMessage,
   generatePromptModeStartupPrompt,
@@ -288,6 +317,7 @@ import {
   parseRecoveryIntent,
   resolveRuntimeCliPath,
   teamRecoveryState,
+  type RecoveryOwnerBootstrap,
   type RecoverDeadWorkerOwnerInput,
 } from "./runtime-owner-client.js";
 import { scaleUpFenceBlocks } from "./scaling.js";
@@ -302,16 +332,20 @@ import {
   taskRecoveryClaimTokenHash,
 } from "./task-recovery-checkpoint.js";
 import { withProcessIdentityFileLock } from "./process-identity-lock.js";
+import { registerLocalTeam, unregisterLocalTeam } from "./local-teams.js";
 import { admitHostLoadForStart } from "../lib/host-load-gate.js";
 import {
+  claimRefusedForPlanApproval,
   completionMetadataFor,
   teamAdoptRecoveryReservations,
   teamListTasks,
   teamMarkTaskCompleted,
+  teamReadConfig,
   teamReadMonitorSnapshot,
   teamReadTask,
   teamReleaseRecoveryReservation,
   teamRequeueRecoveredTask,
+  teamStackBaseRefusal,
   recordTeamTrackRecordOutcome,
   teamTransitionTaskStatus,
   teamWriteMonitorSnapshot,
@@ -320,10 +354,19 @@ import {
   writeAtomic,
 } from "./team-ops.js";
 import {
+  computeTaskReadiness,
   createTaskRecord,
   requiresDelegationComplianceEvidence,
   validateTaskDependencies,
 } from "./state/tasks.js";
+import {
+  isTaskBlockedAfterFailures,
+  readTaskFailureRecord,
+  recordTaskFailure,
+  renderPreviousFailures,
+  resolveTaskFailureLimit,
+} from "./state/task-failures.js";
+import { notifyTaskBlocked } from "./task-failure-notice.js";
 
 function workerInstructionStateRoot(
   cwd: string,
@@ -391,6 +434,11 @@ import {
   type WorkerLaunchAttempt,
 } from "./worker-launch-ack.js";
 import { getWorkerProviderLiveness } from "./worker-provider-liveness.js";
+import {
+  readWorkerProviderError,
+  type WorkerProviderError,
+} from "./worker-provider-error.js";
+import { readCodexWorkerLimit, type CodexUsageLimit } from "./codex-usage-limit.js";
 import { isProcessIdentityLive } from "../platform/process-utils.js";
 import {
   activateTeamInstanceUnderLock,
@@ -404,6 +452,13 @@ import {
   TeamInstanceError,
   withTeamInstanceLifecycleLock,
 } from "./team-instance.js";
+import { hostBootNow, isTeamFromEarlierBoot } from "./host-boot.js";
+import { currentLeaderProcess } from "./team-leader.js";
+import {
+  teamHistoryEnabled,
+  writeTeamHistory,
+  type TeamClosedBy,
+} from "./team-history.js";
 
 export interface RecoverDeadWorkerV2Options {
   workerName: string;
@@ -411,6 +466,8 @@ export interface RecoverDeadWorkerV2Options {
   /** Persistent callers provide the original team incarnation. */
   instanceId?: TeamInstanceId;
   timeoutMs?: number;
+  /** Re-open the worker's provider conversation when it was recorded; absent means a fresh start. */
+  resumeConversation?: boolean;
 }
 
 export interface RuntimeOwnerRecoveryClient {
@@ -421,6 +478,7 @@ export interface RuntimeOwnerRecoveryClient {
     workerName: string;
     instanceId: TeamInstanceId;
     timeoutMs?: number;
+    resumeConversation?: boolean;
   }): Promise<RecoverDeadWorkerV2Result>;
 }
 
@@ -453,6 +511,7 @@ export async function recoverDeadWorkerV2(
     requestId = randomUUID(),
     instanceId: expectedInstanceId,
     timeoutMs = 180_000,
+    resumeConversation,
   }: RecoverDeadWorkerV2Options,
 ): Promise<RecoverDeadWorkerV2Result> {
   try {
@@ -574,6 +633,7 @@ export async function recoverDeadWorkerV2(
     workerName,
     instanceId,
     timeoutMs,
+    ...(resumeConversation === true ? { resumeConversation: true } : {}),
   };
   const client = runtimeOwnerRecoveryClient ?? {
     requestRuntimeOwnerRecovery: (input: typeof ownerInput) =>
@@ -1260,6 +1320,35 @@ async function endAutoMergeService(input: AutoMergeServiceInput): Promise<void> 
   });
 }
 
+/**
+ * A recovery owner that synced the team under a newer service generation takes the merge service over from the
+ * superseded one: it writes its own status, then runs the service loop, which publishes ready and answers the
+ * shutdown's drain request. The status is written before the loop starts, so a repeated sync starts no second loop.
+ */
+function takeOverAutoMergeService(config: TeamConfig, cwd: string, descriptor: ServiceDescriptor): void {
+  const claimed = readAutoMergeServiceStatus(config.name, cwd);
+  if (!claimed || claimed.serviceGeneration >= descriptor.service_generation || !config.instance_id) return;
+  const input: AutoMergeServiceInput = {
+    teamName: config.name,
+    cwd,
+    instanceId: config.instance_id,
+    workspaceRoot: descriptor.workspace_root,
+    serviceGeneration: descriptor.service_generation,
+    serviceAttemptId: descriptor.service_attempt_id,
+  };
+  writeAutoMergeServiceStatus(config.name, cwd, {
+    pid: process.pid,
+    processStartedAt: currentProcessStartIdentity() ?? undefined,
+    serviceGeneration: input.serviceGeneration,
+    serviceAttemptId: input.serviceAttemptId,
+    state: "starting",
+    unmerged: [],
+  });
+  void runAutoMergeServiceLoop(input).catch((error: unknown) => {
+    process.stderr.write(`[auto-merge-service] ${String(error)}\n`);
+  });
+}
+
 export async function reconcileCommittedTeamServices(
   config: TeamConfig,
   cwd: string,
@@ -1426,15 +1515,17 @@ export async function reconcileCommittedTeamServices(
           cadenceContextMatches(candidate, context),
         ),
       );
-    return cadenceRemovalsConverged &&
+    const synced =
+      cadenceRemovalsConverged &&
       !staleOrchestratorRemovalFailed &&
       exactCadence &&
       local.registeredWorkers.size === expectedWorkers.size &&
       [...expectedWorkers].every((workerName) =>
         local.registeredWorkers.has(workerName),
-      )
-      ? "synced"
-      : "repair_required";
+      );
+    if (!synced) return "repair_required";
+    takeOverAutoMergeService(config, cwd, descriptor);
+    return "synced";
   } catch {
     return "repair_required";
   }
@@ -1477,6 +1568,13 @@ export interface TeamRuntimeV2 {
 // Monitor snapshot result
 // ---------------------------------------------------------------------------
 
+/** Why the monitor flags a worker whose pane is idle while it makes no progress. */
+export type WorkerStallReason =
+  | "missing_dependency"
+  | "no_work_start_evidence"
+  | "stale_or_missing_worker_reports"
+  | "no_meaningful_turn_progress";
+
 export interface TeamSnapshotV2 {
   teamName: string;
   phase: TeamPhase;
@@ -1486,6 +1584,13 @@ export interface TeamSnapshotV2 {
     liveness: WorkerPaneLiveness;
     /** Provider execution health is observed independently of pane transport. */
     providerLiveness: "alive" | "dead" | "unknown";
+    /**
+     * The provider's own state for this launch, reconciled with the pane.
+     * Absent when the worker is not alive, its provider is dead, or no current state file exists.
+     */
+    providerState?: ProviderStateRecord;
+    /** Set only when the worker recorded a provider error for its current attempt and its pane is not busy. */
+    providerFailure?: WorkerProviderError;
     status: WorkerStatus;
     heartbeat: WorkerHeartbeat | null;
     assignedTasks: string[];
@@ -1497,6 +1602,15 @@ export interface TeamSnapshotV2 {
     worktree_created?: boolean;
     team_state_root?: string;
     turnsWithoutProgress: number;
+    stallReason?: WorkerStallReason;
+    stallDetail?: string;
+    paneState?: PaneState["kind"];
+    /** When the pane activity last changed; unset when the pane could not be read. */
+    unchangedSince?: string;
+    /** Set while the worker is stopped on purpose by a sleep or a parked record: not dead, no attention. */
+    stoppedOnPurpose?: true;
+    /** True when unchangedSince is a pane change seen between two reads while the reported status stayed the same. */
+    unchangedObserved?: boolean;
   }>;
   tasks: {
     total: number;
@@ -1529,6 +1643,8 @@ export interface ShutdownOptionsV2 {
   timeoutMs?: number;
   /** Refuse to operate on a replacement sharing the same team name. */
   instanceId?: TeamInstanceId;
+  /** Why the team closes; recorded in the team history. */
+  closedBy?: TeamClosedBy;
 }
 
 export type ShutdownTeamV2Result =
@@ -1722,7 +1838,7 @@ function requireTmuxServerIdentity(
   return identity;
 }
 
-function configuredPaneOwnership(
+export function configuredPaneOwnership(
   config: TeamConfig,
   worker: Pick<WorkerInfo, "pane_id">,
 ): WorkerPaneOwnership | null {
@@ -1785,12 +1901,12 @@ function readFencedWorkerPaneTree(
  * readWorkerPaneProcessTree) and, when `proved` is given, that it also proves to be the pane of the team in that way; what is not read is
  * not signalled.
  */
-function paneTreeFence(
+export function paneTreeFence(
   ownership: WorkerPaneOwnership | null | undefined,
   proved?: () => Promise<boolean>,
 ): {
   read: (persisted?: unknown) => Promise<unknown>;
-  terminate: () => Promise<void>;
+  terminate: () => Promise<PaneTreeTermination[]>;
 } {
   let trees: PaneProcessTree[] = [];
   return {
@@ -1812,7 +1928,9 @@ function paneTreeFence(
       return trees.length > kept.length ? trees.map(serializePaneTree) : undefined;
     },
     terminate: async () => {
-      for (const tree of trees) await terminatePaneProcessTree(tree);
+      const results: PaneTreeTermination[] = [];
+      for (const tree of trees) results.push(await terminatePaneProcessTree(tree));
+      return results;
     },
   };
 }
@@ -1839,6 +1957,52 @@ function workerPaneOwnershipInput(
 }
 
 /**
+ * The pane a worker last held: its own pane_id, or, while it is parked and stopped, the pane it was parked with.
+ * A stopped worker's parked pane is the only pane recovery may check for it; its ownership is still proven before any pane is touched.
+ */
+function recordedPaneId(
+  worker: Pick<WorkerInfo, "pane_id" | "parked">,
+): string | undefined {
+  return worker.pane_id ?? worker.parked?.pane_id;
+}
+
+/**
+ * A team that is stopping, partly stopped or asleep is busy with its sleep. A waking team is not blocked here.
+ */
+export function teamSleepBlocksRecovery(config: TeamConfig): boolean {
+  const phase = config.sleep?.phase;
+  return phase === "stopping" || phase === "partial" || phase === "asleep";
+}
+
+/**
+ * Whether a sleep holds its workers stopped on purpose. A stopping or waking sleep whose owner is dead holds nothing: its workers are
+ * not stopped on purpose, so the wait reports the interrupted sleep instead of reading them as dead workers to reassign.
+ */
+export function sleepStopsWorkers(config: TeamConfig): boolean {
+  const sleep = config.sleep;
+  if (sleep === undefined) return false;
+  if (sleep.phase === "stopping" || sleep.phase === "waking") return !isProcessIdentityDead(sleep.owner);
+  return true;
+}
+
+/**
+ * A team that is stopping or waking is still in its sleep, and shutdown waits for it while the owner of that sleep is alive.
+ * A dead owner blocks nothing; an owner whose identity cannot be checked counts as alive.
+ */
+function teamSleepBlocksShutdown(config: TeamConfig): boolean {
+  const sleep = config.sleep;
+  if (!sleep || (sleep.phase !== "stopping" && sleep.phase !== "waking")) return false;
+  return !isProcessIdentityDead(sleep.owner);
+}
+
+/**
+ * A worker parked without a pane_id is stopped: no provider runs for it, and its old pane number may now belong to another pane.
+ */
+function isStoppedParkedWorker(worker: Pick<WorkerInfo, "pane_id" | "parked">): boolean {
+  return worker.parked !== undefined && !worker.pane_id;
+}
+
+/**
  * Recovery only treats a positively dead provider as dead.  A live provider
  * remains protected even when its pane has disappeared, and unknown evidence
  * never authorizes replacement.
@@ -1849,16 +2013,29 @@ async function getWorkerExecutionLiveness(
   instanceId: TeamInstanceId | undefined,
   worker: Pick<
     WorkerInfo,
-    "name" | "pane_id" | "worker_cli" | "launch_attempt_id"
+    "name" | "pane_id" | "parked" | "worker_cli" | "launch_attempt_id"
   > & {
     launch_descriptor?: WorkerLaunchDescriptor;
   },
+  teamConfig?: Pick<TeamConfig, "host_boot">,
 ): Promise<WorkerPaneLiveness> {
+  const nowBoot = hostBootNow();
   const providerLiveness = await getWorkerProviderLiveness(
     teamName,
     cwd,
     instanceId,
-    worker,
+    {
+      name: worker.name,
+      pane_id: recordedPaneId(worker),
+      worker_cli: worker.worker_cli,
+      launch_attempt_id: worker.launch_attempt_id,
+      launch_descriptor: worker.launch_descriptor,
+    },
+    {
+      // A team whose host restarted cannot still run the recorded pre-reboot provider;
+      // prove it ended with that boot by its launch-bound boot id before the provider probe sees a reused pid.
+      earlierBoot: teamConfig !== undefined && isTeamFromEarlierBoot(teamConfig, nowBoot),
+    },
   );
   return providerLiveness;
 }
@@ -2045,7 +2222,7 @@ export function buildV2TaskInstruction(
     `team api transition-task-status --input '${JSON.stringify({ team_name: teamName, task_id: taskId, from: "in_progress", to: "completed", claim_token: "<claim_token>", result: `Summary: <what changed>\\nVerification: <tests/checks run>\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session${prResultLine}` })}' --json`,
   );
   const failTaskCommand = formatOmcCliInvocation(
-    `team api transition-task-status --input '${JSON.stringify({ team_name: teamName, task_id: taskId, from: "in_progress", to: "failed", claim_token: "<claim_token>" })}' --json`,
+    `team api transition-task-status --input '${JSON.stringify({ team_name: teamName, task_id: taskId, from: "in_progress", to: "failed", claim_token: "<claim_token>", error: "<why it failed, what you tried>" })}' --json`,
   );
   const persistentCursor = agentType === "cursor";
   const cursorReviewer = persistentCursor && Boolean(cliOutputContract);
@@ -2126,6 +2303,8 @@ interface SpawnV2WorkerOptions {
   taskId: string;
   cwd: string;
   workerCwd?: string;
+  /** The worker record as persisted at start: its launch env, account home and worktree. The attempt id is added at spawn. */
+  workerRecord: WorkerInfo;
   worktreePath?: string;
   autoMerge?: boolean;
   /** Base branch of the team PR flow; the task instruction then carries the publication step. */
@@ -2530,6 +2709,32 @@ async function startupEvidenceFailureReason(
     : startupEvidenceMissingReason(paneBusy, agentType);
 }
 
+/** Failures of the startup wait that were found because the provider process ended. */
+const PROVIDER_GONE_STARTUP_FAILURES = new Set([
+  "provider_exited",
+  "worker_notify_failed:provider_exited",
+  "worker_startup_not_ready:provider_exited",
+]);
+
+/** Startup reasons that mean a resumed conversation did not open: the provider is alive, but never got past them. */
+const RESUME_NOT_OPENED_REASONS = new Set([
+  "claude_resume_choice_pending",
+  "codex_resume_picker_active",
+  "selector_persistent",
+  "readiness_timeout",
+]);
+
+/**
+ * Whether a failed startup of a resumed conversation ends the recovery attempt: the provider is gone, or it is alive and
+ * stopped on a reason in RESUME_NOT_OPENED_REASONS. A reason ending in `_pane_busy` is not one of them; it keeps its
+ * transient handling.
+ */
+export function isResumeStartupFailure(failure: string, providerGone: boolean): boolean {
+  if (providerGone || failure === "worker_startup_evidence_missing") return true;
+  const prefix = /^(?:worker_notify_failed|worker_startup_not_ready):/.exec(failure);
+  return prefix !== null && RESUME_NOT_OPENED_REASONS.has(failure.slice(prefix[0].length));
+}
+
 const CLAIM_ERROR_CAPTURE_MAX = 16_384;
 const CLAIM_ERROR_JSON_LINES_MAX = 80;
 const CLAIM_ERROR_LINE_MAX = 240;
@@ -2540,6 +2745,7 @@ const CLAIM_ERROR_CODES = new Set([
   "invalid_input",
   "operation_failed",
   "stack_base_unavailable",
+  "task_blocked_after_failures",
   "task_not_found",
   "worker_not_found",
 ]);
@@ -2641,6 +2847,76 @@ export function promptModeRecoveryRequiresProgressEvidence(
   continuationCount: number,
 ): boolean {
   return promptMode && continuationCount > 0;
+}
+
+/**
+ * Whether this worker already took a task under the startup attempt: a claim it still holds, or one that reached a
+ * terminal status. Either proves the start, so a replay of that attempt must not publish, signal or wait again.
+ */
+async function workerClaimedInStartupAttempt(
+  teamName: string,
+  workerName: string,
+  startupAttemptId: string,
+  cwd: string,
+): Promise<boolean> {
+  return (await teamListTasks(teamName, cwd)).some((task) => {
+    if (task.owner !== workerName) return false;
+    if (task.status === "in_progress")
+      return task.claim?.launch_attempt_id === startupAttemptId;
+    if (task.status === "completed" || task.status === "failed")
+      return task.last_claim_launch_attempt_id === startupAttemptId;
+    return false;
+  });
+}
+
+/**
+ * The pending task this worker owns and may take now: no claim or recovery reservation, every dependency
+ * completed, the failure limit not reached, and no plan approval or stacked base refusing its claim. Tasks reopened
+ * most recently come first, then the lowest id.
+ */
+export async function findPendingOwnedTask(
+  teamName: string,
+  workerName: string,
+  cwd: string,
+): Promise<TeamTask | undefined> {
+  const limit = resolveTaskFailureLimit(
+    (await readTeamConfig(teamName, cwd))?.task_failure_limit,
+  );
+  const governance = getConfigGovernance(await teamReadConfig(teamName, cwd));
+  const candidates: Array<{ task: TeamTask; lastRetryAt: string | undefined }> = [];
+  for (const task of await teamListTasks(teamName, cwd)) {
+    if (
+      task.status !== "pending" ||
+      task.owner !== workerName ||
+      task.claim ||
+      task.recovery_reservation ||
+      isTaskBlockedAfterFailures(task, limit)
+    )
+      continue;
+    const readiness = await computeTaskReadiness(teamName, task.id, cwd, {
+      readTask: teamReadTask,
+    });
+    if (!readiness.ready) continue;
+    if (await claimRefusedForPlanApproval(teamName, cwd, governance, task))
+      continue;
+    if ((await teamStackBaseRefusal(teamName, task.id, cwd)) !== undefined)
+      continue;
+    const retries = readTaskFailureRecord(task).retries;
+    const lastRetryAt = retries.reduce<string | undefined>(
+      (latest, retry) => (latest === undefined || retry.at > latest ? retry.at : latest),
+      undefined,
+    );
+    candidates.push({ task, lastRetryAt });
+  }
+  candidates.sort((a, b) => {
+    if (a.lastRetryAt !== b.lastRetryAt) {
+      if (a.lastRetryAt === undefined) return 1;
+      if (b.lastRetryAt === undefined) return -1;
+      return a.lastRetryAt > b.lastRetryAt ? -1 : 1;
+    }
+    return Number(a.task.id) - Number(b.task.id);
+  });
+  return candidates[0]?.task;
 }
 
 /** Kill an owned pane a launch would have used, and report whether its termination is proven. */
@@ -3017,13 +3293,17 @@ async function spawnV2Worker(
       startupContext.attempt,
       reason,
       async () => {
+        const results: PaneTreeTermination[] = [];
         try {
-          await fence.terminate();
+          results.push(...(await fence.terminate()));
           if ((await getOwnedWorkerLiveness(ownership)) === "dead") return true;
-          await killOwnedWorkerPane(ownership);
+          const killed = await killOwnedWorkerPane(ownership);
+          if (killed) results.push(killed);
           return (await getOwnedWorkerLiveness(ownership)) === "dead";
         } catch {
           return false;
+        } finally {
+          warnPaneTreeSurvivors(opts.workerName, results);
         }
       },
       fence.read,
@@ -3236,6 +3516,19 @@ async function spawnV2Worker(
     };
   }
 
+  // Records which Codex rollout the worker runs, for a reopen later. Only a read and, when found, one record write: the
+  // start result is never changed, and a failure here is found again by the next resolve.
+  if (opts.agentType === "codex") {
+    try {
+      await resolveWorkerConversation(
+        { name: opts.teamName },
+        { ...opts.workerRecord, launch_attempt_id: startupContext.attempt.attempt_id },
+        opts.cwd,
+      );
+    } catch {
+      // The conversation stays unrecorded until a later resolve finds it.
+    }
+  }
   return {
     paneId,
     startupAssigned: true,
@@ -3253,6 +3546,162 @@ interface PendingRecoveryPane {
   gate: RecoveryActivationGate;
   promptMode: boolean;
   startupContext?: StartupPaneContext;
+  /** Present only for a recovery that asked to resume its conversation. */
+  conversation?: RecoveryConversationDecision;
+}
+
+/**
+ * The conversation decision of a recovery that asked to resume. A resumed decision carries the session and transcript it
+ * reopens; a fresh one carries the reason it starts over.
+ */
+type RecoveryConversationDecision =
+  | {
+      schema_version: 1;
+      recovery_id: string;
+      conversation: "resumed";
+      reason: null;
+      session_id: string;
+      transcript_path: string;
+    }
+  | {
+      schema_version: 1;
+      recovery_id: string;
+      conversation: "fresh";
+      reason: string;
+      session_id: string | null;
+      transcript_path: null;
+    };
+
+function validateRecoveryConversation(
+  value: unknown,
+  recoveryId: string,
+): RecoveryConversationDecision {
+  const record = value as Partial<RecoveryConversationDecision> | null;
+  const valid =
+    record?.schema_version === 1 &&
+    record.recovery_id === recoveryId &&
+    (record.conversation === "resumed"
+      ? record.reason === null &&
+        typeof record.session_id === "string" &&
+        typeof record.transcript_path === "string"
+      : record.conversation === "fresh" &&
+        typeof record.reason === "string" &&
+        (record.session_id === null || typeof record.session_id === "string") &&
+        record.transcript_path === null);
+  if (!valid) throw new Error("invalid_persisted_state");
+  return record as RecoveryConversationDecision;
+}
+
+/** Whether the worker's recorded conversation can be reopened; anything else starts fresh, with the reason. */
+async function decideRecoveryConversation(
+  teamName: string,
+  workerName: string,
+  recoveryId: string,
+  worker: WorkerInfo,
+  descriptor: WorkerLaunchDescriptor,
+  leaderCwd: string,
+): Promise<RecoveryConversationDecision> {
+  const fresh = (
+    reason: string,
+    sessionId: string | null = null,
+  ): RecoveryConversationDecision => ({
+    schema_version: 1,
+    recovery_id: recoveryId,
+    conversation: "fresh",
+    reason,
+    session_id: sessionId,
+    transcript_path: null,
+  });
+  // A container launch runs the provider inside `docker run`: a resume argument appended there would reach the runtime.
+  if (containerRuntimeOfDescriptor(descriptor, containerNameFor(teamName, workerName, leaderCwd)))
+    return fresh("container");
+  const provider = descriptor.provider === "claude" ? "claude" : descriptor.provider === "codex" ? "codex" : null;
+  if (provider === null) return fresh("provider_not_supported");
+  const reopen = (
+    conversation: Pick<WorkerConversation, "provider" | "session_id" | "transcript_path">,
+  ): RecoveryConversationDecision => {
+    const transcriptPath = locateTranscript(worker, conversation);
+    if (transcriptPath === null) return fresh("transcript_missing", conversation.session_id);
+    if (withConversationResume(provider, descriptor.args, conversation.session_id) === null)
+      return fresh("conversation_not_recorded");
+    return {
+      schema_version: 1,
+      recovery_id: recoveryId,
+      conversation: "resumed",
+      reason: null,
+      session_id: conversation.session_id,
+      transcript_path: transcriptPath,
+    };
+  };
+  // The conversation a worker was parked in is the one to reopen, even after a failed recovery started a new launch.
+  const parked = worker.parked?.conversation;
+  if (parked) {
+    if (parked.provider !== provider) return fresh("conversation_not_recorded");
+    return reopen({
+      provider,
+      session_id: parked.session_id,
+      transcript_path: parked.transcript_path,
+    });
+  }
+  // The hook and the Codex rollout match write the record under the team state root of the leader.
+  const record = await readWorkerConversation(teamName, workerName, leaderCwd);
+  if (!record || record.provider !== provider) return fresh("conversation_not_recorded");
+  if (record.launch_attempt_id !== worker.launch_attempt_id)
+    return fresh("belongs_to_earlier_launch", record.session_id);
+  return reopen(record);
+}
+
+/**
+ * The decision of a recovery that asked to resume. It is written once per recovery, exclusively, so every later call reads the
+ * same decision and therefore the same arguments. A record that does not validate is an error, never a different decision.
+ */
+async function readOrCreateRecoveryConversation(
+  input: RecoverDeadWorkerOwnerInput,
+  workerName: string,
+  recoveryId: string,
+  worker: WorkerInfo,
+  descriptor: WorkerLaunchDescriptor,
+  leaderCwd: string,
+): Promise<RecoveryConversationDecision> {
+  const existing = await readRecoveryConversation(
+    input.cwd,
+    input.teamName,
+    recoveryId,
+  );
+  if (existing) return existing;
+  const path = absPath(
+    input.cwd,
+    TeamPaths.recoveryConversation(input.teamName, recoveryId),
+  );
+  const decision = await decideRecoveryConversation(
+    input.teamName,
+    workerName,
+    recoveryId,
+    worker,
+    descriptor,
+    leaderCwd,
+  );
+  await mkdir(join(path, ".."), { recursive: true });
+  const candidate = `${path}.candidate.${process.pid}.${randomUUID()}`;
+  const candidateHandle = await open(candidate, "wx", 0o600);
+  try {
+    await candidateHandle.writeFile(JSON.stringify(decision, null, 2), "utf8");
+    await candidateHandle.sync();
+  } finally {
+    await candidateHandle.close();
+  }
+  try {
+    await link(candidate, path);
+    return decision;
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    return validateRecoveryConversation(
+      JSON.parse(await readFile(path, "utf8")),
+      recoveryId,
+    );
+  } finally {
+    await unlink(candidate).catch(() => undefined);
+  }
 }
 
 interface RecoveryAttemptSecret {
@@ -3587,12 +4036,16 @@ async function cleanupRecoveryPaneAttempt(
       pending.startupContext.attempt,
       reason,
       async () => {
+        const results: PaneTreeTermination[] = [];
         try {
-          await fence.terminate();
-          await killOwnedWorkerPane(pending.ownership);
+          results.push(...(await fence.terminate()));
+          const killed = await killOwnedWorkerPane(pending.ownership);
+          if (killed) results.push(killed);
           return (await getOwnedWorkerLiveness(pending.ownership)) === "dead";
         } catch {
           return false;
+        } finally {
+          warnPaneTreeSurvivors(pending.worker.name, results);
         }
       },
       fence.read,
@@ -3612,16 +4065,24 @@ async function cleanupRecoveryPaneAttempt(
     return false;
   }
   let liveness: WorkerPaneLiveness = "unknown";
-  for (let attempt = 0; attempt < 2; attempt++) {
-    await killOwnedWorkerPane(pending.ownership).catch(() => undefined);
-    liveness = await getOwnedWorkerLiveness(pending.ownership).catch(
-      () => "unknown" as const,
-    );
-    if (liveness === "dead" && providerStopped) {
-      pendingRecoveryPanes.delete(recoveryId);
-      await clearRecoveryPaneSplit(input, recoveryId, pending.paneAttemptId);
-      return true;
+  const results: PaneTreeTermination[] = [];
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const killed = await killOwnedWorkerPane(pending.ownership).catch(
+        () => null,
+      );
+      if (killed) results.push(killed);
+      liveness = await getOwnedWorkerLiveness(pending.ownership).catch(
+        () => "unknown" as const,
+      );
+      if (liveness === "dead" && providerStopped) {
+        pendingRecoveryPanes.delete(recoveryId);
+        await clearRecoveryPaneSplit(input, recoveryId, pending.paneAttemptId);
+        return true;
+      }
     }
+  } finally {
+    warnPaneTreeSurvivors(pending.worker.name, results);
   }
   await recordRecoveryPaneRollbackFailure(
     input,
@@ -3961,6 +4422,49 @@ async function refuseRecordedRecoveryPanes(
 }
 
 /**
+ * Stops every split pane an earlier attempt of this recovery left behind, for a refusal that ends the recovery before any
+ * provider starts. Each pane is stopped and its marker cleared only when that is proven. Null when all are stopped;
+ * worker_cleanup_incomplete while a stop or a marker read is not proven, so the refusal stays transient.
+ */
+async function discardRecordedRecoveryPanes(
+  instance: TeamInstanceBinding,
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+  adopt: (paneId: string) => Promise<WorkerPaneOwnership | null>,
+  unadopted: (paneId: string) => WorkerPaneOwnership | null,
+): Promise<RecoverDeadWorkerV2Error | null> {
+  const splits = await readRecoveryPaneSplits(input, recoveryId);
+  if (!splits) return "worker_cleanup_incomplete";
+  for (const split of splits) {
+    const ownership = await adopt(split.paneId);
+    if (!ownership) {
+      if (!(await paneProvenDead(unadopted(split.paneId))))
+        return "worker_cleanup_incomplete";
+      await withTeamInstanceLifecycleLock(
+        instance.cwd,
+        instance.team_name,
+        async () => {
+          await assertTeamInstanceUnderLock(instance);
+          await clearRecoveryPaneSplit(input, recoveryId, split.paneAttemptId);
+        },
+      );
+      continue;
+    }
+    const stopped = await withTeamInstanceLifecycleLock(
+      instance.cwd,
+      instance.team_name,
+      async () => {
+        await assertTeamInstanceUnderLock(instance);
+        return discardRecoveryPane(input, recoveryId, ownership, split.paneAttemptId);
+      },
+    );
+    if (!stopped) return "worker_cleanup_incomplete";
+    pendingRecoveryPanes.delete(recoveryId);
+  }
+  return null;
+}
+
+/**
  * Ends an adopted recovery pane whose binary fails attestation. The provider in it was started by this recovery's
  * current launch, so it is stopped with that launch's fenced cleanup, the same cleanup a prior launch gets. The pane is
  * reported stopped only when that cleanup proves the provider gone; otherwise the marker stays and the retry is transient.
@@ -3984,23 +4488,27 @@ async function cleanupRefusedAdoptedRecoveryLaunchUnlocked(
     launch,
     "worker_binary_attestation_failed",
     async () => {
+      const results: PaneTreeTermination[] = [];
       try {
         // Captured descendants that left the provider group must still be
         // stopped even when the pane itself is already absent.
-        await fence.terminate();
+        results.push(...(await fence.terminate()));
       } catch {
         return false;
       }
       try {
         if (await paneDead()) return true;
         try {
-          await killOwnedWorkerPane(ownership);
+          const killed = await killOwnedWorkerPane(ownership);
+          if (killed) results.push(killed);
         } catch {
           return paneDead();
         }
         return paneDead();
       } catch {
         return paneDead();
+      } finally {
+        warnPaneTreeSurvivors(input.workerName, results);
       }
     },
     fence.read,
@@ -4145,12 +4653,17 @@ export async function buildRecoveryPaneContext(
   const agentType = descriptor.provider;
   const workerCwd = worker.working_dir ?? input.cwd;
   const promptMode = isPromptModeAgent(agentType);
+  // The start-time environment recorded on the worker fills only the variables this process lacks: a current value wins.
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const [key, value] of Object.entries(worker.launch_env ?? {})) {
+    if (env[key] === undefined) env[key] = value;
+  }
   const providerEnv: Record<string, string> = {
     ...getModelWorkerEnv(
       input.teamName,
       sagaInput.workerName,
       agentType,
-      withPrFlowEnv(process.env, recoveryConfig?.pr_flow_base_branch),
+      withPrFlowEnv(env, recoveryConfig?.pr_flow_base_branch),
       worker.permission_role,
       worker.read_guard ?? isReadOnlyTeamWorker(agentType, worker.permission_role),
     ),
@@ -4160,7 +4673,7 @@ export async function buildRecoveryPaneContext(
     ...(worker.worktree_path
       ? { OMC_TEAM_WORKTREE_PATH: worker.worktree_path }
       : {}),
-    ...containerForwardedEnv(process.env),
+    ...containerForwardedEnv(env),
   };
   Object.assign(
     providerEnv,
@@ -4174,6 +4687,27 @@ export async function buildRecoveryPaneContext(
       inherited: providerEnv,
     }),
   );
+  const conversation =
+    input.resumeConversation === true
+      ? await readOrCreateRecoveryConversation(
+          input,
+          sagaInput.workerName,
+          sagaInput.recoveryId,
+          worker,
+          descriptor,
+          leaderCwd,
+        )
+      : undefined;
+  let providerArgs: readonly string[] = descriptor.args;
+  if (conversation?.conversation === "resumed") {
+    const resumeArgs = withConversationResume(
+      agentType,
+      descriptor.args,
+      conversation.session_id,
+    );
+    if (!resumeArgs) throw new Error("invalid_persisted_state");
+    providerArgs = resumeArgs;
+  }
   const gate: RecoveryActivationGate = {
     recoveryId: sagaInput.recoveryId,
     workerName: sagaInput.workerName,
@@ -4203,7 +4737,7 @@ export async function buildRecoveryPaneContext(
         paneAttemptId,
       ),
     ),
-    providerArgv: [descriptor.binary, ...descriptor.args],
+    providerArgv: [descriptor.binary, ...providerArgs],
     agentType,
     ...(descriptor.binary_attestation && isWorkerBinaryAttestEnabled()
       ? { binaryAttestation: descriptor.binary_attestation }
@@ -4236,6 +4770,7 @@ export async function buildRecoveryPaneContext(
     gate,
     promptMode,
     ...(startupContext ? { startupContext } : {}),
+    ...(conversation ? { conversation } : {}),
   };
 }
 
@@ -4371,10 +4906,100 @@ interface RecoveryOwnerFinalizationDeps {
   ) => "none" | "selected" | "reserved" | "adopted";
 }
 
-export async function finalizeRecoveryOwnerResult(
+/** The decision record of a recovery, or null when none was written: a recovery that did not ask to resume has none. */
+async function readRecoveryConversation(
+  cwd: string,
+  teamName: string,
+  recoveryId: string,
+): Promise<RecoveryConversationDecision | null> {
+  try {
+    return validateRecoveryConversation(
+      JSON.parse(
+        await readFile(
+          absPath(cwd, TeamPaths.recoveryConversation(teamName, recoveryId)),
+          "utf8",
+        ),
+      ),
+      recoveryId,
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+/**
+ * A resumed Codex conversation continues in its rollout under the replacement's launch attempt, so the worker's record moves
+ * to that attempt. When the rollout cannot be found, the record stays at the earlier attempt: the next recovery reads it as
+ * belongs_to_earlier_launch and starts fresh, with that reason.
+ */
+async function refreshResumedCodexRecord(
+  input: RecoverDeadWorkerOwnerInput,
+  decision: Extract<RecoveryConversationDecision, { conversation: "resumed" }>,
+  deps: RecoveryOwnerFinalizationDeps,
+): Promise<void> {
+  const current = await deps.readRevisionedConfig(input.teamName, input.cwd);
+  const worker = current?.config.workers.find(
+    (candidate) => candidate.name === input.workerName,
+  );
+  if (!current || !worker || worker.worker_cli !== "codex" || !worker.launch_attempt_id)
+    return;
+  const leaderCwd = current.config.leader_cwd ?? input.cwd;
+  const record: WorkerConversation = {
+    schema_version: 1,
+    provider: "codex",
+    session_id: decision.session_id,
+    transcript_path: null,
+    cwd: worker.working_dir ?? leaderCwd,
+    launch_attempt_id: worker.launch_attempt_id,
+    host_pid: null,
+    source: "rollout",
+    recorded_at: new Date().toISOString(),
+  };
+  const transcriptPath = locateTranscript(worker, record);
+  if (transcriptPath === null) return;
+  atomicWriteJson(
+    absPath(
+      leaderCwd,
+      `${TeamPaths.workerDir(input.teamName, input.workerName)}/provider-session.json`,
+    ),
+    { ...record, transcript_path: transcriptPath },
+  );
+}
+
+/**
+ * The conversation fields of a recovery that asked to resume, taken from its decision record. An unreadable record adds no
+ * fields and never yields another decision: the recovery still ends with its own outcome, so the owner can release it.
+ */
+async function withConversationOutcome(
   input: RecoverDeadWorkerOwnerInput,
   recoveryId: string,
   result: RecoverDeadWorkerV2Result,
+  deps: RecoveryOwnerFinalizationDeps,
+): Promise<RecoverDeadWorkerV2Result> {
+  if (input.resumeConversation !== true) return result;
+  let decision: RecoveryConversationDecision | null;
+  try {
+    decision = await readRecoveryConversation(
+      input.cwd,
+      input.teamName,
+      recoveryId,
+    );
+  } catch {
+    return result;
+  }
+  if (!decision) return result;
+  if (decision.conversation === "fresh")
+    return { ...result, conversation: "fresh", conversation_reason: decision.reason };
+  if (result.outcome === "recovered")
+    await refreshResumedCodexRecord(input, decision, deps);
+  return { ...result, conversation: "resumed" };
+}
+
+export async function finalizeRecoveryOwnerResult(
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+  reported: RecoverDeadWorkerV2Result,
   deps: RecoveryOwnerFinalizationDeps = {
     readRevisionedConfig: readRevisionedTeamConfig,
     saveConfigAtRevision: saveTeamConfigAtRevision,
@@ -4382,7 +5007,7 @@ export async function finalizeRecoveryOwnerResult(
     withConfigLock: withTeamConfigMutationLock,
   },
 ): Promise<RecoverDeadWorkerV2Result> {
-  if (!hasRequiredRecoveryPaneIdentities(result)) {
+  if (!hasRequiredRecoveryPaneIdentities(reported)) {
     return recoveryError(
       input,
       recoveryId,
@@ -4390,6 +5015,7 @@ export async function finalizeRecoveryOwnerResult(
       "Recovery success result omitted a required actual pane identity.",
     );
   }
+  const result = await withConversationOutcome(input, recoveryId, reported, deps);
   const durableContinuation = deps.readDurableContinuation
     ? deps.readDurableContinuation(input.cwd, input.requestId, recoveryId)
     : (() => {
@@ -4461,6 +5087,17 @@ export async function finalizeRecoveryOwnerResult(
     const finalRevision = terminal.stateRevision + 1;
     const finalConfig: TeamConfig = {
       ...terminal.config,
+      // A recovered worker is no longer parked; the same revision that releases the recovery drops the parked record.
+      // A failed recovery keeps it, so a later attempt reopens the same conversation.
+      ...(phase === "adopted"
+        ? {
+            workers: terminal.config.workers.map((candidate) =>
+              candidate.name === input.workerName
+                ? { ...candidate, parked: undefined }
+                : candidate,
+            ),
+          }
+        : {}),
       active_recovery: undefined,
       last_recovery: {
         ...active,
@@ -5160,6 +5797,32 @@ function candidateMatchesBootstrap(
   );
 }
 
+/**
+ * The config still names the dead predecessor and no recovery is in flight,
+ * so a successor may take over without a matching active_recovery.
+ */
+function isIdleDeadPredecessor(
+  config: TeamConfig,
+  bootstrap: RecoveryOwnerBootstrap,
+): boolean {
+  const owner = config.runtime_owner_epoch;
+  const { predecessorPid, predecessorProcessStartedAt } = bootstrap;
+  return (
+    !config.active_recovery &&
+    !!owner &&
+    predecessorPid !== null &&
+    predecessorProcessStartedAt !== null &&
+    owner.epoch === bootstrap.predecessorEpoch &&
+    owner.nonce === bootstrap.predecessorNonce &&
+    owner.pid === predecessorPid &&
+    owner.process_started_at === predecessorProcessStartedAt &&
+    isProcessIdentityDead({
+      pid: predecessorPid,
+      process_started_at: predecessorProcessStartedAt,
+    })
+  );
+}
+
 async function isExactDeadOrphanBootstrapCandidate(
   teamName: string,
   cwd: string,
@@ -5231,12 +5894,12 @@ async function isExactDeadOrphanBootstrapCandidate(
     ) {
       const active = config.active_recovery;
       return (
-        !!active &&
-        active.request_id === input.requestId &&
-        active.recovery_id === bootstrap.recoveryId &&
-        active.worker_name === input.workerName &&
-        active.owner_epoch === candidate.predecessor_epoch &&
-        active.owner_nonce === candidate.predecessor_nonce
+        !active ||
+        (active.request_id === input.requestId &&
+          active.recovery_id === bootstrap.recoveryId &&
+          active.worker_name === input.workerName &&
+          active.owner_epoch === candidate.predecessor_epoch &&
+          active.owner_nonce === candidate.predecessor_nonce)
       );
     }
     if (expectedEpoch <= 1 || candidate.predecessor_epoch !== expectedEpoch - 1)
@@ -5551,16 +6214,17 @@ async function ensureRecoveryOwner(
           bootstrap.predecessorEpoch &&
         current.config.runtime_owner_epoch?.nonce ===
           bootstrap.predecessorNonce &&
-        current.config.active_recovery?.owner_epoch ===
-          bootstrap.predecessorEpoch &&
-        current.config.active_recovery?.owner_nonce ===
-          bootstrap.predecessorNonce &&
-        (await hasBootstrapActiveRecoveryEvidence(
-          teamName,
-          cwd,
-          input,
-          current.config,
-        ));
+        (isIdleDeadPredecessor(current.config, bootstrap) ||
+          (current.config.active_recovery?.owner_epoch ===
+            bootstrap.predecessorEpoch &&
+            current.config.active_recovery?.owner_nonce ===
+              bootstrap.predecessorNonce &&
+            (await hasBootstrapActiveRecoveryEvidence(
+              teamName,
+              cwd,
+              input,
+              current.config,
+            ))));
       if (!configAlreadyBound && !retryFromNoOwner && !retryFromPredecessor) {
         throw new Error("runtime_owner_bootstrap_rebind_rejected");
       }
@@ -5592,14 +6256,17 @@ async function ensureRecoveryOwner(
           !isProcessIdentityDead(predecessor) ||
           current.config.runtime_owner_epoch?.epoch !== predecessor.epoch ||
           current.config.runtime_owner_epoch?.nonce !== predecessor.nonce ||
-          current.config.active_recovery?.owner_epoch !== predecessor.epoch ||
-          current.config.active_recovery?.owner_nonce !== predecessor.nonce ||
-          !(await hasBootstrapActiveRecoveryEvidence(
-            teamName,
-            cwd,
-            input,
-            current.config,
-          )))
+          (!isIdleDeadPredecessor(current.config, bootstrap) &&
+            (current.config.active_recovery?.owner_epoch !==
+              predecessor.epoch ||
+              current.config.active_recovery?.owner_nonce !==
+                predecessor.nonce ||
+              !(await hasBootstrapActiveRecoveryEvidence(
+                teamName,
+                cwd,
+                input,
+                current.config,
+              )))))
       ) {
         throw new Error("runtime_owner_bootstrap_fence_lost");
       }
@@ -5650,7 +6317,8 @@ async function ensureRecoveryOwner(
           current.config,
           bootstrapPredecessor,
         ))
-      )
+      ) &&
+      !(bootstrap && isIdleDeadPredecessor(current.config, bootstrap))
     ) {
       throw new Error("runtime_owner_bootstrap_rebind_rejected");
     }
@@ -5883,7 +6551,8 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
     );
     if (
       beforeOwner?.config.active_scale_down ||
-      (beforeOwner?.config && scaleUpFenceBlocks(beforeOwner.config))
+      (beforeOwner?.config && scaleUpFenceBlocks(beforeOwner.config)) ||
+      (beforeOwner?.config && teamSleepBlocksRecovery(beforeOwner.config))
     ) {
       return recoveryError(input, recoveryId, "team_mutation_busy");
     }
@@ -5988,7 +6657,11 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         recoveryError(input, recoveryId, "team_shutting_down"),
       );
     }
-    if (owner.config.active_scale_down || scaleUpFenceBlocks(owner.config))
+    if (
+      owner.config.active_scale_down ||
+      scaleUpFenceBlocks(owner.config) ||
+      teamSleepBlocksRecovery(owner.config)
+    )
       return recoveryError(input, recoveryId, "team_mutation_busy");
 
     const worker = owner.config.workers.find(
@@ -6108,7 +6781,11 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       refusalClaimSettlement = true;
       await recordRecoveryRefusalSettlement(input, recoveryId);
     }
-    const originalPaneId = existingAttempt?.original_pane_id ?? worker.pane_id;
+    // A stopped worker's pane is the one it was parked with, whatever an earlier recovery recorded as its original pane.
+    const originalPaneId =
+      worker.parked && !worker.pane_id
+        ? worker.parked.pane_id
+        : (existingAttempt?.original_pane_id ?? worker.pane_id);
     const sagaInput: RecoverySagaInput = {
       requestId: input.requestId,
       recoveryId,
@@ -6183,6 +6860,53 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       }
       return false;
     };
+    /**
+     * Points the worker's config output_file at outputFile under the launch-attempt fence. The verdict collector reads
+     * that config path, so it must name the file the worker's inbox tells it to write. A lost revision check means a
+     * concurrent writer moved the revision: re-read and retry before reporting it as stale.
+     */
+    const alignWorkerOutputFile = (
+      startupContext: StartupPaneContext,
+      workerName: string,
+      outputFile: string,
+    ) =>
+      withWorkerLaunchAttemptFence(
+        startupContext.attempt,
+        async (): Promise<"aligned" | "missing" | "stale"> => {
+          await ensureFence();
+          for (let round = 0; round < 3; round += 1) {
+            const current = await readRevisionedTeamConfig(
+              input.teamName,
+              input.cwd,
+            );
+            if (!current) return "missing";
+            if (
+              current.config.workers.find(
+                (candidate) => candidate.name === workerName,
+              )?.output_file === outputFile
+            )
+              return "aligned";
+            const next: TeamConfig = {
+              ...current.config,
+              workers: current.config.workers.map((candidate) =>
+                candidate.name === workerName
+                  ? { ...candidate, output_file: outputFile }
+                  : candidate,
+              ),
+              state_revision: current.stateRevision + 1,
+            };
+            if (
+              await saveTeamConfigAtRevision(
+                next,
+                current.stateRevision,
+                input.cwd,
+              )
+            )
+              return "aligned";
+          }
+          return "stale";
+        },
+      );
     let committedReplacementLiveness: WorkerPaneLiveness | null = null;
 
     const deps: RecoverySagaDependencies = {
@@ -6239,7 +6963,8 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         if (!committedReplacement) {
           if (
             !originalPaneId?.trim() ||
-            currentWorker?.pane_id !== originalPaneId
+            (currentWorker ? recordedPaneId(currentWorker) : undefined) !==
+              originalPaneId
           ) {
             const currentLaunch = await loadCurrentWorkerLaunchAttempt({
               cwd: input.cwd,
@@ -6314,6 +7039,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 launch_attempt_id: currentLaunch.attempt_id,
                 launch_descriptor: launchDescriptor,
               },
+              config,
             );
             if (
               currentLiveness === "unknown" &&
@@ -6337,6 +7063,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                   launch_attempt_id: currentLaunch.attempt_id,
                   launch_descriptor: launchDescriptor,
                 },
+                config,
               );
             }
             if (currentLaunch.context?.kind === "recovery") {
@@ -6410,14 +7137,17 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             sagaInput.originalPaneId = currentLaunch.pane_id;
             return "alive";
           }
-          if (!currentWorker?.launch_attempt_id || !currentWorker.pane_id)
+          const recordedPane = currentWorker
+            ? recordedPaneId(currentWorker)
+            : undefined;
+          if (!currentWorker?.launch_attempt_id || !recordedPane)
             return "unknown";
           const originalLaunch = await loadWorkerLaunchAttempt({
             cwd: input.cwd,
             teamName: input.teamName,
             instanceId: instance.instance_id,
             workerName: input.workerName,
-            paneId: currentWorker.pane_id,
+            paneId: recordedPane,
             provider: launchDescriptor.provider,
             attemptId: currentWorker.launch_attempt_id,
             runtimeCliPath: resolveRuntimeCliPath(),
@@ -6429,11 +7159,12 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             instance.instance_id,
             {
               name: input.workerName,
-              pane_id: currentWorker.pane_id,
+              pane_id: recordedPane,
               worker_cli: launchDescriptor.provider,
               launch_attempt_id: currentWorker.launch_attempt_id,
               launch_descriptor: launchDescriptor,
             },
+            config,
           );
         }
 
@@ -6443,6 +7174,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             input.cwd,
             instance.instance_id,
             currentWorker,
+            config,
           );
           if (committedReplacementLiveness === "unknown" && currentWorker.pane_id) {
             const launch =
@@ -6481,6 +7213,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 input.cwd,
                 instance.instance_id,
                 currentWorker,
+                config,
               );
             }
           }
@@ -6625,38 +7358,42 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           .filter((paneId): paneId is string => Boolean(paneId));
         const leaderPaneId = config.leader_pane_id ?? "";
         if (!leaderPaneId) return { ok: false, error: "spawn_failed" };
+        const adoptRecordedPane = async (
+          paneId: string,
+        ): Promise<WorkerPaneOwnership | null> => {
+          const adopted = await adoptWorkerPaneOwnership({
+            provider: providerForTeamTarget(
+              owner.config.tmux_session!,
+              paneId,
+            ),
+            providerTarget: owner.config.tmux_session!,
+            paneId,
+            leaderPaneId,
+            reservedPaneIds,
+            ...(tmuxServerIdentityForTarget(
+              owner.config.tmux_session!,
+              owner.config.tmux_server_identity,
+            )
+              ? {
+                  tmuxServerIdentity: tmuxServerIdentityForTarget(
+                    owner.config.tmux_session!,
+                    owner.config.tmux_server_identity,
+                  ),
+                }
+              : {}),
+          });
+          return adopted.ok ? adopted.ownership : null;
+        };
+        const unadoptedRecordedPane = (paneId: string) =>
+          configuredPaneOwnership(owner.config, { pane_id: paneId });
         const settleRecordedRecoveryPanes = (error: unknown) =>
           refuseRecordedRecoveryPanes(
             instance,
             input,
             sagaInput.recoveryId,
             error,
-            async (paneId) => {
-              const adopted = await adoptWorkerPaneOwnership({
-                provider: providerForTeamTarget(
-                  owner.config.tmux_session!,
-                  paneId,
-                ),
-                providerTarget: owner.config.tmux_session!,
-                paneId,
-                leaderPaneId,
-                reservedPaneIds,
-                ...(tmuxServerIdentityForTarget(
-                  owner.config.tmux_session!,
-                  owner.config.tmux_server_identity,
-                )
-                  ? {
-                      tmuxServerIdentity: tmuxServerIdentityForTarget(
-                        owner.config.tmux_session!,
-                        owner.config.tmux_server_identity,
-                      ),
-                    }
-                  : {}),
-              });
-              return adopted.ok ? adopted.ownership : null;
-            },
-            (paneId) =>
-              configuredPaneOwnership(owner.config, { pane_id: paneId }),
+            adoptRecordedPane,
+            unadoptedRecordedPane,
           );
         const latchRefusal = async (error: unknown): Promise<void> => {
           if (!isWorkerBinaryAttestationRefusal(error)) return;
@@ -6839,6 +7576,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               launch_attempt_id: currentLaunch.attempt_id,
               launch_descriptor: launchDescriptor,
             },
+            config,
           );
           if (currentLiveness !== "dead") {
             const context = currentLaunch.context;
@@ -6946,11 +7684,12 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         }
 
         const priorLaunches = currentLaunch ? [currentLaunch] : [];
+        const recordedPane = recordedPaneId(currentWorker);
         if (currentWorker.launch_attempt_id) {
-          if (!currentWorker.pane_id)
+          if (!recordedPane)
             return { ok: false, error: "worker_cleanup_incomplete" };
           if (currentLaunch?.attempt_id === currentWorker.launch_attempt_id) {
-            if (currentLaunch.pane_id !== currentWorker.pane_id) {
+            if (currentLaunch.pane_id !== recordedPane) {
               return { ok: false, error: "worker_cleanup_incomplete" };
             }
           } else {
@@ -6959,7 +7698,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               teamName: input.teamName,
               instanceId: instance.instance_id,
               workerName: sagaInput.workerName,
-              paneId: currentWorker.pane_id,
+              paneId: recordedPane,
               provider: launchDescriptor.provider,
               attemptId: currentWorker.launch_attempt_id,
               runtimeCliPath,
@@ -6972,12 +7711,29 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             }
             priorLaunches.push(persistedLaunch);
           }
-        } else if (currentWorker.pane_id) {
+        } else if (recordedPane) {
           // A pane without an exact launch attempt has no provider
           // termination authority. Never fall back to pane-only cleanup.
           return { ok: false, error: "worker_cleanup_incomplete" };
         }
+        // The parked pane number of a stopped worker may belong to the leader, a HUD or another pane now (tmux pane ids restart with the server).
+        // Such a launch is retired without touching that pane: the retirement still ends its provider, while the pane is neither read,
+        // adopted nor killed.
+        const stoppedParkedPaneId = isStoppedParkedWorker(currentWorker)
+          ? currentWorker.parked?.pane_id
+          : undefined;
         for (const priorLaunch of priorLaunches) {
+          if (priorLaunch.pane_id === stoppedParkedPaneId) {
+            if (
+              !(await retireAndCleanupCurrentWorkerLaunchAttempt(
+                priorLaunch,
+                "recovery_replacement",
+                async () => true,
+              ))
+            )
+              return { ok: false, error: "worker_cleanup_incomplete" };
+            continue;
+          }
           const priorOwnership = configuredPaneOwnership(owner.config, {
             pane_id: priorLaunch.pane_id,
           });
@@ -7013,31 +7769,37 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             priorLaunch,
             "recovery_replacement",
             async () => {
-              await fence.terminate();
-              let paneLiveness = priorOwnership
-                ? await getOwnedWorkerLiveness(priorOwnership).catch(
-                    () => "unknown" as const,
-                  )
-                : ("unknown" as const);
-              if (paneLiveness === "dead") return true;
-              if (paneLiveness !== "alive") return false;
-              const adopted = await adoptPrior();
-              if (!adopted?.ok) return false;
-              for (
-                let cleanupAttempt = 0;
-                cleanupAttempt < 2;
-                cleanupAttempt++
-              ) {
-                await killOwnedWorkerPane(adopted.ownership).catch(
-                  () => undefined,
-                );
-                paneLiveness = await getOwnedWorkerLiveness(
-                  adopted.ownership,
-                ).catch(() => "unknown" as const);
+              const results: PaneTreeTermination[] = [];
+              try {
+                results.push(...(await fence.terminate()));
+                let paneLiveness = priorOwnership
+                  ? await getOwnedWorkerLiveness(priorOwnership).catch(
+                      () => "unknown" as const,
+                    )
+                  : ("unknown" as const);
                 if (paneLiveness === "dead") return true;
                 if (paneLiveness !== "alive") return false;
+                const adopted = await adoptPrior();
+                if (!adopted?.ok) return false;
+                for (
+                  let cleanupAttempt = 0;
+                  cleanupAttempt < 2;
+                  cleanupAttempt++
+                ) {
+                  const killed = await killOwnedWorkerPane(adopted.ownership).catch(
+                    () => null,
+                  );
+                  if (killed) results.push(killed);
+                  paneLiveness = await getOwnedWorkerLiveness(
+                    adopted.ownership,
+                  ).catch(() => "unknown" as const);
+                  if (paneLiveness === "dead") return true;
+                  if (paneLiveness !== "alive") return false;
+                }
+                return false;
+              } finally {
+                warnPaneTreeSurvivors(sagaInput.workerName, results);
               }
-              return false;
             },
             fence.read,
           );
@@ -7141,6 +7903,32 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           }))
         )
           return { ok: false, error: "worker_activation_failed" };
+        // The decision record is read before any pane is split for this recovery. One that cannot be read ends the recovery
+        // here, and the panes an earlier attempt of it split are stopped.
+        if (input.resumeConversation === true) {
+          let readable = true;
+          try {
+            await readRecoveryConversation(
+              input.cwd,
+              input.teamName,
+              sagaInput.recoveryId,
+            );
+          } catch {
+            readable = false;
+          }
+          if (!readable)
+            return {
+              ok: false,
+              error:
+                (await discardRecordedRecoveryPanes(
+                  instance,
+                  input,
+                  sagaInput.recoveryId,
+                  adoptRecordedPane,
+                  unadoptedRecordedPane,
+                )) ?? "invalid_persisted_state",
+            };
+        }
         try {
           await recordRecoveryPaneSplit(
             input,
@@ -7602,44 +8390,10 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               assignmentId: `${sagaInput.recoveryId}-${sagaInput.replacementGeneration}`,
             },
           );
-          const aligned = await withWorkerLaunchAttemptFence(
-            pending.startupContext.attempt,
-            async (): Promise<"aligned" | "missing" | "stale"> => {
-              await ensureFence();
-              // A lost revision check means a concurrent writer moved the
-              // revision: re-read and retry before reporting it as stale.
-              for (let round = 0; round < 3; round += 1) {
-                const current = await readRevisionedTeamConfig(
-                  input.teamName,
-                  input.cwd,
-                );
-                if (!current) return "missing";
-                if (
-                  current.config.workers.find(
-                    (candidate) => candidate.name === sagaInput.workerName,
-                  )?.output_file === outputFile
-                )
-                  return "aligned";
-                const next: TeamConfig = {
-                  ...current.config,
-                  workers: current.config.workers.map((candidate) =>
-                    candidate.name === sagaInput.workerName
-                      ? { ...candidate, output_file: outputFile }
-                      : candidate,
-                  ),
-                  state_revision: current.stateRevision + 1,
-                };
-                if (
-                  await saveTeamConfigAtRevision(
-                    next,
-                    current.stateRevision,
-                    input.cwd,
-                  )
-                )
-                  return "aligned";
-              }
-              return "stale";
-            },
+          const aligned = await alignWorkerOutputFile(
+            pending.startupContext,
+            sagaInput.workerName,
+            outputFile,
           );
           if (!aligned.ok || aligned.value === "missing")
             return { ok: false, error: "worker_activation_failed" };
@@ -7667,7 +8421,81 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         }
         const startupContext = pending.startupContext;
         const startupAttemptId = startupContext.attempt.attempt_id;
-        const primaryTaskId = continuations[0]?.taskId;
+        // A task this worker already took in this startup attempt proves the start. A replay then publishes nothing,
+        // signals nothing and waits for nothing: the pane is working, not idle.
+        if (
+          continuations.length === 0 &&
+          (await workerClaimedInStartupAttempt(
+            input.teamName,
+            sagaInput.workerName,
+            startupAttemptId,
+            input.cwd,
+          ))
+        ) {
+          pendingRecoveryPanes.delete(sagaInput.recoveryId);
+          return;
+        }
+        // An idle worker that still owns a pending task gets that task. A continuation takes precedence.
+        const ownedTask =
+          continuations.length === 0
+            ? await findPendingOwnedTask(
+                input.teamName,
+                sagaInput.workerName,
+                input.cwd,
+              )
+            : undefined;
+        const workCount = continuations.length + (ownedTask ? 1 : 0);
+        const primaryTaskId = continuations[0]?.taskId ?? ownedTask?.id;
+        let ownedTaskInstruction: string | undefined;
+        if (ownedTask) {
+          const recoveryRole = normalizeDelegationRole(
+            pending.worker.role,
+          ) as CanonicalTeamRole;
+          const teamConfig = await readTeamConfig(input.teamName, input.cwd);
+          const previousFailures = renderPreviousFailures(ownedTask);
+          const outputFile =
+            pending.agentType === "cursor"
+              ? cliWorkerOutputFilePath(
+                  teamStateRoot(input.cwd, input.teamName),
+                  sagaInput.workerName,
+                  {
+                    taskId: ownedTask.id,
+                    assignmentId: `${sagaInput.recoveryId}-${sagaInput.replacementGeneration}`,
+                  },
+                )
+              : pending.worker.output_file;
+          const contract =
+            outputFile && shouldInjectContract(recoveryRole, pending.agentType)
+              ? renderCliWorkerOutputContract(recoveryRole, outputFile)
+              : undefined;
+          if (pending.agentType === "cursor" && contract && outputFile) {
+            // The config keeps the output file persistActive named after the first assigned task, or verdict.json when
+            // there is none. The inbox names this task's file, so the config must name the same one.
+            const aligned = await alignWorkerOutputFile(
+              startupContext,
+              sagaInput.workerName,
+              outputFile,
+            );
+            if (!aligned.ok || aligned.value === "missing")
+              throw new Error("worker_activation_failed");
+            if (aligned.value === "stale")
+              throw new Error("stale_state_revision");
+          }
+          ownedTaskInstruction = buildV2TaskInstruction(
+            input.teamName,
+            sagaInput.workerName,
+            {
+              subject: ownedTask.subject,
+              description: previousFailures
+                ? `${ownedTask.description}\n\n${previousFailures}`
+                : ownedTask.description,
+            },
+            ownedTask.id,
+            pending.agentType,
+            contract,
+            prFlowPublishBase(recoveryRole, teamConfig?.pr_flow_base_branch),
+          );
+        }
         const startupBaseline = primaryTaskId
           ? await captureWorkerStartupBaseline(
               input.teamName,
@@ -7765,7 +8593,8 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                   return `${continuationInstruction}${recoveryContract ? `\n${recoveryContract}` : ""}`;
                 })
                 .join("\n\n")
-            : "Recovery completed for this idle worker. Wait for a real team task assignment and do not create or claim fake work.";
+            : (ownedTaskInstruction ??
+              "Recovery completed for this idle worker. Wait for a real team task assignment and do not create or claim fake work.");
         const inboxPublished = await withWorkerLaunchAttemptFence(
           startupContext.attempt,
           async () => {
@@ -7794,6 +8623,9 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         // provider is found gone, it ends the recovery as not ready, which tears the replacement down and
         // persists the final result, so the recover-worker caller reads the code instead of timing out on a
         // retried transient failure. An unknown exit keeps its own failure.
+        const conversationResumed = pending.conversation?.conversation === "resumed";
+        // Only a resumed Claude conversation can open the "Resume this conversation?" choice.
+        const resumeChoice = conversationResumed && pending.agentType === "claude";
         const failStartup = async (failure: string, providerGone: boolean): Promise<never> => {
           const providerError = providerGone
             ? await readProviderExitError(
@@ -7804,6 +8636,9 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             : undefined;
           if (providerError)
             failure = `worker_startup_not_ready:provider_exited:${providerError}`;
+          else if (conversationResumed && isResumeStartupFailure(failure, providerGone))
+            // The resumed conversation did not open: one attempt only, then the owner reports it to the caller.
+            failure = "worker_startup_not_ready:conversation_resume_failed";
           if (failure.startsWith("worker_startup_not_ready:")) {
             // This failure is final, so a later recover (new request) must
             // find the worker dead and relaunch it, not confirm the not-ready
@@ -8002,7 +8837,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             if (
               promptModeRecoveryRequiresProgressEvidence(
                 pending.promptMode,
-                continuations.length,
+                workCount,
               )
             ) {
               const settlement = await waitForBoundedStartupEvidence();
@@ -8021,7 +8856,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               // the activation gate has published launched evidence and the provider
               // identity has been verified live, so waiting for fabricated progress
               // would turn a successful idle recovery into a deterministic timeout.
-            } else if (continuations.length === 0) {
+            } else if (workCount === 0) {
               // An idle interactive recovery has no progress to prove either: its
               // only instruction tells the worker to wait, so requiring task/status
               // evidence timed out forever. The pane must still reach its idle
@@ -8029,6 +8864,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               const ready = await waitForStartupPaneReady(startupContext, {
                 timeoutMs: resolveStartupReadyTimeoutMs(process.env),
                 attemptAlreadyFenced: true,
+                ...(resumeChoice ? { resumeChoice: true } : {}),
               });
               if (!ready.ok)
                 return {
@@ -8059,7 +8895,10 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                   const attempted = await deliverStartupInbox(
                     startupContext,
                     triggerMessage,
-                    { attemptAlreadyFenced: true },
+                    {
+                      attemptAlreadyFenced: true,
+                      ...(resumeChoice ? { resumeChoice: true } : {}),
+                    },
                   );
                   if (!attempted.ok) {
                     return {
@@ -8109,7 +8948,9 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         if (!effects.value.ok)
           await failStartup(
             effects.value.error,
-            effects.value.error === "provider_exited",
+            conversationResumed
+              ? PROVIDER_GONE_STARTUP_FAILURES.has(effects.value.error)
+              : effects.value.error === "provider_exited",
           );
         pendingRecoveryPanes.delete(sagaInput.recoveryId);
       },
@@ -8501,12 +9342,18 @@ export async function rollbackStartedNativeWorktreeStartup(args: {
           attempt,
           "startup_rollback",
           async () => {
-            await fence.terminate();
-            if ((await getOwnedWorkerLiveness(ownership)) === "dead") return true;
-            await killOwnedWorkerPane({
-              ...ownership,
-            });
-            return (await getOwnedWorkerLiveness(ownership)) === "dead";
+            const results: PaneTreeTermination[] = [];
+            try {
+              results.push(...(await fence.terminate()));
+              if ((await getOwnedWorkerLiveness(ownership)) === "dead") return true;
+              const killed = await killOwnedWorkerPane({
+                ...ownership,
+              });
+              if (killed) results.push(killed);
+              return (await getOwnedWorkerLiveness(ownership)) === "dead";
+            } finally {
+              warnPaneTreeSurvivors(worker.name, results);
+            }
           },
           fence.read,
         );
@@ -9040,6 +9887,17 @@ export function resolveTeamStartupPlan(
 }
 
 /**
+ * The failure limit a team stores at start: only an explicitly set, valid OMC_TEAM_TASK_FAILURE_LIMIT.
+ * Unset, empty, or invalid returns undefined, so the team stores no field and claims without a limit check.
+ */
+function explicitTaskFailureLimit(rawValue: string | undefined): number | undefined {
+  const trimmed = rawValue?.trim();
+  if (!trimmed) return undefined;
+  const limit = Number(trimmed);
+  return resolveTaskFailureLimit(limit) === limit ? limit : undefined;
+}
+
+/**
  * Start a team with the v2 event-driven runtime.
  * Creates state directories, writes config + task files, spawns workers via
  * tmux split-panes, and writes CLI API inbox instructions. NO done.json.
@@ -9053,6 +9911,7 @@ export async function startTeamV2(
   const pluginCfg: PluginConfig = config.pluginConfig ?? loadConfig();
   // Decided once at team start and stored in the team config: worker processes never receive OMC_TEAM_TRACK_RECORD.
   const trackRecordEnabled = isTeamRoutingEnabled();
+  const taskFailureLimit = explicitTaskFailureLimit(process.env.OMC_TEAM_TASK_FAILURE_LIMIT);
   const plan = resolveTeamStartupPlan(config, {
     pluginConfig: pluginCfg,
     env: process.env,
@@ -9065,6 +9924,11 @@ export async function startTeamV2(
       .map(({ agentType, reason }) => `${agentType}:${reason}`)
       .join(";");
     throw new Error(`cli_binary_preflight_failed:${missing}`);
+  }
+  // Refuses a host the team cannot run on. Warnings are printed by the CLI start, not here.
+  if (preflightEnabled(process.env)) {
+    const input = preflightInput(plan);
+    assertNoPreflightProblems(input, localFindings(input), process.env, preflightWorkers(config, plan));
   }
   const {
     sanitizedTeamName: sanitized,
@@ -9228,6 +10092,9 @@ export async function startTeamV2(
               "OMC_TEAM_RESUME_BRANCH names one branch: start a single worker with it",
             );
           }
+          // Packages are linked only on request (team.ops.linkNodeModules) and on the host backend, where the leader checkout is visible.
+          const linkPackages =
+            pluginCfg.team?.ops?.linkNodeModules === true && resolveExecutionBackend(process.env) === "host";
           for (const workerName of workerNames) {
             const worktree = ensureWorkerWorktree(
               sanitized,
@@ -9237,6 +10104,7 @@ export async function startTeamV2(
                 mode: worktreeMode,
                 requireCleanLeader: true,
                 ...(resumeBranch ? { resumeBranch } : {}),
+                ...(linkPackages ? { linkNodeModules: true } : {}),
               },
             );
             if (worktree) workerWorktrees.set(workerName, worktree);
@@ -9346,6 +10214,7 @@ export async function startTeamV2(
           i,
           prepared.role,
         );
+        const worktree = workerWorktrees.get(wName);
         const overlayPath = await writeWorkerOverlay({
           teamName: sanitized,
           workerName: wName,
@@ -9367,8 +10236,9 @@ export async function startTeamV2(
             : {}),
           ...(prFlowPublishBase(prepared.role, prFlowBaseBranch) !== undefined ? { prFlowBaseBranch } : {}),
           readOnlyRole: isReadOnlyTeamWorker(prepared.agentType, prepared.permissionRole),
+          // packagesNotLinked is set only when linking was requested, so no extra gate is needed.
+          ...(packagesNeedInstallNote(worktree?.packagesNotLinked) ? { packagesNotLinked: true } : {}),
         });
-        const worktree = workerWorktrees.get(wName);
         if (worktree) {
           const overlayContent = await readFile(overlayPath, "utf-8");
           installWorktreeRootAgents(
@@ -9406,6 +10276,10 @@ export async function startTeamV2(
     // Build workers info for config
     const workersInfo: WorkerInfo[] = workerNames.map((wName, i) => {
       const worktree = workerWorktrees.get(wName);
+      const recordedLaunchEnv = recordableLaunchEnv(
+        preparedLaunches.get(wName)!.descriptor.provider,
+        process.env,
+      );
       return {
         name: wName,
         index: i + 1,
@@ -9416,6 +10290,10 @@ export async function startTeamV2(
         ),
         worker_cli: preparedLaunches.get(wName)!.descriptor.provider,
         launch_descriptor: preparedLaunches.get(wName)!.descriptor,
+        launch_env: recordedLaunchEnv.stored,
+        ...(recordedLaunchEnv.namesOnly.length > 0
+          ? { launch_env_missing_names: recordedLaunchEnv.namesOnly }
+          : {}),
         ...(preparedLaunches.get(wName)?.cliHome ? { cli_home: preparedLaunches.get(wName)!.cliHome } : {}),
         ...(preparedLaunches.get(wName)?.permissionRole ? { permission_role: preparedLaunches.get(wName)!.permissionRole } : {}),
         ...(preparedLaunches.get(wName)?.permissionRole ? { read_guard: preparedLaunches.get(wName)!.readGuard } : {}),
@@ -9435,6 +10313,8 @@ export async function startTeamV2(
     });
 
     // Write initial v2 config
+    const hostBoot = hostBootNow();
+    const leaderProcess = leaderSessionId ? currentLeaderProcess() : undefined;
     const teamConfig: TeamConfig = {
       name: sanitized,
       instance_id: instance.instance_id,
@@ -9442,6 +10322,7 @@ export async function startTeamV2(
         ? { tmux_server_identity: session.tmuxServerIdentity }
         : {}),
       state_revision: 0,
+      host_boot: hostBoot,
       task: config.tasks.map((t) => t.subject).join("; "),
       agent_type: agentTypes[0] || "claude",
       worker_launch_mode: "interactive",
@@ -9455,6 +10336,7 @@ export async function startTeamV2(
       tmux_window_owned: ownsWindow,
       next_task_id: config.tasks.length + 1,
       ...(leaderSessionId ? { leader_session_id: leaderSessionId } : {}),
+      ...(leaderProcess ? { leader_process: leaderProcess } : {}),
       leader_cwd: leaderCwd,
       team_state_root: teamStateRoot(leaderCwd, sanitized),
       leader_pane_id: leaderPaneId,
@@ -9472,6 +10354,7 @@ export async function startTeamV2(
       worktree_mode: worktreeMode,
       ...(prFlowBaseBranch !== undefined ? { pr_flow_base_branch: prFlowBaseBranch } : {}),
       track_record_enabled: trackRecordEnabled,
+      ...(taskFailureLimit !== undefined ? { task_failure_limit: taskFailureLimit } : {}),
       ...(isStackBaseEnabled() ? { stack_base: true } : {}),
       lifecycle_state: "starting",
       service_descriptor: config.autoMerge
@@ -9510,6 +10393,20 @@ export async function startTeamV2(
       });
       throw error;
     }
+    try {
+      registerLocalTeam({
+        schema_version: 1,
+        instance_id: instance.instance_id,
+        team_name: sanitized,
+        cwd: leaderCwd,
+        team_state_root: teamStateRoot(leaderCwd, sanitized),
+        created_at: teamConfig.created_at,
+      });
+    } catch (error) {
+      process.stderr.write(
+        `[team/runtime-v2] local team index not written: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    }
     const permissionsSnapshot = {
       approval_mode: process.env.OMC_APPROVAL_MODE || "default",
       sandbox_mode: process.env.OMC_SANDBOX_MODE || "default",
@@ -9519,6 +10416,7 @@ export async function startTeamV2(
       schema_version: 2,
       state_revision: 0,
       name: sanitized,
+      host_boot: hostBoot,
       instance_id: instance.instance_id,
       ...(session.tmuxServerIdentity
         ? { tmux_server_identity: session.tmuxServerIdentity }
@@ -9543,6 +10441,7 @@ export async function startTeamV2(
       worktree_mode: teamConfig.worktree_mode,
       ...(teamConfig.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: teamConfig.pr_flow_base_branch } : {}),
       track_record_enabled: teamConfig.track_record_enabled,
+      ...(teamConfig.task_failure_limit !== undefined ? { task_failure_limit: teamConfig.task_failure_limit } : {}),
       ...(teamConfig.stack_base === true ? { stack_base: true } : {}),
       leader_pane_id: leaderPaneId,
       hud_pane_id: null,
@@ -9668,6 +10567,7 @@ export async function startTeamV2(
           taskId,
           cwd: leaderCwd,
           workerCwd: workerInfo.working_dir ?? leaderCwd,
+          workerRecord: workerInfo,
           worktreePath: workerInfo.worktree_path,
           autoMerge: Boolean(config.autoMerge),
           ...(prFlowBaseBranch !== undefined ? { prFlowBaseBranch } : {}),
@@ -10145,7 +11045,7 @@ export async function processCliWorkerVerdicts(
     cwd,
     instanceId,
   });
-  return withTeamInstanceLifecycleLock(
+  const results = await withTeamInstanceLifecycleLock(
     instance.cwd,
     instance.team_name,
     async () => {
@@ -10157,6 +11057,20 @@ export async function processCliWorkerVerdicts(
       );
     },
   );
+  // Outside the lock: the leader notice writes to the leader's panel, which can wait on its pane.
+  const logBlockedNoticeFailure = createSwallowedErrorLogger(
+    "team.runtime-v2.processCliWorkerVerdicts blocked notice failed",
+  );
+  for (const result of results) {
+    if (result.status !== "failed" || result.taskId === null) continue;
+    try {
+      const task = await teamReadTask(sanitized, result.taskId, cwd);
+      if (task) await notifyTaskBlocked(sanitized, task, cwd);
+    } catch (error) {
+      logBlockedNoticeFailure(error);
+    }
+  }
+  return results;
 }
 
 /** Mutating verdict body; callers must already hold the instance lifecycle lock. */
@@ -10937,6 +11851,12 @@ async function processCliWorkerVerdictsUnderLock(
                     ...(terminalStatus === "failed"
                       ? {
                           error: `cli_worker_verdict:${payload.verdict}:${payload.summary}`,
+                          failure_record: recordTaskFailure(current, {
+                            at: new Date().toISOString(),
+                            worker: worker.name,
+                            reason: `cli_worker_verdict:${payload.verdict}:${payload.summary}`,
+                            source: "verdict",
+                          }),
                         }
                       : {}),
                   });
@@ -11130,6 +12050,55 @@ async function processCliWorkerVerdictsUnderLock(
 // monitorTeam — snapshot-based, event-driven (no watchdog)
 // ---------------------------------------------------------------------------
 
+/** A Codex worker's rollout lookup starts at most once per interval for one launch attempt. */
+const CONVERSATION_LOOKUP_INTERVAL_MS = 30_000;
+/** Bounds the lookup map: the least recently started launch attempt is forgotten first. */
+const CONVERSATION_LOOKUP_MAX_KEYS = 256;
+const conversationLookupStartedMs = new Map<string, number>();
+
+/**
+ * Starts the rollout lookup of a Codex worker whose conversation record is missing or belongs to another launch attempt.
+ * Not awaited: a lookup reads rollout files, and the monitor of other workers must not wait for it. The record it writes
+ * is read by a later monitor cycle. Failures leave the conversation unrecorded; the next lookup tries again.
+ */
+function startCodexConversationLookup(cwd: string, teamName: string, worker: WorkerInfo): void {
+  const attemptId = worker.launch_attempt_id;
+  if (worker.worker_cli !== "codex" || attemptId === undefined) return;
+  const key = `${cwd}\0${teamName}\0${worker.name}\0${attemptId}`;
+  const lastStartedMs = conversationLookupStartedMs.get(key);
+  const nowMs = Date.now();
+  if (lastStartedMs !== undefined && nowMs - lastStartedMs < CONVERSATION_LOOKUP_INTERVAL_MS) return;
+  if (lastStartedMs === undefined && conversationLookupStartedMs.size >= CONVERSATION_LOOKUP_MAX_KEYS) {
+    const oldest = conversationLookupStartedMs.keys().next().value;
+    if (oldest !== undefined) conversationLookupStartedMs.delete(oldest);
+  }
+  conversationLookupStartedMs.set(key, nowMs);
+  void (async () => {
+    try {
+      const recorded = await readWorkerConversation(teamName, worker.name, cwd);
+      if (recorded?.launch_attempt_id === attemptId) return;
+      await resolveWorkerConversation({ name: teamName }, worker, cwd);
+    } catch {
+      // The conversation stays unrecorded; the next lookup after the interval tries again.
+    }
+  })();
+}
+
+/**
+ * The usage limit of a Codex worker's current conversation, read only once that conversation is recorded for the worker's
+ * current launch attempt. Before that, the limit read would search the rollouts again on every poll, outside the lookup's
+ * interval. Its failure is no limit: it must not fail the snapshot.
+ */
+async function readRecordedCodexLimit(
+  config: Pick<TeamConfig, "name" | "instance_id">,
+  cwd: string,
+  worker: WorkerInfo,
+): Promise<CodexUsageLimit | null> {
+  const recorded = await readWorkerConversation(config.name, worker.name, cwd);
+  if (!recorded || recorded.launch_attempt_id !== worker.launch_attempt_id) return null;
+  return readCodexWorkerLimit(config, worker, cwd, Date.now());
+}
+
 /**
  * Take a single monitor snapshot of team state.
  * Caller drives the loop (e.g., runtime-cli poll interval or event trigger).
@@ -11192,6 +12161,9 @@ export async function monitorTeamV2(
   const deadWorkers: string[] = [];
   const nonReportingWorkers: string[] = [];
   const recommendations: string[] = [];
+  const workerActivityByName: NonNullable<TeamMonitorSnapshotState["workerActivityByName"]> = {};
+  const workerTurnCountByName: Record<string, number> = {};
+  const workerTurnBaselineByName: Record<string, { task_id: string; turn_count: number }> = {};
 
   const workerScanStartMs = performance.now();
   const workerSignals = await Promise.all(
@@ -11207,13 +12179,25 @@ export async function monitorTeamV2(
         worker,
       );
       const paneAlive = liveness === "alive";
-      const [status, heartbeat, paneCapture] = await Promise.all([
+      startCodexConversationLookup(cwd, sanitized, worker);
+      const [status, heartbeat, paneCapture, providerRecord, providerFailure] = await Promise.all([
         readWorkerStatus(sanitized, worker.name, cwd),
         readWorkerHeartbeat(sanitized, worker.name, cwd),
         paneAlive && ownership
           ? captureOwnedTeamPane(ownership)
           : Promise.resolve(""),
+        readProviderState(sanitized, worker.name, cwd, worker.launch_attempt_id),
+        readWorkerProviderError(sanitized, cwd, worker),
       ]);
+      // A Codex worker stopped at its limit records nothing; its rollout does. Read it only where a busy pane cannot mean the work resumed.
+      const providerName = worker.launch_descriptor?.provider ?? worker.worker_cli;
+      const codexLimit =
+        providerName === "codex" &&
+        !providerFailure &&
+        inProgressByOwner.has(worker.name) &&
+        (!observePane(paneCapture, providerName).busy || providerLiveness === "dead")
+          ? await readRecordedCodexLimit(config, cwd, worker).catch(() => null)
+          : null;
       return {
         worker,
         alive: paneAlive,
@@ -11222,6 +12206,9 @@ export async function monitorTeamV2(
         status,
         heartbeat,
         paneCapture,
+        providerRecord,
+        providerFailure,
+        codexLimit,
       };
     }),
   );
@@ -11235,6 +12222,9 @@ export async function monitorTeamV2(
     status,
     heartbeat,
     paneCapture,
+    providerRecord,
+    providerFailure,
+    codexLimit,
   } of workerSignals) {
     const currentTask = status.current_task_id
       ? (taskById.get(status.current_task_id) ?? null)
@@ -11246,26 +12236,43 @@ export async function monitorTeamV2(
       outstandingTask?.id ??
       w.assigned_tasks[0] ??
       "";
-    const previousTurns = previousSnapshot
-      ? (previousSnapshot.workerTurnCountByName[w.name] ?? 0)
-      : null;
-    const previousTaskId = previousSnapshot?.workerTaskIdByName[w.name] ?? "";
-    const currentTaskId = status.current_task_id ?? "";
-    const turnsWithoutProgress =
-      heartbeat &&
-      previousTurns !== null &&
-      status.state === "working" &&
-      currentTask &&
-      (currentTask.status === "pending" ||
-        currentTask.status === "in_progress") &&
-      currentTaskId !== "" &&
-      previousTaskId === currentTaskId
-        ? Math.max(0, heartbeat.turn_count - previousTurns)
-        : 0;
+    // A status that cannot be read for one poll is not a transition out of working.
+    const statusUnread = status.state === "unknown" && status.updated_at === "";
+    // The tracked task is status.current_task_id; without it, the task inferred for the worker.
+    // While the status cannot be read, it stays the task of the saved baseline as long as that task is open.
+    const previousBaseline = previousSnapshot?.workerTurnBaselineByName?.[w.name];
+    const trackedTask = statusUnread
+      ? (previousBaseline ? taskById.get(previousBaseline.task_id) ?? null : null)
+      : status.current_task_id
+        ? currentTask
+        : findOutstandingWorkerTask(w, taskById, inProgressByOwner);
+    const trackedTaskId =
+      (status.state === "working" || statusUnread) &&
+      trackedTask !== null &&
+      (trackedTask.status === "pending" || trackedTask.status === "in_progress")
+        ? trackedTask.id
+        : null;
+    const turnCount = heartbeat?.turn_count;
+    const turnProgress = computeTurnProgress({
+      trackedTaskId,
+      turnCount: typeof turnCount === "number" && Number.isFinite(turnCount) ? turnCount : undefined,
+      previousTurnCount: previousSnapshot?.workerTurnCountByName[w.name],
+      previousBaseline,
+    });
+    if (turnProgress.turnCount !== undefined) {
+      workerTurnCountByName[w.name] = turnProgress.turnCount;
+    }
+    if (turnProgress.baseline) {
+      workerTurnBaselineByName[w.name] = turnProgress.baseline;
+    }
+    const turnsWithoutProgress = turnProgress.turnsWithoutProgress;
 
-    workers.push({
+    // A sleeping team, or a parked worker, has no provider running on purpose: a dead provider there is not a dead worker to reassign.
+    const stoppedOnPurpose = sleepStopsWorkers(config) || w.parked !== undefined;
+    const entry: TeamSnapshotV2["workers"][number] = {
       name: w.name,
       alive,
+      ...(stoppedOnPurpose ? { stoppedOnPurpose: true as const } : {}),
       liveness,
       providerLiveness,
       status,
@@ -11279,9 +12286,10 @@ export async function monitorTeamV2(
       worktree_created: w.worktree_created,
       team_state_root: w.team_state_root,
       turnsWithoutProgress,
-    });
+    };
+    workers.push(entry);
 
-    if (providerLiveness === "dead") {
+    if (providerLiveness === "dead" && !stoppedOnPurpose) {
       deadWorkers.push(w.name);
       const deadWorkerTasks = inProgressByOwner.get(w.name) || [];
       for (const t of deadWorkerTasks) {
@@ -11292,19 +12300,123 @@ export async function monitorTeamV2(
     // A dead provider leaves its shell prompt behind; that is not an idle worker.
     // A worker stopped at a trust dialog is not working either, and nothing
     // nudges it. A busy pane is not reported, whatever else is on screen.
-    const paneSignals = observePane(paneCapture);
+    const paneSignals = observePane(
+      paneCapture,
+      w.launch_descriptor?.provider ?? w.worker_cli,
+    );
+    // A busy pane means the work has resumed, so the recorded error no longer describes the worker.
+    if (providerFailure && !paneSignals.busy) entry.providerFailure = providerFailure;
+    else if (codexLimit?.limited && codexLimit.at !== undefined && (!paneSignals.busy || providerLiveness === "dead")) {
+      entry.providerFailure = {
+        error: "rate_limit",
+        at: codexLimit.at,
+        launch_attempt_id: w.launch_attempt_id ?? null,
+        resetsAt: codexLimit.resetsAt ?? null,
+      };
+    }
     const paneState = classifyPane(paneSignals);
     const paneWaitsAtTrust = paneState.kind === "trust" && !paneSignals.busy;
-    const paneSuggestsIdle =
-      alive &&
-      providerLiveness !== "dead" &&
-      (paneState.kind === "idle" || paneWaitsAtTrust);
+    // The provider's own state decides over the screen for a worker that is alive and not dead.
+    const providerState =
+      alive && providerLiveness !== "dead"
+        ? reconcileWithPane(
+            providerRecord,
+            {
+              busy: paneSignals.busy,
+              idle: paneState.kind === "idle",
+              choiceOpen: paneHasChoiceDialog(
+                paneCapture,
+                w.launch_descriptor?.provider ?? w.worker_cli,
+              ),
+            },
+            Date.now(),
+          )
+        : null;
+    if (providerState) entry.providerState = providerState;
+    const paneSuggestsIdle = providerState
+      ? providerState.state === "idle" && !paneSignals.busy
+      : alive &&
+        providerLiveness !== "dead" &&
+        (paneState.kind === "idle" || paneWaitsAtTrust);
+    // A provider that waits for an answer, or whose last turn failed, gets its own recommendation.
+    const providerReasonSuffix = providerState?.reason
+      ? ` (${providerState.reason})`
+      : "";
+    if (providerState?.state === "waiting") {
+      recommendations.push(
+        `Investigate ${w.name}: ${providerState.provider} is waiting for an answer${providerReasonSuffix}; open its pane`,
+      );
+    }
+    // A worker stopped by its input or a signal did not fail a turn, and a finished task needs no investigation.
+    const expectedWorkerTask = expectedTaskId === "" ? undefined : taskById.get(expectedTaskId);
+    const expectedWorkerTaskOpen =
+      expectedWorkerTask?.status === "pending" || expectedWorkerTask?.status === "in_progress";
+    if (
+      providerState?.state === "failed" &&
+      providerState.reason !== "worker_stopped" &&
+      !stoppedOnPurpose &&
+      expectedWorkerTaskOpen
+    ) {
+      recommendations.push(
+        `Investigate ${w.name}: the last ${providerState.provider} turn failed${providerReasonSuffix}`,
+      );
+    }
     // cursor-agent prints its workspace trust notice and exits; there is nothing to answer.
     const paneWaitsAt = !paneWaitsAtTrust
       ? "idle at prompt"
       : paneState.trust === "cursor_workspace_trust"
         ? "stopped at the Cursor workspace trust notice"
         : "waiting at a trust dialog";
+    // Pane activity: the digest covers what the pane shows and what the worker reports.
+    // The heartbeat time is left out: a periodic heartbeat without new turns is not activity.
+    // An unchanged digest keeps its first-seen time across cycles. A failed read (empty capture)
+    // carries the previous entry forward and sets no paneState or unchangedSince.
+    const previousActivity = previousSnapshot?.workerActivityByName?.[w.name];
+    if (paneCapture !== "") {
+      entry.paneState = paneSignals.busy ? "busy" : paneState.kind;
+      const activityText = paneActivityText(
+        paneCapture,
+        w.launch_descriptor?.provider ?? w.worker_cli,
+      );
+      // A status that cannot be read for one poll is not activity: the last one read stays in the digest.
+      const reportedStatus = statusUnread
+        ? previousActivity?.status
+        : JSON.stringify([status.state, status.updated_at]);
+      const digest = createHash("sha256")
+        .update(
+          JSON.stringify([
+            w.launch_attempt_id ?? "",
+            activityText,
+            reportedStatus ?? "",
+            // The kept count: a heartbeat that cannot be read for one poll is not activity.
+            turnProgress.turnCount ?? 0,
+          ]),
+        )
+        .digest("hex");
+      const changedAt =
+        previousActivity?.digest === digest
+          ? previousActivity.changed_at
+          : new Date().toISOString();
+      // Observed only when the digest moved between two reads while the reported status did not: a status write is not
+      // a pane change. An unchanged digest carries the mark of the earlier entry. The first read stays unobserved, and so
+      // does a read whose status differs from the earlier entry's. An entry saved without a status counts as no status.
+      const statusChanged = previousActivity?.status !== reportedStatus;
+      const observed =
+        previousActivity !== undefined &&
+        (previousActivity.digest === digest
+          ? previousActivity.observed === true
+          : !statusChanged);
+      workerActivityByName[w.name] = {
+        digest,
+        changed_at: changedAt,
+        observed,
+        ...(reportedStatus !== undefined ? { status: reportedStatus } : {}),
+      };
+      entry.unchangedSince = changedAt;
+      entry.unchangedObserved = observed;
+    } else if (previousActivity) {
+      workerActivityByName[w.name] = previousActivity;
+    }
     const statusFresh = isFreshTimestamp(status.updated_at);
     const heartbeatFresh = isFreshTimestamp(heartbeat?.last_turn_at);
     const hasWorkStartEvidence =
@@ -11313,7 +12425,7 @@ export async function monitorTeamV2(
       ? getMissingDependencyIds(outstandingTask, taskById)
       : [];
 
-    let stallReason: string | null = null;
+    let stallReason: WorkerStallReason | null = null;
     if (paneSuggestsIdle && missingDependencyIds.length > 0) {
       stallReason = "missing_dependency";
     } else if (
@@ -11333,24 +12445,20 @@ export async function monitorTeamV2(
     }
 
     if (stallReason) {
-      nonReportingWorkers.push(w.name);
+      let stallDetail: string;
       if (stallReason === "missing_dependency") {
-        recommendations.push(
-          `Investigate ${w.name}: task-${outstandingTask?.id ?? expectedTaskId} is blocked by missing task ids [${missingDependencyIds.join(", ")}]; pane is ${paneWaitsAt}`,
-        );
+        stallDetail = `task-${outstandingTask?.id ?? expectedTaskId} is blocked by missing task ids [${missingDependencyIds.join(", ")}]; pane is ${paneWaitsAt}`;
       } else if (stallReason === "no_work_start_evidence") {
-        recommendations.push(
-          `Investigate ${w.name}: assigned work but no work-start evidence; pane is ${paneWaitsAt}`,
-        );
+        stallDetail = `assigned work but no work-start evidence; pane is ${paneWaitsAt}`;
       } else if (stallReason === "stale_or_missing_worker_reports") {
-        recommendations.push(
-          `Investigate ${w.name}: pane is ${paneWaitsAtTrust ? paneWaitsAt : "idle"} while status/heartbeat are stale or missing`,
-        );
+        stallDetail = `pane is ${paneWaitsAtTrust ? paneWaitsAt : "idle"} while status/heartbeat are stale or missing`;
       } else {
-        recommendations.push(
-          `Investigate ${w.name}: no meaningful turn progress and pane is ${paneWaitsAt}`,
-        );
+        stallDetail = `no meaningful turn progress and pane is ${paneWaitsAt}`;
       }
+      nonReportingWorkers.push(w.name);
+      entry.stallReason = stallReason;
+      entry.stallDetail = stallDetail;
+      recommendations.push(`Investigate ${w.name}: ${stallDetail}`);
     }
   }
 
@@ -11431,12 +12539,12 @@ export async function monitorTeamV2(
           workerStateByName: Object.fromEntries(
             workers.map((w) => [w.name, w.status.state]),
           ),
-          workerTurnCountByName: Object.fromEntries(
-            workers.map((w) => [w.name, w.heartbeat?.turn_count ?? 0]),
-          ),
+          workerTurnCountByName,
           workerTaskIdByName: Object.fromEntries(
             workers.map((w) => [w.name, w.status.current_task_id ?? ""]),
           ),
+          workerTurnBaselineByName,
+          workerActivityByName,
           mailboxNotifiedByMessageId:
             previousSnapshot?.mailboxNotifiedByMessageId ?? {},
           completedEventTaskIds: previousSnapshot?.completedEventTaskIds ?? {},
@@ -11755,6 +12863,8 @@ async function shutdownTeamState(
           `shutdown_blocked:active_scale_up:${current.config.active_scale_up.operation_id}`,
         );
       }
+      if (teamSleepBlocksShutdown(current.config))
+        throw new Error("shutdown_blocked:team_sleep");
       if (current.config.lifecycle_state === "shutting_down") {
         const attempt = current.config.shutdown_attempt;
         if (
@@ -11853,6 +12963,7 @@ async function shutdownTeamState(
         current.config.active_recovery ||
         (current.config.active_scale_up &&
           current.config.active_scale_up.phase !== "committed") ||
+        (current && teamSleepBlocksShutdown(current.config)) ||
         !attempt ||
         attempt.nonce !== ownedShutdownNonce ||
         attempt.pid !== process.pid ||
@@ -11863,7 +12974,9 @@ async function shutdownTeamState(
         throw new Error(
           current?.config.active_recovery
             ? `shutdown_blocked:active_recovery:${current.config.active_recovery.recovery_id}`
-            : "shutdown_fence_lost",
+            : current && teamSleepBlocksShutdown(current.config)
+              ? "shutdown_blocked:team_sleep"
+              : "shutdown_fence_lost",
         );
       }
       return current.config;
@@ -11879,6 +12992,7 @@ async function shutdownTeamState(
       current.config.active_recovery ||
       (current.config.active_scale_up &&
         current.config.active_scale_up.phase !== "committed") ||
+      (current && teamSleepBlocksShutdown(current.config)) ||
       !attempt ||
       attempt.nonce !== ownedShutdownNonce ||
       attempt.pid !== process.pid ||
@@ -11889,7 +13003,9 @@ async function shutdownTeamState(
       throw new Error(
         current?.config.active_recovery
           ? `shutdown_blocked:active_recovery:${current.config.active_recovery.recovery_id}`
-          : "shutdown_fence_lost",
+          : current && teamSleepBlocksShutdown(current.config)
+            ? "shutdown_blocked:team_sleep"
+            : "shutdown_fence_lost",
       );
     }
     const stopped = {
@@ -11924,6 +13040,7 @@ async function shutdownTeamState(
         current.config.active_recovery ||
         (current.config.active_scale_up &&
           current.config.active_scale_up.phase !== "committed") ||
+        teamSleepBlocksShutdown(current.config) ||
         current.stateRevision !== expected.state_revision ||
         current.config.shutdown_attempt?.nonce !== ownedShutdownNonce ||
         !instance ||
@@ -12138,6 +13255,7 @@ async function shutdownTeamState(
   // 2. Send shutdown request to each worker
   const shutdownRequestTimes = new Map<string, string>();
   for (const w of config.workers) {
+    if (isStoppedParkedWorker(w)) continue;
     try {
       const requestedAt = new Date().toISOString();
       await writeShutdownRequest(sanitized, w.name, "leader-fixed", cwd);
@@ -12170,6 +13288,8 @@ async function shutdownTeamState(
   // A worker whose provider has already exited can never write an ack: a prompt-mode provider
   // (grok/gemini/antigravity `-p`) exits after its one turn, while the launch wrapper keeps the pane.
   const exitedWorkers = new Set<string>();
+  // A stopped worker has no provider to answer for it: it is not waited for.
+  for (const w of config.workers) if (isStoppedParkedWorker(w)) exitedWorkers.add(w.name);
   const waitAttempts = new Map<string, WorkerLaunchAttempt>();
   const providerExited = async (worker: (typeof startConfig.workers)[number]): Promise<boolean> => {
     const provider = worker.launch_descriptor?.provider ?? worker.worker_cli;
@@ -12300,6 +13420,8 @@ async function shutdownTeamState(
   const paneCleanupAlive: string[] = [];
   const paneCleanupUnknown: string[] = [];
   for (const worker of config.workers) {
+    // A stopped worker is counted as stopped with or without --force; its old pane is not touched.
+    if (isStoppedParkedWorker(worker)) continue;
     if (!worker.pane_id) {
       // Issue #4261: No pane_id recorded means this worker never got a pane.
       // When --force is used, allow cleanup to proceed (nothing to verify).
@@ -12375,19 +13497,21 @@ async function shutdownTeamState(
         attempt,
         "team_shutdown",
         async () => {
+          const results: PaneTreeTermination[] = [];
           try {
             // The trees read before the requests and before the fence first: the pane may be gone by now, and the descendants they name still run.
-            await terminatePaneProcessTree(earlyTree);
-            for (const tree of laterEarlyTrees) await terminatePaneProcessTree(tree);
-            await terminatePaneProcessTree(paneTree);
-            for (const tree of fencedTrees) await terminatePaneProcessTree(tree);
+            results.push(await terminatePaneProcessTree(earlyTree));
+            for (const tree of laterEarlyTrees) results.push(await terminatePaneProcessTree(tree));
+            results.push(await terminatePaneProcessTree(paneTree));
+            for (const tree of fencedTrees) results.push(await terminatePaneProcessTree(tree));
             let lastLiveness: WorkerPaneLiveness = paneOwnership
               ? await getOwnedWorkerLiveness(paneOwnership)
               : initialPaneLiveness;
             if (lastLiveness === "dead") return true;
             if (!paneOwnership) return false;
             for (let cleanupAttempt = 0; cleanupAttempt < 2; cleanupAttempt++) {
-              await killOwnedWorkerPane(paneOwnership);
+              const killed = await killOwnedWorkerPane(paneOwnership);
+              if (killed) results.push(killed);
               lastLiveness = await getOwnedWorkerLiveness(paneOwnership);
               if (lastLiveness === "dead") return true;
             }
@@ -12400,6 +13524,8 @@ async function shutdownTeamState(
             );
             paneCleanupUnknown.push(worker.name);
             return false;
+          } finally {
+            warnPaneTreeSurvivors(worker.name, results);
           }
         },
         async (persisted) => {
@@ -12699,6 +13825,25 @@ async function shutdownTeamState(
           workers: [],
         };
       }
+      // The record of the closed team is written before its state is disposed. A failed write
+      // is reported and never stops the shutdown.
+      if (config) {
+        try {
+          const tasks = teamHistoryEnabled() ? await teamListTasks(sanitized, cwd) : [];
+          writeTeamHistory({
+            cwd,
+            instanceId: shutdownInstance.instance_id,
+            config,
+            tasks,
+            closedBy: options.closedBy ?? "unknown",
+            forced: force,
+          });
+        } catch (err) {
+          process.stderr.write(
+            `[team/runtime-v2] team history not written: ${err instanceof Error ? err.message : String(err)}\n`,
+          );
+        }
+      }
       try {
         await disposeTeamInstanceUnderLock(
           shutdownInstance,
@@ -12727,6 +13872,15 @@ export async function shutdownTeamV2(
 ): Promise<ShutdownTeamV2Result> {
   const result = await shutdownTeamState(teamName, cwd, options);
   if (result.outcome === "cleaned") {
+    if (options.instanceId) {
+      try {
+        unregisterLocalTeam(options.instanceId);
+      } catch (error) {
+        process.stderr.write(
+          `[team/runtime-v2] local team index not updated: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+      }
+    }
     const { releaseTeamStartOf } = await import("../features/usage-ledger/index.js");
     await releaseTeamStartOf(getOmcRoot(replanStateAnchor(cwd)), { teamStateRoot: canonicalTeamOmcRoot(cwd), teamName });
   }

@@ -10,6 +10,10 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameS
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getOmcConfigDir } from './config-dir.mjs';
+import { withStateFileLockSync } from './state-lock.mjs';
+import { memorySwitch } from './memory-switch.cjs';
+import { resolveOmcStateRoot } from './state-root.mjs';
+import { memoryOmcRoot, memoryProjectRootOf } from './memory-root.mjs';
 
 export const SUMMARY_CHARS = 1500;
 export const MAX_SESSIONS_PER_RUN = 8;
@@ -51,7 +55,8 @@ export function projectMemoryRootOf(cwd) {
 
 // The project of the autonomous memory: its store, its day mark, its lease and its consent. A git checkout, its linked worktrees and its
 // subdirectories are one project, named by the primary checkout (the parent of the common git directory). The files are read without
-// spawning git. Outside git the project is projectMemoryRootOf(cwd).
+// spawning git. Outside git the project is projectMemoryRootOf(cwd). Under OMC_MEMORY=1 storeLocationOf places the store by the memory
+// location of the directory instead; the consent stays keyed by this project.
 export function autoMemoryProjectOf(cwd) {
   const start = resolve(cwd);
   for (let current = start; ;) {
@@ -84,10 +89,21 @@ function primaryCheckoutOf(entry, checkout) {
   }
 }
 
-// The name of a project directory: its basename and a hash of its real path, so two projects with one name stay apart.
-function projectNameOf(project) {
-  const hash = createHash('sha256').update(realPathOf(project)).digest('hex').slice(0, 16);
+// The name of a project directory: its basename and a hash of the given path text, so two projects with one name stay apart.
+function nameFrom(project, hashed) {
+  const hash = createHash('sha256').update(hashed).digest('hex').slice(0, 16);
   return `${basename(resolve(project)).replace(/[^A-Za-z0-9_-]/g, '_')}-${hash}`;
+}
+
+// The name of a project directory: hashed by its real path.
+function projectNameOf(project) {
+  return nameFrom(project, realPathOf(project));
+}
+
+// The name a project directory had while it lived at `oldPath`. The old path may be gone or a link to the new folder, so its real path
+// cannot be used: the name hashes the path text, which is what projectNameOf hashes for a path that is its own real path.
+export function movedProjectName(oldPath) {
+  return nameFrom(oldPath, resolve(oldPath));
 }
 
 // The store of a project: <omcRoot>/auto-memory/<name>. `project` is a result of autoMemoryProjectOf.
@@ -95,8 +111,37 @@ export function autoMemoryDir(omcRoot, project) {
   return join(omcRoot, 'auto-memory', projectNameOf(project));
 }
 
+// The store of the autonomous memory of `directory`, with the project root (`root`) its transcripts and skill drafts belong to: one
+// place for all three. Without OMC_MEMORY=1 the project is the one of the autonomous memory (autoMemoryProjectOf) and `root` the project of
+// projectMemoryRootOf. With OMC_MEMORY=1 both are the memory location the memory tools use (memoryProjectRootOf, memoryOmcRoot), so a linked
+// worktree shares the store of its repository and a folder that is no repository has its own. Null when that location is refused.
+// `legacyDir` is the store the earlier versions kept under the home state root, when it still exists under OMC_MEMORY=1: view and clear
+// name it, and it is never read or removed.
+export async function storeLocationOf(directory, env = process.env) {
+  if (!memorySwitch('memory', env)) {
+    const projectRoot = autoMemoryProjectOf(directory);
+    const omcRoot = await resolveOmcStateRoot(projectRoot);
+    return { root: projectMemoryRootOf(directory), omcRoot, dir: autoMemoryDir(omcRoot, projectRoot), legacyDir: null };
+  }
+  const root = memoryProjectRootOf(directory);
+  if (root === null) return null;
+  const omcRoot = await memoryOmcRoot(directory);
+  if (omcRoot === null) return null;
+  const dir = autoMemoryDir(omcRoot, root);
+  return { root, omcRoot, dir, legacyDir: await earlierStoreOf(directory, dir) };
+}
+
+// The store the earlier versions wrote for `directory`: the one under the state root of its autonomous-memory project, when it is not `dir`
+// and it exists.
+async function earlierStoreOf(directory, dir) {
+  const projectRoot = autoMemoryProjectOf(directory);
+  const legacy = autoMemoryDir(await resolveOmcStateRoot(projectRoot), projectRoot);
+  return legacy !== dir && existsSync(legacy) ? legacy : null;
+}
+
 // The consent to the autonomous memory, one entry per project: { "<project name>": true } in <Claude config dir>/.omc/auto-memory-consent.json.
-// Only `consent on` (the user's yes in omc-setup) writes an entry, and `consent off` removes it.
+// Only `consent on` (the user's yes in omc-setup) and `omc memory relocate` (for a moved project) write true; `consent off` writes false.
+// A missing entry and a false one both mean no consent, and a false entry keeps the name from taking the consent of a moved project.
 const CONSENT_FILE = 'auto-memory-consent.json';
 const consentFile = () => join(getOmcConfigDir(), CONSENT_FILE);
 
@@ -109,13 +154,46 @@ function readConsent() {
   }
 }
 
-export function setConsent(cwd, on) {
-  const entries = readConsent();
-  const name = projectNameOf(autoMemoryProjectOf(cwd));
-  if (on) entries[name] = true;
-  else delete entries[name];
-  mkdirSync(dirname(consentFile()), { recursive: true });
+function writeConsent(entries) {
   atomicWriteFileSync(consentFile(), `${JSON.stringify(entries, null, 2)}\n`);
+}
+
+// Reads and changes the consent entries under the lock of their file: `change` edits them and returns true when they must be written.
+// A lock that is not taken is an error, so a caller never reports a consent that was not saved.
+function updateConsent(change) {
+  mkdirSync(dirname(consentFile()), { recursive: true });
+  const result = withStateFileLockSync(consentFile(), () => {
+    const entries = readConsent();
+    if (!change(entries)) return false;
+    writeConsent(entries);
+    return true;
+  });
+  if (!result.acquired) throw new Error(`Auto memory consent is locked: ${consentFile()}`);
+  return result.value;
+}
+
+export function setConsent(cwd, on) {
+  const name = projectNameOf(autoMemoryProjectOf(cwd));
+  updateConsent((entries) => {
+    entries[name] = on === true;
+    return true;
+  });
+}
+
+// Gives the consent of a moved project to its new name: the project at `oldPath` had consent and the new name has no entry yet (true or
+// false). The old entry stays. Returns whether the new name got consent; with `dryRun` it returns the same answer and writes nothing.
+export function carryConsent(oldPath, project, { dryRun = false } = {}) {
+  const name = projectNameOf(project);
+  const oldName = movedProjectName(oldPath);
+  const carries = (entries) => entries[oldName] === true && !Object.hasOwn(entries, name);
+  // Nothing to carry: no lock, no file. The answer is read again under the lock before anything is written.
+  if (!carries(readConsent())) return false;
+  if (dryRun) return true;
+  return updateConsent((entries) => {
+    if (!carries(entries)) return false;
+    entries[name] = true;
+    return true;
+  });
 }
 
 // The switch of the autonomous memory for the project of `cwd`. OMC_AUTO_MEMORY=0 or false turns it off for every project. OMC_AUTO_MEMORY=1

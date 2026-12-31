@@ -462,7 +462,8 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
         // Written before the first target write: a process that dies from here on still has the records for rollback.
         atomicWriteJsonSync(manifestPath, manifestOf());
         writeUnifiedMcpRegistry(next);
-        const sync = syncUnifiedMcpRegistryTargets({});
+        // Explicit names: the sync keeps the entries just written, not a Claude change made since the last sync.
+        const sync = syncUnifiedMcpRegistryTargets({}, userItems.map(item => item.name ?? ''));
         codexKept = sync.result.codexSkippedNames.filter(name => userItems.some(item => item.name === name));
       } finally {
         // Taken also when the sync threw: rollback compares against what the targets hold now, whatever the sync left.

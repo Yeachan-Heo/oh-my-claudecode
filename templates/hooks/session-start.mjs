@@ -8,10 +8,12 @@ import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { whatsNewNotice } from './lib/whats-new-notice.mjs';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { stripJsoncComments } from './lib/agent-model-config.mjs';
+import { ensureGithubAccountEnv } from './lib/github-account.mjs';
 
 import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync, renameSync, unlinkSync, rmSync, statSync, lstatSync } from 'fs';
 import { join, dirname, normalize, resolve } from 'path';
 import { homedir } from 'os';
+import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { spawn } from 'child_process';
 
@@ -22,6 +24,8 @@ const __dirname = dirname(__filename);
 const { getClaudeConfigDir, getUpdateCheckCachePath } = await import(pathToFileURL(join(__dirname, 'lib', 'config-dir.mjs')).href);
 const configDir = getClaudeConfigDir();
 const { resolveSessionStatePathsForHook, resolveOmcStateRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
+const { memoryOmcRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'memory-root.mjs')).href);
+const { memorySwitch } = createRequire(import.meta.url)('./lib/memory-switch.cjs');
 const { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } = await import(pathToFileURL(join(__dirname, 'lib', 'cache-occupancy.mjs')).href);
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
@@ -137,13 +141,18 @@ const POST_TOOL_FAILURE_PROCESS_PROBE_MAX_MS = 2000;
 const SESSION_START_HOOK_TIMEOUT_MS = 5000;
 const SESSION_START_OCCUPANCY_PROBE_MAX_MS = 2000;
 const SESSION_START_OUTPUT_RESERVE_MS = 750;
+// The MCP list record is written last: this much of the hook budget stays free for the write after its start identity probe.
+const MCP_LIST_RECORD_WRITE_RESERVE_MS = 300;
 const POST_TOOL_FAILURE_DEFERRED_WAIT_MS = 30_000;
 const POST_TOOL_FAILURE_LOCK_RETRY_MS = 50;
 const DEFERRED_TOOL_FAILURE_CLEANUP_FLAG = '--purge-legacy-tool-failure-state';
 const STABILIZE_TOOL_FAILURE_CLEANUP_FLAG = '--stabilize-legacy-tool-failure-state';
 const TOOL_FAILURE_CLEANUP_STABILIZATION_MS = 30_000;
 const TOOL_FAILURE_CLEANUP_RESCAN_MS = 250;
-const TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS = 5000;
+// The occupancy probe starts powershell.exe on Windows (~0.8 s CPU each), so an
+// active older root is rescanned once a minute; an inactive one is only probed
+// again when the quiet period ends.
+const TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS = 60_000;
 const TOOL_FAILURE_CLEANUP_LIFETIME_WINDOWS = 10;
 const TOOL_FAILURE_CLEANUP_MIN_LIFETIME_MS = 60_000;
 let postToolFailureStateLockModule;
@@ -248,6 +257,14 @@ function toolFailureCleanupStabilizationMs() {
     if (Number.isFinite(testWindow) && testWindow > 0) return Math.min(testWindow, 5000);
   }
   return TOOL_FAILURE_CLEANUP_STABILIZATION_MS;
+}
+
+function toolFailurePluginRootRescanMs() {
+  if (process.env.NODE_ENV === 'test') {
+    const testInterval = Number(process.env.OMC_TEST_TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS);
+    if (Number.isFinite(testInterval) && testInterval > 0) return Math.min(testInterval, TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS);
+  }
+  return TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS;
 }
 
 // Hard lifetime of the detached stabilization helper. Sessions on another plugin
@@ -396,7 +413,7 @@ async function stabilizeLegacyToolFailureState(omcRoot, stabilizationMs, maxLife
   const lifetimeDeadline = Date.now() + maxLifetimeMs;
   let olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
   let quietUntil = Date.now() + stabilizationMs;
-  let nextPluginRootCheck = Date.now() + TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS;
+  let nextPluginRootCheck = Date.now() + toolFailurePluginRootRescanMs();
   while (true) {
     const now = Date.now();
     if (now >= lifetimeDeadline) return;
@@ -407,13 +424,15 @@ async function stabilizeLegacyToolFailureState(omcRoot, stabilizationMs, maxLife
       if (error?.code !== 'ENOENT') return;
     }
 
-    if (now >= nextPluginRootCheck) {
+    let pluginRootChecked = false;
+    if (now >= nextPluginRootCheck && olderPluginActive) {
       olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
-      nextPluginRootCheck = now + TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS;
+      nextPluginRootCheck = now + toolFailurePluginRootRescanMs();
+      pluginRootChecked = true;
     }
     if (now >= quietUntil && !olderPluginActive) {
-      olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
-      nextPluginRootCheck = Date.now() + TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS;
+      if (!pluginRootChecked) olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
+      nextPluginRootCheck = Date.now() + toolFailurePluginRootRescanMs();
       if (!olderPluginActive) return;
     }
     const remainingQuietMs = quietUntil - Date.now();
@@ -438,13 +457,15 @@ async function stabilizeLegacyToolFailureState(omcRoot, stabilizationMs, maxLife
     let artifactSnapshot = legacyToolFailureArtifactSnapshot(omcRoot);
     await waitForTestArtifactScanRelease('INITIAL');
     olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
-    nextPluginRootCheck = Date.now() + TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS;
+    nextPluginRootCheck = Date.now() + toolFailurePluginRootRescanMs();
     while (true) {
       const now = Date.now();
       if (now >= lifetimeDeadline) return;
-      if (now >= nextPluginRootCheck) {
+      let pluginRootChecked = false;
+      if (now >= nextPluginRootCheck && olderPluginActive) {
         olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
-        nextPluginRootCheck = now + TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS;
+        nextPluginRootCheck = now + toolFailurePluginRootRescanMs();
+        pluginRootChecked = true;
       }
       const currentArtifactSnapshot = legacyToolFailureArtifactSnapshot(omcRoot);
       if (currentArtifactSnapshot !== artifactSnapshot) {
@@ -456,8 +477,8 @@ async function stabilizeLegacyToolFailureState(omcRoot, stabilizationMs, maxLife
         if (cleanupPending) quietUntil = Date.now() + stabilizationMs;
       }
       if (Date.now() >= quietUntil && !olderPluginActive) {
-        olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
-        nextPluginRootCheck = Date.now() + TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS;
+        if (!pluginRootChecked) olderPluginActive = hasActiveOlderPluginRoot(lifetimeDeadline);
+        nextPluginRootCheck = Date.now() + toolFailurePluginRootRescanMs();
         if (!olderPluginActive) {
           await waitForTestArtifactScanRelease('FINAL');
           const finalArtifactSnapshot = legacyToolFailureArtifactSnapshot(omcRoot);
@@ -1117,16 +1138,63 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
   }
 }
 
+/**
+ * Records the MCP server list this session starts with (mcp-lists/<sessionId>.json) for `omc mcp stale`.
+ * Off unless OMC_MCP_LIST_RECORD=1: the Claude MCP config is not read otherwise. A compact start keeps its record; a resume or
+ * fork in the same host process copies the list that process started with. The list is not written when the config cannot be
+ * read completely. The start identity probe may run until 300 ms before `deadline` (epoch ms); it is skipped when `occupancy`, the
+ * resolveSessionPluginOccupancy result, read this host's identity already. Best-effort: a failure here never blocks SessionStart.
+ */
+async function recordMcpListAtStart(directory, sessionId, source, deadline, occupancy) {
+  if (process.env.OMC_MCP_LIST_RECORD !== '1' || !sessionId || source === 'compact') return;
+  try {
+    const { recordMcpList } = await import(pathToFileURL(join(__dirname, 'lib', 'mcp-list-record.mjs')).href);
+    const { configuredServers } = await import(pathToFileURL(join(__dirname, 'lib', 'mcp-config.mjs')).href);
+    const { resolveHostPid } = await import(pathToFileURL(join(__dirname, 'lib', 'session-owner.mjs')).href);
+    // CLAUDE_MCP_CONFIG_PATH wins; otherwise the .claude.json Claude Code reads for this config dir (the default ~/.claude keeps ~/.claude.json).
+    const claudeConfigPath = process.env.CLAUDE_MCP_CONFIG_PATH?.trim()
+      || join(configDir === join(homedir(), '.claude') ? homedir() : configDir, '.claude.json');
+    const tmuxPane = process.env.TMUX_PANE ?? '';
+    const hostPid = resolveHostPid(process.env);
+    recordMcpList({
+      sessionId,
+      source,
+      cwd: directory,
+      tmuxPane: TMUX_PANE_PATTERN.test(tmuxPane) ? tmuxPane : null,
+      tmuxSocket: tmuxSocketFromEnv(process.env.TMUX),
+      hostPid,
+      configDir,
+      // The occupancy resolution read this host's identity already; the probe is skipped, so on Windows no second PowerShell starts.
+      knownHostStart: occupancy?.identities.has(hostPid) ? occupancy.identities.get(hostPid) : undefined,
+      identityTimeoutMs: Math.max(0, deadline - Date.now() - MCP_LIST_RECORD_WRITE_RESERVE_MS),
+      // Read only when no record of this host process is carried over. A warning would repeat at every start, so none is printed.
+      servers: () => {
+        let unreadable = false;
+        const found = configuredServers({
+          projectDir: directory,
+          configDir,
+          claudeConfigPath,
+          warn: () => {},
+          onUnreadable: () => { unreadable = true; },
+        });
+        return unreadable ? null : found;
+      },
+    });
+  } catch {
+    // Best-effort: an unreadable config or record leaves no record for this session.
+  }
+}
+
 const NOTEPAD_FILENAME = 'notepad.md';
 const PRIORITY_HEADER = '## Priority Context';
 const WORKING_MEMORY_HEADER = '## Working Memory';
 
 /**
- * Get notepad path in .omc directory
+ * Get notepad path in .omc directory. Under OMC_MEMORY=1 it is in the memory location of the directory; null when that is refused.
  */
 async function getNotepadPath(directory) {
-  const omcRoot = await resolveOmcStateRoot(directory);
-  return join(omcRoot, NOTEPAD_FILENAME);
+  const omcRoot = memorySwitch('memory', process.env) ? await memoryOmcRoot(directory) : await resolveOmcStateRoot(directory);
+  return omcRoot === null ? null : join(omcRoot, NOTEPAD_FILENAME);
 }
 
 /**
@@ -1134,7 +1202,7 @@ async function getNotepadPath(directory) {
  */
 async function readNotepad(directory) {
   const notepadPath = await getNotepadPath(directory);
-  if (!existsSync(notepadPath)) {
+  if (notepadPath === null || !existsSync(notepadPath)) {
     return null;
   }
   try {
@@ -1253,6 +1321,17 @@ async function main() {
 
     const rawDirectory = data.cwd || data.directory || process.cwd();
     const directory = validateCwd(rawDirectory);
+    // A team worker records the conversation it runs in, so a recovery can reopen it (lib/worker-conversation.mjs). Outside a team
+    // nothing is loaded or written, and a failure here never stops the start.
+    if (process.env.OMC_TEAM_WORKER) {
+      try {
+        const { recordWorkerConversation } = await import(pathToFileURL(join(__dirname, 'lib', 'worker-conversation.mjs')).href);
+        const { resolveHostPid } = await import(pathToFileURL(join(__dirname, 'lib', 'session-owner.mjs')).href);
+        recordWorkerConversation({ data, env: process.env, hostPid: resolveHostPid(process.env) });
+      } catch {
+        // never breaks the start
+      }
+    }
     // A /clear or /resume hands the teams of this host to the new session. It also runs outside git and outside a workspace: the
     // SessionEnd marker belongs to the host. Needs the plugin dist (CLAUDE_PLUGIN_ROOT); without it the team keeps its previous leader.
     // The hand-over has its own limit: past HANDOVER_TIMEOUT_MS the marker stays for the next SessionStart of this host.
@@ -1281,17 +1360,22 @@ async function main() {
         clearTimeout(handoverTimer);
       }
     }
+    const sessionId = data.sessionId || data.session_id || data.sessionid || '';
+    // The project's GitHub account goes to CLAUDE_ENV_FILE (lib/github-account.mjs). It runs before the no-workspace branch, so a
+    // repository outside a workspace (its root is HOME) gets its account too. A directory outside git has none.
+    const githubAccountWarning = ensureGithubAccountEnv(process.env.CLAUDE_ENV_FILE, directory ?? rawDirectory, process.env, process.platform);
     if (directory === null) {
       // No workspace here, but the registry update checks do not need one, so
       // the HUD update cache still refreshes for users who launch Claude Code
       // outside a repo. It runs detached: this path must answer immediately and
       // must not touch workspace state. Only the home-scoped or configured
       // non-git fallback can be touched here.
+      let noWorkspaceOccupancy = null;
       try {
         const unscopedOmcRoot = process.env.OMC_STATE_DIR
           ? resolve(process.env.OMC_STATE_DIR, 'non-git')
           : join(homedir(), '.omc');
-        resolveSessionPluginOccupancy(sessionStartDeadline);
+        noWorkspaceOccupancy = resolveSessionPluginOccupancy(sessionStartDeadline);
         await purgeLegacyToolFailureState(unscopedOmcRoot);
         deferToolFailureCleanupStabilization(unscopedOmcRoot);
       } catch {
@@ -1300,36 +1384,48 @@ async function main() {
       startSilentAutoUpdateInBackground(rawDirectory);
       refreshUpdateCacheInBackground();
       const beadsContext = await beadsDetectMessage({ cwd: rawDirectory, env: process.env }).catch(() => null);
-      if (beadsContext) {
-        const additionalContext = buildSessionStartAdditionalContext([beadsContext]);
-        console.log(JSON.stringify({
-          continue: true,
-          ...(additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {}),
-        }));
-        return;
-      }
-      console.log(JSON.stringify({ continue: true }));
+      // The notepad of a directory outside a workspace is read only under OMC_MEMORY=1, from its memory location (getNotepadPath).
+      const noWorkspaceNotepadContext = memorySwitch('memory', process.env) ? await formatNotepadContext(rawDirectory) : null;
+      const noWorkspaceNotepadMessage = noWorkspaceNotepadContext ? `<session-restore>
+
+[NOTEPAD PRIORITY CONTEXT LOADED]
+
+${noWorkspaceNotepadContext}
+
+</session-restore>
+
+---
+` : null;
+      const noWorkspaceMessages = [beadsContext, noWorkspaceNotepadMessage].filter(Boolean);
+      const additionalContext = noWorkspaceMessages.length > 0 ? buildSessionStartAdditionalContext(noWorkspaceMessages) : '';
+      console.log(JSON.stringify({
+        continue: true,
+        ...(githubAccountWarning ? { systemMessage: githubAccountWarning } : {}),
+        ...(additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {}),
+      }));
+      // Last, after the output: the context is already written, so a timeout here loses none of it.
+      await recordMcpListAtStart(rawDirectory, sessionId, data.source, sessionStartDeadline, noWorkspaceOccupancy);
       return;
     }
     // OpenClaw wake (OMC_OPENCLAW=1 only; not awaited). Only inside a workspace: a null directory never reaches it.
     if ((data.session_id || data.sessionId) && process.env.OMC_OPENCLAW === '1') {
       import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('session-start', { sessionId: data.session_id || data.sessionId, projectPath: directory }), () => {});
     }
-    const sessionId = data.sessionId || data.session_id || data.sessionid || '';
     const omcRoot = await resolveOmcStateRoot(directory);
     writeSessionStartedMarker(omcRoot, directory, sessionId, data.transcript_path);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
+    // Issue #3995: resolve plugin-cache occupancy ONCE per session start.
+    // win32 batched identity host (the only PowerShell spawn on this
+    // path) runs a single time; its identities map feeds the owner publish
+    // below and the MCP list record at the end.
+    let occupancyResolution = null;
     if (process.env.CLAUDE_PLUGIN_ROOT) {
-      // Issue #3995: resolve plugin-cache occupancy ONCE per session start.
-      // win32 batched identity host (the only PowerShell spawn on this
-      // path) runs a single time; its identities map feeds the owner publish
-      // below. The template has no stale-cache GC consumer, so no occupancy
-      // state is carried past this point.
-      resolveSessionPluginOccupancy(sessionStartDeadline);
+      occupancyResolution = resolveSessionPluginOccupancy(sessionStartDeadline);
     }
-    let messages = [];
-    const userMessages = [];
+    let messages = githubAccountWarning ? [githubAccountWarning] : [];
+    // The account warning also reaches the user, not only the model.
+    const userMessages = githubAccountWarning ? [githubAccountWarning] : [];
     // Autonomous memory (OMC_AUTO_MEMORY=1) runs only with the plugin: scripts/auto-memory.mjs and its helpers are not in a
     // standalone install. Say so instead of letting the switch do nothing.
     if (process.env.OMC_AUTO_MEMORY === '1') {
@@ -1469,6 +1565,23 @@ ${wishes}
       }
     }
 
+    // Open questions (OMC_WISHLIST=1): the person reads them as a system message, not the model. A failure adds nothing.
+    // The conditions are those of scripts/session-start.mjs: a top-level session (no agent, no team worker, no headless run) that
+    // starts, resumes or clears, and not a lean worker start.
+    const headlessRun = ['sdk-cli', 'sdk-ts', 'sdk-py', 'session-summary'].includes(process.env.CLAUDE_CODE_ENTRYPOINT);
+    const topLevelSession = !data.agent_id && !data.agentId && !process.env.OMC_TEAM_WORKER && !headlessRun;
+    const leanWorkerStart = process.env.OMC_WORKER_LEAN_START === '1' && Boolean(process.env.OMC_TEAM_WORKER);
+    if (process.env.OMC_WISHLIST === '1' && !leanWorkerStart && topLevelSession && ['startup', 'resume', 'clear'].includes(data.source)) {
+      try {
+        const { askStartText, sharedProjectDir } = await import(pathToFileURL(join(__dirname, 'lib', 'wishlist.mjs')).href);
+        const project = sharedProjectDir(directory);
+        const askLines = askStartText(await resolveOmcStateRoot(project), project);
+        if (askLines) userMessages.push(askLines);
+      } catch {
+        // unreadable questions add nothing to the start
+      }
+    }
+
     // Opt-in (OMC_WHATS_NEW_NOTICE=1): switches that wait for a decision.
     if (process.env.OMC_WHATS_NEW_NOTICE === '1') {
       try {
@@ -1581,6 +1694,8 @@ ${agentsContent}
     } else {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
     }
+    // Last, after the output: the context is already written, so a timeout here loses none of it.
+    await recordMcpListAtStart(directory, sessionId, data.source, sessionStartDeadline, occupancyResolution);
   } catch (error) {
     console.log(JSON.stringify({ continue: true, suppressOutput: true }));
   }

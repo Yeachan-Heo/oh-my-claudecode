@@ -90,7 +90,7 @@ If a task fails, or stays `in_progress` after its worker has exited, stop, repor
 
 ### 7. Monitor
 
-Follow the team with `omc team status <team>` and `omc team api list-tasks --input '{"team_name":"<team>"}' --json`. Read `references/monitoring.md` for the warning signs and the intervention steps. When the output is complete, check it against the brief and shut the team down with `omc team shutdown <team>`.
+Run `omc team wait <team>` in the background and end your turn. Inspect the team with `omc team status <team>` and `omc team api list-tasks --input '{"team_name":"<team>"}' --json`. Read `references/monitoring.md` for the warning signs and the intervention steps. When the output is complete, check it against the brief and shut the team down with `omc team shutdown <team>`.
 
 ## Rules
 

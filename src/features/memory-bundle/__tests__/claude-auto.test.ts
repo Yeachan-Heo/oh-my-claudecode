@@ -1,6 +1,7 @@
 /**
  * Sub-step c: import of the host auto memory, the watch roots, and the session-start launch of the watch import.
  */
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, statSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -10,7 +11,7 @@ import { encodeProjectPath } from '../../../utils/encode-project-path.js';
 import { readAllPages, withWikiLock, writePageUnsafe } from '../../../hooks/wiki/storage.js';
 import { startWatchRootsInBackground } from '../../../../scripts/lib/memory-session-launch.mjs';
 import { sessionStartLaunchArgs } from './session-start-launch.js';
-import { watchRootsFromEnv } from '../claude-auto.js';
+import { importClaudeAutoMemory, watchRootsFromEnv } from '../claude-auto.js';
 import { storeImported } from '../imported.js';
 import { tempDir, writeText } from './test-helpers.js';
 
@@ -177,6 +178,16 @@ describe('omc memory import --from claude-auto and watch roots', () => {
     expect(await memoryImportFromCommand('claude-auto', { project })).toBe(0);
     const page = (await readAllPages(project)).find((candidate) => candidate.frontmatter.title === 'user role');
     expect(page?.content).toContain('version A');
+  });
+
+  it('reads the auto memory of the main checkout when the project is a git worktree', () => {
+    const main = tempDir('omc-claude-main-');
+    const git = (cwd: string, args: string[]) => execFileSync('git', ['-c', 'user.name=omc', '-c', 'user.email=omc@example.invalid', '-c', 'commit.gpgSign=false', ...args], { cwd, stdio: 'ignore', windowsHide: true });
+    git(main, ['commit', '--quiet', '--allow-empty', '-m', 'init']);
+    const worktree = join(tempDir('omc-claude-worktrees-'), 'feature');
+    git(main, ['worktree', 'add', '--quiet', '-b', 'feature', worktree]);
+    writeText(join(claudeDir, 'projects', encodeProjectPath(main), 'memory', 'deploy.md'), '---\nname: deploy\n---\nDeploy on Fridays.\n');
+    expect(importClaudeAutoMemory({ projectRoot: worktree, dryRun: true })).toMatchObject({ seen: 1, wouldWrite: 1 });
   });
 
   it('refuses a linked source under --all and still imports the other projects', async () => {

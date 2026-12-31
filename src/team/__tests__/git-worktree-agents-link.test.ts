@@ -8,6 +8,7 @@ import { join } from 'path';
 import { execFileSync } from 'child_process';
 
 import {
+  composeRootAgents,
   createWorkerWorktree,
   installWorktreeRootAgents,
   removeWorkerWorktree,
@@ -42,6 +43,10 @@ describe.skipIf(process.platform === 'win32')('worktree root AGENTS.md overlay',
     installWorktreeRootAgents('team-d06085', 'worker-1', repoRoot, worktreePath, 'OVERLAY\n');
 
     expect(readFileSync(claudePath, 'utf-8')).toBe('USER RULES\n');
+    // The copy is a plain file: the overlay block, then the user's rules that the link pointed at.
+    const agentsPath = join(worktreePath, 'AGENTS.md');
+    expect(lstatSync(agentsPath).isSymbolicLink()).toBe(false);
+    expect(readFileSync(agentsPath, 'utf-8')).toBe(composeRootAgents('OVERLAY\n', 'USER RULES\n'));
   });
 
   describe('AGENTS.md tracked as a symlink', () => {

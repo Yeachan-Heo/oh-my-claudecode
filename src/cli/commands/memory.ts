@@ -32,8 +32,10 @@ import {
   type MemoryKind,
 } from '../../hooks/wiki/memory-index.js';
 import { FtsUnavailableError, type FtsDatabase } from '../../lib/fts-store.js';
-import { isExternalLLMDisabled } from '../../lib/security-config.js';
+import { memoryEgress } from '../../lib/external-policy.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
+import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import { stripAnsi } from '../../utils/string-width.js';
 
 /** Longest title or file name printed on one line. */
@@ -73,22 +75,35 @@ interface LoggerLike {
   error: (message?: unknown) => void;
 }
 
+/**
+ * The memory root an `omc memory` command addresses for the working directory. Under OMC_MEMORY=1 it is the root the hooks and
+ * tools use (resolveSessionMemoryRoot); a refused location prints its reason and gives null, so the command reads and writes
+ * nothing. Without the switch it is `unswitched()`.
+ */
+export function commandMemoryRoot(unswitched: () => string, logger: LoggerLike = console): string | null {
+  if (!memorySwitch('memory', process.env)) return unswitched();
+  const session = resolveSessionMemoryRoot(process.cwd());
+  if (session.ok) return session.root;
+  logger.error(`Memory location refused: ${session.reason}`);
+  return null;
+}
+
 const KINDS: MemoryKind[] = ['wiki', 'note', 'directive', 'notepad'];
 
 /**
  * Whether the security policy is what keeps the embedding endpoint off: OMC_EMBED_URL names a valid remote endpoint
- * and disableExternalLLM is set for `root`.
+ * and disableExternalLLM is set for the working directory or `root` (see memoryEgress).
  */
 function embedderBlockedByPolicy(root: string): boolean {
   const url = process.env.OMC_EMBED_URL?.trim();
-  if (!url || !isExternalLLMDisabled(root) || isLoopbackJevEndpoint(url)) return false;
+  if (!url || !memoryEgress(process.cwd(), root).disabled() || isLoopbackJevEndpoint(url)) return false;
   return URL.canParse(url);
 }
 
 /** `omc memory status`: the switch, the index file, the document counts and the vector state. */
 export async function memoryStatusCommand(root: string, logger: LoggerLike = console): Promise<number> {
   const dbPath = memoryIndexPath(root);
-  const vectors = memoryVectorState(root);
+  const vectors = memoryVectorState(root, memoryEgress(process.cwd(), root));
   logger.log(`OMC_MEMORY_INDEX: ${memoryIndexEnabled() ? 'on' : 'off'}`);
   logger.log(`index: ${dbPath} (${existsSync(dbPath) ? 'present' : 'absent'})`);
   logger.log(`searched root: ${root}`);
@@ -110,7 +125,7 @@ export async function memoryIndexCommand(
 ): Promise<number> {
   let store: FtsDatabase;
   try {
-    store = await openMemoryIndex(root, { force: options.force === true });
+    store = await openMemoryIndex(root, { force: options.force === true, egress: memoryEgress(process.cwd(), root) });
   } catch (error) {
     if (!(error instanceof FtsUnavailableError)) throw error;
     logger.error(`memory index unavailable: ${error.message}`);
@@ -156,7 +171,7 @@ export async function memorySearchCommand(
     logger.error('--limit must be a positive whole number');
     return 2;
   }
-  const search = await searchMemoryWiki(root, query, { kinds: kinds as MemoryKind[], limit });
+  const search = await searchMemoryWiki(root, query, { kinds: kinds as MemoryKind[], limit, egress: memoryEgress(process.cwd(), root) });
   if (search === null) {
     logger.error('memory index is unavailable; run `omc memory diagnose`');
     return 1;
@@ -310,7 +325,7 @@ export async function memoryDiagnoseCommand(root: string, logger: LoggerLike = c
     logger.log(`better-sqlite3 or FTS5: no (${probe.reason})`);
     logger.log('fix: npm rebuild better-sqlite3 (or reinstall with build tools available)');
   }
-  const vectors = memoryVectorState(root);
+  const vectors = memoryVectorState(root, memoryEgress(process.cwd(), root));
   logger.log(`vectors: ${vectors.state}${vectors.configuredModel ? ` (model ${vectors.configuredModel})` : ''}`);
   logger.log(`wiki directory: ${getWikiDir(root)}`);
   logger.log(`documents: ${(await collectMemoryDocs(root)).length}`);

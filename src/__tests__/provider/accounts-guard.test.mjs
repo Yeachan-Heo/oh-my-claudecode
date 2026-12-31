@@ -7,6 +7,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { makeTmp } from './_helpers.mjs';
+import { renderTeamApiJsonStdin, renderTeamApiText } from '../../../scripts/lib/team-api-text-command.mjs';
 
 const require = createRequire(import.meta.url);
 const GUARD = join(process.cwd(), 'scripts', 'provider', 'provider-bash-guard.cjs');
@@ -83,6 +84,24 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
     // Single quotes: no substitution, but the key file path is still in the text, and the file rules keep applying to the channel form.
     const literal = { team_name: 't', body: `$(cat ${keyFile})` };
     expect(denied(bash(`omc team api send-message --input '${js(literal)}' --json`))).toBe(true);
+  });
+
+  it('the stdin channel forms pass a here-document payload with the word export, keep the credential rules on it, and refuse an appended command', () => {
+    const keyFile = join(tmp.dir, 'keys', 'acme', 'main', 'token');
+    const message = { team_name: 't', from_worker: 'worker-1', to_worker: 'leader-fixed' };
+    const literal = `$(cat ${keyFile})`;
+    for (const prefix of ['omc', 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs']) {
+      const text = renderTeamApiText({ prefix, operation: 'send-message', input: message, field: 'body', text: 'Added export of loadConfig' });
+      const json = renderTeamApiJsonStdin({ prefix, operation: 'send-message', json: { ...message, body: 'Added export of loadConfig' } });
+      expect(bash(text), text).toBeNull();
+      expect(bash(json), json).toBeNull();
+      const textCred = renderTeamApiText({ prefix, operation: 'send-message', input: message, field: 'body', text: literal });
+      const jsonCred = renderTeamApiJsonStdin({ prefix, operation: 'send-message', json: { ...message, body: literal } });
+      expect(denied(bash(textCred)), textCred).toBe(true);
+      expect(denied(bash(jsonCred)), jsonCred).toBe(true);
+      expect(denied(bash(`${text}\necho export`))).toBe(true);
+      expect(denied(bash(`${json}\necho export`))).toBe(true);
+    }
   });
 
   it('refuses a channel-shaped command whose tail carries the word export: the channel form does not match, so the account backstop refuses it by the word', () => {
@@ -459,5 +478,55 @@ describe.skipIf(process.platform === 'win32')('account session guard with a key 
     expect(denied(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: keyFile } }, ENV))).toBe(true);
     const ordinary = ['grep keys src', 'jq keys package.json', 'git commit -m "rotate keys"', 'ls keys'];
     expect(ordinary.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+});
+
+describe('worker session: a long text argument of an MCP tool is not read as a path', () => {
+  const mcp = (tool_input) => guard.guardResponse({ tool_name: 'mcp__files__search', tool_input }, {});
+
+  it('lets a long text argument through, since it cannot be a path', () => {
+    expect(mcp({ query: 'find the handler '.repeat(400) })).toBeNull();
+    expect(mcp({ code: 'const x = 1;\n'.repeat(400) })).toBeNull();
+  });
+
+  it('still refuses a protected path, and a credential file named inside a long text', () => {
+    expect(denied(mcp({ path: '/repo/.git/hooks/pre-commit' }))).toBe(true);
+    expect(denied(mcp({ query: `${'x '.repeat(200)} /home/u/.claude/.credentials.json` }))).toBe(true);
+  });
+
+  it('still refuses a .git hook at the end of a long list of paths', () => {
+    expect(denied(mcp({ paths: `${'/repo/src/a.ts\n'.repeat(300)}/repo/.git/hooks/pre-commit` }))).toBe(true);
+  });
+
+  it('lets long prose and code that name .git without a slash through', () => {
+    expect(mcp({ query: 'do not touch the .git directory, keep .gitignore unchanged '.repeat(200) })).toBeNull();
+    expect(mcp({ code: "shutil.ignore_patterns('.git')\n".repeat(400) })).toBeNull();
+    expect(mcp({ code: `ignore = [".git", ".claude"]; ${'x = 1; '.repeat(600)}` })).toBeNull();
+  });
+
+  it('refuses a .git path in a long line of words, and a protected path with a space on its own line of a long list', () => {
+    expect(denied(mcp({ paths: `${'/repo/src/a.ts '.repeat(300)}/repo/.git/hooks/pre-commit` }))).toBe(true);
+    expect(denied(mcp({ paths: `${'/repo/src/a.ts\n'.repeat(300)}/home/u/My Repo/.git/hooks/pre-commit\n/repo/src/b.ts` }))).toBe(true);
+  });
+
+  it('checks each distinct value once, so a repeated line does not count toward the limit', () => {
+    expect(mcp({ paths: Array(20000).fill('/repo/src/a.ts').join('\n') })).toBeNull();
+  });
+
+  it('refuses an argument with more distinct values to check than the limit, and names the reason', () => {
+    const paths = Array.from({ length: 10001 }, (_, i) => `/repo/src/f${i}.ts`).join('\n');
+    const r = mcp({ paths });
+    expect(denied(r)).toBe(true);
+    expect(r.hookSpecificOutput.permissionDecisionReason).toContain('more than 10000 values to check');
+  });
+
+  it('still refuses a long Windows path with backslashes, read as a Windows path', () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      expect(denied(mcp({ path: `C:\\repo\\${'a'.repeat(120)}\\${'b'.repeat(120)}\\.git\\hooks\\pre-commit` }))).toBe(true);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
   });
 });

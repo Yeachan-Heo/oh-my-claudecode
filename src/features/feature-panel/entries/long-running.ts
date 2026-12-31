@@ -34,14 +34,14 @@ const features: FeatureEntry[] = [
     id: 'process-registry',
     group: 'long-running',
     title: 'List of programs OMC started',
-    summary: 'Note the language servers and council helpers OMC starts, so that you can find leftover ones.',
+    summary: 'Note language servers, council helpers, and omc ask or omc infer model run calls made under a Claude session.',
     switch: { kind: 'env', env: 'OMC_PROCESS_REGISTRY', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
       {
         kind: 'writes-files',
         when: 'on',
-        text: 'Writes one 0600 record per LSP server and per council seat (pid, start identity, kind and time; no command line or environment) under the global state folder, and removes it when the process ends. omc doctor processes lists the records; it stops a process only when you pass --stop <pid> for an orphan.',
+        text: 'Writes one 0600 record per LSP server, per council seat, and per omc ask or omc infer model run under a Claude session (never on Windows). Each record holds the pid, start identity, kind and time, but no command line or environment, and sits under the global state folder; it is removed when the process ends. omc doctor processes lists the records; it stops a process only when you pass --stop <pid> for an orphan.',
       },
     ],
     surface: 'both',
@@ -131,6 +131,29 @@ const features: FeatureEntry[] = [
         kind: 'removes-protection',
         when: 'on',
         text: 'A verify command is not run again when the commit and working tree match its last remembered result.',
+      },
+    ],
+    surface: 'cli',
+    needs: [],
+    docs: 'docs/REFERENCE.md',
+  },
+  {
+    id: 'check-reuse',
+    group: 'long-running',
+    title: 'Reuse passed omc check runs',
+    summary: 'Let omc check skip a command that passed on the same files in the last 24 hours. Failures always run again.',
+    switch: { kind: 'env', env: 'OMC_CHECK_REUSE', on: '1', off: '0' },
+    whenUnset: { state: 'on' },
+    effects: [
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Passing runs are kept for 24 hours in the global OMC state folder.',
+      },
+      {
+        kind: 'removes-protection',
+        when: 'on',
+        text: 'A check command is not run again while the files match a pass from the last 24 hours.',
       },
     ],
     surface: 'cli',
@@ -232,6 +255,18 @@ const features: FeatureEntry[] = [
     docs: 'docs/REFERENCE.md',
   },
   {
+    id: 'resources',
+    group: 'long-running',
+    title: 'Show memory and CPU of sessions',
+    summary: 'Add omc resources: the memory and CPU of Claude sessions and team workers. Nothing is stopped.',
+    switch: { kind: 'env', env: 'OMC_RESOURCES', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [],
+    surface: 'cli',
+    needs: [{ kind: 'platform', os: ['linux', 'darwin'] }],
+    docs: 'docs/REFERENCE.md#resource-use-omc-resources',
+  },
+  {
     id: 'keep-awake',
     group: 'long-running',
     title: 'Keep the computer awake',
@@ -253,6 +288,49 @@ const features: FeatureEntry[] = [
     surface: 'both',
     needs: [{ kind: 'program', anyOf: ['caffeinate', 'systemd-inhibit', 'powershell', 'powershell.exe'] }],
     docs: 'docs/REFERENCE.md',
+  },
+  {
+    id: 'check-queue',
+    group: 'long-running',
+    title: 'Take turns on heavy checks',
+    summary: 'Commands run with omc queue run wait for a free check slot, so test runs on one computer take turns.',
+    switch: {
+      kind: 'env',
+      env: 'OMC_CHECK_QUEUE',
+      on: 'queue',
+      off: '0',
+      modes: [
+        { value: 'queue', label: 'only omc queue run commands wait' },
+        { value: '1', label: 'also Claude\'s heavy test, build and type-check commands wait' },
+      ],
+    },
+    whenUnset: { state: 'on' },
+    effects: [
+      {
+        kind: 'blocks',
+        when: 'on',
+        text: 'A command run with omc queue run waits for a free check slot, up to 10 minutes, before it starts. Claude\'s heavy commands wait only in mode 1.',
+      },
+      {
+        kind: 'blocks',
+        when: 'on',
+        mode: '1',
+        text: 'Claude\'s heavy test, build and type-check commands wait too, up to 9 minutes.',
+      },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Each waiting or running command gets a small record under the OMC state root, in a check-queue folder.',
+      },
+      {
+        kind: 'removes-protection',
+        when: 'off',
+        text: 'Off (0), no command waits: commands run with omc queue run start at once, and Claude\'s heavy commands do not wait either, so full test runs of several sessions can overlap.',
+      },
+    ],
+    surface: 'session',
+    needs: [{ kind: 'platform', os: ['linux', 'darwin'] }],
+    docs: 'docs/REFERENCE.md#check-queue',
   },
   {
     id: 'report-stuck',
@@ -791,7 +869,12 @@ const features: FeatureEntry[] = [
       {
         kind: 'runs-program',
         when: 'on',
-        text: 'omc event-watch start runs a detached daemon that keeps watching.',
+        text: 'omc event-watch start and omc event-rules enable run a detached daemon, and an enabled rule starts claude as a background program.',
+      },
+      {
+        kind: 'costs-money',
+        when: 'on',
+        text: 'An enabled rule that starts a new session spends model money on each run, up to its --max-usd limit, and at most --max-runs-per-day runs a day.',
       },
       {
         kind: 'sends-data',
@@ -801,7 +884,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'git-or-github',
         when: 'on',
-        text: 'It reads the git repositories and, with --gh, the pull requests and runs of GitHub.',
+        text: 'It reads the git repositories and, with --gh, the pull requests and runs of GitHub; an enabled rule reads GitHub events with gh even without --gh.',
       },
     ],
     surface: 'cli',
@@ -920,6 +1003,29 @@ const features: FeatureEntry[] = [
     needs: [{ kind: 'program', anyOf: ['tmux'] }],
     docs: 'docs/REFERENCE.md',
   },
+  {
+    id: 'daemon-handoff',
+    group: 'long-running',
+    title: 'Keep background daemons up to date',
+    summary: 'After an OMC update, background omc wait, event-watch and pr-watch daemons switch to the installed version.',
+    switch: { kind: 'env', env: 'OMC_DAEMON_HANDOFF', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'runs-program',
+        when: 'on',
+        text: 'After an update, each background daemon checks that the new version loads, starts a new copy of itself and ends. If the new copy does not start, the old one keeps running.',
+      },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Two small files in the global state folder keep the installed version and the time of the last restart message.',
+      },
+    ],
+    surface: 'both',
+    needs: [],
+    docs: 'docs/REFERENCE.md',
+  },
 ];
 
 const settings: SettingEntry[] = [
@@ -977,6 +1083,7 @@ const settings: SettingEntry[] = [
   { kind: 'value', name: 'omc-jsonc:finalize.requireReview', feature: 'finalize' },
   { kind: 'value', name: 'OMC_KEEP_AWAKE_POLL_MS', feature: 'keep-awake' },
   { kind: 'value', name: 'OMC_KEEP_AWAKE_TTL_SEC', feature: 'keep-awake' },
+  { kind: 'value', name: 'OMC_CHECK_QUEUE_SLOTS', feature: 'check-queue' },
   {
     kind: 'option',
     name: 'OMC_GRAPH_REPAIR_TORN_WAL',
@@ -1039,6 +1146,10 @@ const settings: SettingEntry[] = [
 
 const internal: GroupFile['internal'] = [
   {
+    name: 'OMC_DAEMON_DETACHED',
+    reason: 'Set by omc on the detached event-watch process it starts itself; the user does not set it.',
+  },
+  {
     name: 'OMC_ESCALATION_ENABLED',
     reason: retiredReason('OMC_ESCALATION_ENABLED'),
   },
@@ -1057,6 +1168,14 @@ const internal: GroupFile['internal'] = [
   {
     name: 'OMC_STOP_DISPATCH_CHILD',
     reason: 'Set by the Stop dispatcher on the hook child it starts again (stop-primary.mjs); the user does not set it.',
+  },
+  {
+    name: 'OMC_SERVICE',
+    reason: 'Set by the service file that runs the daemon, not by the user; the daemon asks the service launcher which code it would start.',
+  },
+  {
+    name: 'OMC_CHECK_QUEUE_HELD',
+    reason: 'Set by omc queue run on the command it starts, so a command inside it takes no second slot; the user does not set it.',
   },
 ];
 

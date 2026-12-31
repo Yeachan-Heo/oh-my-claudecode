@@ -143,6 +143,32 @@ describe('skill-scan finds what can be run or sent', () => {
       ]),
     );
   });
+
+  it('reads the frontmatter of a file that starts with a byte order mark', () => {
+    const root = packageWith('bom-pkg', { 'SKILL.md': '\uFEFF---\nname: x\nhooks:\n  PreToolUse: []\n---\nBody\n' });
+    const run = scan(root);
+    expect(run.json?.runs).toEqual([{ path: 'bom-pkg/SKILL.md', line: 3, kind: 'frontmatter_hooks' }]);
+  });
+
+  it('reads the frontmatter when its delimiters end with spaces', () => {
+    const root = packageWith('spaced-pkg', {
+      'SKILL.md': '---  \nname: x\nallowed-tools: Bash\n---   \nBody\nhooks: not frontmatter\n',
+    });
+    const run = scan(root);
+    expect(run.json?.runs).toEqual([{ path: 'spaced-pkg/SKILL.md', line: 3, kind: 'frontmatter_allowed_tools' }]);
+  });
+
+  it('lists the commands of a fenced block opened with an exclamation mark', () => {
+    const root = packageWith('bang-block', { 'SKILL.md': 'Status:\n```!\ndate\n```\n' });
+    const run = scan(root);
+    expect(run.json?.runs).toEqual([{ path: 'bang-block/SKILL.md', line: 2, kind: 'bang_command' }]);
+  });
+
+  it('lists nothing for an ordinary fenced code block', () => {
+    const root = packageWith('plain-block', { 'SKILL.md': 'Example:\n```bash\necho hello\n```\n```\nplain\n```\n' });
+    const run = scan(root);
+    expect(run.json?.runs).toEqual([]);
+  });
 });
 
 describe('skill-scan limits and reads', () => {

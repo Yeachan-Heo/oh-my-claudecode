@@ -1,5 +1,5 @@
 /**
- * Off-record sessions (scripts/lib/off-record-gate.mjs). The switch is OMC_OFF_RECORD=1.
+ * Off-record sessions (scripts/lib/off-record-gate.mjs). The switch is OMC_OFF_RECORD=1, or OMC_MEMORY=1 when OMC_OFF_RECORD is unset.
  */
 
 /** Whether the off-record switch is on. */

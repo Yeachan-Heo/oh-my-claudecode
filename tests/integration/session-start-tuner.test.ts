@@ -1,10 +1,10 @@
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { HOUR, readCalls, sandbox, setAnswer, writeTranscript, type Sandbox } from '../../src/features/tuner/__tests__/helpers.js';
-import { readTunerState, setTunerMode } from '../../src/features/tuner/state.js';
+import { readTunerState, setTunerMode, tunerStatePath } from '../../src/features/tuner/state.js';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 import { SCHEMA_VERSION } from '../../src/hooks/project-memory/constants.js';
 import { getMemoryPath, loadProjectMemory, saveProjectMemory } from '../../src/hooks/project-memory/storage.js';
@@ -132,6 +132,20 @@ describe('SessionStart hooks: offline tuner', () => {
     expect(proposalSaved).toBe(true);
     expect(lockReleased).toBe(true);
   }, 30_000);
+
+  it('a tuner.json with mode on in the repository does not start the tuner in a session', async () => {
+    const file = tunerStatePath(box.project);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ mode: 'on', calls: { skills: [], preferences: [] }, skillTunedAt: {} }));
+    await memoryWithProvisional();
+
+    const result = startSession('tuner-repo-file');
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('Use tabs');
+    expect(result.stdout).not.toContain('(provisional)');
+    expect(readTunerState(box.project).lastRunAt).toBeUndefined();
+  });
 
   it('with the tuner off, a session start shows the directive without the provisional marker and records no run', async () => {
     setTunerMode(box.project, 'off');

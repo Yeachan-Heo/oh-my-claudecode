@@ -1,4 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 // These tests inject the native probe on POSIX only; unsupported platforms
 // leave the historical server proof absent and skip only strict tmux positives.
@@ -33,9 +36,45 @@ vi.mock('../../cli/tmux-utils.js', async importOriginal => ({
   tmuxCmdAsync: tmuxUtilsMocks.tmuxCmdAsync,
 }));
 
+const tmuxDetectorMocks = vi.hoisted(() => ({
+  providerRunningInPane: vi.fn((): boolean | null => true),
+}));
+
+vi.mock('../../features/rate-limit-wait/tmux-detector.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../../features/rate-limit-wait/tmux-detector.js')>(),
+  providerRunningInPane: tmuxDetectorMocks.providerRunningInPane,
+}));
+
+const cmuxMocks = vi.hoisted(() => ({
+  cmuxCaptureSurface: vi.fn(async (_surfaceId: string): Promise<string> => ''),
+}));
+
+vi.mock('../cmux.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../cmux.js')>(),
+  cmuxCaptureSurface: cmuxMocks.cmuxCaptureSurface,
+}));
+
 beforeEach(() => {
-  tmuxUtilsMocks.tmuxExecAsync.mockClear();
-  tmuxUtilsMocks.tmuxCmdAsync.mockClear();
+  tmuxUtilsMocks.tmuxExecAsync.mockReset();
+  tmuxUtilsMocks.tmuxCmdAsync.mockReset();
+  tmuxDetectorMocks.providerRunningInPane.mockReset().mockReturnValue(true);
+  cmuxMocks.cmuxCaptureSurface.mockReset().mockResolvedValue('');
+});
+
+// Guarded sends write the pane input lock and record under OMC_HOME.
+let omcHome = '';
+let savedOmcHome: string | undefined;
+
+beforeEach(async () => {
+  omcHome = await mkdtemp(join(tmpdir(), 'omc-target-membership-'));
+  savedOmcHome = process.env.OMC_HOME;
+  process.env.OMC_HOME = omcHome;
+});
+
+afterEach(async () => {
+  if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = savedOmcHome;
+  await rm(omcHome, { recursive: true, force: true });
 });
 
 import {
@@ -47,6 +86,7 @@ import {
 } from '../tmux-session.js';
 import type { MailboxNotificationTarget } from '../mailbox-notification-guard.js';
 import type { TmuxServerIdentity } from '../types.js';
+import { paneShowsChoiceDialog } from '../pane-readiness.js';
 
 function workerTarget(overrides: Partial<MailboxNotificationTarget> = {}): MailboxNotificationTarget {
   return {
@@ -529,10 +569,9 @@ describe('direct mailbox effect adapter', () => {
       .filter(command => command.includes('if-shell'));
 
     expect(result).toEqual({
-      kind: 'attempted_unconfirmed',
+      kind: 'not_submitted',
       transport: 'tmux_send_keys',
-      reason: 'notification_delivery_uncertain',
-      cause: 'returned_false',
+      reason: 'notification_not_submitted',
     });
     expect(tmuxUtilsMocks.tmuxExecAsync).toHaveBeenCalledTimes(3);
     expect(guardedCommands).toHaveLength(1);
@@ -560,10 +599,9 @@ describe('direct mailbox effect adapter', () => {
       .filter(command => command.includes('if-shell'));
 
     expect(result).toEqual({
-      kind: 'attempted_unconfirmed',
+      kind: 'not_submitted',
       transport: 'tmux_send_keys',
-      reason: 'notification_delivery_uncertain',
-      cause: 'returned_false',
+      reason: 'notification_not_submitted',
     });
     expect(guardedCommands).toHaveLength(1);
     expect(guardedCommands[0]).toContain('mailbox trigger');
@@ -586,14 +624,230 @@ describe('direct mailbox effect adapter', () => {
       .filter(command => command.includes('if-shell'));
 
     expect(result).toEqual({
+      kind: 'not_submitted',
+      transport: 'tmux_send_keys',
+      reason: 'notification_not_submitted',
+    });
+    expect(guardedCommands).toHaveLength(1);
+    expect(guardedCommands[0]).toContain('mailbox trigger');
+    expect(guardedCommands[0]).not.toContain('Enter');
+    expect(dependencies.sendWorker).not.toHaveBeenCalled();
+  });
+});
+
+describe('direct mailbox input guard', () => {
+  const choiceDialog = 'Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n';
+  const geminiBusyFrame = [
+    '> Read inbox.md, execute now.',
+    '✦ Reading the inbox.',
+    '⠏ Working... (esc to cancel, 12s)',
+    '╭────╮',
+    '│ *   Type your message or @path/to/file │',
+    '╰────╯',
+  ].join('\n');
+
+  function leaderTarget(): MailboxNotificationTarget {
+    return workerTarget({ recipient: 'leader-fixed', recipientRole: 'leader', workerIndex: undefined });
+  }
+
+  function sentKeyCommands(): string[] {
+    return tmuxUtilsMocks.tmuxCmdAsync.mock.calls
+      .map(([args]) => args.join(' '))
+      .filter(command => command.includes('send-keys'));
+  }
+
+  async function withPlatform<T>(platform: NodeJS.Platform, fn: () => Promise<T>): Promise<T> {
+    const descriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: platform });
+    try {
+      return await fn();
+    } finally {
+      if (descriptor) Object.defineProperty(process, 'platform', descriptor);
+    }
+  }
+
+  function effectDependencies(): DirectMailboxEffectDependencies & {
+    sendWorker: ReturnType<typeof vi.fn>;
+    sendLeader: ReturnType<typeof vi.fn>;
+  } {
+    return {
+      sendWorker: vi.fn(async () => true),
+      sendLeader: vi.fn(async () => true),
+      serverIdentityDependencies: matchingServerIdentityDependencies(),
+    };
+  }
+
+  it.skipIf(!supportsStrictTmuxFixture)('refuses leader input when the provider has exited to its shell', async () => {
+    tmuxUtilsMocks.tmuxExecAsync
+      .mockResolvedValueOnce({ stdout: '%9\n', stderr: '' })
+      .mockResolvedValueOnce({ stdout: 'user@host:~$ \n', stderr: '' });
+    tmuxDetectorMocks.providerRunningInPane.mockReturnValue(false);
+    const dependencies = effectDependencies();
+
+    const result = await invokeDirectMailboxEffect(leaderTarget(), 'mailbox trigger', dependencies);
+
+    expect(result).toEqual({ kind: 'not_attempted', reason: 'agent_not_running' });
+    expect(sentKeyCommands()).toEqual([]);
+  });
+
+  it.skipIf(!supportsStrictTmuxFixture)('sends leader input when the provider state cannot be read', async () => {
+    tmuxUtilsMocks.tmuxExecAsync
+      .mockResolvedValueOnce({ stdout: '%9\n', stderr: '' })
+      .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' })
+      .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' });
+    tmuxDetectorMocks.providerRunningInPane.mockReturnValue(null);
+    const dependencies = effectDependencies();
+
+    const result = await invokeDirectMailboxEffect(leaderTarget(), 'mailbox trigger', dependencies);
+    const sent = sentKeyCommands();
+
+    expect(result).toEqual({ kind: 'confirmed', transport: 'tmux_send_keys', reason: 'leader_pane_notified' });
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toContain('OMC_TMUX_INJECT');
+    expect(dependencies.sendLeader).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(!supportsStrictTmuxFixture)('does not read a provider exit on win32, where the process check knows only Claude', async () => {
+    const winIdentity: TmuxServerIdentity = { ...strictTmuxIdentity(), process_started_at: 'win32:4242' };
+    tmuxUtilsMocks.tmuxExecAsync
+      .mockResolvedValueOnce({ stdout: '%9\n', stderr: '' })
+      .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' })
+      .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' });
+    tmuxDetectorMocks.providerRunningInPane.mockReturnValue(false);
+    const dependencies = {
+      ...effectDependencies(),
+      serverIdentityDependencies: {
+        ...matchingServerIdentityDependencies(),
+        processIdentity: () => 'win32:4242',
+      },
+    };
+
+    const result = await withPlatform('win32', () => invokeDirectMailboxEffect(
+      workerTarget({ tmuxServerIdentity: winIdentity }),
+      'mailbox trigger',
+      dependencies,
+    ));
+
+    expect(result).toEqual({ kind: 'confirmed', transport: 'tmux_send_keys', reason: 'worker_pane_notified' });
+    expect(sentKeyCommands()).toHaveLength(2);
+    expect(dependencies.sendWorker).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(!supportsStrictTmuxFixture)('does not press Enter when the provider exits between the literal and Enter', async () => {
+    tmuxUtilsMocks.tmuxExecAsync
+      .mockResolvedValueOnce({ stdout: '%9\n', stderr: '' })
+      .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' })
+      .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' });
+    tmuxDetectorMocks.providerRunningInPane.mockReturnValueOnce(true).mockReturnValueOnce(false);
+    const dependencies = effectDependencies();
+
+    const result = await invokeDirectMailboxEffect(workerTarget(), 'mailbox trigger', dependencies);
+    const sent = sentKeyCommands();
+
+    expect(result).toEqual({
       kind: 'attempted_unconfirmed',
       transport: 'tmux_send_keys',
       reason: 'notification_delivery_uncertain',
       cause: 'returned_false',
     });
-    expect(guardedCommands).toHaveLength(1);
-    expect(guardedCommands[0]).toContain('mailbox trigger');
-    expect(guardedCommands[0]).not.toContain('Enter');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain('mailbox trigger');
+    expect(sent[0]).not.toContain('Enter');
+    expect(dependencies.sendWorker).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(!supportsStrictTmuxFixture)('refuses native input while a choice dialog is open', async () => {
+    tmuxUtilsMocks.tmuxExecAsync
+      .mockResolvedValueOnce({ stdout: '%9\n', stderr: '' })
+      .mockResolvedValueOnce({ stdout: choiceDialog, stderr: '' });
+    const dependencies = effectDependencies();
+
+    const result = await invokeDirectMailboxEffect(workerTarget(), 'mailbox trigger', dependencies);
+
+    expect(result).toEqual({ kind: 'not_attempted', reason: 'choice_dialog_open' });
+    expect(sentKeyCommands()).toEqual([]);
+    expect(dependencies.sendWorker).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(!supportsStrictTmuxFixture)('sends worker input over a busy Gemini work line, which is not a choice footer', async () => {
+    tmuxUtilsMocks.tmuxExecAsync
+      .mockResolvedValueOnce({ stdout: '%9\n', stderr: '' })
+      .mockResolvedValueOnce({ stdout: geminiBusyFrame, stderr: '' })
+      .mockResolvedValueOnce({ stdout: geminiBusyFrame, stderr: '' });
+    const dependencies = effectDependencies();
+
+    expect(paneShowsChoiceDialog(geminiBusyFrame, 'gemini')).toBe(false);
+    const result = await invokeDirectMailboxEffect(workerTarget(), 'mailbox trigger', dependencies);
+
+    expect(result).toEqual({ kind: 'confirmed', transport: 'tmux_send_keys', reason: 'worker_pane_notified' });
+    expect(sentKeyCommands()).toHaveLength(2);
+    expect(dependencies.sendWorker).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(!supportsStrictTmuxFixture)('refuses native input while the pane is in copy mode', async () => {
+    const identity = strictTmuxIdentity();
+    tmuxUtilsMocks.tmuxExecAsync
+      .mockResolvedValueOnce({ stdout: '%9\n', stderr: '' })
+      .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' });
+    tmuxUtilsMocks.tmuxCmdAsync.mockResolvedValueOnce({ stdout: '1\n', stderr: '' });
+    const dependencies = effectDependencies();
+
+    const result = await invokeDirectMailboxEffect(workerTarget(), 'mailbox trigger', dependencies);
+    const queries = tmuxUtilsMocks.tmuxCmdAsync.mock.calls.map(([args]) => args.join(' '));
+
+    expect(result).toEqual({ kind: 'not_attempted', reason: 'pane_in_copy_mode' });
+    expect(queries).toContain(`-S ${identity.socket_path} display-message -t %9 -p #{pane_in_mode}`);
+    expect(sentKeyCommands()).toEqual([]);
+    expect(dependencies.sendWorker).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(!supportsStrictTmuxFixture)('sends worker input after a numbered text echoes on the input line', async () => {
+    tmuxUtilsMocks.tmuxExecAsync
+      .mockResolvedValueOnce({ stdout: '%9\n', stderr: '' })
+      .mockResolvedValueOnce({ stdout: '❯ ready\n', stderr: '' })
+      .mockResolvedValueOnce({ stdout: '❯ 1. Fix the build\n', stderr: '' });
+    const dependencies = effectDependencies();
+
+    const result = await invokeDirectMailboxEffect(workerTarget(), '1. Fix the build', dependencies);
+    const sent = sentKeyCommands();
+
+    expect(result).toEqual({ kind: 'confirmed', transport: 'tmux_send_keys', reason: 'worker_pane_notified' });
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toContain('1. Fix the build');
+    expect(sent[1]).toContain('Enter');
+    expect(dependencies.sendWorker).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(!supportsStrictTmuxFixture)('does not press Enter when a choice window opens under a numbered text typed as a message', async () => {
+    tmuxUtilsMocks.tmuxExecAsync
+      .mockResolvedValueOnce({ stdout: '%9\n', stderr: '' })
+      .mockResolvedValueOnce({ stdout: '❯ ready\n', stderr: '' })
+      .mockResolvedValueOnce({ stdout: '❯ 1. Yes\n  2. No\n', stderr: '' });
+    const dependencies = effectDependencies();
+
+    const result = await invokeDirectMailboxEffect(workerTarget(), '1. Yes, please', dependencies);
+    const sent = sentKeyCommands();
+
+    expect(result).toEqual({
+      kind: 'not_submitted',
+      transport: 'tmux_send_keys',
+      reason: 'notification_not_submitted',
+    });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain('1. Yes, please');
+    expect(sent[0]).not.toContain('Enter');
+    expect(dependencies.sendWorker).not.toHaveBeenCalled();
+  });
+
+  it('refuses CMUX leader input while a choice dialog is open', async () => {
+    cmuxMocks.cmuxCaptureSurface.mockResolvedValueOnce(choiceDialog);
+    const dependencies = effectDependencies();
+    const target = cmuxWorkerTarget({ recipient: 'leader-fixed', recipientRole: 'leader', workerIndex: undefined });
+
+    const result = await withCmuxContext(() => invokeDirectMailboxEffect(target, 'mailbox trigger', dependencies));
+
+    expect(result).toEqual({ kind: 'not_attempted', reason: 'choice_dialog_open' });
+    expect(dependencies.sendLeader).not.toHaveBeenCalled();
     expect(dependencies.sendWorker).not.toHaveBeenCalled();
   });
 });

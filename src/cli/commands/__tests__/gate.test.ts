@@ -153,7 +153,15 @@ describe("omc gate check --tasks keeps the stored state when gh cannot answer", 
     pr = { status: null, stdout: "", stderr: "" };
     run = { status: 1, stdout: "", stderr: "boom" };
     const second = runGateCheck({ runsRoot, now: START, ghRunner: gh, tasksFile });
-    expect(second.tasks).toEqual({ file: tasksFile, satisfied: 1, open: 1 });
+    expect(second.tasks).toEqual({
+      file: tasksFile,
+      satisfied: 1,
+      open: 1,
+      diagnoses: [
+        { task: "Merge the pull request", diagnosis: "gh unavailable" },
+        { task: "Wait for the run", diagnosis: "gh call failed" },
+      ],
+    });
     const saved = JSON.parse(readFileSync(tasksFile, "utf8"));
     expect(saved.items[0].gate.state).toBe("satisfied");
     expect(saved.items[1].gate.state).toBe("failed");

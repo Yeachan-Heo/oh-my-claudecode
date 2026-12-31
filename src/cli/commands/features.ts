@@ -34,6 +34,7 @@ import type {
   SwitchView,
   WhenUnset,
 } from '../../features/feature-panel/types.js';
+import { effectsOfChange, modeOfChange } from '../../features/feature-panel/types.js';
 import { readUserSettingsEnv, TOOL_GROUP_VARIABLES } from '../../features/whats-new/index.js';
 import { loadedFromSettings } from '../settings-env.js';
 import { bundleCommand, conflictsOfFeature, controlOf, placeText, placesOfFeature, settingDetails, stateWord, titleOf } from './features-bundle.js';
@@ -129,7 +130,7 @@ function switchLabelOf(id: string): string {
  * cannot be read gives one warning line that names the file; the states shown may then be wrong.
  */
 function loadModel(): PanelModel | undefined {
-  const model = loadPanelWith(commandDeps());
+  const model = loadBundlePanelWith(commandDeps());
   if (model.problem !== undefined) {
     fail(model.problem, 1);
     return undefined;
@@ -331,18 +332,6 @@ interface Intent {
   force: boolean;
 }
 
-/** The effects of the change: those of the state it leads to. A reset leads to the default. */
-function effectsOf(intent: Intent): Effect[] {
-  const { whenUnset } = intent.view;
-  const states: Array<'on' | 'off'> =
-    intent.to === 'reset' ? (whenUnset.state === 'depends' ? ['on', 'off'] : [whenUnset.state]) : [intent.to];
-  return intent.view.effects.filter(
-    // Without --mode every mode's effects are shown; effectLines says which mode each one belongs to.
-    (effect) =>
-      states.includes(effect.when) && (effect.mode === undefined || intent.mode === undefined || effect.mode === intent.mode),
-  );
-}
-
 /** The default after a reset: the code default that the report also uses, with the note of a switch that depends on something else. */
 function defaultAfterResetText(whenUnset: WhenUnset, codeDefault: 'on' | 'off' | undefined): string {
   if (codeDefault === undefined) return defaultText(whenUnset);
@@ -351,8 +340,10 @@ function defaultAfterResetText(whenUnset: WhenUnset, codeDefault: 'on' | 'off' |
 
 function previewLines(intent: Intent, codeDefault: 'on' | 'off' | undefined): string[] {
   const target = intent.to === 'reset' ? 'its default' : intent.to;
-  const mode = intent.mode === undefined ? '' : ` (mode ${intent.mode})`;
-  const lines = [`Before it is saved: ${intent.label} to ${target}${mode}.`, ...effectLines(effectsOf(intent))];
+  const named = modeOfChange(intent.view, intent.to, intent.mode);
+  const mode = named === undefined ? '' : ` (mode ${named})`;
+  const effects = effectsOfChange(intent.view, intent.to, intent.mode);
+  const lines = [`Before it is saved: ${intent.label} to ${target}${mode}.`, ...effectLines(effects)];
   if (intent.to === 'reset') lines.push(`Default after reset: ${defaultAfterResetText(intent.view.whenUnset, codeDefault)}`);
   lines.push(...missingLines(intent.missing));
   return lines;
@@ -471,7 +462,7 @@ function reportKeptBy(deps: PanelDeps, intent: Intent, after: SwitchView, wanted
 
 /** Prints the effects and what is missing, saves the change, then reports what was written and what still holds the state. */
 async function change(intent: Intent): Promise<void> {
-  const deps = commandDeps();
+  const deps = withoutOldSessionValues(commandDeps()).deps;
   // The code default reads no layer, so it is the same before the save and after it.
   const codeDefault = intent.to === 'reset' ? defaultStateOf(deps, intent.target) : undefined;
   say(previewLines(intent, codeDefault).join('\n'));
@@ -491,17 +482,28 @@ async function change(intent: Intent): Promise<void> {
     return;
   }
   reportWritten(result, intent, fileChangeOf(intent.sw, before, savedValueOf(name)));
-  const after = switchAfter(deps, intent.target);
+  // The report reads the environment as it is after the save: the shell value the session started with is an earlier value once the file
+  // holds another one, so it is dropped now. The deps before the save stay with applyChangesWith.
+  const savedDeps = withoutOldSessionValues(commandDeps()).deps;
+  const after = switchAfter(savedDeps, intent.target);
   // The state the change leads to: its own state, or for a reset the code default (unknown when it depends on something else).
   const wanted = intent.to === 'reset' ? codeDefault : intent.to;
   if (after === undefined || wanted === undefined) return;
   if (after.state !== wanted) {
-    reportKeptBy(deps, intent, after, wanted);
+    reportKeptBy(savedDeps, intent, after, wanted);
     return;
   }
-  // A mode that was asked for is compared too: a shell or file value can keep another mode on.
-  if (intent.mode !== undefined && after.mode !== intent.mode) {
-    say(`${intent.label}: the mode is ${after.mode ?? 'not set'}, not ${intent.mode}, from ${SOURCE_TEXT[after.source]}.`);
+  // A reset removes the variable, so a mode that is still on comes from the shell or a project file: the command says which one.
+  if (intent.to === 'reset') {
+    if (after.mode !== undefined && (after.source === 'shell' || after.source === 'project')) {
+      say(`${intent.label}: the mode stays ${after.mode}, from ${SOURCE_TEXT[after.source]}.`);
+    }
+    return;
+  }
+  // The mode that the change leaves on is compared too: a shell or file value can keep another mode on, also after a plain `on`.
+  const named = modeOfChange(intent.view, intent.to, intent.mode);
+  if (named !== undefined && after.mode !== named) {
+    say(`${intent.label}: the mode is ${after.mode ?? 'not set'}, not ${named}, from ${SOURCE_TEXT[after.source]}.`);
   }
 }
 

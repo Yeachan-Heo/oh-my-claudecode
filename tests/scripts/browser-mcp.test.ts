@@ -214,6 +214,7 @@ if (mode) {
         const reply = (result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\\n');
         const name = message.params.name;
         const args = message.params.arguments || {};
+        fs.appendFileSync(path.join(process.env.FAKE_ROOT, 'calls.log'), JSON.stringify(message.params) + '\\n');
         if (name === 'list_pages') {
           const answer = () => {
             if (process.env.FAKE_LIST_ERROR) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'list failed' } }) + '\\n');
@@ -3017,6 +3018,12 @@ process.stdin.on('data', (chunk) => {
     fs.appendFileSync(rawLog, line + '\\n');
     const message = JSON.parse(line);
     if (message.method === 'notifications/cancelled') { cancelledIds.add(JSON.stringify(message.params.requestId)); continue; }
+    // FAKE_INSTRUCTIONS is the server's own instructions; FAKE_INIT_ERROR answers initialize with an error.
+    if (message.method === 'initialize') {
+      if (process.env.FAKE_INIT_ERROR) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32600, message: 'no init' } }) + '\\n');
+      else reply(message.id, { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'fake', version: '1.0.0' }, instructions: process.env.FAKE_INSTRUCTIONS });
+      continue;
+    }
     if (message.method !== 'tools/call') continue;
     if (process.env.FAKE_STRAY_OWN) reply('omc-relay:99', { content: [{ type: 'text', text: 'LEAKED' }] });
     const name = message.params.name;
@@ -3213,6 +3220,71 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
       expect(relay.clientLines()).toEqual([{ jsonrpc: '2.0', id: 7, result: { content: [{ type: 'text', text: "navigated page 2 to https://example.com/a\nOpened page 2 in this session's window." }] } }]);
     } finally {
       relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('adds the sign-in rule after the server instructions in the answer to initialize', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] }, { FAKE_INSTRUCTIONS: 'Server text.' });
+    try {
+      relay.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } } });
+      await waitFor(() => relay.clientLines().length === 1);
+      const result = relay.clientLines()[0].result;
+      expect(result.protocolVersion).toBe('2024-11-05');
+      expect(result.serverInfo).toEqual({ name: 'fake', version: '1.0.0' });
+      expect(result.instructions.startsWith('Server text.\n\nSign-in pages: when a page shows a sign-in form, stop.')).toBe(true);
+      expect(result.instructions).toContain('Ask the user to sign in once in a visible browser window');
+      expect(result.instructions).toContain('do not ask for one in the chat');
+      expect(result.instructions).toContain('set headless: false for this profile and restart Claude Code');
+      expect(result.instructions.endsWith('use only those values.')).toBe(true);
+      expect(serverLines(sb).some((line) => line.includes('"method":"initialize"'))).toBe(true);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('adds the sign-in rule as the only instructions when the server sends none', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] });
+    try {
+      relay.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+      await waitFor(() => relay.clientLines().length === 1);
+      expect(relay.clientLines()[0].result.instructions.startsWith('Sign-in pages: ')).toBe(true);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('adds the sign-in rule to the answer to initialize when the session has no window, as when its window could not be opened', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const relay = startRelay(sb, null, { FAKE_INSTRUCTIONS: 'Server text.' });
+    try {
+      relay.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+      await waitFor(() => relay.clientLines().length === 1);
+      const result = relay.clientLines()[0].result;
+      expect(result.serverInfo).toEqual({ name: 'fake', version: '1.0.0' });
+      expect(result.instructions.startsWith('Server text.\n\nSign-in pages: when a page shows a sign-in form, stop.')).toBe(true);
+      expect(result.instructions.endsWith('use only those values.')).toBe(true);
+    } finally {
+      relay.kill();
+    }
+  }, 60_000);
+
+  it('passes an error answer to initialize on unchanged', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const failing = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] }, { FAKE_INIT_ERROR: '1' });
+    try {
+      failing.send({ jsonrpc: '2.0', id: 2, method: 'initialize', params: {} });
+      await waitFor(() => failing.clientLines().length === 1);
+      expect(failing.clientLines()[0]).toEqual({ jsonrpc: '2.0', id: 2, error: { code: -32600, message: 'no init' } });
+    } finally {
+      failing.kill();
       browser.close();
     }
   }, 60_000);
@@ -3536,6 +3608,27 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
     } finally {
       run.kill();
     }
+  }, 60_000);
+
+  it('takes full out of take_snapshot only when OMC_BROWSER_SNAPSHOT_DELTA is 1', async () => {
+    // The arguments of take_snapshot that the server gets, for a run with the given environment.
+    const serverArgs = async (extra: Record<string, string>) => {
+      const sb = makeSandbox({ chrome: true });
+      const run = startRelayedRun(sb, { FAKE_MCP_MODE: 'relay', ...extra });
+      try {
+        run.send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'take_snapshot', arguments: { pageId: 1, full: true } } });
+        await waitFor(() => run.responses().length === 1);
+        run.end();
+        expect(await run.exited, run.stderr()).toBe(0);
+        const calls = readLines(join(sb.root, 'calls.log')).map((line) => JSON.parse(line));
+        return calls.find((params) => params.name === 'take_snapshot')?.arguments;
+      } finally {
+        run.kill();
+      }
+    };
+    expect(await serverArgs({ OMC_BROWSER_SNAPSHOT_DELTA: '1' })).toEqual({ pageId: 1 });
+    expect(await serverArgs({})).toEqual({ pageId: 1, full: true });
+    expect(await serverArgs({ OMC_BROWSER_SNAPSHOT_DELTA: '0' })).toEqual({ pageId: 1, full: true });
   }, 60_000);
 
   it('finds the popups of the session pages and of their popups, and no page with another opener', () => {

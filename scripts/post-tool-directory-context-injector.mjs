@@ -11,8 +11,8 @@
  * nested AGENTS.md — which is exactly what `deepinit` generates — is never
  * loaded natively.
  *
- * Dedup is per session and per resolved context-file path (see the hook's
- * storage module), so the same AGENTS.md is injected at most once per session
+ * Dedup is per session, per subagent within it, and per resolved context-file path (see the hook's
+ * storage module), so the same AGENTS.md is injected at most once per session and per subagent
  * no matter how many files under it are touched.
  *
  * This module is not a hook of its own: post-tool-rules-injector.mjs, the one registered PostToolUse handler for these
@@ -51,7 +51,7 @@ try {
 // untrustedEnvelopeAround); the frame is part of the text the injector measures against its budget (see render).
 // Returns the context text for one accessed file within maxChars, or null when there is none. Context files that do not
 // fit are left out and named in a notice (see the injector module).
-export async function directoryContextFor({ toolName, filePath, sessionId, cwd }, maxChars) {
+export async function directoryContextFor({ toolName, filePath, sessionId, cwd, agentId }, maxChars) {
   if (!createDirectoryReadmeInjectorHook) return null;
 
   const hook = createDirectoryReadmeInjectorHook(cwd);
@@ -74,6 +74,6 @@ export async function directoryContextFor({ toolName, filePath, sessionId, cwd }
     const cleaned = cleaner.cleanTextBlockKeeping(text, paths);
     return envelope ? envelope.untrustedEnvelopeAround(cleaned, 'file-content') : cleaned;
   };
-  const contextText = hook.processToolExecution(toolName, filePath, sessionId, maxChars, text => render(text).length);
+  const contextText = hook.processToolExecution(toolName, filePath, sessionId, maxChars, text => render(text).length, agentId);
   return contextText ? render(contextText) : null;
 }

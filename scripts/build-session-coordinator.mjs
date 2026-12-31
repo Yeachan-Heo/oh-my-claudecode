@@ -2,7 +2,7 @@
 /* global console, process */
 /**
  * Build script for the session coordinator MCP server bundle.
- * Bundles src/mcp/session-coordinator.ts into bridge/session-coordinator-mcp.cjs for plugin distribution.
+ * Bundles src/mcp/session-coordinator-entry.ts into bridge/session-coordinator-mcp.cjs for plugin distribution.
  */
 
 import * as esbuild from 'esbuild';
@@ -14,7 +14,7 @@ await mkdir('bridge', { recursive: true });
 const watchMode = process.argv.includes('--watch');
 
 const buildConfig = {
-  entryPoints: ['src/mcp/session-coordinator.ts'],
+  entryPoints: ['src/mcp/session-coordinator-entry.ts'],
   bundle: true,
   preserveSymlinks: true,
   platform: 'node',

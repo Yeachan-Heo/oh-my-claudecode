@@ -41,6 +41,8 @@ function loadModule(file) {
 }
 
 const routeDir = (stateDir) => join(stateDir, 'route');
+// The vision settings (provider-proxy.mjs vision) are kept in the same directory: they are the user's, not a session state.
+const VISION_SETTINGS_FILE = 'vision-settings.json';
 const stateFile = (stateDir, key) => join(routeDir(stateDir), `${key}.json`);
 
 function ensureRouteDir(stateDir) {
@@ -113,6 +115,7 @@ function pruneStates(stateDir, at) {
     return; // no route directory yet
   }
   for (const name of names) {
+    if (name === VISION_SETTINGS_FILE) continue;
     if (!/\.json(\.\d+\.tmp)?$/.test(name)) continue; // a session state, or one left half-written by a gateway that stopped
     const file = join(dir, name);
     try {

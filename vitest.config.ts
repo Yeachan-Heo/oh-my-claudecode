@@ -16,8 +16,12 @@ export default defineConfig({
     // Test-only seams (for example the conditional-clear replacement hooks in
     // src/lib/mode-state-io.ts) run only when NODE_ENV is 'test'. Pin it so an
     // inherited NODE_ENV=production cannot silently disable them.
+    // The team start check reads the host (root account, installed programs). Tests that need it set it themselves.
+    // The agent CLI version check queries the network and starts agent programs. Tests that need it set it themselves.
     env: {
       NODE_ENV: 'test',
+      OMC_TEAM_PREFLIGHT: '0',
+      OMC_AGENT_CLI_UPDATE_CHECK: '0',
     },
     // Points HOME at a per-run directory so tests cannot write into the real
     // ~/.omc or ~/.claude (#5089).

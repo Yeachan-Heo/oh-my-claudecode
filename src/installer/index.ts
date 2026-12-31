@@ -253,6 +253,8 @@ export interface InstallOptions {
   skipHooks?: boolean;
   refreshHooksInPlugin?: boolean;
   skipHud?: boolean;
+  /** Update refresh: do not add a statusLine when settings.json has none. */
+  keepMissingStatusLine?: boolean;
   noPlugin?: boolean;
   /** Skip payload repair only when update reconciliation already copied it. */
   skipPluginPayloadSync?: boolean;
@@ -283,6 +285,23 @@ export function isHudEnabledInConfig(): boolean {
     return config.hudEnabled !== false;
   } catch {
     return true; // default: enabled on parse error
+  }
+}
+
+/**
+ * True only when .omc-config.json explicitly sets hudEnabled to true.
+ * A missing file or a read/parse error counts as not enabled.
+ */
+function isHudExplicitlyEnabled(): boolean {
+  const configPath = join(CLAUDE_CONFIG_DIR, OMC_CONFIG_FILE_REL);
+  if (!existsSync(configPath)) {
+    return false;
+  }
+  try {
+    const config = JSON.parse(readFileSync(configPath, 'utf-8'));
+    return config.hudEnabled === true;
+  } catch {
+    return false;
   }
 }
 
@@ -319,23 +338,33 @@ export const STANDALONE_HOOK_LIB_FILES = [
   'bounded-git-timeout.mjs',
   'cache-occupancy.mjs',
   'completion-claim.mjs',
-  'conflict-scan.mjs',
   'config-dir.mjs',
+  'conflict-scan.mjs',
   'context-text-sanitize.mjs',
   'discipline.mjs',
+  'edit-apply.mjs',
+  'edit-file-targets.mjs',
+  'effect-accept.mjs',
+  'effect-guard.mjs',
   'end-gates.mjs',
+  'external-llm.mjs',
   'failure-series-state.mjs',
   'finalize-config.mjs',
   'finalize-receipts.mjs',
   'finalize-verdict.mjs',
+  'github-account.mjs',
+  'global-state-root.mjs',
+  'jev-endpoint.mjs',
   'jev-failure-series.mjs',
   'jev-failure-signature.mjs',
   'jev-mask.mjs',
   'kernel-path.mjs',
-  'effect-accept.mjs',
-  'edit-apply.mjs',
-  'edit-file-targets.mjs',
-  'effect-guard.mjs',
+  'mcp-config.mjs',
+  'mcp-list-record.mjs',
+  'memory-egress.mjs',
+  'memory-project.mjs',
+  'memory-root.mjs',
+  'memory-switch.cjs',
   'model-routing-override-message.mjs',
   'off-record-gate.mjs',
   'onepassword.mjs',
@@ -343,7 +372,9 @@ export const STANDALONE_HOOK_LIB_FILES = [
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
   'private-tags.mjs',
+  'project-requirements.mjs',
   'regular-file.mjs',
+  'requirement-names.mjs',
   'research-gate.mjs',
   'sandbox-guard.mjs',
   'secret-audit.mjs',
@@ -354,23 +385,27 @@ export const STANDALONE_HOOK_LIB_FILES = [
   'secret-store.mjs',
   'secret-substitute.mjs',
   'session-guard.mjs',
-  'skill-curator-lock.mjs',
+  'session-owner.mjs',
   'shell-options.mjs',
   'shell-parse.mjs',
   'shell-wrappers.mjs',
+  'skill-curator-lock.mjs',
   'skill-entitlements.mjs',
   'skill-state-gates.mjs',
   'skill-states.mjs',
   'state-root.mjs',
   'stdin.mjs',
+  'team-api-text-command.mjs',
+  'team-worker-reports.mjs',
   'tool-groups.mjs',
   'tool-output-redact.mjs',
   'utf8-bom.mjs',
-  'windows-search.mjs',
-  'wishlist.mjs',
   'whats-new-manifest.mjs',
   'whats-new-notice.mjs',
+  'windows-search.mjs',
+  'wishlist.mjs',
   'work-context.mjs',
+  'worker-conversation.mjs',
   'workflow-profile-runtime.mjs',
   'workflow-stage-prompts.mjs',
 ] as const;
@@ -930,7 +965,9 @@ function configureInstallerSettings(
 
     const needsMigration = typeof settings.statusLine === 'string'
       && isOmcStatusLine(settings.statusLine);
-    if (!settings.statusLine || needsMigration) {
+    if (!settings.statusLine && context.options.keepMissingStatusLine && !isHudExplicitlyEnabled()) {
+      context.log('  statusLine is not set; left unset (run /oh-my-claudecode:hud setup to enable the HUD)');
+    } else if (!settings.statusLine || needsMigration) {
       settings.statusLine = {
         type: 'command',
         command: statusLineCommand
@@ -2616,6 +2653,8 @@ const STANDALONE_SKILL_SCRIPT_LIB_FILES = [
   'jev-key-check.mjs',
   'jev-mask.mjs',
   'jev-private-paths.mjs',
+  'memory-switch.cjs',
+  'off-record-gate.mjs',
   'patch-targets.mjs',
   'pr-protected-paths.mjs',
   'project-registers.mjs',

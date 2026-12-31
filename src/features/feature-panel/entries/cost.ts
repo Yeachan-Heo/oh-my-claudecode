@@ -110,6 +110,24 @@ const file: GroupFile = {
       docs: 'docs/REFERENCE.md',
     },
     {
+      id: 'usage-report',
+      group: 'cost',
+      title: 'Token use and cost by day and project',
+      summary: 'Add omc usage: tokens and list-price cost from your Claude Code and Codex sessions, grouped as you choose.',
+      switch: { kind: 'env', env: 'OMC_USAGE_REPORT', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Keeps copies of the usage rows it reads, one file per transcript, under the OMC state folder.',
+        },
+      ],
+      surface: 'cli',
+      needs: [],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
       id: 'compact-state',
       group: 'cost',
       title: 'Session journal for shortened chats',

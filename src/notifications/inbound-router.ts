@@ -226,17 +226,32 @@ export function debounceMsFromEnv(): number {
   return Number(raw);
 }
 
-/** Texts of one conversation that are delivered together, joined by " / " (a sanitized reply has no newline). */
+/**
+ * Texts of one conversation that are delivered together, joined by " / " (a sanitized reply has no newline). `attempts`
+ * counts the failed injections of these messages before this batch; it is 0 for a batch that was never put back.
+ */
 export interface InboundBatch {
   match: RouteMatch;
   messages: InboundMessage[];
   text: string;
+  attempts: number;
+  /**
+   * Set on a batch put back after its injection failed: the injection decided then, typed as it is. `messages` are the
+   * messages it carries (its context, then its mention), so the batch is addressed by its mention, see `addressee`.
+   */
+  decided?: Injection;
 }
 
 interface PendingBatch {
   match: RouteMatch;
   messages: InboundMessage[];
   dueAt: number;
+}
+
+/** Batches put back after a failed delivery; they are released in order once `dueAt` has passed. */
+interface HeldBatch {
+  dueAt: number;
+  batches: InboundBatch[];
 }
 
 /**
@@ -248,6 +263,7 @@ export class InboundBatcher {
   private readonly seen = new Map<string, number>();
   private readonly pending = new Map<string, PendingBatch>();
   private readonly immediate: PendingBatch[] = [];
+  private readonly held = new Map<string, HeldBatch>();
 
   constructor(
     private readonly options: {
@@ -261,6 +277,14 @@ export class InboundBatcher {
   /** Number of remembered message ids. */
   get dedupSize(): number {
     return this.seen.size;
+  }
+
+  /**
+   * Routed messages not delivered yet: waiting for their debounce, due now, or put back after a failed delivery. A
+   * listener holding any of them is not idle, so a handoff does not drop them.
+   */
+  get waiting(): number {
+    return this.pending.size + this.immediate.length + this.held.size;
   }
 
   /** Adds a routed message. Returns false when the message id was seen within the dedup window. */
@@ -280,10 +304,28 @@ export class InboundBatcher {
     this.seen.delete(dedupKey(message));
   }
 
+  /**
+   * Puts back a batch whose delivery did not happen. Put-back batches of one sender and conversation are released in
+   * order once `dueAt` has passed, and nothing else of them is released before. A put-back injection keeps its decided
+   * text and is typed as it is: it is not considered again, so its context is not repeated, and a message that arrives
+   * meanwhile stays in the context of the next mention. The message ids stay remembered, so a redelivery of a put-back
+   * message is still a repeat.
+   */
+  requeue(batch: InboundBatch, dueAt: number): void {
+    const key = batchKey(batch.match, addressee(batch).senderId);
+    const held = this.held.get(key);
+    if (held === undefined) {
+      this.held.set(key, { dueAt, batches: [batch] });
+      return;
+    }
+    held.batches.push(batch);
+    held.dueAt = Math.max(held.dueAt, dueAt);
+  }
+
   /** Queues a message that was accepted: a command at once, a text after its debounce. */
   enqueue(message: InboundMessage, match: RouteMatch): void {
     const now = this.options.now();
-    const key = `${match.key}|${message.senderId}`;
+    const key = batchKey(match, message.senderId);
     if (message.text.startsWith("/")) {
       // A command runs after the texts this sender sent before it. Those texts are due now, so they reach the task
       // that was selected when they were sent.
@@ -306,21 +348,30 @@ export class InboundBatcher {
     }
   }
 
-  /** The batches that are due now: commands at once, texts once their debounce has passed. */
+  /**
+   * The batches that are due now: held messages once their wait has passed, commands at once, texts once their debounce
+   * has passed. While a conversation has held messages, nothing else of it is released: the held ones go first.
+   */
   flush(): InboundBatch[] {
     const now = this.options.now();
-    const due = this.immediate.splice(0);
-    for (const [key, batch] of this.pending) {
-      if (batch.dueAt <= now) {
-        due.push(batch);
-        this.pending.delete(key);
-      }
+    const blocked = new Set<string>();
+    const out: InboundBatch[] = [];
+    for (const [key, held] of this.held) {
+      blocked.add(key);
+      if (held.dueAt > now) continue;
+      this.held.delete(key);
+      out.push(...held.batches);
     }
-    return due.map(({ match, messages }) => ({
-      match,
-      messages,
-      text: messages.map((message) => message.text).join(" / "),
-    }));
+    for (const batch of this.immediate.splice(0)) {
+      if (blocked.has(batchKey(batch.match, batch.messages[0].senderId))) this.immediate.push(batch);
+      else out.push(toBatch(batch.match, batch.messages, 0));
+    }
+    for (const [key, batch] of this.pending) {
+      if (blocked.has(key) || batch.dueAt > now) continue;
+      this.pending.delete(key);
+      out.push(toBatch(batch.match, batch.messages, 0));
+    }
+    return out;
   }
 
   private remember(key: string, now: number): boolean {
@@ -339,6 +390,23 @@ export class InboundBatcher {
 
 function dedupKey(message: InboundMessage): string {
   return `${message.platform}|${message.chat}|${message.thread ?? ""}|${message.messageId}`;
+}
+
+/** The key of one sender's messages in one route: their texts and commands keep their order within it. */
+export function batchKey(match: RouteMatch, senderId: string): string {
+  return `${match.key}|${senderId}`;
+}
+
+export function toBatch(match: RouteMatch, messages: InboundMessage[], attempts: number): InboundBatch {
+  return { match, messages, text: messages.map((message) => message.text).join(" / "), attempts };
+}
+
+/**
+ * The message a batch is addressed by: its sender, its task and the refusal of its sender. A put-back injection is addressed
+ * by its last message, its mention; the messages before it are context and may come from any sender of the conversation.
+ */
+export function addressee(batch: InboundBatch): InboundMessage {
+  return batch.messages[batch.decided === undefined ? 0 : batch.messages.length - 1];
 }
 
 const COMMAND_ACTIVATION = /^\/activation (mention|always)$/;
@@ -387,10 +455,45 @@ function withContext(
   }
 }
 
+/** The text of messages as one injection: their texts in order, joined by " / ". */
+function joinTexts(messages: readonly InboundMessage[]): string {
+  return messages.map((message) => message.text).join(" / ");
+}
+
+/**
+ * An "always" batch as injections, in order. A message joins the open injection while the encoded text still fits
+ * maxChars; otherwise it starts the next injection, so every injection carries only its own messages. Only a message that
+ * fits no injection on its own is cut, as a mention is. A message the budget cuts to nothing is released.
+ */
+function packAlways(messages: readonly InboundMessage[], maxChars: number, encode: (text: string) => string): Consideration {
+  const groups: InboundMessage[][] = [];
+  for (const message of messages) {
+    const open = groups[groups.length - 1];
+    if (open !== undefined && encode(joinTexts([...open, message])).length <= maxChars) open.push(message);
+    else groups.push([message]);
+  }
+  const injections: Injection[] = [];
+  const released: InboundMessage[] = [];
+  for (const group of groups) {
+    // A group takes a message only while it fits, so only a single message can be longer than maxChars.
+    const joined = joinTexts(group);
+    const text = group.length === 1 ? fitToBudget(joined, maxChars, encode) : joined;
+    if (text === "") released.push(...group);
+    else injections.push({ text, messages: group, own: group });
+  }
+  return { injections, released };
+}
+
 /** A text typed into a pane, with the messages it carries: their queue rows settle once the text is typed in. */
 export interface Injection {
   text: string;
+  /** Every message the text carries, its context included. */
   messages: InboundMessage[];
+  /**
+   * The messages of the batch that was considered; the rest of `messages` is context from earlier messages. Set when the
+   * text is decided, so a put-back injection keeps them.
+   */
+  own: InboundMessage[];
 }
 
 /** What the activation decided for one batch: the texts to type, and the messages that end without an injection. */
@@ -400,7 +503,8 @@ export interface Consideration {
 }
 
 /**
- * Decides, per conversation, what of a delivered batch is injected. An "always" conversation injects every batch. A
+ * Decides, per conversation, what of a delivered batch is injected. An "always" conversation injects every batch, split
+ * into injections that each fit maxInjectChars. A
  * "mention" conversation injects only the messages that mention the bot (or reply to its message) and keeps the rest
  * as context, which is cleared after each injection. The owner (first allowFrom id) changes the mode with
  * "/activation mention" or "/activation always"; the change lasts until the daemon restarts.
@@ -429,11 +533,7 @@ export class ChatActivation {
     }
 
     const mode = this.modes.get(key) ?? route.activation;
-    if (mode === "always") {
-      const text = fitToBudget(messages.map((message) => message.text).join(" / "), route.maxInjectChars, encode);
-      if (text === "") return { injections: [], released: [...messages] };
-      return { injections: [{ text, messages: [...messages] }], released: [] };
-    }
+    if (mode === "always") return packAlways(messages, route.maxInjectChars, encode);
 
     const history = this.history.get(key) ?? [];
     const injections: Injection[] = [];
@@ -445,7 +545,7 @@ export class ChatActivation {
         const carried = [...history, message];
         history.length = 0;
         if (text === "") released.push(...carried);
-        else injections.push({ text, messages: carried });
+        else injections.push({ text, messages: carried, own: carried.filter((item) => messages.includes(item)) });
       } else {
         history.push(message);
         if (history.length > route.historyLimit) released.push(...history.splice(0, history.length - route.historyLimit));

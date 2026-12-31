@@ -21,6 +21,7 @@ import { validateWorktreeRemovalTarget } from '../lib/worktree-cleanup-safety.js
 import { sanitizeName } from './tmux-session.js';
 import { withFileLockSync } from '../lib/file-lock.js';
 import { teamOmcRoot } from './state-paths.js';
+import { linkNodeModules, unlinkNodeModules, type NodeModulesLinkSkip } from '../lib/node-modules-link.js';
 import {
   preserveDirtyWorktree,
   preserveMaxBytesFromEnv,
@@ -52,6 +53,11 @@ export interface EnsureWorkerWorktreeOptions {
    * a missing one is created from baseRef. Replaces the worker branch omc-team/<team>/<worker>.
    */
   resumeBranch?: string;
+  /**
+   * Link the leader's installed packages into a worktree created by this call (see linkNodeModules).
+   * A reused worktree is left as it is.
+   */
+  linkNodeModules?: boolean;
 }
 
 export interface EnsureWorkerWorktreeResult extends WorktreeInfo {
@@ -60,6 +66,8 @@ export interface EnsureWorkerWorktreeResult extends WorktreeInfo {
   detached: boolean;
   created: boolean;
   reused: boolean;
+  /** Why the leader's packages were not linked, when linkNodeModules was requested and linking was skipped or failed. */
+  packagesNotLinked?: NodeModulesLinkSkip;
 }
 
 export interface CleanupTeamWorktreesResult {
@@ -89,6 +97,9 @@ interface WorktreeRootAgentsBackup {
   originalContent?: string;
   /** Target of a symlinked AGENTS.md, recorded by the first install. Restored as a link, even when the target is missing. */
   originalLink?: string;
+  /** The worker overlay alone, as passed to installWorktreeRootAgents. Reinstalls compose from it, so the block never nests. */
+  overlayContent?: string;
+  /** The whole file as written: the overlay block followed by the original AGENTS.md. */
   installedContent: string;
   installedAt: string;
 }
@@ -334,7 +345,7 @@ function statusEntryPath(line: string): string {
 function isWorktreeDirtyExcept(wtPath: string, ignoredRootPaths: string[] = []): { dirty: boolean; entries: string[] } {
   try {
     const ignored = new Set(ignoredRootPaths);
-    const entries = execFileSync('git', ['status', '--porcelain'], { cwd: wtPath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true })
+    const entries = execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: wtPath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true })
       .split('\n')
       .filter(line => line.trim().length > 0);
     const relevantEntries = entries.filter(line => !ignored.has(statusEntryPath(line)));
@@ -381,10 +392,30 @@ function readRootAgentsBackup(
 }
 
 /**
+ * The root AGENTS.md a worker reads: the worker overlay block first, then the repository's own AGENTS.md. Without an
+ * original (missing or blank), the overlay alone.
+ */
+export function composeRootAgents(overlay: string, original: string | undefined): string {
+  if (original === undefined || original.trim() === '') return overlay;
+  return [
+    '<!-- OMC:TEAM:WORKER:START -->',
+    overlay.trimEnd(),
+    '',
+    'The rules of this repository follow this block. Follow them for code, style, tests and safety. For how to claim, report and finish team tasks, follow this block.',
+    'If the rules look cut off at the end, read the rest of AGENTS.md from disk.',
+    'Do not edit or commit AGENTS.md in this copy; report a needed change to the leader.',
+    '<!-- OMC:TEAM:WORKER:END -->',
+    '',
+    original,
+  ].join('\n');
+}
+
+/**
  * Install the generated worker overlay into the root of a native worker worktree.
  * Existing root AGENTS.md content is backed up under leader-owned state so cleanup
  * can safely restore it. Reinstalling preserves the first original backup instead
- * of treating an older managed overlay as user content.
+ * of treating an older managed overlay as user content. The file holds the overlay
+ * followed by the original, so the worker still gets the repository rules.
  */
 export function installWorktreeRootAgents(
   teamName: string,
@@ -418,22 +449,25 @@ export function installWorktreeRootAgents(
     throw error;
   }
 
+  // The original is the file before the first install, so a reinstall never nests the overlay block inside itself.
+  const composed = composeRootAgents(overlayContent, previous ? previous.originalContent : currentContent);
   const originalLink = previous ? undefined : linkTarget;
   const backup: WorktreeRootAgentsBackup = previous
-    ? { ...previous, worktreePath, installedContent: overlayContent, installedAt: new Date().toISOString() }
+    ? { ...previous, worktreePath, overlayContent, installedContent: composed, installedAt: new Date().toISOString() }
     : {
       worktreePath,
       hadOriginal: currentContent !== undefined,
       ...(currentContent !== undefined ? { originalContent: currentContent } : {}),
       ...(originalLink !== undefined ? { originalLink } : {}),
-      installedContent: overlayContent,
+      overlayContent,
+      installedContent: composed,
       installedAt: new Date().toISOString(),
     };
   atomicWriteJson(backupPath, backup);
   // Never write through a symlinked AGENTS.md (e.g. one pointing at the user's CLAUDE.md):
-  // drop the link first so the overlay is written to the worktree file itself.
+  // drop the link first so the composed file is written to the worktree file itself.
   if (lstatSync(agentsPath, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(agentsPath);
-  writeFileSync(agentsPath, overlayContent, 'utf-8');
+  writeFileSync(agentsPath, composed, 'utf-8');
 }
 
 /**
@@ -763,6 +797,20 @@ export function normalizeTeamWorktreeMode(value: unknown): TeamWorktreeMode {
   return 'disabled';
 }
 
+const INSTALL_IN_WORKTREE_ADVICE = 'Install dependencies in this worktree before you trust test results.';
+const MAY_NEED_INSTALL_ADVICE = 'The worker may need to install dependencies.';
+
+/** The advice a worker gets, after the stderr line, for each reason the leader's packages were not linked. */
+const PACKAGE_LINK_ADVICE: Record<NodeModulesLinkSkip, string | undefined> = {
+  workspaces: `Imports may resolve to the leader checkout. ${INSTALL_IN_WORKTREE_ADVICE}`,
+  different_dependencies: `Imports may resolve to the leader checkout. ${INSTALL_IN_WORKTREE_ADVICE}`,
+  no_node_modules: MAY_NEED_INSTALL_ADVICE,
+  not_ignored: MAY_NEED_INSTALL_ADVICE,
+  failed: MAY_NEED_INSTALL_ADVICE,
+  no_package_json: undefined,
+  already_present: undefined,
+};
+
 /**
  * Ensure a worker worktree exists according to the selected opt-in mode.
  * Disabled mode is a no-op. Existing clean compatible worktrees are reused;
@@ -845,6 +893,16 @@ export function ensureWorkerWorktree(
     baseCommit: git(repoRoot, ['rev-parse', 'HEAD'], wtPath),
   };
   recordMetadata(repoRoot, teamName, info);
+  if (options.linkNodeModules === true) {
+    const link = linkNodeModules(gitRoot, wtPath);
+    if (!link.linked) {
+      info.packagesNotLinked = link.reason;
+      const advice = PACKAGE_LINK_ADVICE[link.reason];
+      if (advice) {
+        process.stderr.write(`[omc] node_modules not linked for ${workerName}: ${link.reason}. ${advice}\n`);
+      }
+    }
+  }
   return info;
 }
 
@@ -917,7 +975,7 @@ export function advanceWorkerWorktreeToBase(
     // installed again from the saved copy. When that fails, the error names the saved copy and what to do with it.
     if (current === undefined && !backup.hadOriginal) {
       try {
-        installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, backup.installedContent);
+        installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, backup.overlayContent ?? backup.installedContent);
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         fail(`agents_dirty: the managed root AGENTS.md of ${workerName} is missing and could not be installed again (${reason}). `
@@ -946,7 +1004,7 @@ export function advanceWorkerWorktreeToBase(
     try {
       git(repoRoot, ['merge', '--ff-only', baseRef], wtPath);
     } finally {
-      installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, backup.installedContent);
+      installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, backup.overlayContent ?? backup.installedContent);
     }
     return;
   }
@@ -966,6 +1024,62 @@ export function assertWorkerWorktreeHasBase(teamName: string, workerName: string
       + 'Put the work of this task on a branch that starts from that commit, or give the task to another worker.',
     );
   }
+}
+
+const isJsonObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/**
+ * The matcher and the commit-message marker of the auto-commit hook that worker-commit-cadence.ts writes. The two must match that
+ * module: a hook that does not carry the marker is the worker's own and keeps its file.
+ */
+const AUTO_COMMIT_HOOK_MATCHER = 'Write|Edit|MultiEdit';
+const AUTO_COMMIT_HOOK_MARKER = 'auto-commit by worker ';
+
+/**
+ * Whether a settings file holds nothing but the auto-commit hook: a `hooks` object whose only entry is PostToolUse, and whose
+ * groups hold only auto-commit hooks. Any other key, or a hook of the worker's own, keeps the file. A symlink is never leftover.
+ */
+function isOmcHookSettingsLeftover(settingsPath: string): boolean {
+  let parsed: unknown;
+  try {
+    if (lstatSync(settingsPath).isSymbolicLink()) return false;
+    parsed = JSON.parse(readFileSync(settingsPath, 'utf-8'));
+  } catch {
+    return false;
+  }
+  if (!isJsonObject(parsed) || Object.keys(parsed).join(',') !== 'hooks') return false;
+  const hooks = parsed.hooks;
+  return isJsonObject(hooks)
+    && Object.keys(hooks).join(',') === 'PostToolUse'
+    && Array.isArray(hooks.PostToolUse)
+    && hooks.PostToolUse.every(isAutoCommitOnlyGroup);
+}
+
+/** A PostToolUse group that holds only auto-commit hooks: removing them leaves the group empty, so the group is dropped. */
+function isAutoCommitOnlyGroup(group: unknown): boolean {
+  if (!isJsonObject(group) || group.matcher !== AUTO_COMMIT_HOOK_MATCHER) return false;
+  const hooks = group.hooks ?? [];
+  return Array.isArray(hooks) && hooks.every((hook: unknown) => isJsonObject(hook)
+    && typeof hook.command === 'string' && hook.command.includes(AUTO_COMMIT_HOOK_MARKER));
+}
+
+/**
+ * The worker's hook settings file is OMC leftover that git does not track: git status lists it as untracked, and nothing in it is
+ * the worker's work. A tracked file is never leftover, since removing it would discard a committed change.
+ */
+function isUntrackedHookSettingsLeftover(wtPath: string): boolean {
+  if (!isOmcHookSettingsLeftover(join(wtPath, CLAUDE_HOOK_SETTINGS_PATH))) return false;
+  try {
+    const tracked = execFileSync('git', ['ls-files', '--', CLAUDE_HOOK_SETTINGS_PATH], { cwd: wtPath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true });
+    return tracked.trim() === '';
+  } catch {
+    return false;
+  }
+}
+
+/** Deletes the hook settings file when it is an untracked leftover, so `git worktree remove` does not find it. */
+function removeUntrackedHookSettingsLeftover(wtPath: string): void {
+  if (isUntrackedHookSettingsLeftover(wtPath)) rmSync(join(wtPath, CLAUDE_HOOK_SETTINGS_PATH), { force: true });
 }
 
 /**
@@ -1014,7 +1128,9 @@ export function checkWorkerWorktreeRemovalSafety(
     ignoreRootAgents = true;
   }
 
-  const dirtyCheck = isWorktreeDirtyExcept(wtPath, ignoreRootAgents ? ['AGENTS.md'] : []);
+  const ignored: string[] = ignoreRootAgents ? ['AGENTS.md'] : [];
+  if (isUntrackedHookSettingsLeftover(wtPath)) ignored.push(CLAUDE_HOOK_SETTINGS_PATH);
+  const dirtyCheck = isWorktreeDirtyExcept(wtPath, ignored);
   if (dirtyCheck.dirty && !options.dirtyPreserved) {
     const error = new Error(`worktree_dirty: preserving dirty worker worktree at ${wtPath}`);
     (error as Error & { code?: string }).code = 'worktree_dirty';
@@ -1083,57 +1199,74 @@ export function removeWorkerWorktree(
     const preserveMode = preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY);
     const preserving = preserveMode !== 'off';
     prepareWorkerWorktreeForRemoval(teamName, workerName, repoRoot, wtPath, { dirtyPreserved: preserving });
-    if (preserving) {
-      const snapshot = preserveDirtyWorktree(wtPath, {
-        commonDirOf: gitRoot,
-        workTreeRoot: true,
-        maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
-      });
-      if (preserveMode === 'require' && !snapshot.snapshotComplete) {
-        const error = new Error(`worktree_preserve_incomplete: not removing ${wtPath}, its snapshot is incomplete (${snapshot.incompleteReasons.join(', ')})`);
-        (error as Error & { code?: string }).code = 'worktree_preserve_incomplete';
-        throw error;
+    // Links into the leader's packages go first, so the snapshot and the removal below never reach the leader's files.
+    const unlinked = unlinkNodeModules(gitRoot, wtPath);
+    const linksRemovedNote = unlinked.removed > 0 ? "; the links to the leader's packages were removed first" : '';
+    // Windows follows a junction that a removal reaches, so the copy stays while any link into the leader or unreadable directory remains.
+    if (process.platform === 'win32' && unlinked.remaining.length > 0) {
+      const error = new Error(`worktree_package_links_remain: not removing ${wtPath}, links into the leader's node_modules, or directories that could not be read, remain (${unlinked.remaining.join(', ')}); remove each listed path with rmdir <path>, never recursively, then retry the team shutdown${linksRemovedNote}`);
+      (error as Error & { code?: string }).code = 'worktree_package_links_remain';
+      throw error;
+    }
+
+    try {
+      if (preserving) {
+        const snapshot = preserveDirtyWorktree(wtPath, {
+          commonDirOf: gitRoot,
+          workTreeRoot: true,
+          maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
+        });
+        if (preserveMode === 'require' && !snapshot.snapshotComplete) {
+          const error = new Error(`worktree_preserve_incomplete: not removing ${wtPath}, its snapshot is incomplete (${snapshot.incompleteReasons.join(', ')})`);
+          (error as Error & { code?: string }).code = 'worktree_preserve_incomplete';
+          throw error;
+        }
+        // A registration whose directory no longer is a worktree is dropped first, so the directory is removed as a plain one below.
+        try {
+          execFileSync('git', ['worktree', 'prune'], { cwd: gitRoot, stdio: 'pipe', windowsHide: true });
+        } catch { /* ignore */ }
       }
-      // A registration whose directory no longer is a worktree is dropped first, so the directory is removed as a plain one below.
+
+      removeUntrackedHookSettingsLeftover(wtPath);
+      const wasRegisteredWorktree = isRegisteredWorktreePath(gitRoot, wtPath);
+      try {
+        execFileSync('git', preserving ? ['worktree', 'remove', '--force', wtPath] : ['worktree', 'remove', wtPath], {
+          cwd: gitRoot,
+          stdio: 'pipe',
+          windowsHide: true,
+        });
+      } catch (err) {
+        if (wasRegisteredWorktree) {
+          const detail = err instanceof Error && err.message ? `: ${err.message}` : '';
+          const error = new Error(`worktree_remove_failed: preserving metadata for registered worker worktree at ${wtPath}${detail}`);
+          (error as Error & { code?: string }).code = 'worktree_remove_failed';
+          throw error;
+        }
+        // Unregistered/absent stale paths are best-effort cleanup only.
+      }
+
       try {
         execFileSync('git', ['worktree', 'prune'], { cwd: gitRoot, stdio: 'pipe', windowsHide: true });
       } catch { /* ignore */ }
-    }
 
-    const wasRegisteredWorktree = isRegisteredWorktreePath(gitRoot, wtPath);
-    try {
-      execFileSync('git', preserving ? ['worktree', 'remove', '--force', wtPath] : ['worktree', 'remove', wtPath], {
-        cwd: gitRoot,
-        stdio: 'pipe',
-        windowsHide: true,
-      });
-    } catch (err) {
-      if (wasRegisteredWorktree) {
-        const detail = err instanceof Error && err.message ? `: ${err.message}` : '';
-        const error = new Error(`worktree_remove_failed: preserving metadata for registered worker worktree at ${wtPath}${detail}`);
-        (error as Error & { code?: string }).code = 'worktree_remove_failed';
-        throw error;
+      try {
+        execFileSync('git', ['branch', '-D', branch], { cwd: gitRoot, stdio: 'pipe', windowsHide: true });
+      } catch { /* branch may not exist */ }
+
+      // If a stale plain directory remains and it is not a registered worktree, remove it
+      // only after the shared path guard proves it is an OMC team worktree child.
+      if (existsSync(wtPath) && !isRegisteredWorktreePath(gitRoot, wtPath)) {
+        validateWorktreeRemovalTarget({
+          candidatePath: wtPath,
+          expectedRoots: [join(teamOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees')],
+          mainRepoRoots: [repoRoot, gitRoot],
+        });
+        rmSync(wtPath, { recursive: true, force: true });
       }
-      // Unregistered/absent stale paths are best-effort cleanup only.
-    }
-
-    try {
-      execFileSync('git', ['worktree', 'prune'], { cwd: gitRoot, stdio: 'pipe', windowsHide: true });
-    } catch { /* ignore */ }
-
-    try {
-      execFileSync('git', ['branch', '-D', branch], { cwd: gitRoot, stdio: 'pipe', windowsHide: true });
-    } catch { /* branch may not exist */ }
-
-    // If a stale plain directory remains and it is not a registered worktree, remove it
-    // only after the shared path guard proves it is an OMC team worktree child.
-    if (existsSync(wtPath) && !isRegisteredWorktreePath(gitRoot, wtPath)) {
-      validateWorktreeRemovalTarget({
-        candidatePath: wtPath,
-        expectedRoots: [join(teamOmcRoot(repoRoot), 'team', sanitizeName(teamName), 'worktrees')],
-        mainRepoRoots: [repoRoot, gitRoot],
-      });
-      rmSync(wtPath, { recursive: true, force: true });
+    } catch (err) {
+      // A rejection after the unlink says so, so the caller knows the copy's package links are already gone.
+      if (linksRemovedNote && err instanceof Error) err.message += linksRemovedNote;
+      throw err;
     }
 
     forgetMetadataUnlocked(repoRoot, teamName, workerName);

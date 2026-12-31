@@ -34,13 +34,23 @@ import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { homedir, hostname } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
-import { spawn } from "child_process";
+import { spawn, type ChildProcess } from "child_process";
 import { randomUUID } from "crypto";
 import { quoteForCmd, tmuxExec } from "../cli/tmux-utils.js";
 import { request as httpsRequest } from "https";
 import { resolveDaemonModulePath } from "../utils/daemon-module-path.js";
-import { getGlobalOmcStateRoot } from "../utils/paths.js";
-import { getOmcRoot } from "../lib/worktree-paths.js";
+import { getGlobalOmcStatePath, getGlobalOmcStateRoot } from "../utils/paths.js";
+import { getOmcRoot, projectOmcRoot } from "../lib/worktree-paths.js";
+import {
+  loadsInChild,
+  nextDaemonCode,
+  RUNNING_VERSION,
+  rejectDaemonCode,
+  SERVICE_RESTART_EXIT,
+  serviceUpdate,
+  watchSuccessor,
+} from "../lib/daemon-code.js";
+import { acquireFileLockSync, releaseFileLockSync, type FileLockHandle } from "../lib/file-lock.js";
 import {
   capturePaneContent,
   sendToPane,
@@ -60,6 +70,8 @@ import {
 import { isHerdrPaneId, resolveTeamMultiplexer, tmuxFormatEscape } from "../team/tmux-session.js";
 import { getCurrentHerdrPaneId } from "./tmux.js";
 import { CHANNEL_TICK_MS, createDaemonChannelStream } from "./channel-stream.js";
+import { ensureChatWorker } from "./chat-outbox.js";
+import { busyChatCount } from "./chat-state.js";
 import {
   loadAllMappings,
   lookupByMessageId,
@@ -70,11 +82,17 @@ import {
   type SessionMapping,
 } from "./session-registry.js";
 import {
+  addressee,
+  batchKey,
   ChatActivation,
   debounceMsFromEnv,
   InboundBatcher,
   resolveRoute,
+  toBatch,
+  type Consideration,
+  type InboundBatch,
   type InboundMessage,
+  type Injection,
   type RouteMatch,
 } from "./inbound-router.js";
 import { appendRoomEvent, roomsDir } from "./room-events.js";
@@ -101,7 +119,7 @@ import { groupPersonaEnabled, handleChatMessage, personaOptionsFor } from "./gro
 import { runDueChannelJobs } from "./channel-cron.js";
 import { PROVIDER_AUTH_ENV, takeProviderAuthEnv } from "./headless-runner.js";
 import { durableInbound, isAdapterInboundPayload } from "./platforms/durable-inbound.js";
-import { requestPairing } from "./platforms/pairing.js";
+import { recordSenderUse, requestPairing } from "./platforms/pairing.js";
 import { channelOpsEnabled, ingressQueuePath } from "./channel-state.js";
 import {
   drainIngress,
@@ -177,6 +195,12 @@ import {
   type ReactionPlatform,
 } from "./phase-reactions.js";
 import { getReplyConfig, getReplyListenerConfig, parseMentionAllowedMentions } from "./config.js";
+import {
+  replyFilePart,
+  replyTextFileEnabled,
+  saveReplyText,
+  stripControlChars,
+} from "./reply-text-file.js";
 import { loadSecretsHelper } from "./secrets-helper.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import { paneAcceptsReply } from "../team/pane-readiness.js";
@@ -316,6 +340,27 @@ const DEFAULT_STATE_DIR = getGlobalOmcStateRoot();
 const PID_FILE_PATH = join(DEFAULT_STATE_DIR, "reply-listener.pid");
 const STATE_FILE_PATH = join(DEFAULT_STATE_DIR, "reply-listener-state.json");
 const LOG_FILE_PATH = join(DEFAULT_STATE_DIR, "reply-listener.log");
+/** Held while a listener starts or moves to newer code, so only one of them launches a listener at a time. */
+const START_LOCK_PATH = join(DEFAULT_STATE_DIR, "reply-listener-start.lock");
+/** The start lock is taken at once from an owner that is dead; a live owner keeps it whatever the age of the lock. */
+const START_LOCK_OPTIONS = { staleLockMs: 0, incompleteGraceMs: 30_000 } as const;
+/** The start lock a handoff holds, so a shutdown during the handoff can release it. */
+let handoffLock: FileLockHandle | null = null;
+/** How long a handoff waits for the listener to go idle, and how often it checks. */
+const HANDOFF_QUIET_MS = 10_000;
+const HANDOFF_QUIET_STEP_MS = 250;
+/** How long a one-time replacement waits for the start lock, and for the old listener to exit. */
+const REPLACE_LOCK_WAIT_MS = 10_000;
+const REPLACE_EXIT_MS = 5_000;
+/** How long a one-time replacement waits for the successor's start identity to be recorded. */
+const REPLACE_IDENTITY_WAIT_MS = 5_000;
+/** How often a replacement retries the start lock and checks whether the old listener has exited. */
+const REPLACE_STEP_MS = 100;
+
+/** Whether the listener may move to newer installed code; the same switch as in lib/daemon-code. */
+function handoffEnabled(): boolean {
+  return process.env.OMC_DAEMON_HANDOFF === "1";
+}
 
 /** Reply listener daemon state */
 export interface ReplyListenerState {
@@ -342,6 +387,10 @@ export interface ReplyListenerState {
   generation?: string;
   /** Platform-provided start identity that prevents PID-reuse signalling. */
   processStartIdentity?: string;
+  /** The OMC version the listener runs. Written only while OMC_DAEMON_HANDOFF=1; a listener without it runs older code. */
+  version?: string;
+  /** Set when a one-time replacement stopped the old listener and no successor started: the next start takes over the cursors on disk. */
+  replacementFailed?: boolean;
   /** The last Telegram voice message delivered to a session; enables voice replies to that session for 10 minutes. */
   voiceOrigin?: VoiceOrigin;
   /** Platforms that refused their credentials at startup (OMC_CHANNELS_OPS=1). */
@@ -661,10 +710,7 @@ export function sanitizeReplyInput(text: string): string {
 
 /** First half of sanitizeReplyInput: removes and replaces characters, adds none. */
 function stripReplyInput(text: string): string {
-  return text
-    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "") // Strip control chars (keep \n, \r, \t)
-    .replace(/[\u202a-\u202e\u2066-\u2069]/g, "") // Strip bidi override characters
-    .replace(/\r\n|[\r\n]/g, " "); // Newlines -> spaces
+  return stripControlChars(text).replace(/\r\n|[\r\n]/g, " "); // Newlines -> spaces
 }
 
 /**
@@ -822,6 +868,14 @@ class RateLimiter {
     if (!this.hasCapacity()) return false;
     this.record();
     return true;
+  }
+
+  /** Epoch milliseconds when a slot is free: now when one is free already. Takes no slot. */
+  nextFreeAt(): number {
+    if (this.hasCapacity()) return Date.now();
+    // hasCapacity dropped the expired timestamps: a slot frees when the oldest of those that fill the limit leaves the window.
+    const blocking = this.timestamps[this.timestamps.length - this.maxPerMinute];
+    return (blocking ?? Date.now()) + this.windowMs;
   }
 
   reset(): void {
@@ -991,10 +1045,10 @@ export function startAdapterInbound(
     // A relay-only daemon runs the relay inbound and no other adapter.
     if (config.relayOnly && adapter.id !== "relay") continue;
     const onMessage: InboundHandler = adapter.durableInbound
-      ? (message) => store(bindMessageToAdapter(message, adapter.id))
+      ? (message) => trackInbound(() => store(bindMessageToAdapter(message, adapter.id)))
       : (message) =>
           // The adapter gets the disposition back: it keeps a waiting entry only for a message a route accepted.
-          handle(bindMessageToAdapter(message, adapter.id), config, state, rateLimiter).catch((error) => {
+          trackInbound(() => handle(bindMessageToAdapter(message, adapter.id), config, state, rateLimiter)).catch((error) => {
             log(`ERROR: ${adapter.id} message failed: ${String(error)}`);
             return { accepted: false };
           });
@@ -1026,7 +1080,14 @@ export async function handleAdapterMessage(
     return { outcome: "handled", disposition: { accepted: false }, held: false };
   }
   // An action holds its message in flight: a copy that arrives before the action ends is a duplicate. A drop holds nothing.
-  if (decision.action !== "drop") adapterDeduper.reserve(adapterMessageKey(message.platform, message.messageId));
+  if (decision.action !== "drop") {
+    adapterDeduper.reserve(adapterMessageKey(message.platform, message.messageId));
+    try {
+      recordSenderUse(message.platform, message.senderId);
+    } catch (error) {
+      log(`WARN: ${message.platform} last-used mark not written: ${String(error)}`);
+    }
+  }
   // The group persona answers a message that no reply and no route covers, for adapters that can send to a chat.
   // Routes keep their own handling, message_tool routes included, so the persona never takes their messages.
   const persona = chatAdapter(message.platform);
@@ -1060,6 +1121,8 @@ interface AdapterActionResult {
   disposition: InboundDisposition;
   /** The message waits in the chat batcher: its queue row settles when the batcher injects or releases it. */
   held: boolean;
+  /** Set when the rate limit refused the message: the epoch time its window frees. A failed action with this set is not failed for good. */
+  deferUntil?: number;
 }
 
 /** Perform the action of a decided adapter message. A failed action reports the outcome that releases the message. */
@@ -1073,6 +1136,7 @@ async function actOnAdapterDecision(
   let outcome: AdapterMessageOutcome = "handled";
   let disposition: InboundDisposition = { accepted: false };
   let held = false;
+  let deferUntil: number | undefined;
   switch (decision.action) {
     case "drop":
       log(`REJECTED ${message.platform} message ${message.messageId}: ${decision.reason}`);
@@ -1115,9 +1179,10 @@ async function actOnAdapterDecision(
         break;
       }
       if (!rateLimiter.canProceed()) {
-        log(`WARN: Rate limit exceeded, dropping ${message.platform} message ${message.messageId}`);
+        log(`WARN: Rate limit exceeded, ${message.platform} message ${message.messageId} ${refusedFate(message)}`);
         state.errors++;
         outcome = "failed";
+        deferUntil = rateLimiter.nextFreeAt();
         break;
       }
       const success = await injectReply(mapping.tmuxPaneId, composeInboundText(message.text, []), message.platform, config, mapping);
@@ -1132,7 +1197,7 @@ async function actOnAdapterDecision(
       break;
     }
   }
-  return { outcome, disposition, held };
+  return { outcome, disposition, held, deferUntil };
 }
 
 /** True when chat routes can route a message: the switch is on and at least one route is configured. */
@@ -1210,19 +1275,30 @@ const ROUTE_PLATFORM_LABEL: Record<string, string> = {
 export async function deliverRoutedMessages(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
-  rateLimiter: { canProceed(): boolean },
+  rateLimiter: Pick<RateLimiter, "canProceed" | "nextFreeAt">,
 ): Promise<void> {
   if (!routing) return;
-  for (const batch of routing.batcher.flush()) {
+  const { batcher } = routing;
+  // When a batch goes back to the batcher, the later batches of its conversation in this pass go back too, in order.
+  const deferred = new Set<string>();
+  for (const batch of batcher.flush()) {
     const { route } = batch.match;
-    const [first] = batch.messages;
+    // The batch belongs to the sender of its addressee: for a put-back injection that is its mention, not its context.
+    const first = addressee(batch);
+    const conversation = batchKey(batch.match, first.senderId);
+    if (deferred.has(conversation)) {
+      batcher.requeue(batch, Date.now());
+      continue;
+    }
 
     const command = chatSessionsEnabled() ? parseSessionCommand(batch.text) : null;
     if (command) {
       if (!rateLimiter.canProceed()) {
         log(`WARN: Rate limit exceeded, chat command ${first.messageId} waits for a later attempt`);
         state.errors++;
-        retryRouted(batch.messages, "rate limit");
+        if (await retryRouted(config, batch, "rate limit", rateLimiter.nextFreeAt())) {
+          deferred.add(conversation);
+        }
         continue;
       }
       await runChatCommand(config, first, command, batch.match.paneId);
@@ -1246,7 +1322,8 @@ export async function deliverRoutedMessages(
     } catch (error) {
       state.errors++;
       log(`WARN: Chat tasks unreadable, routed message not delivered: ${errorText(error)}`);
-      retryRouted(batch.messages, "chat tasks unreadable");
+      const requeued = await retryRouted(config, batch, "chat tasks unreadable");
+      if (requeued) deferred.add(conversation);
       continue;
     }
     // routeMessage queues only matches that have a pane; a pane that is gone since then ends the messages here.
@@ -1256,17 +1333,29 @@ export async function deliverRoutedMessages(
     }
     const label = ROUTE_PLATFORM_LABEL[route.platform] ?? route.platform;
     const injectionConfig = { ...config, maxMessageLength: route.maxInjectChars };
+    // A put-back injection is typed as it was decided and is not considered again. Any other batch is considered now:
     // consider() decides first, so a batch that injects nothing takes no token; each injection takes one token below.
     // The budget counts the text without the separator a sender may type, as the pane receives it.
-    const { injections, released } = routing.activation.consider(batch.match, batch.messages, (text) =>
-      sanitizeReplyText(composeInboundText(text, []), label, injectionConfig),
-    );
+    const { injections, released }: Consideration = batch.decided
+      ? { injections: [batch.decided], released: [] }
+      : routing.activation.consider(batch.match, batch.messages, (text) =>
+          sanitizeReplyText(composeInboundText(text, []), label, injectionConfig),
+        );
     await settleRouted(released, "dropped");
+    // The injections from one on go back together, in order, each as it was decided.
+    const putBack = async (from: number, error: string, deferUntil?: number): Promise<boolean> => {
+      let held = false;
+      for (const injection of injections.slice(from)) {
+        if (await retryRouted(config, decidedBatch(batch, injection), error, deferUntil)) held = true;
+      }
+      return held;
+    };
     for (const [index, injection] of injections.entries()) {
       if (!rateLimiter.canProceed()) {
-        log(`WARN: Rate limit exceeded, routed message ${injection.messages[0].messageId} waits for a later injection`);
+        const trigger = addressee(decidedBatch(batch, injection));
+        log(`WARN: Rate limit exceeded, routed message ${trigger.messageId} waits for a later injection`);
         state.errors++;
-        for (const waiting of injections.slice(index)) retryRouted(waiting.messages, "rate limit");
+        if (await putBack(index, "rate limit", rateLimiter.nextFreeAt())) deferred.add(conversation);
         break;
       }
       const outcome = await injectReplyOutcome(
@@ -1280,8 +1369,10 @@ export async function deliverRoutedMessages(
       if (outcome === "delivered") {
         state.messagesInjected++;
         if (route.platform === "feishu" && route.appId !== undefined) {
+          // Only the messages this batch owns, decided with the injection: a mention injection also carries context from
+          // earlier messages, which this batch does not own.
           // Not awaited: the reaction request must not hold up the other routes of this poll tick
-          void markLarkProcessing(config, route.appId, route.chat, batch.messages);
+          void markLarkProcessing(config, route.appId, route.chat, injection.own);
         }
         if (paneId === batch.match.paneId) setImmediate(() => nameSessionPane(paneId, batch.text));
         await settleRouted(injection.messages, "delivered");
@@ -1292,7 +1383,13 @@ export async function deliverRoutedMessages(
         markDeadRouted(injection.messages, "typed, Enter unconfirmed, not retried");
       } else {
         state.errors++;
-        retryRouted(injection.messages, "pane injection failed");
+        // A message without a queue row cannot wait for the queue, and no later injection may overtake it:
+        // the rest of the batch goes back too.
+        if (injection.messages.some((message) => message.row === undefined)) {
+          if (await putBack(index, "pane injection failed")) deferred.add(conversation);
+          break;
+        }
+        await retryRouted(config, decidedBatch(batch, injection), "pane injection failed");
       }
     }
   }
@@ -1447,17 +1544,62 @@ async function settleRouted(messages: readonly InboundMessage[], outcome: Prompt
   }
 }
 
+/** Injection attempts of a routed message without a queue row; after the last one its sender is told it was not delivered. */
+const ROUTED_MAX_ATTEMPTS = 3;
+/** The wait before the next attempt of a routed message without a queue row: the rate limit counts a minute. */
+const ROUTED_RETRY_MS = 60_000;
+
 /**
- * Returns the queue rows of messages whose injection did not happen to the queue, which retries them by its own limits.
- * The message ids are forgotten first, so the retried copy is not taken for a duplicate.
+ * Puts back a batch whose delivery did not happen. A message with a queue row returns to the queue, which retries it by
+ * its own limits; its message id is forgotten first, so the retried copy is not taken for a duplicate. A message without a
+ * row goes back to the chat batcher and is released after ROUTED_RETRY_MS. A put-back injection stays whole, rows included:
+ * its text is typed as decided, and a row returned to the queue would type that text a second time. After the last attempt
+ * the sender of the addressed message gets one reply that it was not delivered. With `deferUntil` the rate limit refused the
+ * batch: its queue rows are due again at that time and no queue attempt is counted. Returns true when a batch went back to
+ * the batcher.
  */
-function retryRouted(messages: readonly InboundMessage[], error: string): void {
-  for (const message of messages) {
-    if (message.row === undefined) continue;
-    routing?.batcher.forget(message);
-    adapterDeduper.forget(adapterMessageKey(message.platform, message.messageId));
-    ingress().markFailed(message.row, error, Date.now());
+async function retryRouted(
+  config: ReplyListenerDaemonConfig,
+  batch: InboundBatch,
+  error: string,
+  deferUntil?: number,
+): Promise<boolean> {
+  const unqueued = batch.messages.filter((message) => message.row === undefined);
+  const again = batch.attempts + 1 < ROUTED_MAX_ATTEMPTS;
+  const waits = again && batch.decided !== undefined && unqueued.length > 0;
+  if (!waits) {
+    for (const message of batch.messages) {
+      if (message.row === undefined) continue;
+      routing?.batcher.forget(message);
+      adapterDeduper.forget(adapterMessageKey(message.platform, message.messageId));
+      if (deferUntil === undefined) ingress().markFailed(message.row, error, Date.now());
+      else ingress().defer(message.row, deferUntil);
+    }
   }
+  if (unqueued.length === 0) return false;
+  if (again) {
+    const back =
+      batch.decided !== undefined
+        ? { ...batch, attempts: batch.attempts + 1 }
+        : toBatch(batch.match, unqueued, batch.attempts + 1);
+    chatRouting().batcher.requeue(back, Date.now() + ROUTED_RETRY_MS);
+    return true;
+  }
+  const target = batch.decided !== undefined ? addressee(batch) : unqueued[0];
+  log(`WARN: ${target.platform} message ${target.messageId} not delivered after ${batch.attempts + 1} attempts: ${error}`);
+  // A message with a row is the queue's to retry, so only a message without one is told here.
+  if (target.row === undefined) await sendChatCommandReply(config, target, replyRefusalText("not_attempted"));
+  return false;
+}
+
+/** What the log says of a message the rate limit refused: a queue row waits for a free window, a message without one is dropped. */
+function refusedFate(message: InboundMessage): string {
+  return message.row === undefined ? "dropping" : "waits for a free window";
+}
+
+/** The batch of one injection that goes back: it is typed as decided, with the messages it carries. */
+function decidedBatch(batch: InboundBatch, injection: Injection): InboundBatch {
+  return { match: batch.match, messages: injection.messages, text: batch.text, attempts: batch.attempts, decided: injection };
 }
 
 /**
@@ -1486,11 +1628,14 @@ async function runPromptHook(message: InboundMessage, outcome: PromptOutcome): P
  * Poll the X mentions of the bot account on the configured interval. A poll still running is not started again, and
  * a failed poll is logged without the token and retried at the next interval.
  */
-function startXPolling(x: XReplyConfig, agentCredentials: Record<string, string>): void {
-  let polling = false;
+/** Whether an X poll is running; a handoff of the listener waits for it. */
+let xPolling = false;
+
+/** Starts the X poll timer and returns the function that stops it. */
+function startXPolling(x: XReplyConfig, agentCredentials: Record<string, string>): () => void {
   const poll = async (): Promise<void> => {
-    if (polling) return;
-    polling = true;
+    if (xPolling) return;
+    xPolling = true;
     try {
       await pollXMentions({
         apiBase: "https://api.x.com",
@@ -1510,11 +1655,12 @@ function startXPolling(x: XReplyConfig, agentCredentials: Record<string, string>
     } catch (error) {
       log(`WARN: X poll failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
     } finally {
-      polling = false;
+      xPolling = false;
     }
   };
   void poll();
-  setInterval(() => void poll(), x.pollIntervalMs);
+  const timer = setInterval(() => void poll(), x.pollIntervalMs);
+  return () => clearInterval(timer);
 }
 
 /** Panes whose title was set by a routed request: only the first request of a pane names it. */
@@ -1822,6 +1968,60 @@ export function replyLogPreview(
   );
 }
 
+/** The header of a Feishu envelope: it stays in the pane, while the reply itself goes to the file. */
+const FEISHU_ENVELOPE_HEADER = /^\[Feishu \| [^\]\r\n]*\] /;
+
+/** The inbox of a pane's project, else of the directory the pane runs in, else the global state (Herdr, or tmux fails). */
+function replyFilesDir(paneId: string, mapping?: SessionMapping): string {
+  if (mapping?.projectPath) return join(projectOmcRoot(mapping.projectPath), "inbox", "replies");
+  if (!isHerdrPaneId(paneId)) {
+    try {
+      const cwd = tmuxExec(["display-message", "-p", "-t", paneId, "#{pane_current_path}"], {
+        stripTmux: true,
+        timeout: 2000,
+      }).trim();
+      if (cwd) return join(projectOmcRoot(cwd), "inbox", "replies");
+    } catch {
+      // the pane cannot be asked: the global state takes the file
+    }
+  }
+  return getGlobalOmcStatePath("notify", "replies");
+}
+
+/**
+ * The text to type into a pane for `text`: the reply itself, or, for a long or multi-line reply, a line with the path of
+ * the file that holds it (see reply-text-file.ts). A route (no mapping) cuts its multi-line reply to maxMessageLength
+ * before it is saved. Null when the file cannot be written; the reply is then not typed.
+ * @internal Exported for testing only.
+ */
+export function replyForPane(
+  paneId: string,
+  text: string,
+  platform: string,
+  config: Pick<ReplyListenerDaemonConfig, "includePrefix" | "maxMessageLength">,
+  mapping?: SessionMapping,
+): string | null {
+  if (!replyTextFileEnabled()) return text;
+  const at = text.indexOf(PARTS_SEPARATOR);
+  const senderText = at < 0 ? text : text.slice(0, at);
+  const partsText = at < 0 ? "" : text.slice(at + PARTS_SEPARATOR.length);
+  const header = platform === "feishu" ? (FEISHU_ENVELOPE_HEADER.exec(senderText)?.[0] ?? "") : "";
+  let body = senderText.slice(header.length);
+  const multiline = /[\r\n]/.test(body.trim());
+  // A one-line reply that fits is typed as it is; a route only gets a file for its multi-line text.
+  const fits = sanitizeReplyText(senderText, platform, config).length <= config.maxMessageLength;
+  if (!multiline && (mapping === undefined || fits)) return text;
+  if (mapping === undefined) body = body.slice(0, config.maxMessageLength);
+  let path: string;
+  try {
+    path = saveReplyText(replyFilesDir(paneId, mapping), body);
+  } catch {
+    log(`ERROR: Failed to save the reply for pane ${paneId}`);
+    return null;
+  }
+  return composeInboundText(header.trim(), [replyFilePart(path), partsText]);
+}
+
 export function buildReplyInjectionSteps(
   text: string,
   platform: string,
@@ -1940,9 +2140,6 @@ export async function injectReplyIntoHerdrPane(
     return false;
   }
 
-  const steps = buildReplyInjectionSteps(text, platform, config, mapping);
-  const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
-
   // A Herdr pane whose agent has exited shows its shell; Herdr tells whether the agent still runs.
   let running = false;
   try {
@@ -1955,10 +2152,15 @@ export async function injectReplyIntoHerdrPane(
     return false;
   }
 
+  const typed = replyForPane(paneId, text, platform, config, mapping);
+  if (typed === null) return false;
+  const steps = buildReplyInjectionSteps(typed, platform, config, mapping);
+  const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
+
   try {
     await herdrSendPrompt(paneId, preview);
     log(
-      `Injected reply from ${platform} into herdr pane ${paneId}: "${replyLogPreview(text, platform, config)}"`,
+      `Injected reply from ${platform} into herdr pane ${paneId}: "${replyLogPreview(typed, platform, config)}"`,
     );
     return true;
   } catch (error) {
@@ -2102,7 +2304,9 @@ async function injectReplyOutcome(
     return "not_attempted";
   }
 
-  const steps = buildReplyInjectionSteps(text, platform, config, mapping);
+  const typed = replyForPane(paneId, text, platform, config, mapping);
+  if (typed === null) return "not_attempted";
+  const steps = buildReplyInjectionSteps(typed, platform, config, mapping);
   const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
 
   let outcome: PaneSendOutcome;
@@ -2115,7 +2319,7 @@ async function injectReplyOutcome(
 
   if (outcome === "delivered") {
     log(
-      `Injected reply from ${platform} into pane ${paneId}: "${replyLogPreview(text, platform, config)}"`,
+      `Injected reply from ${platform} into pane ${paneId}: "${replyLogPreview(typed, platform, config)}"`,
     );
   } else {
     log(`ERROR: Failed to inject reply into pane ${paneId}`);
@@ -2383,7 +2587,7 @@ async function drainAdapterInbound(
   const adapter = platformAdapter(message.platform);
   if (adapter?.beforePrompt && !(await adapter.beforePrompt(message))) return "delivered";
   const result = await handleAdapterMessage(message, config, state, rateLimiter);
-  if (result.outcome === "failed") return "retry";
+  if (result.outcome === "failed") return result.deferUntil === undefined ? "retry" : { deferUntil: result.deferUntil };
   if (result.held) return "held";
   await runPromptHook(message, result.disposition.accepted ? "delivered" : "dropped");
   return "delivered";
@@ -3500,6 +3704,10 @@ export async function pollFeishu(
 let historyReads: Promise<boolean> = Promise.resolve(true);
 /** The read that waits in the chain and has not started: a request meanwhile gets this read, so events that come together read once */
 let historyReadWaiting: Promise<boolean> | null = null;
+/** History reads not finished yet: waiting, or fetching, also after their time limit gave them up. A handoff waits for them. */
+let historyReadsOpen = 0;
+/** Set while a handoff stops the inputs: no new history read starts until they are restarted. */
+let historyReadsHeld = false;
 /** When the last history read started; while the realtime consumer runs, the history is read this often */
 let lastHistoryReadAt = 0;
 const LARK_HISTORY_LIVE_READ_MS = 30_000;
@@ -3513,6 +3721,8 @@ function readHistory(
   target: FeishuTarget,
 ): Promise<boolean> {
   if (historyReadWaiting !== null) return historyReadWaiting;
+  if (historyReadsHeld) return Promise.resolve(false);
+  historyReadsOpen++;
   const read = historyReads.then(() => {
     historyReadWaiting = null;
     lastHistoryReadAt = Date.now();
@@ -3559,7 +3769,11 @@ function readHistoryWithLimit(
     },
   };
   attempt.progressed();
-  return Promise.race([readFeishuHistory(config, state, rateLimiter, target, attempt), limit]).finally(() => clearTimeout(timer));
+  // The count drops when the read really ends, which can be after the time limit has given it up
+  const work = readFeishuHistory(config, state, rateLimiter, target, attempt).finally(() => {
+    historyReadsOpen--;
+  });
+  return Promise.race([work, limit]).finally(() => clearTimeout(timer));
 }
 
 /** Reads the chat from the saved cursor and hands each new message to its handler. The first run only sets the cursor. */
@@ -4006,10 +4220,12 @@ function routeLark(message: InboundMessage, msg: FeishuMessage, config: ReplyLis
 async function markLarkProcessing(config: ReplyListenerDaemonConfig, appId: string, chat: string, messages: InboundMessage[]): Promise<void> {
   if (!larkProviderEnabled(process.env)) return;
   const route = larkRouteName(appId, chat);
-  try {
-    for (const message of messages) markProcessing(getGlobalOmcStateRoot(), route, message.messageId);
-  } catch (error) {
-    log(`WARN: Lark inbox update failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+  for (const message of messages) {
+    try {
+      markProcessing(getGlobalOmcStateRoot(), route, message.messageId);
+    } catch (error) {
+      log(`WARN: Lark inbox update failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+    }
   }
   if (!config.feishuAppId || !config.feishuAppSecret) return;
   const domain = config.feishuDomain ?? "feishu";
@@ -4185,6 +4401,8 @@ async function handleFeishuMessage(
 
 /** Prune stale registry entries every hour */
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+/** The chat queue's worker is checked this often, so entries queued by the channel stream or a failed send are sent. */
+const CHAT_WORKER_CHECK_MS = 60 * 1000;
 
 /**
  * The state a daemon starts from: the saved state, or a fresh one, with this process as the pid. Failures saved by
@@ -4205,6 +4423,8 @@ export function resumeDaemonState(saved: ReplyListenerState | null): ReplyListen
   state.isRunning = true;
   state.pid = process.pid;
   state.startupFailures = [];
+  if (handoffEnabled()) state.version = RUNNING_VERSION;
+  else delete state.version;
   return state;
 }
 
@@ -4269,6 +4489,9 @@ async function pollLoop(): Promise<void> {
   log("Reply listener daemon starting poll loop");
   // The daemon is long-lived: the helper gets its configured timeout, not the 1 s hook budget.
   loadSecretsHelper(Number.POSITIVE_INFINITY);
+  // The environment before the provider keys leave it. A listener that a handoff starts gets this environment, so the keys
+  // reach it as they reached this one; nothing taken from it is written to the state, the PID record or the log.
+  const launchEnv = { ...process.env };
   // The persona and the X agent read some of the same keys: the persona takes its set from a copy, so the X agent still
   // finds its own, and the last call removes the persona's other keys from the daemon environment.
   personaProviderEnv = takeProviderAuthEnv({ ...process.env });
@@ -4295,217 +4518,365 @@ async function pollLoop(): Promise<void> {
     }
   }
 
-  if (config.x) startXPolling(config.x, agentCredentials);
-
   const state = resumeDaemonState(readDaemonState());
   await recordDaemonStartIdentity(state);
 
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
-  void startLarkRealtime(config, state, rateLimiter);
   let lastPruneAt = Date.now();
+  // The channel stream keeps its drafts across restarts of the inputs; only its timer starts and stops with them.
+  const channelStream = createDaemonChannelStream(config, process.env, log);
 
-  // Discord voice channel (/vc, transcript). Not awaited: the gateway connect must not hold the poll loop.
-  startDiscordVoiceChannel(config.discordBotToken, config.authorizedDiscordUserIds, process.env, log).then((session) => {
-    discordVoice = session;
-    if (session) log("Discord voice channel started");
-  });
+  // The inputs that take messages in. stop() ends all of them: a handoff stops them before it moves the listener, and a
+  // handoff that does not happen starts them again.
+  const startInputs = async (): Promise<() => void> => {
+    const stopX = config.x ? startXPolling(config.x, agentCredentials) : null;
+    void startLarkRealtime(config, state, rateLimiter);
 
-  // Start Slack Socket Mode listener if configured
-  let slackSocket: import("./slack-socket.js").SlackSocketClient | null = null;
-  if (config.slackAppToken && config.slackBotToken && config.slackChannelId) {
-    if (typeof WebSocket === "undefined") {
-      log(
-        "WARN: WebSocket not available (requires Node 20.10+), Slack Socket Mode disabled",
-      );
-    } else {
-      try {
-        const { SlackSocketClient, addSlackReaction } =
-          await import("./slack-socket.js");
-        const slackChannelId = config.slackChannelId;
-        const slackBotToken = config.slackBotToken;
+    // Discord voice channel (/vc, transcript). Not awaited: the gateway connect must not hold the poll loop.
+    let voiceStopped = false;
+    startDiscordVoiceChannel(config.discordBotToken, config.authorizedDiscordUserIds, process.env, log).then((session) => {
+      // A session that comes up after stop() is stopped at once, so no connection outlives its inputs.
+      if (voiceStopped) {
+        session?.stop();
+        return;
+      }
+      discordVoice = session;
+      if (session) log("Discord voice channel started");
+    });
 
-        slackSocket = new SlackSocketClient(
-          {
-            appToken: config.slackAppToken,
-            botToken: slackBotToken,
-            channelId: slackChannelId,
-          },
-          async (event) => {
-            // Authorization: fail-closed — reject when no authorized users configured
-            if (
-              !config.authorizedSlackUserIds ||
-              config.authorizedSlackUserIds.length === 0
-            ) {
-              log(
-                "WARN: No authorized Slack user IDs configured, rejecting all messages (fail-closed)",
-              );
-              return;
-            }
-            if (!config.authorizedSlackUserIds.includes(event.user)) {
-              log(
-                `REJECTED Slack message from unauthorized user ${event.user}`,
-              );
-              return;
-            }
-
-            noteObservedContact(
-              {
-                platform: "slack",
-                kind: "group",
-                chatId: slackChannelId,
-                userId: event.user,
-              },
-              () => lookupSlackUserName(slackBotToken, event.user),
-            );
-
-            // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
-            const threadRoot =
-              event.thread_ts && event.thread_ts !== event.ts ? event.thread_ts : undefined;
-            const inbound: InboundMessage = {
-              platform: "slack-bot",
-              chat: slackChannelId,
-              thread: threadRoot,
-              senderId: event.user,
-              sender: event.user,
-              messageId: event.ts,
-              text: event.text,
-            };
-            noteFollowThroughMessage(inbound, log);
-            const repliedTo = threadRoot ? lookupByMessageId("slack-bot", threadRoot) : null;
-            if (
-              !repliedTo &&
-              routeInbound(
-                { ...inbound, text: routedText(event.text, (event.files?.length ?? 0) > 0) },
-                config,
-                null,
-              )
-            ) {
-              return;
-            }
-
-            // Rate limiting
-            if (!rateLimiter.canProceed()) {
-              log(
-                `WARN: Rate limit exceeded, dropping Slack message ${event.ts}`,
-              );
-              state.errors++;
-              return;
-            }
-
-            // Find target pane for injection
-            let targetPaneId: string | null = null;
-            let targetMapping: SessionMapping | undefined;
-
-            // Thread replies: look up parent message in session registry
-            if (event.thread_ts && event.thread_ts !== event.ts) {
-              const mapping = lookupByMessageId("slack-bot", event.thread_ts);
-              if (mapping) {
-                // Approval-gate replies resolve the gate instead of injecting a pane
-                if (mapping.approvalRef) {
-                  const decision = handleApprovalReply(
-                    mapping.approvalRef,
-                    event.text,
-                    "slack",
-                  );
-                  if (decision !== null) {
-                    try {
-                      await addSlackReaction(
-                        slackBotToken,
-                        slackChannelId,
-                        event.ts,
-                      );
-                    } catch (e) {
-                      log(`WARN: Failed to add Slack approval reaction: ${e}`);
-                    }
-                  } else {
-                    log(
-                      `Slack reply on approval message ${event.thread_ts} was not a decision; ignored`,
-                    );
-                  }
-                  return;
-                }
-                targetPaneId = mapping.tmuxPaneId;
-                targetMapping = mapping;
-              }
-            }
-
-            // No thread match: skip injection to avoid sending to an unrelated session.
-            // Discord and Telegram already skip when no match is found.
-
-            if (!targetPaneId) {
-              log("WARN: No target pane found for Slack message, skipping");
-              return;
-            }
-
-            const withFiles = channelMediaEnabled() && (event.files?.length ?? 0) > 0;
-            const text = withFiles ? await slackMessageText(config, slackBotToken ?? "", targetMapping, event) : composeInboundText(event.text, []);
-            if (withFiles && text === "") return;
-
-            if (channelOpsEnabled()) {
-              enqueueInjection({
-                paneId: targetPaneId,
-                text,
-                platform: "slack",
-                mapping: targetMapping,
-                messageRef: event.ts,
-              });
-              return;
-            }
-
-            // Inject reply
-            const injectedAt = Date.now();
-            const success = await injectReply(
-              targetPaneId,
-              text,
-              "slack",
-              config,
-              targetMapping,
-            );
-            if (success) {
-              state.messagesInjected++;
-              writeDaemonState(state);
-              await acknowledgeSlackInjection(slackBotToken, slackChannelId, event.ts);
-              if (targetMapping) followPhaseReactions(config, "slack-bot", event.ts, targetMapping, injectedAt, text);
-            } else {
-              state.errors++;
-              writeDaemonState(state);
-            }
-          },
-          log,
+    // Start Slack Socket Mode listener if configured
+    let slackSocket: import("./slack-socket.js").SlackSocketClient | null = null;
+    if (config.slackAppToken && config.slackBotToken && config.slackChannelId) {
+      if (typeof WebSocket === "undefined") {
+        log(
+          "WARN: WebSocket not available (requires Node 20.10+), Slack Socket Mode disabled",
         );
+      } else {
+        try {
+          const { SlackSocketClient, addSlackReaction } =
+            await import("./slack-socket.js");
+          const slackChannelId = config.slackChannelId;
+          const slackBotToken = config.slackBotToken;
 
-        await slackSocket.start({ failOnRefusal: channelOpsEnabled() });
-        log("Slack Socket Mode listener started");
-      } catch (e) {
-        const message = e instanceof Error ? e.message : String(e);
-        log(`ERROR: Failed to start Slack Socket Mode: ${message}`);
-        noteStartupFailure(state, "slack", message);
-        slackSocket = null;
+          slackSocket = new SlackSocketClient(
+            {
+              appToken: config.slackAppToken,
+              botToken: slackBotToken,
+              channelId: slackChannelId,
+            },
+            (event) => trackInbound(async () => {
+              // Authorization: fail-closed — reject when no authorized users configured
+              if (
+                !config.authorizedSlackUserIds ||
+                config.authorizedSlackUserIds.length === 0
+              ) {
+                log(
+                  "WARN: No authorized Slack user IDs configured, rejecting all messages (fail-closed)",
+                );
+                return;
+              }
+              if (!config.authorizedSlackUserIds.includes(event.user)) {
+                log(
+                  `REJECTED Slack message from unauthorized user ${event.user}`,
+                );
+                return;
+              }
+
+              noteObservedContact(
+                {
+                  platform: "slack",
+                  kind: "group",
+                  chatId: slackChannelId,
+                  userId: event.user,
+                },
+                () => lookupSlackUserName(slackBotToken, event.user),
+              );
+
+              // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
+              const threadRoot =
+                event.thread_ts && event.thread_ts !== event.ts ? event.thread_ts : undefined;
+              const inbound: InboundMessage = {
+                platform: "slack-bot",
+                chat: slackChannelId,
+                thread: threadRoot,
+                senderId: event.user,
+                sender: event.user,
+                messageId: event.ts,
+                text: event.text,
+              };
+              noteFollowThroughMessage(inbound, log);
+              const repliedTo = threadRoot ? lookupByMessageId("slack-bot", threadRoot) : null;
+              if (
+                !repliedTo &&
+                routeInbound(
+                  { ...inbound, text: routedText(event.text, (event.files?.length ?? 0) > 0) },
+                  config,
+                  null,
+                )
+              ) {
+                return;
+              }
+
+              // Rate limiting
+              if (!rateLimiter.canProceed()) {
+                log(
+                  `WARN: Rate limit exceeded, dropping Slack message ${event.ts}`,
+                );
+                state.errors++;
+                return;
+              }
+
+              // Find target pane for injection
+              let targetPaneId: string | null = null;
+              let targetMapping: SessionMapping | undefined;
+
+              // Thread replies: look up parent message in session registry
+              if (event.thread_ts && event.thread_ts !== event.ts) {
+                const mapping = lookupByMessageId("slack-bot", event.thread_ts);
+                if (mapping) {
+                  // Approval-gate replies resolve the gate instead of injecting a pane
+                  if (mapping.approvalRef) {
+                    const decision = handleApprovalReply(
+                      mapping.approvalRef,
+                      event.text,
+                      "slack",
+                    );
+                    if (decision !== null) {
+                      try {
+                        await addSlackReaction(
+                          slackBotToken,
+                          slackChannelId,
+                          event.ts,
+                        );
+                      } catch (e) {
+                        log(`WARN: Failed to add Slack approval reaction: ${e}`);
+                      }
+                    } else {
+                      log(
+                        `Slack reply on approval message ${event.thread_ts} was not a decision; ignored`,
+                      );
+                    }
+                    return;
+                  }
+                  targetPaneId = mapping.tmuxPaneId;
+                  targetMapping = mapping;
+                }
+              }
+
+              // No thread match: skip injection to avoid sending to an unrelated session.
+              // Discord and Telegram already skip when no match is found.
+
+              if (!targetPaneId) {
+                log("WARN: No target pane found for Slack message, skipping");
+                return;
+              }
+
+              const withFiles = channelMediaEnabled() && (event.files?.length ?? 0) > 0;
+              const text = withFiles ? await slackMessageText(config, slackBotToken ?? "", targetMapping, event) : composeInboundText(event.text, []);
+              if (withFiles && text === "") return;
+
+              if (channelOpsEnabled()) {
+                enqueueInjection({
+                  paneId: targetPaneId,
+                  text,
+                  platform: "slack",
+                  mapping: targetMapping,
+                  messageRef: event.ts,
+                });
+                return;
+              }
+
+              // Inject reply
+              const injectedAt = Date.now();
+              const success = await injectReply(
+                targetPaneId,
+                text,
+                "slack",
+                config,
+                targetMapping,
+              );
+              if (success) {
+                state.messagesInjected++;
+                writeDaemonState(state);
+                await acknowledgeSlackInjection(slackBotToken, slackChannelId, event.ts);
+                if (targetMapping) followPhaseReactions(config, "slack-bot", event.ts, targetMapping, injectedAt, text);
+              } else {
+                state.errors++;
+                writeDaemonState(state);
+              }
+            }),
+            log,
+          );
+
+          await slackSocket.start({ failOnRefusal: channelOpsEnabled() });
+          log("Slack Socket Mode listener started");
+        } catch (e) {
+          const message = e instanceof Error ? e.message : String(e);
+          log(`ERROR: Failed to start Slack Socket Mode: ${message}`);
+          noteStartupFailure(state, "slack", message);
+          slackSocket = null;
+        }
       }
     }
-  }
 
-  // Chat adapters that take input (platforms/): each runs until shutdown.
-  const adapterAbort = new AbortController();
-  startAdapterInbound(config, state, rateLimiter, adapterAbort.signal, log);
+    // Chat adapters that take input (platforms/): each runs until shutdown.
+    const adapterAbort = new AbortController();
+    startAdapterInbound(config, state, rateLimiter, adapterAbort.signal, log);
 
-  // Scheduled chat turns: checked once a minute while the group persona is on. A relay-only daemon runs none: its config
-  // is read once at start and never reloaded, so this one check covers the whole run.
-  if (!config.relayOnly) startScheduledChatTurns(log, adapterAbort.signal);
+    // Scheduled chat turns: checked once a minute while the group persona is on. A relay-only daemon runs none: its config
+    // is read once at start and never reloaded, so this one check covers the whole run.
+    if (!config.relayOnly) startScheduledChatTurns(log, adapterAbort.signal);
+
+    // Channel stream (OMC_CHANNEL_STREAM): progress drafts for the turns the hooks record. Its own timer, so the
+    // draft timings do not wait for the reply poll.
+    const channelStreamTimer = channelStream
+      ? setInterval(() => {
+          void channelStream.tick(Date.now());
+        }, CHANNEL_TICK_MS)
+      : null;
+
+    return () => {
+      stopX?.();
+      adapterAbort.abort();
+      voiceStopped = true;
+      discordVoice?.stop();
+      discordVoice = null;
+      if (slackSocket) {
+        slackSocket.stop();
+        slackSocket = null;
+      }
+      if (channelStreamTimer) clearInterval(channelStreamTimer);
+      stopLarkRealtime();
+    };
+  };
+
+  let stopInputs = await startInputs();
+  // Whether the inputs are stopped for a handoff that has not restarted them yet.
+  let inputsStopped = false;
+  const restartInputs = async (): Promise<void> => {
+    historyReadsHeld = false;
+    stopInputs = await startInputs();
+    inputsStopped = false;
+  };
+
+  // Waits, delivering the routed messages that are due, until nothing is in progress. False when the wait runs out.
+  const quietInputs = async (): Promise<boolean> => {
+    historyReadsHeld = true;
+    stopInputs();
+    inputsStopped = true;
+    const deadline = Date.now() + HANDOFF_QUIET_MS;
+    try {
+      for (;;) {
+        await deliverRoutedMessages(config, state, rateLimiter);
+        if (!listenerBusy()) return true;
+        if (Date.now() >= deadline) return false;
+        await new Promise((resolve) => setTimeout(resolve, HANDOFF_QUIET_STEP_MS));
+      }
+    } catch (error) {
+      log(`Handoff wait failed: ${errorText(error)}`);
+      return false;
+    }
+  };
+
+  // Moves this listener to the newer code, or with the service exits so the service starts that code. Runs only while
+  // the listener is idle; its inputs stop first, and start again when the move does not happen. Returns the exit code of
+  // this process, or null when it goes on.
+  const handOver = async (next: { version: string; root: string }, modulePath: string): Promise<number | null> => {
+    if (!(await quietInputs())) {
+      await restartInputs();
+      return null;
+    }
+    if (process.env.OMC_SERVICE === "1") {
+      log(`OMC ${next.version} is installed; exiting with code ${SERVICE_RESTART_EXIT} so the service starts it`);
+      // The stopped state is written from a copy: when a write fails, the live state still runs and the inputs restart.
+      writeDaemonState({ ...state, isRunning: false, pid: null });
+      removePidFile();
+      state.isRunning = false;
+      state.pid = null;
+      return SERVICE_RESTART_EXIT;
+    }
+    writeDaemonState(state);
+    handedOff = true;
+    let launched: LaunchedListener | null = null;
+    try {
+      launched = launchListener(modulePath, launchEnv, state, next.version, { command: process.execPath, cwd: existingCwd() });
+    } catch (error) {
+      log(`Could not start OMC ${next.version}: ${errorText(error)}`);
+    }
+    const outcome = launched === null ? "failed" : await watchSuccessor(launched.child);
+    if (launched === null || outcome === "failed") {
+      handedOff = false;
+      // A successor that failed may have saved cursors: they are taken, and this listener's own PID is restored.
+      const saved = readDaemonState();
+      if (saved !== null) adoptCursors(state, saved);
+      state.pid = process.pid;
+      state.isRunning = true;
+      try {
+        writePidFile({ pid: process.pid, generation: state.generation, processStartIdentity: state.processStartIdentity });
+        writeDaemonState(state);
+      } catch (error) {
+        log(`Could not restore PID ${process.pid}: ${errorText(error)}`);
+      }
+      // A successor that failed may have taken rows of the durable queue: they are queued again before the inputs restart.
+      // After the PID is restored, so a throw here leaves no PID of a dead successor.
+      try {
+        requeueHeldInbound();
+      } catch (error) {
+        log(`Could not queue held inbound messages again: ${errorText(error)}`);
+      }
+      log(`OMC ${next.version} did not start; staying on ${RUNNING_VERSION}`);
+      rejectDaemonCode(next.version);
+      await restartInputs();
+      return null;
+    }
+    if (outcome === "up") {
+      log(`Moved from OMC ${RUNNING_VERSION} to ${next.version} (PID ${process.pid} -> ${launched.child.pid})`);
+    }
+    return 0;
+  };
+
+  // Acts on newer installed code before a poll. Returns the exit code when this process must stop, or null when it goes
+  // on. A failing check is logged and polling goes on, so a broken update check never stops the chats.
+  const takeNewerCode = async (): Promise<number | null> => {
+    let next: { version: string; root: string } | null;
+    try {
+      next = process.env.OMC_SERVICE === "1" ? await serviceUpdate() : nextDaemonCode();
+    } catch (error) {
+      log(`Code update check failed: ${errorText(error)}`);
+      return null;
+    }
+    // A busy listener keeps its turn and moves on a later poll.
+    if (next === null || listenerBusy()) return null;
+    const modulePath = join(next.root, "dist", "notifications", "reply-listener.js");
+    if (!(await loadsInChild(modulePath))) {
+      log(`OMC ${next.version} does not load; staying on ${RUNNING_VERSION}`);
+      rejectDaemonCode(next.version);
+      return null;
+    }
+    const lock = acquireFileLockSync(START_LOCK_PATH, START_LOCK_OPTIONS);
+    if (lock === null) return null;
+    handoffLock = lock;
+    try {
+      return await handOver(next, modulePath);
+    } catch (error) {
+      log(`Handoff failed: ${errorText(error)}`);
+      handedOff = false;
+      if (inputsStopped) await restartInputs();
+      return null;
+    } finally {
+      releaseHandoffLock();
+    }
+  };
 
   // Graceful shutdown handlers
   const shutdown = () => {
-    adapterAbort.abort();
+    // A handoff in progress holds the start lock: it is released here, since process.exit skips the handoff's cleanup.
+    releaseHandoffLock();
+    // Once a successor runs, the PID and state files belong to it: this process leaves them as they are.
+    if (handedOff) process.exit(0);
+    stopInputs();
     log("Shutdown signal received");
     state.isRunning = false;
-    discordVoice?.stop();
-    discordVoice = null;
-    if (slackSocket) {
-      slackSocket.stop();
-      slackSocket = null;
-    }
-    if (channelStreamTimer) clearInterval(channelStreamTimer);
-    stopLarkRealtime();
     writeDaemonState(state);
     removePidFile();
     process.exit(0);
@@ -4513,15 +4884,6 @@ async function pollLoop(): Promise<void> {
 
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
-
-  // Channel stream (OMC_CHANNEL_STREAM): progress drafts for the turns the hooks record. Its own timer, so the
-  // draft timings do not wait for the reply poll.
-  const channelStream = createDaemonChannelStream(config, process.env, log);
-  const channelStreamTimer = channelStream
-    ? setInterval(() => {
-        void channelStream.tick(Date.now());
-      }, CHANNEL_TICK_MS)
-    : null;
 
   // Prune stale registry entries on startup
   try {
@@ -4534,13 +4896,27 @@ async function pollLoop(): Promise<void> {
   const durableInboundActive = platformAdapters().some(
     (adapter) => adapter.durableInbound === true && isAdapterActivated(adapter.id),
   );
-  if (durableInboundActive) {
-    // A message held in memory by the previous daemon was never injected: its row is due again.
+  // A message held in memory by an earlier run was never injected: its row is due again.
+  const requeueHeldInbound = (): void => {
+    if (!durableInboundActive) return;
     const requeued = ingress().releaseHeld();
     if (requeued > 0) log(`${requeued} inbound message(s) held by the previous run are queued again`);
-  }
+  };
+  requeueHeldInbound();
+  // The chat queue's worker: started now, then from the loop every CHAT_WORKER_CHECK_MS. A no-op with the outbox off.
+  ensureChatWorker();
+  let lastChatWorkerAt = Date.now();
   while (state.isRunning) {
     try {
+      // Newer code is acted on before any poll, so a listener that moves never polls again. Every path needs
+      // OMC_DAEMON_HANDOFF=1; with it unset the loop takes no extra await.
+      if (handoffEnabled()) {
+        const exitCode = await takeNewerCode();
+        if (exitCode !== null) {
+          process.exit(exitCode);
+          return;
+        }
+      }
       state.lastPollAt = new Date().toISOString();
 
       // Poll platforms sequentially (shared state, avoid race conditions)
@@ -4584,6 +4960,11 @@ async function pollLoop(): Promise<void> {
         }
       }
 
+      if (Date.now() - lastChatWorkerAt > CHAT_WORKER_CHECK_MS) {
+        ensureChatWorker();
+        lastChatWorkerAt = Date.now();
+      }
+
       // Periodic prune (every hour)
       if (Date.now() - lastPruneAt > PRUNE_INTERVAL_MS) {
         try {
@@ -4625,6 +5006,197 @@ async function pollLoop(): Promise<void> {
 // Daemon Control
 // ============================================================================
 
+/** Chat messages whose handler has not finished; a handoff of the listener waits for them. */
+let inboundInFlight = 0;
+
+async function trackInbound<T>(work: () => T | Promise<T>): Promise<T> {
+  inboundInFlight++;
+  try {
+    return await work();
+  } finally {
+    inboundInFlight--;
+  }
+}
+
+/** Set when this process has started its successor: its shutdown leaves the PID and state files to the successor. */
+let handedOff = false;
+
+/** Releases the start lock a handoff holds. Called when the handoff ends and by a shutdown; only the first call releases it. */
+function releaseHandoffLock(): void {
+  if (handoffLock === null) return;
+  releaseFileLockSync(handoffLock);
+  handoffLock = null;
+}
+
+/** The directory a successor starts in: this process's own when it still exists, otherwise the home directory. */
+function existingCwd(): string {
+  try {
+    const cwd = process.cwd();
+    if (existsSync(cwd)) return cwd;
+  } catch {
+    // The working directory was removed: process.cwd() throws.
+  }
+  return homedir();
+}
+
+/**
+ * Whether the listener has work in progress that a handoff must not cut off: a chat turn, an X poll, a Feishu message,
+ * a routed message still waiting, a chat message whose handler runs, a history read of Lark, or a voice call.
+ * @internal Exported for testing only.
+ */
+export function listenerBusy(): boolean {
+  return (
+    busyChatCount() > 0 ||
+    feishuQueued > 0 ||
+    historyReadsOpen > 0 ||
+    xPolling ||
+    (routing?.batcher.waiting ?? 0) > 0 ||
+    inboundInFlight > 0 ||
+    (discordVoice?.connections().length ?? 0) > 0
+  );
+}
+
+/** The cursors a listener continues from. A listener started without them replays the backlog of the platforms. */
+function cursorsOf(saved: ReplyListenerState): Partial<ReplyListenerState> {
+  return {
+    telegramLastUpdateId: saved.telegramLastUpdateId ?? null,
+    discordLastMessageId: saved.discordLastMessageId ?? null,
+    feishuLastCreateTimeMs: saved.feishuLastCreateTimeMs,
+    feishuLastMessageIds: saved.feishuLastMessageIds,
+    feishuHandledMessageIds: saved.feishuHandledMessageIds,
+  };
+}
+
+/** A digit-string snowflake that is later than another: longer, or the same length and greater. */
+function laterSnowflake(id: string, than: string): boolean {
+  return id.length > than.length || (id.length === than.length && id > than);
+}
+
+/**
+ * Takes the cursors a successor saved after a handoff that failed. A cursor only moves forward: a saved cursor that is
+ * behind the one in memory is ignored, so a message the platform already gave is not read again.
+ * @internal Exported for testing only.
+ */
+export function adoptCursors(state: ReplyListenerState, saved: ReplyListenerState): void {
+  if (
+    saved.telegramLastUpdateId != null &&
+    (state.telegramLastUpdateId == null || saved.telegramLastUpdateId > state.telegramLastUpdateId)
+  ) {
+    state.telegramLastUpdateId = saved.telegramLastUpdateId;
+  }
+  if (
+    saved.discordLastMessageId &&
+    (!state.discordLastMessageId || laterSnowflake(saved.discordLastMessageId, state.discordLastMessageId))
+  ) {
+    state.discordLastMessageId = saved.discordLastMessageId;
+  }
+  if (
+    saved.feishuLastCreateTimeMs != null &&
+    (state.feishuLastCreateTimeMs == null || saved.feishuLastCreateTimeMs > state.feishuLastCreateTimeMs)
+  ) {
+    state.feishuLastCreateTimeMs = saved.feishuLastCreateTimeMs;
+    state.feishuLastMessageIds = saved.feishuLastMessageIds;
+  }
+  // The handled ids are taken whatever the cursors say: a message handled by either listener is not handled again.
+  if (saved.feishuHandledMessageIds !== undefined) {
+    state.feishuHandledMessageIds = mergeHandledFeishu(state.feishuHandledMessageIds, saved.feishuHandledMessageIds);
+  }
+}
+
+/** The handled Feishu message ids of two listeners: the saved ones last, and at most HANDLED_FEISHU_MESSAGE_LIMIT of them. */
+function mergeHandledFeishu(mine: string[] | undefined, saved: string[]): string[] {
+  const savedIds = new Set(saved);
+  return [...(mine ?? []).filter((id) => !savedIds.has(id)), ...saved].slice(-HANDLED_FEISHU_MESSAGE_LIMIT);
+}
+
+/** A listener process started by launchListener, with the state it was recorded with. */
+interface LaunchedListener {
+  child: ChildProcess;
+  state: ReplyListenerState;
+  /** Settles once the start identity is recorded, or the lookup gives none. Never rejects. */
+  identityRecorded: Promise<void>;
+}
+
+/**
+ * Starts a listener from `modulePath` and records it: the PID record with a new generation, and the state the listener
+ * continues from. `carried` is the state it takes over, or only its cursors, or null to start from zero. `env` goes to the
+ * child alone: nothing taken from it is written to the state, the PID record or the log. `spawnFrom` names the binary and the
+ * directory the child starts from. Returns null when the spawn gives no PID. A record that cannot be written stops the child
+ * before the error is rethrown, so no second listener runs.
+ * @internal Exported for testing only.
+ */
+export function launchListener(
+  modulePath: string,
+  env: NodeJS.ProcessEnv,
+  carried: Partial<ReplyListenerState> | null,
+  version: string | undefined,
+  spawnFrom: { command: string; cwd: string } = { command: "node", cwd: process.cwd() },
+): LaunchedListener | null {
+  const moduleUrl = pathToFileURL(modulePath).href;
+  const daemonScript = `
+    import(${JSON.stringify(moduleUrl)}).then(({ pollLoop }) => {
+      return pollLoop();
+    }).catch((err) => { console.error('[reply-listener] Fatal:', err instanceof Error ? err.message : 'unknown error'); process.exit(1); });
+  `;
+  const child = spawn(spawnFrom.command, ["-e", daemonScript], {
+    detached: true,
+    stdio: "ignore",
+    cwd: spawnFrom.cwd,
+    env: childEnv(env),
+  });
+  child.unref();
+  // A spawn that fails (no such binary or directory) reports it after this call, when there is no PID to return.
+  child.on("error", (error) => log("Listener spawn failed: " + errorText(error)));
+
+  const pid = child.pid;
+  if (!pid) return null;
+  const generation = randomUUID();
+  const state: ReplyListenerState = {
+    messagesInjected: 0,
+    errors: 0,
+    telegramLastUpdateId: null,
+    discordLastMessageId: null,
+    ...carried,
+    isRunning: true,
+    pid,
+    startedAt: new Date().toISOString(),
+    lastPollAt: null,
+    generation,
+    processStartIdentity: undefined,
+    version,
+  };
+  try {
+    writePidFile({ pid, generation });
+    writeDaemonState(state);
+  } catch (error) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // The child has already exited.
+    }
+    throw error;
+  }
+
+  const identityRecorded = getProcessStartIdentity(pid)
+    .then((processStartIdentity) => {
+      if (!processStartIdentity) return;
+      const current = readDaemonState();
+      const currentPid = readPidRecord();
+      if (
+        current?.pid !== pid ||
+        current.generation !== generation ||
+        currentPid?.generation !== generation
+      )
+        return;
+      current.processStartIdentity = processStartIdentity;
+      writeDaemonState(current);
+      writePidFile({ pid, generation, processStartIdentity });
+    })
+    .catch(() => {});
+
+  return { child, state, identityRecorded };
+}
+
 /**
  * Start the reply listener daemon.
  *
@@ -4638,6 +5210,19 @@ async function pollLoop(): Promise<void> {
 export function startReplyListener(
   _config: ReplyListenerDaemonConfig,
 ): DaemonResponse {
+  if (!handoffEnabled()) return startReplyListenerLocked();
+  // A start and a handoff never run at once. A start that finds the lock held does not wait for it: the listener is
+  // being replaced, and the handoff starts the one that serves.
+  const lock = acquireFileLockSync(START_LOCK_PATH, START_LOCK_OPTIONS);
+  if (lock === null) return { success: true, message: "Reply listener is being replaced" };
+  try {
+    return startReplyListenerLocked();
+  } finally {
+    releaseFileLockSync(lock);
+  }
+}
+
+function startReplyListenerLocked(): DaemonResponse {
   // Check if already running (idempotent)
   if (isDaemonRunning()) {
     const state = readDaemonState();
@@ -4662,86 +5247,177 @@ export function startReplyListener(
 
   ensureStateDir();
 
-  // Fork a new process for the daemon
   const modulePath = resolveDaemonModulePath(__filename, ['notifications', 'reply-listener.js']);
-  const moduleUrl = pathToFileURL(modulePath).href;
-  const daemonScript = `
-    import(${JSON.stringify(moduleUrl)}).then(({ pollLoop }) => {
-      return pollLoop();
-    }).catch((err) => { console.error('[reply-listener] Fatal:', err instanceof Error ? err.message : 'unknown error'); process.exit(1); });
-  `;
-
   try {
-    const child = spawn("node", ["-e", daemonScript], {
-      detached: true,
-      stdio: "ignore",
-      cwd: process.cwd(),
-      env: childEnv(createMinimalDaemonEnv(getReplyConfig()?.x !== undefined, getReplyListenerConfig()?.relayOnly === true)),
-    });
-
-    child.unref();
-
-    const pid = child.pid;
-    if (pid) {
-      const generation = randomUUID();
-      writePidFile({ pid, generation });
-
-      // Cursors start from null unless OMC_REPLY_CARRY_CURSORS is exactly `1` (opt-in): a carried cursor
-      // replays the backlog of an older state, so the default keeps the reset.
-      const carried =
-        process.env.OMC_REPLY_CARRY_CURSORS === "1" ? readDaemonState() : null;
-      const state: ReplyListenerState = {
-        isRunning: true,
-        pid,
-        startedAt: new Date().toISOString(),
-        lastPollAt: null,
-        telegramLastUpdateId: carried?.telegramLastUpdateId ?? null,
-        discordLastMessageId: carried?.discordLastMessageId ?? null,
-        feishuLastCreateTimeMs: carried?.feishuLastCreateTimeMs,
-        feishuLastMessageIds: carried?.feishuLastMessageIds,
-        feishuHandledMessageIds: carried?.feishuHandledMessageIds,
-        messagesInjected: 0,
-        errors: 0,
-        generation,
-      };
-      writeDaemonState(state);
-
-      void getProcessStartIdentity(pid)
-        .then((processStartIdentity) => {
-          if (!processStartIdentity) return;
-          const current = readDaemonState();
-          const currentPid = readPidRecord();
-          if (
-            current?.pid !== pid ||
-            current.generation !== generation ||
-            currentPid?.generation !== generation
-          )
-            return;
-          current.processStartIdentity = processStartIdentity;
-          writeDaemonState(current);
-          writePidFile({ pid, generation, processStartIdentity });
-        })
-        .catch(() => {});
-
-      log(`Reply listener daemon started with PID ${pid}`);
-
-      return {
-        success: true,
-        message: `Reply listener daemon started with PID ${pid}`,
-        state,
-      };
+    // Cursors start from null unless OMC_REPLY_CARRY_CURSORS is exactly `1` (opt-in), or a replacement failed after it
+    // stopped the old listener: then the next start takes over the cursors left on disk. A carried cursor replays the
+    // backlog of an older state, so the default keeps the reset.
+    const previous = readDaemonState();
+    const saved = (process.env.OMC_REPLY_CARRY_CURSORS === "1" || previous?.replacementFailed) ? previous : null;
+    const launched = launchListener(
+      modulePath,
+      createMinimalDaemonEnv(getReplyConfig()?.x !== undefined, getReplyListenerConfig()?.relayOnly === true),
+      saved === null ? null : cursorsOf(saved),
+      handoffEnabled() ? RUNNING_VERSION : undefined,
+    );
+    if (launched === null) {
+      return { success: false, message: "Failed to start daemon process" };
     }
-
+    const pid = launched.state.pid;
+    log(`Reply listener daemon started with PID ${pid}`);
     return {
-      success: false,
-      message: "Failed to start daemon process",
+      success: true,
+      message: `Reply listener daemon started with PID ${pid}`,
+      state: launched.state,
     };
   } catch (error) {
     return {
       success: false,
       message: "Failed to start daemon",
-      error: error instanceof Error ? error.message : String(error),
+      error: errorText(error),
     };
+  }
+}
+
+/**
+ * Takes the start lock, retrying every REPLACE_STEP_MS until `timeoutMs` has passed. Each try is a single non-blocking
+ * attempt, so a holder in this process can finish while the caller waits.
+ */
+async function takeStartLock(timeoutMs: number): Promise<FileLockHandle | null> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const lock = acquireFileLockSync(START_LOCK_PATH, START_LOCK_OPTIONS);
+    if (lock !== null) return lock;
+    if (Date.now() >= deadline) return null;
+    await new Promise((resolve) => setTimeout(resolve, REPLACE_STEP_MS));
+  }
+}
+
+/**
+ * The listener a one-time replacement moves away from: the state and the PID record name the same live listener, which has
+ * a generation and a start identity and no version, so it runs code from before the version was recorded. Null when there
+ * is none.
+ */
+function listenerFromBeforeVersion(): { state: ReplyListenerState; pid: number; processStartIdentity: string } | null {
+  const state = readDaemonState();
+  const record = readPidRecord();
+  if (
+    state === null ||
+    record === null ||
+    !state.isRunning ||
+    state.version !== undefined ||
+    !state.generation ||
+    !state.processStartIdentity ||
+    record.pid !== state.pid ||
+    record.generation !== state.generation ||
+    record.processStartIdentity !== state.processStartIdentity
+  ) {
+    return null;
+  }
+  return { state, pid: record.pid, processStartIdentity: state.processStartIdentity };
+}
+
+/** Resolves true once the listener with this PID and start identity has exited, or false when the deadline passes first. */
+async function listenerExited(pid: number, processStartIdentity: string, deadlineAt: number): Promise<boolean> {
+  for (;;) {
+    const liveness = await isProcessIdentityLive(pid, processStartIdentity, deadlineAt);
+    if (liveness === "dead" || liveness === "mismatch") return true;
+    if (Date.now() >= deadlineAt) return false;
+    await new Promise((resolve) => setTimeout(resolve, REPLACE_STEP_MS));
+  }
+}
+
+/** Settles when `promise` settles or after `ms`, whichever comes first; the timer is cleared either way. */
+async function settledWithin(promise: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([promise, new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Starts the successor of a replaced listener with the state it takes over. A start that gives no PID or throws is logged
+ * and tried once more with the same state; null when both tries fail.
+ */
+function launchSuccessor(modulePath: string, carried: ReplyListenerState): LaunchedListener | null {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const launched = launchListener(
+        modulePath,
+        createMinimalDaemonEnv(getReplyConfig()?.x !== undefined, getReplyListenerConfig()?.relayOnly === true),
+        carried,
+        RUNNING_VERSION,
+        { command: process.execPath, cwd: existingCwd() },
+      );
+      if (launched !== null) return launched;
+      log(`Successor start ${attempt} of 2 gave no PID`);
+    } catch (error) {
+      log(`Successor start ${attempt} of 2 failed: ${errorText(error)}`);
+    }
+  }
+  return null;
+}
+
+/** Writes the stopped state with its cursors and the mark that the next start takes them over, and removes the PID record. */
+function keepStoppedState(carried: ReplyListenerState): void {
+  try {
+    writeDaemonState({ ...carried, isRunning: false, pid: null, replacementFailed: true });
+    removePidFile();
+  } catch (error) {
+    log(`Could not record the failed replacement: ${errorText(error)}`);
+  }
+}
+
+/**
+ * One-time move of a listener from before the version was recorded (its state has no version). Session start runs it in
+ * a detached process and does not wait for it. The start lock is held throughout, so a start or a second replacement
+ * waits; a listener that has a version by then is left alone. Only the listener with the recorded PID and start identity
+ * is stopped, and it must exit within REPLACE_EXIT_MS, otherwise no new listener starts. Its code does not report that
+ * it is idle, so it is stopped without waiting for its chats: the chat turns it is running or has queued (persona and Lark)
+ * are interrupted and not resumed, and text it accepted in the last 1.5 seconds of its debounce may be lost. The new
+ * listener starts from the whole state the old one left on disk. A successor that does not start is tried once more; if
+ * that fails too, the stopped state keeps the cursors and the next start takes them over.
+ * @internal Exported for session start.
+ */
+export async function replaceUnversionedListener(): Promise<DaemonResponse> {
+  const lock = await takeStartLock(REPLACE_LOCK_WAIT_MS);
+  if (lock === null) return { success: false, message: "Reply listener start lock is held" };
+  try {
+    const old = listenerFromBeforeVersion();
+    if (old === null) return { success: true, message: "Reply listener needs no replacement" };
+    const deadlineAt = Date.now() + REPLACE_EXIT_MS;
+    const termination = await terminateOwnedProcessTree({
+      pid: old.pid,
+      expectedStartIdentity: old.processStartIdentity,
+      deadlineAt: new Date(deadlineAt).toISOString(),
+    });
+    // An identity mismatch means the old listener is gone already: its PID now belongs to another process, which is not signalled.
+    const stopped = termination === "terminated" || termination === "already-dead" || termination === "identity-mismatch";
+    // The termination signal does not wait for the exit, and the old listener writes its state while it exits: the state is
+    // read again only once it is gone.
+    if (!stopped || !(await listenerExited(old.pid, old.processStartIdentity, deadlineAt))) {
+      log(`Reply listener PID ${old.pid} from before this version was not stopped (${termination}); not replaced`);
+      return { success: false, message: `Reply listener PID ${old.pid} was not stopped (${termination})` };
+    }
+    const carried = readDaemonState() ?? old.state;
+    ensureStateDir();
+    const modulePath = resolveDaemonModulePath(__filename, ["notifications", "reply-listener.js"]);
+    const launched = launchSuccessor(modulePath, carried);
+    if (launched === null) {
+      log(`Reply listener PID ${old.pid} was stopped and no successor started; the next start takes over its cursors`);
+      keepStoppedState(carried);
+      return { success: false, message: "Failed to start daemon process" };
+    }
+    await settledWithin(launched.identityRecorded, REPLACE_IDENTITY_WAIT_MS);
+    const pid = launched.state.pid;
+    log(`Replaced the reply listener from before this version: PID ${old.pid} -> ${pid}`);
+    return { success: true, message: `Reply listener replaced (PID ${old.pid} -> ${pid})`, state: launched.state };
+  } catch (error) {
+    return { success: false, message: "Failed to replace daemon", error: errorText(error) };
+  } finally {
+    releaseFileLockSync(lock);
   }
 }
 

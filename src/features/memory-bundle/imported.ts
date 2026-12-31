@@ -1,6 +1,6 @@
 /**
  * The shared store of the imports from other memories (host auto memory, watch roots, provider APIs, Codex folder): each imported item
- * becomes a wiki page. A per-provider state file `<omcRoot>/state/memory-import/<provider>.json` keeps, for each source, the key of the
+ * becomes a wiki page. A per-provider state file `<memory .omc>/state/memory-import/<provider>.json` keeps, for each source, the key of the
  * version last stored. A repeat import stores nothing new, and a file that goes back to an earlier version is stored again.
  *
  * One source owns the pages it wrote. A page of the same title written by another source, or a file that is not a readable page, is
@@ -14,7 +14,7 @@ import { STATE_KEYS } from '../../hooks/wiki/lifecycle.js';
 import { getWikiDir, readPage, resolvePageFilename, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { memoryOmcRootOf } from './collect.js';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 
 export interface ImportItem {
@@ -71,7 +71,7 @@ function readVersions(file: string): Map<string, string> {
 
 /** The key last stored for each source of a provider. */
 export function importedVersions(projectRoot: string, provider: string): Map<string, string> {
-  return readVersions(stateFile(getOmcRoot(projectRoot), provider));
+  return readVersions(stateFile(memoryOmcRootOf(projectRoot), provider));
 }
 
 /** Whether this version of the item is the one last stored for its source. */
@@ -94,6 +94,32 @@ function pageOf(filename: string, title: string, item: ImportItem, now: string):
   return { filename, frontmatter, content: item.content.endsWith('\n') ? item.content : `${item.content}\n` };
 }
 
+/** The start of the text ingest adds to a page after it was written: mergePage (src/hooks/wiki/ingest.ts) appends each update after it. */
+const APPENDED_SEPARATOR = '\n\n---\n\n## Update (';
+
+/**
+ * A new version of a source's own page. The text the source wrote is replaced; the owner's `## Update` blocks, tags, sources, recall
+ * approval and lifecycle state are kept. A withdrawn or superseded page does not come back as active.
+ */
+function renewedPage(page: WikiPage, owner: WikiPage): WikiPage {
+  const kept = owner.frontmatter;
+  const state = STATE_KEYS.filter((key) => kept[key] !== undefined).map((key) => [key, kept[key]]);
+  const at = owner.content.indexOf(APPENDED_SEPARATOR);
+  const updates = at === -1 ? '' : owner.content.slice(at).trimEnd();
+  return {
+    ...page,
+    frontmatter: {
+      ...page.frontmatter,
+      ...Object.fromEntries(state),
+      tags: [...new Set([...kept.tags, ...page.frontmatter.tags])],
+      sources: kept.sources,
+      ...(kept.recall !== undefined ? { recall: kept.recall } : {}),
+      ...(kept.recall_summary !== undefined ? { recall_summary: kept.recall_summary } : {}),
+    },
+    content: `${page.content.trimEnd()}${updates}\n`,
+  };
+}
+
 /**
  * The page an item is written to: the page of its title when this source owns it (a new version), otherwise the first title of the
  * form `title (n)` that is free or owned by this source. Another source's page and an unreadable file are never replaced.
@@ -106,11 +132,7 @@ function pageFor(projectRoot: string, item: ImportItem, now: string): WikiPage {
     if (!existsSync(join(wikiDir, filename))) return pageOf(filename, title, item, now);
     const owner = readPage(projectRoot, filename);
     if (owner !== null && (owner.frontmatter.sources ?? []).includes(item.source)) {
-      // A new version of the source keeps the lifecycle state: a withdrawn or superseded page does not come back as active.
-      const page = pageOf(filename, title, item, now);
-      const state = STATE_KEYS.filter((key) => owner.frontmatter[key] !== undefined).map((key) => [key, owner.frontmatter[key]]);
-      Object.assign(page.frontmatter, Object.fromEntries(state));
-      return page;
+      return renewedPage(pageOf(filename, title, item, now), owner);
     }
   }
   throw new Error(`no free wiki page for "${item.title}"`);
@@ -118,7 +140,7 @@ function pageFor(projectRoot: string, item: ImportItem, now: string): WikiPage {
 
 /** Stores the items whose version is new as wiki pages, and records the key of each stored version. */
 export function storeImported(projectRoot: string, provider: string, items: ImportItem[]): StoreResult {
-  const file = stateFile(getOmcRoot(projectRoot), provider);
+  const file = stateFile(memoryOmcRootOf(projectRoot), provider);
   const versions = readVersions(file);
   const pending = items.filter((item) => !isImported(versions, item));
   const unchanged = items.length - pending.length;

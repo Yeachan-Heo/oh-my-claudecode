@@ -14,6 +14,7 @@ import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import process from 'node:process';
 import { splitSimpleCommands } from './bash-segments.mjs';
+import { teamApiCommandHead } from './team-api-text-command.mjs';
 import { parseGetopt, perlInPlaceFiles, sedInPlaceFiles, unwrapCommand } from './bash-write-targets.mjs';
 import { longOption } from './shell-wrappers.mjs';
 import { SANDBOX_TOOL_PATTERN, sandboxRuns } from './sandbox-guard.mjs';
@@ -382,7 +383,10 @@ function readonlySegment(segment, options) {
 }
 
 function evaluateReadonly(command, options) {
-  const split = splitSimpleCommands(command);
+  // The rendered stdin forms of `omc team api` carry a quoted here-document whose body is data. teamApiCommandHead
+  // recognizes only the exact rendered text and JSON forms and returns every other command unchanged, so any other
+  // here-document still reaches the splitter and is refused there.
+  const split = splitSimpleCommands(options.teamApi ? teamApiCommandHead(command) : command);
   if (!split.ok) return refuse(split.reason);
   for (const segment of split.segments) {
     const verdict = readonlySegment(segment, options);
@@ -506,8 +510,8 @@ const OC_PATH_TOOL = /(^|__)oc_path$/;
 const OFFLOAD_TOOL = /(^|__)offload_task$/;
 // The conflict_resolve tool rewrites one conflict block of a file (conflict_list only reads).
 const CONFLICT_RESOLVE_TOOL = /(^|__)conflict_resolve$/;
-// Tools that write whatever their arguments are: files (the patch tools, edit_file), the search index (store_add), GitHub, chats and the devices of the home.
-const ALWAYS_WRITE_TOOL = /(^|__)(apply_patch|apply_patch_undo|text_edit|edit_file|store_add|github_publish|message_channel|room_send|telegram_send_file|ha_call_service|voice_call|a2a_send|a2a_cancel)$/;
+// Tools that write whatever their arguments are: files (the patch tools, edit_file), the search index (store_add), GitHub, GitLab, chats and the devices of the home.
+const ALWAYS_WRITE_TOOL = /(^|__)(apply_patch|apply_patch_undo|text_edit|edit_file|store_add|github_publish|gitlab_write|message_channel|room_send|telegram_send_file|ha_call_service|voice_call|a2a_send|a2a_cancel)$/;
 
 // Whether a profile judges a tool at all: Bash, Monitor and PowerShell always; the read-only profile also the file writers and the debug tool it refuses.
 export function roleGuardsTool(profile, toolName) {

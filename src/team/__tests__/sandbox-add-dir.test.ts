@@ -17,13 +17,13 @@ function makeRepo(): string {
   return repo;
 }
 
-const WORKSPACE_WRITE = ['--sandbox', 'workspace-write', '--ask-for-approval', 'never'];
+const WORKSPACE_WRITE = ['--sandbox', 'workspace-write', '--ask-for-approval', 'never', '-c', 'check_for_update_on_startup=false'];
 
 describe('workspace-write Codex workers', () => {
   it('leave the launch arguments unchanged without a sandbox', () => {
     const repo = makeRepo();
     expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: repo, leaderCwd: repo }))
-      .toEqual(['--dangerously-bypass-approvals-and-sandbox']);
+      .toEqual(['--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false']);
   });
 
   it('in a worktree grant only the team state root, and no git path', () => {

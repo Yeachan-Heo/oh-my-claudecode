@@ -3,6 +3,7 @@ import { existsSync, writeFileSync } from 'fs';
 import { chmod, lstat, mkdtemp, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'fs/promises';
 import { join, resolve } from 'path';
 import { removeWithPushGuardsAsync } from './push-guard-cleanup.js';
+import type { PaneTreeTermination } from '../tmux-session.js';
 
 import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
@@ -226,9 +227,9 @@ const mocks = vi.hoisted(() => {
     waitForPaneReady: vi.fn(),
     applyMainVerticalLayout: vi.fn(),
     killWorkerPanes: vi.fn(async () => undefined),
-    killOwnedWorkerPane: vi.fn<(ownership: { paneId: string }) => Promise<void>>(async () => {}),
+    killOwnedWorkerPane: vi.fn<(ownership: { paneId: string }) => Promise<PaneTreeTermination | null>>(async () => null),
     capturePaneProcessTree: vi.fn<(identity: unknown, paneId: string) => Promise<unknown>>(async () => null),
-    terminatePaneProcessTree: vi.fn<(tree: unknown) => Promise<void>>(async () => undefined),
+    terminatePaneProcessTree: vi.fn<(tree: unknown) => Promise<PaneTreeTermination>>(async () => ({ outcome: 'exited', survivors: [] })),
     // The proof that a pane is still a pane of the team's provider target, asked before a pane tree is read (set to owned before each test).
     verifyTeamTargetOwnership: vi.fn<(target: { paneId: string }) => Promise<{ kind: string }>>(async () => ({ kind: 'owned' })),
     killTeamSession: vi.fn(async () => {}),
@@ -402,7 +403,9 @@ vi.mock('../model-contract.js', async (importOriginal) => ({
   getWorkerEnv: modelContractMocks.getWorkerEnv,
   withPrFlowEnv: (env: NodeJS.ProcessEnv) => env,
   hostLaunchBinary: (await importOriginal<typeof import('../model-contract.js')>()).hostLaunchBinary,
+  launchSelection: (await importOriginal<typeof import('../model-contract.js')>()).launchSelection,
   readGuardDecision: (await importOriginal<typeof import('../model-contract.js')>()).readGuardDecision,
+  recordableLaunchEnv: (await importOriginal<typeof import('../model-contract.js')>()).recordableLaunchEnv,
   isPromptModeAgent: modelContractMocks.isPromptModeAgent,
   getPromptModeArgs: modelContractMocks.getPromptModeArgs,
   resolveClaudeWorkerModel: modelContractMocks.resolveClaudeWorkerModel,
@@ -924,6 +927,30 @@ describe('runtime v2 startup inbox dispatch', () => {
     }));
   }
 
+  // A task the dead worker failed before, pending again for its replacement. `state` overrides the fields a late claim
+  // changes: the status, the version and the claim.
+  async function seedRetriedOwnedTask(teamName: string, state: Record<string, unknown> = {}): Promise<void> {
+    const taskPath = absPath(cwd, TeamPaths.taskFile(teamName, '1'));
+    const failedAt = new Date().toISOString();
+    await mkdir(join(taskPath, '..'), { recursive: true });
+    await writeFile(taskPath, JSON.stringify({
+      id: '1',
+      subject: 'Retry owned task',
+      description: 'The dead worker failed this task before.',
+      status: 'pending',
+      owner: 'worker-1',
+      version: 1,
+      created_at: failedAt,
+      failure_record: {
+        count: 1,
+        total: 1,
+        retries: [],
+        failures: [{ at: failedAt, worker: 'worker-1', reason: 'tests red', source: 'worker' }],
+      },
+      ...state,
+    }));
+  }
+
   function configureOwnerPaneLifecycle(): Set<string> {
     const deadPanes = new Set(['%91']);
     launchMocks.loadCurrentWorkerLaunchAttempt.mockResolvedValue(null);
@@ -933,6 +960,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     ));
     mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
       deadPanes.add(ownership.paneId);
+      return null;
     });
     return deadPanes;
   }
@@ -1003,7 +1031,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     modelEnv: 'OMC_EXTERNAL_MODELS_DEFAULT_CODEX_MODEL',
     fallbackEnv: 'OMC_CODEX_DEFAULT_MODEL',
     model: 'gpt-4o',
-    expectedArgs: ['--dangerously-bypass-approvals-and-sandbox', '--model', 'gpt-4o'],
+    expectedArgs: ['--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false', '--model', 'gpt-4o'],
     promptMode: false,
   },
   {
@@ -1171,7 +1199,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     mocks.capturePaneProcessTree.mockReset();
     mocks.capturePaneProcessTree.mockResolvedValue(null);
     mocks.terminatePaneProcessTree.mockReset();
-    mocks.terminatePaneProcessTree.mockResolvedValue(undefined);
+    mocks.terminatePaneProcessTree.mockResolvedValue({ outcome: 'exited', survivors: [] });
     mocks.verifyTeamTargetOwnership.mockReset();
     mocks.verifyTeamTargetOwnership.mockResolvedValue({ kind: 'owned' });
     mocks.getWorkerLiveness.mockReset();
@@ -1904,6 +1932,8 @@ describe('runtime v2 startup inbox dispatch', () => {
       } | undefined;
       expect(launchConfig?.launchArgs).toEqual([
         '--dangerously-bypass-approvals-and-sandbox',
+        '-c',
+        'check_for_update_on_startup=false',
         '--model',
         'o3-mini',
       ]);
@@ -2043,6 +2073,77 @@ describe('runtime v2 startup inbox dispatch', () => {
     } finally {
       if (previous === undefined) delete process.env.OMC_TEAM_WORKER_PERMISSIONS;
       else process.env.OMC_TEAM_WORKER_PERMISSIONS = previous;
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a claude team started as root before any pane exists', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-root-bypass-preflight-');
+    // The root check reads these inputs, so they are pinned here: the uid is stubbed, the backend is the host one,
+    // and the worker keeps the default bypass with no passthrough or skip list. The result then does not depend on the account or the machine.
+    const unset = [
+      'OMC_TEAM_EXECUTION_BACKEND',
+      'OMC_TEAM_WORKER_PERMISSIONS',
+      'OMC_TEAM_WORKER_ENV_PASSTHROUGH',
+      'OMC_TEAM_PREFLIGHT_SKIP',
+    ] as const;
+    const previousEnv = new Map(['OMC_TEAM_PREFLIGHT', ...unset].map((name) => [name, process.env[name]] as const));
+    const previousGetuid = Object.getOwnPropertyDescriptor(process, 'getuid');
+    try {
+      process.env.OMC_TEAM_PREFLIGHT = '1';
+      for (const name of unset) delete process.env[name];
+      Object.defineProperty(process, 'getuid', { value: () => 0, configurable: true });
+      const { startTeamV2 } = await import('../runtime-v2.js');
+      await expect(startTeamV2({
+        teamName: 'dispatch-team',
+        workerCount: 1,
+        agentTypes: ['claude'],
+        tasks: [{ subject: 'Root bypass', description: 'Refuse before any pane is split.' }],
+        cwd,
+      })).rejects.toThrow(/Claude Code refuses --dangerously-skip-permissions when it runs as root/);
+      expect(mocks.spawnWorkerInPane).not.toHaveBeenCalled();
+      expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+    } finally {
+      if (previousGetuid) Object.defineProperty(process, 'getuid', previousGetuid);
+      else Reflect.deleteProperty(process, 'getuid');
+      for (const [name, value] of previousEnv) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('does not refuse a claude team started as root when OMC_TEAM_PREFLIGHT is unset', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-root-bypass-unset-');
+    // Same pinned inputs as the refusal test above; only the check switch differs.
+    const unset = [
+      'OMC_TEAM_PREFLIGHT',
+      'OMC_TEAM_EXECUTION_BACKEND',
+      'OMC_TEAM_WORKER_PERMISSIONS',
+      'OMC_TEAM_WORKER_ENV_PASSTHROUGH',
+      'OMC_TEAM_PREFLIGHT_SKIP',
+    ] as const;
+    const previousEnv = new Map(unset.map((name) => [name, process.env[name]] as const));
+    const previousGetuid = Object.getOwnPropertyDescriptor(process, 'getuid');
+    try {
+      for (const name of unset) delete process.env[name];
+      Object.defineProperty(process, 'getuid', { value: () => 0, configurable: true });
+      const { startTeamV2 } = await import('../runtime-v2.js');
+      const refusal = await startTeamV2({
+        teamName: 'dispatch-team',
+        workerCount: 1,
+        agentTypes: ['claude'],
+        tasks: [{ subject: 'Root without check', description: 'Start with the check off.' }],
+        cwd,
+      }).then(() => '', (error: unknown) => (error instanceof Error ? error.message : String(error)));
+      expect(refusal).not.toMatch(/refuses --dangerously-skip-permissions when it runs as root/);
+      expect(mocks.spawnOwnedWorkerInPane).toHaveBeenCalled();
+    } finally {
+      if (previousGetuid) Object.defineProperty(process, 'getuid', previousGetuid);
+      else Reflect.deleteProperty(process, 'getuid');
+      for (const [name, value] of previousEnv) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
     }
   });
 
@@ -2706,6 +2807,16 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(persisted.worktree_mode).toBe('named');
     expect(manifest.workspace_mode).toBe('worktree');
     expect(manifest.worktree_mode).toBe('named');
+
+    // Startup records the boot it ran in, once for both files, so a later restart of this machine can be proved.
+    const { hostBootNow, isTeamFromEarlierBoot } = await import('../host-boot.js');
+    const now = hostBootNow();
+    expect(persisted.host_boot).toEqual({ ...now, boot_time: expect.any(Number) });
+    expect(manifest.host_boot).toEqual(persisted.host_boot);
+    for (const saved of [persisted, manifest]) {
+      expect(isTeamFromEarlierBoot(saved, now)).toBe(false);
+      expect(isTeamFromEarlierBoot(saved, { ...now, boot_id: now.boot_id && 'another-boot', boot_time: now.boot_time + 86_400 })).toBe(true);
+    }
 
     const requests = await listDispatchRequests('dispatch-team', cwd, { kind: 'inbox' });
     expect(requests[0]?.trigger_message).toContain('$OMC_TEAM_STATE_ROOT/workers/worker-1/inbox.md');
@@ -3460,6 +3571,7 @@ describe('runtime v2 startup inbox dispatch', () => {
       mocks.killOwnedWorkerPane.mockImplementationOnce(async (...args: unknown[]) => {
         const [ownership] = args as [{ paneId: string }];
         deadPaneIds.add(ownership.paneId);
+        return null;
       });
       mocks.workerPaneBelongsToOwnedProviderTarget.mockImplementation(async (...args: unknown[]) => {
         const [{ paneId }] = args as [{ paneId: string }];
@@ -3529,7 +3641,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     let events: string[] = [];
     const tree = (): string[] => events.filter(event => ['capture', 'provider terminated', 'terminate', 'terminate other', 'kill-pane'].includes(event));
 
-    function useFencedRetirement(options: { paneDeadAfterTermination?: boolean; kill?: (ownership: { paneId: string }) => Promise<void> } = {}): void {
+    function useFencedRetirement(options: { paneDeadAfterTermination?: boolean; kill?: (ownership: { paneId: string }) => Promise<PaneTreeTermination | null> } = {}): void {
       events = [];
       process.env.OMC_TEAM_KILL_PANE_TREE = '1';
       launchMocks.retireAndCleanupCurrentWorkerLaunchAttempt.mockImplementation(async (
@@ -3548,11 +3660,12 @@ describe('runtime v2 startup inbox dispatch', () => {
       });
       mocks.terminatePaneProcessTree.mockImplementation(async (captured: unknown) => {
         events.push(captured === DETACHED ? 'terminate' : 'terminate other');
+        return { outcome: 'exited', survivors: [] };
       });
-      const kill = options.kill ?? (async () => undefined);
+      const kill = options.kill ?? (async () => null);
       mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
         events.push('kill-pane');
-        await kill(ownership);
+        return kill(ownership);
       });
       if (options.paneDeadAfterTermination) {
         mocks.getWorkerLiveness.mockImplementation(async () => (events.includes('provider terminated') ? 'dead' : 'alive'));
@@ -4868,6 +4981,126 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({ kind: 'final', outcome: 'succeeded' });
     const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8'));
     expect(config.active_recovery).toBeUndefined();
+  });
+
+  it('gives an idle recovery its owned retried task with the earlier failure, and signals the worker once', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-owner-retried-task-');
+    const fixture = await seedOwnerRecoveryFixture('codex', 'retried-task');
+    await seedRetriedOwnedTask(fixture.teamName);
+    configureOwnerPaneLifecycle();
+
+    const { executeRecoverDeadWorkerV2Owner } = await import('../runtime-v2.js');
+    const result = await executeRecoverDeadWorkerV2Owner({
+      teamName: fixture.teamName,
+      cwd,
+      workerName: 'worker-1',
+      requestId: fixture.requestId,
+      instanceId: fixture.instanceId,
+    });
+
+    expect(result).toMatchObject({ outcome: 'recovered', committed: true, newPaneId: '%2' });
+    const inbox = await readFile(absPath(cwd, TeamPaths.inbox(fixture.teamName, 'worker-1')), 'utf8');
+    expect(inbox).toContain('Task ID: 1');
+    expect(inbox).toContain('## Previous attempts');
+    expect(inbox).toContain('- worker-1: tests red');
+    expect(mocks.deliverStartupInbox).toHaveBeenCalledTimes(1);
+    expect(mocks.sendToWorker).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not rewrite the inbox, signal or wait again when a replay finds the task its worker claimed late', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    process.env.OMC_TEAM_ENGAGED_PANE_RECHECK_MS = '2000';
+    cwd = await mkdtempFixture('omc-runtime-v2-owner-late-claim-');
+    mocks.autoStartupEvidence = false;
+    const fixture = await seedOwnerRecoveryFixture('codex', 'late-claim');
+    await seedRetriedOwnedTask(fixture.teamName);
+    configureOwnerPaneLifecycle();
+    const deliveryGate = deferred<void>();
+    const probeGate = deferred<void>();
+    startupDeliveryGate = deliveryGate;
+    configureOwnerEvidenceProbe('none', probeGate, deferred<void>());
+
+    const { executeRecoverDeadWorkerV2Owner } = await import('../runtime-v2.js');
+    const recover = () => executeRecoverDeadWorkerV2Owner({
+      teamName: fixture.teamName,
+      cwd,
+      workerName: 'worker-1',
+      requestId: fixture.requestId,
+      instanceId: fixture.instanceId,
+    });
+    // The first attempt sends the inbox and gets no startup evidence within its budget: a transient failure.
+    const firstPromise = recover();
+    await awaitGateOrRecoveryFailure(deliveryGate.promise, firstPromise, 'late-claim delivery');
+    await flushRealIo();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await flushRealIo();
+    await awaitGateOrRecoveryFailure(probeGate.promise, firstPromise, 'late-claim probe');
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(firstPromise).resolves.toMatchObject({
+      outcome: 'failed',
+      committed: false,
+      error: 'runtime_owner_unavailable',
+    });
+    const inboxPath = absPath(cwd, TeamPaths.inbox(fixture.teamName, 'worker-1'));
+    const inboxAfterFirst = await readFile(inboxPath, 'utf8');
+    expect(inboxAfterFirst).toContain('Task ID: 1');
+    expect(inboxAfterFirst).toContain('## Previous attempts');
+
+    // The worker takes the task late, under the launch attempt the first try started for it.
+    const [startupContext] = mocks.deliverStartupInbox.mock.calls[0] as [{ attempt: { attempt_id: string } }];
+    await seedRetriedOwnedTask(fixture.teamName, {
+      status: 'in_progress',
+      version: 2,
+      claim: {
+        owner: 'worker-1',
+        token: 'late-claim-token',
+        leased_until: '2099-01-01T00:00:00.000Z',
+        launch_attempt_id: startupContext.attempt.attempt_id,
+      },
+    });
+
+    vi.useRealTimers();
+    const replay = await recover();
+
+    expect(replay).toMatchObject({ outcome: 'recovered', committed: true, newPaneId: '%2' });
+    expect(await readFile(inboxPath, 'utf8')).toBe(inboxAfterFirst);
+    expect(mocks.deliverStartupInbox).toHaveBeenCalledTimes(1);
+    expect(mocks.sendToWorker).toHaveBeenCalledTimes(1);
+    expect(mocks.waitForStartupPaneReady).not.toHaveBeenCalled();
+    expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({ kind: 'final', outcome: 'succeeded' });
+  }, 60_000);
+
+  it.each<[string, string[]]>([
+    ['assigned to another task', ['2']],
+    ['with no assigned task', []],
+  ])('names one verdict file in the cursor config and inbox for an owned retried task %s', async (_label, assigned) => {
+    cwd = await mkdtempFixture(`omc-runtime-v2-owner-cursor-owned-${assigned.length}-`);
+    const fixture = await seedOwnerRecoveryFixture('cursor', `cursor-owned-${assigned.length}`);
+    await seedRetriedOwnedTask(fixture.teamName);
+    // The verdict contract and its output file exist only for reviewer roles, so the fixture worker needs one.
+    const configFile = absPath(cwd, TeamPaths.config(fixture.teamName));
+    const seeded = JSON.parse(await readFile(configFile, 'utf-8'));
+    seeded.workers[0].role = 'critic';
+    seeded.workers[0].assigned_tasks = assigned;
+    await writeFile(configFile, JSON.stringify(seeded), 'utf-8');
+    configureOwnerPaneLifecycle();
+
+    const { executeRecoverDeadWorkerV2Owner } = await import('../runtime-v2.js');
+    const result = await executeRecoverDeadWorkerV2Owner({
+      teamName: fixture.teamName,
+      cwd,
+      workerName: 'worker-1',
+      requestId: fixture.requestId,
+      instanceId: fixture.instanceId,
+    });
+
+    expect(result).toMatchObject({ outcome: 'recovered', committed: true, newPaneId: '%2' });
+    // The verdict collector reads the config path, which must name the verdict file of the task the inbox gives.
+    const persisted = JSON.parse(await readFile(configFile, 'utf-8'));
+    expect(persisted.workers[0].output_file).toMatch(/\/workers\/worker-1\/verdict-1-[^/]+\.json$/);
+    const inbox = await readFile(absPath(cwd, TeamPaths.inbox(fixture.teamName, 'worker-1')), 'utf-8');
+    expect(inbox).toContain('Task ID: 1');
+    expect(inbox).toContain(persisted.workers[0].output_file);
   });
 
   it('ends an idle interactive recovery in a failed final when the replacement pane never becomes ready', async () => {
@@ -6535,6 +6768,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         ));
         mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
           if (!settlementFails) deadPanes.add(ownership.paneId);
+          return null;
         });
         const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
         mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
@@ -7186,7 +7420,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(retirementPending).toBe(true);
         expect(existsSync(splitPath)).toBe(true);
 
-        mocks.killOwnedWorkerPane.mockResolvedValue(undefined);
+        mocks.killOwnedWorkerPane.mockResolvedValue(null);
         mocks.getWorkerLiveness.mockResolvedValue('dead');
         const second = await executeRecovery(fixture);
         expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
@@ -7242,6 +7476,7 @@ describe('runtime v2 startup inbox dispatch', () => {
             killed = true;
             transientLivenessUnknown = true;
           }
+          return null;
         });
         const first = await executeRecovery(fixture);
         expect(first).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
@@ -7283,6 +7518,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         });
         mocks.terminatePaneProcessTree.mockImplementation(async (captured: unknown) => {
           events.push(captured === detached ? 'terminate' : 'terminate other');
+          return { outcome: 'exited', survivors: [] };
         });
         launchMocks.retireAndCleanupCurrentWorkerLaunchAttempt.mockImplementation(async (
           _attempt: DurableWorkerLaunchAttempt,
@@ -7370,6 +7606,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         // stops that pane now that the stop works, and the refusal is final.
         mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
           deadPanes.add(ownership.paneId);
+          return null;
         });
         const second = await executeRecovery(fixture);
         expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
@@ -7480,6 +7717,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         startNewOwnerProcess();
         mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
           deadPanes.add(ownership.paneId);
+          return null;
         });
         const second = await executeRecovery(fixture);
         expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
@@ -7751,6 +7989,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         mocks.getWorkerLiveness.mockImplementation(async (paneId: string) => dead.has(paneId) ? 'dead' : 'alive');
         mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
           dead.add(ownership.paneId);
+          return null;
         });
         const result = await executeRecovery(fixture);
         expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
@@ -7776,6 +8015,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
           if (ownership.paneId === '%3') throw new Error('owned_pane_tmux_server_identity_unknown');
           dead.add(ownership.paneId);
+          return null;
         });
         const result = await executeRecovery(fixture);
         expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });

@@ -18,6 +18,7 @@
     "companyContext": { "$ref": "#/definitions/companyContext" },
     "keywordDetector": { "$ref": "#/definitions/keywordDetector" },
     "permissions": { "$ref": "#/definitions/permissions" },
+    "requires": { "$ref": "#/definitions/requires" },
     "magicKeywords": { "$ref": "#/definitions/magicKeywords" },
     "routing": { "$ref": "#/definitions/routing" },
     "externalModels": { "$ref": "#/definitions/externalModels" },
@@ -150,6 +151,15 @@
         "allowEdit": { "type": "boolean" },
         "allowWrite": { "type": "boolean" },
         "maxBackgroundTasks": { "type": "number" }
+      },
+      "additionalProperties": false
+    },
+    "requires": {
+      "type": "object",
+      "description": "Names of the variables and programs the project needs. Read from the project config only; never values.",
+      "properties": {
+        "env": { "type": "array", "items": { "type": "string" } },
+        "bin": { "type": "array", "items": { "type": "string" } }
       },
       "additionalProperties": false
     },
@@ -373,6 +383,10 @@
         "shutdownTimeoutMs": { "type": "number" },
         "costMode": { "enum": ["normal", "downgrade"] },
         "worktreeMode": { "enum": ["disabled", "off", "detached", "branch", "named"] },
+        "linkNodeModules": {
+          "type": "boolean",
+          "description": "Link the leader's node_modules packages into new worker worktrees. Host execution only. Default: false."
+        },
         "multiplexer": {
           "enum": ["tmux", "herdr"],
           "description": "Multiplexer backend for worker panes. Default: tmux."

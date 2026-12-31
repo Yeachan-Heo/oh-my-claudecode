@@ -77,12 +77,13 @@ function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
 }
 
 /**
- * The directory the adapter process starts in. npx runs a built-in adapter from its working directory and reads that directory's
- * node_modules/.bin and .npmrc, so a built-in adapter starts in the home directory. A project command starts in the project. The
- * session directory goes over the protocol either way; with no project directory (doctor) the caller's default applies.
+ * The directory the adapter process starts in. npx runs an adapter from its working directory and reads that directory's
+ * node_modules/.bin and .npmrc, so only a project command starts in the project, the one origin the repo's files can supply. A
+ * built-in or user-config adapter starts in the home directory. The session directory goes over the protocol either way; with no
+ * project directory (doctor) the caller's default applies.
  */
 export function adapterStartDir(spec: AcpAgentSpec, projectCwd: string | undefined, home: string): string | undefined {
-  return spec.origin === 'default' ? home : projectCwd;
+  return spec.origin === 'project' ? projectCwd : home;
 }
 
 /**
@@ -264,10 +265,17 @@ export interface OpenOptions {
   env?: NodeJS.ProcessEnv;
   /** Provider credentials of this adapter only (see credentials.ts); added after the base allowlist. */
   credentials?: Record<string, string>;
+  /**
+   * The adapter gets the helper's own environment unchanged, and no store credentials. Only for a built-in or user spec: a 'project' spec
+   * is refused with ACP_CONFIG_INVALID.
+   */
+  inheritEnv?: true;
   onUpdate(params: unknown): void;
   permission: PermissionContext;
   /** Limit for the spawn and the initialize handshake: the turn's timeout, so a silent adapter cannot block the start. */
   timeoutMs?: number;
+  /** Cancels a start still in progress: the adapter is stopped and open rejects. Has no effect once open has resolved. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -305,6 +313,9 @@ export class AcpConnection {
   /** The config options of the latest session result, read only when the agent has no session/set_model. */
   private configOptions: SessionResult['configOptions'];
 
+  /** Resolves when the adapter process exits, whatever the reason. */
+  readonly exited: Promise<void>;
+
   private constructor(
     private readonly child: ChildProcess,
     private readonly peer: JsonRpcPeer,
@@ -312,12 +323,17 @@ export class AcpConnection {
     readonly protocolVersion: number,
     readonly loadSession: boolean,
     private readonly stderrOf: () => string,
-  ) {}
+  ) {
+    this.exited = new Promise((resolve) => child.once('exit', () => resolve()));
+  }
 
   static async open(options: OpenOptions): Promise<AcpConnection> {
     const env = options.env ?? process.env;
     // Read before the spawn: an invalid limit (ACP_CONFIG_INVALID) must not leave an adapter running.
     const limit = maxMessageBytes(env);
+    if (options.inheritEnv && options.spec.origin === 'project') {
+      throw new AcpError('ACP_CONFIG_INVALID', `"${options.spec.command}" comes from the project config and cannot inherit the helper environment`);
+    }
     const startDir = adapterStartDir(options.spec, options.cwd, env.HOME ?? homedir());
     // A missing program is reported here: on Windows the start through cmd.exe reports it only on stderr, not as an 'error' event.
     const program = process.platform === 'win32' ? unquoteForCmd(options.spec.command) : options.spec.command;
@@ -336,7 +352,7 @@ export class AcpConnection {
     }
     const child = spawn(invocation.command, invocation.args, {
       cwd: startDir,
-      env: { ...adapterEnv(options.spec.envAllow, env), ...(options.credentials ?? {}) },
+      env: options.inheritEnv ? { ...env } : { ...adapterEnv(options.spec.envAllow, env), ...(options.credentials ?? {}) },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       // Windows starts a .cmd shim such as npx through cmd.exe; resolveAdapterInvocation quotes every value for it. Any other
@@ -366,6 +382,13 @@ export class AcpConnection {
     // exception that ends the host process. The listener fails the peer; the spawn outcome below is awaited before initialize is sent.
     const failure = (error: Error) => new AcpError('ACP_ADAPTER_FAILED', `cannot start the adapter "${options.spec.command}": ${error.message}`);
     child.on('error', (error) => peer.fail(failure(error)));
+    // Settles the start when the signal aborts; the catch below stops the adapter. Handled here so a late abort is not unhandled.
+    const cancelled = new Promise<never>((_, reject) => {
+      const onAbort = (): void => reject(new AcpError('ACP_ADAPTER_FAILED', 'the adapter start was cancelled'));
+      if (options.signal?.aborted) onAbort();
+      else options.signal?.addEventListener('abort', onAbort, { once: true });
+    });
+    void cancelled.catch(() => undefined);
     let stderrTail = '';
     child.stderr?.setEncoding('utf8');
     child.stderr?.on('data', (chunk: string) => {
@@ -374,18 +397,24 @@ export class AcpConnection {
     try {
       // Waits for the outcome of the spawn: stdout can end before 'error' is emitted, and that must not be the reported reason.
       await withDeadline(
-        new Promise<void>((resolve, reject) => {
-          child.once('spawn', () => resolve());
-          child.once('error', (error) => reject(failure(error)));
-        }),
+        Promise.race([
+          new Promise<void>((resolve, reject) => {
+            child.once('spawn', () => resolve());
+            child.once('error', (error) => reject(failure(error)));
+          }),
+          cancelled,
+        ]),
         options.timeoutMs,
         'the adapter to start',
       );
       const init = (await withDeadline(
-        peer.request('initialize', {
-          protocolVersion: PROTOCOL_VERSION,
-          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        }),
+        Promise.race([
+          peer.request('initialize', {
+            protocolVersion: PROTOCOL_VERSION,
+            clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+          }),
+          cancelled,
+        ]),
         options.timeoutMs,
         'initialize',
       )) as InitializeResult;

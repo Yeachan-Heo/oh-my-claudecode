@@ -429,6 +429,16 @@ describe('worker-bootstrap', () => {
       expect(recovery).not.toContain('<current_task_version>');
     });
 
+    it('gives adopted workers a renew command with the adopted token and worker', () => {
+      const recovery = renderRecoveryContinuationInstruction({ teamName: 'test-team', workerName: 'worker-1',
+        taskId: '1', taskVersion: 7, claimToken: 'claim-token', sequence: 4, resumePayload: { cursor: 3 } });
+      expect(recovery).toContain('Renew the lease before it expires, at least every 10 minutes:');
+      expect(recovery).toContain('team api renew-task-claim --input');
+      expect(recovery).toContain('\\"claim_token\\":\\"claim-token\\"');
+      expect(recovery).toContain('\\"worker\\":\\"worker-1\\"');
+      expect(recovery).not.toContain('<claim_token>');
+    });
+
     it('renders plugin-safe CLI lifecycle examples when omc is unavailable in plugin installs', () => {
       process.env.CLAUDE_PLUGIN_ROOT = '/plugin-root';
       process.env.PATH = '';
@@ -440,6 +450,56 @@ describe('worker-bootstrap', () => {
       expect(overlay).toContain('node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api transition-task-status');
     });
 
+  });
+
+  describe('check queue instruction', () => {
+    const originalCheckQueue = process.env.OMC_CHECK_QUEUE;
+    const sentence = 'Run full test suites, builds and type checks through:';
+
+    afterEach(() => {
+      if (originalCheckQueue === undefined) {
+        delete process.env.OMC_CHECK_QUEUE;
+      } else {
+        process.env.OMC_CHECK_QUEUE = originalCheckQueue;
+      }
+    });
+
+    it.each(['1', 'queue'])('tells a codex worker to run heavy checks through omc queue run when OMC_CHECK_QUEUE is %s, with the wait warning', (value) => {
+      process.env.OMC_CHECK_QUEUE = value;
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'codex' });
+      expect(overlay).toContain(sentence);
+      expect(overlay).toContain('queue run -- <command>');
+      expect(overlay).toContain('can take up to 10 minutes before the command starts');
+      expect(overlay).toContain('time limit long enough for the wait and the run');
+    });
+
+    it('tells a claude worker to run heavy checks through omc queue run when OMC_CHECK_QUEUE is queue, since its hook is off', () => {
+      process.env.OMC_CHECK_QUEUE = 'queue';
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'claude' });
+      expect(overlay).toContain('## Check Queue');
+      expect(overlay).toContain(sentence);
+      expect(overlay).toContain('queue run -- <command>');
+      expect(overlay).toContain('can take up to 10 minutes before the command starts');
+    });
+
+    it('leaves the instruction out of a claude worker when OMC_CHECK_QUEUE is 1, since its PreToolUse hook waits', () => {
+      process.env.OMC_CHECK_QUEUE = '1';
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'claude' });
+      expect(overlay).not.toContain(sentence);
+      expect(overlay).not.toContain('queue run -- <command>');
+      expect(overlay).not.toContain('## Check Queue');
+    });
+
+    it.each([undefined, '0'])('leaves the instruction out of a codex worker when OMC_CHECK_QUEUE is %s', (value) => {
+      if (value === undefined) {
+        delete process.env.OMC_CHECK_QUEUE;
+      } else {
+        process.env.OMC_CHECK_QUEUE = value;
+      }
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'codex' });
+      expect(overlay).not.toContain(sentence);
+      expect(overlay).not.toContain('queue run -- <command>');
+    });
   });
 
   describe('getWorkerEnv', () => {

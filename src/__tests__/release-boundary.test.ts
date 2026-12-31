@@ -106,6 +106,7 @@ function packageManifest(gitHead?: string): Record<string, unknown> {
       omc: 'bin/oh-my-claudecode.js',
       'omc-acp': 'bin/omc-acp.js',
       'omc-cli': 'bridge/cli.cjs',
+      'omc-mcp-shared': 'bridge/mcp-shared.cjs',
     },
   };
 }
@@ -137,6 +138,7 @@ function releaseTarball(gitHead = SHA, extraEntries: TarEntry[] = [], readme = '
     { path: 'package/bridge/cli.cjs', content: 'module.exports = {};\n' },
     { path: 'package/bridge/claude-md-coordinator.cjs', content: 'module.exports = {};\n' },
     { path: 'package/bridge/mcp-server.cjs', content: 'module.exports = {};\n' },
+    { path: 'package/bridge/mcp-shared.cjs', content: 'module.exports = {};\n' },
     { path: 'package/bridge/runtime-cli.cjs', content: 'module.exports = {};\n' },
     { path: 'package/README.md', content: readme },
     ...extraEntries,
@@ -431,6 +433,7 @@ describe('release-boundary.mjs', () => {
       'package/bridge/claude-md-coordinator.cjs',
       'package/bridge/cli.cjs',
       'package/bridge/mcp-server.cjs',
+      'package/bridge/mcp-shared.cjs',
       'package/bridge/runtime-cli.cjs',
       'package/package.json',
     ]);
@@ -449,6 +452,7 @@ describe('release-boundary.mjs', () => {
       { path: 'package/bin/omc-acp.js', content: '#!/usr/bin/env node\n', mode: 0o755 },
       { path: 'package/bridge/cli.cjs', content: 'module.exports = {};\n' },
       { path: 'package/bridge/mcp-server.cjs', content: 'module.exports = {};\n' },
+      { path: 'package/bridge/mcp-shared.cjs', content: 'module.exports = {};\n' },
       { path: 'package/bridge/runtime-cli.cjs', content: 'module.exports = {};\n' },
     ]));
     expect(() => assertArchive(missingCoordinatorPath, { version: VERSION, gitHead: SHA })).toThrow('bridge/claude-md-coordinator.cjs');

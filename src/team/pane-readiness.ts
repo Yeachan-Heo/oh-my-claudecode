@@ -1,5 +1,14 @@
 import type { CliAgentType } from './model-contract.js';
 import { isBuiltinAgentType, type BuiltinAgentType } from './providers.js';
+import {
+  BUNDLED_PANE_RULES,
+  RULES_FILE_LINE_LIMIT,
+  activePaneRules,
+  compilePaneRules,
+  type CompiledPaneFields,
+  type CompiledPaneRules,
+  type PatternField,
+} from './pane-rules.js';
 
 export type PaneTrustPromptKind =
   | 'directory'
@@ -41,67 +50,47 @@ export interface ProviderPanePatterns {
 
 export type StartupActivitySignal = 'busy_line' | 'live_process';
 
-const LEGACY_IDLE_PROMPT_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?[›>❯]\s*/u;
-const CURSOR_IDLE_PROMPT_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?[›>❯→]\s*/u;
+/** One pattern as a reader matches it against a screen line. */
+type LineMatcher = Pick<RegExp, 'test' | 'exec'>;
 
-const SHARED_BUSY_LINES: readonly RegExp[] = [
-  /esc to interrupt/i,
-  /\bbackground terminal running\b/i,
-  /^[·✻✢✳✶✽✺✹✸✷*]\s+[A-Za-z][A-Za-z0-9''-]*(?:\s+[A-Za-z][A-Za-z0-9''-]*){0,3}(?:…|\.{3})(?:\s*\(.*\))?$/u,
-];
+/** The patterns a reader matches a screen with: a program's built-in ones, or the ones of the rules files. */
+interface PaneReading {
+  readonly idlePromptLine: LineMatcher;
+  readonly busyLines: readonly LineMatcher[];
+  readonly startupBannerLines: readonly LineMatcher[];
+  readonly loadingLines: readonly LineMatcher[];
+  readonly startupStatusLines: readonly LineMatcher[];
+}
+
+const PANE_RULES = compilePaneRules(BUNDLED_PANE_RULES);
+const LEGACY_IDLE_PROMPT_LINE = PANE_RULES.shared.idlePromptLine;
 
 // Every provider is checked against these today, not only the one that draws them.
-const SHARED_PATTERNS = {
-  idlePromptLine: LEGACY_IDLE_PROMPT_LINE,
-  busyLines: SHARED_BUSY_LINES,
-  startupBannerLines: [
-    /bypass\s+permissions\s+on/i,
-    /shift\+tab\s+to\s+cycle/i,
-    /^⏵⏵\s+/,
-  ],
-  loadingLines: [
-    /\b(loading|initializing|starting up)\b/i,
-    /\bconnecting\s+to\b/i,
-  ],
-  // A status line starts with the startup word, inside an optional box border.
-  // Behind a spinner it may be any length, since it names what loads or
-  // connects. A spinner is a braille frame or one of Claude's spinner glyphs;
-  // any other leading mark opens output, a list item, quoted text or an input
-  // prompt. Without a spinner the line is short, not counting the padding and
-  // border of a box. Gemini's own status lines are read in their exact form,
-  // with or without its spinner, since they can grow long: "Resuming
-  // session..." alone or opening its MCP progress, which wraps in a narrow pane,
-  // and "Connecting to MCP servers... (n/m)" alone or with the servers it waits for.
-  startupStatusLines: [
-    /^(?:[│┃║▌▐▏▕╎┆┊]\s*)?[\u2800-\u28FF·✻✢✳✶✽✺✹✸✷]\s*(?:model:\s*)?(?:loading|initializing|starting up|connecting\s+to)\b/iu,
-    /^(?:[│┃║▌▐▏▕╎┆┊]\s*)?(?:model:\s*)?(?:loading|initializing|starting up|connecting\s+to)\b.{0,40}?\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?$/iu,
-    /^(?:[│┃║▌▐▏▕╎┆┊]\s*)?(?:[\u2800-\u28FF]\s*)?(?:Resuming session\.\.\.(?: \(|\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?$)|Connecting to MCP servers\.\.\. \(\d+\/\d+\)(?: - Waiting for: .+)?\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?$)/u,
-  ],
+const SHARED_PATTERNS: ProviderPanePatterns = {
+  ...PANE_RULES.shared,
   trustKinds: ['directory', 'codex_hooks'],
-  verifiedVersion: null,
   startupActivity: null,
-} as const satisfies ProviderPanePatterns;
+};
+
+// A provider's rules in pane-rules.json replace the shared fields they name; its trust dialogs and startup activity are
+// set here.
+function providerPatterns(
+  provider: BuiltinAgentType,
+  trustKinds: readonly PaneTrustPromptKind[],
+  startupActivity: StartupActivitySignal | null,
+): ProviderPanePatterns {
+  return { ...SHARED_PATTERNS, ...PANE_RULES.providers[provider], trustKinds, startupActivity };
+}
 
 export const PANE_PATTERNS: Readonly<Record<BuiltinAgentType, ProviderPanePatterns>> = {
-  claude: {
-    ...SHARED_PATTERNS,
-    trustKinds: ['claude_directory', ...SHARED_PATTERNS.trustKinds],
-    verifiedVersion: '2.1.325',
-  },
-  codex: {
-    ...SHARED_PATTERNS,
-    trustKinds: ['codex_resume_picker', 'codex_directory', ...SHARED_PATTERNS.trustKinds],
-    verifiedVersion: '0.167.0',
-    startupActivity: 'busy_line',
-  },
+  claude: providerPatterns('claude', ['claude_directory', ...SHARED_PATTERNS.trustKinds], null),
+  codex: providerPatterns(
+    'codex',
+    ['codex_resume_picker', 'codex_directory', ...SHARED_PATTERNS.trustKinds],
+    'busy_line',
+  ),
   gemini: SHARED_PATTERNS,
-  cursor: {
-    ...SHARED_PATTERNS,
-    idlePromptLine: CURSOR_IDLE_PROMPT_LINE,
-    busyLines: [/ctrl\+c\s+to\s+stop/i, ...SHARED_BUSY_LINES],
-    trustKinds: ['cursor_workspace_trust', ...SHARED_PATTERNS.trustKinds],
-    startupActivity: 'busy_line',
-  },
+  cursor: providerPatterns('cursor', ['cursor_workspace_trust', ...SHARED_PATTERNS.trustKinds], 'busy_line'),
   // `grok -p` 2.0.13 at xhigh drew a blank pane for its whole ~20s run.
   grok: { ...SHARED_PATTERNS, startupActivity: 'live_process' },
   antigravity: SHARED_PATTERNS,
@@ -130,6 +119,54 @@ function patternsFor(provider: CliAgentType | undefined): ProviderPanePatterns {
   return isBuiltinAgentType(provider) ? PANE_PATTERNS[provider] : SHARED_PATTERNS;
 }
 
+// A rule of a rules file reads only the start of a screen line, so a long line cannot make it slow.
+function withRuleLineLimit(pattern: RegExp): LineMatcher {
+  return {
+    test: (line) => pattern.test(line.slice(0, RULES_FILE_LINE_LIMIT)),
+    exec: (line) => pattern.exec(line.slice(0, RULES_FILE_LINE_LIMIT)),
+  };
+}
+
+function readingOf(fields: CompiledPaneFields | undefined): PaneReading | null {
+  if (fields === undefined || fields.external.length === 0) return null;
+  const external = (field: PatternField) => fields.external.includes(field);
+  const limited = (patterns: readonly RegExp[]) => patterns.map(withRuleLineLimit);
+  return {
+    idlePromptLine: external('idlePromptLine') ? withRuleLineLimit(fields.idlePromptLine) : fields.idlePromptLine,
+    busyLines: external('busyLines') ? limited(fields.busyLines) : fields.busyLines,
+    startupBannerLines: external('startupBannerLines')
+      ? limited(fields.startupBannerLines)
+      : fields.startupBannerLines,
+    loadingLines: external('loadingLines') ? limited(fields.loadingLines) : fields.loadingLines,
+    startupStatusLines: external('startupStatusLines')
+      ? limited(fields.startupStatusLines)
+      : fields.startupStatusLines,
+  };
+}
+
+// The readings of the rules files, rebuilt whenever the active rules are. A program none of whose fields a rules file
+// sets has no entry of its own: its readings are the built-in ones.
+let externalReadings: { rules: CompiledPaneRules; byProgram: Map<BuiltinAgentType, PaneReading | null> } | null = null;
+
+function externalReadingFor(provider: CliAgentType | undefined): PaneReading | null {
+  if (provider === undefined || !isBuiltinAgentType(provider)) return null;
+  const rules = activePaneRules();
+  if (externalReadings === null || externalReadings.rules !== rules) {
+    externalReadings = { rules, byProgram: new Map() };
+  }
+  let reading = externalReadings.byProgram.get(provider);
+  if (reading === undefined) {
+    reading = readingOf(rules.providers[provider]);
+    externalReadings.byProgram.set(provider, reading);
+  }
+  return reading;
+}
+
+// The patterns a reader matches a provider's screen with: the rules files' where they set them, else the built-in ones.
+function readingFor(provider: CliAgentType | undefined): PaneReading {
+  return externalReadingFor(provider) ?? patternsFor(provider);
+}
+
 function paneLines(captured: string): string[] {
   return captured
     .split('\n')
@@ -139,7 +176,7 @@ function paneLines(captured: string): string[] {
 
 function anyLineMatches(
   lines: readonly string[],
-  patterns: readonly RegExp[],
+  patterns: readonly LineMatcher[],
 ): boolean {
   return lines.some((line) => patterns.some((pattern) => pattern.test(line)));
 }
@@ -218,11 +255,13 @@ function claudeTrustQuestionStartsAt(lines: readonly string[], index: number): b
 // bypass warning and the renderer offer after it (recorded on 2.1.328). Only
 // the Claude startup wait reads them; every other pane reader sees what it saw
 // before them. 'claude_startup_dialog_unidentified' is a dialog whose choices
-// are off screen or not drawn yet.
+// are off screen or not drawn yet. 'claude_resume_choice' is the "Resume this
+// conversation?" offer for a long saved conversation.
 export type ClaudeStartupDialogKind =
   | 'claude_onboarding'
   | 'claude_bypass_permissions'
   | 'claude_fullscreen_renderer'
+  | 'claude_resume_choice'
   | 'claude_startup_dialog_unidentified';
 export type ClaudeDialogKind = 'claude_directory' | 'claude_bypass_permissions' | 'claude_fullscreen_renderer';
 
@@ -275,6 +314,7 @@ const CLAUDE_CHOICES: readonly string[] = [
 ];
 
 const squeeze = (text: string) => text.replace(/\s+/g, '');
+const squeezeFramed = (text: string) => squeeze(text.replace(/[│┃║▌▐▏▕╎┆┊]/gu, ''));
 
 // A line the ready detector reads as an input prompt can instead be a dialog
 // choice focused with ❯ (a theme choice also with ✔), wrapped over the next
@@ -345,10 +385,66 @@ function claudeTrustDialogDrawing(lines: readonly string[]): boolean {
   return after.length === 0 && /^(?:❯\s*)?No,\s*exit$/i.test(below[prompt - 1] ?? '') && startsYes(drawn);
 }
 
-// Read only by the Claude startup wait, before it reads the trust dialogs.
-export function detectClaudeStartupDialog(captured: string): ClaudeStartupDialogKind | null {
+// The question Claude Code asks before it resumes a long saved conversation. "Resume from summary" is the
+// other option of that offer, so either text opens it.
+const CLAUDE_RESUME_QUESTION = /Resumethisconversation\?|Resumefromsummary/;
+// The options of the offer, squeezed, with their numbers removed: "Resume", "Start a new conversation", "Don't ask again".
+const CLAUDE_RESUME_OPTION = /^(?:Resume|Startanewconversation|Don['’]taskagain)/;
+// A numbered option line, squeezed and with its focus marker: "2.Startanewconversation", "❯1.Resume".
+const CLAUDE_RESUME_NUMBERED_OPTION = /^[❯›]?\d+[.)]/u;
+
+function claudeResumeQuestionStartsAt(lines: readonly string[], index: number): boolean {
+  return CLAUDE_RESUME_QUESTION.test(squeezeFramed(lines.slice(index, index + 3).join('')));
+}
+
+// An option line's text: its focus marker, number and frame border left out, white space removed.
+function claudeResumeOption(line: string): string {
+  return squeezeFramed(line.replace(PANE_PATTERNS.claude.idlePromptLine, '')).replace(/^\d+[.)]/, '');
+}
+
+// The index of the focused line of the resume offer, or -1. The offer's question must be on screen above the last
+// input prompt, and that prompt must be its focused option: a known option or a numbered choice. Any other line there
+// is an input field, so a conversation that quotes the question above its input is not the offer.
+function claudeResumeChoiceIndex(lines: readonly string[]): number {
+  const question = lines.findIndex((_, index) => claudeResumeQuestionStartsAt(lines, index));
+  const prompt = lines.findLastIndex((line) => PANE_PATTERNS.claude.idlePromptLine.test(line));
+  if (question < 0 || prompt < question) return -1;
+  const focused = lines[prompt]!;
+  return CLAUDE_RESUME_OPTION.test(claudeResumeOption(focused)) || FOCUSED_CHOICE_LINE.test(focused) ? prompt : -1;
+}
+
+// "Resume" is the whole focused label only when the next line that has text is another numbered option, a known option
+// label, or the footer, or when there is no such line. A label that wraps puts its rest on that line: "❯ 1. Resume"
+// over "from summary" is "Resume from summary".
+function claudeResumeLabelIsWhole(lines: readonly string[], index: number): boolean {
+  const next = lines.slice(index + 1).find((line) => squeezeFramed(line) !== '');
+  if (next === undefined) return true;
+  return (
+    CLAUDE_RESUME_NUMBERED_OPTION.test(squeezeFramed(next)) ||
+    CLAUDE_RESUME_OPTION.test(claudeResumeOption(next)) ||
+    CHOICE_FOOTER_LINE.test(next)
+  );
+}
+
+// Which option of the resume offer is focused: 'resume' only for "Resume" itself, 'other' for any other option,
+// null while the offer is not on screen.
+export function claudeResumeChoiceFocus(captured: string): 'resume' | 'other' | null {
+  const lines = paneLines(captured);
+  const index = claudeResumeChoiceIndex(lines);
+  if (index < 0) return null;
+  return claudeResumeOption(lines[index]!) === 'Resume' && claudeResumeLabelIsWhole(lines, index) ? 'resume' : 'other';
+}
+
+// Read only by the Claude startup wait, before it reads the trust dialogs. The resume offer is read only with
+// `resumeChoice`, which the caller sets when it resumes a conversation: elsewhere a focused "Resume" is not an offer.
+export function detectClaudeStartupDialog(
+  captured: string,
+  options: { resumeChoice?: boolean } = {},
+): ClaudeStartupDialogKind | null {
+  const lines = paneLines(captured);
+  if (options.resumeChoice === true && claudeResumeChoiceIndex(lines) >= 0) return 'claude_resume_choice';
   return claudeStartupDialogIn(claudeDialogTail(captured), captured)
-    ?? (claudeTrustDialogDrawing(paneLines(captured)) ? 'claude_startup_dialog_unidentified' : null);
+    ?? (claudeTrustDialogDrawing(lines) ? 'claude_startup_dialog_unidentified' : null);
 }
 
 function detectTrustPrompt(
@@ -419,27 +515,34 @@ function detectTrustPrompt(
 // the banner is an idle mode indicator, not a startup signal.
 function hasStartupBanner(
   lines: readonly string[],
-  patterns: ProviderPanePatterns,
+  patterns: PaneReading,
 ): boolean {
   const tail = lines.slice(-20);
   if (tail.some((line) => patterns.idlePromptLine.test(line))) return false;
   return anyLineMatches(tail, patterns.startupBannerLines);
 }
 
-export function observePane(
+function observeWith(
   captured: string,
-  provider?: CliAgentType,
+  trustKinds: readonly PaneTrustPromptKind[],
+  patterns: PaneReading,
 ): PaneSignals {
-  const patterns = patternsFor(provider);
   const lines = paneLines(captured);
   const startupBanner = hasStartupBanner(lines, patterns);
   return {
-    trust: detectTrustPrompt(lines, patterns.trustKinds),
+    trust: detectTrustPrompt(lines, trustKinds),
     bootstrapping: startupBanner || anyLineMatches(lines, patterns.loadingLines),
     startupStatus: startupBanner || anyLineMatches(lines, patterns.startupStatusLines),
     idlePrompt: lines.some((line) => patterns.idlePromptLine.test(line)),
     busy: anyLineMatches(lines.slice(-40), patterns.busyLines),
   };
+}
+
+export function observePane(
+  captured: string,
+  provider?: CliAgentType,
+): PaneSignals {
+  return observeWith(captured, patternsFor(provider).trustKinds, readingFor(provider));
 }
 
 /**
@@ -461,6 +564,57 @@ export function classifyPane(signals: PaneSignals): PaneState {
   if (signals.startupStatus) return { kind: 'bootstrapping' };
   if (signals.idlePrompt) return { kind: 'idle' };
   return { kind: 'unknown' };
+}
+
+const DURATION = /\b\d+(?:\.\d+)?\s*(?:ms|s|sec|m|min|h)\b/gi;
+
+// The rule Claude Code draws above its input box.
+const INPUT_BOX_RULE = /^─{10,}/u;
+
+// A row with a border on both sides, as in the frame that some layouts draw around the input box.
+const BOXED_ROW = /^\s*[│┃║▌▐▏▕╎┆┊].*[│┃║▌▐▏▕╎┆┊]\s*$/u;
+
+// An input box has at most its own status rows below it. Codex draws a model row and a key hint row.
+const MAX_ROWS_BELOW_INPUT = 3;
+
+// A row of provider output: a message or tool bullet, or the result below it.
+const OUTPUT_ROW = /^\s*[⏺●•⎿└]/u;
+
+// Footer rows drawn below an input box: a model/effort row or a key hint. A quoted or submitted prompt near the
+// bottom has output rows below it instead, so row count alone must not turn it into the input box.
+const INPUT_FOOTER_LINES: readonly RegExp[] = [
+  /\bfor shortcuts\b/i,
+  /\bfor agents\b/i,
+  /\bcontext (?:left|remaining)\b/i,
+  /^⌃/u,
+  /^(?:[│┃║▌▐▏▕╎┆┊]\s*)?[A-Za-z0-9][A-Za-z0-9._-]*(?:\s+[A-Za-z0-9._-]+)*\s+(?:minimal|low|medium|high|xhigh)\s+·\s+\S/iu,
+];
+
+/**
+ * Whether a prompt row is the input box. An input box can hold a draft or a placeholder, so its text says nothing. A
+ * submitted prompt has the same marker, but it has no frame or rule around it, and the worker's spinner or output is below it.
+ * The blank row of a quote is a bare marker too, but it has another quoted row next to it or output below it.
+ */
+function isInputRow(lines: readonly string[], index: number, patterns: PaneReading): boolean {
+  const match = patterns.idlePromptLine.exec(lines[index]!);
+  if (!match) return false;
+  if (BOXED_ROW.test(lines[index]!) || INPUT_BOX_RULE.test(lines[index - 1] ?? '')) return true;
+  const below = lines.slice(index + 1);
+  if (below.length > MAX_ROWS_BELOW_INPUT || anyLineMatches(below, patterns.busyLines)) return false;
+  if (lines[index]!.slice(match[0].length).trim() === '') {
+    return !patterns.idlePromptLine.test(lines[index - 1] ?? '') &&
+      !below.some((line) => patterns.idlePromptLine.test(line) || OUTPUT_ROW.test(line));
+  }
+  return below.some((line) => INPUT_FOOTER_LINES.some((pattern) => pattern.test(line)));
+}
+
+/** Pane text for change detection: no input box, status line, timers or spinner glyphs. */
+export function paneActivityText(captured: string, provider?: CliAgentType): string {
+  const lines = paneLines(captured);
+  const patterns = readingFor(provider);
+  const prompt = lines.findLastIndex((_line, index) => isInputRow(lines, index, patterns));
+  const body = prompt >= 0 ? lines.slice(0, prompt) : lines;
+  return body.join('\n').replace(DURATION, ' ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 }
 
 export function detectPaneTrustPromptKind(
@@ -516,7 +670,7 @@ export function paneHasStartupBanner(
   captured: string,
   provider?: CliAgentType,
 ): boolean {
-  return hasStartupBanner(paneLines(captured), patternsFor(provider));
+  return hasStartupBanner(paneLines(captured), readingFor(provider));
 }
 
 export function startupActivitySignal(
@@ -531,7 +685,17 @@ export function paneHasActiveTask(
 ): boolean {
   return anyLineMatches(
     paneLines(captured).slice(-40),
-    patternsFor(provider).busyLines,
+    readingFor(provider).busyLines,
+  );
+}
+
+// The built-in reading of a choice dialog: a numbered choice that holds the focus, drawn above the input or in the last
+// 12 lines.
+function builtinChoiceDialogIsDrawn(captured: string, provider?: CliAgentType): boolean {
+  const lines = paneLines(captured);
+  return (
+    choiceDialogIsOpen(lines, patternsFor(provider).idlePromptLine) ||
+    lines.slice(-12).some((line) => FOCUSED_CHOICE_LINE.test(line))
   );
 }
 
@@ -539,7 +703,8 @@ export function paneLooksReady(
   captured: string,
   provider?: CliAgentType,
 ): boolean {
-  const signals = observePane(captured, provider);
+  const external = externalReadingFor(provider);
+  const signals = observeWith(captured, patternsFor(provider).trustKinds, external ?? patternsFor(provider));
   // Dismissible trust prompts are still interactive. Cursor has exited, while
   // Codex's folder-trust choice must be made by the user, so neither is ready.
   // Codex's resume picker also requires user choice and moves the worker
@@ -552,13 +717,18 @@ export function paneLooksReady(
     return false;
   if (signals.trust) return true;
   if (signals.bootstrapping) return false;
-  return signals.idlePrompt;
+  if (!signals.idlePrompt) return false;
+  // A rules file set the idle prompt that reads this screen as ready. A choice dialog that the built-in reading finds
+  // would take the typed command, so the screen is not ready while one is drawn.
+  return external === null || !builtinChoiceDialogIsDrawn(captured, provider);
 }
 
 // A numbered choice with its focus marker: "❯ 1. Yes" in Claude Code, "› 1. Trust" in Codex. A framed one counts too.
 const FOCUSED_CHOICE_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?[❯›]\s*\d+\.\s/u;
 // The footer of a choice dialog.
 const CHOICE_FOOTER_LINE = /Esc to cancel/iu;
+// A busy provider's work line, e.g. "⠏ Working... (esc to cancel, 1m 5s)", is not a footer.
+const BUSY_TIMER_LINE = /\(esc to cancel,\s*\d+[smh](?:\s*\d+[smh])*\)/iu;
 // The footer of an ask-user-question dialog.
 const ASK_USER_QUESTION_FOOTER_LINE = /^Enter to select\b.*\bEsc to cancel\s*$/u;
 
@@ -587,7 +757,7 @@ export function paneAcceptsReply(
   askUserQuestion: boolean,
   provider?: CliAgentType,
 ): boolean {
-  const signals = observePane(captured, provider);
+  const signals = observeWith(captured, patternsFor(provider).trustKinds, patternsFor(provider));
   if (signals.trust || signals.startupStatus) return false;
   // A Claude startup dialog still being drawn: a partial frame shows its choices or only its question.
   if (detectClaudeStartupDialog(captured) !== null) return false;
@@ -597,11 +767,89 @@ export function paneAcceptsReply(
   return !choiceDialogIsOpen(lines, patternsFor(provider).idlePromptLine);
 }
 
-function choiceDialogIsOpen(lines: readonly string[], promptLine: RegExp): boolean {
+/**
+ * Whether a choice dialog is open: typed text or Enter would answer it. `typedText` is the text the caller has just
+ * typed into the input line; a numbered line or a dialog footer that echoes it is that input, not a choice.
+ */
+export function paneShowsChoiceDialog(captured: string, provider?: CliAgentType, typedText?: string): boolean {
+  return choiceDialogIsOpen(paneLines(captured), patternsFor(provider).idlePromptLine, typedText);
+}
+
+/** Whether a choice dialog is open on this pane capture, with no typed input to exclude. */
+export function paneHasChoiceDialog(captured: string, provider?: CliAgentType): boolean {
+  return choiceDialogIsOpen(paneLines(captured), patternsFor(provider).idlePromptLine);
+}
+// A numbered line with its focus marker and frame border left out, white space removed: "1. Yes", "2) No".
+const NUMBERED_CHOICE_TEXT = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?(?:[❯›]\s*)?(\d+[.)]\s.*?)\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?$/u;
+
+function numberedChoiceText(line: string): string | null {
+  const match = NUMBERED_CHOICE_TEXT.exec(line);
+  return match ? squeeze(match[1] ?? '') : null;
+}
+
+// A focused choice line is the typed text on the input line when it starts that text and every numbered line below
+// it is part of that text too. A long text wraps, so the focused line can hold only the start of it. A numbered line
+// under it that the text does not hold, such as "  2. No" under "❯ 1. Yes", is a dialog.
+function echoesTypedText(lines: readonly string[], index: number, typedText: string): boolean {
+  const typed = squeeze(typedText);
+  const echoed = numberedChoiceText(lines[index] ?? '');
+  if (!echoed || !typed.startsWith(echoed)) return false;
+  return lines.slice(index + 1).every((line) => {
+    const choice = numberedChoiceText(line);
+    return choice === null || typed.includes(choice);
+  });
+}
+
+// A line with its frame border left out, white space removed.
+function framedLineText(line: string): string {
+  return squeeze(
+    line
+      .replace(/^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?/u, '')
+      .replace(/\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?$/u, ''),
+  );
+}
+
+// The echoed input starts on the prompt line and wraps over the lines below it. Each line up to `index` must continue
+// the typed text, so a footer label inside the typed text is input, while a footer below the input is a dialog.
+function echoRunsThrough(
+  lines: readonly string[],
+  prompt: number,
+  index: number,
+  promptLine: RegExp,
+  typedText: string,
+): boolean {
+  const typed = squeeze(typedText);
+  const first = framedLineText(lines[prompt]!.replace(promptLine, ''));
+  if (!first || !typed.startsWith(first)) return false;
+  let offset = first.length;
+  for (let line = prompt + 1; line <= index; line++) {
+    const text = framedLineText(lines[line]!);
+    if (!text || !typed.startsWith(text, offset)) return false;
+    offset += text.length;
+  }
+  return true;
+}
+
+function choiceDialogIsOpen(lines: readonly string[], promptLine: RegExp, typedText?: string): boolean {
   const prompt = lines.findLastIndex((line) => promptLine.test(line));
   if (prompt < 0) return false;
   return (
-    lines.slice(prompt).some((line) => FOCUSED_CHOICE_LINE.test(line)) ||
-    lines.slice(prompt + 1).some((line) => CHOICE_FOOTER_LINE.test(line))
+    lines.some(
+      (line, index) =>
+        index >= prompt &&
+        FOCUSED_CHOICE_LINE.test(line) &&
+        !(typedText !== undefined && echoesTypedText(lines, index, typedText)),
+    ) ||
+    lines
+      .slice(prompt + 1)
+      .some(
+        (line, index) =>
+          CHOICE_FOOTER_LINE.test(line) &&
+          !BUSY_TIMER_LINE.test(line) &&
+          !(
+            typedText !== undefined &&
+            echoRunsThrough(lines, prompt, prompt + 1 + index, promptLine, typedText)
+          ),
+      )
   );
 }

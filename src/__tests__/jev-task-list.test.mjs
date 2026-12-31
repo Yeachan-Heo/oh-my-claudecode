@@ -571,7 +571,6 @@ describe('task list: storage library', () => {
   it('the batch hook is not registered in hooks/hooks.json', () => {
     const text = JSON.stringify(HOOKS);
     expect(text).not.toContain('jev-task-list-batch');
-    expect(text).not.toContain('PostToolBatch');
   });
 
   it('task-list.jsonl and batches.jsonl are rotated above 50 MB before the next row is appended', () => {

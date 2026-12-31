@@ -544,6 +544,12 @@ function hasPendingOwnedAsyncWork(stateDir, sessionId) {
   return hasPendingBackgroundTask(stateDir, sessionId) || hasPendingScheduledWakeup(stateDir, sessionId);
 }
 
+// `omc team wait` running in the background wakes the leader when the team needs it, so the turn may end.
+function waitsOnTeam(data) {
+  return Array.isArray(data.background_tasks) && data.background_tasks.some((task) =>
+    task?.type === "shell" && task.status === "running" && /\bteam\s+wait\b/.test(String(task.command ?? "")));
+}
+
 function normalizeTeamPhase(state) {
   if (!state || typeof state !== "object") return null;
 
@@ -974,6 +980,30 @@ async function refreshAutoresearchHeartbeat(directory, sessionId) {
     if (deadline !== null && Date.now() >= deadline) return;
     if (isSessionCancelInProgress(dirname(legacyPath), sessionId).active) return;
     stampAutoresearchHeartbeat(path, state);
+  } catch {
+    // Best-effort: the release does not depend on the heartbeat.
+  }
+}
+
+// The team-wait release keeps this session's live modes fresh, so a wait longer than STALE_STATE_THRESHOLD_MS does not leave the
+// leader with a state isStaleState() ends. A state is stamped only when it is active, not stale, not terminal, of this session and
+// this project, and no cancel signal is in progress. Counters are untouched; a failed write never changes the Stop answer.
+function refreshTeamWaitHeartbeats(directory, stateDir, globalStateDir, sessionId, hasValidSessionId) {
+  try {
+    const autopilot = readStateFileWithSession(stateDir, globalStateDir, "autopilot-state.json", sessionId);
+    if (isSessionCancelInProgress(stateDir, sessionId, autopilot.path, { directory, isGlobal: autopilot.isGlobal, hasValidSessionId }).active) return;
+    const liveChecks = {
+      "ralph-state.json": () => true,
+      "autopilot-state.json": () => true,
+      "team-state.json": (state) => normalizeTeamPhase(state) !== null,
+    };
+    for (const [file, isLive] of Object.entries(liveChecks)) {
+      const { state, path, isGlobal } = readStateFileWithSession(stateDir, globalStateDir, file, sessionId);
+      if (state?.active !== true || isStaleState(state) || !isLive(state)) continue;
+      if (!isStateForCurrentProject(state, directory, isGlobal)) continue;
+      const sessionMatches = hasValidSessionId ? state.session_id === sessionId : !state.session_id || state.session_id === sessionId;
+      if (sessionMatches) stampAutoresearchHeartbeat(path, state);
+    }
   } catch {
     // Best-effort: the release does not depend on the heartbeat.
   }
@@ -1638,6 +1668,28 @@ async function main() {
       await refreshAutoresearchHeartbeat(directory, stateSessionId);
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
+    }
+
+    if (waitsOnTeam(data)) {
+      await refreshAutoresearchHeartbeat(directory, stateSessionId);
+      refreshTeamWaitHeartbeats(directory, stateDir, globalStateDir, sessionId, hasValidSessionId);
+      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
+
+    // A team worker that ends its turn with a claimed task still in progress and no report to the leader is sent back once
+    // (lib/team-worker-reports.mjs). It runs only when OMC_TEAM_WORKER is set and OMC_TEAM_WORKER_REPORTS is exactly 1; the
+    // library is imported only then. Fail-open: a failed import or read releases the Stop.
+    if (process.env.OMC_TEAM_WORKER && process.env.OMC_TEAM_WORKER_REPORTS === "1") {
+      let report = null;
+      try {
+        const { workerStopReport } = await import(pathToFileURL(join(__dirname, 'lib', 'team-worker-reports.mjs')).href);
+        report = workerStopReport(data, process.env);
+      } catch { /* never breaks the Stop */ }
+      if (report) {
+        console.log(JSON.stringify({ decision: "block", reason: report }));
+        return;
+      }
     }
 
     // Read all mode states (session-scoped when sessionId provided)

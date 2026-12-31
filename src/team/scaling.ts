@@ -23,6 +23,7 @@ import {
   withPrFlowEnv,
   resolveDefaultWorkerModel,
   assertHeadlessSupported,
+  recordableLaunchEnv,
   removeWorkerContainer,
   resolveValidatedBinaryPath,
   validateWorkerLaunchDescriptor,
@@ -56,6 +57,7 @@ import {
   type WorkerInfo,
   type WorkerStatus,
 } from "./team-ops.js";
+import { recordRetiredWorker } from "./team-history.js";
 import {
   isValidTmuxServerIdentity,
   type TeamConfig,
@@ -87,6 +89,8 @@ import {
   type WorkerPaneOwnership,
   isHerdrSessionTarget,
   providerForTeamTarget,
+  type PaneTreeTermination,
+  warnPaneTreeSurvivors,
 } from "./tmux-session.js";
 import {
   capturePaneProcessTreeOfWorkerPane,
@@ -105,7 +109,7 @@ import {
   teamStateRoot as resolveTeamStateRoot,
 } from "./state-paths.js";
 import { isReadOnlyTeamWorker, parseWorkerPermissionSwitch } from "./worker-permissions.js";
-import { writeWorkerOverlay } from "./worker-bootstrap.js";
+import { packagesNeedInstallNote, writeWorkerOverlay } from "./worker-bootstrap.js";
 import {
   prFlowPublishBase,
   shouldInjectContract,
@@ -138,7 +142,7 @@ import {
 } from "./team-instance.js";
 import { isBuiltinAgentType, isKnownProvider, listKnownProviders } from "./providers.js";
 import { customProviderFingerprint } from "./custom-providers.js";
-import { registerTeamCustomProviders } from "../config/loader.js";
+import { loadConfig, registerTeamCustomProviders } from "../config/loader.js";
 
 // ── Environment gate ──────────────────────────────────────────────────────────
 
@@ -489,7 +493,8 @@ export async function scaleUpOwned(
       if (!config.instance_id)
         return { ok: false, error: "team_instance_authority_missing" };
       let originalInstanceId = config.instance_id;
-      if (config.active_recovery || config.active_scale_down)
+      // A sleeping team is not mutated: no reservation, worktree, or pane is created for it.
+      if (config.active_recovery || config.active_scale_down || config.sleep)
         return { ok: false, error: "team_mutation_busy" };
       if (
         config.lifecycle_state === "shutting_down" ||
@@ -649,6 +654,7 @@ export async function scaleUpOwned(
               !current ||
               current.config.active_recovery ||
               current.config.active_scale_down ||
+              current.config.sleep ||
               current.config.lifecycle_state === "shutting_down" ||
               current.config.lifecycle_state === "stopped"
             ) {
@@ -797,6 +803,7 @@ export async function scaleUpOwned(
               reservation.phase !== "reserved" ||
               current.config.active_recovery ||
               current.config.active_scale_down ||
+              current.config.sleep ||
               current.config.lifecycle_state === "shutting_down" ||
               current.config.lifecycle_state === "stopped"
             )
@@ -882,6 +889,19 @@ export async function scaleUpOwned(
       const teamStateRoot =
         config.team_state_root ?? resolveTeamStateRoot(leaderCwd, sanitized);
       const worktreeMode: TeamWorktreeMode = config.worktree_mode ?? "disabled";
+      // Packages are linked only on request (team.ops.linkNodeModules) and on the host backend, where the leader checkout is visible.
+      // The config is read only when both hold, so a disabled or container scale-up never depends on it.
+      let linkPackages = false;
+      if (worktreeMode !== "disabled" && resolveExecutionBackend(env) === "host") {
+        try {
+          linkPackages = loadConfig(leaderCwd).team?.ops?.linkNodeModules === true;
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          process.stderr.write(
+            `[omc] node_modules not linked: the config cannot be read (${reason}).\n`,
+          );
+        }
+      }
 
       // Resolve the monotonic worker index counter
       let nextIndex = config.next_worker_index ?? currentCount + 1;
@@ -1031,25 +1051,31 @@ export async function scaleUpOwned(
           // the kill of the pane refuses.
           let fencedTrees: PaneProcessTree[] = [];
           const killPane = async (): Promise<boolean> => {
-            for (const tree of fencedTrees) await terminatePaneProcessTree(tree);
-            if (
-              ownership &&
-              (await getOwnedWorkerLiveness(ownership).catch(
-                () => "unknown" as const,
-              )) === "dead"
-            )
-              return true;
-            if (!ownership) return false;
-            for (let attempt = 0; attempt < 2; attempt++) {
-              await killOwnedWorkerPane(ownership).catch(() => undefined);
+            const results: PaneTreeTermination[] = [];
+            try {
+              for (const tree of fencedTrees) results.push(await terminatePaneProcessTree(tree));
               if (
+                ownership &&
                 (await getOwnedWorkerLiveness(ownership).catch(
                   () => "unknown" as const,
                 )) === "dead"
               )
                 return true;
+              if (!ownership) return false;
+              for (let attempt = 0; attempt < 2; attempt++) {
+                const killed = await killOwnedWorkerPane(ownership).catch(() => null);
+                if (killed) results.push(killed);
+                if (
+                  (await getOwnedWorkerLiveness(ownership).catch(
+                    () => "unknown" as const,
+                  )) === "dead"
+                )
+                  return true;
+              }
+              return false;
+            } finally {
+              warnPaneTreeSurvivors(attributableWorkerName ?? candidate, results);
             }
-            return false;
           };
           const cleaned = launch
             ? await retireAndCleanupCurrentWorkerLaunchAttempt(
@@ -1524,6 +1550,7 @@ export async function scaleUpOwned(
             worktree = ensureWorkerWorktree(sanitized, workerName, workCwd, {
               mode: worktreeMode,
               requireCleanLeader: true,
+              ...(linkPackages ? { linkNodeModules: true } : {}),
             });
             if (worktree) {
               pending.created = worktree.created;
@@ -1627,6 +1654,7 @@ export async function scaleUpOwned(
               ? workerTaskRoles[0]!
               : agentType;
           const readGuard = readGuardDecision(workerAgentType, permissionRole, env);
+          const recordedLaunchEnv = recordableLaunchEnv(launchDescriptor.provider, env);
           const reservedWorker: WorkerInfo = {
             name: workerName,
             index: workerIndex,
@@ -1634,6 +1662,10 @@ export async function scaleUpOwned(
             assigned_tasks: [],
             worker_cli: launchDescriptor.provider,
             launch_descriptor: launchDescriptor,
+            launch_env: recordedLaunchEnv.stored,
+            ...(recordedLaunchEnv.namesOnly.length > 0
+              ? { launch_env_missing_names: recordedLaunchEnv.namesOnly }
+              : {}),
             ...(workerCliHome ? { cli_home: workerCliHome } : {}),
             ...(permissionRole ? { permission_role: permissionRole, read_guard: readGuard } : {}),
             operational_state: "starting",
@@ -1732,6 +1764,8 @@ export async function scaleUpOwned(
                 ? { reviewerRole: true }
                 : {}),
               readOnlyRole: isReadOnlyTeamWorker(workerAgentType, permissionRole),
+              // packagesNotLinked is set only when linking was requested, so no extra gate is needed.
+              ...(packagesNeedInstallNote(worktree?.packagesNotLinked) ? { packagesNotLinked: true } : {}),
             };
             // The overlay and the read role's protocol files are written with or without a worktree, as at team start.
             const overlayPath = await writeWorkerOverlay(workerOverlayParams);
@@ -1860,6 +1894,10 @@ export async function scaleUpOwned(
             assigned_tasks: [],
             worker_cli: launchDescriptor.provider,
             launch_descriptor: launchDescriptor,
+            launch_env: recordedLaunchEnv.stored,
+            ...(recordedLaunchEnv.namesOnly.length > 0
+              ? { launch_env_missing_names: recordedLaunchEnv.namesOnly }
+              : {}),
             ...(workerCliHome ? { cli_home: workerCliHome } : {}),
             ...(permissionRole ? { permission_role: permissionRole, read_guard: readGuard } : {}),
             operational_state: "active",
@@ -2129,7 +2167,8 @@ export async function scaleDownOwned(
       if (!loadedConfig.instance_id)
         return { ok: false, error: "team_instance_authority_missing" };
       let originalInstanceId = loadedConfig.instance_id;
-      if (loadedConfig.active_recovery || scaleUpFenceBlocks(loadedConfig))
+      // A sleeping team is not mutated: no drain request, pane, or worktree is touched for it.
+      if (loadedConfig.active_recovery || scaleUpFenceBlocks(loadedConfig) || loadedConfig.sleep)
         return { ok: false, error: "team_mutation_busy" };
       let config = loadedConfig;
 
@@ -2259,6 +2298,7 @@ export async function scaleDownOwned(
               !current ||
               current.config.active_recovery ||
               scaleUpFenceBlocks(current.config) ||
+              current.config.sleep ||
               current.config.lifecycle_state === "shutting_down" ||
               current.config.lifecycle_state === "stopped"
             ) {
@@ -2558,10 +2598,51 @@ export async function scaleDownOwned(
         );
       };
 
+      // Set when a sleep began during the drain while this operation's drain fence was held.
+      let effectsRefusedBySleep = false;
+      // Clears this operation's drain fence before any effect has run; used only for a sleep refusal.
+      const releaseScaleDownFence = async (): Promise<boolean> =>
+        withTeamInstanceLifecycleLock(leaderCwd, sanitized, async () => {
+          const current = await readRevisionedTeamConfig(sanitized, leaderCwd);
+          const reservation = current?.config.active_scale_down;
+          if (
+            !current ||
+            reservation?.operation_id !== operationId ||
+            reservation.phase !== "draining" ||
+            reservation.pid !== process.pid ||
+            reservation.process_started_at !== currentProcessStartIdentity() ||
+            !reservation.instance_id ||
+            reservation.instance_id.toLowerCase() !== originalInstanceId.toLowerCase()
+          )
+            return false;
+          try {
+            await assertScalingInstanceUnderLock(current.config, sanitized, leaderCwd, originalInstanceId);
+          } catch {
+            return false;
+          }
+          return saveTeamConfigAtRevision(
+            {
+              ...current.config,
+              state_revision: current.stateRevision + 1,
+              active_scale_down: undefined,
+            },
+            current.stateRevision,
+            leaderCwd,
+            undefined,
+            { release: { active_scale_down: true as const } },
+          );
+        }).catch(() => false);
       const reserveEffects = async (): Promise<boolean> =>
         withTeamInstanceLifecycleLock(leaderCwd, sanitized, async () => {
           const current = await readRevisionedTeamConfig(sanitized, leaderCwd);
           const reservation = current?.config.active_scale_down;
+          if (
+            current?.config.sleep &&
+            reservation?.operation_id === operationId
+          ) {
+            effectsRefusedBySleep = true;
+            return false;
+          }
           if (
             !current ||
             reservation?.operation_id !== operationId ||
@@ -2832,6 +2913,14 @@ export async function scaleDownOwned(
           if (!ownership || (await getOwnedWorkerLiveness(ownership).catch(() => "unknown")) !== "alive") continue;
           await discardWorkerLaunchFencedCapture(attempt).catch(() => undefined);
         }
+        if (effectsRefusedBySleep) {
+          // No effect has run yet, so the drain fence is released rather than kept as a failed attempt.
+          const released = await releaseScaleDownFence().catch(() => false);
+          return {
+            ok: false,
+            error: released ? "team_mutation_busy" : "scale_down_fence_release_failed",
+          };
+        }
         await markScaleDownFailed("scale_down_fence_lost_before_effects");
         return { ok: false, error: "team_mutation_busy" };
       }
@@ -2911,13 +3000,14 @@ export async function scaleDownOwned(
             attempt,
             "scale_down",
             async () => {
+              const results: PaneTreeTermination[] = [];
               try {
                 // The trees read before the drain request, before the fence and at it, first: the pane may be gone by now, and the
                 // descendants they name still run.
-                if (earlyTree) await terminatePaneProcessTree(earlyTree);
-                for (const tree of laterEarlyTrees) await terminatePaneProcessTree(tree);
-                if (paneTree) await terminatePaneProcessTree(paneTree);
-                for (const tree of fencedTrees) await terminatePaneProcessTree(tree);
+                if (earlyTree) results.push(await terminatePaneProcessTree(earlyTree));
+                for (const tree of laterEarlyTrees) results.push(await terminatePaneProcessTree(tree));
+                if (paneTree) results.push(await terminatePaneProcessTree(paneTree));
+                for (const tree of fencedTrees) results.push(await terminatePaneProcessTree(tree));
                 // Verify pane-workspace membership independently of agent liveness.
                 // Even if the agent dies before cleanup, we must verify the pane
                 // is actually removed from the provider target.
@@ -2947,7 +3037,8 @@ export async function scaleDownOwned(
                   cleanupAttempt < 2;
                   cleanupAttempt++
                 ) {
-                  await killOwnedWorkerPane(paneOwnership);
+                  const killed = await killOwnedWorkerPane(paneOwnership);
+                  if (killed) results.push(killed);
                   lastLiveness = await getOwnedWorkerLiveness(paneOwnership);
                   if (lastLiveness === "dead") return true;
                 }
@@ -2960,6 +3051,8 @@ export async function scaleDownOwned(
                 paneCleanupError =
                   error instanceof Error ? error.message : String(error);
                 return false;
+              } finally {
+                warnPaneTreeSurvivors(worker.name, results);
               }
             },
             async (persisted) => {
@@ -3162,6 +3255,18 @@ export async function scaleDownOwned(
             ))
           )
             return false;
+          // The removed workers keep their branch for the team history. A failed record is reported
+          // and never stops the scale-down.
+          for (const worker of current.config.workers) {
+            if (!removedSet.has(worker.name)) continue;
+            try {
+              recordRetiredWorker(sanitized, leaderCwd, worker);
+            } catch (err) {
+              process.stderr.write(
+                `[team/scaling] retired worker not recorded: ${err instanceof Error ? err.message : String(err)}\n`,
+              );
+            }
+          }
           config = next;
           return true;
         },

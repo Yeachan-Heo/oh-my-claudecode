@@ -14,6 +14,7 @@ import {
 } from '../../scripts/lib/session-recover.mjs';
 import { wishesPath } from '../../scripts/lib/wishlist.mjs';
 import { attentionCommand, attentionReply } from '../cli/commands/attention.js';
+import { recoverDismissCommand } from '../cli/commands/recover.js';
 import {
   attentionCachePath,
   claimAttentionRefresh,
@@ -376,6 +377,21 @@ describe('omc attention: interrupted sessions', () => {
 
     expect(result.items.map((entry) => [entry.session_id, entry.source, entry.kind])).toEqual([['K', 'recover', 'interrupted']]);
     expect(result.items[0].recommended_action).toBe('omc recover');
+  });
+
+  it('leaves out an interruption that was dismissed, until the offers file cannot be read', async () => {
+    hostRows([]);
+    writeRecoverState('K', 'started');
+    writeRecoverState('L', 'started');
+    const globalRoot = join(root, 'global');
+    const listed = async () => (await collectAttention({ cwd: repo, env })).items.map((entry) => entry.session_id).sort();
+    expect(await listed()).toEqual(['K', 'L']);
+
+    expect(await recoverDismissCommand(['K'], { globalRoot }, () => {})).toBe(0);
+    expect(await listed()).toEqual(['L']);
+
+    writeFileSync(join(globalRoot, 'recover', 'offers.json'), 'not json');
+    expect(await listed()).toEqual(['K', 'L']);
   });
 });
 

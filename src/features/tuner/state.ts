@@ -1,14 +1,20 @@
 /**
- * Switch, limits and pause of the offline tuners. The state is one file per project, next to the other OMC state:
- * <omcRoot>/state/tuner.json. The tuners are off until `omc tune on` writes mode "on".
+ * Switch, limits and pause of the offline tuners.
+ *
+ * The mode is per user, never per repository: it lives in <global state>/tuner/<project key>/mode.json, where the key is a
+ * hash of the project's real root path. The rest of the state (call counts, dates, activations) is one file per project,
+ * <omcRoot>/state/tuner.json. A mode field in that repository file is ignored, so a clone of another project cannot turn
+ * the tuners on. The tuners are off until `omc tune on` writes mode "on" to the user file.
  */
 
-import { mkdirSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { acquireFileLockSync, releaseFileLockSync, type FileLockHandle } from '../../lib/file-lock.js';
 import { getOmcRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import { resolveProjectMemoryRoot } from '../../hooks/project-memory/root.js';
+import { getGlobalOmcStatePath } from '../../utils/paths.js';
 
 export type TunerName = 'skills' | 'preferences';
 export type TunerMode = 'on' | 'off';
@@ -25,6 +31,10 @@ export interface TunerState {
   skillTunedAt: Record<string, number>;
   /** Skill activations that a tuning has used: the count of skill_activated events by skill name and session. */
   skillActivations?: Record<string, Record<string, number>>;
+  /** Per directive id, the epoch ms of the newest user message each checkout has checked. Local: never in the project memory. */
+  checkedAt?: Record<string, Record<string, number>>;
+  /** Per directive id, the answers in a row that each checkout could not read. Local, like checkedAt. */
+  unreadableRuns?: Record<string, Record<string, number>>;
 }
 
 export const DAY_MS = 24 * 60 * 60 * 1000;
@@ -49,8 +59,26 @@ function tunerRoot(directory: string): string {
   return getOmcRoot(projectRoot);
 }
 
+// The repository file of the state. Its mode field is never read.
 export function tunerStatePath(directory: string): string {
   return join(tunerRoot(directory), 'state', 'tuner.json');
+}
+
+// The key of the project in the user directory: the hash of its real root path. The remote URL and the workspace marker id
+// come from the repository itself, so a clone of another project would share them.
+function projectKey(directory: string): string {
+  const root = tunerProjectRoot(directory);
+  let realRoot = root;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    // A root that does not exist has no real path: the key is the path as given.
+  }
+  return createHash('sha256').update(realRoot).digest('hex').slice(0, 16);
+}
+
+function tunerModePath(directory: string): string {
+  return getGlobalOmcStatePath('tuner', projectKey(directory), 'mode.json');
 }
 
 // The lock of the model calls: one call of any tuner at a time.
@@ -68,7 +96,24 @@ function readActivations(value: unknown): Record<string, Record<string, number>>
   ]));
 }
 
-export function readTunerState(directory: string): TunerState {
+function readPerCheckout(value: unknown): Record<string, Record<string, number>> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  return Object.fromEntries(Object.entries(value).map(([directive, checkouts]) => [
+    directive,
+    Object.fromEntries(Object.entries(checkouts && typeof checkouts === 'object' ? checkouts : {}).filter((entry): entry is [string, number] => typeof entry[1] === 'number')),
+  ]));
+}
+
+function readMode(directory: string): TunerMode {
+  try {
+    const value = JSON.parse(readFileSync(tunerModePath(directory), 'utf8'));
+    return value?.mode === 'on' ? 'on' : 'off';
+  } catch {
+    return 'off';
+  }
+}
+
+function readRepositoryState(directory: string): Omit<TunerState, 'mode'> {
   let value: Record<string, unknown>;
   try {
     value = JSON.parse(readFileSync(tunerStatePath(directory), 'utf8'));
@@ -79,23 +124,31 @@ export function readTunerState(directory: string): TunerState {
   const calls = (value.calls && typeof value.calls === 'object' ? value.calls : {}) as Record<string, unknown>;
   const tuned = value.skillTunedAt && typeof value.skillTunedAt === 'object' ? value.skillTunedAt as Record<string, unknown> : {};
   return {
-    mode: value.mode === 'on' ? 'on' : 'off',
     pausedUntil: typeof value.pausedUntil === 'number' ? value.pausedUntil : undefined,
     calls: { skills: isNumberList(calls.skills), preferences: isNumberList(calls.preferences) },
     lastRunAt: typeof value.lastRunAt === 'number' ? value.lastRunAt : undefined,
     skillTunedAt: Object.fromEntries(Object.entries(tuned).filter((entry): entry is [string, number] => typeof entry[1] === 'number')),
     skillActivations: readActivations(value.skillActivations),
+    checkedAt: readPerCheckout(value.checkedAt),
+    unreadableRuns: readPerCheckout(value.unreadableRuns),
   };
 }
 
+export function readTunerState(directory: string): TunerState {
+  return { ...readRepositoryState(directory), mode: readMode(directory) };
+}
+
+// Writes the state to the repository file. The mode is left out (undefined is not serialized): setTunerMode owns it.
 export function writeTunerState(directory: string, state: TunerState): void {
   const file = tunerStatePath(directory);
   mkdirSync(dirname(file), { recursive: true });
-  atomicWriteJsonSync(file, state);
+  atomicWriteJsonSync(file, { ...state, mode: undefined });
 }
 
 export function setTunerMode(directory: string, mode: TunerMode): void {
-  writeTunerState(directory, { ...readTunerState(directory), mode });
+  const file = tunerModePath(directory);
+  mkdirSync(dirname(file), { recursive: true });
+  atomicWriteJsonSync(file, { mode });
 }
 
 export function isTunerOn(directory: string): boolean {

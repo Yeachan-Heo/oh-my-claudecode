@@ -8,7 +8,8 @@
  * `omc budget usd <amount>` (run limit file under the state root) or by OMC_RUN_BUDGET_TOKENS and
  * OMC_RUN_BUDGET_USD under OMC_BUDGET_ENFORCE=hard:
  *   90% of the limit    additionalContext once per run (the model sees it) and a systemMessage (the user sees it)
- *   100% of the limit   every tool is denied except Read, Glob, Grep, Skill cancel, state_clear, AskUserQuestion,
+ *   100% of the limit   every tool is denied except Read, Glob, Grep, ToolSearch, Skill cancel, state_clear, state_read,
+ *                       state_list_active, state_get_status, AskUserQuestion,
  *                       state_write with active false (the run ends), and, under the state root, Write or Edit of
  *                       the budget report and of a prd.json or progress.txt (outside usage/ and state/budget-gate/).
  *                       Every other write under the state root, mode state and run files included, is denied
@@ -111,8 +112,9 @@ async function loopAction(payload) {
 const SESSION_FILE_NAMES = new Set(['prd.json', 'progress.txt']);
 
 /**
- * At the limit, these calls still go through: reading, cancelling the run (Skill cancel), state_clear, asking the user (who
- * may raise the limit), and state_write with active false, which ends the run. Write and Edit pass only for the budget
+ * At the limit, these calls still go through: reading, loading tools (ToolSearch), reading run state (state_read,
+ * state_list_active, state_get_status), cancelling the run (Skill cancel), state_clear, asking the user (who may raise the
+ * limit), and state_write with active false, which ends the run. Write and Edit pass only for the budget
  * report (its exact path) and for a prd.json or progress.txt under the state root; a file under usage/ or state/budget-gate/
  * is not one of them, since those hold the budget's own ledger and gate state. Every other write under the state root is
  * denied, mode state and run files included: a state_write with active true can set a new started_at, and a write to
@@ -123,6 +125,7 @@ function isAllowedAtLimit(payload, stateRoot) {
   const name = String(payload.tool_name ?? '');
   if (name === 'Skill' && /cancel/i.test(String(payload.tool_input?.skill ?? ''))) return true;
   if (/(^|__)state_clear$/.test(name) || name === 'AskUserQuestion') return true;
+  if (name === 'ToolSearch' || /(^|__)(state_read|state_list_active|state_get_status)$/.test(name)) return true;
   if (/(^|__)state_write$/.test(name)) return payload.tool_input?.active === false;
   if (name !== 'Write' && name !== 'Edit') return false;
   const target = payload.tool_input?.file_path;

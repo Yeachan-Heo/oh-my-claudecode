@@ -232,6 +232,10 @@ function isExplicitAskSlashInvocation(prompt) {
   return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse|copilot|opencode|blackbox|openhands)\b/i.test(prompt);
 }
 
+function isExplicitTeamSlashInvocation(prompt) {
+  return /^\s*\/(?:oh-my-claudecode:)?team(?:\s|$)/i.test(prompt);
+}
+
 function isRetiredSlashInvocation(prompt) {
   return /^\s*\/(?:omc:|oh-my-claudecode:)?(?:ultrawork|ulw|uw|울트라워크|ウルトラワーク|ccg|claude-codex-gemini|씨씨지|シーシージー|ultraqa|omc-teams)(?=\s|$|[?!.,;:])/i.test(prompt);
 }
@@ -241,10 +245,19 @@ const ANTI_SLOP_EXPLICIT_PATTERN = /\b(ai[\s-]?slop|anti[\s-]?slop|deslop|de[\s-
 const ANTI_SLOP_ACTION_PATTERN = /\b(clean(?:\s*up)?|cleanup|refactor|simplify|dedupe|de-duplicate|prune)\b/i;
 const ANTI_SLOP_SMELL_PATTERN = /\b(slop|duplicate(?:d|s)?|duplication|dead\s+code|unused\s+code|over[\s-]?abstract(?:ion|ed)?|wrapper\s+layers?|boundary\s+violations?|needless\s+abstractions?|unnecessary\s+abstractions?|ai[\s-]?generated|generated\s+code|tech\s+debt)\b/i;
 
+// Action + smell must share one sentence: a long review prompt can say
+// "duplicate execution" in one place and "simplify the architecture" far later.
+// Explicit "ai-slop"/"deslop" still goes through the informational-mention filter.
 function isAntiSlopCleanupRequest(text) {
-  return hasActionableKeyword(text, ANTI_SLOP_EXPLICIT_PATTERN) ||
-    (ANTI_SLOP_ACTION_PATTERN.test(text) && ANTI_SLOP_SMELL_PATTERN.test(text));
+  if (hasActionableKeyword(text, ANTI_SLOP_EXPLICIT_PATTERN)) return true;
+  return text.split(/[.!?;\n]+/).some((sentence) =>
+    ANTI_SLOP_ACTION_PATTERN.test(sentence) && ANTI_SLOP_SMELL_PATTERN.test(sentence));
 }
+
+// Skills that edit code; never auto-routed when the prompt forbids implementation.
+const CODE_EDITING_SKILLS = new Set(['ai-slop-cleaner', 'autopilot', 'ralph', 'ultragoal', 'tdd']);
+// The apostrophe in "don't" may be typographic (U+2019, U+02BC) and the hyphen in "read-only" a Unicode dash (U+2010, U+2011).
+const NO_IMPLEMENT_PATTERN = /\b(?:do\s+not|don['\u2019\u02BC]?t|never|without)\s+(?:begin\s+|start\s+)?implement(?:ing|ation)?\b|\bno\s+(?:code\s+)?(?:changes|edits)\b|\bread[\s\-\u2010\u2011]only\s+(?:review|audit|investigation)\b/i;
 
 /** Review-outcome labels that appear together in seeded review instruction text. */
 const REVIEW_SEED_OUTCOME_RES = [
@@ -1413,6 +1426,45 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   return hasInformationalIntent;
 }
 
+// A keyword in a question asks about the mode; it does not start it. The question is the keyword's clause ending in "?"
+// or a sentence that opens with "should I", "how do I" or "do I". "can/could/would/will you ..." is a request, as in the
+// autopilot grammar, and an explicit slash or "force:" prefix still counts.
+const KEYWORD_QUESTION_START = /^\s*["'(*_`]*(?:should\s+i|how\s+do\s+i|do\s+i)\b/i;
+// The text before the keyword in its sentence is only an imperative opener: a list marker, quotes, and "use", "run" or "start".
+const IMPERATIVE_KEYWORD_HEAD = /^\s*(?:[-*+>#]+\s+)?["'(*_`]*(?:(?:use|run|start)\s+)?$/i;
+// "can you run ..." before the keyword in the same sentence, e.g. "but can you run ralph now ...".
+const KEYWORD_REQUEST_BEFORE = /\b(?:can|could|would|will)\s+you\s+(?:\S+\s+){0,3}$/i;
+// A question sentence opens with a question word or an auxiliary: "what is ...", "is ...", "does ...", "can ...".
+const KEYWORD_QUESTION_FORM = /^\s*(?:[-*+>#]+\s+)?["'(*_`]*(?:what|how|why|when|where|which|who|is|are|was|were|do|does|did|can|could|would|will|should|shall|may|might|must|has|have|had)\b/i;
+// An emergency stop that opens its line is never disabled by a question about it. Mid-sentence it is an ordinary keyword:
+// "what does cancelomc do?" asks about it.
+const EMERGENCY_STOP_KEYWORD_PATTERN = /^(?:cancelomc|stopomc)$/i;
+function isLeadingEmergencyStop(text, position, keywordLength) {
+  const { start } = getLineBounds(text, position);
+  return EMERGENCY_STOP_KEYWORD_PATTERN.test(text.slice(position, position + keywordLength)) &&
+    /^\s*(?:[-*+>#]+\s+)?["'(*_`]*$/.test(text.slice(start, position));
+}
+// Opt-in: only OMC_KEYWORD_QUESTION_GATE=1 turns the question gate on. Otherwise a keyword in a question starts its mode as on dev.
+function isQuestionAboutKeyword(text, position, keywordLength) {
+  if (process.env.OMC_KEYWORD_QUESTION_GATE !== '1') return false;
+  if (isLeadingEmergencyStop(text, position, keywordLength)) return false;
+  const { start, end } = getLineBounds(text, position);
+  const head = text.slice(start, position);
+  if (/(?:^|[\s"'(])[\/$!](?:oh-my-claudecode:|omc:)?$/i.test(head) || /\bforce:\s*$/i.test(head)) return false;
+  const sentenceHead = head.replace(/^.*[.!?]\s*/, '');
+  if (KEYWORD_REQUEST_BEFORE.test(sentenceHead)) return false;
+  // A '?' later on the line asks about the keyword. A comma or semicolon before it keeps the keyword a request, unless the
+  // sentence before the keyword is a question: "does ralph fix the bug, or is that too big?" is a question, while
+  // "ralph fix the bug, ok?" is a request. A command verb right after an imperative keyword is a request without a comma:
+  // "ralph fix the bug ok?"; "does ralph handle merge conflicts?" is a question.
+  const rest = text.slice(position + keywordLength, end);
+  const commandVerbRequest = hasLeadingCommandVerb(text, position, keywordLength) && IMPERATIVE_KEYWORD_HEAD.test(sentenceHead);
+  const questionBeforeComma = /^[^.!?,;]*\?/.test(rest);
+  const questionWithComma = KEYWORD_QUESTION_FORM.test(sentenceHead) && /^[^.!?]*\?/.test(rest);
+  const endsWithQuestion = (questionBeforeComma || questionWithComma) && !commandVerbRequest;
+  return endsWithQuestion || KEYWORD_QUESTION_START.test(sentenceHead);
+}
+
 function hasActionableKeyword(text, pattern) {
   // Strip system-generated echo blocks (hook outputs, Stop-hook wrappers)
   // before searching for keywords. Otherwise pasting a previous
@@ -1430,7 +1482,13 @@ function hasActionableKeyword(text, pattern) {
       continue;
     }
 
-    if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+    // With the question gate on, a line-opening emergency stop is not dropped as informational context ("stopomc it keeps looping, why is it still running?").
+    if (!(process.env.OMC_KEYWORD_QUESTION_GATE === '1' && isLeadingEmergencyStop(searchText, match.index, match[0].length)) &&
+        isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+      continue;
+    }
+
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
       continue;
     }
 
@@ -1469,6 +1527,10 @@ function hasExplicitActionableKeyword(text, pattern) {
       continue;
     }
 
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
+      continue;
+    }
+
     if (!hasExplicitWorkflowInvocationContext(searchText, match.index, match[0].length, match[0])) {
       continue;
     }
@@ -1498,6 +1560,10 @@ function hasActionableRalphKeyword(text, pattern) {
       /[а-яё]/iu.test(searchText[match.index + match[0].length])) continue;
 
     if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+      continue;
+    }
+
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
       continue;
     }
 
@@ -1774,6 +1840,10 @@ function hasActionableRalplanKeyword(text, pattern) {
     }
 
     if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+      continue;
+    }
+
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
       continue;
     }
 
@@ -2110,6 +2180,41 @@ function createHookOutput(additionalContext) {
       additionalContext
     }
   };
+}
+
+// Modes that get the requires notice (project-requirements.mjs) when they start.
+const REQUIREMENT_NOTICE_MODES = new Set(['ralph', 'autopilot', 'team']);
+
+// An explicit /team starts a run, so it is a notice mode unless team is off.
+function explicitTeamModes(prompt, directory) {
+  return isExplicitTeamSlashInvocation(prompt) && !keywordSkillDenied('team', directory) ? ['team'] : [];
+}
+
+// The requires notice for the runs that start in `modes`: `context` is the text for additionalContext, `systemMessage` the bare
+// notice (both '' when nothing is missing). Each part has its own try/catch, so a failing part gives '' and the hook goes on. Never throws.
+async function startNotices(directory, sessionId, modes) {
+  let notice = '';
+  try {
+    if (modes.some(mode => REQUIREMENT_NOTICE_MODES.has(mode))) {
+      const { projectRequirementsNotice } = await import(pathToFileURL(join(__dirname, 'lib', 'project-requirements.mjs')).href);
+      notice = projectRequirementsNotice(directory, process.env, process.platform);
+    }
+  } catch { /* fail-open: no notice */ }
+  if (!notice) return { context: '', systemMessage: '' };
+  try {
+    if (typeof sessionId === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId)) {
+      const { recordNotice } = await import(pathToFileURL(join(__dirname, 'lib', 'project-requirements.mjs')).href);
+      const { writePath } = await resolveSessionStatePathsForHook(directory, 'requirements-notice', sessionId);
+      recordNotice(writePath, notice, Date.now());
+    }
+  } catch { /* fail-open: the notice is shown again next time */ }
+  return { context: `[OMC CHECK] ${notice} Tell the user this first, before other work.\n\n`, systemMessage: notice };
+}
+
+// Sets systemMessage on a hook output, when there is one to set.
+function withSystemMessage(output, systemMessage) {
+  if (systemMessage) output.systemMessage = systemMessage;
+  return output;
 }
 
 /**
@@ -2554,8 +2659,9 @@ async function main() {
         const resumedPrompt = await resumeWorkflowProfile(directory, invocationSessionId, workflowInvocation.workflowName);
         if (resumedPrompt === false) throw new Error('workflow_descriptor_integrity_failed');
         if (resumedPrompt) {
+          const notice = await startNotices(directory, sessionId, ['autopilot']);
           commitWorkContextNote();
-          console.log(JSON.stringify(createHookOutput(workContextNoteText + resumedPrompt)));
+          console.log(JSON.stringify(withSystemMessage(createHookOutput(workContextNoteText + notice.context + resumedPrompt), notice.systemMessage)));
           return;
         }
         const workflow = selectWorkflowProfile(directory, workflowInvocation.workflowName);
@@ -2563,8 +2669,9 @@ async function main() {
         if (!stagePrompt) {
           throw new Error('Could not persist workflow state.');
         }
+        const notice = await startNotices(directory, sessionId, ['autopilot']);
         commitWorkContextNote();
-        console.log(JSON.stringify(createHookOutput(workContextNoteText + stagePrompt)));
+        console.log(JSON.stringify(withSystemMessage(createHookOutput(workContextNoteText + notice.context + stagePrompt), notice.systemMessage)));
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Workflow activation failed.';
         console.log(JSON.stringify(createHookOutput(
@@ -2700,8 +2807,9 @@ async function main() {
 
     // No matches - pass through (with any opt-in note that is due)
     if (enabledMatches.length === 0) {
-      console.log(JSON.stringify(taskSizeNotes.length > 0
-        ? createHookOutput(taskSizeNotes.join(''))
+      const notice = await startNotices(directory, sessionId, explicitTeamModes(prompt, directory));
+      console.log(JSON.stringify(taskSizeNotes.length > 0 || notice.context
+        ? withSystemMessage(createHookOutput(notice.context + taskSizeNotes.join('')), notice.systemMessage)
         : { continue: true, suppressOutput: true }));
       commitTaskSizeNotes();
       return;
@@ -2719,6 +2827,9 @@ async function main() {
 
     // Resolve conflicts
     let resolved = resolveConflicts(uniqueMatches.filter((m) => !keywordSkillDenied(m.name, directory)));
+    if (NO_IMPLEMENT_PATTERN.test(cleanPrompt) && !/^\s*\//.test(prompt)) {
+      resolved = resolved.filter((m) => !CODE_EDITING_SKILLS.has(m.name));
+    }
 
     // Route cancellation without mutating state; the cancel workflow commits the primary mode first.
     if (resolved.length > 0 && resolved[0].name === 'cancel') {
@@ -2758,7 +2869,9 @@ async function main() {
       }
     }
 
-    const additionalContextParts = [...taskSizeNotes, ...(gateNote ? [gateNote] : [])];
+    // The requires notice for the runs that start here: the activated states and an explicit /team.
+    const requirementsNotice = await startNotices(directory, sessionId, [...stateModes.map(m => m.name), ...explicitTeamModes(prompt, directory)]);
+    const additionalContextParts = [...(requirementsNotice.context ? [requirementsNotice.context] : []), ...taskSizeNotes, ...(gateNote ? [gateNote] : [])];
     for (const [keywordName, message] of [
       ['deepsearch', SEARCH_MESSAGE],
       ['analyze', ANALYZE_MESSAGE],
@@ -2775,7 +2888,7 @@ async function main() {
     }
 
     if (resolved.length === 0 && additionalContextParts.length > 0) {
-      console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      console.log(JSON.stringify(withSystemMessage(createHookOutput(additionalContextParts.join('')), requirementsNotice.systemMessage)));
       commitTaskSizeNotes();
       return;
     }
@@ -2803,10 +2916,13 @@ async function main() {
     }
 
     if (additionalContextParts.length > 0) {
-      console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      console.log(JSON.stringify(withSystemMessage(createHookOutput(additionalContextParts.join('')), requirementsNotice.systemMessage)));
       commitTaskSizeNotes();
       return;
     }
+
+    // Nothing survived the filters and no notice is due: pass the prompt through, as scripts/keyword-detector.mjs does.
+    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
   } catch (error) {
     // On any error, allow continuation
     console.log(JSON.stringify({ continue: true, suppressOutput: true }));
