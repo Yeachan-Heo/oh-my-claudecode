@@ -1162,6 +1162,7 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
     const { readTeamEventsByType } = await import('../../team/events.js');
     const { deriveWorkerAttention, formatWorkerAttention } = await import('../../team/worker-attention.js');
     const { isTeamWaitRunning } = await import('../../team/team-wait.js');
+    const { renderTaskFailureLines, resolveTaskFailureLimit } = await import('../../team/state/task-failures.js');
     const snapshot = await monitorTeamV2(teamName, cwd);
     if (!snapshot) {
       console.log(`No team state found for ${teamName}`);
@@ -1169,14 +1170,16 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
     }
     const now = Date.now();
     const attention = deriveWorkerAttention(snapshot, { now, stallGraceMs: 0 });
+    const { readTeamConfig } = await import('../../team/monitor.js');
+    const config = await readTeamConfig(teamName, cwd);
+    const failureLimit = resolveTaskFailureLimit(config?.task_failure_limit);
+    const workerNames = (config?.workers ?? []).map((worker) => worker.name);
     const leaderGuidance = deriveTeamLeaderGuidance({
-      ...buildTeamLeaderGuidanceInput(snapshot),
+      ...buildTeamLeaderGuidanceInput(snapshot, failureLimit),
       attention: attention.length,
       wait: { teamName, running: await isTeamWaitRunning(teamName, cwd) },
     });
     const latestLeaderNudge = (await readTeamEventsByType(teamName, 'team_leader_nudge', cwd)).at(-1);
-    const { readTeamConfig } = await import('../../team/monitor.js');
-    const config = await readTeamConfig(teamName, cwd);
     console.log(`team=${snapshot.teamName} instance_id=${config?.instance_id ?? 'n/a'} phase=${snapshot.phase}`);
     if (config?.sleep) console.log(`sleep=${config.sleep.phase}`);
     console.log(`workspace_mode=${config?.workspace_mode ?? 'single'} worktree_mode=${config?.worktree_mode ?? 'disabled'} team_state_root=${config?.team_state_root ?? 'n/a'}`);
@@ -1191,6 +1194,9 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
       }
     }
     console.log(`tasks: total=${snapshot.tasks.total} pending=${snapshot.tasks.pending} blocked=${snapshot.tasks.blocked} in_progress=${snapshot.tasks.in_progress} completed=${snapshot.tasks.completed} failed=${snapshot.tasks.failed}`);
+    for (const line of renderTaskFailureLines(snapshot.tasks.items, failureLimit, teamName, workerNames)) {
+      console.log(line);
+    }
     for (const entry of attention) {
       console.log(formatWorkerAttention(entry, now));
     }

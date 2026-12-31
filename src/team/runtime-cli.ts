@@ -32,7 +32,8 @@ import { absPath, TeamPaths, teamStateRoot } from './state-paths.js';
 import { canonicalRecoveryPayloadHash, isSafeRecoveryRequestId, readRecoveryFinalState, readRecoveryOutcome, readRecoveryRequestReservation } from './recovery-request-store.js';
 import { runWorkerActivationGate, type RecoveryActivationGate } from './worker-activation-gate.js';
 import { readAndConsumeWorkerLaunchDescriptor, runWorkerLaunchBootstrap } from './worker-launch-ack.js';
-import { readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
+import { readRevisionedTeamConfig, readTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
+import { resolveTaskFailureLimit } from './state/task-failures.js';
 import { checkOwnerFence, currentProcessStartIdentity, requireOwnerProcessIdentity, type OwnerFence } from './team-owner-epoch.js';
 import { assertTeamInstanceUnderLock, createTeamInstanceBinding, withTeamInstanceLifecycleLock } from './team-instance.js';
 import { runTmuxServerIdentityGuard } from './tmux-session.js';
@@ -1213,7 +1214,8 @@ export async function main(): Promise<void> {
       process.stderr.write(
         `[runtime-cli/v2] phase=${snap.phase} pending=${snap.tasks.pending} blocked=${snap.tasks.blocked} in_progress=${snap.tasks.in_progress} completed=${snap.tasks.completed} failed=${snap.tasks.failed} dead=${snap.deadWorkers.length} totalMs=${snap.performance.total_ms}\n`,
       );
-      const leaderGuidance = deriveTeamLeaderGuidance(buildTeamLeaderGuidanceInput(snap));
+      const failureLimit = resolveTaskFailureLimit((await readTeamConfig(teamName, cwd))?.task_failure_limit);
+      const leaderGuidance = deriveTeamLeaderGuidance(buildTeamLeaderGuidanceInput(snap, failureLimit));
       process.stderr.write(
         `[runtime-cli/v2] leader_next_action=${leaderGuidance.nextAction} reason=${leaderGuidance.reason}\n`,
       );

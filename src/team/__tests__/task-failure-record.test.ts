@@ -1,14 +1,27 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtemp, mkdir, rm, writeFile } from 'fs/promises';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { executeTeamApiOperation } from '../api-interop.js';
-import { readTaskFailureRecord, recordTaskFailure, recordTaskInterruption } from '../state/task-failures.js';
-import type { TeamTaskFailureRecord } from '../types.js';
+import { notifyTaskBlocked } from '../task-failure-notice.js';
+import {
+  readTaskFailureRecord,
+  recordTaskFailure,
+  recordTaskInterruption,
+  renderTaskFailureLines,
+} from '../state/task-failures.js';
+import { formatOmcCliInvocation } from '../../utils/omc-cli-rendering.js';
+import type { TeamTask, TeamTaskFailureRecord } from '../types.js';
+
+vi.mock('../api-interop.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../api-interop.js')>();
+  return { ...original, executeTeamApiOperation: vi.fn(original.executeTeamApiOperation) };
+});
 
 const TEAM = 'task-failure-record-team';
 const WORKER = 'worker-1';
+const AT = '2026-03-06T00:00:00.000Z';
 
 let cwd: string;
 let previousHome: string | undefined;
@@ -182,5 +195,152 @@ describe('task failure record helpers', () => {
     const first = recordTaskInterruption({}, 'recovery-1');
     const second = recordTaskInterruption({ failure_record: first }, 'recovery-1');
     expect(second.interruptions?.count).toBe(1);
+  });
+});
+
+/** The retry command as the code renders it for this install, so the test does not depend on `omc` being on PATH. */
+function retryCommand(args: string): string {
+  return formatOmcCliInvocation(`team retry ${TEAM} ${args}`);
+}
+
+function failedTask(id: string, reasons: string[], owner = WORKER, subject = 'Fix parser'): TeamTask {
+  let failure_record: TeamTaskFailureRecord | undefined;
+  for (const reason of reasons) {
+    failure_record = recordTaskFailure({ failure_record }, { worker: owner, reason, source: 'worker', at: AT });
+  }
+  return { id, subject, description: '', status: 'failed', owner, created_at: AT, failure_record } as TeamTask;
+}
+
+function interruptedTask(id: string, interruptions: number): TeamTask {
+  let failure_record: TeamTaskFailureRecord | undefined;
+  for (let index = 1; index <= interruptions; index += 1) {
+    failure_record = recordTaskInterruption({ failure_record }, `recovery-${index}`);
+  }
+  return { id, subject: 'Export', description: '', status: 'in_progress', owner: WORKER, created_at: AT, failure_record } as TeamTask;
+}
+
+describe('renderTaskFailureLines', () => {
+  it('renders a blocked task with its reasons and the override command', () => {
+    const lines = renderTaskFailureLines(
+      [failedTask('4', ['tests red', 'tests red', 'migration timed out'], WORKER, 'Migrate schema')],
+      3,
+      TEAM,
+      [WORKER],
+    );
+
+    expect(lines).toEqual([
+      `task_blocked_after_failures=4 failures=3/3 subject="Migrate schema" next=${JSON.stringify(retryCommand("4 --override '<why it can work now>'"))}`,
+      `  failure 1 ${WORKER}: tests red`,
+      `  failure 2 ${WORKER}: tests red`,
+      `  failure 3 ${WORKER}: migration timed out`,
+    ]);
+  });
+
+  it('renders a failed task under the limit with its last reason and a plain retry', () => {
+    expect(renderTaskFailureLines([failedTask('2', ['tests red'])], 3, TEAM, [WORKER])).toEqual([
+      `task_failed=2 failures=1/3 subject="Fix parser" last_reason="tests red" next=${JSON.stringify(retryCommand('2'))}`,
+    ]);
+  });
+
+  it('leaves a placeholder worker in the retry command when the owner is no longer in the team', () => {
+    const [line] = renderTaskFailureLines([failedTask('2', ['tests red'], 'worker-2')], 3, TEAM, [WORKER]);
+
+    expect(line).toContain(`next=${JSON.stringify(retryCommand('2 --worker <name>'))}`);
+    expect(line).not.toContain('worker-2');
+  });
+
+  it('names the last failing worker in the retry command when that worker is still in the team', () => {
+    const task = {
+      ...failedTask('2', ['tests red'], 'worker-2'),
+      failure_record: recordTaskFailure({}, { worker: WORKER, reason: 'tests red', source: 'worker', at: AT }),
+    } as TeamTask;
+    const [line] = renderTaskFailureLines([task], 3, TEAM, [WORKER]);
+
+    expect(line).toContain(`next=${JSON.stringify(retryCommand(`2 --worker ${WORKER}`))}`);
+  });
+
+  it('counts failures without a limit when the limit is 0, and never blocks', () => {
+    expect(renderTaskFailureLines([failedTask('2', ['tests red', 'lint red', 'types red'])], 0, TEAM, [WORKER])).toEqual([
+      `task_failed=2 failures=3 subject="Fix parser" last_reason="types red" next=${JSON.stringify(retryCommand('2'))}`,
+    ]);
+  });
+
+  it('renders nothing for completed tasks and for tasks without interruptions', () => {
+    const completed = { ...failedTask('1', ['tests red']), status: 'completed' } as TeamTask;
+    const pending = { id: '3', subject: 'Plain', description: '', status: 'pending', created_at: AT } as TeamTask;
+
+    expect(renderTaskFailureLines([completed, pending], 3, TEAM, [WORKER])).toEqual([]);
+  });
+
+  it('renders an unfinished task with its interruptions from the first one', () => {
+    expect(renderTaskFailureLines([interruptedTask('5', 3)], 3, TEAM, [WORKER])).toEqual([
+      'task_interrupted=5 times=3 subject="Export" note="the worker died during this task 3 times"',
+    ]);
+    expect(renderTaskFailureLines([interruptedTask('5', 1)], 3, TEAM, [WORKER])).toEqual([
+      'task_interrupted=5 times=1 subject="Export" note="the worker died during this task 1 time"',
+    ]);
+  });
+});
+
+describe('notifyTaskBlocked', () => {
+  beforeEach(() => {
+    vi.mocked(executeTeamApiOperation).mockClear();
+  });
+
+  function sendCalls(): unknown[][] {
+    return vi.mocked(executeTeamApiOperation).mock.calls.filter(([operation]) => operation === 'send-message');
+  }
+
+  async function setTaskFailureLimit(limit: number): Promise<void> {
+    const path = join(getOmcRoot(cwd), 'state', 'team', TEAM, 'config.json');
+    const config = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
+    await writeFile(path, JSON.stringify({ ...config, task_failure_limit: limit }, null, 2));
+  }
+
+  it('sends the leader one notice with the reasons and the override command at the limit', async () => {
+    vi.mocked(executeTeamApiOperation).mockResolvedValueOnce({ ok: true, operation: 'send-message', data: {} });
+
+    await notifyTaskBlocked(TEAM, failedTask('4', ['tests red', 'lint red', 'types red']), cwd);
+
+    expect(sendCalls()).toEqual([[
+      'send-message',
+      {
+        team_name: TEAM,
+        from_worker: WORKER,
+        to_worker: 'leader-fixed',
+        body: `Task 4 failed 3 times and is not handed out again. Reasons: 1) tests red 2) lint red 3) types red `
+          + `Decide with: ${retryCommand("4 --override '<why it can work now>'")}`,
+      },
+      cwd,
+    ]]);
+  });
+
+  it('sends nothing while the task is under the limit', async () => {
+    await notifyTaskBlocked(TEAM, failedTask('4', ['tests red']), cwd);
+
+    expect(sendCalls()).toEqual([]);
+  });
+
+  it('reads the limit from the team config, so a limit of 0 sends nothing', async () => {
+    await setTaskFailureLimit(0);
+
+    await notifyTaskBlocked(TEAM, failedTask('4', ['a', 'b', 'c']), cwd);
+
+    expect(sendCalls()).toEqual([]);
+  });
+
+  it('logs a refused notice and resolves, so the task write stands', async () => {
+    vi.mocked(executeTeamApiOperation).mockResolvedValueOnce({
+      ok: false,
+      operation: 'send-message',
+      error: { code: 'invalid_input', message: 'boom' },
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await expect(notifyTaskBlocked(TEAM, failedTask('4', ['a', 'b', 'c']), cwd)).resolves.toBeUndefined();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('boom'));
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
