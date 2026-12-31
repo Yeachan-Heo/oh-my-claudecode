@@ -5,6 +5,7 @@
 
 import { describe, it, expect } from "vitest";
 import { renderBackgroundDetailed } from "../../hud/elements/background.js";
+import { renderTodosWithCurrent } from "../../hud/elements/todos.js";
 import {
   isCJKCharacter,
   isZeroWidth,
@@ -223,6 +224,61 @@ describe("sliceByWidth", () => {
   });
 });
 
+
+describe("emoji width", () => {
+  it.each([
+    ["simple emoji", "\u{1F680}\u{1F680}", 4],
+    ["emoji from the basic plane", "\u2705", 2],
+    ["text symbol shown as emoji", "\u2764\uFE0F", 2],
+    ["CJK symbol shown as emoji", "\u3297\uFE0F", 2],
+    ["skin tone", "\u{1F44D}\u{1F3FD}", 2],
+    ["skin tone on a text symbol", "\u261D\u{1F3FD}", 2],
+    ["skin tone on an emoji newer than Unicode 17", "\u{1FAF9}\u{1F3FD}", 2],
+    ["flag", "\u{1F1E7}\u{1F1F7}", 2],
+    ["two flags", "\u{1F1E7}\u{1F1F7}\u{1F1F0}\u{1F1F7}", 4],
+    ["subdivision flag", "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}", 2],
+    ["keycap", "1\uFE0F\u20E3", 2],
+    ["joined family", "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}", 2],
+    ["joined sequence that starts with a text symbol", "\u2764\uFE0F\u200D\u{1F525}", 2],
+  ])("counts the columns: %s", (_name, text, width) => {
+    expect(stringWidth(text)).toBe(width);
+    expect(stringWidth(`a${text}\uD55C`)).toBe(width + 3);
+  });
+
+  it.each([
+    ["digits and signs", "1#*", 3],
+    ["text symbols", "\u2714\u2764\u00A9\u2194", 4],
+    ["text symbol with the text selector", "\u2764\uFE0E", 1],
+    ["single regional indicator", "\u{1F1E7}", 1],
+    ["combining accent", "e\u0301", 1],
+  ])("does not widen %s", (_name, text, width) => {
+    expect(stringWidth(text)).toBe(width);
+  });
+
+  it("truncates emoji by their columns", () => {
+    expect(truncateToWidth("\u{1F680}".repeat(20), 10)).toBe(`${"\u{1F680}".repeat(3)}...`);
+  });
+
+  it.each([
+    ["flag", "\u{1F1E7}\u{1F1F7}"],
+    ["joined family", "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}"],
+    ["keycap", "1\uFE0F\u20E3"],
+  ])("keeps a %s whole when cutting", (_name, emoji) => {
+    expect(truncateToWidth(emoji.repeat(3), 3, "")).toBe(emoji);
+    expect(sliceByWidth(emoji.repeat(3), 2, 5)).toBe(emoji);
+    expect(sliceByWidth(emoji.repeat(3), 1, 4)).toBe(` ${emoji}`);
+  });
+
+  it("pads emoji to the requested columns", () => {
+    expect(padToWidth("\u{1F680}", 4)).toBe("\u{1F680}  ");
+  });
+
+  it("keeps an emoji task within 30 columns in the todo list", () => {
+    const rendered = renderTodosWithCurrent([{ content: "\u{1F680}".repeat(20), status: "in_progress" }]);
+    expect(stripAnsi(rendered!)).toContain(`${"\u{1F680}".repeat(13)}...`);
+    expect(stripAnsi(rendered!)).not.toContain("\u{1F680}".repeat(14));
+  });
+});
 
 describe("ANSI CSI parameter and intermediate bytes", () => {
   it.each([

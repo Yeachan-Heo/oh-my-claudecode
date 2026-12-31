@@ -9,7 +9,7 @@ import { DEFAULT_HUD_CONFIG, DEFAULT_ELEMENT_ORDER, DEFAULT_HUD_LABELS } from ".
 import { bold, dim } from "./colors.js";
 import { renderMetrics } from "./elements/metrics.js";
 import { isRuntimePackageLocal } from "../lib/version.js";
-import { stringWidth, getCharWidth } from "../utils/string-width.js";
+import { stringWidth, getCharWidth, characterAt } from "../utils/string-width.js";
 import { renderRalph } from "./elements/ralph.js";
 import {
   renderAgentsByFormat,
@@ -121,17 +121,15 @@ export function truncateLineToMaxWidth(line: string, maxWidth: number): string {
       continue;
     }
 
-    // Read the full code point (handles surrogate pairs for astral-plane chars like emoji)
-    const codePoint = line.codePointAt(i)!;
-    const codeUnits = codePoint > 0xffff ? 2 : 1;
-    const char = line.slice(i, i + codeUnits);
+    // Read the full character (handles surrogate pairs and emoji sequences)
+    const char = characterAt(line, i);
     const charWidth = getCharWidth(char);
 
     if (visibleWidth + charWidth > targetWidth) break;
 
     result += char;
     visibleWidth += charWidth;
-    i += codeUnits;
+    i += char.length;
   }
 
   // Append ANSI reset before ellipsis if any escape codes were seen,

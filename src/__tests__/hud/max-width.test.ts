@@ -134,11 +134,19 @@ describe('truncateLineToMaxWidth', () => {
     });
 
     it('handles emoji-only content', () => {
-      // Each emoji is width 1 in our getCharWidth (not CJK). 10 emoji = 10 columns.
+      // Each emoji is 2 columns wide. 10 emoji = 20 columns.
       const line = '\uD83D\uDE00\uD83D\uDE01\uD83D\uDE02\uD83D\uDE03\uD83D\uDE04\uD83D\uDE05\uD83D\uDE06\uD83D\uDE07\uD83D\uDE08\uD83D\uDE09';
       const result = truncateLineToMaxWidth(line, 6);
       expect(result).toMatch(/\.\.\.$/);
       expect(stringWidth(result)).toBeLessThanOrEqual(6);
+      expect(result).toBe('\uD83D\uDE00...');
+    });
+
+    it('does not cut inside an emoji sequence', () => {
+      const flag = '\u{1F1E7}\u{1F1F7}';
+      const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}';
+      expect(truncateLineToMaxWidth(flag.repeat(4), 6)).toBe(`${flag}...`);
+      expect(truncateLineToMaxWidth(`\x1b[31m${family.repeat(4)}\x1b[0m`, 7)).toBe(`\x1b[31m${family.repeat(2)}\x1b[0m...`);
     });
   });
 
