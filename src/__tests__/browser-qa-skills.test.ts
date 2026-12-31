@@ -45,6 +45,19 @@ describe('browser QA skills', () => {
     }
   });
 
+  it('browser skill has a sign-in section after Dialogs: stop, never type a credential, ask the user once, no retry loop', () => {
+    const text = read('browser', 'SKILL.md');
+    const dialogs = text.indexOf('\n## Dialogs\n');
+    const signIn = text.indexOf('\n## Sign-in pages\n');
+    expect(dialogs).toBeGreaterThan(-1);
+    expect(signIn).toBeGreaterThan(dialogs);
+    const rest = text.slice(signIn + 1);
+    const section = rest.slice(0, rest.indexOf('\n## '));
+    for (const phrase of ['stop there', 'Do not type, guess or look for a password', 'ask for one in the chat', 'headless: false', 'do not retry in a loop']) {
+      expect(section, phrase).toContain(phrase);
+    }
+  });
+
   it('report template matches the report structure the skill asks for', () => {
     const text = read('web-dogfood', 'references', 'report-template.md');
     for (const token of [
