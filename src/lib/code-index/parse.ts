@@ -13,6 +13,13 @@ import { EXT_TO_LANG } from '../../tools/ast-tools.js';
 import { SYMBOL_LANGUAGES, extractSymbols, type SymbolKind } from '../symbol-extract.js';
 
 export const WINDOW_LINES = 40;
+/**
+ * Version of what parseFile stores: the definitions, their names and signatures, the references, the Markdown names and the
+ * windows. The index keeps the version that wrote its rows and is emptied when it differs, so the files that an older parser
+ * stored, or skipped, are parsed again. Bump it whenever any of those change. Keep it below 1000: the store combines it with
+ * its schema version.
+ */
+export const PARSER_VERSION = 2;
 const BINARY_PROBE_BYTES = 8000;
 
 export interface ParsedDef {

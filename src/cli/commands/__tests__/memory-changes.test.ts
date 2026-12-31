@@ -531,6 +531,86 @@ describe('omc memory changes --undo', () => {
     expect(readMemory('feedback.md')).toBe(head);
   });
 
+  it('takes back a removal at the end of a file whose text ends after a blank line', async () => {
+    writeMemory('MEMORY.md', '# R\n\n## Old\n- x');
+    baseline();
+    sessionWrite('s1', { 'MEMORY.md': '# R\n' });
+
+    expect(await memoryChangesUndoCommand(idOf('s1'), scopeOf())).toBe(0);
+    expect(readMemory('MEMORY.md')).toBe('# R\n\n## Old\n- x');
+  });
+
+  it('takes an insertion back when a later change adds a blank line at its start', async () => {
+    writeMemory('MEMORY.md', '# R\n## S\n');
+    baseline();
+    sessionWrite('s1', { 'MEMORY.md': '# R\n\n## N\n## S\n' });
+    outsideWrite('MEMORY.md', '# R\n\n\n## N\n## S\n');
+
+    expect(await memoryChangesUndoCommand(idOf('s1'), scopeOf())).toBe(0);
+    expect(readMemory('MEMORY.md')).toBe('# R\n\n## S\n');
+  });
+
+  it('refuses to take a removal back when the line after it is not the one it was written before', async () => {
+    writeMemory('MEMORY.md', 'A\nB\nC\n');
+    baseline();
+    sessionWrite('s1', { 'MEMORY.md': 'A\nC\n' });
+    const id = idOf('s1');
+    // The row of the outside change is lost from the history, so the text is not the one the history has.
+    outsideWrite('MEMORY.md', 'A\nX\nC\n');
+    const changes = join(historyDirOf(memoryDir), 'changes.jsonl');
+    writeFileSync(
+      changes,
+      readFileSync(changes, 'utf8')
+        .split('\n')
+        .filter((line) => line === '' || JSON.parse(line).event !== 'cli')
+        .join('\n'),
+    );
+
+    expect(await memoryChangesUndoCommand(id, scopeOf())).toBe(1);
+    expect(readMemory('MEMORY.md')).toBe('A\nX\nC\n');
+    expect(stderrText()).toContain('the saved history of MEMORY.md does not match its text now');
+  });
+
+  it('refuses to undo a file over 256 KiB and says why', async () => {
+    writeMemory('MEMORY.md', 'A\n');
+    baseline();
+    sessionWrite('s1', { 'MEMORY.md': 'A\nB\n' });
+    const id = idOf('s1');
+    const big = `A\nB\n${'x'.repeat(300_000)}\n`;
+    writeFileSync(join(memoryDir, 'MEMORY.md'), big);
+
+    expect(await memoryChangesUndoCommand(id, scopeOf())).toBe(1);
+    expect(readMemory('MEMORY.md')).toBe(big);
+    expect(stderrText()).toContain('MEMORY.md is larger than 256 KiB');
+  });
+
+  it('names the later change to undo first when it touches the same lines', async () => {
+    writeMemory('MEMORY.md', 'A\n');
+    baseline();
+    sessionWrite('s1', { 'MEMORY.md': 'A\nB\n' });
+    const id = idOf('s1');
+    outsideWrite('MEMORY.md', 'A\nZZ\n');
+    const rows = readChanges(memoryDir);
+    const laterId = rows[rows.length - 1]?.id ?? '';
+
+    expect(await memoryChangesUndoCommand(id, scopeOf())).toBe(1);
+    expect(stderrText()).toContain(`Undo ${laterId} first: omc memory changes --undo ${laterId}.`);
+  });
+
+  it('puts the time of the undo in the modified field of the header, not in a line with the same text', async () => {
+    writeMemory('feedback.md', '---\nname: modified: *\nmodified: 2026-01-01\n---\nBody A\n');
+    baseline();
+    unlinkSync(join(memoryDir, 'feedback.md'));
+    recordMemoryChanges({ memoryDir, sessionId: '', event: 'cli' });
+    const rows = readChanges(memoryDir);
+    const deletion = rows[rows.length - 1]?.id ?? '';
+
+    expect(await memoryChangesUndoCommand(deletion, scopeOf())).toBe(0);
+    const lines = readMemory('feedback.md').split('\n');
+    expect(lines[1]).toBe('name: modified: *');
+    expect(lines[2]).toMatch(/^modified: \d{4}-\d{2}-\d{2}T/);
+  });
+
   it('reports an unknown change', async () => {
     baseline();
     expect(await memoryChangesUndoCommand('deadbeef', scopeOf())).toBe(1);

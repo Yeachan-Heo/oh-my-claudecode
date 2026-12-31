@@ -111,7 +111,13 @@ export function discoverCodexSessions(
     if (options.modifiedAfterMs !== undefined && !modifiedAtOrAfter(path, options.modifiedAfterMs)) continue;
     const meta = readSessionMeta(path);
     if (!meta || resolve(meta.cwd) !== current) continue;
-    const mtime = statSync(path).mtimeMs;
+    let mtime: number;
+    try {
+      mtime = statSync(path).mtimeMs;
+    } catch {
+      // The rollout was removed after it was listed: it is skipped, the rest are still listed.
+      continue;
+    }
     found.push({
       path,
       sessionId: meta.id,

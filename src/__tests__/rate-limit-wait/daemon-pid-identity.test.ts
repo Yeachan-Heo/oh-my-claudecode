@@ -108,6 +108,23 @@ describe('daemon PID file start identity', () => {
     expect(existsSync(pidFile)).toBe(false);
   });
 
+  it.skipIf(process.platform === 'win32')('writes the stop request for the PID before it signals that PID', () => {
+    const { pid } = startSleeper();
+    writeFileSync(pidFile, `${pid}\n${getProcessStartIdentitySync(pid)}`);
+    let requestAtSignal: string | null = null;
+    const kill = vi.spyOn(process, 'kill').mockImplementation((target, signal) => {
+      if (target === pid && signal === 'SIGTERM') requestAtSignal = readFileSync(`${pidFile}.stop`, 'utf-8');
+      return true;
+    });
+    try {
+      expect(stopDaemon(cfg).success).toBe(true);
+    } finally {
+      kill.mockRestore();
+    }
+
+    expect(requestAtSignal).toBe(String(pid));
+  });
+
   it('sends no signal and clears the file when the recorded identity differs', async () => {
     const { child, pid } = startSleeper();
     writeFileSync(pidFile, `${pid}\nidentity-of-another-process`);

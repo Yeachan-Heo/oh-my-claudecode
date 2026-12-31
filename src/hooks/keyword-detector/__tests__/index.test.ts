@@ -286,6 +286,11 @@ Final draft.`);
       expect(result).not.toContain('codex');
     });
 
+    it('should strip an extensionless path whose final segment has Latin diacritics', () => {
+      const result = sanitizeForKeywordDetection('open docs/zażółć-autopilot');
+      expect(result).not.toContain('autopilot');
+    });
+
     it('should NOT strip standalone words that look like single segments', () => {
       // "ask codex" should not be stripped since "codex" is not a path
       const result = sanitizeForKeywordDetection('ask codex to review');
@@ -1297,6 +1302,21 @@ This article argues that fake popularity signals damage trust in open source.`;
         );
         const autopilotMatch = result.find((r) => r.type === 'autopilot');
         expect(autopilotMatch).toBeUndefined();
+      });
+
+      it('should NOT detect autopilot quoted with „…“ or «…», while the same phrase unquoted activates', () => {
+        expect(detectKeywordsWithType('use autopilot on this task').find((r) => r.type === 'autopilot')).toBeDefined();
+        expect(
+          detectKeywordsWithType('The old ticket said „use autopilot“ on this task.').find((r) => r.type === 'autopilot'),
+        ).toBeUndefined();
+        expect(
+          detectKeywordsWithType('The old ticket said «use autopilot» on this task.').find((r) => r.type === 'autopilot'),
+        ).toBeUndefined();
+      });
+
+      it('should still detect autopilot in Polish „…“ quotes after a genuine activation verb', () => {
+        const result = detectKeywordsWithType('use „autopilot“ on this task');
+        expect(result.find((r) => r.type === 'autopilot')).toBeDefined();
       });
 
       it('should NOT detect autopilot when the execution directive is INSIDE the quoted text itself', () => {

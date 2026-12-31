@@ -154,20 +154,31 @@ function isBlock(hunk) {
 }
 
 // True when the added lines of a block are in `lines` at its index and the block stays inside the lines. An insertion may
-// not go after the final line break of the text.
-function fits(lines, { at, added }) {
+// not go after the final line break of the text; a removal may, when the block was written after a blank line at the end.
+function fits(lines, { at, added, prev, next }) {
   if (at + added.length > lines.length) return false;
-  if (added.length === 0 && at === lines.length && lines[lines.length - 1] === '') return false;
+  const endsText = prev === '' && next === null;
+  if (added.length === 0 && at === lines.length && lines[lines.length - 1] === '' && !endsText) return false;
   return sameLines(lines, at, added);
 }
 
+// True when the lines around a block are the ones it was written between: the line before it and the line after its added
+// lines. A null neighbour is the start or the end of the text; at the end, the empty element after a final line break counts.
+function neighboursFit(lines, { at, added, prev, next }) {
+  const end = at + added.length;
+  if ((at > 0 ? lines[at - 1] : null) !== prev) return false;
+  if (next === null) return end >= endIndex(lines);
+  return lines[end] === next;
+}
+
 // The lines with the blocks taken back exactly, last block first: each block with added lines must be where it was
-// written, and its removed lines go back in its place. Null when a block does not fit.
+// written, between the lines it was written next to, and its removed lines go back in its place. Null when a block does
+// not fit.
 function undoBlocks(lines, hunks) {
   let result = lines;
   for (let k = hunks.length - 1; k >= 0; k--) {
     const hunk = hunks[k];
-    if (!isBlock(hunk) || !fits(result, hunk)) return null;
+    if (!isBlock(hunk) || !fits(result, hunk) || !neighboursFit(result, hunk)) return null;
     const { at, removed, added } = hunk;
     result = [...result.slice(0, at), ...removed, ...result.slice(at + added.length)];
   }
@@ -176,8 +187,10 @@ function undoBlocks(lines, hunks) {
 
 // The range [s, e) of a text after one later change, given the blocks of that change in the text before it. A block that
 // comes after the range leaves it where it is; a block before it moves it by the lines the block added less the lines it
-// removed; a block that cuts through it gives null.
-function moveRange({ s, e }, hunks) {
+// removed. An insertion inside the range whose lines repeat the first lines of the block gives the same text as an insertion
+// before the block, so the range moves past it. Any other block that cuts through the range gives null. `block` holds the
+// lines of the range.
+function moveRange({ s, e }, hunks, block) {
   let shift = 0;
   let delta = 0;
   for (const { at, removed, added } of hunks) {
@@ -186,8 +199,12 @@ function moveRange({ s, e }, hunks) {
     const change = added.length - removed.length;
     delta += change;
     if (e <= hs) continue;
-    if (he > s) return null;
-    shift += change;
+    const repeatsStart = removed.length === 0 && hs - s === added.length && sameLines(block, 0, added);
+    if (he <= s || repeatsStart) {
+      shift += change;
+      continue;
+    }
+    return null;
   }
   return { s: s + shift, e: e + shift };
 }
@@ -215,18 +232,18 @@ export function undoChange(current, hunks, later = [], { appendAtEnd = false } =
   for (const hunk of hunks) {
     let range = { s: hunk.at, e: hunk.at + hunk.added.length };
     for (const step of later) {
-      range = moveRange(range, step);
+      range = moveRange(range, step, hunk.added);
       if (range === null) break;
     }
-    if (range !== null) moved.push({ ...range, removed: hunk.removed, added: hunk.added });
+    if (range !== null) moved.push({ ...range, removed: hunk.removed, added: hunk.added, prev: hunk.prev, next: hunk.next });
     else if (hunk.added.length === 0 && appendAtEnd) appended.push(...hunk.removed);
     else return { ok: false, reason: 'later' };
   }
   let result = current.split('\n');
   // Last block first: the blocks keep their order, so the place of each block before it stays where it is.
   for (let k = moved.length - 1; k >= 0; k--) {
-    const { s, e, removed, added } = moved[k];
-    if (!fits(result, { at: s, added })) return { ok: false, reason: 'chain' };
+    const { s, e, removed, added, prev, next } = moved[k];
+    if (!fits(result, { at: s, added, prev, next })) return { ok: false, reason: 'chain' };
     result = [...result.slice(0, s), ...removed, ...result.slice(e)];
   }
   if (appended.length > 0) {

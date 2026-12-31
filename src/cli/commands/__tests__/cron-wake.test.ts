@@ -527,6 +527,20 @@ describe('cron wake: run', () => {
     expect(rows.map((row) => row.event)).toEqual(['started', 'done', 'started', 'done']);
   });
 
+  it('a call that exits non-zero keeps the cost claude reported, so the budget counts what it spent', async () => {
+    addWakeJob('costly', "printf 'x\\n'\n", { maxUsd: 0.6, maxTotalUsd: 1 });
+
+    setReply({ is_error: true, result: 'Budget exhausted', total_cost_usd: 0.2 }, 1);
+    await runCli(['run', 'costly', '--cwd', cwd]);
+    const rows = readFileSync(ledgerFile('costly'), 'utf8').trim().split('\n').map((line) => JSON.parse(line) as { event: string; total_cost_usd?: number });
+    expect(rows.find((row) => row.event === 'done')?.total_cost_usd).toBe(0.2);
+
+    // 0.2 spent: 0.2 + 0.6 <= 1, so the second call goes ahead; with the reserved 0.6 booked for the failed call it would not.
+    setReply({ is_error: false, result: 'second', total_cost_usd: 0.1 });
+    await runCli(['run', 'costly', '--cwd', cwd]);
+    expect(modelCalls()).toBe(2);
+  });
+
   it('a run killed after its started row keeps its reservation against the total', async () => {
     addWakeJob('killed', "printf 'x\\n'\n", { maxUsd: 0.6, maxTotalUsd: 1 });
     const job = readJobs().find((entry) => entry.name === 'killed')!;

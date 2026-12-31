@@ -128,7 +128,7 @@ function fakeBaileys(options: { autoOpen?: boolean; saveCreds?: () => Promise<vo
       return socket;
     },
     useMultiFileAuthState: async () => ({ state: {}, saveCreds: options.saveCreds ?? (async () => undefined) }),
-    DisconnectReason: { loggedOut: 401, restartRequired: 515, forbidden: 403, multideviceMismatch: 411 },
+    DisconnectReason: { loggedOut: 401, restartRequired: 515, connectionReplaced: 440, forbidden: 403, multideviceMismatch: 411 },
   };
   return { module, sockets, sent };
 }
@@ -335,7 +335,7 @@ describe("whatsapp reconnect (fake timers)", () => {
     expect(fake.sockets).toHaveLength(2);
     fake.sockets[1].emit("connection.update", { connection: "open" });
     await vi.advanceTimersByTimeAsync(1000);
-    fake.sockets[1].emit("connection.update", closeWith(440));
+    fake.sockets[1].emit("connection.update", closeWith(428));
     await settle();
     await vi.advanceTimersByTimeAsync(1999);
     await settle();
@@ -383,6 +383,65 @@ describe("whatsapp reconnect (fake timers)", () => {
     ]);
     controller.abort();
     await run;
+  });
+
+  it("reconnects after a replacement that follows a connection which stayed open for a minute, as a send on the session causes it", async () => {
+    const fake = fakeBaileys();
+    const logs: string[] = [];
+    const controller = new AbortController();
+    const run = runWhatsAppInbound({
+      settings: { authDir: join(dir, "wa-replaced-after-stable"), homeChannel: undefined },
+      onMessage: noop,
+      signal: controller.signal,
+      log: (message) => logs.push(message),
+      loadModule: async () => fake.module,
+    });
+    await settle();
+    fake.sockets[0].emit("connection.update", { connection: "open" });
+    await vi.advanceTimersByTimeAsync(60_000);
+    fake.sockets[0].emit("connection.update", closeWith(440));
+    await settle();
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle();
+    expect(fake.sockets).toHaveLength(2);
+    fake.sockets[1].emit("connection.update", closeWith(440));
+    await settle();
+    await vi.advanceTimersByTimeAsync(1999);
+    await settle();
+    expect(fake.sockets).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
+    expect(fake.sockets).toHaveLength(3);
+    expect(logs.some((line) => line.startsWith("ERROR:"))).toBe(false);
+    controller.abort();
+    await run;
+  });
+
+  it("stops, with the reason logged, when a reconnect that did not stay open is replaced again", async () => {
+    const fake = fakeBaileys();
+    const logs: string[] = [];
+    const run = runWhatsAppInbound({
+      settings: { authDir: join(dir, "wa-replaced-twice"), homeChannel: undefined },
+      onMessage: noop,
+      signal: new AbortController().signal,
+      log: (message) => logs.push(message),
+      loadModule: async () => fake.module,
+    });
+    await settle();
+    fake.sockets[0].emit("connection.update", closeWith(440));
+    await settle();
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle();
+    expect(fake.sockets).toHaveLength(2);
+    fake.sockets[1].emit("connection.update", closeWith(440));
+    await run;
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle();
+    expect(fake.sockets).toHaveLength(2);
+    expect(fake.sockets[1].ended).toBe(1);
+    expect(logs.filter((line) => line.startsWith("ERROR:"))).toEqual([
+      "ERROR: WhatsApp replaced the connection again right after a reconnect (status 440); another client uses this session. Not reconnecting. Stop that client, then restart the reply listener",
+    ]);
   });
 
   it("opens the next socket at once only for the first restart request of a series", async () => {
@@ -930,6 +989,26 @@ describe("whatsapp chats, reconnect pause and pairing file", () => {
       process.off("unhandledRejection", unhandled);
       warn.mockRestore();
     }
+  });
+
+  it("reports a send as done only after its credential write has settled", async () => {
+    let finishWrite: () => void = noop;
+    const saveCreds = () => new Promise<void>((resolve) => (finishWrite = resolve));
+    const sender = fakeBaileys({ saveCreds });
+    const env = { OMC_WHATSAPP_AUTH_DIR: dir, OMC_WHATSAPP_HOME_CHANNEL: "15550001@s.whatsapp.net" };
+    const sending = sendWhatsApp({ event: "session-stop", sessionId: "s", message: "done" } as never, env, async () => sender.module);
+    await vi.waitFor(() => expect(sender.sockets[0]?.listeners.has("connection.update")).toBe(true));
+    sender.sockets[0].emit("creds.update", {});
+    sender.sockets[0].emit("connection.update", { connection: "open" });
+    let settled = false;
+    void sending.then(() => {
+      settled = true;
+    });
+    await tick();
+    expect(sender.sent).toEqual([{ jid: "15550001@s.whatsapp.net", content: { text: "done" } }]);
+    expect(settled).toBe(false);
+    finishWrite();
+    expect(await sending).toEqual({ platform: "whatsapp", success: true });
   });
 
   it("does not wait out the reconnect pause when aborted during it", async () => {

@@ -566,11 +566,14 @@ function commandText(value: string): string {
   ));
 }
 
-/** Approval state lives in the user config dir, never in the repository it is meant to protect. */
+/**
+ * Approval state lives in the user config dir, never in the repository it is meant to protect. The path is expanded to
+ * absolute, so a refusal that names it says where the store really is.
+ */
 function feedbackApprovalPath(directory: string): string {
   const root = resolve(directory);
   const key = createHash('sha256').update(root).digest('hex');
-  return join(getOmcConfigDir(), 'ralph-feedback-approvals', `${key}.json`);
+  return join(resolve(getOmcConfigDir()), 'ralph-feedback-approvals', `${key}.json`);
 }
 
 /** Short approval code binding the exact ordered command list to the resolved directory. */

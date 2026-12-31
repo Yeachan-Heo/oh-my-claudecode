@@ -35,6 +35,11 @@ describe("send failure hints", () => {
     expect(slackRetry("invalid_auth")).toStrictEqual({ delivered: "no", refusedKey: true });
   });
 
+  it("keeps the wait on a refused key", () => {
+    expect(httpRetry(401, { retryAfter: "2" })).toStrictEqual({ delivered: "no", refusedKey: true, afterMs: 2000 });
+    expect(slackRetry("invalid_auth", "3")).toStrictEqual({ delivered: "no", refusedKey: true, afterMs: 3000 });
+  });
+
   it("treats a cause with ENOTFOUND as not delivered", () => {
     const error = Object.assign(new TypeError("fetch failed"), { cause: { code: "ENOTFOUND" } });
     expect(networkRetry(error).delivered).toBe("no");
@@ -103,6 +108,8 @@ describe("httpRetry wait from the Retry-After header", () => {
     ["soon", undefined],
     ["NaN", undefined],
     ["1e3", undefined],
+    ["1e400", undefined],
+    ["0.0006", 1],
     ["", undefined],
   ])("reads Retry-After %j as afterMs %s", (header, expected) => {
     expect(httpRetry(429, { retryAfter: header })).toStrictEqual({ delivered: "no", ...withWait(expected) });
@@ -362,5 +369,31 @@ describe("networkRetry codes", () => {
     ["number", 111],
   ])("treats a thrown %s as possibly delivered", (_label, error) => {
     expect(networkRetry(error)).toStrictEqual({ delivered: "unknown" });
+  });
+
+  it("refuses an AggregateError when every connection attempt was refused before its connection", () => {
+    const attempts = [
+      Object.assign(new Error("connect"), { code: "ECONNREFUSED", syscall: "connect" }),
+      Object.assign(new Error("connect"), { code: "ETIMEDOUT", syscall: "connect" }),
+    ];
+    expect(networkRetry(new AggregateError(attempts, "fetch failed"))).toStrictEqual({ delivered: "no" });
+  });
+
+  it("refuses an AggregateError in the cause when every connection attempt was refused", () => {
+    const attempts = [Object.assign(new Error("connect"), { code: "ENOTFOUND", syscall: "getaddrinfo" })];
+    const error = Object.assign(new TypeError("fetch failed"), { cause: new AggregateError(attempts, "connect failed") });
+    expect(networkRetry(error)).toStrictEqual({ delivered: "no" });
+  });
+
+  it("treats an AggregateError as possibly delivered when one attempt failed after its connection", () => {
+    const attempts = [
+      Object.assign(new Error("connect"), { code: "ECONNREFUSED", syscall: "connect" }),
+      Object.assign(new Error("read"), { code: "ECONNRESET" }),
+    ];
+    expect(networkRetry(new AggregateError(attempts, "fetch failed"))).toStrictEqual({ delivered: "unknown" });
+  });
+
+  it("treats an AggregateError without attempts as possibly delivered", () => {
+    expect(networkRetry(new AggregateError([], "fetch failed"))).toStrictEqual({ delivered: "unknown" });
   });
 });

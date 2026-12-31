@@ -4,8 +4,8 @@
  * A Codex worker without one is matched here: by the launch marker in the rollout, or, when the worker has a worktree of
  * its own, by the single rollout started since the launch.
  */
-import { closeSync, existsSync, openSync, readdirSync, readSync } from 'fs';
-import { readFile } from 'fs/promises';
+import { existsSync, readdirSync } from 'fs';
+import { open, readFile, type FileHandle } from 'fs/promises';
 import { homedir } from 'os';
 import { join } from 'path';
 import { discoverCodexSessions } from '../features/session-import/discover.js';
@@ -27,6 +27,17 @@ const RESUMABLE_SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 /** Rollouts are matched from this long before the provider start: the start record and the rollout clock may differ. */
 const START_SLACK_MS = 5_000;
 const CHUNK_BYTES = 64 * 1024;
+/** Bounds the marker reads kept: the least recently read rollout is forgotten first. */
+const MARKER_READS_MAX = 512;
+
+/** A marker read of one rollout: the size and modification time it had, and whether it held the marker. */
+interface MarkerRead {
+  size: number;
+  mtimeMs: number;
+  holds: boolean;
+}
+/** Marker reads by rollout path and marker, so a rollout that has not changed is not read again. */
+const markerReads = new Map<string, MarkerRead>();
 
 export interface WorkerConversation {
   schema_version: 1;
@@ -94,30 +105,54 @@ export function codexHomeOfWorker(worker: WorkerInfo): string | null {
   return home.env.CODEX_HOME?.trim() || join(homedir(), '.codex');
 }
 
+function rememberMarkerRead(key: string, read: MarkerRead): void {
+  markerReads.delete(key);
+  markerReads.set(key, read);
+  if (markerReads.size <= MARKER_READS_MAX) return;
+  const oldest = markerReads.keys().next().value;
+  if (oldest !== undefined) markerReads.delete(oldest);
+}
+
+/** Whether the open file holds `needle` as bytes, read in chunks; see fileHolds. */
+async function holdsInChunks(handle: FileHandle, needle: Buffer): Promise<boolean> {
+  const buffer = Buffer.alloc(needle.length - 1 + CHUNK_BYTES);
+  let kept = 0;
+  let position = 0;
+  for (;;) {
+    const { bytesRead } = await handle.read(buffer, kept, CHUNK_BYTES, position);
+    if (bytesRead === 0) return false;
+    const filled = kept + bytesRead;
+    if (buffer.subarray(0, filled).includes(needle)) return true;
+    kept = Math.min(needle.length - 1, filled);
+    buffer.copy(buffer, 0, filled - kept, filled);
+    position += bytesRead;
+  }
+}
+
 /**
- * Whether the file holds `needle` as bytes. Read in chunks: the last `needle.length - 1` bytes of a chunk are kept, so a
- * match across a chunk edge is found. An unreadable file holds nothing.
+ * Whether the file holds `marker` as bytes. Read in chunks: the last `marker.length - 1` bytes of a chunk are kept, so a
+ * match across a chunk edge is found. A file unchanged since its last read (same size and modification time) is not read
+ * again. An unreadable file holds nothing.
  */
-function fileHolds(path: string, needle: Buffer): boolean {
-  let fd: number | undefined;
+async function fileHolds(path: string, marker: string): Promise<boolean> {
+  let handle: FileHandle;
   try {
-    fd = openSync(path, 'r');
-    const buffer = Buffer.alloc(needle.length - 1 + CHUNK_BYTES);
-    let kept = 0;
-    let position = 0;
-    for (;;) {
-      const read = readSync(fd, buffer, kept, CHUNK_BYTES, position);
-      if (read === 0) return false;
-      const filled = kept + read;
-      if (buffer.subarray(0, filled).includes(needle)) return true;
-      kept = Math.min(needle.length - 1, filled);
-      buffer.copy(buffer, 0, filled - kept, filled);
-      position += read;
-    }
+    handle = await open(path, 'r');
+  } catch {
+    return false;
+  }
+  try {
+    const { size, mtimeMs } = await handle.stat();
+    const key = `${path}\0${marker}`;
+    const seen = markerReads.get(key);
+    if (seen && seen.size === size && seen.mtimeMs === mtimeMs) return seen.holds;
+    const holds = await holdsInChunks(handle, Buffer.from(marker));
+    rememberMarkerRead(key, { size, mtimeMs, holds });
+    return holds;
   } catch {
     return false;
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    await handle.close().catch(() => undefined);
   }
 }
 
@@ -139,12 +174,16 @@ export interface FoundCodexConversation {
 /**
  * The Codex rollout of a launch attempt. The first message of a launch carries `[launch:<first 12 characters>]`: exactly one
  * rollout of the cwd holding it is the conversation. Without any such rollout, and only for an exclusive cwd, exactly one
- * rollout started since the launch is. Anything else is no conversation.
+ * rollout started since the launch is. Anything else is no conversation. Rollouts are read asynchronously, so a large one
+ * does not stall the caller's event loop.
  */
-export function findCodexWorkerConversation(query: CodexWorkerConversationQuery): FoundCodexConversation | null {
+export async function findCodexWorkerConversation(query: CodexWorkerConversationQuery): Promise<FoundCodexConversation | null> {
   const candidates = discoverCodexSessions(query.workerCwd, query.codexHome, { modifiedAfterMs: query.startedAfterMs });
-  const marker = Buffer.from(`[launch:${query.launchAttemptId.slice(0, 12)}]`);
-  const marked = candidates.filter((session) => fileHolds(session.path, marker));
+  const marker = `[launch:${query.launchAttemptId.slice(0, 12)}]`;
+  const marked: typeof candidates = [];
+  for (const session of candidates) {
+    if (await fileHolds(session.path, marker)) marked.push(session);
+  }
   if (marked.length > 0) return marked.length === 1 ? foundOf(marked[0]!) : null;
   if (!query.exclusiveCwd) return null;
   const started = candidates.filter(
@@ -173,10 +212,11 @@ async function providerStartedAtMs(teamName: string, workerName: string, attempt
 }
 
 /**
- * The conversation of the worker's current launch attempt. A record of that attempt is returned as it is. For a Codex worker
- * without one, the rollout is found and recorded (source "rollout", no host pid). Other providers, and a Codex worker whose
- * home, start or rollout cannot be told, have no conversation here. The record is written only where the worker's state
- * directory exists: nothing is created for a team that is gone.
+ * The conversation of the worker's current launch attempt. A record of that attempt and of the worker's provider is returned
+ * as it is; a record of another provider is another conversation (a Codex worker that runs `claude -p` writes one) and is
+ * not returned. For a Codex worker without one, the rollout is found and recorded (source "rollout", no host pid). Other
+ * providers, and a Codex worker whose home, start or rollout cannot be told, have no conversation here. The record is written
+ * only where the worker's state directory exists: nothing is created for a team that is gone.
  */
 export async function resolveWorkerConversation(
   config: Pick<TeamConfig, 'name'>,
@@ -186,12 +226,12 @@ export async function resolveWorkerConversation(
   const attemptId = worker.launch_attempt_id;
   if (attemptId === undefined || !hasSafeNames(config.name, worker.name)) return null;
   const recorded = await readWorkerConversation(config.name, worker.name, cwd);
-  if (recorded?.launch_attempt_id === attemptId) return recorded;
+  if (recorded?.launch_attempt_id === attemptId && recorded.provider === worker.worker_cli) return recorded;
   if (worker.worker_cli !== 'codex' || worker.working_dir === undefined) return null;
   const codexHome = codexHomeOfWorker(worker);
   const startedMs = await providerStartedAtMs(config.name, worker.name, attemptId, cwd);
   if (codexHome === null || startedMs === undefined) return null;
-  const found = findCodexWorkerConversation({
+  const found = await findCodexWorkerConversation({
     codexHome,
     workerCwd: worker.working_dir,
     launchAttemptId: attemptId,

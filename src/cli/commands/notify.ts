@@ -1,6 +1,6 @@
 import { Command } from 'commander';
 import { readFileSync } from 'fs';
-import { resolve } from 'path';
+import { basename, resolve } from 'path';
 import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { allowFilePath, senderKey } from '../../notifications/platforms/inbound.js';
 import { approvePairing, formatSender, lastUsedOf, listPairings, parseSender, revokePairing } from '../../notifications/platforms/pairing.js';
@@ -11,6 +11,7 @@ import { dispatchNotifications } from '../../notifications/dispatcher.js';
 import { redactTokens } from '../../notifications/redact.js';
 import { outboxEnabled } from '../../notifications/outbox.js';
 import { projectFile } from '../../notifications/channel-actions.js';
+import { willRetryByItself } from '../../notifications/index.js';
 import type { NotificationConfig, NotificationPayload, NotificationResult } from '../../notifications/types.js';
 
 const SEND_EVENT = 'script-message';
@@ -129,8 +130,6 @@ export async function runNotifySend(options: NotifySendOptions, deps: NotifySend
       error: 'no result: the handoff gate held the send or the platform did not run',
     }));
   const results = [...dispatch.results, ...unanswered];
-  // Loaded here, not at import, so the notification index stays out of the CLI's startup.
-  const { willRetryByItself } = await import('../../notifications/index.js');
 
   const stdout: string[] = [];
   const stderr: string[] = [];
@@ -231,10 +230,25 @@ function unpairedRow(platform: string, sender: string, source: string): AccessRo
   return { platform, sender, granted: null, lastUsed: lastUsedOf(platform, sender), source };
 }
 
-/** Every chat sender with access. Problems (files or config parts that do not parse) are appended to `problems`. */
-function accessRows(problems: string[]): AccessRow[] {
+/** A pairing file that cannot be used: it does not parse, or it cannot be read, and the read error code says why. */
+function unusableFileProblem(file: string): string {
+  try {
+    readFileSync(file, 'utf8');
+    return `${file} does not parse`;
+  } catch (error) {
+    return `${file} cannot be read (${(error as NodeJS.ErrnoException).code ?? 'unknown error'})`;
+  }
+}
+
+/**
+ * Every chat sender with access. Problems (allow files or config parts that do not parse) are appended to `problems`; a
+ * last-used file that does not parse is appended to `seenProblems`, because it hides no sender.
+ */
+function accessRows(problems: string[], seenProblems: string[]): AccessRow[] {
   const pairing = listPairings();
-  problems.push(...pairing.unreadable.map((file) => `${file} does not parse`));
+  for (const file of pairing.unreadable) {
+    (basename(file).startsWith('seen-') ? seenProblems : problems).push(unusableFileProblem(file));
+  }
   const rows: AccessRow[] = pairing.entries.map((entry) => ({
     platform: entry.platform,
     sender: entry.sender,
@@ -254,34 +268,49 @@ function accessRows(problems: string[]): AccessRow[] {
   return rows;
 }
 
+/** The sender as the list shows it. A quoted id is wrapped in single quotes, so a shell passes it back to revoke unchanged. */
+function listedSender(id: string): string {
+  const shown = formatSender(id);
+  return shown.startsWith('"') ? `'${shown.replace(/'/g, "'\\''")}'` : shown;
+}
+
+/** Only a chat adapter records the last time a sender's message was accepted; other platforms never write that mark. */
+function lastUsedText(row: AccessRow): string {
+  if (row.lastUsed !== null) return row.lastUsed;
+  return platformAdapter(row.platform) ? 'never recorded' : 'not recorded on this platform';
+}
+
 function renderRow(row: AccessRow): string {
-  return `${row.platform}  ${formatSender(row.sender)}  granted ${row.granted ?? 'unknown'}  last used ${row.lastUsed ?? 'never recorded'}  ${row.source}`;
+  return `${row.platform}  ${listedSender(row.sender)}  granted ${row.granted ?? 'unknown'}  last used ${lastUsedText(row)}  ${row.source}`;
 }
 
 /** `omc notify pair list`: prints every chat sender with access. Returns the exit code. */
 function printAccess(): number {
   const problems: string[] = [];
-  const rows = accessRows(problems);
-  for (const problem of problems) console.error(problem);
+  const seenProblems: string[] = [];
+  const rows = accessRows(problems, seenProblems);
+  for (const problem of [...problems, ...seenProblems]) console.error(problem);
   if (rows.length === 0) {
-    if (problems.length === 0) console.log('No chat senders have access.');
+    if (problems.length === 0 && seenProblems.length === 0) console.log('No chat senders have access.');
   } else {
     for (const row of rows) console.log(renderRow(row));
     console.log(ENVIRONMENT_NOTE);
   }
-  return problems.length > 0 ? 1 : 0;
+  return problems.length + seenProblems.length > 0 ? 1 : 0;
 }
 
 /**
  * `omc notify pair revoke`: removes the sender from the pairing file and names every other place that still lists it.
- * Exit 0 only when something was removed and no other place lists the sender. While a file or config part does not parse,
- * the senders in it are unknown: nothing is removed, the places that still list the sender are named, and the exit is 1.
+ * Exit 0 only when something was removed and no other place lists the sender. While an allow file or config part does not
+ * parse, the senders in it are unknown: nothing is removed, the places that still list the sender are named, and the exit is 1.
+ * A last-used file that does not parse does not block the removal; it is named as not read.
  */
 function revokeAccess(platform: string, text: string): number {
   const sender = parseSender(text);
   const shown = formatSender(sender);
   const problems: string[] = [];
-  const rows = accessRows(problems);
+  const seenProblems: string[] = [];
+  const rows = accessRows(problems, seenProblems);
   const aliases = platformAliases(platform);
   const key = senderKey(platform, sender);
   const matched = rows.filter((row) => aliases.includes(row.platform) && senderKey(row.platform, row.sender) === key);
@@ -302,22 +331,30 @@ function revokeAccess(platform: string, text: string): number {
   for (const alias of aliases) {
     const result = revokePairing(alias, sender);
     if (result === 'unreadable') {
-      console.error(`${allowFilePath(alias)} does not parse; nothing was removed.`);
+      console.error(`${allowFilePath(alias)} cannot be read or does not parse; nothing was removed.`);
       return 1;
     }
-    if (result === 'revoked') removed = true;
+    if (result === 'locked') {
+      console.error(`${allowFilePath(alias)} is locked by another process, so the revoke stopped there. Run revoke again.`);
+      return 1;
+    }
+    if (result === 'revoked' || result === 'revoked-seen-unreadable') removed = true;
+    if (result === 'revoked-seen-unreadable') {
+      console.error(`seen-${alias}.json was not read: it cannot be read or does not parse, so its last-used mark was left as it is.`);
+    }
   }
   if (removed) console.log(`Revoked ${platform} sender ${shown}.`);
 
   const remaining = matched.filter((row) => row.source !== 'paired');
   for (const row of remaining) console.log(stillAllowedLine(row));
+  console.log(ENVIRONMENT_NOTE);
   return removed && remaining.length === 0 ? 0 : 1;
 }
 
 /** The line that names one place that still allows a sender. */
 function stillAllowedLine(row: AccessRow): string {
   return row.source === 'private chat'
-    ? 'Still allowed: this is the configured private Telegram chat. Change the chat id to remove it.'
+    ? 'Still allowed: this is the private Telegram chat id from the notifications config (telegram chatId) or OMC_TELEGRAM_CHAT_ID. Clear that chat id to remove it.'
     : `Still allowed: ${formatSender(row.sender)} is listed in ${row.source}. Remove it there and restart the reply listener.`;
 }
 

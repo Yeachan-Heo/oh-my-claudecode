@@ -661,9 +661,10 @@ function extraCommand(name, args) {
 
 // The shell texts that unwrapCommand collects for flock and runuser (also): the first finding, else null.
 const writeAlso = (texts, depth) => { for (const t of texts) { const f = shellOf(t, depth); if (f) return f; } return null; };
-// The text a shell runs with -c, read as bash reads its arguments: a cluster -xyz or +xyz holds letters, o and O take the next word as their value,
-// c marks that the next operand is the text, -- or the first operand ends the options. Undefined when no text is given.
-function shellCommandText(args) {
+// The text a shell runs with -c: a cluster -xyz or +xyz holds letters, and a c anywhere in it marks that the next operand is the text. o and O take
+// the next word as their value only when they end the cluster (-eo pipefail); a value glued to them (zsh -oerrexit, bash -login) stays in the word.
+// -- or the first operand ends the options. Undefined when no text is given.
+export function shellCommandText(args) {
   let command = false;
   let i = 0;
   while (i < args.length) {
@@ -672,12 +673,8 @@ function shellCommandText(args) {
     if (a === '--rcfile' || a === '--init-file') { i += 2; continue; }
     if (a.startsWith('--')) { i++; continue; }
     if (!/^[-+][A-Za-z]+$/.test(a)) break;
-    let takesValue = false;
-    for (const ch of a.slice(1)) {
-      if (ch === 'c') command = true;
-      else if (ch === 'o' || ch === 'O') takesValue = true;
-    }
-    i += takesValue ? 2 : 1;
+    if (a.includes('c')) command = true;
+    i += /[oO]$/.test(a) ? 2 : 1;
   }
   return command && i < args.length ? args[i] : undefined;
 }

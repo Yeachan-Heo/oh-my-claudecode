@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fluxEars } from '../flux-ears.js';
 import type { NovaResult, NovaWord, OpenWords, WordEvents } from '../nova-words.js';
 import type { Ears, EarsEvents } from '../stream-ports.js';
@@ -215,6 +215,8 @@ function listen(target: Server): Promise<number> {
 
 describe('fluxEars', () => {
   beforeEach(async () => {
+    // The ears log an unavailable Nova-3; the tests that check the log read it from the spy.
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
     flux = newSide();
     nova = newSide();
     novaMode = 'accept';
@@ -241,6 +243,7 @@ describe('fluxEars', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     for (const ears of opened) ears.close();
     flux.conn?.close();
     nova.conn?.close();
@@ -626,6 +629,41 @@ describe('fluxEars', () => {
       expect(rec.calls).toEqual(['ended:Cześć, słyszę cię.', 'started', 'ended:Kto mówił?']);
     });
 
+    it('a short word on the turn boundary goes to the turn its middle falls in, once it has arrived', async () => {
+      const rec = recorder();
+      const ears = await openEars(rec);
+      feed(ears, 2.5);
+      // "krótko" runs 2.30-2.40: its middle, 2.35, is after the turn end at 2.32, so it belongs to the next turn.
+      words.push({
+        start: 0,
+        end: 2.4,
+        isFinal: true,
+        words: [
+          { text: 'Tak', start: 2.0, end: 2.2 },
+          { text: 'krótko', start: 2.3, end: 2.4 },
+        ],
+      });
+      fluxPeer().send(turnAt('EndOfTurn', 'Tak', 2.32));
+      await waitUntil(() => rec.calls.length === 1);
+      fluxPeer().send(turn('StartOfTurn', ''));
+      fluxPeer().send(turnAt('EndOfTurn', 'krótko', 2.5));
+      await waitUntil(() => rec.calls.length === 3);
+      expect(rec.calls).toEqual(['ended:Tak', 'started', 'ended:krótko']);
+    });
+
+    it('a listener that throws ends the ears with its error, and the error does not escape the socket', async () => {
+      const rec = recorder();
+      rec.events.ended = () => {
+        throw new Error('listener broke');
+      };
+      const ears = await openEars(rec);
+      feed(ears, 1);
+      words.say(0, 1.0, 'dzień dobry', true);
+      fluxPeer().send(turn('EndOfTurn', 'dzień dobry'));
+      await waitUntil(() => rec.calls.length === 1);
+      expect(rec.calls).toEqual(['failed:listener broke']);
+    });
+
     it('a result that starts before the turn boundary gives its later words to the next turn', async () => {
       const rec = recorder();
       const ears = await openEars(rec);
@@ -668,6 +706,9 @@ describe('fluxEars', () => {
       feed(ears, 1);
       words.say(0, 0.96, 'dzień');
       fluxPeer().send(turn('EndOfTurn', 'Dzień dobry'));
+      await waitUntil(() => words.finalizes === 1);
+      // Nova-3 keeps sending results, so it is not silent: only the answer to the Finalize never comes.
+      words.say(0, 0.96, 'dzień');
       await waitUntil(() => rec.calls.length === 1);
       feed(ears, 0.5);
       fluxPeer().send(turn('StartOfTurn', ''));
@@ -686,8 +727,11 @@ describe('fluxEars', () => {
       feed(ears, 1);
       words.say(0, 0.96, 'dzień');
       fluxPeer().send(turn('EndOfTurn', 'Dzień dobry'));
+      await waitUntil(() => words.finalizes === 1);
+      // Nova-3 keeps talking, so it is not silent: only the answer to the first turn's Finalize comes after the limit.
+      words.say(0, 0.5, 'dzień');
       await waitUntil(() => rec.calls.length === 1);
-      // The answer to the first turn's Finalize arrives after the limit. Its words start in the first turn.
+      // Its words start in the first turn.
       words.say(0, 1.0, 'dzień dobry', true);
       await settle();
       feed(ears, 0.5);
@@ -749,6 +793,33 @@ describe('fluxEars', () => {
       await sleep(300);
       expect(rec.calls).toEqual([]);
       expect(words.closed).toBe(true);
+    });
+
+    it('takes Nova-3 as unavailable when it sends no result after a Finalize, so later turns take Flux text at once', async () => {
+      const rec = recorder();
+      const ears = await openEars(rec, { finalizeWaitMs: 150 });
+      feed(ears, 1);
+      fluxPeer().send(turn('EndOfTurn', 'Dzień dobry'));
+      await waitUntil(() => rec.calls.length === 1, 1000);
+      expect(rec.calls).toEqual(['ended:Dzień dobry']);
+      expect(words.finalizes).toBe(1);
+      expect(words.closed).toBe(true);
+      expect(vi.mocked(console.error)).toHaveBeenCalledWith(expect.stringContaining('no result came after the Finalize'));
+
+      feed(ears, 0.5);
+      fluxPeer().send(turn('StartOfTurn', ''));
+      fluxPeer().send(turn('EndOfTurn', 'Ok'));
+      await waitUntil(() => rec.calls.length === 3, 1000);
+      expect(rec.calls).toEqual(['ended:Dzień dobry', 'started', 'ended:Ok']);
+      expect(words.finalizes).toBe(1);
+    });
+
+    it('logs the reason Nova-3 failed, and the turns go on with Flux text', async () => {
+      const rec = recorder();
+      await openEars(rec);
+      words.fail();
+      expect(vi.mocked(console.error)).toHaveBeenCalledWith(expect.stringContaining('Deepgram error: nova down'));
+      expect(rec.calls).toEqual([]);
     });
 
     it('reports a waiting turn end before a Flux failure', async () => {

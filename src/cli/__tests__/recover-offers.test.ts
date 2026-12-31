@@ -15,6 +15,7 @@ import {
   offersPath,
   offersUnreadableMessage,
   readOffers,
+  readSessionRecoverRecordStrict,
   type ReservationOwner,
   type ReserveResult,
   reserveOffer,
@@ -141,6 +142,47 @@ describe('omc recover offers', () => {
     expect(calls(f)).toHaveLength(1);
   });
 
+  it('a dismissed record whose machine id cannot be read leaves list, comes back when the record changes, and resume and auto leave it alone', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc', { machineId: null, machineIdUnreadable: true });
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const settings = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE };
+    const before = captured();
+    expect(await recoverListCommand(settings, before.out)).toBe(0);
+    expect(before.lines).toEqual([`abc  unknown  host-unreadable  ${f.project}`]);
+    const dismissed = captured();
+    expect(await recoverDismissCommand(['abc'], settings, dismissed.out)).toBe(0);
+    expect(dismissed.lines).toEqual(['abc: dismissed']);
+    const list = captured();
+    expect(await recoverListCommand(settings, list.out)).toBe(0);
+    expect(list.lines).toEqual(['no interrupted sessions']);
+    const resumed = captured();
+    expect(await recoverResumeCommand(['abc'], settings, resumed.out)).toBe(2);
+    expect(resumed.lines).toEqual(['abc: host could not be read; not resumed']);
+    expect(await recoverAutoCommand(settings, captured().out)).toBe(0);
+    expect(calls(f)).toHaveLength(0);
+
+    // A new boot time is a new record, so a new interruption: the session is listed again.
+    sessionRow(f, 'abc', { machineId: null, machineIdUnreadable: true, bootTime: 1001 });
+    const again = captured();
+    expect(await recoverListCommand(settings, again.out)).toBe(0);
+    expect(again.lines).toEqual([`abc  unknown  host-unreadable  ${f.project}`]);
+  });
+
+  it('dismiss --all takes an unknown record together with an interrupted one', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    sessionRow(f, 'unreadable', { machineId: null, machineIdUnreadable: true });
+    const settings = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE };
+    const dismissed = captured();
+    expect(await recoverDismissCommand([], { ...settings, all: true }, dismissed.out)).toBe(0);
+    expect(dismissed.lines.sort()).toEqual(['abc: dismissed', 'unreadable: dismissed']);
+    const list = captured();
+    expect(await recoverListCommand(settings, list.out)).toBe(0);
+    expect(list.lines).toEqual(['no interrupted sessions']);
+  });
+
   it('resume with the id given still resumes a dismissed session', async () => {
     const f = fixture();
     sessionRow(f, 'abc');
@@ -159,8 +201,19 @@ describe('omc recover offers', () => {
     expect(await recoverResumeCommand(['abc'], settings, captured().out)).toBe(0);
     const second = captured();
     expect(await recoverResumeCommand(['abc'], settings, second.out)).toBe(2);
-    expect(second.lines).toEqual(['abc: another process is resuming it; not resumed']);
+    expect(second.lines).toEqual(['abc: already resumed; not resumed again until its record changes or ten minutes pass']);
     expect(calls(f)).toHaveLength(1);
+    // The resume ended and its record has not changed yet: dismiss says so, and leaves the offer as it is.
+    const dismiss = captured();
+    expect(await recoverDismissCommand(['abc'], settings, dismiss.out)).toBe(2);
+    expect(dismiss.lines).toEqual(['abc: already resumed; not dismissed until its record changes or ten minutes pass']);
+    expect(savedOffers(f)).toMatchObject([{ session_id: 'abc', state: 'reserved', owner_pid: null }]);
+  });
+
+  it('a session id that starts with a dash is read from the record the hook writes', () => {
+    const f = fixture();
+    sessionRow(f, '-abc');
+    expect(readSessionRecoverRecordStrict(f.omcRoot, '-abc')).toMatchObject({ hostPid: 4242 });
   });
 
   it('a live reservation holds the resume, a reservation older than ten minutes does not', async () => {
@@ -309,7 +362,7 @@ describe('omc recover offers', () => {
       offers: [dismissed('past', now - 30 * day - 60_000), dismissed('edge', now - 30 * day + 60_000)],
     }));
     const target = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc'), omcRoot: f.omcRoot };
-    expect(dismissOffers(f.globalRoot, [target], GONE, now)).toEqual({ held: [], changed: [] });
+    expect(dismissOffers(f.globalRoot, [target], GONE, now)).toEqual({ held: [], started: [], changed: [] });
     expect(savedOffers(f).map((offer) => offer.session_id).sort()).toEqual(['abc', 'edge']);
   });
 
@@ -326,7 +379,7 @@ describe('omc recover offers', () => {
         { session_id: 'other', interruption: 'other-interruption', state: 'dismissed', at: now, owner_pid: null, owner_start: null, reason: null, note: 'kept too' },
       ],
     }));
-    expect(dismissOffers(f.globalRoot, [{ sessionId: 'abc', interruption, omcRoot: f.omcRoot }], GONE, Date.now())).toEqual({ held: [], changed: [] });
+    expect(dismissOffers(f.globalRoot, [{ sessionId: 'abc', interruption, omcRoot: f.omcRoot }], GONE, Date.now())).toEqual({ held: [], started: [], changed: [] });
     const saved = JSON.parse(readFileSync(offersPath(f.globalRoot), 'utf-8')) as Record<string, unknown>;
     expect(saved).toMatchObject({ written_by: 'a later version' });
     expect(saved.offers).toEqual([
@@ -349,7 +402,7 @@ describe('omc recover offers', () => {
     const target = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
     const now = Date.now();
     expect(reserveOffer(f.globalRoot, f.omcRoot, target, OWNER_ALIVE, now).outcome).toBe('reserved');
-    expect(dismissOffers(f.globalRoot, [{ ...target, omcRoot: f.omcRoot }], OWNER_ALIVE, now)).toEqual({ held: ['abc'], changed: [] });
+    expect(dismissOffers(f.globalRoot, [{ ...target, omcRoot: f.omcRoot }], OWNER_ALIVE, now)).toEqual({ held: ['abc'], started: [], changed: [] });
     expect(savedOffers(f)).toMatchObject([{ session_id: 'abc', state: 'reserved' }]);
     expect(reserveOffer(f.globalRoot, f.omcRoot, target, OWNER_ALIVE, now).outcome).toBe('held');
   });
@@ -621,7 +674,7 @@ describe('omc recover offers', () => {
         reason: null,
       };
       writeFileSync(offersPath(f.globalRoot), JSON.stringify({ schema_version: 1, offers: [offer] }));
-      expect(dismissOffers(f.globalRoot, [scanned], OWNER_ALIVE, Date.now())).toEqual({ held: [], changed: ['abc'] });
+      expect(dismissOffers(f.globalRoot, [scanned], OWNER_ALIVE, Date.now())).toEqual({ held: [], started: [], changed: ['abc'] });
       expect(savedOffers(f)).toEqual([offer]);
     },
   );

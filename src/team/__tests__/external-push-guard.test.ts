@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
@@ -165,20 +165,19 @@ describe("external worker push guard", () => {
     expect(pushed.status, pushed.stderr).toBe(0);
   });
 
-  it("under the PR flow reads the push URL in the worker's environment and stores no credential of it", () => {
+  it("under the PR flow pushes to origin's own address, not to the rewrite the leader's git config holds", () => {
     const f = fixture();
     const config = join(f.root, "leader.gitconfig");
     // git reads a backslash in a value as an escape, so the Windows path is quoted.
     writeFileSync(config, `[url "https://user:TOKEN123@example.invalid/"]\n\tpushInsteadOf = ${JSON.stringify(f.root + sep)}\n`);
-    // The worker's environment drops GIT_CONFIG_GLOBAL, so its git does not see this rewrite of the leader.
-    vi.stubEnv("GIT_CONFIG_GLOBAL", config);
-    try {
-      const env = { ...BASE_ENV, ...claudeWorkerEnv(f, true) };
-      const pushed = git(f.work, ["push", "origin", `HEAD:refs/heads/${OWN}`], env);
-      expect(pushed.status, pushed.stderr).toBe(0);
-    } finally {
-      vi.unstubAllEnvs();
-    }
+    // Control: the leader's git rewrites the push address of origin, so the worker's push below is not a vacuous pass.
+    const leaderEnv = { ...BASE_ENV, GIT_CONFIG_GLOBAL: config };
+    expect(git(f.work, ["remote", "get-url", "--push", "origin"], leaderEnv).stdout).toContain("https://user:TOKEN123@example.invalid/");
+    // The worker's environment drops GIT_CONFIG_GLOBAL, so its git does not see the rewrite and the push lands at origin itself.
+    const env = { ...BASE_ENV, ...claudeWorkerEnv(f, true) };
+    const pushed = git(f.work, ["push", "origin", `HEAD:refs/heads/${OWN}`], env);
+    expect(pushed.status, pushed.stderr).toBe(0);
+    expect(remoteRefs(f.origin)).toBe(`refs/heads/${OWN}\n`);
     git(f.work, ["config", "remote.origin.pushurl", "https://user:TOKEN123@example.invalid/repo.git"]);
     guardFor(f, OWN);
     expect(readFileSync(join(f.guardDir, "pre-push"), "utf8")).not.toContain("TOKEN123");
@@ -321,6 +320,7 @@ describe("external worker push guard", () => {
   // The PreToolUse guard reads the text of a command, so it cannot know what these push. git does.
   it.each([
     `T='git push origin HEAD:main'; trap "$T" EXIT`,
+    "trap $'git push origin HEAD:main' EXIT",
     "echo 'git push origin HEAD:main' > push.sh; sh push.sh",
     `node -e 'require("child_process").execSync("git push origin HEAD:main")'`,
   ])("under the PR flow stops a Claude worker's push to main from %s", (command) => {

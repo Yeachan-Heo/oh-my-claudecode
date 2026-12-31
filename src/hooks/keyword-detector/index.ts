@@ -362,11 +362,11 @@ const PATH_SEGMENT_CHARS =
  * slash-terminated directory segment `(?:SEG+/)+` (optionally preceded by a `/`;
  * a leading `./` is absorbed by the first segment since SEG includes `.`), then a
  * final segment bounded as a (CJK-capable) stem ending in an ASCII `.ext` OR an
- * ASCII-only extensionless name. Directory/stem segments are Unicode-aware
- * (PATH_SEGMENT_CHARS) so CJK file names strip too, while a no-space CJK directive
- * after a path is NOT consumed by a greedy tail. Structurally identical to the
- * runtime `.mjs` path stripper, so index.ts and the .mjs produce the same keyword
- * outcome for every path input — no detector/bundle divergence. Bare slash-commands
+ * extensionless name made of ASCII and Latin letters (Polish diacritics included).
+ * Directory/stem segments are Unicode-aware (PATH_SEGMENT_CHARS) so CJK file names
+ * strip too, while a no-space CJK directive after a path is NOT consumed by a greedy tail.
+ * Structurally identical to the runtime `.mjs` path stripper, so index.ts and the .mjs
+ * produce the same keyword outcome for every path input — no detector/bundle divergence. Bare slash-commands
  * like `/ralph` lack an internal slash so they are not stripped here (and are
  * detected pre-sanitization via parseExplicitWorkflowSlashInvocation anyway).
  *
@@ -381,7 +381,7 @@ const FILE_PATH_PATTERN = new RegExp(
     PATH_SEGMENT_CHARS +
     '+\\/)+(?:' +
     PATH_SEGMENT_CHARS +
-    '*\\.\\w+|[\\w.\\-]+)',
+    '*\\.\\w+|[\\w.\\-\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u024F]+)',
   'gm',
 );
 /* eslint-enable no-misleading-character-class */
@@ -445,7 +445,7 @@ const RESULTS_REPORTING_REQUEST_PATTERN =
   /(?:(?:결과|변경\s*(?:사항|내용)|수정\s*(?:사항|내용)|変更(?:内容|点)|修正内容)[^\n]{0,24}(?:알려\s?줘|알려줄래|설명해\s?줘|教えて|説明して)|(?:(?:结果|結果|(?:改动|改動|更改|修改|变更|變更)(?:内容|內容|结果|結果))[^\n]{0,24}(?:解释|說明|说明)|(?:解释|說明|说明)[^\n]{0,24}(?:结果|結果|改动|改動|更改|修改|变更|變更))|(?:results?|changes?|summary)[^\n]{0,24}(?:tell\s+me|explain|describe)|(?:tell\s+me|explain|describe)[^\n]{0,24}(?:results?|changes?|summary))/iu;
 const INFORMATIONAL_CONTEXT_WINDOW = 80;
 const QUOTED_SPAN_PATTERN =
-  /"[^"\n]{1,400}"|'[^'\n]{1,400}'|“[^”\n]{1,400}”|„[^”\n]{1,400}”|‘[^’\n]{1,400}’/g;
+  /"[^"\n]{1,400}"|'[^'\n]{1,400}'|“[^”\n]{1,400}”|„[^”“\n]{1,400}[”“]|«[^«»\n]{1,400}»|‘[^’\n]{1,400}’/g;
 const REFERENCE_META_PATTERNS: RegExp[] = [
   /\b(?:vs\.?|versus|compared\s+to|comparison|compare|article|blog\s+post|documentation|docs?|reference)\b/i,
   /(?:비교|차이|설명|정리|문서|자료|가이드|이\s*(?:글|비교|문서)는|블로그)/u,

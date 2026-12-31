@@ -1133,6 +1133,13 @@ function gitRootOfDirectory(start) {
   }
 }
 
+// Whether two paths lie in the same worktree (or the same directory outside a repository): a subdirectory and its repository root match.
+function sameWorktreeRoot(a, b) {
+  const left = resolve(a);
+  const right = resolve(b);
+  return (gitRootOfDirectory(left) ?? left) === (gitRootOfDirectory(right) ?? right);
+}
+
 // Upper bound on the directory entries one agent-definition search reads: one Agent or Task call, across all its agents directories.
 // Once it is reached the search ends and declares nothing.
 const AGENT_DEFINITION_ENTRY_LIMIT = 2000;
@@ -2592,7 +2599,7 @@ function activeUltragoalState(stateDir, directory, sessionId) {
   // The shared ultragoal state without session_id names no session, so it is not this session's run.
   if (!state.session_id && isValidSessionId(sessionId) && path === join(stateDir, 'ultragoal-state.json')) return null;
   if (isStaleModeState(state)) return null;
-  if (state.project_path && resolve(String(state.project_path)) !== resolve(directory)) return null;
+  if (state.project_path && !sameWorktreeRoot(String(state.project_path), directory)) return null;
   if (isUltragoalTerminalState(state, dirname(stateDir))) return null;
   if (isAwaitingConfirmation(state)) return null;
   return state;
@@ -2930,20 +2937,28 @@ function getSkillProtectionLevel(skillName, rawSkillName) {
   return SKILL_PROTECTION_MAP[normalized] || 'none';
 }
 
-// Load OMC config: the first readable of the two config.json files (the hooks' config readers below check both).
+// Load OMC config: the two config.json files merged key by key, the user file first. A key that a file does not set is read from the
+// other file, so a file without routing or context does not hide the other one's values.
 function loadOmcConfig() {
-  const configPaths = [
-    join(getClaudeConfigDir(), '.omc-config.json'),
-    join(process.cwd(), '.omc', 'config.json'),
-  ];
-  for (const configPath of configPaths) {
-    try {
-      if (existsSync(configPath)) {
-        return JSON.parse(readFileSync(configPath, 'utf-8'));
-      }
-    } catch { /* continue */ }
+  const merged = {};
+  for (const configPath of [join(getClaudeConfigDir(), '.omc-config.json'), join(process.cwd(), '.omc', 'config.json')]) {
+    const config = readJsonFile(configPath);
+    if (isPlainObjectValue(config)) fillMissingKeys(merged, config);
   }
-  return {};
+  return merged;
+}
+
+function isPlainObjectValue(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// Copies into target the keys it does not have yet; a key both hold as objects is filled in the same way, one level down.
+function fillMissingKeys(target, source) {
+  for (const [key, value] of Object.entries(source)) {
+    if (key === '__proto__') continue;
+    if (!Object.hasOwn(target, key)) target[key] = value;
+    else if (isPlainObjectValue(target[key]) && isPlainObjectValue(value)) fillMissingKeys(target[key], value);
+  }
 }
 
 // routing.forceInherit true in either config.json: the user file in the Claude config directory and the project file in the

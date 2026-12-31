@@ -337,6 +337,7 @@ function commandAt(words, targets) {
   const rest = words.slice(k);
   return {
     verb: commandName(rest[0] ?? ''),
+    word: rest[0] ?? '',
     args: rest.slice(1),
     values: [...rest, ...skipped, ...targets.map((target) => target.value)],
     targets,
@@ -816,28 +817,58 @@ function arrowsAreText(command, commands) {
 const READ_VERBS = new Set(['cat', 'grep', 'ls', 'jq', 'get-content', 'cd', 'pushd', 'set-location']);
 
 /**
+ * The read verb a simple command runs: its name, or the same name in a system bin directory (`/bin/cat`, `/usr/bin/grep`). A word in any
+ * other directory can be any program (`./ls`), so it names no read verb.
+ */
+function readVerbOf(c) {
+  const system = /^\/(?:usr\/)?bin\/([^\\/]+)$/.exec(c.word);
+  if (system) return commandName(system[1]);
+  return /[\\/]/.test(c.word) ? undefined : c.verb;
+}
+
+/**
  * Whether every simple command of a shell text only reads, or is a plain `git commit`, with no wrapper before it. Only then are its descriptor
  * and null redirections taken out of the journal text. Any other command may write the file it names (`curl -s -o J URL 2>&1`,
  * `echo {} >/dev/null J`), so its redirections stay in the text and count as a write.
  */
 function readsOnly(commands) {
-  return commands.length > 0 && commands.every((c) => c.plain && (READ_VERBS.has(c.verb) || isPlainGitCommit(c)));
+  return commands.length > 0 && commands.every((c) => c.plain && (READ_VERBS.has(readVerbOf(c)) || isPlainGitCommit(c)));
+}
+
+/** The kinds of closed quoted parts: a `(` inside one is text, not a subshell or a glob group. */
+const QUOTED_PART_KINDS = new Set(['single', 'double', 'ansi']);
+
+/**
+ * The Bash text with its closed quoted words blanked to spaces, so only the `(` outside quotes remain. An unclosed quote is kept: its text
+ * stays, and a `(` after it still counts.
+ */
+function unquotedText(command) {
+  const { tokens } = tokenizeBash(command);
+  const quoted = tokens
+    .filter((token) => token.type === 'word')
+    .flatMap((token) => token.parts.filter((part) => QUOTED_PART_KINDS.has(part.kind) && part.closed !== false));
+  let text = '';
+  let at = 0;
+  for (const part of quoted) {
+    text += command.slice(at, part.start) + ' '.repeat(part.end - part.start);
+    at = part.end;
+  }
+  return text + command.slice(at);
 }
 
 /**
  * Whether a Bash text only reads: every simple command is a plain READ_VERBS command (no git commit), and nothing can write a file, so the
- * text has no `>` beyond the descriptor and /dev/null forms. A text with a `$`, backquote, `<` or `(` is no read: a substitution, a zsh
- * glob or a here-document can run a command that the parser does not see. The automatic checkpoint takes no point for a read, so a
- * doubtful text costs one point and not the work.
+ * text has no `>` beyond the descriptor and /dev/null forms. A text with a `$`, backquote or `<`, or with a `(` outside quotes, is no read: a
+ * substitution, a zsh glob or a here-document can run a command that the parser does not see. The automatic checkpoint takes no point for a
+ * read, so a doubtful text costs one point and not the work.
  */
 export function bashOnlyReads(command) {
-  if (typeof command !== 'string' || /[$`<(]/.test(command)) return false;
+  if (typeof command !== 'string' || /[$`<]/.test(command) || unquotedText(command).includes('(')) return false;
   // In `>&1" x"` the quoted text is part of a file name.
   if (/>&\s*(?:\d+|-)["']/.test(command)) return false;
   if (command.replace(DESCRIPTOR_REDIRECTION, ' ').replace(DEVNULL_REDIRECTION, ' ').includes('>')) return false;
   const commands = commandsOf(command, false);
-  // The word itself and not `verb`, which drops the directory: `./ls` can be any program.
-  return commands.length > 0 && commands.every((c) => c.plain && READ_VERBS.has(c.values[0]));
+  return commands.length > 0 && commands.every((c) => c.plain && READ_VERBS.has(readVerbOf(c)));
 }
 
 /**

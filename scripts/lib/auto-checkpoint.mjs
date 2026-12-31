@@ -11,6 +11,7 @@
 //   snapshotNotified, filterNotified  the timeout and the filter notices were already shown in this session
 //   snapshotTimeoutTurns  the turns in a row whose snapshot timed out; a turn that gets its point ends the row
 //   lastTimeoutTurn       the turn last counted in snapshotTimeoutTurns, so a turn with several timed-out calls counts once
+//   pointedTurn           the turn that got its point; a call of it that times out later does not count in the row
 //   The last two fields, the reset of snapshotNotified after a point, and the background indexing after a timeout are all on only with
 //   OMC_CHECKPOINT_WARMUP=1 (warmupOn). Without it the state and the notices are those of the hook without warm-up.
 //
@@ -38,6 +39,8 @@ const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash
 const PROGRAM_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell', 'python_repl', 'research_exec', 'debug', 'acp_run', 'sandbox_run', 'sandbox_batch']);
 // These run in the directory of the shell, which a cd moves. The other program tools run in the process of the OMC tool server.
 const SHELL_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell']);
+// The file tools name each file by its path, so their point is taken in the session's directory.
+const FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 // The argument that names the directory a program tool runs in.
 const DIRECTORY_ARGUMENTS = new Map([['debug', 'cwd'], ['acp_run', 'cwd'], ['python_repl', 'projectDir']]);
 // The OMC tool server names its tools mcp__plugin_oh-my-claudecode_t__<name> in the plugin and mcp__t__<name> in an SDK session.
@@ -51,6 +54,7 @@ export const AUTO_CHECKPOINT_TIMEOUT_NOTICE = `OMC auto checkpoint skipped: the 
 const WARMUP_NOTICE = ' OMC now indexes the files in the background, so that a later turn can have a checkpoint.';
 const SNAPSHOT_STREAK_TURNS = 3;
 export const AUTO_CHECKPOINT_STREAK_NOTICE = `OMC auto checkpoint skipped again: the snapshot still takes longer than ${SNAPSHOT_TIMEOUT_MS / 1000} s, so the last ${SNAPSHOT_STREAK_TURNS} turns have no checkpoint. To save a restore point now, run: omc checkpoint create --label before-changes`;
+export const AUTO_CHECKPOINT_FAILED_NOTICE = 'OMC auto checkpoint skipped: the snapshot of this turn failed, so this turn has no checkpoint and undo cannot restore its files from one. Reason:';
 export const AUTO_CHECKPOINT_FILTER_NOTICE = 'OMC auto checkpoint skipped: this repository configures a git clean or process filter (filter.<name>.clean or .process). A snapshot would run that program before you approve anything, so automatic checkpoints stay off here while it is configured. Undo cannot restore the files of this turn.';
 // A failed snapshot can take SNAPSHOT_TIMEOUT_MS, so the calls after it do not each try again.
 const WORK_POINT_PAUSE_MS = 5 * 60 * 1000;
@@ -105,7 +109,7 @@ async function withStateLock(path, fn) {
       if (error.code !== 'EEXIST') break;
       try {
         if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) {
-          rmdirSync(lock);
+          takeOverStaleLock(lock);
           continue;
         }
       } catch {
@@ -125,6 +129,26 @@ async function withStateLock(path, fn) {
         // Already removed as stale by another hook.
       }
     }
+  }
+}
+
+/**
+ * Removes a lock directory that was found stale. It is renamed first, so the directory removed is the one that was checked: a lock another
+ * hook took in the meantime comes back, and its owner keeps it. Throws when the lock is gone already; the caller tries again.
+ */
+function takeOverStaleLock(lock) {
+  const taken = `${lock}.${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2)}.stale`;
+  renameSync(lock, taken);
+  if (Date.now() - statSync(taken).mtimeMs > LOCK_STALE_MS) {
+    rmdirSync(taken);
+    return;
+  }
+  try {
+    renameSync(taken, lock);
+  } catch {
+    // Another hook made a lock meanwhile. Its lock stays, and the live lock that was moved away is dropped: the owner of that one
+    // removes the lock by path when it ends, so this window is the one a lock race can still take.
+    rmdirSync(taken);
   }
 }
 
@@ -191,10 +215,12 @@ export async function onTurn({ sessionId, prompt, cwd, stateDir }) {
  * Parallel tool calls run this hook at once; the state is read, changed and written under the session lock, so a call
  * that starts while the save or the checkpoint runs waits for it and writes after it.
  */
-export async function onPreTool({ sessionId, toolName, agentId, command, cwd, stateDir, timeoutMs = SNAPSHOT_TIMEOUT_MS, startWarmup = startCheckpointWarmup }) {
+export async function onPreTool({ sessionId, toolName, agentId, command, input, cwd, stateDir, timeoutMs = SNAPSHOT_TIMEOUT_MS, startWarmup = startCheckpointWarmup }) {
   if (!SESSION_ID.test(sessionId) || typeof toolName !== 'string' || !WRITE_TOOLS.has(bareToolName(toolName))) return undefined;
   // A Bash call that only reads writes nothing: it takes no point, and its turn takes its first point at a later write.
   if (bareToolName(toolName) === 'Bash' && bashOnlyReads(command)) return undefined;
+  // The point is taken where the tool writes: a tool of the OMC server runs in the project directory, whatever the shell's cwd is.
+  const directory = turnDirectory(toolName, input, cwd);
   const path = statePath(stateDir, sessionId);
   return withStateLock(path, async () => {
     const state = readState(path);
@@ -215,7 +241,7 @@ export async function onPreTool({ sessionId, toolName, agentId, command, cwd, st
       writeState(path, state);
     }
 
-    if (!autoCheckpointsOn(cwd)) return;
+    if (!autoCheckpointsOn(directory)) return;
     const agent = agentLabel(agentId);
     const key = `${state.turn}:${agent}`;
     const snapshots = Array.isArray(state.snapshots) ? state.snapshots : [];
@@ -233,23 +259,29 @@ export async function onPreTool({ sessionId, toolName, agentId, command, cwd, st
     try {
       // A clean or process filter runs inside the snapshot (git add), before the user approves anything: no automatic point while one
       // is configured, and the user hears about it once per session.
-      if (checkpoint.snapshotFilters(cwd, { shadowFallback: true, timeoutMs }).length > 0) {
+      if (checkpoint.snapshotFilters(directory, { shadowFallback: true, timeoutMs: deadline - Date.now() }).length > 0) {
         if (state.filterNotified === true) return undefined;
         state.filterNotified = true;
         writeState(path, state);
         return AUTO_CHECKPOINT_FILTER_NOTICE;
       }
-      checkpoint.recordTurnPoint(cwd, sessionId, state.turn, label, { shadowFallback: true, timeoutMs: deadline - Date.now() });
-      // A turn with its point ends the streak of timed-out turns; the timeout notice comes back at the next timeout.
-      if (warmupOn() && (state.snapshotTimeoutTurns > 0 || state.snapshotNotified === true)) {
-        state.snapshotTimeoutTurns = 0;
-        state.snapshotNotified = false;
+      checkpoint.recordTurnPoint(directory, sessionId, state.turn, label, { shadowFallback: true, timeoutMs: deadline - Date.now() });
+      if (warmupOn()) {
+        // A turn with its point ends the streak of timed-out turns; the timeout notice comes back at the next timeout.
+        const ends = state.snapshotTimeoutTurns > 0 || state.snapshotNotified === true;
+        state.pointedTurn = state.turn;
+        if (ends) {
+          state.snapshotTimeoutTurns = 0;
+          state.snapshotNotified = false;
+        }
         writeState(path, state);
       }
-      checkpoint.pruneCheckpoints(cwd, { prefix: 'auto ', ...checkpoint.autoCheckpointLimits(), shadowFallback: true });
+      checkpoint.pruneCheckpoints(directory, { prefix: 'auto ', ...checkpoint.autoCheckpointLimits(), shadowFallback: true });
     } catch (error) {
-      if (!SNAPSHOT_TIMED_OUT.test(String(error?.message ?? ''))) throw error;
-      return timedOutSnapshot(path, state, checkpoint, cwd, startWarmup);
+      const message = String(error?.message ?? error);
+      // Any other failure is shown: the hook is fail-open, so a throw here would reach the user as nothing.
+      if (!SNAPSHOT_TIMED_OUT.test(message)) return `${AUTO_CHECKPOINT_FAILED_NOTICE} ${message.split('\n')[0].slice(0, 300)}`;
+      return timedOutSnapshot(path, state, checkpoint, directory, startWarmup);
     }
     return undefined;
   });
@@ -277,10 +309,11 @@ function warmInBackground(checkpoint, directory, maxFileBytes, startWarmup) {
  * counts once in the streak of timed-out turns. The first timeout of a session gets the timeout notice, and the third turn of a streak gets the
  * streak notice, once. Returns the notice, if any.
  */
-function timedOutSnapshot(path, state, checkpoint, cwd, startWarmup) {
-  const warmed = warmInBackground(checkpoint, cwd, undefined, startWarmup);
+function timedOutSnapshot(path, state, checkpoint, directory, startWarmup) {
+  const warmed = warmInBackground(checkpoint, directory, undefined, startWarmup);
   if (warmupOn()) {
-    const counted = state.lastTimeoutTurn !== state.turn;
+    // A turn that already has its point is no timed-out turn: this call is one of several agents', and the point ended the streak.
+    const counted = state.lastTimeoutTurn !== state.turn && state.pointedTurn !== state.turn;
     if (counted) {
       state.snapshotTimeoutTurns = (state.snapshotTimeoutTurns ?? 0) + 1;
       state.lastTimeoutTurn = state.turn;
@@ -319,6 +352,13 @@ function programDirectory(tool, input, cwd) {
   return canEnter(directory) ? directory : project;
 }
 
+/** The directory a write tool's turn point is taken in: a tool of the OMC server writes where the server runs, a shell and a file tool where the session is. */
+function turnDirectory(toolName, input, cwd) {
+  const tool = bareToolName(toolName);
+  if (SHELL_TOOLS.has(tool) || FILE_TOOLS.has(tool)) return cwd;
+  return programDirectory(tool, input, cwd);
+}
+
 /** Whether two directories are the same one by real path. A path that cannot be resolved is compared as text. */
 function sameDirectory(a, b) {
   try {
@@ -330,15 +370,14 @@ function sameDirectory(a, b) {
 
 /**
  * The directories a program call saves a work point in: the one the program runs in (programDirectory). For a tool of the OMC server also
- * the repository of `cwd` when it is another one, since the shell may have moved there with a cd. Roots that name the same directory by
- * real path (a link to a repository) count as one. A shell tool runs in `cwd` alone.
+ * the session's directory when it is another repository, since the shell may have moved there with a cd. A directory outside git is a
+ * repository of its own here, so it keeps its point too. Roots that name the same directory by real path (a link to a repository) count as
+ * one. A shell tool runs in `cwd` alone.
  */
 function workDirectories(tool, input, cwd) {
   const target = programDirectory(tool, input, cwd);
   if (SHELL_TOOLS.has(tool)) return [target];
-  const shell = gitRoot(cwd);
-  const root = gitRoot(target);
-  return shell !== null && (root === null || !sameDirectory(shell, root)) ? [target, cwd] : [target];
+  return sameDirectory(gitRoot(cwd) ?? cwd, gitRoot(target) ?? target) ? [target] : [target, cwd];
 }
 
 /** The notice that names the untracked files a work point left out for their size: the first ten, then the count. */

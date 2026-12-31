@@ -544,6 +544,41 @@ describe('readonly profile: rendered stdin forms of the team API', () => {
   });
 });
 
+describe('readonly profile: the team API verbs a team worker is told to call', () => {
+  const team = { teamApi: true };
+  const workerVerbs = ['claim-task', 'transition-task-status', 'mailbox-list', 'mailbox-mark-delivered', 'read-task', 'release-task-claim', 'renew-task-claim', 'send-message', 'write-task-checkpoint'];
+  const input = `'{"team_name":"demo-team","from_worker":"worker-1","to_worker":"leader-fixed","body":"hi"}'`;
+  const forms = (verb: string) => [
+    `omc team api ${verb} --input ${input} --json`,
+    `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api ${verb} --input ${input} --json`,
+  ];
+
+  it('lets a team worker call each verb of the worker list, in both forms', () => {
+    for (const verb of workerVerbs) {
+      for (const command of forms(verb)) {
+        expect(evaluateRoleBash(command, 'readonly', team).ok, command).toBe(true);
+      }
+    }
+  });
+
+  it('refuses broadcast, cleanup and the other verbs outside the worker list, in both forms', () => {
+    for (const verb of ['broadcast', 'cleanup', 'orphan-cleanup', 'write-shutdown-request', 'get-summary']) {
+      for (const command of forms(verb)) {
+        expect(evaluateRoleBash(command, 'readonly', team).ok, command).toBe(false);
+      }
+    }
+  });
+
+  it('refuses a text form of broadcast and allows the same text through send-message', () => {
+    const fields = { team_name: 'demo-team', from_worker: 'worker-1', to_worker: 'leader-fixed' };
+    const text = 'use tmux split-window';
+    const sendMessage = renderTeamApiText({ prefix: 'omc', operation: 'send-message', input: fields, field: 'body', text });
+    const broadcast = renderTeamApiText({ prefix: 'omc', operation: 'broadcast', input: fields, field: 'body', text });
+    expect(evaluateRoleBash(sendMessage, 'readonly', team).ok).toBe(true);
+    expect(evaluateRoleBash(broadcast, 'readonly', team).ok).toBe(false);
+  });
+});
+
 describe('role map', () => {
   it('reads agent type and profile pairs and skips the entries with another profile', () => {
     const roles = parseRoleBashRoles('oh-my-claudecode:executor=readonly, oh-my-claudecode:verifier=verify, x=other');

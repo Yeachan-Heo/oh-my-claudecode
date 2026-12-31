@@ -59,6 +59,12 @@ omc recover dismiss --all
   bypass-permissions mode is not restored unless `--allow-bypass` is given. Without a recorded bypassPermissions mode, `--allow-bypass` changes nothing. When no permission mode was recorded, the
   session resumes in the default mode and the output says so. Before tmux starts, `resume` reserves the interruption in
   `offers.json` (see below); a reservation held by another live process refuses the resume with exit 2.
+- `dismiss <session-id...>` marks interrupted sessions as dismissed; `dismiss --all` marks every interrupted session. Each
+  prints `<session-id>: dismissed`. A dismissed session leaves `list` and `auto`, and `resume <session-id>` still resumes it.
+  An id that is not an interrupted session exits 2. A session whose interruption another live process holds for a resume is not
+  dismissed: it prints `<session-id>: another process is resuming it; not dismissed`, its reservation stays as it is, and the
+  command exits 2 (with `--all` too). A session whose resume already started (see Offers) is not dismissed either: it prints
+  `<session-id>: already resumed; not dismissed until its record changes or ten minutes pass`, with the same exit code. The other sessions are dismissed as usual.
 - `auto` resumes the sessions with reason `boot-changed`, at most 10 per run; the rest are reported as
   `skipped, over --max 10`. The limit is fixed for `auto`. Sessions with reason `host-exited` are left to `resume`. It
   needs `OMC_RECOVER=1`. It leaves out, with a row on the output, a session whose last activity (the later of the transcript
@@ -66,14 +72,15 @@ omc recover dismiss --all
   last activity of its start (`stopped before the restart`). The sessions of one start are those whose recorded boot time differs
   from its own by no more than 120 s (the tolerance `list` uses for `boot-changed`); a boot time one second off does not split them. The newest activity of each start is saved in
   `<global state root>/recover/age-cutoffs.json` when `auto` runs, so a later `auto` run still applies its cutoff after the newest
-  session of that start has resumed and no longer appears in the scan. Each cutoff records the machine id and host name that wrote it and
-  applies only there; a cutoff saved before these were stored still applies conservatively until it expires. A session that leads an active team (its `team-state.json`
-  is `active: true`, or the config of a team that `omc team` started names it and is not `stopped`) is not judged by these two limits. A session that `list` shows as dismissed or failed is not resumed by `auto`; that check is repeated under the reservation lock, so a dismissal that lands after the scan still keeps the session out.
+  session of that start has resumed and no longer appears in the scan. Only the sessions a restart interrupted (`boot-changed`) are
+  saved. Each cutoff records the machine id and host name that wrote it, and applies only on a machine that matches each one it
+  records; a cutoff saved before these were stored still applies conservatively until it expires. A session that leads an active team (its `team-state.json`
+  is `active: true`, or the config of a team that `omc team` started names it and is not `stopped`) is not judged by these two limits. A team abandoned without `omc team shutdown` never becomes `stopped`, so its leader stays out of both limits until that config is removed or marked stopped by hand. A session that `list` shows as dismissed or failed is not resumed by `auto`; that check is repeated under the reservation lock, so a dismissal that lands after the scan still keeps the session out.
 - `auto` resumes nothing when a file it needs exists but cannot be read or parsed: the project index, a run ledger, a mode or turn
-  state (also when `active` or `state` has the wrong type), a team config, a session record, or the time of a transcript. It names the file. A session it cannot see could be the newest of its start.
+  state (also when `active` or `state` has the wrong type), a team config, a session record (also when a field has the wrong type), the saved age cutoffs, or the time of a transcript. It names the file and the field. A session record that changes while the time of its transcript is read stops the run too, since that time may be written by the resume. `list`, `resume`, `dismiss` and `auto` also stop when the machine id cannot be read, and say so. A session it cannot see could be the newest of its start.
   A session from before the restart whose host cannot be checked, or whose pid another live Claude process has now, is not resumed,
   but its activity counts for the 30-minute limit.
-  A crash can cut off the last line of the index or a ledger: `auto` then names the line and stays off until that line is removed.
+  A crash can cut off the last line of the index or a ledger, and a row with an invalid field stops `auto` the same way: it names the line, and `auto` stays off until that line is removed.
 
 ```
 [Unit]
@@ -95,12 +102,6 @@ main process, which has already exited. Without these two lines systemd stops th
 process in its cgroup, including the tmux server that `resume` started. `omc`, `tmux` and `claude` must be on the PATH of
 the user manager. A user unit may not inherit the shell PATH, so use absolute paths or set `Environment=PATH=...`.
 
-- `dismiss <session-id...>` marks interrupted sessions as dismissed; `dismiss --all` marks every interrupted session. Each
-  prints `<session-id>: dismissed`. A dismissed session leaves `list` and `auto`, and `resume <session-id>` still resumes it.
-  An id that is not an interrupted session exits 2. A session whose interruption another live process holds for a resume is not
-  dismissed: it prints `<session-id>: another process is resuming it; not dismissed`, its reservation stays as it is, and the
-  command exits 2 (with `--all` too). The other sessions are dismissed as usual.
-
 `OMC_RECOVER_BOOT_TIME` (seconds since the epoch) replaces the current boot time. It exists for tests.
 
 ## Offers
@@ -118,7 +119,10 @@ record, is a new offer and is listed again. A record whose unreadable host was c
   owner died while tmux started the session (`launching`), since the session can be running.
 - `dismiss` does not overwrite a reservation that holds: the entry stays `reserved`, and the session is reported as held. A
   reservation whose owner was gone before tmux started, or that is older than ten minutes, does not hold, so `dismiss` takes it like any other.
-- A failed tmux start is recorded as `failed` with its reason. `auto` does not try such an interruption again.
+  A resume that already started has no owner in the entry: it is reported as `already resumed` (for `resume` and `dismiss`), not as
+  held by another process, and it holds the same way until the record changes or ten minutes pass.
+- A failed tmux start is recorded as `failed` with its reason. `auto` does not try such an interruption again. If that entry cannot be
+  written either, it stays `launching` and holds for ten minutes, since the session may be running; `resume` and `dismiss` refuse it meanwhile.
 - The interruption is the one the scan judged: when the session record changes after the scan (a new host, or a cleared
   one), `resume` reserves nothing, starts nothing and exits 2, and `dismiss` dismisses only the interruption the scan showed,
   so the changed one is still listed.
@@ -148,13 +152,14 @@ transcript time against the boot time, so this limit stands. A record written wh
 ## Exit codes
 
 - `0`: done.
-- `1`: `tmux` or `claude` is not on PATH, `auto` runs without `OMC_RECOVER=1`, or `offers.json` is unreadable (`resume`, `auto`
-  and `dismiss` refuse; `list` still works and shows every interrupted session). `auto` also exits 1 when its scan is not
+- `1`: `tmux` or `claude` is not on PATH, `auto` runs without `OMC_RECOVER=1`, `offers.json` is unreadable (`resume`, `auto`
+  and `dismiss` refuse; `list` still works and shows every interrupted session), or the machine id cannot be read (`list`, `resume`,
+  `dismiss` and `auto` refuse, since every record would then read as another machine's). `auto` also exits 1 when its scan is not
   complete. A failed tmux start is also `1`.
 - `2`: the session is not an interrupted session (this includes a session whose host still runs), is `degraded_history`,
-  its saved directory no longer exists, another live process holds its reservation, or its session record changed after the
-  scan (nothing is reserved or started). `dismiss` exits 2 for an id that is not an interrupted session, and also when it
-  leaves a session held by another live process (`--all` included).
+  its saved directory no longer exists, another live process holds its reservation, its resume already started, or its session
+  record changed after the scan (nothing is reserved or started). `dismiss` exits 2 for an id that is not an interrupted session,
+  and also when it leaves a session held by another live process or already resumed (`--all` included).
 - `3`: the session was resumed three times within five minutes. An `operator_required` row is written to
   `<global state root>/recover/resumes.jsonl`; a person decides what to do next.
 
@@ -172,4 +177,4 @@ transcript time against the boot time, so this limit stands. A record written wh
 - How the host answers an unclosed `tool_use` on resume is not verified on a live host.
 - A session resumed by hand without the OMC hooks (for example with `DISABLE_OMC=1`, or with the plugin not loaded) is listed while it runs, as described above. Not verified on a live host.
 - A container restart (devcontainer, WSL2) keeps the machine id and gets a new pid namespace. That namespace is not compared after a boot-time change, so the host start time decides. The identifiers after a restart are not verified on a live container.
-- Where there is no `/etc/machine-id` or `/var/lib/dbus/machine-id`, the host name is the machine id. If a file exists but cannot be read, the next file is tried, and the read error counts only when neither gives an id. Then `auto` resumes nothing, and SessionStart records no machine id, only `machineIdUnreadable: true` and the host name. Such a record is listed as unknown (see above) while the host name stays the same, and it is never resumed, not even after a restart. Records written before this change have no machine id or host name and are not listed until the session starts again.
+- Where there is no `/etc/machine-id` or `/var/lib/dbus/machine-id`, the host name is the machine id. If a file exists but cannot be read, the next file is tried, and the read error counts only when neither gives an id. Then `list`, `resume`, `dismiss` and `auto` stop with a message, and SessionStart records no machine id, only `machineIdUnreadable: true` and the host name. Such a record is listed as unknown (see above) while the host name stays the same, and it is never resumed, not even after a restart. Records written before this change have no machine id or host name and are not listed until the session starts again.

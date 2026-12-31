@@ -309,6 +309,26 @@ function leavesProject(projectDir: string, tail: string): boolean {
   return resolved !== root && !resolved.startsWith(root + '/');
 }
 
+/** Substitution commands whose output is a project dir or a listing of it, so a project dir they name is cut. */
+const SUBSTITUTION_KEEPS_DIR = new Set(['echo', 'ls']);
+
+/**
+ * The command word of the `$(` or backtick substitution that the text ends inside, or null outside one. An empty word is a
+ * substitution that opens with the path itself.
+ */
+function substitutionCommand(head: string): string | null {
+  const opener = /(?:\$\(|`)\s*([^\s()`]*)[^()`]*$/.exec(head);
+  return opener ? opener[1] : null;
+}
+
+/**
+ * The word the shell reads after a path: the closer of a substitution (`)` or a backtick) continues the path, a separator or
+ * redirection ends it, and quotes and backslashes are removed.
+ */
+function shellWordTail(after: string): string {
+  return /^[^\s;&|<>(]*/.exec(after.replace(/[)`]/g, '/').replace(/['"\\]/g, ''))?.[0] ?? '';
+}
+
 /**
  * The command with each project directory cut out where a word starts with it and ends at a word boundary, so `<project>/.omc/x`
  * reads as `/.omc/x` and `git -C <project> status` names no .omc path. A run of separators in the command matches a single separator
@@ -316,7 +336,8 @@ function leavesProject(projectDir: string, tail: string): boolean {
  * the project once its `..` segments are resolved is not cut, so `<project>/../x` keeps the .omc/ that the project sits in, while
  * `<project>/src/../x` is cut as a path of the project. The tail is read both as a path word and as the shell reads it, so
  * `<project>/src/../..;true` or `(<project>/src/../..)` is not cut either. A quoted word's tail runs to its closing quote, so a space
- * inside the quotes does not end the path.
+ * inside the quotes does not end the path. A project dir inside a `$(` or backtick substitution is cut only when that substitution
+ * runs `ls` or `echo`: `$(dirname <project>)` yields another directory, so it is not cut.
  */
 export function cutProjectDirs(text: string, projectDirs: string[]): string {
   let out = text;
@@ -327,11 +348,12 @@ export function cutProjectDirs(text: string, projectDirs: string[]): string {
     out = out.replace(word, (match: string, before: string, offset: number, whole: string) => {
       const after = whole.slice(offset + match.length);
       const tail = /^[^\s'"]*/.exec(after)?.[0] ?? '';
-      const shellTail = (/^[^\s;&|<>()`]*/.exec(after)?.[0] ?? '').replace(/['"\\]/g, '');
       // A quoted word keeps its spaces, so its tail runs to the closing quote (none: no quoted tail).
       const close = before === '"' || before === "'" ? after.indexOf(before) : -1;
       const quotedTail = close >= 0 ? after.slice(0, close) : '';
-      return leavesProject(dir, tail) || leavesProject(dir, shellTail) || leavesProject(dir, quotedTail)
+      const command = substitutionCommand(whole.slice(0, offset + before.length));
+      const opaque = command !== null && !SUBSTITUTION_KEEPS_DIR.has(command);
+      return opaque || leavesProject(dir, tail) || leavesProject(dir, shellWordTail(after)) || leavesProject(dir, quotedTail)
         ? match
         : `${before}${sep}`;
     });

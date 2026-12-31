@@ -11999,7 +11999,7 @@ const CONVERSATION_LOOKUP_MAX_KEYS = 256;
 const conversationLookupStartedMs = new Map<string, number>();
 
 /**
- * Starts the rollout lookup of a Codex worker whose conversation record is missing or belongs to another launch attempt.
+ * Starts the rollout lookup of a Codex worker whose conversation record is missing or belongs to another launch attempt or provider.
  * Not awaited: a lookup reads rollout files, and the monitor of other workers must not wait for it. The record it writes
  * is read by a later monitor cycle. Failures leave the conversation unrecorded; the next lookup tries again.
  */
@@ -12018,7 +12018,7 @@ function startCodexConversationLookup(cwd: string, teamName: string, worker: Wor
   void (async () => {
     try {
       const recorded = await readWorkerConversation(teamName, worker.name, cwd);
-      if (recorded?.launch_attempt_id === attemptId) return;
+      if (recorded?.launch_attempt_id === attemptId && recorded.provider === worker.worker_cli) return;
       await resolveWorkerConversation({ name: teamName }, worker, cwd);
     } catch {
       // The conversation stays unrecorded; the next lookup after the interval tries again.
@@ -12106,7 +12106,8 @@ export async function monitorTeamV2(
         worker,
       );
       const paneAlive = liveness === "alive";
-      startCodexConversationLookup(cwd, sanitized, worker);
+      // A dead provider has no conversation left to find.
+      if (providerLiveness !== "dead") startCodexConversationLookup(cwd, sanitized, worker);
       const [status, heartbeat, paneCapture, providerRecord, providerFailure] = await Promise.all([
         readWorkerStatus(sanitized, worker.name, cwd),
         readWorkerHeartbeat(sanitized, worker.name, cwd),

@@ -1,12 +1,12 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listCheckpoints } from '../features/checkpoint/index.js';
 // @ts-expect-error Hook helper is a JS module loaded directly by the tests; it has no declaration file.
-import { AUTO_CHECKPOINT_STREAK_NOTICE, AUTO_CHECKPOINT_TIMEOUT_NOTICE, onPreTool, onTurn } from '../../scripts/lib/auto-checkpoint.mjs';
+import { AUTO_CHECKPOINT_STREAK_NOTICE, AUTO_CHECKPOINT_TIMEOUT_NOTICE, onPreTool, onTurn, saveWork } from '../../scripts/lib/auto-checkpoint.mjs';
 // @ts-expect-error Launcher is a JS module loaded directly by the tests; it has no declaration file.
 import { startCheckpointWarmup } from '../../scripts/lib/checkpoint-warmup-launch.mjs';
 
@@ -29,7 +29,7 @@ afterEach(() => {
 });
 
 function tempDir(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
   dirs.push(dir);
   return dir;
 }
@@ -113,6 +113,37 @@ describe('without OMC_CHECKPOINT_WARMUP=1', () => {
   });
 });
 
+describe('turn point and work point of a call', () => {
+  beforeEach(() => setWarmupSwitch(undefined));
+
+  it('takes the turn point of a tool of the OMC server in the project directory, not in the session directory', async () => {
+    vi.stubEnv('OMC_AUTO_COMMIT', '');
+    const project = gitRepo();
+    const session = gitRepo();
+    vi.stubEnv('CLAUDE_PROJECT_DIR', project);
+    const stateDir = tempDir('omc-warm-state-');
+    await onTurn({ sessionId: 's1', prompt: 'rename', cwd: session, stateDir });
+
+    await onPreTool({ sessionId: 's1', toolName: 'ast_grep_replace', cwd: session, stateDir });
+
+    expect(listCheckpoints(project).some((entry) => entry.label.startsWith('auto t1 '))).toBe(true);
+    expect(listCheckpoints(session)).toHaveLength(0);
+  });
+
+  it('keeps the work point of a session directory outside git when the program runs in the project', async () => {
+    vi.stubEnv('OMC_PRESERVE_DIRTY', '1');
+    vi.stubEnv('OMC_AUTO_CHECKPOINT', '1');
+    vi.stubEnv('OMC_HOME', tempDir('omc-warm-home-'));
+    vi.stubEnv('CLAUDE_PROJECT_DIR', gitRepo());
+    const session = tempDir('omc-warm-plain-');
+    const stateDir = tempDir('omc-warm-state-');
+
+    await saveWork({ sessionId: 's1', toolName: 'research_exec', input: {}, cwd: session, stateDir });
+
+    expect(listCheckpoints(session, { shadowFallback: true })).toHaveLength(1);
+  });
+});
+
 describe('warm-up after a timed-out snapshot', () => {
   beforeEach(() => setWarmupSwitch('1'));
 
@@ -188,6 +219,24 @@ describe('warm-up after a timed-out snapshot', () => {
 
     await onTurn({ sessionId: 's1', prompt: 'turn 4', cwd: dir, stateDir });
     expect(await writeCall(dir, stateDir, { timeoutMs: 0, startWarmup })).toBe(AUTO_CHECKPOINT_TIMEOUT_NOTICE);
+  });
+
+  it('does not count a turn that got its point in the streak of timed-out turns', async () => {
+    vi.stubEnv('OMC_AUTO_COMMIT', '');
+    const dir = gitRepo();
+    const stateDir = tempDir('omc-warm-state-');
+    const startWarmup = vi.fn((_directory: string, _options: unknown) => false);
+    const notices: Array<string | undefined> = [];
+    // Turn 1: the main agent gets its point, and the subagent's snapshot times out in the same turn. Turns 2 and 3: only the subagent writes.
+    await onTurn({ sessionId: 's1', prompt: 'turn 1', cwd: dir, stateDir });
+    expect(await writeCall(dir, stateDir, { startWarmup })).toBeUndefined();
+    notices.push(await writeCall(dir, stateDir, { agentId: 'sub1', timeoutMs: 0, startWarmup }));
+    for (const turn of [2, 3]) {
+      await onTurn({ sessionId: 's1', prompt: `turn ${turn}`, cwd: dir, stateDir });
+      notices.push(await writeCall(dir, stateDir, { agentId: 'sub1', timeoutMs: 0, startWarmup }));
+    }
+
+    expect(notices).toEqual([AUTO_CHECKPOINT_TIMEOUT_NOTICE, undefined, undefined]);
   });
 
   it('gives the timeout notice without the warm-up text when starting the warm-up throws', async () => {

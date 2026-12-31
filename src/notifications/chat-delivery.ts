@@ -5,7 +5,7 @@
  * 16 hex characters of the sha256 of the webhook URL for the Discord and Slack webhooks.
  */
 import { createHash } from "node:crypto";
-import { getNotificationConfig, notificationProfileNames } from "./config.js";
+import { getDefaultNotificationConfig, getNotificationConfig, notificationProfileNames } from "./config.js";
 import {
   defaultChannelHttp,
   discordDestination,
@@ -39,6 +39,12 @@ function nonEmpty(value: unknown): string | undefined {
   return typeof value === "string" && value !== "" ? value : undefined;
 }
 
+/** A Telegram chat id as text. The config may hold it as a number, as Telegram's own ids are. */
+function chatIdText(value: unknown): string | undefined {
+  if (typeof value === "number") return Number.isSafeInteger(value) ? String(value) : undefined;
+  return nonEmpty(value);
+}
+
 function webhookTarget(url: unknown): string | undefined {
   const text = nonEmpty(url);
   if (text === undefined) return undefined;
@@ -52,8 +58,9 @@ function webhookTarget(url: unknown): string | undefined {
 export function replyDestination(platform: ChatPlatform, config: ChatPlatformConfig): ChannelDestination | undefined {
   if (platform === "telegram") {
     const telegram = config as TelegramNotificationConfig;
-    return telegram.botToken && telegram.chatId
-      ? telegramDestination({ botToken: telegram.botToken, chatId: telegram.chatId }, defaultChannelHttp)
+    const chatId = chatIdText(telegram.chatId);
+    return telegram.botToken && chatId !== undefined
+      ? telegramDestination({ botToken: telegram.botToken, chatId }, defaultChannelHttp)
       : undefined;
   }
   if (platform === "discord-bot") {
@@ -77,7 +84,7 @@ export function chatTarget(platform: ChatPlatform, config: ChatPlatformConfig): 
     case "telegram": {
       const { botToken, chatId } = config as TelegramNotificationConfig;
       const colon = typeof botToken === "string" ? botToken.indexOf(":") : -1;
-      const chat = nonEmpty(chatId);
+      const chat = chatIdText(chatId);
       if (colon <= 0 || chat === undefined) return undefined;
       return `${botToken.slice(0, colon)}:${chat}`;
     }
@@ -98,9 +105,11 @@ export function chatTarget(platform: ChatPlatform, config: ChatPlatformConfig): 
  * is left out.
  */
 function enabledConfigs(): NotificationConfig[] {
-  const names: Array<string | undefined> = [undefined, ...notificationProfileNames()];
   const configs: NotificationConfig[] = [];
-  for (const name of names) {
+  // The default section is read directly: getNotificationConfig(undefined) would return the OMC_NOTIFY_PROFILE profile.
+  const defaults = getDefaultNotificationConfig(secretsEnvironment);
+  if (defaults?.enabled === true) configs.push(defaults);
+  for (const name of notificationProfileNames()) {
     const config = getNotificationConfig(name, secretsEnvironment, { quiet: true });
     if (config?.enabled === true) configs.push(config);
   }

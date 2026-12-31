@@ -1,5 +1,5 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -169,6 +169,55 @@ describe.skipIf(isWindows)('omc doctor providers', () => {
       delete process.env.OMC_SECURITY;
       clearSecurityConfigCache();
     }
+  });
+
+  describe('the external LLM switch of the project root, from a subdirectory', () => {
+    let root: string;
+    let sub: string;
+
+    beforeEach(() => {
+      mkdirSync(join(dir, 'repo', 'src'), { recursive: true });
+      execFileSync('git', ['init', '-q'], { cwd: join(dir, 'repo') });
+      root = realpathSync.native(join(dir, 'repo'));
+      sub = join(root, 'src');
+      // The user configuration is empty, and no session variable names the project: only the project file of the root can set the switch.
+      process.env.XDG_CONFIG_HOME = join(dir, 'config');
+      delete process.env.CLAUDE_PROJECT_DIR;
+      clearSecurityConfigCache();
+      vi.spyOn(process, 'cwd').mockReturnValue(sub);
+    });
+
+    afterEach(() => {
+      clearSecurityConfigCache();
+    });
+
+    function writeProjectConfig(content: string): void {
+      mkdirSync(join(root, '.claude'), { recursive: true });
+      writeFileSync(join(root, '.claude', 'omc.jsonc'), content, 'utf8');
+    }
+
+    it('marks the external CLI rows blocked when the project file of the root sets disableExternalLLM', async () => {
+      writeProjectConfig(JSON.stringify({ security: { disableExternalLLM: true } }));
+
+      const code = await doctorProvidersCommand({ json: true });
+      const report = JSON.parse(logs.join('\n')) as Report;
+
+      expect(code).toBe(0);
+      expect(report.providers.find((p) => p.provider === 'codex')).toMatchObject({ kind: 'cli', status: 'blocked' });
+      expect(report.providers.find((p) => p.provider === 'claude')).toMatchObject({ kind: 'cli', status: 'ok' });
+    });
+
+    it('names the project config file of the root that cannot be parsed', async () => {
+      writeProjectConfig('{"security": { "disableExternalLLM": true ');
+      const warnings: string[] = [];
+      vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+        warnings.push(args.map(String).join(' '));
+      });
+
+      expect(await doctorProvidersCommand({ json: true })).toBe(0);
+
+      expect(warnings).toContain(`${join(root, '.claude', 'omc.jsonc')} cannot be read as JSON, so the security settings in it are not applied`);
+    });
   });
 
   it('shows a profile that is not an object as unreadable instead of throwing', async () => {

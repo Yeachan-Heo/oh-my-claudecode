@@ -6,6 +6,7 @@
 
 /** Longest search for the next run: five years covers a February 29 schedule. */
 const MAX_SEARCH_MINUTES = 5 * 366 * 24 * 60;
+const MINUTE_MS = 60_000;
 /** Inclusive bounds of minute, hour, day-of-month, month and day-of-week. */
 const FIELD_BOUNDS: ReadonlyArray<readonly [number, number]> = [
   [0, 59],
@@ -92,12 +93,14 @@ function matches(spec: CronSpec, at: Date): boolean {
   return (spec.daysAny || day) && (spec.weekdaysAny || weekday);
 }
 
-/** The first whole minute after `after` that the spec matches and is not after `until` (epoch ms); null when there is none. */
+/**
+ * The first whole minute after `after` that the spec matches and is not after `until` (epoch ms); null when there is none.
+ * The search steps in epoch minutes: a wall-clock step through the hour a clock goes back would land before `after`.
+ */
 function searchFire(spec: CronSpec, after: Date, until: number): Date | null {
-  const at = new Date(after.getTime());
-  at.setSeconds(0, 0);
+  const at = new Date(Math.floor(after.getTime() / MINUTE_MS) * MINUTE_MS);
   for (let i = 0; i < MAX_SEARCH_MINUTES; i++) {
-    at.setMinutes(at.getMinutes() + 1);
+    at.setTime(at.getTime() + MINUTE_MS);
     if (at.getTime() > until) return null;
     if (matches(spec, at)) return at;
   }

@@ -25,6 +25,24 @@ describe("cron expressions", () => {
     const next = nextFire(parseCron("0 3 * * *"), new Date(2026, 11, 29, 3, 0, 1));
     expect(next.getTime()).toBe(new Date(2026, 11, 30, 3, 0).getTime());
   });
+
+  it("names the five-year limit for a date that never comes", () => {
+    expect(() => nextFire(parseCron("0 0 31 2 *"), new Date(2026, 11, 19))).toThrow("five years");
+  });
+
+  it("does not step back in the hour a clock goes back", () => {
+    const saved = process.env.TZ;
+    process.env.TZ = "Europe/Berlin";
+    try {
+      // On 2026-10-25 03:00 CEST becomes 02:00 CET, so 02:30 happens twice. This is the second 02:30 (01:30 UTC).
+      const after = new Date(Date.UTC(2026, 9, 25, 1, 30));
+      const next = nextFire(parseCron("*/10 * * * *"), after);
+      expect(next.getTime()).toBe(Date.UTC(2026, 9, 25, 1, 40));
+    } finally {
+      if (saved === undefined) delete process.env.TZ;
+      else process.env.TZ = saved;
+    }
+  });
 });
 
 describe("nextFireUntil", () => {

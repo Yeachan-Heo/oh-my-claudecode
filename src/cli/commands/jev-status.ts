@@ -8,7 +8,8 @@
  * shownLine, and so is the error line as a whole, so a path, a log value or a label that holds part of the key is not
  * shown either. Its JSON prints the literal null in place of the object when a property name holds part of the key (shownJson).
  * A notice that the state
- * directories both exist passes keyCheckedWarning before it is printed.
+ * directories both exist passes keyCheckedWarning before it is printed. Outside a session the project anchor stands in for
+ * CLAUDE_PROJECT_DIR, and a project config file that cannot be parsed is named in such a notice.
  */
 
 import { closeSync, fstatSync, lstatSync, readdirSync, readSync } from 'node:fs';
@@ -16,7 +17,7 @@ import { join } from 'node:path';
 import { grantedThisMinute } from '../../../scripts/lib/jev-breaker.mjs';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
-import { openRegularFile } from '../../../scripts/lib/regular-file.mjs';
+import { openRegularFile, readRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { holdsPartOfKey, withheldText } from '../../../scripts/lib/jev-key-check.mjs';
 import { jevProfileSelection } from '../../../scripts/lib/jev-profile.mjs';
 import { endpointProfileText, JEV_DEFAULT_ENDPOINT, NAMED_ONLY_POINTS, parseJevConfig, type JevConfig, type JevCoreConfig } from '../../hooks/jev/config.js';
@@ -29,6 +30,8 @@ import {
   type JevSettingsFile,
 } from '../../hooks/jev/live-state.js';
 import { JUDGMENT_POINTS } from '../../hooks/jev/points.js';
+import { resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
+import { parseJsonc } from '../../utils/jsonc.js';
 import { JEV_POINTS } from '../../../scripts/lib/jev-points.mjs';
 import type { JevPointStatus as RegistryStatus } from '../../../scripts/lib/jev-points.mjs';
 
@@ -365,14 +368,42 @@ export function apiKeyIsSet(env: NodeJS.ProcessEnv): boolean {
   return Boolean(jevProfileSelection(env, false).key);
 }
 
+/** True when the project config file exists and cannot be read or parsed. A missing file is not unreadable. */
+function isUnreadableProjectConfig(path: string): boolean {
+  try {
+    parseJsonc(readRegularFile(path));
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ENOENT';
+  }
+}
+
+/**
+ * The project directory a Jev command reads the security switch from: CLAUDE_PROJECT_DIR when it is set, otherwise the project anchor
+ * of `cwd`, which a session has as CLAUDE_PROJECT_DIR. A project config file of that directory or of `cwd` that exists and cannot be
+ * parsed is named through `warn`, since its security settings are not applied.
+ */
+export function jevProjectDir(env: NodeJS.ProcessEnv, warn: (message: string) => void, cwd: string = process.cwd()): string {
+  const projectDir = env.CLAUDE_PROJECT_DIR || resolveSessionStateAnchor(cwd, env);
+  for (const dir of new Set([projectDir, cwd])) {
+    const path = join(dir, '.claude', 'omc.jsonc');
+    if (isUnreadableProjectConfig(path)) warn(`${path} cannot be read as JSON, so the security settings in it are not applied`);
+  }
+  return projectDir;
+}
+
 export function collectJevStatus(
   env: NodeJS.ProcessEnv = process.env,
   now: number = Date.now(),
   registry: JevRegistry = JEV_POINTS,
   settingsFile: JevSettingsFile | null = null,
 ): JevStatus {
-  const config = parseJevConfig(env, keyCheckedWarning(env));
-  const live = readJevLiveState(env, config, jevPointNames(), now);
+  const warn = keyCheckedWarning(env);
+  // Outside a session CLAUDE_PROJECT_DIR is unset, and the switch would read only the working directory. jevProjectDir takes the
+  // project anchor in its place, so a subdirectory reads the project file of the project root, as a session does.
+  const jevEnv = { ...env, CLAUDE_PROJECT_DIR: jevProjectDir(env, warn) };
+  const config = parseJevConfig(jevEnv, warn);
+  const live = readJevLiveState(jevEnv, config, jevPointNames(), now);
   const points = jevPointStatuses(live.points, registry);
   const state = points.reduce<JevPointState>((top, point) => (STATE_RANK[point.state] > STATE_RANK[top] ? point.state : top), 'off');
   const settings = live.breaker;
@@ -422,7 +453,11 @@ export function endpointNotUsed(config: Pick<JevConfig, 'endpoint' | 'endpointPr
 function offReason(config: JevConfig, env: NodeJS.ProcessEnv): string {
   if (config.masterOff) return 'OMC_JEV=off';
   if (config.endpointProfileReason) return `${endpointNotUsed(config)}, so Jev is off: ${endpointProfileText(config.endpointProfileReason)}`;
-  if (config.apiKey === null && !isLoopbackJevEndpoint(config.endpoint)) return env.TYPESAFE_API_KEY === '' ? EMPTY_KEY_TEXT : 'TYPESAFE_API_KEY is not set';
+  if (config.apiKey === null && !isLoopbackJevEndpoint(config.endpoint)) {
+    // A chosen profile takes its key from its own key slots, so TYPESAFE_API_KEY is not the key it lacks.
+    if (config.endpointProfile !== null) return 'the endpoint profile has no key set in its key slots';
+    return env.TYPESAFE_API_KEY === '' ? EMPTY_KEY_TEXT : 'TYPESAFE_API_KEY is not set';
+  }
   return 'no point is enabled (set OMC_JEV or OMC_JEV_PROFILE)';
 }
 

@@ -309,7 +309,8 @@ export class AgentSession {
     if (toolName === 'AskUserQuestion') {
       return {
         behavior: 'deny',
-        message: 'AskUserQuestion is not available in this editor. Ask the question in plain text in your reply and wait for the user to answer.',
+        message:
+          'AskUserQuestion is not available in this editor. Ask the question in plain text in your reply, then end your turn and wait for the user to answer. Do not call AskUserQuestion again.',
       };
     }
     const turn = this.turn;

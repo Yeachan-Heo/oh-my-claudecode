@@ -19,12 +19,16 @@ import {
   processInfo,
   readJsonLinesFile,
   readMachineId,
+  recoverIndexPath,
+  recoverRecordPath,
   resumeLogPath,
 } from '../../../scripts/lib/session-recover.mjs';
-import { type AgeSession, type ProcessLookup, type RecoverCandidate, type SessionScan, scanSessions } from '../../features/session-recovery/scan.js';
+import { type AgeSession, type ProcessLookup, type RecoverCandidate, type SessionScan, type UnknownSession, scanSessions } from '../../features/session-recovery/scan.js';
 import {
   type DismissResult,
+  type DismissTarget,
   dismissOffers,
+  interruptionOf,
   isDismissed,
   type OfferTarget,
   offerOfInterruption,
@@ -99,6 +103,20 @@ function targetOf(candidate: RecoverCandidate): OfferTarget {
   return { sessionId: candidate.sessionId, interruption: candidate.interruption };
 }
 
+/** The state root of the record an unknown session is read from: the first one the index lists that holds a record of it. */
+function omcRootOfUnknown(globalRoot: string, sessionId: string): string | undefined {
+  return readJsonLinesFile(recoverIndexPath(globalRoot))
+    .map((row) => (row as { omcRoot?: unknown } | null)?.omcRoot)
+    .find((omcRoot): omcRoot is string => typeof omcRoot === 'string' && existsSync(recoverRecordPath(omcRoot, sessionId)));
+}
+
+/** The dismissal target of an unknown session: its interruption as its record names it now. Undefined when no state root holds its record. */
+function unknownTargetOf(globalRoot: string, session: UnknownSession): DismissTarget | undefined {
+  const omcRoot = omcRootOfUnknown(globalRoot, session.sessionId);
+  if (omcRoot === undefined) return undefined;
+  return { sessionId: session.sessionId, interruption: interruptionOf(omcRoot, session.sessionId), omcRoot };
+}
+
 /** The fields `list --json` prints: the interruption is the offers key and the boot time is for the age limits, not fields of the listing. */
 function listedFields({ interruption: _interruption, bootTime: _bootTime, ...fields }: RecoverCandidate): Omit<RecoverCandidate, 'interruption' | 'bootTime'> {
   return fields;
@@ -106,6 +124,19 @@ function listedFields({ interruption: _interruption, bootTime: _bootTime, ...fie
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Why the machine id cannot be read, or null. Without it the scan takes every record for another machine, so every command that scans
+ * says so instead of listing nothing.
+ */
+function machineIdProblem(): string | null {
+  try {
+    readMachineId();
+    return null;
+  } catch (error) {
+    return errorMessage(error);
+  }
 }
 
 /** The turn state file of the session; undefined when its session id is not valid for a state path. */
@@ -155,11 +186,20 @@ function ifExists<T>(read: () => T): T | undefined {
   }
 }
 
-/** The validated content of a JSON file, or undefined without the file. An unreadable or invalid one throws. */
+/** The JSON of a file's text. A text that is not JSON throws with the file name. */
+function parseJsonFile(path: string, text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new Error(`${path} is not valid JSON: ${errorMessage(error)}`);
+  }
+}
+
+/** The validated content of a JSON file, or undefined without the file. An unreadable or invalid one throws, and names the file and field. */
 function readValid<T extends z.ZodTypeAny>(path: string, schema: T, what: string): z.infer<T> | undefined {
   const text = ifExists(() => readFileSync(path, 'utf8'));
   if (text === undefined) return undefined;
-  const parsed = schema.safeParse(JSON.parse(text));
+  const parsed = schema.safeParse(parseJsonFile(path, text));
   if (!parsed.success) throw new Error(`${path} is not a ${what}: ${parsed.error.issues.map((issue) => [...issue.path, issue.message].join(': ')).join('; ')}`);
   return parsed.data as z.infer<T>;
 }
@@ -183,6 +223,11 @@ function isActiveTeamLeader(candidate: AgeSession): boolean {
 interface AgeVerdict {
   reason: 'too old' | 'stopped before the restart';
   at: string;
+}
+
+/** Verdicts are keyed by the interruption they judged, so a verdict never applies to another interruption of the same session. */
+function verdictKey(sessionId: string, interruption: string): string {
+  return `${sessionId}\0${interruption}`;
 }
 
 /** The newest activity of one start, kept across `auto` runs after its newest session resumed and left the scan. */
@@ -221,18 +266,19 @@ const AgeCutoffFileSchema = z.object({ schema_version: z.literal(1), cutoffs: z.
 /** The saved cutoffs file. A field this code does not know is kept on the file and on each cutoff, so a later write does not drop it. */
 type AgeCutoffFile = { schema_version: 1; cutoffs: AgeCutoff[]; [field: string]: unknown };
 
-/** The saved cutoffs file; an empty one only when the file does not exist. Read, parse, and validation failures throw so a run stops instead of dropping its durable cutoffs. */
+/** The saved cutoffs file; an empty one only when the file does not exist. Read, parse, and validation failures throw, naming the file, so a run stops instead of dropping its durable cutoffs. */
 function readAgeCutoffs(globalRoot: string): AgeCutoffFile {
+  const path = ageCutoffsPath(globalRoot);
   let raw: string;
   try {
-    raw = readFileSync(ageCutoffsPath(globalRoot), 'utf8');
+    raw = readFileSync(path, 'utf8');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { schema_version: 1, cutoffs: [] };
     throw error;
   }
-  const parsed = AgeCutoffFileSchema.safeParse(JSON.parse(raw));
+  const parsed = AgeCutoffFileSchema.safeParse(parseJsonFile(path, raw));
   if (!parsed.success) {
-    throw new Error(`invalid age-cutoffs.json: ${parsed.error.issues.map((issue) => issue.message).join('; ')}`);
+    throw new Error(`${path} is not a valid age cutoffs file: ${parsed.error.issues.map((issue) => [...issue.path, issue.message].join(': ')).join('; ')}`);
   }
   return parsed.data;
 }
@@ -243,10 +289,14 @@ function sameStart(a: unknown, b: unknown): boolean {
     : String(a) === String(b);
 }
 
-/** A cutoff with a machine identity (machine id and host name) governs only that host; a legacy cutoff without either applies conservatively everywhere. */
+/**
+ * A cutoff governs only the machine it names: each of its machine id and host name that it has must match. A legacy cutoff with neither
+ * applies conservatively everywhere.
+ */
 function sameMachine(entry: AgeCutoff, machineId: string, hostname: string): boolean {
   if (entry.machine_id === undefined && entry.hostname === undefined) return true;
-  return entry.machine_id === machineId && entry.hostname === hostname;
+  return (entry.machine_id === undefined || entry.machine_id === machineId)
+    && (entry.hostname === undefined || entry.hostname === hostname);
 }
 
 /**
@@ -300,12 +350,16 @@ function ageVerdicts(
   const rows: AgeRow[] = candidates.flatMap((candidate) => {
     // Host-exited sessions do not end with a restart: they are neither judged nor part of another start's cohort.
     if (candidate.reason !== 'boot-changed') return [];
+    // The record is read on both sides of the activity read. A resume between the two reads can write the activity that is read, and
+    // then its time is not one from before the restart, which is the only time that counts: the run stops instead of judging it.
+    const recordBefore = interruptionOfRecord(readSessionRecoverRecordStrict(candidate.omcRoot, candidate.sessionId));
     const at = lastActivityMs(candidate);
+    const recordAfter = interruptionOfRecord(readSessionRecoverRecordStrict(candidate.omcRoot, candidate.sessionId));
+    if (recordBefore !== recordAfter) throw new Error(`${candidate.sessionId}: its session record changed while its activity was read`);
     // Another window may have resumed the session since the scan: its record then no longer names this interruption. What it did
     // since this boot can come from that resume and is not part of the cohort. Activity from before this boot cannot, so it
-    // still counts: without it, older sessions of its start would be resumed. The record is read after the activity, so a resume
-    // that changed the activity shows. One that cannot be read now is not a changed one: it stops the run.
-    const resumed = interruptionOfRecord(readSessionRecoverRecordStrict(candidate.omcRoot, candidate.sessionId)) !== candidate.interruption;
+    // still counts: without it, older sessions of its start would be resumed.
+    const resumed = recordAfter !== candidate.interruption;
     if (at === undefined || (resumed && at > bootTime * 1000)) return [];
     return [{ candidate, at, boot: candidate.bootTime }];
   });
@@ -321,7 +375,7 @@ function ageVerdicts(
     let reason: AgeVerdict['reason'] | null = null;
     if (row.at < bootTime * 1000 - TOO_OLD_MS) reason = 'too old';
     else if (newest - row.at > STOPPED_BEFORE_RESTART_MS) reason = 'stopped before the restart';
-    if (reason) verdicts.set(row.candidate.sessionId, { reason, at: new Date(row.at).toISOString() });
+    if (reason) verdicts.set(verdictKey(row.candidate.sessionId, row.candidate.interruption), { reason, at: new Date(row.at).toISOString() });
   }
   return { verdicts, rows };
 }
@@ -347,12 +401,22 @@ function ageVerdictsLocked(
 
 export async function recoverListCommand(options: ScanSettings & { json?: boolean } = {}, out: Out = console.log): Promise<number> {
   const { globalRoot } = settings(options);
-  const { candidates: scanned, unknown } = scanAll(options);
+  const machineProblem = machineIdProblem();
+  if (machineProblem) {
+    out(`machine id could not be read: ${machineProblem}; nothing listed`);
+    return 1;
+  }
+  const { candidates: scanned, unknown: scannedUnknown } = scanAll(options);
   const offers = readOffers(globalRoot);
   // Without a readable offers file nothing is dismissed or marked failed: the list still works.
   const shown = scanned
     .filter((candidate) => !isDismissed(offers, targetOf(candidate)))
     .map((candidate) => ({ candidate, offer: offers.ok ? offerOfInterruption(offers.offers, targetOf(candidate)) : undefined }));
+  // A dismissed unknown session is hidden the same way, until its record changes.
+  const unknown = scannedUnknown.filter((session) => {
+    const target = unknownTargetOf(globalRoot, session);
+    return target === undefined || !isDismissed(offers, target);
+  });
   if (options.json) {
     out(JSON.stringify(shown.map(({ candidate }) => listedFields(candidate))));
     return 0;
@@ -492,6 +556,10 @@ function resumeOne(
   }
   if (reserved.outcome !== 'reserved') {
     if (reserved.outcome === 'settled') return 0;
+    if (reserved.outcome === 'started') {
+      out(`${sid}: already resumed; not resumed again until its record changes or ten minutes pass`);
+      return 2;
+    }
     if (reserved.outcome === 'held') {
       out(`${sid}: another process is resuming it; not resumed`);
       return 2;
@@ -533,6 +601,11 @@ export async function recoverResumeCommand(sids: string[], options: ResumeOption
     out(offersUnreadableMessage(globalRoot));
     return 1;
   }
+  const machineProblem = machineIdProblem();
+  if (machineProblem) {
+    out(`machine id could not be read: ${machineProblem}; nothing resumed`);
+    return 1;
+  }
   const max = options.max ?? DEFAULT_MAX_RESUMES;
   for (const sid of sids.slice(max)) out(`${sid}: skipped, over --max ${max}`);
 
@@ -566,11 +639,10 @@ export async function recoverAutoCommand(
     out(offersUnreadableMessage(globalRoot));
     return 1;
   }
-  try {
-    // The scan and the saved cutoffs compare it. Once read it stays the same for this run.
-    readMachineId();
-  } catch (error) {
-    out(`machine id could not be read: ${errorMessage(error)}; nothing resumed`);
+  // The scan and the saved cutoffs compare it. Once read it stays the same for this run.
+  const machineProblem = machineIdProblem();
+  if (machineProblem) {
+    out(`machine id could not be read: ${machineProblem}; nothing resumed`);
     return 1;
   }
   const { candidates, unknown, ageOnly, unreadable } = scanAll(options);
@@ -597,7 +669,7 @@ export async function recoverAutoCommand(
     // A dismissed or failed interruption is not offered again by auto; an explicit resume still takes it.
     const offer = offerOfInterruption(offers.offers, targetOf(candidate));
     if (offer?.state === 'dismissed' || offer?.state === 'failed') continue;
-    const verdict = verdicts.get(candidate.sessionId);
+    const verdict = verdicts.get(verdictKey(candidate.sessionId, candidate.interruption));
     if (verdict) {
       out(`${candidate.sessionId}: skipped, ${verdict.reason} (last activity ${verdict.at})`);
       continue;
@@ -609,8 +681,9 @@ export async function recoverAutoCommand(
 }
 
 /**
- * Dismisses interrupted sessions: they leave `list` and `auto` until their record changes. `resume <id>` still resumes them. A session
- * whose resume another live process holds is not dismissed (exit 2), so the dismissal cannot hand it to a second resume.
+ * Dismisses the sessions `list` shows: interrupted ones, and ones whose host could not be read. They leave `list` (and `auto`, for an
+ * interrupted one) until their record changes. `resume <id>` still resumes an interrupted one. A session whose resume another live
+ * process holds is not dismissed (exit 2), so the dismissal cannot hand it to a second resume.
  */
 export async function recoverDismissCommand(
   sids: string[],
@@ -622,42 +695,51 @@ export async function recoverDismissCommand(
     out(offersUnreadableMessage(globalRoot));
     return 1;
   }
-  const { candidates } = scanAll(options);
-  const wanted = options.all ? candidates.map((candidate) => candidate.sessionId) : sids;
+  const machineProblem = machineIdProblem();
+  if (machineProblem) {
+    out(`machine id could not be read: ${machineProblem}; nothing dismissed`);
+    return 1;
+  }
+  const { candidates, unknown } = scanAll(options);
+  const listed: DismissTarget[] = [
+    ...candidates.map((candidate) => ({ ...targetOf(candidate), omcRoot: candidate.omcRoot })),
+    ...unknown.flatMap((session) => unknownTargetOf(globalRoot, session) ?? []),
+  ];
+  const wanted = options.all ? listed.map((target) => target.sessionId) : sids;
   if (wanted.length === 0) {
     out('no interrupted sessions');
     return 0;
   }
   let code = 0;
-  const found: RecoverCandidate[] = [];
+  const found: DismissTarget[] = [];
   for (const sid of wanted) {
-    const candidate = candidates.find((item) => item.sessionId === sid);
-    if (candidate) {
-      found.push(candidate);
+    const target = listed.find((item) => item.sessionId === sid);
+    if (target) {
+      found.push(target);
     } else {
       out(`${sid}: not an interrupted session`);
       code = 2;
     }
   }
-  let result: DismissResult = { held: [], changed: [] };
+  let result: DismissResult = { held: [], started: [], changed: [] };
   try {
-    if (found.length > 0) {
-      const targets = found.map((candidate) => ({ ...targetOf(candidate), omcRoot: candidate.omcRoot }));
-      result = dismissOffers(globalRoot, targets, options.processInfo ?? processInfo, Date.now());
-    }
+    if (found.length > 0) result = dismissOffers(globalRoot, found, options.processInfo ?? processInfo, Date.now());
   } catch (error) {
     out(`offers.json not updated: ${errorMessage(error)}`);
     return 1;
   }
-  for (const candidate of found) {
-    if (result.held.includes(candidate.sessionId)) {
-      out(`${candidate.sessionId}: another process is resuming it; not dismissed`);
+  for (const { sessionId } of found) {
+    if (result.started.includes(sessionId)) {
+      out(`${sessionId}: already resumed; not dismissed until its record changes or ten minutes pass`);
       code = 2;
-    } else if (result.changed.includes(candidate.sessionId)) {
-      out(`${candidate.sessionId}: session record changed after the scan; not dismissed`);
+    } else if (result.held.includes(sessionId)) {
+      out(`${sessionId}: another process is resuming it; not dismissed`);
+      code = 2;
+    } else if (result.changed.includes(sessionId)) {
+      out(`${sessionId}: session record changed after the scan; not dismissed`);
       code = 2;
     } else {
-      out(`${candidate.sessionId}: dismissed`);
+      out(`${sessionId}: dismissed`);
     }
   }
   return code;

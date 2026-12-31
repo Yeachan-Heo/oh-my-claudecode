@@ -233,7 +233,6 @@ export function readSessionEndJob(directory: string, sessionId: string): Session
 export function mutateSessionEndJob(directory: string, sessionId: string, expectedRevision: number, mutate: (job: SessionEndJobV1) => void): SessionEndJobV1 | null { const result = casSessionEndJob(directory, sessionId, expectedRevision, mutate); return result === 'revision-mismatch' ? null : result; }
 /** Like mutateSessionEndJob, but tells revision drift apart from every final failure (lock timeout, rejected mutation). */
 function casSessionEndJob(directory: string, sessionId: string, expectedRevision: number, mutate: (job: SessionEndJobV1) => void): SessionEndJobV1 | 'revision-mismatch' | null {
-  let terminal = false;
   try {
     const jobPath = sessionEndJobPath(directory, sessionId);
     const result = withLock(jobPath, (): SessionEndJobV1 | 'revision-mismatch' | null => {
@@ -246,10 +245,10 @@ function casSessionEndJob(directory: string, sessionId: string, expectedRevision
       const signed = writeSignedJob(jobPath, next);
       const reread = readPath(jobPath);
       if (!reread || reread.revision !== next.revision || digest(reread) !== digest(signed)) throw new Error('session-end-manifest-reread-mismatch');
-      terminal = reread.phase === 'complete';
+      // The ticket is acknowledged under the job lock, so a refresh cannot reopen the job between its completion and the acknowledgement.
+      if (reread.phase === 'complete') acknowledgeSessionEndDiscoveryTicket(directory, sessionId);
       return reread;
     });
-    if (result && terminal) acknowledgeSessionEndDiscoveryTicket(directory, sessionId);
     return result;
   } catch { return null; }
 }
@@ -365,19 +364,27 @@ export function keepTeamsAfterRestart(): boolean {
 
 /** The cleanup actions a resumed session's worker runs again, with the payload of the new end. */
 const RESUME_CLEANUP_ACTIONS: readonly SessionEndActionName[] = ['foreground-cleanup', 'team-cleanup', 'python-cleanup', 'reply-cleanup'];
+/**
+ * The end-scoped actions of the ended session: its chain link, callbacks, notifications and OpenClaw wake. A resumed session is live, so a worker does not run
+ * them (expireResumedEndAction), and the new end of the job runs them with its own payload. Their chain is never the one of an earlier end.
+ */
+export const END_SCOPED_ACTIONS: readonly SessionEndActionName[] = ['spawn-next', 'callback', 'notification', 'openclaw'];
 
 /**
- * Refreshes an unfinished job in place when its session was resumed. The job keeps its id, owner, producers and every action that is not a cleanup
- * (wiki capture, chain, callback, notification, openclaw), so the chain and the wiki intent still run once. Its start is the start recorded now, so it
- * no longer counts as resumed, and its deadlines are set anew, so its pending actions can run. Each cleanup action takes the payload of the new end.
- * A claimed cleanup action keeps its claim but is marked refreshed: the result its worker reports does not count, and finishSessionEndAction puts it back to pending.
+ * Refreshes an unfinished job in place when its session was resumed. The job keeps its id, owner, producers and the wiki capture, so the wiki intent still
+ * runs once. Its start is the start recorded now, so it no longer counts as resumed, and its deadlines are set anew, so its pending actions can run.
+ * Each cleanup action and each end-scoped action takes the payload of the new end. An end-scoped action that completed, or expired for another reason,
+ * for the earlier end stays so: a chain link or a notification runs once per job. An action that a resume skipped (session-resumed) runs for the new end.
+ * A claimed action keeps its claim but is marked refreshed: the result its worker reports does not count, and finishSessionEndAction puts it back to pending.
  * Its attempts restart at 0 as well, so the new end gets all of them whichever way that claim ends.
  */
-function refreshResumedJob(job: SessionEndJobV1, directory: string, payload: Record<string, unknown>): void {
+function refreshResumedJob(job: SessionEndJobV1, directory: string, payloadFor: (name: string) => Record<string, unknown>): void {
   Object.assign(job, { ...initialDeadlines(), ...startedAtField(directory, job.sessionId) });
   job.boot = recordedBoot(job.sessionStartedAt);
-  for (const name of RESUME_CLEANUP_ACTIONS) {
+  for (const name of [...RESUME_CLEANUP_ACTIONS, ...END_SCOPED_ACTIONS]) {
     const action = job.actions[name];
+    if (END_SCOPED_ACTIONS.includes(name) && (action.status === 'completed' || (action.status === 'expired' && action.lastOutcomeCode !== 'session-resumed'))) continue;
+    const payload = payloadFor(name);
     if (action.status === 'claimed') {
       action.payload = payload;
       action.refreshed = true;
@@ -388,6 +395,19 @@ function refreshResumedJob(job: SessionEndJobV1, directory: string, payload: Rec
     }
     resetCleanupAction(job, name, payload);
   }
+}
+
+/**
+ * A resumed session does not run an end-scoped action of its ended job, so it is expired with the reason session-resumed; the next end of the job runs it.
+ * The worker calls this under its own claim of the job, before it claims the action.
+ */
+export function expireResumedEndAction(directory: string, sessionId: string, ownerNonce: string, name: SessionEndActionName): SessionEndJobV1 | null {
+  return updateSessionEndJob(directory, sessionId, ownerNonce, (job) => {
+    const action = job.actions[name];
+    if (action.status !== 'pending' && action.status !== 'retryable') return;
+    action.status = 'expired';
+    action.lastOutcomeCode = 'session-resumed';
+  });
 }
 
 /** Puts a cleanup action back to a fresh pending state for the payload of the new end; its claim, result and refresh mark are cleared. */
@@ -458,7 +478,7 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
           // A wiki-first manifest seeded these actions with an empty payload, so their key must follow the merged payload and session.
           for (const [name, action] of Object.entries(next.actions)) if (name !== 'wiki-capture') { action.payload = payloadFor(name); action.idempotencyKey = digest([name, sessionId, action.payload, existing.jobId]); }
         }
-        if (resumed) refreshResumedJob(next, directory, durablePayload);
+        if (resumed) refreshResumedJob(next, directory, payloadFor);
         writeSignedJob(jobPath, next); written = true; const reread = readPath(jobPath); if (!reread || reread.revision !== next.revision) throw new Error('session-end-manifest-reread-mismatch'); return reread;
       }
       const now = nowIso(); const jobId = randomUUID(); const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, payloadFor(name), sessionId, jobId)])) as SessionEndJobV1['actions'];

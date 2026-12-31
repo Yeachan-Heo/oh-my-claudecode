@@ -173,41 +173,57 @@ describe('worker conversation', () => {
       exclusiveCwd,
     });
 
-    it('finds the one rollout that holds the launch marker among two of the cwd', () => {
+    it('finds the one rollout that holds the launch marker among two of the cwd', async () => {
       rollout(codexHome, 'marked', { message: `hi ${MARKER}` });
       rollout(codexHome, 'plain');
-      expect(findCodexWorkerConversation(query(false))).toEqual({
+      expect(await findCodexWorkerConversation(query(false))).toEqual({
         sessionId: 'codex-marked',
         transcriptPath: join(codexHome, 'sessions', '2026', '12', '31', 'rollout-2026-12-31T04-00-00-marked.jsonl'),
       });
     });
 
-    it('finds nothing when two rollouts hold the launch marker', () => {
+    it('finds nothing when two rollouts hold the launch marker', async () => {
       rollout(codexHome, 'first', { message: MARKER });
       rollout(codexHome, 'second', { message: MARKER });
-      expect(findCodexWorkerConversation(query(true))).toBeNull();
+      expect(await findCodexWorkerConversation(query(true))).toBeNull();
     });
 
-    it('does not read a rollout last modified before the launch', () => {
+    it('does not read a rollout last modified before the launch', async () => {
       rollout(codexHome, 'old', { message: MARKER, mtime: new Date(Date.parse(STARTED_AT) - 3_600_000) });
-      expect(findCodexWorkerConversation(query(false))).toBeNull();
+      expect(await findCodexWorkerConversation(query(false))).toBeNull();
     });
 
-    it('takes a single new rollout without a marker only for an exclusive cwd', () => {
+    it('takes a single new rollout without a marker only for an exclusive cwd', async () => {
       rollout(codexHome, 'new');
-      expect(findCodexWorkerConversation(query(true))?.sessionId).toBe('codex-new');
-      expect(findCodexWorkerConversation(query(false))).toBeNull();
+      expect((await findCodexWorkerConversation(query(true)))?.sessionId).toBe('codex-new');
+      expect(await findCodexWorkerConversation(query(false))).toBeNull();
     });
 
-    it('finds nothing among two new rollouts without a marker', () => {
+    it('finds nothing among two new rollouts without a marker', async () => {
       rollout(codexHome, 'a');
       rollout(codexHome, 'b');
-      expect(findCodexWorkerConversation(query(true))).toBeNull();
+      expect(await findCodexWorkerConversation(query(true))).toBeNull();
     });
 
-    it('ignores a new rollout that started before the launch', () => {
+    it('ignores a new rollout that started before the launch', async () => {
       rollout(codexHome, 'before', { startedAt: new Date(Date.parse(STARTED_AT) - 3_600_000).toISOString() });
-      expect(findCodexWorkerConversation(query(true))).toBeNull();
+      expect(await findCodexWorkerConversation(query(true))).toBeNull();
+    });
+
+    it('reads a rollout again once its size changes', async () => {
+      rollout(codexHome, 'growing', { message: 'hello' });
+      expect(await findCodexWorkerConversation(query(false))).toBeNull();
+      rollout(codexHome, 'growing', { message: MARKER });
+      expect((await findCodexWorkerConversation(query(false)))?.sessionId).toBe('codex-growing');
+    });
+
+    it('does not read an unchanged rollout again', async () => {
+      const mtime = new Date();
+      rollout(codexHome, 'steady', { message: 'a'.repeat(MARKER.length), mtime });
+      expect(await findCodexWorkerConversation(query(false))).toBeNull();
+      // Same size and modification time, now holding the marker: the earlier read of this rollout is kept.
+      rollout(codexHome, 'steady', { message: MARKER, mtime });
+      expect(await findCodexWorkerConversation(query(false))).toBeNull();
     });
   });
 
@@ -402,6 +418,24 @@ describe('worker conversation', () => {
     it('has no conversation for a worker of another provider', async () => {
       startWorker();
       rollout(defaultCodexHome(), 'marked', { message: MARKER });
+      expect(await resolveWorkerConversation(config, workerInfo({ worker_cli: 'claude' }), cwd)).toBeNull();
+    });
+
+    it('does not return a Claude record of the same launch to a Codex worker, and records its own rollout', async () => {
+      startWorker();
+      writeFileSync(recordFile(), JSON.stringify(HOOK_RECORD));
+      const path = rollout(defaultCodexHome(), 'marked', { message: MARKER });
+      expect(await resolveWorkerConversation(config, workerInfo(), cwd)).toMatchObject({
+        provider: 'codex',
+        session_id: 'codex-marked',
+        transcript_path: path,
+      });
+      expect(await readWorkerConversation(TEAM, WORKER, cwd)).toMatchObject({ provider: 'codex', session_id: 'codex-marked' });
+    });
+
+    it('does not return a Codex record of the same launch to a Claude worker', async () => {
+      startWorker();
+      writeFileSync(recordFile(), JSON.stringify({ ...HOOK_RECORD, provider: 'codex', session_id: 'codex-1', source: 'rollout', host_pid: null }));
       expect(await resolveWorkerConversation(config, workerInfo({ worker_cli: 'claude' }), cwd)).toBeNull();
     });
 

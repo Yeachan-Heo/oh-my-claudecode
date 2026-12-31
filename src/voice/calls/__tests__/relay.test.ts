@@ -772,6 +772,50 @@ describe('fast call relay', () => {
     expect(phone.closed()).toBe(false);
   });
 
+  it('a callee line after a farewell cancels its hang-up, so the reply that follows does not end the call', async () => {
+    const current = await startRig(
+      async (input, context) => {
+        if (input.opening) return reply('');
+        if (input.heard === 'Dziękuję, to wszystko.') {
+          context.say('Do widzenia.');
+          return { ...reply('Do widzenia.'), hangup: true };
+        }
+        context.say('Chwileczkę.');
+        return reply('Chwileczkę.');
+      },
+      { hangupMarginMs: 300 },
+    );
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    send(phone.client, prompt('Dziękuję, to wszystko.'));
+    await waitUntil(() => tokens(phone.messages).includes(''));
+    send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'on' });
+    send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'off' });
+    await sleep(100);
+    send(phone.client, prompt('Jeszcze jedno pytanie.'));
+    await waitUntil(() => tokens(phone.messages).includes('Chwileczkę.'));
+    await sleep(1500);
+    expect(current.writer.ended).toEqual([]);
+    expect(phone.closed()).toBe(false);
+  });
+
+  it('an owner line after a farewell cancels its hang-up, so the call stays open while the owner speaks', async () => {
+    const current = await startRig(farewell, { hangupMarginMs: 300 });
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    send(phone.client, prompt('Dziękuję, to wszystko.'));
+    await waitUntil(() => tokens(phone.messages).includes(''));
+    send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'on' });
+    send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'off' });
+    await sleep(100);
+    phone.live.say('Chwila.');
+    await sleep(1500);
+    expect(current.writer.ended).toEqual([]);
+    expect(phone.closed()).toBe(false);
+  });
+
   it('a farewell whose speech runs out without the end event ends the call only after the margin', async () => {
     const current = await startRig(farewell, { hangupMarginMs: 1000 });
     rig = current;
@@ -1207,6 +1251,91 @@ describe('fast call relay', () => {
     send(phone.client, prompt('Ile?'));
     await waitUntil(() => current.agents[0].inputs.length === 2);
     expect(phone.live.close()).toEqual({ lines: [], unanswered: 'Ile?', opening: false });
+  });
+
+  it('a failed write of an interrupted reply keeps its lines for the close, and fails the call', async () => {
+    const current = await startRig(async (input, context) => {
+      if (input.opening) return reply('');
+      context.say('Pierwsze zdanie.');
+      return reply('Pierwsze zdanie.');
+    });
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    send(phone.client, prompt('Ile?'));
+    await waitUntil(() => tokens(phone.messages).includes(''));
+    current.writer.recordTurn = () => {
+      throw new Error('zapis odmówiony');
+    };
+    send(phone.client, { type: 'interrupt', utteranceUntilInterrupt: 'Pierwsze', durationUntilInterruptMs: 100 });
+    await waitUntil(() => phone.live.failed !== undefined);
+    expect(phone.live.failed).toBe('zapis odmówiony');
+    expect(phone.live.close().lines).toEqual([
+      { who: 'callee', text: 'Ile?' },
+      { who: 'agent', text: 'Pierwsze zdanie.' },
+    ]);
+  });
+
+  it('a failed write before a new turn starts no turn, and the callee words wait for the close', async () => {
+    const current = await startRig(async (input, context) => {
+      if (input.opening) return reply('');
+      if (input.heard === 'Ile?') {
+        context.say('Pierwsze zdanie.');
+        return reply('Pierwsze zdanie.');
+      }
+      context.say('Drugie.');
+      return reply('Drugie.');
+    });
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    send(phone.client, prompt('Ile?'));
+    await waitUntil(() => tokens(phone.messages).includes(''));
+    current.writer.recordTurn = () => {
+      throw new Error('zapis odmówiony');
+    };
+    send(phone.client, prompt('Halo?'));
+    await waitUntil(() => phone.live.failed !== undefined);
+    await sleep(100);
+    expect(tokens(phone.messages)).not.toContain('Drugie.');
+    expect(current.agents[0].inputs.map((input) => input.heard)).toEqual([null, 'Ile?']);
+    const rest = phone.live.close();
+    expect(rest.lines).toEqual([
+      { who: 'callee', text: 'Ile?' },
+      { who: 'agent', text: 'Pierwsze zdanie.' },
+    ]);
+    expect(rest.unanswered).toBe('Halo?');
+  });
+
+  it('an interrupt before any word of the reply is reported by the close as unheard', async () => {
+    const current = await startRig(async (input, context) => {
+      if (input.opening) return reply('');
+      context.say('Pierwsze zdanie.');
+      return reply('Pierwsze zdanie.');
+    });
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    send(phone.client, prompt('Ile?'));
+    await waitUntil(() => tokens(phone.messages).includes(''));
+    send(phone.client, { type: 'interrupt', utteranceUntilInterrupt: '', durationUntilInterruptMs: 0 });
+    await waitUntil(() => current.writer.trims.length === 1);
+    expect(phone.live.close()).toEqual({ lines: [], unanswered: null, opening: false, unheard: true });
+  });
+
+  it('close hands back the timing of the farewell that was spoken and not recorded', async () => {
+    const current = await startRig(farewell);
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    send(phone.client, prompt('Dziękuję, to wszystko.'));
+    await waitUntil(() => tokens(phone.messages).includes(''));
+    const rest = phone.live.close();
+    expect(rest.lines).toEqual([
+      { who: 'callee', text: 'Dziękuję, to wszystko.' },
+      { who: 'agent', text: 'Do widzenia.' },
+    ]);
+    expect(rest.timing).toEqual({ totalMs: 10, firstTextMs: 5, firstSentMs: expect.any(Number) });
   });
 
   it('a line of the owner after the greeting was given up does not owe the greeting to the next turn', async () => {

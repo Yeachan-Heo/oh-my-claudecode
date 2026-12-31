@@ -712,6 +712,7 @@ describe('installShims on Windows with the platform faked (any host)', () => {
     const quoted = (value) => `"${value.replace(/%/g, '%%')}"`;
     expect(readFileSync(join(shims, 'claude.cmd'), 'utf8')).toBe([
       '@echo off',
+      'chcp 65001 >nul',
       'rem Generated provider shim "claude". Do not edit; rewritten on every start.',
       `if not exist ${quoted(real)} (echo provider shim claude: target missing; start aborted 1>&2 & exit /b 3)`,
       `${quoted(process.execPath)} ${quoted(real)} %*`,

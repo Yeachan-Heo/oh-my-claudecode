@@ -35,6 +35,7 @@ import {
   type EnvChange,
   type EnvChangeResult,
 } from '../whats-new/index.js';
+import { isRegularFile } from '../whats-new/record.js';
 import type {
   AdapterName,
   Change,
@@ -108,7 +109,9 @@ function listItemsOf(variable: string, text: string): string[] {
 
 /** Whether a value of a list variable names the item. A value that is not text names nothing. */
 function listedIn(variable: string, item: string, value: unknown): boolean {
-  return typeof value === 'string' && listItemsOf(variable, value).includes(item);
+  if (typeof value !== 'string') return false;
+  const wanted = TOOL_GROUP_VARIABLES.includes(variable) ? item.toLowerCase() : item;
+  return listItemsOf(variable, value).includes(wanted);
 }
 
 interface Lookup {
@@ -135,6 +138,8 @@ interface Layers {
 
 function projectEnv(path: string): { env: Record<string, unknown>; problem?: string } {
   if (!existsSync(path)) return { env: {} };
+  // Checked before the read: reading a FIFO waits for a writer that may never come.
+  if (!isRegularFile(path)) return { env: {}, problem: `settings.json is not a regular file: ${path}` };
   let settings: unknown;
   try {
     settings = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));

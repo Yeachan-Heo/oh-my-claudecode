@@ -9,10 +9,12 @@ vi.mock('../../features/checkpoint/index.js', async (importOriginal) => {
 
 describe('omc checkpoint create', () => {
   afterEach(() => {
+    vi.unstubAllEnvs();
     vi.mocked(createCheckpoint).mockClear();
   });
 
   it('gives the snapshot the time limit of the background warm-up', async () => {
+    vi.stubEnv('OMC_AUTO_CHECKPOINT', '');
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     try {
       await checkpointCommand().parseAsync(['node', 'checkpoint', 'create']);
@@ -20,6 +22,6 @@ describe('omc checkpoint create', () => {
       log.mockRestore();
     }
 
-    expect(createCheckpoint).toHaveBeenCalledWith(process.cwd(), 'manual', { gitTimeoutMs: 300_000 });
+    expect(createCheckpoint).toHaveBeenCalledWith(process.cwd(), 'manual', { gitTimeoutMs: 300_000, shadowFallback: false });
   });
 });
