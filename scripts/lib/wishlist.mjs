@@ -15,6 +15,24 @@ import { Buffer } from 'node:buffer';
 import { dirname, join } from 'node:path';
 import { redactToolResponse } from './tool-output-redact.mjs';
 
+/** A path or argument that a shell reads as one word as it is. */
+const PLAIN_WORD = /^[A-Za-z0-9_./:-]+$/;
+const PLAIN_WIN32_WORD = /^[A-Za-z0-9_./:\\-]+$/;
+
+/**
+ * A shell command that changes to `directory` and then runs `command`: `cd <dir> && <command>`, or `cd <dir>; <command>`
+ * on win32. A directory with any other character is single-quoted (an apostrophe becomes `'\''` in POSIX shells and `''`
+ * in PowerShell).
+ */
+export function cdCommand(directory, command, platform = process.platform) {
+  if (platform === 'win32') {
+    const word = PLAIN_WIN32_WORD.test(directory) ? directory : `'${directory.replaceAll("'", "''")}'`;
+    return `cd ${word}; ${command}`;
+  }
+  const word = PLAIN_WORD.test(directory) ? directory : `'${directory.replaceAll("'", "'\\''")}'`;
+  return `cd ${word} && ${command}`;
+}
+
 export const WISH_KINDS = ['question', 'decision', 'review', 'idea'];
 export const WISH_STATUSES = ['open', 'done', 'dropped'];
 export const OPEN_WISH_LIMIT = 20;
