@@ -1,5 +1,5 @@
 /**
- * `omc doctor processes`: lists the child processes OMC recorded (council seats, language servers, and omc ask and omc infer runs under a Claude session) and their state.
+ * `omc doctor processes`: lists the child processes OMC recorded (council seats, language servers, and omc ask and omc infer model run calls under a Claude session) and their state.
  *
  * `--stop <pid>` signals one record, and only when all of these hold at the moment of stopping:
  *   - exactly one record that is not gone has that pid (a gone record names no live process);
