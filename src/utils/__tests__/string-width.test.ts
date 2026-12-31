@@ -235,6 +235,7 @@ describe("emoji width", () => {
     ["skin tone on a text symbol", "\u261D\u{1F3FD}", 2],
     ["skin tone on its own", "\u{1F3FD}", 2],
     ["skin tone on an emoji newer than Unicode 17", "\u{1FAF9}\u{1F3FD}", 2],
+    ["emoji newer than Unicode 17 without a skin tone", "\u{1FAF9}", 2],
     ["flag", "\u{1F1E7}\u{1F1F7}", 2],
     ["two flags", "\u{1F1E7}\u{1F1F7}\u{1F1F0}\u{1F1F7}", 4],
     ["subdivision flag", "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}", 2],
