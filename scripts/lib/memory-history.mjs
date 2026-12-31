@@ -288,8 +288,32 @@ function saveState(dir, memoryDir, files, texts) {
   atomicWriteFileSync(join(dir, 'index.json'), `${JSON.stringify(index, null, 2)}\n`);
 }
 
-function pushChange(list, change) {
+// Adds the change of a file to a list of changes. A file without a change adds nothing.
+function addChange(list, change) {
   if (change) list.push(change);
+}
+
+// The row of one list of changes of a record: one row names every file of the list, once each.
+function rowOf(files, certain, { at, sessionId, event, undoes }) {
+  const uncertainEvent = event === 'undo' || event === 'relocate' ? 'cli' : event;
+  const row = { id: randomBytes(4).toString('hex'), at, session: sessionId, certain, event: certain ? event : uncertainEvent };
+  if (certain && undoes !== undefined) row.undoes = undoes;
+  row.files = files;
+  return row;
+}
+
+// The text under the YAML header of `text`: what follows its closing `---` line, or the whole text when it has no header.
+function bodyUnderHeader(text) {
+  const lines = text.split('\n');
+  if (lines.length < 2 || lines[0] !== '---') return text;
+  const end = lines.indexOf('---', 1);
+  return end === -1 ? text : lines.slice(end + 1).join('\n');
+}
+
+// True when two texts (null for a missing file) differ and are equal under their YAML headers, which Claude Code can
+// add or change on a Write or Edit of a memory file.
+function differsOnlyInHeader(a, b) {
+  return a !== null && b !== null && a !== b && bodyUnderHeader(a) === bodyUnderHeader(b);
 }
 
 // True for { before, after } where each side is a string or null.
@@ -299,22 +323,12 @@ function isWrittenPair(value) {
     && (value.after === null || typeof value.after === 'string');
 }
 
-// The changes of a file outside the author's write, as one change so that a row names each file once: the change from
-// the base to the author's before, then the change from the author's after to the disk. When both are edits their hunks
-// are listed in that order, so undo runs them back in reverse. Any other mix gives the whole change from the base to the disk.
-function outsideChange(name, base, ownBefore, ownAfter, disk) {
-  const first = fileChange(name, base, ownBefore);
-  const second = fileChange(name, ownAfter, disk);
-  if (!first) return second;
-  if (!second) return first;
-  if (first.kind === 'edit' && second.kind === 'edit') return { name, kind: 'edit', hunks: [...first.hunks, ...second.hunks] };
-  return fileChange(name, base, disk);
-}
-
 /**
  * The text a Write or Edit leaves in its file, from its tool input and the text before it: the content of a Write, or
  * `before` with old_string replaced by new_string (every occurrence with replace_all). The replacement is taken as it is.
- * undefined when that cannot be known: `before` is not a string, or old_string is empty or not in it.
+ * An Edit with an empty new_string also takes the line break after old_string, when `before` has one there: Claude Code
+ * removes that line break too. undefined when that cannot be known: `before` is not a string, or old_string is empty or
+ * not in it.
  */
 export function textAfterWrite(toolName, toolInput, before) {
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
@@ -322,23 +336,25 @@ export function textAfterWrite(toolName, toolInput, before) {
   if (toolName !== 'Edit' || typeof before !== 'string') return undefined;
   const oldString = input.old_string;
   const newString = input.new_string;
-  if (typeof oldString !== 'string' || oldString === '' || typeof newString !== 'string' || !before.includes(oldString)) return undefined;
-  return input.replace_all === true ? before.split(oldString).join(newString) : before.replace(oldString, () => newString);
+  if (typeof oldString !== 'string' || oldString === '' || typeof newString !== 'string') return undefined;
+  const takesBreak = newString === '' && !oldString.endsWith('\n') && before.includes(`${oldString}\n`);
+  const target = takesBreak ? `${oldString}\n` : oldString;
+  if (!before.includes(target)) return undefined;
+  return input.replace_all === true ? before.split(target).join(newString) : before.replace(target, () => newString);
 }
 
 /**
- * Records the changes made to `memoryDir` since the last record. Called from the hooks: when nothing changed it returns
- * after a stat of each file, without reading any text, and prunes changes.jsonl at most once a day. Otherwise it takes
- * the index lock and calls applyMemoryChanges. Writes nothing when the memory directory is gone but the index is still there.
+ * Records the changes made to `memoryDir` since the last record. Called from the hooks: when nothing changed, or the memory
+ * directory is gone but the index is still there, it writes no change and prunes changes.jsonl at most once a day; the
+ * prune needs a day to have passed since the last one. Otherwise it takes the index lock and calls applyMemoryChanges.
  */
 export function recordMemoryChanges(input) {
   const dir = historyDirOf(input.memoryDir);
+  const now = input.now ?? Date.now();
   const scan = scanMemory(input.memoryDir);
   if (scan.status === 'error') return;
   const files = readIndex(dir);
-  if (files && scan.status === 'missing') return;
-  if (files && !differs(files, scan)) {
-    const now = input.now ?? Date.now();
+  if (files && (scan.status === 'missing' || !differs(files, scan))) {
     if (pruneDue(dir, now)) pruneChanges(input.memoryDir, now);
     return;
   }
@@ -349,12 +365,22 @@ export function recordMemoryChanges(input) {
 /**
  * The part of recordMemoryChanges that runs under the index lock. `own` maps a file name to the author's write: a pair
  * { before, after } of the file text right before and right after it (null for a file that did not exist), or just the
- * text before (string or null) when the text after is not known. Only a pair gives a certain row: the change before ->
- * after; the other changes of the file since the last record go to an uncertain row. Without a pair the whole change of
- * the file is uncertain. `event` is the event of the rows, `undoes` the id a row takes back. With no index yet, the current
- * state becomes the baseline and no row is written. A file too large to read is remembered as skipped; when it is back
- * under the limit its state is taken without a row. A corrupt index or texts.json counts as missing, so the baseline is
- * taken from the disk; corrupt rows in changes.jsonl are kept.
+ * text before (string or null) when the text after is not known.
+ *
+ * Each changed file gives its changes to three lists: `earlier` (uncertain), `certain` and `later` (uncertain). Without a
+ * pair, the file gives one uncertain change, base -> disk, to `earlier`, where base is the last known text of the file.
+ * With a pair, three: base -> before to `earlier`, before -> after to `certain`, after -> disk to `later`. Each non-empty
+ * list is one row, in that order, so a record gives at most three rows, and a file is named at most once in a row. The
+ * text of a file after one row is the text before the next row of that file, because each file has at most one change
+ * in each list. Two cases change the pair:
+ * - base === after while base !== before: another hook recorded the write already, so only base -> disk is left, uncertain.
+ * - the after text and the disk differ only in their YAML header (Claude Code can write it): the disk is the after text.
+ * A file too large to read keeps its last known text, so a later shrink is compared with that text. A file skipped
+ * with no known text starts its chain at the author's before, with no first step, and gets no row without a pair.
+ *
+ * `event` is the event of the rows, `undoes` the id a certain row takes back. With no index yet, the current state becomes
+ * the baseline and no row is written. A corrupt index or texts.json counts as missing, so the baseline is taken from the
+ * disk; corrupt rows in changes.jsonl are kept.
  */
 export function applyMemoryChanges(input) {
   const { memoryDir, sessionId, event, undoes } = input;
@@ -373,8 +399,9 @@ export function applyMemoryChanges(input) {
   const texts = new Map(oldTexts);
   const files = new Map(oldFiles ?? []);
   const names = [...new Set([...scan.stats.keys(), ...(oldFiles?.keys() ?? [])])].sort();
-  const uncertain = [];
+  const earlier = [];
   const certain = [];
+  const later = [];
   for (const name of names) {
     if (scan.present.has(name) && !scan.stats.has(name)) continue;
     const st = scan.stats.get(name) ?? null;
@@ -386,9 +413,9 @@ export function applyMemoryChanges(input) {
       }
       continue;
     }
+    // A file too large to read keeps its last known text: it is the base when the file is back under the limit.
     if (st?.tooLarge) {
       files.set(name, entryOf(st));
-      texts.delete(name);
       continue;
     }
     const raw = st ? readRaw(memoryDir, name) : null;
@@ -397,33 +424,34 @@ export function applyMemoryChanges(input) {
     else files.delete(name);
     if (raw === null) texts.delete(name);
     else texts.set(name, raw);
-    // The baseline, and a file that was skipped as too large, get no row.
-    if (baseline || old?.skipped) continue;
+    if (baseline) continue;
     const prev = oldTexts.get(name);
     const base = prev === undefined ? null : comparable(prev);
     const disk = raw === null ? null : comparable(raw);
     const pair = isWrittenPair(own[name]) ? own[name] : null;
+    // A file skipped as too large with no known text: only the author's write can start its chain.
+    const textless = old?.skipped === true && prev === undefined;
     if (pair === null) {
-      pushChange(uncertain, fileChange(name, base, disk));
+      if (!textless) addChange(earlier, fileChange(name, base, disk));
       continue;
     }
     const ownBefore = pair.before === null ? null : comparable(pair.before);
-    const ownAfter = pair.after === null ? null : comparable(pair.after);
-    pushChange(certain, fileChange(name, ownBefore, ownAfter));
-    pushChange(uncertain, outsideChange(name, base, ownBefore, ownAfter, disk));
+    const written = pair.after === null ? null : comparable(pair.after);
+    if (base === written && base !== ownBefore) {
+      addChange(earlier, fileChange(name, base, disk));
+      continue;
+    }
+    const ownAfter = differsOnlyInHeader(written, disk) ? disk : written;
+    if (!textless) addChange(earlier, fileChange(name, base, ownBefore));
+    addChange(certain, fileChange(name, ownBefore, ownAfter));
+    addChange(later, fileChange(name, ownAfter, disk));
   }
-  const at = new Date(now).toISOString();
-  const rows = [];
-  if (uncertain.length > 0) {
-    const uncertainEvent = event === 'undo' || event === 'relocate' ? 'cli' : event;
-    rows.push({ id: randomBytes(4).toString('hex'), at, session: sessionId, certain: false, event: uncertainEvent, files: uncertain });
-  }
-  if (certain.length > 0) {
-    const row = { id: randomBytes(4).toString('hex'), at, session: sessionId, certain: true, event };
-    if (undoes !== undefined) row.undoes = undoes;
-    row.files = certain;
-    rows.push(row);
-  }
+  const meta = { at: new Date(now).toISOString(), sessionId, event, undoes };
+  const rows = [
+    [earlier, false],
+    [certain, true],
+    [later, false],
+  ].filter(([list]) => list.length > 0).map(([list, isCertain]) => rowOf(list, isCertain, meta));
   if (rows.length > 0) storeChanges(dir, rows, now);
   if (!baseline && rows.length === 0 && sameFiles(files, oldFiles) && sameTexts(texts, oldTexts)) return;
   saveState(dir, memoryDir, files, texts);

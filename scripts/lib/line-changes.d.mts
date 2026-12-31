@@ -1,4 +1,7 @@
+/** One block of changed lines. `at` is the index in the lines of the text after the change where `added` starts; for an empty
+ * `added`, where `removed` stood. `prev` and `next` are the neighbouring lines of that text, null at its edges. */
 export interface LineHunk {
+  at: number;
   prev: string | null;
   removed: string[];
   added: string[];
@@ -10,10 +13,21 @@ export interface MaskedText {
   line: string | null;
 }
 
-export type UndoResult = { ok: true; text: string } | { ok: false };
+/** `chain`: the history does not match the text. `later`: a later change touches the lines of the change. */
+export type UndoResult = { ok: true; text: string } | { ok: false; reason: 'chain' | 'later' };
 
 export function maskModified(text: string): MaskedText;
 export function unmaskModified(text: string, line: string | null): string;
 export function lineHunks(before: string, after: string): LineHunk[];
 export function changedLines(before: string, after: string): { removed: string[]; added: string[] };
-export function undoHunks(current: string, hunks: LineHunk[], options?: { appendAtEnd?: boolean }): UndoResult;
+
+/**
+ * Takes the change `hunks` back on `current`. `later` holds the blocks of each later change of the text, oldest first.
+ * With appendAtEnd, a removed block that a later change cut through is added at the end of the text instead.
+ */
+export function undoChange(
+  current: string,
+  hunks: LineHunk[],
+  later?: LineHunk[][],
+  options?: { appendAtEnd?: boolean },
+): UndoResult;

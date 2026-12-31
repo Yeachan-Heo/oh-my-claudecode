@@ -101,12 +101,12 @@ function baseline(): void {
   recordMemoryChanges({ memoryDir, sessionId: '', event: 'start' });
 }
 
-// Writes memory files the way a session's Write or Edit does, and records them with the text before the write.
+// Writes memory files the way a session's Write or Edit does, and records them with the text before and after the write.
 function sessionWrite(session: string, files: Record<string, string>): void {
-  const own: Record<string, string | null> = {};
+  const own: Record<string, { before: string | null; after: string }> = {};
   for (const [name, text] of Object.entries(files)) {
     const path = join(memoryDir, name);
-    own[name] = existsSync(path) ? readFileSync(path, 'utf8') : null;
+    own[name] = { before: existsSync(path) ? readFileSync(path, 'utf8') : null, after: text };
     writeFileSync(path, text);
   }
   recordMemoryChanges({ memoryDir, sessionId: session, event: 'tool', own });
@@ -207,7 +207,7 @@ describe('omc memory changes --undo', () => {
     expect(await memoryChangesListCommand(scopeOf())).toBe(0);
     expect(stdoutText()).toContain(`     25 more lines: omc memory changes --show ${id}`);
 
-    outsideWrite('MEMORY.md', 'H\nQ\nH\nT\nR\nT\n');
+    outsideWrite('MEMORY.md', 'R\n');
     const before = readMemory('MEMORY.md');
     expect(await memoryChangesUndoCommand(id, scopeOf())).toBe(1);
     expect(readMemory('MEMORY.md')).toBe(before);
@@ -242,8 +242,11 @@ describe('omc memory changes --undo', () => {
     expect(await memoryChangesUndoCommand(undoRow.id, scopeOf())).toBe(0);
     expect(readMemory('MEMORY.md')).toBe('A\nB\n');
 
-    expect(await memoryChangesUndoCommand(id, scopeOf())).toBe(0);
-    expect(readMemory('MEMORY.md')).toBe('A\n');
+    // The undo took the line of the change out and the undo of the undo put it back in a new row, which the later
+    // change touches, so the change is refused.
+    expect(await memoryChangesUndoCommand(id, scopeOf())).toBe(1);
+    expect(readMemory('MEMORY.md')).toBe('A\nB\n');
+    expect(stderrText()).toContain('later changes touch the same lines of MEMORY.md');
   });
 
   it('puts the first file back when writing the second one fails', async () => {
@@ -314,7 +317,7 @@ describe('omc memory changes --undo', () => {
     expect(undoRows[0]).toMatchObject({ certain: true, event: 'undo' });
     // The outside line X is not part of the undo: it stays in its own uncertain row.
     expect(undoRows[0]?.files).toEqual([
-      { name: 'MEMORY.md', kind: 'edit', hunks: [{ prev: 'A', removed: ['B'], added: [], next: 'X' }] },
+      { name: 'MEMORY.md', kind: 'edit', hunks: [{ at: 1, prev: 'A', removed: ['B'], added: [], next: 'X' }] },
     ]);
   });
 
@@ -343,15 +346,13 @@ describe('omc memory changes --undo', () => {
     expect(readMemory('MEMORY.md')).toBe('X\nY\n');
   });
 
-  it('refuses to undo the creation of MEMORY.md when its block occurs twice', async () => {
+  it('takes a created MEMORY.md back at its own place when its lines occur again', async () => {
     baseline();
     sessionWrite('s1', { 'MEMORY.md': 'A\nB\n' });
     outsideWrite('MEMORY.md', 'A\nB\nX\nA\nB\n');
-    const before = readMemory('MEMORY.md');
 
-    expect(await memoryChangesUndoCommand(idOf('s1'), scopeOf())).toBe(1);
-    expect(readMemory('MEMORY.md')).toBe(before);
-    expect(stderrText()).toContain('later changes touch the same lines of MEMORY.md');
+    expect(await memoryChangesUndoCommand(idOf('s1'), scopeOf())).toBe(0);
+    expect(readMemory('MEMORY.md')).toBe('X\nA\nB\n');
   });
 
   it('undoes a change of two files with one undo row, which undoes both back', async () => {
@@ -374,9 +375,10 @@ describe('omc memory changes --undo', () => {
     expect(readMemory('a.md')).toBe('A\nB\n');
     expect(readMemory('MEMORY.md')).toBe('M\nN\n');
 
-    expect(await memoryChangesUndoCommand(first, scopeOf())).toBe(0);
-    expect(readMemory('a.md')).toBe('A\n');
-    expect(readMemory('MEMORY.md')).toBe('M\n');
+    expect(await memoryChangesUndoCommand(first, scopeOf())).toBe(1);
+    expect(readMemory('a.md')).toBe('A\nB\n');
+    expect(readMemory('MEMORY.md')).toBe('M\nN\n');
+    expect(stderrText()).toContain('later changes touch the same lines of MEMORY.md');
   });
 
   it('says nothing was written when the memory already holds the text from before the change', async () => {
@@ -440,6 +442,44 @@ describe('omc memory changes --undo', () => {
     expect(await memoryChangesUndoCommand(idOf('s1'), scopeOf({ json: true }))).toBe(1);
     expect(readMemory('MEMORY.md')).toBe('A\nB\n');
     expect(stderrText()).toBe('--json cannot be used with --undo.');
+  });
+
+  it('refuses to undo an edit of a file that a later change deleted', async () => {
+    writeMemory('x.md', 'A\n');
+    baseline();
+    sessionWrite('s1', { 'x.md': 'A\nB\n' });
+    unlinkSync(join(memoryDir, 'x.md'));
+    recordMemoryChanges({ memoryDir, sessionId: '', event: 'cli' });
+
+    expect(await memoryChangesUndoCommand(idOf('s1'), scopeOf())).toBe(1);
+    expect(existsSync(join(memoryDir, 'x.md'))).toBe(false);
+    expect(stderrText()).toContain('later changes touch the same lines of x.md');
+  });
+
+  it('takes an earlier edit back after an undo brings back the file that a later change deleted', async () => {
+    writeMemory('MEMORY.md', 'A\n');
+    baseline();
+    sessionWrite('s1', { 'MEMORY.md': 'A\nB\n' });
+    const edit = idOf('s1');
+    unlinkSync(join(memoryDir, 'MEMORY.md'));
+    recordMemoryChanges({ memoryDir, sessionId: '', event: 'cli' });
+    const rows = readChanges(memoryDir);
+    const deletion = rows[rows.length - 1]?.id ?? '';
+
+    expect(await memoryChangesUndoCommand(deletion, scopeOf())).toBe(0);
+    expect(readMemory('MEMORY.md')).toBe('A\nB\n');
+    expect(await memoryChangesUndoCommand(edit, scopeOf())).toBe(0);
+    expect(readMemory('MEMORY.md')).toBe('A\n');
+  });
+
+  it('keeps a body line that reads modified: * when another change is taken back', async () => {
+    const head = '---\nname: f\nmodified: 2026-01-01\n---\nBody A\nmodified: *\n';
+    writeMemory('feedback.md', head);
+    baseline();
+    sessionWrite('s1', { 'feedback.md': `${head}Rule B\n` });
+
+    expect(await memoryChangesUndoCommand(idOf('s1'), scopeOf())).toBe(0);
+    expect(readMemory('feedback.md')).toBe(head);
   });
 
   it('reports an unknown change', async () => {

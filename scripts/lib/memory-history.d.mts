@@ -5,8 +5,12 @@ type Env = Record<string, string | undefined>;
 /** The events a row can carry. `cli` is only written on the uncertain row of an undo or relocate. */
 export type MemoryEvent = 'tool' | 'prompt' | 'start' | 'cli' | 'undo' | 'relocate';
 
-/** One block of changed lines of a file: `prev` and `next` are the neighbouring lines, null at the edge of the file. */
+/**
+ * One block of changed lines of a file: `at` is the index in the text after the change where `added` starts (for an
+ * empty `added`, where `removed` stood). `prev` and `next` are the neighbouring lines, null at the edge of the file.
+ */
 export interface MemoryLineHunk {
+  at: number;
   prev: string | null;
   removed: string[];
   added: string[];

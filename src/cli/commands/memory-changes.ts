@@ -19,7 +19,7 @@ import {
   type MemoryFileChange,
   type MemoryWrittenPair,
 } from '../../../scripts/lib/memory-history.mjs';
-import { maskModified, undoHunks, unmaskModified } from '../../../scripts/lib/line-changes.mjs';
+import { lineHunks, maskModified, undoChange, unmaskModified, type LineHunk } from '../../../scripts/lib/line-changes.mjs';
 // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
 import { withStateFileLockSync } from '../../../scripts/lib/state-lock.mjs';
 
@@ -67,9 +67,13 @@ interface Plan {
   after: string | null;
 }
 
-type Step = { ok: true; after: string | null } | { ok: false };
+type Reason = 'chain' | 'later';
 
-const CONFLICT: Step = { ok: false };
+type Step = { ok: true; after: string | null } | { ok: false; reason: Reason };
+
+function conflict(reason: Reason): Step {
+  return { ok: false, reason };
+}
 
 function errnoCode(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | undefined)?.code;
@@ -239,58 +243,99 @@ function isUndone(rows: MemoryChangeRow[], id: string, memo = new Map<string, bo
   return undone;
 }
 
-// The new text of a file for one file of a change, or CONFLICT when a later change touches the same lines.
-function undoFile(file: MemoryFileChange, current: string | null): Step {
-  if (file.kind === 'edit') {
-    if (current === null) return CONFLICT;
-    const masked = maskModified(current.replace(/\r\n/g, '\n'));
-    const result = undoHunks(masked.text, file.hunks, { appendAtEnd: file.name === MEMORY_INDEX });
-    if (!result.ok) return CONFLICT;
-    return { ok: true, after: restoreLineEndings(unmaskModified(result.text, masked.line), current) };
+// The blocks of each later change of a file, oldest first: an edit gives its blocks, and a delete with the create that
+// follows it gives the blocks from the deleted text to the created one. Null for any other later change.
+function stepsOf(files: MemoryFileChange[]): LineHunk[][] | null {
+  const steps: LineHunk[][] = [];
+  for (let k = 0; k < files.length; k++) {
+    const file = files[k];
+    const next = files[k + 1];
+    if (file?.kind === 'edit') {
+      steps.push(file.hunks);
+    } else if (file?.kind === 'delete' && next?.kind === 'create') {
+      steps.push(lineHunks(file.text, next.text));
+      k++;
+    } else {
+      return null;
+    }
   }
+  return steps;
+}
+
+// The new text of a file for one change of it. `later` holds the changes of the file made after this one, oldest first.
+function undoFile(file: MemoryFileChange, current: string | null, later: MemoryFileChange[]): Step {
   if (file.kind === 'delete') {
     // A deleted file comes back only when nothing is there now; the stored text is the masked one.
     if (current === null) return { ok: true, after: file.text };
-    return comparable(current) === file.text ? { ok: true, after: current } : CONFLICT;
+    return comparable(current) === file.text ? { ok: true, after: current } : conflict('later');
   }
-  // A created file goes away, unless it still holds the same text or only lines that a later change added.
-  if (current === null || comparable(current) === file.text) return { ok: true, after: null };
-  if (file.text === '' || file.name !== MEMORY_INDEX) return CONFLICT;
-  return removeCreatedLines(file.text, current);
+  if (file.kind === 'create') return undoCreate(file, current, later);
+  return undoEdit(file, current, later);
 }
 
-// Takes the lines a change created out of MEMORY.md and keeps the lines written before and after them. The created block must
-// occur exactly once in the text; otherwise it is not known which lines to take out, so the undo conflicts.
-function removeCreatedLines(text: string, current: string): Step {
-  const block = text.split('\n');
-  if (block[block.length - 1] === '') block.pop();
+function undoEdit(
+  file: Extract<MemoryFileChange, { kind: 'edit' }>,
+  current: string | null,
+  later: MemoryFileChange[],
+): Step {
+  const steps = stepsOf(later);
+  if (steps === null) return conflict('later');
+  if (current === null) return conflict('chain');
   const masked = maskModified(current.replace(/\r\n/g, '\n'));
-  const lines = masked.text.split('\n');
-  const starts: number[] = [];
-  for (let at = 0; at + block.length <= lines.length; at++) {
-    if (block.every((line, k) => lines[at + k] === line)) starts.push(at);
-  }
-  if (starts.length !== 1) return CONFLICT;
-  const [at] = starts;
-  const kept = [...lines.slice(0, at), ...lines.slice(at + block.length)].join('\n');
-  const left = unmaskModified(kept, masked.line);
-  return { ok: true, after: left.split('\n').some((line) => line !== '') ? restoreLineEndings(left, current) : null };
+  const result = undoChange(masked.text, file.hunks, steps, { appendAtEnd: file.name === MEMORY_INDEX });
+  if (!result.ok) return conflict(result.reason);
+  return { ok: true, after: restoreLineEndings(unmaskModified(result.text, masked.line), current) };
 }
 
-function conflictMessage(id: string, name: string): string {
+// A created file goes away, unless it still holds the same text. MEMORY.md keeps the lines that later changes wrote around
+// the created ones, and goes away when only empty lines are left. Any other file with a changed text is a conflict.
+function undoCreate(
+  file: Extract<MemoryFileChange, { kind: 'create' }>,
+  current: string | null,
+  later: MemoryFileChange[],
+): Step {
+  if (current === null || comparable(current) === file.text) return { ok: true, after: null };
+  if (file.name !== MEMORY_INDEX) return conflict('later');
+  const steps = stepsOf(later);
+  if (steps === null) return conflict('later');
+  const created = file.text.split('\n');
+  if (created[created.length - 1] === '') created.pop();
+  const masked = maskModified(current.replace(/\r\n/g, '\n'));
+  const block = { at: 0, prev: null, removed: [], added: created, next: null };
+  const result = undoChange(masked.text, [block], steps);
+  if (!result.ok) return conflict(result.reason);
+  if (result.text.split('\n').every((line) => line === '')) return { ok: true, after: null };
+  return { ok: true, after: restoreLineEndings(unmaskModified(result.text, masked.line), current) };
+}
+
+function conflictMessage(id: string, name: string, reason: Reason): string {
+  const cause =
+    reason === 'later'
+      ? `later changes touch the same lines of ${terminalText(name)}`
+      : `the saved history of ${terminalText(name)} does not match its text now`;
   return (
-    `change ${terminalText(id)} cannot be undone: later changes touch the same lines of ${terminalText(name)}. ` +
+    `change ${terminalText(id)} cannot be undone: ${cause}. ` +
     `Nothing was changed. To see the full text, run: omc memory changes --show ${terminalText(id)}`
   );
 }
 
-// A restored text gets the time of the undo in place of the masked modified field, so the file does not keep the mask.
+// A restored text gets the time of the undo in place of its masked modified field: the first one of the header, and only
+// when its value is exactly `*`.
 function stampModified(text: string, now: string): string {
-  return text.replace(/^([ \t]*modified:) \*(\r?)$/gm, `$1 ${now}$2`);
+  const masked = maskModified(text);
+  if (masked.line === null || !/^\s*modified:\s*\*\r?$/.test(masked.line)) return text;
+  const line = masked.line.replace(/\*(\r?)$/, `${now}$1`);
+  return text.replace(masked.line, () => line);
 }
 
-// Computes the new text of every file of the change without writing anything.
-function planUndo(memoryDir: string, row: MemoryChangeRow, now: string): { plans: Plan[] } | { message: string } {
+// Computes the new text of every file of the change without writing anything. `later` holds the rows made after the
+// change, oldest first.
+function planUndo(
+  memoryDir: string,
+  row: MemoryChangeRow,
+  later: MemoryChangeRow[],
+  now: string,
+): { plans: Plan[] } | { message: string } {
   const plans: Plan[] = [];
   for (const file of row.files) {
     const path = memoryFile(memoryDir, file.name);
@@ -305,8 +350,9 @@ function planUndo(memoryDir: string, row: MemoryChangeRow, now: string): { plans
         message: `change ${terminalText(row.id)} cannot be undone: ${terminalText(file.name)} is a link, not a plain file. Nothing was changed.`,
       };
     }
-    const step = undoFile(file, current);
-    if (!step.ok) return { message: conflictMessage(row.id, file.name) };
+    const laterFiles = later.flatMap((other) => other.files.filter((change) => change.name === file.name));
+    const step = undoFile(file, current, laterFiles);
+    if (!step.ok) return { message: conflictMessage(row.id, file.name, step.reason) };
     plans.push({ name: file.name, path, current, after: step.after === null ? null : stampModified(step.after, now) });
   }
   return { plans };
@@ -336,7 +382,7 @@ function undoUnderLock(memoryDir: string, id: string): Outcome {
   const row = rows.find((candidate) => candidate.id === id);
   if (row === undefined) return failure(unknownChange(id));
   if (isUndone(rows, id)) return failure(`change ${terminalText(id)} is already undone`);
-  const planned = planUndo(memoryDir, row, new Date().toISOString());
+  const planned = planUndo(memoryDir, row, rows.slice(rows.indexOf(row) + 1), new Date().toISOString());
   if (!('plans' in planned)) return failure(planned.message);
   const { plans } = planned;
   if (plans.some((plan) => currentOf(plan.path) !== plan.current)) {

@@ -62,6 +62,37 @@ function addedOf(row: Row): string[] {
   return row.files.flatMap((file) => (file.kind === 'edit' ? file.hunks.flatMap((hunk) => hunk.added) : []));
 }
 
+// The lines removed by the edits of a row, in order.
+function removedOf(row: Row): string[] {
+  return row.files.flatMap((file) => (file.kind === 'edit' ? file.hunks.flatMap((hunk) => hunk.removed) : []));
+}
+
+type Change = Row['files'][number];
+
+// The text of a file after one change: a create gives its text, a delete no text, an edit splices each hunk in at `at`.
+// The hunks are in the order of the text they change, so each `at` is a position in the text that the earlier hunks left.
+function textAfter(text: string | null, change: Change): string | null {
+  if (change.kind === 'create') return change.text;
+  if (change.kind === 'delete') return null;
+  let lines = (text ?? '').split('\n');
+  for (const hunk of change.hunks) {
+    lines = [...lines.slice(0, hunk.at), ...hunk.added, ...lines.slice(hunk.at + hunk.removed.length)];
+  }
+  return lines.join('\n');
+}
+
+// Replays the chain of one file from `start`: each row that names the file moves the text on, and the text must be the one
+// read from disk after that row (`disk[i]` after rows[i]). The replay uses the hunk positions, not a search of the text.
+function expectChain(rows: Row[], name: string, start: string | null, disk: (string | null)[]): void {
+  expect(disk).toHaveLength(rows.length);
+  let text = start;
+  rows.forEach((row, i) => {
+    const change = row.files.find((file) => file.name === name);
+    if (change) text = textAfter(text, change);
+    expect(text).toBe(disk[i]);
+  });
+}
+
 describe('memoryHistoryOn', () => {
   it('is on only for OMC_MEMORY_HISTORY set to exactly 1', () => {
     expect(memoryHistoryOn({})).toBe(false);
@@ -265,19 +296,148 @@ describe('recordMemoryChanges', () => {
     expect(readdirSync(join(process.env.OMC_HOME ?? '', 'state', 'claude-memory-history'))).toHaveLength(1);
   });
 
-  it('keeps a line another session wrote before or after the author write out of the certain row', () => {
+  it('writes the rows of another session before and after the author write in one window, in order', () => {
     put('MEMORY.md', 'A\n');
     record('s1', 'start');
+    // Another session writes X before the author's write, the author writes Y, and another session writes Z after it.
     put('MEMORY.md', 'A\nX\n');
-    // The author's write takes 'A\nX\n' to 'A\nX\nY\n'; another session appends Z after it.
+    put('MEMORY.md', 'A\nX\nY\n');
     put('MEMORY.md', 'A\nX\nY\nZ\n');
     record('s1', 'tool', { 'MEMORY.md': { before: 'A\nX\n', after: 'A\nX\nY\n' } }, T0 + 1000);
     const rows = rowsOf();
-    expect(rows).toHaveLength(2);
-    expect(rows[0]).toMatchObject({ certain: false, files: [{ name: 'MEMORY.md', kind: 'edit' }] });
-    expect(addedOf(rows[0])).toEqual(['X', 'Z']);
-    expect(rows[1]).toMatchObject({ certain: true, session: 's1', event: 'tool' });
+    expect(rows.map((row) => row.certain)).toEqual([false, true, false]);
+    expect(addedOf(rows[0])).toEqual(['X']);
+    expect(rows[1]).toMatchObject({ session: 's1', event: 'tool' });
     expect(addedOf(rows[1])).toEqual(['Y']);
+    expect(addedOf(rows[2])).toEqual(['Z']);
+    expectChain(rows, 'MEMORY.md', 'A\n', ['A\nX\n', 'A\nX\nY\n', 'A\nX\nY\nZ\n']);
+  });
+
+  it('writes one certain row for two files of one author write, when another session changed one of them after it', () => {
+    put('a.md', 'a\n');
+    put('b.md', 'b\n');
+    record('s1', 'start');
+    put('a.md', 'a\nX\n');
+    put('b.md', 'b\nY\n');
+    // Another session appends Z to a.md after the author's write, before the hook runs.
+    put('a.md', 'a\nX\nZ\n');
+    record('s1', 'tool', { 'a.md': { before: 'a\n', after: 'a\nX\n' }, 'b.md': { before: 'b\n', after: 'b\nY\n' } }, T0 + 1000);
+    const rows = rowsOf();
+    expect(rows.map((row) => row.certain)).toEqual([true, false]);
+    expect(rows[0]).toMatchObject({ session: 's1', event: 'tool' });
+    expect(rows[0].files.map((file) => file.name)).toEqual(['a.md', 'b.md']);
+    expect(addedOf(rows[0])).toEqual(['X', 'Y']);
+    expect(addedOf(rows[1])).toEqual(['Z']);
+    expectChain(rows, 'a.md', 'a\n', ['a\nX\n', 'a\nX\nZ\n']);
+    expectChain(rows, 'b.md', 'b\n', ['b\nY\n', 'b\nY\n']);
+  });
+
+  it('replays a delete by another session and the create of the author as a chain', () => {
+    put('MEMORY.md', 'A\n');
+    record('s1', 'start');
+    rmSync(join(memory, 'MEMORY.md'));
+    put('MEMORY.md', 'B\n');
+    record('s1', 'tool', { 'MEMORY.md': { before: null, after: 'B\n' } }, T0 + 1000);
+    const rows = rowsOf();
+    expect(rows.map((row) => row.certain)).toEqual([false, true]);
+    expect(rows[0].files).toEqual([expect.objectContaining({ name: 'MEMORY.md', kind: 'delete', text: 'A\n' })]);
+    expect(rows[1].files).toEqual([expect.objectContaining({ name: 'MEMORY.md', kind: 'create', text: 'B\n' })]);
+    expectChain(rows, 'MEMORY.md', 'A\n', [null, 'B\n']);
+  });
+
+  it('replays a create by another session and the edit of the author as a chain', () => {
+    put('other.md', 'O\n');
+    record('s1', 'start');
+    put('MEMORY.md', 'A\n');
+    put('MEMORY.md', 'A\nX\n');
+    record('s1', 'tool', { 'MEMORY.md': { before: 'A\n', after: 'A\nX\n' } }, T0 + 1000);
+    const rows = rowsOf();
+    expect(rows.map((row) => row.certain)).toEqual([false, true]);
+    expect(rows[0].files).toEqual([expect.objectContaining({ name: 'MEMORY.md', kind: 'create', text: 'A\n' })]);
+    expect(addedOf(rows[1])).toEqual(['X']);
+    expectChain(rows, 'MEMORY.md', null, ['A\n', 'A\nX\n']);
+  });
+
+  it('writes one uncertain row when another hook recorded the author write already', () => {
+    put('MEMORY.md', 'A\n');
+    record('s1', 'start');
+    const own = { 'MEMORY.md': { before: 'A\n', after: 'A\nX\n' } };
+    put('MEMORY.md', 'A\nX\n');
+    record('s1', 'tool', own, T0 + 1000);
+    // Another session writes Z, then the late hook of the same write is recorded.
+    put('MEMORY.md', 'A\nX\nZ\n');
+    record('s1', 'tool', own, T0 + 2000);
+    const rows = rowsOf();
+    expect(rows.map((row) => row.certain)).toEqual([true, false]);
+    expect(addedOf(rows[1])).toEqual(['Z']);
+    expectChain(rows, 'MEMORY.md', 'A\n', ['A\nX\n', 'A\nX\nZ\n']);
+  });
+
+  it('writes one certain row when Claude Code adds a YAML header to the text of a Write', () => {
+    put('MEMORY.md', 'A\n');
+    record('s1', 'start');
+    put('MEMORY.md', '---\nname: x\n---\nA\nB\n');
+    record('s1', 'tool', { 'MEMORY.md': { before: 'A\n', after: 'A\nB\n' } }, T0 + 1000);
+    const rows = rowsOf();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ certain: true, event: 'tool' });
+    expect(addedOf(rows[0])).toEqual(['---', 'name: x', '---', 'B']);
+    expectChain(rows, 'MEMORY.md', 'A\n', ['---\nname: x\n---\nA\nB\n']);
+  });
+
+  it('writes one certain row for an Edit that empties new_string, and removes the line break with it', () => {
+    const before = '# Rules\n- keep A\n- never push\n- keep C\n';
+    put('MEMORY.md', before);
+    record('s1', 'start');
+    const after = '# Rules\n- keep A\n- keep C\n';
+    expect(textAfterWrite('Edit', { old_string: '- never push', new_string: '' }, before)).toBe(after);
+    put('MEMORY.md', after);
+    record('s1', 'tool', { 'MEMORY.md': { before, after } }, T0 + 1000);
+    const rows = rowsOf();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ certain: true, event: 'tool', files: [{ name: 'MEMORY.md', kind: 'edit' }] });
+    expect(removedOf(rows[0])).toEqual(['- never push']);
+    expect(addedOf(rows[0])).toEqual([]);
+  });
+
+  it('takes the shrink of a file that was too large as an edit that removes its rules', () => {
+    put('MEMORY.md', '# Rules\n- keep A\n- drop B\n');
+    record('s1', 'start');
+    put('MEMORY.md', '- filler\n'.repeat(40_000));
+    record('s1', 'tool', {}, T0 + 1000);
+    expect(rowsOf()).toEqual([]);
+    put('MEMORY.md', '# Rules\n- keep A\n');
+    record('s1', 'tool', {}, T0 + 2000);
+    const rows = rowsOf();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ certain: false, files: [{ name: 'MEMORY.md', kind: 'edit' }] });
+    expect(removedOf(rows[0])).toEqual(['- drop B']);
+    expect(addedOf(rows[0])).toEqual([]);
+  });
+
+  it('starts the chain at the author write when a file skipped as too large has no text', () => {
+    put('other.md', 'O\n');
+    put('MEMORY.md', 'A\n'.repeat(140_000));
+    record('s1', 'start');
+    put('MEMORY.md', 'X\nY\n');
+    record('s1', 'tool', { 'MEMORY.md': { before: 'X\n', after: 'X\nY\n' } }, T0 + 1000);
+    const rows = rowsOf();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ certain: true, files: [{ name: 'MEMORY.md', kind: 'edit' }] });
+    expect(addedOf(rows[0])).toEqual(['Y']);
+    expectChain(rows, 'MEMORY.md', 'X\n', ['X\nY\n']);
+  });
+
+  it('removes the old rows when the memory folder is gone and a day has passed', () => {
+    put('MEMORY.md', 'A\n');
+    record('s1', 'start');
+    put('MEMORY.md', 'A\nZ\n');
+    record('s1', 'tool', {}, T0 + 1000);
+    expect(rowsOf()).toHaveLength(1);
+    rmSync(memory, { recursive: true, force: true });
+    record('s1', 'tool', {}, T0 + 91 * DAY);
+    expect(readFileSync(historyFile('changes.jsonl'), 'utf8')).toBe('');
+    expect(JSON.parse(readFileSync(historyFile('pruned.json'), 'utf8')).at).toBe(T0 + 91 * DAY);
   });
 
   it('makes the whole change of a file uncertain when only the text before the write is known', () => {
@@ -372,5 +532,16 @@ describe('textAfterWrite', () => {
     expect(textAfterWrite('Edit', { old_string: 'nope', new_string: 'Q' }, 'A')).toBeUndefined();
     expect(textAfterWrite('Edit', { old_string: 'A', new_string: 'Q' }, undefined)).toBeUndefined();
     expect(textAfterWrite('Edit', { old_string: 'A', new_string: 'Q' }, null)).toBeUndefined();
+  });
+
+  it('takes the line break after old_string too when new_string is empty and the text has one there', () => {
+    expect(textAfterWrite('Edit', { old_string: '- never push', new_string: '' }, '# Rules\n- keep A\n- never push\n- keep C\n')).toBe('# Rules\n- keep A\n- keep C\n');
+    expect(textAfterWrite('Edit', { old_string: 'X', new_string: '', replace_all: true }, 'X\nK\nX\n')).toBe('K\n');
+  });
+
+  it('takes no extra line break when old_string ends with one, new_string is not empty, or the text has none after it', () => {
+    expect(textAfterWrite('Edit', { old_string: 'K\n', new_string: '' }, 'K\nL\n')).toBe('L\n');
+    expect(textAfterWrite('Edit', { old_string: 'K', new_string: '' }, 'K')).toBe('');
+    expect(textAfterWrite('Edit', { old_string: 'K', new_string: 'Q' }, 'K\nL\n')).toBe('Q\nL\n');
   });
 });

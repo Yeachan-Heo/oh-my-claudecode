@@ -1,5 +1,5 @@
-// Line-level helpers for the Claude memory history: masking the `modified:` field of a YAML header,
-// computing the line hunks between two texts, and undoing hunks on a later text. Pure functions, no disk access.
+// Line-level helpers for the Claude memory history: masking the `modified:` field of a YAML header, computing the line
+// hunks between two texts, and undoing a change on a text that later changes have followed. Pure functions, no disk access.
 
 const LCS_LIMIT = 1_000_000;
 const MODIFIED_KEY = /^\s*modified:/;
@@ -76,18 +76,22 @@ function matchedPairs(a, b) {
   return pairs;
 }
 
-// Changed blocks from `before` to `after`, in order. Each block is { prev, removed, added, next }, where prev and
-// next are the neighbouring lines of `after`: null at the start or the end of the text. Above LCS_LIMIT cells the
-// whole middle, after the common head and tail, is one block.
+// Changed blocks from `before` to `after`, in order. Each block is { at, prev, removed, added, next }: `at` is the index in
+// the lines of `after` where `added` starts, or where `removed` stood when `added` is empty; prev and next are the
+// neighbouring lines of `after`, null at the start or the end of the text. When both texts end with a newline, the empty
+// line after it is left out, so a block at the end has no next line. Above LCS_LIMIT cells the whole middle, after the
+// common head and tail, is one block.
 export function lineHunks(before, after) {
-  const a = before.split('\n');
-  const b = after.split('\n');
-  // The tail is matched first: otherwise the head would take a final empty element shared by both texts, and the blank
-  // line in front of a removed section would be left out of that section's block.
-  let tail = 0;
-  while (tail < a.length && tail < b.length && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+  let a = before.split('\n');
+  let b = after.split('\n');
+  if (before.endsWith('\n') && after.endsWith('\n')) {
+    a = a.slice(0, -1);
+    b = b.slice(0, -1);
+  }
   let head = 0;
-  while (head < a.length - tail && head < b.length - tail && a[head] === b[head]) head++;
+  while (head < a.length && head < b.length && a[head] === b[head]) head++;
+  let tail = 0;
+  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
   const midA = a.slice(head, a.length - tail);
   const midB = b.slice(head, b.length - tail);
   const pairs = midA.length * midB.length > LCS_LIMIT ? [] : matchedPairs(midA, midB);
@@ -97,9 +101,10 @@ export function lineHunks(before, after) {
   // Adds the block between the current position and (endA, endB) in the middle arrays.
   const gap = (endA, endB) => {
     if (endA === i && endB === j) return;
-    const start = head + j;
+    const at = head + j;
     hunks.push({
-      prev: start > 0 ? b[start - 1] : null,
+      at,
+      prev: at > 0 ? b[at - 1] : null,
       removed: midA.slice(i, endA),
       added: midB.slice(j, endB),
       next: head + endB < b.length ? b[head + endB] : null,
@@ -123,28 +128,9 @@ export function changedLines(before, after) {
   };
 }
 
-// Undoes the hunks on `current`, last hunk first. Returns { ok: true, text } or { ok: false } when a block has no
-// single place to go back to. With appendAtEnd, a removed block with no anchor in the text is added at its end.
-export function undoHunks(current, hunks, { appendAtEnd = false } = {}) {
-  let lines = current.split('\n');
-  for (let k = hunks.length - 1; k >= 0; k--) {
-    lines = undoHunk(lines, hunks[k], appendAtEnd);
-    if (lines === null) return { ok: false };
-  }
-  return { ok: true, text: lines.join('\n') };
-}
-
-// Every index at which `block` starts in `lines`.
-function occurrences(lines, block) {
-  const found = [];
-  for (let i = 0; i + block.length <= lines.length; i++) {
-    if (block.every((line, k) => lines[i + k] === line)) found.push(i);
-  }
-  return found;
-}
-
-function insertAt(lines, index, block) {
-  return [...lines.slice(0, index), ...block, ...lines.slice(index)];
+// True when `block` is in `lines` at `at`, line by line.
+function sameLines(lines, at, block) {
+  return block.every((line, k) => lines[at + k] === line);
 }
 
 // Index of the end of the text: the empty element after a final newline does not count.
@@ -152,63 +138,80 @@ function endIndex(lines) {
   return lines.length - (lines[lines.length - 1] === '' ? 1 : 0);
 }
 
-// True when a block starting at `at` comes right after `prev`: at the start of the text for null, else after a line
-// equal to prev.
-function followsPrev(lines, at, prev) {
-  return prev === null ? at === 0 : at > 0 && lines[at - 1] === prev;
-}
-
-// True when a block ending before `end` is followed by `next`: at the end of the text for null, else before a line
-// equal to next.
-function precedesNext(lines, end, next) {
-  return next === null ? end === endIndex(lines) : end < lines.length && lines[end] === next;
-}
-
-// An anchor marks one place: null is the edge of the text, and a line does so only when it occurs once.
-function marksOnePlace(lines, anchor) {
-  return anchor === null || occurrences(lines, [anchor]).length === 1;
-}
-
-// Index where the added lines of a hunk sit: the one occurrence that agrees with prev or with next, or -1 when there is
-// no such occurrence or more than one.
-function addedAt(lines, { prev, added, next }) {
-  const found = occurrences(lines, added).filter(
-    (at) => followsPrev(lines, at, prev) || precedesNext(lines, at + added.length, next),
-  );
-  return found.length === 1 ? found[0] : -1;
-}
-
-// The lines with one hunk undone, or null on a conflict.
-function undoHunk(lines, hunk, appendAtEnd) {
-  const { removed, added } = hunk;
-  if (added.length > 0) {
-    const at = addedAt(lines, hunk);
-    if (at === -1) return null;
-    return [...lines.slice(0, at), ...removed, ...lines.slice(at + added.length)];
+// The lines with the blocks taken back exactly, last block first: each block with added lines must be where it was
+// written, and its removed lines go back in its place. Null when a block is not there.
+function undoBlocks(lines, hunks) {
+  let result = lines;
+  for (let k = hunks.length - 1; k >= 0; k--) {
+    const { at, removed, added } = hunks[k];
+    if (!sameLines(result, at, added)) return null;
+    result = [...result.slice(0, at), ...removed, ...result.slice(at + added.length)];
   }
-  return restoreRemoved(lines, hunk, appendAtEnd);
+  return result;
 }
 
-// The lines with a removed block put back, or null on a conflict. The block is already in place only where the anchors
-// show one place: both agree there, or one of them marks that place alone. Otherwise the block goes to the one place
-// the anchors show. With no such place, appendAtEnd puts it at the end when no anchor is in the text.
-function restoreRemoved(lines, { prev, removed, next }, appendAtEnd) {
-  const prevOne = marksOnePlace(lines, prev);
-  const nextOne = marksOnePlace(lines, next);
-  const inPlace = occurrences(lines, removed).filter((at) => {
-    const byPrev = followsPrev(lines, at, prev);
-    const byNext = precedesNext(lines, at + removed.length, next);
-    return (byPrev && byNext) || (byPrev && prevOne) || (byNext && nextOne);
-  });
-  if (inPlace.length > 0) return inPlace.length === 1 ? lines : null;
-  const afterPrev = prev === null ? [0] : occurrences(lines, [prev]).map((at) => at + 1);
-  const beforeNext = next === null ? [endIndex(lines)] : occurrences(lines, [next]);
-  const places = [...new Set([...(prevOne ? afterPrev : []), ...(nextOne ? beforeNext : [])])];
-  if (places.length === 1) return insertAt(lines, places[0], removed);
-  if (places.length > 1) return null;
-  const absent = (line) => line === '' || occurrences(lines, [line]).length === 0;
-  if (appendAtEnd && absent(prev) && absent(next)) {
-    return insertAt(lines, endIndex(lines), removed.filter((line) => !lines.includes(line)));
+// The range [s, e) of a text after one later change, given the blocks of that change in the text before it. A block that
+// comes after the range leaves it where it is; a block before it moves it by the lines the block added less the lines it
+// removed; a block that cuts through it gives null.
+function moveRange({ s, e }, hunks) {
+  let shift = 0;
+  let delta = 0;
+  for (const { at, removed, added } of hunks) {
+    const hs = at - delta;
+    const he = hs + removed.length;
+    const change = added.length - removed.length;
+    delta += change;
+    if (e <= hs) continue;
+    if (he > s) return null;
+    shift += change;
   }
-  return null;
+  return { s: s + shift, e: e + shift };
+}
+
+// Takes one change back on `current`, a text that later changes have followed. `hunks` are the blocks of the change and
+// `later` holds the blocks of each later change of the text, oldest first. The later changes are taken back first, newest
+// first: the result must be the text right after the change, with the change's blocks where they were written. Otherwise
+// the history does not match the text ('chain'). Each block of the change is then moved forward through the later changes,
+// and the moved blocks are taken back in `current`. A block that a later change cuts through is a conflict ('later'),
+// except a removed block with no added lines under appendAtEnd: its lines go to the end of the text, skipping the ones
+// already there. When the text already lacks the change, it stays as it is.
+// Returns { ok: true, text } or { ok: false, reason }.
+export function undoChange(current, hunks, later = [], { appendAtEnd = false } = {}) {
+  let after = current.split('\n');
+  for (let k = later.length - 1; k >= 0; k--) {
+    after = undoBlocks(after, later[k]);
+    if (after === null) return { ok: false, reason: 'chain' };
+  }
+  const before = undoBlocks(after, hunks);
+  if (before === null) return { ok: false, reason: 'chain' };
+  if (before.join('\n') === current) return { ok: true, text: current };
+  const moved = [];
+  const appended = [];
+  for (const hunk of hunks) {
+    let range = { s: hunk.at, e: hunk.at + hunk.added.length };
+    for (const step of later) {
+      range = moveRange(range, step);
+      if (range === null) break;
+    }
+    if (range !== null) moved.push({ ...range, removed: hunk.removed, added: hunk.added });
+    else if (hunk.added.length === 0 && appendAtEnd) appended.push(...hunk.removed);
+    else return { ok: false, reason: 'later' };
+  }
+  let result = current.split('\n');
+  for (const { s, e, removed, added } of moved.sort((x, y) => y.s - x.s)) {
+    if (!sameLines(result, s, added)) return { ok: false, reason: 'chain' };
+    result = [...result.slice(0, s), ...removed, ...result.slice(e)];
+  }
+  if (appended.length > 0) {
+    const present = new Set(result);
+    const extra = [];
+    for (const line of appended) {
+      if (present.has(line)) continue;
+      present.add(line);
+      extra.push(line);
+    }
+    const end = endIndex(result);
+    result = [...result.slice(0, end), ...extra, ...result.slice(end)];
+  }
+  return { ok: true, text: result.join('\n') };
 }

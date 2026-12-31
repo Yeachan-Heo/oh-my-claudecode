@@ -1333,7 +1333,7 @@ omc memory changes --clear [--project <dir>]
 - `--undo <id>` takes one change back and keeps the later ones; it needs the switch on. When a later change touches the same lines, nothing is written and the command names the change. A memory file that is a link, or a name outside the memory folder, is never written or deleted.
 - `--clear` deletes all recorded changes of this project at once, also with the switch off. Other projects keep theirs.
 - Where the project settings or the switch of Claude Code keep the memory elsewhere (`autoMemoryDirectory`, `autoMemoryEnabled`), nothing is recorded for the project.
-- Recorded text, also text you deleted on purpose, stays on this computer for up to 90 days. Changes older than 90 days are never listed or undone; they are removed from disk at the next Claude Code event with the switch on, at most once a day.
+- Recorded text, also text you deleted on purpose, stays on this computer. Changes older than 90 days are never listed or undone; with `OMC_MEMORY_HISTORY=1` the next Claude Code event in this project removes them from disk. `--clear` removes all recorded changes of the project at once, the ones younger than 90 days too.
 
 ### `omc session stuck`
 

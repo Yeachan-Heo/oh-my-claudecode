@@ -63,13 +63,13 @@ function runHook(script: string, input: Record<string, unknown>, switchValue: st
 const start = (directory: string, sessionId: string) => ({ hook_event_name: 'SessionStart', cwd: directory, session_id: sessionId, source: 'startup' });
 
 /** PostToolUse of a Write that created `file`: the result names no earlier text, so the change is certain. */
-const writeCreate = (directory: string, sessionId: string, file: string) => ({
+const writeCreate = (directory: string, sessionId: string, file: string, content = 'rule\n') => ({
   hook_event_name: 'PostToolUse',
   cwd: directory,
   session_id: sessionId,
   tool_name: 'Write',
-  tool_input: { file_path: file, content: 'rule\n' },
-  tool_response: { type: 'create', filePath: file, content: 'rule\n' },
+  tool_input: { file_path: file, content },
+  tool_response: { type: 'create', filePath: file, content },
 });
 
 const bashCall = (directory: string, sessionId: string, command: string) => ({
@@ -137,7 +137,7 @@ describe('memory history in the hooks, as real processes', () => {
 
     runHook('session-start.mjs', start(plain, 'sess-plain-on'), '1');
     const onFile = writeMemory(memoryOf(plain), 'NOTES.md', 'note\n');
-    runHook('post-tool-verifier.mjs', writeCreate(plain, 'sess-plain-on', onFile), '1');
+    runHook('post-tool-verifier.mjs', writeCreate(plain, 'sess-plain-on', onFile, 'note\n'), '1');
     const rows = readChanges(memoryOf(plain));
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ session: 'sess-plain-on', certain: true });
