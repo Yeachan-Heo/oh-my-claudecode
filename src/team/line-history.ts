@@ -50,12 +50,21 @@ export function setsTheSame(mine: Place, theirs: Place): boolean {
 /** The last entry of a list gets a comma when another one follows it, and is still the same entry. */
 const withoutComma = (line: string): string => line.replace(/\s*,$/, '');
 
+/** What can follow a value alone in its line: a comma, and a comment on either side of it. */
+const AFTER_VALUE = /^\s*(?:\/\*.*?\*\/\s*)?,?\s*(?:\/\/.*|#.*|\/\*.*)?$/;
+const VALUES = [
+  /^(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[-+]?\.?\d[\w.+-]*)/,
+  /^[\p{L}\p{N}_$.-]*[\p{L}\p{N}][\p{L}\p{N}_$.-]*/u,
+  /^(?:\[.*\]|\{.*\})/,
+];
+
 /** A YAML or Markdown list entry, or a value alone in its line as in a JSON array: a text, a number, a bare word, an array or an object. */
 const isEntry = (line: string): boolean => (
   /^(?:[-*+]|\d+[.)])\s+\S/.test(line)
-  || /^(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[-+]?\.?\d[\w.+-]*)\s*,?$/.test(line)
-  || /^(?=.*[\p{L}\p{N}])[\p{L}\p{N}_$.-]+\s*,?$/u.test(line)
-  || /^(?:\[.*\]|\{.*\})\s*,?$/.test(line)
+  || VALUES.some((value) => {
+    const found = value.exec(line)?.[0];
+    return found !== undefined && AFTER_VALUE.test(line.slice(found.length));
+  })
 );
 
 /** Line numbers, each with the text that the line had in the first commit. */
