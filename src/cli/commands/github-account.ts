@@ -5,6 +5,7 @@
  * Each write is undone when a later check fails, and only values this command wrote are ever removed.
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
   accountToken,
@@ -29,6 +30,10 @@ const REWRITE_KEY = 'omc.githubPushRewrite';
 const HELPER_PREFIX = '!omc_github_account() {';
 // The credential helper key of a host; the host is the part between the scheme and ".helper".
 const CREDENTIAL_KEY = /^credential\.https:\/\/(.+)\.helper$/;
+// An http.extraheader that carries credentials: git sends it with every request to the host it is scoped to.
+const AUTH_HEADER = /^\s*authorization\s*:/i;
+// The pushInsteadOf sources set writes for a host, and the host a recorded source names.
+const SOURCE_HOST = /^(?:git@([A-Za-z0-9.-]+):|ssh:\/\/git@([A-Za-z0-9.-]+)\/)$/;
 
 const GIT_TIMEOUT_MS = 10_000;
 const TOKEN_TIMEOUT_MS = 10_000;
@@ -50,6 +55,8 @@ const SET_OK_2 = (host: string): string => `git push for SSH remotes on ${host} 
 const POWERSHELL_ON = (login: string): string =>
   `The PowerShell tool is on, so gh is blocked in this project and git push uses account ${login}. To use gh, set CLAUDE_CODE_USE_POWERSHELL_TOOL=0 and restart Claude Code.`;
 const CLEARED = 'This project no longer uses a GitHub account set by omc. Restart open Claude Code sessions.';
+const SETTINGS_LOST = (login: string, host: string): string =>
+  `The git settings of this project for ${host} are missing or changed (credential helper or pushInsteadOf rules), so git push may not use ${login}. Run: omc github-account set ${login} --host ${host}`;
 
 function noLogin({ login, host }: GithubAccount): string {
   return `gh has no login for ${login} on ${host}. Run: gh auth login --hostname ${host}. Nothing was changed.`;
@@ -94,6 +101,17 @@ function hasForeignHelper(values: string[]): boolean {
   return values.some((value) => !isOmcHelper(value) && !(ours && value === ''));
 }
 
+/** One flag per value: true for this command's helper and for the empty reset written directly before it. Nothing else. */
+function ownedHelperFlags(values: string[]): boolean[] {
+  return values.map((value, i) => isOmcHelper(value) || (value === '' && i + 1 < values.length && isOmcHelper(values[i + 1])));
+}
+
+/** The key holds the empty reset directly followed by this account's helper, the way set writes it. */
+function helperSet(values: string[], account: GithubAccount): boolean {
+  const index = values.indexOf(helperValue(account));
+  return index > 0 && values[index - 1] === '';
+}
+
 function git(cwd: string, args: string[]): Promise<BoundedResult> {
   return runBounded('git', args, { cwd, timeoutMs: GIT_TIMEOUT_MS });
 }
@@ -131,13 +149,14 @@ async function unsetAll(cwd: string, key: string): Promise<void> {
   await gitOk(cwd, ['config', '--local', '--unset-all', '--', key], [0, 5]);
 }
 
-/** Removes the values that `drop` matches and keeps the others in their order. Rewrites the key: exact-value removal needs git 2.30. */
-async function removeValues(cwd: string, key: string, drop: (value: string) => boolean): Promise<void> {
+/** Removes the values that `flags` marks (one flag per value, in order) and keeps the others in their order. Rewrites the key: exact-value removal needs git 2.30. */
+async function removeValues(cwd: string, key: string, flags: (values: string[]) => boolean[]): Promise<void> {
   const values = await configValues(cwd, key);
-  if (!values.some(drop)) return;
+  const dropped = flags(values);
+  if (!dropped.some(Boolean)) return;
   await unsetAll(cwd, key);
-  for (const value of values) {
-    if (!drop(value)) await addValue(cwd, key, value);
+  for (const [i, value] of values.entries()) {
+    if (!dropped[i]) await addValue(cwd, key, value);
   }
 }
 
@@ -149,26 +168,52 @@ async function snapshot(cwd: string, keys: string[]): Promise<Snapshot> {
   return values;
 }
 
-/** Puts every key back to its values in the snapshot, so a failed command leaves the clone's config as it found it. */
-async function restore(cwd: string, before: Snapshot): Promise<void> {
-  for (const [key, values] of before) {
-    const now = await configValues(cwd, key);
-    if (now.length === values.length && now.every((value, i) => value === values[i])) continue;
-    await unsetAll(cwd, key);
-    for (const value of values) await addValue(cwd, key, value);
-  }
+interface Unrestored {
+  key: string;
+  values: string[];
+  error: string;
 }
 
-/** Restores the snapshot after a failed command. When the restore fails too, the message names the keys to check instead of saying nothing changed. */
-async function rollback(cwd: string, before: Snapshot, reason: string): Promise<number> {
-  try {
-    await restore(cwd, before);
-  } catch (error) {
-    return fail(
-      `${reason} Restoring the config also failed (${errorText(error)}). Check these keys with git config --local: ${[...before.keys()].join(', ')}.`,
-    );
+/**
+ * Puts every key back to its values in the snapshot, so a failed command leaves the clone's config as it found it.
+ * Each key is tried on its own. The keys that could not be put back are returned with the values they had.
+ */
+async function restore(cwd: string, before: Snapshot): Promise<Unrestored[]> {
+  const unrestored: Unrestored[] = [];
+  for (const [key, values] of before) {
+    try {
+      const now = await configValues(cwd, key);
+      if (now.length === values.length && now.every((value, i) => value === values[i])) continue;
+      await unsetAll(cwd, key);
+      for (const value of values) await addValue(cwd, key, value);
+    } catch (error) {
+      unrestored.push({ key, values, error: errorText(error) });
+    }
   }
-  return fail(`${reason} Nothing was changed.`);
+  return unrestored;
+}
+
+/** Restores the snapshot after a failed command. When some keys cannot be restored, the message gives their earlier values, one per line. */
+async function rollback(cwd: string, before: Snapshot, reason: string): Promise<number> {
+  const unrestored = await restore(cwd, before);
+  if (unrestored.length === 0) return fail(`${reason} Nothing was changed.`);
+  const lines = unrestored.flatMap(({ key, values }) =>
+    values.length === 0 ? [`  ${key}: not set`] : values.map((value) => `  ${key}: ${value}`),
+  );
+  return fail(
+    `${reason} Restoring the config also failed (${unrestored[0].error}). These keys are not restored; their earlier values are:\n${lines.join('\n')}`,
+  );
+}
+
+/** Whether a team config.json has a pr_flow_base_branch. A file that cannot be read as JSON is named in the error. */
+function hasPrFlowBase(file: string): boolean {
+  let config: { pr_flow_base_branch?: unknown } | null;
+  try {
+    config = JSON.parse(readFileSync(file, 'utf8')) as { pr_flow_base_branch?: unknown } | null;
+  } catch {
+    throw new Error(`The team config ${file} cannot be read as JSON. Fix or remove that file.`);
+  }
+  return config?.pr_flow_base_branch !== undefined;
 }
 
 /** The name of a team with the pull request flow in any worktree of this clone, or null. Its base branch is stored in its config. */
@@ -184,8 +229,7 @@ async function teamWithPrFlow(cwd: string): Promise<string | null> {
     for (const name of readdirSync(teamsDir)) {
       const file = join(teamsDir, name, 'config.json');
       if (!existsSync(file)) continue;
-      const config = JSON.parse(readFileSync(file, 'utf8')) as { pr_flow_base_branch?: unknown } | null;
-      if (config?.pr_flow_base_branch !== undefined) return name;
+      if (hasPrFlowBase(file)) return name;
     }
   }
   return null;
@@ -205,6 +249,111 @@ async function tokenProblem(account: GithubAccount): Promise<string | null> {
   if (!(await ghVersionOk())) return GH_VERSION;
   if ((await accountToken(account, process.env, TOKEN_TIMEOUT_MS)) === null) return noLogin(account);
   return null;
+}
+
+/** The netrc files git can read through curl: $NETRC, ~/.netrc, and ~/_netrc on Windows. A file that cannot be read has no entries. */
+function netrcFiles(): string[] {
+  const home = homedir();
+  const files = [join(home, '.netrc')];
+  if (process.platform === 'win32') files.push(join(home, '_netrc'));
+  if (process.env.NETRC) files.push(process.env.NETRC);
+  return files;
+}
+
+/** The machine names of a netrc text in lower case, and 'default' for a default entry. Logins, passwords and macro bodies are skipped. */
+function netrcNames(text: string): string[] {
+  const tokens: string[] = [];
+  let inMacro = false;
+  for (const line of text.split(/\r?\n/)) {
+    if (inMacro) {
+      // A macro body runs to the first empty line.
+      if (line.trim() === '') inMacro = false;
+      continue;
+    }
+    const words = line.split(/\s+/).filter((word) => word !== '');
+    const macro = words.indexOf('macdef');
+    tokens.push(...(macro === -1 ? words : words.slice(0, macro)));
+    if (macro !== -1) inMacro = true;
+  }
+  const names: string[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (tokens[i] === 'default') {
+      names.push('default');
+    } else if (tokens[i] === 'machine' && i + 1 < tokens.length) {
+      i += 1;
+      names.push(tokens[i].toLowerCase());
+    } else if (tokens[i] === 'login' || tokens[i] === 'password' || tokens[i] === 'account') {
+      i += 1;
+    }
+  }
+  return names;
+}
+
+/** Why a netrc file may give git a login for the host (an entry for it, or a default entry), or null. */
+function netrcProblem(host: string): string | null {
+  for (const file of netrcFiles()) {
+    let names: string[];
+    try {
+      names = netrcNames(readFileSync(file, 'utf8'));
+    } catch {
+      continue;
+    }
+    if (names.includes(host)) {
+      return `${file} has a login for ${host}, which git may send there. Remove that entry, or leave this project on its own account.`;
+    }
+    if (names.includes('default')) {
+      return `${file} has a default entry, which git may send to ${host}. Remove it, or leave this project on its own account.`;
+    }
+  }
+  return null;
+}
+
+/** An http.<url> scope may reach the host when it is unscoped, or its URL names the host. A scope that is not a URL counts as reaching it. */
+function headerReaches(scope: string, host: string): boolean {
+  if (scope === '') return true;
+  try {
+    return new URL(scope).hostname.toLowerCase() === host;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Why git may send an Authorization header of another account to the host, or null. The origin of the entry is named; its value never is.
+ * git sends every matching http.extraheader, so each entry is checked, not only the most specific one.
+ */
+async function extraHeaderProblem(cwd: string, host: string): Promise<string | null> {
+  const result = await git(cwd, ['config', '--show-origin', '--null', '--get-regexp', '^http\\.(.+\\.)?extraheader$']);
+  if (result.code === 1) return null;
+  if (result.timedOut || result.code !== 0) throw new Error(`git config --get-regexp http.extraheader failed: ${result.stderr.trim()}`);
+  // Each entry is origin NUL key NL value NUL.
+  const parts = result.stdout.split('\0');
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const entry = parts[i + 1];
+    const eol = entry.indexOf('\n');
+    if (eol === -1) continue;
+    const key = entry.slice(0, eol);
+    const value = entry.slice(eol + 1);
+    const scope = key.slice('http.'.length, -'.extraheader'.length);
+    if (AUTH_HEADER.test(value) && headerReaches(scope, host)) {
+      return `${parts[i]} sets an Authorization http.extraheader that git sends to ${host}, so git may use another account there. Remove it, or leave this project on its own account.`;
+    }
+  }
+  return null;
+}
+
+/** Why git may send another account's credentials to the host without the helper: a netrc entry or an Authorization header; null when neither. */
+async function bypassProblem(cwd: string, host: string): Promise<string | null> {
+  return netrcProblem(host) ?? (await extraHeaderProblem(cwd, host));
+}
+
+/** Why the git settings of the account are not those set writes (the helper with its empty reset, both pushInsteadOf sources); null when they are. */
+async function settingsProblem(cwd: string, account: GithubAccount): Promise<string | null> {
+  if (!helperSet(await configValues(cwd, credentialKey(account.host)), account)) {
+    return SETTINGS_LOST(account.login, account.host);
+  }
+  const rules = await configValues(cwd, pushKey(account.host));
+  return rewriteSources(account.host).every((from) => rules.includes(from)) ? null : SETTINGS_LOST(account.login, account.host);
 }
 
 interface RemoteUrl {
@@ -287,17 +436,25 @@ async function ownedHosts(cwd: string): Promise<string[]> {
   return [...hosts];
 }
 
-/** The values this command wrote for the hosts, removed: the helper (with the empty reset), the pushInsteadOf sources and the record. */
+/** The values this command wrote for the hosts, removed: the helper with its empty reset, the pushInsteadOf sources and the record. */
 async function removeOwned(cwd: string, hosts: string[]): Promise<void> {
   const sources = await configValues(cwd, REWRITE_KEY);
   for (const host of hosts) {
-    const helper = credentialKey(host);
-    if ((await configValues(cwd, helper)).some(isOmcHelper)) {
-      await removeValues(cwd, helper, (value) => isOmcHelper(value) || value === '');
-    }
-    await removeValues(cwd, pushKey(host), (value) => sources.includes(value));
+    await removeValues(cwd, credentialKey(host), ownedHelperFlags);
+    await removeValues(cwd, pushKey(host), (values) => values.map((value) => sources.includes(value)));
   }
   await unsetAll(cwd, REWRITE_KEY);
+}
+
+/** The pushInsteadOf sources that set writes for a host. */
+function rewriteSources(host: string): string[] {
+  return [`git@${host}:`, `ssh://git@${host}/`];
+}
+
+/** The host of a pushInsteadOf source that set writes, or null for any other value. */
+function sourceHost(source: string): string | null {
+  const match = SOURCE_HOST.exec(source);
+  return match?.[1] ?? match?.[2] ?? null;
 }
 
 /** The account's own entries: the login, the host, the helper and the recorded pushInsteadOf sources. */
@@ -306,7 +463,7 @@ async function writeAccount(cwd: string, account: GithubAccount): Promise<void> 
   await setValue(cwd, HOST_KEY, account.host);
   await addValue(cwd, credentialKey(account.host), '');
   await addValue(cwd, credentialKey(account.host), helperValue(account));
-  for (const from of [`git@${account.host}:`, `ssh://git@${account.host}/`]) {
+  for (const from of rewriteSources(account.host)) {
     if ((await configValues(cwd, pushKey(account.host))).includes(from)) continue;
     await addValue(cwd, pushKey(account.host), from);
     await addValue(cwd, REWRITE_KEY, from);
@@ -342,6 +499,8 @@ export async function githubAccountSetCommand(login: string, host: string, cwd: 
     const team = await teamWithPrFlow(cwd);
     if (team !== null) return fail(TEAM_PR_FLOW(team));
     if (hasForeignHelper(await configValues(cwd, credentialKey(account.host)))) return fail(foreignHelper(account.host));
+    const bypass = await bypassProblem(cwd, account.host);
+    if (bypass !== null) return fail(`${bypass} Nothing was changed.`);
 
     const keys = [ACCOUNT_KEY, HOST_KEY, REWRITE_KEY, credentialKey(account.host), pushKey(account.host)];
     if (previous !== null) keys.push(credentialKey(previous.host), pushKey(previous.host));
@@ -378,7 +537,11 @@ export async function githubAccountShowCommand(options: { json: boolean }, cwd: 
     if ('unreadable' in account) return report({ login: null, host: null, ok: false, problem: UNREADABLE }, UNREADABLE, 1);
     if ('invalid' in account) return report({ login: null, host: null, ok: false, problem: INVALID_STORED }, INVALID_STORED, 1);
 
-    const problem = (await tokenProblem(account)) ?? (await remoteProblem(cwd, account.host));
+    const problem =
+      (await bypassProblem(cwd, account.host)) ??
+      (await settingsProblem(cwd, account)) ??
+      (await tokenProblem(account)) ??
+      (await remoteProblem(cwd, account.host));
     if (problem !== null) {
       return report({ login: account.login, host: account.host, ok: false, problem }, problem, 1);
     }
@@ -404,9 +567,11 @@ export async function githubAccountClearCommand(cwd: string = process.cwd()): Pr
 
     const login = await storedValue(cwd, ACCOUNT_KEY);
     const stored = await storedValue(cwd, HOST_KEY);
-    // A missing or invalid omc.githubHost does not stop clear: the hosts come from the helpers OMC wrote, found by their prefix.
+    // A missing or invalid omc.githubHost does not stop clear: the hosts come from the helpers OMC wrote (found by their prefix)
+    // and from the pushInsteadOf sources it recorded.
     const storedHosts = stored !== null && HOST.test(stored) ? [stored] : [];
-    const hosts = [...new Set([...(await ownedHosts(cwd)), ...storedHosts])];
+    const sourceHosts = (await configValues(cwd, REWRITE_KEY)).map(sourceHost).filter((host): host is string => host !== null);
+    const hosts = [...new Set([...(await ownedHosts(cwd)), ...storedHosts, ...sourceHosts])];
     if (login === null && stored === null && hosts.length === 0) {
       console.log('This project has no GitHub account set. Nothing was changed.');
       return 0;

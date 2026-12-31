@@ -12,7 +12,7 @@ export interface BoundedResult {
 
 export declare function readGithubAccount(
   cwd: string,
-): GithubAccount | { invalid: true } | { unreadable: true } | null;
+): GithubAccount | { invalid: true } | { unreadable: true; gitMissing?: true } | null;
 
 export declare function runBounded(
   file: string,

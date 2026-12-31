@@ -52,6 +52,7 @@ const ENV_NAMES = [
   'FAKE_GH_VERSION',
   'FAKE_GH_LOG',
   'FAKE_GIT_FAIL',
+  'NETRC',
 ];
 
 const WINDOWS = process.platform === 'win32';
@@ -138,6 +139,7 @@ beforeEach(() => {
   delete process.env.FAKE_GH_VERSION;
   delete process.env.FAKE_GH_LOG;
   delete process.env.FAKE_GIT_FAIL;
+  delete process.env.NETRC;
 
   repo = join(root, 'repo');
   mkdirSync(repo);
@@ -491,5 +493,173 @@ describe.skipIf(WINDOWS)('the credential helper after gh refuses', () => {
     const result = credentialFill(repo, { GIT_ASKPASS: askpass });
     expect(result.status).not.toBe(0);
     expect(result.stdout).not.toContain('tok-askpass');
+  });
+});
+
+/** Writes $HOME/.netrc (the test HOME) and returns its path. */
+function writeNetrc(text: string): string {
+  const file = join(root, 'home', '.netrc');
+  mkdirSync(join(root, 'home'), { recursive: true });
+  writeFileSync(file, text);
+  return file;
+}
+
+/** The values of the credential helper key, in file order. */
+function helperValues(): string[] {
+  return gitIn(repo, ['config', '--local', '--null', '--get-all', 'credential.https://github.com.helper']).split('\0').slice(0, -1);
+}
+
+describe.skipIf(WINDOWS)('a netrc entry or an Authorization header that bypasses the helper', () => {
+  it('refuses set for a login of the host in $HOME/.netrc, naming the file and no login or password', async () => {
+    const file = writeNetrc('machine github.com login alice password tok-netrc\n');
+    const before = localConfig();
+
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(1);
+    expect(err.join('\n')).toContain(`${file} has a login for github.com`);
+    expect(err.join('\n')).toContain('Nothing was changed.');
+    expect(err.join('\n')).not.toContain('alice');
+    expect(err.join('\n')).not.toContain('tok-netrc');
+    expect(localConfig()).toBe(before);
+  });
+
+  it('refuses set for a default entry in $NETRC', async () => {
+    const file = join(root, 'other-netrc');
+    writeFileSync(file, 'default login alice password tok-netrc\n');
+    process.env.NETRC = file;
+
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(1);
+    expect(err.join('\n')).toContain(`${file} has a default entry, which git may send to github.com.`);
+    expect(err.join('\n')).not.toContain('tok-netrc');
+  });
+
+  it('accepts a netrc that has entries only for other hosts', async () => {
+    writeNetrc('machine gitlab.com login alice password tok-netrc\n');
+
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+  });
+
+  it('does not read a password or login named like a keyword as an entry', async () => {
+    writeNetrc('machine gitlab.com login machine password default\n');
+
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+  });
+
+  it('refuses set for an Authorization http.extraheader of the host, naming the origin and no value', async () => {
+    gitIn(repo, ['config', '--local', 'http.https://github.com/.extraheader', 'AUTHORIZATION: basic c2VjcmV0']);
+    const before = localConfig();
+
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(1);
+    expect(err.join('\n')).toContain('file:.git/config sets an Authorization http.extraheader that git sends to github.com');
+    expect(err.join('\n')).not.toContain('c2VjcmV0');
+    expect(localConfig()).toBe(before);
+  });
+
+  it('refuses set for an unscoped Authorization http.extraheader in the global config', async () => {
+    writeFileSync(globalConfig, '[http]\n\textraheader = AUTHORIZATION: basic c2VjcmV0\n');
+
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(1);
+    expect(err.join('\n')).toContain(`file:${globalConfig} sets an Authorization http.extraheader`);
+    expect(err.join('\n')).not.toContain('c2VjcmV0');
+  });
+
+  it('accepts other headers, and Authorization headers that are scoped to another host', async () => {
+    gitIn(repo, ['config', '--local', 'http.https://github.com/.extraheader', 'X-Other: 1']);
+    gitIn(repo, ['config', '--local', 'http.https://gitlab.com/.extraheader', 'AUTHORIZATION: basic c2VjcmV0']);
+
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+  });
+
+  it('refuses show for a netrc login of the host written after set, without printing it', async () => {
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+    const file = writeNetrc('machine github.com login alice password tok-netrc\n');
+    out = [];
+
+    expect(await githubAccountShowCommand({ json: false }, repo)).toBe(1);
+    expect(err.join('\n')).toContain(`${file} has a login for github.com`);
+    expect(err.join('\n')).not.toContain('tok-netrc');
+    expect(out).toEqual([]);
+  });
+
+  it('reports an Authorization http.extraheader of the host written after set as a JSON problem, without its value', async () => {
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+    gitIn(repo, ['config', '--local', 'http.https://github.com/.extraheader', 'AUTHORIZATION: basic c2VjcmV0']);
+    out = [];
+
+    expect(await githubAccountShowCommand({ json: true }, repo)).toBe(1);
+    const parsed = JSON.parse(out.join('\n'));
+    expect(parsed).toEqual({
+      login: 'work',
+      host: 'github.com',
+      ok: false,
+      problem: expect.stringContaining('file:.git/config sets an Authorization http.extraheader that git sends to github.com'),
+    });
+    expect(out.join('\n')).not.toContain('c2VjcmV0');
+  });
+});
+
+describe.skipIf(WINDOWS)('the git settings that show checks', () => {
+  it('refuses show when the credential helper was removed, and names the set command', async () => {
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+    gitIn(repo, ['config', '--local', '--unset-all', 'credential.https://github.com.helper']);
+    out = [];
+
+    expect(await githubAccountShowCommand({ json: false }, repo)).toBe(1);
+    expect(err.join('\n')).toContain('Run: omc github-account set work --host github.com');
+    expect(out).toEqual([]);
+  });
+
+  it('refuses show when a pushInsteadOf rule was removed', async () => {
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+    gitIn(repo, ['config', '--local', '--unset-all', 'url.https://github.com/.pushInsteadOf']);
+
+    expect(await githubAccountShowCommand({ json: false }, repo)).toBe(1);
+    expect(err.join('\n')).toContain('pushInsteadOf rules), so git push may not use work. Run: omc github-account set work --host github.com');
+  });
+
+  it('refuses show when the helper is not the one set writes', async () => {
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+    gitIn(repo, ['config', '--local', '--unset-all', 'credential.https://github.com.helper']);
+    gitIn(repo, ['config', '--local', '--add', 'credential.https://github.com.helper', '']);
+    gitIn(repo, ['config', '--local', '--add', 'credential.https://github.com.helper', '!omc_github_account() { echo old; }; omc_github_account']);
+
+    expect(await githubAccountShowCommand({ json: false }, repo)).toBe(1);
+    expect(err.join('\n')).toContain('omc github-account set work --host github.com');
+  });
+});
+
+describe.skipIf(WINDOWS)('omc github-account clear removes only the values set wrote', () => {
+  it('removes the empty reset only when it is directly before the OMC helper', async () => {
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+    gitIn(repo, ['config', '--local', '--add', 'credential.https://github.com.helper', '']);
+    gitIn(repo, ['config', '--local', '--add', 'credential.https://github.com.helper', '!mine']);
+
+    expect(await githubAccountClearCommand(repo)).toBe(0);
+    expect(helperValues()).toEqual(['', '!mine']);
+  });
+
+  it('removes the pushInsteadOf sources and the helper when omc.githubHost is gone and the helper was removed by hand', async () => {
+    setRemote('origin', 'git@github.com:o/r.git');
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+    gitIn(repo, ['config', '--local', '--unset-all', 'credential.https://github.com.helper']);
+    gitIn(repo, ['config', '--local', '--unset-all', 'omc.githubHost']);
+
+    expect(await githubAccountClearCommand(repo)).toBe(0);
+    expect(pushOf('origin')).toBe('git@github.com:o/r.git');
+    expect(spawnSync('git', ['config', '--local', '--get-all', 'url.https://github.com/.pushInsteadOf'], { cwd: repo, timeout: CMD_TIMEOUT_MS }).status).toBe(1);
+    expect(localConfig()).not.toContain('omc.');
+  });
+
+  it('names the config file of a team whose config is not JSON, for set and clear', async () => {
+    const dir = join(teamOmcRoot(repo), 'state', 'team', 'alpha');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'config.json');
+    writeFileSync(file, '{ not json');
+
+    const named = join('state', 'team', 'alpha', 'config.json');
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(1);
+    expect(err.join('\n')).toContain(`cannot be read as JSON. Fix or remove that file. Nothing was changed.`);
+    expect(err.join('\n')).toContain(named);
+    expect(await githubAccountClearCommand(repo)).toBe(1);
+    expect(err.join('\n')).toContain(named);
   });
 });
