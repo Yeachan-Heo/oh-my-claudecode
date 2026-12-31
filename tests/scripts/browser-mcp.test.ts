@@ -1828,6 +1828,25 @@ setInterval(() => {}, 1000);
     await waitFor(() => !isAlive(pid));
   }, 60_000);
 
+  // A cold CI runner has taken over 20 s to open the DevTools endpoint of the first real Chrome it launches. The start
+  // keeps waiting for a live Chrome instead of closing the MCP session at 20 s.
+  it.runIf(NODE_22_OR_NEWER)('waits past 20 s for a Chrome that binds its DevTools port late', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const env = sandboxEnv(sb, { FAKE_CHROME_BIND_DELAY_MS: '21000' });
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    try {
+      const started = await acquireBrowser({ profile: managedProfile('slow-start'), ownerPid: process.pid, env });
+      try {
+        expect(started.wsEndpoint).toMatch(/\/devtools\/browser\/fake$/);
+      } finally {
+        await releaseBrowser({ profile: managedProfile('slow-start'), ownerPid: process.pid });
+      }
+    } finally {
+      process.env.HOME = savedHome;
+    }
+  }, 90_000);
+
   it('starts the browser that the profile executablePath names, not the one on CHROME_PATH', async () => {
     const sb = makeSandbox({ chrome: false });
     const marked = (name: string) => `
@@ -4027,6 +4046,44 @@ describe('browser skill', () => {
   });
 });
 
+// Starts a live launcher session and keeps the launcher's stderr. An unexpected end closes the MCP connection with only
+// "Connection closed", so the thrown error carries the launcher's stderr, which names the reason it exited.
+function connectLive(env: Record<string, string>, name: string) {
+  const client = new Client({ name, version: '0.0.0' });
+  const transport = new StdioClientTransport({ command: process.execPath, args: [SCRIPT, 'run'], env, stderr: 'pipe' });
+  let stderr = '';
+  transport.stderr?.on('data', (chunk: Buffer | string) => {
+    stderr = (stderr + String(chunk)).slice(-8000);
+  });
+  const withStderr = (error: unknown): Error => {
+    const message = error instanceof Error ? error.message : String(error);
+    return new Error(`${message}\nlauncher stderr:\n${stderr || '(empty)'}`, { cause: error });
+  };
+  return {
+    async start(): Promise<void> {
+      try {
+        await client.connect(transport);
+      } catch (error) {
+        throw withStderr(error);
+      }
+    },
+    async callTool(params: Parameters<Client['callTool']>[0]) {
+      try {
+        return await client.callTool(params);
+      } catch (error) {
+        throw withStderr(error);
+      }
+    },
+    async close(): Promise<void> {
+      try {
+        await client.close();
+      } catch (error) {
+        throw withStderr(error);
+      }
+    },
+  };
+}
+
 describe.runIf(Boolean(process.env.CHROME_PATH) && NODE_22_OR_NEWER)('live browser (CHROME_PATH set)', () => {
   it('two sessions of one profile share one Chrome and its tab, as the skill says', async () => {
     const sb = makeSandbox({ chrome: false });
@@ -4038,10 +4095,10 @@ describe.runIf(Boolean(process.env.CHROME_PATH) && NODE_22_OR_NEWER)('live brows
       OMC_STATE_DIR: sb.state,
       CHROME_PATH: process.env.CHROME_PATH ?? '',
     };
-    const connect = async (): Promise<Client> => {
-      const client = new Client({ name: 'omc-browser-live-test', version: '0.0.0' });
-      await client.connect(new StdioClientTransport({ command: process.execPath, args: [SCRIPT, 'run'], env, stderr: 'ignore' }));
-      return client;
+    const connect = async () => {
+      const session = connectLive(env, 'omc-browser-live-test');
+      await session.start();
+      return session;
     };
 
     const first = await connect();
@@ -4110,10 +4167,10 @@ describe.runIf(Boolean(process.env.CHROME_PATH) && NODE_22_OR_NEWER)('live brows
       OMC_STATE_DIR: sb.state,
       CHROME_PATH: process.env.CHROME_PATH ?? '',
     };
-    const connect = async (): Promise<Client> => {
-      const client = new Client({ name: 'omc-browser-live-native', version: '0.0.0' });
-      await client.connect(new StdioClientTransport({ command: process.execPath, args: [SCRIPT, 'run'], env, stderr: 'ignore' }));
-      return client;
+    const connect = async () => {
+      const session = connectLive(env, 'omc-browser-live-native');
+      await session.start();
+      return session;
     };
 
     const first = await connect();

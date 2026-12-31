@@ -23,7 +23,10 @@ import {
 } from './browser-profiles.mjs';
 import { compareStartIdentity, recordedStartIdentity } from './state-lock.mjs';
 
-const START_TIMEOUT_MS = 20_000;
+// The first real Chrome launch on a cold CI runner has taken over 20 s to open its DevTools endpoint; the job's two
+// observed failures exited at 21.9 s and 30.2 s (20 s wait plus stopping the still-running Chrome). Wait long enough for
+// a cold start before the start is failed and the session's MCP connection closes.
+const START_TIMEOUT_MS = 60_000;
 const LOCK_TIMEOUT_MS = 30_000;
 const PROBE_TIMEOUT_MS = 2_000;
 const PROBE_ATTEMPTS = 3;
