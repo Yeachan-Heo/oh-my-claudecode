@@ -1569,6 +1569,78 @@ describe('worker pane startup safety', () => {
     }
   });
 
+  // guardedSendLiteralAndEnter reads the pane again once the text is typed. A numbered line
+  // that echoes that text is the input line, not a choice dialog, so Enter still goes.
+  strictTmuxIt.each([
+    ['Claude', 'claude', '❯ ready\n', '❯ 1. Fix the build\n'],
+    ['Codex', 'codex', '› ready\n', '› 1. Fix the build\n'],
+  ] as const)('sends Enter after the %s input line echoes a numbered text', async (_label, provider, before, typedScreen) => {
+    const context = await acceptedContext(provider);
+    const message = '1. Fix the build';
+    tmuxState.args = [];
+    tmuxState.captures = [before, typedScreen];
+
+    await expect(sendToWorker('', context.ownership.paneId, message, context.ownership.tmuxServerIdentity))
+      .resolves.toBe(true);
+    expect(tmuxState.args.filter(args => args[0] === 'send-keys').map(args => String(args.at(-1))))
+      .toEqual([message, 'Enter']);
+  });
+
+  strictTmuxIt('sends Enter after a long numbered text that wraps on the input line', async () => {
+    const context = await acceptedContext('claude');
+    const message = '1. Fix the build, then run the whole suite and report every failing test name back here.';
+    tmuxState.args = [];
+    tmuxState.captures = [
+      '❯ ready\n',
+      '❯ 1. Fix the build, then run the\n  whole suite and report every\n  failing test name back here.\n',
+    ];
+
+    await expect(sendToWorker('', context.ownership.paneId, message, context.ownership.tmuxServerIdentity))
+      .resolves.toBe(true);
+    expect(tmuxState.args.filter(args => args[0] === 'send-keys').map(args => String(args.at(-1))))
+      .toEqual([message, 'Enter']);
+  });
+
+  strictTmuxIt.each([
+    ['a choice dialog drawn after another text is typed', 'Fix the build',
+      'Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n'],
+    ['a choice dialog drawn after a numbered text is typed', '1. Fix the build',
+      'Do you want to proceed?\n❯ 1. Yes\n  2. No\n'],
+    ['the numbered text under a choice dialog with its footer', '1. Fix the build',
+      'Do you want to proceed?\n❯ 1. Fix the build\n  2. No\nEsc to cancel\n'],
+  ] as const)('does not press Enter when %s', async (_label, message, typedScreen) => {
+    const context = await acceptedContext('claude');
+    tmuxState.args = [];
+    tmuxState.captures = ['❯ ready\n', typedScreen];
+
+    await expect(sendToWorker('', context.ownership.paneId, message, context.ownership.tmuxServerIdentity))
+      .resolves.toBe(false);
+    expect(tmuxState.args.filter(args => args[0] === 'send-keys').map(args => String(args.at(-1))))
+      .toEqual([message]);
+  });
+
+  strictTmuxIt('does not press Enter when a choice window opens under a numbered text typed as a message', async () => {
+    const context = await acceptedContext('claude');
+    const message = '1. Yes, please';
+    tmuxState.args = [];
+    tmuxState.captures = ['❯ ready\n', '❯ 1. Yes\n  2. No\n'];
+
+    await expect(sendToWorker('', context.ownership.paneId, message, context.ownership.tmuxServerIdentity))
+      .resolves.toBe(false);
+    expect(tmuxState.args.filter(args => args[0] === 'send-keys').map(args => String(args.at(-1))))
+      .toEqual([message]);
+  });
+
+  strictTmuxIt('still refuses before typing a numbered text while a choice dialog is open', async () => {
+    const context = await acceptedContext('claude');
+    tmuxState.args = [];
+    tmuxState.captures = ['Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n'];
+
+    await expect(sendToWorker('', context.ownership.paneId, '1. Fix the build', context.ownership.tmuxServerIdentity))
+      .resolves.toBe(false);
+    expect(tmuxState.args.some(args => args[0] === 'send-keys')).toBe(false);
+  });
+
   strictTmuxIt('handles the exact Codex directory and hooks selectors in order before delivery', async () => {
     const context = await acceptedContext('codex');
     tmuxState.captures = [
