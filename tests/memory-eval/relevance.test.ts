@@ -9,7 +9,7 @@ import { refreshIndex } from '../../src/hooks/wiki/memory-index.js';
 import { titleToSlug, writePage } from '../../src/hooks/wiki/storage.js';
 import { WIKI_SCHEMA_VERSION } from '../../src/hooks/wiki/types.js';
 import { type AnswerKind, type MemoryMetrics, QUERY_KINDS } from './metrics.js';
-import { EVAL_LANGUAGES, loadDataset, measureAll, type MemoryEvalBaseline } from './run.js';
+import { EVAL_LANGUAGES, type EvalLanguage, loadDataset, measureAll, type MemoryEvalBaseline } from './run.js';
 
 /** One measurement searches every question of every language, so it needs more than the default timeout. */
 const MEASURE_TIMEOUT = 600_000;
@@ -19,6 +19,21 @@ const MEASURE_TIMEOUT = 600_000;
  * here; the report of the change must explain it.
  */
 const BLOCKING_WORSENED = 2;
+
+/**
+ * Ordinary prompts of one language that may get memory: none. The value is set by design, not by a measurement, so a
+ * language that gets memory fails with its count. Each language has its own entry, so one can be changed alone.
+ */
+const ORDINARY_MAX_WITH_MEMORY: Record<EvalLanguage, number> = {
+  en: 0,
+  pl: 0,
+  de: 0,
+  es: 0,
+  tr: 0,
+  ar: 0,
+  ja: 0,
+  zh: 0,
+};
 
 const BASELINE_PATH = join(dirname(fileURLToPath(import.meta.url)), 'baseline.json');
 
@@ -50,6 +65,18 @@ describe('memory relevance measurement', () => {
   it('gives the same measurement on a second run', async () => {
     expect(await measureAll()).toEqual(current());
   }, MEASURE_TIMEOUT);
+
+  // Not tied to baseline.json: it runs on every checkout, whether or not the baseline file exists.
+  it('gives memory to no more ordinary prompts than the language threshold', () => {
+    const { languages } = current();
+    for (const language of EVAL_LANGUAGES) {
+      const { count, total } = languages[language].ordinary;
+      expect(
+        count,
+        `${language}: ordinary prompts that got memory, of ${total}; the threshold is ${ORDINARY_MAX_WITH_MEMORY[language]}`,
+      ).toBeLessThanOrEqual(ORDINARY_MAX_WITH_MEMORY[language]);
+    }
+  });
 
   it.runIf(existsSync(BASELINE_PATH))('does not get worse than baseline.json', () => {
     const baseline = JSON.parse(readFileSync(BASELINE_PATH, 'utf-8')) as MemoryEvalBaseline;

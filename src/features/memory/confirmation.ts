@@ -39,7 +39,8 @@ const SIGN_LIFETIME_MS = 30 * 60 * 1000;
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 // The first line of a prompt is the marker `omc: remember`, or a remember request of en, pl, de, es, tr, ar, ja or zh. Any other
 // prompt makes no mark and ends the mark of its session: a mark holds only for the turn of its request. A question mark followed
-// by a space or the end of the line makes the first line a question, not a request; a full-width question mark always does.
+// by a space, the end of the line, a closing mark or a Han character makes the first line a question, not a request; a full-width
+// question mark always does.
 // Spaced languages end a word at a letter boundary. Japanese and Chinese have no spaces, so their forms are listed: a Chinese
 // form is a request only before a referent (这, 那, 它, 一下, 吧, 以后, 我们), a colon or comma, or the end of the line; a Japanese
 // form may not be followed by kana or kanji. Turkish and Japanese put the verb last, so their forms also count at the end of the
@@ -58,12 +59,17 @@ const REMEMBER_START = new RegExp(
   'iu',
 );
 const REMEMBER_END = new RegExp(String.raw`(?:^|\s)(?:hatırla|hatirla|hatırlayın|hatirlayin)$|(?:${JA_FORMS})$`, 'iu');
+// A remember word followed by a report that something does not work is a complaint, not a request: "Remember my password checkbox is
+// broken". A colon or a comma after the word makes a request, so "Remember: the export is broken" stays one.
+const FAULT_EN = String.raw`\b(?:(?:is|are)\s+(?:broken|not\s+working)|(?:does|do|did)\s+not\s+(?:work|save|persist)|(?:doesn['’]t|don['’]t|didn['’]t|isn['’]t|aren['’]t)\s+(?:work|working|save|persist)|stopped\s+working)\b`;
+const FAULT_OTHER = String.raw`nie\s+(?:działa|dziala|działają|dzialaja|działał|dzialal|zapisuje)|zepsut\p{L}*|funktioniert\s+nicht|geht\s+nicht|ist\s+kaputt|sind\s+kaputt|speichert\s+nicht|no\s+(?:funciona|sirve|guarda)|est[áa]\s+(?:roto|rota)|çalışmıyor|calismiyor|çalışmadı|calismadi|bozuk|bozuldu|kaydetmiyor|لا\s+(?:يعمل|تعمل|يحفظ|تحفظ)|مكسور|معطل|壊れて|動かない|動きません|うまくいかない|保存されない|保存できない|坏了|失效|不能用|不工作|没用|有问题|不起作用`;
+const FAULT = new RegExp(String.raw`(?:${FAULT_EN}|${FAULT_OTHER})`, 'iu');
 // Final punctuation does not change a word, so it is removed before REMEMBER_END is matched.
 const FINAL_PUNCTUATION = /[\s.!。．！…]+$/;
 // Arabic vowel marks and tatweel do not change a word, so they are removed before matching.
 const ARABIC_MARKS = /[\u0640\u064B-\u065F\u0670]/g;
 // A question mark inside a word, as in a URL (?limit=10) or user?.name, does not make a question.
-const QUESTION_MARK = /[?؟](?=\s|$)|？/u;
+const QUESTION_MARK = /[?؟](?=[\s?!"'”’»)\]]|$|\p{Script=Han})|？/u;
 
 const requestSchema = z.object({
   storageKey: z.string().min(1),
@@ -80,11 +86,18 @@ export function userRequestStorePath(): string {
   return getGlobalOmcStatePath('memory', STORE_FILE);
 }
 
+// The text after a remember word is a fault report, not a request. A colon or a comma right after the word makes a request.
+function reportsFault(tail: string): boolean {
+  return tail !== '' && !/^[:：,，、]/.test(tail) && FAULT.test(tail);
+}
+
 function isRememberRequest(prompt: string): boolean {
   const firstLine = (prompt.split(/\r?\n/, 1)[0] ?? '').normalize('NFC').replace(ARABIC_MARKS, '').trim();
   if (MARKER_LINE.test(firstLine)) return true;
   if (QUESTION_MARK.test(firstLine)) return false;
-  return REMEMBER_START.test(firstLine) || REMEMBER_END.test(firstLine.replace(FINAL_PUNCTUATION, ''));
+  const start = REMEMBER_START.exec(firstLine);
+  if (start !== null && !reportsFault(firstLine.slice(start[0].length))) return true;
+  return REMEMBER_END.test(firstLine.replace(FINAL_PUNCTUATION, ''));
 }
 
 function readStore(): UserRequestStore {

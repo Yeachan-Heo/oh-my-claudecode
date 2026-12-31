@@ -6,7 +6,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { memorySyncStatus, type MemoryGitSyncOptions, syncMemoryGit } from '../git-transport.js';
-import { deviceIdOf } from '../sync.js';
+import { buildMemoryBundle } from '../collect.js';
+import { writeBundleDir } from '../bundle.js';
+import { deviceIdOf, syncMemory } from '../sync.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
 const REF = 'refs/omc/memory';
@@ -374,6 +376,44 @@ describe('omc memory git transport', () => {
       git(main, 'worktree', 'remove', '--force', linked);
       expect(memorySyncStatus(main).approvedDevices).toEqual([idMain]);
       expect(memorySyncStatus(main).head).not.toBeNull();
+    });
+
+    it('does not bring back a note the main worktree removed, from the device folder the linked worktree pushed', async () => {
+      const main = repoAt(join(base, 'main'));
+      const linked = join(base, 'linked');
+      git(main, 'worktree', 'add', '-q', '-b', 'linked', linked);
+      const shared = join(base, 'shared');
+      await writeProjectMemory(main, [note('kept'), note('removed here')]);
+
+      await syncMemory({ projectRoot: linked, dir: shared, push: true, pull: true });
+      await writeProjectMemory(main, [note('kept')]);
+      await syncMemory({ projectRoot: main, dir: shared, push: true, pull: true });
+
+      expect((await loadProjectMemory(main))?.customNotes.map((entry) => entry.content)).toEqual(['kept']);
+    });
+
+    it('takes a skill that a device changed from v1 to v2 into both worktrees', async () => {
+      const main = repoAt(join(base, 'main'));
+      const linked = join(base, 'linked');
+      git(main, 'worktree', 'add', '-q', '-b', 'linked', linked);
+      const device = repoAt(join(base, 'device'));
+      const shared = join(base, 'shared');
+      const publish = async (text: string): Promise<void> => {
+        writeText(join(device, '.omc', 'skills', 'review.md'), text);
+        writeBundleDir(join(shared, DEVICE), await buildMemoryBundle({ projectRoot: device, bundleId: DEVICE }));
+      };
+      const skillOf = (project: string): string => readFileSync(join(project, '.omc', 'skills', 'review.md'), 'utf8');
+
+      await publish('# review v1\n');
+      await syncMemory({ projectRoot: main, dir: shared, push: true, pull: true });
+      await syncMemory({ projectRoot: linked, dir: shared, push: true, pull: true });
+      expect(skillOf(linked)).toBe('# review v1\n');
+
+      await publish('# review v2\n');
+      await syncMemory({ projectRoot: main, dir: shared, push: true, pull: true });
+      expect(skillOf(main)).toBe('# review v2\n');
+      await syncMemory({ projectRoot: linked, dir: shared, push: true, pull: true });
+      expect(skillOf(linked)).toBe('# review v2\n');
     });
   });
 });

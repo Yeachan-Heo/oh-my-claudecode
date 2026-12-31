@@ -5,7 +5,7 @@
 
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from './storage.js';
 import { CustomNote } from './types.js';
-import { trackAccess } from './hot-path-tracker.js';
+import { hotPathRootOf, trackAccess } from './hot-path-tracker.js';
 import { detectDirectivesFromMessage, addDirective } from './directive-detector.js';
 import { hasPrivate, stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 
@@ -40,13 +40,15 @@ function withMutex<T>(projectRoot: string, fn: () => Promise<T>): Promise<T> {
  * @param toolOutput - Output from the tool
  * @param projectRoot - Project root directory
  * @param userMessage - Optional user message for directive detection
+ * @param sessionDirectory - Directory the session runs in; a linked worktree there is the base of the recorded file paths
  */
 export async function learnFromToolOutput(
   toolName: string,
   toolInput: any,
   toolOutput: unknown,
   projectRoot: string,
-  userMessage?: string
+  userMessage?: string,
+  sessionDirectory?: string
 ): Promise<void> {
   return withMutex(projectRoot, async () => {
     // Cross-process file lock for safe concurrent access
@@ -66,7 +68,7 @@ export async function learnFromToolOutput(
       if (toolName === 'Read' || toolName === 'Edit' || toolName === 'Write') {
         const filePath = toolInput?.file_path || toolInput?.filePath;
         if (filePath && recordPaths) {
-          memory.hotPaths = trackAccess(memory.hotPaths, filePath, projectRoot, 'file');
+          memory.hotPaths = trackAccess(memory.hotPaths, filePath, hotPathRootOf(projectRoot, sessionDirectory), 'file');
           updated = true;
         }
       }
@@ -75,7 +77,7 @@ export async function learnFromToolOutput(
       if (toolName === 'Glob' || toolName === 'Grep') {
         const dirPath = toolInput?.path;
         if (dirPath && recordPaths) {
-          memory.hotPaths = trackAccess(memory.hotPaths, dirPath, projectRoot, 'directory');
+          memory.hotPaths = trackAccess(memory.hotPaths, dirPath, hotPathRootOf(projectRoot, sessionDirectory), 'directory');
           updated = true;
         }
       }

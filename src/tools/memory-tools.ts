@@ -163,7 +163,7 @@ export const projectMemoryWriteTool: ToolDefinition<{
         // The wiki the guard judges against is the caller's worktree (a linked worktree keeps its own wiki) without OMC_MEMORY=1;
         // with it both roots are the session root. The notes and directives are the memory root's.
         const wikiRoot = memoryGuardEnabled() ? guardWikiRoot(workingDirectory) : root;
-        decisions = await settleChangedMemoryItems(wikiRoot, root, previous, finalMemory);
+        decisions = await settleChangedMemoryItems(wikiRoot, root, previous, finalMemory, workingDirectory);
         // Ensure required fields
         if (!finalMemory.version) finalMemory.version = '1.0.0';
         if (!finalMemory.lastScanned) finalMemory.lastScanned = Date.now();
@@ -266,7 +266,7 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
         const guardId = `directive:${newDirective.timestamp}`;
         const stored = findMemoryItem(memory, guardId);
         const wikiRoot = memoryGuardEnabled() ? guardWikiRoot(workingDirectory) : root;
-        const decision = stored ? await judgeMemoryWrite(wikiRoot, root, inputOf(stored), memory, guardId) : null;
+        const decision = stored ? await judgeMemoryWrite(wikiRoot, root, inputOf(stored), memory, guardId, workingDirectory) : null;
         settleMemoryWrite(wikiRoot, memory, guardId, decision);
         await saveProjectMemory(root, memory, { throwOnError: true });
 

@@ -4,11 +4,13 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync } from 'fs';
 import fsp from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { externalRecallText, externalSessionStartText } from '../external.js';
 import { runRecall } from '../recall.js';
+import { captureRemoteEvent, remoteSpoolPath } from '../../../lib/memory-provider/remote-ingest.js';
 import { startFakeService, writeProviderFiles, SCOPE_USER, type FakeService } from '../../../lib/memory-provider/__tests__/fake-memory-service.js';
 
 const PAST_PROMPT = 'jak ustaliliśmy wcześniej, kiedy robimy deploy?';
@@ -37,8 +39,8 @@ function externalItems(context: string | null): Array<{ id: string; content: str
 }
 
 /** The configuration lies outside the searched project, as an administrator's file does. */
-function externalConfig(origin: string): NodeJS.ProcessEnv {
-  return writeProviderFiles(path.join(home, 'admin'), origin, { autoRecall: { repositoryRoot: root, timeoutMs: 1500 } });
+function externalConfig(origin: string, repositoryRoot = root): NodeJS.ProcessEnv {
+  return writeProviderFiles(path.join(home, 'admin'), origin, { autoRecall: { repositoryRoot, timeoutMs: 1500 } });
 }
 
 beforeEach(async () => {
@@ -236,6 +238,59 @@ describe('external memory in runRecall', () => {
     } finally {
       await fsp.rm(other, { recursive: true, force: true });
     }
+  });
+
+  it('searches from a working directory inside the configured repository when the memory root is another directory', async () => {
+    service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
+    const repo = path.join(root, 'repo');
+    const cwd = path.join(repo, 'packages', 'app');
+    await fsp.mkdir(cwd, { recursive: true });
+    const env = { OMC_MEMORY: '1', ...externalConfig(service.origin, repo) };
+    expect(await externalRecallText(cwd, root, PAST_PROMPT, env)).not.toBeNull();
+    expect(service.requests).toHaveLength(1);
+  });
+
+  it('sends nothing from a working directory outside the configured repository when the memory root is inside it', async () => {
+    service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
+    const repo = path.join(root, 'repo');
+    const memoryRoot = path.join(repo, 'memory');
+    await fsp.mkdir(memoryRoot, { recursive: true });
+    const other = await fsp.mkdtemp(path.join(os.tmpdir(), 'external-recall-other-'));
+    try {
+      const env = { OMC_MEMORY: '1', ...externalConfig(service.origin, repo) };
+      expect(await externalRecallText(other, memoryRoot, PAST_PROMPT, env)).toBeNull();
+      expect(service.requests).toHaveLength(0);
+    } finally {
+      await fsp.rm(other, { recursive: true, force: true });
+    }
+  });
+
+  it('queues and sends no event while the switch is set only in the working directory, and sends once it is lifted', async () => {
+    const cwd = path.join(root, 'packages', 'app');
+    await fsp.mkdir(path.join(cwd, '.claude'), { recursive: true });
+    const switchFile = path.join(cwd, '.claude', 'omc.jsonc');
+    await fsp.writeFile(switchFile, JSON.stringify({ security: { disableExternalLLM: true } }));
+    const env = {
+      OMC_MEMORY_REMOTE_INGEST: '1',
+      OMC_MEMORY_REMOTE_URL: 'http://127.0.0.1:9',
+      OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_MEMORY_REMOTE_KEY',
+      OMC_MEMORY_REMOTE_KEY: 'remote-key',
+    };
+    const event = (id: string) => ({
+      session_id: 'session-remote-cwd', cwd, tool_name: 'Bash', tool_use_id: id,
+      tool_input: { command: `echo ${id}` }, tool_response: { stdout: 'ok', exit_code: 0 },
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{"accepted":1}', { status: 202 }));
+
+    await captureRemoteEvent({ payload: event('tu-switched'), root, cwd, env, now: Date.now() });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(existsSync(remoteSpoolPath(root))).toBe(false);
+
+    await fsp.rm(switchFile);
+    await captureRemoteEvent({ payload: event('tu-lifted'), root, cwd, env, now: Date.now() });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(String(fetchSpy.mock.calls[0][1]?.body));
+    expect(body.batch.map((envelope: { payload: { tool_use_id: string } }) => envelope.payload.tool_use_id)).toEqual(['tu-lifted']);
   });
 
   it('injects nothing from the external service when it fails', async () => {

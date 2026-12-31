@@ -1,9 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import type { SemanticConfig } from '../../features/semantic-index/config.js';
 import { startFakeEmbeddingServer, type FakeEmbeddingServer } from '../../features/semantic-index/__tests__/fake-embedding-server.js';
 import { embedTexts } from '../../features/semantic-index/embedder.js';
+import { ingestKnowledge } from '../../hooks/wiki/ingest.js';
+import { judgeMemoryWrite } from '../memory-guard/guard.js';
 import { readEmbedConfig } from '../embed-client.js';
 import { isExternalLLMDisabled } from '../security-config.js';
+import { clearWorktreeCache } from '../worktree-paths.js';
 
 vi.mock('../security-config.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../security-config.js')>()),
@@ -80,5 +87,74 @@ describe('disableExternalLLM and the embedding endpoint', () => {
 
     expect(vectors).toHaveLength(1);
     expect(server.requests).toHaveLength(1);
+  });
+});
+
+describe('disableExternalLLM in a subdirectory and the memory write guard', () => {
+  const ENV_KEYS = ['OMC_MEMORY_GUARD', 'OMC_MEMORY_INDEX', 'OMC_EMBED_URL', 'OMC_EMBED_MODEL'] as const;
+  const WRITE = { kind: 'wiki' as const, title: 'Deploy window', text: 'Deploys run on friday at noon.', tags: [], category: 'reference' as const };
+  const saved: Record<string, string | undefined> = {};
+  let root = '';
+  let subdir = '';
+  let restoreCwd: (() => void) | undefined;
+  // The embedding endpoint answers 400, so a request is counted but the search falls back to keywords.
+  const remoteFetch = () => vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => new Response('bad input', { status: 400 }));
+  let fetchMock: ReturnType<typeof remoteFetch>;
+
+  beforeEach(() => {
+    for (const key of ENV_KEYS) saved[key] = process.env[key];
+    process.env.OMC_MEMORY_GUARD = '1';
+    process.env.OMC_MEMORY_INDEX = '1';
+    process.env.OMC_EMBED_URL = REMOTE_ENV.OMC_EMBED_URL;
+    process.env.OMC_EMBED_MODEL = REMOTE_ENV.OMC_EMBED_MODEL;
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'embed-guard-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    clearWorktreeCache();
+    subdir = join(root, 'packages', 'app');
+    mkdirSync(subdir, { recursive: true });
+    ingestKnowledge(root, { title: 'Deploy window', content: 'Deploys run on thursday at noon.', tags: [], category: 'reference' });
+    fetchMock = remoteFetch();
+    vi.stubGlobal('fetch', fetchMock);
+  });
+
+  afterEach(() => {
+    restoreCwd?.();
+    restoreCwd = undefined;
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    rmSync(root, { recursive: true, force: true });
+    clearWorktreeCache();
+  });
+
+  it('sends nothing to a remote endpoint when the switch is set only in the working directory', async () => {
+    vi.mocked(isExternalLLMDisabled).mockImplementation(dir => dir === subdir);
+
+    await judgeMemoryWrite(root, root, WRITE, null, undefined, subdir);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('sends nothing when no working directory is given and the switch is set in process.cwd()', async () => {
+    vi.mocked(isExternalLLMDisabled).mockImplementation(dir => dir === subdir);
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(subdir);
+    restoreCwd = () => cwd.mockRestore();
+
+    await judgeMemoryWrite(root, root, WRITE, null);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('sends the write to the remote endpoint once the switch is lifted', async () => {
+    vi.mocked(isExternalLLMDisabled).mockImplementation(dir => dir === subdir);
+    await judgeMemoryWrite(root, root, WRITE, null, undefined, subdir);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
+    await judgeMemoryWrite(root, root, WRITE, null, undefined, subdir);
+
+    expect(fetchMock).toHaveBeenCalled();
+    expect(String(fetchMock.mock.calls[0][0])).toContain('embeddings.example.test');
   });
 });

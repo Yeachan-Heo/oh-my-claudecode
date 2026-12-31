@@ -8,8 +8,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryBackupListCommand, memoryBackupRunCommand, memoryBackupStatusCommand, memoryRestoreCommand } from '../../../cli/commands/memory-backup.js';
 import { encodeBackup, parseBackup } from '../../backup/format.js';
-import { restoreMemoryBackup, runMemoryBackup, snapshotName } from '../backup.js';
-import { memoryOmcRootOf } from '../collect.js';
+import { listMemoryBackups, memoryBackupStatus, restoreMemoryBackup, runMemoryBackup, runMemoryBackupIfDue, snapshotName } from '../backup.js';
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot, getProjectIdentifier } from '../../../lib/worktree-paths.js';
@@ -353,6 +352,18 @@ describe('omc memory backup of the notepad under OMC_MEMORY=1', () => {
     expect(readdirSync(join(home, '.omc')).sort()).toEqual(['notepad.md', 'skills']);
   });
 
+  it('keeps a folder of a home directory that is a repository in its own .omc', () => {
+    execFileSync('git', ['init', '-q', home]);
+    const notes = join(home, 'notatki');
+    writeText(join(notes, '.omc', 'notepad.md'), 'notes v1\n');
+
+    const snap = runMemoryBackup({ projectRoot: notes, now: new Date(T0) });
+
+    expect(snap.path.startsWith(join(notes, '.omc', 'backups'))).toBe(true);
+    expect(existsSync(join(home, '.omc'))).toBe(false);
+    expect(filesOf(snap.path).find((file) => file.path === 'notepad.md')?.data.toString('utf8')).toBe('notes v1\n');
+  });
+
   it('starts no background snapshot at session start in a refused home directory', async () => {
     writeText(join(home, '.omc', 'notepad.md'), 'home notes\n');
     const spawned: unknown[][] = [];
@@ -453,7 +464,7 @@ describe('omc memory backup of a linked worktree under OMC_MEMORY=1', () => {
     expect(existsSync(join(main, '.omc', 'skills', 'linked.md'))).toBe(false);
   });
 
-  it('restores a snapshot without a checkout field whole, as before the field existed', async () => {
+  it('takes a snapshot without a checkout field for the main worktree, so a linked worktree keeps its own skills', async () => {
     const { main, linked } = linkedWorktreeOf(base);
     const dir = join(getOmcRoot(main), 'backups', 'memory');
     mkdirSync(dir, { recursive: true });
@@ -466,9 +477,9 @@ describe('omc memory backup of a linked worktree under OMC_MEMORY=1', () => {
 
     const result = await restoreMemoryBackup({ projectRoot: linked, name: snapshotName(new Date(T0)), now: new Date(T0 + HOUR) });
 
-    expect(result.scope).toBe('all');
-    expect(readFileSync(join(linked, '.omc', 'skills', 'legacy.md'), 'utf8')).toBe('legacy skill\n');
-    expect(existsSync(join(linked, '.omc', 'skills', 'linked-only.md'))).toBe(false);
+    expect(result).toMatchObject({ scope: 'shared', skipped: 1 });
+    expect(existsSync(join(linked, '.omc', 'skills', 'legacy.md'))).toBe(false);
+    expect(readFileSync(join(linked, '.omc', 'skills', 'linked-only.md'), 'utf8')).toBe('linked only\n');
   });
 
   it('keeps the only snapshot of the main worktree when the linked worktree takes more snapshots than the retention keeps', () => {
@@ -483,17 +494,69 @@ describe('omc memory backup of a linked worktree under OMC_MEMORY=1', () => {
     expect(names).toContain(linkedSnaps[7].name);
   });
 
-  it('reads the newest snapshot of the memory location at session start, where a linked worktree writes its snapshots', () => {
+  it('reads the newest snapshot of its own checkout at session start, where a linked worktree writes its snapshots', async () => {
     const { main, linked } = linkedWorktreeOf(base);
-    runMemoryBackup({ projectRoot: linked, now: new Date(T0) });
+    runMemoryBackup({ projectRoot: main, now: new Date(T0) });
     const spawned: unknown[][] = [];
     const spawn = (...args: unknown[]) => { spawned.push(args); return { on: () => {}, unref: () => {} }; };
     const env = { OMC_MEMORY_BACKUP: '1' };
+    const memoryOmc = await memoryOmcRoot(linked);
 
-    expect(memoryOmcRootOf(linked)).toBe(getOmcRoot(main));
-    expect(startMemoryBackupInBackground({ projectRoot: linked, memoryOmc: memoryOmcRootOf(linked), env, now: T0 + HOUR, spawn })).toBe(false);
+    expect(memoryOmc).toBe(getOmcRoot(main));
+    // The main worktree's snapshot is fresh, but the linked worktree has none of its own yet.
+    expect(startMemoryBackupInBackground({ projectRoot: linked, memoryOmc, env, now: T0 + HOUR, spawn })).toBe(true);
+    expect(spawned).toHaveLength(1);
+    runMemoryBackup({ projectRoot: linked, now: new Date(T0 + HOUR) });
+    spawned.length = 0;
+    expect(startMemoryBackupInBackground({ projectRoot: linked, memoryOmc, env, now: T0 + 2 * HOUR, spawn })).toBe(false);
     expect(spawned).toHaveLength(0);
-    // The linked worktree's own .omc holds no snapshot, so the same check there would start one.
-    expect(startMemoryBackupInBackground({ projectRoot: linked, memoryOmc: getOmcRoot(linked), env, now: T0 + HOUR, spawn })).toBe(true);
+  });
+
+  it('gives each checkout its own snapshot interval, so a fresh main snapshot does not hold back the linked worktree', () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    const env = { OMC_MEMORY_BACKUP: '1' };
+    const mainSnap = runMemoryBackup({ projectRoot: main, now: new Date(T0) });
+
+    expect(runMemoryBackupIfDue({ projectRoot: main, now: new Date(T0 + HOUR) })).toBeNull();
+    const linkedSnap = runMemoryBackupIfDue({ projectRoot: linked, now: new Date(T0 + HOUR) });
+    expect(linkedSnap).not.toBeNull();
+    expect(memoryBackupStatus(main, env, new Date(T0 + HOUR)).newest).toBe(mainSnap.name);
+    expect(memoryBackupStatus(linked, env, new Date(T0 + HOUR)).newest).toBe(linkedSnap?.name);
+  });
+
+  it('lists the checkout each snapshot was taken in', () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    const mainSnap = runMemoryBackup({ projectRoot: main, now: new Date(T0) });
+    const linkedSnap = runMemoryBackup({ projectRoot: linked, now: new Date(T0 + HOUR) });
+
+    expect(listMemoryBackups(main).map(({ name, checkout }) => [name, checkout])).toEqual([
+      [linkedSnap.name, 'worktrees/linked'],
+      [mainSnap.name, '.'],
+    ]);
+  });
+
+  it('keeps only the newest snapshot of a linked worktree that was removed, and the main worktree its snapshot', () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    const linkedSnaps = Array.from({ length: 3 }, (_, i) => runMemoryBackup({ projectRoot: linked, now: new Date(T0 + i * HOUR) }));
+    execFileSync('git', ['-C', main, 'worktree', 'remove', '--force', linked]);
+    const mainSnap = runMemoryBackup({ projectRoot: main, now: new Date(T0 + 5 * HOUR) });
+
+    const names = readdirSync(join(getOmcRoot(main), 'backups', 'memory')).map((file) => file.replace(/\.ndjson$/, ''));
+    expect(names.sort()).toEqual([linkedSnaps[2].name, mainSnap.name].sort());
+  });
+
+  it('restores the events database and skills of a snapshot from a removed linked worktree with wholeSet', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    writeText(join(linked, '.omc', 'skills', 'linked.md'), 'linked skill\n');
+    writeText(eventsDbPath(getOmcRoot(linked)), 'linked events\n');
+    const snap = runMemoryBackup({ projectRoot: linked, now: new Date(T0) });
+    execFileSync('git', ['-C', main, 'worktree', 'remove', '--force', linked]);
+    writeText(eventsDbPath(getOmcRoot(main)), 'main events\n');
+
+    const result = await restoreMemoryBackup({ projectRoot: main, name: snap.name, now: new Date(T0 + HOUR), wholeSet: true });
+
+    expect(result).toMatchObject({ scope: 'all', skipped: 0 });
+    expect(readFileSync(join(main, '.omc', 'skills', 'linked.md'), 'utf8')).toBe('linked skill\n');
+    expect(readFileSync(eventsDbPath(getOmcRoot(main)), 'utf8')).toBe('linked events\n');
   });
 });

@@ -68,9 +68,14 @@ export async function runTuneCommand(words: string[], options: TuneCommandOption
       error(USAGE);
       return 2;
     }
-    const page = await reviewCorrections({ directory: cwd, cursor });
-    for (const line of page.lines) log(line);
-    return 0;
+    try {
+      const page = await reviewCorrections({ directory: cwd, cursor });
+      for (const line of page.lines) log(line);
+      return 0;
+    } catch (caught) {
+      error(caught instanceof Error ? caught.message : String(caught));
+      return 1;
+    }
   }
   if (action === 'confirm' || action === 'reject') {
     if (!argument) {

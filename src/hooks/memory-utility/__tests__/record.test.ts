@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'child_process';
 import fsp from 'fs/promises';
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { wikiAddTool } from '../../../tools/wiki-tools.js';
 import { wikiClaimTool, wikiClaimsTool, wikiEvidenceTool } from '../../../tools/wiki-claims-tools.js';
 import { clearWorktreeCache, getOmcRoot } from '../../../lib/worktree-paths.js';
+import { memoryStateRoot, resolveMemoryLocation } from '../../../lib/memory-location.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
 import { emptyState, writeState as writeRecallState } from '../../memory-recall/state.js';
 import { writePage } from '../../wiki/storage.js';
@@ -26,6 +27,7 @@ const WIKI_CLAIMS = 'mcp__plugin_oh-my-claudecode_t__wiki_claims';
 let root: string;
 let home: string;
 let savedHome: string | undefined;
+let savedUserProfile: string | undefined;
 let savedConfig: string | undefined;
 
 beforeEach(async () => {
@@ -33,14 +35,19 @@ beforeEach(async () => {
   root = realpathSync(await fsp.mkdtemp(path.join(os.homedir(), 'utility-root-')));
   home = await fsp.mkdtemp(path.join(os.homedir(), 'utility-home-'));
   savedHome = process.env.HOME;
+  savedUserProfile = process.env.USERPROFILE;
   savedConfig = process.env.CLAUDE_CONFIG_DIR;
+  // The home directory of the test on every platform: os.homedir() reads HOME on POSIX and USERPROFILE on Windows.
   process.env.HOME = home;
+  process.env.USERPROFILE = home;
   process.env.CLAUDE_CONFIG_DIR = path.join(home, '.claude');
 });
 
 afterEach(async () => {
   if (savedHome === undefined) delete process.env.HOME;
   else process.env.HOME = savedHome;
+  if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = savedUserProfile;
   if (savedConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR;
   else process.env.CLAUDE_CONFIG_DIR = savedConfig;
   await fsp.rm(root, { recursive: true, force: true });
@@ -89,11 +96,18 @@ function wikiPage(filename: string, title: string, content: string): WikiPage {
   };
 }
 
-function projectMemory() {
+/** A directory under the test root. It is no git repository unless a test makes it one. */
+function folder(name: string): string {
+  const dir = path.join(root, name);
+  mkdirSync(dir);
+  return dir;
+}
+
+function projectMemory(projectRoot = root) {
   return {
     version: '1.0.0',
     lastScanned: Date.now(),
-    projectRoot: root,
+    projectRoot,
     techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
     build: { buildCommand: null, testCommand: TEST_COMMAND, lintCommand: null, devCommand: null, scripts: {} },
     conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
@@ -506,13 +520,101 @@ describe('bridge under OMC_MEMORY=1', () => {
     await recordPostToolEvent({ cwd: linked, ...bashEvent(TEST_COMMAND, false) });
 
     expect(readObservations(root).map(row => row.memory_ids)).toEqual([['wiki:deploy']]);
+    expect(existsSync(path.join(root, '.omc', 'state', 'sessions', SESSION, 'memory-utility.json'))).toBe(true);
+    expect(existsSync(path.join(linked, '.omc'))).toBe(false);
   });
 
   it('refuses the home directory: no observation, no state and no throw', async () => {
     await expect(recordPostToolEvent({ cwd: home, ...bashEvent(TEST_COMMAND, true) })).resolves.toBeUndefined();
     expect(() => recordOwnerCorrectionEvent({ cwd: home, sessionId: SESSION, prompt: 'deploy jest nieaktualne' })).not.toThrow();
 
-    expect(existsSync(getOmcRoot(home))).toBe(false);
+    expect(readdirSync(home)).toEqual([]);
+  });
+
+  it('keeps the observations and the ratings of two folders without git apart', async () => {
+    const a = folder('a');
+    const b = folder('b');
+    writePage(a, wikiPage('deploy.md', 'Deploy', 'Deploy notes.'));
+    writeRecallState(a, SESSION, { ...emptyState(), turn: 2, injected: injected('wiki:deploy', 2) });
+    recordOwnerCorrectionEvent({ cwd: a, sessionId: SESSION, prompt: 'deploy jest nieaktualne' });
+    recordFeedback(a, { id: 'wiki:deploy', verdict: 'helpful' });
+    // The same correction in the other folder names nothing there: it has no injected item and no page.
+    recordOwnerCorrectionEvent({ cwd: b, sessionId: SESSION, prompt: 'deploy jest nieaktualne' });
+
+    expect(readObservations(a)).toHaveLength(2);
+    expect(readObservations(b)).toEqual([]);
+    expect(utilityEffects(b).size).toBe(0);
+    expect(() => recordFeedback(b, { id: 'wiki:deploy', verdict: 'helpful' })).toThrow(/no wiki page for wiki:deploy/);
+    expect(readObservations(b)).toEqual([]);
+  });
+
+  it('writes the observations and the post-tool state of a folder under its own .omc only', async () => {
+    const a = folder('a');
+    writeRecallState(a, SESSION, { ...emptyState(), turn: 2, injected: injected('wiki:deploy', 2) });
+    recordOwnerCorrectionEvent({ cwd: a, sessionId: SESSION, prompt: 'deploy jest nieaktualne' });
+    await recordPostToolEvent({ cwd: a, ...bashEvent(TEST_COMMAND, true) });
+
+    expect(existsSync(path.join(a, '.omc', 'memory', 'utility', 'observations.jsonl'))).toBe(true);
+    const state = path.join(a, '.omc', 'state', 'sessions', SESSION, 'memory-utility.json');
+    expect(JSON.parse(await fsp.readFile(state, 'utf-8')).turn).toBe(1);
+    expect(existsSync(path.join(home, '.omc'))).toBe(false);
+  });
+});
+
+describe('memory state root', () => {
+  let savedMemory: string | undefined;
+  let savedUtility: string | undefined;
+
+  beforeEach(() => {
+    savedMemory = process.env.OMC_MEMORY;
+    savedUtility = process.env.OMC_MEMORY_UTILITY;
+    process.env.OMC_MEMORY = '1';
+    process.env.OMC_MEMORY_UTILITY = '1';
+  });
+
+  afterEach(() => {
+    if (savedMemory === undefined) delete process.env.OMC_MEMORY;
+    else process.env.OMC_MEMORY = savedMemory;
+    if (savedUtility === undefined) delete process.env.OMC_MEMORY_UTILITY;
+    else process.env.OMC_MEMORY_UTILITY = savedUtility;
+  });
+
+  it('is the omcRoot of the memory location of the directory, and of the project it resolves to', () => {
+    const plain = folder('plain');
+    const repo = folder('repo');
+    const linked = path.join(root, 'linked');
+    const bare = path.join(root, 'bare.git');
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    execFileSync('git', ['-c', 'user.email=test@example.com', '-c', 'user.name=test', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: repo });
+    execFileSync('git', ['worktree', 'add', '-q', '--detach', linked], { cwd: repo });
+    execFileSync('git', ['init', '-q', '--bare', bare]);
+    clearWorktreeCache();
+
+    for (const dir of [plain, repo, linked, bare]) {
+      const location = resolveMemoryLocation(dir);
+      expect(location.ok).toBe(true);
+      if (!location.ok) return;
+      expect(memoryStateRoot(dir)).toBe(location.omcRoot);
+      expect(memoryStateRoot(dir)).toBe(memoryStateRoot(location.projectRoot));
+    }
+  });
+
+  it('refuses the home directory with its reason, before it creates anything', () => {
+    expect(() => memoryStateRoot(home)).toThrow(/^Memory location refused: /);
+    expect(readdirSync(home)).toEqual([]);
+  });
+
+  it('is getOmcRoot of the directory without the switch, and the observations stay in it', () => {
+    delete process.env.OMC_MEMORY;
+    expect(memoryStateRoot(root)).toBe(getOmcRoot(root));
+
+    writeRecallState(root, SESSION, { ...emptyState(), turn: 2, injected: injected('wiki:deploy', 2) });
+    recordOwnerCorrectionEvent({ cwd: root, sessionId: SESSION, prompt: 'deploy jest nieaktualne' });
+
+    expect(existsSync(path.join(getOmcRoot(root), 'memory', 'utility', 'observations.jsonl'))).toBe(true);
+    expect(readObservations(root)).toEqual([
+      expect.objectContaining({ scope: 'item', memory_ids: ['wiki:deploy'], label: 'harmful', evidence: 'owner_correction' }),
+    ]);
   });
 });
 

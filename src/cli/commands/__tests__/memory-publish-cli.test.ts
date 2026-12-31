@@ -82,6 +82,7 @@ beforeEach(() => {
   vi.stubEnv('GBRAIN_LOG', log);
   vi.stubEnv('GBRAIN_DIR', fakeDir);
   vi.stubEnv('HOME', root);
+  vi.stubEnv('USERPROFILE', root);
   vi.stubEnv('OMC_GBRAIN_BIN', bin);
   vi.spyOn(console, 'log').mockImplementation(() => {});
   vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -153,6 +154,26 @@ describe('memory publish drain', () => {
     expect(calls().some(line => line.startsWith('put '))).toBe(true);
     expect(listPublishQueue(project)).toEqual([]);
   });
+
+  it('sends the entry of --project, not of the process cwd', async () => {
+    const elsewhere = join(root, 'elsewhere');
+    mkdirSync(elsewhere);
+    vi.spyOn(process, 'cwd').mockReturnValue(elsewhere);
+    vi.stubEnv('OMC_MEMORY_PUBLISH', '1');
+    const code = await memoryPublishDrainCommand({ project });
+    expect(code).toBe(0);
+    expect(listPublishQueue(project)).toEqual([]);
+  });
+
+  it('refuses a home directory under OMC_MEMORY=1: exit 1 with the reason, and creates no state', async () => {
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_MEMORY_PUBLISH', '1');
+    const code = await memoryPublishDrainCommand({ project: root });
+    expect(code).toBe(1);
+    expect(String(vi.mocked(console.error).mock.calls[0]?.[0])).toContain('Memory location refused:');
+    expect(calls()).toEqual([]);
+    expect(existsSync(join(root, '.omc'))).toBe(false);
+  });
 });
 
 describe('memory publish obsidian', () => {
@@ -214,5 +235,14 @@ describe('memory publish obsidian', () => {
     const named = await memoryPublishObsidianCommand({ vault, source: 'laptop', project, pages: 'broken.md' });
     expect(named).toBe(1);
     expect(String(vi.mocked(console.error).mock.calls.at(-1)?.[0])).toContain('no readable wiki page broken.md');
+  });
+
+  it('refuses a home directory under OMC_MEMORY=1: exit 1 with the reason, and writes no vault folder or state', async () => {
+    vi.stubEnv('OMC_MEMORY', '1');
+    const code = await memoryPublishObsidianCommand({ vault, source: 'laptop', project: root });
+    expect(code).toBe(1);
+    expect(String(vi.mocked(console.error).mock.calls[0]?.[0])).toContain('Memory location refused:');
+    expect(existsSync(join(vault, 'OMC'))).toBe(false);
+    expect(existsSync(join(root, '.omc'))).toBe(false);
   });
 });

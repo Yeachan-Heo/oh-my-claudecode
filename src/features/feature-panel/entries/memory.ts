@@ -711,7 +711,7 @@ const memory: GroupFile = {
       },
       whenUnset: {
         state: 'depends',
-        note: 'Local with OMC_MEMORY=1 and no external memory server with autoRecall: nothing leaves this computer. Otherwise escalate: a past question can go to a judge, reranker, embedding or external server that is set, or start a paid Claude call with async delivery and OMC_MEMORY_SELECTOR=model.',
+        note: 'Local with OMC_MEMORY=1 and no external memory server with autoRecall: the prompt search sends nothing off this computer. Otherwise escalate: with prompt recall on, a past question can go to a judge, reranker, embedding or external memory server that is set, or start a paid Claude call with async delivery and OMC_MEMORY_SELECTOR=model.',
       },
       effects: [
         {
@@ -727,6 +727,11 @@ const memory: GroupFile = {
           text: 'With prompt recall on and a judge, reranker, embedding or external memory server set, the text of a question about the past can go there.',
         },
         {
+          kind: 'sends-data',
+          when: 'off',
+          text: 'Off is the default. With OMC_MEMORY=1 and no external memory server with autoRecall, the prompt search sends nothing off this computer. Otherwise, with prompt recall on, a question about the past can go to a judge, reranker, embedding or external memory server that is set.',
+        },
+        {
           kind: 'costs-money',
           when: 'on',
           mode: 'always',
@@ -737,6 +742,11 @@ const memory: GroupFile = {
           when: 'on',
           mode: 'escalate',
           text: 'With async delivery and OMC_MEMORY_SELECTOR=model, a question about the past can start a paid Claude call that gets the prompt text and note summaries.',
+        },
+        {
+          kind: 'costs-money',
+          when: 'off',
+          text: 'Off is the default. Without OMC_MEMORY=1, or with an external memory server that has autoRecall, a question about the past can start a paid Claude call with async delivery and OMC_MEMORY_SELECTOR=model.',
         },
       ],
     },

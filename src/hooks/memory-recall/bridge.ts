@@ -17,6 +17,7 @@ import { externalSessionStartText } from './external.js';
 import { captureRemoteEvent, refusedKeyNameNotice, remoteSpoolPath } from '../../lib/memory-provider/remote-ingest.js';
 import { resolveMemoryUtilityRoot, resolveSessionMemoryRoot } from '../project-memory/root.js';
 import { refreshIndex } from '../wiki/memory-index.js';
+import { policyDirsOf } from '../../lib/external-policy.js';
 
 /** The internal budget of one prompt turn; the hook entry in hooks/hooks.json allows 8 s. */
 export const PROMPT_BUDGET_MS = 4000;
@@ -169,11 +170,15 @@ export function anchoredMemoryRoot(cwd: string): string | null {
   return hookMemoryRoot(cwd);
 }
 
-/** Rebuilds the memory index of a project root, in the refresh child of scripts/lib/memory-refresh.mjs. Nothing for a refused (null) root. Returns nothing on failure: the index in place keeps serving the hook. */
-export async function refreshMemoryIndex(root: string | null): Promise<void> {
+/**
+ * Rebuilds the memory index of a project root, in the refresh child of scripts/lib/memory-refresh.mjs. Nothing for a refused (null)
+ * root. With `cwd` the security switch of that directory applies to the build, as it does to a prompt; without it only the root's
+ * switch does. Returns nothing on failure: the index in place keeps serving the hook.
+ */
+export async function refreshMemoryIndex(root: string | null, cwd?: string): Promise<void> {
   if (root === null) return;
   try {
-    await refreshIndex(root);
+    await refreshIndex(root, cwd === undefined ? [] : policyDirsOf(cwd, root));
   } catch {
     // Fail-open: a failed rebuild leaves the previous index in use.
   }

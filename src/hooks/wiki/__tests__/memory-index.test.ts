@@ -22,7 +22,7 @@ import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { ingestKnowledge } from '../ingest.js';
 import { readPage, resolvePageFilename, serializePage, writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
-import { collectMemoryDocs, memoryIndexPath, memoryVectorState, refreshIndex, searchMemoryWiki } from '../memory-index.js';
+import { collectMemoryDocs, foldText, memoryIndexPath, memoryVectorState, refreshIndex, searchMemoryWiki, tokensOf } from '../memory-index.js';
 import { readableMemoryPath, saveProjectMemory } from '../../project-memory/storage.js';
 import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 
@@ -90,6 +90,17 @@ describe('memory index: FTS5 store, folding and switch', () => {
 
     expect(result.isError).toBeUndefined();
     expect(titles(result.content[0].text)[0]).toBe('Zażółć gęślą jaźń');
+  });
+
+  it('folds the hamza and madda of Arabic letters in the index and in the query alike', async () => {
+    process.env.OMC_MEMORY_INDEX = '1';
+    expect(foldText('أحمد')).toBe('احمد');
+    expect(tokensOf('إلى')).toEqual(tokensOf('الى'));
+    await add('أحمد', 'Kontakt do gościa.');
+
+    const result = await query('احمد');
+
+    expect(titles(result.content[0].text)).toEqual(['أحمد']);
   });
 
   it('ranks a title match above a page that has the word only in its content', async () => {

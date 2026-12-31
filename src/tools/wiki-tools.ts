@@ -23,6 +23,7 @@ import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
 import { memoryGuardEnabled } from '../lib/memory-guard/config.js';
 import { memoryRootOf } from '../hooks/project-memory/root.js';
 import { wikiIdOf } from '../lib/memory-guard/items.js';
+import { policyDirsOf } from '../lib/external-policy.js';
 import { queryWiki } from '../hooks/wiki/query.js';
 import {
   findMemoryDoc,
@@ -226,7 +227,7 @@ export const wikiIngestTool: ToolDefinition<{
         category: args.category,
         aliases: args.aliases,
         sources: args.sources,
-      }, undefined, wikiIdOf(resolvePageFilename(root, args.title)));
+      }, undefined, wikiIdOf(resolvePageFilename(root, args.title)), args.workingDirectory);
       const result = ingestKnowledge(root, {
         title: args.title,
         content: maskForStorage(args.content),
@@ -387,6 +388,7 @@ export const wikiQueryTool: ToolDefinition<{
           category: args.category as WikiCategory | undefined,
           limit: args.limit ?? 20,
           mode: args.mode,
+          policyDirs: policyDirsOf(args.workingDirectory || process.cwd(), root),
         })
         : null;
       const indexed = search?.matches ?? null;
@@ -618,7 +620,7 @@ export const wikiAddTool: ToolDefinition<{
         tags: args.tags || [],
         category: args.category || 'reference',
         aliases: args.aliases,
-      });
+      }, undefined, undefined, args.workingDirectory);
       // Delegate to ingest for consistent page creation
       const result = ingestKnowledge(root, {
         title: args.title,

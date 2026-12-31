@@ -98,20 +98,32 @@ export function autoMemoryDir(omcRoot, project) {
   return join(omcRoot, 'auto-memory', projectNameOf(project));
 }
 
-// The store of the project of `directory` and the omc root that holds it. Without OMC_MEMORY=1 the project is the one of the autonomous
-// memory (autoMemoryProjectOf) and its root the state root of that project. With OMC_MEMORY=1 both are the memory location the memory
-// tools use (memoryProjectRootOf, memoryOmcRoot), so a linked worktree shares the store of its repository. Null when that location is refused.
+// The store of the autonomous memory of `directory`, with the project root (`root`) its transcripts and skill drafts belong to: one
+// place for all three. Without OMC_MEMORY=1 the project is the one of the autonomous memory (autoMemoryProjectOf) and `root` the project of
+// projectMemoryRootOf. With OMC_MEMORY=1 both are the memory location the memory tools use (memoryProjectRootOf, memoryOmcRoot), so a linked
+// worktree shares the store of its repository and a folder that is no repository has its own. Null when that location is refused.
+// `legacyDir` is the store the earlier versions kept under the home state root, when it still exists under OMC_MEMORY=1: view and clear
+// name it, and it is never read or removed.
 export async function storeLocationOf(directory, env = process.env) {
   if (!memorySwitch('memory', env)) {
     const projectRoot = autoMemoryProjectOf(directory);
     const omcRoot = await resolveOmcStateRoot(projectRoot);
-    return { omcRoot, dir: autoMemoryDir(omcRoot, projectRoot) };
+    return { root: projectMemoryRootOf(directory), omcRoot, dir: autoMemoryDir(omcRoot, projectRoot), legacyDir: null };
   }
-  const projectRoot = memoryProjectRootOf(directory);
-  if (projectRoot === null) return null;
+  const root = memoryProjectRootOf(directory);
+  if (root === null) return null;
   const omcRoot = await memoryOmcRoot(directory);
   if (omcRoot === null) return null;
-  return { omcRoot, dir: autoMemoryDir(omcRoot, projectRoot) };
+  const dir = autoMemoryDir(omcRoot, root);
+  return { root, omcRoot, dir, legacyDir: await earlierStoreOf(directory, dir) };
+}
+
+// The store the earlier versions wrote for `directory`: the one under the state root of its autonomous-memory project, when it is not `dir`
+// and it exists.
+async function earlierStoreOf(directory, dir) {
+  const projectRoot = autoMemoryProjectOf(directory);
+  const legacy = autoMemoryDir(await resolveOmcStateRoot(projectRoot), projectRoot);
+  return legacy !== dir && existsSync(legacy) ? legacy : null;
 }
 
 // The consent to the autonomous memory, one entry per project: { "<project name>": true } in <Claude config dir>/.omc/auto-memory-consent.json.

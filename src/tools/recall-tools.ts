@@ -34,6 +34,7 @@ import {
 } from '../../scripts/lib/fts-store.mjs';
 import { OUTPUT_INDEX_NAME, OUTPUT_RETENTION_DAYS } from '../../scripts/lib/tool-output-compress.mjs';
 import { MemoryLocationRefused, resolveWikiRoot } from './wiki-root.js';
+import { policyDirsOf } from '../lib/external-policy.js';
 
 export const RECALL_SCOPES = ['notepad', 'project-memory', 'wiki', 'shared-memory', 'outputs', 'sessions'] as const;
 export type RecallScope = (typeof RECALL_SCOPES)[number];
@@ -81,6 +82,8 @@ export interface RankedRecallHit extends RecallHit {
 export interface RecallContext {
   /** The project root, validated. */
   root: string;
+  /** The root the notepad, project-memory and wiki readers and their index address, resolved once per call: the memory location under OMC_MEMORY=1, else `root`. */
+  memoryRoot: string;
   workingDirectory?: string;
   query: string;
   limit: number;
@@ -103,8 +106,8 @@ export interface RecallOptions {
 export interface RecallResult {
   hits: RankedRecallHit[];
   scopeErrors: RecallScope[];
-  /** The reason OMC_MEMORY=1 refuses the call's directory for project memory; that scope reads nothing. */
-  refusal?: string;
+  /** The reason OMC_MEMORY=1 refuses the call's directory, for each memory scope that reads nothing because of it. */
+  refusals: Partial<Record<RecallScope, string>>;
 }
 
 type ScopeOutcome = { scope: RecallScope; kept: RankedRecallHit[]; failed: boolean; refusal?: string };
@@ -174,8 +177,13 @@ function leafStrings(value: unknown, path = ''): Array<{ ref: string; text: stri
 }
 
 /** The memory index answers for the given kinds in `root`; null when it cannot be used, so the keyword reader runs instead. */
-async function memoryIndexHits(ctx: RecallContext, kinds: MemoryKind[], scope: RecallScope, root = ctx.root): Promise<RecallHit[] | null> {
-  const search = await searchMemoryWiki(root, ctx.query, { kinds, limit: ctx.limit, mode: 'any' });
+async function memoryIndexHits(ctx: RecallContext, kinds: MemoryKind[], scope: RecallScope, root: string): Promise<RecallHit[] | null> {
+  const search = await searchMemoryWiki(root, ctx.query, {
+    kinds,
+    limit: ctx.limit,
+    mode: 'any',
+    policyDirs: policyDirsOf(ctx.workingDirectory || process.cwd(), root),
+  });
   if (!search) return null;
   return search.matches.map((match) => ({
     scope,
@@ -187,41 +195,42 @@ async function memoryIndexHits(ctx: RecallContext, kinds: MemoryKind[], scope: R
 
 async function notepadReader(ctx: RecallContext): Promise<RecallHit[]> {
   if (memoryIndexEnabled()) {
-    const hits = await memoryIndexHits(ctx, ['notepad'], 'notepad');
+    const hits = await memoryIndexHits(ctx, ['notepad'], 'notepad', ctx.memoryRoot);
     if (hits) return hits;
   }
-  const lines = (readNotepad(ctx.root) ?? '').split('\n').map((line) => line.trim());
+  const lines = (readNotepad(ctx.memoryRoot) ?? '').split('\n').map((line) => line.trim());
   return lines
     .map((text, index) => ({ scope: 'notepad' as const, ref: `notepad:line ${index + 1}`, text }))
     .filter((hit) => hit.text !== '' && !hit.text.startsWith('#'));
 }
 
 /**
- * The roots the project-memory scope reads: `index` for the memory index and `memory` for the stored memory. Under OMC_MEMORY=1 both
- * are the root project_memory_* writes to, so a note written in a linked worktree is read back; a refused location throws. Without
- * the switch they are as before.
+ * The memory root of a call, resolved once: under OMC_MEMORY=1 the session root of the directory (the root project_memory_* writes to,
+ * so a note written in a linked worktree is read back), or the reason the location is refused; otherwise the project root.
  */
-function projectMemoryRoots(ctx: RecallContext): { index: string; memory: string } {
-  if (!memorySwitch('memory', process.env)) return { index: ctx.root, memory: resolveProjectMemoryRoot(ctx.root) };
-  const session = resolveSessionMemoryRoot(ctx.workingDirectory || process.cwd());
-  if (!session.ok) throw new MemoryLocationRefused(session.reason);
-  return { index: session.root, memory: session.root };
+function memoryRootOf(root: string, workingDirectory: string | undefined): { ok: true; root: string } | { ok: false; reason: string } {
+  if (!memorySwitch('memory', process.env)) return { ok: true, root };
+  const session = resolveSessionMemoryRoot(workingDirectory || process.cwd());
+  return session.ok ? { ok: true, root: session.root } : { ok: false, reason: session.reason };
 }
 
+/** The scopes that read the memory location: when it is refused, each of them reads nothing and names the reason. */
+const MEMORY_SCOPES: ReadonlySet<RecallScope> = new Set(['notepad', 'project-memory', 'wiki']);
+
 async function projectMemoryReader(ctx: RecallContext): Promise<RecallHit[]> {
-  const roots = projectMemoryRoots(ctx);
   if (memoryIndexEnabled()) {
-    const hits = await memoryIndexHits(ctx, ['note', 'directive'], 'project-memory', roots.index);
+    const hits = await memoryIndexHits(ctx, ['note', 'directive'], 'project-memory', ctx.memoryRoot);
     if (hits) return hits;
   }
-  const memory = await loadProjectMemory(roots.memory);
+  // Without OMC_MEMORY=1 the stored memory is read from the project memory root of the project root, as before.
+  const memory = await loadProjectMemory(memorySwitch('memory', process.env) ? ctx.memoryRoot : resolveProjectMemoryRoot(ctx.root));
   if (!memory) return [];
   return leafStrings(memory).map((leaf) => ({ scope: 'project-memory' as const, ref: leaf.ref, text: leaf.text }));
 }
 
 async function wikiReader(ctx: RecallContext): Promise<RecallHit[]> {
   if (memoryIndexEnabled()) {
-    const hits = await memoryIndexHits(ctx, ['wiki'], 'wiki');
+    const hits = await memoryIndexHits(ctx, ['wiki'], 'wiki', ctx.memoryRoot);
     if (hits) return hits;
   }
   const resolved = resolveWikiRoot(ctx.workingDirectory);
@@ -328,8 +337,10 @@ export async function recallSearch(args: RecallArgs, options: RecallOptions = {}
   const limit = args.limit ?? DEFAULT_LIMIT;
   const scopes = [...new Set(args.scopes ?? RECALL_SCOPES)];
   const readers = { ...DEFAULT_READERS, ...options.readers };
+  const memory = memoryRootOf(root, args.workingDirectory);
   const ctx: RecallContext = {
     root,
+    memoryRoot: memory.ok ? memory.root : root,
     workingDirectory: args.workingDirectory,
     query: args.query,
     limit: Math.min(limit * STORE_FETCH_FACTOR, STORE_FETCH_MAX),
@@ -337,6 +348,7 @@ export async function recallSearch(args: RecallArgs, options: RecallOptions = {}
   const minimum = Math.ceil(queryWords.length / 2);
 
   const outcomes = await Promise.all(scopes.map(async (scope): Promise<ScopeOutcome> => {
+    if (!memory.ok && MEMORY_SCOPES.has(scope)) return { scope, kept: [], failed: true, refusal: memory.reason };
     try {
       const hits = await runScope(readers[scope], ctx);
       const kept = hits.flatMap((hit): RankedRecallHit[] => {
@@ -361,18 +373,22 @@ export async function recallSearch(args: RecallArgs, options: RecallOptions = {}
     seen.add(key);
     hits.push(hit);
   }
+  const refusals: Partial<Record<RecallScope, string>> = {};
+  for (const outcome of outcomes) {
+    if (outcome.refusal !== undefined) refusals[outcome.scope] = outcome.refusal;
+  }
   return {
     hits: hits.slice(0, limit),
     scopeErrors: outcomes.filter((outcome) => outcome.failed).map((outcome) => outcome.scope),
-    refusal: outcomes.find((outcome) => outcome.refusal !== undefined)?.refusal,
+    refusals,
   };
 }
 
 /** The reply text: one block per hit with its scope, ref and score, then scope_errors when a scope failed. */
 export function formatRecall(query: string, result: RecallResult): string {
-  const refusal = result.refusal === undefined ? '' : `Memory location refused: ${result.refusal}`;
+  const refusals = Object.entries(result.refusals).map(([scope, reason]) => `Memory location refused for ${scope}: ${reason}`);
   const scopeErrors = result.scopeErrors.length > 0 ? `scope_errors:${JSON.stringify(result.scopeErrors)}` : '';
-  const notices = [refusal, scopeErrors].filter(Boolean).join('\n');
+  const notices = [...refusals, scopeErrors].filter(Boolean).join('\n');
   if (result.hits.length === 0) {
     return [`recall_search: no hit for "${query}"`, notices].filter(Boolean).join('\n');
   }

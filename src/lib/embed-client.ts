@@ -47,15 +47,20 @@ export interface EmbedConfig {
 
 /**
  * The embedding configuration, or null when OMC_EMBED_URL is not set, or when security.disableExternalLLM is set (by the
- * process or by the project file of projectDir) and the endpoint is not a loopback address (memory then searches by words).
- * Throws when the URL, the model or the key variable is unusable.
+ * process, by the project file of projectDir, or by the project file of one of policyDirs) and the endpoint is not a loopback
+ * address (memory then searches by words). Throws when the URL, the model or the key variable is unusable.
  */
-export function readEmbedConfig(env: NodeJS.ProcessEnv = process.env, projectDir?: string): EmbedConfig | null {
+export function readEmbedConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  projectDir?: string,
+  policyDirs: readonly string[] = [],
+): EmbedConfig | null {
   const rawUrl = env.OMC_EMBED_URL?.trim();
   if (!rawUrl) return null;
   const url = parseEndpoint(rawUrl);
   // A remote endpoint is an external LLM provider, so it is not configured under disableExternalLLM.
-  if (isExternalLLMDisabled(projectDir) && !isLoopbackJevEndpoint(url.href)) return null;
+  const forbidden = isExternalLLMDisabled(projectDir) || policyDirs.some(dir => isExternalLLMDisabled(dir));
+  if (forbidden && !isLoopbackJevEndpoint(url.href)) return null;
   const model = env.OMC_EMBED_MODEL?.trim();
   if (!model) throw new Error('OMC_EMBED_MODEL is required when OMC_EMBED_URL is set');
   const keyVariable = env.OMC_EMBED_KEY_ENV?.trim();

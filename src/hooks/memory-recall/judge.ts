@@ -14,7 +14,6 @@ import { isNonPublicAddress, validateUrlForSSRF } from '../../utils/ssrf-guard.j
 import { cpSlice } from './format.js';
 import { redactSecrets } from './gate.js';
 import { readCapped } from '../../lib/memory-provider/provider.js';
-import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 
 /** The relevance rules, ported from oh-my-pi packages/coding-agent/src/mnemopi/relevance-guide.md (MIT). */
@@ -82,18 +81,18 @@ function trimmed(value: string | undefined): string {
 // project's settings cannot point it at another tool's token (GITHUB_TOKEN, OMC_TELEGRAM_BOT_TOKEN) and send that to a URL.
 const JUDGE_KEY_NAME = /^OMC_MEMORY_[A-Z0-9_]+$/;
 
-/** True when security.disableExternalLLM applies to projectDir and the address is not a literal loopback address. */
-function refusedByPolicy(url: string, projectDir: string | undefined): boolean {
-  return isExternalLLMDisabled(projectDir) && !isLoopbackJevEndpoint(url);
+/** True when the switch applies to the prompt and the address is not a literal loopback address. */
+function refusedByPolicy(url: string, forbidden: boolean): boolean {
+  return forbidden && !isLoopbackJevEndpoint(url);
 }
 
 /**
  * The judge configuration from the environment, or null when there is no usable judge endpoint, or when the endpoint is
- * refused under disableExternalLLM. projectDir is the directory whose security configuration applies.
+ * refused under disableExternalLLM. `forbidden` is set when the switch applies to the prompt (see externalForbidden).
  */
-export function judgeConfigFrom(env: NodeJS.ProcessEnv = process.env, projectDir?: string): JudgeConfig | null {
+export function judgeConfigFrom(env: NodeJS.ProcessEnv = process.env, forbidden = false): JudgeConfig | null {
   const url = trimmed(env.OMC_MEMORY_JUDGE_URL);
-  if (url === '' || !endpointAllowed(url) || refusedByPolicy(url, projectDir)) return null;
+  if (url === '' || !endpointAllowed(url) || refusedByPolicy(url, forbidden)) return null;
   const keyName = trimmed(env.OMC_MEMORY_JUDGE_KEY_ENV);
   return {
     url,
@@ -106,11 +105,11 @@ export function judgeConfigFrom(env: NodeJS.ProcessEnv = process.env, projectDir
 
 /**
  * The reranker from the environment, or null when OMC_MEMORY_RERANK_URL is unset or not allowed, or when it is refused under
- * disableExternalLLM. projectDir is the directory whose security configuration applies.
+ * disableExternalLLM. `forbidden` is set when the switch applies to the prompt (see externalForbidden).
  */
-export function rerankConfigFrom(env: NodeJS.ProcessEnv = process.env, projectDir?: string): RerankConfig | null {
+export function rerankConfigFrom(env: NodeJS.ProcessEnv = process.env, forbidden = false): RerankConfig | null {
   const url = trimmed(env.OMC_MEMORY_RERANK_URL);
-  if (url === '' || !endpointAllowed(url) || refusedByPolicy(url, projectDir)) return null;
+  if (url === '' || !endpointAllowed(url) || refusedByPolicy(url, forbidden)) return null;
   // Unset, empty or out of range: 0.6. An empty string must not read as 0, which would keep every hit.
   const raw = trimmed(env.OMC_MEMORY_RERANK_THRESHOLD);
   const threshold = raw === '' ? Number.NaN : Number(raw);

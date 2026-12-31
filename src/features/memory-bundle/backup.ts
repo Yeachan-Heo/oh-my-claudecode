@@ -2,12 +2,14 @@
  * Memory snapshots: the memory set of a project (project memory, notepad, wiki pages, project skills and the events database) written
  * as a backup archive (features/backup) under `<memory .omc>/backups/memory/` (memoryOmcRootOf). Snapshots are kept per count, listed with their
  * verification, restored with a pre-restore snapshot first, and their age decides when a session start takes a new one.
- * Every entry point takes a directory inside the project and works on the root of its working tree.
+ * Every entry point takes a directory inside the project and works on the root of its working tree. A snapshot records the checkout it was
+ * taken in by identity (checkoutIdentityOf), never by path, so a moved or cloned project keeps its checkout.
  */
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { type AtomicBatchWrite, atomicWriteBatchSync, atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { type BackupFile, encodeBackup, parseBackup } from '../backup/index.js';
 import { assertNoBlacklistedField, assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
@@ -16,7 +18,9 @@ import { getNotepadPath } from '../../hooks/notepad/index.js';
 import { getMemoryPath, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import { getWikiDir } from '../../hooks/wiki/storage.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
+import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { getOmcRoot, getProjectIdentifier, getWorktreeRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { eventsDbPath, vacuumEventsInto } from '../../../scripts/lib/observation-store.mjs';
 // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
 import { withStateFileLockAtPathSync } from '../../../scripts/lib/state-lock.mjs';
@@ -109,31 +113,90 @@ export function listSnapshotFiles(omcRoot: string): SnapshotFile[] {
   return found.sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
 }
 
+/** The real path of an existing path, or the path itself. */
+function canonical(path: string): string {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return path;
+  }
+}
+
+/** The git directories of a checkout, real paths: its own, and the one all checkouts of its repository share. Null outside git. */
+function gitDirsOf(projectRoot: string): { gitDir: string; commonDir: string } | null {
+  let output: string;
+  try {
+    // Both paths are relative to the directory git ran in, which is the checkout.
+    output = execFileSync('git', ['rev-parse', '--git-dir', '--git-common-dir'], {
+      cwd: projectRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+      timeout: 2000,
+    });
+  } catch {
+    return null;
+  }
+  const [gitDir, commonDir] = output.split(/\r?\n/, 2);
+  if (!gitDir || !commonDir) return null;
+  return { gitDir: canonical(resolve(projectRoot, gitDir)), commonDir: canonical(resolve(projectRoot, commonDir)) };
+}
+
+function identityOf(dirs: { gitDir: string; commonDir: string } | null): string {
+  if (dirs === null || dirs.gitDir === dirs.commonDir) return '.';
+  return relative(dirs.commonDir, dirs.gitDir).split(sep).join('/');
+}
+
 /**
- * The checkout a snapshot was taken in, read from its header line; undefined when the header has none or cannot be read.
+ * The checkout a directory works in: its git directory relative to the directory all checkouts of its repository share. `.` for the main
+ * worktree, a clone or a submodule, `worktrees/<name>` for a linked worktree, `.` outside git. It names no path, so a project that is moved or
+ * cloned keeps its checkout.
  */
-function checkoutOfSnapshot(path: string): string | undefined {
+export function checkoutIdentityOf(projectRoot: string): string {
+  return identityOf(gitDirsOf(projectRoot));
+}
+
+/**
+ * The checkout a snapshot was taken in, from its header: `.` when the header has none (a snapshot from before the field existed), `?` when
+ * the header cannot be read.
+ */
+function checkoutOfSnapshot(path: string): string {
   let fd: number | undefined;
   try {
     fd = openSync(path, 'r');
     const buffer = Buffer.alloc(HEADER_READ_BYTES);
     const bytes = readSync(fd, buffer, 0, buffer.length, 0);
     const header = JSON.parse(buffer.subarray(0, bytes).toString('utf8').split('\n', 1)[0]) as { checkout?: unknown };
-    return typeof header.checkout === 'string' ? header.checkout : undefined;
+    return typeof header.checkout === 'string' ? header.checkout : '.';
   } catch {
-    return undefined;
+    return '?';
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
 }
 
+/** Whether a checkout still exists: `.` always does; a linked worktree does while git keeps its metadata under the common directory. */
+function checkoutExists(checkout: string, commonDir: string | null): boolean {
+  if (checkout === '.') return true;
+  return commonDir !== null && /^worktrees\/[^/]+$/.test(checkout) && existsSync(join(commonDir, checkout));
+}
+
+/** The newest regular snapshot taken in `checkout`, or null. */
+function newestRegularOf(omcRoot: string, checkout: string): SnapshotFile | null {
+  return listSnapshotFiles(omcRoot).find((snapshot) => !snapshot.preRestore && checkoutOfSnapshot(snapshot.path) === checkout) ?? null;
+}
+
 /**
  * The project of a snapshot: the root of the working tree that holds the directory, so a snapshot or a restore run from a
- * subdirectory covers the whole project. A directory outside git is its own project.
+ * subdirectory covers the whole project. A directory outside git is its own project. Under OMC_MEMORY=1 a repository whose top level is
+ * the home directory (a dotfiles repository) is no project: the directory is, as resolveMemoryLocation has it.
  */
 function projectRootOf(directory: string): string {
   const dir = resolve(directory);
-  return getWorktreeRoot(dir) === null ? dir : resolveToWorktreeRoot(dir);
+  const root = getWorktreeRoot(dir);
+  if (root === null) return dir;
+  if (memorySwitch('memory', process.env) && !resolveMemoryLocation(root).ok) return dir;
+  return resolveToWorktreeRoot(dir);
 }
 
 /**
@@ -218,22 +281,20 @@ function markdownNames(dir: string): string[] {
 }
 
 /**
- * Keeps the newest `retain` snapshots of each kind, and the newest of every checkout: a checkout that takes snapshots often must not remove
- * the only snapshot another checkout has. Removes the rest.
+ * Keeps the newest `retain` snapshots of each kind for each checkout that exists, so a checkout that takes snapshots often cannot remove the
+ * only snapshot another checkout has. A checkout that is gone (a removed linked worktree) keeps only its newest snapshot. Removes the rest.
  */
-function pruneSnapshots(omcRoot: string, retain: number): void {
-  const snapshots = listSnapshotFiles(omcRoot);
+function pruneSnapshots(omcRoot: string, retain: number, commonDir: string | null): void {
+  const snapshots = listSnapshotFiles(omcRoot); // newest first
   for (const preRestore of [false, true]) {
-    const ofKind = snapshots.filter((snapshot) => snapshot.preRestore === preRestore); // newest first
-    const keep = new Set(ofKind.slice(0, retain));
-    const newestOfCheckout = new Set<string | undefined>();
-    for (const snapshot of ofKind) {
+    const seen = new Map<string, number>();
+    for (const snapshot of snapshots) {
+      if (snapshot.preRestore !== preRestore) continue;
       const checkout = checkoutOfSnapshot(snapshot.path);
-      if (newestOfCheckout.has(checkout)) continue;
-      newestOfCheckout.add(checkout);
-      keep.add(snapshot);
+      const before = seen.get(checkout) ?? 0;
+      seen.set(checkout, before + 1);
+      if (before >= (checkoutExists(checkout, commonDir) ? retain : 1)) unlinkSync(snapshot.path);
     }
-    for (const snapshot of ofKind) if (!keep.has(snapshot)) unlinkSync(snapshot.path);
   }
 }
 
@@ -267,17 +328,18 @@ function writeSnapshot(projectRoot: string, options: RunBackupOptions, env: Node
   const path = join(dir, `${name}.ndjson`);
   if (existsSync(path)) throw new Error(`snapshot ${name} already exists`);
   const files = collectMemorySet(projectRoot);
+  const dirs = gitDirsOf(projectRoot);
   const encoded = encodeBackup({
     createdAt: now.toISOString(),
     omcVersion: getRuntimePackageVersion(),
     projectId: getProjectIdentifier(projectRoot, env),
-    checkout: projectRoot,
+    checkout: identityOf(dirs),
   }, files);
   // Written under a temporary name and renamed, so a snapshot that is listed is always whole.
   const temp = `${path}.tmp-${randomUUID()}`;
   writeFileSync(temp, encoded.text, { flag: 'wx', mode: 0o600 });
   renameSync(temp, path);
-  pruneSnapshots(omcRoot, retain);
+  pruneSnapshots(omcRoot, retain, dirs?.commonDir ?? null);
   return { name, path, records: encoded.records, files: files.length };
 }
 
@@ -297,7 +359,7 @@ export function runMemoryBackupIfDue(options: RunBackupOptions): RunBackupResult
   const now = options.now ?? new Date();
   const omcRoot = memoryOmcRootOf(projectRoot);
   return withSnapshotLock(omcRoot, () => {
-    const newest = listSnapshotFiles(omcRoot).find((snapshot) => !snapshot.preRestore) ?? null;
+    const newest = newestRegularOf(omcRoot, checkoutIdentityOf(projectRoot));
     if (newest && now.getTime() - newest.time < memoryBackupSettings(env).intervalHours * HOUR_MS) return null;
     return writeSnapshot(projectRoot, options, env, now);
   });
@@ -305,6 +367,8 @@ export function runMemoryBackupIfDue(options: RunBackupOptions): RunBackupResult
 
 export interface SnapshotStatus {
   name: string;
+  /** The checkout the snapshot was taken in, as checkoutIdentityOf names it. */
+  checkout: string;
   bad: boolean;
   reason?: string;
 }
@@ -319,11 +383,12 @@ function snapshotFault(snapshot: SnapshotFile): string | null {
   }
 }
 
-/** Every snapshot of the project, newest first, with whether its verification passes. */
+/** Every snapshot of the project, newest first, with its checkout and whether its verification passes. */
 export function listMemoryBackups(directory: string): SnapshotStatus[] {
   return listSnapshotFiles(memoryOmcRootOf(checkedProjectRootOf(directory))).map((snapshot) => {
     const reason = snapshotFault(snapshot);
-    return reason === null ? { name: snapshot.name, bad: false } : { name: snapshot.name, bad: true, reason };
+    const checkout = checkoutOfSnapshot(snapshot.path);
+    return reason === null ? { name: snapshot.name, checkout, bad: false } : { name: snapshot.name, checkout, bad: true, reason };
   });
 }
 
@@ -340,7 +405,8 @@ export interface BackupStatusReport {
 
 export function memoryBackupStatus(directory: string, env: NodeJS.ProcessEnv = process.env, now: Date = new Date()): BackupStatusReport {
   const { intervalHours } = memoryBackupSettings(env);
-  const newest = listSnapshotFiles(memoryOmcRootOf(checkedProjectRootOf(directory))).find((snapshot) => !snapshot.preRestore) ?? null;
+  const projectRoot = checkedProjectRootOf(directory);
+  const newest = newestRegularOf(memoryOmcRootOf(projectRoot), checkoutIdentityOf(projectRoot));
   const ageHours = newest ? (now.getTime() - newest.time) / HOUR_MS : null;
   const newestBad = newest !== null && snapshotFault(newest) !== null;
   return {
@@ -366,23 +432,26 @@ function targetOf(projectRoot: string, stateRoot: string, path: string): string 
   return null;
 }
 
-/**
- * The memory shared by every checkout of a project: project memory, notepad and wiki pages. The events database and the skills belong to
- * one checkout.
- */
-function isSharedPath(path: string): boolean {
-  return path === 'project-memory.json' || path === 'notepad.md' || /^wiki\/[^/]+\.md$/.test(path);
+/** The events database files of a snapshot: the database and its write-ahead log. */
+function isEventsPath(path: string): boolean {
+  return path === EVENTS_DB || path === EVENTS_DB_WAL;
 }
 
-/** The files of the memory set on disk now, as restore targets; `sharedOnly` leaves out the events database and the skills. */
-function currentTargets(projectRoot: string, stateRoot: string, sharedOnly: boolean): string[] {
+/** A skill file of a snapshot. */
+function isSkillPath(path: string): boolean {
+  return /^skills\/[^/]+\.md$/.test(path);
+}
+
+/**
+ * The files of the memory set on disk now, as restore targets. The shared memory (project memory, notepad, wiki pages) is always listed; the
+ * events database and the skills only when `own` says the restore brings them back, so the others are left as they are.
+ */
+function currentTargets(projectRoot: string, stateRoot: string, own: { events: boolean; skills: boolean }): string[] {
   const wiki = markdownNames(getWikiDir(projectRoot)).map((name) => join(getWikiDir(projectRoot), name));
   const shared = [getMemoryPath(projectMemoryRootOf(projectRoot)), getNotepadPath(projectRoot), ...wiki];
-  const own = [
-    eventsDbPath(stateRoot),
-    ...markdownNames(skillsDirOf(projectRoot)).map((name) => join(skillsDirOf(projectRoot), name)),
-  ];
-  return [...shared, ...(sharedOnly ? [] : own)].filter((file) => existsSync(file));
+  const events = own.events ? [eventsDbPath(stateRoot)] : [];
+  const skills = own.skills ? markdownNames(skillsDirOf(projectRoot)).map((name) => join(skillsDirOf(projectRoot), name)) : [];
+  return [...shared, ...events, ...skills].filter((file) => existsSync(file));
 }
 
 function batches(writes: AtomicBatchWrite[]): AtomicBatchWrite[][] {
@@ -408,18 +477,19 @@ export interface RestoreResult {
   removed: number;
   preRestore: string;
   /**
-   * `all` restores the whole memory set. `shared` means the snapshot was taken in another checkout, so only the memory shared by all checkouts
-   * (project memory, notepad, wiki pages) was restored; the events database and the skills of this checkout were left as they are.
+   * `all` restores the whole memory set. `shared` means some files of the snapshot were not restored: its events database and skills belong
+   * to another checkout, so only the shared memory (project memory, notepad, wiki pages) was restored and this checkout's files were left as
+   * they are. `wholeSet` restores them too.
    */
   scope: 'all' | 'shared';
-  /** Snapshot files not restored: the events database and skills of the other checkout when `scope` is `shared`. */
+  /** Snapshot files not restored, as `scope` says. */
   skipped: number;
 }
 
 /**
  * Restores the memory set from a snapshot: first a pre-restore snapshot of the current state, then the files the snapshot holds are
  * written and the memory files it does not hold are removed. A snapshot taken in another checkout restores only the shared memory (see
- * `RestoreResult.scope`). The snapshot is verified before anything is written.
+ * `RestoreResult.scope`), unless `wholeSet` is given. The snapshot is verified before anything is written.
  */
 export async function restoreMemoryBackup(options: {
   projectRoot: string;
@@ -428,6 +498,8 @@ export async function restoreMemoryBackup(options: {
   now?: Date;
   /** Restore a snapshot taken in another project (its project identifier differs). */
   otherProject?: boolean;
+  /** Restore the events database and the skills of the snapshot too, also from another checkout (a removed linked worktree included). */
+  wholeSet?: boolean;
 }): Promise<RestoreResult> {
   const projectRoot = checkedProjectRootOf(options.projectRoot);
   const memoryRoot = projectMemoryRootOf(projectRoot);
@@ -451,10 +523,18 @@ export async function restoreMemoryBackup(options: {
     if (target === null) throw new Error(`the snapshot holds a path outside the memory set: ${file.path}`);
     targets.set(file.path, target);
   }
-  // A snapshot from another checkout carries that checkout's events database and skills: only the shared memory is restored from it.
-  // A snapshot without a checkout (written before the field existed) is restored whole, as before.
-  const foreign = parsed.header.checkout !== undefined && parsed.header.checkout !== projectRoot;
-  const restorable = foreign ? parsed.files.filter((file) => isSharedPath(file.path)) : parsed.files;
+  // The skills belong to the checkout, so they come back only from the same checkout. The events database belongs to the checkout too, except
+  // under OMC_STATE_DIR, where every checkout of the project keeps one database (the project check above has passed). A snapshot without a
+  // checkout field is a snapshot of the main worktree. The shared memory always comes back.
+  const env = options.env ?? process.env;
+  const sameCheckout = (parsed.header.checkout ?? '.') === checkoutIdentityOf(projectRoot);
+  const restoreSkills = options.wholeSet === true || sameCheckout;
+  const restoreEvents = options.wholeSet === true || Boolean(env.OMC_STATE_DIR) || sameCheckout;
+  const restorable = parsed.files.filter((file) => {
+    if (isEventsPath(file.path)) return restoreEvents;
+    if (isSkillPath(file.path)) return restoreSkills;
+    return true;
+  });
 
   // Checked before the pre-restore snapshot, which is itself a write: one blacklisted text refuses the whole restore.
   // log.md and index.md repeat page titles and a sweep does not clean them, so they are not checked: a snapshot taken after a sweep would
@@ -478,7 +558,7 @@ export async function restoreMemoryBackup(options: {
     const preRestore = runMemoryBackup({ projectRoot, env: options.env, now: options.now, prefix: 'pre-restore-' });
     const keep = new Set(restorable.map((file) => targets.get(file.path) as string));
     let removed = 0;
-    for (const current of currentTargets(projectRoot, stateRoot, foreign)) {
+    for (const current of currentTargets(projectRoot, stateRoot, { events: restoreEvents, skills: restoreSkills })) {
       if (keep.has(current)) continue;
       unlinkSync(current);
       for (const sidecar of ['-wal', '-shm']) rmSync(`${current}${sidecar}`, { force: true });
@@ -506,7 +586,7 @@ export async function restoreMemoryBackup(options: {
       writes.push({ path: target, content: file.data.toString('utf8'), mode: file.mode });
     }
     for (const chunk of batches(writes)) atomicWriteBatchSync(chunk);
-    const scope: RestoreResult['scope'] = foreign ? 'shared' : 'all';
-    return { restored: restorable.length, removed, preRestore: preRestore.name, scope, skipped: parsed.files.length - restorable.length };
+    const skipped = parsed.files.length - restorable.length;
+    return { restored: restorable.length, removed, preRestore: preRestore.name, scope: skipped > 0 ? 'shared' : 'all', skipped };
   });
 }

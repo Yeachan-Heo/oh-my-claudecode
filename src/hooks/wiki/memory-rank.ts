@@ -46,8 +46,11 @@ const CJK_CHAR = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/u;
 const TOKEN_RUN = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]+|(?:(?![\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF])[\p{L}\p{M}\p{N}])+/gu;
 /** A word of a run with no CJK character: a letter or digit, then letters, marks and digits. Same pattern as memory-index.ts. */
 const WORD_TOKEN = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu;
-/** A Latin, Greek or Cyrillic letter with the combining marks after it: fold removes the marks, the diacritics. */
-const DIACRITICS = /([\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}])\p{M}+/gu;
+/**
+ * A Latin, Greek, Cyrillic, Arabic or Hebrew letter with the combining marks after it: fold removes the marks, the
+ * diacritics (Arabic hamza and madda included).
+ */
+const DIACRITICS = /([\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{Script=Arabic}\p{Script=Hebrew}])\p{M}+/gu;
 /**
  * A one-character query term that is kept: a letter outside Latin, Greek and Cyrillic (Hindi, Thai and Tamil letters, CJK
  * characters). A one-letter Latin, Greek or Cyrillic word is a preposition or an article, and it finds only noise.
@@ -160,12 +163,17 @@ interface QueryTerm {
 }
 
 /**
+ * Whether a token is a query term: a token of two or more characters, or a one-character token that KEPT_SINGLE_CHAR keeps.
+ */
+function isQueryTerm(token: string): boolean {
+  return Array.from(token).length > 1 || KEPT_SINGLE_CHAR.test(token);
+}
+
+/**
  * Query terms: the unique search tokens. A one-character token is a term only when KEPT_SINGLE_CHAR keeps it.
  */
 function queryTermsOf(text: string): QueryTerm[] {
-  const texts = [...new Set(searchTokens(text))].filter(
-    term => Array.from(term).length > 1 || KEPT_SINGLE_CHAR.test(term),
-  );
+  const texts = [...new Set(searchTokens(text))].filter(isQueryTerm);
   return texts.map(term => ({ text: term, grams: gramsOf(term) }));
 }
 
@@ -188,13 +196,13 @@ function wordWeight(count: number, weighing: number): number {
 }
 
 /**
- * The folded words of one field, all of its texts together, with the field weight. `headAdmits`: the field is a title, alias
- * or tag whose exact query words make up half of its words (see fieldsOf).
+ * The folded words of one field, all of its texts together, with the field weight. `headWords`: the exact words of its texts
+ * that admit the entry (see headFieldOf).
  */
 interface Field {
   weight: number;
   words: Set<string>;
-  headAdmits: boolean;
+  headWords: ReadonlySet<string>;
 }
 
 /**
@@ -259,8 +267,8 @@ function hasFragment(grams: readonly string[], words: ReadonlySet<string>, cache
 
 /**
  * The best match of a term in the fields of an entry, or null when no field matches it. `grams` are the trigrams of all the
- * words of the entry. Only an exact word of a title, alias or tag admits the entry, and only in a field that admits it (see
- * fieldsOf).
+ * words of the entry. Only an exact word of a title, alias or tag admits the entry, and only one that headFieldOf marks as
+ * admitting.
  */
 function matchTerm(
   term: QueryTerm,
@@ -274,31 +282,40 @@ function matchTerm(
   for (const field of fields) {
     const exact = field.words.has(term.text);
     if (!exact && !(fragments && hasFragment(term.grams, field.words, cache))) continue;
-    head = head || (exact && field.headAdmits);
+    head = head || field.headWords.has(term.text);
     const value = field.weight * (exact ? 1 : FRAGMENT_FACTOR);
     if (best === null || value > best.value) best = { value, exact };
   }
   return best === null ? null : { term: term.text, value: best.value, exact: best.exact, head };
 }
 
-function wordsOf(texts: readonly string[]): Set<string> {
-  const words = new Set<string>();
-  for (const text of texts) {
-    for (const token of searchTokens(text)) words.add(token);
-  }
-  return words;
-}
-
 /**
- * A title, alias or tag field. Its exact words admit the entry only when the query's exact words make up at least half of
- * the field's words.
+ * A title, alias or tag field. Each of its texts is judged alone: an exact word of a text admits the entry only when the
+ * query's exact words make up at least half of that text's words, so the aliases of one entry do not dilute each other.
+ * A word that no query term can be (see isQueryTerm) is left out of that half.
  */
 function headFieldOf(weight: number, texts: readonly string[], termTexts: ReadonlySet<string>): Field {
-  const words = wordsOf(texts);
-  let hits = 0;
-  for (const word of words) if (termTexts.has(word)) hits++;
-  return { weight, words, headAdmits: hits > 0 && hits * 2 >= words.size };
+  const words = new Set<string>();
+  const headWords = new Set<string>();
+  for (const text of texts) {
+    const own = new Set(searchTokens(text));
+    let hits = 0;
+    let countable = 0;
+    for (const word of own) {
+      words.add(word);
+      if (!isQueryTerm(word)) continue;
+      countable++;
+      if (termTexts.has(word)) hits++;
+    }
+    if (hits > 0 && hits * 2 >= countable) {
+      for (const word of own) if (termTexts.has(word)) headWords.add(word);
+    }
+  }
+  return { weight, words, headWords };
 }
+
+/** The head words of the body: none, a body word never admits an entry on its own. */
+const NO_HEAD_WORDS: ReadonlySet<string> = new Set<string>();
 
 /**
  * The fields of an entry, its dedupe key, and the trigrams of all its words, collected once for the entry. The key is its
@@ -314,7 +331,7 @@ function fieldsOf(
     headFieldOf(TITLE_WEIGHT, [candidate.title], termTexts),
     headFieldOf(ALIAS_WEIGHT, candidate.aliases, termTexts),
     headFieldOf(TAG_WEIGHT, candidate.tags, termTexts),
-    { weight: BODY_WEIGHT, words: new Set(body), headAdmits: false },
+    { weight: BODY_WEIGHT, words: new Set(body), headWords: NO_HEAD_WORDS },
   ];
   const grams = new Set<string>();
   for (const field of fields) {
@@ -393,7 +410,7 @@ interface Row {
  * the weight of all query terms, including those no entry has. A term weighs by wordWeight, counting only the entries of
  * the current project, team and library, so another project's entries never change it. A term none of them has weighs as
  * the rarest. An entry is also returned when an exact title, alias or tag word of it weighs at least
- * HEAD_WORD_MIN_WEIGHT, and its exact words make up half of that field (see fieldsOf). The field weights and the age only
+ * HEAD_WORD_MIN_WEIGHT, and its exact words make up half of that text (see headFieldOf). The field weights and the age only
  * order the hits. A replaced entry is returned only for a date before its replacement.
  */
 export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRankCandidate[]): MemoryRankHit[] {

@@ -5,17 +5,30 @@ type Env = Record<string, string | undefined>;
 /** The project a directory belongs to: the primary checkout of its git repository, or its memory root outside git. */
 export function autoMemoryProjectOf(cwd: string): string;
 
-/** The memory root of a directory: its git or workspace root, else the first directory above it with a project marker. */
+/**
+ * The memory root of a directory: the directory itself inside a git repository or a workspace; otherwise the nearest directory from it upward
+ * with a project marker, or the directory itself when there is none.
+ */
 export function projectMemoryRootOf(cwd: string): string;
 
 /** The store of a project: <omcRoot>/auto-memory/<name>. `project` is a result of autoMemoryProjectOf. */
 export function autoMemoryDir(omcRoot: string, project: string): string;
 
-/** The store of the project of a directory and the omc root that holds it, or null when its memory location is refused (OMC_MEMORY=1). */
-export function storeLocationOf(directory: string, env?: Env): Promise<{ omcRoot: string; dir: string } | null>;
+/**
+ * The memory location of a directory: `root` is the project root its transcripts and skill drafts belong to, `omcRoot` the omc root that holds
+ * the store and `dir` the store. Under OMC_MEMORY=1 `legacyDir` is the store the earlier versions kept under the home state root when it still
+ * exists, otherwise null. Null when the memory location is refused (OMC_MEMORY=1).
+ */
+export function storeLocationOf(
+  directory: string,
+  env?: Env,
+): Promise<{ root: string; omcRoot: string; dir: string; legacyDir: string | null } | null>;
 
 /** Whether autonomous memory is on for `cwd`: OMC_AUTO_MEMORY decides; otherwise the consent the user gave for the project. */
 export function autoMemoryEnabled(env?: Env, cwd?: string): boolean;
 
-/** Takes the lease of a store for its term and returns true; false while another owner holds a lease that is not past its term. */
+/**
+ * Takes the lease of a store for its term and returns true. Returns false while another owner holds a lease that is not past its term, and while
+ * another caller holds the lock of the lease file.
+ */
 export function acquireLease(dir: string, owner: string, now?: number): boolean;

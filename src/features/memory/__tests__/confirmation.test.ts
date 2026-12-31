@@ -123,6 +123,15 @@ describe('remember-request marks', () => {
     'remember forever',
     'Bunu hatırlamıyorum.',
     'Remember that bug from yesterday? It is back.',
+    'Remember my password checkbox is broken',
+    'Remember for 30 days does not work',
+    'Zapamiętaj mój przycisk nie działa',
+    'Merk dir den Haken, der funktioniert nicht',
+    'Recuerda el botón, no funciona',
+    'Hatırla bu düğme çalışmıyor',
+    'تذكر الزر لا يعمل',
+    '覚えておいて ボタンが壊れている',
+    '记住这个按钮失效',
   ])(
     'makes no mark for a prompt that is not a remember request: %s',
     (prompt) => {
@@ -201,6 +210,17 @@ describe('remember-request marks', () => {
     expect(consumeUserRequest(dir, 'sess-1')).toBe(true);
   });
 
+  it.each(['remember: the export is broken', 'Zapamiętaj: przycisk nie działa', 'Merk dir: der Haken funktioniert nicht'])(
+    'makes a mark for a remember request with a colon, even when it names a fault: %s',
+    (prompt) => {
+      const dir = plainDir('alpha');
+      registerProject(dir);
+
+      expect(recordUserRequest(dir, 'sess-1', prompt)).toBe(true);
+      expect(consumeUserRequest(dir, 'sess-1')).toBe(true);
+    },
+  );
+
   it.each(['记住：部署只在周四', '记住:部署只在周四', '记住，部署只在周四', '记住,部署只在周四', '记住、部署只在周四', '记住以后用pnpm', '记住我们的约定'])(
     'makes a mark for a Chinese remember request before a colon, a comma, 以后 or 我们: %s',
     (prompt) => {
@@ -248,6 +268,7 @@ describe('remember-request marks', () => {
     '你还记得我们定了什么吗？',
     'Remember this?',
     'remember this? yes',
+    'Remember this?!',
     '覚えて？これは木曜',
   ])('makes no mark for a question about memory: %s', (prompt) => {
     const dir = plainDir('alpha');

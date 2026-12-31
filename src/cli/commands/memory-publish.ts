@@ -5,23 +5,33 @@
 import { resolve } from 'node:path';
 import type { Command } from 'commander';
 import { listPages, readPage } from '../../hooks/wiki/storage.js';
+import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import { resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { claimDrain, releaseDrain } from '../../features/memory-publish/drainer.js';
 import { outwardEntry, publishOffRecord } from '../../features/memory-publish/guard.js';
 import { OBSIDIAN_MAX_PAGES, publishObsidianPages, type ObsidianPage, type ObsidianPublishResult } from '../../features/memory-publish/obsidian.js';
 import { projectSegment } from '../../features/memory-publish/queue.js';
 import { runMemoryPublishDrain } from '../../features/memory-publish/run.js';
+import { commandMemoryRoot } from './memory.js';
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
 /**
- * The project of a command: the root of the working tree that holds the directory, so a command run from a subdirectory finds the same state.
- * A directory outside git is the project itself; it never falls back to the repository of the process cwd.
+ * The memory root a publish command addresses: the one the stores queue into, as every other memory command resolves it. Without
+ * --project that is commandMemoryRoot; with --project it is the same resolution for that directory. A refused location prints its
+ * reason and gives null, so the caller stops before it creates any file.
  */
-function projectRootOf(project: string | undefined): string {
-  return resolveSessionStateAnchor(resolve(project ?? process.cwd()));
+function publishRootOf(project: string | undefined): string | null {
+  if (project === undefined) return commandMemoryRoot(() => resolveSessionStateAnchor(process.cwd()));
+  const directory = resolve(project);
+  if (!memorySwitch('memory', process.env)) return resolveSessionStateAnchor(directory);
+  const session = resolveSessionMemoryRoot(directory);
+  if (session.ok) return session.root;
+  console.error(`Memory location refused: ${session.reason}`);
+  return null;
 }
 
 export interface MemoryPublishObsidianOptions {
@@ -37,7 +47,8 @@ export async function memoryPublishObsidianCommand(options: MemoryPublishObsidia
   try {
     if (options.vault === undefined) throw new Error('--vault <absolute path> is required');
     if (options.source === undefined) throw new Error('--source <label> is required');
-    const project = projectRootOf(options.project);
+    const project = publishRootOf(options.project);
+    if (project === null) return 1;
     if (publishOffRecord()) throw new Error('this session is off-record: nothing is published');
     const vault = options.vault;
     const source = options.source;
@@ -103,7 +114,8 @@ export interface MemoryPublishDrainOptions {
 
 /** `omc memory publish drain`: drains the queue of the project now, in this process. */
 export async function memoryPublishDrainCommand(options: MemoryPublishDrainOptions): Promise<number> {
-  const project = projectRootOf(options.project);
+  const project = publishRootOf(options.project);
+  if (project === null) return 1;
   if (!claimDrain(project)) {
     console.log('another publish drain of this project is running');
     return 0;

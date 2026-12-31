@@ -32,7 +32,7 @@ import {
   type MemoryKind,
 } from '../../hooks/wiki/memory-index.js';
 import { FtsUnavailableError, type FtsDatabase } from '../../lib/fts-store.js';
-import { isExternalLLMDisabled } from '../../lib/security-config.js';
+import { externalForbidden, policyDirsOf } from '../../lib/external-policy.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
@@ -92,18 +92,18 @@ const KINDS: MemoryKind[] = ['wiki', 'note', 'directive', 'notepad'];
 
 /**
  * Whether the security policy is what keeps the embedding endpoint off: OMC_EMBED_URL names a valid remote endpoint
- * and disableExternalLLM is set for `root`.
+ * and disableExternalLLM is set for the working directory or `root` (see externalForbidden).
  */
 function embedderBlockedByPolicy(root: string): boolean {
   const url = process.env.OMC_EMBED_URL?.trim();
-  if (!url || !isExternalLLMDisabled(root) || isLoopbackJevEndpoint(url)) return false;
+  if (!url || !externalForbidden(process.cwd(), root) || isLoopbackJevEndpoint(url)) return false;
   return URL.canParse(url);
 }
 
 /** `omc memory status`: the switch, the index file, the document counts and the vector state. */
 export async function memoryStatusCommand(root: string, logger: LoggerLike = console): Promise<number> {
   const dbPath = memoryIndexPath(root);
-  const vectors = memoryVectorState(root);
+  const vectors = memoryVectorState(root, policyDirsOf(process.cwd(), root));
   logger.log(`OMC_MEMORY_INDEX: ${memoryIndexEnabled() ? 'on' : 'off'}`);
   logger.log(`index: ${dbPath} (${existsSync(dbPath) ? 'present' : 'absent'})`);
   logger.log(`searched root: ${root}`);
@@ -125,7 +125,7 @@ export async function memoryIndexCommand(
 ): Promise<number> {
   let store: FtsDatabase;
   try {
-    store = await openMemoryIndex(root, { force: options.force === true });
+    store = await openMemoryIndex(root, { force: options.force === true, policyDirs: policyDirsOf(process.cwd(), root) });
   } catch (error) {
     if (!(error instanceof FtsUnavailableError)) throw error;
     logger.error(`memory index unavailable: ${error.message}`);
@@ -171,7 +171,7 @@ export async function memorySearchCommand(
     logger.error('--limit must be a positive whole number');
     return 2;
   }
-  const search = await searchMemoryWiki(root, query, { kinds: kinds as MemoryKind[], limit });
+  const search = await searchMemoryWiki(root, query, { kinds: kinds as MemoryKind[], limit, policyDirs: policyDirsOf(process.cwd(), root) });
   if (search === null) {
     logger.error('memory index is unavailable; run `omc memory diagnose`');
     return 1;
@@ -325,7 +325,7 @@ export async function memoryDiagnoseCommand(root: string, logger: LoggerLike = c
     logger.log(`better-sqlite3 or FTS5: no (${probe.reason})`);
     logger.log('fix: npm rebuild better-sqlite3 (or reinstall with build tools available)');
   }
-  const vectors = memoryVectorState(root);
+  const vectors = memoryVectorState(root, policyDirsOf(process.cwd(), root));
   logger.log(`vectors: ${vectors.state}${vectors.configuredModel ? ` (model ${vectors.configuredModel})` : ''}`);
   logger.log(`wiki directory: ${getWikiDir(root)}`);
   logger.log(`documents: ${(await collectMemoryDocs(root)).length}`);

@@ -14,14 +14,14 @@
  * and a checkout that no longer exists is dropped from the entry. A path recorded by another entry leaves that entry when another
  * storage stands there now (git init, a new clone): the new storage starts without consent. A copy is refused: a storage still
  * alive at a path that does not lead to it, a linked worktree whose git link names another checkout that still exists, or a
- * directory whose `.git` file names another repository's git directory. A repository moved with a link left at its old path
+ * directory whose `.git` is a link or names another repository's git directory. A repository moved with a link left at its old path
  * is not a copy: the link leads to the storage, so the storage keeps its consent.
  *
  * Consent is set and read per directory through resolveProject and grantProjectConsent. Removal goes by identifier.
  * Other stores key their records by projectStorageKey, which comes from the anchor and never from the identifier.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
@@ -150,9 +150,15 @@ function withoutGitRepositoryEnv<T>(run: () => T): T {
   }
 }
 
+// The common directory and the git directory of a checkout, as real paths.
+interface GitDirectories {
+  readonly commonDir: string;
+  readonly gitDir: string;
+}
+
 // Git's common directory and git directory of a checkout, as absolute paths, or null when git cannot report them.
 // Only `--git-common-dir` is used, without `--path-format`, which git before 2.31 does not know. Its relative output is resolved here.
-function gitDirectories(root: string): { commonDir: string; gitDir: string } | null {
+function gitDirectories(root: string): GitDirectories | null {
   try {
     const [commonDir, gitDir] = execFileSync('git', ['rev-parse', '--git-common-dir', '--git-dir'], {
       cwd: root,
@@ -188,25 +194,60 @@ function isWorktreeCopy(root: string, gitDir: string): boolean {
   return realpathSync.native(target) !== realpathSync.native(join(root, '.git'));
 }
 
-// True when `.git` of the checkout is a file that names another repository's `.git` directory: git then reads that directory as
-// the checkout's own, so the checkout would share that repository's storage and consent. Submodules and --separate-git-dir name
-// their git directory differently, so they are not this case.
-function borrowsGitDir(root: string, dirs: { commonDir: string; gitDir: string }): boolean {
-  return (
-    dirs.gitDir === dirs.commonDir &&
-    basename(dirs.gitDir) === '.git' &&
-    statSync(join(root, '.git'), { throwIfNoEntry: false })?.isFile() === true
-  );
+// True when the checkout at `root` does not use a git storage of its own. Its `.git` may be a link, or a directory whose git directory
+// is another one (a commondir file names the common one). A file names a git directory that is the checkout's own when it is a
+// submodule's or a --separate-git-dir's (not named `.git`), or a linked worktree's (in the `worktrees` folder of the common directory,
+// with a `gitdir` file). A file that names another repository's `.git` borrows that storage.
+function borrowsGitDir(root: string, dirs: GitDirectories): boolean {
+  const stats = lstatSync(join(root, '.git'), { throwIfNoEntry: false });
+  if (stats === undefined || stats.isSymbolicLink()) return true;
+  if (stats.isDirectory()) return dirs.gitDir !== dirs.commonDir;
+  if (!stats.isFile()) return true;
+  if (dirs.gitDir === dirs.commonDir) return basename(dirs.gitDir) === '.git';
+  return dirname(dirs.gitDir) !== join(dirs.commonDir, 'worktrees') || !existsSync(join(dirs.gitDir, 'gitdir'));
 }
 
-/** True when the checkout of this directory borrows another repository's git directory, and so is refused. */
+interface GitStorage {
+  readonly root: string;
+  readonly dirs: GitDirectories | null;
+  /** Why the checkout is refused, or null when it may be used. */
+  readonly refusal: string | null;
+}
+
+// The git storage of the checkout at `real`, a real path, with its refusal. This is the one rule for the registry and for reading
+// notes: it throws nothing, and metadata that cannot be read is a refusal.
+function checkGitStorage(real: string): GitStorage {
+  const top = getGitTopLevel(real);
+  const root = realpathSync.native(top ?? real);
+  const dirs = top === null ? null : gitDirectories(root);
+  return { root, dirs, refusal: gitRefusal(real, root, top, dirs) };
+}
+
+function gitRefusal(real: string, root: string, top: string | null, dirs: GitDirectories | null): string | null {
+  try {
+    // Metadata that git cannot use must not make the directory a plain one, or the wrong storage would be recorded.
+    if (top === null ? findGitMetadataDir(real) !== null : dirs === null) return 'git repository cannot be identified';
+    if (dirs === null) return null;
+    if (isWorktreeCopy(root, dirs.gitDir)) return 'linked worktree is a copy of a checkout that still exists';
+    if (borrowsGitDir(root, dirs)) return "git storage is another repository's";
+    return null;
+  } catch {
+    return 'git storage cannot be read';
+  }
+}
+
+/**
+ * True when the checkout of this directory must not use the git storage it names, so it is refused: it borrows another repository's
+ * git directory, it is a copy of a linked worktree whose checkout still exists, or its git metadata cannot be read. A directory that
+ * cannot be read is refused too. The registry and the reading of native memory notes both use this rule.
+ */
 export function borrowsForeignGitDir(directory: string): boolean {
   return withoutGitRepositoryEnv(() => {
-    const top = getGitTopLevel(directory);
-    if (top === null) return false;
-    const root = realpathSync.native(top);
-    const dirs = gitDirectories(root);
-    return dirs !== null && borrowsGitDir(root, dirs);
+    try {
+      return checkGitStorage(realpathSync.native(resolve(directory))).refusal !== null;
+    } catch {
+      return true;
+    }
   });
 }
 
@@ -219,8 +260,8 @@ function realPathOf(path: string): string | null {
   }
 }
 
-// Identifies the project a directory belongs to. Refuses a directory that does not exist, whose identity cannot be read,
-// whose git metadata git cannot use, that is a copy of a linked worktree, or that borrows another repository's git directory.
+// Identifies the project a directory belongs to. Refuses a directory that does not exist, whose identity cannot be read, or whose
+// git storage is refused (see checkGitStorage).
 function projectDirectory(directory: string): ProjectDirectory {
   let real: string;
   try {
@@ -232,19 +273,8 @@ function projectDirectory(directory: string): ProjectDirectory {
     throw new ProjectRegistryError(`project path is not a directory: ${directory}`);
   }
   return withoutGitRepositoryEnv(() => {
-    const top = getGitTopLevel(real);
-    const root = realpathSync.native(top ?? real);
-    const dirs = top === null ? null : gitDirectories(root);
-    // Metadata that git cannot use must not make the directory a plain one, or the wrong storage would be recorded.
-    if (top === null ? findGitMetadataDir(real) !== null : dirs === null) {
-      throw new ProjectRegistryError(`git repository cannot be identified; nothing is registered: ${root}`);
-    }
-    if (dirs !== null && isWorktreeCopy(root, dirs.gitDir)) {
-      throw new ProjectRegistryError(`linked worktree is a copy of a checkout that still exists; refused: ${root}`);
-    }
-    if (dirs !== null && borrowsGitDir(root, dirs)) {
-      throw new ProjectRegistryError(`git file names another repository's git directory; nothing is registered: ${root}`);
-    }
+    const { root, dirs, refusal } = checkGitStorage(real);
+    if (refusal !== null) throw new ProjectRegistryError(`${refusal}; nothing is registered: ${root}`);
     const storagePath = dirs?.commonDir ?? root;
     const identity = identityOf(root);
     const storage = identityOf(storagePath);

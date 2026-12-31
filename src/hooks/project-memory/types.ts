@@ -133,7 +133,7 @@ export interface UserDirective {
   provisional?: DirectiveProvisional;
   /** Absolute epoch ms when the user confirmed a correction. A merge compares it with `timestamp`, so a confirmed text beats an older copy. */
   confirmedAt?: number;
-  /** Epoch ms of the newest user message the offline tuner has sent to the model; only later user messages are checked again. */
+  /** Read-only legacy: the check position of the offline tuner is kept in its local state, per checkout. A number here is the start for a checkout with no position of its own. */
   checkedAt?: number;
   /** Answers in a row that the offline tuner could not read for this directive. From 3 on the directive is checked after the others. */
   unreadableRuns?: number;

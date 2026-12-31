@@ -17,7 +17,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from
 import { dirname, join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { strictProcessStartIdentityForPlatform } from '../../team/team-owner-epoch.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { memoryStateRoot } from '../../lib/memory-location.js';
 import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, wordsOf, type Candidate } from './candidates.js';
 import { recalledBlock, cpSlice, type MemoryItem } from './format.js';
 import { isPastQuestion, maskMemoryText, recallGate, recallMode, sanitizeQuery, userPromptWords } from './gate.js';
@@ -80,7 +80,7 @@ export function recallWaitMs(env: NodeJS.ProcessEnv = process.env): number {
 /** The handle file of a session: <state>/state/recall/<session>.json. The name is hashed, so any session id is safe. */
 export function recallHandlePath(root: string, sessionId: string): string {
   const digest = createHash('sha256').update(sessionId).digest('hex').slice(0, 16);
-  return join(getOmcRoot(root), 'state', 'recall', `${digest}.json`);
+  return join(memoryStateRoot(root), 'state', 'recall', `${digest}.json`);
 }
 
 // The claim file of one run: created once, by the process that delivers the run's items.

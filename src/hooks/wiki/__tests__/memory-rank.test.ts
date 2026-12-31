@@ -34,6 +34,7 @@ describe('searchTokens', () => {
       'Łóżko 予約確認 预订规则 حجزت',
       'Booking-rules_2026',
       'पर्यटन स्थल ที่ดี தமிழ்',
+      'أحمد إلى שָׁלוֹם',
     ];
     for (const text of texts) {
       expect(searchTokens(text)).toEqual(tokensOf(text));
@@ -45,6 +46,12 @@ describe('searchTokens', () => {
     expect(searchTokens('ที่ดี')).toEqual(['ที่ดี']);
     expect(searchTokens('தமிழ்')).toEqual(['தமிழ்']);
     expect(searchTokens('Łóżko')).toEqual(['lozko']);
+  });
+
+  it('drops the hamza and madda of Arabic letters and the points of Hebrew words', () => {
+    expect(searchTokens('أحمد')).toEqual(['احمد']);
+    expect(searchTokens('إلى')).toEqual(['الى']);
+    expect(searchTokens('שָׁלוֹם')).toEqual(['שלום']);
   });
 });
 
@@ -310,7 +317,55 @@ describe('rankMemory counts the words no entry has', () => {
   });
 });
 
+describe('rankMemory matches Arabic and Hebrew spellings with and without diacritics', () => {
+  it.each([
+    ['أحمد', 'احمد', 'احمد'],
+    ['احمد', 'أحمد', 'احمد'],
+    ['إلى', 'الى', 'الى'],
+    ['الى', 'إلى', 'الى'],
+    ['שָׁלוֹם', 'שלום', 'שלום'],
+  ])('finds the title %s by the query %s', (title, text, folded) => {
+    const hits = rankMemory(query(text), [entry({ id: 'e', title })]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
+    expect(hits[0].reason.words).toEqual([folded]);
+  });
+});
+
+describe('rankMemory judges each alias and tag on its own', () => {
+  const aliased = entry({ id: 'e', title: 'Rezerwacja terminu', aliases: ['booking', 'Buchung', 'réservation'] });
+  const tagged = entry({ id: 'e', title: 'Rezerwacja terminu', tags: ['booking', 'Buchung', 'réservation'] });
+
+  it.each([
+    ['how does booking work', 'booking'],
+    ['wie funktioniert die Buchung im Hotel', 'buchung'],
+    ['comment fonctionne la réservation du port', 'reservation'],
+  ])('admits the entry by one alias in a longer question: %s', (text, word) => {
+    const hits = rankMemory(query(text), [aliased]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
+    expect(hits[0].reason.words).toContain(word);
+  });
+
+  it.each([
+    ['how does booking work', 'booking'],
+    ['wie funktioniert die Buchung im Hotel', 'buchung'],
+    ['comment fonctionne la réservation du port', 'reservation'],
+  ])('admits the entry by one tag in a longer question: %s', (text, word) => {
+    const hits = rankMemory(query(text), [tagged]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
+    expect(hits[0].reason.words).toContain(word);
+  });
+
+  it('returns nothing for an unrelated question, with the same aliases and tags', () => {
+    expect(rankMemory(query('what is the weather like today in Berlin'), [aliased, tagged])).toEqual([]);
+  });
+});
+
 describe('rankMemory admits by title words', () => {
+  it('admits an entry by a title whose preposition the question leaves out', () => {
+    const hits = rankMemory(query('kiedy są wdrożenia'), [entry({ id: 'e', title: 'Wdrożenia w czwartki' })]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
+  });
+
   it('admits an entry by its title when half of the title words are exact', () => {
     const hits = rankMemory(query('alfa zeta eta theta'), [entry({ id: 'e', title: 'Alfa beta' })]);
     expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);

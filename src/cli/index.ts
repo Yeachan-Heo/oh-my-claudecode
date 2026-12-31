@@ -358,6 +358,20 @@ installCrashHandlers('cli');
 // Win32 platform warning - OMC requires tmux which is not available on native Windows
 warnIfWin32();
 
+// Commands registered only with their switch on (the registrations below). Switched off, the name is an unknown command: the default
+// action would otherwise pass its words to Claude as the prompt. Keep this list in step with those registrations.
+const SWITCHED_COMMANDS: ReadonlySet<string> = new Set([
+  'integration-branch',
+  'cron',
+  'team-report',
+  'tracker',
+  'plans',
+  'mobile',
+  'refine',
+  'gate',
+  'board',
+]);
+
 // Default action when running 'omc' with no subcommand
 // Forwards all args to launchCommand so 'omc --notify false --madmax' etc. work directly
 async function defaultAction() {
@@ -371,8 +385,8 @@ async function defaultAction() {
     return;
   }
 
-  // `refine`, `gate` and `board` are registered only with their switches (OMC_REFINE=1, OMC_GRAPH_WAITS=1, OMC_BOARD=1), and then the command parser takes them before this action. Here they are unknown commands, not a prompt for Claude.
-  if (args[0] === 'refine' || args[0] === 'gate' || args[0] === 'board') {
+  // A switched-off command word is an unknown command, not a prompt for Claude. With its switch on the command parser takes the word before this action.
+  if (SWITCHED_COMMANDS.has(args[0])) {
     console.error(`error: unknown command '${args[0]}'`);
     process.exit(1);
   }

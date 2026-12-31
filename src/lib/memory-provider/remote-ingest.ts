@@ -19,7 +19,7 @@ import { offRecordMarkedSync, offRecordSwitchOn } from '../../../scripts/lib/off
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from '../../../scripts/lib/secret-literals.mjs';
-import { isExternalLLMDisabled } from '../security-config.js';
+import { externalForbidden } from '../external-policy.js';
 import { atomicWriteFileSync } from '../atomic-write.js';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync, type FileLockHandle } from '../file-lock.js';
 import { getOmcRoot, getWorktreeRoot } from '../worktree-paths.js';
@@ -471,8 +471,8 @@ function settle(root: string, state: RemoteState, pending: string[], start: numb
  * leaves the spool, and so does a refused one (settle). Three refusals in a row with no envelope accepted between them stop the
  * send: they stay at the head of the spool, the next calls start after them, and nothing is sent before the pause ends. A wait
  * from a 429 answer is kept in the state file the same way. Nothing is sent with disableExternalLLM, or while the secret store
- * cannot be read; off-record sessions and the masking are applied to the spool before the send (gateSpool). Caller holds the
- * spool lock.
+ * cannot be read; off-record sessions and the masking are applied to the spool before the send (gateSpool). `cwd` decides the
+ * switch together with `root` (see externalForbidden). Caller holds the spool lock.
  */
 export async function flushRemoteSpool(
   root: string,
@@ -481,8 +481,9 @@ export async function flushRemoteSpool(
   fetchImpl: typeof fetch,
   deadline: number,
   env: NodeJS.ProcessEnv = process.env,
+  cwd: string = root,
 ): Promise<void> {
-  if (isExternalLLMDisabled(root)) return;
+  if (externalForbidden(cwd, root)) return;
   const secrets = loadSecretLiterals();
   if (secrets.notice !== '' || secrets.withheld !== '') return;
   const state = readRemoteState(root);
@@ -533,12 +534,14 @@ function acquireSpoolLock(root: string, deadline: number): FileLockHandle | null
 
 /**
  * One captured tool call: queued in the inbox, then sent as far as the capture budget allows by the holder of the spool lock.
- * Off-record sessions, disableExternalLLM, a call whose secrets cannot be masked and an envelope over ENVELOPE_BYTES write no
- * envelope. Never throws.
+ * Off-record sessions, disableExternalLLM (see externalForbidden, with `cwd` defaulting to `root`), a call whose secrets cannot be
+ * masked and an envelope over ENVELOPE_BYTES write no envelope. Never throws.
  */
 export async function captureRemoteEvent(input: {
   payload: unknown;
   root: string;
+  /** The working directory of the call; it defaults to `root`. */
+  cwd?: string;
   env?: NodeJS.ProcessEnv;
   now?: number;
   fetchImpl?: typeof fetch;
@@ -551,8 +554,9 @@ export async function captureRemoteEvent(input: {
     // The project is the git top level of the directory, as the state root is: a hook run in a subdirectory writes to the
     // spool of the repository and names the same project.
     const root = getWorktreeRoot(input.root) ?? input.root;
+    const cwd = input.cwd ?? input.root;
     // The security policy that keeps data on this machine queues nothing.
-    if (isExternalLLMDisabled(root)) return;
+    if (externalForbidden(cwd, root)) return;
     // As the other captures: nothing while the stored secrets cannot be read or the output of the call is withheld.
     const secrets = loadSecretLiterals((input.payload as { tool_input?: unknown } | null)?.tool_input);
     if (secrets.notice !== '' || secrets.withheld !== '') return;
@@ -579,7 +583,7 @@ export async function captureRemoteEvent(input: {
     // No lock in time: another hook holds it and merges this envelope into the spool, or the next call does.
     if (lock === null) return;
     try {
-      await flushRemoteSpool(root, config, now, input.fetchImpl ?? fetch, deadline, input.env ?? process.env);
+      await flushRemoteSpool(root, config, now, input.fetchImpl ?? fetch, deadline, input.env ?? process.env, cwd);
     } finally {
       releaseFileLockSync(lock);
     }

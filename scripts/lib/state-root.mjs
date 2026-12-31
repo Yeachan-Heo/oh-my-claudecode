@@ -18,7 +18,7 @@
  *     in production (CLAUDE_PLUGIN_ROOT is always set).
  */
 
-import { join, basename, dirname, resolve, sep } from 'path';
+import { join, basename, dirname, relative, resolve, sep } from 'path';
 import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, realpathSync, statSync } from 'fs';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
@@ -119,7 +119,7 @@ function findGitRootFs(directory) {
 // spawned (ENOENT). A timeout or a non-zero exit leaves absent false.
 function gitTopLevelBySpawn(directory) {
   try {
-    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 2000, env: gitEnv() }).trim() || null;
+    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim() || null;
     return { top, absent: false };
   } catch (error) {
     return { top: null, absent: error?.code === 'ENOENT' };
@@ -390,8 +390,11 @@ function memoryLocationOf(directory) {
   if (anchor !== null) {
     const shared = sharedRootOf(anchor);
     if (shared === null) return null;
+    if (shared !== anchor && !existsSync(shared)) return null;
     if (!isHomeOrFilesystemRoot(shared)) return { projectRoot: shared, project: true };
   }
+  const bare = anchor === null ? bareRepositoryOf(dir) : null;
+  if (bare !== null) return { projectRoot: bare, project: true };
   if (isHomeOrFilesystemRoot(dir)) return null;
   return { projectRoot: dir, project: false };
 }
@@ -400,7 +403,8 @@ function memoryLocationOf(directory) {
 // repository keeps its own .omc. A project with no working tree and no workspace (a bare repository) keeps its own .omc, or its
 // identifier under OMC_STATE_DIR: getOmcRoot would fall back to the home directory there.
 async function memoryProjectOmcRoot(project) {
-  if (gitTopOf(project) === null && findWorkspaceRoot(project) === null) {
+  const workspace = findWorkspaceRoot(project);
+  if (gitTopOf(project) === null && (workspace === null || !isSafeWorkspaceRoot(workspace))) {
     return process.env.OMC_STATE_DIR ? join(process.env.OMC_STATE_DIR, await projectIdentifierOf(project)) : join(project, '.omc');
   }
   const distUrl = builtWorktreePathsUrl();
@@ -423,38 +427,94 @@ function nativeRealpath(path) {
   }
 }
 
-// The checkout of a submodule, from the git directory it shares with its linked worktrees (`.git/modules/<name>`): core.worktree,
-// relative to that directory. Null when git cannot say.
-function submoduleCheckoutOf(anchor, gitDir) {
-  let worktree;
+// The output of a git call run in `cwd` (5000 ms, as the probes of src/lib/memory-location.ts), or null when git fails.
+function gitOutputOf(cwd, args) {
   try {
-    worktree = execFileSync('git', ['--git-dir', gitDir, 'config', '--get', 'core.worktree'], { cwd: anchor, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 2000, env: gitEnv() }).trim();
+    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() });
   } catch {
     return null;
   }
-  return worktree === '' ? null : nativeRealpath(resolve(gitDir, worktree));
+}
+
+// The git directory and the common directory of the checkout at `cwd`, as absolute paths; null when git cannot say.
+function gitDirsOf(cwd) {
+  const output = gitOutputOf(cwd, ['rev-parse', '--git-dir', '--git-common-dir']);
+  if (output === null) return null;
+  const [gitDir, commonDir] = output.split(/\r?\n/, 2);
+  if (gitDir === undefined || commonDir === undefined) return null;
+  return { gitPath: resolve(cwd, gitDir), commonPath: resolve(cwd, commonDir) };
+}
+
+// True when the git directory is a bare repository. Mirrors isBareGitDir in src/lib/memory-location.ts.
+function isBareGitDir(gitDir, cwd) {
+  return gitOutputOf(cwd, ['--git-dir', gitDir, 'rev-parse', '--is-bare-repository'])?.trim() === 'true';
+}
+
+// The bare repository a directory is (the directory itself, or the one its .git file names). Mirrors bareRepositoryOf in
+// src/lib/memory-location.ts.
+function bareRepositoryOf(directory) {
+  const dotGit = statSync(join(directory, '.git'), { throwIfNoEntry: false });
+  if (dotGit?.isDirectory()) return null;
+  if (dotGit === undefined && !(existsSync(join(directory, 'HEAD')) && existsSync(join(directory, 'objects')))) return null;
+  const [isBare, gitDir] = gitOutputOf(directory, ['rev-parse', '--is-bare-repository', '--git-dir'])?.split(/\r?\n/, 2) ?? [];
+  if (isBare !== 'true' || !gitDir) return null;
+  return nativeRealpath(resolve(directory, gitDir));
+}
+
+// The main worktree of a repository: the first entry of `git worktree list`. Mirrors mainWorktreeOf in src/lib/memory-location.ts.
+function mainWorktreeOf(anchor) {
+  const entry = gitOutputOf(anchor, ['worktree', 'list', '--porcelain'])?.split(/\r?\n/).find((line) => line.startsWith('worktree '));
+  if (entry === undefined) return null;
+  const main = entry.slice('worktree '.length);
+  return existsSync(main) ? nativeRealpath(main) : null;
+}
+
+// The outermost superproject of a checkout, or null. Mirrors resolveSuperprojectRoot in src/lib/worktree-paths.ts.
+function superprojectOf(checkout) {
+  let anchor = null;
+  let cwd = checkout;
+  for (let depth = 0; depth < 32; depth++) {
+    const root = gitOutputOf(cwd, ['rev-parse', '--show-superproject-working-tree'])?.trim();
+    if (!root) break;
+    anchor = root;
+    cwd = root;
+  }
+  return anchor;
+}
+
+// The project of a submodule checkout: the same path inside the main worktree of its superproject. Mirrors submoduleProjectOf in
+// src/lib/memory-location.ts.
+function submoduleProjectOf(checkout, gitDir) {
+  const superproject = superprojectOf(checkout);
+  if (superproject === null) return submoduleCheckoutOf(checkout, gitDir);
+  const shared = sharedRootOf(superproject);
+  if (shared === null) return null;
+  return nativeRealpath(join(shared, relative(nativeRealpath(superproject), nativeRealpath(checkout))));
+}
+
+// The checkout of a submodule, from the git directory it shares with its linked worktrees (`.git/modules/<name>`): core.worktree,
+// relative to that directory. Null when git cannot say.
+function submoduleCheckoutOf(anchor, gitDir) {
+  const worktree = gitOutputOf(anchor, ['--git-dir', gitDir, 'config', '--get', 'core.worktree'])?.trim();
+  return worktree ? nativeRealpath(resolve(gitDir, worktree)) : null;
 }
 
 // The root that holds the memory of a git anchor, as sharedRootOf in src/lib/memory-location.ts: a linked worktree belongs to its
 // repository (the directory above the common .git, or the common directory of a bare repository); a linked worktree of a submodule
 // belongs to the submodule checkout. Null when git cannot say.
+// The root that holds the memory of a git anchor. Mirrors sharedRootOf in src/lib/memory-location.ts: a linked worktree belongs to its
+// repository, a bare repository or a container of one to the bare repository, a submodule to its place in the main worktree of its
+// superproject, and a repository whose git directory lies outside its work tree to its main worktree.
 function sharedRootOf(anchor) {
-  // A linked worktree has a .git file; a main worktree has a .git directory and needs no git call.
+  // A linked worktree and a submodule have a .git file; a main worktree has a .git directory and needs no git call.
   if (statSync(join(anchor, '.git'), { throwIfNoEntry: false })?.isFile() !== true) return anchor;
-  let output;
-  try {
-    // No --path-format: git before 2.31 does not know it. Both paths are resolved against the call directory below.
-    output = execFileSync('git', ['rev-parse', '--git-dir', '--git-common-dir'], { cwd: anchor, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 2000, env: gitEnv() });
-  } catch {
-    return null;
-  }
-  const [gitDir, commonDir] = output.split(/\r?\n/, 2);
-  if (gitDir === undefined || commonDir === undefined) return null;
-  const gitPath = resolve(anchor, gitDir);
-  const commonPath = resolve(anchor, commonDir);
-  if (nativeRealpath(gitPath) === nativeRealpath(commonPath)) return anchor;
-  if (commonPath.includes(`${sep}.git${sep}modules${sep}`)) return submoduleCheckoutOf(anchor, commonPath);
-  return nativeRealpath(basename(commonPath) === '.git' ? dirname(commonPath) : commonPath);
+  const dirs = gitDirsOf(anchor);
+  if (dirs === null) return null;
+  const { gitPath, commonPath } = dirs;
+  if (commonPath.includes(`${sep}.git${sep}modules${sep}`)) return submoduleProjectOf(anchor, commonPath);
+  if (nativeRealpath(gitPath) === nativeRealpath(commonPath)) return isBareGitDir(commonPath, anchor) ? nativeRealpath(commonPath) : anchor;
+  if (basename(commonPath) === '.git') return nativeRealpath(dirname(commonPath));
+  return isBareGitDir(commonPath, anchor) ? nativeRealpath(commonPath) : mainWorktreeOf(anchor);
 }
 
 function isHomeOrFilesystemRoot(path) {

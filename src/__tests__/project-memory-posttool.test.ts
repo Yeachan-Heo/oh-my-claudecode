@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 const SCRIPT_PATH = join(process.cwd(), 'scripts', 'project-memory-posttool.mjs');
@@ -244,11 +244,11 @@ describe('project-memory-posttool under OMC_MEMORY=1', () => {
     expect(result.status, result.stderr).toBe(0);
   }
 
-  itWithDist('writes a Read from a linked worktree to the memory of the shared root, and not to the home directory', () => {
+  // A repository with one commit and its memory in <repo>/.omc. Returns the paths of the repository, its base and the home directory.
+  function makeRepo(): { base: string; repo: string; home: string } {
     const base = realpathSync(mkdtempSync(join(tmpdir(), 'project-memory-posttool-worktree-')));
     tempDirs.push(base);
     const repo = join(base, 'repo');
-    const worktree = join(base, 'linked');
     const home = join(base, 'home');
     mkdirSync(join(repo, 'src'), { recursive: true });
     mkdirSync(home);
@@ -256,32 +256,97 @@ describe('project-memory-posttool under OMC_MEMORY=1', () => {
     gitIn(repo, ['init', '-q']);
     gitIn(repo, ['add', '.']);
     gitIn(repo, ['commit', '-q', '-m', 'init']);
-    gitIn(repo, ['worktree', 'add', '-q', worktree, '-b', 'linked']);
     mkdirSync(join(repo, '.omc'));
     writeFileSync(join(repo, '.omc', 'project-memory.json'), seededProjectMemory(repo));
+    return { base, repo, home };
+  }
 
+  function addWorktree(repo: string, path: string, branch: string): void {
+    mkdirSync(dirname(path), { recursive: true });
+    gitIn(repo, ['worktree', 'add', '-q', path, '-b', branch]);
+  }
+
+  // One Read of filePath in a session whose directory is cwd.
+  function readIn(cwd: string, filePath: string, home: string): void {
     const result = spawnSync(process.execPath, [SCRIPT_PATH], {
-      cwd: worktree,
+      cwd,
       encoding: 'utf8',
       input: JSON.stringify({
         session_id: 'project-memory-posttool-worktree',
-        cwd: worktree,
+        cwd,
         hook_event_name: 'PostToolUse',
         tool_name: 'Read',
-        tool_input: { file_path: join(repo, 'src', 'app.ts') },
+        tool_input: { file_path: filePath },
         tool_response: 'ok',
       }),
-      env: { ...process.env, DISABLE_OMC: '', OMC_SKIP_HOOKS: '', OMC_DEBUG: '1', OMC_MEMORY: '1', HOME: home },
+      env: { ...process.env, DISABLE_OMC: '', OMC_SKIP_HOOKS: '', OMC_DEBUG: '1', OMC_MEMORY: '1', HOME: home, USERPROFILE: home },
       timeout: 30_000,
     });
     expect(result.status, result.stderr).toBe(0);
+  }
 
+  function hotPathsOf(repo: string): Array<{ path: string; type: string }> {
     const memory = JSON.parse(readFileSync(join(repo, '.omc', 'project-memory.json'), 'utf8')) as {
       hotPaths: Array<{ path: string; type: string }>;
     };
-    expect(memory.hotPaths.map(({ path, type }) => ({ path, type }))).toEqual([{ path: 'src/app.ts', type: 'file' }]);
+    return memory.hotPaths.map(({ path, type }) => ({ path, type }));
+  }
+
+  itWithDist('writes a Read from a linked worktree to the memory of the shared root, relative to that worktree, and not to the home directory', () => {
+    const { base, repo, home } = makeRepo();
+    const worktree = join(base, 'linked');
+    addWorktree(repo, worktree, 'linked');
+
+    readIn(worktree, join(worktree, 'src', 'app.ts'), home);
+
+    expect(hotPathsOf(repo)).toEqual([{ path: 'src/app.ts', type: 'file' }]);
     expect(existsSync(join(worktree, '.omc', 'project-memory.json'))).toBe(false);
     expect(existsSync(join(home, '.omc', 'project-memory.json'))).toBe(false);
+  }, 60_000);
+
+  itWithDist.each(['.claude/worktrees/linked', '.omc/team/linked'])('keeps the path relative to a linked worktree at %s', (dir) => {
+    const { repo, home } = makeRepo();
+    const worktree = join(repo, dir);
+    addWorktree(repo, worktree, 'linked');
+
+    readIn(worktree, join(worktree, 'src', 'app.ts'), home);
+
+    expect(hotPathsOf(repo)).toEqual([{ path: 'src/app.ts', type: 'file' }]);
+  }, 60_000);
+
+  itWithDist('records the same path read from two linked worktrees as one entry', () => {
+    const { base, repo, home } = makeRepo();
+    const first = join(base, 'first');
+    const second = join(repo, '.claude', 'worktrees', 'second');
+    addWorktree(repo, first, 'first');
+    addWorktree(repo, second, 'second');
+
+    readIn(first, join(first, 'src', 'app.ts'), home);
+    readIn(second, join(second, 'src', 'app.ts'), home);
+
+    expect(hotPathsOf(repo)).toEqual([{ path: 'src/app.ts', type: 'file' }]);
+  }, 60_000);
+
+  itWithDist('does not record a file of the shared root that is outside the session worktree', () => {
+    const { base, repo, home } = makeRepo();
+    const worktree = join(base, 'linked');
+    addWorktree(repo, worktree, 'linked');
+
+    readIn(worktree, join(repo, 'src', 'app.ts'), home);
+
+    expect(hotPathsOf(repo)).toEqual([]);
+  }, 60_000);
+
+  itWithDist('records a Read through a symlinked worktree under the real path', () => {
+    const { base, repo, home } = makeRepo();
+    const worktree = join(base, 'linked');
+    addWorktree(repo, worktree, 'linked');
+    const link = join(base, 'link');
+    symlinkSync(worktree, link, 'dir');
+
+    readIn(link, join(link, 'src', 'app.ts'), home);
+
+    expect(hotPathsOf(repo)).toEqual([{ path: 'src/app.ts', type: 'file' }]);
   }, 60_000);
 });
 

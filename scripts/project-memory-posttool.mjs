@@ -108,11 +108,14 @@ async function main() {
     // An off-record session (OMC_OFF_RECORD=1 and its marker) teaches the project memory nothing.
     if (projectRoot && !offRecordMarkedSync(data.session_id || data.sessionId)) {
       // Learn from tool output
+      // The session directory names the linked worktree the recorded file paths are relative to.
       await learnFromToolOutput(
         data.tool_name || data.toolName || '',
         data.tool_input || data.toolInput || {},
         data.tool_response || data.toolOutput || '',
-        projectRoot
+        projectRoot,
+        undefined,
+        directory
       );
     }
 

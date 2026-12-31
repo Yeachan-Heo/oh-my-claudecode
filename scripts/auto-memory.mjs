@@ -36,7 +36,6 @@ import {
   setConsent,
   markStartedToday,
   newLeaseOwner,
-  projectMemoryRootOf,
   readJobs,
   readSummary,
   realPathOf,
@@ -379,9 +378,8 @@ export async function runRebuild({ project, env = process.env, now = Date.now(),
   // A refused location is decided before anything is written: no lease, no day mark, no model call.
   const location = await storeLocationOf(project, env);
   if (location === null) return { status: 'refused', reason: MEMORY_REFUSED };
-  const { omcRoot, dir } = location;
-  // The transcripts are those of this directory. The store, the day mark and the lease belong to the store location.
-  const memoryRoot = projectMemoryRootOf(project);
+  const { omcRoot, dir, root } = location;
+  // The store, the day mark, the lease and the transcripts (of the store's project root) belong to one location.
   const owner = newLeaseOwner();
   if (!acquireLease(dir, owner, now)) return { status: 'busy' };
   try {
@@ -391,7 +389,7 @@ export async function runRebuild({ project, env = process.env, now = Date.now(),
       markStartedToday(dir, now);
     }
     const mode = explicitMode(await resolveMode({ cwd: project, env }));
-    return await rebuildStore({ dir, memoryRoot, env, now, limit, excludeSession, owner, holdFile: join(omcRoot, 'state', 'endpoint-hold.json'), mode, projectDir: project });
+    return await rebuildStore({ dir, memoryRoot: root, env, now, limit, excludeSession, owner, holdFile: join(omcRoot, 'state', 'endpoint-hold.json'), mode, projectDir: project });
   } finally {
     releaseLease(dir, owner);
   }
@@ -556,11 +554,14 @@ function refused() {
   return 2;
 }
 
+// The line that names an earlier store still on disk (see storeLocationOf), or '' when there is none.
+const earlierStoreLine = (location) => (location.legacyDir ? `an earlier store is on disk, not read and not removed: ${location.legacyDir}\n` : '');
+
 async function view(project) {
   const location = await storeLocationOf(project, process.env);
   if (location === null) return refused();
   const summary = readSummary(location.dir);
-  process.stdout.write(summary ? `${summary}\n` : 'no autonomous memory summary for this project\n');
+  process.stdout.write(`${summary ? `${summary}\n` : 'no autonomous memory summary for this project\n'}${earlierStoreLine(location)}`);
   return 0;
 }
 
@@ -569,7 +570,7 @@ async function clear(project) {
   const location = await storeLocationOf(project, process.env);
   if (location === null) return refused();
   rmSync(location.dir, { recursive: true, force: true });
-  process.stdout.write('autonomous memory of this project cleared\n');
+  process.stdout.write('autonomous memory of this project cleared\n' + earlierStoreLine(location));
   return 0;
 }
 
@@ -577,10 +578,9 @@ async function clear(project) {
 async function gaps(project, excludeSession) {
   const location = await storeLocationOf(project, process.env);
   if (location === null) return refused();
-  const { dir } = location;
-  const memoryRoot = projectMemoryRootOf(project);
+  const { dir, root } = location;
   const jobs = readJobs(dir);
-  for (const session of idleSessions(projectTranscriptDir(memoryRoot), Date.now(), excludeSession)) {
+  for (const session of idleSessions(projectTranscriptDir(root), Date.now(), excludeSession)) {
     if (existsSync(join(dir, 'raw', `${session.sid}.md`))) continue;
     if (jobs[session.sid]?.state === 'skipped') continue;
     process.stdout.write(`${session.sid}\n`);
@@ -592,7 +592,7 @@ async function gaps(project, excludeSession) {
 async function skills(words, project, force) {
   const location = await storeLocationOf(project, process.env);
   if (location === null) return refused();
-  const { dir } = location;
+  const { dir, root } = location;
   const [action, name] = words.slice(1);
   if (action === 'list') {
     const skillsDir = join(dir, 'skills');
@@ -611,7 +611,7 @@ async function skills(words, project, force) {
       process.stderr.write(`no draft named ${name}\n`);
       return 1;
     }
-    const target = join(projectSkillsDir(projectMemoryRootOf(project)), `${name}.md`);
+    const target = join(projectSkillsDir(root), `${name}.md`);
     if (existsSync(target) && !force) {
       process.stderr.write(`${target} exists; use --force to replace it\n`);
       return 1;

@@ -143,7 +143,7 @@ export const notepadWritePriorityTool: ToolDefinition<{
     try {
       const root = notepadRootOf(workingDirectory);
 
-      const decision = memoryGuardEnabled() ? await judgeMemoryWrite(guardWikiRoot(workingDirectory), memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: maskForStorage(content), tags: [] }) : null;
+      const decision = memoryGuardEnabled() ? await judgeMemoryWrite(guardWikiRoot(workingDirectory), memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: maskForStorage(content), tags: [] }, undefined, undefined, workingDirectory) : null;
       const result = setPriorityContext(root, maskForStorage(content));
 
       if (!result.success) {
@@ -199,7 +199,7 @@ export const notepadWriteWorkingTool: ToolDefinition<{
     try {
       const root = notepadRootOf(workingDirectory);
 
-      const decision = memoryGuardEnabled() ? await judgeMemoryWrite(guardWikiRoot(workingDirectory), memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: maskForStorage(content), tags: [] }) : null;
+      const decision = memoryGuardEnabled() ? await judgeMemoryWrite(guardWikiRoot(workingDirectory), memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: maskForStorage(content), tags: [] }, undefined, undefined, workingDirectory) : null;
       const success = addWorkingMemoryEntry(root, maskForStorage(content));
 
       if (!success) {
@@ -250,7 +250,7 @@ export const notepadWriteManualTool: ToolDefinition<{
     try {
       const root = notepadRootOf(workingDirectory);
 
-      const decision = memoryGuardEnabled() ? await judgeMemoryWrite(guardWikiRoot(workingDirectory), memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: maskForStorage(content), tags: [] }) : null;
+      const decision = memoryGuardEnabled() ? await judgeMemoryWrite(guardWikiRoot(workingDirectory), memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: maskForStorage(content), tags: [] }, undefined, undefined, workingDirectory) : null;
       const success = addManualEntry(root, maskForStorage(content));
 
       if (!success) {

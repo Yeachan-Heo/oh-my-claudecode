@@ -6,6 +6,8 @@
 import path from "path";
 import { contextCollector } from "../../features/context-injector/collector.js";
 import { findProjectRoot } from "../rules-injector/finder.js";
+import { isHomeOrFilesystemRoot } from "../../lib/memory-location.js";
+import { memorySwitch } from "../../../scripts/lib/memory-switch.cjs";
 import { resolveHookMemoryRoot } from "./root.js";
 import {
   loadProjectMemory,
@@ -154,9 +156,14 @@ export async function rescanProjectEnvironment(
   });
 }
 
-/** The directory the detector scans for a memory root: its nearest project marker, which may sit above the root. */
+/**
+ * The directory the detector scans for a memory root: its nearest project marker, which may sit above the root. Under
+ * OMC_MEMORY=1 a marker at the home directory or a filesystem root is not a project, so the scan stays at the root.
+ */
 function scanRootOf(memoryRoot: string): string {
-  return findProjectRoot(memoryRoot) ?? memoryRoot;
+  const marker = findProjectRoot(memoryRoot);
+  if (marker === null) return memoryRoot;
+  return memorySwitch("memory", process.env) && isHomeOrFilesystemRoot(marker) ? memoryRoot : marker;
 }
 
 function getScopeKey(projectRoot: string, workingDirectory: string): string {

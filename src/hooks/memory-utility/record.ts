@@ -12,6 +12,7 @@ import { withFileLock } from '../../lib/file-lock.js';
 import { appendObservation, observationId } from '../../lib/memory-utility/observations.js';
 import { rebuildProjection } from '../../lib/memory-utility/projection.js';
 import { OBSERVATION_SCHEMA } from '../../lib/memory-utility/types.js';
+import { memoryStateRoot } from '../../lib/memory-location.js';
 import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { userPromptWords } from '../memory-recall/gate.js';
 import { readState as readRecallState } from '../memory-recall/state.js';
@@ -71,7 +72,7 @@ function emptyUtilityState(): UtilityState {
 }
 
 function statePaths(root: string, sessionId: string) {
-  return resolveSessionStatePaths('memory-utility', sessionId, root, { fileName: 'memory-utility.json' });
+  return resolveSessionStatePaths('memory-utility', sessionId, root, { fileName: 'memory-utility.json', omcRoot: memoryStateRoot(root) });
 }
 
 function stringsOf(value: unknown): string[] {

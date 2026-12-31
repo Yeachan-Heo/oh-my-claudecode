@@ -1,9 +1,9 @@
+/* global process */
 // Autonomous project memory pipeline (scripts/auto-memory.mjs) with a fake claude binary (OMC_CLAUDE_CHILD_BIN): the real
 // claude is never started. The fake records its arguments and environment and answers with the text given in the environment.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
-import process from 'node:process';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { URL, fileURLToPath } from 'node:url';
@@ -165,6 +165,7 @@ function run(box, args, extraEnv = {}) {
   const env = {
     ...process.env,
     HOME: box.home,
+    USERPROFILE: box.home,
     CLAUDE_CONFIG_DIR: box.cfg,
     OMC_AUTO_MEMORY: '1',
     OMC_CLAUDE_CHILD_BIN: box.bin,
@@ -728,6 +729,21 @@ describe('auto memory under OMC_MEMORY=1: the store follows the memory location'
     expect(run(box, ['view', '--project', repo], memory).stdout).toContain('Summary line.');
     expect(run(box, ['view', '--project', worktree], memory).stdout).toContain('Summary line.');
   }, 120000);
+
+  it('names an earlier store of a folder without reading or removing it: view and clear print its path', () => {
+    const box = sandbox();
+    const earlier = storeOf(box, box.project);
+    mkdirSync(earlier, { recursive: true });
+    writeFileSync(join(earlier, 'memory_summary.md'), 'Earlier summary.\n');
+    const viewed = run(box, ['view', '--project', box.project], memory);
+    expect(viewed.status).toBe(0);
+    expect(viewed.stdout).toContain(earlier);
+    expect(viewed.stdout).not.toContain('Earlier summary.');
+    const cleared = run(box, ['clear', '--project', box.project], memory);
+    expect(cleared.status).toBe(0);
+    expect(cleared.stdout).toContain(earlier);
+    expect(readFileSync(join(earlier, 'memory_summary.md'), 'utf8')).toBe('Earlier summary.\n');
+  });
 
   it('refuses a home directory: nothing is read, written or started, and the command says why', () => {
     const box = sandbox();

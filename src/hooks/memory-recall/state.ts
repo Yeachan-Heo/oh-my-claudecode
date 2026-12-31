@@ -6,6 +6,7 @@
 import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { dirname } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { memoryStateRoot } from '../../lib/memory-location.js';
 import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 
 /** Items injected in the last this many turns are not injected again. */
@@ -43,7 +44,7 @@ export function emptyState(): RecallState {
 
 /** The state file of a session, resolved through the canonical session-state path helper. */
 function statePaths(root: string, sessionId: string) {
-  return resolveSessionStatePaths('memory-recall', sessionId, root, { fileName: 'memory-recall.json' });
+  return resolveSessionStatePaths('memory-recall', sessionId, root, { fileName: 'memory-recall.json', omcRoot: memoryStateRoot(root) });
 }
 
 /** The stored state, or an empty one when the file is missing or unreadable. */

@@ -11,7 +11,6 @@ import { searchMemoryWiki, memoryIndexEnabled, globalWikiDir } from '../wiki/mem
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import { getWikiDir, hasActiveLifecycle, readPageFile } from '../wiki/storage.js';
-import { isInsideRepository, loadClaudeMemConfig, loadProviderConfig } from '../../lib/memory-provider/config.js';
 import { changesBlock, keepChangesFit, cpSlice, hintBlock, pointerBlock, precompactBlock, recalledBlock, recalledItemsFit, type ChangeItem, type MemoryItem, type PointerItem } from './format.js';
 import { isNoRecallTurn, isPastQuestion, maskMemoryText, recallGate, recallMode, redactSecrets, sanitizeQuery, userPromptWords, type RecallMode } from './gate.js';
 import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, sha256Of, wordsOf, type Candidate } from './candidates.js';
@@ -22,14 +21,15 @@ import {
   type JudgeConfig, type JudgeFailure,
 } from './judge.js';
 import { DEDUPE_TURNS, expireDedupe, readState, writeState, type RecallState } from './state.js';
-import { externalForbidden, externalRecallText } from './external.js';
+import { autoRecallServiceOf, externalRecallText } from './external.js';
+import { externalForbidden, policyDirsOf } from '../../lib/external-policy.js';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { loadSecretLiterals } from '../../../scripts/lib/secret-literals.mjs';
 
 export interface RecallInput {
   /**
-   * The hook payload's working directory. The repository check and the external switch read it, so a linked worktree
-   * is judged by its own directory as well as by the memory root.
+   * The hook payload's working directory. The external switch reads it and its worktree root, so a linked worktree or a
+   * subdirectory is judged by its own project file as well as by the memory root.
    */
   cwd: string;
   /** Project root: the directory whose .omc/ holds the wiki and the session state. */
@@ -103,16 +103,11 @@ export function attenuatedIds(root: string, env: NodeJS.ProcessEnv = process.env
 }
 
 /**
- * Whether an external memory service is configured with autoRecall (OMC_MEMORY_EXTERNAL_CONFIG) for the working directory `cwd`:
- * inside its repositoryRoot, and not forbidden by the switch of `cwd` or `root`. Only the configuration file is read, so
- * nothing is sent by the check.
+ * Whether an external memory service is configured with autoRecall (OMC_MEMORY_EXTERNAL_CONFIG) and may be searched for the
+ * prompt in `cwd` (see autoRecallServiceOf). Only the configuration files are read, so nothing is sent by the check.
  */
 export function externalAutoRecallOn(cwd: string, root: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  if (externalForbidden(cwd, root)) return false;
-  const claudeMem = loadClaudeMemConfig(env, root);
-  if (claudeMem !== null) return isInsideRepository(claudeMem.repositoryRoot, cwd);
-  const config = loadProviderConfig(env, root);
-  return config !== null && config.autoRecall !== null && isInsideRepository(config.autoRecall.repositoryRoot, cwd);
+  return autoRecallServiceOf(cwd, root, env) !== null;
 }
 
 export function dedupedRecently(state: RecallState, id: string): boolean {
@@ -219,7 +214,8 @@ function rankedBy<T extends { id: string }>(
 
 /**
  * Wiki search hits that are served: not conflicted, not superseded or withdrawn, and not past their valid_until. The local
- * gate searches the index without vectors or writes, and shows no title of a page the team or an import wrote.
+ * gate searches the index without vectors or writes, and shows no title of a page the team or an import wrote. `policyDirs`
+ * are the directories of the prompt's switch, which the search applies to its vectors.
  */
 async function freeHits(
   root: string,
@@ -227,6 +223,7 @@ async function freeHits(
   now: number,
   literals: readonly string[],
   local: boolean,
+  policyDirs: readonly string[],
   signal?: AbortSignal,
 ): Promise<FreeHit[]> {
   if (!memoryIndexEnabled()) return [];
@@ -238,7 +235,9 @@ async function freeHits(
       kinds: ['wiki'],
       signal,
       mask: redactSecrets,
-      ...(local ? { localOnly: true, readOnly: true, now } : {}),
+      localOnly: local,
+      policyDirs,
+      ...(local ? { readOnly: true, now } : {}),
     });
   } catch {
     return [];
@@ -372,10 +371,11 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const approvedIds = new Set(approvedItems.map(item => item.id));
 
   // The local gate sends nothing beyond this machine: no judge, reranker, vectors or external service.
-  // A forbidden working directory or root sends no judge or reranker request, as it sends no external service request.
+  // A forbidden policy directory admits only a literal loopback judge, reranker, search or embedding endpoint.
   const forbidden = externalForbidden(input.cwd, input.root);
-  const judge = deterministic || local || forbidden ? null : judgeConfigFrom(env, input.root);
-  const rerank = deterministic || local || forbidden ? null : rerankConfigFrom(env, input.root);
+  const policyDirs = policyDirsOf(input.cwd, input.root);
+  const judge = deterministic || local ? null : judgeConfigFrom(env, forbidden);
+  const rerank = deterministic || local ? null : rerankConfigFrom(env, forbidden);
   const judgeOpen = judge !== null && state.judgeOffUntil <= now;
   const strong = !local && hits.some(hit => hit.score >= STRONG_HIT);
   let freeItems: MemoryItem[] = [];
@@ -389,7 +389,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
     : null;
   if (pastOK && !strong && !deterministic) {
     // A wiki page that is already approved is injected from its approved text only, once.
-    const found = (await freeHits(input.root, query, now, secrets.literals, local, input.signal))
+    const found = (await freeHits(input.root, query, now, secrets.literals, local, policyDirs, input.signal))
       .filter(hit => !attenuated.has(hit.id) && !byId.has(hit.id) && !dedupedFreeRecently(state, hit.id));
     // The local gate keeps the hits memory-rank.ts scores, best first; the other gates keep the search order.
     const freeFound = local ? rankedBy(found, hit => freeRankOf(hit, input.root), query, input.root, now).map(hit => hit.item) : found;

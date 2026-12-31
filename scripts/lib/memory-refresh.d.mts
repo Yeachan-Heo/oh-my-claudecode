@@ -9,7 +9,7 @@ export interface MemoryRefreshChild {
 
 /** The part of the recall bridge the refresh child calls (src/hooks/memory-recall/bridge.ts). */
 export interface MemoryRefreshBridge {
-  refreshMemoryIndex(root: string | null): Promise<void>;
+  refreshMemoryIndex(root: string | null, directory?: string): Promise<void>;
   anchoredMemoryRoot(cwd: string): string | null;
 }
 

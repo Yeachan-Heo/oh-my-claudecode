@@ -4,7 +4,7 @@ import { formatContextSummary } from '../../../hooks/project-memory/formatter.js
 import { loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import type { ProjectMemory, UserDirective } from '../../../hooks/project-memory/types.js';
 import { confirmCorrection, parseCorrection, rejectCorrection, reviewCorrections, tunePreferences } from '../preferences.js';
-import { setTunerMode } from '../state.js';
+import { readTunerState, setTunerMode } from '../state.js';
 import { HOUR, readCalls, sandbox, setAnswer, writeSubagentTranscript, writeTranscript, type Sandbox } from './helpers.js';
 
 const NOW = Date.parse('2026-12-18T12:00:00.000Z');
@@ -402,7 +402,7 @@ describe('preference tuner', () => {
     for (const hours of [0, 25, 50]) lines.push(...(await tunePreferences({ directory: box.project, now: NOW + hours * HOUR })).lines);
 
     expect(lines.join('\n')).toContain('3 unreadable answers in a row; the messages up to');
-    expect((await directives())[0].checkedAt).toBe(NOW - HOUR / 2);
+    expect(readTunerState(box.project).checkedAt?.['dir-tabs']).toEqual({ '.': NOW - HOUR / 2 });
 
     writeTranscript(box, 'sess-later', [
       { role: 'user', text: 'Please fix the lint errors.', ts: new Date(NOW - HOUR).toISOString() },

@@ -2,9 +2,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
-import { join, parse } from 'path';
-import { resolveMemoryLocation } from '../memory-location.js';
-import { getProjectIdentifier } from '../worktree-paths.js';
+import { dirname, join, parse } from 'path';
+import { checkoutIdentity, legacyProjectMemoryPath, memoryStateRoot, resolveMemoryLocation } from '../memory-location.js';
+import { folderProjectMemoryPath, getOmcRoot, getProjectIdentifier } from '../worktree-paths.js';
 
 // The memory location of a directory: its project root and the .omc that holds its wiki. Two folders that are no
 // repository get two roots; a linked worktree gets the memory of its repository; a home directory or a filesystem root
@@ -257,3 +257,161 @@ describe('resolveMemoryLocation in a workspace inside a repository', () => {
     });
   });
 });
+
+// Each layout of a repository gets the memory location its own project root resolves to again: resolve(projectRoot).omcRoot equals
+// the omcRoot of the directory, with and without OMC_STATE_DIR. A bare repository, its container and its linked worktrees share one .omc.
+describe('memory location layouts', () => {
+  let base: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let home: string;
+
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-layouts-')));
+    home = join(base, 'home');
+    mkdirSync(home);
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+  });
+
+  afterEach(() => {
+    rmSync(base, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+  });
+
+  // One of each layout under `base`, by name.
+  function layouts(): Record<string, string> {
+    const repo = join(base, 'repo');
+    mkdirSync(repo);
+    git(repo, 'init', '-q');
+    git(repo, 'commit', '-q', '--allow-empty', '-m', 'init');
+    mkdirSync(join(repo, 'src'));
+    const bare = join(base, 'repo.git');
+    execFileSync('git', ['clone', '-q', '--bare', repo, bare]);
+    const worktree = join(base, 'worktree');
+    git(repo, 'worktree', 'add', '-q', worktree, '-b', 'feature');
+    const bareWorktree = join(base, 'bare-worktree');
+    git(bare, 'worktree', 'add', '-q', bareWorktree, '-b', 'bare-feature');
+    const container = join(base, 'container');
+    mkdirSync(container);
+    execFileSync('git', ['clone', '-q', '--bare', repo, join(container, '.bare')]);
+    writeFileSync(join(container, '.git'), 'gitdir: ./.bare\n');
+    git(join(container, '.bare'), 'worktree', 'add', '-q', join(container, 'main'), '-b', 'container-feature');
+    const separate = join(base, 'separate');
+    execFileSync('git', ['init', '-q', '--separate-git-dir', join(base, 'separate.git-dir'), separate]);
+    git(separate, 'commit', '-q', '--allow-empty', '-m', 'init');
+    const separateWorktree = join(base, 'separate-worktree');
+    git(separate, 'worktree', 'add', '-q', separateWorktree, '-b', 'separate-feature');
+    const submoduleCase = join(base, 'sub-case');
+    mkdirSync(submoduleCase);
+    const { sub } = makeSubmodule(submoduleCase);
+    const folder = join(base, 'folder');
+    mkdirSync(folder);
+    return { repo, src: join(repo, 'src'), worktree, bare, bareWorktree, container, separate, separateWorktree, sub, folder };
+  }
+
+  it('resolves every layout so that resolve(projectRoot).omcRoot equals its omcRoot, with and without OMC_STATE_DIR', () => {
+    const dirs = layouts();
+    for (const state of ['', join(base, 'state')]) {
+      const env = { ...process.env, OMC_STATE_DIR: state };
+      for (const [name, dir] of Object.entries(dirs)) {
+        const first = resolveMemoryLocation(dir, env);
+        expect(first.ok, name).toBe(true);
+        if (!first.ok) continue;
+        expect(resolveMemoryLocation(first.projectRoot, env), name).toMatchObject({ ok: true, omcRoot: first.omcRoot });
+      }
+    }
+  });
+
+  it('gives a bare repository, its container and their linked worktrees the .omc of the bare repository', () => {
+    const dirs = layouts();
+    const env = { ...process.env, OMC_STATE_DIR: '' };
+    const bareOmc = join(dirs.bare, '.omc');
+    expect(resolveMemoryLocation(dirs.bare, env)).toEqual({ ok: true, projectRoot: dirs.bare, omcRoot: bareOmc, sharedLegacy: null });
+    expect(resolveMemoryLocation(dirs.bareWorktree, env)).toEqual({ ok: true, projectRoot: dirs.bare, omcRoot: bareOmc, sharedLegacy: null });
+    const containerBare = join(dirs.container, '.bare');
+    expect(resolveMemoryLocation(dirs.container, env)).toEqual({
+      ok: true,
+      projectRoot: containerBare,
+      omcRoot: join(containerBare, '.omc'),
+      sharedLegacy: null,
+    });
+    expect(resolveMemoryLocation(join(dirs.container, 'main'), env)).toMatchObject({ ok: true, projectRoot: containerBare });
+  });
+
+  it('gives a separate-git-dir main worktree and its linked worktree the same location', () => {
+    const dirs = layouts();
+    const env = { ...process.env, OMC_STATE_DIR: '' };
+    const expected = { ok: true, projectRoot: dirs.separate, omcRoot: join(dirs.separate, '.omc'), sharedLegacy: null };
+    expect(resolveMemoryLocation(dirs.separate, env)).toEqual(expected);
+    expect(resolveMemoryLocation(dirs.separateWorktree, env)).toEqual(expected);
+  });
+
+  it('keeps the .omc of a linked worktree of a superproject submodule in the main worktree of the superproject', () => {
+    const superBase = join(base, 'super-case');
+    mkdirSync(superBase);
+    const { superproject, sub } = makeSubmodule(superBase);
+    const superWorktree = join(base, 'super-worktree');
+    git(superproject, 'worktree', 'add', '-q', superWorktree, '-b', 'feature');
+    execFileSync('git', ['-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '-q'], { cwd: superWorktree });
+    const env = { ...process.env, OMC_STATE_DIR: '' };
+
+    expect(resolveMemoryLocation(join(superWorktree, 'sub'), env)).toEqual({
+      ok: true,
+      projectRoot: sub,
+      omcRoot: join(superproject, '.omc'),
+      sharedLegacy: null,
+    });
+  });
+
+  it('does not send a workspace marker in a sensitive place to the home directory for a bare repository', () => {
+    const ws = join(base, 'ws');
+    mkdirSync(ws);
+    writeFileSync(join(ws, '.omc-workspace'), '{}\n');
+    const repo = join(base, 'ws-repo');
+    mkdirSync(repo);
+    git(repo, 'init', '-q');
+    git(repo, 'commit', '-q', '--allow-empty', '-m', 'init');
+    const bare = join(ws, 'repo.git');
+    execFileSync('git', ['clone', '-q', '--bare', repo, bare]);
+    const worktree = join(ws, 'wt');
+    git(bare, 'worktree', 'add', '-q', worktree, '-b', 'feature');
+    const env = { ...process.env, OMC_STATE_DIR: '' };
+
+    const fromBare = resolveMemoryLocation(bare, env);
+    expect(fromBare).toEqual({ ok: true, projectRoot: bare, omcRoot: join(bare, '.omc'), sharedLegacy: null });
+    expect(resolveMemoryLocation(worktree, env)).toEqual(fromBare);
+    expect(fromBare.ok && fromBare.omcRoot).not.toBe(join(home, '.omc'));
+  });
+
+  it('names the checkout by its git directory relative to the common directory', () => {
+    const dirs = layouts();
+    expect(checkoutIdentity(dirs.repo)).toBe('.');
+    expect(checkoutIdentity(dirs.worktree)).toBe('worktrees/worktree');
+    expect(checkoutIdentity(dirs.folder)).toBe('.');
+  });
+
+  it('names the per-folder project memory file of a folder outside git, and only once that file exists', () => {
+    const dirs = layouts();
+    const legacy = folderProjectMemoryPath(dirs.folder);
+    expect(legacyProjectMemoryPath(dirs.folder)).toBeNull();
+    mkdirSync(dirname(legacy), { recursive: true });
+    writeFileSync(legacy, '{}\n');
+    expect(legacyProjectMemoryPath(dirs.folder)).toBe(legacy);
+    expect(legacyProjectMemoryPath(dirs.repo)).toBeNull();
+  });
+
+  it('returns the .omc of the location under OMC_MEMORY=1, throws the reason of a refusal, and is getOmcRoot without the switch', () => {
+    const dirs = layouts();
+    const plain = { HOME: home, USERPROFILE: home, PATH: process.env.PATH ?? '' };
+    expect(memoryStateRoot(dirs.repo, { ...plain, OMC_MEMORY: '1' })).toBe(join(dirs.repo, '.omc'));
+    expect(() => memoryStateRoot(home, { ...plain, OMC_MEMORY: '1' })).toThrow(/^Memory location refused: .*home directory/);
+    expect(memoryStateRoot(dirs.folder, plain)).toBe(getOmcRoot(dirs.folder, plain));
+  });
+});
+

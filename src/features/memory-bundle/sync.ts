@@ -8,6 +8,9 @@
  * is older than `live`, which then stays; on a tie of times the local text is kept as a conflict copy too. In any other case both sides changed: the strictly newer `updated` time wins, and a tie takes the incoming version. The losing text is written to
  * `state/memory-sync/conflicts/`, and so is the local text that a masked version replaces, so no text a device wrote is lost.
  * A skill is matched by its location, not by its id: two skill files can share one folder name.
+ * Under OMC_MEMORY=1 the checkouts of one memory share its notes, directives, wiki pages and notepad. A pull takes those only from a device folder that is
+ * not a checkout of that memory, so a page removed here does not come back from another checkout's folder. Each checkout keeps its own skills and the
+ * versions it has seen of them.
  * Deletions are not propagated. A damaged bundle (a critical lint issue or an unreadable one) is rejected; a skill whose location goes
  * through a symbolic link is skipped with a warning and its text goes once to the conflicts; the other devices still import.
  */
@@ -15,6 +18,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { machineIdReading } from '../../utils/cache-occupancy.js';
@@ -32,7 +36,7 @@ import {
   writeBundleDir,
 } from './bundle.js';
 import { buildMemoryBundle, collectElements, hasSkillLink, maskElement, memoryOmcRootOf, skillPathOf } from './collect.js';
-import { blacklistRefusalOf, copyName, importMemoryBundle, syncKeyOf, unreadableReason } from './import.js';
+import { blacklistRefusalOf, copyName, importMemoryBundle, MAIN_CHECKOUT, skillCheckoutOf, syncKeyOf, unreadableReason } from './import.js';
 import { lintBundle } from './lint.js';
 
 export interface SyncOptions {
@@ -118,11 +122,17 @@ type SyncBase = Record<string, string>;
 
 /** What the sync keeps between runs, in `state/memory-sync/base.json`. */
 interface SyncState {
-  /** Per device folder: the version of each element in that folder at the last pull from it, by sync key. */
+  /** Per device folder: the version of each shared element (note, directive, wiki page, notepad) in that folder at the last pull from it, by sync key. */
   devices: Record<string, SyncBase>;
+  /** Per checkout (see skillCheckoutOf): per device folder, the version of each skill in that folder at the last pull from it, by sync key. */
+  skills: Record<string, Record<string, SyncBase>>;
+  /** The device ids of the checkouts of this memory (OMC_MEMORY=1). Their folders hold the same shared elements, so a pull takes only their skills. */
+  worktrees: string[];
 }
 
 const CONFLICT_KINDS = new Set(['note', 'directive', 'wiki', 'skill', 'notepad']);
+/** The elements the checkouts of one memory share. A pull takes them only from a device folder that is not a checkout of that memory. */
+const SHARED_KINDS = new Set(['note', 'directive', 'wiki', 'notepad']);
 
 function baseFile(projectRoot: string): string {
   return join(memoryOmcRootOf(projectRoot), 'state', 'memory-sync', 'base.json');
@@ -130,12 +140,29 @@ function baseFile(projectRoot: string): string {
 
 function readState(projectRoot: string): SyncState {
   const file = baseFile(projectRoot);
-  if (!existsSync(file)) return { devices: {} };
+  const state: SyncState = { devices: {}, skills: {}, worktrees: [] };
+  if (!existsSync(file)) return state;
   try {
     const stored = JSON.parse(readFileSync(file, 'utf8')) as Partial<SyncState>;
-    return { devices: stored.devices ?? {} };
+    state.skills = stored.skills ?? {};
+    state.worktrees = Array.isArray(stored.worktrees) ? stored.worktrees : [];
+    // An earlier version kept the skills of every checkout in `devices`: they are the main worktree's, as the journal of an earlier version is.
+    for (const [device, base] of Object.entries(stored.devices ?? {})) {
+      const shared: SyncBase = {};
+      for (const [key, version] of Object.entries(base)) {
+        if (!key.startsWith('skill:')) {
+          shared[key] = version;
+          continue;
+        }
+        const main = state.skills[MAIN_CHECKOUT] ?? {};
+        main[device] = { ...main[device], [key]: version };
+        state.skills[MAIN_CHECKOUT] = main;
+      }
+      state.devices[device] = shared;
+    }
+    return state;
   } catch {
-    return { devices: {} };
+    return { devices: {}, skills: {}, worktrees: [] };
   }
 }
 
@@ -147,6 +174,24 @@ function conflictElementsOf(incoming: Map<string, string>): Array<{ path: string
     if (CONFLICT_KINDS.has(element.kind)) found.push({ path, key: syncKeyOf(element), element });
   }
   return found;
+}
+
+/**
+ * The bundle without its shared elements (notes, directives, wiki pages and the notepad), for a device folder that is another checkout of this
+ * memory: those elements are the memory's own and are not taken from that folder. Its skills stay, and the rest of the bundle with them.
+ */
+function withoutSharedElements(files: Map<string, string>): Map<string, string> {
+  const kept = new Map<string, string>();
+  let left = false;
+  for (const [path, text] of files) {
+    if (isConceptPath(path) && SHARED_KINDS.has(elementsOf(new Map([[path, text]]))[0].kind)) {
+      left = true;
+      continue;
+    }
+    kept.set(path, text);
+  }
+  if (left) refreshBundleIndex(kept);
+  return kept;
 }
 
 /** Whether the import can write a skill on this device: its location does not go through a symbolic link. */
@@ -171,12 +216,13 @@ function localCopy(raw: BundleElement, device: string, now: Date, stamp: string)
  * Compares each incoming element with the local one of the same key, against the version this device last pulled from the folder. The
  * local elements are read again for each folder, so `live` is the local version as it is now, after the folders pulled before.
  */
-async function planConflicts(projectRoot: string, incoming: Map<string, string>, device: string, now: Date, state: SyncState): Promise<ConflictPlan> {
+async function planConflicts(projectRoot: string, incoming: Map<string, string>, device: string, now: Date, state: SyncState, checkout: string): Promise<ConflictPlan> {
   const plan: ConflictPlan = { dropped: new Set(), copies: [] };
   // The local elements unmasked: a conflict copy keeps the local text as it is. The comparisons use the masked form.
   const local = new Map((await collectElements(projectRoot, { masked: false, events: false })).map((element) => [syncKeyOf(element), element] as const));
   const stamp = now.toISOString().replace(/[:.]/g, '-');
-  const seenFrom = state.devices[device] ?? {};
+  // The versions this device folder held at the last pull: the shared ones, and the skills of this checkout. The keys do not overlap.
+  const seenFrom: SyncBase = { ...(state.devices[device] ?? {}), ...(state.skills[checkout]?.[device] ?? {}) };
   for (const { path, key, element } of conflictElementsOf(incoming)) {
     const raw = local.get(key);
     if (element.kind === 'skill' && !skillWritable(projectRoot, element)) {
@@ -232,11 +278,15 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
   const memoryOmc = memoryOmcRootOf(options.projectRoot);
   const identity = deviceIdOf(options.projectRoot);
   const device = identity.id;
+  const checkout = skillCheckoutOf(options.projectRoot);
   const shared = resolve(options.dir);
   mkdirSync(shared, { recursive: true });
   const report: SyncReport = { changed: 0, pulled: [], rejected: [], pushed: 0, warnings: identity.warning ? [identity.warning] : [], code: 0 };
   const conflictDir = join(memoryOmc, 'state', 'memory-sync', 'conflicts');
   const state = readState(options.projectRoot);
+  // Under OMC_MEMORY=1 this checkout is registered, so the other checkouts of the memory take only its skills from its folder.
+  const registering = memorySwitch('memory', process.env) && !state.worktrees.includes(device);
+  if (registering) state.worktrees.push(device);
 
   if (options.pull) {
     for (const entry of readdirSync(shared).sort()) {
@@ -274,9 +324,12 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
         report.rejected.push({ device: entry, reason: blacklisted });
         continue;
       }
+      // A device folder of another checkout of this memory: its shared elements are not taken (see withoutSharedElements).
+      const worktree = state.worktrees.includes(entry);
+      const folder = worktree ? withoutSharedElements(incoming) : incoming;
       try {
-        const plan = await planConflicts(options.projectRoot, incoming, entry, now, state);
-        const kept = new Map(incoming);
+        const plan = await planConflicts(options.projectRoot, folder, entry, now, state, checkout);
+        const kept = new Map(folder);
         if (plan.dropped.size > 0) {
           for (const path of plan.dropped) kept.delete(path);
           refreshBundleIndex(kept);
@@ -293,15 +346,23 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
         // The bundle is in: this device has seen its folder as it is now. An element the import skipped is seen too, so it is not
         // retried, and its conflict copies are not made again. A skill or the notepad whose file could not be written is the exception: it
         // keeps the version this folder held at the last pull, or no version when there was none, so the next pull takes it again.
-        const previous = state.devices[entry] ?? {};
-        const versions: SyncBase = {};
-        for (const { key, element } of conflictElementsOf(incoming)) versions[key] = versionOf(element);
+        const previousShared = state.devices[entry] ?? {};
+        const previousSkills = state.skills[checkout]?.[entry] ?? {};
+        const sharedVersions: SyncBase = {};
+        const skillVersions: SyncBase = {};
+        for (const { key, element } of conflictElementsOf(folder)) {
+          if (element.kind === 'skill') skillVersions[key] = versionOf(element);
+          else sharedVersions[key] = versionOf(element);
+        }
         for (const element of result.failed) {
           const key = syncKeyOf(element);
+          const versions = element.kind === 'skill' ? skillVersions : sharedVersions;
+          const previous = element.kind === 'skill' ? previousSkills : previousShared;
           if (previous[key] === undefined) delete versions[key];
           else versions[key] = previous[key];
         }
-        state.devices[entry] = versions;
+        if (!worktree) state.devices[entry] = sharedVersions;
+        state.skills[checkout] = { ...state.skills[checkout], [entry]: skillVersions };
         report.warnings.push(...result.warnings.map((warning) => `${entry}: ${warning}`));
         report.pulled.push({ device: entry, written: result.written, unchanged: result.unchanged, conflicts: plan.copies.length });
         report.changed += result.written + plan.copies.length;
@@ -335,7 +396,7 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
     report.changed += written;
   }
 
-  if (options.pull) {
+  if (options.pull || registering) {
     mkdirSync(join(memoryOmc, 'state', 'memory-sync'), { recursive: true });
     atomicWriteFileSync(baseFile(options.projectRoot), `${JSON.stringify(state, null, 2)}\n`);
   }

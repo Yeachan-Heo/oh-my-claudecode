@@ -7,10 +7,11 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'fs';
 import { dirname, join, resolve } from 'path';
 
-import { getGitTopLevel, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
+import { getGitTopLevel, getProjectOmcDir, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { resolveSessionMemoryRoot } from '../project-memory/root.js';
 import {
   getWikiDir,
@@ -47,7 +48,11 @@ export function onSessionStart(data: { cwd?: string }): { additionalContext?: st
     // The memory root is the session root: openConflicts would otherwise re-anchor it, and under OMC_MEMORY=1 that is another directory.
     const conflicts = memoryGuardEnabled() ? openConflicts(root, root).length : 0;
     const conflictNotice = conflicts > 0 ? [`[Memory: ${conflicts} conflict${conflicts === 1 ? '' : 's'} waiting for review]`] : [];
-    const notices = [...conflictNotice, ...sharedLegacyNotice(root, session.sharedLegacy)];
+    const notices = [
+      ...conflictNotice,
+      ...sharedLegacyNotice(root, session.sharedLegacy),
+      ...worktreeLegacyNotice(root, data.cwd || process.cwd()),
+    ];
     if (!existsSync(wikiDir)) {
       // No wiki yet, nothing to inject, but the notices still apply.
       return notices.length > 0 ? { additionalContext: notices.join('\n') } : {};
@@ -115,30 +120,82 @@ export function onPreCompact(data: { cwd?: string }): { additionalContext?: stri
   }
 }
 
-/** The wiki directory name in the shared ~/.omc, as storage.ts writes it. */
+/** The wiki directory name in a .omc directory, as storage.ts writes it. */
 const LEGACY_WIKI_DIR = 'wiki';
-/** Markers of the legacy notices already shown, one per project, in the shared ~/.omc. */
+/** The notepad and the project memory file in a .omc directory, as their writers name them. */
+const LEGACY_NOTEPAD_FILE = 'notepad.md';
+const LEGACY_PROJECT_MEMORY_FILE = 'project-memory.json';
+/** Markers of the legacy notices already shown, one per project and source directory. */
 const LEGACY_NOTICE_DIR = 'legacy-wiki-notices';
 
 /**
+ * Returns `text` once for `key`: a marker in `source` records it, so a later session start stays silent. Nothing is moved or
+ * copied. A marker that cannot be written leaves the session start unchanged.
+ */
+function noticeOnce(source: string, key: string, text: string): string[] {
+  try {
+    const marker = join(source, LEGACY_NOTICE_DIR, createHash('sha256').update(key).digest('hex').slice(0, 16));
+    if (existsSync(marker)) return [];
+    mkdirSync(dirname(marker), { recursive: true });
+    writeFileSync(marker, key);
+    return [text];
+  } catch {
+    return [];
+  }
+}
+
+/** Whether a wiki directory holds at least one page. A directory that cannot be read holds none. */
+function holdsPages(wikiDir: string): boolean {
+  try {
+    return existsSync(wikiDir) && readdirSync(wikiDir).some(isPageFilename);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * One line for a project outside git whose wiki pages from before OMC_MEMORY are still in the shared ~/.omc/wiki. The notice
- * is shown once per project (a marker in the shared directory records it). Nothing is moved or copied.
+ * is shown once per project. Nothing is moved or copied.
  */
 function sharedLegacyNotice(root: string, sharedLegacy: string | null): string[] {
   if (sharedLegacy === null) return [];
   const gitRoot = getGitTopLevel(root);
   if (gitRoot !== null && resolve(gitRoot) === resolve(root)) return [];
   const legacyWiki = join(sharedLegacy, LEGACY_WIKI_DIR);
+  if (!holdsPages(legacyWiki)) return [];
+  return noticeOnce(
+    sharedLegacy,
+    root,
+    `[Wiki: pages from before OMC_MEMORY are in ${legacyWiki}; this project does not read them. Nothing was moved.]`,
+  );
+}
+
+/**
+ * One line for a linked worktree whose own .omc still holds wiki pages, a notepad or project memory from before OMC_MEMORY=1.
+ * The session reads the memory of its repository, so the line names those files and nothing is moved. The notice is shown
+ * once per worktree and repository.
+ */
+function worktreeLegacyNotice(root: string, cwd: string): string[] {
+  if (!memorySwitch('memory', process.env)) return [];
+  const worktree = getGitTopLevel(cwd);
+  if (worktree === null || canonicalDir(worktree) === root) return [];
+  const omcDir = getProjectOmcDir(worktree);
+  const held = holdsPages(join(omcDir, LEGACY_WIKI_DIR))
+    || existsSync(join(omcDir, LEGACY_NOTEPAD_FILE))
+    || existsSync(join(omcDir, LEGACY_PROJECT_MEMORY_FILE));
+  if (!held) return [];
+  return noticeOnce(
+    omcDir,
+    root,
+    `[Memory: ${omcDir} holds wiki pages, a notepad or project memory from before OMC_MEMORY; this session reads the memory of ${root}. Nothing was moved.]`,
+  );
+}
+
+function canonicalDir(dir: string): string {
   try {
-    if (!existsSync(legacyWiki) || !readdirSync(legacyWiki).some(isPageFilename)) return [];
-    const marker = join(sharedLegacy, LEGACY_NOTICE_DIR, createHash('sha256').update(root).digest('hex').slice(0, 16));
-    if (existsSync(marker)) return [];
-    mkdirSync(dirname(marker), { recursive: true });
-    writeFileSync(marker, root);
-    return [`[Wiki: pages from before OMC_MEMORY are in ${legacyWiki}; this project does not read them. Nothing was moved.]`];
+    return realpathSync.native(dir);
   } catch {
-    // Best-effort notice: a marker that cannot be written leaves the session start unchanged.
-    return [];
+    return resolve(dir);
   }
 }
 

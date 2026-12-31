@@ -1549,11 +1549,37 @@ describe('local gate (OMC_MEMORY=1)', () => {
 });
 
 describe('external switch by repository and working directory', () => {
+  const REMOTE_JUDGE = 'https://judge.example/v1/chat';
+  const REMOTE_RERANK = 'https://rerank.example/v1';
   const relevantVerdict = (): Response => new Response(JSON.stringify({
     choices: [{ message: { content: '{"verdicts":[{"n":1,"verdict":"relevant"}]}' } }],
   }));
+  let savedIndex: string | undefined;
 
-  it('leaves a second project on the local gate when another repository is configured for autoRecall', async () => {
+  beforeEach(() => {
+    savedIndex = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+  });
+
+  afterEach(() => {
+    clearWorktreeCache();
+    if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+    else process.env.OMC_MEMORY_INDEX = savedIndex;
+  });
+
+  /** A main repository and a linked worktree of it, both under the test root. */
+  async function linkedWorktree(): Promise<{ main: string; worktree: string }> {
+    const main = path.join(root, 'main');
+    const worktree = path.join(root, 'worktree');
+    await fsp.mkdir(main);
+    execFileSync('git', ['init', '-q'], { cwd: main });
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'init'], { cwd: main });
+    execFileSync('git', ['worktree', 'add', '-q', worktree], { cwd: main });
+    clearWorktreeCache();
+    return { main, worktree };
+  }
+
+  it('leaves a second project on the local gate when another repository is configured for autoRecall, and its directive does not leave', async () => {
     const repoA = path.join(root, 'repo-a');
     const repoB = path.join(root, 'repo-b');
     await fsp.mkdir(repoA);
@@ -1568,59 +1594,118 @@ describe('external switch by repository and working directory', () => {
     expect(externalAutoRecallOn(repoA, repoA, env)).toBe(true);
     expect(externalAutoRecallOn(repoB, repoB, env)).toBe(false);
     expect(recallGate(env, externalAutoRecallOn(repoB, repoB, env))).toBe('local');
+    await saveProjectMemory(repoB, projectMemory({
+      userDirectives: [{ id: 'd1', timestamp: 1, directive: 'Deploy only on Thursdays', source: 'explicit', priority: 'high' }],
+      customNotes: [],
+    }));
 
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({ context: 'earlier work' })));
     try {
-      await runRecall({ root: repoB, cwd: repoB, utilityRoot: repoB, sessionId: SESSION, prompt: PAST_PROMPT, env, now: Date.now() });
+      const local = await runRecall({ root: repoB, cwd: repoB, utilityRoot: repoB, sessionId: SESSION, prompt: PAST_PROMPT, env, now: Date.now() });
+      expect(local.context ?? '').not.toContain('Deploy only on Thursdays');
       expect(fetchSpy).not.toHaveBeenCalled();
+      // The same directive is injected by the escalate gate, so the local gate is what keeps it out.
+      const escalate = await runRecall({
+        root: repoB, cwd: repoB, utilityRoot: repoB, sessionId: `${SESSION}-escalate`, prompt: PAST_PROMPT,
+        env: ON, now: Date.now(),
+      });
+      expect(escalate.context).toContain('Deploy only on Thursdays');
     } finally {
       fetchSpy.mockRestore();
     }
   });
 
   it('sends no judge, reranker or external request from a worktree that forbids external LLM, and sends them once it does not', async () => {
-    const main = path.join(root, 'main');
-    const worktree = path.join(root, 'worktree');
-    await fsp.mkdir(main);
-    execFileSync('git', ['init', '-q'], { cwd: main });
-    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'init'], { cwd: main });
-    execFileSync('git', ['worktree', 'add', '-q', worktree], { cwd: main });
-    clearWorktreeCache();
+    const { main, worktree } = await linkedWorktree();
     const file = path.join(home, 'external-memory-worktree.json');
     await fsp.writeFile(file, JSON.stringify({
       provider: { type: 'claude-mem', baseUrl: 'http://127.0.0.1:9', tokenEnv: 'OMC_TEST_CMEM_TOKEN' },
       scope: { userId: 'user-1' },
-      autoRecall: { repositoryRoot: worktree },
+      autoRecall: { repositoryRoot: main },
     }));
     const forbiddenFile = path.join(worktree, '.claude', 'omc.jsonc');
-    const judgeEnv = { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' };
-    const rerankEnv = { ...ON, OMC_MEMORY_RERANK_URL: 'http://127.0.0.1:9/rerank' };
+    // The judge and the reranker are at remote addresses: the switch refuses them, and a loopback one is allowed (see below).
+    const judgeEnv = { ...ON, OMC_MEMORY_JUDGE_URL: REMOTE_JUDGE };
+    const rerankEnv = { ...ON, OMC_MEMORY_RERANK_URL: REMOTE_RERANK };
     const externalEnv = { ...ON, OMC_TEST_CMEM_TOKEN: 'cmem-token', OMC_MEMORY_EXTERNAL_CONFIG: file };
-    const ask = (cwd: string, env: NodeJS.ProcessEnv, sessionId: string): Promise<RecallResult> =>
-      runRecall({ root: main, cwd, utilityRoot: main, sessionId, prompt: PAST_PROMPT, env, now: Date.now() });
-    const savedIndex = process.env.OMC_MEMORY_INDEX;
-    process.env.OMC_MEMORY_INDEX = '1';
+    const ask = (env: NodeJS.ProcessEnv, sessionId: string): Promise<RecallResult> =>
+      runRecall({ root: main, cwd: worktree, utilityRoot: main, sessionId, prompt: PAST_PROMPT, env, now: Date.now() });
     writePage(main, wikiPage('checklist.md', 'Deploy checklist', 'Deploy notes in full.', { recall: true }));
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => relevantVerdict());
     try {
       await fsp.mkdir(path.dirname(forbiddenFile), { recursive: true });
       await fsp.writeFile(forbiddenFile, JSON.stringify({ security: { disableExternalLLM: true } }));
       expect(externalAutoRecallOn(worktree, main, externalEnv)).toBe(false);
-      await ask(worktree, judgeEnv, `${SESSION}-judge`);
-      await ask(worktree, rerankEnv, `${SESSION}-rerank`);
-      await ask(worktree, externalEnv, `${SESSION}-service`);
+      await ask(judgeEnv, `${SESSION}-judge`);
+      await ask(rerankEnv, `${SESSION}-rerank`);
+      await ask(externalEnv, `${SESSION}-service`);
       expect(fetchSpy).not.toHaveBeenCalled();
 
       await fsp.rm(forbiddenFile);
+      fetchSpy.mockClear();
       expect(externalAutoRecallOn(worktree, main, externalEnv)).toBe(true);
-      await ask(worktree, judgeEnv, `${SESSION}-judge-allowed`);
-      expect(fetchSpy).toHaveBeenCalled();
+      await ask(judgeEnv, `${SESSION}-judge-allowed`);
+      await ask(rerankEnv, `${SESSION}-rerank-allowed`);
+      await ask(externalEnv, `${SESSION}-service-allowed`);
+      const urls = fetchSpy.mock.calls.map(call => String(call[0]));
+      expect(urls.some(url => url.startsWith(REMOTE_JUDGE))).toBe(true);
+      expect(urls.some(url => url.startsWith(`${REMOTE_RERANK}/rerank`))).toBe(true);
+      expect(urls.some(url => url.startsWith('http://127.0.0.1:9'))).toBe(true);
     } finally {
       fetchSpy.mockRestore();
-      clearWorktreeCache();
-      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
-      else process.env.OMC_MEMORY_INDEX = savedIndex;
     }
+  });
+
+  it('applies a switch in the worktree root to a session in a subdirectory of it, and a loopback judge still works', async () => {
+    const { main, worktree } = await linkedWorktree();
+    const src = path.join(worktree, 'src');
+    await fsp.mkdir(src);
+    await fsp.mkdir(path.join(worktree, '.claude'));
+    await fsp.writeFile(path.join(worktree, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+    const file = path.join(home, 'external-memory-subdirectory.json');
+    await fsp.writeFile(file, JSON.stringify({
+      provider: { type: 'claude-mem', baseUrl: 'http://127.0.0.1:9', tokenEnv: 'OMC_TEST_CMEM_TOKEN' },
+      scope: { userId: 'user-1' },
+      autoRecall: { repositoryRoot: main },
+    }));
+    const externalEnv = { ...ON, OMC_TEST_CMEM_TOKEN: 'cmem-token', OMC_MEMORY_EXTERNAL_CONFIG: file };
+    writePage(main, wikiPage('checklist.md', 'Deploy checklist', 'Deploy notes in full.', { recall: true }));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => relevantVerdict());
+    try {
+      expect(externalAutoRecallOn(src, main, externalEnv)).toBe(false);
+      await runRecall({
+        root: main, cwd: src, utilityRoot: main, sessionId: `${SESSION}-remote`, prompt: PAST_PROMPT,
+        env: { ...ON, OMC_MEMORY_JUDGE_URL: REMOTE_JUDGE }, now: Date.now(),
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      await runRecall({
+        root: main, cwd: src, utilityRoot: main, sessionId: `${SESSION}-loopback`, prompt: PAST_PROMPT,
+        env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' }, now: Date.now(),
+      });
+      const urls = fetchSpy.mock.calls.map(call => String(call[0]));
+      expect(urls).toContain('http://127.0.0.1:9/judge');
+      expect(urls.every(url => url.startsWith('http://127.0.0.1:9/'))).toBe(true);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('checks the repository of autoRecall against the memory root without OMC_MEMORY=1, and against the working directory with it', async () => {
+    const repo = path.join(root, 'repo');
+    const app = path.join(repo, 'packages', 'app');
+    await fsp.mkdir(app, { recursive: true });
+    const file = path.join(home, 'external-memory-scope.json');
+    await fsp.writeFile(file, JSON.stringify({
+      provider: { type: 'claude-mem', baseUrl: 'http://127.0.0.1:9', tokenEnv: 'OMC_TEST_CMEM_TOKEN' },
+      scope: { userId: 'user-1' },
+      autoRecall: { repositoryRoot: app },
+    }));
+    const env = { OMC_TEST_CMEM_TOKEN: 'cmem-token', OMC_MEMORY_EXTERNAL_CONFIG: file };
+    // The memory root is the repository, which lies above the configured root.
+    expect(externalAutoRecallOn(app, repo, env)).toBe(false);
+    // With OMC_MEMORY=1 the working directory is checked, and it lies inside the configured root.
+    expect(externalAutoRecallOn(app, repo, { ...env, OMC_MEMORY: '1' })).toBe(true);
   });
 });
 

@@ -121,14 +121,14 @@ describe('memory refresh', () => {
     it('rebuilds the index of the anchored root of the directory and releases the lock', async () => {
       writeLock('4321');
       const bridge: MemoryRefreshBridge = {
-        refreshMemoryIndex: vi.fn(async (_root: string) => {}),
+        refreshMemoryIndex: vi.fn(async (_root: string | null, _directory?: string) => {}),
         anchoredMemoryRoot: vi.fn((_cwd: string) => '/repo'),
       };
 
       await runMemoryRefresh({ directory: '/repo/sub', lockPath, bridge });
 
       expect(bridge.anchoredMemoryRoot).toHaveBeenCalledWith('/repo/sub');
-      expect(bridge.refreshMemoryIndex).toHaveBeenCalledWith('/repo');
+      expect(bridge.refreshMemoryIndex).toHaveBeenCalledWith('/repo', '/repo/sub');
       expect(existsSync(lockPath)).toBe(false);
     });
 
@@ -143,7 +143,7 @@ describe('memory refresh', () => {
     it('releases the lock when the rebuild throws', async () => {
       writeLock('4321');
       const bridge: MemoryRefreshBridge = {
-        refreshMemoryIndex: vi.fn(async (_root: string): Promise<void> => {
+        refreshMemoryIndex: vi.fn(async (_root: string | null, _directory?: string): Promise<void> => {
           throw new Error('disk full');
         }),
         anchoredMemoryRoot: vi.fn((_cwd: string) => '/repo'),
@@ -156,7 +156,7 @@ describe('memory refresh', () => {
     it('releases the lock and does nothing when the memory location is refused (null root)', async () => {
       writeLock('4321');
       const bridge: MemoryRefreshBridge = {
-        refreshMemoryIndex: vi.fn(async (_root: string | null) => {}),
+        refreshMemoryIndex: vi.fn(async (_root: string | null, _directory?: string) => {}),
         anchoredMemoryRoot: vi.fn((_cwd: string) => null),
       };
 

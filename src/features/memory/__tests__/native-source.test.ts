@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { nativeMemoryDir } from '../../../../scripts/lib/native-memory-dir.mjs';
 import { readNativeMemoryEntries } from '../native-source.js';
+import { grantProjectConsent, ProjectRegistryError, registerProject, resolveProject } from '../projects.js';
 
 const failing = vi.hoisted(() => ({ name: '' }));
 
@@ -79,6 +80,21 @@ function makeProject(name: string): { project: string; memory: string } {
 
 function ids(entries: { id: string }[]): string[] {
   return entries.map((entry) => entry.id);
+}
+
+// Runs git with a test identity, so that commits need no global configuration.
+function git(cwd: string, args: string[]): void {
+  execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', ...args], {
+    cwd,
+    stdio: 'ignore',
+  });
+}
+
+// A repository with one commit, so that it can have linked worktrees and submodules.
+function makeRepo(dir: string): void {
+  mkdirSync(dir, { recursive: true });
+  git(dir, ['init', '-q']);
+  git(dir, ['commit', '--allow-empty', '-q', '-m', 'init']);
 }
 
 describe('readNativeMemoryEntries', () => {
@@ -272,9 +288,76 @@ describe('readNativeMemoryEntries', () => {
 
     const lent = join(box, 'lent');
     execFileSync('git', ['init', '-q', lent], { stdio: 'ignore' });
+    writeFile(join(nativeMemoryDir(lent) as string, 'secret.md'), 'secret of another project');
     writeFileSync(join(project, '.git'), `gitdir: ${join(lent, '.git')}\n`);
 
+    // The project would read the notes of lent without the refusal; the test is only meaningful while that holds.
+    expect(nativeMemoryDir(project)).toBe(nativeMemoryDir(lent));
+
     expect(readNativeMemoryEntries(project)).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')('returns nothing when the .git link of the project names the git directory of another repository', () => {
+    const { project, memory } = makeProject('linked');
+    writeFile(join(memory, 'kept.md'), 'kept');
+    const lent = join(box, 'lent');
+    makeRepo(lent);
+    grantProjectConsent(lent);
+    symlinkSync(join(lent, '.git'), join(project, '.git'), 'dir');
+
+    expect(readNativeMemoryEntries(project)).toEqual([]);
+    expect(() => registerProject(project)).toThrow(ProjectRegistryError);
+    expect(resolveProject(lent)?.consent).toBe(true);
+  });
+
+  it('returns nothing when the .git directory of the project names another common directory through commondir', () => {
+    const { project, memory } = makeProject('common');
+    writeFile(join(memory, 'kept.md'), 'kept');
+    const lent = join(box, 'lent');
+    makeRepo(lent);
+    const admin = join(project, '.git');
+    mkdirSync(admin);
+    writeFileSync(join(admin, 'HEAD'), 'ref: refs/heads/main\n');
+    writeFileSync(join(admin, 'commondir'), `${join(lent, '.git')}\n`);
+
+    expect(readNativeMemoryEntries(project)).toEqual([]);
+  });
+
+  it('returns nothing when the .git file of the project names the administrative directory of a worktree that still exists', () => {
+    const lent = join(box, 'lent');
+    const worktree = join(box, 'lent-wt');
+    const project = join(box, 'borrowing');
+    makeRepo(lent);
+    git(lent, ['worktree', 'add', '-q', '-b', 'feature', worktree]);
+    mkdirSync(project);
+    writeFile(join(nativeMemoryDir(lent) as string, 'secret.md'), 'secret of another project');
+    writeFileSync(join(project, '.git'), `gitdir: ${join(lent, '.git', 'worktrees', 'lent-wt')}\n`);
+
+    expect(readNativeMemoryEntries(project)).toEqual([]);
+    expect(() => registerProject(project)).toThrow(ProjectRegistryError);
+  });
+
+  it('reads the notes of a linked worktree from the memory of its repository', () => {
+    const lent = join(box, 'lent');
+    const worktree = join(box, 'lent-wt');
+    makeRepo(lent);
+    git(lent, ['worktree', 'add', '-q', '-b', 'feature', worktree]);
+    writeFile(join(nativeMemoryDir(lent) as string, 'shared.md'), 'shared note');
+
+    expect(ids(readNativeMemoryEntries(worktree))).toEqual(['shared.md']);
+  });
+
+  it('reads the notes of a submodule from its own memory, not from the superproject', () => {
+    const lib = join(box, 'lib');
+    const parent = join(box, 'parent');
+    makeRepo(lib);
+    makeRepo(parent);
+    git(parent, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', lib, 'vendor/lib']);
+    const submodule = join(parent, 'vendor', 'lib');
+    writeFile(join(nativeMemoryDir(parent) as string, 'parent.md'), 'parent note');
+    writeFile(join(nativeMemoryDir(submodule) as string, 'own.md'), 'own note');
+
+    expect(ids(readNativeMemoryEntries(submodule))).toEqual(['own.md']);
   });
 
   it('reads the project folder when the name variable is not a valid folder name', () => {

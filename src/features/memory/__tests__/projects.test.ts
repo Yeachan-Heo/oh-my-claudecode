@@ -57,6 +57,20 @@ function probeBindMount(): boolean {
   return mounted;
 }
 const canBindMount = probeBindMount();
+// Some Windows setups refuse to make a symbolic link without a privilege: the tests that need one are skipped there.
+function probeSymlink(): boolean {
+  const dir = mkdtempSync(join(tmpdir(), 'omc-link-'));
+  try {
+    mkdirSync(join(dir, 'target'));
+    symlinkSync(join(dir, 'target'), join(dir, 'link'), 'dir');
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+const canSymlink = probeSymlink();
 
 let base = '';
 let savedOmcHome: string | undefined;
@@ -387,6 +401,38 @@ describe('project registry', () => {
     grantProjectConsent(repo);
     mkdirSync(borrowing);
     writeFileSync(join(borrowing, '.git'), `gitdir: ${join(repo, '.git')}\n`);
+
+    expect(() => registerProject(borrowing)).toThrow(ProjectRegistryError);
+    expect(() => grantProjectConsent(borrowing)).toThrow(ProjectRegistryError);
+    expect(() => resolveProject(borrowing)).toThrow(ProjectRegistryError);
+    expect(borrowsForeignGitDir(borrowing)).toBe(true);
+    expect(listProjects()).toHaveLength(1);
+    expect(resolveProject(repo)?.consent).toBe(true);
+  });
+
+  it.skipIf(!canSymlink)("refuses a directory whose .git is a link to another repository's git directory, and gives it no consent", () => {
+    const repo = join(base, 'repo');
+    const linking = join(base, 'linking');
+    makeRepo(repo, 'https://example.com/acme/linked-git.git');
+    grantProjectConsent(repo);
+    mkdirSync(linking);
+    symlinkSync(join(repo, '.git'), join(linking, '.git'), 'dir');
+
+    expect(() => registerProject(linking)).toThrow(ProjectRegistryError);
+    expect(() => grantProjectConsent(linking)).toThrow(ProjectRegistryError);
+    expect(() => resolveProject(linking)).toThrow(ProjectRegistryError);
+    expect(borrowsForeignGitDir(linking)).toBe(true);
+    expect(listProjects()).toHaveLength(1);
+    expect(resolveProject(repo)?.consent).toBe(true);
+  });
+
+  it("refuses a .git directory whose commondir names another repository's git directory, and gives it no consent", () => {
+    const repo = join(base, 'repo');
+    const borrowing = join(base, 'borrowing');
+    makeRepo(repo, 'https://example.com/acme/common.git');
+    grantProjectConsent(repo);
+    git(base, ['init', '-q', borrowing]);
+    writeFileSync(join(borrowing, '.git', 'commondir'), `${join(repo, '.git')}\n`);
 
     expect(() => registerProject(borrowing)).toThrow(ProjectRegistryError);
     expect(() => grantProjectConsent(borrowing)).toThrow(ProjectRegistryError);

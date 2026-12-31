@@ -2,13 +2,14 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
-import { clearWorktreeCache, getWorktreeProjectMemoryPath } from '../lib/worktree-paths.js';
+import { dirname, join } from 'path';
+import { clearWorktreeCache, folderProjectMemoryPath, getWorktreeProjectMemoryPath } from '../lib/worktree-paths.js';
+import { legacyProjectMemoryPath } from '../lib/memory-location.js';
 import { onSessionStart } from '../hooks/wiki/session-hooks.js';
 import { contextCollector } from '../features/context-injector/collector.js';
 import { registerProjectMemoryContext } from '../hooks/project-memory/index.js';
 import { resolveMemoryUtilityRoot, resolveSessionMemoryRoot } from '../hooks/project-memory/root.js';
-import { loadProjectMemory, saveProjectMemory } from '../hooks/project-memory/storage.js';
+import { loadProjectMemory, readableMemoryPath, saveProjectMemory } from '../hooks/project-memory/storage.js';
 import { appendInboxRows, readInbox, type InboxRow } from '../hooks/memory-capture/inbox.js';
 import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand } from '../cli/commands/memory-inbox.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from '../cli/commands/memory-directives.js';
@@ -335,5 +336,78 @@ describe('memory root agreement under OMC_MEMORY=1', () => {
     expect(first).toContain(legacyWiki);
     expect(existsSync(join(project, '.omc', 'wiki'))).toBe(false);
     expect(onSessionStart({ cwd: project })).toEqual({});
+  });
+
+  it('tells a linked worktree once that its own .omc still holds pages from before OMC_MEMORY, and moves nothing', () => {
+    const repo = join(base, 'repo-legacy');
+    const worktree = join(base, 'wt-legacy');
+    mkdirSync(repo);
+    execFileSync('git', ['init', '-q', repo]);
+    execFileSync('git', ['-c', 'user.name=memory-test', '-c', 'user.email=memory-test@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: repo });
+    execFileSync('git', ['worktree', 'add', '-q', '--detach', worktree], { cwd: repo });
+    const oldPage = join(worktree, '.omc', 'wiki', 'old-page.md');
+    mkdirSync(join(worktree, '.omc', 'wiki'), { recursive: true });
+    writeFileSync(oldPage, '---\ntitle: Old Page\n---\n\nOld page body.\n');
+    enterSession(worktree);
+
+    const first = onSessionStart({ cwd: worktree }).additionalContext ?? '';
+    expect(first).toContain(join(worktree, '.omc'));
+    expect(first).toContain(repo);
+    expect(existsSync(oldPage)).toBe(true);
+    expect(onSessionStart({ cwd: worktree })).toEqual({});
+  });
+
+  it('a partial project_memory_write with a language written as a plain name still gives the session its memory', async () => {
+    const app = join(base, 'app-partial');
+    mkdirSync(app);
+    writeFileSync(join(app, 'package.json'), '{}\n');
+    enterSession(app);
+
+    await projectMemoryWriteTool.handler({ memory: { techStack: { languages: ['TypeScript'] } }, workingDirectory: app });
+
+    expect(await registerProjectMemoryContext('session-partial', app)).toBe(true);
+    expect(contextCollector.getPending('session-partial').merged).toContain('TypeScript');
+  });
+
+  it('loads the project memory a folder outside git kept before OMC_MEMORY, and a save moves it to the folder', async () => {
+    const folder = join(base, 'loose');
+    mkdirSync(folder);
+    const legacy = folderProjectMemoryPath(folder);
+    mkdirSync(dirname(legacy), { recursive: true });
+    writeFileSync(legacy, JSON.stringify({
+      version: '1.0.0',
+      lastScanned: Date.now(),
+      projectRoot: folder,
+      techStack: { languages: [{ name: 'Go', version: null, confidence: 'high', markers: ['go.mod'] }], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: [],
+      directoryMap: {},
+      hotPaths: [],
+      userDirectives: [],
+    }));
+    expect(legacyProjectMemoryPath(folder)).toBe(legacy);
+    expect(readableMemoryPath(folder)).toBe(legacy);
+
+    const loaded = await loadProjectMemory(folder);
+    expect(loaded?.techStack.languages.map(language => language.name)).toEqual(['Go']);
+    await saveProjectMemory(folder, loaded!);
+
+    expect(existsSync(getWorktreeProjectMemoryPath(folder))).toBe(true);
+    expect(existsSync(legacy)).toBe(true);
+    expect(readableMemoryPath(folder)).toBe(getWorktreeProjectMemoryPath(folder));
+  });
+
+  it('scans the folder of a session under a home repository, never the home directory that holds the marker', async () => {
+    execFileSync('git', ['init', '-q', home]);
+    writeFileSync(join(home, 'tsconfig.json'), '{}\n');
+    const session = join(home, 'scratch');
+    mkdirSync(session);
+    enterSession(session);
+
+    await registerProjectMemoryContext('session-scratch-scan', session);
+
+    expect((await loadProjectMemory(session))!.techStack.languages).toEqual([]);
   });
 });

@@ -1428,4 +1428,64 @@ describe('omc memory bundle of a linked worktree under OMC_MEMORY=1', () => {
     expect((await loadProjectMemory(main))?.customNotes.map((entry) => entry.content)).toEqual(['imported note']);
     expect(existsSync(join(linked, '.omc', 'project-memory.json'))).toBe(false);
   });
+
+  /** The bundle `bundle-s` of a git source project with a note, and its skill `review.md` at `skill` (null: no skill). Rebuilt under the same id. */
+  async function bundleOf(skill: string | null): Promise<Map<string, string>> {
+    const source = join(base, 'source');
+    if (!existsSync(join(source, '.git'))) {
+      execFileSync('git', ['init', '-q', source]);
+      await writeProjectMemory(source, [note('kept')]);
+    }
+    const path = join(source, '.omc', 'skills', 'review.md');
+    rmSync(path, { force: true });
+    if (skill !== null) writeText(path, skill);
+    return buildMemoryBundle({ projectRoot: source, bundleId: 'bundle-s' });
+  }
+
+  it('a prune in the main worktree keeps its own skill, and removes the skill a linked import created only in the linked worktree', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    const v1 = await bundleOf('# review v1\n');
+    writeText(join(main, '.omc', 'skills', 'review.md'), '# review v1\n');
+    expect((await importMemoryBundle({ projectRoot: linked, files: v1 })).code).toBe(0);
+    const withoutSkill = await bundleOf(null);
+
+    expect((await importMemoryBundle({ projectRoot: main, files: withoutSkill, prune: true })).removed).toBe(0);
+    expect(readFileSync(join(main, '.omc', 'skills', 'review.md'), 'utf8')).toBe('# review v1\n');
+
+    expect((await importMemoryBundle({ projectRoot: linked, files: withoutSkill, prune: true })).removed).toBe(1);
+    expect(existsSync(join(linked, '.omc', 'skills', 'review.md'))).toBe(false);
+  });
+
+  it('updates a skill from v1 to v2 in both worktrees, and each checkout journals its own skill entry', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    const v1 = await bundleOf('# review v1\n');
+    expect((await importMemoryBundle({ projectRoot: main, files: v1 })).code).toBe(0);
+    expect((await importMemoryBundle({ projectRoot: linked, files: v1 })).code).toBe(0);
+    const v2 = await bundleOf('# review v2\n');
+
+    expect((await importMemoryBundle({ projectRoot: main, files: v2 })).code).toBe(0);
+    expect(readFileSync(join(main, '.omc', 'skills', 'review.md'), 'utf8')).toBe('# review v2\n');
+    expect(readFileSync(join(linked, '.omc', 'skills', 'review.md'), 'utf8')).toBe('# review v1\n');
+
+    expect((await importMemoryBundle({ projectRoot: linked, files: v2 })).code).toBe(0);
+    expect(readFileSync(join(linked, '.omc', 'skills', 'review.md'), 'utf8')).toBe('# review v2\n');
+
+    const journal = JSON.parse(readFileSync(join(getOmcRoot(main), 'state', 'memory-import', 'bundles.json'), 'utf8')) as Record<string, Array<{ kind: string; checkout?: string }>>;
+    expect(journal['bundle-s'].filter((entry) => entry.kind === 'skill').map((entry) => entry.checkout).sort()).toEqual(['.', 'worktrees/linked']);
+  });
+
+  it('reads a journal without the checkout field as the main worktree\'s entries', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    expect((await importMemoryBundle({ projectRoot: main, files: await bundleOf('# review v1\n') })).code).toBe(0);
+    const journalFile = join(getOmcRoot(main), 'state', 'memory-import', 'bundles.json');
+    const journal = JSON.parse(readFileSync(journalFile, 'utf8')) as Record<string, Array<Record<string, unknown>>>;
+    for (const entries of Object.values(journal)) for (const entry of entries) delete entry.checkout;
+    writeFileSync(journalFile, JSON.stringify(journal));
+    const withoutSkill = await bundleOf(null);
+
+    expect((await importMemoryBundle({ projectRoot: linked, files: withoutSkill, prune: true })).removed).toBe(0);
+    expect(existsSync(join(main, '.omc', 'skills', 'review.md'))).toBe(true);
+    expect((await importMemoryBundle({ projectRoot: main, files: withoutSkill, prune: true })).removed).toBe(1);
+    expect(existsSync(join(main, '.omc', 'skills', 'review.md'))).toBe(false);
+  });
 });

@@ -31,7 +31,7 @@ export interface NativeMemoryEntry {
 /**
  * The notes of the auto memory directory of the project of `directory`, ordered by file name. Returns [] when the memory is
  * off, the project names its own directory, the directory is shared (a user setting names it for every project), the project
- * name variable names another folder, the directory does not exist, or its checkout borrows another repository's git directory.
+ * name variable names another folder, the directory does not exist, or its git storage is refused by borrowsForeignGitDir.
  * A file that cannot be read is logged and left out; the other files are still returned.
  */
 export function readNativeMemoryEntries(directory: string, env?: Env): NativeMemoryEntry[] {

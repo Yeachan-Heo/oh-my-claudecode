@@ -100,7 +100,7 @@ export function requestMemoryRefresh(directory, env = process.env, { lockPath, s
 export async function runMemoryRefresh({ directory, lockPath, bridge }) {
   try {
     const root = bridge ? bridge.anchoredMemoryRoot(directory) : null;
-    if (root !== null) await bridge.refreshMemoryIndex(root);
+    if (root !== null) await bridge.refreshMemoryIndex(root, directory);
   } finally {
     releaseLock(lockPath);
   }

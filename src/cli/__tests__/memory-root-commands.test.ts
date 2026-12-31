@@ -97,7 +97,7 @@ describe('omc memory and recall_search under OMC_MEMORY=1', () => {
     await addProjectNote(linked, 'deploy', NOTE);
 
     const recalled = await recallSearch({ query: 'deploy friday', scopes: ['project-memory'], workingDirectory: linked });
-    expect(recalled.refusal).toBeUndefined();
+    expect(recalled.refusals).toEqual({});
     expect(recalled.hits.length).toBeGreaterThan(0);
     expect(recalled.hits.every((hit) => hit.scope === 'project-memory')).toBe(true);
 
@@ -142,8 +142,21 @@ describe('omc memory and recall_search under OMC_MEMORY=1', () => {
     }
 
     const refused = await recallSearch({ query: 'deploy', scopes: ['project-memory'], workingDirectory: home });
-    expect(refused.refusal).toContain('home directory');
+    expect(refused.refusals['project-memory']).toContain('home directory');
     expect(refused.hits).toEqual([]);
+  }, 20_000);
+
+  it('finds a note written in a linked worktree with the default scopes, and refuses no memory scope', async () => {
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    await addProjectNote(linked, 'deploy', NOTE);
+
+    // Each call reads the memory index for all three memory scopes from the same root, so a second call finds the same note.
+    for (let call = 0; call < 2; call++) {
+      const recalled = await recallSearch({ query: 'deploy friday', workingDirectory: linked });
+      expect(recalled.refusals).toEqual({});
+      expect(recalled.hits.some((hit) => hit.scope === 'project-memory' && hit.text.includes('friday'))).toBe(true);
+    }
   }, 20_000);
 
   it('gives the wiki refusal of a home directory its reason', async () => {
