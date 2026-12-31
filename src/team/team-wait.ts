@@ -23,7 +23,12 @@ import {
   type WorkerAttention,
   type WorkerAttentionKind,
 } from './worker-attention.js';
-import { isTaskBlockedAfterFailures, readTaskFailureRecord, resolveTaskFailureLimit } from './state/task-failures.js';
+import {
+  blockedTaskSubject,
+  isTaskBlockedAfterFailures,
+  readTaskFailureRecord,
+  resolveTaskFailureLimit,
+} from './state/task-failures.js';
 import type { TeamSnapshotV2 } from './runtime-v2.js';
 import type { TeamConfig } from './types.js';
 
@@ -293,11 +298,12 @@ function nextStep(reason: TeamWaitReason, team: string, blockedIds: string[]): s
       return 'The team is closed or closing. Nothing to wait for.';
     case 'all_tasks_finished':
       if (blockedIds.length > 0) {
-        return `Task ${blockedIds.join(', ')} reached the failure limit. Read ${status}, then retry it with --override or drop it. Shut down only after that decision.`;
+        const many = blockedIds.length > 1;
+        return `${blockedTaskSubject(blockedIds)} reached the failure limit. Read ${status}, then retry ${many ? 'them' : 'it'} with --override or drop ${many ? 'them' : 'it'}. Shut down only after that decision.`;
       }
       return `Review the results and any failed tasks, then run: ${formatOmcCliInvocation(`team shutdown ${team}`)}`;
     case 'task_blocked_after_failures':
-      return `Decide on task ${blockedIds.join(', ')}: read ${status}, then retry it with --override or drop it.`;
+      return `Decide on ${blockedIds.length > 1 ? 'tasks' : 'task'} ${blockedIds.join(', ')}: read ${status}, then retry ${blockedIds.length > 1 ? 'them' : 'it'} with --override or drop ${blockedIds.length > 1 ? 'them' : 'it'}.`;
     case 'worker_dead':
       return `Recover the worker with ${formatOmcCliInvocation('team api recover-worker')} or finish its tasks yourself, then run ${waitAgain()}.`;
     case 'worker_provider_error':

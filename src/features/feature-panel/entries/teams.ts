@@ -1589,12 +1589,12 @@ const settings: SettingEntry[] = [
     name: 'OMC_TEAM_TASK_FAILURE_LIMIT',
     feature: 'team-runtime',
     title: 'Limit retries of failed team tasks',
-    summary: 'OMC counts each failed team task. A limit set at team start stops claim-task after that many failures.',
+    summary: 'OMC counts failed team tasks. Retry, wait, status and the leader message use 3 failures unless a limit is set.',
     switch: {
       kind: 'manual',
       env: 'OMC_TEAM_TASK_FAILURE_LIMIT',
       off: '0',
-      howTo: 'Set OMC_TEAM_TASK_FAILURE_LIMIT to a whole number from 1 to 100 in your shell before omc team starts. 0 turns the limit off, also for omc team retry. Unset or any other value: claim-task is never refused, and omc team retry stops at 3 failures.',
+      howTo: 'Set OMC_TEAM_TASK_FAILURE_LIMIT to a whole number from 1 to 100 in your shell before omc team starts. 0 turns all of it off: no refusal, no blocked report, no leader message. Unset or any other value: retry, wait, status and the leader message use 3 failures, but claim-task is never refused.',
     },
     whenUnset: { state: 'off' },
     effects: [
@@ -1606,12 +1606,12 @@ const settings: SettingEntry[] = [
       {
         kind: 'writes-files',
         when: 'off',
-        text: 'Each failed task still adds its failure to its task file. No limit is written, so claim-task is never refused.',
+        text: 'Each failed task still adds its failure to its task file. Unset: claim-task is never refused, and retry, wait, status and the leader message use 3 failures. 0: nothing refuses or reports.',
       },
       {
         kind: 'blocks',
         when: 'on',
-        text: 'With a limit of 1 to 100 set at team start, claim-task refuses a task after that many failures, until omc team retry --override runs it again.',
+        text: 'With a limit of 1 to 100 set at team start, retry, wait, status and the leader message act at that many failures, and claim-task refuses the task until omc team retry --override runs it again.',
       },
     ],
   },

@@ -1,5 +1,5 @@
 import { formatOmcCliInvocation } from '../utils/omc-cli-rendering.js';
-import { DEFAULT_TASK_FAILURE_LIMIT, isTaskBlockedAfterFailures } from './state/task-failures.js';
+import { blockedTaskSubject, DEFAULT_TASK_FAILURE_LIMIT, isTaskBlockedAfterFailures } from './state/task-failures.js';
 import type { TeamSnapshotV2 } from './runtime-v2.js';
 
 export type TeamLeaderNextAction =
@@ -41,10 +41,6 @@ export interface TeamLeaderGuidance {
 
 function activeTaskCount(input: TeamLeaderGuidanceInput): number {
   return input.tasks.pending + input.tasks.blocked + input.tasks.inProgress;
-}
-
-function blockedTaskSubject(ids: string[]): string {
-  return ids.length > 1 ? `Tasks ${ids.join(', ')}` : `Task ${ids[0]}`;
 }
 
 /**
@@ -106,7 +102,7 @@ export function deriveTeamLeaderGuidance(input: TeamLeaderGuidanceInput): TeamLe
       reason: `task_blocked_after_failures:${blocked.join(',')}`,
       message:
         `${blockedTaskSubject(blocked)} reached the failure limit and ${many ? 'are' : 'is'} not handed out again. `
-        + `Read ${many ? 'their reasons' : 'its reasons'} in omc team status, then retry ${many ? 'them' : 'it'} with --override or drop ${many ? 'them' : 'it'}. `
+        + `Read ${many ? 'their reasons' : 'its reasons'} in ${formatOmcCliInvocation('team status')}, then retry ${many ? 'them' : 'it'} with --override or drop ${many ? 'them' : 'it'}. `
         + 'Shut down only after that decision.',
     };
   }
@@ -115,7 +111,7 @@ export function deriveTeamLeaderGuidance(input: TeamLeaderGuidanceInput): TeamLe
   return {
     ...guidance,
     message: `${guidance.message} ${blockedTaskSubject(blocked)} reached the failure limit; `
-      + `decide on ${blocked.length > 1 ? 'them' : 'it'} with omc team status.`,
+      + `decide on ${blocked.length > 1 ? 'them' : 'it'} with ${formatOmcCliInvocation('team status')}.`,
   };
 }
 

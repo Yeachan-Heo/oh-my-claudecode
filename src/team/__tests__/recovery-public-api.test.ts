@@ -245,6 +245,45 @@ describe('public dead-worker recovery facade', () => {
     }
   });
 
+  it('counts a worker interruption on an in-progress task adopted by the recovery once per recovery, even when the request repeats', async () => {
+    setRuntimeOwnerRecoveryClient({ requestRuntimeOwnerRecovery: vi.fn(async () => recovered) });
+    const cwd = mkdtempSync(join(tmpdir(), 'recovery-public-adopted-interruption-'));
+    try {
+      await seedTeamInstance(cwd);
+      await teamCreateTask('recovery-team', { subject: 'Export', description: 'd', status: 'pending' }, cwd);
+      await teamUpdateTask('recovery-team', '1', {
+        status: 'in_progress',
+        owner: 'worker-1',
+        claim: { owner: 'worker-1', token: 'claim-token-a', leased_until: '2099-01-01T00:00:00.000Z' },
+        recovery_adoption: {
+          recovery_id: 'recovery-a',
+          request_id: 'request-a',
+          continuation_sequence: 4,
+          checkpoint_path: '/checkpoint',
+          checkpoint_hash: 'checkpoint-hash',
+          replacement_worker: 'worker-1',
+          replacement_generation: 2,
+          adopted_at: '2026-07-10T00:00:00.000Z',
+        },
+      }, cwd);
+      const call = { team_name: 'recovery-team', worker: 'worker-1', request_id: 'request-a', timeout_ms: 180_000 };
+
+      await executeTeamApiOperation('recover-worker', call, cwd);
+      await expect(teamReadTask('recovery-team', '1', cwd)).resolves.toMatchObject({
+        status: 'in_progress',
+        failure_record: { interruptions: { count: 1, last_recovery_id: 'recovery-a' } },
+      });
+
+      await executeTeamApiOperation('recover-worker', call, cwd);
+      await expect(teamReadTask('recovery-team', '1', cwd)).resolves.toMatchObject({
+        status: 'in_progress',
+        failure_record: { interruptions: { count: 1, last_recovery_id: 'recovery-a' } },
+      });
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it('maps canonical snake_case CLI fields to the package facade and returns the canonical envelope', async () => {
     setRuntimeOwnerRecoveryClient({ requestRuntimeOwnerRecovery: vi.fn(async () => recovered) });
     const cwd = mkdtempSync(join(tmpdir(), 'recovery-public-envelope-'));

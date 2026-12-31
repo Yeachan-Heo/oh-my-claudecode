@@ -1,3 +1,4 @@
+import { formatOmcCliInvocation } from '../../utils/omc-cli-rendering.js';
 import type { TeamTask, TeamTaskFailure, TeamTaskFailureRecord, TeamTaskRetry } from '../types.js';
 
 export const DEFAULT_TASK_FAILURE_LIMIT = 3;
@@ -87,9 +88,16 @@ export function renderPreviousFailures(task: TaskWithFailureHistory): string {
   return lines.join('\n');
 }
 
+/** `Task 4` or `Tasks 4, 5`: the subject of a sentence about tasks blocked after failures. */
+export function blockedTaskSubject(ids: string[]): string {
+  return ids.length > 1 ? `Tasks ${ids.join(', ')}` : `Task ${ids[0]}`;
+}
+
 /**
- * The leader's `omc team retry` command for a task. It names the worker when the owner is no longer in the team,
- * so the retry has a worker to run on. `withOverride` adds the placeholder for the reason a blocked task needs.
+ * The leader's `omc team retry` command for a task, rendered for the caller's install. The owner needs no
+ * `--worker` while it is in the team. Otherwise the option names the last failing worker when that worker is
+ * in the team, and the placeholder `<name>` when none is. `withOverride` adds the placeholder for the reason
+ * a blocked task needs.
  */
 export function taskRetryCommand(
   teamName: string,
@@ -99,10 +107,13 @@ export function taskRetryCommand(
 ): string {
   const record = readTaskFailureRecord(task);
   const lastWorker = record.failures[record.failures.length - 1]?.worker;
-  const worker = task.owner && workerNames.includes(task.owner) ? undefined : task.owner || lastWorker;
+  let worker: string | undefined;
+  if (!task.owner || !workerNames.includes(task.owner)) {
+    worker = lastWorker && workerNames.includes(lastWorker) ? lastWorker : '<name>';
+  }
   const workerOption = worker ? ` --worker ${worker}` : '';
   const override = withOverride ? " --override '<why it can work now>'" : '';
-  return `omc team retry ${teamName} ${task.id}${workerOption}${override}`;
+  return formatOmcCliInvocation(`team retry ${teamName} ${task.id}${workerOption}${override}`);
 }
 
 /**
@@ -124,7 +135,8 @@ export function renderTaskFailureLines(
     if (task.status === 'completed') continue;
     const interruptions = readTaskFailureRecord(task).interruptions;
     if (!interruptions) continue;
-    const note = `the worker died during this task ${interruptions.count} times`;
+    const times = interruptions.count === 1 ? '1 time' : `${interruptions.count} times`;
+    const note = `the worker died during this task ${times}`;
     lines.push(`task_interrupted=${task.id} times=${interruptions.count} subject=${JSON.stringify(task.subject)} note=${JSON.stringify(note)}`);
   }
   return lines;

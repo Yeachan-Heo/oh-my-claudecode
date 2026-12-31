@@ -11,6 +11,7 @@ import {
   recordTaskInterruption,
   renderTaskFailureLines,
 } from '../state/task-failures.js';
+import { formatOmcCliInvocation } from '../../utils/omc-cli-rendering.js';
 import type { TeamTask, TeamTaskFailureRecord } from '../types.js';
 
 vi.mock('../api-interop.js', async (importOriginal) => {
@@ -197,6 +198,11 @@ describe('task failure record helpers', () => {
   });
 });
 
+/** The retry command as the code renders it for this install, so the test does not depend on `omc` being on PATH. */
+function retryCommand(args: string): string {
+  return formatOmcCliInvocation(`team retry ${TEAM} ${args}`);
+}
+
 function failedTask(id: string, reasons: string[], owner = WORKER, subject = 'Fix parser'): TeamTask {
   let failure_record: TeamTaskFailureRecord | undefined;
   for (const reason of reasons) {
@@ -223,7 +229,7 @@ describe('renderTaskFailureLines', () => {
     );
 
     expect(lines).toEqual([
-      `task_blocked_after_failures=4 failures=3/3 subject="Migrate schema" next="omc team retry ${TEAM} 4 --override '<why it can work now>'"`,
+      `task_blocked_after_failures=4 failures=3/3 subject="Migrate schema" next=${JSON.stringify(retryCommand("4 --override '<why it can work now>'"))}`,
       `  failure 1 ${WORKER}: tests red`,
       `  failure 2 ${WORKER}: tests red`,
       `  failure 3 ${WORKER}: migration timed out`,
@@ -232,19 +238,30 @@ describe('renderTaskFailureLines', () => {
 
   it('renders a failed task under the limit with its last reason and a plain retry', () => {
     expect(renderTaskFailureLines([failedTask('2', ['tests red'])], 3, TEAM, [WORKER])).toEqual([
-      `task_failed=2 failures=1/3 subject="Fix parser" last_reason="tests red" next="omc team retry ${TEAM} 2"`,
+      `task_failed=2 failures=1/3 subject="Fix parser" last_reason="tests red" next=${JSON.stringify(retryCommand('2'))}`,
     ]);
   });
 
-  it('names the worker in the retry command when the owner is no longer in the team', () => {
+  it('leaves a placeholder worker in the retry command when the owner is no longer in the team', () => {
     const [line] = renderTaskFailureLines([failedTask('2', ['tests red'], 'worker-2')], 3, TEAM, [WORKER]);
 
-    expect(line).toContain(`next="omc team retry ${TEAM} 2 --worker worker-2"`);
+    expect(line).toContain(`next=${JSON.stringify(retryCommand('2 --worker <name>'))}`);
+    expect(line).not.toContain('worker-2');
+  });
+
+  it('names the last failing worker in the retry command when that worker is still in the team', () => {
+    const task = {
+      ...failedTask('2', ['tests red'], 'worker-2'),
+      failure_record: recordTaskFailure({}, { worker: WORKER, reason: 'tests red', source: 'worker', at: AT }),
+    } as TeamTask;
+    const [line] = renderTaskFailureLines([task], 3, TEAM, [WORKER]);
+
+    expect(line).toContain(`next=${JSON.stringify(retryCommand(`2 --worker ${WORKER}`))}`);
   });
 
   it('counts failures without a limit when the limit is 0, and never blocks', () => {
     expect(renderTaskFailureLines([failedTask('2', ['tests red', 'lint red', 'types red'])], 0, TEAM, [WORKER])).toEqual([
-      `task_failed=2 failures=3 subject="Fix parser" last_reason="types red" next="omc team retry ${TEAM} 2"`,
+      `task_failed=2 failures=3 subject="Fix parser" last_reason="types red" next=${JSON.stringify(retryCommand('2'))}`,
     ]);
   });
 
@@ -259,7 +276,9 @@ describe('renderTaskFailureLines', () => {
     expect(renderTaskFailureLines([interruptedTask('5', 3)], 3, TEAM, [WORKER])).toEqual([
       'task_interrupted=5 times=3 subject="Export" note="the worker died during this task 3 times"',
     ]);
-    expect(renderTaskFailureLines([interruptedTask('5', 1)], 3, TEAM, [WORKER])[0]).toContain('times=1');
+    expect(renderTaskFailureLines([interruptedTask('5', 1)], 3, TEAM, [WORKER])).toEqual([
+      'task_interrupted=5 times=1 subject="Export" note="the worker died during this task 1 time"',
+    ]);
   });
 });
 
@@ -290,7 +309,7 @@ describe('notifyTaskBlocked', () => {
         from_worker: WORKER,
         to_worker: 'leader-fixed',
         body: `Task 4 failed 3 times and is not handed out again. Reasons: 1) tests red 2) lint red 3) types red `
-          + `Decide with: omc team retry ${TEAM} 4 --override '<why it can work now>'`,
+          + `Decide with: ${retryCommand("4 --override '<why it can work now>'")}`,
       },
       cwd,
     ]]);
