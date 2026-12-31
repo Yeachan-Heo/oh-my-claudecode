@@ -46,6 +46,26 @@ describe('readPaneInputField', () => {
       .toEqual({ kind: 'unknown' });
   });
 
+  it('reports Codex chooser screens as unknown instead of reading the selected row as text', () => {
+    const frames: string[][] = [
+      ['codex', '0.167.0', 'trust.txt'],
+      ['codex', '0.177.3', 'trust.txt'],
+      ['codex', '0.177.3', 'resume-picker.txt'],
+      ['codex', '0.177.3', 'resume-picker-with-earlier-prompt.txt'],
+      ['codex', '0.177.3', 'resume-picker-no-prompt.txt'],
+      ['codex', 'unversioned', 'hooks-review.txt'],
+      ['codex', 'unversioned', 'hooks-review-short.txt'],
+    ];
+    for (const path of frames) {
+      expect(readPaneInputField(frame(...path)), path.join('/')).toEqual({ kind: 'unknown' });
+    }
+  });
+
+  it('reads numbered text in a Codex composer when no chooser is on screen', () => {
+    expect(readPaneInputField('› 1. Fix the build\n'))
+      .toEqual({ kind: 'text', agent: 'codex', shell: false, text: '1. Fix the build', styled: false });
+  });
+
   it('reports a plain shell line as unknown', () => {
     expect(readPaneInputField('user@host:~$ ls')).toEqual({ kind: 'unknown' });
   });

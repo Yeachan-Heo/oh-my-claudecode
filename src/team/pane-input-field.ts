@@ -1,3 +1,5 @@
+import { detectPaneTrustPromptKind } from './pane-readiness.js';
+
 /** What the agent's input field holds, read from `capture-pane -e -p` of the visible screen. */
 export type PaneInputField =
   | { kind: 'empty'; agent: 'claude' | 'codex'; shell: boolean }
@@ -159,6 +161,9 @@ function locateClaudeField(rows: Cell[][]): Located | 'unknown' | undefined {
 
 function locateCodexField(rows: Cell[][]): Located | 'unknown' | undefined {
   const lines = rows.map(plainText);
+  // A trust dialog, hooks review or resume picker marks its focused choice with
+  // the same › as the composer, so those menu rows are never input text.
+  if (detectPaneTrustPromptKind(lines.join('\n'), 'codex') !== null) return 'unknown';
   const prompt = lines.findLastIndex(line => CODEX_PROMPT.test(line));
   if (prompt < 0) return undefined;
   let end = prompt + 1;
