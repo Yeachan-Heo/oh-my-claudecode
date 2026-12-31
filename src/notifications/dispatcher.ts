@@ -474,7 +474,7 @@ export async function sendDiscord(
     });
 
     if (!response.ok) {
-      return httpFailure("discord", response);
+      return await httpFailure("discord", response);
     }
 
     return { platform: "discord", success: true };
@@ -575,7 +575,7 @@ async function sendDiscordBotText(
     });
 
     if (!response.ok) {
-      return httpFailure("discord-bot", response);
+      return await httpFailure("discord-bot", response);
     }
 
     // NEW: Parse response to extract message ID
@@ -1106,7 +1106,7 @@ export async function sendSlack(
     });
 
     if (!response.ok) {
-      return httpFailure("slack", response);
+      return await httpFailure("slack", response);
     }
 
     return { platform: "slack", success: true };
@@ -1169,7 +1169,7 @@ async function sendSlackBotText(
     });
 
     if (!response.ok) {
-      return httpFailure("slack-bot", response);
+      return await httpFailure("slack-bot", response);
     }
 
     const data = await response.json() as { ok: boolean; ts?: string; error?: string };

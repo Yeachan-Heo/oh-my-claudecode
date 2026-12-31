@@ -21,6 +21,7 @@ vi.mock("https", async () => {
     setImmediate(() => {
       const res = new EventEmitter() as import("node:events").EventEmitter & Record<string, unknown>;
       res.statusCode = status;
+      res.headers = {};
       res.resume = () => {};
       callback(res);
       res.emit("data", body);
@@ -429,7 +430,7 @@ describe("Phase reactions through the reply daemon with OMC_CHANNEL_MEDIA=1", ()
       "fetch",
       vi.fn(async (url: string, init?: { body?: string }) => {
         slackCalls.push({ url, body: String(init?.body ?? "") });
-        return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) } as unknown as Response;
+        return { ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify({ ok: true }) } as unknown as Response;
       }),
     );
     reply.followPhaseReactions(

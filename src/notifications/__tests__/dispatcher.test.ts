@@ -319,7 +319,7 @@ describe("sendDiscord", () => {
   it("returns error on HTTP failure", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn().mockResolvedValue({ ok: false, status: 403 }),
+      vi.fn().mockResolvedValue({ ok: false, status: 403, headers: new Headers(), text: async () => "" }),
     );
     const config: DiscordNotificationConfig = {
       enabled: true,
@@ -1102,7 +1102,7 @@ describe("sendSlack", () => {
   it("returns error on HTTP failure", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn().mockResolvedValue({ ok: false, status: 403 }),
+      vi.fn().mockResolvedValue({ ok: false, status: 403, headers: new Headers(), text: async () => "" }),
     );
     const config: SlackNotificationConfig = {
       enabled: true,
@@ -1430,7 +1430,7 @@ describe("dispatchNotifications", () => {
       "fetch",
       vi.fn().mockImplementation((url: string) => {
         if (url.includes("slack")) {
-          return Promise.resolve({ ok: false, status: 500 });
+          return Promise.resolve({ ok: false, status: 500, headers: new Headers(), text: async () => "" });
         }
         return Promise.resolve({ ok: true, status: 200 });
       }),

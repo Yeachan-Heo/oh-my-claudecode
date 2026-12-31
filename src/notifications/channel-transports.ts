@@ -75,7 +75,7 @@ function telegramCall(request: HttpRequest): Promise<HttpResponse> {
       const chunks: Buffer[] = [];
       res.on('data', (chunk: Buffer) => chunks.push(chunk));
       res.on('end', () => {
-        const retryAfter = res.headers['retry-after'];
+        const retryAfter = res.headers?.['retry-after'];
         resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf-8'), retryAfter: typeof retryAfter === 'string' ? retryAfter : undefined });
       });
     });
@@ -99,7 +99,7 @@ async function fetchCall(request: HttpRequest): Promise<HttpResponse> {
     body: request.bytes ?? request.body,
     signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
   });
-  return { status: response.status, body: await response.text(), retryAfter: response.headers.get('retry-after') ?? undefined };
+  return { status: response.status, body: await response.text(), retryAfter: response.headers?.get('retry-after') ?? undefined };
 }
 
 interface TelegramReply {
