@@ -340,7 +340,8 @@ async function withServer<T>(skill: string, server: string, request: (client: Cl
   } catch (error) {
     if (error instanceof StreamableHTTPError && error.code === 404) {
       dropConnection(key, client);
-      throw error;
+      // The SDK's message carries the server's body, not the status, so the status is named here.
+      throw new Error(`HTTP 404: session of ${key} is gone; the next call starts a new one. ${errorMessage(error)}`);
     }
     if (!(error instanceof UnauthorizedError)) throw error;
     dropConnection(key, client);
