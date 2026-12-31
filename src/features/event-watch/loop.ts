@@ -4,11 +4,11 @@ import { emitWatchEvent, type EmitOutcome, type NotifyLike } from './emit.js';
 import type { SubscriptionConfig } from './config.js';
 import { observeGitRepos } from './git.js';
 import { DEPLOY_DRIFT_POLL_MS, observeDeployDrift } from './deploy-drift.js';
-import { GITHUB_POLL_MS, createGithubState, observeGithub } from './github.js';
+import { GITHUB_POLL_MS, createGithubState, observeGithub, type GhExec } from './github.js';
 import { GITHUB_STATUS_POLL_MS, createStatusState, observeGithubStatus } from './statuspage.js';
 import { gitStateFile } from './paths.js';
 import { createTmuxState, observeTmuxPanes, sampleTmuxPanes, type PaneSample } from './tmux.js';
-import { startSubscription } from './websocket.js';
+import { startSubscription, type WsSubscription } from './websocket.js';
 import { FatalWatchError, type WatchEvent } from './types.js';
 
 export interface WatchOptions {
@@ -47,9 +47,11 @@ export interface WatchDeps {
   panes?: () => PaneSample[] | null;
   /** HTTP client for the status page; defaults to the global fetch. */
   fetchFn?: typeof fetch;
+  /** gh runner for pull requests and workflow runs; defaults to the gh CLI. */
+  ghExec?: GhExec;
   /** Diagnostic lines for failed collector runs. */
   log?: (line: string) => void;
-  /** Event rules runner; defaults to the real one. */
+  /** Event rules runner; defaults to the real one. reopen() uses it again after close(). */
   rules?: RuleRunnerLike;
 }
 
@@ -59,7 +61,13 @@ const RULES_POLL_MS = 60_000;
 export interface Watcher {
   /** Runs every collector whose interval has passed at `now`. A FatalWatchError is rethrown. */
   tick(now?: number): Promise<void>;
+  /**
+   * Closes the websocket subscriptions and the event rules runner, which stops the sessions it still runs. The collectors
+   * keep their state.
+   */
   close(): Promise<void>;
+  /** Opens the websocket subscriptions and a new event rules runner again after `close`. The collectors keep their state. */
+  reopen(): void;
 }
 
 interface Collector {
@@ -74,7 +82,20 @@ export function createWatcher(options: WatchOptions, deps: WatchDeps = {}): Watc
   const emit = (event: WatchEvent): Promise<EmitOutcome> => emitWatchEvent(event, deps.notify);
   const log = deps.log ?? ((line: string) => console.error(line));
   const collectors: Collector[] = [];
-  const closers: Array<() => Promise<void> | void> = [];
+  let subscriptions: WsSubscription[] = [];
+  let subscriptionsOpen = false;
+  const openSubscriptions = (): void => {
+    if (subscriptionsOpen) return;
+    subscriptionsOpen = true;
+    for (const subscription of options.subscriptions ?? []) {
+      subscriptions.push(startSubscription(subscription, { env: process.env, emit, log }));
+    }
+  };
+  // Null while closed: a closed runner is not ticked. reopen() makes a new one with the same dependencies.
+  let rules: RuleRunnerLike | null = null;
+  const openRules = (): void => {
+    if (rules === null) rules = deps.rules ?? createRuleRunner({ log });
+  };
 
   if (options.gitRepos.length > 0) {
     const repos = options.gitRepos.map((repo) => resolve(repo));
@@ -108,7 +129,7 @@ export function createWatcher(options: WatchOptions, deps: WatchDeps = {}): Watc
       name: 'github',
       everyMs: GITHUB_POLL_MS,
       nextDueMs: 0,
-      run: () => observeGithub(repo, githubState, emit),
+      run: () => observeGithub(repo, githubState, emit, deps.ghExec),
     });
   }
 
@@ -132,19 +153,17 @@ export function createWatcher(options: WatchOptions, deps: WatchDeps = {}): Watc
     });
   }
 
-  for (const subscription of options.subscriptions ?? []) {
-    const handle = startSubscription(subscription, { env: process.env, emit, log });
-    closers.push(() => handle.close());
-  }
-
-  const rules = deps.rules ?? createRuleRunner({ log });
   collectors.push({
     name: 'rules',
     everyMs: RULES_POLL_MS,
     nextDueMs: 0,
-    run: () => rules.tick(),
+    run: async () => {
+      await rules?.tick();
+    },
   });
-  closers.push(() => rules.close());
+
+  openSubscriptions();
+  openRules();
 
   return {
     async tick(now: number = Date.now()): Promise<void> {
@@ -160,7 +179,17 @@ export function createWatcher(options: WatchOptions, deps: WatchDeps = {}): Watc
       }
     },
     async close(): Promise<void> {
-      for (const close of closers) await close();
+      subscriptionsOpen = false;
+      const closing = subscriptions;
+      subscriptions = [];
+      for (const subscription of closing) subscription.close();
+      const closingRules = rules;
+      rules = null;
+      await closingRules?.close();
+    },
+    reopen(): void {
+      openSubscriptions();
+      openRules();
     },
   };
 }

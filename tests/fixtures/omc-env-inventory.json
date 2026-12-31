@@ -438,8 +438,16 @@
       "class": "internal"
     },
     {
+      "name": "OMC_DAEMON_DETACHED",
+      "class": "internal"
+    },
+    {
       "name": "OMC_DAEMON_HANDOFF",
       "class": "public"
+    },
+    {
+      "name": "OMC_DAEMON_SUCCESSOR",
+      "class": "internal"
     },
     {
       "name": "OMC_DAILY_CHAIN_LIMIT",
