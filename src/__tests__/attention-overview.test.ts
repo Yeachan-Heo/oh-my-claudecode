@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
-import { cdCommand } from '../../scripts/lib/wishlist.mjs';
+import { captureAsk, cdCommand, sharedProjectDir } from '../../scripts/lib/wishlist.mjs';
+import { recordWorkRef } from '../../scripts/lib/work-refs.mjs';
 import { attentionCommand, renderAttentionText } from '../cli/commands/attention.js';
 import { collectAttention, HOST_NOTICE, type AttentionItem, type HostRead } from '../features/attention/index.js';
 import {
@@ -15,7 +16,9 @@ import {
   type Overview,
   type OverviewRow,
 } from '../features/attention/overview.js';
-import { getWorktreeRoot, resolveSessionStatePaths } from '../lib/worktree-paths.js';
+import { getOmcRoot, getWorktreeRoot, resolveSessionStatePaths, validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { askLaterTool } from '../tools/wish-tools.js';
+import { getGlobalOmcStatePath } from '../utils/paths.js';
 import { ultragoalGoalsPath } from '../ultragoal/artifacts.js';
 
 const NOW = '2026-12-18T10:00:00.000Z';
@@ -228,6 +231,20 @@ describe('collectOverview: host sessions', () => {
     });
   });
 
+  it('gives a session the work number of its record', async () => {
+    recordWorkRef({ sessionId: 'work-45', cwd: repo, pid: process.pid, ref: { number: 45, repo: 'shop', intent: 'work', source: 'prompt' } });
+    hostRows([{ sessionId: 'work-45', kind: 'interactive', status: 'busy', name: 'work', cwd: repo }]);
+    const overview = await collectOverview({ cwd: repo, env });
+    expect(overview.rows[0]?.refs).toEqual([45]);
+  });
+
+  it('gives no work number to a session that only mentions the number', async () => {
+    recordWorkRef({ sessionId: 'mention-45', cwd: repo, pid: process.pid, ref: { number: 45, repo: 'shop', intent: 'mention', source: 'prompt' } });
+    hostRows([{ sessionId: 'mention-45', kind: 'interactive', status: 'busy', name: 'mention', cwd: repo }]);
+    const overview = await collectOverview({ cwd: repo, env });
+    expect(overview.rows[0]?.refs).toEqual([]);
+  });
+
   it('keeps an off-record session but gives it no answer; excludeOffRecord drops it and counts it', async () => {
     const id = 'off-session-0001';
     writeTranscript(id, [answerRecord(id, '2026-12-30T09:01:00.000Z', 'Secret answer')]);
@@ -355,6 +372,24 @@ describe('overview text and clipping', () => {
     ]);
   });
 
+  it('prints the open questions with the project, the assumption and the command that answers each', () => {
+    const ask: Overview['asks'][number] = {
+      ask_id: 'ask-0123456789abcdef',
+      question: 'Keep the old endpoint?',
+      assumption: 'yes',
+      created_at: NOW,
+      session_id: null,
+      agent_id: null,
+      project: '/home/me/shop',
+    };
+    const lines = renderOverviewText({ ...overviewWith([]), asks: [ask] }).split('\n');
+    expect(lines.slice(1, 3)).toEqual([
+      'questions for you (1 open)',
+      '  /home/me/shop  ask-0123456789abcdef  Keep the old endpoint?  (continues with: yes)',
+    ]);
+    expect(lines[3]).toMatch(/^ {6}answer: cd .+ && OMC_WISHLIST=1 omc answer ask-0123456789abcdef <text>$/u);
+  });
+
   it('prints since unknown and no-agents for an empty list', () => {
     const text = renderOverviewText(overviewWith([{ ...row, since: null, waiting_on: null, last_answer: null }]));
     expect(text).toContain('since unknown');
@@ -412,6 +447,54 @@ describe('overview text and clipping', () => {
     expect(clipped.omitted.items).toBe(1);
     expect(clipped.items[0]?.summary.length).toBe(500);
     expect(clipped.items[0]?.summary.endsWith('...')).toBe(true);
+  });
+});
+
+/** Records a question in the omc root of a directory and lists the directory in ask-projects, as the ask_later tool does. */
+function askIn(dir: string, question: string): void {
+  const omcRoot = getOmcRoot(sharedProjectDir(dir), process.env);
+  expect(captureAsk(omcRoot, { question, assumption: 'wait' }).status).toBe('accepted');
+  const registry = getGlobalOmcStatePath('ask-projects');
+  mkdirSync(registry, { recursive: true });
+  writeFileSync(join(registry, `${basename(dir)}.json`), JSON.stringify({ schema_version: 1, omc_root: omcRoot, project: sharedProjectDir(dir) }));
+}
+
+describe('collectOverview: questions', () => {
+  const asked = (overview: Overview) => overview.asks.map((ask) => `${ask.project}|${ask.question}`).sort();
+
+  it('lists the questions of two projects from a third directory', async () => {
+    hostRows([]);
+    askIn(repo, 'Keep the old endpoint?');
+    askIn(other, 'Ship on Friday?');
+    const overview = await collectOverview({ cwd: home, env: { ...env, OMC_WISHLIST: '1' } });
+    expect(asked(overview)).toEqual(
+      [`${sharedProjectDir(repo)}|Keep the old endpoint?`, `${sharedProjectDir(other)}|Ship on Friday?`].sort(),
+    );
+  });
+
+  it('lists a question that the ask_later tool recorded, under the project of the tool', async () => {
+    hostRows([]);
+    const reply = await askLaterTool.handler({ question: 'Use the new flag?', assumption: 'no' });
+    expect(JSON.stringify(reply)).toContain('accepted');
+    const overview = await collectOverview({ cwd: home, env: { ...env, OMC_WISHLIST: '1' } });
+    expect(asked(overview)).toEqual([`${sharedProjectDir(validateWorkingDirectory())}|Use the new flag?`]);
+  });
+
+  it('does not repeat a question of the directory it runs in', async () => {
+    hostRows([]);
+    askIn(repo, 'Keep the old endpoint?');
+    const overview = await collectOverview({ cwd: repo, env: { ...env, OMC_WISHLIST: '1' } });
+    expect(overview.asks).toHaveLength(1);
+  });
+
+  it('reads no question without OMC_WISHLIST=1', async () => {
+    hostRows([]);
+    askIn(repo, 'Keep the old endpoint?');
+    const bare = { ...env };
+    delete bare.OMC_WISHLIST;
+    expect((await collectOverview({ cwd: home, env: bare })).asks).toEqual([]);
+    expect((await collectOverview({ cwd: home, env: { ...bare, OMC_WISHLIST: '0' } })).asks).toEqual([]);
+    expect((await collectOverview({ cwd: home, env: { ...bare, OMC_WISHLIST: '1' } })).asks).toHaveLength(1);
   });
 });
 

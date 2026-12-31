@@ -1200,6 +1200,8 @@ Questions and answers are stored under the state root of the repository's primar
 
 A hook confirms an answer after it wrote its output. An answer that is not confirmed within 60 seconds goes back to the pool, and its repeat says that it may have been handed over before. The hook output quotes the question as the asker's data, with angle brackets and control marks removed, and labels the answer as the answer of the user of this computer. The Stop of the asking session names its open questions once, in a system message; a Stop never blocks for them. With `OMC_WISHLIST=1`, `omc attention` lists them in a `questions` section that does not change the queue.
 
+With `OMC_WISHLIST=1`, the start of the main session (startup, resume or clear, not compact) shows the open questions of its project to the person, not to the model: the three oldest of the last 14 days, each with the command that answers it, written for your platform's shell, and `+N more: omc attention --agents` when there are more. `omc attention --agents` lists the open questions of every project that has one, also of projects with no session running, so they are found after a restart.
+
 ---
 
 ## Stuck Report

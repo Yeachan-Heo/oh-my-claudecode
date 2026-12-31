@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { advanceWishTurn, captureWish, readWishTurn } from '../../scripts/lib/wishlist.mjs';
+import { advanceWishTurn, askAnswerCommand, captureAsk, captureWish, readWishTurn } from '../../scripts/lib/wishlist.mjs';
 import { attentionCommand } from '../cli/commands/attention.js';
 import { wishListCommand, wishStatusCommand } from '../cli/commands/wish.js';
 import { renderAttention } from '../hud/elements/attention.js';
@@ -298,5 +298,74 @@ describe('omc wish commands', () => {
     expect(wishStatusCommand('ux:a', 'done', { cwd: sub, env: on }).code).toBe(0);
     const left = JSON.parse(wishListCommand({ json: true }, { cwd: repo, env: on }).stdout) as Array<{ wish_key: string }>;
     expect(left.map((wish) => wish.wish_key)).toEqual(['ux:b']);
+  });
+});
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Records one open question and returns its id; a refused question fails the test. */
+function captureQuestion(omcRoot: string, question: string, when: Date): string {
+  const made = captureAsk(omcRoot, { question, assumption: 'keep going' }, when);
+  if (made.status !== 'accepted' || made.ask_id === undefined) throw new Error(`question not accepted: ${made.status}`);
+  return made.ask_id;
+}
+
+describe('SessionStart open questions', () => {
+  const QUESTIONS = ['Keep the old endpoint?', 'Use the cache?', 'Rename the module?', 'Drop the flag?'];
+
+  function sessionStart(env: NodeJS.ProcessEnv, source = 'startup'): { systemMessage: string; additionalContext: string } {
+    const home = join(root, 'home');
+    mkdirSync(home, { recursive: true });
+    const stdout = execFileSync(process.execPath, [SESSION_START], {
+      input: JSON.stringify({ hook_event_name: 'SessionStart', source, session_id: 'wish-questions', cwd: repo }),
+      encoding: 'utf-8',
+      env: { ...baseEnv(home), ...env },
+      timeout: 15000,
+    });
+    const parsed = JSON.parse(stdout) as { systemMessage?: string; hookSpecificOutput?: { additionalContext?: string } };
+    return { systemMessage: parsed.systemMessage ?? '', additionalContext: parsed.hookSpecificOutput?.additionalContext ?? '' };
+  }
+
+  it('names the three oldest open questions and counts the rest, with OMC_WISHLIST=1', () => {
+    const omcRoot = join(repo, '.omc');
+    // Oldest first, one minute apart, so the order does not depend on the clock resolution.
+    const ids = QUESTIONS.map((question, index) => captureQuestion(omcRoot, question, new Date(Date.now() - (QUESTIONS.length - index) * 60_000)));
+
+    const { systemMessage, additionalContext } = sessionStart({ OMC_WISHLIST: '1' });
+    expect(systemMessage).toContain('4 questions wait');
+    expect(ids.slice(0, 3).every((id) => systemMessage.includes(id))).toBe(true);
+    expect(systemMessage).not.toContain(ids[3]);
+    expect(systemMessage).toContain('+1 more');
+    expect(systemMessage).toContain('OMC_WISHLIST=1 omc answer');
+    // The questions are the person's; the model context gets none of them.
+    for (const question of QUESTIONS) expect(additionalContext).not.toContain(question);
+  }, 30_000);
+
+  it('adds nothing about questions without the switch', () => {
+    captureQuestion(join(repo, '.omc'), 'Keep the old endpoint?', new Date());
+
+    expect(sessionStart({}).systemMessage).not.toContain('questions wait');
+  }, 30_000);
+
+  it('leaves out a question older than 14 days and keeps a fresh one', () => {
+    const omcRoot = join(repo, '.omc');
+    const stale = captureQuestion(omcRoot, 'Keep the old endpoint?', new Date(Date.now() - 15 * DAY_MS));
+    const fresh = captureQuestion(omcRoot, 'Use the cache?', new Date());
+
+    const { systemMessage } = sessionStart({ OMC_WISHLIST: '1' });
+    expect(systemMessage).toContain(fresh);
+    expect(systemMessage).not.toContain(stale);
+  }, 30_000);
+
+  it('adds nothing about questions at a compact start', () => {
+    for (const question of QUESTIONS) captureQuestion(join(repo, '.omc'), question, new Date());
+
+    expect(sessionStart({ OMC_WISHLIST: '1' }, 'compact').systemMessage).not.toContain('questions wait');
+  }, 30_000);
+});
+
+describe('askAnswerCommand', () => {
+  it('quotes the project for a POSIX shell and sets OMC_WISHLIST=1 for the answer', () => {
+    expect(askAnswerCommand('/tmp/a b', 'ask-1', 'linux')).toBe(`cd '/tmp/a b' && OMC_WISHLIST=1 omc answer ask-1 <text>`);
   });
 });

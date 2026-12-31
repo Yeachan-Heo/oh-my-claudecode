@@ -11,8 +11,8 @@ export const guide: GuideFile = {
     'omc-updates': {
       does: 'You choose how to keep up with OMC. With the notice, Claude is told at session start that new switches wait for your decision. With automatic updates, OMC installs its new versions in the background; this works only for OMC installed with npm, not for the plugin.',
       when: 'You keep putting off omc update, or you want to hear when OMC has a new switch to decide on.',
-      after: 'With the OMC plugin and no Telegram bot, this bundle changes nothing today. The message that a new OMC version exists appears even without it. An automatic update installs new code without asking you. Update the plugin with /plugin marketplace update omc. The notice goes to Claude, so run omc whats-new to see the list.',
-      youNeed: 'For automatic updates: OMC installed with npm, and the OMC plugin not enabled. For the notice: a Telegram bot, because the only switch it counts today needs one.',
+      after: 'With the OMC plugin, only the notice works. The message that a new OMC version exists appears even without it. An automatic update installs new code without asking you. Update the plugin with /plugin marketplace update omc. The notice goes to Claude, so run omc whats-new to see the list.',
+      youNeed: 'For automatic updates: OMC installed with npm, and the OMC plugin not enabled. The notice needs no extra setup.',
     },
   },
   features: {
@@ -81,7 +81,7 @@ export const guide: GuideFile = {
       does: 'Claude learns at session start that OMC has new switches you have not decided on, and how many. The skill /oh-my-claudecode:whats-new then asks you about each one, and you answer on, off or later.',
       when: 'You updated OMC and do not want to read release notes to learn what you can turn on now.',
       example: 'Claude gets the line "1 new switch waits for a decision". You run /oh-my-claudecode:whats-new and answer the question.',
-      after: 'The line goes to Claude, so you may not see it; omc whats-new shows the list. Only switches on a short list that OMC keeps are counted. Now it holds one, replying from chat, which needs a Telegram bot: without a bot the line never appears. It returns until you answer on or off.',
+      after: 'The line goes to Claude, so you may not see it; omc whats-new shows the list. Only switches on a short list that OMC keeps are counted. Now it holds two: replying from chat, which is counted only with a Telegram bot, and the wish list. It returns until you answer on or off.',
       with: [],
     },
     'auto-update-silent': {

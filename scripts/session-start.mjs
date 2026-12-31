@@ -50,7 +50,7 @@ import { presenceHintCheck } from './lib/presence-hint.mjs';
 import { prWatchConfirm, prWatchPeek } from './lib/pr-watch-inbox.mjs';
 import { changeWindowAdvisory } from './lib/change-window.mjs';
 import { referenceContextBlock, startReferenceSyncInBackground } from './lib/references.mjs';
-import { wishSummary } from './lib/wishlist.mjs';
+import { askStartText, sharedProjectDir, wishSummary } from './lib/wishlist.mjs';
 import { isNonClaudeModelName, isTransparentLoopbackProxyUrl, isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import { autoMemoryDir, autoMemoryEnabled, autoMemoryProjectOf, draftCount, readSummary, startedToday } from './lib/auto-memory-store.mjs';
@@ -3274,6 +3274,17 @@ ${framed}
         }
       } catch {
         // an unreadable wish file adds nothing to the context
+      }
+    }
+
+    // Open questions (OMC_WISHLIST=1): the person reads them as a system message, not the model. A failure adds nothing.
+    if (process.env.OMC_WISHLIST === '1' && !leanStart && isTopLevelSession(data) && ['startup', 'resume', 'clear'].includes(data.source)) {
+      try {
+        const project = sharedProjectDir(directory);
+        const askLines = askStartText(await resolveOmcStateRoot(project), project);
+        if (askLines) userMessages.push(askLines);
+      } catch {
+        // unreadable questions add nothing to the start
       }
     }
 

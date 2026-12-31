@@ -25,7 +25,7 @@ const MAX_REFS = 10;
 const PROMPT_LIMIT = 4000;
 /** A work word counts only when it starts within this many characters before the number. */
 const INTENT_WINDOW = 40;
-/** A record that is not live and was last written longer ago than this (by its written_at) is removed on the next write. */
+/** A session record that is not live and was last written longer ago than this (by its written_at) is removed on the next write. */
 const STALE_MS = 7 * 24 * 60 * 60 * 1000;
 /** Limit of the git call that reads the origin remote. */
 const GIT_TIMEOUT_MS = 500;
@@ -272,14 +272,20 @@ function mergeRef(refs, ref) {
   return [...refs.filter((item) => refKey(item) !== refKey(ref)), ref].slice(-MAX_REFS);
 }
 
-/** Removes records that are not live and were last written more than STALE_MS ago. An unreadable file is left alone. */
+/**
+ * Removes the record of a teleported worktree whose directory is gone, and each session record that is not live and was last
+ * written more than STALE_MS ago. An unreadable file is left alone.
+ */
 function removeStaleRecords() {
   const cutoff = Date.now() - STALE_MS;
   const records = readAllRecords();
   const current = currentRecords(records);
   for (const record of records) {
-    if (Date.parse(record.written_at) >= cutoff) continue;
-    if (current.has(record) && isLive(record)) continue;
+    const goneWorktree = record.session_id === null && !existsSync(record.cwd);
+    if (!goneWorktree) {
+      if (Date.parse(record.written_at) >= cutoff) continue;
+      if (current.has(record) && isLive(record)) continue;
+    }
     try {
       unlinkSync(record.path);
     } catch {
