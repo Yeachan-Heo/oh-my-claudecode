@@ -218,7 +218,7 @@ describe('launch environment recorded on a worker, across recovery, start and sc
   });
 
   // Recovers a dead worker whose record is `worker`, with a launch descriptor of `agentType`, and returns the environment of its pane.
-  async function recoveredEnv(worker: Record<string, unknown>, agentType: 'claude' | 'codex' = 'claude'): Promise<Record<string, string>> {
+  async function recoveredEnv(worker: Record<string, unknown>, agentType: 'claude' | 'codex' = 'claude'): Promise<NodeJS.ProcessEnv> {
     const { buildRecoveryPaneContext } = await import('../runtime-v2.js');
     const pending = await buildRecoveryPaneContext(
       { teamName: TEAM, cwd, workerName: 'worker-1', requestId: 'request-1', instanceId: INSTANCE_ID } as never,
