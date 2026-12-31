@@ -196,30 +196,28 @@ function sameStart(a: unknown, b: unknown): boolean {
 /**
  * Records the newest activity of each start among the sessions a restart interrupted (`boot-changed`), so a later `auto` run keeps its
  * cutoff after the newest of them resumed. A host-exited session did not end with a restart, so its activity is not recorded.
+ * The caller holds the age-cutoffs lock.
  */
-function saveAgeCutoffs(globalRoot: string, rows: AgeRow[]): void {
+function writeAgeCutoffs(globalRoot: string, rows: AgeRow[]): void {
   const path = ageCutoffsPath(globalRoot);
   const nowMs = Date.now();
-  mkdirSync(dirname(path), { recursive: true });
-  withFileLockSync(`${path}.lock`, () => {
-    const file = readAgeCutoffs(globalRoot);
-    const cutoffs = file.cutoffs;
-    for (const row of rows) {
-      // A resume by another window can update the record after the scan judged it: its new boot and activity are not this candidate.
-      if (interruptionOf(row.candidate.omcRoot, row.candidate.sessionId) !== row.candidate.interruption) continue;
-      // Each distinct boot estimate is kept on its own: tolerance matches pairwise at verdict time, so merging into one entry would
-      // hide the estimate from sessions that are not within tolerance of it.
-      const existing = cutoffs.find((entry) => entry.boot_time === row.boot);
-      if (existing) {
-        existing.newest_ms = Math.max(existing.newest_ms, row.at);
-        existing.at = new Date(nowMs).toISOString();
-      } else {
-        cutoffs.push({ boot_time: row.boot, newest_ms: row.at, at: new Date(nowMs).toISOString() });
-      }
+  const file = readAgeCutoffs(globalRoot);
+  const cutoffs = file.cutoffs;
+  for (const row of rows) {
+    // A resume by another window can update the record after the scan judged it: its new boot and activity are not this candidate.
+    if (interruptionOf(row.candidate.omcRoot, row.candidate.sessionId) !== row.candidate.interruption) continue;
+    // Each distinct boot estimate is kept on its own: tolerance matches pairwise at verdict time, so merging into one entry would
+    // hide the estimate from sessions that are not within tolerance of it.
+    const existing = cutoffs.find((entry) => entry.boot_time === row.boot);
+    if (existing) {
+      existing.newest_ms = Math.max(existing.newest_ms, row.at);
+      existing.at = new Date(nowMs).toISOString();
+    } else {
+      cutoffs.push({ boot_time: row.boot, newest_ms: row.at, at: new Date(nowMs).toISOString() });
     }
-    const kept = cutoffs.filter((entry) => nowMs - Date.parse(entry.at) < AGE_CUTOFF_RETENTION_MS);
-    atomicWriteFileSync(path, `${JSON.stringify({ ...file, schema_version: 1, cutoffs: kept }, null, 2)}\n`);
-  }, AGE_CUTOFF_LOCK_OPTIONS);
+  }
+  const kept = cutoffs.filter((entry) => nowMs - Date.parse(entry.at) < AGE_CUTOFF_RETENTION_MS);
+  atomicWriteFileSync(path, `${JSON.stringify({ ...file, schema_version: 1, cutoffs: kept }, null, 2)}\n`);
 }
 
 /**
@@ -257,6 +255,33 @@ function ageVerdicts(
     if (reason) verdicts.set(row.candidate.sessionId, { reason, at: new Date(row.at).toISOString() });
   }
   return { verdicts, rows };
+}
+
+/**
+ * Age verdicts whose saved cutoff snapshot and cutoff save happen under the age-cutoffs lock. A concurrent `auto` that saves a cutoff
+ * cannot then resume the newest session and have SessionStart rewrite its record while this run judges from an older snapshot.
+ */
+function ageVerdictsLocked(
+  globalRoot: string,
+  candidates: RecoverCandidate[],
+  bootTime: number,
+  onSaveError: (error: unknown) => void,
+): Map<string, AgeVerdict> {
+  const path = ageCutoffsPath(globalRoot);
+  mkdirSync(dirname(path), { recursive: true });
+  return withFileLockSync(`${path}.lock`, () => {
+    const { verdicts, rows } = ageVerdicts(candidates, bootTime, readAgeCutoffs(globalRoot).cutoffs);
+    // Only the sessions a restart interrupted are recorded: a host-exited session of the current start is not resumed by auto.
+    const restartRows = rows.filter((row) => row.candidate.reason === 'boot-changed');
+    if (restartRows.length > 0) {
+      try {
+        writeAgeCutoffs(globalRoot, restartRows);
+      } catch (error) {
+        onSaveError(error);
+      }
+    }
+    return verdicts;
+  }, AGE_CUTOFF_LOCK_OPTIONS);
 }
 
 export async function recoverListCommand(options: ScanSettings & { json?: boolean } = {}, out: Out = console.log): Promise<number> {
@@ -469,15 +494,13 @@ export async function recoverAutoCommand(
   const { candidates, unknown } = scanAll(options);
   // These hosts could not be read this time: nothing is resumed for them, and the operator is told why.
   for (const session of unknown) out(`${session.sessionId}: host could not be read; not resumed`);
-  const { verdicts, rows } = ageVerdicts(candidates, bootTime, readAgeCutoffs(globalRoot).cutoffs);
-  // Only the sessions a restart interrupted are recorded: a host-exited session of the current start is not resumed by auto.
-  const restartRows = rows.filter((row) => row.candidate.reason === 'boot-changed');
-  if (restartRows.length > 0) {
-    try {
-      saveAgeCutoffs(globalRoot, restartRows);
-    } catch (error) {
-      out(`age cutoffs not saved: ${errorMessage(error)}`);
-    }
+  let verdicts: Map<string, AgeVerdict>;
+  try {
+    verdicts = ageVerdictsLocked(globalRoot, candidates, bootTime, (error) => out(`age cutoffs not saved: ${errorMessage(error)}`));
+  } catch (error) {
+    // The lock could not be taken: judge this scan without saving, as a failed cutoff write does.
+    out(`age cutoffs not saved: ${errorMessage(error)}`);
+    verdicts = ageVerdicts(candidates, bootTime, readAgeCutoffs(globalRoot).cutoffs).verdicts;
   }
   const sids: string[] = [];
   for (const candidate of candidates) {

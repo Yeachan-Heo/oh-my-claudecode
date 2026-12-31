@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { recoverAutoCommand, recoverListCommand } from '../commands/recover.js';
@@ -37,6 +38,14 @@ function savedCutoffs(f: Fixture): { schema_version: number; cutoffs: Array<Reco
     cutoffs: Array<Record<string, unknown>>;
     [field: string]: unknown;
   };
+}
+
+async function waitForFile(path: string, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(path)) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${path}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
 }
 
 describe('omc recover offers', () => {
@@ -92,6 +101,47 @@ describe('omc recover offers', () => {
     expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: alive }, second.out)).toBe(0);
     expect(second.lines.filter((line) => line.includes('skipped'))).toEqual([expect.stringContaining('early: skipped, stopped before the restart')]);
     expect(startedSessions(f)).toEqual(['omc-recover-late']);
+  });
+
+  it('auto reads the saved cutoffs under the lock a concurrent run saves them with', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    // A concurrent auto resumed `late`: SessionStart rewrote its record to the live host of this boot, and the run saved its
+    // cutoff before resuming it.
+    sessionRow(f, 'late', { hostPid: 4343, hostStart: 'HOST-4343', bootTime: boot }, boot - 1800);
+    sessionRow(f, 'early', {}, boot - 3600 - 60 * 60);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const alive: ProcessLookup = (pid) => (pid === 4343 ? { ppid: 1, start: 'HOST-4343', args: 'claude --resume late' } : null);
+    const lockPath = join(f.globalRoot, 'recover', 'age-cutoffs.json.lock');
+    const marker = join(f.globalRoot, 'lock-held');
+    const cutoffPath = join(f.globalRoot, 'recover', 'age-cutoffs.json');
+    const cutoff = JSON.stringify({
+      schema_version: 1,
+      cutoffs: [{ boot_time: 1000, newest_ms: (boot - 3600) * 1000, at: new Date().toISOString() }],
+    });
+    // Another auto holds the lock while it saves the cutoff of the start, then releases it.
+    const script = `
+      const { writeFileSync, unlinkSync } = require('node:fs');
+      const [lockPath, marker, cutoffPath, delayMs, content] = process.argv.slice(1);
+      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+      writeFileSync(marker, 'held');
+      setTimeout(() => {
+        writeFileSync(cutoffPath, content);
+        unlinkSync(lockPath);
+        process.exit(0);
+      }, Number(delayMs));
+    `;
+    const child = spawn(process.execPath, ['-e', script, lockPath, marker, cutoffPath, '200', cutoff], { stdio: 'ignore' });
+    try {
+      await waitForFile(marker);
+      const auto = captured();
+      expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: alive }, auto.out)).toBe(0);
+      expect(auto.lines.filter((line) => line.includes('skipped'))).toEqual([expect.stringContaining('early: skipped, stopped before the restart')]);
+      expect(startedSessions(f)).toEqual([]);
+    } finally {
+      child.kill();
+    }
   });
 
   it('auto does not count the new activity of a session restarted after the scan toward the cohort verdicts', async () => {
