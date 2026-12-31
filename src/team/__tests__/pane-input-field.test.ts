@@ -72,77 +72,77 @@ describe('readPaneInputField', () => {
 });
 
 /**
- * Grey-hint SGR cases. `line` is the parser branch in pane-input-field.ts that decides the case;
- * `text` is the expected field text, or null when the whole field is a placeholder (empty).
+ * Grey-hint SGR cases. `text` is the expected field text, or null when the whole field is a placeholder (empty).
  */
-const GREY_CASES: [line: number, name: string, sgr: string, text: string | null][] = [
+const GREY_CASES: [name: string, sgr: string, text: string | null][] = [
   // parseRows/applySgr: code 90 sets grey
-  [117, '90 is a hint', '\x1b[90mtry this\x1b[0m', null],
-  [117, '0;90 in one sequence is a hint', '\x1b[0;90mtry this\x1b[0m', null],
-  [117, 'grey hint after typed text is dropped', 'hello\x1b[90m try this\x1b[0m', 'hello'],
-  [117, 'inverse cursor before a grey hint is dropped with it', 'hello\x1b[7m \x1b[0m\x1b[90mtry this\x1b[0m', 'hello'],
+  ['90 is a hint', '\x1b[90mtry this\x1b[0m', null],
+  ['0;90 in one sequence is a hint', '\x1b[0;90mtry this\x1b[0m', null],
+  ['grey hint after typed text is dropped', 'hello\x1b[90m try this\x1b[0m', 'hello'],
+  ['inverse cursor before a grey hint is dropped with it', 'hello\x1b[7mt\x1b[0m\x1b[90mry this\x1b[0m', 'hello'],
 
-  // code 39, 30-37 and 91-97 clear grey; 29 and 98 leave it on
-  [118, '39 clears grey', '\x1b[90mtry\x1b[39m hello', 'hello'],
-  [118, '30 clears grey', '\x1b[90mtry\x1b[30m hello', 'hello'],
-  [118, '37 clears grey', '\x1b[90mtry\x1b[37m hello', 'hello'],
-  [118, '91 clears grey', '\x1b[90mtry\x1b[91m hello', 'hello'],
-  [118, '97 clears grey', '\x1b[90mtry\x1b[97m hello', 'hello'],
-  [118, '29 does not clear grey', '\x1b[90mtry\x1b[29m hello', null],
-  [118, '98 does not clear grey', '\x1b[90mtry\x1b[98m hello', null],
-  [118, 'ordinary colour 31 keeps text', '\x1b[31mhello', 'hello'],
+  // code 39, 30-37 and 91-97 clear grey; 29, 40 and 98 leave it on
+  ['39 clears grey', '\x1b[90mtry\x1b[39m hello', 'hello'],
+  ['30 clears grey', '\x1b[90mtry\x1b[30m hello', 'hello'],
+  ['37 clears grey', '\x1b[90mtry\x1b[37m hello', 'hello'],
+  ['91 clears grey', '\x1b[90mtry\x1b[91m hello', 'hello'],
+  ['97 clears grey', '\x1b[90mtry\x1b[97m hello', 'hello'],
+  ['29 does not clear grey', '\x1b[90mtry\x1b[29m hello', null],
+  ['98 does not clear grey', '\x1b[90mtry\x1b[98m hello', null],
+  ['background color 40 does not end the grey style', '\x1b[90mtry\x1b[40m hello', null],
+  ['ordinary colour 31 keeps text', '\x1b[31mhello', 'hello'],
 
   // code 0 (and an empty SGR, which reads as 0) clears grey
-  [109, '0 clears grey', '\x1b[90mtry\x1b[0m hello', 'hello'],
-  [109, 'empty SGR clears grey', '\x1b[90mtry\x1b[m hello', 'hello'],
-  [109, '0 clears grey set by 38;5', '\x1b[38;5;244mtry\x1b[0m hello', 'hello'],
-  [109, '0 clears grey set by 38;2', '\x1b[38;2;100;100;100mtry\x1b[0m hello', 'hello'],
+  ['0 clears grey', '\x1b[90mtry\x1b[0m hello', 'hello'],
+  ['empty SGR clears grey', '\x1b[90mtry\x1b[m hello', 'hello'],
+  ['0 clears grey set by 38;5', '\x1b[38;5;244mtry\x1b[0m hello', 'hello'],
+  ['0 clears grey set by 38;2', '\x1b[38;2;100;100;100mtry\x1b[0m hello', 'hello'],
 
   // 38;5 grey: index 8 or 238-250
-  [124, '38;5;8 is a hint', '\x1b[38;5;8mtry this\x1b[0m', null],
-  [124, '38;5;7 is kept, one below 8', '\x1b[38;5;7mhello', 'hello'],
-  [124, '38;5;9 is kept, one above 8', '\x1b[38;5;9mhello', 'hello'],
-  [124, '38;5;237 is kept, one below 238', '\x1b[38;5;237mhello', 'hello'],
-  [124, '38;5;238 is a hint, lower edge', '\x1b[38;5;238mtry this\x1b[0m', null],
-  [124, '38;5;250 is a hint, upper edge', '\x1b[38;5;250mtry this\x1b[0m', null],
-  [124, '38;5;251 is kept, one above 250', '\x1b[38;5;251mhello', 'hello'],
-  [124, '38:5:244 colon form is a hint', '\x1b[38:5:244mtry this\x1b[0m', null],
-  [124, '38;5 grey then non-grey keeps the text', '\x1b[38;5;244mtry\x1b[38;5;208m hello', 'hello'],
-  [124, '1;38;5;n grey index is a hint', '\x1b[1;38;5;244mtry this\x1b[0m', null],
-  [124, '1;38;5;n non-grey index is kept', '\x1b[1;38;5;208mhello', 'hello'],
-  [124, 'grey 38;5 text after typed text is dropped', 'hello\x1b[38;5;244m try this\x1b[0m', 'hello'],
+  ['38;5;8 is a hint', '\x1b[38;5;8mtry this\x1b[0m', null],
+  ['38;5;7 is kept, one below 8', '\x1b[38;5;7mhello', 'hello'],
+  ['38;5;9 is kept, one above 8', '\x1b[38;5;9mhello', 'hello'],
+  ['38;5;237 is kept, one below 238', '\x1b[38;5;237mhello', 'hello'],
+  ['38;5;238 is a hint, lower edge', '\x1b[38;5;238mtry this\x1b[0m', null],
+  ['38;5;250 is a hint, upper edge', '\x1b[38;5;250mtry this\x1b[0m', null],
+  ['38;5;251 is kept, one above 250', '\x1b[38;5;251mhello', 'hello'],
+  ['38:5:244 colon form is a hint', '\x1b[38:5:244mtry this\x1b[0m', null],
+  ['38;5 grey then non-grey keeps the text', '\x1b[38;5;244mtry\x1b[38;5;208m hello', 'hello'],
+  ['1;38;5;n grey index is a hint', '\x1b[1;38;5;244mtry this\x1b[0m', null],
+  ['1;38;5;n non-grey index is kept', '\x1b[1;38;5;208mhello', 'hello'],
+  ['grey 38;5 text after typed text is dropped', 'hello\x1b[38;5;244m try this\x1b[0m', 'hello'],
 
   // 48;5;n is skipped and never makes text grey
-  [125, '48;5;8 background is not grey', '\x1b[48;5;8mhello', 'hello'],
-  [125, '48;5;244 background is not grey', '\x1b[48;5;244mhello', 'hello'],
-  [125, '48;5;8 does not swallow a following grey 38;5', '\x1b[48;5;8;38;5;244mtry this\x1b[0m', null],
-  [125, 'background does not clear grey foreground', '\x1b[38;5;244mtry\x1b[48;5;244m hello', null],
+  ['48;5;8 background is not grey', '\x1b[48;5;8mhello', 'hello'],
+  ['48;5;244 background is not grey', '\x1b[48;5;244mhello', 'hello'],
+  ['48;5;8 does not swallow a following grey 38;5', '\x1b[48;5;8;38;5;244mtry this\x1b[0m', null],
+  ['background does not clear grey foreground', '\x1b[38;5;244mtry\x1b[48;5;244m hello', null],
 
   // 38:2::r:g:b with the empty colour-space slot
-  [128, '38:2:: colon form at grey edge is a hint', '\x1b[38:2::60:60:60mtry this\x1b[0m', null],
-  [128, '38:2:: colon form one below grey edge is kept', '\x1b[38:2::59:59:59mhello', 'hello'],
+  ['38:2:: colon form at grey edge is a hint', '\x1b[38:2::60:60:60mtry this\x1b[0m', null],
+  ['38:2:: colon form one below grey edge is kept', '\x1b[38:2::59:59:59mhello', 'hello'],
 
-  // 38;2 grey: high channel in 60-190 and max-min <= 12 (isGrey, line 138)
-  [129, '38;2 low edge 60 is a hint', '\x1b[38;2;60;60;60mtry this\x1b[0m', null],
-  [129, '38;2 one below low edge is kept', '\x1b[38;2;59;59;59mhello', 'hello'],
-  [129, '38;2 high edge 190 is a hint', '\x1b[38;2;190;190;190mtry this\x1b[0m', null],
-  [129, '38;2 one above high edge is kept', '\x1b[38;2;191;191;191mhello', 'hello'],
-  [129, '38;2 spread 12 is a hint', '\x1b[38;2;100;100;112mtry this\x1b[0m', null],
-  [129, '38;2 spread 13 is kept', '\x1b[38;2;100;100;113mhello', 'hello'],
-  [129, '38;2 spread 12 at high edge is a hint', '\x1b[38;2;178;190;190mtry this\x1b[0m', null],
-  [129, '38;2 spread 13 at high edge is kept', '\x1b[38;2;177;190;190mhello', 'hello'],
-  [129, '38;2 coloured text is kept', '\x1b[38;2;200;40;40mhello', 'hello'],
-  [129, '38;2 grey then coloured keeps the text', '\x1b[38;2;100;100;100mtry\x1b[38;2;200;40;40m hello', 'hello'],
-  [129, '1;38;2 grey is a hint', '\x1b[1;38;2;100;100;100mtry this\x1b[0m', null],
-  [129, 'grey 38;2 text after typed text is dropped', 'hello\x1b[38;2;100;100;100m try this\x1b[0m', 'hello'],
+  // 38;2 grey: high channel in 60-190 and max-min <= 12 (isGrey)
+  ['38;2 low edge 60 is a hint', '\x1b[38;2;60;60;60mtry this\x1b[0m', null],
+  ['38;2 one below low edge is kept', '\x1b[38;2;59;59;59mhello', 'hello'],
+  ['38;2 high edge 190 is a hint', '\x1b[38;2;190;190;190mtry this\x1b[0m', null],
+  ['38;2 one above high edge is kept', '\x1b[38;2;191;191;191mhello', 'hello'],
+  ['38;2 spread 12 is a hint', '\x1b[38;2;100;100;112mtry this\x1b[0m', null],
+  ['38;2 spread 13 is kept', '\x1b[38;2;100;100;113mhello', 'hello'],
+  ['38;2 spread 12 at high edge is a hint', '\x1b[38;2;178;190;190mtry this\x1b[0m', null],
+  ['38;2 spread 13 at high edge is kept', '\x1b[38;2;177;190;190mhello', 'hello'],
+  ['38;2 coloured text is kept', '\x1b[38;2;200;40;40mhello', 'hello'],
+  ['38;2 grey then coloured keeps the text', '\x1b[38;2;100;100;100mtry\x1b[38;2;200;40;40m hello', 'hello'],
+  ['1;38;2 grey is a hint', '\x1b[1;38;2;100;100;100mtry this\x1b[0m', null],
+  ['grey 38;2 text after typed text is dropped', 'hello\x1b[38;2;100;100;100m try this\x1b[0m', 'hello'],
 
   // 48;2 is skipped and never makes text grey
-  [130, '48;2 background is not grey', '\x1b[48;2;100;100;100mhello', 'hello'],
-  [130, '48;2 does not swallow a following grey 38;2', '\x1b[48;2;1;2;3;38;2;100;100;100mtry this\x1b[0m', null],
+  ['48;2 background is not grey', '\x1b[48;2;100;100;100mhello', 'hello'],
+  ['48;2 does not swallow a following grey 38;2', '\x1b[48;2;1;2;3;38;2;100;100;100mtry this\x1b[0m', null],
 ];
 
 describe('readPaneInputField grey placeholder SGR', () => {
-  it.each(GREY_CASES)('L%s %s', (_line, _name, sgr, text) => {
+  it.each(GREY_CASES)('%s', (_name, sgr, text) => {
     const field = readPaneInputField(`${RULE}\n❯ ${sgr}\n${RULE}`);
     expect(field).toEqual(text === null
       ? { kind: 'empty', agent: 'claude', shell: false }
