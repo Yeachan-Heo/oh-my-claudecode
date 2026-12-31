@@ -1,11 +1,12 @@
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, existsSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { recordChannelStreamRow } from '../../../scripts/lib/progress-draft.mjs';
 import { setOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
 import { ChannelStream, createDaemonChannelStream, typingIntervalMs } from '../channel-stream.js';
-import { discordDestination, slackDestination, telegramDestination, type HttpRequest, type HttpResponse } from '../channel-transports.js';
+import { ChannelApiError, defaultChannelHttp, discordDestination, slackDestination, telegramDestination, type HttpRequest, type HttpResponse } from '../channel-transports.js';
+import { SendNetworkError } from '../send-failure.js';
 
 const SAVED: Record<string, string | undefined> = {};
 /** Twenty seconds without a row end the typing action and the draft. */
@@ -47,6 +48,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   for (const key of KEYS) {
     if (SAVED[key] === undefined) delete process.env[key];
     else process.env[key] = SAVED[key];
@@ -816,5 +818,85 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     await feed(stream, 'UserPromptSubmit', 'lg', 0);
     await feed(stream, 'Stop', 'lg', 1000, { last_assistant_message: 'final answer' });
     expect(logs.some((line) => /^channel block telegram: .+; 12 characters not sent$/.test(line))).toBe(true);
+  });
+});
+
+describe('channel transport failure hints', () => {
+  const request: HttpRequest = {
+    method: 'POST',
+    url: 'https://discord.com/api/v10/channels/1/messages',
+    headers: {},
+  };
+
+  it('wraps a fetch connection failure with the network retry hint', async () => {
+    const refused = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(refused));
+
+    const failure = await defaultChannelHttp(request).then(() => undefined, (error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(SendNetworkError);
+    expect((failure as SendNetworkError).retry).toEqual({ delivered: 'no' });
+  });
+
+  it('wraps a fetch read failure as an unknown delivery', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      status: 200,
+      text: async () => { throw new DOMException('timed out', 'TimeoutError'); },
+    }));
+
+    const failure = await defaultChannelHttp(request).then(() => undefined, (error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(SendNetworkError);
+    expect((failure as SendNetworkError).retry).toEqual({ delivered: 'unknown' });
+  });
+
+  it.each([[400, undefined], [429, { delivered: 'no', afterMs: 2000 }], [500, { delivered: 'unknown', afterMs: 2000 }]] as const)(
+    'takes the hint of a %i answer from its status when the body cannot be read',
+    async (status, retry) => {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+        status,
+        headers: new Headers({ 'retry-after': '2' }),
+        text: async () => { throw new DOMException('timed out', 'TimeoutError'); },
+      }));
+
+      const failure = await discordDestination({ botToken: 'B', channelId: '1' }, defaultChannelHttp)
+        .sendText('hi', false)
+        .then(() => undefined, (error: unknown) => error);
+
+      expect(failure).toBeInstanceOf(ChannelApiError);
+      expect((failure as ChannelApiError).retry).toEqual(retry);
+    },
+  );
+
+  it('marks a malformed 200 answer from Telegram, Slack or Discord as possibly delivered', async () => {
+    const malformed = async (): Promise<HttpResponse> => ({ status: 200, body: '{"ok":true' });
+    const telegram = await telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, malformed)
+      .sendText('hi', false)
+      .then(() => undefined, (error: unknown) => error);
+    expect(telegram).toBeInstanceOf(ChannelApiError);
+    expect((telegram as ChannelApiError).retry).toEqual({ delivered: 'unknown' });
+
+    const slack = await slackDestination({ botToken: 'xoxb-1', channelId: 'C1' }, malformed)
+      .sendText('hi', false)
+      .then(() => undefined, (error: unknown) => error);
+    expect(slack).toBeInstanceOf(ChannelApiError);
+    expect((slack as ChannelApiError).retry).toEqual({ delivered: 'unknown' });
+
+    const discord = await discordDestination({ botToken: 'B', channelId: '1' }, malformed)
+      .sendText('hi', false)
+      .then(() => undefined, (error: unknown) => error);
+    expect(discord).toBeInstanceOf(ChannelApiError);
+    expect((discord as ChannelApiError).retry).toEqual({ delivered: 'unknown' });
+  });
+
+  it('keeps a malformed 400 answer as a permanent refusal', async () => {
+    const malformed = async (): Promise<HttpResponse> => ({ status: 400, body: 'bad gateway' });
+
+    const failure = await slackDestination({ botToken: 'xoxb-1', channelId: 'C1' }, malformed)
+      .sendText('hi', false)
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(ChannelApiError);
+    expect((failure as ChannelApiError).retry).toBeUndefined();
   });
 });

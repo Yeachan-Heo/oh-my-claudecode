@@ -319,7 +319,7 @@ describe("sendDiscord", () => {
   it("returns error on HTTP failure", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn().mockResolvedValue({ ok: false, status: 403 }),
+      vi.fn().mockResolvedValue({ ok: false, status: 403, headers: new Headers(), text: async () => "" }),
     );
     const config: DiscordNotificationConfig = {
       enabled: true,
@@ -343,7 +343,7 @@ describe("sendDiscord", () => {
       webhookUrl: "https://discord.com/api/webhooks/123/abc",
     };
     const result = await sendDiscord(config, basePayload);
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       platform: "discord",
       success: false,
       error: "Network failure",
@@ -708,7 +708,7 @@ describe("sendTelegram", () => {
     await vi.advanceTimersByTimeAsync(10_000);
     const result = await resultPromise;
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       platform: "telegram",
       success: false,
       error: "Proxy CONNECT timeout",
@@ -1102,7 +1102,7 @@ describe("sendSlack", () => {
   it("returns error on HTTP failure", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn().mockResolvedValue({ ok: false, status: 403 }),
+      vi.fn().mockResolvedValue({ ok: false, status: 403, headers: new Headers(), text: async () => "" }),
     );
     const config: SlackNotificationConfig = {
       enabled: true,
@@ -1126,7 +1126,7 @@ describe("sendSlack", () => {
       webhookUrl: "https://hooks.slack.com/services/T00/B00/xxx",
     };
     const result = await sendSlack(config, basePayload);
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       platform: "slack",
       success: false,
       error: "Network failure",
@@ -1430,7 +1430,7 @@ describe("dispatchNotifications", () => {
       "fetch",
       vi.fn().mockImplementation((url: string) => {
         if (url.includes("slack")) {
-          return Promise.resolve({ ok: false, status: 500 });
+          return Promise.resolve({ ok: false, status: 500, headers: new Headers(), text: async () => "" });
         }
         return Promise.resolve({ ok: true, status: 200 });
       }),
