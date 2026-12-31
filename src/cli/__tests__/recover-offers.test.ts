@@ -13,6 +13,7 @@ import {
   markLaunching,
   type OfferTarget,
   offersPath,
+  offersUnreadableMessage,
   type ReservationOwner,
   type ReserveResult,
   reserveOffer,
@@ -218,6 +219,72 @@ describe('omc recover offers', () => {
     expect(await recoverAutoCommand(settings, captured().out)).toBe(1);
     expect(await recoverResumeCommand(['abc'], settings, captured().out)).toBe(1);
     expect(calls(f)).toHaveLength(0);
+  });
+
+  it('an offers file with an unreadable date refuses dismiss and auto, and is left byte for byte', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    // The offer is of another session, which is not interrupted now, so `abc` is the one dismiss and auto would act on.
+    const text = JSON.stringify({
+      schema_version: 1,
+      offers: [{ session_id: 'stale', interruption: 'stale-interruption', state: 'dismissed', at: 'not a date', owner_pid: null, owner_start: null, reason: null }],
+    });
+    writeFileSync(offersPath(f.globalRoot), text);
+    const settings = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE };
+    const dismiss = captured();
+    expect(await recoverDismissCommand(['abc'], settings, dismiss.out)).toBe(1);
+    expect(dismiss.lines).toEqual([offersUnreadableMessage(f.globalRoot)]);
+    expect(readFileSync(offersPath(f.globalRoot), 'utf-8')).toBe(text);
+    expect(await recoverAutoCommand(settings, captured().out)).toBe(1);
+    expect(calls(f)).toHaveLength(0);
+    expect(readFileSync(offersPath(f.globalRoot), 'utf-8')).toBe(text);
+  });
+
+  it('an offer older than 30 days is dropped by the next write; one a minute younger than that stays', () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const now = Date.now();
+    const day = 24 * 60 * 60_000;
+    const dismissed = (sessionId: string, at: number) => ({
+      session_id: sessionId,
+      interruption: `${sessionId}-interruption`,
+      state: 'dismissed',
+      at: new Date(at).toISOString(),
+      owner_pid: null,
+      owner_start: null,
+      reason: null,
+    });
+    writeFileSync(offersPath(f.globalRoot), JSON.stringify({
+      schema_version: 1,
+      offers: [dismissed('past', now - 30 * day - 60_000), dismissed('edge', now - 30 * day + 60_000)],
+    }));
+    const target = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc'), omcRoot: f.omcRoot };
+    expect(dismissOffers(f.globalRoot, [target], GONE, now)).toEqual({ held: [], changed: [] });
+    expect(savedOffers(f).map((offer) => offer.session_id).sort()).toEqual(['abc', 'edge']);
+  });
+
+  it('fields this code does not know are kept on the offers file and on an offer that a write replaces', () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const now = new Date().toISOString();
+    const interruption = interruptionOf(f.omcRoot, 'abc');
+    writeFileSync(offersPath(f.globalRoot), JSON.stringify({
+      schema_version: 1,
+      written_by: 'a later version',
+      offers: [
+        { session_id: 'abc', interruption, state: 'failed', at: now, owner_pid: null, owner_start: null, reason: 'earlier', note: 'kept' },
+        { session_id: 'other', interruption: 'other-interruption', state: 'dismissed', at: now, owner_pid: null, owner_start: null, reason: null, note: 'kept too' },
+      ],
+    }));
+    expect(dismissOffers(f.globalRoot, [{ sessionId: 'abc', interruption, omcRoot: f.omcRoot }], GONE, Date.now())).toEqual({ held: [], changed: [] });
+    const saved = JSON.parse(readFileSync(offersPath(f.globalRoot), 'utf-8')) as Record<string, unknown>;
+    expect(saved).toMatchObject({ written_by: 'a later version' });
+    expect(saved.offers).toEqual([
+      expect.objectContaining({ session_id: 'other', state: 'dismissed', note: 'kept too' }),
+      expect.objectContaining({ session_id: 'abc', state: 'dismissed', reason: null, note: 'kept' }),
+    ]);
   });
 
   it('dismiss refuses an id that is not an interrupted session', async () => {

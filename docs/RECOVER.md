@@ -117,6 +117,8 @@ record, is a new offer and is listed again. A record whose unreadable host was c
   one), `resume` reserves nothing, starts nothing and exits 2, and `dismiss` dismisses only the interruption the scan showed,
   so the changed one is still listed.
 - Entries older than 30 days are dropped when the file is written.
+- A file that does not match this format, including an `at` that is not a readable date, is unreadable: `dismiss`, `resume` and
+  `auto` refuse it and leave it as it is. A field this version does not know is kept on the next write.
 
 ## Kinds
 
