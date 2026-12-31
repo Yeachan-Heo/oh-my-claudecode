@@ -20,6 +20,15 @@ function allFiles(dir: string): string[] {
   );
 }
 
+function runWikiSkillInstall(source: string, target: string) {
+  const fn = extract(/^install_reference_skill\(\) \{\n[\s\S]*?\n\}\n/m);
+  return spawnSync('bash', ['-c', `set -euo pipefail\n${fn}\ninstall_reference_skill "$SRC"\n`], {
+    encoding: 'utf8',
+    env: { ...process.env, SKILL_TARGET_PATH: target, SRC: source },
+    timeout: 30_000,
+  });
+}
+
 describe.skipIf(process.platform === 'win32')('setup-claude-md.sh wiki skill install', () => {
   let work: string;
 
@@ -61,6 +70,44 @@ describe.skipIf(process.platform === 'win32')('setup-claude-md.sh wiki skill ins
     expect(r.status, r.stderr).toBe(0);
     // The user bytes stay on disk: either still in the target or in a copy made before the overwrite.
     expect(allFiles(work).some((file) => readFileSync(file, 'utf8').includes(USER_CONTENT))).toBe(true);
+  });
+
+  it('keeps a wiki skill the user edited after install, warns, and leaves the marker unchanged', () => {
+    const source = join(work, 'canonical-SKILL.md');
+    writeFileSync(source, 'CANONICAL-WIKI-SKILL\n');
+    const target = join(work, 'home', 'skills', 'wiki', 'SKILL.md');
+    const marker = join(dirname(target), '.omc-managed');
+
+    const install = runWikiSkillInstall(source, target);
+    expect(install.status, install.stderr).toBe(0);
+    writeFileSync(target, `${USER_CONTENT}\n`);
+    const markerBefore = readFileSync(marker, 'utf8');
+
+    const rerun = runWikiSkillInstall(source, target);
+
+    expect(rerun.status, rerun.stderr).toBe(0);
+    expect(rerun.stdout).toContain('Warning:');
+    expect(readFileSync(target, 'utf8')).toBe(`${USER_CONTENT}\n`);
+    expect(readFileSync(marker, 'utf8')).toBe(markerBefore);
+  });
+
+  it('updates an unedited wiki skill whose content matches the digest in its marker', () => {
+    const source = join(work, 'canonical-SKILL.md');
+    writeFileSync(source, 'CANONICAL-WIKI-SKILL v2\n');
+    const target = join(work, 'home', 'skills', 'wiki', 'SKILL.md');
+    const marker = join(dirname(target), '.omc-managed');
+    const oldContent = 'CANONICAL-WIKI-SKILL v1\n';
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, oldContent);
+    writeFileSync(marker, `omc-managed\n${createHash('sha256').update(oldContent).digest('hex')}  SKILL.md\n`);
+
+    const r = runWikiSkillInstall(source, target);
+
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).not.toContain('Warning:');
+    expect(readFileSync(target, 'utf8')).toBe('CANONICAL-WIKI-SKILL v2\n');
+    const newDigest = createHash('sha256').update('CANONICAL-WIKI-SKILL v2\n').digest('hex');
+    expect(readFileSync(marker, 'utf8')).toBe(`omc-managed\n${newDigest}  SKILL.md\n`);
   });
 
   it('treats a plugin enabled in project settings as active', () => {
