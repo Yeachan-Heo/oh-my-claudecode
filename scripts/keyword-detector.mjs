@@ -42,7 +42,7 @@ import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, is
 import { detectWorkContext, projectScanDirectory, readWorkContextMode, scanProjectFiles, stageHintNoteFor, suggestStageSkill, workContextNoteFor } from './lib/work-context.mjs';
 import { prWatchInboxText } from './lib/pr-watch-inbox.mjs';
 import { quotaHorizonNote } from './lib/quota-horizon.mjs';
-import { offRecordCommand, offRecordMarkedSync, offRecordNearMiss, offRecordSwitchOn, parseRecordSwitch, setOffRecord } from './lib/off-record-gate.mjs';
+import { offRecordCommand, offRecordEverSync, offRecordMarkedSync, offRecordNearMiss, offRecordSwitchOn, parseRecordSwitch, setOffRecord } from './lib/off-record-gate.mjs';
 import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
@@ -2834,6 +2834,63 @@ async function attachAliasWarning(prompt, sessionId, directory) {
   } catch { /* the warning never breaks the hook */ }
 }
 
+/** A value for a message: control characters become spaces and the ends are trimmed. */
+function plainText(value) {
+  return String(value).replace(/\p{Cc}+/gu, ' ').trim();
+}
+
+/**
+ * Work refs (opt-in: OMC_WORK_REFS=1). Records the issue or PR number that the prompt names and the one of the checked-out branch
+ * for this session. When another live session holds the same number, the user gets one system message per pair; nothing is blocked.
+ * An off-record session, and a prompt that is the off-record command, record nothing. The module loads only while the switch is on.
+ * Any failure leaves the hook unchanged.
+ */
+async function attachWorkRefNotice(prompt, sessionId, directory) {
+  // The rule of workRefsOn() in lib/work-refs.mjs, checked here so the module is not loaded while the switch is off.
+  if (process.env.OMC_WORK_REFS !== '1') return;
+  if (!sessionId) return;
+  try {
+    if (offRecordEverSync(sessionId) || offRecordCommand(prompt)) return;
+    const work = await import('./lib/work-refs.mjs');
+    const { checkedOutBranch } = await import('./lib/branch-note.mjs');
+    const pid = resolveHostPid(process.env);
+    const fromPrompt = work.refFromPrompt(prompt);
+    const fromBranch = work.refFromBranch(checkedOutBranch(directory)?.branch ?? '');
+    const asked = [
+      fromPrompt && { ...fromPrompt, source: 'prompt' },
+      fromBranch && { ...fromBranch, source: 'branch' },
+    ].filter(Boolean);
+    if (asked.length === 0) {
+      work.touchWorkSession({ sessionId, cwd: directory, pid });
+      return;
+    }
+    const stored = asked.map((ref) => work.recordWorkRef({ sessionId, cwd: directory, pid, ref })).filter(Boolean);
+    const conflicts = stored.length === 0 ? [] : work.claimConflicts({ sessionId, refs: stored });
+    if (conflicts.length === 0) return;
+    const names = await otherSessionNames(new Set(conflicts.map((conflict) => conflict.sessionId)));
+    for (const conflict of conflicts) {
+      const name = plainText(names.get(conflict.sessionId) ?? conflict.sessionId.slice(0, 8));
+      const place = `session "${name}" (${plainText(conflict.cwd)})`;
+      attachSystemMessage(conflict.theirIntent === 'work'
+        ? `OMC: #${conflict.number} is already being worked on in ${place}. Nothing is blocked.`
+        : `OMC: #${conflict.number} also came up in ${place}. Nothing is blocked.`);
+    }
+  } catch { /* the work refs never break the hook */ }
+}
+
+// The names of the sessions in `ids` from `claude agents --json`, read only for a conflict. A session that does not answer in time keeps its id prefix.
+async function otherSessionNames(ids) {
+  const names = new Map();
+  const { readClaudeAgents } = await import('./lib/jev-pool.mjs');
+  const read = readClaudeAgents({ env: process.env, timeoutMs: 1500 });
+  if (read.error !== undefined) return names;
+  for (const row of read.agents) {
+    if (row === null || typeof row !== 'object' || !ids.has(row.sessionId)) continue;
+    if (typeof row.name === 'string' && row.name.trim() !== '') names.set(row.sessionId, row.name.trim());
+  }
+  return names;
+}
+
 /** True when the user (project or Claude config dir) defined a command or skill with this bare name. */
 function userDefinedCommandOrSkill(name, projectRoots) {
   if (!/^[A-Za-z0-9_-]+$/.test(name)) return false;
@@ -3279,6 +3336,7 @@ async function main() {
       await endPromptPrerequisitesOnExit({ omcRoot, directory, sessionId, prompt });
     } catch { /* fail-open: the exit never breaks the hook */ }
     await attachAliasWarning(prompt, sessionId, directory);
+    await attachWorkRefNotice(prompt, sessionId, directory);
     // The off-record switch is written here; the session's later hooks read it. A failed write never breaks the hook.
     const recordCommand = offRecordCommand(prompt);
     // A near miss of the command (`omc: off-record.`) records nothing, so it is said out loud like an off command that recorded nothing.

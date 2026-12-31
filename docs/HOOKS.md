@@ -2019,6 +2019,33 @@ The project file is `.claude/omc.jsonc` in the project folder. The user file is 
 
 **Where it works:** the plugin only.
 
+### Work refs
+
+**What it does:** records, for this session, the issue and PR numbers that a prompt names (`#123`, `issue 123`, `PR #45`, `owner/repo#123`, or an issue or PR URL) and the number in the checked-out branch name (such as `fix/123-login`). The records are JSON files in `work-refs/` under the global OMC state root. When another live session on the same repository holds the same number, you get one system message for that pair:
+
+- `OMC: #123 is already being worked on in session "checkout-fix" (/path). Nothing is blocked.` when the other session works on the number.
+- `OMC: #123 also came up in session "checkout-fix" (/path). Nothing is blocked.` when the other session only mentions it.
+
+No command is refused. The session name is read from `claude agents --json` with a 1.5 s limit; without an answer the first 8 characters of the session id are shown.
+
+**How to enable:** set `OMC_WORK_REFS=1` in the environment.
+
+**Sessions in one process:** `/clear` and `/resume` start or return to a session in the same process, so one host pid can hold several session records. Only the record written last for a process is live. Older records of that process count as dead for every session, so the session before `/clear` gets no notice and is not named. A prompt that names no number writes its record only when the host pid or the directory changed, or when a newer record of the same process exists. A `/resume` back to an older session therefore makes that session live again at its next prompt. A session with no record of its own gets an empty one, with no numbers, when another session record of its process exists, so after `/clear` the new session takes the place of the old one. A process with no other record writes nothing.
+
+**Default:** off. Only the value `1` turns it on. With `0`, `true` or any other value, or no value, the hook loads no module, writes no file and starts no process, and its output is the same as without the variable.
+
+**Limits:**
+
+- Only the first 4000 characters of a prompt are read.
+- A number is a work number when a work word (such as `fix`, `review` or `napraw`) stands in the same sentence, at most 40 characters before it. Otherwise it is a mention. A work number is never replaced by a mention.
+- A session keeps its newest 10 numbers. A session record whose process has ended and that has not been written for 7 days is removed on the next write.
+- A session that is off-record, and a prompt that is the off-record command, record nothing.
+- Team helper sessions (`OMC_TEAM_WORKER`) do not run this check.
+
+Plugin only: the standalone hook template does not record or report work refs.
+
+**Where it works:** the plugin only.
+
 ### Task-size filter
 
 **What it does:** when a prompt is small, the filter stops `ralph`, `autopilot` and `ralplan` from starting. The model is told why and how to start the mode anyway; you see a message only for a muted slash command.
