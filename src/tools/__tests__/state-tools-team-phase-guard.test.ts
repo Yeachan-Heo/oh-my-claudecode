@@ -74,6 +74,14 @@ function readState(): Record<string, unknown> {
   return JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
 }
 
+async function enterFixLoops(entries: number): Promise<void> {
+  expect((await writePhase('team-exec')).isError).not.toBe(true);
+  for (let entry = 0; entry < entries; entry++) {
+    expect((await writePhase('team-verify')).isError).not.toBe(true);
+    expect((await writePhase('team-fix')).isError).not.toBe(true);
+  }
+}
+
 describe('state_write team phase guard', () => {
   it('writes team-verify with the guard off while a task is in progress', async () => {
     writeTask(`session-${SESSION_ID.slice(0, 8)}`, inProgressTask);
@@ -101,8 +109,8 @@ describe('state_write team phase guard', () => {
     expect(readState().current_phase).toBe('team-exec');
   });
 
-  it('fails the fix loop on the fourth entry into team-fix', async () => {
-    process.env.OMC_TEAM_PHASE_GUARD = '1';
+  it.each<[string, string | undefined]>([['unset', undefined], ['1', '1']])('fails the fix loop on the fourth entry into team-fix (OMC_TEAM_PHASE_GUARD: %s)', async (_label, guard) => {
+    if (guard !== undefined) process.env.OMC_TEAM_PHASE_GUARD = guard;
 
     expect((await writePhase('team-exec')).isError).not.toBe(true);
     const counters: unknown[] = [];
@@ -123,5 +131,66 @@ describe('state_write team phase guard', () => {
     expect(state.active).toBe(false);
     expect(state.fix_loop_count).toBe(4);
     expect(state.last_failure_reason).toBe('fix-loop-max-attempts-exceeded');
+  });
+
+  it('leaves the fourth team-fix entry in team-fix when OMC_TEAM_PHASE_GUARD is 0', async () => {
+    process.env.OMC_TEAM_PHASE_GUARD = '0';
+
+    await enterFixLoops(4);
+
+    expect(readState().current_phase).toBe('team-fix');
+    expect(readState().fix_loop_count).toBeUndefined();
+  });
+
+  it('keeps the limit at 3 and reports a notice when a write raises max_fix_loops without a reason', async () => {
+    expect((await writePhase('team-exec')).isError).not.toBe(true);
+
+    const result = await writePhase('team-fix', { max_fix_loops: 10 });
+
+    expect(result.isError).not.toBe(true);
+    expect(result.content[0].text).toContain('NOTICE: max_fix_loops was kept at 3.');
+    expect(readState().max_fix_loops).toBeUndefined();
+    expect(readState().fix_loop_count).toBe(1);
+  });
+
+  it('writes a limit equal to the stored one without a notice', async () => {
+    expect((await writePhase('team-exec', { max_fix_loops: 3 })).isError).not.toBe(true);
+
+    const result = await writePhase('team-fix', { max_fix_loops: '3' });
+
+    expect(result.isError).not.toBe(true);
+    expect(result.content[0].text).not.toContain('NOTICE');
+  });
+
+  it('starts a new run at zero fix loops when the stored run is inactive', async () => {
+    expect((await stateWriteTool.handler({
+      mode: 'team',
+      active: false,
+      current_phase: 'team-exec',
+      state: { fix_loop_count: 3 },
+      session_id: SESSION_ID,
+      workingDirectory: TEST_DIR,
+    })).isError).not.toBe(true);
+
+    expect((await writePhase('team-plan')).isError).not.toBe(true);
+    expect(readState().fix_loop_count).toBe(0);
+
+    expect((await writePhase('team-fix')).isError).not.toBe(true);
+    expect(readState().fix_loop_count).toBe(1);
+  });
+
+  it('enters team-fix past the default limit with a raised limit and a reason from the user or lead', async () => {
+    await enterFixLoops(4);
+    expect(readState().current_phase).toBe('failed');
+
+    const result = await writePhase('team-fix', {
+      max_fix_loops: 5,
+      fix_loop_override_reason: 'the user approved a fifth loop',
+    });
+
+    expect(result.isError).not.toBe(true);
+    const state = readState();
+    expect(state.current_phase).toBe('team-fix');
+    expect(state.fix_loop_count).toBe(5);
   });
 });

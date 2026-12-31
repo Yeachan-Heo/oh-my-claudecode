@@ -98,6 +98,43 @@ function guardVerifyEntry(
   return { action: 'write', patch: { ...patch } };
 }
 
+function hasOverrideReason(patch: Record<string, unknown>): boolean {
+  return typeof patch.fix_loop_override_reason === 'string' && patch.fix_loop_override_reason.trim() !== '';
+}
+
+// Inside a run, a write may not lower the fix-loop count or raise the limit without a reason from the patch.
+function keepFixLoopLimits(
+  current: Record<string, unknown>,
+  patch: Record<string, unknown>,
+): { patch: Record<string, unknown>; notice?: string } {
+  const kept = { ...patch };
+  const previous = toCount(current.fix_loop_count) ?? 0;
+  if (kept.fix_loop_count !== undefined && (toCount(kept.fix_loop_count) ?? 0) < previous) {
+    kept.fix_loop_count = previous;
+  }
+  if (kept.max_fix_loops === undefined) return { patch: kept };
+
+  const requested = toLimit(kept.max_fix_loops);
+  const limit = toLimit(current.max_fix_loops) ?? DEFAULT_MAX_FIX_LOOPS;
+  if (requested === null) {
+    delete kept.max_fix_loops;
+    return { patch: kept };
+  }
+  if (requested > limit && !hasOverrideReason(kept)) {
+    delete kept.max_fix_loops;
+    return {
+      patch: kept,
+      notice: `max_fix_loops was kept at ${limit}. To raise it, write fix_loop_override_reason with the decision of the user or the lead.`,
+    };
+  }
+  return { patch: kept };
+}
+
+function withNotice(verdict: PhaseGuardVerdict, notice: string | undefined): PhaseGuardVerdict {
+  if (notice === undefined || verdict.action === 'refuse') return verdict;
+  return { ...verdict, notice: verdict.notice ? `${notice} ${verdict.notice}` : notice };
+}
+
 function guardFixEntry(
   current: Record<string, unknown>,
   patch: Record<string, unknown>,
@@ -109,7 +146,10 @@ function guardFixEntry(
   const next = fromPhase === 'team-fix'
     ? Math.max(previous, requested)
     : Math.max(previous + 1, requested);
-  const limit = toLimit(current.max_fix_loops) ?? toLimit(patch.max_fix_loops) ?? DEFAULT_MAX_FIX_LOOPS;
+  // A reason in the patch makes its limit the decision; without one the lower of the current and the written limit stands.
+  const currentLimit = toLimit(current.max_fix_loops) ?? DEFAULT_MAX_FIX_LOOPS;
+  const givenLimit = toLimit(patch.max_fix_loops) ?? currentLimit;
+  const limit = hasOverrideReason(patch) ? givenLimit : Math.min(currentLimit, givenLimit);
 
   if (next > limit) {
     return {
@@ -121,7 +161,7 @@ function guardFixEntry(
         fix_loop_count: next,
         last_failure_reason: 'fix-loop-max-attempts-exceeded',
       },
-      notice: `team-fix refused: fix loop limit ${limit} exceeded; the run moved to failed.`,
+      notice: `team-fix refused: fix loop limit ${limit} exceeded; the run moved to failed. Report what failed in each loop. To go on, the user or the lead decides: write current_phase="team-fix", active=true, max_fix_loops of at least ${next + 1} and fix_loop_override_reason.`,
     };
   }
   return { action: 'write', patch: { ...patch, fix_loop_count: next } };
@@ -131,19 +171,28 @@ export function guardTeamPhase(
   current: Record<string, unknown>,
   patch: Record<string, unknown>,
   tasks: PhaseGuardTask[],
+  options: { verifyEntry: boolean } = { verifyEntry: true },
 ): PhaseGuardVerdict {
   const from = currentPhaseOf(current);
   const to = targetPhaseOf(patch);
 
-  if (to === 'team-verify' && from !== 'team-verify') {
-    return guardVerifyEntry(current, patch, tasks);
-  }
-  if (to === 'team-fix') {
-    return guardFixEntry(current, patch, from);
-  }
-  // A new run must not inherit the fix-loop attempts of the previous one.
-  if (to === 'team-plan' && from !== undefined && TERMINAL_PHASES.has(from)) {
+  // A new run must not inherit the fix-loop attempts of the previous one; its own max_fix_loops is accepted as written.
+  if (to === 'team-plan' && (current.active === false || (from !== undefined && TERMINAL_PHASES.has(from)))) {
     return { action: 'write', patch: { ...patch, fix_loop_count: 0 } };
   }
-  return { action: 'write', patch: { ...patch } };
+
+  const kept: { patch: Record<string, unknown>; notice?: string } = from === undefined
+    ? { patch }
+    : keepFixLoopLimits(current, patch);
+  let verdict: PhaseGuardVerdict;
+  if (to === 'team-verify' && from !== 'team-verify') {
+    verdict = options.verifyEntry
+      ? guardVerifyEntry(current, kept.patch, tasks)
+      : { action: 'write', patch: { ...kept.patch } };
+  } else if (to === 'team-fix') {
+    verdict = guardFixEntry(current, kept.patch, from);
+  } else {
+    verdict = { action: 'write', patch: { ...kept.patch } };
+  }
+  return withNotice(verdict, kept.notice);
 }
