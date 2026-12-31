@@ -348,6 +348,128 @@ describe('dropped leader commits that a worker still has', () => {
     expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
   });
 
+  describe.each([false, true])('after the leader added a line and reset, with a restart: %s', (restart) => {
+    it.each([
+      ['edits the line', 'edit', 'none', false],
+      ['edits the line and squashes onto the dropped commit', 'edit', 'squash', false],
+      ['edits the line and merges newer leader work', 'edit', 'later', false],
+      ['edits the line, deletes the one before it and merges newer leader work', 'edit-before', 'later', false],
+      ['edits the line, deletes the one after it and merges newer leader work', 'edit-after', 'later', false],
+      ['takes the line out', 'out', 'none', true],
+      ['takes the line out and merges newer leader work', 'out', 'later', true],
+    ])('handles a worker that %s', async (_name, how, then, expected) => {
+      const cwd = fixture.workers[0]!.worktreePath;
+      const lines = Array.from({ length: 12 }, (_, i) => `const line${i} = ${i};`);
+      const body = (added: string[] = [], without?: number): string => (
+        `${lines.flatMap((line, i) => [...(i === 5 ? added : []), ...(i === without ? [] : [line])]).join('\n')}\n`
+      );
+      const mine = how === 'out' ? body() : body(['const limit = 250; // worker'], { 'edit-before': 4, 'edit-after': 5 }[how]);
+      commit(config.repoRoot, 'x.ts', body());
+      git(cwd, 'reset', '--hard', config.leaderBranch);
+      const base = fixture.getBranchSha(config.leaderBranch);
+      let handle = await start(base);
+      const dropped = commit(config.repoRoot, 'x.ts', body(['const limit = 100;']));
+      git(cwd, 'merge', '--ff-only', config.leaderBranch);
+      commit(cwd, 'newer.txt', 'newer work\n');
+      commit(cwd, 'x.ts', mine);
+      if (then === 'squash') {
+        git(cwd, 'reset', '--soft', dropped);
+        git(cwd, 'commit', '-m', 'Squash the work');
+      }
+      git(config.repoRoot, 'reset', '--hard', base);
+      if (then === 'later') {
+        commit(config.repoRoot, 'later.txt', 'later\n');
+        if (spawnSync('git', ['merge', '--no-edit', config.leaderBranch], { cwd }).status !== 0) {
+          writeFileSync(join(cwd, 'x.ts'), mine);
+          git(cwd, 'commit', '--no-edit', '-a');
+        }
+      }
+      if (restart) {
+        await handle.drainAndStop();
+        handle = await start(base);
+      }
+      await poll(handle);
+
+      expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe(body().trim());
+      expect(leaderFiles().includes('newer.txt')).toBe(expected);
+      expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+    });
+  });
+
+  it.each([
+    ['and the amend adds a file', true, false],
+    ['and the worker edits the line after it', false, true],
+    ['and the amend adds a file and the worker edits the line after it', true, true],
+    ['and neither happens', false, false],
+  ])('merges a worker with a `}` in its own file when the leader amends a function %s', async (_name, added, near) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const lines = Array.from({ length: 12 }, (_, i) => `const line${i} = ${i};`);
+    const body = (value?: string, edited?: number): string => `${[
+      ...(value ? ['function limit() {', `  return ${value};`, '}'] : []),
+      ...lines.map((line, i) => (i === edited ? 'const own = true;' : line)),
+    ].join('\n')}\n`;
+    commit(config.repoRoot, 'x.ts', body());
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'x.ts', body('100'));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'x.ts', body('100', near ? 0 : 9));
+    commit(cwd, 'newer.txt', 'function mine() {\n  ownWork();\n}\n');
+    writeFileSync(join(config.repoRoot, 'x.ts'), body('200'));
+    if (added) writeFileSync(join(config.repoRoot, 'added.ts'), 'added();\n');
+    git(config.repoRoot, 'add', '-A', '.');
+    git(config.repoRoot, 'commit', '--amend', '--no-edit');
+    expect(spawnSync('git', ['merge', '--no-edit', config.leaderBranch], { cwd }).status).not.toBe(0);
+    const mine = body('200', near ? 0 : 9);
+    writeFileSync(join(cwd, 'x.ts'), mine);
+    git(cwd, 'add', '-A', '.');
+    git(cwd, 'commit', '--no-edit');
+    await poll(handle);
+
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe(mine.trim());
+    expect(leaderFiles()).toContain('newer.txt');
+    expect((await handle.drainAndStop()).unmerged).toEqual([]);
+  });
+
+  it.each([
+    ['keeps one line of the block', [1], false, false],
+    ['keeps one short line of the block', [2], false, false],
+    ['keeps one line of the block and squashes its work', [1], true, false],
+    ['keeps no line of the block and edits another line', [], false, true],
+    ['keeps no line of the block and adds a function with the same `}`', 'function', false, true],
+    ['keeps no line of the block, edits another line and squashes its work', [], true, true],
+  ])('when the leader drops a commit that added a block together with its undo, handles a worker that %s', async (_name, kept, squash, expected) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const block = ['function block() {', 'const block1 = 1;', 'y = 2;', '}'];
+    const body = (added: string[] = [], last = 'const line11 = 11;'): string => (
+      `${[...Array.from({ length: 11 }, (_, i) => (i === 5 ? [`const line${i} = ${i};`, ...added] : [`const line${i} = ${i};`])).flat(), last].join('\n')}\n`
+    );
+    commit(config.repoRoot, 'x.ts', body());
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'x.ts', body(block));
+    mergeLeader(cwd);
+    commit(cwd, 'newer.txt', 'newer work\n');
+    commit(config.repoRoot, 'x.ts', body());
+    git(cwd, 'merge', '--no-edit', '--no-commit', config.leaderBranch);
+    const mine = kept === 'function' ? body([], 'function own() {\n  ownWork();\n}')
+      : body(block.filter((_, i) => (kept as number[]).includes(i)), 'const line11 = 110;');
+    writeFileSync(join(cwd, 'x.ts'), mine);
+    git(cwd, 'commit', '--no-edit', '-a');
+    if (squash) {
+      git(cwd, 'reset', '--soft', config.leaderBranch);
+      git(cwd, 'commit', '-m', 'Squash the work');
+    }
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe((expected ? mine : body()).trim());
+    expect(leaderFiles().includes('newer.txt')).toBe(expected);
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+  });
+
   it.each([
     ['reverted the dropped work', false, true, false, false, undefined, true],
     ['reverted the dropped work, after a restart', false, true, false, true, undefined, true],

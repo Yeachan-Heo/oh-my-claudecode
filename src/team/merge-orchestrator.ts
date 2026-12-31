@@ -89,7 +89,7 @@ import {
   pinPendingMergedTip, pinWithdrawnCommits, unpinHeldWorker, unpinMergedTip,
 } from './merge-tip-refs.js';
 import { leaderHasChangesOf, sameInPathsOf } from './restored-changes.js';
-import { addsLinesOf, dropsLinesOf, movesLinesOf, remerge, tookVersionOf } from './undone-change.js';
+import { addsLinesOf, dropsLinesOf, keepsLinesOf, movesLinesOf, remerge, tookVersionOf } from './undone-change.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -3440,11 +3440,13 @@ export async function startMergeOrchestrator(
       );
       if (leaderHasChangesOf(repoRoot, tip, bases, leaderSha)) {
         // The leader has the result again. Text that one of these commits added and a later one removed is not in that
-        // result, so a worker that moved it to another file would bring it back, unless the leader took both again.
+        // result, so a worker that kept a part of it or moved it to another file would bring it back, unless the leader
+        // took both again.
         const copies = patchSetNotIn(leaderSha, tip).ids;
         const patches = patchSetNotIn(tip, leaderSha).byCommit;
         return missing.some(([sha, parent]) => parent && !copies.has(patches.get(sha) ?? '')
-          && (movesLinesOf(repoRoot, sha, leaderSha, workerSha) || keepsRemoval(sha, parent)));
+          && (movesLinesOf(repoRoot, sha, leaderSha, workerSha) || keepsRemoval(sha, parent)
+            || workerBases.some((base) => keepsLinesOf(repoRoot, sha, base, leaderSha, workerSha))));
       }
       if (missing.some(([, parent]) => !parent)) return true;
       // The worker can have taken the commits out together, where one of them alone would conflict.

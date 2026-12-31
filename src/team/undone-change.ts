@@ -245,6 +245,48 @@ export function dropsLinesOf(repoRoot: string, commit: string, base: string, lea
   return addedLines(repoRoot, tip, base).flat(2).some((line) => removed.has(line) && inLeader.has(line));
 }
 
+/**
+ * Whether merging `tip` into the leader would add a line that this commit added, in the same file. One line is enough:
+ * the worker can have kept a part of the commit where a later commit removed all of it. Lines without a letter or digit,
+ * such as `}`, count only if the commit added no others. movesLinesOf() finds lines in other files, where one line can
+ * match by chance.
+ */
+export function keepsLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
+  const added = addedByFile(repoRoot, base, tip);
+  const notInLeader = addedByFile(repoRoot, leaderSha, tip);
+  return Array.from(addedByFile(repoRoot, `${commit}^`, commit)).some(([file, hunks]) => {
+    const texts = hunks.flat().filter((line) => /[\p{L}\p{N}]/u.test(line));
+    const lines = new Set(texts.length > 0 ? texts : hunks.flat());
+    const missing = new Set(notInLeader.get(file)?.flat());
+    return (added.get(file) ?? []).flat().some((line) => lines.has(line) && missing.has(line));
+  });
+}
+
+/** Where a hunk changes the old file: the lines from `start` up to `end`, which are equal for an insertion. */
+interface Place { start: number; end: number; added: number }
+
+function hunksOf(repoRoot: string, from: string, to: string, path: string): Place[] {
+  const diff = git(
+    repoRoot, '--literal-pathspecs', 'diff-tree', '-r', '-p', '--text', '--unified=0', '--inter-hunk-context=0', '--no-renames', '--no-ext-diff',
+    '--no-textconv', '--no-color', from, to, '--', path,
+  ).toString('utf-8');
+  return Array.from(diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@/gm), ([, line, removed = '1', added = '1']) => {
+    // Git names the line before an insertion.
+    const start = Number(line) + (removed === '0' ? 1 : 0);
+    return { start, end: start + Number(removed), added: Number(added) };
+  });
+}
+
+/**
+ * Whether the worker changed what the dropped commits had changed. Lines right next to each other are not the same place,
+ * unless one side inserts there: that can be an edit of a line which the commits had added.
+ */
+function samePlace(mine: Place, theirs: Place): boolean {
+  if (mine.start < theirs.end && theirs.start < mine.end) return true;
+  const touches = mine.start <= theirs.end && theirs.start <= mine.end;
+  return touches && (theirs.start === theirs.end || mine.added > mine.end - mine.start);
+}
+
 /** So many paths in conflict are not compared line by line: Git takes them as arguments, which have a limited size. */
 const MAX_COMPARED_PATHS = 500;
 
@@ -260,14 +302,19 @@ export function tookVersionOf(repoRoot: string, commits: string[], formerTip: st
     ?? remergePaths(repoRoot, formerTip, base, tip, ignored);
   if (altered) return false;
   if (ignored.size === 0 && conflicts.length === 0) return true;
-  // Short lines count too: only here, nothing but the lines tells what the worker kept.
-  const dropped = new Set([...commits.map((commit) => [`${commit}^`, commit]), [base, formerTip]]
-    .flatMap(([from, to]) => addedLines(repoRoot, from!, to!).flat(2)));
+  const dropped = new Set([...commits.map((commit) => [`${commit}^`, commit]), [base, formerTip]].flatMap(([from, to]) => {
+    const added = addedLines(repoRoot, from!, to!).flat(2);
+    return added.some(isTelling) ? added.filter(isTelling) : added;
+  }));
   if (addedLines(repoRoot, base, tip).flat(2).some((line) => dropped.has(line))) return false;
   if (conflicts.length === 0) return true;
   if (conflicts.length > MAX_COMPARED_PATHS || driverSettles(repoRoot, conflicts, tip)) return false;
   const changes = changedPaths(repoRoot, base, tip);
   if (conflicts.some((path) => changes.get(path)?.from.mode !== changes.get(path)?.to.mode)) return false;
+  if (conflicts.some((path) => {
+    const former = hunksOf(repoRoot, base, formerTip, path);
+    return hunksOf(repoRoot, base, tip, path).some((mine) => former.some((theirs) => samePlace(mine, theirs)));
+  })) return false;
   const lines = (from: string, to: string): string[] => Array.from(addedByFile(repoRoot, from, to, 0, conflicts).values()).flat(2);
   const lacks = new Set(lines(tip, base));
   return !lines(formerTip, base).some((line) => lacks.has(line));
