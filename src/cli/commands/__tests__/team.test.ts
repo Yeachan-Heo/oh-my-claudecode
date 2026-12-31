@@ -1047,7 +1047,23 @@ describe('omc team read', () => {
     logs = [];
     await teamCommand(['read', 't', 'worker-1']);
     expect(logs[1]).toMatch(/ answer {2}line one$/);
-    expect(logs[2]).toBe(`${' '.repeat(14)}line two\x09Tabbed`);
+    expect(logs[2]).toBe(`${' '.repeat(14)}line two\\x09Tabbed`);
+  });
+
+  it('keeps a CRLF line break of an answer whole in --json', async () => {
+    await writeTeam([{
+      name: 'worker-1',
+      index: 1,
+      role: 'executor',
+      assigned_tasks: [],
+      worker_cli: 'claude',
+      launch_attempt_id: LAUNCH_ATTEMPT_ID,
+    }]);
+    await recordAnswer('first\r\nsecond');
+
+    await teamCommand(['read', 't', 'worker-1', '--json']);
+    const json = JSON.parse(logs[0] ?? '') as { entries: Array<{ text: string }> };
+    expect(json.entries.map((entry) => entry.text)).toEqual(['first\r\nsecond']);
   });
 
   it('says a sleeping worker is asleep, then that no conversation is recorded, and exits 1', async () => {

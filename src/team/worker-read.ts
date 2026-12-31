@@ -466,8 +466,9 @@ function parkedConversationOf(worker: WorkerInfo, cwd: string): ReadConversation
 }
 
 /**
- * The conversation a read follows. A parked worker follows the one it was parked with, whichever launch recorded the current
- * one. Otherwise it is the recorded conversation of the worker's launch attempt; without discover nothing is looked up or written.
+ * The conversation a read follows. A parked worker with a recorded conversation follows the one it was parked with, whichever
+ * launch recorded the current one. Otherwise it is the recorded conversation of the worker's launch attempt. Discover never
+ * applies to a parked worker; without discover nothing is looked up or written.
  */
 async function conversationOf(
   config: TeamConfig,
@@ -475,12 +476,14 @@ async function conversationOf(
   cwd: string,
   discover: boolean,
 ): Promise<{ conversation: ReadConversation | null; earlier: boolean }> {
-  if (worker.parked !== undefined) return { conversation: parkedConversationOf(worker, cwd), earlier: false };
+  if (worker.parked?.conversation) return { conversation: parkedConversationOf(worker, cwd), earlier: false };
   const recorded = await readWorkerConversation(config.name, worker.name, cwd);
   const earlier = recorded !== null
     && recorded.launch_attempt_id !== null
     && recorded.launch_attempt_id !== worker.launch_attempt_id;
-  if (discover) return { conversation: await resolveWorkerConversation(config, worker, cwd), earlier };
+  if (discover && worker.parked === undefined) {
+    return { conversation: await resolveWorkerConversation(config, worker, cwd), earlier };
+  }
   return { conversation: earlier ? null : recorded, earlier };
 }
 

@@ -1448,11 +1448,14 @@ function printSafe(line: string): void {
 }
 
 /**
- * JSON keeps its structure, and its line breaks and tabs, which JSON escapes itself; every other run of characters in a
- * string value is made safe like the text output.
+ * JSON keeps its structure, and its line breaks (a CRLF pair whole) and tabs, which JSON escapes itself; every other run of
+ * characters in a string value is made safe like the text output.
  */
 function safeJson(value: unknown): unknown {
-  if (typeof value === 'string') return value.replace(/[^\n\t]+/g, (run) => terminalText(run));
+  // The capturing group makes the odd parts the breaks and tabs, kept as they are; the even parts are made safe.
+  if (typeof value === 'string') {
+    return value.split(/(\r\n|[\n\t])/).map((part, index) => (index % 2 === 1 ? part : terminalText(part))).join('');
+  }
   if (Array.isArray(value)) return value.map(safeJson);
   if (value !== null && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, safeJson(item)]));

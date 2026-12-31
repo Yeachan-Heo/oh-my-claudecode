@@ -177,6 +177,18 @@ describe('worker read', () => {
       expect(texts(result)).toEqual(['parked answer']);
     });
 
+    it('reads the recorded conversation of a parked worker that was parked with none', async () => {
+      const path = transcript('claude.jsonl', claudeAnswer('recorded answer'));
+      recordConversation('claude', CLAUDE_SESSION, path);
+      const parked = worker({
+        parked: { pane_id: '%3', reason: 'sleep', interrupted: false, parked_at: TS, conversation: null },
+      });
+      const result = await readWorkerEntries({ config, cwd, worker: parked });
+      expect(result.source).toBe('claude');
+      expect(result.session_id).toBe(CLAUDE_SESSION);
+      expect(texts(result)).toEqual(['recorded answer']);
+    });
+
     it('leaves a line that is still being written for the next read', async () => {
       const path = transcript('claude.jsonl', claudeAnswer('one'));
       recordConversation('claude', CLAUDE_SESSION, path);
@@ -324,7 +336,9 @@ describe('worker read', () => {
     });
 
     it('masks a credential in the decoded arguments of a call without a command', async () => {
-      const secret = 'ab12'.repeat(10);
+      // A GitLab token without a digit: once its JSON `\n` is serialized in front of it, it is no longer at a word boundary,
+      // so only masking the decoded value finds it.
+      const secret = ['glpat', 'abcdefghijklmnopqrst'].join('-');
       const call = JSON.stringify({
         type: 'response_item',
         timestamp: TS,
