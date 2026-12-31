@@ -2269,7 +2269,7 @@ export function buildV2TaskInstruction(
         `\`\`\`bash\n${failTaskCommand}\n\`\`\``,
         persistentCursor
           ? `${completionStep + 2}. ${renderWorkerExitContract(agentType, false)}`
-          : `${completionStep + 2}. ACK/progress replies are not a stop signal. Keep executing your assigned or next feasible work until the task is actually complete or failed, then transition and exit.`,
+          : `${completionStep + 2}. ACK/progress replies are not a stop signal. Keep executing your assigned or next feasible work until the task is actually complete or failed, then transition and exit. Waiting for the answer to a question you sent is the one exception.`,
       ];
   return [
     `## REQUIRED: Task Lifecycle Commands`,
