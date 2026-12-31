@@ -76,6 +76,14 @@ export const guide: GuideFile = {
         { feature: 'git-guardrails', why: 'While it is on, Claude cannot restore everything at once; you run that yourself.' },
       ],
     },
+    'checkpoint-warmup': {
+      does: "When a turn's snapshot runs past 8 seconds, OMC starts a background process that finishes indexing the project files, so that a later turn can have a restore point. The process stops after 5 minutes.",
+      when: 'A large project where the snapshot of each turn runs past 8 seconds, so no turn gets a restore point.',
+      after: 'Off by default; turn it on with OMC_CHECKPOINT_WARMUP=1. The process makes no commit and no restore point, so the turn that started it still has none. It tries at most twice in 24 hours without a successful point, and a repository that keeps timing out gets no more processes.',
+      with: [
+        { feature: 'auto-checkpoint', why: 'Without it there are no turn restore points, so there is nothing to finish.' },
+      ],
+    },
     'auto-commit': {
       does: 'After each of your requests, OMC commits what Claude changed, with the beginning of your message as the title. Changes you had made earlier to files git already tracks go into a separate commit first, so the two do not mix.',
       when: 'You try out ideas on a branch of your own and want every step in the history, easy to take back.',

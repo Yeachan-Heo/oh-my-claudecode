@@ -4,7 +4,7 @@
  */
 
 import { execFileSync } from "child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync, existsSync, lstatSync } from "fs";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync, existsSync, lstatSync } from "fs";
 import { tmpdir } from "os";
 import { dirname, join, relative } from "path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -18,8 +18,10 @@ import {
   listCheckpoints,
   pruneCheckpoints,
   recordTurnPoint,
+  recordWorkPoint,
   rollbackToCheckpoint,
   snapshotFilters,
+  warmSnapshotIndex,
 } from "../checkpoint/index.js";
 
 const tempDirs: string[] = [];
@@ -1556,5 +1558,77 @@ describe("shadow repositories of directories outside git", () => {
       expect(pruneCheckpoints(dir, { prefix: "auto ", keep: 1, maxAgeMs: Number.MAX_SAFE_INTEGER, shadowFallback: true })).toBe(1);
       expect(() => execFileSync("git", ["--git-dir", shadow, "cat-file", "-e", blob])).not.toThrow();
     });
+  });
+});
+
+describe("background warm-up of the snapshot index", () => {
+  /** The paths the snapshot index `name` of `dir` holds. */
+  function indexPaths(dir: string, name: string): string[] {
+    const index = join(dir, git(dir, ["rev-parse", "--git-path", name]));
+    return execFileSync("git", ["ls-files"], { cwd: dir, encoding: "utf8", env: { ...process.env, GIT_INDEX_FILE: index } })
+      .split("\n")
+      .filter((path) => path !== "");
+  }
+
+  it("indexes the untracked files without a commit, a ref or a change to the real index", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "big.txt"), "x".repeat(2048));
+    const before = git(dir, ["status", "--porcelain"]);
+
+    expect(warmSnapshotIndex(dir)).toBe("done");
+    expect(indexPaths(dir, "omc-checkpoint-index")).toContain("big.txt");
+    expect(listCheckpoints(dir)).toHaveLength(0);
+    expect(git(dir, ["status", "--porcelain"])).toBe(before);
+  });
+
+  it("reports busy while a fresh lock is held", () => {
+    const dir = makeRepo();
+    mkdirSync(`${checkpointIndex(dir)}.warmup.lock`);
+
+    expect(warmSnapshotIndex(dir)).toBe("busy");
+  });
+
+  it("gives up after two warm-ups that leave no point, until a point is recorded", () => {
+    const dir = makeRepo();
+    const attemptsFile = `${checkpointIndex(dir)}.warmup.json`;
+    writeFileSync(join(dir, "big.txt"), "x".repeat(2048));
+
+    expect(warmSnapshotIndex(dir)).toBe("done");
+    expect(warmSnapshotIndex(dir)).toBe("done");
+    expect(warmSnapshotIndex(dir)).toBe("given-up");
+
+    recordTurnPoint(dir, "sess1", 1, "auto t1 sess1/main: first");
+    expect(existsSync(attemptsFile)).toBe(false);
+    expect(warmSnapshotIndex(dir)).toBe("done");
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("counts the attempt and fails when a file cannot be read", () => {
+    const dir = makeRepo();
+    const locked = join(dir, "locked.txt");
+    writeFileSync(locked, "secret\n");
+    chmodSync(locked, 0);
+    try {
+      expect(() => warmSnapshotIndex(dir)).toThrow();
+      expect(JSON.parse(readFileSync(`${checkpointIndex(dir)}.warmup.json`, "utf8")).attempts).toBe(1);
+    } finally {
+      chmodSync(locked, 0o644);
+    }
+  });
+
+  it("keeps a file over the work point limit out of the work point index only", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "big.txt"), "x".repeat(100));
+    expect(warmSnapshotIndex(dir)).toBe("done");
+
+    expect(recordWorkPoint(dir, "work x", { maxFileBytes: 10 })).toEqual(["big.txt"]);
+    expect(indexPaths(dir, "omc-checkpoint-index")).toContain("big.txt");
+    expect(indexPaths(dir, "omc-checkpoint-index-work")).not.toContain("big.txt");
+  });
+
+  it("skips the warm-up where a local clean filter runs", () => {
+    const dir = makeRepo();
+    git(dir, ["config", "filter.x.clean", "cat"]);
+
+    expect(warmSnapshotIndex(dir)).toBe("skipped");
   });
 });
