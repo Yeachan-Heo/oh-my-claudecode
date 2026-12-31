@@ -299,17 +299,16 @@ describe('omc recover offers', () => {
     expect(list.lines).toEqual(['no interrupted sessions']);
   });
 
-  it('auto keeps an active team leader older than the age limit, reading team state through the canonical resolver', async () => {
+  it('auto does not take an old session for a team leader because of a project-wide legacy team state', async () => {
     const f = fixture();
     const boot = 2_000_000_000;
     sessionRow(f, 'lead', {}, boot - 25 * 3600);
-    // With no session-scoped file, the canonical resolver reads the legacy state file.
     writeFileSync(join(f.omcRoot, 'state', 'team-state.json'), JSON.stringify({ active: true }));
     useFake(f);
     process.env.OMC_RECOVER = '1';
     const io = captured();
     expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, io.out)).toBe(0);
-    expect(calls(f)).toHaveLength(1);
+    expect(calls(f)).toHaveLength(0);
   });
 
   it.each(['dismissed', 'failed'] as const)('auto rechecks a %s offer under the reservation lock and starts nothing', async (state) => {

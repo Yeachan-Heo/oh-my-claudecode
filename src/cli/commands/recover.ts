@@ -95,11 +95,14 @@ function lastActivityMs(candidate: RecoverCandidate): number | undefined {
   return times.length > 0 ? Math.max(...times) : undefined;
 }
 
-/** A session that leads an active team (its team mode state is active). The age limits do not apply to it. */
+/**
+ * A session that leads an active team (its team mode state is active). The age limits do not apply to it. Only the session's own
+ * state counts: the project-wide legacy file does not say which session leads, so it would lift the limits for every session.
+ */
 function isActiveTeamLeader(candidate: RecoverCandidate): boolean {
   try {
-    const { effectiveRead } = resolveSessionStatePaths('team', candidate.sessionId, undefined, { omcRoot: candidate.omcRoot });
-    const state = JSON.parse(readFileSync(effectiveRead, 'utf8')) as { active?: unknown };
+    const { sessionScoped } = resolveSessionStatePaths('team', candidate.sessionId, undefined, { omcRoot: candidate.omcRoot });
+    const state = JSON.parse(readFileSync(sessionScoped, 'utf8')) as { active?: unknown };
     return state.active === true;
   } catch {
     return false;
