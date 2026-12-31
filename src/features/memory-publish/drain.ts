@@ -86,10 +86,8 @@ export async function drainPublishQueue(project: string, sinks: PublishSink[], o
   const entries = new Map<string, PublishEntry>();
   for (const name of names) {
     const entry = readPublishEntry(dir, name);
-    if (entry) {
-      // Repositories of one workspace share a queue: an entry of an excluded one stays in it, whichever of them starts the drain.
-      if (!heldBack(entry.project, options.env ?? process.env)) entries.set(name, entry);
-    } else {
+    if (entry) entries.set(name, entry);
+    else {
       rmSync(join(dir, name), { force: true });
       log(`[memory-publish] removed an unreadable queue file ${name}`);
     }
@@ -108,7 +106,8 @@ export async function drainPublishQueue(project: string, sinks: PublishSink[], o
         Object.assign(entry, patch);
         atomicWriteFileSync(join(dir, name), `${JSON.stringify(entry)}\n`);
       };
-      const outcome = await publishWithRetry(project, sink, entry, maxRetries, sleep, log, progress);
+      const outcome = await publishWithRetry(project, sink, entry, maxRetries, sleep, log, progress, options.env ?? process.env);
+      if (outcome.kind === 'held') continue;
       if (outcome.kind === 'stop') {
         report.stopped[sink.name] = outcome.reason;
         log(`[memory-publish] ${sink.name} stopped: ${outcome.reason}; the remaining entries stay queued`);
@@ -142,8 +141,11 @@ async function publishWithRetry(
   sleep: (ms: number) => Promise<void>,
   log: (line: string) => void,
   progress: PublishProgress,
-): Promise<{ kind: 'done' } | { kind: 'skip' } | { kind: 'stop'; reason: string }> {
+  env: NodeJS.ProcessEnv,
+): Promise<{ kind: 'done' } | { kind: 'skip' } | { kind: 'held' } | { kind: 'stop'; reason: string }> {
   for (let attempt = 0; ; attempt++) {
+    // Repositories of one workspace share a queue: an entry of an excluded one stays in it, whichever of them starts the drain.
+    if (heldBack(entry.project, env)) return { kind: 'held' };
     // Asked again on every attempt: a session switched off-record or a store that stops reading while the drain runs holds the sink from
     // its next attempt on, and a source switched off-record skips the entry from then on.
     const check = checkOutwardEntry(project, entry);

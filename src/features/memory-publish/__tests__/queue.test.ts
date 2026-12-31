@@ -469,6 +469,16 @@ describe('drainPublishQueue', () => {
     expect(listPublishQueue(project)).toHaveLength(left);
   });
 
+  it('keeps an entry whose project becomes excluded while a sink waits for its next attempt', async () => {
+    enqueuePublish(project, [entry('a.md')]);
+    const env: NodeJS.ProcessEnv = {};
+    const sink = fakeSink('obsidian', [{ kind: 'retry', reason: 'busy' }]);
+    const report = await drainPublishQueue(project, [sink], { sleep: async () => { env.OMC_MEMORY_PUBLISH_EXCLUDE = project; }, log: () => {}, env });
+    expect(sink.calls).toEqual(['a.md']);
+    expect(report).toEqual({ published: 0, skipped: 0, stopped: {} });
+    expect(listPublishQueue(project)).toHaveLength(1);
+  });
+
   it('writes a sink progress into the queue file during the pass, so the next pass finds it', async () => {
     enqueuePublish(project, [entry('a.md')]);
     const sink: PublishSink = {
