@@ -62,15 +62,25 @@ export function locateNativeMemory(directory, env = process.env) {
     if (isAbsolute(path)) return { dir: resolve(path), reason: null };
   }
 
-  const name = env.CLAUDE_CODE_PROJECT_DIR_NAME ?? '';
-  if (PROJECT_DIR_NAME.test(name) && process.env.CLAUDE_CONFIG_DIR?.trim()) {
-    return { dir: join(configDir, 'projects', name, 'memory'), reason: null };
-  }
+  return { dir: projectMemoryDir(root, configDir, env), reason: null };
+}
 
+// The memory folder of a project root when no setting chooses another one: the project name variable when it is set, else the
+// encoded root or its real path, whichever already holds a folder (the encoded root when neither does).
+function projectMemoryDir(root, configDir, env) {
+  const name = env.CLAUDE_CODE_PROJECT_DIR_NAME ?? '';
+  if (PROJECT_DIR_NAME.test(name) && process.env.CLAUDE_CONFIG_DIR?.trim()) return join(configDir, 'projects', name, 'memory');
   // The name of the project directory is the encoded root, or the encoded real path of the root (a symbolic link to it).
   const candidates = [...new Set([encodeProjectPath(root), encodeProjectPath(realPathOf(root))])]
     .map((encoded) => join(configDir, 'projects', encoded, 'memory'));
-  return { dir: candidates.find((dir) => existsSync(dir)) ?? candidates[0], reason: null };
+  return candidates.find((dir) => existsSync(dir)) ?? candidates[0];
+}
+
+// The memory folder Claude Code uses for `directory` when no setting chooses another one, also when the auto memory is off.
+export function defaultMemoryDir(directory, env = process.env) {
+  const session = resolve(directory);
+  const root = gitRoot(session) === null ? session : autoMemoryProjectOf(session);
+  return projectMemoryDir(root, getClaudeConfigDir(), env);
 }
 
 // The memory directory of a session directory, or null when the memory is off or named by the project.

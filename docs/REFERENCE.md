@@ -1320,18 +1320,20 @@ omc memory restore <snapshot>
 ### `omc memory changes` (`OMC_MEMORY_HISTORY=1`)
 
 ```bash
-omc memory changes [--limit <n>] [--json]
-omc memory changes --show <id>
-omc memory changes --undo <id>
-omc memory changes --clear
+omc memory changes [--limit <n>] [--json] [--project <dir>]
+omc memory changes --show <id> [--json] [--project <dir>]
+omc memory changes --undo <id> [--project <dir>]
+omc memory changes --clear [--project <dir>]
 ```
 
-- Claude Code rewrites its memory files as it works. With `OMC_MEMORY_HISTORY=1` OMC records each change it notices, with the lines it added and removed, in the global OMC state. The switch is off by default; with it off the list shows only what was recorded before.
+- Claude Code rewrites its memory files as it works. With `OMC_MEMORY_HISTORY=1` OMC keeps a copy of those files and records each change it notices, with the lines it added and removed, in the global OMC state. The switch is off by default; with it off the list shows only what was recorded before.
 - The list shows the newest changes first, at most five lines per file. `--show <id>` prints every line of one change.
+- `--json` applies to the list and to `--show`; it prints the change rows as JSON.
+- `--project <dir>` names the project whose memory the command reads; the current directory is the default for every form.
 - `--undo <id>` takes one change back and keeps the later ones; it needs the switch on. When a later change touches the same lines, nothing is written and the command names the change. A memory file that is a link, or a name outside the memory folder, is never written or deleted.
-- `--clear` deletes the recorded changes of this project only.
+- `--clear` deletes all recorded changes of this project at once, also with the switch off. Other projects keep theirs.
 - Where the project settings or the switch of Claude Code keep the memory elsewhere (`autoMemoryDirectory`, `autoMemoryEnabled`), nothing is recorded for the project.
-- Recorded text, also text you deleted on purpose, stays on this computer for up to 90 days.
+- Recorded text, also text you deleted on purpose, stays on this computer for up to 90 days. Changes older than 90 days are never listed or undone; they are removed from disk at the next Claude Code event with the switch on, at most once a day.
 
 ### `omc session stuck`
 

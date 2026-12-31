@@ -36,10 +36,16 @@ const memory: GroupFile = {
       summary: 'Keep a record of what was added to or removed from the memory Claude Code saves for a project.',
       switch: { kind: 'env', env: 'OMC_MEMORY_HISTORY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'writes-files', when: 'on', text: 'Changed lines of memory files stay in the OMC state directory for up to 90 days.' }],
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Writes copies of Claude Code\'s memory files and the changed lines, also text you deleted, to the OMC state directory. Changes older than 90 days leave the disk at the next Claude Code event with the switch on, at most once a day.',
+        },
+      ],
       surface: 'session',
       needs: [],
-      docs: 'docs/HOOKS.md',
+      docs: 'docs/REFERENCE.md#omc-memory-changes-omc_memory_history1',
     },
     {
       id: 'memory-capture',

@@ -72,7 +72,7 @@ export const bundles: readonly BundleEntry[] = [
     choices: [
       {
         id: 'copy-kind',
-        title: 'What to do with the notes',
+        title: 'What to keep or share',
         pick: 'any',
         of: [
           {

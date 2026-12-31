@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { changedLines, lineHunks, maskModified, undoHunks, unmaskModified } from '../../scripts/lib/line-changes.mjs';
 
-// Pairs whose lines are distinct within each text, so every block has a single place to go back to.
+// Pairs whose lines are distinct within each text, so every block has a single place to go back to. The last pair
+// removes a section with the blank line in front of it, so the blank line is part of the removed block.
 const ROUND_TRIP_PAIRS: Array<[string, string]> = [
   ['a\nb\nc', 'a\nc'],
   ['A\n', 'A\nB\n'],
@@ -16,6 +17,7 @@ const ROUND_TRIP_PAIRS: Array<[string, string]> = [
   ['one\ntwo\nthree\nfour\nfive\n', 'one\n2\nthree\nfour\n5\nsix\n'],
   ['a\nb\nc', 'a\nb'],
   ['a\nb\nc\nd\n', 'a\nd\n'],
+  ['- a\n\n## Old\n- rule\n', '- a\n'],
   ['a\nb\nc', 'b\nc'],
   ['a', 'a\nb\nc'],
 ];
@@ -118,6 +120,27 @@ describe('undoHunks', () => {
     const hunks = lineHunks('A\nB\nC\n', 'A\nC\n');
     expect(undoHunks('X\n', hunks)).toEqual({ ok: false });
     expect(undoHunks('X\n', hunks, { appendAtEnd: true })).toEqual({ ok: true, text: 'X\nB\n' });
+  });
+
+  it('reports a conflict when a later change moved the added line away from its anchors', () => {
+    // The second change rewrites the line of section A that the first change wrote, so nothing marks its place.
+    const before = '# A\nstatus: open\n# B\nstatus: done\n';
+    const afterFirst = '# A\nstatus: done\n# B\nstatus: done\n';
+    const afterSecond = '# A\nstatus: blocked\n# B\nstatus: done\n';
+    const firstHunks = lineHunks(before, afterFirst);
+    expect(undoHunks(afterSecond, firstHunks)).toEqual({ ok: false });
+    expect(undoHunks(afterSecond, lineHunks(afterFirst, afterSecond))).toEqual({ ok: true, text: afterFirst });
+    expect(undoHunks(afterFirst, firstHunks)).toEqual({ ok: true, text: before });
+  });
+
+  it('puts a removed line back in the second of two sections that both hold it', () => {
+    // The removed line also follows the same anchor in the first section, so that copy must not count as the place.
+    const steps = ['**Steps:**', '- restart the service', '- check logs'];
+    const before = [...steps, ...steps, '- done', ''].join('\n');
+    const after = [...steps, '**Steps:**', '- restart the service', '- done', ''].join('\n');
+    const hunks = lineHunks(before, after);
+    expect(hunks).toEqual([{ prev: '- restart the service', removed: ['- check logs'], added: [], next: '- done' }]);
+    expect(undoHunks(after, hunks)).toEqual({ ok: true, text: before });
   });
 
   it('reports a conflict when an added line repeats after the same anchor', () => {

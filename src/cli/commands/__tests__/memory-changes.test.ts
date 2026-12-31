@@ -11,6 +11,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -26,16 +27,29 @@ import { historyDirOf, readChanges, recordMemoryChanges } from '../../../../scri
 
 const lockMode = vi.hoisted(() => ({ mode: 'real' as 'real' | 'busy' | 'callback-ran' }));
 const writeFailure = vi.hoisted(() => ({ name: null as string | null }));
+const historyFailure = vi.hoisted(() => ({ onUndo: false }));
 
 vi.mock('../../../../scripts/lib/state-lock.mjs', async (importOriginal) => {
+  // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
   const actual = await importOriginal<typeof import('../../../../scripts/lib/state-lock.mjs')>();
   return {
     ...actual,
-    withStateFileLockSync: (...args: Parameters<typeof actual.withStateFileLockSync>) => {
-      if (lockMode.mode === 'real') return actual.withStateFileLockSync(...args);
+    withStateFileLockSync: (filePath: string, callback: () => void, ...rest: unknown[]) => {
+      if (lockMode.mode === 'real') return actual.withStateFileLockSync(filePath, callback, ...rest);
       if (lockMode.mode === 'busy') return { acquired: false, value: undefined };
-      args[1]();
+      callback();
       return { acquired: false, value: undefined, callbackRan: true };
+    },
+  };
+});
+
+vi.mock('../../../../scripts/lib/memory-history.mjs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../../scripts/lib/memory-history.mjs')>();
+  return {
+    ...actual,
+    recordMemoryChanges: (input: Parameters<typeof actual.recordMemoryChanges>[0]) => {
+      if (historyFailure.onUndo && input.event === 'undo') throw new Error('disk full');
+      return actual.recordMemoryChanges(input);
     },
   };
 });
@@ -129,6 +143,7 @@ beforeEach(() => {
   mkdirSync(join(root, 'project'), { recursive: true });
   lockMode.mode = 'real';
   writeFailure.name = null;
+  historyFailure.onUndo = false;
   stdout = [];
   stderr = [];
   vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
@@ -285,6 +300,60 @@ describe('omc memory changes --undo', () => {
     expect(readMemory('x.md')).toBe('A\nB\n');
   });
 
+  it('records the undo as a certain row that names the change it takes back', async () => {
+    writeMemory('MEMORY.md', 'A\n');
+    baseline();
+    sessionWrite('s1', { 'MEMORY.md': 'A\nB\n' });
+    outsideWrite('MEMORY.md', 'A\nB\nX\n');
+    const id = idOf('s1');
+
+    expect(await memoryChangesUndoCommand(id, scopeOf())).toBe(0);
+    expect(readMemory('MEMORY.md')).toBe('A\nX\n');
+    const undoRows = readChanges(memoryDir).filter((row) => row.undoes === id);
+    expect(undoRows).toHaveLength(1);
+    expect(undoRows[0]).toMatchObject({ certain: true, event: 'undo' });
+    // The outside line X is not part of the undo: it stays in its own uncertain row.
+    expect(undoRows[0]?.files).toEqual([
+      { name: 'MEMORY.md', kind: 'edit', hunks: [{ prev: 'A', removed: ['B'], added: [], next: 'X' }] },
+    ]);
+  });
+
+  it('records the removal of a file the undo deletes as a certain row', async () => {
+    baseline();
+    sessionWrite('s1', { 'x.md': 'A\n' });
+    const id = idOf('s1');
+
+    expect(await memoryChangesUndoCommand(id, scopeOf())).toBe(0);
+    expect(existsSync(join(memoryDir, 'x.md'))).toBe(false);
+    const undoRows = readChanges(memoryDir).filter((row) => row.undoes === id);
+    expect(undoRows).toHaveLength(1);
+    expect(undoRows[0]).toMatchObject({
+      certain: true,
+      event: 'undo',
+      files: [{ name: 'x.md', kind: 'delete', text: 'A\n' }],
+    });
+  });
+
+  it('takes a created MEMORY.md back when lines were written above and below its block', async () => {
+    baseline();
+    sessionWrite('s1', { 'MEMORY.md': 'A\nB\n' });
+    outsideWrite('MEMORY.md', 'X\nA\nB\nY\n');
+
+    expect(await memoryChangesUndoCommand(idOf('s1'), scopeOf())).toBe(0);
+    expect(readMemory('MEMORY.md')).toBe('X\nY\n');
+  });
+
+  it('refuses to undo the creation of MEMORY.md when its block occurs twice', async () => {
+    baseline();
+    sessionWrite('s1', { 'MEMORY.md': 'A\nB\n' });
+    outsideWrite('MEMORY.md', 'A\nB\nX\nA\nB\n');
+    const before = readMemory('MEMORY.md');
+
+    expect(await memoryChangesUndoCommand(idOf('s1'), scopeOf())).toBe(1);
+    expect(readMemory('MEMORY.md')).toBe(before);
+    expect(stderrText()).toContain('later changes touch the same lines of MEMORY.md');
+  });
+
   it('undoes a change of two files with one undo row, which undoes both back', async () => {
     writeMemory('MEMORY.md', 'M\n');
     writeMemory('a.md', 'A\n');
@@ -308,6 +377,69 @@ describe('omc memory changes --undo', () => {
     expect(await memoryChangesUndoCommand(first, scopeOf())).toBe(0);
     expect(readMemory('a.md')).toBe('A\n');
     expect(readMemory('MEMORY.md')).toBe('M\n');
+  });
+
+  it('says nothing was written when the memory already holds the text from before the change', async () => {
+    baseline();
+    sessionWrite('s1', { 'x.md': 'A\n' });
+    const id = idOf('s1');
+    unlinkSync(join(memoryDir, 'x.md'));
+    recordMemoryChanges({ memoryDir, sessionId: '', event: 'cli' });
+
+    expect(await memoryChangesUndoCommand(id, scopeOf())).toBe(0);
+    expect(stdoutText()).toContain(`The memory already holds the text from before change ${id}; nothing was written.`);
+    expect(stdoutText()).not.toContain('Undid change');
+    expect(existsSync(join(memoryDir, 'x.md'))).toBe(false);
+    expect(readChanges(memoryDir).some((row) => row.event === 'undo')).toBe(false);
+  });
+
+  it('puts the time of the undo in place of the masked modified field of a restored file', async () => {
+    const text = '---\nname: f\nmodified: 2026-01-01\n---\nBody A\n';
+    writeMemory('feedback.md', text);
+    baseline();
+    unlinkSync(join(memoryDir, 'feedback.md'));
+    recordMemoryChanges({ memoryDir, sessionId: 's1', event: 'tool', own: { 'feedback.md': text } });
+    const id = idOf('s1');
+
+    expect(await memoryChangesUndoCommand(id, scopeOf())).toBe(0);
+    const restored = readMemory('feedback.md');
+    expect(restored).not.toContain('modified: *');
+    expect(restored).toMatch(/^---\nname: f\nmodified: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\n---\nBody A\n$/);
+  });
+
+  it('says the files are restored when the undo cannot be written to the history', async () => {
+    writeMemory('MEMORY.md', 'A\n');
+    baseline();
+    sessionWrite('s1', { 'MEMORY.md': 'A\nB\n' });
+    const id = idOf('s1');
+
+    historyFailure.onUndo = true;
+    expect(await memoryChangesUndoCommand(id, scopeOf())).toBe(1);
+    expect(readMemory('MEMORY.md')).toBe('A\n');
+    expect(stderrText()).toContain(
+      `change ${id} was undone in MEMORY.md; the files are restored, but the history was not written: disk full`,
+    );
+  });
+
+  it('refuses a conflicting undo and leaves the file, its modified field included, as it is', async () => {
+    writeMemory('feedback.md', '---\nname: f\nmodified: 2026-01-01\n---\nBody A\n');
+    baseline();
+    sessionWrite('s1', { 'feedback.md': '---\nname: f\nmodified: 2026-01-01\n---\nBody A\nRule B\n' });
+    outsideWrite('feedback.md', '---\nname: f\nmodified: 2026-02-02\n---\nBody A\nRule X\n');
+
+    expect(await memoryChangesUndoCommand(idOf('s1'), scopeOf())).toBe(1);
+    expect(readMemory('feedback.md')).toBe('---\nname: f\nmodified: 2026-02-02\n---\nBody A\nRule X\n');
+    expect(stderrText()).toContain('later changes touch the same lines of feedback.md');
+  });
+
+  it('refuses --json with --undo and changes nothing', async () => {
+    writeMemory('MEMORY.md', 'A\n');
+    baseline();
+    sessionWrite('s1', { 'MEMORY.md': 'A\nB\n' });
+
+    expect(await memoryChangesUndoCommand(idOf('s1'), scopeOf({ json: true }))).toBe(1);
+    expect(readMemory('MEMORY.md')).toBe('A\nB\n');
+    expect(stderrText()).toBe('--json cannot be used with --undo.');
   });
 
   it('reports an unknown change', async () => {
@@ -370,6 +502,14 @@ describe('omc memory changes --undo', () => {
 });
 
 describe('omc memory changes list', () => {
+  it('prints an empty JSON list on stdout and the reason on stderr when the auto memory is off', async () => {
+    expect(
+      await memoryChangesListCommand(scopeOf({ env: { ...PROJECT_ENV, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' }, json: true })),
+    ).toBe(0);
+    expect(stdout).toEqual(['[]']);
+    expect(stderr).toEqual(["Claude Code's auto memory is off for this project."]);
+  });
+
   it('shows what is recorded and adds the switch line when nothing is recorded and recording is off', async () => {
     writeMemory('MEMORY.md', 'A\n');
 
@@ -394,6 +534,40 @@ describe('omc memory changes list', () => {
 });
 
 describe('omc memory changes --clear', () => {
+  it('clears the history of the default folder when the auto memory is off', async () => {
+    writeMemory('MEMORY.md', 'A\n');
+    baseline();
+    sessionWrite('s1', { 'MEMORY.md': 'A\nB\n' });
+
+    expect(await memoryChangesClearCommand(scopeOf({ env: { ...ON_ENV, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' } }))).toBe(0);
+    expect(existsSync(historyDirOf(memoryDir))).toBe(false);
+    expect(stdoutText()).toContain("Removed the recorded changes of Claude's memory for this project.");
+  });
+
+  it('clears the history of the default folder when the settings name another folder', async () => {
+    writeMemory('MEMORY.md', 'A\n');
+    baseline();
+    sessionWrite('s1', { 'MEMORY.md': 'A\nB\n' });
+    mkdirSync(join(root, 'project', '.claude'), { recursive: true });
+    writeFileSync(
+      join(root, 'project', '.claude', 'settings.json'),
+      JSON.stringify({ autoMemoryDirectory: join(root, 'elsewhere') }),
+    );
+
+    expect(await memoryChangesClearCommand(scopeOf())).toBe(0);
+    expect(existsSync(historyDirOf(memoryDir))).toBe(false);
+  });
+
+  it('refuses --json with --clear and keeps the history', async () => {
+    writeMemory('MEMORY.md', 'A\n');
+    baseline();
+    sessionWrite('s1', { 'MEMORY.md': 'A\nB\n' });
+
+    expect(await memoryChangesClearCommand(scopeOf({ json: true }))).toBe(1);
+    expect(existsSync(historyDirOf(memoryDir))).toBe(true);
+    expect(stderrText()).toBe('--json cannot be used with --clear.');
+  });
+
   it('deletes the recorded changes of this project only', async () => {
     writeMemory('MEMORY.md', 'A\n');
     baseline();
@@ -410,5 +584,32 @@ describe('omc memory changes --clear', () => {
     expect(existsSync(historyDirOf(memoryDir))).toBe(false);
     expect(readChanges(other)).toHaveLength(1);
     expect(stdout).toContain("Removed the recorded changes of Claude's memory for this project.");
+  });
+
+  it('clears the folder the list reads when the user settings name another memory folder', async () => {
+    const elsewhere = join(root, 'elsewhere', 'memory');
+    mkdirSync(elsewhere, { recursive: true });
+    writeFileSync(join(root, 'config', 'settings.json'), JSON.stringify({ autoMemoryDirectory: elsewhere }));
+    writeFileSync(join(elsewhere, 'MEMORY.md'), 'A\n');
+    recordMemoryChanges({ memoryDir: elsewhere, sessionId: '', event: 'start' });
+    writeFileSync(join(elsewhere, 'MEMORY.md'), 'A\nB\n');
+    recordMemoryChanges({
+      memoryDir: elsewhere,
+      sessionId: 's1',
+      event: 'tool',
+      own: { 'MEMORY.md': { before: 'A\n', after: 'A\nB\n' } },
+    });
+    writeMemory('MEMORY.md', 'X\n');
+    baseline();
+    sessionWrite('s2', { 'MEMORY.md': 'X\nY\n' });
+
+    expect(await memoryChangesListCommand(scopeOf())).toBe(0);
+    expect(stdoutText()).toContain('     + B');
+
+    stdout = [];
+    expect(await memoryChangesClearCommand(scopeOf())).toBe(0);
+    expect(existsSync(historyDirOf(elsewhere))).toBe(false);
+    expect(existsSync(historyDirOf(memoryDir))).toBe(true);
+    expect(readChanges(memoryDir)).toHaveLength(1);
   });
 });

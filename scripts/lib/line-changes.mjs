@@ -82,12 +82,12 @@ function matchedPairs(a, b) {
 export function lineHunks(before, after) {
   const a = before.split('\n');
   const b = after.split('\n');
-  let head = 0;
-  while (head < a.length && head < b.length && a[head] === b[head]) head++;
+  // The tail is matched first: otherwise the head would take a final empty element shared by both texts, and the blank
+  // line in front of a removed section would be left out of that section's block.
   let tail = 0;
-  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) {
-    tail++;
-  }
+  while (tail < a.length && tail < b.length && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+  let head = 0;
+  while (head < a.length - tail && head < b.length - tail && a[head] === b[head]) head++;
   const midA = a.slice(head, a.length - tail);
   const midB = b.slice(head, b.length - tail);
   const pairs = midA.length * midB.length > LCS_LIMIT ? [] : matchedPairs(midA, midB);
@@ -143,10 +143,6 @@ function occurrences(lines, block) {
   return found;
 }
 
-function sameAt(lines, index, block) {
-  return index >= 0 && index + block.length <= lines.length && block.every((line, k) => lines[index + k] === line);
-}
-
 function insertAt(lines, index, block) {
   return [...lines.slice(0, index), ...block, ...lines.slice(index)];
 }
@@ -156,44 +152,60 @@ function endIndex(lines) {
   return lines.length - (lines[lines.length - 1] === '' ? 1 : 0);
 }
 
-// Insertion points after `prev`: the start of the text for null, the line after each occurrence otherwise.
-function afterPoints(lines, prev) {
-  if (prev === null) return [0];
-  if (prev === '') return [];
-  return occurrences(lines, [prev]).map((index) => index + 1);
+// True when a block starting at `at` comes right after `prev`: at the start of the text for null, else after a line
+// equal to prev.
+function followsPrev(lines, at, prev) {
+  return prev === null ? at === 0 : at > 0 && lines[at - 1] === prev;
 }
 
-// Insertion points before `next`: the end of the text for null, the index of each occurrence otherwise.
-function beforePoints(lines, next) {
-  if (next === null) return [endIndex(lines)];
-  if (next === '') return [];
-  return occurrences(lines, [next]);
+// True when a block ending before `end` is followed by `next`: at the end of the text for null, else before a line
+// equal to next.
+function precedesNext(lines, end, next) {
+  return next === null ? end === endIndex(lines) : end < lines.length && lines[end] === next;
 }
 
-// Index where the added lines of a hunk sit, or -1 when they are missing or the choice is ambiguous.
-function addedAt(lines, { prev, added }) {
-  const found = occurrences(lines, added);
-  if (found.length <= 1) return found.length === 1 ? found[0] : -1;
-  const preceded = found.filter((index) => (index === 0 ? prev === null : prev !== '' && lines[index - 1] === prev));
-  return preceded.length === 1 ? preceded[0] : -1;
+// An anchor marks one place: null is the edge of the text, and a line does so only when it occurs once.
+function marksOnePlace(lines, anchor) {
+  return anchor === null || occurrences(lines, [anchor]).length === 1;
+}
+
+// Index where the added lines of a hunk sit: the one occurrence that agrees with prev or with next, or -1 when there is
+// no such occurrence or more than one.
+function addedAt(lines, { prev, added, next }) {
+  const found = occurrences(lines, added).filter(
+    (at) => followsPrev(lines, at, prev) || precedesNext(lines, at + added.length, next),
+  );
+  return found.length === 1 ? found[0] : -1;
 }
 
 // The lines with one hunk undone, or null on a conflict.
 function undoHunk(lines, hunk, appendAtEnd) {
-  const { prev, removed, added, next } = hunk;
+  const { removed, added } = hunk;
   if (added.length > 0) {
     const at = addedAt(lines, hunk);
     if (at === -1) return null;
     return [...lines.slice(0, at), ...removed, ...lines.slice(at + added.length)];
   }
-  const present =
-    afterPoints(lines, prev).some((index) => sameAt(lines, index, removed)) ||
-    beforePoints(lines, next).some((index) => sameAt(lines, index - removed.length, removed));
-  if (present) return lines;
-  const afterPrev = afterPoints(lines, prev);
-  if (afterPrev.length === 1) return insertAt(lines, afterPrev[0], removed);
-  const beforeNext = beforePoints(lines, next);
-  if (beforeNext.length === 1) return insertAt(lines, beforeNext[0], removed);
+  return restoreRemoved(lines, hunk, appendAtEnd);
+}
+
+// The lines with a removed block put back, or null on a conflict. The block is already in place only where the anchors
+// show one place: both agree there, or one of them marks that place alone. Otherwise the block goes to the one place
+// the anchors show. With no such place, appendAtEnd puts it at the end when no anchor is in the text.
+function restoreRemoved(lines, { prev, removed, next }, appendAtEnd) {
+  const prevOne = marksOnePlace(lines, prev);
+  const nextOne = marksOnePlace(lines, next);
+  const inPlace = occurrences(lines, removed).filter((at) => {
+    const byPrev = followsPrev(lines, at, prev);
+    const byNext = precedesNext(lines, at + removed.length, next);
+    return (byPrev && byNext) || (byPrev && prevOne) || (byNext && nextOne);
+  });
+  if (inPlace.length > 0) return inPlace.length === 1 ? lines : null;
+  const afterPrev = prev === null ? [0] : occurrences(lines, [prev]).map((at) => at + 1);
+  const beforeNext = next === null ? [endIndex(lines)] : occurrences(lines, [next]);
+  const places = [...new Set([...(prevOne ? afterPrev : []), ...(nextOne ? beforeNext : [])])];
+  if (places.length === 1) return insertAt(lines, places[0], removed);
+  if (places.length > 1) return null;
   const absent = (line) => line === '' || occurrences(lines, [line]).length === 0;
   if (appendAtEnd && absent(prev) && absent(next)) {
     return insertAt(lines, endIndex(lines), removed.filter((line) => !lines.includes(line)));

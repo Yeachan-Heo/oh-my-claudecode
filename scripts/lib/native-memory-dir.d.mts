@@ -16,3 +16,6 @@ export function locateNativeMemory(directory: string, env?: Env): NativeMemoryLo
 
 /** The memory directory of `directory`, or null (see locateNativeMemory). */
 export function nativeMemoryDir(directory: string, env?: Env): string | null;
+
+/** The memory directory of `directory` when no setting chooses another one, also when the memory is off; it may not exist yet. */
+export function defaultMemoryDir(directory: string, env?: Env): string;

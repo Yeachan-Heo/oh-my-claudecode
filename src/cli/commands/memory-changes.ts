@@ -9,7 +9,7 @@ import type { Command } from 'commander';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { terminalText } from '../../lib/terminal-text.js';
 import { integerOption } from '../utils/integer-option.js';
-import { locateNativeMemory } from '../../../scripts/lib/native-memory-dir.mjs';
+import { defaultMemoryDir, locateNativeMemory } from '../../../scripts/lib/native-memory-dir.mjs';
 import {
   historyDirOf,
   memoryHistoryOn,
@@ -17,8 +17,10 @@ import {
   recordMemoryChanges,
   type MemoryChangeRow,
   type MemoryFileChange,
+  type MemoryWrittenPair,
 } from '../../../scripts/lib/memory-history.mjs';
 import { maskModified, undoHunks, unmaskModified } from '../../../scripts/lib/line-changes.mjs';
+// @ts-expect-error Hook runtime source is intentionally JavaScript-only.
 import { withStateFileLockSync } from '../../../scripts/lib/state-lock.mjs';
 
 const DEFAULT_LIMIT = 20;
@@ -189,7 +191,12 @@ function unknownChange(id: string): string {
 export async function memoryChangesListCommand(scope: MemoryChangesScope = {}): Promise<number> {
   const located = locateMemory(scope);
   if ('message' in located) {
-    console.log(located.message);
+    if (scope.json) {
+      console.log('[]');
+      console.error(located.message);
+    } else {
+      console.log(located.message);
+    }
     return 0;
   }
   const on = memoryHistoryOn(scope.env ?? process.env);
@@ -252,14 +259,21 @@ function undoFile(file: MemoryFileChange, current: string | null): Step {
   return removeCreatedLines(file.text, current);
 }
 
-// Takes the lines a change created out of MEMORY.md and keeps the lines written later.
+// Takes the lines a change created out of MEMORY.md and keeps the lines written before and after them. The created block must
+// occur exactly once in the text; otherwise it is not known which lines to take out, so the undo conflicts.
 function removeCreatedLines(text: string, current: string): Step {
-  const lines = text.split('\n');
-  if (lines[lines.length - 1] === '') lines.pop();
+  const block = text.split('\n');
+  if (block[block.length - 1] === '') block.pop();
   const masked = maskModified(current.replace(/\r\n/g, '\n'));
-  const result = undoHunks(masked.text, [{ prev: null, removed: [], added: lines, next: null }]);
-  if (!result.ok) return CONFLICT;
-  const left = unmaskModified(result.text, masked.line);
+  const lines = masked.text.split('\n');
+  const starts: number[] = [];
+  for (let at = 0; at + block.length <= lines.length; at++) {
+    if (block.every((line, k) => lines[at + k] === line)) starts.push(at);
+  }
+  if (starts.length !== 1) return CONFLICT;
+  const [at] = starts;
+  const kept = [...lines.slice(0, at), ...lines.slice(at + block.length)].join('\n');
+  const left = unmaskModified(kept, masked.line);
   return { ok: true, after: left.split('\n').some((line) => line !== '') ? restoreLineEndings(left, current) : null };
 }
 
@@ -270,8 +284,13 @@ function conflictMessage(id: string, name: string): string {
   );
 }
 
+// A restored text gets the time of the undo in place of the masked modified field, so the file does not keep the mask.
+function stampModified(text: string, now: string): string {
+  return text.replace(/^([ \t]*modified:) \*(\r?)$/gm, `$1 ${now}$2`);
+}
+
 // Computes the new text of every file of the change without writing anything.
-function planUndo(memoryDir: string, row: MemoryChangeRow): { plans: Plan[] } | { message: string } {
+function planUndo(memoryDir: string, row: MemoryChangeRow, now: string): { plans: Plan[] } | { message: string } {
   const plans: Plan[] = [];
   for (const file of row.files) {
     const path = memoryFile(memoryDir, file.name);
@@ -288,7 +307,7 @@ function planUndo(memoryDir: string, row: MemoryChangeRow): { plans: Plan[] } | 
     }
     const step = undoFile(file, current);
     if (!step.ok) return { message: conflictMessage(row.id, file.name) };
-    plans.push({ name: file.name, path, current, after: step.after });
+    plans.push({ name: file.name, path, current, after: step.after === null ? null : stampModified(step.after, now) });
   }
   return { plans };
 }
@@ -317,14 +336,18 @@ function undoUnderLock(memoryDir: string, id: string): Outcome {
   const row = rows.find((candidate) => candidate.id === id);
   if (row === undefined) return failure(unknownChange(id));
   if (isUndone(rows, id)) return failure(`change ${terminalText(id)} is already undone`);
-  const planned = planUndo(memoryDir, row);
+  const planned = planUndo(memoryDir, row, new Date().toISOString());
   if (!('plans' in planned)) return failure(planned.message);
   const { plans } = planned;
   if (plans.some((plan) => currentOf(plan.path) !== plan.current)) {
     return failure('the memory changed while undoing; run the command again');
   }
+  const changing = plans.filter((candidate) => candidate.after !== candidate.current);
+  if (changing.length === 0) {
+    return success(`The memory already holds the text from before change ${terminalText(id)}; nothing was written.`);
+  }
   const done: Plan[] = [];
-  for (const plan of plans.filter((candidate) => candidate.after !== candidate.current)) {
+  for (const plan of changing) {
     try {
       writePlan(plan);
     } catch {
@@ -338,14 +361,23 @@ function undoUnderLock(memoryDir: string, id: string): Outcome {
     }
     done.push(plan);
   }
-  const own: Record<string, string | null> = {};
-  for (const plan of plans) own[plan.name] = plan.current;
-  recordMemoryChanges({ memoryDir, sessionId: '', event: 'undo', undoes: id, own });
-  return success(`Undid change ${terminalText(id)}: ${plans.map((plan) => terminalText(plan.name)).join(', ')}`);
+  // The text right before and right after each write, so the undo is recorded as a certain row.
+  const own: Record<string, MemoryWrittenPair> = {};
+  for (const plan of plans) own[plan.name] = { before: plan.current, after: plan.after };
+  const names = plans.map((plan) => terminalText(plan.name)).join(', ');
+  try {
+    recordMemoryChanges({ memoryDir, sessionId: '', event: 'undo', undoes: id, own });
+  } catch (error) {
+    return failure(
+      `change ${terminalText(id)} was undone in ${names}; the files are restored, but the history was not written: ${errorMessage(error)}`,
+    );
+  }
+  return success(`Undid change ${terminalText(id)}: ${names}`);
 }
 
 /** `omc memory changes --undo <id>`: takes one change back, keeping the later ones. Needs OMC_MEMORY_HISTORY=1. */
 export async function memoryChangesUndoCommand(id: string, scope: MemoryChangesScope = {}): Promise<number> {
+  if (scope.json) return emit(failure('--json cannot be used with --undo.'));
   const located = locateMemory(scope);
   if ('message' in located) return emit(failure(located.message));
   if (!memoryHistoryOn(scope.env ?? process.env)) return emit(failure(RECORDING_OFF));
@@ -379,9 +411,12 @@ function removeAllButLock(dir: string): void {
 
 /** `omc memory changes --clear`: deletes the recorded changes of this project only. */
 export async function memoryChangesClearCommand(scope: MemoryChangesScope = {}): Promise<number> {
-  const located = locateMemory(scope);
-  if ('message' in located) return emit(failure(located.message));
-  const dir = historyDirOf(located.memoryDir);
+  if (scope.json) return emit(failure('--json cannot be used with --clear.'));
+  const directory = resolve(scope.project ?? process.cwd());
+  const env = scope.env ?? process.env;
+  // The folder the list reads; the default folder of the project only when no folder is located (the auto memory is off, or
+  // the project settings name another one).
+  const dir = historyDirOf(locateNativeMemory(directory, env).dir ?? defaultMemoryDir(directory, env));
   if (!existsSync(dir)) return emit(success(CLEARED));
   const run: { cleared?: boolean } = {};
   withStateFileLockSync(
