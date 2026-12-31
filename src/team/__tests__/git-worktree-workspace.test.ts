@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
-import { tmpdir } from 'os';
+import { homedir } from 'os';
 import {
   ensureWorkerWorkspaceCopies,
   getBranchName,
@@ -48,16 +48,23 @@ function branchExists(repo: string, branch: string): boolean {
   }
 }
 
+/** Forward slashes, the form git prints on every platform, so paths compare the same on Windows. */
+function toPosixPath(path: string): string {
+  return path.replace(/\\/g, '/');
+}
+
 function registeredWorktrees(repo: string): string[] {
   return git(repo, ['worktree', 'list', '--porcelain'])
     .split('\n')
     .filter((line) => line.startsWith('worktree '))
-    .map((line) => line.slice('worktree '.length));
+    .map((line) => toPosixPath(line.slice('worktree '.length)));
 }
 
 describe('worker folder with one copy per repository of a workspace', () => {
   let base: string;
   let ws: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
   let previousStateDir: string | undefined;
 
   function repos(): WorkspaceRepo[] {
@@ -68,17 +75,28 @@ describe('worker folder with one copy per repository of a workspace', () => {
   }
 
   beforeEach(() => {
-    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'git-worktree-workspace-')));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousStateDir = process.env.OMC_STATE_DIR;
+    // A folder of its own under the home, not under the temp folder: OMC treats the temp folder as a sensitive location and
+    // would ignore the workspace marker. HOME and USERPROFILE point at the same folder, so state without a workspace anchor
+    // stays inside it and is removed with it.
+    base = realpathSync.native(mkdtempSync(join(homedir(), 'git-worktree-workspace-')));
+    process.env.HOME = base;
+    process.env.USERPROFILE = base;
+    delete process.env.OMC_STATE_DIR;
     ws = join(base, 'ws');
     mkdirSync(ws);
     writeFileSync(join(ws, '.omc-workspace'), '{}\n');
     initRepo(join(ws, 'backend'));
     initRepo(join(ws, 'frontend'));
-    previousStateDir = process.env.OMC_STATE_DIR;
-    delete process.env.OMC_STATE_DIR;
   });
 
   afterEach(() => {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
     if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
     else process.env.OMC_STATE_DIR = previousStateDir;
     rmSync(base, { recursive: true, force: true });
@@ -168,7 +186,7 @@ describe('worker folder with one copy per repository of a workspace', () => {
     for (const member of info.members ?? []) {
       expect(existsSync(member.path)).toBe(false);
       expect(branchExists(member.repoRoot, getBranchName(teamName, workerName))).toBe(false);
-      expect(registeredWorktrees(member.repoRoot)).not.toContain(member.path);
+      expect(registeredWorktrees(member.repoRoot)).not.toContain(toPosixPath(member.path));
     }
   });
 
