@@ -11,7 +11,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { localOnlyFiles } from '../../lib/local-only-files.js';
 import { processCwds } from '../../lib/process-cwd.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, getProjectOmcDir } from '../../lib/worktree-paths.js';
 
 export type WorktreeVerdict = 'keep' | 'removable';
 
@@ -434,7 +434,7 @@ function teamOwner(path: string, omcRoot: string): TeamOwner | null {
 function nestedCopy(path: string, copyPaths: readonly string[]): string | null {
   const registered = copyPaths.find((other) => other !== path && within(path, other));
   if (registered !== undefined) return registered;
-  const teams = join(path, '.omc', 'team');
+  const teams = join(getProjectOmcDir(path), 'team');
   for (const team of listDirs(teams)) {
     for (const worker of listDirs(join(teams, team, 'worktrees'))) {
       const candidate = join(teams, team, 'worktrees', worker);
