@@ -1314,6 +1314,32 @@ async function refreshAutoresearchHeartbeat(directory, sessionId) {
   }
 }
 
+// The team-wait release keeps this session's live modes fresh, so a wait longer than STALE_STATE_THRESHOLD_MS does not leave the
+// leader with a state isStaleState() ends. A state is stamped only when it is active, not stale, not terminal, of this session and
+// this project, and no cancel signal is in progress. Counters are untouched; a failed write never changes the Stop answer.
+function refreshTeamWaitHeartbeats(directory, omcRoot, stateDir, globalStateDir, sessionId, hasValidSessionId) {
+  try {
+    const autopilot = readStateFileWithSession(stateDir, globalStateDir, "autopilot-state.json", sessionId);
+    if (isSessionCancelInProgress(stateDir, sessionId, autopilot.path, { directory, isGlobal: autopilot.isGlobal, hasValidSessionId }).active) return;
+    const liveChecks = {
+      "ralph-state.json": () => true,
+      "autopilot-state.json": () => true,
+      "ultragoal-state.json": (state) => !isUltragoalTerminalState(state, omcRoot),
+      "team-state.json": (state) => normalizeTeamPhase(state) !== null,
+      "omc-teams-state.json": (state) => normalizeTeamPhase(state) !== null,
+    };
+    for (const [file, isLive] of Object.entries(liveChecks)) {
+      const { state, path, isGlobal } = readStateFileWithSession(stateDir, globalStateDir, file, sessionId);
+      if (state?.active !== true || isStaleState(state) || !isLive(state)) continue;
+      if (!isStateForCurrentProject(state, directory, isGlobal)) continue;
+      const sessionMatches = hasValidSessionId ? state.session_id === sessionId : !state.session_id || state.session_id === sessionId;
+      if (sessionMatches) stampAutoresearchHeartbeat(path, state);
+    }
+  } catch {
+    // Best-effort: the release does not depend on the heartbeat.
+  }
+}
+
 // The cancel prompts, user aborts and rate limits that release a mission before it continues or expires, as in checkPersistentModes.
 function isAutoresearchBypassStop(data) {
   const prompt = typeof data.prompt === "string" ? data.prompt.trim() : "";
@@ -2548,6 +2574,7 @@ async function main() {
 
     if (waitsOnTeam(data)) {
       await refreshAutoresearchHeartbeat(directory, stateSessionId);
+      refreshTeamWaitHeartbeats(directory, omcRoot, stateDir, globalStateDir, sessionId, hasValidSessionId);
       emit({ continue: true, suppressOutput: true }, { turnEnds: false });
       return;
     }

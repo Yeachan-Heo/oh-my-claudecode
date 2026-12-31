@@ -1081,7 +1081,7 @@ omc team wait <team-name> [--timeout <minutes>] [--silence <minutes>] [--json]
 
 Blocks until the team needs the leader, then prints the reason and a `next` line and exits. It prints nothing while it waits, so run it as a background command and end the turn. It needs runtime v2, which is on by default; setting `OMC_RUNTIME_V2` to a false value turns it off. With it off the command fails with `runtime_v2_required`.
 
-- `--timeout <minutes>` ends the wait with reason `timeout` after that many minutes. Without it the wait has no time limit. The value must be above zero.
+- `--timeout <minutes>` ends the wait with reason `timeout` after that many minutes. Without it the wait ends with reason `timeout` after 90 minutes. The value must be above zero.
 - `--silence <minutes>` is how long an alive worker's screen may stay unchanged before `worker_silent`. The default is 30; `0` turns that alarm off.
 - `--json` prints one envelope: `schema_version`, `ok`, `team`, `instance_id`, `reason`, `at`, `waited_ms`, `tasks`, `workers` (each with `worker`, `kind`, `reason`, `since`, `task_ids`, `new`) and `next`. A failed wait prints `{schema_version, ok: false, error: {code, message}}`.
 - The wait polls every 5 seconds. A condition that has been reported stays quiet for 2 hours; `new: false` marks an entry reported within that window. A newer wait on the same team ends an older one with `superseded`.
@@ -1097,7 +1097,7 @@ Blocks until the team needs the leader, then prints the reason and a `next` line
 | `worker_not_reporting` | A worker has been stalled for at least 3 minutes while it has tasks it can work on. | Look at the worker pane; nothing was stopped. Then wait again. |
 | `worker_silent` | An alive worker's screen has not changed for the `--silence` time while it has tasks it can work on. | Look at the worker pane; nothing was stopped. Then wait again. |
 | `team_idle` | Open tasks remain and no worker is on them for 3 minutes. | Assign, unblock or recover them before waiting again. |
-| `timeout` | The `--timeout` time is up. | Wait again. |
+| `timeout` | The `--timeout` time is up, or 90 minutes after the start when `--timeout` is not given. | Wait again while tasks remain open. |
 
 The list of reasons can grow. Read `reason` and `next` together, and follow `next` for a reason you do not know.
 

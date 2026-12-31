@@ -322,7 +322,7 @@ The lead orchestrator monitors progress through two channels:
 
 #### CLI workers (`omc team`)
 
-The polling above is for native teammates. After `omc team` starts CLI workers, run `omc team wait <team-name>` with Bash `run_in_background: true`, then end your turn. Claude Code wakes you when the command exits. Read `reason` and `next`, act on them, and start the wait again while tasks remain open. Accept reasons you do not know and follow `next`. Do not poll `omc team status`.
+The polling above is for native teammates. After `omc team` starts CLI workers, run `omc team wait <team-name>` with Bash `run_in_background: true`, then end your turn. Claude Code wakes you when the command exits. Read `reason` and `next`, act on them, and start the wait again while tasks remain open, also after reason `timeout` (without `--timeout` the wait ends by itself after 90 minutes). Accept reasons you do not know and follow `next`. Do not poll `omc team status`.
 
 In an unattended session, pass `--timeout 25` and a Bash `timeout` of 1800000, because Claude Code limits background commands there.
 
