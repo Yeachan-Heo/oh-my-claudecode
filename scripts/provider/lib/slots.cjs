@@ -139,7 +139,7 @@ function createLock(dir, lock, text) {
     return true;
   } catch (e) {
     if (e && e.code === 'EEXIST') return false;
-    if (!(e && ['EPERM', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(e.code))) throw e;
+    if (!(e && ['EPERM', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP', 'EISDIR'].includes(e.code))) throw e;
   } finally {
     try { unlinkSync(mine); } catch { /* gone */ }
   }

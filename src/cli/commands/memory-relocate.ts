@@ -56,6 +56,7 @@ const NOT_ON_MESSAGE =
 const NOTHING_KNOWN =
   'Nothing to relocate: OMC knows no earlier path of this project. If it moved, name the old path with --from <path>.';
 const NOTHING_LEFT = 'Nothing to relocate: the memory under the old path is already here.';
+const NOTHING_ELSE = 'Nothing else to copy.';
 const NOTHING_TO_DISMISS = 'Nothing was recorded: OMC has no moved project to dismiss in this folder.';
 const NEEDS_SWITCH = 'OMC records moves only with OMC_PROJECT_MOVE=1.';
 const SETTINGS_NOT_COPIED =
@@ -122,6 +123,14 @@ function report(code: number, message: string): number {
   if (code === 0) console.log(message);
   else console.error(message);
   return code;
+}
+
+/** A path as one shell word to paste: plain when it needs no quotes, else quoted for the shell of the platform. */
+function shellWordOf(path: string): string {
+  const text = terminalText(path);
+  if (process.platform === 'win32') return `"${text}"`;
+  if (/^[A-Za-z0-9_./:@+,=-]+$/.test(text)) return text;
+  return `'${text.replace(/'/g, `'\\''`)}'`;
 }
 
 function realOf(path: string): string {
@@ -623,7 +632,7 @@ export async function memoryRelocateCommand(scope: MemoryRelocateScope = {}): Pr
   for (const source of unsettled) {
     console.log(
       `The memory under ${terminalText(source.path)} was not copied, so that move stays open. ` +
-        `Run omc memory relocate --from ${terminalText(source.path)} once the settings allow the copy.`,
+        `Run omc memory relocate --from ${shellWordOf(source.path)} once the settings allow the copy.`,
     );
   }
 
@@ -631,7 +640,9 @@ export async function memoryRelocateCommand(scope: MemoryRelocateScope = {}): Pr
     .filter((source) => source.omcRoot !== null && isDirAt(source.omcRoot) && !sameDir(source.omcRoot, ctx.omcRoot))
     .map((source) => ` Run state, logs and indexes under ${terminalText(source.omcRoot ?? '')} were not copied.`)
     .join('');
-  if (copied + merged + kept === 0 && !consent) return report(0, `${NOTHING_LEFT}${stateLeft}`);
+  // An open move means its memory was not copied, so that memory is not already here.
+  const nothingLeft = unsettled.length > 0 ? NOTHING_ELSE : NOTHING_LEFT;
+  if (copied + merged + kept === 0 && !consent) return report(0, `${nothingLeft}${stateLeft}`);
   if (dryRun) {
     return report(0, `Dry run, nothing was written. Would copy ${copied} files, merge ${merged}, keep ${kept}.${stateLeft}`);
   }
