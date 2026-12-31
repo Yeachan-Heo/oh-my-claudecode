@@ -458,7 +458,7 @@ describe('deriveWorkerAttention', () => {
       [
         worker({
           name: 'worker-21',
-          stallReason: 'no_meaningful_turn_progress',
+          stallReason: 'no_work_start_evidence',
           stallDetail: 'no turn progress',
           unchangedSince: minutesAgo(5),
           unchangedObserved: true,
@@ -476,7 +476,7 @@ describe('deriveWorkerAttention', () => {
       [
         worker({
           name: 'worker-22',
-          stallReason: 'no_meaningful_turn_progress',
+          stallReason: 'no_work_start_evidence',
           stallDetail: 'no turn progress',
           unchangedSince: minutesAgo(30),
           unchangedObserved: true,
