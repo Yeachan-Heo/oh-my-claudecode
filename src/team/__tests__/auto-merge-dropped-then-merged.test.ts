@@ -652,6 +652,34 @@ describe('dropped leader commits that a worker still has', () => {
     expect((await handle.drainAndStop()).unmerged).toHaveLength(1);
   });
 
+  it.each([
+    ['keeps an edited form of the dropped line in the renamed file', 250, 1, false],
+    ['keeps an edited form there and edits the file it made again', 250, 2, false],
+    ['has the restored line in both files', 1, 1, true],
+  ])('handles a worker that renamed a file, made the old path again, and %s', async (_name, renamed, again, expected) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const body = (limit: number, last = 'last'): string => [
+      `const limit = ${limit};`, ...Array.from({ length: 12 }, (_, i) => `const line${i} = ${i};`), `const end = '${last}';`, '',
+    ].join('\n');
+    commit(config.repoRoot, 'x.ts', body(1));
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'x.ts', body(100));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    git(cwd, 'mv', 'x.ts', 'z.ts');
+    commit(cwd, 'z.ts', body(renamed, 'mine'));
+    commit(config.repoRoot, 'x.ts', body(1));
+    git(cwd, 'merge', '--no-edit', '-X', 'ours', config.leaderBranch);
+    commit(cwd, 'z.ts', body(renamed, 'mine again'));
+    commit(cwd, 'x.ts', body(1, again === 1 ? 'last' : 'edited'));
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(leaderFiles().includes('z.ts')).toBe(expected);
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+  });
+
   it('holds a worker that renamed a dropped file and edited its line', async () => {
     const cwd = fixture.workers[0]!.worktreePath;
     const base = fixture.getBranchSha(config.leaderBranch);
