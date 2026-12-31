@@ -14,6 +14,7 @@ import {
   BOOT_CHANGE_TOLERANCE_SECONDS,
   bootTimeNow,
   globalStateRoot,
+  machineIdNow,
   processInfo,
   readJsonLinesFile,
   resumeLogPath,
@@ -148,6 +149,8 @@ interface AgeCutoff {
   boot_time: number | null;
   newest_ms: number;
   at: string;
+  /** The machine that recorded the cutoff. A cutoff saved before this field existed has none and still applies (conservatively). */
+  machine_id?: string;
 }
 
 interface AgeRow {
@@ -165,6 +168,7 @@ const AgeCutoffSchema = z
     boot_time: z.number().finite().nullable(),
     newest_ms: z.number().finite(),
     at: z.string().refine((at) => !Number.isNaN(Date.parse(at))),
+    machine_id: z.string().optional(),
   })
   .passthrough();
 
@@ -195,6 +199,11 @@ function sameStart(a: unknown, b: unknown): boolean {
     : String(a) === String(b);
 }
 
+/** A cutoff with a machine identity governs only that machine; a legacy cutoff without one applies conservatively everywhere. */
+function sameMachine(entry: AgeCutoff, machineId: string): boolean {
+  return entry.machine_id === undefined || entry.machine_id === machineId;
+}
+
 /**
  * Records the newest activity of each start among the sessions a restart interrupted (`boot-changed`), so a later `auto` run keeps its
  * cutoff after the newest of them resumed. A host-exited session did not end with a restart, so its activity is not recorded.
@@ -204,13 +213,15 @@ function sameStart(a: unknown, b: unknown): boolean {
 function writeAgeCutoffs(globalRoot: string, rows: AgeRow[]): void {
   const path = ageCutoffsPath(globalRoot);
   const nowMs = Date.now();
+  const machineId = machineIdNow();
   const file = readAgeCutoffs(globalRoot);
   const cutoffs = file.cutoffs;
   for (const row of rows) {
     // Every saved estimate whose start matches the row still governs it through sameStart() at verdict time, so all of them get a
     // fresh retention timestamp; refreshing only an exact boot match would let retention prune a cutoff that still applies.
     // Only the row's own estimate takes its activity: a session within tolerance of another estimate need not be within tolerance of the row.
-    const matching = cutoffs.filter((entry) => sameStart(entry.boot_time, row.boot));
+    // Another machine's cutoff never governs or refreshes this machine's rows.
+    const matching = cutoffs.filter((entry) => sameMachine(entry, machineId) && sameStart(entry.boot_time, row.boot));
     for (const entry of matching) {
       if (entry.boot_time === row.boot) entry.newest_ms = Math.max(entry.newest_ms, row.at);
       entry.at = new Date(nowMs).toISOString();
@@ -218,7 +229,7 @@ function writeAgeCutoffs(globalRoot: string, rows: AgeRow[]): void {
     // Each distinct boot estimate is kept on its own: tolerance matches pairwise at verdict time, so merging into one entry would
     // hide the estimate from sessions that are not within tolerance of it.
     if (!matching.some((entry) => entry.boot_time === row.boot)) {
-      cutoffs.push({ boot_time: row.boot, newest_ms: row.at, at: new Date(nowMs).toISOString() });
+      cutoffs.push({ boot_time: row.boot, newest_ms: row.at, at: new Date(nowMs).toISOString(), machine_id: machineId });
     }
   }
   const kept = cutoffs.filter((entry) => nowMs - Date.parse(entry.at) < AGE_CUTOFF_RETENTION_MS);
@@ -250,11 +261,12 @@ function ageVerdicts(
     return at === undefined ? [] : [{ candidate, at, boot }];
   });
   const verdicts = new Map<string, AgeVerdict>();
+  const machineId = machineIdNow();
   for (const row of rows) {
     if (isActiveTeamLeader(row.candidate)) continue;
     const newest = Math.max(
       ...rows.filter((other) => sameStart(other.boot, row.boot)).map((other) => other.at),
-      ...savedCutoffs.filter((entry) => sameStart(entry.boot_time, row.boot)).map((entry) => entry.newest_ms),
+      ...savedCutoffs.filter((entry) => sameMachine(entry, machineId) && sameStart(entry.boot_time, row.boot)).map((entry) => entry.newest_ms),
     );
     let reason: AgeVerdict['reason'] | null = null;
     if (row.at < bootTime * 1000 - TOO_OLD_MS) reason = 'too old';

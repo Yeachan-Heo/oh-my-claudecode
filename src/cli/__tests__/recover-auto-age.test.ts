@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { join } from 'node:path';
 import { recoverAutoCommand, recoverListCommand } from '../commands/recover.js';
 import type { ProcessLookup } from '../../features/session-recovery/scan.js';
+import { machineIdNow } from '../../../scripts/lib/session-recover.mjs';
 import { type Fixture, GONE, calls, captured, fixture, roots, savedEnv, sessionRow, startedSessions, useFake } from './recover-offers-fixture.js';
 
 // Lets one test make reading the saved age cutoffs fail, as a transient I/O error does.
@@ -449,6 +450,63 @@ describe('omc recover offers', () => {
       { boot_time: 1001, newest_ms: (boot - 3600) * 1000 },
     ]);
     for (const entry of kept) expect(Date.parse(entry.at as string)).toBeGreaterThanOrEqual(now);
+  });
+
+  it('auto ignores a saved age cutoff of another machine and leaves it untouched', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    const at = new Date(Date.now() - 60_000).toISOString();
+    // Its boot estimate is within tolerance of the saved cutoff's boot time, so only the machine identity separates them.
+    sessionRow(f, 'victim', { bootTime: 1001 }, boot - 3600 - 60 * 60);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    writeCutoffs(f, {
+      schema_version: 1,
+      cutoffs: [{
+        boot_time: 1000,
+        newest_ms: (boot - 3600) * 1000,
+        at,
+        machine_id: 'another-machine',
+        note: 'kept',
+      }],
+    });
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(0);
+    expect(auto.lines.filter((line) => line.includes('skipped'))).toEqual([]);
+    expect(startedSessions(f)).toEqual(['omc-recover-victim']);
+    expect(savedCutoffs(f).cutoffs.find((entry) => entry.boot_time === 1000)).toEqual({
+      boot_time: 1000,
+      newest_ms: (boot - 3600) * 1000,
+      at,
+      machine_id: 'another-machine',
+      note: 'kept',
+    });
+  });
+
+  it('auto applies a saved age cutoff stamped with the current machine identity and stamps the cutoffs it writes', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    const now = Date.now();
+    const at = new Date(now - 60_000).toISOString();
+    sessionRow(f, 'early', { bootTime: 1001 }, boot - 3600 - 60 * 60);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    writeCutoffs(f, {
+      schema_version: 1,
+      cutoffs: [{
+        boot_time: 1000,
+        newest_ms: (boot - 3600) * 1000,
+        at,
+        machine_id: machineIdNow(),
+      }],
+    });
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(0);
+    expect(auto.lines.filter((line) => line.includes('skipped'))).toEqual([expect.stringContaining('early: skipped, stopped before the restart')]);
+    expect(startedSessions(f)).toEqual([]);
+    expect(savedCutoffs(f).cutoffs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ boot_time: 1001, machine_id: machineIdNow() }),
+    ]));
   });
 
   it('fields this code does not know in age-cutoffs.json are kept on the file and on a cutoff', async () => {

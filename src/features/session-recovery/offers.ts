@@ -4,7 +4,7 @@
  * host start, boot time and unreadable-host flag of the session record: a later interruption (a new record) is a new offer.
  */
 
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
@@ -102,12 +102,19 @@ export type OffersRead = { ok: true; offers: Offer[] } | { ok: false };
 
 type OffersFileRead = { ok: true; file: OffersFile } | { ok: false };
 
-/** The offers file as it is on disk; an empty one when it is missing. `ok: false` when it exists but does not match OffersFileSchema. */
+/** The offers file as it is on disk; an empty one only when it is missing (ENOENT). `ok: false` when it cannot be read or does not match OffersFileSchema. */
 function readOffersFile(globalRoot: string): OffersFileRead {
   const path = offersPath(globalRoot);
-  if (!existsSync(path)) return { ok: true, file: { schema_version: 1, offers: [] } };
+  let raw: string;
   try {
-    const parsed = OffersFileSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')));
+    raw = readFileSync(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { ok: true, file: { schema_version: 1, offers: [] } };
+    // Any other read failure leaves the existing store unreadable rather than reporting it empty: a write must not overwrite it.
+    return { ok: false };
+  }
+  try {
+    const parsed = OffersFileSchema.safeParse(JSON.parse(raw));
     if (parsed.success) return { ok: true, file: parsed.data };
   } catch {
     // Not JSON: reported as unreadable below.
