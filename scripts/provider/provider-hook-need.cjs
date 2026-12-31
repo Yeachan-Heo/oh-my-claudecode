@@ -83,6 +83,8 @@ function isLifecycleCommand(input) {
   if (!input || typeof input !== 'object') return false;
   if (input.tool_name !== 'Bash') return false;
   let cmd = String(input.tool_input?.command ?? '');
+  // Bash drops NUL bytes when it reads the command, so a NUL could hide a here-document end or a substitution from the checks below.
+  if (cmd.includes('\0')) return false;
   const at = cmd.indexOf(TEXT_START);
   if (at >= 0 && TEXT_TAIL.test(cmd.slice(at))) {
     cmd = cmd.slice(0, at);
