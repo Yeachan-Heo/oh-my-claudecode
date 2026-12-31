@@ -38,6 +38,28 @@ Config, manifest, worker identity, and status surfaces should expose the same lo
 
 `workspace_mode` should be `worktree` for worktree-backed sessions and `single` for the existing shared-workspace behavior. `team_state_root` means the team-specific coordination root (`<repo>/.omc/state/team/<team-name>`); if a future feature needs the broader `.omc/state` base, use a separately named field such as `state_base_root`.
 
+## Installed packages
+
+A new worker worktree has no `node_modules`, because git does not copy ignored files. With the default `team.ops.linkNodeModules: false` OMC leaves it that way, and a worker that runs a tool which reads `./node_modules` directly, or a copy outside the repository, finds no packages. Set `team.ops.linkNodeModules` to `true` to link the leader's installed packages into each new worker worktree. The switch is read whenever a worker worktree is created (team start and scale-up), and it is used only on the host backend (`OMC_TEAM_EXECUTION_BACKEND` unset or `host`), where the leader checkout is visible; a container worker gets no links.
+
+Two layouts follow from the checks:
+
+- **Linked.** When every check below passes, each package directory in the leader `node_modules` becomes a link to the same directory in the leader checkout (a junction on Windows, a directory symlink elsewhere). A scoped package (`@scope/name`) gets a real `@scope` directory holding one link per package. `.bin` becomes a real directory whose entries link to leader targets inside the leader `node_modules`; other links are skipped. Regular files at the top level are skipped, and dot entries other than `.bin` are skipped. Broken links are skipped.
+- **Not linked.** Nothing is linked, and no `node_modules` appears in the worktree. A worker in a workspace repository, or in a worktree whose dependencies differ from the leader, is told in its instructions: `Imports may resolve to the leader checkout. Install dependencies in this worktree before you trust test results.` When the leader has no `node_modules` directory (for example Yarn PnP), or the worktree does not ignore `node_modules`, or linking fails, OMC prints one line on stderr instead, and the worker is not told anything in its instructions: `[omc] node_modules not linked for <worker>: <reason>. The worker may need to install dependencies.`
+
+A worktree is linked only when all of these hold:
+
+- the leader has a `node_modules` directory, and the worktree has none yet;
+- `node_modules` is ignored by git in the worktree (`git check-ignore`);
+- the repository is not a workspace: `package.json` has no `workspaces` field, `pnpm-workspace.yaml` has no `packages:` line, and no package in `node_modules` resolves to a path in the repository outside `node_modules`;
+- `package.json` and each lock file (`package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `bun.lockb`) are byte-identical in the leader and the worktree, and none exists on one side only.
+
+No `package.json` in the repository means no linking and no message. When the team sets `linkNodeModules` to `false`, no link is made and no message is printed. `omc teleport` is unchanged; it has its own switch, `teleport.symlinkNodeModules`.
+
+Warning: a file edited inside a linked package is edited in the leader checkout, because the link points there. A file written into a linked package is written for the leader too, and so for every other worker that links the same package. Do not install dependencies in a linked worktree: a package manager run there may write through the links into the leader `node_modules`. If a worker needs its own install, start the team with `linkNodeModules` set to `false`.
+
+When a worker worktree is removed, its links are removed first, so the leader packages stay in place. A real directory installed in the worktree is removed with the worktree, as usual.
+
 ## Safety rules
 
 - OMC must check the leader workspace before provisioning worktrees. If the leader repo is dirty, startup should refuse worktree provisioning rather than copying an unsafe base state.
@@ -93,6 +115,7 @@ npm test -- --run src/team/__tests__/runtime-v2.shutdown.test.ts
 npm test -- --run src/team/__tests__/api-interop.dispatch.test.ts
 npm test -- --run src/team/__tests__/api-interop.cwd-resolution.test.ts
 npm test -- --run src/team/__tests__/scaling-launch-config.test.ts
+npm test -- --run src/team/__tests__/runtime-v2.node-modules.test.ts
 npm test -- --run src/cli/__tests__/team-runtime-boundary.test.ts
 npm run build
 ```

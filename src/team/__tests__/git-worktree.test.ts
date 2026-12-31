@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readdirSync, readFileSync, symlinkSync } from 'fs';
+import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readdirSync, readFileSync, symlinkSync, lstatSync, unlinkSync } from 'fs';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
@@ -711,6 +711,60 @@ describe('git-worktree', () => {
       const byName = new Map(listTeamWorktrees(teamName, repoDir).map(w => [w.workerName, w] as const));
       expect(byName.get('worker1')?.path).toBe('/canonical/worker1');
       expect(byName.get('worker2')?.path).toBe('/legacy/worker2');
+    });
+  });
+
+  describe('linkNodeModules option', () => {
+    const leaderPadPath = () => join(repoDir, 'node_modules', 'left-pad', 'index.js');
+    const leaderPadSource = "module.exports = 'left-pad';\n";
+
+    beforeEach(() => {
+      writeFileSync(join(repoDir, '.gitignore'), 'node_modules/\n');
+      writeFileSync(join(repoDir, 'package.json'), '{"name":"app"}\n');
+      execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Add package files'], { cwd: repoDir, stdio: 'pipe' });
+      mkdirSync(join(repoDir, 'node_modules', 'left-pad'), { recursive: true });
+      writeFileSync(leaderPadPath(), leaderPadSource);
+    });
+
+    it('links the leader packages into a new worktree and keeps them when the worktree is removed', () => {
+      const info = ensureWorkerWorktree(teamName, 'worker-linked', repoDir, { mode: 'named', linkNodeModules: true });
+      const wtPath = info!.path;
+      expect(info?.packagesNotLinked).toBeUndefined();
+      expect(lstatSync(join(wtPath, 'node_modules', 'left-pad')).isSymbolicLink()).toBe(true);
+
+      expect(() => removeWorkerWorktree(teamName, 'worker-linked', repoDir)).not.toThrow();
+
+      expect(existsSync(wtPath)).toBe(false);
+      expect(readFileSync(leaderPadPath(), 'utf-8')).toBe(leaderPadSource);
+    });
+
+    it('creates a plain worktree without the packages when linkNodeModules is not set', () => {
+      const info = ensureWorkerWorktree(teamName, 'worker-plain', repoDir, { mode: 'named' });
+
+      expect(existsSync(join(info!.path, 'node_modules'))).toBe(false);
+      expect(info?.packagesNotLinked).toBeUndefined();
+    });
+
+    it('keeps the leader packages when the worker installed its own or replaced a link', () => {
+      const info = ensureWorkerWorktree(teamName, 'worker-replaced', repoDir, { mode: 'named', linkNodeModules: true });
+      const wtPath = info!.path;
+      const outside = mkdtempSync(join(tmpdir(), 'git-worktree-replaced-'));
+      try {
+        writeFileSync(join(outside, 'keep.txt'), 'keep\n');
+        unlinkSync(join(wtPath, 'node_modules', 'left-pad'));
+        symlinkSync(outside, join(wtPath, 'node_modules', 'left-pad'), 'dir');
+        mkdirSync(join(wtPath, 'node_modules', 'own'));
+        writeFileSync(join(wtPath, 'node_modules', 'own', 'index.js'), 'own\n');
+
+        expect(() => removeWorkerWorktree(teamName, 'worker-replaced', repoDir)).not.toThrow();
+
+        expect(existsSync(wtPath)).toBe(false);
+        expect(readFileSync(join(outside, 'keep.txt'), 'utf-8')).toBe('keep\n');
+        expect(readFileSync(leaderPadPath(), 'utf-8')).toBe(leaderPadSource);
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
     });
   });
 

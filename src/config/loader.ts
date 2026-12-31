@@ -626,6 +626,9 @@ export function validateTeamConfig(config: PluginConfig): void {
         );
       }
     }
+    if (ops.linkNodeModules !== undefined && typeof ops.linkNodeModules !== "boolean") {
+      throw new Error("[OMC] team.ops.linkNodeModules: must be true or false");
+    }
     if (ops.multiplexer !== undefined) {
       const allowed = new Set(["tmux", "herdr", "herdr-core"]);
       if (typeof ops.multiplexer !== "string" || !allowed.has(ops.multiplexer)) {

@@ -13,6 +13,7 @@ import {
 import { absPath, teamStateRoot, TeamPaths } from '../state-paths.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import type { TmuxServerIdentity } from '../types.js';
+import type { PluginConfig } from '../../shared/types.js';
 import { removeWithPushGuards } from './push-guard-cleanup.js';
 
 const tmuxUtilsMocks = vi.hoisted(() => ({
@@ -179,6 +180,11 @@ const gitWorktreeMocks = vi.hoisted(() => ({
   prepareWorkerWorktreeForRemoval: vi.fn(),
 }));
 
+const loaderMocks = vi.hoisted(() => ({
+  // A test sets this to replace the plugin config that scaleUp loads; undefined keeps the real loader.
+  pluginConfig: undefined as PluginConfig | undefined,
+}));
+
 const workerLaunchMocks = vi.hoisted(() => ({
   addToWorkerLaunchFencedCapture: vi.fn(async (_attempt: unknown, _items: unknown[]) => true),
   discardWorkerLaunchFencedCapture: vi.fn(async (_attempt: unknown) => undefined),
@@ -266,6 +272,14 @@ vi.mock('../git-worktree.js', () => ({
   checkWorkerWorktreeRemovalSafety: gitWorktreeMocks.checkWorkerWorktreeRemovalSafety,
   prepareWorkerWorktreeForRemoval: gitWorktreeMocks.prepareWorkerWorktreeForRemoval,
 }));
+
+vi.mock('../../config/loader.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../config/loader.js')>();
+  return {
+    ...actual,
+    loadConfig: (...args: Parameters<typeof actual.loadConfig>) => loaderMocks.pluginConfig ?? actual.loadConfig(...args),
+  };
+});
 
 vi.mock('../runtime-owner-client.js', () => ({ resolveRuntimeCliPath: () => '/runtime-cli.js' }));
 vi.mock('../worker-launch-ack.js', async (importOriginal) => ({
@@ -1388,6 +1402,42 @@ describe('scaleUp duplicate worker guard', () => {
       expect(result.error).toContain('demo-session:0');
     }
     expect(tmuxUtilsMocks.tmuxSpawn).not.toHaveBeenCalledWith(expect.arrayContaining(['split-window']));
+  });
+
+  describe('team.ops.linkNodeModules', () => {
+    beforeEach(() => {
+      config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'named' });
+      gitWorktreeMocks.ensureWorkerWorktree.mockReturnValue({ path: join(cwd, '.omc', 'team', 'demo-team', 'worktrees', 'worker-2'),
+        branch: 'worker-2', detached: false, created: true });
+      gitWorktreeMocks.installWorktreeRootAgents.mockReturnValue(undefined);
+    });
+
+    afterEach(() => {
+      loaderMocks.pluginConfig = undefined;
+    });
+
+    it('asks the worktree to link the leader packages when the switch is true on the host backend', async () => {
+      loaderMocks.pluginConfig = { team: { ops: { linkNodeModules: true } } } as PluginConfig;
+
+      await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+      expect(gitWorktreeMocks.ensureWorkerWorktree).toHaveBeenCalledWith(
+        'demo-team', 'worker-2', expect.any(String), { mode: 'named', requireCleanLeader: true, linkNodeModules: true },
+      );
+    });
+
+    it('asks for no link on the podman backend, where the leader checkout is not visible, even when the switch is true', async () => {
+      loaderMocks.pluginConfig = { team: { ops: { linkNodeModules: true } } } as PluginConfig;
+
+      await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1', OMC_TEAM_EXECUTION_BACKEND: 'podman' } as NodeJS.ProcessEnv);
+
+      expect(gitWorktreeMocks.ensureWorkerWorktree).toHaveBeenCalledTimes(1);
+      const options = gitWorktreeMocks.ensureWorkerWorktree.mock.calls[0]?.[3];
+      expect(options).toEqual({ mode: 'named', requireCleanLeader: true });
+      expect(options).not.toHaveProperty('linkNodeModules');
+    });
   });
 
   it('rolls back spawned effects when shutdown wins the config revision', async () => {

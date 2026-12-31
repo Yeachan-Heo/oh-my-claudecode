@@ -21,6 +21,7 @@ import { validateWorktreeRemovalTarget } from '../lib/worktree-cleanup-safety.js
 import { sanitizeName } from './tmux-session.js';
 import { withFileLockSync } from '../lib/file-lock.js';
 import { teamOmcRoot } from './state-paths.js';
+import { linkNodeModules, unlinkNodeModules, type NodeModulesLinkSkip } from '../lib/node-modules-link.js';
 import {
   preserveDirtyWorktree,
   preserveMaxBytesFromEnv,
@@ -52,6 +53,11 @@ export interface EnsureWorkerWorktreeOptions {
    * a missing one is created from baseRef. Replaces the worker branch omc-team/<team>/<worker>.
    */
   resumeBranch?: string;
+  /**
+   * Link the leader's installed packages into a worktree created by this call (see linkNodeModules).
+   * A reused worktree is left as it is.
+   */
+  linkNodeModules?: boolean;
 }
 
 export interface EnsureWorkerWorktreeResult extends WorktreeInfo {
@@ -60,6 +66,8 @@ export interface EnsureWorkerWorktreeResult extends WorktreeInfo {
   detached: boolean;
   created: boolean;
   reused: boolean;
+  /** Why the leader's packages were not linked, when linkNodeModules was requested and linking was skipped or failed. */
+  packagesNotLinked?: NodeModulesLinkSkip;
 }
 
 export interface CleanupTeamWorktreesResult {
@@ -789,6 +797,20 @@ export function normalizeTeamWorktreeMode(value: unknown): TeamWorktreeMode {
   return 'disabled';
 }
 
+const INSTALL_IN_WORKTREE_ADVICE = 'Install dependencies in this worktree before you trust test results.';
+const MAY_NEED_INSTALL_ADVICE = 'The worker may need to install dependencies.';
+
+/** The advice a worker gets, after the stderr line, for each reason the leader's packages were not linked. */
+const PACKAGE_LINK_ADVICE: Record<NodeModulesLinkSkip, string | undefined> = {
+  workspaces: `Imports may resolve to the leader checkout. ${INSTALL_IN_WORKTREE_ADVICE}`,
+  different_dependencies: `Imports may resolve to the leader checkout. ${INSTALL_IN_WORKTREE_ADVICE}`,
+  no_node_modules: MAY_NEED_INSTALL_ADVICE,
+  not_ignored: MAY_NEED_INSTALL_ADVICE,
+  failed: MAY_NEED_INSTALL_ADVICE,
+  no_package_json: undefined,
+  already_present: undefined,
+};
+
 /**
  * Ensure a worker worktree exists according to the selected opt-in mode.
  * Disabled mode is a no-op. Existing clean compatible worktrees are reused;
@@ -871,6 +893,16 @@ export function ensureWorkerWorktree(
     baseCommit: git(repoRoot, ['rev-parse', 'HEAD'], wtPath),
   };
   recordMetadata(repoRoot, teamName, info);
+  if (options.linkNodeModules === true) {
+    const link = linkNodeModules(gitRoot, wtPath);
+    if (!link.linked) {
+      info.packagesNotLinked = link.reason;
+      const advice = PACKAGE_LINK_ADVICE[link.reason];
+      if (advice) {
+        process.stderr.write(`[omc] node_modules not linked for ${workerName}: ${link.reason}. ${advice}\n`);
+      }
+    }
+  }
   return info;
 }
 
@@ -1167,6 +1199,8 @@ export function removeWorkerWorktree(
     const preserveMode = preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY);
     const preserving = preserveMode !== 'off';
     prepareWorkerWorktreeForRemoval(teamName, workerName, repoRoot, wtPath, { dirtyPreserved: preserving });
+    // Links into the leader's packages go first, so the snapshot and the removal below never reach the leader's files.
+    unlinkNodeModules(gitRoot, wtPath);
     if (preserving) {
       const snapshot = preserveDirtyWorktree(wtPath, {
         commonDirOf: gitRoot,
