@@ -893,6 +893,27 @@ const group: GroupFile = {
     },
     {
       kind: 'option',
+      name: 'OMC_SSH_AGENT_LINK',
+      feature: 'git-guardrails',
+      title: 'Keep SSH agent after a reconnect',
+      summary: 'Point tmux sessions at a live SSH agent after a reconnect. Read-only workers and containers do not get it.',
+      switch: { kind: 'env', env: 'OMC_SSH_AGENT_LINK', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Keeps one link per tmux session in ~/.omc/run that points at the live SSH agent, and adds SSH_AUTH_SOCK to the session environment file once.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'When the link points at a dead agent, starting a session or a Bash or Monitor call runs tmux show-environment for at most 1 second.',
+        },
+      ],
+    },
+    {
+      kind: 'option',
       name: 'OMC_REDACT_KEY_SHAPES',
       feature: 'redact-tool-output',
       title: 'Mask more keys in notifications',

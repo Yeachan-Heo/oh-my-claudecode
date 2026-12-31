@@ -144,6 +144,8 @@ import {
   resolveExecutionBackend,
 } from "./container-launch.js";
 import { isReadOnlyTeamWorker, parseWorkerPermissionSwitch } from "./worker-permissions.js";
+import { refreshTeamAgentLink } from "./ssh-agent.js";
+import { stableAgentPath } from "../../scripts/lib/ssh-agent-link.mjs";
 import {
   locateTranscript,
   readWorkerConversation,
@@ -12122,6 +12124,12 @@ export async function monitorTeamV2(
     cwd,
     instanceId: expectedInstanceId ?? config.instance_id,
   });
+
+  // The leader's SSH agent link serves the workers too: a dead link is repointed to the live agent of the leader's session.
+  const leaderAgentPath = stableAgentPath(process.env);
+  if (leaderAgentPath !== null) {
+    await refreshTeamAgentLink(config, { ...process.env, SSH_AUTH_SOCK: leaderAgentPath });
+  }
 
   // AC-7: Convert CLI-worker verdict files into task transitions before counting.
   // Runs best-effort so monitor cycles never fail because of verdict handling.

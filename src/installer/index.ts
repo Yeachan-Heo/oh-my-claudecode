@@ -393,6 +393,7 @@ export const STANDALONE_HOOK_LIB_FILES = [
   'skill-entitlements.mjs',
   'skill-state-gates.mjs',
   'skill-states.mjs',
+  'ssh-agent-link.mjs',
   'state-root.mjs',
   'stdin.mjs',
   'team-api-text-command.mjs',

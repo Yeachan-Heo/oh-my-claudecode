@@ -19,6 +19,7 @@ import type { ExternalModelsDefaults } from '../shared/types.js';
 import { isBuiltinAgentType, type BuiltinAgentType, type CustomProviderName } from './providers.js';
 import { extractOpenhandsAnswer } from '../../scripts/lib/provider-args.mjs';
 import { NO_PROMPT_PAIRS, noPromptDefaults } from '../../scripts/lib/non-interactive-env.mjs';
+import { stableAgentPath } from '../../scripts/lib/ssh-agent-link.mjs';
 import { customProviderFingerprint, getCustomProviderContract } from './custom-providers.js';
 import { parseCodexJsonlOutput } from './cli-output-parsers.js';
 import {
@@ -36,7 +37,7 @@ import { teamStateRoot } from './state-paths.js';
 import { recordContainerLaunch } from './container-launch-record.js';
 import { findWorkspaceRoot, WORKSPACE_MARKER } from '../lib/worktree-paths.js';
 import type { CliHome } from '../shared/types.js';
-import { isReadRoleGuarded, resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
+import { isReadOnlyTeamWorker, isReadRoleGuarded, resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
@@ -1287,6 +1288,13 @@ export function getWorkerEnv(
   }
   if (env.OMC_AUTO_CHECKPOINT === '0') {
     workerEnv.OMC_AUTO_CHECKPOINT = '0';
+  }
+  // A host worker gets the stable SSH agent link of the leader's session (scripts/lib/ssh-agent-link.mjs, on only with OMC_SSH_AGENT_LINK=1).
+  // A read-only role, whatever the permission switch, and a container backend get no agent socket.
+  const executionBackend = env.OMC_TEAM_EXECUTION_BACKEND?.trim() ?? '';
+  if (!isReadOnlyTeamWorker(agentType, role) && (executionBackend === '' || executionBackend === 'host')) {
+    const agentPath = stableAgentPath(env);
+    if (agentPath !== null) workerEnv.SSH_AUTH_SOCK = agentPath;
   }
   // The leader's team worker notify switch reaches the worker, so the worker stays quiet on lifecycle events when the leader set it to 0 (notify() in notifications/index.ts).
   const teamWorkerNotify = env.OMC_TEAM_WORKER_NOTIFY;

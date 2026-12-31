@@ -4956,6 +4956,18 @@ async function main() {
     const toolName = extractJsonField(input, 'tool_name') || extractJsonField(input, 'toolName', 'unknown');
     const directory = extractJsonField(input, 'cwd') || extractJsonField(input, 'directory', process.cwd());
 
+    // Opt-in SSH agent link (OMC_SSH_AGENT_LINK=1): a Bash or Monitor call repoints the stable agent link to a live socket. The module is not
+    // loaded without the variable, and a failure here does not change the verdict of this hook.
+    if ((toolName === 'Bash' || toolName === 'Monitor') && process.env.OMC_SSH_AGENT_LINK === '1') {
+      try {
+        const { refreshAgentLink, stableAgentPath } = await import('./lib/ssh-agent-link.mjs');
+        const stablePath = stableAgentPath(process.env);
+        if (stablePath !== null) await refreshAgentLink({ ...process.env, SSH_AUTH_SOCK: stablePath });
+      } catch {
+        // the agent link is advisory
+      }
+    }
+
     // The shared checkout guard (OMC_SHARED_CHECKOUT_GUARD=1) records the checkout this session works in. A subagent has its own copy and leaves the
     // session's entry alone. A failure here does not change the verdict of this hook.
     if (process.env.OMC_SHARED_CHECKOUT_GUARD === '1' && isValidSessionId(data?.session_id) && !(data?.agent_id || data?.agentId)) {
