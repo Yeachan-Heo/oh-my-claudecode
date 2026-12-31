@@ -707,7 +707,7 @@ describe('team task storage integrity', () => {
     ['a text entry', { 'worker-1': 'task-1' }],
     ['an entry without task_id', { 'worker-1': { turn_count: 4 } }],
     ['an entry without turn_count', { 'worker-1': { task_id: '1' } }],
-    ['an entry with a non-finite turn_count', { 'worker-1': { task_id: '1', turn_count: Infinity } }],
+    ['an entry with a null turn_count', { 'worker-1': { task_id: '1', turn_count: null } }],
   ];
 
   function snapshotWithWorkerTurnBaseline(workerTurnBaselineByName: unknown): TeamMonitorSnapshotState {
@@ -728,6 +728,17 @@ describe('team task storage integrity', () => {
     await writeFile(snapshotPath, JSON.stringify({ ...snapshot(), workerTurnBaselineByName }, null, 2), 'utf8');
 
     await expect(teamReadMonitorSnapshot(teamName, cwd)).resolves.toBeNull();
+  });
+
+  it.each([['NaN', NaN], ['Infinity', Infinity]] as Array<[string, number]>)('rejects a write whose workerTurnBaselineByName has a %s turn_count and leaves the file byte-identical', async (_label, turnCount) => {
+    const snapshotPath = join(teamRoot(cwd), 'monitor-snapshot.json');
+    await teamWriteMonitorSnapshot(teamName, snapshotWithWorkerTurnBaseline(validWorkerTurnBaseline), cwd);
+    const before = await readFile(snapshotPath, 'utf8');
+
+    await expect(teamWriteMonitorSnapshot(teamName, snapshotWithWorkerTurnBaseline({
+      'worker-1': { task_id: '1', turn_count: turnCount },
+    }), cwd)).rejects.toThrow(/^invalid_persisted_state:schema:.*monitor-snapshot\.json$/);
+    expect(await readFile(snapshotPath, 'utf8')).toBe(before);
   });
 
   it.each([false, true])('rejects a canonical task directory before considering a legacy task (%s legacy)', async (withLegacy) => {

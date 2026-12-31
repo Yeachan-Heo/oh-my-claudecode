@@ -399,6 +399,66 @@ describe('monitorTeamV2 pane-based stall inference', () => {
     }
   });
 
+  it('keeps no_meaningful_turn_progress after an unreadable status report', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-turn-progress-unread-status-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    const workerDir = join(teamStateRoot(cwd, 'demo-team'), 'workers', 'worker-1');
+    await mkdir(workerDir, { recursive: true });
+    const statusPath = join(workerDir, 'status.json');
+    const heartbeatPath = join(workerDir, 'heartbeat.json');
+    const writeReports = async (turnCount: number, updatedAt = new Date().toISOString()) => {
+      const status = JSON.stringify({
+        state: 'working',
+        current_task_id: '1',
+        updated_at: updatedAt,
+      });
+      await writeFile(statusPath, status, 'utf-8');
+      await writeFile(heartbeatPath, JSON.stringify({
+        pid: 1,
+        last_turn_at: updatedAt,
+        turn_count: turnCount,
+        alive: true,
+      }), 'utf-8');
+      return { status, heartbeat: await readFile(heartbeatPath, 'utf-8') };
+    };
+    mocks.tmuxExecAsync.mockImplementation(async (args: string[]) => ({
+      stdout: args[0] === 'capture-pane' ? '> \n' : '',
+      stderr: '',
+    }));
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-31T11:00:00.000Z'));
+      await writeReports(0);
+      const initial = await monitorTeamV2('demo-team', cwd);
+      expect(initial?.workers[0]?.stallReason).toBeUndefined();
+
+      vi.setSystemTime(new Date('2026-12-31T11:00:01.000Z'));
+      const working = await writeReports(6);
+      const burst = await monitorTeamV2('demo-team', cwd);
+      expect(burst?.workers[0]?.turnsWithoutProgress).toBe(6);
+      expect(burst?.workers[0]?.stallReason).toBe('no_meaningful_turn_progress');
+      expect(burst?.workers[0]?.unchangedSince).toBe('2026-12-31T11:00:01.000Z');
+
+      vi.setSystemTime(new Date('2026-12-31T11:00:02.000Z'));
+      await rm(statusPath, { force: true });
+      const unreadable = await monitorTeamV2('demo-team', cwd);
+      expect(unreadable?.workers[0]?.unchangedSince).toBe('2026-12-31T11:00:01.000Z');
+
+      vi.setSystemTime(new Date('2026-12-31T11:00:03.000Z'));
+      await writeFile(statusPath, working.status, 'utf-8');
+      await writeFile(heartbeatPath, working.heartbeat, 'utf-8');
+      const restored = await monitorTeamV2('demo-team', cwd);
+      expect(restored?.workers[0]?.turnsWithoutProgress).toBe(6);
+      expect(restored?.workers[0]?.stallReason).toBe('no_meaningful_turn_progress');
+      expect(restored?.workers[0]?.unchangedSince).toBe('2026-12-31T11:00:01.000Z');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps no_meaningful_turn_progress for a working worker whose status names no current task', async () => {
     cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-inferred-task-'));
     isolateFixtureRoot(cwd);

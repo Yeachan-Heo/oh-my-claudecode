@@ -11259,22 +11259,27 @@ export async function monitorTeamV2(
       outstandingTask?.id ??
       w.assigned_tasks[0] ??
       "";
+    // A status that cannot be read for one poll is not a transition out of working.
+    const statusUnread = status.state === "unknown" && status.updated_at === "";
     // The tracked task is status.current_task_id; without it, the task inferred for the worker.
     const trackedTask = status.current_task_id
       ? currentTask
       : findOutstandingWorkerTask(w, taskById, inProgressByOwner);
+    const previousBaseline = previousSnapshot?.workerTurnBaselineByName?.[w.name];
     const trackedTaskId =
       status.state === "working" &&
       trackedTask !== null &&
       (trackedTask.status === "pending" || trackedTask.status === "in_progress")
         ? trackedTask.id
-        : null;
+        : statusUnread
+          ? previousBaseline?.task_id ?? null
+          : null;
     const turnCount = heartbeat?.turn_count;
     const turnProgress = computeTurnProgress({
       trackedTaskId,
       turnCount: typeof turnCount === "number" && Number.isFinite(turnCount) ? turnCount : undefined,
       previousTurnCount: previousSnapshot?.workerTurnCountByName[w.name],
-      previousBaseline: previousSnapshot?.workerTurnBaselineByName?.[w.name],
+      previousBaseline,
     });
     if (turnProgress.turnCount !== undefined) {
       workerTurnCountByName[w.name] = turnProgress.turnCount;
@@ -11339,7 +11344,6 @@ export async function monitorTeamV2(
         w.launch_descriptor?.provider ?? w.worker_cli,
       );
       // A status that cannot be read for one poll is not activity: the last one read stays in the digest.
-      const statusUnread = status.state === "unknown" && status.updated_at === "";
       const reportedStatus = statusUnread
         ? previousActivity?.status
         : JSON.stringify([status.state, status.updated_at]);
