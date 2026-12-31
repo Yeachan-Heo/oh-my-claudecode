@@ -22,12 +22,14 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const CORPUS_ROOT = join(REPO_ROOT, 'src', 'team', '__tests__', 'fixtures', 'pane-frames');
 const SOURCES = ['recorded', 'migrated', 'synthetic'];
 const HOOK_EVENTS = ['SessionStart', 'UserPromptSubmit', 'Stop'];
+// The escape sequences stripAnsi in src/utils/string-width.ts removes.
+const ANSI_SEQUENCE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[0-~]/g;
 
 const USAGE = `Usage:
   node scripts/record-pane-frames.mjs record --provider <claude|codex|cursor|gemini|grok|antigravity>
       [--args '<json array>'] [--model <id>] [--bin <path>] [--cwd <dir>] [--out <dir>]
       [--cols 120] [--rows 40] [--history 0] [--interval-ms 50] [--timeout 120] [--settle 3]
-      [--hooks] [--step wait:<regex> | keys:<tmux keys> | text:<literal> | sleep:<seconds>]...
+      [--hooks] [--ansi] [--step wait:<regex> | keys:<tmux keys> | text:<literal> | sleep:<seconds>]...
   node scripts/record-pane-frames.mjs extract --from <frames.txt|plain.txt> --state <label>
       [--frame <index|last>] [--provider <p>] [--version <v>] [--cols <n>] [--rows <n>]
       [--args '<json array>'] [--source recorded|migrated|synthetic] [--origin <text>] [--note <text>]
@@ -37,7 +39,8 @@ record defaults its launch args to model-contract.ts buildLaunchArgs(), so the
 frames match a real worker. Those args include each provider's approval bypass
 flag; pass --args to launch without it. A wait:<regex> step is tested against
 the frame with every whitespace run collapsed to one space. --history 80 adds
-the scrollback lines the team runtime's own capture (-S -80) includes.
+the scrollback lines the team runtime's own capture (-S -80) includes. --ansi keeps
+the SGR styles of each frame (capture-pane -e); wait steps match the text without them.
 --corpus files the frame under another directory than the checked-in corpus.`;
 
 function fail(message) {
@@ -186,7 +189,7 @@ async function record(values) {
   let stopReason = 'error';
   let last = null;
   const capture = () => {
-    const frame = tmux('capture-pane', '-p', '-J', '-t', 'rec:0.0', ...(history > 0 ? ['-S', `-${history}`] : []));
+    const frame = tmux('capture-pane', '-p', '-J', ...(values.ansi ? ['-e'] : []), '-t', 'rec:0.0', ...(history > 0 ? ['-S', `-${history}`] : []));
     if (frame !== last) {
       appendFileSync(framesPath, `=== ${(Date.now() / 1000).toFixed(3)}\n${frame}`);
       last = frame;
@@ -219,7 +222,7 @@ async function record(values) {
       if (paneDead()) { capture(); stopReason = 'pane_dead'; break; }
       const step = steps[stepIndex];
       let done = false;
-      if (step?.kind === 'wait') done = step.pattern.test(frame.replace(/\s+/g, ' '));
+      if (step?.kind === 'wait') done = step.pattern.test(frame.replace(ANSI_SEQUENCE, '').replace(/\s+/g, ' '));
       else if (step?.kind === 'sleep') done = Date.now() - stepStartedAt >= step.ms;
       else if (step) {
         if (step.kind === 'keys') tmux('send-keys', '-t', 'rec:0.0', ...step.keys);
@@ -318,6 +321,7 @@ const { values } = parseArgs({
     timeout: { type: 'string' },
     settle: { type: 'string' },
     hooks: { type: 'boolean' },
+    ansi: { type: 'boolean' },
     step: { type: 'string', multiple: true },
     from: { type: 'string' },
     frame: { type: 'string' },

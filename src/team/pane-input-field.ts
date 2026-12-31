@@ -1,0 +1,202 @@
+import { detectPaneTrustPromptKind } from './pane-readiness.js';
+
+/** What the agent's input field holds, read from `capture-pane -e -p` of the visible screen. */
+export type PaneInputField =
+  | { kind: 'empty'; agent: 'claude' | 'codex'; shell: boolean }
+  | { kind: 'text'; agent: 'claude' | 'codex'; shell: boolean; text: string; styled: boolean }
+  | { kind: 'unknown' };
+
+/** One character of the capture, with the SGR style it was drawn in. */
+interface Cell {
+  ch: string;
+  faint: boolean;
+  inverse: boolean;
+  gray: boolean;
+}
+
+interface Style {
+  faint: boolean;
+  inverse: boolean;
+  gray: boolean;
+}
+
+/** A located field: its rows with the prompt marker and the space after it removed. */
+interface Located {
+  agent: 'claude' | 'codex';
+  shell: boolean;
+  rows: Cell[][];
+}
+
+const CLAUDE_PROMPT = /^\s*[❯>!](?:[\s\u00a0]|$)/u;
+const RULE = /^\s*[─━]{10,}/u;
+const CLAUDE_CHOICE_FOOTER = /Esc to cancel|Enter to select/iu;
+const CODEX_PROMPT = /^\s{0,2}›(?:\s|$)/u;
+const CODEX_MAX_LINES = 6;
+
+export function readPaneInputField(captured: string): PaneInputField {
+  const rows = parseRows(captured);
+  const located = locateClaudeField(rows) ?? locateCodexField(rows);
+  if (located === undefined || located === 'unknown') return { kind: 'unknown' };
+  const text = located.rows
+    .map(row => visibleCells(row).map(cell => cell.ch).join('').trimEnd())
+    .join('\n')
+    .trim();
+  const { agent, shell } = located;
+  if (text === '') return { kind: 'empty', agent, shell };
+  return { kind: 'text', agent, shell, text, styled: captured.includes('\x1b') };
+}
+
+/** True when the field is text and `message`, with all whitespace removed, is inside it. */
+export function inputFieldHolds(field: PaneInputField, message: string): boolean {
+  const wanted = squeeze(message);
+  return field.kind === 'text' && wanted !== '' && squeeze(field.text).includes(wanted);
+}
+
+/** True when the field is text and, with all whitespace removed, equals `message`. */
+export function inputFieldIsExactly(field: PaneInputField, message: string): boolean {
+  const wanted = squeeze(message);
+  return field.kind === 'text' && wanted !== '' && squeeze(field.text) === wanted;
+}
+
+function squeeze(text: string): string {
+  return text.replace(/\s+/gu, '');
+}
+
+function parseRows(captured: string): Cell[][] {
+  const rows: Cell[][] = [[]];
+  const style: Style = { faint: false, inverse: false, gray: false };
+  const chars = Array.from(captured);
+  let i = 0;
+  while (i < chars.length) {
+    const ch = chars[i];
+    if (ch === '\x1b') {
+      i = skipEscape(chars, i, style);
+      continue;
+    }
+    if (ch === '\n') rows.push([]);
+    else if (ch !== '\r') rows[rows.length - 1].push({ ch, ...style });
+    i += 1;
+  }
+  return rows;
+}
+
+/** Applies the sequence that starts at `start` and returns the index after it. */
+function skipEscape(chars: string[], start: number, style: Style): number {
+  const next = chars[start + 1];
+  if (next === undefined) return chars.length;
+  if (next === '[') {
+    let end = start + 2;
+    while (end < chars.length && !/[@-~]/u.test(chars[end])) end += 1;
+    if (end >= chars.length) return chars.length;
+    if (chars[end] === 'm') applySgr(style, chars.slice(start + 2, end).join(''));
+    return end + 1;
+  }
+  if (next === ']') {
+    let end = start + 2;
+    while (end < chars.length && chars[end] !== '\x07' && !(chars[end] === '\x1b' && chars[end + 1] === '\\')) end += 1;
+    if (end >= chars.length) return chars.length;
+    return chars[end] === '\x07' ? end + 1 : end + 2;
+  }
+  // Charset designations such as ESC ( B take one more character.
+  return '()*+'.includes(next) ? start + 3 : start + 2;
+}
+
+/** Applies one SGR sequence. `:` and `;` separators are read the same way. */
+function applySgr(style: Style, params: string): void {
+  const tokens = params.split(/[;:]/u);
+  for (let k = 0; k < tokens.length; k += 1) {
+    const code = tokens[k] === '' ? 0 : Number(tokens[k]);
+    if (code === 0) {
+      style.faint = false;
+      style.inverse = false;
+      style.gray = false;
+    } else if (code === 2) style.faint = true;
+    else if (code === 22) style.faint = false;
+    else if (code === 7) style.inverse = true;
+    else if (code === 27) style.inverse = false;
+    else if (code === 90) style.gray = true;
+    else if (code === 39 || (code >= 30 && code <= 37) || (code >= 91 && code <= 97)) style.gray = false;
+    else if (code === 38 || code === 48) {
+      // Extended colour: 5;n or 2;r;g;b. The empty colour-space slot of 38:2::r:g:b is skipped.
+      const mode = tokens[k + 1];
+      if (mode === '5') {
+        const index = Number(tokens[k + 2]);
+        if (code === 38) style.gray = index === 8 || (index >= 238 && index <= 250);
+        k += 2;
+      } else if (mode === '2') {
+        let at = k + 2;
+        if (tokens[at] === '') at += 1;
+        if (code === 38) style.gray = isGrey(Number(tokens[at]), Number(tokens[at + 1]), Number(tokens[at + 2]));
+        k = at + 2;
+      }
+    }
+  }
+}
+
+function isGrey(r: number, g: number, b: number): boolean {
+  const high = Math.max(r, g, b);
+  return high - Math.min(r, g, b) <= 12 && high >= 60 && high <= 190;
+}
+
+function plainText(row: Cell[]): string {
+  return row.map(cell => cell.ch).join('');
+}
+
+function locateClaudeField(rows: Cell[][]): Located | 'unknown' | undefined {
+  const lines = rows.map(plainText);
+  for (let prompt = lines.length - 1; prompt >= 1; prompt -= 1) {
+    if (!CLAUDE_PROMPT.test(lines[prompt]) || !RULE.test(lines[prompt - 1])) continue;
+    const bottom = lines.findIndex((line, index) => index > prompt && RULE.test(line));
+    if (bottom < 0) continue;
+    if (lines.slice(bottom + 1).some(line => CLAUDE_CHOICE_FOOTER.test(line))) return 'unknown';
+    const marker = markerIndex(rows[prompt]);
+    return {
+      agent: 'claude',
+      shell: rows[prompt][marker].ch === '!',
+      rows: [afterMarker(rows[prompt], marker), ...rows.slice(prompt + 1, bottom)],
+    };
+  }
+  return undefined;
+}
+
+function locateCodexField(rows: Cell[][]): Located | 'unknown' | undefined {
+  const lines = rows.map(plainText);
+  // A trust dialog, hooks review or resume picker marks its focused choice with
+  // the same › as the composer, so those menu rows are never input text.
+  if (detectPaneTrustPromptKind(lines.join('\n'), 'codex') !== null) return 'unknown';
+  const prompt = lines.findLastIndex(line => CODEX_PROMPT.test(line));
+  if (prompt < 0) return undefined;
+  let end = prompt + 1;
+  while (end < rows.length && lines[end].trim() !== '') end += 1;
+  if (end - prompt - 1 > CODEX_MAX_LINES) return 'unknown';
+  return {
+    agent: 'codex',
+    shell: false,
+    rows: [afterMarker(rows[prompt], markerIndex(rows[prompt])), ...rows.slice(prompt + 1, end)],
+  };
+}
+
+/** Index of the first non-blank cell, which is the prompt marker of a matched row. */
+function markerIndex(row: Cell[]): number {
+  return row.findIndex(cell => cell.ch.trim() !== '');
+}
+
+/** The cells after the prompt marker and one space following it. */
+function afterMarker(row: Cell[], marker: number): Cell[] {
+  const rest = row.slice(marker + 1);
+  return rest.length > 0 && /\s/u.test(rest[0].ch) ? rest.slice(1) : rest;
+}
+
+/** Drops placeholder text: faint or grey cells, and an inverse cursor cell in front of one. */
+function visibleCells(row: Cell[]): Cell[] {
+  return row.filter((cell, index) => {
+    if (isHint(cell)) return false;
+    if (!cell.inverse) return true;
+    const next = row.slice(index + 1).find(other => other.ch.trim() !== '');
+    return next === undefined || !isHint(next);
+  });
+}
+
+function isHint(cell: Cell): boolean {
+  return cell.faint || cell.gray;
+}
