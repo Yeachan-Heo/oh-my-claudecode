@@ -1507,6 +1507,8 @@ export interface TeamSnapshotV2 {
     paneState?: PaneState["kind"];
     /** When the pane activity last changed; unset when the pane could not be read. */
     unchangedSince?: string;
+    /** True when unchangedSince is a change seen between two reads, not the first read. */
+    unchangedObserved?: boolean;
   }>;
   tasks: {
     total: number;
@@ -11366,12 +11368,19 @@ export async function monitorTeamV2(
         previousActivity?.digest === digest
           ? previousActivity.changed_at
           : new Date().toISOString();
+      // Observed only when an earlier read exists and the digest differs from it, or when an observed mark carries over
+      // unchanged. The first read and entries saved without the mark stay unobserved.
+      const observed =
+        previousActivity !== undefined &&
+        (previousActivity.digest !== digest || previousActivity.observed === true);
       workerActivityByName[w.name] = {
         digest,
         changed_at: changedAt,
+        observed,
         ...(reportedStatus !== undefined ? { status: reportedStatus } : {}),
       };
       entry.unchangedSince = changedAt;
+      entry.unchangedObserved = observed;
     } else if (previousActivity) {
       workerActivityByName[w.name] = previousActivity;
     }

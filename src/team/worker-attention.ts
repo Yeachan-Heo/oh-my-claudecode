@@ -102,14 +102,18 @@ function attentionFor(
     if (idleMs >= stallGraceMs && taskIds.length > 0) {
       // Stale reports use the screen clock: a heartbeat-only refresh does not move
       // unchangedSince (the runtime-v2 digest leaves out last_turn_at), so report times
-      // are not used here. Other reasons keep the time of the last status write.
+      // are not used here. Other reasons keep the time of the last status write, unless
+      // the screen change was observed between two reads and is newer than that write.
       const lastReport =
         worker.stallReason === 'stale_or_missing_worker_reports' ? null : lastStatusMs(worker, now);
       return {
         worker: worker.name,
         kind: 'not_reporting',
         reason: textOrNull(worker.stallDetail) ?? worker.stallReason,
-        since: lastReport === null ? unchangedSince : new Date(lastReport).toISOString(),
+        since:
+          lastReport === null || (worker.unchangedObserved === true && Date.parse(unchangedSince) > lastReport)
+            ? unchangedSince
+            : new Date(lastReport).toISOString(),
         task_ids: taskIds,
         key: `not_reporting:${worker.name}:${worker.stallReason}`,
       };
