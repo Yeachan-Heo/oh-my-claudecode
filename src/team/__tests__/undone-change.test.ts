@@ -313,6 +313,8 @@ describe('remerge', () => {
     ['holds another switch before a comment', 'timeout = on # ms', 'timeout = off # ms', true],
     ['accepts another switch of another setting', 'timeout: true', 'retries: false', false],
     ['accepts another returned switch', 'return true;', 'return false;', false],
+    ['holds another text with escaped double quotes', '  message: "\\"hello\\"",', '  message: "\\"bye\\"",', true],
+    ['holds another text with escaped single quotes', "  message: '\\'hello\\'',", "  message: '\\'bye\\'',", true],
     ['accepts another property', '  "timeout": 100,', '  "retries": 3,', false],
     ['accepts another property with the same value', '  "timeout": 3,', '  "retries": 3,', false],
     ['accepts another property in one line', '{ "timeout": 3 }', '{ "retries": 3 }', false],
