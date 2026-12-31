@@ -238,7 +238,7 @@ describe('recovery owner succession after an idle dead predecessor', () => {
       const now = new Date().toISOString();
       seedTeam(cwd, { runtime_owner_epoch: predecessor, active_recovery: {
         request_id: 'other-request', recovery_id: 'other-recovery', worker_name: 'worker-1',
-        owner_epoch: 1, owner_nonce: 'dead-owner', phase: 'reserved', state_revision: 2, created_at: now, updated_at: now,
+        owner_epoch: 1, owner_nonce: 'dead-owner', phase: 'reserved', state_revision: 1, created_at: now, updated_at: now,
       } });
       const bootstrap = bootstrapOf(predecessor, 'successor-owner');
       await publishSuccessorCandidate(cwd, bootstrap, predecessor);
