@@ -22,7 +22,7 @@ vi.mock('fs', async (importOriginal) => {
   };
 });
 
-const LINK_CODES = ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL'];
+const LINK_CODES = ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL', 'EISDIR'];
 
 describe('mutation lock on a filesystem without hard links', () => {
   let root: string;
