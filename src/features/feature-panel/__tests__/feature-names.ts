@@ -91,6 +91,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'NOTIFY_OUTBOX',
     'REPLY_ENABLED',
     'REPLY_STOP',
+    'REPLY_TEXT_FILE',
     'PRESENCE_GATE',
     'PRESENCE_HINT',
     'RELAY',
@@ -247,6 +248,8 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'BOARD',
     'OBSERVATIONS',
     'LOCK_DEBUG',
+    'omc-jsonc:requires.env',
+    'omc-jsonc:requires.bin',
     'KEEP_TEAMS_AFTER_RESTART',
   ],
   planning: [

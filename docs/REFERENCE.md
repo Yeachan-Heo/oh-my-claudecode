@@ -147,6 +147,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 - `bashHistory` (`.omc-config.json`, default `true`): plugin only, not on Windows. Each Bash command that succeeds is appended to `~/.bash_history`. `false`, or `{ "enabled": false }`, stops it.
 - `teleport.symlinkNodeModules` (default `true`): `omc teleport` links the parent repository's `node_modules` into a new worktree when `package.json` matches; `false` installs the dependencies instead.
 - SDK sessions only (`createOmcSession`): `permissions.allowBash`, `permissions.allowEdit` and `permissions.allowWrite` leave their tool out of the pre-approved list when `false`. `features.continuationEnforcement` and `features.autoContextInjection` (both on by default) leave out the continuation prompt and the project context files of the system prompt when `false`. Claude Code ignores all of them. `features.lspTools` is described in [TOOLS.md](TOOLS.md#lsp).
+- `requires` (`.claude/omc.jsonc`, project only; default unset): the names of the variables and programs the project needs, for example `{ "requires": { "env": ["STRIPE_API_KEY"], "bin": ["ffmpeg"] } }`. Names only: never write a value here. OMC prints these names when something is missing.
 
 ### Environment Variables
 
@@ -284,6 +285,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_REPLY_INCLUDE_PREFIX` | `true` | `true` or `false` sets the `[reply:<platform>]` prefix. Without it, the prefix is on unless `includePrefix` is `false` in the config. |
 | `OMC_REPLY_POLL_INTERVAL_MS` | `3000` | Polling interval of the reply listener in milliseconds. |
 | `OMC_REPLY_RATE_LIMIT` | `10` | Maximum number of reply messages per minute. |
+| `OMC_REPLY_TEXT_FILE` | off | Set to `1` to save long or multi-line chat replies to a file. Off by default, and any value other than `1` leaves it off: the reply is then typed as one line and cut at `maxMessageLength`. With it on, a reply tied to a notified session with several lines or over `maxMessageLength` is saved to `inbox/replies` of the project (or to the global notify state folder) and the agent gets one line with its path. A routed delivery is budgeted at the route's `maxInjectChars` first (4000 by default): an over-budget multi-line routed reply is saved cut to that limit and an over-budget one-line routed reply is not saved. Files older than 7 days go when the next one is saved. |
 | `OMC_RESEARCH_GATE` | _(unset)_ | Set to `1` to block a Stop while a research run of the session is open, up to three times without progress. |
 | `OMC_REVIEW_APPROACH_ROUNDS` | `5` | Review round from which the approach signal may speak. Positive integer. |
 | `OMC_REVIEW_NAV_GLOBS` | `docs/**/_meta.ts` | Comma-separated globs for the docs navigation of reviews. Unset or empty uses the default. |

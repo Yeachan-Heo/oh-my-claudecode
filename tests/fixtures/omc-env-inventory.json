@@ -2066,6 +2066,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_REPLY_TEXT_FILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_REPORT_METRIC",
       "class": "public"
     },
