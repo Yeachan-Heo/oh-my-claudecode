@@ -2564,6 +2564,8 @@ async function main() {
 
     if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data)) {
       await refreshAutoresearchHeartbeat(directory, stateSessionId);
+      // A running `omc team wait` counts as owned work here, so the team-wait refresh below must also run on this path.
+      if (waitsOnTeam(data)) refreshTeamWaitHeartbeats(directory, omcRoot, stateDir, globalStateDir, sessionId, hasValidSessionId);
       // With the cadence switch, a running subagent gets the wait note. A release carries no reason for the model, so the note
       // is a system message here.
       emit(cadenceHintEnabled() && hasRunningSubagent(subagentTrackingPath)
