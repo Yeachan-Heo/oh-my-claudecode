@@ -199,9 +199,9 @@ describe('memory publish obsidian', () => {
     mkdirSync(outside);
     vi.spyOn(process, 'cwd').mockReturnValue(project);
     const code = await memoryPublishObsidianCommand({ vault, source: 'laptop', project: outside });
-    expect(code).toBe(0);
-    expect(JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])).created).toHaveLength(0);
-    expect(existsSync(join(vault, 'OMC', 'laptop', projectSegment(project)))).toBe(false);
+    expect(code).toBe(1);
+    expect(String(vi.mocked(console.error).mock.calls.at(-1)?.[0])).toContain('the project has no wiki pages to publish');
+    expect(existsSync(join(vault, 'OMC'))).toBe(false);
   });
 
   it('skips a page without readable frontmatter when --pages is not given, and still fails on it when it is named', async () => {

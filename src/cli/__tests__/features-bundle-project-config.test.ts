@@ -43,7 +43,7 @@ function userContext7(): unknown {
 }
 
 beforeEach(() => {
-  for (const name of ['CLAUDECODE', 'CLAUDE_CONFIG_DIR', 'XDG_CONFIG_HOME']) savedEnv[name] = process.env[name];
+  for (const name of ['CLAUDECODE', 'CLAUDE_CONFIG_DIR', 'XDG_CONFIG_HOME', 'APPDATA']) savedEnv[name] = process.env[name];
   for (const name of Object.keys(process.env)) {
     if (name.startsWith('OMC_')) {
       savedEnv[name] = process.env[name];
@@ -57,6 +57,8 @@ beforeEach(() => {
   // The user config is read from under this root, never from the developer's own config.
   process.env.CLAUDE_CONFIG_DIR = join(root, 'claude-config');
   process.env.XDG_CONFIG_HOME = join(root, 'xdg');
+  // Windows reads the user config from APPDATA, so it points at the same root there too.
+  process.env.APPDATA = join(root, 'appdata');
   vi.spyOn(process, 'cwd').mockReturnValue(project);
   stdout = [];
   stderr = [];
@@ -83,7 +85,7 @@ afterEach(() => {
 describe('a config key that the project .claude/omc.jsonc sets', () => {
   it('enable of the bundle leaves the user file as it is, lists the switch as by hand, and the undo does not name it', async () => {
     writeUserContext7(false);
-    writeProjectContext7(true);
+    writeProjectContext7(false);
     await run('bundle', 'enable', BUNDLE, '--yes', '--json');
     const parsed = JSON.parse(output()) as { byHand: Array<{ id: string; howTo: string }>; undo: string[] };
     expect(parsed.byHand).toContainEqual(expect.objectContaining({ id: SWITCH, howTo: HELD }));
@@ -93,7 +95,7 @@ describe('a config key that the project .claude/omc.jsonc sets', () => {
 
   it('disable of the bundle leaves the user file as it is, lists the switch as by hand, and the undo does not name it', async () => {
     writeUserContext7(true);
-    writeProjectContext7(false);
+    writeProjectContext7(true);
     await run('bundle', 'disable', BUNDLE, '--yes', '--json');
     const parsed = JSON.parse(output()) as { byHand: Array<{ id: string; howTo: string }>; undo: string[] };
     expect(parsed.byHand).toContainEqual(expect.objectContaining({ id: SWITCH, howTo: HELD }));
