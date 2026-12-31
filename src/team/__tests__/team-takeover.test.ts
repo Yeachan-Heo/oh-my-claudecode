@@ -319,7 +319,7 @@ describe('takeoverTeam', () => {
 
     const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: null });
 
-    expect(result).toMatchObject({ outcome: 'taken_over', next_step: 'shutdown', moved_panes: [] });
+    expect(result).toMatchObject({ outcome: 'taken_over', next_step: 'wake', moved_panes: [] });
     expect(state.joins).toEqual([]);
     expect(readConfigFile()).toMatchObject({
       leader_session_id: NEW_SESSION,
@@ -403,13 +403,13 @@ describe('takeoverTeam', () => {
     expect(state.joins).toEqual([]);
   });
 
-  it('names shutdown, not wake, when the team tmux server is dead', async () => {
+  it('names wake, not shutdown, when the team tmux server is dead', async () => {
     state.serverObservation = 'dead';
     writeConfig(baseConfig());
 
     const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: null });
 
-    expect(result).toMatchObject({ outcome: 'taken_over', next_step: 'shutdown' });
+    expect(result).toMatchObject({ outcome: 'taken_over', next_step: 'wake' });
   });
 
   it('sends a sleeping team whose old leader pane is gone back to a takeover from its own server', async () => {
@@ -439,7 +439,7 @@ describe('takeoverTeam', () => {
 
     const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%2' });
 
-    expect(result).toMatchObject({ outcome: 'taken_over', next_step: 'shutdown' });
+    expect(result).toMatchObject({ outcome: 'taken_over', next_step: 'wake' });
     expect(readConfigFile()).toMatchObject({ leader_session_id: NEW_SESSION, state_revision: 2 });
   });
 
@@ -501,7 +501,7 @@ describe('takeoverTeam', () => {
     expect(state.commands.filter((command) => command.startsWith('kill-'))).toEqual([]);
   });
 
-  it('names shutdown, not wake, when a helper of an asleep team has a cleanup pending', async () => {
+  it('names wake, not shutdown, when a helper of an asleep team has a cleanup pending', async () => {
     const pending: WorkerParked = { pane_id: '%5', reason: 'sleep', interrupted: false, parked_at: TS, conversation: null, cleanup_pending: true };
     writeConfig(baseConfig({
       sleep: sleepingState(),
@@ -510,7 +510,7 @@ describe('takeoverTeam', () => {
 
     const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: null });
 
-    expect(result).toMatchObject({ outcome: 'taken_over', next_step: 'shutdown', moved_panes: [] });
+    expect(result).toMatchObject({ outcome: 'taken_over', next_step: 'wake', moved_panes: [] });
   });
 
   it('names the tmux server check, not wake, when the team server state cannot be read', async () => {

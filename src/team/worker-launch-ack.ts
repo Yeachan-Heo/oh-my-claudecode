@@ -10,7 +10,7 @@ import { captureOwnedProcessGroup, getProcessStartIdentitySync, isProcessAlive, 
 import type { CliAgentType } from './model-contract.js';
 import { isProviderName } from './providers.js';
 import { isValidTeamInstanceId, type TeamInstanceId } from './types.js';
-import { readBootId } from './host-boot.js';
+import { isBootId, readBootId } from './host-boot.js';
 import { absPath, TeamPaths } from './state-paths.js';
 import { atomicWriteJson } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLock } from '../lib/file-lock.js';
@@ -852,39 +852,68 @@ export function isValidCurrentWorkerLaunchRecord(
     && (record.context === undefined || isValidLaunchContext(record.context));
 }
 
-export async function loadCurrentWorkerLaunchAttempt(input: {
+interface CurrentWorkerLaunchInput {
   cwd: string;
   teamName: string;
   workerName: string;
   instanceId: string;
   provider: CliAgentType;
-}): Promise<WorkerLaunchAttempt | null> {
+}
+
+/** Reads the attempt the shared pointer names, under the pointer lock, without requiring an acceptance or a provider record. */
+async function readPendingWorkerLaunchAttemptUnlocked(
+  input: CurrentWorkerLaunchInput,
+  currentPath: string,
+): Promise<WorkerLaunchAttempt | 'absent' | 'invalid'> {
+  const current = await readJson(currentPath);
+  if (current.kind === 'absent') return 'absent';
+  if (current.kind !== 'value' || !isValidCurrentWorkerLaunchRecord(current.value)) return 'invalid';
+  const record = current.value;
+  if (record.team_name !== input.teamName || record.instance_id !== input.instanceId || record.worker_name !== input.workerName
+    || record.provider !== input.provider) return 'invalid';
+  const attempt = await loadWorkerLaunchAttempt({
+    cwd: input.cwd,
+    teamName: input.teamName,
+    workerName: input.workerName,
+    instanceId: input.instanceId,
+    paneId: record.pane_id,
+    provider: input.provider,
+    attemptId: record.attempt_id,
+    runtimeCliPath: record.runtime_cli_path,
+  });
+  if (!attempt || !await isCurrentLaunchIdentity(currentPath, attempt)) return 'invalid';
+  return {
+    ...attempt,
+    ...(record.context ? { context: record.context } : {}),
+  };
+}
+
+/**
+ * The pending attempt of a worker's shared pointer: any start the pointer names, accepted or not, with or without a provider record.
+ * 'absent' when there is no pointer; 'invalid' for a malformed, foreign, or unreadable pointer. Use it to end an earlier start.
+ */
+export async function loadPendingWorkerLaunchAttempt(
+  input: CurrentWorkerLaunchInput,
+): Promise<WorkerLaunchAttempt | 'absent' | 'invalid'> {
+  if (!isValidTeamInstanceId(input.instanceId)) return 'invalid';
+  const currentPath = absPath(input.cwd, TeamPaths.workerLaunchCurrent(input.teamName, input.workerName));
+  try {
+    return await withFileLock(lockPathFor(currentPath), () => readPendingWorkerLaunchAttemptUnlocked(input, currentPath));
+  } catch {
+    return 'invalid';
+  }
+}
+
+export async function loadCurrentWorkerLaunchAttempt(input: CurrentWorkerLaunchInput): Promise<WorkerLaunchAttempt | null> {
   if (!isValidTeamInstanceId(input.instanceId)) return null;
   const currentPath = absPath(input.cwd, TeamPaths.workerLaunchCurrent(input.teamName, input.workerName));
   try {
     return await withFileLock(lockPathFor(currentPath), async () => {
-      const current = await readJson(currentPath);
-      if (current.kind !== 'value' || !isValidCurrentWorkerLaunchRecord(current.value)) return null;
-      const record = current.value;
-      if (record.team_name !== input.teamName || record.instance_id !== input.instanceId || record.worker_name !== input.workerName
-        || record.provider !== input.provider) return null;
-      const attempt = await loadWorkerLaunchAttempt({
-        cwd: input.cwd,
-        teamName: input.teamName,
-        workerName: input.workerName,
-        instanceId: input.instanceId,
-        paneId: record.pane_id,
-        provider: input.provider,
-        attemptId: record.attempt_id,
-        runtimeCliPath: record.runtime_cli_path,
-      });
-      if (!attempt || !await isWorkerLaunchAttemptAccepted(attempt)
-        || !await isWorkerLaunchProviderStarted(attempt)
-        || !await isCurrentLaunchIdentity(currentPath, attempt)) return null;
-      return {
-        ...attempt,
-        ...(record.context ? { context: record.context } : {}),
-      };
+      const attempt = await readPendingWorkerLaunchAttemptUnlocked(input, currentPath);
+      if (attempt === 'absent' || attempt === 'invalid') return null;
+      if (!await isWorkerLaunchAttemptAccepted(attempt)
+        || !await isWorkerLaunchProviderStarted(attempt)) return null;
+      return attempt;
     });
   } catch {
     return null;
@@ -1957,11 +1986,9 @@ export async function terminateWorkerLaunchProvider(
   return false;
 }
 
-const BOOT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-
-/** The boot id the provider start was recorded in; a value the kernel cannot have written counts as absent, so it proves no restart. */
+/** The boot id the provider start was recorded in; a value no boot id source can have written counts as absent, so it proves no restart. */
 function recordedBootIdOf(record: Partial<WorkerLaunchProviderStarted>): string | undefined {
-  return typeof record.boot_id === 'string' && BOOT_ID.test(record.boot_id) ? record.boot_id : undefined;
+  return isBootId(record.boot_id) ? record.boot_id : undefined;
 }
 
 /**
@@ -1970,8 +1997,8 @@ function recordedBootIdOf(record: Partial<WorkerLaunchProviderStarted>): string 
  * judged the team's host, or for a helper with parked.cleanup_pending. Safe to repeat.
  * Only a valid boot id stored with the provider start and a different valid boot id of this boot prove the restart: a clock reading is
  * not boot evidence (it can be corrected, and a detached descendant outlives a recorded process group that appears absent). Equal ids,
- * a missing or malformed id on either side, and a platform without boot ids write nothing. The identity decides the rest: a live or
- * inconclusive identity writes nothing, only a dead or reused pid ended.
+ * a missing or malformed id on either side, ids of different kinds (a kernel UUID and a Windows counter), and a platform without boot ids
+ * write nothing. The identity decides the rest: a live or inconclusive identity writes nothing, only a dead or reused pid ended.
  * Returns false when there is no start record or no process group in it, the boot ids do not prove a restart, the identity is live or
  * inconclusive, or the proof cannot be written.
  */
@@ -1990,8 +2017,9 @@ export async function recordWorkerLaunchEndedByReboot(
         || !isValidProcessStartIdentity(record.process_start_identity)) return false;
       if (process.platform !== 'win32' && !isPositiveProcessId(record.process_group_id)) return false;
       const recordedBootId = recordedBootIdOf(record);
-      if (recordedBootId === undefined || currentBootId === null || !BOOT_ID.test(currentBootId)
-        || recordedBootId === currentBootId) return false;
+      if (recordedBootId === undefined || currentBootId === null || !isBootId(currentBootId)
+        || recordedBootId === currentBootId
+        || recordedBootId.startsWith('winboot:') !== currentBootId.startsWith('winboot:')) return false;
       // A live process with the recorded identity is still the provider, whatever the boot ids say; only a dead or reused pid ended.
       const liveness = await isProcessIdentityLive(record.pid, record.process_start_identity, Date.now() + 1_000);
       if (liveness !== 'dead' && liveness !== 'mismatch') return false;
@@ -2005,6 +2033,27 @@ export async function recordWorkerLaunchEndedByReboot(
   } catch {
     return false;
   }
+}
+
+/**
+ * Ends the pending start of a worker that an earlier boot of the machine left behind. Callers judge the boot first (isTeamFromEarlierBoot, or
+ * parked.cleanup_pending). A start with a provider record is ended only after recordWorkerLaunchEndedByReboot proves the provider dead, so no
+ * pid is signalled here. A malformed provider record refuses. Safe to repeat.
+ * Returns false when a provider record has no proof of an earlier boot; nothing is written in that case.
+ */
+export async function endWorkerLaunchOfEarlierBoot(attempt: WorkerLaunchAttempt): Promise<boolean> {
+  const started = await readJson(attempt.startedPath);
+  if (started.kind === 'malformed') return false;
+  const accepted = await isWorkerLaunchAttemptAccepted(attempt);
+  if (started.kind === 'value') {
+    if (!await recordWorkerLaunchEndedByReboot(attempt)) return false;
+    if (accepted) return retireAndCleanupCurrentWorkerLaunchAttempt(attempt, 'previous_boot', async () => true);
+  }
+  if (!accepted) {
+    return await revokeWorkerLaunchAttempt(attempt, 'previous_boot')
+      && await retireWorkerLaunchAttempt(attempt, 'previous_boot');
+  }
+  return retireWorkerLaunchAttempt(attempt, 'previous_boot');
 }
 
 function isProcessGroupAbsent(processGroupId: unknown): boolean {

@@ -293,13 +293,13 @@ describe('wakeTeam', () => {
     expect(done.code).toBe(0);
   });
 
-  it('refuses a helper whose earlier cleanup is pending, and writes nothing', async () => {
+  it('refuses a helper whose earlier cleanup is pending when the team has no tmux server identity to move into, and writes nothing', async () => {
     writeConfig(baseConfig([worker('worker-1', 1, { parked: parked({ cleanup_pending: true }) })]));
     const before = readFileSync(configPath(), 'utf8');
 
     const result = await wakeTeam(teamName, cwd);
 
-    expect(result).toMatchObject({ code: 2, reason: 'needs_relocation' });
+    expect(result).toMatchObject({ code: 2, reason: 'tmux_server_identity_missing' });
     expect(readFileSync(configPath(), 'utf8')).toBe(before);
     expect(calls).toHaveLength(0);
     expect(readWakeReport(cwd, teamName)).toBeNull();
