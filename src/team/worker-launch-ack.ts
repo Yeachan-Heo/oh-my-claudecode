@@ -392,10 +392,36 @@ function isValidProviderEnvironment(value: unknown, platform: NodeJS.Platform = 
   try { normalizeProviderEnvironment(value as Record<string, string>, platform); return true; } catch { return false; }
 }
 
-function parseEnvPassthrough(value: string | undefined): string[] {
+export function parseEnvPassthrough(value: string | undefined): string[] {
   if (!value || value.trim().length === 0) return [];
   // Split by comma and trim each key
   return value.split(',').map(k => k.trim()).filter(k => k.length > 0);
+}
+
+/** The account identity keys a worker keeps. claude finds its macOS keychain login through USER; without it the worker starts logged out. */
+function identityEnvKeys(platform: NodeJS.Platform): readonly string[] {
+  return platform === 'win32' ? ['USERPROFILE'] : ['HOME', 'USER'];
+}
+
+/**
+ * Whether a worker started on this host receives the variable `name`, whatever its value in the leader: it is a baseline key,
+ * an identity key, a key of the worker's provider environment, or named in OMC_TEAM_WORKER_ENV_PASSTHROUGH. Compared without
+ * case on Windows, as buildProviderEnvironment does.
+ */
+export function workerReceivesEnvName(
+  name: string,
+  providerEnv: Readonly<Record<string, string>>,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const received = [
+    ...SAFE_BASELINE_ENV_KEYS,
+    ...identityEnvKeys(platform),
+    ...Object.keys(providerEnv),
+    ...parseEnvPassthrough(env.OMC_TEAM_WORKER_ENV_PASSTHROUGH),
+  ];
+  if (platform === 'win32') return received.some(key => key.toUpperCase() === name.toUpperCase());
+  return received.includes(name);
 }
 
 export function buildProviderEnvironment(
@@ -406,9 +432,7 @@ export function buildProviderEnvironment(
 ): Record<string, string> {
   const normalized = normalizeProviderEnvironment(providerEnv, platform);
   const baseline: Record<string, string> = {};
-  // claude finds its macOS keychain login through USER; without it the worker starts logged out.
-  const identityKeys = platform === 'win32' ? ['USERPROFILE'] : ['HOME', 'USER'];
-  for (const key of [...SAFE_BASELINE_ENV_KEYS, ...identityKeys]) {
+  for (const key of [...SAFE_BASELINE_ENV_KEYS, ...identityEnvKeys(platform)]) {
     const value = sourceEnv[key];
     if (typeof value === 'string' && value.length > 0) baseline[key] = value;
   }

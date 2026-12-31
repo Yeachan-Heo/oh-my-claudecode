@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 
 const runtimeV2Mocks = vi.hoisted(() => ({
   isRuntimeV2Enabled: vi.fn(() => true),
@@ -467,6 +470,35 @@ describe('teamCommand role-only shorthand', () => {
     expect(errorSpy).toHaveBeenCalledWith('leader_worktree_dirty: commit or stash changes before launch');
     expect(logSpy.mock.calls.flat().join('\n')).not.toContain('Usage: omc team');
     expect(process.exitCode).toBe(1);
+  });
+
+  it('refuses the start before any worker when the requires section names a variable no worker gets', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-team-requires-start-'));
+    mkdirSync(join(cwd, '.claude'), { recursive: true });
+    writeFileSync(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({ requires: { env: ['OMC_TEST_REQUIRED_KEY'] } }));
+    vi.stubEnv('OMC_TEAM_PREFLIGHT', '1');
+    vi.stubEnv('OMC_TEAM_PREFLIGHT_SKIP', '');
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', '');
+    vi.stubEnv('OMC_TEAM_WORKER_PERMISSIONS', '');
+    vi.stubEnv('OMC_TEAM_EXECUTION_BACKEND', '');
+    vi.stubEnv('OMC_TEST_REQUIRED_KEY', '');
+    vi.stubEnv('CLAUDE_CONFIG_DIR', join(cwd, 'claude-config'));
+    const getuid = vi.spyOn(process, 'getuid').mockReturnValue(1000);
+    const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    try {
+      const { teamCommand } = await import('../team.js');
+
+      await teamCommand(['1:claude:executor', 'reply with exactly: PONG']);
+
+      expect(runtimeV2Mocks.startTeamV2).not.toHaveBeenCalled();
+      expect(errorSpy.mock.calls.flat().join('\n')).toContain('OMC_TEST_REQUIRED_KEY is not set.');
+      expect(process.exitCode).toBe(1);
+    } finally {
+      getuid.mockRestore();
+      cwdSpy.mockRestore();
+      vi.unstubAllEnvs();
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 
   describe('grok provider error hints', () => {
