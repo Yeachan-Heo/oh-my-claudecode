@@ -195,6 +195,60 @@ function addedByFile(repoRoot: string, from: string, to: string, gap = 0, paths:
   return files;
 }
 
+/** A line a diff adds, with how many equal lines precede it in the new file. */
+interface Occurrence { line: string; rank: number }
+
+/**
+ * The lines a diff adds, by file, each with its occurrence among equal lines in the new file. A reverse diff finds the
+ * lines a commit removed, at their place in the file they were removed from.
+ */
+function addedOccurrences(repoRoot: string, from: string, to: string): Map<string, Occurrence[]> {
+  interface Entry { index?: string; lines: { line: string; at: number }[] }
+  const entries = new Map<string, Entry>();
+  let entry: Entry | undefined;
+  let inHunk = false;
+  let at = 0;
+  for (const line of git(
+    repoRoot, '--literal-pathspecs', 'diff-tree', '-r', '-p', '--text', '--full-index', '--unified=0', '--inter-hunk-context=0',
+    '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none', from, to,
+  ).toString('utf-8').split('\n')) {
+    if (line.startsWith('diff ')) {
+      entry = { lines: [] };
+      entries.set(line, entry);
+      inHunk = false;
+    } else if (entry && line.startsWith('index ')) {
+      const match = /^index [0-9a-f]+\.\.([0-9a-f]+)/.exec(line);
+      if (match) entry.index = match[1];
+    } else if (line.startsWith('@@')) {
+      inHunk = true;
+      at = Number(/^@@ -\d+(?:,\d+)? \+(\d+)/.exec(line)?.[1] ?? 1);
+    } else if (inHunk && line.startsWith('+')) {
+      const text = line.slice(1).trim();
+      if (text !== '') entry?.lines.push({ line: text, at });
+      at += 1;
+    } else if (inHunk && line.startsWith(' ')) {
+      at += 1;
+    }
+  }
+  const blobs = new Map<string, string[]>();
+  const files = new Map<string, Occurrence[]>();
+  for (const [header, file] of entries) {
+    if (file.lines.length === 0) continue;
+    let target = file.index ? blobs.get(file.index) : undefined;
+    if (!target && file.index) {
+      target = git(repoRoot, 'cat-file', 'blob', file.index).toString('utf-8').split('\n').map((line) => line.trim());
+      blobs.set(file.index, target);
+    }
+    const newLines = target ?? [];
+    files.set(header, file.lines.map(({ line, at: position }) => {
+      let rank = 0;
+      for (let i = 0; i < position - 1 && i < newLines.length; i += 1) if (newLines[i] === line) rank += 1;
+      return { line, rank };
+    }));
+  }
+  return files;
+}
+
 /** Shorter lines, such as `}` or `return;`, are in many files, so they count only where a change has no longer ones. */
 const TELLING_LINE_LENGTH = 8;
 const isTelling = (line: string): boolean => line.length >= TELLING_LINE_LENGTH;
@@ -236,17 +290,19 @@ function hasLine(repoRoot: string, commit: string, line: string): boolean {
 
 /**
  * Whether merging `tip` into the leader would remove a line that this commit removed. The worker's history does not tell
- * whose removal it is: after a squash or a rebase, the one kept from the commit is in a commit of the worker.
+ * whose removal it is: after a squash or a rebase, the one kept from the commit is in a commit of the worker. A line at
+ * another place in the file does not count.
  */
 export function dropsLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
-  const removed = addedByFile(repoRoot, commit, `${commit}^`);
-  const inLeader = addedByFile(repoRoot, tip, leaderSha);
-  const dropped = addedByFile(repoRoot, tip, base);
-  return Array.from(removed).some(([file, hunks]) => {
-    const lines = new Set(hunks.flat());
-    if (lines.size === 0) return false;
-    const leaderLines = new Set(inLeader.get(file)?.flat());
-    return (dropped.get(file)?.flat() ?? []).some((line) => lines.has(line) && leaderLines.has(line));
+  const removed = addedOccurrences(repoRoot, commit, `${commit}^`);
+  const inLeader = addedOccurrences(repoRoot, tip, leaderSha);
+  const dropped = addedOccurrences(repoRoot, tip, base);
+  const identity = ({ line, rank }: Occurrence): string => `${line}\0${rank}`;
+  return Array.from(removed).some(([file, occurrences]) => {
+    if (occurrences.length === 0) return false;
+    const lines = new Set(occurrences.map(identity));
+    const leaderLines = new Set((inLeader.get(file) ?? []).map(identity));
+    return (dropped.get(file) ?? []).some((occurrence) => lines.has(identity(occurrence)) && leaderLines.has(identity(occurrence)));
   });
 }
 

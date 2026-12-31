@@ -314,6 +314,33 @@ describe('dropped leader commits that a worker still has', () => {
     expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
   });
 
+  it('releases a worker that deleted another copy of a line after the leader dropped its removal and restoration', async () => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const duplicate = 'const duplicate = 1;';
+    const body = (first = true, second = true): string => `${[
+      'const line0 = 0;',
+      ...(first ? [duplicate] : []),
+      ...Array.from({ length: 8 }, (_, i) => `const line${i + 1} = ${i + 1};`),
+      ...(second ? [duplicate] : []),
+      ...Array.from({ length: 8 }, (_, i) => `const line${i + 9} = ${i + 9};`),
+    ].join('\n')}\n`;
+    commit(config.repoRoot, 'x.ts', body());
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'x.ts', body(false, true));
+    commit(config.repoRoot, 'x.ts', body());
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'x.ts', body(true, false));
+    commit(cwd, 'newer.txt', 'newer work\n');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(leaderFiles()).toContain('newer.txt');
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe(body(true, false).trim());
+    expect((await handle.drainAndStop()).unmerged).toEqual([]);
+  });
+
   it('releases a worker that deleted the same line in another file after the leader dropped its removal and restoration', async () => {
     const cwd = fixture.workers[0]!.worktreePath;
     commit(config.repoRoot, 'a.txt', 'shared text\n');
