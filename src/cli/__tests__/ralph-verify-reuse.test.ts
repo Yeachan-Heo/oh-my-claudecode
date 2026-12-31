@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { join, sep } from 'path';
 
 import { runChecks } from '../../features/change-check/run.js';
 import { ralphCloseout } from '../commands/ralph.js';
@@ -44,7 +44,7 @@ function workspace(): Workspace {
 
 /** A feedback command that appends one line to the counter file each time it runs. */
 function countingCommand(counter: string): string {
-  return `node -e "require('fs').appendFileSync('${counter}', 'run\\n')"`;
+  return `node -e "require('fs').appendFileSync('${counter.split(sep).join('/')}', 'run\\n')"`;
 }
 
 function runCount(counter: string): number {
@@ -126,6 +126,23 @@ describe('omc ralph verify result reuse', () => {
     expect(third.output).not.toContain('reused');
   });
 
+  it('runs the command again after an uncommitted change in a sibling package', () => {
+    process.env.OMC_RALPH_VERIFY_REUSE = '1';
+    const counter = counterFile();
+    const directory = monorepoWorkspace({ alpha: {}, beta: {} });
+    writePrd(directory, countingCommand(counter), false);
+    const alpha = join(directory, 'packages', 'alpha');
+    capture(() => ralphVerify({ session: SESSION }, alpha, NOW));
+    capture(() => ralphVerify({ session: SESSION }, alpha, NOW));
+    expect(runCount(counter)).toBe(1);
+
+    writeFileSync(join(directory, 'packages', 'beta', 'package.json'), JSON.stringify({ name: 'verify-reuse-beta', version: '1.0.1', scripts: {} }, null, 2));
+    const third = capture(() => ralphVerify({ session: SESSION }, alpha, NOW));
+
+    expect(runCount(counter)).toBe(2);
+    expect(third.output).not.toContain('reused');
+  });
+
   it('runs the command every time with --fresh', () => {
     process.env.OMC_RALPH_VERIFY_REUSE = '1';
     const { directory, counter } = workspace();
@@ -175,7 +192,7 @@ function counterFile(): string {
 
 /** A package script that appends one line to `counter` each time it runs, then exits with `exitCode`. */
 function countingScript(counter: string, exitCode = 0): string {
-  return `node -e "require('fs').appendFileSync('${counter}', 'run\\n');process.exit(${exitCode})"`;
+  return `node -e "require('fs').appendFileSync('${counter.split(sep).join('/')}', 'run\\n');process.exit(${exitCode})"`;
 }
 
 /**

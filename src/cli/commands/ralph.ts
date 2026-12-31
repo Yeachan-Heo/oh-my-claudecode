@@ -1103,9 +1103,13 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     const reusedCommands: string[] = [];
     const sharedCommands: string[] = [];
     const current: Record<string, CommandBaseline> = {};
+    // The repository root is read once. The own cache binds to the whole tree of that repository, so an uncommitted change in a sibling
+    // package makes an entry miss. Outside git the binding is empty, so nothing is reused, as before.
+    const repoRoot = !strictGate && process.env.OMC_RALPH_VERIFY_REUSE === '1' ? repositoryRoot(directory) : null;
+    const treeRoot = repoRoot ?? directory;
     // Shared passes of the package checks are read and written only with the same switch, and never by the loop's gate.
-    // The repository root is read once and names the shared passes, with the directory; a package never takes another package's pass.
-    const sharedRoot = !strictGate && process.env.OMC_RALPH_VERIFY_REUSE === '1' && reuseEnabled() ? repositoryRoot(directory) : null;
+    // The root names the shared passes, with the directory; a package never takes another package's pass.
+    const sharedRoot = reuseEnabled() ? repoRoot : null;
     const shareMemory = sharedRoot !== null;
     // A read needs an open story: a complete PRD, --fresh and --write-baseline run every command. Their passes are still written.
     const sharedReuse = shareMemory && !options.writeBaseline && !options.fresh && hasUnfinishedStories(directory, sessionId);
@@ -1115,7 +1119,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     let sharedOpen = shareMemory;
     for (const command of commands) {
       const script = packageCheckOf(command, directory);
-      const before = reuse ? currentTreeBinding(directory, TREE_BINDING_BUDGET_MS) : null;
+      const before = reuse ? currentTreeBinding(treeRoot, TREE_BINDING_BUDGET_MS) : null;
       const cached = before ? cachedResultFor(remembered, rememberedKey(command), before) : null;
       if (cached) {
         current[command] = cached;
@@ -1137,7 +1141,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
       current[command] = result;
       // Remember only a result whose tree is unchanged by the run itself: a command that edits the tree describes neither state.
       if (before && isRememberable(result)) {
-        const after = currentTreeBinding(directory, TREE_BINDING_BUDGET_MS);
+        const after = currentTreeBinding(treeRoot, TREE_BINDING_BUDGET_MS);
         if (after.head !== null && after.dirtyHash !== null && after.head === before.head && after.dirtyHash === before.dirtyHash) {
           remembered[rememberedKey(command)] = { head: after.head, dirtyHash: after.dirtyHash, result, ts: now.toISOString() };
         }
