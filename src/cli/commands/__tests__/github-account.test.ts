@@ -1,6 +1,7 @@
 /**
- * `omc github-account set|show|clear` against real git repositories. A fake `gh` (token tok-work for --user work, tok-home without
- * --user) and a fake `ssh -G` sit first on PATH; the global git config is a temporary file. Nothing reaches a real GitHub account.
+ * `omc github-account set|show|clear` against real git repositories. A fake `gh` (token tok-<login> for --user work or alice,
+ * tok-home without --user) and a fake `ssh -G` sit first on PATH; the global git config is a temporary file. Nothing reaches a real
+ * GitHub account. POSIX only: the fakes are shell scripts.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -16,7 +17,7 @@ if [ "$1" != "auth" ] || [ "$2" != "token" ]; then exit 2; fi
 user=""
 while [ $# -gt 0 ]; do if [ "$1" = "--user" ]; then user="$2"; fi; shift; done
 if [ -z "$user" ]; then printf 'tok-home\\n'; exit 0; fi
-if [ "$user" = "work" ] && [ -z "$FAKE_GH_REFUSE" ]; then printf 'tok-work\\n'; exit 0; fi
+if { [ "$user" = "work" ] || [ "$user" = "alice" ]; } && [ -z "$FAKE_GH_REFUSE" ]; then printf 'tok-%s\\n' "$user"; exit 0; fi
 exit 1
 `;
 
@@ -26,7 +27,22 @@ if [ "$1" = "-G" ]; then echo "hostname $2"; exit 0; fi
 exit 1
 `;
 
-const ENV_NAMES = ['PATH', 'HOME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GH_TOKEN', 'FAKE_GH_REFUSE', 'FAKE_GH_VERSION'];
+const ENV_NAMES = [
+  'PATH',
+  'HOME',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_CONFIG_NOSYSTEM',
+  'GIT_ASKPASS',
+  'SSH_ASKPASS',
+  'GH_TOKEN',
+  'CLAUDE_CODE_USE_POWERSHELL_TOOL',
+  'FAKE_GH_REFUSE',
+  'FAKE_GH_VERSION',
+];
+
+const WINDOWS = process.platform === 'win32';
+// Upper bound for every git call of a test, so a hung subprocess fails the test instead of stalling the run.
+const CMD_TIMEOUT_MS = 20_000;
 
 let root: string;
 let repo: string;
@@ -36,7 +52,13 @@ let out: string[];
 let err: string[];
 
 function gitIn(cwd: string, args: string[], input?: string): string {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', input, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    input,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    timeout: CMD_TIMEOUT_MS,
+  });
 }
 
 /** The whole local config as git prints it: a change to any key or remote makes the two readings differ. */
@@ -53,24 +75,25 @@ function pushOf(name: string): string {
 }
 
 function setRemote(name: string, url: string): void {
-  const exists = spawnSync('git', ['remote', 'get-url', name], { cwd: repo }).status === 0;
+  const exists = spawnSync('git', ['remote', 'get-url', name], { cwd: repo, timeout: CMD_TIMEOUT_MS }).status === 0;
   if (exists) gitIn(repo, ['remote', 'set-url', name, url]);
   else gitIn(repo, ['remote', 'add', name, url]);
 }
 
-function writeTeamWithPrFlow(): void {
-  const dir = join(teamOmcRoot(repo), 'state', 'team', 'alpha');
+function writeTeamWithPrFlow(cwd: string = repo): void {
+  const dir = join(teamOmcRoot(cwd), 'state', 'team', 'alpha');
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'config.json'), JSON.stringify({ name: 'alpha', pr_flow_base_branch: 'main' }));
 }
 
 /** The git credential answer for github.com in cwd, or the failure (stdout and status) when the helper refuses. */
-function credentialFill(cwd: string): { status: number | null; stdout: string } {
+function credentialFill(cwd: string, extraEnv: Record<string, string> = {}): { status: number | null; stdout: string } {
   const result = spawnSync('git', ['credential', 'fill'], {
     cwd,
     encoding: 'utf8',
     input: 'protocol=https\nhost=github.com\n\n',
-    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...extraEnv },
+    timeout: CMD_TIMEOUT_MS,
   });
   return { status: result.status, stdout: result.stdout };
 }
@@ -91,6 +114,9 @@ beforeEach(() => {
   process.env.GIT_CONFIG_GLOBAL = globalConfig;
   process.env.GIT_CONFIG_NOSYSTEM = '1';
   delete process.env.GH_TOKEN;
+  delete process.env.GIT_ASKPASS;
+  delete process.env.SSH_ASKPASS;
+  delete process.env.CLAUDE_CODE_USE_POWERSHELL_TOOL;
   delete process.env.FAKE_GH_REFUSE;
   delete process.env.FAKE_GH_VERSION;
 
@@ -118,7 +144,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-describe('omc github-account set', () => {
+describe.skipIf(WINDOWS)('omc github-account set', () => {
   it('writes the account, the helper and the HTTPS rewrite rules, and never the token', async () => {
     const code = await githubAccountSetCommand('work', 'github.com', repo);
 
@@ -171,8 +197,36 @@ describe('omc github-account set', () => {
     const before = localConfig();
 
     expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(1);
-    expect(err.join('\n')).toContain('Team api is running with the pull request flow. Shut it down first. Nothing was changed.');
+    expect(err.join('\n')).toContain('Team alpha is running with the pull request flow. Shut it down first. Nothing was changed.');
     expect(localConfig()).toBe(before);
+  });
+
+  it('refuses a team with the pull request flow in another worktree of the clone', async () => {
+    gitIn(repo, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-q', '-m', 'init']);
+    const worktree = join(root, 'wt');
+    gitIn(repo, ['worktree', 'add', '-q', '-b', 'side', worktree]);
+    writeTeamWithPrFlow(worktree);
+    const before = localConfig();
+
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(1);
+    expect(err.join('\n')).toContain('Team alpha is running with the pull request flow');
+    expect(localConfig()).toBe(before);
+  });
+
+  it('names the account in the PowerShell warning', async () => {
+    process.env.CLAUDE_CODE_USE_POWERSHELL_TOOL = '1';
+
+    expect(await githubAccountSetCommand('alice', 'github.com', repo)).toBe(0);
+    expect(out.join('\n')).toContain('git push uses account alice.');
+    expect(out.join('\n')).not.toContain('account work');
+  });
+
+  it('stores the host in lower case', async () => {
+    expect(await githubAccountSetCommand('work', 'GitHub.COM', repo)).toBe(0);
+
+    expect(gitIn(repo, ['config', '--local', '--get', 'omc.githubHost']).trim()).toBe('github.com');
+    expect(out.join('\n')).toContain('on github.com, in every worktree of this clone.');
+    expect(gitIn(repo, ['config', '--local', '--get-all', 'url.https://github.com/.pushInsteadOf'])).toContain('git@github.com:');
   });
 
   it('refuses a credential helper that OMC did not write, and changes nothing', async () => {
@@ -245,7 +299,7 @@ describe('omc github-account set', () => {
   });
 });
 
-describe('omc github-account show', () => {
+describe.skipIf(WINDOWS)('omc github-account show', () => {
   it('reports the account when gh has its login and the remotes use it', async () => {
     expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
     out = [];
@@ -276,7 +330,7 @@ describe('omc github-account show', () => {
   });
 });
 
-describe('omc github-account clear', () => {
+describe.skipIf(WINDOWS)('omc github-account clear', () => {
   it('removes the entries set wrote and gives the SSH push URLs back', async () => {
     setRemote('origin', 'git@github.com:o/r.git');
     expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
@@ -285,8 +339,8 @@ describe('omc github-account clear', () => {
     expect(await githubAccountClearCommand(repo)).toBe(0);
     expect(pushOf('origin')).toBe('git@github.com:o/r.git');
     expect(localConfig()).not.toContain('omc.');
-    expect(spawnSync('git', ['config', '--local', '--get-all', 'credential.https://github.com.helper'], { cwd: repo }).status).toBe(1);
-    expect(spawnSync('git', ['config', '--local', '--get-all', 'url.https://github.com/.pushInsteadOf'], { cwd: repo }).status).toBe(1);
+    expect(spawnSync('git', ['config', '--local', '--get-all', 'credential.https://github.com.helper'], { cwd: repo, timeout: CMD_TIMEOUT_MS }).status).toBe(1);
+    expect(spawnSync('git', ['config', '--local', '--get-all', 'url.https://github.com/.pushInsteadOf'], { cwd: repo, timeout: CMD_TIMEOUT_MS }).status).toBe(1);
     expect(readFileSync(join(repo, '.git', 'config'), 'utf8')).not.toContain('tok-work');
   });
 
@@ -304,8 +358,34 @@ describe('omc github-account clear', () => {
     const before = localConfig();
 
     expect(await githubAccountClearCommand(repo)).toBe(1);
-    expect(err.join('\n')).toContain('Team api is running with the pull request flow');
+    expect(err.join('\n')).toContain('Team alpha is running with the pull request flow');
     expect(localConfig()).toBe(before);
+  });
+
+  it('removes its own entries when omc.githubHost is missing, and keeps foreign values in their order', async () => {
+    setRemote('origin', 'git@github.com:o/r.git');
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+    gitIn(repo, ['config', '--local', '--add', 'credential.https://github.com.helper', '!first']);
+    gitIn(repo, ['config', '--local', '--add', 'credential.https://github.com.helper', '!second']);
+    gitIn(repo, ['config', '--local', '--unset-all', 'omc.githubHost']);
+
+    expect(await githubAccountClearCommand(repo)).toBe(0);
+    expect(gitIn(repo, ['config', '--local', '--get-all', 'credential.https://github.com.helper']).split('\n').filter(Boolean)).toEqual([
+      '!first',
+      '!second',
+    ]);
+    expect(spawnSync('git', ['config', '--local', '--get-all', 'url.https://github.com/.pushInsteadOf'], { cwd: repo, timeout: CMD_TIMEOUT_MS }).status).toBe(1);
+    expect(pushOf('origin')).toBe('git@github.com:o/r.git');
+    expect(localConfig()).not.toContain('omc.');
+  });
+
+  it('removes its own entries when omc.githubHost is invalid', async () => {
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+    gitIn(repo, ['config', '--local', 'omc.githubHost', 'not valid!']);
+
+    expect(await githubAccountClearCommand(repo)).toBe(0);
+    expect(localConfig()).not.toContain('omc.');
+    expect(spawnSync('git', ['config', '--local', '--get-all', 'credential.https://github.com.helper'], { cwd: repo, timeout: CMD_TIMEOUT_MS }).status).toBe(1);
   });
 
   it('reports no account and changes nothing when none is set', async () => {
@@ -317,7 +397,7 @@ describe('omc github-account clear', () => {
   });
 });
 
-describe('the credential helper after gh refuses', () => {
+describe.skipIf(WINDOWS)('the credential helper after gh refuses', () => {
   it('makes git credential fill fail without printing a token of another account', async () => {
     expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
     process.env.FAKE_GH_REFUSE = '1';
@@ -326,5 +406,17 @@ describe('the credential helper after gh refuses', () => {
     expect(result.status).not.toBe(0);
     expect(result.stdout).not.toContain('tok-home');
     expect(result.stdout).not.toContain('password=');
+  });
+
+  it('stops git credential fill before it asks GIT_ASKPASS for a password', async () => {
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+    process.env.FAKE_GH_REFUSE = '1';
+    const askpass = join(root, 'askpass');
+    writeFileSync(askpass, '#!/bin/sh\necho tok-askpass\n');
+    chmodSync(askpass, 0o755);
+
+    const result = credentialFill(repo, { GIT_ASKPASS: askpass });
+    expect(result.status).not.toBe(0);
+    expect(result.stdout).not.toContain('tok-askpass');
   });
 });

@@ -27,6 +27,8 @@ const HOST_KEY = 'omc.githubHost';
 const REWRITE_KEY = 'omc.githubPushRewrite';
 // Every credential helper this command writes starts with this text; the helper's own line is the only one that names it.
 const HELPER_PREFIX = '!omc_github_account() {';
+// The credential helper key of a host; the host is the part between the scheme and ".helper".
+const CREDENTIAL_KEY = /^credential\.https:\/\/(.+)\.helper$/;
 
 const GIT_TIMEOUT_MS = 10_000;
 const TOKEN_TIMEOUT_MS = 10_000;
@@ -37,15 +39,14 @@ const HOST_RULE = 'The GitHub host may hold only letters, digits, "." and "-". N
 const NOT_REPO = 'This directory is not inside a git repository. Nothing was changed.';
 const INVALID_STORED =
   'The GitHub account of this project is not valid in git config (omc.githubAccount, omc.githubHost). Run: omc github-account clear, then set it again. Nothing was changed.';
-const INVALID_HOST_CLEAR =
-  'omc.githubHost holds no valid host, so the entries of the account cannot be found. Fix omc.githubHost with git config --local, then run clear. Nothing was changed.';
-const TEAM_PR_FLOW = 'Team api is running with the pull request flow. Shut it down first. Nothing was changed.';
+const TEAM_PR_FLOW = (team: string): string =>
+  `Team ${team} is running with the pull request flow. Shut it down first. Nothing was changed.`;
 const GH_VERSION = 'gh 2.40 or later is required.';
 const SET_OK_1 = (login: string, host: string): string =>
   `This project now uses the GitHub account ${login} on ${host}, in every worktree of this clone. Restart open Claude Code sessions.`;
 const SET_OK_2 = (host: string): string => `git push for SSH remotes on ${host} now goes over HTTPS with this account.`;
-const POWERSHELL_ON =
-  'The PowerShell tool is on, so gh is blocked in this project and git push uses account work. To use gh, set CLAUDE_CODE_USE_POWERSHELL_TOOL=0 and restart Claude Code.';
+const POWERSHELL_ON = (login: string): string =>
+  `The PowerShell tool is on, so gh is blocked in this project and git push uses account ${login}. To use gh, set CLAUDE_CODE_USE_POWERSHELL_TOOL=0 and restart Claude Code.`;
 const CLEARED = 'This project no longer uses a GitHub account set by omc. Restart open Claude Code sessions.';
 
 function noLogin({ login, host }: GithubAccount): string {
@@ -73,9 +74,12 @@ function pushKey(host: string): string {
   return `url.https://${host}/.pushInsteadOf`;
 }
 
-/** The credential helper: an empty value first (it drops helpers of other files), then this command's helper. */
+/**
+ * The credential helper: an empty value first (it drops helpers of other files), then this command's helper.
+ * When gh has no token, the helper prints quit=1: git then stops here and does not ask GIT_ASKPASS, which may hold another account.
+ */
 function helperValue({ login, host }: GithubAccount): string {
-  return `${HELPER_PREFIX} [ "$1" = get ] || exit 0; t=$(env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh auth token --hostname ${host} --user ${login} 2>/dev/null) && [ -n "$t" ] || { echo 'OMC: GitHub account ${login} is not available in gh. Run: gh auth login --hostname ${host}' >&2; exit 1; }; printf 'username=x-access-token\\npassword=%s\\n' "$t"; }; omc_github_account`;
+  return `${HELPER_PREFIX} [ "$1" = get ] || exit 0; t=$(env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh auth token --hostname ${host} --user ${login} 2>/dev/null) && [ -n "$t" ] || { printf 'quit=1\\n'; echo 'OMC: GitHub account ${login} is not available in gh. Run: gh auth login --hostname ${host}' >&2; exit 1; }; printf 'username=x-access-token\\npassword=%s\\n' "$t"; }; omc_github_account`;
 }
 
 function isOmcHelper(value: string): boolean {
@@ -125,9 +129,14 @@ async function unsetAll(cwd: string, key: string): Promise<void> {
   await gitOk(cwd, ['config', '--local', '--unset-all', '--', key], [0, 5]);
 }
 
-/** Removes one exact value (no regex), if it is set. */
-async function unsetValue(cwd: string, key: string, value: string): Promise<void> {
-  await gitOk(cwd, ['config', '--local', '--fixed-value', '--unset', '--', key, value], [0, 5]);
+/** Removes the values that `drop` matches and keeps the others in their order. Rewrites the key: exact-value removal needs git 2.30. */
+async function removeValues(cwd: string, key: string, drop: (value: string) => boolean): Promise<void> {
+  const values = await configValues(cwd, key);
+  if (!values.some(drop)) return;
+  await unsetAll(cwd, key);
+  for (const value of values) {
+    if (!drop(value)) await addValue(cwd, key, value);
+  }
 }
 
 type Snapshot = Map<string, string[]>;
@@ -148,16 +157,36 @@ async function restore(cwd: string, before: Snapshot): Promise<void> {
   }
 }
 
-/** True when a team of this state root has a PR flow: its base branch is stored in its config. */
-function teamHasPrFlow(cwd: string): boolean {
-  const teamsDir = join(teamOmcRoot(cwd), 'state', 'team');
-  if (!existsSync(teamsDir)) return false;
-  return readdirSync(teamsDir).some((name) => {
-    const file = join(teamsDir, name, 'config.json');
-    if (!existsSync(file)) return false;
-    const config = JSON.parse(readFileSync(file, 'utf8')) as { pr_flow_base_branch?: unknown } | null;
-    return config?.pr_flow_base_branch !== undefined;
-  });
+/** Restores the snapshot after a failed command. When the restore fails too, the message names the keys to check instead of saying nothing changed. */
+async function rollback(cwd: string, before: Snapshot, reason: string): Promise<number> {
+  try {
+    await restore(cwd, before);
+  } catch (error) {
+    return fail(
+      `${reason} Restoring the config also failed (${errorText(error)}). Check these keys with git config --local: ${[...before.keys()].join(', ')}.`,
+    );
+  }
+  return fail(`${reason} Nothing was changed.`);
+}
+
+/** The name of a team with the pull request flow in any worktree of this clone, or null. Its base branch is stored in its config. */
+async function teamWithPrFlow(cwd: string): Promise<string | null> {
+  const listing = await gitOk(cwd, ['worktree', 'list', '--porcelain']);
+  const roots = listing.stdout
+    .split('\n')
+    .filter((line) => line.startsWith('worktree '))
+    .map((line) => line.slice('worktree '.length));
+  for (const root of roots) {
+    const teamsDir = join(teamOmcRoot(root), 'state', 'team');
+    if (!existsSync(teamsDir)) continue;
+    for (const name of readdirSync(teamsDir)) {
+      const file = join(teamsDir, name, 'config.json');
+      if (!existsSync(file)) continue;
+      const config = JSON.parse(readFileSync(file, 'utf8')) as { pr_flow_base_branch?: unknown } | null;
+      if (config?.pr_flow_base_branch !== undefined) return name;
+    }
+  }
+  return null;
 }
 
 async function ghVersionOk(): Promise<boolean> {
@@ -243,16 +272,29 @@ async function gitLines(cwd: string, args: string[]): Promise<string[]> {
   return result.stdout.split('\n').map((line) => line.trim()).filter((line) => line !== '');
 }
 
-/** The values this command wrote for a host, removed: its helper (with the empty reset), its pushInsteadOf sources and its record. */
-async function removeOwned(cwd: string, host: string): Promise<void> {
-  const helper = credentialKey(host);
-  const helperValues = await configValues(cwd, helper);
-  if (helperValues.some(isOmcHelper)) {
-    const kept = helperValues.filter((value) => !isOmcHelper(value) && value !== '');
-    await unsetAll(cwd, helper);
-    for (const value of kept) await addValue(cwd, helper, value);
+/** The hosts that have a helper this command wrote. The helper is found by HELPER_PREFIX; its host is in its key. */
+async function ownedHosts(cwd: string): Promise<string[]> {
+  const result = await gitOk(cwd, ['config', '--local', '--null', '--list']);
+  const hosts = new Set<string>();
+  for (const entry of result.stdout.split('\0')) {
+    const eol = entry.indexOf('\n');
+    if (eol === -1) continue;
+    const match = CREDENTIAL_KEY.exec(entry.slice(0, eol));
+    if (match !== null && isOmcHelper(entry.slice(eol + 1))) hosts.add(match[1]);
   }
-  for (const from of await configValues(cwd, REWRITE_KEY)) await unsetValue(cwd, pushKey(host), from);
+  return [...hosts];
+}
+
+/** The values this command wrote for the hosts, removed: the helper (with the empty reset), the pushInsteadOf sources and the record. */
+async function removeOwned(cwd: string, hosts: string[]): Promise<void> {
+  const sources = await configValues(cwd, REWRITE_KEY);
+  for (const host of hosts) {
+    const helper = credentialKey(host);
+    if ((await configValues(cwd, helper)).some(isOmcHelper)) {
+      await removeValues(cwd, helper, (value) => isOmcHelper(value) || value === '');
+    }
+    await removeValues(cwd, pushKey(host), (value) => sources.includes(value));
+  }
   await unsetAll(cwd, REWRITE_KEY);
 }
 
@@ -289,33 +331,31 @@ export async function githubAccountSetCommand(login: string, host: string, cwd: 
     if (!HOST.test(host)) return fail(HOST_RULE);
     if (!(await isGitRepo(cwd))) return fail(NOT_REPO);
 
-    const account: GithubAccount = { login, host };
+    const account: GithubAccount = { login, host: host.toLowerCase() };
     const previous = readGithubAccount(cwd);
     if (previous !== null && 'invalid' in previous) return fail(INVALID_STORED);
     const tokenIssue = await tokenProblem(account);
     if (tokenIssue !== null) return fail(tokenIssue);
-    if (teamHasPrFlow(cwd)) return fail(TEAM_PR_FLOW);
-    if (hasForeignHelper(await configValues(cwd, credentialKey(host)))) return fail(foreignHelper(host));
+    const team = await teamWithPrFlow(cwd);
+    if (team !== null) return fail(TEAM_PR_FLOW(team));
+    if (hasForeignHelper(await configValues(cwd, credentialKey(account.host)))) return fail(foreignHelper(account.host));
 
-    const keys = [ACCOUNT_KEY, HOST_KEY, REWRITE_KEY, credentialKey(host), pushKey(host)];
+    const keys = [ACCOUNT_KEY, HOST_KEY, REWRITE_KEY, credentialKey(account.host), pushKey(account.host)];
     if (previous !== null) keys.push(credentialKey(previous.host), pushKey(previous.host));
     const before = await snapshot(cwd, keys);
+    let failure: string | null = null;
     try {
-      if (previous !== null) await removeOwned(cwd, previous.host);
+      if (previous !== null) await removeOwned(cwd, [previous.host]);
       await writeAccount(cwd, account);
-      const problem = await remoteProblem(cwd, host);
-      if (problem !== null) {
-        await restore(cwd, before);
-        return fail(`${problem} Nothing was changed.`);
-      }
+      failure = await remoteProblem(cwd, account.host);
     } catch (error) {
-      await restore(cwd, before);
-      return fail(`${errorText(error)} Nothing was changed.`);
+      failure = errorText(error);
     }
+    if (failure !== null) return rollback(cwd, before, failure);
 
-    console.log(SET_OK_1(login, host));
-    console.log(SET_OK_2(host));
-    if (powershellMayRun(process.env, process.platform)) console.log(POWERSHELL_ON);
+    console.log(SET_OK_1(login, account.host));
+    console.log(SET_OK_2(account.host));
+    if (powershellMayRun(process.env, process.platform)) console.log(POWERSHELL_ON(login));
     return 0;
   });
 }
@@ -353,26 +393,27 @@ export async function githubAccountClearCommand(cwd: string = process.cwd()): Pr
       console.log('This project has no GitHub account set. Nothing was changed.');
       return 0;
     }
-    if (teamHasPrFlow(cwd)) return fail(TEAM_PR_FLOW);
+    const team = await teamWithPrFlow(cwd);
+    if (team !== null) return fail(TEAM_PR_FLOW(team));
 
     const login = await storedValue(cwd, ACCOUNT_KEY);
-    const host = await storedValue(cwd, HOST_KEY);
-    if (login === null && host === null) {
+    const stored = await storedValue(cwd, HOST_KEY);
+    // A missing or invalid omc.githubHost does not stop clear: the hosts come from the helpers OMC wrote, found by their prefix.
+    const storedHosts = stored !== null && HOST.test(stored) ? [stored] : [];
+    const hosts = [...new Set([...(await ownedHosts(cwd)), ...storedHosts])];
+    if (login === null && stored === null && hosts.length === 0) {
       console.log('This project has no GitHub account set. Nothing was changed.');
       return 0;
     }
-    if (host !== null && !HOST.test(host)) return fail(INVALID_HOST_CLEAR);
 
-    const keys = [ACCOUNT_KEY, HOST_KEY];
-    if (host !== null) keys.push(REWRITE_KEY, credentialKey(host), pushKey(host));
+    const keys = [ACCOUNT_KEY, HOST_KEY, REWRITE_KEY, ...hosts.flatMap((host) => [credentialKey(host), pushKey(host)])];
     const before = await snapshot(cwd, keys);
     try {
-      if (host !== null) await removeOwned(cwd, host);
+      await removeOwned(cwd, hosts);
       await unsetAll(cwd, ACCOUNT_KEY);
       await unsetAll(cwd, HOST_KEY);
     } catch (error) {
-      await restore(cwd, before);
-      return fail(`${errorText(error)} Nothing was changed.`);
+      return rollback(cwd, before, errorText(error));
     }
     console.log(CLEARED);
     return 0;

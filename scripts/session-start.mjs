@@ -2681,6 +2681,9 @@ async function main() {
         clearTimeout(handoverTimer);
       }
     }
+    // The project's GitHub account goes to CLAUDE_ENV_FILE (scripts/lib/github-account.mjs). It runs before the no-workspace branch, so a
+    // repository outside a workspace (its root is HOME) gets its account too. A directory outside git has none.
+    const githubAccountWarning = ensureGithubAccountEnv(process.env.CLAUDE_ENV_FILE, directory ?? rawDirectory, process.env, process.platform);
     if (directory === null) {
       // No workspace here, but the registry update checks do not need one, so
       // the HUD update cache still refreshes for users who launch Claude Code
@@ -2745,7 +2748,7 @@ async function main() {
       await recordMemoryHistoryAtStart(rawDirectory, noWorkspaceSessionId);
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
       const noWorkspaceRetired = await retiredSettingsNotice(rawDirectory);
-      const noWorkspaceMessage = boundMessages([cleanBlock([guardMessage].filter(Boolean).join('\n')), noWorkspaceRetired].filter(Boolean).join('\n'));
+      const noWorkspaceMessage = boundMessages([cleanBlock([githubAccountWarning, guardMessage].filter(Boolean).join('\n')), noWorkspaceRetired].filter(Boolean).join('\n'));
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
@@ -2777,8 +2780,6 @@ async function main() {
       console.log(JSON.stringify({ continue: true }));
       return;
     }
-    // The project's GitHub account goes to CLAUDE_ENV_FILE (scripts/lib/github-account.mjs). Only a workspace has one, so this runs after the no-workspace branch.
-    const githubAccountWarning = ensureGithubAccountEnv(process.env.CLAUDE_ENV_FILE, directory, process.env, process.platform);
     // The bridge writes under the state root of this directory, so it reports only for a workspace anchor (validateCwd above).
     if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('SessionStart', data), () => {});
     const sessionId = data.session_id || data.sessionId || '';

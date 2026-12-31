@@ -1,8 +1,9 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { provisionStandaloneStateLockBridge } from '../installer/index.js';
 import {
   accountToken,
   ensureGithubAccountEnv,
@@ -11,15 +12,41 @@ import {
   runBounded,
   tokenVariable,
 } from '../../scripts/lib/github-account.mjs';
+import { copyHookLibDir } from './helpers/hook-lib.js';
 
-const SESSION_START = join(__dirname, '..', '..', 'scripts', 'session-start.mjs');
+const REPO_ROOT = join(__dirname, '..', '..');
+const SESSION_START = join(REPO_ROOT, 'scripts', 'session-start.mjs');
+const TEMPLATE = join(REPO_ROOT, 'templates', 'hooks', 'session-start.mjs');
 const NODE = process.execPath;
 const POSIX = process.platform !== 'win32';
 const created: string[] = [];
 
+// Variables a test must not inherit: GitHub tokens, the PowerShell switch, OMC settings, and the git and pager settings that
+// change what git or a shell waits for or prints.
+const CLEARED_VARIABLES = [
+  'GH_TOKEN',
+  'GITHUB_TOKEN',
+  'GH_ENTERPRISE_TOKEN',
+  'GITHUB_ENTERPRISE_TOKEN',
+  'CLAUDE_CODE_USE_POWERSHELL_TOOL',
+  'GIT_TERMINAL_PROMPT',
+  'GIT_PAGER',
+  'PAGER',
+  'GIT_EDITOR',
+  'GIT_SEQUENCE_EDITOR',
+];
+
 afterAll(() => {
   for (const dir of created) rmSync(dir, { recursive: true, force: true });
 });
+
+// The environment of a test: the developer's own environment minus CLEARED_VARIABLES and OMC_ settings, plus `extra`.
+function testEnv(extra: Record<string, string> = {}): Record<string, string> {
+  const base = Object.fromEntries(
+    Object.entries(process.env).filter(([name]) => !CLEARED_VARIABLES.includes(name) && !name.startsWith('OMC_')) as [string, string][],
+  );
+  return { ...base, ...extra };
+}
 
 function tempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), `omc-github-account-${prefix}-`));
@@ -30,12 +57,12 @@ function tempDir(prefix: string): string {
 function repo(): string {
   const dir = join(tempDir('repo'), 'project');
   mkdirSync(dir, { recursive: true });
-  execFileSync('git', ['init', '-q', dir]);
+  execFileSync('git', ['init', '-q', dir], { env: testEnv() });
   return dir;
 }
 
 function setConfig(dir: string, name: string, value: string): void {
-  execFileSync('git', ['-C', dir, 'config', '--local', name, value]);
+  execFileSync('git', ['-C', dir, 'config', '--local', name, value], { env: testEnv() });
 }
 
 // A gh stand-in. `auth token --user work` prints tok-work, `auth token` without --user prints tok-home (the default account),
@@ -70,6 +97,28 @@ exit 1
   return { binDir, log };
 }
 
+// A stand-in program `name` in its own directory: a shell script that runs `body`.
+function fakeBin(name: string, body: string): string {
+  const binDir = join(tempDir('bin'), 'bin');
+  mkdirSync(binDir);
+  const file = join(binDir, name);
+  writeFileSync(file, `#!/bin/sh\n${body}\n`);
+  chmodSync(file, 0o755);
+  return binDir;
+}
+
+// Runs `fn` with `dir` first in PATH, so the git calls inside `fn` reach the stand-in.
+function withPathFirst<T>(dir: string, fn: () => T): T {
+  const saved = process.env.PATH;
+  process.env.PATH = `${dir}${delimiter}${saved ?? ''}`;
+  try {
+    return fn();
+  } finally {
+    if (saved === undefined) delete process.env.PATH;
+    else process.env.PATH = saved;
+  }
+}
+
 interface HookRun {
   stdout: string;
   envFile: string;
@@ -81,17 +130,10 @@ interface HookRun {
 function runSessionStart(cwd: string, binDir: string, extra: Record<string, string> = {}): HookRun {
   const home = tempDir('home');
   const envFile = join(home, 'claude-env');
-  const base: Record<string, string> = Object.fromEntries(
-    Object.entries(process.env).filter(
-      ([name]) => !['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'CLAUDE_CODE_USE_POWERSHELL_TOOL'].includes(name)
-        && !name.startsWith('OMC_'),
-    ) as [string, string][],
-  );
   const stdout = execFileSync(NODE, [SESSION_START], {
     input: JSON.stringify({ cwd, session_id: 'omc-github-account-test', source: 'startup' }),
     encoding: 'utf-8',
-    env: {
-      ...base,
+    env: testEnv({
       PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
       HOME: home,
       USERPROFILE: home,
@@ -101,7 +143,7 @@ function runSessionStart(cwd: string, binDir: string, extra: Record<string, stri
       GIT_CONFIG_NOSYSTEM: '1',
       OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9',
       ...extra,
-    },
+    }),
     timeout: 60_000,
   });
   return { stdout, envFile, home };
@@ -120,7 +162,7 @@ describe.skipIf(!POSIX)('session start and the GitHub account of a project (posi
     const { binDir } = fakeGhBin();
     const { envFile } = runSessionStart(cwd, binDir);
 
-    const result = sourced(envFile, 'printf %s "$GH_TOKEN"', { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` });
+    const result = sourced(envFile, 'printf %s "$GH_TOKEN"', testEnv({ PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` }));
     expect(result.stdout).toBe('tok-work');
   });
 
@@ -143,11 +185,10 @@ describe.skipIf(!POSIX)('session start and the GitHub account of a project (posi
     const { binDir } = fakeGhBin();
     const { envFile } = runSessionStart(cwd, binDir);
 
-    const result = sourced(envFile, 'printf %s "$GH_TOKEN"', {
-      ...process.env,
+    const result = sourced(envFile, 'printf %s "$GH_TOKEN"', testEnv({
       PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
       OMC_FAKE_GH_REFUSE: 'work',
-    });
+    }));
     expect(result.stdout).toBe('omc-account-unavailable');
     expect(result.stderr).toContain('OMC: GitHub account work is not available in gh');
     expect(result.stdout + result.stderr).not.toContain('tok-home');
@@ -160,11 +201,10 @@ describe.skipIf(!POSIX)('session start and the GitHub account of a project (posi
     const { binDir } = fakeGhBin();
     const { envFile } = runSessionStart(cwd, binDir);
 
-    const result = sourced(envFile, 'printf %s "$GH_TOKEN"', {
-      ...process.env,
+    const result = sourced(envFile, 'printf %s "$GH_TOKEN"', testEnv({
       PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
       GH_TOKEN: 'obcy',
-    });
+    }));
     expect(result.stdout).toBe('tok-work');
   });
 
@@ -178,7 +218,7 @@ describe.skipIf(!POSIX)('session start and the GitHub account of a project (posi
     const lines = readFileSync(envFile, 'utf-8').split('\n').filter((line) => line !== '');
     for (const line of lines) expect(line).toMatch(/^export [A-Z_]+=('')?[^ ;&|$`()]*$/);
     expect(lines).toContain('export GH_TOKEN=omc-account-unavailable');
-    expect(stdout).toContain('The PowerShell tool is on, so gh is blocked in this project');
+    expect(stdout).toContain('The PowerShell tool is on: OMC wrote a plain GH_TOKEN line');
   });
 
   it('a project without an account changes no file and calls no gh', () => {
@@ -218,6 +258,98 @@ describe.skipIf(!POSIX)('session start and the GitHub account of a project (posi
   });
 });
 
+describe.skipIf(!POSIX)('templates/hooks/session-start.mjs and the GitHub account of a project (posix)', () => {
+  let layout = '';
+
+  beforeAll(() => {
+    // The layout the installer writes: hooks/session-start.mjs beside hooks/lib.
+    layout = tempDir('template');
+    mkdirSync(join(layout, 'hooks'));
+    copyHookLibDir(join(layout, 'hooks', 'lib'));
+    copyFileSync(TEMPLATE, join(layout, 'hooks', 'session-start.mjs'));
+    provisionStandaloneStateLockBridge(REPO_ROOT, join(layout, 'hooks', 'lib', 'state-lock.mjs'));
+  });
+
+  function runTemplate(cwd: string, binDir: string, home: string, envFile: string) {
+    return spawnSync(NODE, [join(layout, 'hooks', 'session-start.mjs')], {
+      input: JSON.stringify({ cwd, session_id: 'omc-github-account-template', source: 'startup' }),
+      encoding: 'utf-8',
+      env: testEnv({
+        PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
+        HOME: home,
+        USERPROFILE: home,
+        CLAUDE_CONFIG_DIR: join(home, '.claude'),
+        CLAUDE_ENV_FILE: envFile,
+        GIT_CONFIG_GLOBAL: join(home, 'gitconfig'),
+        GIT_CONFIG_NOSYSTEM: '1',
+        OMC_NOTIFY: '0',
+        OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9',
+      }),
+      timeout: 60_000,
+    });
+  }
+
+  it('a project with an account writes the line the sourced GH_TOKEN reads', () => {
+    const cwd = repo();
+    setConfig(cwd, 'omc.githubAccount', 'work');
+    setConfig(cwd, 'omc.githubHost', 'github.com');
+    const home = tempDir('home');
+    const envFile = join(home, 'claude-env');
+    const { binDir } = fakeGhBin();
+    const result = runTemplate(cwd, binDir, home, envFile);
+
+    expect(result.status).toBe(0);
+    expect(readFileSync(envFile, 'utf-8')).toContain('if _omc_gh=$(env -u GH_TOKEN');
+    const token = sourced(envFile, 'printf %s "$GH_TOKEN"', testEnv({ PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` }));
+    expect(token.stdout).toBe('tok-work');
+  });
+
+  it('a repository at HOME, which is no workspace, gets its account too', () => {
+    // HOME itself is the repository: validateCwd stops at HOME, so the hook takes the no-workspace branch.
+    const home = tempDir('home-repo');
+    execFileSync('git', ['init', '-q', home], { env: testEnv() });
+    setConfig(home, 'omc.githubAccount', 'work');
+    setConfig(home, 'omc.githubHost', 'github.com');
+    const envFile = join(tempDir('env'), 'claude-env');
+    const { binDir } = fakeGhBin();
+    const result = runTemplate(home, binDir, home, envFile);
+
+    expect(result.status).toBe(0);
+    const token = sourced(envFile, 'printf %s "$GH_TOKEN"', testEnv({ PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}` }));
+    expect(token.stdout).toBe('tok-work');
+  });
+});
+
+describe.skipIf(!POSIX)('ensureGithubAccountEnv with a git that fails (posix)', () => {
+  it('a git call past its limit leaves the env file as it is and warns', () => {
+    const cwd = repo();
+    setConfig(cwd, 'omc.githubAccount', 'work');
+    setConfig(cwd, 'omc.githubHost', 'github.com');
+    const envFile = join(tempDir('env'), 'claude-env');
+    writeFileSync(envFile, 'export GIT_PAGER=cat\nexport GH_TOKEN=omc-account-unavailable\n');
+    const hanging = fakeBin('git', 'exec sleep 30');
+
+    const started = Date.now();
+    const warning = withPathFirst(hanging, () => ensureGithubAccountEnv(envFile, cwd, {}, 'linux'));
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(warning).toContain('could not be read from git config');
+    expect(readFileSync(envFile, 'utf-8')).toBe('export GIT_PAGER=cat\nexport GH_TOKEN=omc-account-unavailable\n');
+  }, 15_000);
+
+  it('a git failure other than "no key" leaves the env file as it is and warns', () => {
+    const cwd = repo();
+    setConfig(cwd, 'omc.githubAccount', 'work');
+    setConfig(cwd, 'omc.githubHost', 'github.com');
+    const envFile = join(tempDir('env'), 'claude-env');
+    writeFileSync(envFile, 'export GH_TOKEN=omc-account-unavailable\n');
+    const failing = fakeBin('git', 'echo "fatal: broken config" >&2\nexit 3');
+
+    const warning = withPathFirst(failing, () => ensureGithubAccountEnv(envFile, cwd, {}, 'linux'));
+    expect(warning).toContain('could not be read from git config');
+    expect(readFileSync(envFile, 'utf-8')).toBe('export GH_TOKEN=omc-account-unavailable\n');
+  });
+});
+
 describe('ensureGithubAccountEnv', () => {
   it('without an account returns an empty warning and leaves the file byte for byte and in time', () => {
     const cwd = repo();
@@ -228,6 +360,22 @@ describe('ensureGithubAccountEnv', () => {
     expect(ensureGithubAccountEnv(envFile, cwd, {}, 'linux')).toBe('');
     expect(readFileSync(envFile, 'utf-8')).toBe('export GIT_PAGER=cat\n');
     expect(statSync(envFile).mtimeMs).toBe(before);
+  });
+
+  it('a directory outside a repository has no account: no warning and no file', () => {
+    const dir = tempDir('plain');
+    const envFile = join(tempDir('env'), 'claude-env');
+
+    expect(ensureGithubAccountEnv(envFile, dir, {}, 'linux')).toBe('');
+    expect(existsSync(envFile)).toBe(false);
+  });
+
+  it('an account with no CLAUDE_ENV_FILE to write to gets a warning', () => {
+    const cwd = repo();
+    setConfig(cwd, 'omc.githubAccount', 'work');
+    setConfig(cwd, 'omc.githubHost', 'github.com');
+
+    expect(ensureGithubAccountEnv(undefined, cwd, {}, 'linux')).toContain('CLAUDE_ENV_FILE is not set');
   });
 
   it('removes its own earlier lines when the project no longer has an account', () => {
@@ -260,7 +408,7 @@ describe('ensureGithubAccountEnv', () => {
 
     const warning = ensureGithubAccountEnv(envFile, cwd, {}, 'win32');
     expect(readFileSync(envFile, 'utf-8')).toBe('export GH_TOKEN=omc-account-unavailable\n');
-    expect(warning).toContain('The PowerShell tool is on, so gh is blocked in this project');
+    expect(warning).toContain('The PowerShell tool is on: OMC wrote a plain GH_TOKEN line');
   });
 
   it('a GHE host gets its own token variable', () => {
@@ -287,6 +435,13 @@ describe('github-account lib', () => {
     expect(readGithubAccount(cwd)).toEqual({ invalid: true });
   });
 
+  it('readGithubAccount: the host is in lower case', () => {
+    const cwd = repo();
+    setConfig(cwd, 'omc.githubAccount', 'work');
+    setConfig(cwd, 'omc.githubHost', 'GitHub.com');
+    expect(readGithubAccount(cwd)).toEqual({ login: 'work', host: 'github.com' });
+  });
+
   it('readGithubAccount: a login over 39 characters is invalid', () => {
     const cwd = repo();
     setConfig(cwd, 'omc.githubAccount', 'a'.repeat(40));
@@ -306,9 +461,9 @@ describe('github-account lib', () => {
     expect(result).toMatchObject({ code: null, timedOut: false });
   });
 
-  it('accountToken returns the token of the login, and null when gh refuses', async () => {
+  it.skipIf(!POSIX)('accountToken returns the token of the login, and null when gh refuses', async () => {
     const { binDir } = fakeGhBin();
-    const env = { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`, GH_TOKEN: 'obcy' };
+    const env = testEnv({ PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`, GH_TOKEN: 'obcy' });
     expect(await accountToken({ login: 'work', host: 'github.com' }, env)).toBe('tok-work');
     expect(await accountToken({ login: 'work', host: 'github.com' }, { ...env, OMC_FAKE_GH_REFUSE: 'work' })).toBeNull();
   });
@@ -319,9 +474,9 @@ describe('github-account lib', () => {
     expect(tokenVariable('git.example.com')).toBe('GH_ENTERPRISE_TOKEN');
   });
 
-  it('powershellMayRun: off with 0, on with 1, and on win32 by default', () => {
-    expect(powershellMayRun({ CLAUDE_CODE_USE_POWERSHELL_TOOL: '0' }, 'win32')).toBe(false);
-    expect(powershellMayRun({ CLAUDE_CODE_USE_POWERSHELL_TOOL: '1' }, 'linux')).toBe(true);
+  it('powershellMayRun: 1, true, yes and on turn it on; 0, false, no and off turn it off, in any case', () => {
+    for (const value of ['1', 'true', 'YES', ' On ']) expect(powershellMayRun({ CLAUDE_CODE_USE_POWERSHELL_TOOL: value }, 'linux')).toBe(true);
+    for (const value of ['0', 'False', 'no', 'OFF']) expect(powershellMayRun({ CLAUDE_CODE_USE_POWERSHELL_TOOL: value }, 'win32')).toBe(false);
     expect(powershellMayRun({}, 'win32')).toBe(true);
     expect(powershellMayRun({}, 'linux')).toBe(false);
   });

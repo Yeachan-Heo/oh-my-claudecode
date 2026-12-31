@@ -7,23 +7,38 @@ const LOGIN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,38}$/;
 const HOST = /^[A-Za-z0-9.-]+$/;
 const TOKEN_VARIABLES = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'];
 const UNAVAILABLE = 'omc-account-unavailable';
+const GIT_CONFIG_TIMEOUT_MS = 2_000;
+// git's message for --local outside a repository. LC_ALL=C is set for the call, so the text does not depend on the locale.
+const NO_REPOSITORY = 'can only be used inside a git repository';
+const NO_ENV_FILE_WARNING = 'OMC: CLAUDE_ENV_FILE is not set, so the GitHub account of this project is not applied to gh in this session.';
+const UNREADABLE_WARNING = 'OMC: the GitHub account of this project could not be read from git config (git failed or took longer than 2 s). The session env file is left unchanged.';
 // The session-start lines this module owns. Found by their start, so a line written for another login is still ours.
 const OWN_LINE = /^(?:export (?:GH_TOKEN|GH_ENTERPRISE_TOKEN)=omc-account-unavailable$|if _omc_gh=\$\(env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh auth token )/;
 
-// Reads one value from the clone's local git config. Any failure (no repository, key not set) gives null.
-function gitConfigValue(cwd, name) {
-  const probe = spawnSync('git', ['config', '--local', '--get', name], { cwd, encoding: 'utf8', timeout: 5_000 });
-  if (probe.error || probe.status !== 0) return null;
-  return probe.stdout.replace(/\r?\n$/, '');
-}
-
 // null when the project has no account. { invalid: true } when a value is missing or malformed: the caller treats it as unavailable.
+// { unreadable: true } when git failed or ran past its limit: the caller keeps the session env file as it is.
+// One git call reads both keys. Exit 1 means neither key is set; a directory outside a repository has no account either.
+// git prints keys in lower case, and the last value of a key is the one `git config --get` returns.
 export function readGithubAccount(cwd) {
-  const login = gitConfigValue(cwd, 'omc.githubAccount');
-  const host = gitConfigValue(cwd, 'omc.githubHost');
+  const probe = spawnSync('git', ['config', '--local', '--get-regexp', '^omc\\.(githubaccount|githubhost)$'], {
+    cwd,
+    encoding: 'utf8',
+    timeout: GIT_CONFIG_TIMEOUT_MS,
+    env: { ...process.env, LC_ALL: 'C' },
+  });
+  if (probe.status === 1) return null;
+  if (probe.status === 128 && probe.stderr.includes(NO_REPOSITORY)) return null;
+  if (probe.error || probe.status !== 0) return { unreadable: true };
+  const values = new Map();
+  for (const line of probe.stdout.split(/\r?\n/)) {
+    const space = line.indexOf(' ');
+    values.set(space === -1 ? line : line.slice(0, space), space === -1 ? '' : line.slice(space + 1));
+  }
+  const login = values.get('omc.githubaccount') ?? null;
+  const host = values.get('omc.githubhost') ?? null;
   if (login === null && host === null) return null;
   if (login === null || host === null || !LOGIN.test(login) || !HOST.test(host)) return { invalid: true };
-  return { login, host };
+  return { login, host: host.toLowerCase() };
 }
 
 // Runs a program without a shell and without stdin. Past timeoutMs it kills the process, closes its streams and resolves at once,
@@ -79,10 +94,15 @@ export function tokenVariable(host) {
   return name === 'github.com' || name.endsWith('.ghe.com') ? 'GH_TOKEN' : 'GH_ENTERPRISE_TOKEN';
 }
 
-// True when the PowerShell tool may run in this session: off with CLAUDE_CODE_USE_POWERSHELL_TOOL=0, on with 1 or by default on Windows.
+const POWERSHELL_ON = new Set(['1', 'true', 'yes', 'on']);
+const POWERSHELL_OFF = new Set(['0', 'false', 'no', 'off']);
+
+// True when the PowerShell tool may run in this session. CLAUDE_CODE_USE_POWERSHELL_TOOL decides when set: 1, true, yes or on turn it on,
+// 0, false, no or off turn it off (any case). Otherwise it is on by default on Windows.
 export function powershellMayRun(env, platform) {
-  if (env.CLAUDE_CODE_USE_POWERSHELL_TOOL === '0') return false;
-  return platform === 'win32' || env.CLAUDE_CODE_USE_POWERSHELL_TOOL === '1';
+  const value = (env.CLAUDE_CODE_USE_POWERSHELL_TOOL ?? '').trim().toLowerCase();
+  if (POWERSHELL_OFF.has(value)) return false;
+  return POWERSHELL_ON.has(value) || platform === 'win32';
 }
 
 // The bash line: gets the token for the account with gh, and when that fails sets a value gh refuses and prints why.
@@ -105,7 +125,7 @@ function accountLines(account, env, platform) {
   if (powershellMayRun(env, platform)) {
     return {
       wanted: [`export ${variable}=${UNAVAILABLE}`],
-      warning: `The PowerShell tool is on, so gh is blocked in this project and git push uses account ${account.login}. To use gh, set CLAUDE_CODE_USE_POWERSHELL_TOOL=0 and restart Claude Code.`,
+      warning: `The PowerShell tool is on: OMC wrote a plain ${variable} line that sets a value gh does not accept, but a later line in the session env file can replace it. git push uses account ${account.login}. To use gh with this account, set CLAUDE_CODE_USE_POWERSHELL_TOOL=0 and restart Claude Code.`,
     };
   }
   return { wanted: [shellAccountLine(account, variable)], warning: '' };
@@ -124,16 +144,20 @@ function writeAtomic(file, text) {
 }
 
 // Replaces this module's earlier lines in the session env file with the lines for the project's account, and writes the file only
-// when its content changes. Returns a warning for the session, or ''. A project without an account gets no gh call and no write
-// (unless the file holds older lines of this module, which are then removed). Any error is swallowed: the env file is advisory.
+// when its content changes. Returns a warning for the session, or ''. The account is read first: a project without one gets no gh call
+// and no write (unless the file holds older lines of this module, which are then removed). When the account cannot be read, the file
+// is left as it is and the warning says so. An account with no CLAUDE_ENV_FILE to write to gets a warning. Any other error is swallowed:
+// the env file is advisory.
 export function ensureGithubAccountEnv(envFile, cwd, env, platform) {
-  if (!envFile) return '';
   try {
+    const account = readGithubAccount(cwd);
+    if (account?.unreadable) return UNREADABLE_WARNING;
+    if (!envFile) return account === null ? '' : NO_ENV_FILE_WARNING;
     const current = existsSync(envFile) ? readFileSync(envFile, 'utf8') : '';
     const lines = current === '' ? [] : current.replace(/\n$/, '').split('\n');
     const kept = lines.filter((line) => !OWN_LINE.test(line));
-    const { wanted, warning } = accountLines(readGithubAccount(cwd), env, platform);
-    if (kept.length === lines.length && wanted.length === 0) return '';
+    const { wanted, warning } = accountLines(account, env, platform);
+    if (kept.length === lines.length && wanted.length === 0) return warning;
     const next = [...kept, ...wanted];
     const text = next.length > 0 ? `${next.join('\n')}\n` : '';
     if (text !== current) writeAtomic(envFile, text);

@@ -10,7 +10,9 @@ export interface BoundedResult {
   timedOut: boolean;
 }
 
-export declare function readGithubAccount(cwd: string): GithubAccount | { invalid: true } | null;
+export declare function readGithubAccount(
+  cwd: string,
+): GithubAccount | { invalid: true } | { unreadable: true } | null;
 
 export declare function runBounded(
   file: string,

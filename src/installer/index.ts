@@ -328,6 +328,7 @@ export const STANDALONE_HOOK_LIB_FILES = [
   'finalize-config.mjs',
   'finalize-receipts.mjs',
   'finalize-verdict.mjs',
+  'github-account.mjs',
   'global-state-root.mjs',
   'jev-failure-series.mjs',
   'jev-failure-signature.mjs',
