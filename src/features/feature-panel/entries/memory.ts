@@ -60,7 +60,7 @@ const memory: GroupFile = {
           text: 'Conflicting notes are marked; with newest_wins the older one is removed or superseded.',
         },
       ],
-      surface: 'session',
+      surface: 'both',
       needs: [],
       docs: 'docs/TOOLS.md#write-guard-omc_memory_guard1',
     },
@@ -121,7 +121,7 @@ const memory: GroupFile = {
           text: 'Writes each queued entry as a file in the publish queue under the OMC state directory.',
         },
       ],
-      surface: 'session',
+      surface: 'both',
       needs: [
         {
           kind: 'env',
@@ -227,7 +227,7 @@ const memory: GroupFile = {
           text: 'Each rebuild makes one model call per earlier session, which uses your Claude usage.',
         },
       ],
-      surface: 'session',
+      surface: 'both',
       needs: [{ kind: 'program', anyOf: ['claude'] }],
       docs: 'docs/HOOKS.md',
     },

@@ -113,7 +113,7 @@ export async function deliverOnce(input: DeliverInput): Promise<DeliverResult> {
   if (!target) return { status: 'a2a_url_not_https' };
 
   // The card's methods come first: a card that cannot be read must leave no record behind.
-  const methods = rpcMethods(target.card);
+  const { methods } = target;
   const scope = scopeOf(input.agent, target.endpoint.href);
   const bindingSha256 = sha256Hex(JSON.stringify([input.agent.name, input.message, input.contextId ?? null]));
   const begun = beginEffect({ stateDir: input.stateDir, scope, key: input.idempotencyKey, bindingSha256 });
@@ -183,7 +183,7 @@ async function storedTask(input: StoredDeliveryInput): Promise<StoredTask> {
   const delivery: Delivery = {
     agent: input.agent,
     endpoint: target.endpoint.href,
-    methods: rpcMethods(target.card),
+    methods: target.methods,
     env,
     stateDir: input.stateDir,
     scope,
@@ -218,16 +218,30 @@ function instanceId(stateDir: string): string {
   return readFileSync(file, 'utf8').trim();
 }
 
-/** The agent card and its endpoint; undefined when the card's url is not an allowed endpoint. */
+/**
+ * The agent card, its endpoint and its RPC methods; undefined when the endpoint is not an allowed address. A card with no
+ * url names its address in supportedInterfaces (A2A 1.0), and the methods follow that interface's protocolVersion.
+ */
 async function cardEndpoint(
   agent: A2aAgentEntry,
   env: NodeJS.ProcessEnv,
-): Promise<{ card: Record<string, unknown>; endpoint: URL } | undefined> {
+): Promise<{ card: Record<string, unknown>; endpoint: URL; methods: RpcMethods } | undefined> {
   const card = await fetchAgentCard(agent, env);
   if (!isRecord(card)) throw new Error(`agent card for "${agent.name}" is not a JSON object`);
-  if (typeof card.url !== 'string') throw new Error(`agent card for "${agent.name}" has no url`);
-  const endpoint = new URL(card.url);
-  return isAllowedEndpoint(endpoint) ? { card, endpoint } : undefined;
+  const iface = typeof card.url === 'string' ? undefined : jsonRpcInterface(card);
+  const address = typeof card.url === 'string' ? card.url : iface?.url;
+  if (typeof address !== 'string') throw new Error(`agent card for "${agent.name}" has no url`);
+  const endpoint = new URL(address);
+  if (!isAllowedEndpoint(endpoint)) return undefined;
+  return { card, endpoint, methods: rpcMethods(iface ?? card) };
+}
+
+/** The first JSONRPC interface of a card that lists its addresses in supportedInterfaces (A2A 1.0). */
+function jsonRpcInterface(card: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (!Array.isArray(card.supportedInterfaces)) return undefined;
+  return card.supportedInterfaces.find(
+    (item): item is Record<string, unknown> => isRecord(item) && item.protocolBinding === 'JSONRPC' && typeof item.url === 'string',
+  );
 }
 
 /**
@@ -388,10 +402,12 @@ function declaresMessageIdIdempotency(card: Record<string, unknown>): boolean {
 }
 
 function taskOf(result: unknown): RemoteTask | undefined {
-  if (!isRecord(result) || typeof result.id !== 'string' || !TASK_ID.test(result.id)) return undefined;
-  if (!isRecord(result.status) || typeof result.status.state !== 'string') return undefined;
-  const artifactCount = Array.isArray(result.artifacts) ? result.artifacts.length : 0;
-  return { id: result.id, state: result.status.state, artifactCount };
+  // A 1.0 SendMessage answer carries the task under `task`; a pre-1.0 answer, and GetTask, carry the task itself.
+  const task = isRecord(result) && isRecord(result.task) ? result.task : result;
+  if (!isRecord(task) || typeof task.id !== 'string' || !TASK_ID.test(task.id)) return undefined;
+  if (!isRecord(task.status) || typeof task.status.state !== 'string') return undefined;
+  const artifactCount = Array.isArray(task.artifacts) ? task.artifacts.length : 0;
+  return { id: task.id, state: task.status.state, artifactCount };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

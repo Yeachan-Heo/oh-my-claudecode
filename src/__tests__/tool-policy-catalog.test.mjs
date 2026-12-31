@@ -720,3 +720,29 @@ describe('tool policy hook: review fixes', () => {
     expect(decisionOf(callTool('Bash', { command: 'docker system prune -af' }))).toBe('deny');
   });
 });
+
+describe('tool policy hook: sudo with clustered short options', () => {
+  // Before the fix the user of -iu or -Eu was read as the command, so the policy behind the real command never ran.
+  it('reads kubectl behind sudo -iu deploy', () => {
+    writeUser({ enabledPolicies: ['infra-kubectl-delete'] });
+    expect(decisionOf(callTool('Bash', { command: 'sudo -iu deploy kubectl delete pod x' }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: 'sudo -iu deploy ls' }))).toBe('allow');
+  });
+
+  it('reads rm behind sudo -Eu root and sudo -uroot', () => {
+    writeUser({ enabledPolicies: ['block-rm-rf'] });
+    expect(decisionOf(callTool('Bash', { command: 'sudo -Eu root rm -rf katalog' }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: 'sudo -uroot rm -rf katalog' }))).toBe('deny');
+  });
+
+  it('reads psql behind sudo -iu postgres', () => {
+    writeUser({ enabledPolicies: ['block-sql-destructive'] });
+    expect(decisionOf(callTool('Bash', { command: "sudo -iu postgres psql -c 'DROP TABLE t'" }))).toBe('deny');
+  });
+
+  it('reads the command behind sudo -i without a value as before', () => {
+    writeUser({ enabledPolicies: ['infra-kubectl-delete'] });
+    expect(decisionOf(callTool('Bash', { command: 'sudo -i kubectl delete pod x' }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: 'sudo -i ls' }))).toBe('allow');
+  });
+});

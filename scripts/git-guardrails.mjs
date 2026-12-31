@@ -39,8 +39,10 @@ import { existsSync, readFileSync, realpathSync } from 'fs';
 import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'path';
 import { homedir } from 'node:os';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readStdin } from './lib/stdin.mjs';
+import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { SANDBOX_TOOL_PATTERN, sandboxRuns } from './lib/sandbox-guard.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
@@ -3719,7 +3721,7 @@ function snapshotTarget(target, directory, cleanLabel, deadline) {
     // snapshot budget and refuse every removal. The note names the directories it leaves out.
     const path = worktreePathOf(target);
     if (path === null) return { path: null, stashRef: null, snapshotComplete: false, incompleteReasons: ['target-unknown'] };
-    return preserveDirtyWorktree(resolve(target.dir, path), {
+    return preserveDirtyWorktree(path, {
       maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
       cleanArgs: ['-ffdx'],
       // A named directory that is not a work tree top is copied alone, not as the work tree around it.
@@ -3802,12 +3804,31 @@ function branchMayExist(target) {
   return presence !== 'absent';
 }
 
-// The path of the work tree that git worktree remove names (the last word after remove that is not an option), or null when that path is not
-// read as written or the directory of the command is not known.
+// The absolute path of the work tree that git worktree remove names (the last word after remove that is not an option), or null when that word is
+// not read as written or the directory of the command is not known. git names a work tree by its full path or by the end of its path (feature for
+// ../wt/feature): the work tree git lists for that name is the one copied, and the word as written is copied when git lists none or several.
 function worktreePathOf(target) {
   const words = (target.gitArgs ?? []).slice(1).filter((arg) => arg !== '--' && !arg.startsWith('-'));
-  const path = words.at(-1);
-  return path !== undefined && !target.targetUncertain && LITERAL_PATH.test(path) ? path : null;
+  const word = words.at(-1);
+  if (word === undefined || target.targetUncertain || !LITERAL_PATH.test(word)) return null;
+  const written = resolve(target.dir, word);
+  return namedWorktree(listedWorktrees(target.dir), written, word) ?? written;
+}
+
+// The paths of the work trees of the repository at dir, as git worktree list --porcelain prints them; null when git cannot list them.
+function listedWorktrees(dir) {
+  const result = spawnSync('git', ['-C', dir, 'worktree', 'list', '--porcelain'], { encoding: 'utf8', timeout: BOUNDED_GIT_TIMEOUT_MS, windowsHide: true });
+  if (result.status !== 0) return null;
+  return result.stdout.split('\n').filter((line) => line.startsWith('worktree ')).map((line) => line.slice('worktree '.length));
+}
+
+// The listed work tree that git worktree remove names: the one at the full path written (resolved against the directory of the command), else the
+// only one whose path ends with the word on whole path segments. Null when git lists none, or when none or several match.
+function namedWorktree(listed, written, word) {
+  if (listed === null) return null;
+  if (listed.includes(written)) return written;
+  const suffixed = listed.filter((path) => path.endsWith(`/${word}`));
+  return suffixed.length === 1 ? suffixed[0] : null;
 }
 
 /**

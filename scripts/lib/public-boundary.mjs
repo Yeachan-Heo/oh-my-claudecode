@@ -77,7 +77,22 @@ const GH_COMMAND_SWITCH_FLAGS = new Map([
 ]);
 // Wrappers that run the command after them, and the options of a wrapper that take a value.
 const WRAPPERS = new Set(['env', 'command', 'exec', 'nohup', 'nice', 'time', 'sudo']);
-const WRAPPER_VALUE_OPTIONS = new Set(['-u', '-C', '-n', '-g', '-D', '--chdir']);
+// The options that take a value, per wrapper: `sudo -n` is a switch and `nice -n 10` takes its value, so one set cannot serve both.
+// A wrapper not listed takes no value option (`command -p`, `nohup`).
+const WRAPPER_VALUE_OPTIONS = new Map([
+  ['env', new Set(['-u', '--unset', '-C', '--chdir'])],
+  ['nice', new Set(['-n', '--adjustment'])],
+  [
+    'sudo',
+    new Set([
+      '-C', '-D', '-g', '-p', '-R', '-r', '-t', '-T', '-U', '-u',
+      '--chdir', '--chroot', '--close-from', '--command-timeout', '--group',
+      '--other-user', '--prompt', '--role', '--type', '--user',
+    ]),
+  ],
+  ['time', new Set(['-f', '-o', '--format', '--output'])],
+  ['exec', new Set(['-a'])],
+]);
 // `timeout [option] duration command`: the options that take a value; the duration follows the options.
 const TIMEOUT_VALUE_OPTIONS = new Set(['-s', '-k', '--signal', '--kill-after']);
 const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
@@ -672,6 +687,16 @@ function commandName(word) {
   return word.includes(UNKNOWN_WORD) && /[\u0000$})`]/.test(name) ? UNKNOWN_WORD : name;
 }
 
+// The words an option of a wrapper takes with it: 2 when its value is the next word (`-u bob`, `--user bob`, `-nu bob`), else 1.
+// A short option whose value is in the same word (`-ubob`) takes no next word.
+function wrapperOptionWidth(word, values) {
+  if (word.startsWith('--')) return values.has(word) ? 2 : 1;
+  for (let k = 1; k < word.length; k += 1) {
+    if (values.has(`-${word[k]}`)) return k === word.length - 1 ? 2 : 1;
+  }
+  return 1;
+}
+
 // The words of a simple command without what stands in front of the command name: environment assignments, reserved
 // words, wrappers, the options of `xargs`, and the options and duration of `timeout`.
 function unwrapped(words) {
@@ -685,7 +710,8 @@ function unwrapped(words) {
     } else if (WRAPPERS.has(name)) {
       // Before the reserved words: `time` is both, and the options after it belong to the wrapper (`time -p git push`).
       i += 1;
-      while (i < words.length && words[i].startsWith('-')) i += WRAPPER_VALUE_OPTIONS.has(words[i]) ? 2 : 1;
+      const values = WRAPPER_VALUE_OPTIONS.get(name) ?? new Set();
+      while (i < words.length && words[i].startsWith('-')) i += wrapperOptionWidth(words[i], values);
     } else if (RESERVED_BEFORE_COMMAND.has(word)) {
       i += 1;
     } else if (name === 'xargs') {
@@ -1309,7 +1335,8 @@ function pushOperands(words) {
 }
 
 // The revisions that a push sends, from the words after the push subcommand: the source of each refspec (`src`, `+src`,
-// `src:dst`, or `tag <name>` for refs/tags/<name>; a `:dst` refspec sends none), then the branches, refs or tags of --all,
+// `src:dst`, or `tag <name>` for refs/tags/<name>; a `:dst` refspec deletes and sends none; `:` and `+:` are the matching
+// refspec, which sends the branches of --branches), then the branches, refs or tags of --all,
 // --mirror, --branches and --tags. HEAD when the push names no refspec and none of those options. A deletion sends none.
 // Null when a source cannot be read (a shell expansion in the source, before any colon).
 function pushSources(words) {
@@ -1323,6 +1350,10 @@ function pushSources(words) {
       i += 1;
       if (refspecs[i].includes(UNKNOWN_WORD)) return null;
       sources.push(`refs/tags/${refspecs[i]}`);
+      continue;
+    }
+    if (spec === ':' || spec === '+:') {
+      sources.push('--branches');
       continue;
     }
     const colon = spec.indexOf(':');

@@ -288,6 +288,31 @@ describe('switches of the both surface and readByOmc values that omc loads at st
     },
   );
 
+  it.each(['memory-guard', 'memory-publish', 'auto-memory', 'private-tags', 'secrets-helper', 'secrets-op'])(
+    'loads the %s switch from settings.json now that its surface is both, and a shell value wins',
+    (id) => {
+      const sw = envSwitchOf(id);
+      const dir = configDir(`both-moved-${id}`, { env: { [sw.env]: sw.on } });
+      expect(loadRegistry({}, dir).get(sw.env)).toBe(sw.on);
+
+      // Control: a value the registry does not know is not loaded.
+      const unknown = configDir(`both-moved-${id}-unknown`, { env: { [sw.env]: 'not-a-known-value' } });
+      expect(loadRegistry({}, unknown).has(sw.env)).toBe(false);
+
+      // A shell value wins over the file, also the off value.
+      const shell: NodeJS.ProcessEnv = { [sw.env]: sw.off };
+      expect(loadRegistry(shell, dir).has(sw.env)).toBe(false);
+      expect(shell[sw.env]).toBe(sw.off);
+    },
+  );
+
+  it('does not load a token of a both feature from settings.json, since it is not a readByOmc value', () => {
+    const dir = configDir('both-token', { env: { OMC_NOTION_TOKEN: 'ntn_invented_token' } });
+    const env: NodeJS.ProcessEnv = {};
+    expect(loadRegistry(env, dir).has('OMC_NOTION_TOKEN')).toBe(false);
+    expect(env.OMC_NOTION_TOKEN).toBeUndefined();
+  });
+
   it.each(['preserve-dirty', 'auto-checkpoint'])('passes an opt-out of %s in settings.json on to the container of a team worker', (id) => {
     const sw = envSwitchOf(id);
     const env: NodeJS.ProcessEnv = { OMC_TEAM_CONTAINER_IMAGE: 'worker:1' };
