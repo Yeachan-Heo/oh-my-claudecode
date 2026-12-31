@@ -1,5 +1,5 @@
 import { readFileSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { isAbsolute } from 'node:path';
 import bundledPaneRules from './pane-rules.json' with { type: 'json' };
 import { BUILTIN_AGENT_TYPES, isBuiltinAgentType, type BuiltinAgentType } from './providers.js';
 
@@ -123,14 +123,18 @@ function stringAt(value: unknown, path: FieldPath): string {
   return value;
 }
 
-// Whether a pattern can take exponential time, in the parts this check reads: a group that holds an alternative, an
-// optional part or a repeat, and is then repeated by a strong quantifier. A backreference or a lookbehind is refused too.
-// Null when the pattern passes; the pattern has already compiled.
-function unsafePatternReason(source: string): string | null {
+// Whether a pattern can take exponential or polynomial time, in the parts this check reads. A group that holds an
+// alternative, an optional part or a repeat is refused when it is repeated more than three times, or without a bound.
+// More than two repeats that can run long may not follow each other, with no group between them. A backreference and a
+// lookbehind are refused too. Null when the pattern passes; the pattern has already compiled.
+function unsafePatternReason(source: string, flags: string): string | null {
+  const unicode = flags.includes('u');
   const groups: { risky: boolean }[] = [];
   let inClass = false;
   // Whether the token just read closed a group, and whether that group holds an alternative or a repeat. Null otherwise.
   let closedGroupRisky: boolean | null = null;
+  // How many repeats that can run long follow each other, with no group or alternative between them.
+  let chain = 0;
   for (let i = 0; i < source.length; i++) {
     const char = source[i]!;
     const afterGroup = closedGroupRisky;
@@ -141,7 +145,7 @@ function unsafePatternReason(source: string): string | null {
         return 'a backreference is not allowed';
       }
       const close = source.indexOf('}', i + 2);
-      if ((next === 'u' || next === 'p' || next === 'P') && source[i + 2] === '{' && close >= 0) i = close;
+      if (unicode && (next === 'u' || next === 'p' || next === 'P') && source[i + 2] === '{' && close >= 0) i = close;
       else i++;
       continue;
     }
@@ -160,17 +164,26 @@ function unsafePatternReason(source: string): string | null {
         i += source[i + 2] === '<' ? 1 : 2;
       }
       groups.push({ risky: false });
+      chain = 0;
     } else if (char === ')') {
       closedGroupRisky = groups.pop()?.risky ?? false;
+      chain = 0;
     } else if (char === '|') {
       for (const group of groups) group.risky = true;
+      chain = 0;
     } else {
       const quantifier = quantifierAt(source, i);
       if (quantifier !== null) {
-        if (afterGroup === true && quantifier.strong) {
+        if (afterGroup === true && quantifier.upper > 3) {
           return 'a group with an alternative, an optional part or a repeat is repeated';
         }
         for (const group of groups) group.risky = true;
+        if (quantifier.upper === Infinity) {
+          chain += 1;
+          if (chain > 2) return 'more than two repeats that can run long follow each other';
+        } else {
+          chain = 0;
+        }
         i += quantifier.length - 1;
       }
     }
@@ -178,29 +191,28 @@ function unsafePatternReason(source: string): string | null {
   return null;
 }
 
-// The quantifier that starts at `index`, with its lazy "?", or null. `strong` is a repeat that can run long: "*", "+",
-// "{n,}", and "{n}" or "{n,m}" whose largest count is above 10. "?" and "{0,3}" are not.
-function quantifierAt(source: string, index: number): { length: number; strong: boolean } | null {
+// The quantifier that starts at `index`, with its lazy "?", or null. `upper` is the largest count of repeats: Infinity for
+// "*", "+" and "{n,}".
+function quantifierAt(source: string, index: number): { length: number; upper: number } | null {
   const char = source[index];
   let length: number;
-  let strong: boolean;
+  let upper: number;
   if (char === '*' || char === '+') {
     length = 1;
-    strong = true;
+    upper = Infinity;
   } else if (char === '?') {
     length = 1;
-    strong = false;
+    upper = 1;
   } else if (char === '{') {
     const match = /^\{(\d+)(?:(,)(\d*))?\}/.exec(source.slice(index));
     if (match === null) return null;
-    const upper = match[2] === undefined ? Number(match[1]) : match[3] === '' ? Infinity : Number(match[3]);
     length = match[0].length;
-    strong = upper > 10;
+    upper = match[2] === undefined ? Number(match[1]) : match[3] === '' ? Infinity : Number(match[3]);
   } else {
     return null;
   }
   if (source[index + length] === '?') length += 1;
-  return { length, strong };
+  return { length, upper };
 }
 
 function patternAt(value: unknown, path: FieldPath): PatternRule {
@@ -217,9 +229,19 @@ function patternAt(value: unknown, path: FieldPath): PatternRule {
   } catch (error) {
     reject(path, `not a regular expression: ${(error as SyntaxError).message}`);
   }
-  const unsafe = unsafePatternReason(source);
+  const unsafe = unsafePatternReason(source, flags);
   if (unsafe !== null) reject([...path, 'source'], unsafe);
   return { source, flags };
+}
+
+// The idle prompt is the line the input box is drawn on. A pattern that matches an empty line would read every screen as
+// ready, so a file with one is refused.
+function promptAt(value: unknown, path: FieldPath): PatternRule {
+  const pattern = patternAt(value, path);
+  if (new RegExp(pattern.source, pattern.flags).test('')) {
+    reject(path, 'matches an empty line; a prompt must need a character');
+  }
+  return pattern;
 }
 
 function requiredField(record: Record<string, unknown>, key: string, path: FieldPath): unknown {
@@ -245,7 +267,7 @@ function providerRulesAt(value: unknown, path: FieldPath): ProviderRules {
   ]);
   const rules: ProviderRules = {};
   if (record.idlePromptLine !== undefined) {
-    rules.idlePromptLine = patternAt(record.idlePromptLine, [...path, 'idlePromptLine']);
+    rules.idlePromptLine = promptAt(record.idlePromptLine, [...path, 'idlePromptLine']);
   }
   if (record.busyLines !== undefined) rules.busyLines = patternListAt(record.busyLines, [...path, 'busyLines']);
   if (record.startupBannerLines !== undefined) {
@@ -269,7 +291,7 @@ function sharedAt(value: unknown, path: FieldPath, complete: boolean): Partial<S
   const record = objectAt(value, path, PATTERN_FIELDS);
   const shared: Partial<SharedRules> = {};
   const idlePromptLine = fieldAt(record, 'idlePromptLine', path, complete);
-  if (idlePromptLine !== undefined) shared.idlePromptLine = patternAt(idlePromptLine, [...path, 'idlePromptLine']);
+  if (idlePromptLine !== undefined) shared.idlePromptLine = promptAt(idlePromptLine, [...path, 'idlePromptLine']);
   const busyLines = fieldAt(record, 'busyLines', path, complete);
   if (busyLines !== undefined) shared.busyLines = patternListAt(busyLines, [...path, 'busyLines']);
   const startupBannerLines = fieldAt(record, 'startupBannerLines', path, complete);
@@ -453,6 +475,7 @@ const RULES_FILE_PROGRAMS = BUILTIN_AGENT_TYPES.filter((program) => program !== 
 interface FileStamp {
   readonly mtimeMs: number;
   readonly size: number;
+  readonly regular: boolean;
 }
 
 /** A rules file as last read. `rules` is null when the file is absent or does not check. */
@@ -475,9 +498,16 @@ function warnOnce(path: string, reason: string): void {
   console.warn(message);
 }
 
+// The path must be absolute, so every process reads the same file, and a relative one is never read from the working
+// directory.
 function userRulesPath(): string | null {
   const value = process.env.OMC_PANE_RULES_FILE;
-  return value === undefined || value.trim() === '' ? null : resolve(value);
+  if (value === undefined || value.trim() === '') return null;
+  if (!isAbsolute(value)) {
+    warnOnce(value, 'the path is not absolute');
+    return null;
+  }
+  return value;
 }
 
 function isMissingFile(error: unknown): boolean {
@@ -489,7 +519,7 @@ function isMissingFile(error: unknown): boolean {
 function fileStamp(path: string): FileStamp | null {
   try {
     const stat = statSync(path);
-    return { mtimeMs: stat.mtimeMs, size: stat.size };
+    return { mtimeMs: stat.mtimeMs, size: stat.size, regular: stat.isFile() };
   } catch (error) {
     if (!isMissingFile(error)) warnOnce(path, errorMessage(error));
     return null;
@@ -501,11 +531,17 @@ function sameStamp(a: FileStamp | null, b: FileStamp | null): boolean {
   return a.mtimeMs === b.mtimeMs && a.size === b.size;
 }
 
-// Reads the file again only when its modification time or size has changed; the previous object is kept otherwise.
+// Reads the file again only when its modification time or size has changed; the previous object is kept otherwise. A file
+// that cannot be checked or read has no stamp, so the next check tries it again.
 function refreshSource(previous: RulesSource | null, path: string): RulesSource {
   const stamp = fileStamp(path);
+  if (stamp === null) return { path, stamp: null, rules: null };
   if (previous !== null && previous.path === path && sameStamp(previous.stamp, stamp)) return previous;
-  if (stamp === null) return { path, stamp, rules: null };
+  // A FIFO or a directory is refused before it is read: reading a FIFO would block the process.
+  if (!stamp.regular) {
+    warnOnce(path, 'it is not a regular file');
+    return { path, stamp, rules: null };
+  }
   if (stamp.size > MAX_RULES_FILE_BYTES) {
     warnOnce(path, 'the file is larger than 64 KiB');
     return { path, stamp, rules: null };
@@ -515,7 +551,7 @@ function refreshSource(previous: RulesSource | null, path: string): RulesSource 
     text = readFileSync(path, 'utf8');
   } catch (error) {
     warnOnce(path, errorMessage(error));
-    return { path, stamp, rules: null };
+    return { path, stamp: null, rules: null };
   }
   const parsed = parsePaneRules(text, { complete: false });
   if (!parsed.ok) {

@@ -247,8 +247,29 @@ describe('parsePaneRules', () => {
     ['^(?:a|aa){40}$'],
     ['(a|aa){0,1000}$'],
     ['(?:a|aa)*'],
+    ['(a+){10}$'],
+    ['(\\w+\\s?){10}$'],
+    ['((a|a){10}){10}$'],
+    ['(\\p{1,100})+$'],
   ])('refuses the repeat of a group that can run long: %s', (source) => {
     expect(refusal(withBusyPattern(source))).toMatch(/shared\.busyLines\.0\.source: a group with an alternative/);
+  });
+
+  it('refuses repeats that follow each other, which can take polynomial time', () => {
+    expect(refusal(withBusyPattern('a*a*a*a*a*b'))).toMatch(
+      /shared\.busyLines\.0\.source: more than two repeats that can run long follow each other/,
+    );
+  });
+
+  it('reads \\p as a property escape only with the u flag', () => {
+    expect(parsePaneRules(withBusyPattern('\\p{L}+', 'u'), { complete: true }).ok).toBe(true);
+  });
+
+  it('refuses an idle prompt that matches an empty line', () => {
+    const shared = { ...VALID.shared, idlePromptLine: { source: '^', flags: '' } };
+    expect(refusal(JSON.stringify({ ...VALID, shared }))).toMatch(
+      /invalid pane rules at shared\.idlePromptLine: matches an empty line/,
+    );
   });
 
   it.each([['^(?:a|aa){0,3}$'], ['(?:ab)+$'], ['a{0,3}b?c+'], ['(?:\\s+[A-Za-z]+){0,3}'], ['((ab)+)?c']])(

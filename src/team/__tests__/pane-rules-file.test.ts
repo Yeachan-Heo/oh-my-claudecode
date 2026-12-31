@@ -6,20 +6,28 @@ import type { CliAgentType } from '../model-contract.js';
 import { activePaneRules, resetPaneRulesCacheForTests } from '../pane-rules.js';
 import { detectPaneTrustPromptKind, paneHasActiveTask, paneLooksReady } from '../pane-readiness.js';
 
-// Counts the calls of the two file reads that pane-rules.ts makes; each call still runs the real function.
-const fsCalls = vi.hoisted(() => ({ statSync: 0, readFileSync: 0 }));
+// Counts the calls of the two file reads that pane-rules.ts makes, and can make the next reads fail. Each call still runs
+// the real function.
+const fsCalls = vi.hoisted(() => ({ statSync: 0, readFileSync: 0, failReads: 0 }));
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
-  const counted = <F extends (...args: never[]) => unknown>(name: 'statSync' | 'readFileSync', fn: F): F =>
-    ((...args: Parameters<F>) => {
-      fsCalls[name] += 1;
-      return fn(...args);
-    }) as unknown as F;
+  const statOriginal = actual.statSync as unknown as (...args: unknown[]) => unknown;
+  const readOriginal = actual.readFileSync as unknown as (...args: unknown[]) => unknown;
   return {
     ...actual,
-    statSync: counted('statSync', actual.statSync),
-    readFileSync: counted('readFileSync', actual.readFileSync),
+    statSync: (...args: unknown[]) => {
+      fsCalls.statSync += 1;
+      return statOriginal(...args);
+    },
+    readFileSync: (...args: unknown[]) => {
+      fsCalls.readFileSync += 1;
+      if (fsCalls.failReads > 0) {
+        fsCalls.failReads -= 1;
+        throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+      }
+      return readOriginal(...args);
+    },
   };
 });
 
@@ -35,6 +43,7 @@ function writeUser(value: unknown): void {
 
 const CODEX = 'codex' as CliAgentType;
 const CURSOR = 'cursor' as CliAgentType;
+const READY_PROMPT = { providers: { codex: { idlePromptLine: { source: '^READY>', flags: '' } } } };
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'pane-rules-file-'));
@@ -50,6 +59,7 @@ afterEach(() => {
   vi.useRealTimers();
   warn.mockRestore();
   resetPaneRulesCacheForTests();
+  fsCalls.failReads = 0;
   for (const [key, value] of Object.entries(savedEnv)) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -58,8 +68,6 @@ afterEach(() => {
 });
 
 describe('a user file that sets the idle prompt of one program', () => {
-  const READY_PROMPT = { providers: { codex: { idlePromptLine: { source: '^READY>', flags: '' } } } };
-
   it('makes the screen ready for that program', () => {
     writeUser(READY_PROMPT);
     expect(paneLooksReady('READY>', CODEX)).toBe(true);
@@ -69,26 +77,33 @@ describe('a user file that sets the idle prompt of one program', () => {
     expect(paneLooksReady('READY>', CODEX)).toBe(false);
   });
 
-  it('is not ready while a built-in choice dialog is drawn, as with "› 1. Trust" above the prompt', () => {
+  it('is not ready while a choice dialog is drawn, found by its footer under the built-in prompt', () => {
     writeUser(READY_PROMPT);
-    expect(paneLooksReady('› 1. Trust\nREADY>', CODEX)).toBe(false);
+    expect(paneLooksReady('> x\nEsc to cancel\nREADY>', CODEX)).toBe(false);
   });
 
-  it('keeps the trust window and the keys sent to it the same as without the file', () => {
-    const hooks = [
-      'Hooks need review',
-      'Continue without trusting',
-      'Press enter to confirm or esc to go back',
-    ].join('\n');
-    const withoutFile = [detectPaneTrustPromptKind(hooks, CODEX), paneLooksReady(hooks, CODEX)];
-    writeUser({ providers: { codex: { idlePromptLine: { source: '^', flags: '' } } } });
+  it('is not ready while a focused choice is drawn in the last 12 lines, above the prompt', () => {
+    writeUser(READY_PROMPT);
+    expect(paneLooksReady('› 1. Trust\n> x\nREADY>', CODEX)).toBe(false);
+  });
+
+  it('reads a trust window and its answer as without the file', () => {
+    const screen = 'Trust this folder?\n› 1. Yes\n  2. No';
+    const withoutFile = [detectPaneTrustPromptKind(screen, CODEX), paneLooksReady(screen, CODEX)];
+    writeUser({ providers: { codex: { idlePromptLine: { source: '^.', flags: '' } } } });
     vi.advanceTimersByTime(5_000);
-    expect([detectPaneTrustPromptKind(hooks, CODEX), paneLooksReady(hooks, CODEX)]).toEqual(withoutFile);
-    expect(withoutFile).toEqual(['codex_hooks', true]);
+    expect([detectPaneTrustPromptKind(screen, CODEX), paneLooksReady(screen, CODEX)]).toEqual(withoutFile);
+    expect(withoutFile).toEqual(['codex_directory', false]);
+    // The file is in effect: a line the built-in prompt does not read is ready with it.
+    expect(paneLooksReady('xyz', CODEX)).toBe(true);
   });
 
-  it('does not change the reader of a Claude pane, nor a call without a program', () => {
-    writeUser({ providers: { claude: { idlePromptLine: { source: '^READY>', flags: '' } } } });
+  it('does not change the reader of a Claude pane, nor a call without a program, while a shared field reaches codex', () => {
+    writeUser({
+      shared: { idlePromptLine: { source: '^READY>', flags: '' } },
+      providers: { claude: { idlePromptLine: { source: '^READY>', flags: '' } } },
+    });
+    expect(paneLooksReady('READY>', CODEX)).toBe(true);
     expect(paneLooksReady('READY>', 'claude' as CliAgentType)).toBe(false);
     expect(paneLooksReady('READY>')).toBe(false);
   });
@@ -128,13 +143,19 @@ describe('a file that does not check', () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('not a built-in provider'));
   });
 
+  it('is refused for an idle prompt that matches an empty line, and the built-in rules stay', () => {
+    writeUser({ providers: { codex: { idlePromptLine: { source: '^', flags: '' } } } });
+    expect(paneLooksReady('READY>', CODEX)).toBe(false);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('matches an empty line'));
+  });
+
   it('is refused above 64 KiB, and the built-in rules stay', () => {
     writeFileSync(userFile, JSON.stringify({ providers: {}, pad: 'x'.repeat(65 * 1024) }));
     expect(paneHasActiveTask('esc to interrupt', CODEX)).toBe(true);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('the file is larger than 64 KiB'));
   });
 
-  it('is warned about once per distinct reason, however often the file is read again', () => {
+  it('is warned about once per distinct reason, and read again when it changes back', () => {
     writeUser({ providers: { codex: { busyLines: [{ source: '(a+)+$', flags: '' }] } } });
     paneHasActiveTask('x', CODEX);
     expect(warn).toHaveBeenCalledTimes(1);
@@ -143,14 +164,40 @@ describe('a file that does not check', () => {
     paneHasActiveTask('x', CODEX);
     expect(warn).toHaveBeenCalledTimes(2);
     vi.advanceTimersByTime(5_000);
+    writeUser({ providers: { codex: { busyLines: [{ source: '(a+)+$', flags: '' }] } } });
+    const reads = fsCalls.readFileSync;
     paneHasActiveTask('x', CODEX);
+    expect(fsCalls.readFileSync).toBeGreaterThan(reads);
     expect(warn).toHaveBeenCalledTimes(2);
   });
 
-  it('does not throw for a user file that is a directory', () => {
+  it('is refused for a path that is not a regular file, before it is read', () => {
     mkdirSync(userFile);
+    const reads = fsCalls.readFileSync;
     expect(() => paneHasActiveTask('esc to interrupt', CODEX)).not.toThrow();
     expect(paneHasActiveTask('esc to interrupt', CODEX)).toBe(true);
+    expect(fsCalls.readFileSync).toBe(reads);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('it is not a regular file'));
+  });
+});
+
+describe('the path of the file', () => {
+  it('ignores a relative path with a warning, and reads no file', () => {
+    process.env.OMC_PANE_RULES_FILE = 'user-rules.json';
+    resetPaneRulesCacheForTests();
+    fsCalls.statSync = 0;
+    expect(paneHasActiveTask('esc to interrupt', CODEX)).toBe(true);
+    expect(fsCalls.statSync).toBe(0);
+    expect(warn).toHaveBeenCalledWith('Pane rules in user-rules.json were ignored: the path is not absolute');
+  });
+
+  it('retries a file whose read failed once, at the next check five seconds later', () => {
+    writeUser(READY_PROMPT);
+    fsCalls.failReads = 1;
+    expect(paneLooksReady('READY>', CODEX)).toBe(false);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('EACCES'));
+    vi.advanceTimersByTime(5_000);
+    expect(paneLooksReady('READY>', CODEX)).toBe(true);
   });
 });
 
@@ -159,6 +206,11 @@ describe('a rule of a user file', () => {
     writeUser({ providers: { codex: { busyLines: [{ source: 'MARK', flags: '' }] } } });
     expect(paneHasActiveTask(`${'x'.repeat(1001)}MARK`, CODEX)).toBe(false);
     expect(paneHasActiveTask(`MARK${'x'.repeat(1001)}`, CODEX)).toBe(true);
+  });
+
+  it('keeps the built-in pattern reading the whole line when the file sets another field', () => {
+    writeUser(READY_PROMPT);
+    expect(paneHasActiveTask(`${'x'.repeat(1001)}esc to interrupt`, CODEX)).toBe(true);
   });
 });
 
@@ -171,22 +223,22 @@ describe('without OMC_PANE_RULES_FILE', () => {
     activePaneRules();
     vi.advanceTimersByTime(5_000);
     activePaneRules();
-    expect(fsCalls).toEqual({ statSync: 0, readFileSync: 0 });
+    expect(fsCalls).toMatchObject({ statSync: 0, readFileSync: 0 });
   });
 
-  it('counts the reads once the variable is set, so the check above is not empty', () => {
+  it('counts the reads once the variable is set and the file exists, so the check above is not empty', () => {
+    writeUser(READY_PROMPT);
     process.env.OMC_PANE_RULES_FILE = userFile;
     resetPaneRulesCacheForTests();
     fsCalls.statSync = 0;
     fsCalls.readFileSync = 0;
     activePaneRules();
     expect(fsCalls.statSync).toBeGreaterThan(0);
+    expect(fsCalls.readFileSync).toBeGreaterThan(0);
   });
 });
 
 describe('reading the file again', () => {
-  const READY_PROMPT = { providers: { codex: { idlePromptLine: { source: '^READY>', flags: '' } } } };
-
   it('takes a changed file once five seconds have passed in the same process', () => {
     writeUser(READY_PROMPT);
     expect(paneLooksReady('READY>', CODEX)).toBe(true);
