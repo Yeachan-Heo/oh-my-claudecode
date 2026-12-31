@@ -2,17 +2,18 @@
  * Agent CLI version check. Off unless OMC_AGENT_CLI_UPDATE_CHECK=1: then nothing is queried or written.
  *
  * A team start records the agents it used. A detached child, at most once a day, reads the installed and latest version of
- * each agent used in the last 30 days, and the HUD and the team check show the agents that are behind.
+ * each agent used in the last 30 days. The HUD shows the agents that are behind; the team start does not show them.
  */
 
 import { spawn, type SpawnOptions } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { probeTeamCli, type CliProbeResult } from '../../team/cli-detection.js';
 import { isBuiltinAgentType, type BuiltinAgentType } from '../../team/providers.js';
 import { childEnv } from '../../utils/windows-search.js';
-import { compareVersions } from '../../utils/semver-compare.js';
 import { defaultReleaseDeps, isReleaseSourceAgent, latestRelease, type ReleaseDeps } from './releases.js';
-import { readAgentCliUpdateState, updateAgentCliUpdateState, type AgentCliUpdateState } from './state.js';
+import { readAgentCliUpdateState, updateAgentCliUpdateState, type AgentCliUpdateState, type AgentCliVersions } from './state.js';
 
 export const AGENT_CLI_UPDATE_CHECK_ENV = 'OMC_AGENT_CLI_UPDATE_CHECK';
 
@@ -51,30 +52,39 @@ export function markAgentsUsed(agentTypes: readonly string[], options: { env?: N
   }
 }
 
-function installedVersion(result: CliProbeResult): string | undefined {
-  if (!result.found) return undefined;
-  return /\d+\.\d+\.\d+/.exec(result.version ?? '')?.[0];
+/** The agents to check: built-in agents with a release source that a team used in the last 30 days. */
+function checkTargets(state: AgentCliUpdateState, now: number): BuiltinAgentType[] {
+  return Object.entries(state.used)
+    .filter(([agent, at]) => isBuiltinAgentType(agent) && isReleaseSourceAgent(agent) && now - Date.parse(at) < USED_WINDOW_MS)
+    .map(([agent]) => agent as BuiltinAgentType);
+}
+
+// A release candidate keeps its suffix (0.180.0-alpha.1). cursor adds a build hash after its date (2026.12.29-c9d2c23) that
+// the registry does not list, so only the date is kept for cursor.
+function installedVersion(agent: BuiltinAgentType, result: CliProbeResult): string | undefined {
+  const version = /\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?/.exec(result.version ?? '')?.[0];
+  if (version === undefined) return undefined;
+  return agent === 'cursor' ? version.replace(/-.*$/, '') : version;
 }
 
 /**
- * Checks the agents used in the last 30 days that are installed, and stores their versions. An agent that is not installed
- * loses its entry. A source that cannot be read keeps the previous entry.
+ * Checks the agents used in the last 30 days, and stores their versions. An agent that is not installed, or that is no
+ * longer used, loses its entry. A source that cannot be read keeps the previous entry.
  */
 export async function runAgentCliCheck(options: AgentCliCheckOptions = {}): Promise<void> {
   const { env = process.env, now = Date.now(), probe = probeTeamCli, release = defaultReleaseDeps } = options;
   if (!agentCliUpdateCheckEnabled(env)) return;
-  const state = readAgentCliUpdateState();
-  const targets = Object.entries(state.used)
-    .filter(([agent, at]) => isBuiltinAgentType(agent) && isReleaseSourceAgent(agent) && now - Date.parse(at) < USED_WINDOW_MS)
-    .map(([agent]) => agent as BuiltinAgentType);
-  // Null means not installed: the entry is removed.
-  const results: Record<string, { installed: string; latest: string } | null> = {};
+  const targets = checkTargets(readAgentCliUpdateState(), now);
+  // Null means not installed: the entry is removed. A missing key means the probe or the source failed: the entry stays.
+  const results: Record<string, AgentCliVersions | null> = {};
   for (const agent of targets) {
-    const installed = installedVersion(probe(agent));
-    if (installed === undefined) {
+    const probed = probe(agent);
+    if (!probed.found) {
       results[agent] = null;
       continue;
     }
+    const installed = installedVersion(agent, probed);
+    if (installed === undefined) continue;
     let latest: string | undefined;
     try {
       latest = await latestRelease(agent, installed, release);
@@ -83,35 +93,53 @@ export async function runAgentCliCheck(options: AgentCliCheckOptions = {}): Prom
     }
     if (latest !== undefined) results[agent] = { installed, latest };
   }
-  if (Object.keys(results).length === 0) return;
   updateAgentCliUpdateState((current) => {
-    const agents = { ...current.agents };
-    for (const [agent, versions] of Object.entries(results)) {
-      if (versions === null) delete agents[agent];
-      else agents[agent] = versions;
+    const agents: Record<string, AgentCliVersions> = {};
+    for (const agent of targets) {
+      const versions = agent in results ? results[agent] : current.agents[agent];
+      if (versions) agents[agent] = versions;
     }
     return { ...current, agents };
   });
 }
 
-function childSource(): string {
-  const check = pathToFileURL(fileURLToPath(new URL('./check.js', import.meta.url))).href;
-  return `import(${JSON.stringify(check)}).then((m) => m.runAgentCliCheck()).catch(() => {});`;
+/**
+ * The built check module. The bundle sits in bridge/ and the build in dist/features/agent-cli-updates/, both under the
+ * package root, so the search goes up from this file until the built module is found. Undefined when there is none.
+ */
+function builtCheckPath(): string | undefined {
+  const built = join('dist', 'features', 'agent-cli-updates', 'check.js');
+  for (let dir = dirname(fileURLToPath(import.meta.url)); ; dir = dirname(dir)) {
+    const candidate = join(dir, built);
+    if (existsSync(candidate)) return candidate;
+    if (dirname(dir) === dir) return undefined;
+  }
+}
+
+function childSource(check: string): string {
+  return `import(${JSON.stringify(pathToFileURL(check).href)}).then((m) => m.runAgentCliCheck()).catch(() => {});`;
 }
 
 /**
- * Starts the check in a detached child when agents are recorded and the last check is at least a day old. The start is
- * recorded before the child runs. Returns true when a child was started.
+ * Starts the check in a detached child when a used agent has a release source and either the last check is at least a day
+ * old, or such an agent has no data yet and was used after the last check. The start is recorded before the child runs.
+ * Returns true when a child was started.
  */
 export function scheduleAgentCliCheck(options: { env?: NodeJS.ProcessEnv; now?: number; spawnFn?: AgentCliSpawn } = {}): boolean {
   const { env = process.env, now = Date.now(), spawnFn = spawn } = options;
   if (!agentCliUpdateCheckEnabled(env) || env.OMC_HOOK_BACKGROUND_CHILD === '1') return false;
   const state = readAgentCliUpdateState();
-  if (Object.keys(state.used).length === 0) return false;
-  if (state.checkedAt !== undefined && now - state.checkedAt < DAY_MS) return false;
+  const targets = checkTargets(state, now);
+  if (targets.length === 0) return false;
+  const lastCheck = state.checkedAt ?? 0;
+  const dailyDue = state.checkedAt === undefined || now - lastCheck >= DAY_MS;
+  const newAgent = targets.some((agent) => state.agents[agent] === undefined && Date.parse(state.used[agent]) > lastCheck);
+  if (!dailyDue && !newAgent) return false;
+  const check = builtCheckPath();
+  if (check === undefined) return false;
   updateAgentCliUpdateState((current) => ({ ...current, checkedAt: now }));
   try {
-    const child = spawnFn(process.execPath, ['--input-type=module', '-e', childSource()], {
+    const child = spawnFn(process.execPath, ['--input-type=module', '-e', childSource(check)], {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
@@ -125,17 +153,4 @@ export function scheduleAgentCliCheck(options: { env?: NodeJS.ProcessEnv; now?: 
     return false;
   }
   return true;
-}
-
-/**
- * The agents that are behind, as `codex 0.180.0 (installed 0.177.0)`, or null when none is. A version already in `tried` is
- * left out.
- */
-export function updatesLine(state: AgentCliUpdateState): string | null {
-  const parts = Object.keys(state.agents).sort().flatMap((agent) => {
-    const { installed, latest } = state.agents[agent];
-    if (state.tried[agent] === latest || compareVersions(latest, installed) <= 0) return [];
-    return [`${agent} ${latest} (installed ${installed})`];
-  });
-  return parts.length > 0 ? parts.join(', ') : null;
 }

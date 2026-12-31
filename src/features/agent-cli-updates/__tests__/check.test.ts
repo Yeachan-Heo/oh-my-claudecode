@@ -1,12 +1,13 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CliProbeResult } from '../../../team/cli-detection.js';
 import type { BuiltinAgentType } from '../../../team/providers.js';
-import { markAgentsUsed, runAgentCliCheck, scheduleAgentCliCheck, updatesLine } from '../check.js';
+import { updatesLine } from '../../../hud/elements/update-hint.js';
+import { markAgentsUsed, runAgentCliCheck, scheduleAgentCliCheck } from '../check.js';
 import { agentCliUpdateStatePath, readAgentCliUpdateState, updateAgentCliUpdateState } from '../state.js';
 
 const NOW = Date.parse('2026-12-31T12:00:00.000Z');
@@ -95,6 +96,30 @@ describe('agent CLI version check', () => {
     expect(updatesLine(readAgentCliUpdateState())).toBeNull();
   });
 
+  it('keeps the previous entry when the probe finds no version', async () => {
+    markAgentsUsed(['codex'], { now: NOW });
+    await runAgentCliCheck({ now: NOW, probe });
+    await runAgentCliCheck({ now: NOW + HOUR, probe: () => ({ found: true }) });
+    expect(readAgentCliUpdateState().agents.codex).toEqual({ installed: '0.177.0', latest: '0.180.0' });
+  });
+
+  it('keeps the release suffix of an installed prerelease', async () => {
+    codexLatest = '0.180.0';
+    markAgentsUsed(['codex'], { now: NOW });
+    await runAgentCliCheck({ now: NOW, probe: () => ({ found: true, version: 'codex-cli 0.180.0-alpha.1' }) });
+    expect(updatesLine(readAgentCliUpdateState())).toBe('codex 0.180.0 (installed 0.180.0-alpha.1)');
+  });
+
+  it('drops the entry of an agent that is no longer used', async () => {
+    markAgentsUsed(['codex'], { now: NOW });
+    updateAgentCliUpdateState((state) => ({
+      ...state,
+      agents: { ...state.agents, gemini: { installed: '1.2.0', latest: '1.4.0' } },
+    }));
+    await runAgentCliCheck({ now: NOW, probe });
+    expect(Object.keys(readAgentCliUpdateState().agents)).toEqual(['codex']);
+  });
+
   it('makes no request for an agent that is not in used', async () => {
     markAgentsUsed(['codex'], { now: NOW });
     await runAgentCliCheck({ now: NOW, probe });
@@ -123,6 +148,16 @@ describe('agent CLI version check', () => {
     expect(spawnFn).toHaveBeenCalledTimes(1);
   });
 
+  it('starts the check again the same day for an agent with no data that was used after the last check', () => {
+    markAgentsUsed(['codex'], { now: NOW });
+    const spawnFn = fakeSpawn();
+    expect(scheduleAgentCliCheck({ now: NOW, spawnFn })).toBe(true);
+    expect(scheduleAgentCliCheck({ now: NOW + HOUR, spawnFn })).toBe(false);
+    markAgentsUsed(['gemini'], { now: NOW + 2 * HOUR });
+    expect(scheduleAgentCliCheck({ now: NOW + 2 * HOUR, spawnFn })).toBe(true);
+    expect(spawnFn).toHaveBeenCalledTimes(2);
+  });
+
   it('does nothing when the switch is off', async () => {
     delete process.env.OMC_AGENT_CLI_UPDATE_CHECK;
     markAgentsUsed(['codex'], { now: NOW });
@@ -135,9 +170,12 @@ describe('agent CLI version check', () => {
     expect(existsSync(agentCliUpdateStatePath())).toBe(false);
   });
 
-  it('does not schedule from a background child or when nothing is used', () => {
+  it('does not schedule from a background child or when no used agent has a release source', () => {
     const spawnFn = fakeSpawn();
     expect(scheduleAgentCliCheck({ now: NOW, spawnFn })).toBe(false);
+    markAgentsUsed(['claude'], { now: NOW });
+    expect(scheduleAgentCliCheck({ now: NOW, spawnFn })).toBe(false);
+    expect(readAgentCliUpdateState().checkedAt).toBeUndefined();
     markAgentsUsed(['codex'], { now: NOW });
     process.env.OMC_HOOK_BACKGROUND_CHILD = '1';
     expect(scheduleAgentCliCheck({ now: NOW, spawnFn })).toBe(false);
@@ -145,6 +183,7 @@ describe('agent CLI version check', () => {
   });
 
   it('reads a corrupt file as empty', () => {
+    mkdirSync(dirname(agentCliUpdateStatePath()), { recursive: true });
     writeFileSync(agentCliUpdateStatePath(), '{not json');
     expect(readAgentCliUpdateState()).toEqual({ used: {}, agents: {}, tried: {} });
     updateAgentCliUpdateState((state) => ({ ...state, tried: { codex: '1.0.0' } }));

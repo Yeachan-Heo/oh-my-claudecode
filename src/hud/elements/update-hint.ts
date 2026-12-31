@@ -63,7 +63,7 @@ export function isAgentCliUpdateCheckEnabled(env: NodeJS.ProcessEnv): boolean {
  * One line naming each agent CLI whose installed version is behind its latest
  * release, e.g. `codex 0.180.0 (installed 0.177.0), gemini 1.4.0 (installed 1.2.0)`.
  * An agent whose latest version is already recorded in `tried` is skipped, and
- * so is any entry that is not a plain x.y.z version. Null when nothing is behind.
+ * so is any entry that is not a semver version. Null when nothing is behind.
  */
 export function updatesLine(state: AgentCliUpdateState): string | null {
   const parts: string[] = [];
