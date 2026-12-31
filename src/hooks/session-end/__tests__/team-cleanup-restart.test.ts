@@ -4,7 +4,11 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
-const restart = vi.hoisted(() => ({ systemState: 'running' }));
+const restart = vi.hoisted(() => ({
+  systemState: 'running',
+  // A case sets a failed probe: no status, and an error with a code, as spawnSync reports a missing program or a timeout.
+  probe: null as null | { code: string; signal: string | null; stdout: string | null },
+}));
 const teamMocks = vi.hoisted(() => ({
   teamReadConfig: vi.fn(async (_teamName: string, _cwd: string): Promise<unknown> => null),
   teamReadManifest: vi.fn(async (_teamName: string, _cwd: string): Promise<unknown> => null),
@@ -16,9 +20,21 @@ vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
   return {
     ...actual,
-    spawnSync: (...args: Parameters<typeof actual.spawnSync>) => (args[0] === 'systemctl'
-      ? { pid: 0, output: [], status: 0, signal: null, stdout: `${restart.systemState}\n`, stderr: '' }
-      : actual.spawnSync(...args)),
+    spawnSync: (...args: Parameters<typeof actual.spawnSync>) => {
+      if (args[0] !== 'systemctl') return actual.spawnSync(...args);
+      if (restart.probe) {
+        return {
+          pid: 0,
+          output: [],
+          status: null,
+          signal: restart.probe.signal,
+          stdout: restart.probe.stdout,
+          stderr: '',
+          error: Object.assign(new Error(`spawnSync systemctl ${restart.probe.code}`), { code: restart.probe.code }),
+        };
+      }
+      return { pid: 0, output: [], status: 0, signal: null, stdout: `${restart.systemState}\n`, stderr: '' };
+    },
   };
 });
 vi.mock('../callbacks.js', () => ({ triggerStopCallbacks: vi.fn(async () => undefined) }));
@@ -147,6 +163,7 @@ afterEach(() => {
     else process.env[key] = savedEnv[key];
   }
   restart.systemState = 'running';
+  restart.probe = null;
   vi.clearAllMocks();
 });
 
@@ -241,6 +258,23 @@ describe('team cleanup after a restart', () => {
     await runWorker(sessionId);
 
     expect(teamMocks.shutdownTeamV2).not.toHaveBeenCalled();
+    expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
+  });
+
+  // A probe with no answer, or one killed at its timeout, does not say the system is stopping: the team is shut down in this boot.
+  it.skipIf(process.platform !== 'linux').each([
+    ['missing program', { code: 'ENOENT', signal: null, stdout: null }],
+    ['timed out', { code: 'ETIMEDOUT', signal: 'SIGTERM', stdout: 'stopping\n' }],
+  ])('shuts the team down in the same boot when the systemctl probe fails (%s)', async (_label, probe) => {
+    const sessionId = `restart-probe-${probe.code.toLowerCase()}`;
+    restart.probe = probe;
+    process.env[BOOT_ENV] = BEFORE_RESTART;
+    seedTeam(sessionId);
+    endSession(sessionId);
+
+    await runWorker(sessionId);
+
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(1);
     expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
   });
 
