@@ -1517,8 +1517,7 @@ export async function startMergeOrchestrator(
     // After a held worker is released by a restored (copied) change, its old base can be the
     // common ancestor rather than the tip remembered while it was held.
     // The saved hold and the recorded merged work that both share show this also after a restart.
-    if (entry.heldTipSha !== undefined || heldWorkers.has(sanitizeName(entry.workerName))
-      || outsideLeader.some(({ sharedBases }) => sharedBases.length > 0)) baseCandidates.push(...mergeBases(workerSha, leaderSha));
+    if (heldWorkers.has(sanitizeName(entry.workerName)) || outsideLeader.some(({ sharedBases }) => sharedBases.length > 0)) baseCandidates.push(...mergeBases(workerSha, leaderSha));
     for (let i = 0; i < baseCandidates.length; i += 1) {
       const baseSha = baseCandidates[i];
       if (!baseSha) continue;
@@ -1997,7 +1996,13 @@ export async function startMergeOrchestrator(
             // Keep the creation base for when a withdraw-before-restart is later restored to the leader.
             if (status === 'withdrawn' && freshWorktreeBaseSha) entry.baseSha = freshWorktreeBaseSha;
           }
-          if (status === 'unknown') entry.reportBaseSha = freshWorktreeBaseSha;
+          if (status === 'unknown' && freshWorktreeBaseSha) {
+            // A base that both still have is judged again on every poll, so the worker is released when the leader has the dropped
+            // commits again.
+            const shared = [entry.lastObservedSha, leaderSha].every((tip) => isAncestor(freshWorktreeBaseSha, tip));
+            if (shared) entry.baseSha = freshWorktreeBaseSha;
+            else entry.reportBaseSha = freshWorktreeBaseSha;
+          }
           await applyWithdrawnStatus(entry, status, tips);
         }
       } catch {

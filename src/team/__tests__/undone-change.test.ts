@@ -300,6 +300,25 @@ describe('remerge', () => {
     expect(editsPlaceOf(repo, dropped, restored, leader, tip)).toBe(false);
   });
 
+  it.each([
+    ['holds another value of a property', '  "timeout": 100,', '  "timeout": 250,', true],
+    ['holds another value of a property in one line', '{ "timeout": 100, "unit": "ms" }', '{ "timeout": 250, "unit": "ms" }', true],
+    ['holds another text in a choice', "mode = fast ? 'a' : 'b';", "mode = fast ? 'c' : 'b';", true],
+    ['accepts another property', '  "timeout": 100,', '  "retries": 3,', false],
+    ['accepts another property with the same value', '  "timeout": 3,', '  "retries": 3,', false],
+    ['accepts another property in one line', '{ "timeout": 3 }', '{ "retries": 3 }', false],
+    ['accepts another case', "case 'timeout':", "case 'retries':", false],
+    ['accepts another list entry', '  "timeout",', '  "retries",', false],
+  ])('%s where a dropped line was', (_name, addition, own, expected) => {
+    const body = (line?: string): string => `first\n${line === undefined ? '' : `${line}\n`}last case ms unit mode fast a b c timeout\n`;
+    base = commit({ 'src/config.txt': body() });
+    const dropped = commit({ 'src/config.txt': body(addition) });
+    const removed = commit({ 'src/config.txt': body() });
+    git('checkout', '-q', '-b', 'worker', base);
+    const tip = commit({ 'src/config.txt': body(own) });
+    expect(editsPlaceOf(repo, dropped, removed, base, tip)).toBe(expected);
+  });
+
   describe('movesLinesOf', () => {
     const block = ['const first = 1;', 'const second = 2;', 'const third = 3;'];
     /** Whether a worker that adds these lines to src/b.txt, each after a line number, moved lines that a commit added. */

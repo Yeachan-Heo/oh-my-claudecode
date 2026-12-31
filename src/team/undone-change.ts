@@ -456,16 +456,24 @@ function samePlace(mine: Place, theirs: Place): boolean {
 
 const wordsOf = (text: string): Set<string> => new Set(text.match(/[\p{L}\p{N}_$]+/gu));
 
-/** The line without its numbers and quoted values: what is left of `const limit = 100;` when only the value may differ. A quoted property name before `:` stays, so `"timeout": 100,` and `"retries": 3,` differ. */
+/** What stands before a name that is a number or quoted text, such as a JSON property, instead of before a value. */
+const NAME_START = /(?:^(?:-\s*)*|[{,]\s*|\bcase\s+)$/;
+
+/**
+ * The line without its numbers and quoted texts: what is left of `const limit = 100;` when only the value may differ. A quoted
+ * property name stays, because `"timeout": 3` and `"retries": 3` are different settings.
+ */
 const withoutValues = (line: string): string => line.replace(
-  /(^\s*|[{,]\s*)("[^"]*"|'[^']*')(?=\s*:)|"[^"]*"|'[^']*'|`[^`]*`|(?<![\p{L}\p{N}_$])\d[\p{L}\p{N}_.]*/gu,
-  (match, property?: string) => (property === undefined ? '#' : match),
+  /("[^"]*"|'[^']*'|`[^`]*`|(?<![\p{L}\p{N}_$])\d[\p{L}\p{N}_.]*)(\s*:)?/gu,
+  (text: string, _value: string, colon: string | undefined, at: number) => (
+    colon === undefined ? '#' : NAME_START.test(line.slice(0, at)) ? text : `#${colon}`
+  ),
 );
 
 /**
- * Whether `mine` has an edited form of a line that `theirs` adds: only a value differs, or more than half of its words are
- * the same and one of them is not in the leader's file, which has only common words such as `const` in both. Equal lines
- * are not edited.
+ * Whether `mine` has an edited form of a line that `theirs` adds. Lines that share a word and differ only in a value are one,
+ * such as `timeout: 100` and `timeout: 250`. Otherwise more than half of the words must be the same, and one of them must not be
+ * in the leader's file, which can have common words such as `const` too. Equal lines are not edited.
  */
 function editsLineOf(mine: Place, theirs: Place, known: Set<string>): boolean {
   const added = ({ text }: Place): string[] => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!.trim());
@@ -473,7 +481,7 @@ function editsLineOf(mine: Place, theirs: Place, known: Set<string>): boolean {
   return added(theirs).filter((line) => !lines.includes(line)).some((line) => lines.some((own) => {
     const [words, ownWords] = [wordsOf(line), wordsOf(own)];
     const shared = Array.from(words).filter((word) => ownWords.has(word));
-    return withoutValues(line) === withoutValues(own)
+    return (shared.length > 0 && withoutValues(line) === withoutValues(own))
       || (shared.length * 2 > words.size && shared.some((word) => !known.has(word)));
   }));
 }

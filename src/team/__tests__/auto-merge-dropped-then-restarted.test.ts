@@ -379,6 +379,29 @@ describe('dropped leader commits that a worker still has', () => {
     expect((await handle.drainAndStop()).unmerged).toEqual([]);
   });
 
+  it.each([false, true])('releases a held worker when the leader has a copy of the dropped commit, with a restart before: %s', async (restart) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const base = fixture.getBranchSha(config.leaderBranch);
+    let handle = await start(base);
+    const dropped = commit(config.repoRoot, 'dropped.txt', 'dropped\n');
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'own.txt', 'own work\n');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+    if (restart) {
+      await handle.drainAndStop();
+      handle = await start(base);
+      await poll(handle);
+    }
+    expect(leaderFiles()).not.toContain('own.txt');
+
+    commit(config.repoRoot, 'newer.txt', 'newer\n');
+    git(config.repoRoot, 'cherry-pick', dropped);
+    await poll(handle);
+    expect(leaderFiles()).toContain('own.txt');
+    expect((await handle.drainAndStop()).unmerged).toEqual([]);
+  });
+
   it.each([
     ['reverted the dropped work', false, true, false, false, undefined, true],
     ['reverted the dropped work, after a restart', false, true, false, true, undefined, true],
