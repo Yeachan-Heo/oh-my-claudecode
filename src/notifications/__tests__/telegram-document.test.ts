@@ -16,6 +16,7 @@ const telegram = vi.hoisted(() => ({
   }>,
   status: 200,
   responseBody: JSON.stringify({ ok: true, result: { message_id: 12345 } }),
+  responseHeaders: {} as Record<string, string | string[] | undefined>,
   // How the answer ends: with its whole body, or aborted or closed before the body ends.
   responseEnd: "complete" as "complete" | "aborted" | "closed",
   // A request-level error or timeout in place of any answer.
@@ -78,6 +79,7 @@ vi.mock("https", async () => {
         }
         const res = new EventEmitter() as import("events").EventEmitter & Record<string, unknown>;
         res.statusCode = telegram.status;
+        res.headers = telegram.responseHeaders;
         res.complete = false;
         callback(res);
         req.emit("response", res);
@@ -134,6 +136,7 @@ beforeEach(() => {
   telegram.requests.length = 0;
   telegram.status = 200;
   telegram.responseBody = JSON.stringify({ ok: true, result: { message_id: 12345 } });
+  telegram.responseHeaders = {};
   telegram.responseEnd = "complete";
   telegram.requestError = undefined;
   telegram.requestTimeout = false;
@@ -298,7 +301,46 @@ describe("sendTelegramDocument", () => {
 
     const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
 
-    expect(result).toEqual({ platform: "telegram", success: false, error: "HTTP 401: Unauthorized" });
+    expect(result).toEqual({
+      platform: "telegram",
+      success: false,
+      error: "HTTP 401: Unauthorized",
+      retry: { delivered: "no", refusedKey: true },
+    });
+  });
+
+  it("carries the Retry-After header on a failed 429 upload", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.status = 429;
+    telegram.responseBody = "Too Many Requests";
+    telegram.responseHeaders = { "retry-after": "7" };
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({
+      platform: "telegram",
+      success: false,
+      error: "HTTP 429",
+      retry: { delivered: "no", afterMs: 7000 },
+    });
+  });
+
+  it("prefers Telegram's retry_after in a 429 body over the Retry-After header on upload", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.status = 429;
+    telegram.responseBody = JSON.stringify({ ok: false, description: "Too Many Requests", parameters: { retry_after: 3 } });
+    telegram.responseHeaders = { "retry-after": "7" };
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({
+      platform: "telegram",
+      success: false,
+      error: "HTTP 429: Too Many Requests",
+      retry: { delivered: "no", afterMs: 3000 },
+    });
   });
 
   it("cancels the file read and the request when Telegram answers before the upload ends", async () => {
