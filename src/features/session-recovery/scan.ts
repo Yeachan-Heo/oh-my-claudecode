@@ -66,7 +66,7 @@ export interface SessionScan {
    * has its pid now. They are never resumed, but their activity counts for the age of the other sessions of their start.
    */
   ageOnly: RecoverCandidate[];
-  /** Files that exist but could not be read or parsed, each with its error. Sessions can be missing from this scan because of them. */
+  /** Files that exist but could not be read or parsed, or have a field of the wrong type, each with its error. Sessions can be missing from this scan because of them. */
   unreadable: string[];
 }
 
@@ -83,6 +83,36 @@ function asObject(value: unknown): JsonObject | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as JsonObject) : undefined;
 }
 
+/** The first of these fields that has a value (not undefined or null) which `valid` refuses. */
+function badField(value: JsonObject, names: readonly string[], valid: (field: unknown) => boolean): string | undefined {
+  return names.find((name) => value[name] !== undefined && value[name] !== null && !valid(value[name]));
+}
+
+const isString = (value: unknown): boolean => typeof value === 'string';
+
+/** What is wrong with a session record, in the fields that the scan and the age limits judge by. Undefined when nothing is. */
+function recordProblem(record: JsonObject): string | undefined {
+  const bad = badField(record, ['hostPid'], Number.isInteger)
+    ?? badField(record, ['bootTime'], Number.isFinite)
+    ?? badField(record, ['hostUnreadable'], (value) => typeof value === 'boolean')
+    ?? badField(record, ['hostStart', 'machineId', 'hostname', 'pidNamespace', 'cwd', 'transcript_path'], isString);
+  if (bad) return `${bad} has the wrong type`;
+  // The hook writes both or neither. One alone names no host that could be judged.
+  return (record.hostPid ?? null) === null !== ((record.hostStart ?? null) === null) ? 'only one of hostPid and hostStart is set' : undefined;
+}
+
+/** What is wrong with a row of the run ledger. The session is optional: a run outside a session has none. */
+function ledgerRowProblem(row: JsonObject): string | undefined {
+  if (typeof row.run !== 'string' || !/^[a-z][a-z0-9-]*$/.test(row.run)) return 'run is not a mode name';
+  if (row.event !== 'start' && row.event !== 'end') return 'event is not start or end';
+  return badField(row, ['sessionId'], isString) && 'sessionId is not a string';
+}
+
+function indexRowProblem(row: JsonObject): string | undefined {
+  const bad = ['projectRoot', 'omcRoot'].find((name) => !isString(row[name]));
+  return bad && `${bad} is not a string`;
+}
+
 /** Reads the files of one scan. A missing file is normal; any other failure is noted in `unreadable` and gives undefined too. */
 class ScanReader {
   readonly unreadable: string[] = [];
@@ -97,24 +127,35 @@ class ScanReader {
     }
   }
 
-  /** The rows of a JSONL file. A line that is not JSON, such as one a crash cut off, is noted; the other rows still count. */
-  rows(path: string): unknown[] {
+  /**
+   * The rows of a JSONL file. A line that is not a JSON object, such as one a crash cut off, or that has a `problem` is noted; the
+   * other rows still count. Checked without zod, which this module must not load.
+   */
+  rows(path: string, problem: (row: JsonObject) => string | undefined): JsonObject[] {
     const lines = this.read(path, (file) => readFileSync(file, 'utf8'))?.split('\n') ?? [];
     return lines.flatMap((line, index) => {
       if (line.trim() === '') return [];
+      let wrong: string | undefined;
       try {
-        return [JSON.parse(line) as unknown];
+        const row = asObject(JSON.parse(line));
+        wrong = row ? problem(row) : 'not a JSON object';
+        if (row && !wrong) return [row];
       } catch {
         this.unreadable.push(`${path}: line ${index + 1} is not JSON`);
         return [];
       }
+      this.unreadable.push(`${path}: line ${index + 1} is not valid: ${wrong}`);
+      return [];
     });
   }
 
-  object(path: string): JsonObject | undefined {
+  /** A session record. One with a wrong field is noted, and still judged by its other fields. */
+  record(path: string): RecoverRecord | undefined {
     return this.read(path, (file) => {
       const value = asObject(JSON.parse(readFileSync(file, 'utf8')));
       if (!value) throw new Error('not a JSON object');
+      const problem = recordProblem(value);
+      if (problem) this.unreadable.push(`${path}: not a valid record: ${problem}`);
       return value;
     });
   }
@@ -141,13 +182,11 @@ interface OpenStart {
 /** Sessions whose latest start edge has no end edge, in ledger order, per run and session. */
 function openStarts(reader: ScanReader, omcRoot: string): OpenStart[] {
   const open = new Map<string, OpenStart>();
-  for (const row of reader.rows(join(omcRoot, 'state', 'runs', 'ledger.jsonl'))) {
-    const entry = asObject(row);
-    if (!entry || typeof entry.sessionId !== 'string' || !isSafeSessionId(entry.sessionId)) continue;
-    if (typeof entry.run !== 'string' || !/^[a-z][a-z0-9-]*$/.test(entry.run)) continue;
-    const key = `${entry.run}\0${entry.sessionId}`;
-    if (entry.event === 'start') open.set(key, { sessionId: entry.sessionId, run: entry.run });
-    else if (entry.event === 'end') open.delete(key);
+  for (const { run, sessionId, event } of reader.rows(join(omcRoot, 'state', 'runs', 'ledger.jsonl'), ledgerRowProblem)) {
+    if (typeof run !== 'string' || typeof sessionId !== 'string' || !isSafeSessionId(sessionId)) continue;
+    const key = `${run}\0${sessionId}`;
+    if (event === 'start') open.set(key, { sessionId, run });
+    else open.delete(key);
   }
   return [...open.values()];
 }
@@ -219,15 +258,12 @@ function judgeSessions(reader: ScanReader, options: ScanOptions): JudgedSession[
   const gone = new Set<string>();
   const readRoots = new Set<string>();
   const judged: JudgedSession[] = [];
-  for (const row of reader.rows(recoverIndexPath(globalRoot))) {
-    const project = asObject(row);
-    const projectRoot = project?.projectRoot;
-    const omcRoot = project?.omcRoot;
+  for (const { projectRoot, omcRoot } of reader.rows(recoverIndexPath(globalRoot), indexRowProblem)) {
     if (typeof projectRoot !== 'string' || typeof omcRoot !== 'string' || readRoots.has(omcRoot)) continue;
     readRoots.add(omcRoot);
     for (const sessionId of openSessions(reader, omcRoot)) {
       if (gone.has(sessionId)) continue;
-      const record = reader.object(recoverRecordPath(omcRoot, sessionId)) as RecoverRecord | undefined;
+      const record = reader.record(recoverRecordPath(omcRoot, sessionId));
       if (!record) continue;
       const alive = hostAlive(record, lookup);
       if (alive === false) gone.add(sessionId);

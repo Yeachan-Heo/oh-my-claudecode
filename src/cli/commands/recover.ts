@@ -25,6 +25,7 @@ import { type ProcessLookup, type RecoverCandidate, type SessionScan, scanSessio
 import {
   type DismissResult,
   dismissOffers,
+  isDismissed,
   type OfferTarget,
   offerOfInterruption,
   offersUnreadableMessage,
@@ -346,8 +347,8 @@ export async function recoverListCommand(options: ScanSettings & { json?: boolea
   const offers = readOffers(globalRoot);
   // Without a readable offers file nothing is dismissed or marked failed: the list still works.
   const shown = scanned
-    .map((candidate) => ({ candidate, offer: offers.ok ? offerOfInterruption(offers.offers, targetOf(candidate)) : undefined }))
-    .filter(({ offer }) => offer?.state !== 'dismissed');
+    .filter((candidate) => !isDismissed(offers, targetOf(candidate)))
+    .map((candidate) => ({ candidate, offer: offers.ok ? offerOfInterruption(offers.offers, targetOf(candidate)) : undefined }));
   if (options.json) {
     out(JSON.stringify(shown.map(({ candidate }) => listedFields(candidate))));
     return 0;

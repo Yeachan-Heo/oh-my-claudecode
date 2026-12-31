@@ -155,6 +155,11 @@ export function offerOfInterruption(offers: Offer[], target: OfferTarget): Offer
   return offers.find((offer) => offer.session_id === target.sessionId && offer.interruption === target.interruption);
 }
 
+/** The operator dismissed this interruption. Nothing is dismissed while the offers file cannot be read: the session is listed then. */
+export function isDismissed(offers: OffersRead, target: OfferTarget): boolean {
+  return offers.ok && offerOfInterruption(offers.offers, target)?.state === 'dismissed';
+}
+
 function locked<T>(globalRoot: string, change: () => T): T {
   mkdirSync(dirname(offersPath(globalRoot)), { recursive: true });
   return withFileLockSync(`${offersPath(globalRoot)}.lock`, change, LOCK_OPTIONS);

@@ -365,12 +365,20 @@ function interruptedSummary(candidate: RecoverCandidate): string {
 
 /**
  * Sessions a restart or a crash interrupted: the recovery scan lists them only with proof that they stopped (a started turn
- * and a claude host that is gone). Recovery records exist only while OMC_RECOVER=1. A scan that fails adds no items.
+ * and a claude host that is gone). An interruption the operator dismissed is left out, as in
+ * `omc recover list`. Recovery records exist only while OMC_RECOVER=1. A scan that fails adds no items.
  */
-function recoverItems(env: NodeJS.ProcessEnv): AttentionItem[] {
+async function recoverItems(env: NodeJS.ProcessEnv): Promise<AttentionItem[]> {
   let candidates: RecoverCandidate[];
   try {
-    candidates = scanRecoverableSessions({ globalRoot: globalStateRoot(env) });
+    const globalRoot = globalStateRoot(env);
+    candidates = scanRecoverableSessions({ globalRoot });
+    if (candidates.length > 0) {
+      // Loaded only when needed: the offers module loads zod, and the status line loads this file.
+      const { isDismissed, readOffers } = await import('../session-recovery/offers.js');
+      const offers = readOffers(globalRoot);
+      candidates = candidates.filter((candidate) => !isDismissed(offers, candidate));
+    }
   } catch {
     return [];
   }
@@ -428,7 +436,7 @@ export async function collectAttention(options: CollectAttentionOptions): Promis
     if (entry) hostItems.push(entry);
   }
 
-  const items = [...hostItems, ...ultragoal, ...missionItems(cwd, here, host, hasPanel), ...recoverItems(env)]
+  const items = [...hostItems, ...ultragoal, ...missionItems(cwd, here, host, hasPanel), ...(await recoverItems(env))]
     .filter((entry) => options.all === true || entry.location === here)
     .sort(compareItems);
   let wishes: AttentionWish[] = [];
