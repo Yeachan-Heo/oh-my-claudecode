@@ -37,6 +37,29 @@ export const REPLY_ENV = [
   'OMC_REPLY_ENABLED',
   'OMC_REPLY_ROUTES',
 ];
+/**
+ * Variables only the wait service copies from the install environment: the worker-panel quota wait, the multiplexer, and the tmux
+ * and herdr paths. They are the entries of DAEMON_ENV_ALLOWLIST (rate-limit-wait/daemon.ts) that concern the quota wait, so the
+ * unit gets what the ordinary daemon gets from the shell. The quota key is read from a key file; no credential is listed.
+ */
+export const WAIT_ENV = [
+  'OMC_PANEL_QUOTA_WAIT',
+  'OMC_PANEL_QUOTA_WAIT_CODES',
+  'OMC_PANEL_QUOTA_END_CODES',
+  'OMC_PANEL_QUOTA_WAIT_MAX',
+  'OMC_PANEL_QUOTA_WAIT_MARGIN_S',
+  'OMC_PANEL_SESSION_PREFIX',
+  'OMC_PANEL_WRAPPER_OWNS_RE',
+  'OMC_PANEL_QUOTA_STATE',
+  'OMC_PANEL_QUOTA_JOURNAL',
+  'OMC_PANEL_QUOTA_KEY_FILE',
+  'OMC_PANEL_QUOTA_READ_URL',
+  'OMC_PANEL_QUOTA_PASS_LIMIT_S',
+  'OMC_PANEL_QUOTA_WEEK_UNIT',
+  'OMC_TEAM_MULTIPLEXER',
+  'HERDR_BIN_PATH',
+  'TMUX_TMPDIR',
+];
 /** The variable each service sets to 1 to turn on its feature. */
 export const SWITCH: Partial<Record<ServiceName, string>> = { recover: 'OMC_RECOVER', 'event-watch': 'OMC_EVENT_WATCH' };
 /** The notification platform switches a service copies when they are set to 1; the chat adapters' switches are added to them. */
@@ -61,7 +84,12 @@ export function serviceEnv(name: ServiceName, launcher: string, env: NodeJS.Proc
     OMC_SERVICE_NAME: name,
     OMC_SERVICE_LAUNCHER: launcher,
   };
-  const copied = ['PATH', ...SHARED_ENV, ...(name === 'reply-listener' ? REPLY_ENV : [])];
+  const copied = [
+    'PATH',
+    ...SHARED_ENV,
+    ...(name === 'reply-listener' ? REPLY_ENV : []),
+    ...(name === 'wait' ? WAIT_ENV : []),
+  ];
   for (const key of copied) {
     const value = env[key];
     if (value) values[key] = value;

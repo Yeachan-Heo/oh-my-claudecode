@@ -1,8 +1,15 @@
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
+import { serviceCommand } from '../../../cli/commands/service.js';
+import { stopDaemon } from '../../rate-limit-wait/daemon.js';
 import { renderUnit, type UnitInput } from '../units.js';
+
+vi.mock('../../rate-limit-wait/daemon.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../rate-limit-wait/daemon.js')>()),
+  stopDaemon: vi.fn(),
+}));
 
 const NODE = '/opt/node 22/bin/node';
 const LAUNCHER = '/srv/omc tools/services/launch.mjs';
@@ -194,5 +201,116 @@ describe('renderUnit environment', () => {
       OMC_NOTIFY: '1',
     };
     expect(renderUnit(unit({ name, platform, env })).content).not.toContain(TOKEN);
+  });
+});
+
+describe('renderUnit wait panel variables', () => {
+  const PANEL: NodeJS.ProcessEnv = {
+    PATH: '/usr/bin',
+    OMC_PANEL_QUOTA_WAIT: '1',
+    OMC_PANEL_QUOTA_WAIT_CODES: '429,503',
+    OMC_PANEL_QUOTA_KEY_FILE: '/home/u/.config/omc/quota.key',
+    OMC_TEAM_MULTIPLEXER: 'herdr',
+    HERDR_BIN_PATH: '/opt/herdr/bin/herdr',
+    TMUX_TMPDIR: '/run/user/1000',
+    ANTHROPIC_API_KEY: TOKEN,
+  };
+
+  it('copies the quota wait variables, the multiplexer and the tmux and herdr paths into the wait unit', () => {
+    const { content } = renderUnit(unit({ name: 'wait', platform: 'linux', env: PANEL }));
+    expect(content).toContain('Environment="OMC_PANEL_QUOTA_WAIT=1"\n');
+    expect(content).toContain('Environment="OMC_PANEL_QUOTA_WAIT_CODES=429,503"\n');
+    expect(content).toContain('Environment="OMC_PANEL_QUOTA_KEY_FILE=/home/u/.config/omc/quota.key"\n');
+    expect(content).toContain('Environment="OMC_TEAM_MULTIPLEXER=herdr"\n');
+    expect(content).toContain('Environment="HERDR_BIN_PATH=/opt/herdr/bin/herdr"\n');
+    expect(content).toContain('Environment="TMUX_TMPDIR=/run/user/1000"\n');
+  });
+
+  it('copies no credential of the shell, and gives the panel variables to the wait unit only', () => {
+    expect(renderUnit(unit({ name: 'wait', platform: 'linux', env: PANEL })).content).not.toContain(TOKEN);
+    const recover = renderUnit(unit({ name: 'recover', platform: 'linux', env: PANEL })).content;
+    expect(recover).not.toContain('OMC_PANEL_QUOTA_WAIT');
+    expect(renderUnit(unit({ name: 'reply-listener', platform: 'linux', env: PANEL })).content).not.toContain(
+      'OMC_TEAM_MULTIPLEXER',
+    );
+  });
+});
+
+describe.runIf(process.platform === 'linux')('omc service install takes the state root from settings.json', () => {
+  const SAVED = ['PATH', 'OMC_STATE_DIR', 'OMC_HOME', 'CLAUDE_CONFIG_DIR', 'FAKE_LOG'] as const;
+  let saved: Record<string, string | undefined>;
+  let logs: MockInstance[];
+  let stateFromSettings: string;
+  let homeFromSettings: string;
+  let unitFile: string;
+
+  /** A stand-in on PATH: records its arguments and exits 0. */
+  function fakeProgram(name: string, output?: string): void {
+    const body = [
+      '#!/bin/sh',
+      `echo "${name} $*" >> "$FAKE_LOG"`,
+      ...(output === undefined ? [] : [`echo "${output}"`]),
+      'exit 0',
+    ];
+    const path = join(home, 'bin', name);
+    writeFileSync(path, `${body.join('\n')}\n`);
+    chmodSync(path, 0o755);
+  }
+
+  beforeEach(() => {
+    saved = Object.fromEntries(SAVED.map((key) => [key, process.env[key]]));
+    const configDir = join(home, 'claude');
+    stateFromSettings = join(home, 'settings-state');
+    homeFromSettings = join(home, 'settings-omc-home');
+    unitFile = join(home, '.config', 'systemd', 'user', 'omc-wait.service');
+    mkdirSync(configDir, { recursive: true });
+    mkdirSync(join(home, 'bin'), { recursive: true });
+    fakeProgram('systemctl');
+    fakeProgram('loginctl', 'no');
+    writeFileSync(
+      join(configDir, 'settings.json'),
+      JSON.stringify({ env: { OMC_STATE_DIR: stateFromSettings, OMC_HOME: homeFromSettings } }),
+    );
+    process.env.PATH = `${join(home, 'bin')}:${process.env.PATH ?? ''}`;
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+    process.env.FAKE_LOG = join(home, 'calls.log');
+    delete process.env.OMC_STATE_DIR;
+    delete process.env.OMC_HOME;
+    vi.mocked(stopDaemon).mockClear();
+    logs = [
+      vi.spyOn(console, 'log').mockImplementation(() => undefined),
+      vi.spyOn(console, 'error').mockImplementation(() => undefined),
+    ];
+  });
+
+  afterEach(() => {
+    for (const spy of logs) spy.mockRestore();
+    for (const key of SAVED) {
+      const value = saved[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  it('writes OMC_STATE_DIR and OMC_HOME from settings.json into the unit, and the launcher goes to that state root', async () => {
+    expect(await serviceCommand(['install', 'wait'])).toBe(0);
+
+    const unit = readFileSync(unitFile, 'utf8');
+    expect(unit).toContain(`Environment="OMC_STATE_DIR=${stateFromSettings}"\n`);
+    expect(unit).toContain(`Environment="OMC_HOME=${homeFromSettings}"\n`);
+    expect(existsSync(join(stateFromSettings, 'services', 'launch.mjs'))).toBe(true);
+    expect(existsSync(join(home, '.omc', 'services', 'launch.mjs'))).toBe(false);
+  });
+
+  it('keeps the shell value of OMC_STATE_DIR, and still takes OMC_HOME from settings.json', async () => {
+    const shellState = join(home, 'shell-state');
+    process.env.OMC_STATE_DIR = shellState;
+
+    expect(await serviceCommand(['install', 'wait'])).toBe(0);
+
+    const unit = readFileSync(unitFile, 'utf8');
+    expect(unit).toContain(`Environment="OMC_STATE_DIR=${shellState}"\n`);
+    expect(unit).toContain(`Environment="OMC_HOME=${homeFromSettings}"\n`);
+    expect(existsSync(join(stateFromSettings, 'services', 'launch.mjs'))).toBe(false);
   });
 });

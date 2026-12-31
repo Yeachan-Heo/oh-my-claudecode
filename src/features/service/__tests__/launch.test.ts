@@ -41,6 +41,8 @@ fs.appendFileSync(log, JSON.stringify({
   service: process.env.OMC_SERVICE ?? null,
   name: process.env.OMC_SERVICE_NAME ?? null,
   launcher: process.env.OMC_SERVICE_LAUNCHER ?? null,
+  telegram: process.env.OMC_TELEGRAM ?? null,
+  quotaWait: process.env.OMC_PANEL_QUOTA_WAIT ?? null,
 }) + '\n');
 const planFile = process.env.LAUNCH_TEST_PLAN;
 const plan = JSON.parse(fs.readFileSync(planFile, 'utf8'));
@@ -78,6 +80,8 @@ interface ChildRun {
   service: string | null;
   name: string | null;
   launcher: string | null;
+  telegram: string | null;
+  quotaWait: string | null;
 }
 
 interface ServiceRecord {
@@ -135,6 +139,8 @@ beforeEach(() => {
   delete env.OMC_SERVICE_NAME;
   delete env.OMC_SERVICE_LAUNCHER;
   delete env.OMC_CLAUDE_CONFIG_DIR;
+  delete env.OMC_TELEGRAM;
+  delete env.OMC_PANEL_QUOTA_WAIT;
 });
 
 afterEach(() => {
@@ -288,6 +294,79 @@ describe('the environment file and the way the program start is run', () => {
   });
 });
 
+describe('the arguments after the name', () => {
+  it('passes every argument through when there is no environment file, with --restart-self first', async () => {
+    pluginRoot('5.32.0');
+    setPlan([{ exit: 0 }]);
+
+    expect(await runLaunch(['event-watch', '--restart-self', '--git', '/repo', '--rules-only'], deps())).toBe(0);
+    expect(childRuns()[0].args).toEqual(['event-watch', '--foreground', '--git', '/repo', '--rules-only']);
+    expect(sleeps).toEqual([]);
+  });
+
+  it('keeps --which when it comes first and there is no environment file, and starts nothing', async () => {
+    const plugin = pluginRoot('5.32.0');
+
+    expect(await runLaunch(['event-watch', '--which', '--rules-only'], deps())).toBe(0);
+    expect(stdout).toBe(`${JSON.stringify({ version: '5.32.0', root: plugin })}\n`);
+    expect(childRuns()).toEqual([]);
+    expect(existsSync(statePath('event-watch'))).toBe(false);
+  });
+
+  it('takes the environment file and --restart-self in either order, and passes the rest in order', async () => {
+    pluginRoot('5.32.0');
+    const envFile = join(tmp, 'watch.env.json');
+    writeFileSync(envFile, JSON.stringify({ LAUNCH_TEST_EXAMPLE: 'from-file' }));
+    setPlan([{ exit: 2 }, { exit: 0 }]);
+
+    expect(await runLaunch(['event-watch', '--env-file', envFile, '--restart-self', '--rules-only'], deps())).toBe(0);
+    expect(sleeps).toEqual([10_000]);
+    expect(childRuns().map((run) => [run.example, run.args])).toEqual([
+      ['from-file', ['event-watch', '--foreground', '--rules-only']],
+      ['from-file', ['event-watch', '--foreground', '--rules-only']],
+    ]);
+  });
+
+  it('keeps the arguments on both sides of the environment file, and drops only the file and its path', async () => {
+    pluginRoot('5.32.0');
+    const envFile = join(tmp, 'watch.env.json');
+    writeFileSync(envFile, JSON.stringify({ LAUNCH_TEST_EXAMPLE: 'from-file' }));
+    setPlan([{ exit: 0 }]);
+
+    expect(await runLaunch(['event-watch', '--rules-only', '--env-file', envFile, '--git', '/repo'], deps())).toBe(0);
+    expect(childRuns()[0]).toMatchObject({
+      example: 'from-file',
+      args: ['event-watch', '--foreground', '--rules-only', '--git', '/repo'],
+    });
+  });
+});
+
+describe('settings.json and the program start', () => {
+  it('gives the child the OMC_* values of settings.json, and the shell value wins', async () => {
+    pluginRoot('5.32.0');
+    writeFileSync(
+      join(configDir, 'settings.json'),
+      JSON.stringify({ env: { OMC_TELEGRAM: '1', OMC_PANEL_QUOTA_WAIT: '0', LAUNCH_TEST_EXAMPLE: 'not-omc' } }),
+    );
+    env.OMC_PANEL_QUOTA_WAIT = '1';
+    setPlan([{ exit: 0 }]);
+
+    expect(await runLaunch(['wait'], deps())).toBe(0);
+    expect(childRuns()[0]).toMatchObject({ telegram: '1', quotaWait: '1', example: null });
+  });
+
+  it('reads the state directory from settings.json when the shell does not set it', async () => {
+    pluginRoot('5.32.0');
+    writeFileSync(join(configDir, 'settings.json'), JSON.stringify({ env: { OMC_STATE_DIR: stateDir } }));
+    delete env.OMC_STATE_DIR;
+    setPlan([{ exit: 0 }]);
+
+    expect(await runLaunch(['wait'], deps())).toBe(0);
+    expect(record().version).toBe('5.32.0');
+    expect(existsSync(join(tmp, '.omc', 'services', 'wait.json'))).toBe(false);
+  });
+});
+
 describe('failures, restarts and the give-up rule', () => {
   it('counts an announced root that has no usable code: six starts, the sixth gives up with exit 0', async () => {
     const broken = join(tmp, 'broken');
@@ -375,6 +454,8 @@ describe('what the child gets', () => {
         service: '1',
         name: 'wait',
         launcher: LAUNCHER,
+        telegram: null,
+        quotaWait: null,
       },
     ]);
   });

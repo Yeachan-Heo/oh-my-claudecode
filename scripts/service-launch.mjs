@@ -8,6 +8,9 @@
  * 30 s; 0 ends the service; any other exit, or no usable code, is a failure. The sixth failure within 15 minutes gives up:
  * the service then exits with 0, so the manager does not start it again.
  *
+ * The OMC_* strings of the env block of settings.json fill in the names that neither the shell nor --env-file sets, so the
+ * launcher and its child read the values the omc commands read. The shell always wins.
+ *
  * Options after the name: --which prints {"version","root"} of the code that would run and changes nothing; --restart-self
  * keeps this process alive after a failure (it waits 10 s and runs the child again) on hosts whose manager does not restart
  * it; --env-file <path> merges the string values of that JSON file over the environment before anything else is decided, so
@@ -100,7 +103,7 @@ function pluginBaseOf(env) {
 
 function readJson(path) {
   try {
-    return JSON.parse(readFileSync(path, 'utf8'));
+    return JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
   } catch {
     return null;
   }
@@ -132,6 +135,13 @@ function readEnvFile(path) {
   const parsed = readJson(path);
   if (!isRecord(parsed)) return {};
   return Object.fromEntries(Object.entries(parsed).filter(([, value]) => typeof value === 'string'));
+}
+
+/** The OMC_* strings of the env block of the settings.json in the config directory, which the omc commands read too. */
+function settingsOmcOf(env) {
+  const parsed = readJson(join(configDirOf(env), 'settings.json'));
+  const block = isRecord(parsed) && isRecord(parsed.env) ? parsed.env : {};
+  return Object.fromEntries(Object.entries(block).filter(([key, value]) => key.startsWith('OMC_') && typeof value === 'string'));
 }
 
 function childEnvOf(env, name, launcher) {
@@ -344,9 +354,11 @@ export async function runLaunch(argv, deps) {
     err('--env-file takes a path\n');
     return 2;
   }
-  // Merged before anything else, so the state directory, the code and the child all see the file's variables.
-  const env = envFileAt === -1 ? processEnv : { ...processEnv, ...readEnvFile(given[envFileAt + 1]) };
-  const rest = given.filter((_, index) => index !== envFileAt && index !== envFileAt + 1);
+  // The shell with the environment file merged over it. The settings.json values only fill the OMC_* names it does not set.
+  const shellEnv = envFileAt === -1 ? processEnv : { ...processEnv, ...readEnvFile(given[envFileAt + 1]) };
+  // Merged before anything else, so the state directory, the code and the child all see the same variables.
+  const env = { ...settingsOmcOf(shellEnv), ...shellEnv };
+  const rest = envFileAt === -1 ? given : given.filter((_, index) => index !== envFileAt && index !== envFileAt + 1);
   const which = rest.includes('--which');
   const restartSelf = rest.includes('--restart-self');
   const childArgs = rest.filter((arg) => arg !== '--which' && arg !== '--restart-self');

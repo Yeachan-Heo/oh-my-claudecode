@@ -321,30 +321,44 @@ function statusServices(json: boolean): number {
   return 0;
 }
 
-/**
- * Sets in process.env each OMC_* value of settings.json that the shell does not set. A listener that a hook starts gets these
- * from the session, since Claude Code passes the settings.json env to hooks. The unit file never holds them, so a change in
- * settings.json applies at the next start of the service.
- */
-function loadSettingsEnv(): void {
+/** The env block of settings.json in the config directory; {} when the file is missing or cannot be read. */
+function settingsEnvBlock(): Record<string, unknown> {
   const path = join(getClaudeConfigDir(), 'settings.json');
-  let data: unknown;
   try {
-    if (!statSync(path).isFile()) return;
-    data = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
+    if (!statSync(path).isFile()) return {};
+    const data: unknown = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
+    const env = typeof data === 'object' && data !== null ? (data as { env?: unknown }).env : undefined;
+    return typeof env === 'object' && env !== null && !Array.isArray(env) ? (env as Record<string, unknown>) : {};
   } catch {
-    return;
+    return {};
   }
-  const env = typeof data === 'object' && data !== null ? (data as { env?: unknown }).env : undefined;
-  if (typeof env !== 'object' || env === null || Array.isArray(env)) return;
-  for (const [name, value] of Object.entries(env as Record<string, unknown>)) {
-    if (name.startsWith('OMC_') && typeof value === 'string' && process.env[name] === undefined) process.env[name] = value;
+}
+
+/**
+ * Sets in process.env each string value of the settings.json env block that `wanted` accepts and that the shell does not set. A
+ * service child gets these from the program start, and a listener that a hook starts gets them from the session, since Claude Code
+ * passes the settings.json env to hooks.
+ */
+function loadSettingsEnv(wanted: (name: string) => boolean): void {
+  for (const [name, value] of Object.entries(settingsEnvBlock())) {
+    if (wanted(name) && typeof value === 'string' && process.env[name] === undefined) process.env[name] = value;
   }
+}
+
+/** The variables that name the state root. A unit file carries them, so the services and the hooks see the same state root. */
+const STATE_ROOT_ENV = ['OMC_STATE_DIR', 'OMC_HOME'];
+
+/**
+ * Before install, uninstall or status picks the state root, sets OMC_STATE_DIR and OMC_HOME from settings.json when the shell does
+ * not set them. The unit files and the Windows task then carry them.
+ */
+function loadStateRootFromSettings(): void {
+  loadSettingsEnv((name) => STATE_ROOT_ENV.includes(name));
 }
 
 /** Hidden: the reply listener's service child. A run that finds a live listener exits with SERVICE_BUSY_EXIT. */
 async function runReplyListener(): Promise<number> {
-  loadSettingsEnv();
+  loadSettingsEnv((name) => name.startsWith('OMC_'));
   const { runReplyListenerForeground } = await import('../../notifications/reply-listener.js');
   return runReplyListenerForeground();
 }
@@ -402,12 +416,14 @@ export async function serviceCommand(args: readonly string[]): Promise<number> {
       console.log(USAGE);
       return 0;
     case 'install': {
+      loadStateRootFromSettings();
       const { names: words, childArgs } = splitAtDash(rest);
       const names = namesOf(words);
       if (names === null) return 2;
       return installServices(names, childArgs);
     }
     case 'uninstall': {
+      loadStateRootFromSettings();
       const names = namesOf(rest);
       if (names === null) return 2;
       return uninstallServices(names);
@@ -417,6 +433,7 @@ export async function serviceCommand(args: readonly string[]): Promise<number> {
         console.error(USAGE);
         return 2;
       }
+      loadStateRootFromSettings();
       return statusServices(rest.includes('--json'));
     case 'run-reply-listener':
       return runReplyListener();
