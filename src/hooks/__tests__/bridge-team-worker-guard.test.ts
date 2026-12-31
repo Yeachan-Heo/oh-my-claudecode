@@ -116,6 +116,14 @@ describe('team-worker pre-tool guardrails', () => {
       expect(result.reason).not.toBe('team-worker-bash-blocked');
     });
 
+    it('lets a text form with --json through when the body holds a tmux command', async () => {
+      const command = `omc team api send-message --input '${input}' --text-stdin body --json <<'OMC_TEXT'\nuse tmux split-window\nOMC_TEXT`;
+      const result = await bashCommand(command);
+
+      expect(result.continue).toBe(true);
+      expect(result.reason).not.toBe('team-worker-bash-blocked');
+    });
+
     it.each([
       ['a tmux command on the line after the closing marker', `${textForm('hello')}\ntmux split-window -h`],
       ['an unquoted marker with tmux in the body', `omc team api send-message --input '${input}' --text-stdin body <<OMC_TEXT\nuse tmux split-window\nOMC_TEXT`],

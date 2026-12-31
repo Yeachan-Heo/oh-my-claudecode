@@ -296,6 +296,12 @@ describe('team api text form', () => {
     expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');
   });
 
+  it('lets a text form with --json through when the body holds a tmux command', () => {
+    const command = `omc team api send-message --input '${input}' --text-stdin body --json <<'OMC_TEXT'\nuse tmux split-window\nOMC_TEXT`;
+    const output = runPreToolUseHookRaw('Bash', { command }, process.cwd(), worker);
+    expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+
   it.each([
     ['a tmux command on the line after the closing marker', `${textForm('hello')}\ntmux split-window -h`],
     ['an unquoted marker with tmux in the body', `omc team api send-message --input '${input}' --text-stdin body <<OMC_TEXT\nuse tmux split-window\nOMC_TEXT`],
