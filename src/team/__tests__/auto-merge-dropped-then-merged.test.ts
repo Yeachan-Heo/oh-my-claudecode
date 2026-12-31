@@ -121,6 +121,51 @@ describe('dropped leader commits that a worker still has', () => {
   });
 
   it.each([
+    ['copied the text to another file', 'copy', 'none', false, false],
+    ['copied the text to another file, after a restart', 'copy', 'none', true, false],
+    ['did not copy the text', 'plain', 'none', false, true],
+    ['copied the text, when the leader takes both commits again', 'copy', 'both', false, true],
+  ])('when the leader drops a commit together with its own removal of it, handles a worker that %s', async (_name, work, restored, restart, expected) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const base = fixture.getBranchSha(config.leaderBranch);
+    let handle = await start(base);
+    const added = commit(config.repoRoot, 'leader-own.txt', 'withdrawn leader text\n');
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'newer.txt', work === 'copy' ? 'withdrawn leader text\n' : 'newer work\n');
+    git(config.repoRoot, 'rm', '-q', 'leader-own.txt');
+    git(config.repoRoot, 'commit', '-m', 'Remove leader-own.txt');
+    const removed = git(config.repoRoot, 'rev-parse', 'HEAD');
+    mergeLeader(cwd);
+    git(config.repoRoot, 'reset', '--hard', base);
+    if (restored === 'both') git(config.repoRoot, 'cherry-pick', '-x', added, removed);
+    if (restart) {
+      await handle.drainAndStop();
+      handle = await start(base);
+    }
+    await poll(handle);
+
+    expect(leaderFiles().includes('newer.txt')).toBe(expected);
+    expect(leaderFiles()).not.toContain('leader-own.txt');
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+  });
+
+  it('merges a worker with similar lines when the leader squashed two commits that edit the same line', async () => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'tool.ts', 'export function tool() {\n  const first = 1;\n  return undefined;\n}\n');
+    commit(config.repoRoot, 'tool.ts', 'export function tool() {\n  const second = 2;\n  return undefined;\n}\n');
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'newer.txt', 'export function other() {\n  return undefined;\n}\n');
+    git(config.repoRoot, 'reset', '--soft', base);
+    git(config.repoRoot, 'commit', '-m', 'Squash both commits');
+    await poll(handle);
+
+    expect(leaderFiles()).toContain('newer.txt');
+    expect((await handle.drainAndStop()).unmerged).toEqual([]);
+  });
+
+  it.each([
     ['reverted the dropped work', false, true, false, false, undefined, true],
     ['reverted the dropped work, after a restart', false, true, false, true, undefined, true],
     ['did not revert the dropped work', false, false, false, false, undefined, false],

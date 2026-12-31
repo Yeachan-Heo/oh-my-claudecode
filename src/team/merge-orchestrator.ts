@@ -3429,10 +3429,16 @@ export async function startMergeOrchestrator(
     return formerLeaderTips(tips).find((tip) => {
       const bases = mergeBases(tip, leaderSha);
       if (bases.length === 0) return true;
-      if (leaderHasChangesOf(repoRoot, tip, bases, leaderSha)) return false;
       const missing = gitOutput(repoRoot, 'rev-list', '--parents', tip, `^${leaderSha}`).split('\n').filter(Boolean)
         .map((line) => line.split(' ') as [string, string?])
         .filter(([sha, parent]) => !parent || !leaderHasChangesOf(repoRoot, sha, [parent], leaderSha));
+      if (leaderHasChangesOf(repoRoot, tip, bases, leaderSha)) {
+        // The leader has the result again. Text that one of these commits added and a later one removed is not in that
+        // result, so a worker that moved it to another file would bring it back, unless the leader took both again.
+        const copies = patchSetNotIn(leaderSha, tip).ids;
+        const patches = patchSetNotIn(tip, leaderSha).byCommit;
+        return missing.some(([sha, parent]) => parent && !copies.has(patches.get(sha) ?? '') && movesLinesOf(repoRoot, sha, leaderSha, workerSha));
+      }
       if (missing.some(([, parent]) => !parent)) return true;
       // The worker can have taken the commits out together, where one of them alone would conflict.
       const workerBases = mergeBases(workerSha, leaderSha);
