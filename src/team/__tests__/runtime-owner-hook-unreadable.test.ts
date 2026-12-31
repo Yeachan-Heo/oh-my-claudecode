@@ -443,15 +443,18 @@ while True:
 
   // A process that really hides (PR_SET_DUMPABLE=0) also looks unreadable to the test files that run at the same time.
   it.each([
-    ['is the hook file, also after Git has ended', 'hook'],
-    ['is a program that the hook became, while Git waits for it', 'helper'],
-  ])('waits for a process that hides its directory and environment and %s', async (_name, kind) => {
+    ['is the hook file, also after Git has ended', 'hook', false],
+    ['is a program that the hook became, while Git waits for it', 'helper', false],
+    ['is the hook file with its own terminal, also after Git has ended', 'hook', true],
+    ['is a program with its own terminal that the hook became, while Git waits for it', 'helper', true],
+  ])('waits for a process that hides its directory and environment and %s', async (_name, kind, terminal) => {
     const root = tempDir('omc-hidden-root-');
     const outside = tempDir('omc-hidden-outside-');
     const pidFile = join(outside, 'pid');
     const program = [
-      'import os, time',
+      'import fcntl, os, pty, termios, time',
       'os.setsid()',
+      ...(terminal ? ['master, slave = pty.openpty()', 'fcntl.ioctl(slave, termios.TIOCSCTTY, 0)'] : []),
       `os.chdir(${JSON.stringify(outside)})`,
       `with open(${JSON.stringify(pidFile)}, 'w') as handle:`,
       '    handle.write(str(os.getpid()))',
@@ -483,6 +486,7 @@ while True:
       return pid > 0;
     });
     hiddenPids.push(pid);
+    expect(readLinuxProcStat(pid)?.tty !== 0).toBe(terminal);
     fault.environDenied.add(pid);
     fault.cwdDenied.add(pid);
     const { processStartedAt, strictStartedAt } = startTicksForDeadOwner();

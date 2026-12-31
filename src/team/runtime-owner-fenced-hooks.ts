@@ -255,12 +255,12 @@ export function classifyFencedOwnerHook(
         return { status: 'skip' };
       }
       if (environment.kind === 'gone') return { status: 'exited' };
-      const terminal = hookTerminalMembership(pid);
-      if (terminal === 'terminal') return { status: 'skip' };
-      if (terminal === 'inconclusive') return { status: 'inconclusive' };
       if (environment.kind !== 'denied') return { status: 'inconclusive' };
+      // A hidden hook can have its own controlling terminal too, so look for the hook before the terminal.
       const hidden = hiddenHookState(pid, context.marker);
-      return hidden === 'blocking' ? { status: 'inconclusive', blocking: true } : { status: hidden };
+      if (hidden === 'blocking') return { status: 'inconclusive', blocking: true };
+      if (hidden !== 'skip') return { status: hidden };
+      return { status: hookTerminalMembership(pid) === 'inconclusive' ? 'inconclusive' : 'skip' };
     }
     const recheck = recheckHookProcess(pid, stat.startTicks);
     if (recheck === 'exited') return { status: 'exited' };
