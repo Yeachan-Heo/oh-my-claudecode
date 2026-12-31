@@ -16,7 +16,7 @@ import { isAbsolute, join } from 'node:path';
 import { withFileLockSync } from '../lib/file-lock.js';
 import { atomicWriteJson } from './fs-utils.js';
 import { listTeamWorktrees } from './git-worktree.js';
-import { createPostMergeSuppressedHookDir, mergeConfigArgs, postMergeHookConfigOverrides, type HookSource } from './merge-config.js';
+import { createPostMergeSuppressedHookDir, mergeConfigArgs, postMergeHookConfigOverrides, type GitConfigSetting, type HookSource } from './merge-config.js';
 
 const BRANCH_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9/_.-]*$/;
 
@@ -318,17 +318,22 @@ export function checkMergeConflicts(
   workerBranch: string,
   baseBranch: string,
   repoRoot: string,
-  mergeConfig?: string[],
+  mergeConfig?: GitConfigSetting[],
 ): string[] {
   validateBranchName(workerBranch);
   validateBranchName(baseBranch);
 
   // Try git merge-tree --write-tree (Git 2.38+) for accurate conflict detection
   try {
+    const config = mergeConfigArgs(repoRoot, mergeConfig);
     execFileSync(
-      'git', [...mergeConfigArgs(repoRoot, mergeConfig), 'merge-tree', '--write-tree', '-z', baseBranch, workerBranch],
+      'git', [...config.args, 'merge-tree', '--write-tree', '-z', baseBranch, workerBranch],
       {
-        cwd: repoRoot, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+        cwd: repoRoot,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        env: { ...process.env, ...config.env },
       }
     );
     // Exit code 0 means no conflicts
@@ -371,7 +376,7 @@ interface PinnedMergeTarget {
   workerSha: string;
   leaderSha: string;
   mergeOptions?: string;
-  mergeConfig?: string[];
+  mergeConfig?: GitConfigSetting[];
   hookSource?: HookSource;
   canMerge: () => boolean;
 }
@@ -409,17 +414,18 @@ export function mergeWorkerBranch(
     // Abort if working tree has uncommitted changes to tracked files to prevent clobbering.
     // Uses diff-index which ignores untracked files (e.g. .omc/ worktree metadata).
     const dirtyConfig = mergeConfigArgs(repoRoot, target?.mergeConfig ?? []);
+    const dirtyEnv = { ...process.env, ...dirtyConfig.env };
     // A post-checkout hook can touch a tracked file without changing it, leaving stale
     // stat data that diff-index reports as an edit. Refresh first; a non-zero exit means
     // real changes exist, which diff-index below still reports.
     try {
-      execFileSync('git', [...dirtyConfig, 'update-index', '-q', '--refresh'], {
-        cwd: repoRoot, stdio: 'pipe', windowsHide: true
+      execFileSync('git', [...dirtyConfig.args, 'update-index', '-q', '--refresh'], {
+        cwd: repoRoot, stdio: 'pipe', windowsHide: true, env: dirtyEnv
       });
     } catch { /* real changes remain for diff-index */ }
     try {
-      execFileSync('git', [...dirtyConfig, 'diff-index', '--quiet', 'HEAD', '--'], {
-        cwd: repoRoot, stdio: 'pipe', windowsHide: true
+      execFileSync('git', [...dirtyConfig.args, 'diff-index', '--quiet', 'HEAD', '--'], {
+        cwd: repoRoot, stdio: 'pipe', windowsHide: true, env: dirtyEnv
       });
     } catch {
       throw new Error('Working tree has uncommitted changes — commit or stash before merging');
@@ -465,25 +471,27 @@ export function mergeWorkerBranch(
     mergeStarted = true;
     const mergeConfig = mergeConfigArgs(repoRoot, [
       ...(target?.mergeConfig ?? []),
-      ...(target?.mergeOptions ? [`branch.HEAD.mergeOptions=${target.mergeOptions}`] : []),
+      ...(target?.mergeOptions ? [{ key: 'branch.HEAD.mergeOptions', value: target.mergeOptions }] : []),
     ]);
     // The merger worktree is a scratch checkout: never let merge or abort recurse into submodules there.
-    if (target) mergeConfig.push('-c', 'submodule.recurse=false');
-    let mergeEnv: NodeJS.ProcessEnv = target
-      ? { ...process.env, OMC_TEAM_MERGE_TARGET_BRANCH: baseBranch }
-      : process.env;
+    if (target) mergeConfig.args.push('-c', 'submodule.recurse=false');
+    let mergeEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...mergeConfig.env,
+      ...(target ? { OMC_TEAM_MERGE_TARGET_BRANCH: baseBranch } : {}),
+    };
     if (candidateHooks) {
       // Config-defined hooks (hook.<name>.event) are not under core.hooksPath.
       // Remove only their post-merge event so other events still run.
       const hookOverrides = postMergeHookConfigOverrides(repoRoot, mergeConfig);
-      mergeConfig.push(...hookOverrides.args);
+      mergeConfig.args.push(...hookOverrides.args);
       if (Object.keys(hookOverrides.env).length > 0) {
         mergeEnv = { ...mergeEnv, ...hookOverrides.env };
       }
       // Keep our own override last so the hook wrapper can drop only it.
-      mergeConfig.push('-c', `core.hooksPath=${candidateHooks}`);
+      mergeConfig.args.push('-c', `core.hooksPath=${candidateHooks}`);
     }
-    execFileSync('git', [...mergeConfig, 'merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
+    execFileSync('git', [...mergeConfig.args, 'merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
       cwd: repoRoot, stdio: 'pipe', windowsHide: true,
       maxBuffer: GIT_MERGE_OUTPUT_LIMIT,
       env: mergeEnv,

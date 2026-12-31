@@ -624,19 +624,19 @@ describe('merge config alias comparison', () => {
       execFileSync('git', ['init'], { cwd: repoDir, stdio: 'pipe' });
       execFileSync('git', ['config', 'gpg.openpgp.program', 'shared-signer'], { cwd: repoDir, stdio: 'pipe' });
       expect(mergeConfigArgs(repoDir, [
-        'gpg.program=include-signer',
-        'gpg.openpgp.program=shared-signer',
-      ])).toEqual([]);
+        { key: 'gpg.program', value: 'include-signer' },
+        { key: 'gpg.openpgp.program', value: 'shared-signer' },
+      ]).args).toEqual([]);
       execFileSync('git', ['config', '--unset', 'gpg.openpgp.program'], { cwd: repoDir, stdio: 'pipe' });
       execFileSync('git', ['config', 'gpg.program', 'shared-signer'], { cwd: repoDir, stdio: 'pipe' });
       expect(mergeConfigArgs(repoDir, [
-        'gpg.openpgp.program=include-signer',
-        'gpg.program=shared-signer',
-      ])).toEqual([]);
+        { key: 'gpg.openpgp.program', value: 'include-signer' },
+        { key: 'gpg.program', value: 'shared-signer' },
+      ]).args).toEqual([]);
       expect(mergeConfigArgs(repoDir, [
-        'gpg.openpgp.program=include-signer',
-        'gpg.program=other-signer',
-      ])).toEqual([
+        { key: 'gpg.openpgp.program', value: 'include-signer' },
+        { key: 'gpg.program', value: 'other-signer' },
+      ]).args).toEqual([
         '-c', 'gpg.openpgp.program=include-signer',
         '-c', 'gpg.program=other-signer',
       ]);

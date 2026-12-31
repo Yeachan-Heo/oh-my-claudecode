@@ -71,7 +71,7 @@ import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName, keptCommitRefs, listKeptCommits } from './git-worktree.js';
 import { checkMergeConflicts, isGitSpace, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
-import { asciiLowerCase, canonicalConfigKey, createPostMergeSuppressedHookDir, gitConfigParameterWord, mergeConfigArgs, postMergeHookConfigOverrides, type HookSource } from './merge-config.js';
+import { asciiLowerCase, canonicalConfigKey, configSettingsOverrides, createPostMergeSuppressedHookDir, gitConfigParameterWord, mergeConfigArgs, parseGitConfigSettings, postMergeHookConfigOverrides, type GitConfigOverrides, type GitConfigSetting, type HookSource } from './merge-config.js';
 import { appendToInbox } from './worker-bootstrap.js';
 import { INBOX_SECTION_DELIMITER, REBASE_RESOLVED_NOTICE } from './worker-inbox.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
@@ -707,20 +707,20 @@ function absoluteLeaderRelativePath(cwd: string, path: string): string | undefin
 const PLACEHOLDER_MERGE_DRIVER = 'echo omc-merge-driver > %A';
 
 /** The settings of a trial merge that must not run any command of the checkout. */
-function trialMergeSettings(cwd: string): Array<[string, string]> {
-  const settings: Array<[string, string]> = [['merge.renormalize', 'false']]; // Renormalizing runs filter commands.
+function trialMergeSettings(cwd: string): GitConfigSetting[] {
+  const settings: GitConfigSetting[] = [{ key: 'merge.renormalize', value: 'false' }]; // Renormalizing runs filter commands.
   let output = '';
   try {
     output = gitOutputRaw(cwd, 'config', '--null', '--get-regexp', '^(core\\.attributesfile|merge\\..+\\.driver)$');
   } catch (err) {
     if ((err as { status?: number }).status !== 1) throw err; // 1 means no matching keys.
   }
-  for (const setting of output.split('\0').filter(Boolean)) {
-    const separator = setting.indexOf('\n');
-    const key = separator < 0 ? setting : setting.slice(0, separator);
-    const value = separator < 0 ? '' : setting.slice(separator + 1);
-    if (key.toLowerCase() !== 'core.attributesfile') settings.push([key, PLACEHOLDER_MERGE_DRIVER]);
-    else if (value && !isAbsolute(value) && !gitExpandsConfigPath(value)) settings.push([key, cleanCheckoutPath(cwd, value).absolute]);
+  for (const setting of parseGitConfigSettings(output)) {
+    if (setting.key.toLowerCase() !== 'core.attributesfile') {
+      settings.push({ key: setting.key, value: PLACEHOLDER_MERGE_DRIVER });
+    } else if (setting.value && !isAbsolute(setting.value) && !gitExpandsConfigPath(setting.value)) {
+      settings.push({ key: setting.key, value: cleanCheckoutPath(cwd, setting.value).absolute });
+    }
   }
   return settings;
 }
@@ -732,15 +732,15 @@ function trialMergeSettings(cwd: string): Array<[string, string]> {
 function mergedResultTree(cwd: string, incomingTree: string): string | undefined {
   const scratch = mkdtempSync(join(tmpdir(), 'omc-trial-merge-'));
   try {
-    const env: NodeJS.ProcessEnv = { ...process.env, GIT_DIR: gitOutput(cwd, 'rev-parse', '--absolute-git-dir'), GIT_WORK_TREE: scratch };
-    let count = Number(env.GIT_CONFIG_COUNT) || 0;
-    for (const [key, value] of trialMergeSettings(cwd)) {
-      env[`GIT_CONFIG_KEY_${count}`] = key;
-      env[`GIT_CONFIG_VALUE_${count}`] = value;
-      count += 1;
-    }
-    env.GIT_CONFIG_COUNT = String(count);
-    const output = execFileSync('git', ['merge-tree', '--write-tree', '--no-messages', 'HEAD', incomingTree], {
+    const config = configSettingsOverrides(trialMergeSettings(cwd));
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...config.env,
+      GIT_DIR: gitOutput(cwd, 'rev-parse', '--absolute-git-dir'),
+      GIT_WORK_TREE: scratch,
+    };
+    // Command-line settings follow inherited GIT_CONFIG_PARAMETERS and GIT_CONFIG_COUNT, so the placeholders win.
+    const output = execFileSync('git', [...config.args, 'merge-tree', '--write-tree', '--no-messages', 'HEAD', incomingTree], {
       cwd: scratch, env, encoding: 'utf-8', stdio: 'pipe', windowsHide: true,
     });
     return output.split('\n')[0]?.trim() || undefined;
@@ -1157,37 +1157,37 @@ function leaderConfigPath(
   return `${optional}${cleanCheckoutPath(cwd, path).absolute}`;
 }
 
-function effectiveGpgFormat(settings: string[]): string {
+function effectiveGpgFormat(settings: GitConfigSetting[]): string {
   return settings.reduce((format, setting) => {
-    const separator = setting.indexOf('=');
-    if (separator < 0 || canonicalConfigKey(setting.slice(0, separator)) !== 'gpg.format') return format;
-    return setting.slice(separator + 1);
+    if (canonicalConfigKey(setting.key) !== 'gpg.format' || setting.value === null) return format;
+    return setting.value;
   }, 'openpgp');
 }
 
 /** Whether the merge checkout interprets 120000 entries as symlinks; false materializes them as plain files. */
-function effectiveCoreSymlinks(cwd: string, settings: string[]): boolean {
-  const overrides = settings
-    .filter((setting) => {
-      const separator = setting.indexOf('=');
-      return canonicalConfigKey(separator < 0 ? setting : setting.slice(0, separator)) === 'core.symlinks';
-    })
-    .flatMap((setting) => ['-c', setting]);
-  return gitOutput(cwd, ...overrides, 'config', '--bool', '--default=true', '--get', 'core.symlinks') === 'true';
+function effectiveCoreSymlinks(cwd: string, settings: GitConfigSetting[]): boolean {
+  const overrides = configSettingsOverrides(
+    settings.filter(setting => canonicalConfigKey(setting.key) === 'core.symlinks'),
+  );
+  return gitOutputWithEnv(
+    cwd,
+    { ...process.env, ...overrides.env },
+    ...overrides.args,
+    'config', '--bool', '--default=true', '--get', 'core.symlinks',
+  ) === 'true';
 }
 
 // Detached HEAD skips onbranch includes. Share only merge-related settings
 // in Git's config order, leaving credentials and worktree routing local.
-function readMergeConfig(cwd: string, mergerRoot: string, incomingTree?: string): string[] {
+function readMergeConfig(cwd: string, mergerRoot: string, incomingTree?: string): GitConfigSetting[] {
   const commandDirectory = autoMergeCommandDirectory(cwd);
-  let settings: string[];
+  let settings: GitConfigSetting[];
   try {
-    settings = gitOutputRaw(cwd, 'config', '--null', '--get-regexp',
+    settings = parseGitConfigSettings(gitOutputRaw(cwd, 'config', '--null', '--get-regexp',
       '^(core\\.(hookspath|attributesfile|autocrlf|eol|safecrlf|symlinks)|commit\\.gpgsign|gpg\\..*|' +
       'filter\\..+\\.(clean|smudge|process|required)|' +
       'user\\.(signingkey|useconfigonly)|(user|author|committer)\\.(name|email)|' +
-      'merge\\.(verifysignatures|default|renormalize|renames|renamelimit|directoryrenames|.+\\.(driver|recursive)))$')
-      .split('\0').filter(Boolean).map(setting => setting.replace('\n', '='));
+      'merge\\.(verifysignatures|default|renormalize|renames|renamelimit|directoryrenames|.+\\.(driver|recursive)))$'));
   } catch (err) {
     if ((err as { status?: number }).status === 1) return []; // No matching keys.
     throw err;
@@ -1195,13 +1195,11 @@ function readMergeConfig(cwd: string, mergerRoot: string, incomingTree?: string)
   const gpgFormat = effectiveGpgFormat(settings);
   const symlinksEnabled = effectiveCoreSymlinks(cwd, settings);
   return settings.map(setting => {
-    const separator = setting.indexOf('=');
-    if (separator < 0) return setting;
-    const keyText = setting.slice(0, separator);
-    const kind = leaderPathKind(canonicalConfigKey(keyText), gpgFormat);
+    if (setting.value === null) return setting;
+    const kind = leaderPathKind(canonicalConfigKey(setting.key), gpgFormat);
     if (!kind) return setting;
-    const resolved = leaderConfigPath(cwd, kind, setting.slice(separator + 1), mergerRoot, incomingTree, commandDirectory, symlinksEnabled);
-    return resolved === undefined ? setting : `${keyText}=${resolved}`;
+    const resolved = leaderConfigPath(cwd, kind, setting.value, mergerRoot, incomingTree, commandDirectory, symlinksEnabled);
+    return resolved === undefined ? setting : { key: setting.key, value: resolved };
   });
 }
 
@@ -1230,22 +1228,20 @@ function autoMergeCommandDirectoryHint(
     return undefined;
   }
   if (mode !== 'auto') return undefined;
-  let settings: string[];
+  let settings: GitConfigSetting[];
   try {
-    settings = gitOutputRaw(cwd, 'config', '--null', '--get-regexp',
-      '^(filter\\..+|merge\\..+)$')
-      .split('\0').filter(Boolean).map(setting => setting.replace('\n', '='));
+    settings = parseGitConfigSettings(gitOutputRaw(cwd, 'config', '--null', '--get-regexp',
+      '^(filter\\..+|merge\\..+)$'));
   } catch {
     return undefined;
   }
   for (const setting of settings) {
-    const separator = setting.indexOf('=');
-    if (separator < 0) continue;
-    const key = canonicalConfigKey(setting.slice(0, separator));
+    if (setting.value === null) continue;
+    const key = canonicalConfigKey(setting.key);
     const isCommand = (filterFailed && /^filter\..+\.(?:clean|smudge|process)$/.test(key))
       || (failure.conflict && /^merge\..+\.driver$/.test(key));
     if (!isCommand) continue;
-    const value = setting.slice(separator + 1);
+    const value = setting.value;
     if (!value) continue;
     if (commandMentionsLeaderLiteralPath(cwd, value, incomingTree)) continue;
     if (/\$|`|\bcd\b|[*?\[]/.test(value)) {
@@ -1258,7 +1254,7 @@ function autoMergeCommandDirectoryHint(
 
 interface MergeSignaturePolicy {
   verify: boolean;
-  gpg: string[];
+  gpg: GitConfigSetting[];
 }
 
 function gitConfigBoolean(value: string | undefined): boolean {
@@ -1521,15 +1517,13 @@ function leaderMergeOptions(
  * publication so a hook that changes the policy during the scratch merge
  * cannot publish an unverified worker behind --no-verify-signatures.
  */
-function mergeSignaturePolicy(settings: string[], mergeOptions: string): MergeSignaturePolicy {
+function mergeSignaturePolicy(settings: GitConfigSetting[], mergeOptions: string): MergeSignaturePolicy {
   let verify = false;
-  const gpg: string[] = [];
+  const gpg: GitConfigSetting[] = [];
   for (const setting of settings) {
-    const separator = setting.indexOf('=');
-    const key = separator < 0 ? setting : setting.slice(0, separator);
-    const canonical = canonicalConfigKey(key);
+    const canonical = canonicalConfigKey(setting.key);
     if (canonical === 'merge.verifysignatures') {
-      verify = gitConfigBoolean(separator < 0 ? undefined : setting.slice(separator + 1));
+      verify = gitConfigBoolean(setting.value === null ? undefined : setting.value);
     } else if (canonical.startsWith('gpg.')) {
       gpg.push(setting);
     }
@@ -1542,12 +1536,8 @@ function mergeSignaturePolicy(settings: string[], mergeOptions: string): MergeSi
   return { verify: parsed ?? true, gpg };
 }
 
-function hasGpgMinTrustLevel(settings: string[]): boolean {
-  return settings.some(setting => {
-    const separator = setting.indexOf('=');
-    const key = separator < 0 ? setting : setting.slice(0, separator);
-    return canonicalConfigKey(key) === 'gpg.mintrustlevel';
-  });
+function hasGpgMinTrustLevel(settings: GitConfigSetting[]): boolean {
+  return settings.some(setting => canonicalConfigKey(setting.key) === 'gpg.mintrustlevel');
 }
 
 /**
@@ -1556,25 +1546,28 @@ function hasGpgMinTrustLevel(settings: string[]): boolean {
  * marginal trust (reported as `G` by `%G?`); with it set, merge defers to Git's
  * configured signature threshold, which `verify-commit` enforces.
  */
-function verifyWorkerSignature(context: string, settings: string[], workerSha: string): boolean {
-  const configArgs = mergeConfigArgs(context, settings);
+function verifyWorkerSignature(context: string, settings: GitConfigSetting[], workerSha: string): boolean {
+  const config = mergeConfigArgs(context, settings);
+  const env = { ...process.env, ...config.env };
   try {
     if (hasGpgMinTrustLevel(settings)) {
-      execFileSync('git', [...configArgs, 'verify-commit', workerSha], {
+      execFileSync('git', [...config.args, 'verify-commit', workerSha], {
         cwd: context,
         stdio: 'pipe',
         windowsHide: true,
+        env,
       });
       return true;
     }
     // log.showSignature would print GPG output before the format.
     const validity = execFileSync('git', [
-      '--no-pager', ...configArgs, 'log', '-1', '--no-show-signature', '--format=%G?', workerSha,
+      '--no-pager', ...config.args, 'log', '-1', '--no-show-signature', '--format=%G?', workerSha,
     ], {
       cwd: context,
       encoding: 'utf-8',
       stdio: 'pipe',
       windowsHide: true,
+      env,
     }).trim();
     return validity === 'G';
   } catch {
@@ -1636,15 +1629,14 @@ function leaderHookSource(repoRoot: string, leaderBranch: string, mergerRoot: st
   return checkout === mergerRoot ? undefined : { checkout, leaderSha };
 }
 
-function leaderMergeConfig(repoRoot: string, leaderBranch: string, mergerRoot: string, detachedFallback = mergerRoot, incomingTree?: string): string[] {
+function leaderMergeConfig(repoRoot: string, leaderBranch: string, mergerRoot: string, detachedFallback = mergerRoot, incomingTree?: string): GitConfigSetting[] {
   return readMergeConfig(leaderConfigContext(repoRoot, leaderBranch, detachedFallback), mergerRoot, incomingTree);
 }
 
 // Materialize files with the leader's filters without enabling its checkout hooks.
-function conversionArgs(cwd: string, settings: string[]): string[] {
+function conversionArgs(cwd: string, settings: GitConfigSetting[]): GitConfigOverrides {
   const conversions = settings.filter(setting => {
-    const separator = setting.indexOf('=');
-    const key = canonicalConfigKey(separator < 0 ? setting : setting.slice(0, separator));
+    const key = canonicalConfigKey(setting.key);
     return key.startsWith('filter.') || /^core\.(attributesfile|autocrlf|eol|safecrlf|symlinks)$/.test(key);
   });
   return mergeConfigArgs(cwd, conversions);
@@ -1742,12 +1734,11 @@ const MAX_ATTRIBUTES_PASSES = 5;
  * empty index makes Git treat no file as up to date, until a pass starts with the same rules it leaves behind.
  * No pass runs checkout hooks; the caller's checkout follows.
  */
-function materializeTrackedAttributes(worktreePath: string, settings: string[], tree: string): void {
+function materializeTrackedAttributes(worktreePath: string, settings: GitConfigSetting[], tree: string): void {
   let attributesPath: string | undefined;
   for (const setting of settings) {
-    const separator = setting.indexOf('=');
-    if (separator < 0 || canonicalConfigKey(setting.slice(0, separator)) !== 'core.attributesfile') continue;
-    const value = setting.slice(separator + 1);
+    if (canonicalConfigKey(setting.key) !== 'core.attributesfile' || setting.value === null) continue;
+    const value = setting.value;
     const path = value.startsWith(OPTIONAL_PATH_PREFIX) ? value.slice(OPTIONAL_PATH_PREFIX.length) : value;
     const own = Boolean(path) && !isAbsolute(path) && !gitExpandsConfigPath(path)
       && unresolvedCheckoutPath(worktreePath, path) !== undefined;
@@ -1765,26 +1756,28 @@ function materializeTrackedAttributes(worktreePath: string, settings: string[], 
     }
   };
   const conversions = conversionArgs(worktreePath, settings);
+  const env = { ...process.env, ...conversions.env };
   const run = (...args: string[]): void => {
     execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
       cwd: worktreePath,
       stdio: 'pipe',
       windowsHide: true,
       maxBuffer: GIT_OUTPUT_MAX_BUFFER,
+      env,
     });
   };
   try {
-    run(...conversions, 'diff-index', '--quiet', tree, '--');
+    run(...conversions.args, 'diff-index', '--quiet', tree, '--');
     return; // The checkout already has this tree.
   } catch {
     // It differs or cannot be compared: write it again.
   }
   const checkout = ['read-tree', '--reset', '-u', '--no-recurse-submodules', tree];
-  run(...conversions, '-c', 'core.attributesFile=', ...checkout);
+  run(...conversions.args, '-c', 'core.attributesFile=', ...checkout);
   for (let pass = 0; pass < MAX_ATTRIBUTES_PASSES; pass += 1) {
     const before = rules();
     run('read-tree', '--empty');
-    run(...conversions, ...checkout);
+    run(...conversions.args, ...checkout);
     if (rules() === before) return;
   }
 }
@@ -1846,10 +1839,11 @@ function createMergerWorktree(
   const settings = leaderMergeConfig(repoRoot, leaderBranch, mergerPath, detachedFallback ?? mergerPath);
   const conversions = conversionArgs(mergerPath, settings);
   materializeTrackedAttributes(mergerPath, settings, 'HEAD');
-  execFileSync('git', [...conversions, 'read-tree', '--reset', '-u', '--no-recurse-submodules', 'HEAD'], {
+  execFileSync('git', [...conversions.args, 'read-tree', '--reset', '-u', '--no-recurse-submodules', 'HEAD'], {
     cwd: mergerPath,
     stdio: 'pipe',
     windowsHide: true,
+    env: { ...process.env, ...conversions.env },
   });
   const headSha = gitOutput(mergerPath, 'rev-parse', 'HEAD');
   runHook(mergerPath, 'post-checkout', ['0'.repeat(headSha.length), headSha, '1'], settings, {
@@ -1890,10 +1884,11 @@ function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch
     if (attached) {
       materializeTrackedAttributes(mergerPath, settings, 'HEAD');
       try {
-        execFileSync('git', [...conversions, 'checkout', '--force', '--detach', '--no-recurse-submodules'], {
+        execFileSync('git', [...conversions.args, 'checkout', '--force', '--detach', '--no-recurse-submodules'], {
           cwd: mergerPath,
           stdio: 'pipe',
           windowsHide: true,
+          env: { ...process.env, ...conversions.env },
         });
       } catch (err) {
         const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
@@ -2006,14 +2001,25 @@ function revalidatePinnedLeader(
   return worktree === expectedWorktree.path ? undefined : { status: 'moved' };
 }
 
-function configParameterEnv(configArgs: string[]): string | undefined {
+function configParameterEnv(configArgs: string[], configEnv: Record<string, string> = {}): string | undefined {
   const entries: string[] = [];
   for (let index = 0; index < configArgs.length; index += 1) {
-    if (configArgs[index] !== '-c') continue;
-    const setting = configArgs[index + 1];
-    if (setting === undefined) continue;
-    entries.push(gitConfigParameterWord(setting));
-    index += 1;
+    const arg = configArgs[index]!;
+    if (arg === '-c') {
+      const setting = configArgs[index + 1];
+      if (setting === undefined) continue;
+      entries.push(gitConfigParameterWord(setting));
+      index += 1;
+    } else if (arg.startsWith('--config-env=')) {
+      const body = arg.slice('--config-env='.length);
+      const separator = body.lastIndexOf('=');
+      if (separator < 0) continue;
+      const key = body.slice(0, separator);
+      const value = configEnv[body.slice(separator + 1)];
+      if (value === undefined) continue;
+      // Git 2.31+ GIT_CONFIG_PARAMETERS quotes key and value separately, which keys containing `=` need.
+      entries.push(`${gitConfigParameterWord(key)}=${gitConfigParameterWord(value)}`);
+    }
   }
   return entries.length > 0 ? entries.join(' ') : undefined;
 }
@@ -2025,8 +2031,8 @@ function configParameterEnv(configArgs: string[]): string | undefined {
  * C locale so the probe's English diagnostic is independent of the user's
  * Git messages; the hook itself runs with the inherited environment.
  */
-function supportsGitHookCommand(cwd: string, configArgs: string[]): boolean {
-  const probeEnv: NodeJS.ProcessEnv = { ...process.env, LC_ALL: 'C', LC_MESSAGES: 'C' };
+function supportsGitHookCommand(cwd: string, configArgs: string[], configEnv: Record<string, string> = {}): boolean {
+  const probeEnv: NodeJS.ProcessEnv = { ...process.env, ...configEnv, LC_ALL: 'C', LC_MESSAGES: 'C' };
   delete probeEnv.LANGUAGE;
   try {
     execFileSync('git', [...configArgs, 'hook', '-h'], {
@@ -2107,10 +2113,12 @@ function runHook(
   cwd: string,
   hookName: string,
   hookArgs: string[],
-  settings: string[],
+  settings: GitConfigSetting[],
   options: { source?: HookSource } = {},
 ): void {
-  const configArgs = mergeConfigArgs(cwd, settings);
+  const config = mergeConfigArgs(cwd, settings);
+  const configArgs = config.args;
+  const configEnv = { ...process.env, ...config.env };
   let candidateHooks: string | undefined;
   if (options.source) {
     // Route through the same wrapper as the candidate merge so a hook that is
@@ -2119,12 +2127,13 @@ function runHook(
     configArgs.push('-c', `core.hooksPath=${candidateHooks}`);
   }
   try {
-    if (supportsGitHookCommand(cwd, configArgs)) {
+    if (supportsGitHookCommand(cwd, configArgs, config.env)) {
       execFileSync('git', [...configArgs, 'hook', 'run', '--ignore-missing', hookName, '--', ...hookArgs], {
         cwd,
         encoding: 'utf-8',
         stdio: 'pipe',
         windowsHide: true,
+        env: configEnv,
       });
       return;
     }
@@ -2137,10 +2146,10 @@ function runHook(
     let execPath: string;
     let prefix: string;
     try {
-      hookPath = resolveGitReportedPath(cwd, gitOutput(cwd, ...configArgs, 'rev-parse', '--git-path', `hooks/${hookName}`));
-      gitDir = gitOutput(cwd, ...configArgs, 'rev-parse', '--absolute-git-dir');
-      execPath = gitOutput(cwd, ...configArgs, '--exec-path');
-      prefix = gitOutput(cwd, ...configArgs, 'rev-parse', '--show-prefix');
+      hookPath = resolveGitReportedPath(cwd, gitOutputWithEnv(cwd, configEnv, ...configArgs, 'rev-parse', '--git-path', `hooks/${hookName}`));
+      gitDir = gitOutputWithEnv(cwd, configEnv, ...configArgs, 'rev-parse', '--absolute-git-dir');
+      execPath = gitOutputWithEnv(cwd, configEnv, ...configArgs, '--exec-path');
+      prefix = gitOutputWithEnv(cwd, configEnv, ...configArgs, 'rev-parse', '--show-prefix');
     } catch {
       return;
     }
@@ -2154,7 +2163,7 @@ function runHook(
       GIT_EXEC_PATH: execPath,
       PATH: inheritedPath ? `${execPath}${delimiter}${inheritedPath}` : execPath,
     };
-    const forwarded = configParameterEnv(configArgs);
+    const forwarded = configParameterEnv(configArgs, config.env);
     if (forwarded !== undefined) {
       const inheritedParameters = process.env.GIT_CONFIG_PARAMETERS;
       env.GIT_CONFIG_PARAMETERS = inheritedParameters
@@ -2179,7 +2188,7 @@ function runHook(
   }
 }
 
-function runPostMergeHook(cwd: string, settings: string[], source?: HookSource): void {
+function runPostMergeHook(cwd: string, settings: GitConfigSetting[], source?: HookSource): void {
   try {
     runHook(cwd, 'post-merge', ['0'], settings, { source });
   } catch (err) {
@@ -2288,7 +2297,7 @@ function advanceLeader(
   leaderBranch: string,
   leaderSha: string,
   mergeCommit: string,
-  hookConfig: string[] = [],
+  hookConfig: GitConfigSetting[] = [],
   publishedTree = repoRoot,
   workerSha?: string,
   verifyBeforePublish?: () => boolean,
@@ -4368,6 +4377,7 @@ export async function startMergeOrchestrator(
         const setupContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
         const setupConfig = readMergeConfig(setupContext, mergerPath, workerSha);
         const conversions = conversionArgs(mergerPath, setupConfig);
+        const conversionsEnv = { ...process.env, ...conversions.env };
         materializeTrackedAttributes(mergerPath, setupConfig, tips.leaderSha);
         let leaderWtBefore: string | undefined;
         try {
@@ -4377,10 +4387,10 @@ export async function startMergeOrchestrator(
         }
         if (status === 'eligible') {
           // Detach even a legacy merger that still shares the leader branch.
-          gitOutput(mergerPath, ...conversions, 'checkout', '--detach', '--force', '--no-recurse-submodules', tips.leaderSha);
+          gitOutputWithEnv(mergerPath, conversionsEnv, ...conversions.args, 'checkout', '--detach', '--force', '--no-recurse-submodules', tips.leaderSha);
         } else {
           // Refresh the scratch index and files without writing the shared leader ref.
-          gitOutput(mergerPath, ...conversions, 'read-tree', '--reset', '-u', '--no-recurse-submodules', tips.leaderSha);
+          gitOutputWithEnv(mergerPath, conversionsEnv, ...conversions.args, 'read-tree', '--reset', '-u', '--no-recurse-submodules', tips.leaderSha);
         }
 
         // Checkout can run a hook that changes repository config.

@@ -57,6 +57,52 @@ function configComparisonKey(key: string): string {
   return key === 'gpg.openpgp.program' ? 'gpg.program' : key;
 }
 
+/** One Git config setting with its key and value kept apart. A null value is a key without a value (implicit true). */
+export interface GitConfigSetting {
+  key: string;
+  value: string | null;
+}
+
+/** Command-line config arguments and the environment their `--config-env` arguments read. */
+export interface GitConfigOverrides {
+  args: string[];
+  env: Record<string, string>;
+}
+
+/** Parse NUL-delimited `git config --null` output, keeping the boundary between key and value. */
+export function parseGitConfigSettings(output: string): GitConfigSetting[] {
+  return output.split('\0').filter(Boolean).map(entry => {
+    const newline = entry.indexOf('\n');
+    return newline < 0
+      ? { key: entry, value: null }
+      : { key: entry.slice(0, newline), value: entry.slice(newline + 1) };
+  });
+}
+
+/**
+ * Command-line arguments for config settings. `-c` splits at the first `=`, so
+ * a key containing `=` must use `--config-env` with its value in the returned
+ * environment. A key without a value stays a key-only `-c`, which Git reads
+ * as implicit true and is distinct from an empty value (`key=`).
+ */
+export function configSettingsOverrides(settings: GitConfigSetting[]): GitConfigOverrides {
+  const args: string[] = [];
+  const env: Record<string, string> = {};
+  let envIndex = 0;
+  for (const { key, value } of settings) {
+    if (!key.includes('=')) {
+      args.push('-c', value === null ? key : `${key}=${value}`);
+      continue;
+    }
+    // --config-env always takes a string; Git reads a boolean key without a
+    // value as true, the closest value a valueless key can have on the CLI.
+    const envName = `OMC_CONFIG_VALUE_${envIndex++}`;
+    args.push(`--config-env=${key}=${envName}`);
+    env[envName] = value === null ? 'true' : value;
+  }
+  return { args, env };
+}
+
 /** Hook name from a `hook.<name>.event` key, preserving its case. */
 function hookEventName(key: string): string | undefined {
   const firstDot = key.indexOf('.');
@@ -67,10 +113,7 @@ function hookEventName(key: string): string | undefined {
   return key.slice(firstDot + 1, lastDot);
 }
 
-export interface PostMergeHookConfigOverrides {
-  args: string[];
-  env: Record<string, string>;
-}
+export type PostMergeHookConfigOverrides = GitConfigOverrides;
 
 /**
  * Git arguments that remove only `post-merge` from config-defined hooks
@@ -90,13 +133,14 @@ export interface PostMergeHookConfigOverrides {
  */
 export function postMergeHookConfigOverrides(
   cwd: string,
-  configArgs: string[] = [],
+  config: GitConfigOverrides = { args: [], env: {} },
 ): PostMergeHookConfigOverrides {
-  const output = execFileSync('git', [...configArgs, 'config', '--null', '--list'], {
+  const output = execFileSync('git', [...config.args, 'config', '--null', '--list'], {
     cwd,
     encoding: 'utf-8',
     stdio: 'pipe',
     windowsHide: true,
+    env: { ...process.env, ...config.env },
   });
   // Mirror Git's hook-event parse: an empty value clears the hook from every
   // event, while a value removes it from that event's list and appends it.
@@ -157,7 +201,7 @@ export function postMergeHookConfigOverrides(
  * override repository config that a hook, filter or merge driver updates
  * before its child Git commands.
  */
-function hookConfigOverrides(cwd: string, settings: string[]): string[] {
+function hookConfigOverrides(cwd: string, settings: GitConfigSetting[]): GitConfigSetting[] {
   if (settings.length === 0) return [];
   const effective = new Map<string, Array<string | null>>();
   try {
@@ -167,29 +211,24 @@ function hookConfigOverrides(cwd: string, settings: string[]): string[] {
       stdio: 'pipe',
       windowsHide: true,
     });
-    for (const entry of output.split('\0').filter(Boolean)) {
-      const newline = entry.indexOf('\n');
-      const key = configComparisonKey(canonicalConfigKey(newline < 0 ? entry : entry.slice(0, newline)));
-      // A key without a value is implicit true; keep it distinct from an empty value.
-      const value = newline < 0 ? null : entry.slice(newline + 1);
+    for (const entry of parseGitConfigSettings(output)) {
+      const key = configComparisonKey(canonicalConfigKey(entry.key));
       const values = effective.get(key) ?? [];
-      values.push(value);
+      values.push(entry.value);
       effective.set(key, values);
     }
   } catch {
     return settings;
   }
-  const grouped = new Map<string, { settings: string[]; values: Array<string | null> }>();
+  const grouped = new Map<string, { settings: GitConfigSetting[]; values: Array<string | null> }>();
   for (const setting of settings) {
-    const separator = setting.indexOf('=');
-    const key = configComparisonKey(canonicalConfigKey(separator < 0 ? setting : setting.slice(0, separator)));
-    const value = separator < 0 ? null : setting.slice(separator + 1);
+    const key = configComparisonKey(canonicalConfigKey(setting.key));
     const group = grouped.get(key) ?? { settings: [], values: [] };
     group.settings.push(setting);
-    group.values.push(value);
+    group.values.push(setting.value);
     grouped.set(key, group);
   }
-  const overrides: string[] = [];
+  const overrides: GitConfigSetting[] = [];
   for (const [key, group] of grouped) {
     const current = effective.get(key) ?? [];
     // Every key readMergeConfig() forwards, its aliases, and branch.<name>.mergeOptions
@@ -203,12 +242,12 @@ function hookConfigOverrides(cwd: string, settings: string[]): string[] {
 }
 
 /**
- * Build `-c` overrides for settings taken from another checkout. Keep only the
+ * Build Git config overrides for settings taken from another checkout. Keep only the
  * settings that differ from what Git already reads in `cwd`, so child Git
  * processes in that directory do not see stale GIT_CONFIG_PARAMETERS values.
  */
-export function mergeConfigArgs(cwd: string, settings: string[] = []): string[] {
-  return hookConfigOverrides(cwd, settings).flatMap(setting => ['-c', setting]);
+export function mergeConfigArgs(cwd: string, settings: GitConfigSetting[] = []): GitConfigOverrides {
+  return configSettingsOverrides(hookConfigOverrides(cwd, settings));
 }
 
 /** Quote one `-c` setting for GIT_CONFIG_PARAMETERS. Every Git version reads a whole quoted `key=value`; Git before 2.31 reads nothing else. */

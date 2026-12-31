@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
+import { gitConfigParameterWord } from '../merge-config.js';
 
 describe('auto-merge absolute leader hooks path', () => {
   const context = useMergeFixture();
@@ -449,5 +450,54 @@ describe('auto-merge absolute leader hooks path', () => {
 
     expect(readFileSync(join(repoRoot, 'local-output'), 'utf8')).toBe('leader data\n');
     expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it('does not run an inherited merge driver in the trial merge for a changed hooks folder', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const marker = join(repoRoot, '..', 'trial-merge-driver-ran');
+    const driver = join(repoRoot, '..', 'trial-merge-driver.sh');
+    writeFileSync(driver, [
+      '#!/bin/sh',
+      'case "$GIT_WORK_TREE" in',
+      `  */omc-trial-merge-*) printf 'ran\\n' >> ${JSON.stringify(marker)} ;;`,
+      'esac',
+      'cat "$3" > "$2"',
+      'exit 0',
+      '',
+    ].join('\n'));
+    const hookPath = '.husky/pre-merge-commit';
+    mkdirSync(join(repoRoot, '.husky'), { recursive: true });
+    writeFileSync(join(repoRoot, hookPath), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    writeFileSync(join(repoRoot, '.git', 'merge-attrs'), 'data.txt merge=marker\n');
+    git(repoRoot, 'add', '--', hookPath, 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base hook and data');
+    const base = fixture.getBranchSha(leaderBranch);
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    writeFileSync(join(worker.worktreePath, hookPath), '#!/bin/sh\n# worker\nexit 0\n');
+    writeFileSync(join(worker.worktreePath, 'data.txt'), 'worker\n');
+    git(worker.worktreePath, 'add', '--', hookPath, 'data.txt');
+    git(worker.worktreePath, 'commit', '-m', 'worker hook and data');
+    const sha = fixture.getBranchSha(worker.branch);
+    writeFileSync(join(repoRoot, 'data.txt'), 'leader\n');
+    git(repoRoot, 'commit', '-am', 'leader data');
+    git(repoRoot, 'config', 'core.hooksPath', join(repoRoot, '.husky'));
+    git(repoRoot, 'config', 'core.attributesFile', '.git/merge-attrs');
+    const previousParameters = process.env.GIT_CONFIG_PARAMETERS;
+    process.env.GIT_CONFIG_PARAMETERS = gitConfigParameterWord(
+      `merge.marker.driver=sh ${driver} %O %A %B %L %P`,
+    );
+    try {
+      const handle = await start();
+      await handle.registerWorker(worker.name, base);
+      await handle.pollOnce();
+      expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+      expect(ancestryStatus(sha)).toBe(0);
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      if (previousParameters === undefined) delete process.env.GIT_CONFIG_PARAMETERS;
+      else process.env.GIT_CONFIG_PARAMETERS = previousParameters;
+    }
   });
 });

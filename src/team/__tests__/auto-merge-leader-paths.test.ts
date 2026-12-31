@@ -269,6 +269,31 @@ describe('auto-merge leader path settings', () => {
     expect(existsSync(smudgeMarker) && readFileSync(smudgeMarker, 'utf-8')).toContain('ran');
   });
 
+  it('merges through a branch-conditioned clean and smudge filter whose name contains equals', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, '.gitattributes'), 'data.txt filter==copy\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.=copy.clean', "sed 's/^smudged$/worker/'");
+    git(repoRoot, 'config', '--file', policy, 'filter.=copy.smudge', "sed 's/^worker$/smudged/'");
+    git(repoRoot, 'config', '--file', policy, 'filter.=copy.required', 'true');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'data.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+    expect(readFileSync(join(repoRoot, 'data.txt'), 'utf-8')).toBe('smudged\n');
+  });
+
   it('preserves a literal data argument in a filter command while translating the executable', async () => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];
