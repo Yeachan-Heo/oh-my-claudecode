@@ -1,5 +1,6 @@
 import { execFileSync, execSync } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -55,7 +56,7 @@ const GIT_ENV = {
 let root: string;
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), 'worktree-report-test-')));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'worktree-report-test-')));
   processState.cwds = [];
   processState.complete = true;
 });
@@ -66,6 +67,11 @@ afterEach(() => {
 
 function git(dir: string, ...args: string[]): string {
   return execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', env: GIT_ENV, stdio: 'pipe' }).trim();
+}
+
+/** A path quoted the way the report writes its commands on this platform. */
+function quoted(value: string): string {
+  return process.platform === 'win32' ? `"${value}"` : `'${value}'`;
 }
 
 function write(path: string, content: string): void {
@@ -188,7 +194,7 @@ describe('worktree report verdicts', () => {
     expect(entryAt(result, notMerged).detail).toContain('commits stay on branch feat/x');
     expect(entryAt(result, local).detail).toContain('.env');
     for (const entry of result.report.entries) expect(typeof entry.sizeBytes).toBe('number');
-    expect(entryAt(result, merged).commands).toEqual([`git -C '${repo}' worktree remove '${merged}'`]);
+    expect(entryAt(result, merged).commands).toEqual([`git -C ${quoted(repo)} worktree remove ${quoted(merged)}`]);
     expect(result.report.processCheck).toBe('done');
     expect(result.report.schemaVersion).toBe(1);
     expect(existsSync(merged)).toBe(true);
@@ -404,6 +410,96 @@ describe('worktree report safety', () => {
     const result = report(repo);
     expect(entryAt(result, busy).reason).toBe('in_use');
     expect(result.report.processCheck).toBe('unavailable');
+  });
+
+  it.skipIf(process.platform === 'win32')('does not run a core.fsmonitor program of the repository while it checks a submodule', () => {
+    const sub = makeRepo('lib');
+    const repo = makeRepo('app');
+    git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'libsub');
+    git(repo, 'commit', '-q', '-m', 'add submodule');
+    const copy = detachedCopy(repo, 'fsmonitor');
+    ageCopy(copy);
+    // Set after the copy exists, so only the report's own git calls could run the program.
+    const marker = join(root, 'fsmonitor-ran');
+    const program = join(root, 'fsmonitor.sh');
+    writeFileSync(program, `#!/bin/sh\ntouch "${marker}"\n`);
+    chmodSync(program, 0o755);
+    git(repo, 'config', 'core.fsmonitor', program);
+
+    report(repo);
+
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('keeps a copy whose submodule is checked out', () => {
+    const sub = makeRepo('lib');
+    const repo = makeRepo('app');
+    git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'libsub');
+    git(repo, 'commit', '-q', '-m', 'add submodule');
+    const copy = detachedCopy(repo, 'checked-out');
+    git(copy, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '-q');
+    ageCopy(copy);
+
+    const entry = entryAt(report(repo), copy);
+    expect(entry.verdict).toBe('keep');
+    expect(entry.reason).toBe('submodules');
+  });
+
+  it('keeps a copy whose submodule was deinitialized but left its modules directory', () => {
+    const sub = makeRepo('lib');
+    const repo = makeRepo('app');
+    git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'libsub');
+    git(repo, 'commit', '-q', '-m', 'add submodule');
+    const copy = detachedCopy(repo, 'deinitialized');
+    git(copy, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '-q');
+    git(copy, 'submodule', 'deinit', '-q', '-f', 'libsub');
+    ageCopy(copy);
+
+    const entry = entryAt(report(repo), copy);
+    expect(entry.verdict).toBe('keep');
+    expect(entry.reason).toBe('submodules');
+  });
+
+  it('lets a copy with an uninitialized submodule be removed', () => {
+    const sub = makeRepo('lib');
+    const repo = makeRepo('app');
+    git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'libsub');
+    git(repo, 'commit', '-q', '-m', 'add submodule');
+    const copy = detachedCopy(repo, 'uninitialized');
+    ageCopy(copy);
+
+    const entry = entryAt(report(repo), copy);
+    expect(entry.verdict).toBe('removable');
+    expect(entry.reason).toBe('merged');
+    expect(entry.commands).toEqual([`git -C ${quoted(repo)} worktree remove ${quoted(copy)}`]);
+  });
+
+  it('keeps a copy with a file in an uninitialized submodule, which git status does not show, and leaves the file', () => {
+    const sub = makeRepo('lib');
+    const repo = makeRepo('app');
+    git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'my lib');
+    git(repo, 'commit', '-q', '-m', 'add submodule');
+    const copy = detachedCopy(repo, 'filled-submodule');
+    write(join(copy, 'my lib', 'notes.ts'), 'notes\n');
+    ageCopy(copy);
+
+    const entry = entryAt(report(repo), copy);
+    expect(entry.verdict).toBe('keep');
+    expect(entry.reason).toBe('submodules');
+    expect(entry.detail).toContain(join(copy, 'my lib'));
+    expect(existsSync(join(copy, 'my lib', 'notes.ts'))).toBe(true);
+  });
+
+  it('keeps a copy whose several-commit cherry-pick is left with its sequencer directory', () => {
+    const repo = makeRepo('app');
+    const copy = detachedCopy(repo, 'sequencer');
+    mkdirSync(join(resolve(copy, git(copy, 'rev-parse', '--git-dir')), 'sequencer'));
+    ageCopy(copy);
+
+    const entry = entryAt(report(repo), copy);
+    expect(entry.verdict).toBe('keep');
+    expect(entry.reason).toBe('operation_in_progress');
+    expect(entry.detail).toBe('operation in progress: sequencer');
   });
 
   it('keeps a copy with a change to a skip-worktree file, which git status does not show', () => {
