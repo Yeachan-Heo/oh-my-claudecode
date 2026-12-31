@@ -14,6 +14,7 @@ import { readFileSync } from 'node:fs';
 import {
   groupAlive,
   listOwned,
+  processRegistryEnabled,
   unregisterOwned,
   type OwnedProcess,
 } from '../../../scripts/lib/owned-processes.mjs';
@@ -193,6 +194,6 @@ export async function doctorProcessesCommand(options: DoctorProcessesOptions = {
     return result.outcome === 'refused' ? 1 : 0;
   }
   const { processes, notes } = listOwned();
-  printList(process.env.OMC_PROCESS_REGISTRY === '1', processes, notes, json);
+  printList(processRegistryEnabled(process.env), processes, notes, json);
   return 0;
 }

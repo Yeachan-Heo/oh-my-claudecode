@@ -34,6 +34,8 @@ import {
 } from '../../../scripts/lib/media-jobs.mjs';
 import { ADAPTERS, PROVIDER_NAMES, readMediaConfig } from '../../../scripts/lib/media-providers.mjs';
 import { PROVIDER_BINARIES, buildProviderArgs, buildProviderEnv } from '../../../scripts/lib/provider-args.mjs';
+import { processRegistryEnabled, registerOwned, unregisterOwned, type OwnedRegistration } from '../../../scripts/lib/owned-processes.mjs';
+import { hostProcess } from '../../../scripts/lib/session-recover.mjs';
 
 /** A prompt is at most 1 MiB of UTF-8. */
 const PROMPT_LIMIT_BYTES = 1024 * 1024;
@@ -312,6 +314,29 @@ function modelArgs(target: ModelTarget): string[] {
   return args;
 }
 
+/**
+ * Records this call in the process registry as a child of the Claude session that started it, so the registry shows it as orphan once
+ * that session ends first. Nothing is searched while the registry is off, and nothing on Windows: finding the session there reads the
+ * process table through PowerShell. Null when no session is above the call, or when the search fails.
+ */
+function registerModelCall(timeoutMs: number): OwnedRegistration | null {
+  if (process.platform === 'win32' || !processRegistryEnabled(process.env)) return null;
+  let host: ReturnType<typeof hostProcess>;
+  try {
+    host = hostProcess(process.ppid);
+  } catch {
+    return null;
+  }
+  if (host === null) return null;
+  return registerOwned({
+    pid: process.pid,
+    kind: 'infer',
+    group: false,
+    deadlineAt: new Date(Date.now() + timeoutMs).toISOString(),
+    parent: { pid: host.pid },
+  });
+}
+
 /** Starts the provider CLI, sends the prompt and resolves with its stdout. A SIGINT or a timeout kills it. */
 function callProvider(
   target: ModelTarget,
@@ -323,6 +348,7 @@ function callProvider(
   return new Promise((resolveCall, rejectCall) => {
     // Claude runs in an empty directory, so the CLAUDE.md files of the caller's project are not read. It is removed when the call ends.
     const cwd = target.provider === 'claude' ? mkdtempSync(join(tmpdir(), 'omc-infer-')) : undefined;
+    const registration = registerModelCall(timeoutMs);
     const child = spawn(binary, modelArgs(target), {
       cwd,
       env: target.provider === 'claude' ? { ...buildProviderEnv('claude'), DISABLE_OMC: '1' } : buildProviderEnv(target.provider),
@@ -339,6 +365,7 @@ function callProvider(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      unregisterOwned(registration);
       action();
       if (cwd !== undefined) {
         // The directory is empty: when it cannot be removed yet, only an empty temporary directory is left behind.
