@@ -101,7 +101,7 @@ import { groupPersonaEnabled, handleChatMessage, personaOptionsFor } from "./gro
 import { runDueChannelJobs } from "./channel-cron.js";
 import { PROVIDER_AUTH_ENV, takeProviderAuthEnv } from "./headless-runner.js";
 import { durableInbound, isAdapterInboundPayload } from "./platforms/durable-inbound.js";
-import { requestPairing } from "./platforms/pairing.js";
+import { recordSenderUse, requestPairing } from "./platforms/pairing.js";
 import { channelOpsEnabled, ingressQueuePath } from "./channel-state.js";
 import {
   drainIngress,
@@ -1029,7 +1029,14 @@ export async function handleAdapterMessage(
     return { outcome: "handled", disposition: { accepted: false }, held: false };
   }
   // An action holds its message in flight: a copy that arrives before the action ends is a duplicate. A drop holds nothing.
-  if (decision.action !== "drop") adapterDeduper.reserve(adapterMessageKey(message.platform, message.messageId));
+  if (decision.action !== "drop") {
+    adapterDeduper.reserve(adapterMessageKey(message.platform, message.messageId));
+    try {
+      recordSenderUse(message.platform, message.senderId);
+    } catch (error) {
+      log(`WARN: ${message.platform} last-used mark not written: ${String(error)}`);
+    }
+  }
   // The group persona answers a message that no reply and no route covers, for adapters that can send to a chat.
   // Routes keep their own handling, message_tool routes included, so the persona never takes their messages.
   const persona = chatAdapter(message.platform);
