@@ -645,7 +645,7 @@ describe('team task storage integrity', () => {
     expect(await readFile(snapshotPath, 'utf8')).toBe(corruptSnapshot);
   });
 
-  const validWorkerActivity = { 'worker-1': { digest: 'digest-1', changed_at: timestamp } };
+  const validWorkerActivity = { 'worker-1': { digest: 'digest-1', changed_at: timestamp, status: 'working' } };
   const invalidWorkerActivityCases: Array<[string, unknown]> = [
     ['an array', [validWorkerActivity['worker-1']]],
     ['text', 'worker-1'],
@@ -656,6 +656,9 @@ describe('team task storage integrity', () => {
     ['an entry without changed_at', { 'worker-1': { digest: 'digest-1' } }],
     ['an entry with a numeric digest', { 'worker-1': { digest: 1, changed_at: timestamp } }],
     ['an entry with a numeric changed_at', { 'worker-1': { digest: 'digest-1', changed_at: 1 } }],
+    ['an entry with a numeric status', { 'worker-1': { digest: 'digest-1', changed_at: timestamp, status: 1 } }],
+    ['an entry with an object status', { 'worker-1': { digest: 'digest-1', changed_at: timestamp, status: {} } }],
+    ['an entry with a null status', { 'worker-1': { digest: 'digest-1', changed_at: timestamp, status: null } }],
   ];
 
   function snapshotWithWorkerActivity(workerActivityByName: unknown): TeamMonitorSnapshotState {

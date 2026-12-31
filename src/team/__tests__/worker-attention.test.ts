@@ -252,6 +252,33 @@ describe('deriveWorkerAttention', () => {
     ]);
   });
 
+  it('a positive silenceMs override sets the silence threshold', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-19', unchangedSince: minutesAgo(10), assignedTasks: ['21'] })],
+      [task('21', 'in_progress', { owner: 'worker-19' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW, silenceMs: 20 * 60_000 })).toEqual([]);
+    expect(deriveWorkerAttention(snapshot, { now: NOW, silenceMs: 5 * 60_000 })).toEqual([
+      {
+        worker: 'worker-19',
+        kind: 'silent',
+        reason: 'no change on screen for 10m',
+        since: minutesAgo(10),
+        task_ids: ['21'],
+        key: 'silent:worker-19',
+      },
+    ]);
+  });
+
+  it.each([0, -1])('a nonpositive silenceMs (%i) disables silence detection', (silenceMs) => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-20', unchangedSince: minutesAgo(600), assignedTasks: ['22'] })],
+      [task('22', 'in_progress', { owner: 'worker-20' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW, silenceMs })).toEqual([]);
+    expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual(['silent']);
+  });
+
   it('a pending task waiting on an unfinished dependency is not runnable until the dependency completes', () => {
     const waiting = snapshotOf(
       [worker({ name: 'worker-2', unchangedSince: minutesAgo(40), assignedTasks: ['3'] })],
