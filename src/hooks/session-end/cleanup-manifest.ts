@@ -326,12 +326,13 @@ export function currentBootIdentity(): BootIdentity {
 const BOOT_TIME_TOLERANCE_SECONDS = 5;
 
 /**
- * Whether the job was recorded before the last restart. A job without the boot field is from an older build: it is from an earlier boot
- * when it was created more than BOOT_TIME_TOLERANCE_SECONDS before this boot began.
+ * Whether the job was recorded before the last restart. A job without the boot field is from an older build: it counts as an earlier boot
+ * when it was created before this boot began plus BOOT_TIME_TOLERANCE_SECONDS. The boot start is estimated, so a job created within that
+ * tolerance after it is kept as an earlier boot too: the team is left alone, which is the safer error.
  */
 export function isJobFromEarlierBoot(job: SessionEndJobV1): boolean {
   const current = currentBootIdentity();
-  if (!job.boot) return Date.parse(job.createdAt) < (current.time - BOOT_TIME_TOLERANCE_SECONDS) * 1000;
+  if (!job.boot) return Date.parse(job.createdAt) < (current.time + BOOT_TIME_TOLERANCE_SECONDS) * 1000;
   if (job.boot.id !== null && current.id !== null) return job.boot.id !== current.id;
   return Math.abs(job.boot.time - current.time) > BOOT_TIME_TOLERANCE_SECONDS;
 }

@@ -214,6 +214,41 @@ describe('team cleanup after a restart', () => {
     expect(readSessionEndJob(tmpDir, sessionId)).toMatchObject({ phase: 'complete' });
   });
 
+  // Without a boot field the boot start is estimated from createdAt alone. Created 3 s before this boot began, the job is from an earlier boot:
+  // the estimate may be a second or two off, so the team is kept. The old cutoff, 5 s before the boot, shut it down.
+  it('keeps a team of a job without a boot field created 3 s before this boot began', async () => {
+    const sessionId = 'restart-older-build-3s-before';
+    process.env[BOOT_ENV] = BEFORE_RESTART;
+    seedTeam(sessionId);
+    endSession(sessionId);
+    resignJob(sessionId, (job) => {
+      delete job.boot;
+      job.createdAt = new Date((bootStartSeconds() - 3) * 1000).toISOString();
+    });
+
+    await runWorker(sessionId);
+
+    expect(teamMocks.shutdownTeamV2).not.toHaveBeenCalled();
+    expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
+  });
+
+  // Created a minute after this boot began, the job is from this boot: the team is shut down. This case also passes on the old cutoff.
+  it('shuts the team down for a job without a boot field created a minute after this boot began', async () => {
+    const sessionId = 'restart-older-build-60s-after';
+    process.env[BOOT_ENV] = BEFORE_RESTART;
+    seedTeam(sessionId);
+    endSession(sessionId);
+    resignJob(sessionId, (job) => {
+      delete job.boot;
+      job.createdAt = new Date((bootStartSeconds() + 60) * 1000).toISOString();
+    });
+
+    await runWorker(sessionId);
+
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(1);
+    expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
+  });
+
   // The boot time is read as the code reads it (Date.now() minus os.uptime(), rounded). Each reading and the worker's run move the
   // difference by about a second, so the offsets keep clear of the 5 s tolerance: a start 4 s earlier could pass 5 s on a slow run.
   it.each([
@@ -275,7 +310,9 @@ describe('team cleanup after a restart', () => {
     await runWorker(sessionId);
 
     expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(1);
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledWith(TEAM, tmpDir, expect.objectContaining({ instanceId: INSTANCE, force: true, timeoutMs: 0 }));
     expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
+    expect(readSessionEndJob(tmpDir, sessionId)).toMatchObject({ phase: 'complete' });
   });
 
   it('restores the shutdown of both points with OMC_KEEP_TEAMS_AFTER_RESTART=0', async () => {
@@ -303,6 +340,22 @@ describe('team cleanup after a restart', () => {
 describe('team cleanup without OMC_KEEP_TEAMS_AFTER_RESTART, as on dev', () => {
   beforeEach(() => {
     delete process.env.OMC_KEEP_TEAMS_AFTER_RESTART;
+  });
+
+  // Guard: the boot-time check of a job without a boot field is reached only with the switch on, so this passes on the old code as well.
+  it('shuts the team down for a job without a boot field created 3 s before this boot began', async () => {
+    const sessionId = 'unset-older-build-3s-before';
+    process.env[BOOT_ENV] = BEFORE_RESTART;
+    seedTeam(sessionId);
+    endSession(sessionId);
+    resignJob(sessionId, (job) => {
+      delete job.boot;
+      job.createdAt = new Date((bootStartSeconds() - 3) * 1000).toISOString();
+    });
+
+    await runWorker(sessionId);
+
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(1);
   });
 
   it('shuts the team down while the system is stopping, in the same boot', async () => {
