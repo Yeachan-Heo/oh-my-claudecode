@@ -175,7 +175,7 @@ function addedLines(repoRoot: string, from: string, to: string, gap = 0): string
 }
 
 /** addedLines() by Git's header line for the file, which is the same in both directions. */
-function addedByFile(repoRoot: string, from: string, to: string, gap = 0, paths: string[] = []): Map<string, string[][]> {
+function addedByFile(repoRoot: string, from: string, to: string, gap = 0, paths: string[] = [], lossless = false): Map<string, string[][]> {
   const files = new Map<string, string[][]>();
   let hunks: string[][] = [];
   let inHunk = false;
@@ -190,7 +190,9 @@ function addedByFile(repoRoot: string, from: string, to: string, gap = 0, paths:
       inHunk = false;
       hunks = [];
       files.set(line, hunks);
-    } else if (inHunk && line.startsWith('+') && line.trim() !== '+') hunks.at(-1)!.push(line.slice(1).trim());
+    } else if (inHunk && line.startsWith('+') && (lossless || line.trim() !== '+')) {
+      hunks.at(-1)!.push(lossless ? line.slice(1) : line.slice(1).trim());
+    }
   }
   return files;
 }
@@ -239,10 +241,17 @@ function hasLine(repoRoot: string, commit: string, line: string): boolean {
  * whose removal it is: after a squash or a rebase, the one kept from the commit is in a commit of the worker.
  */
 export function dropsLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
-  const removed = new Set(addedLines(repoRoot, commit, `${commit}^`).flat(2));
-  if (removed.size === 0) return false;
-  const inLeader = new Set(addedLines(repoRoot, tip, leaderSha).flat(2));
-  return addedLines(repoRoot, tip, base).flat(2).some((line) => removed.has(line) && inLeader.has(line));
+  // Lossless, so a blank or space-only line that the commit removed still counts, and per file, so a deletion of the same text in another file does not.
+  const removed = addedByFile(repoRoot, commit, `${commit}^`, 0, [], true);
+  const files = Array.from(removed).filter(([, hunks]) => hunks.some((hunk) => hunk.length > 0));
+  if (files.length === 0) return false;
+  const inLeader = addedByFile(repoRoot, tip, leaderSha, 0, [], true);
+  const inBase = addedByFile(repoRoot, tip, base, 0, [], true);
+  return files.some(([file, hunks]) => {
+    const leader = new Set((inLeader.get(file) ?? []).flat());
+    const workerBase = new Set((inBase.get(file) ?? []).flat());
+    return hunks.flat().some((line) => leader.has(line) && workerBase.has(line));
+  });
 }
 
 /**
@@ -259,6 +268,22 @@ export function keepsLinesOf(repoRoot: string, commit: string, base: string, lea
     const lines = new Set(texts.length > 0 ? texts : hunks.flat());
     const missing = new Set(notInLeader.get(file)?.flat());
     return (added.get(file) ?? []).flat().some((line) => lines.has(line) && missing.has(line));
+  });
+}
+
+/**
+ * Whether the worker changed the place of a line that this commit added, even when the line's text is edited. Matching the
+ * text alone misses an inherited line whose value the worker changed, which would bring the dropped addition back.
+ */
+export function editsLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
+  return Array.from(changedPaths(repoRoot, `${commit}^`, commit).keys()).some((path) => {
+    const former = hunksOf(repoRoot, base, commit, path).filter((place) => place.added > 0);
+    if (former.length === 0) return false;
+    const mine = hunksOf(repoRoot, base, tip, path).filter((place) => place.added > 0);
+    if (!mine.some((hunk) => former.some((theirs) => samePlace(hunk, theirs)))) return false;
+    const workerAdded = Array.from(addedByFile(repoRoot, base, tip, 0, [path]).values()).flat(2);
+    const notInLeader = new Set(Array.from(addedByFile(repoRoot, leaderSha, tip, 0, [path]).values()).flat(2));
+    return workerAdded.some((line) => notInLeader.has(line));
   });
 }
 

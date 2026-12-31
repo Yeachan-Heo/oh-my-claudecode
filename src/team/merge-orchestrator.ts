@@ -89,7 +89,7 @@ import {
   pinPendingMergedTip, pinWithdrawnCommits, unpinHeldWorker, unpinMergedTip,
 } from './merge-tip-refs.js';
 import { leaderHasChangesOf, sameInPathsOf } from './restored-changes.js';
-import { addsLinesOf, dropsLinesOf, keepsLinesOf, movesLinesOf, remerge, tookVersionOf } from './undone-change.js';
+import { addsLinesOf, dropsLinesOf, editsLinesOf, keepsLinesOf, movesLinesOf, remerge, tookVersionOf } from './undone-change.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -538,17 +538,17 @@ function unresolvedCheckoutPath(cwd: string, path: string): string | undefined {
 
 /** True when the path exists in a checkout of `tree`, following the symlinks of that tree and not those on disk. */
 function treeResolvesPath(cwd: string, tree: string | undefined, path: string | undefined, symlinksEnabled = true): boolean {
-  if (!tree || !path || path.includes('\n')) return false;
+  if (!tree || !path) return false;
   try {
     const follow = symlinksEnabled ? ['--follow-symlinks'] : [];
-    const object = execFileSync('git', ['cat-file', '--batch-check', ...follow], {
+    const object = execFileSync('git', ['cat-file', '--batch-check', '-Z', ...follow], {
       cwd,
-      input: `${tree}:${path}\n`,
+      input: `${tree}:${path}\0`,
       encoding: 'utf-8',
       stdio: 'pipe',
       windowsHide: true,
     });
-    return /^[0-9a-f]+ (?:blob|tree) \d+$/m.test(object);
+    return object.split('\0').some((part) => /^[0-9a-f]+ (?:blob|tree) \d+$/.test(part));
   } catch {
     return false; // Git refuses a path that leaves the repository.
   }
@@ -757,18 +757,18 @@ function mergedResultTree(cwd: string, incomingTree: string): string | undefined
 /** What a checkout of `tree` has at `path`, following tracked links when the checkout honors them. */
 function treePathContentKey(cwd: string, tree: string, path: string, symlinksEnabled: boolean): string {
   const follow = symlinksEnabled ? ['--follow-symlinks'] : [];
-  const output = execFileSync('git', ['cat-file', '--batch-check', ...follow], {
+  const output = execFileSync('git', ['cat-file', '--batch-check', '-Z', ...follow], {
     cwd,
-    input: `${tree}:${path === '.' ? '' : path}\n`,
+    input: `${tree}:${path === '.' ? '' : path}\0`,
     encoding: 'utf-8',
     stdio: 'pipe',
     windowsHide: true,
   });
   return output
-    .split('\n')
+    .split('\0')
+    .filter((part) => part !== '')
     .map(line => line.startsWith(`${tree}:`) ? line.slice(tree.length + 1) : line)
-    .join('\n')
-    .replace(/\n+$/, '');
+    .join('\0');
 }
 
 /** The tracked links below `path` in `tree`. A hook can be a link to a versioned file outside the hooks folder. */
@@ -3455,7 +3455,8 @@ export async function startMergeOrchestrator(
         const patches = patchSetNotIn(tip, leaderSha).byCommit;
         return missing.some(([sha, parent]) => parent && !copies.has(patches.get(sha) ?? '')
           && (movesLinesOf(repoRoot, sha, leaderSha, workerSha) || keepsRemoval(sha, parent)
-            || workerBases.some((base) => keepsLinesOf(repoRoot, sha, base, leaderSha, workerSha))));
+            || workerBases.some((base) => keepsLinesOf(repoRoot, sha, base, leaderSha, workerSha)
+              || editsLinesOf(repoRoot, sha, base, leaderSha, workerSha))));
       }
       if (missing.some(([, parent]) => !parent)) return true;
       // The worker can have taken the commits out together, where one of them alone would conflict.

@@ -229,6 +229,41 @@ describe('auto-merge leader hooksPath', () => {
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
+  it.skipIf(process.platform === 'win32')('runs the worker hook in a tracked hooks folder whose name has a newline', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const folder = '.my\nhooks';
+    const leaderLog = join(repoRoot, '..', 'newline-folder-leader-pre-merge.log');
+    const workerLog = join(repoRoot, '..', 'newline-folder-worker-pre-merge.log');
+    const base = commitTrackedHooks(repoRoot, {
+      [`${folder}/pre-merge-commit`]: {
+        content: ['#!/bin/sh', `echo leader >> ${JSON.stringify(leaderLog)}`, 'exit 0', ''].join('\n'),
+        mode: 0o755,
+      },
+    });
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    writeFileSync(join(worker.worktreePath, folder, 'pre-merge-commit'), [
+      '#!/bin/sh',
+      `echo worker >> ${JSON.stringify(workerLog)}`,
+      'exit 1',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    git(worker.worktreePath, 'add', '--', `${folder}/pre-merge-commit`);
+    git(worker.worktreePath, 'commit', '-m', 'replace the hook');
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', folder);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(git(repoRoot, 'rev-parse', `refs/heads/${leaderBranch}`)).toBe(base);
+    expect(readFileSync(workerLog, 'utf8')).toBe('worker\n');
+    expect(existsSync(leaderLog)).toBe(false);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
   it.skipIf(process.platform === 'win32')('skips a non-executable untracked hook in a tracked hooks folder', async () => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];

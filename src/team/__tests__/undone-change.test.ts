@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { movesLinesOf, remerge } from '../undone-change.js';
+import { dropsLinesOf, editsLinesOf, movesLinesOf, remerge } from '../undone-change.js';
 
 const LINES = Array.from({ length: 30 }, (_, index) => `line ${index + 1}`);
 const text = (edits: Record<number, string> = {}): string => (
@@ -191,6 +191,35 @@ describe('remerge', () => {
     const objects = git('count-objects', '-v');
     expect(remerge(repo, base, work, git('rev-parse', 'lead'))).toBe('altered');
     expect(git('count-objects', '-v')).toBe(objects);
+  });
+
+  it('counts a blank line the worker kept removed', () => {
+    base = commit({ 'src/a.txt': 'a\n\nb\n' });
+    git('checkout', '-q', '-b', 'worker', base);
+    const worker = commit({ 'src/a.txt': 'a\nB\n' });
+    git('checkout', '-q', 'lead');
+    const removed = commit({ 'src/a.txt': 'a\nb\n' });
+    const restored = commit({ 'src/a.txt': 'a\n\nb\n' });
+    expect(dropsLinesOf(repo, removed, base, restored, worker)).toBe(true);
+  });
+
+  it('does not match the same removed text in another file', () => {
+    base = commit({ 'one.txt': 'return;\nkeep\n', 'two.txt': 'return;\nother\n' });
+    git('checkout', '-q', '-b', 'worker', base);
+    const worker = commit({ 'two.txt': 'other\n' });
+    git('checkout', '-q', 'lead');
+    const removed = commit({ 'one.txt': 'keep\n' });
+    const restored = commit({ 'one.txt': 'return;\nkeep\n' });
+    expect(dropsLinesOf(repo, removed, base, restored, worker)).toBe(false);
+  });
+
+  it('finds an edited line where a dropped commit added one', () => {
+    base = commit({ 'src/a.txt': 'line1\nline2\nline3\n' });
+    git('checkout', '-q', '-b', 'worker', base);
+    const worker = commit({ 'src/a.txt': 'line1\nconst limit = 250;\nline2\nline3\n' });
+    git('checkout', '-q', 'lead');
+    const added = commit({ 'src/a.txt': 'line1\nconst limit = 100;\nline2\nline3\n' });
+    expect(editsLinesOf(repo, added, base, base, worker)).toBe(true);
   });
 
   describe('movesLinesOf', () => {
