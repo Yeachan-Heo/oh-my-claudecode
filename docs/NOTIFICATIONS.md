@@ -41,6 +41,7 @@ compact-start. Three events are sent at any verbosity once they are switched on:
 - Pairing: an unknown sender triggers a pairing code that the adapter sends to the owner. The owner approves it with
   `omc notify pair approve <platform> <code>`. The approval adds the sender to `allow-<platform>.json` in the global
   notify state directory.
+- Twitch does not pair; see its section.
 
 ## Handoff gate
 
@@ -499,6 +500,7 @@ Switch: `OMC_TEAMS=1`.
 - Sending needs those three and `OMC_TEAMS_HOME_CHANNEL` (a conversation id). The text is posted as an activity to the conversation's service URL. The service URL comes from a stored conversation reference, which exists only after a message from that conversation has reached the listener; until then a send fails with "a message from the conversation is needed first". An approval request is sent as an Adaptive Card.
 - Listening needs the three login variables. Bot Framework posts activities to `/api/messages` on `OMC_TEAMS_HOST`:`OMC_TEAMS_PORT` (default 127.0.0.1:8650). An activity is accepted only with a token for `OMC_TEAMS_APP_ID` whose service URL claim matches the activity. `GET /health` answers `ok`.
 - `OMC_TEAMS_REQUIRE_MENTION` (default 1; `0` or `false` turns it off): in a group a message counts only when it mentions the bot.
+- Pairing: the code for an unknown sender goes to `OMC_TEAMS_HOME_CHANNEL`, not to the sender; without that variable no code is sent. The code can reach that conversation only after a message from it has passed the sender gate, from an allowed sender or not, because the listener stores the conversation's reference then. In a group chat or channel the message must mention the bot unless `OMC_TEAMS_REQUIRE_MENTION` is off; a message without a mention never reaches the gate. Until the reference exists the send fails and the log says so, and the sender's next message can start pairing again.
 
 ### ClickClack
 
@@ -506,6 +508,7 @@ Switch: `OMC_CLICKCLACK=1`.
 
 - Sending needs `OMC_CLICKCLACK_URL`, `OMC_CLICKCLACK_TOKEN` and `OMC_CLICKCLACK_HOME_CHANNEL`. The text is posted as Markdown to `<URL>/api/channels/<channel>/messages`, with the token as a Bearer token.
 - Listening needs `OMC_CLICKCLACK_URL`, `OMC_CLICKCLACK_TOKEN` and `OMC_CLICKCLACK_WORKSPACE`. It opens `/api/realtime/ws` for the workspace with the token in the `Authorization` header (`wss` for an https URL). `message.created` and `thread.reply_created` events are read. The bot's own messages are dropped when `OMC_CLICKCLACK_BOT_USER_ID` (optional) names it.
+- Pairing: an unknown sender's message starts pairing only when `OMC_CLICKCLACK_BOT_USER_ID` is set, because without it the bot cannot tell its own messages from a stranger's. With it set, the code is posted to `OMC_CLICKCLACK_HOME_CHANNEL` whatever channel or direct conversation the message came from, so that variable must be set too. Whether the socket replays messages sent while it was closed was not checked; a replayed message from an unknown sender would start pairing as well, limited to one code per sender per hour.
 
 ### Twitch
 
@@ -514,6 +517,7 @@ Switch: `OMC_TWITCH=1`.
 - Sending and listening both need `OMC_TWITCH_TOKEN` (the OAuth token, with or without the `oauth:` prefix), `OMC_TWITCH_NICK` (the bot's login) and `OMC_TWITCH_CHANNEL` (with or without `#`).
 - Sending opens a short IRC-over-TLS session to `OMC_TWITCH_HOST` (default `irc.chat.twitch.tv`) on `OMC_TWITCH_PORT` (default 6697). It logs in, joins the channel, waits for its own JOIN, posts the text as PRIVMSG lines, and quits. The session is bounded by 10 seconds.
 - Listening keeps the connection open and reads the channel's PRIVMSG lines. The sender id is the login in lower case.
+- Pairing is off (`allowsPairing: false`). Notifications go to the public chat that every viewer reads, so a pairing code posted there would be seen by all of them. A chat message from a sender outside the allow list is dropped without a reply.
 
 ### QQ Bot
 

@@ -10,6 +10,7 @@
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
+import { pairRefusedSender } from "./webhook-channel.js";
 import { openWebSocket, type WsOptions } from "./ws-client.js";
 
 const RETRY_MS = 5000;
@@ -75,12 +76,14 @@ export interface ClickClackInboundOptions {
   signal: AbortSignal;
   log: (message: string) => void;
   senderAllowed: (senderId: string) => boolean;
+  /** Called with the sender id of each live message the gate refuses: the pairing hook. Not called without the bot's id. */
+  refused?: (senderId: string) => void;
   connect?: WsOptions["connect"];
 }
 
 /** Keeps one realtime connection open until the signal aborts; a closed connection is reopened after RETRY_MS. */
 export async function runClickClackInbound(options: ClickClackInboundOptions): Promise<void> {
-  const { settings, onMessage, signal, log, senderAllowed } = options;
+  const { settings, onMessage, signal, log, senderAllowed, refused } = options;
   const url = new URL(`${settings.baseUrl}/api/realtime/ws`);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   url.searchParams.set("workspace_id", settings.workspace);
@@ -99,7 +102,13 @@ export async function runClickClackInbound(options: ClickClackInboundOptions): P
             log("WARN: ClickClack event skipped: not JSON");
             return;
           }
-          if (message && senderAllowed(message.senderId)) void onMessage(message);
+          if (!message) return;
+          if (senderAllowed(message.senderId)) {
+            void onMessage(message);
+          } else if (settings.botUserId !== undefined) {
+            // Without the bot's id its own messages look like a stranger's, so a refusal starts no pairing.
+            refused?.(message.senderId);
+          }
         },
         onClose: resolve,
       }).then(
@@ -170,6 +179,7 @@ export const clickclackAdapter: PlatformAdapter = {
       signal,
       log,
       senderAllowed: (senderId) => senderAllowed("clickclack", senderId),
+      refused: pairRefusedSender(clickclackAdapter, log),
     });
   },
 };

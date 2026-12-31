@@ -36,4 +36,20 @@ describe('email charset of a raw mail', () => {
     const message = parseRawMessage(rawMail(['From: szef@firma.pl', 'Subject: Zażółć gęślą'], body));
     expect(headerValue(message.headers, 'subject')).toBe('Zażółć gęślą');
   });
+
+  it('keeps a UTF-8 header value whose last character ends in byte 0xA0', () => {
+    // 'à' is C3 A0 and 'Р' (Cyrillic) is D0 A0: the trailing 0xA0 is a no-break space in latin1.
+    const message = parseRawMessage(
+      rawMail(['From: szef@firma.pl', 'Subject: voilà', 'X-Cyr: Р'], Buffer.from('treść', 'utf8')),
+    );
+    expect(headerValue(message.headers, 'subject')).toBe('voilà');
+    expect(headerValue(message.headers, 'x-cyr')).toBe('Р');
+  });
+
+  it('keeps a folded UTF-8 header value whose continuation line ends in byte 0xA0', () => {
+    const message = parseRawMessage(
+      rawMail(['From: szef@firma.pl', 'Subject: Test', ' voilà', '\tРазговор Р'], Buffer.from('treść', 'utf8')),
+    );
+    expect(headerValue(message.headers, 'subject')).toBe('Test voilà Разговор Р');
+  });
 });

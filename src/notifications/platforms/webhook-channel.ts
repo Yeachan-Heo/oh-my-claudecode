@@ -63,6 +63,9 @@ export function pairRefusedSender(adapter: PlatformAdapter, log: (line: string) 
     // Loaded here, not imported: pairing.ts reaches this module through inbound.ts and the registry, so a static import is a cycle.
     import("./pairing.js")
       .then(({ requestPairing }) => requestPairing(adapter, senderId))
+      .then((result) => {
+        if (result?.success === false) log(`WARN: ${adapter.id} pairing send failed: ${result.error ?? "no reason given"}`);
+      })
       .catch((error: unknown) => log(`WARN: ${adapter.id} pairing request failed: ${String(error)}`));
   };
 }

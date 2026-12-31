@@ -9,14 +9,14 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearWorktreeCache } from '../lib/worktree-paths.js';
 import { inboxPathOf, type InboxRow } from '../hooks/memory-capture/inbox.js';
 import { memoryInboxAcceptCommand } from '../cli/commands/memory-inbox.js';
 import { saveProjectMemory } from '../hooks/project-memory/storage.js';
 import { SCHEMA_VERSION } from '../hooks/project-memory/constants.js';
 import type { ProjectMemory } from '../hooks/project-memory/types.js';
-import { startPublishDrain } from '../features/memory-publish/drainer.js';
+import { drainPidFile, startPublishDrain } from '../features/memory-publish/drainer.js';
 import { enqueuePublish, listPublishQueue, publishQueueDir, readPublishEntry, type PublishEntry } from '../features/memory-publish/queue.js';
 
 // The spawned drain processes are replaced by fakes: a test must never start a real drain or reach a publish sink.
@@ -27,10 +27,11 @@ vi.mock('node:child_process', async importOriginal => ({
 }));
 
 const SESSION_START = join(process.cwd(), 'scripts', 'session-start.mjs');
+const BUILD_BRIDGE = join(process.cwd(), 'scripts', 'build-memory-recall-bridge.mjs');
 // The session start hook runs with an inner budget of 4 500 ms on POSIX. The external answer comes this many ms after its request.
 const LATE_ANSWER_MS = 2400;
 // The hook reads its stdin after this delay, so the external request starts when the budget left is below the 3 s cap.
-const STDIN_DELAY_MS = 1450;
+const STDIN_DELAY_MS = 1600;
 const CANDIDATE: InboxRow = {
   id: 'cand-0123456789ab',
   time: '2026-12-18T10:00:00.000Z',
@@ -99,6 +100,11 @@ async function runSessionStart(cwd: string, env: NodeJS.ProcessEnv, input: strin
   });
 }
 
+beforeAll(() => {
+  // The hook loads dist/hooks/memory-recall-bridge.cjs, which the repository does not contain and the CI build does not produce: build it from the current source.
+  execFileSync(process.execPath, [BUILD_BRIDGE], { cwd: process.cwd(), stdio: 'ignore', timeout: 120_000 });
+}, 120_000);
+
 beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'start-inbox-publish-')));
   project = join(root, 'project');
@@ -110,7 +116,8 @@ beforeEach(() => {
   vi.stubEnv('HOME', home);
   clearWorktreeCache();
   spawnMock.mockImplementation(() => {
-    const child = Object.assign(new EventEmitter(), { unref: () => {} });
+    // The fake drain has the pid of this test process, which is alive while the test runs: the role the starter writes for it is held.
+    const child = Object.assign(new EventEmitter(), { pid: process.pid, unref: () => {} });
     children.push(child);
     return child;
   });
@@ -126,7 +133,9 @@ afterEach(() => {
 
 describe('memory start, inbox and publish drain', () => {
   it.skipIf(process.platform === 'win32')('does not start an external memory answer that arrives after the output reserve', async () => {
+    let memoryRequests = 0;
     const server = createServer((req, res) => {
+      memoryRequests += 1;
       req.resume();
       req.on('end', () => {
         setTimeout(() => {
@@ -154,6 +163,8 @@ describe('memory start, inbox and publish drain', () => {
         OMC_HOOK_BACKGROUND_CHILD: '1',
         OMC_MEMORY_EXTERNAL_CONFIG: configFile,
         OMC_TEST_CMEM_TOKEN: 'cmem-token',
+        // A closed port: the update check of the session start is refused at once and never reaches the npm registry.
+        OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9',
       };
       const result = await runSessionStart(
         project,
@@ -161,6 +172,8 @@ describe('memory start, inbox and publish drain', () => {
         JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'start-late-answer', cwd: project, source: 'startup' }),
       );
       expect(result.status).toBe(0);
+      // The external request reached the server, so the test does not pass by the hook never asking.
+      expect(memoryRequests).toBeGreaterThan(0);
       // The answer comes after the budget left once the reserve for the output is kept: it must not reach the start context.
       expect(result.stdout).not.toContain('LATE-CONTEXT');
     } finally {
@@ -191,8 +204,8 @@ describe('memory start, inbox and publish drain', () => {
     for (let index = 0; index < 3; index++) enqueuePublish(project, [wikiEntry(`page-${index}.md`)]);
     expect(spawnMock).toHaveBeenCalledTimes(1);
 
-    // Once the drain has exited, the next write starts a new one.
-    children[0].emit('exit', 0);
+    // The drain releases the role once its queue is empty, before its exit event arrives: the next write starts a new drain at once.
+    rmSync(drainPidFile(project), { force: true });
     startPublishDrain(project);
     expect(spawnMock).toHaveBeenCalledTimes(2);
   });

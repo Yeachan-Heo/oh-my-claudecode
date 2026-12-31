@@ -54,13 +54,13 @@ function startServer(respond, port = 0) {
   });
 }
 
-function writeClaudeMemConfig(cwd, baseUrl) {
+function writeClaudeMemConfig(cwd, baseUrl, timeoutMs = 1500) {
   // Outside the project: a file inside it is refused.
   const file = join(tempDir('cmem-config-'), 'external-memory.json');
   writeFileSync(file, JSON.stringify({
     provider: { type: 'claude-mem', baseUrl, tokenEnv: 'OMC_TEST_CMEM_TOKEN' },
     scope: { userId: 'test-user' },
-    autoRecall: { repositoryRoot: cwd, timeoutMs: 1500 },
+    autoRecall: { repositoryRoot: cwd, timeoutMs },
   }));
   return file;
 }
@@ -81,13 +81,17 @@ function runChild(script, cwd, input, env, timeoutMs) {
     const child = spawn(NODE, [script], { cwd, env });
     let stdout = '';
     let stderr = '';
-    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    let stdoutAt = 0;
+    child.stdout.on('data', (chunk) => {
+      if (stdoutAt === 0) stdoutAt = Date.now();
+      stdout += chunk;
+    });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     child.stdin.on('error', () => {});
     const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
     child.on('close', (status) => {
       clearTimeout(timer);
-      resolve({ status, stdout, stderr });
+      resolve({ status, stdout, stderr, stdoutAt, closedAt: Date.now() });
     });
     child.stdin.end(input);
   });
@@ -230,6 +234,29 @@ describe('claude-mem as an external memory dialect (OMC_MEMORY_EXTERNAL_CONFIG)'
     });
     // 'ż' takes two bytes, so 6 KB holds exactly 3 072 of them.
     expect(JSON.parse(text).untrusted_external_context.context).toBe('ż'.repeat(3072));
+  });
+
+  it('a silent service and a large timeoutMs do not hold the hook after the output is written', async () => {
+    // The answer comes after the 8 s timeoutMs, so only the budget of the start can end the request.
+    const server = await startServer(() => ({ status: 200, body: JSON.stringify({ context: 'X' }), delayMs: 20_000 }));
+    const cwd = tempDir('cmem-silent-');
+    const env = {
+      OMC_MEMORY_EXTERNAL_CONFIG: writeClaudeMemConfig(cwd, server.url, 8000),
+      OMC_TEST_CMEM_TOKEN: 'cmem-token',
+      OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9',
+    };
+    const result = await runChild(
+      SESSION_START_SCRIPT,
+      cwd,
+      JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'cmem-silent', cwd, source: 'startup' }),
+      { ...process.env, ...env },
+      60_000,
+    );
+    expect(result.status).toBe(0);
+    expect(result.stdoutAt, `hook stderr: ${result.stderr.slice(-1500)}`).toBeGreaterThan(0);
+    expect(server.requests.filter(request => request.url.startsWith('/api/hooks/context'))).toHaveLength(1);
+    // Without the budget on the request, the hook stays alive for the rest of the 8 s timeoutMs after its output.
+    expect(result.closedAt - result.stdoutAt).toBeLessThan(2000);
   });
 });
 

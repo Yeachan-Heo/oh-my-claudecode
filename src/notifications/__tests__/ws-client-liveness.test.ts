@@ -2,24 +2,30 @@ import { getEventListeners } from "node:events";
 import { connect as connectTcp, createServer as createTcpServer, type AddressInfo, type Socket } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runClickClackInbound } from "../platforms/clickclack.js";
+import { nip04Encrypt, schnorrPublicKey, signNostrEvent } from "../platforms/nostr-crypto.js";
 import { NOSTR_IDLE_TIMEOUT_MS, runNostrInbound } from "../platforms/nostr.js";
 import { openWebSocket } from "../platforms/ws-client.js";
 import { startFakeWsServer, type FakeWsServer } from "./platforms/ws-fake.js";
 
 /** Matches RETRY_MS in clickclack.ts and nostr.ts. */
 const RETRY_MS = 5000;
+/** Matches CLOSE_GRACE_MS in ws-client.ts. */
+const CLOSE_GRACE_MS = 1000;
 const IDLE_MS = 1000;
 /** First byte of a masked ping frame with FIN set: 0x80 | opcode 0x9. */
 const PING_FIRST_BYTE = 0x89;
+const aliceSecret = Buffer.from("11".repeat(32), "hex");
+const alicePub = schnorrPublicKey(aliceSecret).toString("hex");
 const bobSecret = Buffer.from("22".repeat(32), "hex");
+const bobPub = schnorrPublicKey(bobSecret).toString("hex");
 
 const realSetTimeout = globalThis.setTimeout;
 
-/** Polls on the real clock: the fake clock would stall the test's own waits. */
+/** Polls on the real clock, which the fake timers leave alone: the test's own waits must not stall. */
 async function until(check: () => boolean, timeoutMs = 4000): Promise<void> {
-  const started = Date.now();
+  const started = performance.now();
   while (!check()) {
-    if (Date.now() - started > timeoutMs) throw new Error("condition not met in time");
+    if (performance.now() - started > timeoutMs) throw new Error("condition not met in time");
     await new Promise<void>((resolve) => realSetTimeout(resolve, 5));
   }
 }
@@ -117,6 +123,68 @@ describe("ws-client liveness", () => {
     await until(() => relay.connections.length === 2);
 
     controller.abort();
+    await vi.advanceTimersByTimeAsync(CLOSE_GRACE_MS);
+    await run;
+  });
+
+  it("resumes from the relay's last data, so a message sent during the break arrives once (Nostr)", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const start = Date.UTC(2026, 11, 31, 12, 0, 0);
+    vi.setSystemTime(start);
+    const startSec = start / 1000;
+    const dm = (text: string, createdAt: number): string =>
+      JSON.stringify([
+        "EVENT",
+        "omc-dm",
+        signNostrEvent({ created_at: createdAt, kind: 4, tags: [["p", bobPub]], content: nip04Encrypt(text, aliceSecret, bobPub) }, aliceSecret),
+      ]);
+    let requests = 0;
+    const relay = await startFakeWsServer({
+      onFrame: (connection, text) => {
+        if (!text.startsWith('["REQ"')) return;
+        requests += 1;
+        if (requests === 1) {
+          connection.send(JSON.stringify(["EOSE", "omc-dm"]));
+          connection.send(dm("before the break", startSec));
+          return;
+        }
+        // The message from the break arrives twice, as a relay may repeat it; the live one comes after.
+        connection.send(dm("in the break", startSec + 30));
+        connection.send(dm("in the break", startSec + 30));
+        connection.send(JSON.stringify(["EOSE", "omc-dm"]));
+        connection.send(dm("after the resume", startSec + 130));
+      },
+    });
+    closables.push(relay);
+    const dial = recordingConnect();
+    const received: string[] = [];
+    const controller = new AbortController();
+    const run = runNostrInbound({
+      settings: { secretKey: bobSecret, relays: [relay.url] },
+      onMessage: (message) => {
+        received.push(message.text);
+      },
+      signal: controller.signal,
+      log: () => undefined,
+      senderAllowed: (senderId) => senderId === alicePub,
+      connect: dial.connect,
+    });
+
+    await until(() => received.length === 1);
+    // The relay goes silent: a ping after one idle period, then the socket is dropped after the next.
+    await vi.advanceTimersByTimeAsync(NOSTR_IDLE_TIMEOUT_MS);
+    await vi.advanceTimersByTimeAsync(NOSTR_IDLE_TIMEOUT_MS);
+    await until(() => vi.getTimerCount() === 1);
+    await vi.advanceTimersByTimeAsync(RETRY_MS);
+    await until(() => relay.connections.length === 2 && received.length === 3);
+
+    // Resumed from the last data (start), not from the reconnect (start + 125 s): the break is covered.
+    const resumed = JSON.parse(relay.connections[1].received[0]) as unknown[];
+    expect(resumed[2]).toMatchObject({ kinds: [4], since: startSec - 60 });
+    expect(received).toEqual(["before the break", "in the break", "after the resume"]);
+
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(CLOSE_GRACE_MS);
     await run;
   });
 
@@ -154,5 +222,35 @@ describe("ws-client liveness", () => {
     expect(pingCount(dial.writes)).toBe(0);
     expect(dial.sockets[0].destroyed).toBe(false);
     client.close();
+  });
+
+  it("drops a peer that never answers the handshake when the idle timeout passes, with no ping (ws-client)", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    // A TCP server that accepts and then says nothing: the upgrade response never comes.
+    const peers: Socket[] = [];
+    const silent = createTcpServer((socket) => {
+      peers.push(socket);
+    });
+    await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", () => resolve()));
+    closables.push({
+      close: () =>
+        new Promise<void>((resolve) => {
+          for (const peer of peers) peer.destroy();
+          silent.close(() => resolve());
+        }),
+    });
+    const port = (silent.address() as AddressInfo).port;
+    const dial = recordingConnect();
+    const outcome = openWebSocket({ url: `ws://127.0.0.1:${port}/`, connect: dial.connect, idleTimeoutMs: IDLE_MS }).then(
+      () => "opened",
+      (error: unknown) => String(error),
+    );
+
+    await vi.advanceTimersByTimeAsync(IDLE_MS - 100);
+    expect(dial.sockets[0].destroyed).toBe(false);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(dial.sockets[0].destroyed).toBe(true);
+    expect(pingCount(dial.writes)).toBe(0);
+    expect(await outcome).toContain("connection closed before the WebSocket handshake");
   });
 });

@@ -58,4 +58,22 @@ describe('edit_file and a token the parser inserts', () => {
     expect(result.isError).toBe(false);
     expect(readFileSync(join(root, 'a.ts'), 'utf8')).toBe('');
   });
+
+  it('writes an edit that fills an empty file, which has no parse error to compare against', async (t) => {
+    if ((await getSgModule()) === null) return t.skip('@ast-grep/napi is not available');
+    const text = '';
+    writeFileSync(join(root, 'a.ts'), text);
+    const result = await edit(`[a.ts#${snapshotTag(text)}]\nPUT >0:\n+export const a = 1;`);
+    expect(result.isError).toBe(false);
+    expect(readFileSync(join(root, 'a.ts'), 'utf8')).toBe('export const a = 1;');
+  });
+
+  it('writes an edit that adds an empty script element to an HTML file', async (t) => {
+    if ((await getSgModule()) === null) return t.skip('@ast-grep/napi is not available');
+    const text = '<html>\n<body>\n</body>\n</html>\n';
+    writeFileSync(join(root, 'page.html'), text);
+    const result = await edit(`[page.html#${snapshotTag(text)}]\nPUT >2:\n+<script></script>`);
+    expect(result.isError).toBe(false);
+    expect(readFileSync(join(root, 'page.html'), 'utf8')).toBe('<html>\n<body>\n<script></script>\n</body>\n</html>\n');
+  });
 });

@@ -62,7 +62,7 @@ import {
   writeJsonFile,
   writePending,
 } from './cursor.js';
-import { mailEnvelopeText, mailPrompt, replyPath, runIsolated } from './isolated.js';
+import { mailEnvelopeText, mailPrompt, replyKey, runIsolated } from './isolated.js';
 
 type RunHimalaya = (args: readonly string[], stdin?: string, encoding?: BufferEncoding) => Promise<string>;
 
@@ -205,6 +205,8 @@ interface AdmittedMail {
   hasAttachment: boolean;
   /** The dedupe key of a mail without Message-ID, and the event id of its delivery. */
   eventKey: string;
+  /** The key of the saved reply: the same for a polled and a pushed copy of the mail. */
+  replyKey: string;
   label: string;
   /** The handled key of the mail: recorded when it is delivered, or when a piece of its reply reached an owner platform. */
   recorded: string;
@@ -427,15 +429,18 @@ async function handleRaw(trigger: MailTrigger, mail: RawMail, state: JobState): 
       }
       return { kind: 'done' };
     }
+    const subject = decodeHeaderWords(headerValue(message.headers, 'subject') ?? '');
+    const body = bodyTextOf(message);
     state.admitted = {
       sender: decision.sender,
-      subject: decodeHeaderWords(headerValue(message.headers, 'subject') ?? ''),
-      body: bodyTextOf(message),
+      subject,
+      body,
       messageId,
       references: headerValue(message.headers, 'references') ?? '',
       envelopeId: mail.envelope?.id,
       hasAttachment: mail.envelope?.hasAttachment ?? false,
       eventKey: mail.eventKey,
+      replyKey: replyKey({ messageId, sender: decision.sender, subject, body }),
       recorded,
       label: mail.label,
       acceptedMs,
@@ -477,17 +482,13 @@ async function deliver(trigger: MailTrigger, mail: AdmittedMail, state: JobState
     return accepted;
   }
   if (state.reply === undefined) {
-    // A reply that an earlier job kept for this mail is used. A send that failed on every attempt leaves the mail waiting, and the
-    // next poll starts a new job with an empty state: claude must not run again for the mail.
-    const outDir = join(trigger.stateDir, 'out');
-    const kept = replyPath(outDir, mail.eventKey);
-    state.reply = existsSync(kept)
-      ? kept
-      : await runIsolated({
-          key: mail.eventKey,
-          prompt: mailPrompt(mailEnvelopeText({ from: mail.sender, subject: mail.subject, body: mail.body })),
-          outDir,
-        });
+    // runIsolated uses the reply that an earlier job kept for this mail. A send that failed on every attempt leaves the mail
+    // waiting, and the next poll starts a new job with an empty state: claude must not run again for the mail.
+    state.reply = await runIsolated({
+      key: mail.replyKey,
+      prompt: mailPrompt(mailEnvelopeText({ from: mail.sender, subject: mail.subject, body: mail.body })),
+      outDir: join(trigger.stateDir, 'out'),
+    });
   }
   if (trigger.config.deliver) {
     await sendToOwner(trigger, redactTokens(readFileSync(state.reply, 'utf8').trimEnd()), state);

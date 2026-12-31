@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync } from "fs";
+import { mkdtempSync, rmSync, statSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { syncKanban, type KanbanTask } from "../lark-kanban.js";
@@ -66,5 +66,14 @@ describe("Lark Base kanban sync in parallel", () => {
 
     expect(await sync(TASKS)).toEqual({ created: 0, updated: 0, unchanged: 3, failed: 0, errors: [] });
     expect(posts).toHaveLength(3);
+  });
+
+  it.skipIf(process.platform === "win32")("creates the lark and lark/kanban state directories with mode 0700 on the first sync", async () => {
+    installSlowBase();
+
+    await sync(TASKS);
+
+    expect(statSync(join(stateDir, "lark")).mode & 0o777).toBe(0o700);
+    expect(statSync(join(stateDir, "lark", "kanban")).mode & 0o777).toBe(0o700);
   });
 });

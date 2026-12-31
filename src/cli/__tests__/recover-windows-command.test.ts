@@ -97,14 +97,14 @@ describe('omc recover resume command on native Windows', () => {
   it('joins the CLAUDE_CONFIG_DIR unset with & and wraps the whole command in the cmd shell, as launch does', async () => {
     const lines = await resumeLines('win32', {});
     expect(lines).toContain(
-      `abc: ${COMSPEC} /d /s /c "set ""CLAUDE_CONFIG_DIR="" & set ""OMC_RECOVER=1"" && claude --resume abc ""go on"""`,
+      `abc: ${COMSPEC} /d /s /c "set ""NoDefaultCurrentDirectoryInExePath=1"" && set ""CLAUDE_CONFIG_DIR="" & set ""OMC_RECOVER=1"" && claude --resume abc ""go on"""`,
     );
   });
 
   it('with a saved config dir there is no unset, and the saved dir is set before claude starts', async () => {
     const lines = await resumeLines('win32', { configDir: '/srv/claude-config' });
     expect(lines).toContain(
-      `abc: ${COMSPEC} /d /s /c "set ""OMC_RECOVER=1"" && set ""CLAUDE_CONFIG_DIR=/srv/claude-config"" && claude --resume abc ""go on"""`,
+      `abc: ${COMSPEC} /d /s /c "set ""NoDefaultCurrentDirectoryInExePath=1"" && set ""OMC_RECOVER=1"" && set ""CLAUDE_CONFIG_DIR=/srv/claude-config"" && claude --resume abc ""go on"""`,
     );
   });
 });

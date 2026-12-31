@@ -241,6 +241,8 @@ export interface TeamsRouteOptions {
   requireMention?: boolean;
   /** The sender gate. A sender it refuses gets no message, and no file of its activity is named. */
   allowed: (senderId: string) => boolean;
+  /** The conversation notifications go to. A refused sender's message there keeps the conversation reference. */
+  homeChannel?: string;
   /** Called with the sender id of each message the gate refuses: the pairing hook. */
   refused?: (senderId: string) => void;
   /** Receives one line for each message of a sender the gate refuses. */
@@ -249,12 +251,13 @@ export interface TeamsRouteOptions {
 
 /**
  * The webhook route. The token is verified before the activity is parsed, and its serviceurl claim must name the
- * activity's service URL. The sender gate runs before anything else is kept. The conversation reference is stored
- * before the message is handed on. The files of the message are only named here; they are fetched by the adapter's
+ * activity's service URL. The sender gate runs before the message is kept. The conversation reference is stored
+ * before the message is handed on; a refused sender's reference is stored only for the home conversation, so a pairing
+ * code has somewhere to go. The files of the message are only named here; they are fetched by the adapter's
  * beforePrompt hook, after the 200 answer.
  */
 export function teamsRoute(options: TeamsRouteOptions): WebhookRoute {
-  const { appId, tenantId, keys, store, now, requireMention = true, allowed, refused, log } = options;
+  const { appId, tenantId, keys, store, now, requireMention = true, allowed, homeChannel, refused, log } = options;
   return {
     path: TEAMS_PATH,
     health: true,
@@ -276,6 +279,9 @@ export function teamsRoute(options: TeamsRouteOptions): WebhookRoute {
       if (inbound === null) return [];
       if (!allowed(inbound.message.senderId)) {
         log?.("teams message from a sender outside the allow list ignored");
+        if (homeChannel !== undefined && inbound.message.chat === homeChannel) {
+          store.remember(inbound.message.chat, inbound.reference);
+        }
         refused?.(inbound.message.senderId);
         return [];
       }
@@ -509,6 +515,7 @@ export const teamsAdapter: PlatformAdapter = {
           store: teamsReferenceStore(),
           requireMention: settings.requireMention,
           allowed: (senderId) => senderAllowed("teams", senderId),
+          homeChannel: settings.homeChannel,
           refused: pairRefusedSender(teamsAdapter, log),
           log,
         }),

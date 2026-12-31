@@ -85,7 +85,7 @@ function retryAfterOf(value: string | null): number | null {
 }
 
 /** The title of a new Task: the text cut to TITLE_MAX UTF-16 units, never between the two halves of a surrogate pair. */
-function titleOf(text: string): string {
+export function titleOf(text: string): string {
   if (text.length <= TITLE_MAX) return text;
   const last = text.charCodeAt(TITLE_MAX - 1);
   const end = last >= 0xd800 && last <= 0xdbff ? TITLE_MAX - 1 : TITLE_MAX;

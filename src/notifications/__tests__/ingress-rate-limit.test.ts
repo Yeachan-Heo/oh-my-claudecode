@@ -6,7 +6,7 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from "vitest";
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { InboundMessage } from "../inbound-router.js";
+import { parseReplyRoutes, type InboundMessage } from "../inbound-router.js";
 import { registerMessage } from "../session-registry.js";
 import { registerPlatform, type InboundHandler } from "../platforms/registry.js";
 import { ingressQueuePath } from "../channel-state.js";
@@ -55,6 +55,7 @@ vi.mock("child_process", async (importOriginal) => {
 });
 
 import {
+  deliverRoutedMessages,
   drainIngressQueue,
   RateLimiter,
   startAdapterInbound,
@@ -65,6 +66,17 @@ import {
 // The durable fake adapter: its messages are written to the ingress queue, and its senders are the users in its list.
 const FAKE_QUEUE_ID = "fakequeue";
 const durableStarted: { handler?: InboundHandler } = {};
+
+function registerDurableFakeAdapter(): void {
+  registerPlatform({
+    id: FAKE_QUEUE_ID,
+    durableInbound: true,
+    send: () => Promise.reject(new Error("the durable fake adapter does not send")),
+    startInbound: async (onMessage) => {
+      durableStarted.handler = onMessage;
+    },
+  });
+}
 
 const durableMessage = (overrides: Partial<InboundMessage>): InboundMessage => ({
   platform: "spoofed",
@@ -90,16 +102,7 @@ describe("a burst over the rate limit reaches the pane in full", () => {
   const config = { includePrefix: false, maxMessageLength: 500 } as unknown as ReplyListenerDaemonConfig;
   const state = { errors: 0, messagesInjected: 0 } as unknown as ReplyListenerState;
 
-  beforeAll(() => {
-    registerPlatform({
-      id: FAKE_QUEUE_ID,
-      durableInbound: true,
-      send: () => Promise.reject(new Error("the durable fake adapter does not send")),
-      startInbound: async (onMessage) => {
-        durableStarted.handler = onMessage;
-      },
-    });
-  });
+  beforeAll(registerDurableFakeAdapter);
 
   beforeEach(() => {
     process.env.OMC_FAKEQUEUE = "1";
@@ -144,6 +147,88 @@ describe("a burst over the rate limit reaches the pane in full", () => {
 
     expect(queueCounts()).toMatchObject({ pending: 0, done: 25, dead: 0 });
     expect(mocks.sendToPane).toHaveBeenCalledTimes(25);
+  });
+});
+
+describe("a series of long messages on a chat route reaches the pane in full", () => {
+  const ROUTE_LIMIT = 300;
+  const state = { errors: 0, messagesInjected: 0 } as unknown as ReplyListenerState;
+
+  beforeAll(registerDurableFakeAdapter);
+
+  beforeEach(() => {
+    process.env.OMC_FAKEQUEUE = "1";
+    process.env.OMC_FAKEQUEUE_ALLOWED_USERS = "42";
+    process.env.OMC_REPLY_ROUTES = "1";
+    mocks.capturePaneContent.mockReturnValue("Claude Code session output");
+    mocks.sendToPane.mockReset();
+    mocks.sendToPane.mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    delete process.env.OMC_FAKEQUEUE;
+    delete process.env.OMC_FAKEQUEUE_ALLOWED_USERS;
+    delete process.env.OMC_REPLY_ROUTES;
+    vi.useRealTimers();
+  });
+
+  it("splits the long texts of one debounce window into injections at message boundaries, each row done only once its own text is typed", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const t0 = Date.parse("2026-12-31T13:00:00Z");
+    vi.setSystemTime(t0);
+    const config = {
+      includePrefix: false,
+      maxMessageLength: 500,
+      routes: parseReplyRoutes([
+        {
+          platform: FAKE_QUEUE_ID,
+          chat: "room-1",
+          target: { pane: "%65" },
+          allowFrom: ["42"],
+          activation: "always",
+          maxInjectChars: ROUTE_LIMIT,
+        },
+      ]),
+    } as unknown as ReplyListenerDaemonConfig;
+    const texts = Array.from({ length: 8 }, (_, index) => `part ${index}: ${"x".repeat(120)}`);
+    const before = queueCounts().done;
+    // Each pane injection records how many rows were done when it was typed.
+    const typedAt: { text: string; done: number }[] = [];
+    mocks.sendToPane.mockImplementation((_pane: string, text: string) => {
+      typedAt.push({ text, done: queueCounts().done - before });
+      return true;
+    });
+
+    startAdapterInbound(config, state, new RateLimiter(100), new AbortController().signal, () => {});
+    const deliver = durableStarted.handler;
+    if (deliver === undefined) throw new Error("the durable fake adapter did not start its inbound loop");
+    for (const [index, text] of texts.entries()) {
+      await deliver(durableMessage({ platform: FAKE_QUEUE_ID, messageId: `route-${index}`, text }));
+    }
+
+    // The rows enter the chat batcher and wait for the debounce: nothing is typed and nothing is done yet.
+    const limiter = new RateLimiter(100);
+    await drainIngressQueue(config, state, limiter);
+    expect(mocks.sendToPane).not.toHaveBeenCalled();
+    expect(queueCounts().done).toBe(before);
+
+    vi.setSystemTime(t0 + 2_000);
+    await deliverRoutedMessages(config, state, limiter);
+
+    const typed = typedAt.map((entry) => entry.text);
+    expect(typed.length).toBeGreaterThan(1);
+    for (const text of typed) expect(text.length).toBeLessThanOrEqual(ROUTE_LIMIT);
+    // No content is lost: each message is typed exactly once, in the injection that carries its row.
+    for (const text of texts) expect(typed.filter((item) => item.includes(text))).toHaveLength(1);
+    // A row is done only after its own text is typed: at each injection, exactly the messages typed before it are done.
+    let typedBefore = 0;
+    for (const entry of typedAt) {
+      expect(entry.done).toBe(typedBefore);
+      typedBefore += texts.filter((item) => entry.text.includes(item)).length;
+    }
+    expect(typedBefore).toBe(texts.length);
+    expect(queueCounts()).toMatchObject({ pending: 0 });
+    expect(queueCounts().done).toBe(before + texts.length);
   });
 });
 

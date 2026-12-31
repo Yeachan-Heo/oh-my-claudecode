@@ -108,17 +108,21 @@ function resumesWithin(globalRoot: string, sid: string, nowMs: number): number {
 }
 
 /**
- * The command a resumed session runs in its tmux pane. On native Windows the unset of a saved-config variable is joined with `&`:
- * `set "X="` reports an error in cmd when X is not set, and `&&` would stop the chain before claude starts. The whole command then
- * goes through the cmd wrapper, as `omc launch` does, because the pane shell may be PowerShell. POSIX is unchanged.
+ * The command a resumed session runs in its tmux pane. On native Windows the command starts with
+ * `set "NoDefaultCurrentDirectoryInExePath=1" && `, as `omc launch` does, so cmd does not find claude in the working directory.
+ * The unset of a saved-config variable is joined with `&`: `set "X="` reports an error in cmd when X is not set, and `&&` would
+ * stop the chain before claude starts. The whole command then goes through the cmd wrapper, because the pane shell may be
+ * PowerShell. POSIX is unchanged.
  */
 function buildResumeCommand(argv: string[], env: Record<string, string>, unsetNames: string[]): string {
   if (!isNativeWindowsShell()) return buildTmuxShellCommandWithEnv('claude', argv, env, unsetNames);
+  const securityPrefix = 'set "NoDefaultCurrentDirectoryInExePath=1" && ';
   const unsetPrefix = unsetNames.map((name) => `set "${name}=" & `).join('');
-  return wrapWithLoginShell(`${unsetPrefix}${buildTmuxShellCommandWithEnv('claude', argv, env)}`);
+  return wrapWithLoginShell(`${securityPrefix}${unsetPrefix}${buildTmuxShellCommandWithEnv('claude', argv, env)}`);
 }
 
 function resumeOne(
+  sid: string,
   candidate: RecoverCandidate | undefined,
   unknown: boolean,
   globalRoot: string,

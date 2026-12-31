@@ -1,13 +1,18 @@
+import { createHash } from 'node:crypto';
 import { readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { syncMemoryGit } from '../git-transport.js';
+import type { MachineIdReading } from '../../../utils/cache-occupancy.js';
 import { deviceIdOf } from '../sync.js';
 import { tempDir, writeText } from './test-helpers.js';
 
-/** The host name and the machine id this process reports; the tests change them to play a rename, another machine or a failed read. */
-const host = vi.hoisted(() => ({ name: 'laptop', machine: 'machine-1' }));
+/**
+ * The host name and the machine id this process reports; the tests change them to play a rename, another machine, an absent machine id (`''`) or
+ * a failed read (`null`).
+ */
+const host = vi.hoisted(() => ({ name: 'laptop', machine: 'machine-1' as string | null }));
 
 vi.mock('node:os', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:os')>()),
@@ -16,7 +21,7 @@ vi.mock('node:os', async (importOriginal) => ({
 
 vi.mock('../../../utils/cache-occupancy.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../utils/cache-occupancy.js')>()),
-  machineId: () => host.machine,
+  machineIdReading: (): MachineIdReading => (host.machine === null ? { state: 'unreadable' } : host.machine === '' ? { state: 'absent' } : { state: 'id', id: host.machine }),
 }));
 
 /** An invented device id, in the form the sync gives a device. */
@@ -70,7 +75,7 @@ describe('device id of the memory sync', () => {
     const id = deviceIdOf(p).id;
     const record = readFileSync(recordOf(p), 'utf8');
 
-    host.machine = '';
+    host.machine = null;
     expect(deviceIdOf(p)).toEqual({ id });
 
     host.name = 'renamed-laptop';
@@ -80,7 +85,7 @@ describe('device id of the memory sync', () => {
 
   it('a failed read on the first run does not make a second device once the id is readable', () => {
     const p = project();
-    host.machine = '';
+    host.machine = null;
     const id = deviceIdOf(p).id;
     expect(bindingOf(p)).toMatch(HOST_BINDING);
 
@@ -146,6 +151,47 @@ describe('device id of the memory sync', () => {
 
     expect(identity).toEqual({ id });
     expect(bindingOf(p)).toMatch(BINDING);
+  });
+
+  it('without a machine id a record of another host name is replaced by a new device id', () => {
+    const p = project();
+    host.machine = '';
+    writeText(recordOf(p), `${OLD}\nold-name\n`);
+
+    const identity = deviceIdOf(p);
+
+    expect(identity.id).not.toBe(OLD);
+    expect(identity.warning).toContain('old-name');
+    expect(bindingOf(p)).toMatch(HOST_BINDING);
+  });
+
+  it('without a machine id a record bound to another host name is replaced by a new device id', () => {
+    const p = project();
+    host.machine = '';
+    const otherHost = `host:${createHash('sha256').update('old-name').digest('hex').slice(0, 16)}`;
+    writeText(recordOf(p), `${OLD}\n${otherHost}\n`);
+
+    expect(deviceIdOf(p).id).not.toBe(OLD);
+  });
+
+  it('without a machine id the record of this host name keeps the device id', () => {
+    const p = project();
+    host.machine = '';
+    const id = deviceIdOf(p).id;
+
+    expect(deviceIdOf(p)).toEqual({ id });
+    expect(bindingOf(p)).toMatch(HOST_BINDING);
+  });
+
+  it('without a machine id a record bound to a machine id is not kept', () => {
+    const p = project();
+    const id = deviceIdOf(p).id;
+
+    host.machine = '';
+    const identity = deviceIdOf(p);
+
+    expect(identity.id).not.toBe(id);
+    expect(identity.warning).toContain('made on another machine');
   });
 });
 

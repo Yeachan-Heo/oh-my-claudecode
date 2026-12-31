@@ -115,7 +115,14 @@ function previousRunLink(omcRoot: string, paneId: string, socket: string): LinkR
   }
   return {
     ok: true,
-    link: { paneId, panePid: previous.panePid, tmuxSocket: socket, sessionId: previous.sessionId, transcriptPath: previous.transcriptPath },
+    link: {
+      paneId,
+      panePid: previous.panePid,
+      tmuxSocket: socket,
+      sessionId: previous.sessionId,
+      transcriptPath: previous.transcriptPath,
+      cwd: previous.cwd ?? null,
+    },
   };
 }
 

@@ -3,7 +3,7 @@
  * whole text in System.Description, and the pull that follows finds the linked work item by its id, so it creates no second task and
  * leaves the local text whole. The service is a fake on the loopback interface; nothing reaches a real endpoint.
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -91,7 +91,7 @@ function serviceRoute(): (request: FakeRequest) => FakeResponse | undefined {
   };
 }
 
-const writes = () => server.requests.filter((request) => request.method !== 'GET');
+const writes = () => server.requests.filter((request) => request.method !== 'GET' && !request.path.endsWith('/wit/wiql'));
 
 beforeAll(() => {
   TMP = mkdtempSync(join(tmpdir(), 'omc-ado-long-title-'));
@@ -151,6 +151,41 @@ describe('a task longer than the title of a work item', () => {
 
     expect(again.code).toBe(0);
     expect(writes()).toHaveLength(creates);
+  });
+
+  it('a pull of a work item with no saved link links it to the task its title cuts: no second task, the text whole', async () => {
+    const sid = session();
+    saveList(sid, [{ content: LONG, status: 'pending' }]);
+    remote.set(100, { id: 100, title: LONG.slice(0, 255), description: LONG, state: 'New' });
+
+    const pulled = await pull(sid);
+
+    expect(pulled.code).toBe(0);
+    expect(pulled.stdout).toContain('0 added');
+    expect(mainList(sid)).toEqual([{ content: LONG, status: 'pending' }]);
+    const links = Object.values(JSON.parse(readFileSync(linksFile(sid), 'utf8')).links) as Array<{ id: number }>;
+    expect(links.map((link) => link.id)).toEqual([100]);
+
+    const pushed = await push(sid);
+
+    expect(pushed.code).toBe(0);
+    expect(writes()).toHaveLength(0);
+    expect(remote.size).toBe(1);
+  });
+
+  it('a pull of a work item whose title cuts two tasks of the list links neither and adds none', async () => {
+    const sid = session();
+    saveList(sid, [{ content: LONG, status: 'pending' }, { content: `${LONG}x`, status: 'pending' }]);
+    remote.set(100, { id: 100, title: LONG.slice(0, 255), description: LONG, state: 'New' });
+
+    const pulled = await pull(sid);
+
+    expect(pulled.code).toBe(0);
+    expect(pulled.stdout).toContain('matches 2 tasks');
+    expect(pulled.stdout).toContain('0 added');
+    expect(mainList(sid)).toEqual([{ content: LONG, status: 'pending' }, { content: `${LONG}x`, status: 'pending' }]);
+    expect(existsSync(linksFile(sid))).toBe(true);
+    expect(JSON.parse(readFileSync(linksFile(sid), 'utf8')).links).toEqual({});
   });
 
   it('cuts the title before a surrogate pair, so no lone half of it is sent', async () => {

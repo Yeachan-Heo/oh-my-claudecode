@@ -253,6 +253,8 @@ export function sendTwitch(
 
 export const twitchAdapter: PlatformAdapter = {
   id: "twitch",
+  // The notification goes to the public chat that every viewer reads: a pairing code there would be shown to all of them.
+  allowsPairing: false,
   send: (payload) => sendTwitch(payload),
   async startInbound(onMessage, signal, log) {
     const settings = twitchSettings();

@@ -35,8 +35,9 @@ export interface WsOptions {
   /** Called once after the connection closes, whether or not the handshake completed. */
   onClose?: () => void;
   /**
-   * After this long with no data from the peer, a ping is sent; if the next such period also passes silently, the socket
-   * is destroyed. Unset: the connection is never probed.
+   * The clock starts when the socket is created, so a peer that does not complete the handshake within this long is
+   * dropped (no ping is sent before the handshake). After the handshake, this long with no data from the peer sends a ping;
+   * if the next such period also passes silently, the socket is destroyed. Unset: the connection is never probed.
    */
   idleTimeoutMs?: number;
 }
@@ -132,13 +133,14 @@ export function openWebSocket(options: WsOptions): Promise<WsClient> {
       },
     };
 
-    // Idle probe: any data from the peer, a pong included, restarts the clock.
+    // Idle probe: the clock runs from the socket's creation, so a silent handshake is dropped too. After the handshake, any
+    // data from the peer, a pong included, restarts the clock.
     const idleTimeoutMs = options.idleTimeoutMs;
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
     let pingPending = false;
     const armIdle = (timeoutMs: number): void => {
       idleTimer = setTimeout(() => {
-        if (pingPending) {
+        if (!upgraded || pingPending) {
           socket.destroy();
           return;
         }
@@ -148,11 +150,12 @@ export function openWebSocket(options: WsOptions): Promise<WsClient> {
       }, timeoutMs);
     };
     const noteActivity = (): void => {
-      if (!upgraded || idleTimeoutMs === undefined) return;
+      if (idleTimeoutMs === undefined) return;
       pingPending = false;
       clearTimeout(idleTimer);
       armIdle(idleTimeoutMs);
     };
+    if (idleTimeoutMs !== undefined) armIdle(idleTimeoutMs);
 
     const handleFrame = (fin: boolean, opcode: number, payload: Buffer): void => {
       if (opcode === OP_TEXT || opcode === OP_BINARY) {

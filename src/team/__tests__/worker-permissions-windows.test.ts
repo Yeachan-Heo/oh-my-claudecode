@@ -1,12 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
 import { resolveWorkerPermission } from '../worker-permissions.js';
 
-// The worker's folder is resolved with `path.resolve`. A drive path resolves the Windows way on any host, so this test
-// reproduces a Windows state root on Linux and macOS too. Every other path keeps the host's resolution.
+// The worker's folder is resolved with `path.resolve`. A drive path resolves the Windows way and a POSIX path the POSIX way on any
+// host, so this test reproduces a Windows state root on Linux and macOS too, and a POSIX root on Windows. Any other path keeps the
+// host's resolution.
 vi.mock('path', async (importOriginal) => {
   const actual = await importOriginal<typeof import('path')>();
-  const resolve = (...segments: string[]): string =>
-    /^[A-Za-z]:[\\/]/.test(segments[0] ?? '') ? actual.win32.resolve(...segments) : actual.resolve(...segments);
+  const resolve = (...segments: string[]): string => {
+    const first = segments[0] ?? '';
+    if (/^[A-Za-z]:[\\/]/.test(first)) return actual.win32.resolve(...segments);
+    if (first.startsWith('/')) return actual.posix.resolve(...segments);
+    return actual.resolve(...segments);
+  };
   return { ...actual, resolve };
 });
 

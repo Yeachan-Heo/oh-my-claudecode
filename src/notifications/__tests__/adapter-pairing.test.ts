@@ -2,15 +2,16 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { clickclackAdapter } from "../platforms/clickclack.js";
 import { requestPairing } from "../platforms/pairing.js";
 import { senderAllowed } from "../platforms/inbound.js";
 import type { InboundHandler } from "../platforms/registry.js";
 import { nostrAdapter } from "../platforms/nostr.js";
 import { nip04Encrypt, schnorrPublicKey, signNostrEvent } from "../platforms/nostr-crypto.js";
 import { synologyChatAdapter } from "../platforms/synology-chat.js";
-import { teamsAdapter } from "../platforms/teams.js";
+import { sendTeams, teamsAdapter, teamsReferenceStore } from "../platforms/teams.js";
 import { tlonAdapter } from "../platforms/tlon.js";
-import { serveWebhookUntil } from "../platforms/webhook-channel.js";
+import { pairRefusedSender, serveWebhookUntil } from "../platforms/webhook-channel.js";
 import { startFakeWsServer, waitFor, type FakeWsServer } from "./platforms/ws-fake.js";
 
 vi.mock("../platforms/pairing.js", async (importOriginal) => ({
@@ -101,11 +102,14 @@ describe("Synology Chat: a refused sender", () => {
 describe("Teams: a refused sender", () => {
   const TENANT = "tenant-1";
   const SENDER = `${TENANT}:aad-eve`;
+  const HOME = "19:chat@thread.v2";
+  const SERVICE_URL = "https://smba.trafficmanager.net/emea/";
 
   beforeEach(() => {
     vi.stubEnv("OMC_TEAMS_APP_ID", "app-test");
     vi.stubEnv("OMC_TEAMS_APP_PASSWORD", "password-test");
     vi.stubEnv("OMC_TEAMS_TENANT_ID", TENANT);
+    vi.stubEnv("OMC_TEAMS_HOME_CHANNEL", HOME);
   });
 
   const activity = (overrides: Record<string, unknown> = {}): string =>
@@ -113,10 +117,10 @@ describe("Teams: a refused sender", () => {
       type: "message",
       id: "act-1",
       text: "hello",
-      serviceUrl: "https://smba.trafficmanager.net/emea/",
+      serviceUrl: SERVICE_URL,
       from: { id: "29:eve", aadObjectId: "aad-eve", name: "Eve" },
       recipient: { id: "28:bot" },
-      conversation: { id: "19:chat@thread.v2", conversationType: "personal", tenantId: TENANT },
+      conversation: { id: HOME, conversationType: "personal", tenantId: TENANT },
       channelData: { tenant: { id: TENANT } },
       ...overrides,
     });
@@ -163,6 +167,112 @@ describe("Teams: a refused sender", () => {
     expect(onMessage).toHaveBeenCalledTimes(1);
     expect(onMessage.mock.calls[0][0]).toMatchObject({ platform: "teams", senderId: SENDER, text: "hello" });
     expect(requestPairing).not.toHaveBeenCalled();
+  });
+
+  it("with an empty sender list, keeps the home conversation reference so the pairing code is delivered there", async () => {
+    const options = await captureChannel((signal) => teamsAdapter.startInbound!(vi.fn(), signal, () => undefined));
+    await deliver(options, activity(), vi.fn());
+    await vi.waitFor(() => expect(requestPairing).toHaveBeenCalledTimes(1));
+    expect(teamsReferenceStore().get(HOME)).toEqual({ serviceUrl: SERVICE_URL, conversationId: HOME, activityId: "act-1" });
+
+    const fetchImpl = vi.fn(async (input: string | URL | Request) =>
+      String(input).includes("login.microsoftonline.com")
+        ? new Response(JSON.stringify({ access_token: "bot-token", expires_in: 3600 }), { status: 200 })
+        : new Response(JSON.stringify({ id: "reply-1" }), { status: 200 }),
+    );
+    const result = await sendTeams(
+      { event: "ask-user-question", sessionId: "pairing", message: "Pairing code: ABC234", timestamp: "2026-12-31T00:00:00.000Z" },
+      process.env,
+      fetchImpl as unknown as typeof fetch,
+      teamsReferenceStore(),
+    );
+    expect(result).toEqual({ platform: "teams", success: true, messageId: "reply-1" });
+    expect(fetchImpl).toHaveBeenCalledWith(
+      `${SERVICE_URL}v3/conversations/${encodeURIComponent(HOME)}/activities`,
+      expect.objectContaining({ method: "POST" }),
+    );
+  });
+
+  it("keeps no conversation reference for a refused sender outside the home conversation", async () => {
+    const other = "19:other@thread.v2";
+    const options = await captureChannel((signal) => teamsAdapter.startInbound!(vi.fn(), signal, () => undefined));
+    await deliver(options, activity({ conversation: { id: other, conversationType: "personal", tenantId: TENANT } }), vi.fn());
+    await vi.waitFor(() => expect(requestPairing).toHaveBeenCalledTimes(1));
+    expect(teamsReferenceStore().get(other)).toBeUndefined();
+    expect(teamsReferenceStore().get(HOME)).toBeUndefined();
+  });
+});
+
+describe("ClickClack: a refused sender", () => {
+  const BOT = "clk-bot";
+
+  beforeEach(() => {
+    vi.stubEnv("OMC_CLICKCLACK_TOKEN", "clk-token-test");
+    vi.stubEnv("OMC_CLICKCLACK_WORKSPACE", "ws-1");
+    vi.stubEnv("OMC_CLICKCLACK_BOT_USER_ID", BOT);
+    vi.mocked(senderAllowed).mockImplementation((platform, senderId) => platform === "clickclack" && senderId === "clk-ok");
+  });
+
+  /** A realtime message.created event, as the ClickClack socket sends it. */
+  const event = (author: string, body: string): string =>
+    JSON.stringify({
+      type: "message.created",
+      payload: {
+        message: { id: `msg-${body}`, body, author_id: author, channel_id: "chan-1", author: { display_name: author } },
+      },
+    });
+
+  /**
+   * Runs the adapter against a fake socket that sends `frames` in order on connect. The frames end with a listed sender's
+   * message, so once `onMessage` has it, every earlier frame has been handled; the adapter is then stopped.
+   */
+  async function runSocket(frames: string[], onMessage: InboundHandler): Promise<void> {
+    const socket = await startFakeWsServer({
+      onConnect: (connection) => {
+        for (const frame of frames) connection.send(frame);
+      },
+    });
+    servers.push(socket);
+    vi.stubEnv("OMC_CLICKCLACK_URL", `http://127.0.0.1:${socket.port}`);
+    const controller = new AbortController();
+    const run = clickclackAdapter.startInbound!(onMessage, controller.signal, () => undefined);
+    await waitFor(() => vi.mocked(onMessage).mock.calls.length === 1);
+    await settlePairing();
+    controller.abort();
+    await run;
+  }
+
+  it("starts one pairing request for an unknown sender and passes no text on", async () => {
+    const onMessage = vi.fn();
+    await runSocket([event("clk-eve", "secret text"), event("clk-ok", "hi")], onMessage);
+    expect(requestPairing).toHaveBeenCalledTimes(1);
+    expect(requestPairing).toHaveBeenCalledWith(clickclackAdapter, "clk-eve");
+    expect(onMessage).toHaveBeenCalledTimes(1);
+    expect(onMessage.mock.calls[0][0]).toMatchObject({ platform: "clickclack", senderId: "clk-ok", text: "hi" });
+  });
+
+  it("starts no pairing request for the bot's own message", async () => {
+    const onMessage = vi.fn();
+    await runSocket([event(BOT, "mine"), event("clk-ok", "hi")], onMessage);
+    expect(requestPairing).not.toHaveBeenCalled();
+    expect(onMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts no pairing request without the bot's id, which its own messages need to be told apart", async () => {
+    vi.stubEnv("OMC_CLICKCLACK_BOT_USER_ID", "");
+    const onMessage = vi.fn();
+    await runSocket([event(BOT, "mine"), event("clk-ok", "hi")], onMessage);
+    expect(requestPairing).not.toHaveBeenCalled();
+    expect(onMessage).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Pairing send failure", () => {
+  it("logs the reason when the pairing message is not sent", async () => {
+    vi.mocked(requestPairing).mockResolvedValueOnce({ platform: "teams", success: false, error: "Teams send failed: HTTP 403" });
+    const log = vi.fn();
+    pairRefusedSender(teamsAdapter, log)("sender-1");
+    await vi.waitFor(() => expect(log).toHaveBeenCalledWith("WARN: teams pairing send failed: Teams send failed: HTTP 403"));
   });
 });
 

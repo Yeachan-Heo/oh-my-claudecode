@@ -69,7 +69,6 @@ function readState(path: string): Record<string, KanbanEntry> {
 }
 
 function writeState(path: string, state: Record<string, KanbanEntry>): void {
-  mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
   atomicWriteFileSync(path, `${JSON.stringify(state, null, 2)}\n`);
   chmodSync(path, 0o600);
 }
@@ -90,6 +89,8 @@ export async function syncKanban(options: {
 }): Promise<KanbanSyncResult> {
   const { stateDir, domain, token, appToken, tableId, teamKey, tasks } = options;
   const path = statePath(stateDir, tableId);
+  // The lock creates these directories with the default mode when it is taken, so they are made 0700 before it.
+  mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
   return withFileLock(
     lockPathFor(path),
     async () => {

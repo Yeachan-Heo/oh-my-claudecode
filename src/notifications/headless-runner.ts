@@ -12,6 +12,7 @@ import { tmpdir } from "os";
 import { join, resolve } from "path";
 import { quoteForCmd } from "../cli/tmux-utils.js";
 import { atomicWriteJsonSync } from "../lib/atomic-write.js";
+import { killProcessTree } from "../platform/process-utils.js";
 
 export const DEFAULT_ALLOWED_TOOLS: readonly string[] = ["Read", "Grep", "Glob"];
 
@@ -80,8 +81,8 @@ export interface HeadlessRunOptions {
    */
   allowedTools?: readonly string[];
   /**
-   * Text appended to the system prompt of the run, for example the channel memory. Omitted when empty. On Windows a text
-   * with a line break is passed in a file, which is removed after the run.
+   * Text appended to the system prompt of the run, for example the channel memory. Omitted when empty. On Windows the text
+   * always goes in a file, which is removed after the run.
    */
   appendSystemPrompt?: string;
   /** Added to the environment of the run, over the inherited one. */
@@ -131,10 +132,10 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
     tools.length === 0
       ? ["--tools", "", "--disallowedTools", "mcp__*", "--disable-slash-commands"]
       : ["--tools", tools.join(","), "--allowedTools", permissionRules(tools)];
-  // Windows: cmd.exe carries the arguments as one line, so an appended text with a line break cannot be an argument there.
-  // Such a text goes to a file that the run reads with --append-system-prompt-file.
+  // Windows: cmd.exe carries the arguments as one line and expands %NAME% in them, so an appended text always goes to a file
+  // that the run reads with --append-system-prompt-file.
   const windows = process.platform === "win32";
-  const appendInFile = windows && /[\0\r\n]/.test(options.appendSystemPrompt ?? "");
+  const appendInFile = windows && Boolean(options.appendSystemPrompt);
   return new Promise((resolveRun, rejectRun) => {
     if (options.signal?.aborted) {
       resolveRun({ ok: false, aborted: true });
@@ -177,19 +178,25 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
             windowsVerbatimArguments: true,
           }
         : { command: options.claudeCommand, args: [...args, "--", options.prompt], windowsVerbatimArguments: false };
+      // Windows: execFile's timeout and signal would end only cmd.exe, and claude runs under it. There a limit and an abort end
+      // the whole tree, once, through killProcessTree; the callback below runs after the tree has exited.
+      let timedOut = false;
+      let treeEnded = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const child = execFile(
         invocation.command,
         invocation.args,
         {
           cwd,
-          timeout: CLAUDE_TIMEOUT_MS,
+          ...(windows ? {} : { timeout: CLAUDE_TIMEOUT_MS, signal: options.signal }),
           maxBuffer: CLAUDE_MAX_BUFFER,
-          signal: options.signal,
           windowsVerbatimArguments: invocation.windowsVerbatimArguments,
           // Without this an `@path` in the prompt would be attached as a file, whatever the tools allow.
           env: { ...process.env, ...options.env, CLAUDE_CODE_DISABLE_ATTACHMENTS: "1" },
         },
         (error, stdout, stderr) => {
+          clearTimeout(timer);
+          options.signal?.removeEventListener("abort", endTree);
           removePromptDir();
           if (!error) {
             if (resumed === undefined) {
@@ -209,7 +216,9 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
             resolveRun({ ok: false, aborted: true });
             return;
           }
-          const detail = `${stderr || stdout || error.message}`.trim().slice(0, ERROR_DETAIL_LIMIT);
+          const detail = timedOut
+            ? `claude run timed out after ${CLAUDE_TIMEOUT_MS} ms`
+            : `${stderr || stdout || error.message}`.trim().slice(0, ERROR_DETAIL_LIMIT);
           if (resumed !== undefined) {
             delete sessions[options.routeKey];
             try {
@@ -222,12 +231,27 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
           resolveRun({
             ok: false,
             aborted: false,
-            exitCode: typeof error.code === "number" ? error.code : null,
+            exitCode: !timedOut && typeof error.code === "number" ? error.code : null,
             error: detail,
           });
         },
       );
+      const endTree = (): void => {
+        if (treeEnded || child.pid === undefined) return;
+        treeEnded = true;
+        clearTimeout(timer);
+        options.signal?.removeEventListener("abort", endTree);
+        void killProcessTree(child.pid, "SIGKILL").then((ended) => {
+          // taskkill failed: end the shell alone, as the only remaining way to stop the run
+          if (!ended) child.kill();
+        });
+      };
       if (windows) {
+        timer = setTimeout(() => {
+          timedOut = true;
+          endTree();
+        }, CLAUDE_TIMEOUT_MS);
+        options.signal?.addEventListener("abort", endTree, { once: true });
         // A run that exits before it reads its stdin gives EPIPE here; its exit status reaches the callback above.
         child.stdin?.on("error", () => undefined);
         child.stdin?.end(options.prompt);

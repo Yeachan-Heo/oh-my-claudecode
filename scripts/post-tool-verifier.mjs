@@ -2515,13 +2515,16 @@ async function main() {
         const { writePath } = await resolveSessionStatePathsForHook(directory, discipline.DISCIPLINE_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: discipline.DISCIPLINE_STATE_FILE });
         discipline.recordDisciplineEvent(writePath, {
           toolName,
-          command: toolInput?.command,
+          // The command as written, so a rewritten secret read and wrapper do not hide the check (see the TDD guard above).
+          command: commandAsWritten(toolInput?.command),
           filePath: toolInput?.file_path ?? toolInput?.notebook_path,
+          input: toolInput?.input,
           // A Bash or PowerShell check fails by its exit code, as the TDD guard above reads it; an edit fails by its structured result.
           failed: toolName === 'Bash' || toolName === 'PowerShell'
             ? isNonZeroExitWithOutput(clippedToolOutput) || CLAUDE_FAILED_EXIT_LINE.test(clippedToolOutput)
             : structuredWriteFailure === true,
-          background: isBackgroundToolInvocation(toolInput),
+          // A check moved to the background (run_in_background, or a backgroundTaskId in the response) has not passed yet.
+          background: isBackgroundToolInvocation(toolInput) || typeof rawResponse?.backgroundTaskId === 'string',
         });
       }
     } catch { /* never breaks the hook */ }

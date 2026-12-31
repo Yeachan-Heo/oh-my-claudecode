@@ -23,6 +23,8 @@ import {
 const DIRECT_MESSAGE_KIND = 4;
 const SUBSCRIPTION_ID = "omc-dm";
 const RETRY_MS = 5000;
+/** A resumed subscription asks for events from this long before its relay's last data, so a message sent during a break is not missed. */
+const RESUME_OVERLAP_S = 60;
 /** A subscription that hears nothing for this long is pinged, then dropped if it stays silent: a slept laptop or an expired NAT entry leaves a socket that never reports close. */
 export const NOSTR_IDLE_TIMEOUT_MS = 60_000;
 const PUBLISH_TIMEOUT_MS = 10_000;
@@ -98,6 +100,8 @@ export async function runNostrInbound(options: NostrInboundOptions): Promise<voi
   const { settings, onMessage, signal, log, senderAllowed, refused } = options;
   const ownPublicKey = schnorrPublicKey(settings.secretKey).toString("hex");
   const seen = new Set<string>();
+  // Per relay, the time (Unix seconds) of the last data it sent. A reconnect resumes from there.
+  const lastDataAt = new Map<string, number>();
   // A frame that is not JSON, or not a direct message to this key, is dropped without an error.
   const parseInbound = (frame: string): ReturnType<typeof nostrInbound> => {
     try {
@@ -117,9 +121,12 @@ export async function runNostrInbound(options: NostrInboundOptions): Promise<voi
           signal,
           idleTimeoutMs: NOSTR_IDLE_TIMEOUT_MS,
           onOpen: (client) => {
-            client.send(JSON.stringify(["REQ", SUBSCRIPTION_ID, { kinds: [DIRECT_MESSAGE_KIND], "#p": [ownPublicKey], since: Math.floor(Date.now() / 1000) - 60 }]));
+            const now = Math.floor(Date.now() / 1000);
+            const since = Math.min(now, lastDataAt.get(relay) ?? now) - RESUME_OVERLAP_S;
+            client.send(JSON.stringify(["REQ", SUBSCRIPTION_ID, { kinds: [DIRECT_MESSAGE_KIND], "#p": [ownPublicKey], since }]));
           },
           onMessage: (frame) => {
+            lastDataAt.set(relay, Math.floor(Date.now() / 1000));
             const inbound = parseInbound(frame);
             if (!inbound) {
               if (endOfStoredEvents(frame)) live = true;

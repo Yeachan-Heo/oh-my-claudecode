@@ -119,6 +119,12 @@ describe('PowerShell checks count in discipline mode', () => {
     expect(disciplineStopBlock(disciplineFile(), 'Fixed the bug.')).toBeNull();
   });
 
+  it('a PowerShell check moved to the background is not counted while it runs', () => {
+    POST_EDIT();
+    POST_POWERSHELL('npm test', { backgroundTaskId: 'bg-1' });
+    expect(counts().lastVerifySeq, 'the background run has not passed yet').toBeUndefined();
+  });
+
   it('a failing PowerShell check is not counted, so the Stop gate still blocks the completion claim', () => {
     POST_EDIT();
     POST_POWERSHELL('npm test', FAILED);
@@ -162,6 +168,29 @@ describe('a test command with a secret marker, judged by the TDD guard in strict
       is_interrupt: false,
     }, TDD_STRICT);
     expect(preEditSource().denied, 'the failed run with the secret read is counted').toBe(false);
+  });
+});
+
+describe('a passing test run with a secret read counts as a passing check in discipline mode', () => {
+  const passingRewrittenRun = () => {
+    POST_EDIT();
+    runHook('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: REWRITTEN },
+      tool_response: PASS,
+    }, DISCIPLINE_ON);
+  };
+
+  it('a passing run of the rewritten test command after an edit is a passing check', () => {
+    passingRewrittenRun();
+    const state = counts();
+    expect(state.lastVerifySeq, 'the run is counted as the command the model wrote').toBeGreaterThan(state.lastEditSeq ?? 0);
+  });
+
+  it('the Stop gate accepts a completion claim after that passing run', () => {
+    passingRewrittenRun();
+    expect(disciplineStopBlock(disciplineFile(), 'Fixed the bug.')).toBeNull();
   });
 });
 

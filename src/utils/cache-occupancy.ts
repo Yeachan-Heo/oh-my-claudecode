@@ -74,20 +74,38 @@ function processAlive(pid: number): boolean {
 // place, or none (a record of the previous publisher), belongs to an owner this machine cannot probe, so a local process probe never proves it gone.
 // Where no machine id can be read at all the machine is unknown (empty) and every record is foreign. The hardware addresses of the network interfaces
 // are no stand-in: they change when an adapter comes or goes.
+/**
+ * What the machine id of this machine reads as: `id`; `absent` when the machine has none (no id file, an empty one, or a program that runs and names
+ * none); `unreadable` when reading failed (a read error, or a program that failed or timed out). `unreadable` does not say the id is missing.
+ */
+export type MachineIdReading = { state: 'id'; id: string } | { state: 'absent' } | { state: 'unreadable' };
+
 /** The machine id of this machine, or '' when it cannot be read (the file or the subprocess failed, or there is none). */
 export function machineId(): string {
-  let machine = '';
-  for (const file of ['/etc/machine-id', '/var/lib/dbus/machine-id']) {
-    try { machine = readFileSync(file, 'utf8').trim(); } catch { /* no such file */ }
-    if (machine) break;
-  }
-  return machine || systemMachineId();
+  const reading = machineIdReading();
+  return reading.state === 'id' ? reading.id : '';
 }
 
-let systemMachine: string | undefined;
-function systemMachineId(): string {
+/** The machine id of this machine, telling an absent id from a read error. */
+export function machineIdReading(): MachineIdReading {
+  let filesUnreadable = false;
+  for (const file of ['/etc/machine-id', '/var/lib/dbus/machine-id']) {
+    try {
+      const machine = readFileSync(file, 'utf8').trim();
+      if (machine) return { state: 'id', id: machine };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') filesUnreadable = true;
+    }
+  }
+  const system = systemMachineReading();
+  if (system.state === 'id') return system;
+  return filesUnreadable || system.state === 'unreadable' ? { state: 'unreadable' } : { state: 'absent' };
+}
+
+let systemMachine: MachineIdReading | undefined;
+function systemMachineReading(): MachineIdReading {
   if (systemMachine !== undefined) return systemMachine;
-  systemMachine = '';
+  systemMachine = { state: 'absent' };
   try {
     const kind = osType();
     const windows = kind === 'Windows_NT';
@@ -96,10 +114,15 @@ function systemMachineId(): string {
       const command = windows ? join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe') : '/usr/sbin/ioreg';
       const args = windows ? ['query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid'] : ['-rd1', '-c', 'IOPlatformExpertDevice'];
       const result = spawnSync(command, args, { encoding: 'utf8', timeout: 1000, windowsHide: true });
-      const found = result.status === 0 && (windows ? /MachineGuid\s+REG_SZ\s+(\S+)/ : /"IOPlatformUUID" = "([^"]+)"/).exec(result.stdout ?? '');
-      if (found) systemMachine = `${kind}:${found[1]}`;
+      // A program that fails or times out has not answered; one that runs without naming the id has.
+      if (result.error || result.status !== 0) {
+        systemMachine = { state: 'unreadable' };
+      } else {
+        const found = (windows ? /MachineGuid\s+REG_SZ\s+(\S+)/ : /"IOPlatformUUID" = "([^"]+)"/).exec(result.stdout ?? '');
+        if (found) systemMachine = { state: 'id', id: `${kind}:${found[1]}` };
+      }
     }
-  } catch { /* no id: the machine is unknown */ }
+  } catch { systemMachine = { state: 'unreadable' }; }
   return systemMachine;
 }
 

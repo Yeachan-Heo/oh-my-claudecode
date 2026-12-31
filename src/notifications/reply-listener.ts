@@ -1129,7 +1129,7 @@ async function actOnAdapterDecision(
         break;
       }
       if (!rateLimiter.canProceed()) {
-        log(`WARN: Rate limit exceeded, ${message.platform} message ${message.messageId} waits for a free window`);
+        log(`WARN: Rate limit exceeded, ${message.platform} message ${message.messageId} ${refusedFate(message)}`);
         state.errors++;
         outcome = "failed";
         deferUntil = rateLimiter.nextFreeAt();
@@ -1235,7 +1235,7 @@ export async function deliverRoutedMessages(
     const command = chatSessionsEnabled() ? parseSessionCommand(batch.text) : null;
     if (command) {
       if (!rateLimiter.canProceed()) {
-        log(`WARN: Rate limit exceeded, chat command ${first.messageId} waits for a free window`);
+        log(`WARN: Rate limit exceeded, chat command ${first.messageId} ${refusedFate(first)}`);
         state.errors++;
         deferRouted(batch.messages, rateLimiter.nextFreeAt());
         continue;
@@ -1279,7 +1279,7 @@ export async function deliverRoutedMessages(
     await settleRouted(released, "dropped");
     for (const [index, injection] of injections.entries()) {
       if (!rateLimiter.canProceed()) {
-        log(`WARN: Rate limit exceeded, routed message ${injection.messages[0].messageId} waits for a free window`);
+        log(`WARN: Rate limit exceeded, routed message ${injection.messages[0].messageId} ${refusedFate(injection.messages[0])}`);
         state.errors++;
         const deferUntil = rateLimiter.nextFreeAt();
         for (const waiting of injections.slice(index)) deferRouted(waiting.messages, deferUntil);
@@ -1297,7 +1297,7 @@ export async function deliverRoutedMessages(
         state.messagesInjected++;
         if (route.platform === "feishu" && route.appId !== undefined) {
           // Not awaited: the reaction request must not hold up the other routes of this poll tick
-          void markLarkProcessing(config, route.appId, route.chat, batch.messages);
+          void markLarkProcessing(config, route.appId, route.chat, injection.messages);
         }
         if (paneId === batch.match.paneId) setImmediate(() => nameSessionPane(paneId, batch.text));
         await settleRouted(injection.messages, "delivered");
@@ -1477,6 +1477,11 @@ function retryRouted(messages: readonly InboundMessage[], error: string): void {
  */
 function deferRouted(messages: readonly InboundMessage[], deferUntil: number): void {
   releaseRouted(messages, (row) => ingress().defer(row, deferUntil));
+}
+
+/** What the log says of a message the rate limit refused: a queue row waits for a free window, a message without one is dropped. */
+function refusedFate(message: InboundMessage): string {
+  return message.row === undefined ? "dropping" : "waits for a free window";
 }
 
 function releaseRouted(messages: readonly InboundMessage[], returnRow: (row: number) => void): void {

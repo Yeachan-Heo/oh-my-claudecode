@@ -971,8 +971,15 @@ export function assertWorkerWorktreeHasBase(teamName: string, workerName: string
 const isJsonObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /**
- * Whether a settings file holds nothing but what uninstalling the auto-commit hook leaves: a `hooks` object whose only entry is
- * an empty PostToolUse list. Any other key, or a hook still listed, is the worker's own setting. A symlink is never leftover.
+ * The matcher and the commit-message marker of the auto-commit hook that worker-commit-cadence.ts writes. The two must match that
+ * module: a hook that does not carry the marker is the worker's own and keeps its file.
+ */
+const AUTO_COMMIT_HOOK_MATCHER = 'Write|Edit|MultiEdit';
+const AUTO_COMMIT_HOOK_MARKER = 'auto-commit by worker ';
+
+/**
+ * Whether a settings file holds nothing but the auto-commit hook: a `hooks` object whose only entry is PostToolUse, and whose
+ * groups hold only auto-commit hooks. Any other key, or a hook of the worker's own, keeps the file. A symlink is never leftover.
  */
 function isOmcHookSettingsLeftover(settingsPath: string): boolean {
   let parsed: unknown;
@@ -987,7 +994,15 @@ function isOmcHookSettingsLeftover(settingsPath: string): boolean {
   return isJsonObject(hooks)
     && Object.keys(hooks).join(',') === 'PostToolUse'
     && Array.isArray(hooks.PostToolUse)
-    && hooks.PostToolUse.length === 0;
+    && hooks.PostToolUse.every(isAutoCommitOnlyGroup);
+}
+
+/** A PostToolUse group that holds only auto-commit hooks: removing them leaves the group empty, so the group is dropped. */
+function isAutoCommitOnlyGroup(group: unknown): boolean {
+  if (!isJsonObject(group) || group.matcher !== AUTO_COMMIT_HOOK_MATCHER) return false;
+  const hooks = group.hooks ?? [];
+  return Array.isArray(hooks) && hooks.every((hook: unknown) => isJsonObject(hook)
+    && typeof hook.command === 'string' && hook.command.includes(AUTO_COMMIT_HOOK_MARKER));
 }
 
 /**

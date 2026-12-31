@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+// @ts-expect-error the script module has no type declarations
 import { shellQuote } from "../../scripts/lib/change-window.mjs";
 
 const TEMPLATE = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "scripts", "change-window-hooks", "ssh.sh");

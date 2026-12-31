@@ -43,22 +43,29 @@ function parseBytes(bytes: string): EmailMessage {
   const head = separator ? bytes.slice(0, separator.index) : bytes;
   const body = separator ? bytes.slice(separator.index + separator[0].length) : '';
   const headers: EmailHeader[] = [];
-  for (const line of head.split(/\r?\n/)) {
+  for (const bytesLine of head.split(/\r?\n/)) {
+    // Decode each line before trimming: a UTF-8 character can end in byte 0xA0, which is a whitespace char in latin1.
+    const line = utf8Of(bytesLine);
     const last = headers[headers.length - 1];
     if (/^[ \t]/.test(line) && last) {
-      last.value = `${last.value} ${line.trim()}`;
+      last.value = `${last.value} ${trimSpaces(line)}`;
       continue;
     }
     const colon = line.indexOf(':');
     if (colon <= 0) continue;
-    headers.push({ name: line.slice(0, colon).trim().toLowerCase(), value: line.slice(colon + 1).trim() });
+    headers.push({ name: line.slice(0, colon).trim().toLowerCase(), value: trimSpaces(line.slice(colon + 1)) });
   }
-  return { headers: headers.map((header) => ({ name: header.name, value: utf8Of(header.value) })), body };
+  return { headers, body };
 }
 
-/** A header value read from its bytes as UTF-8. */
+/** A header line read from its bytes as UTF-8. */
 function utf8Of(bytes: string): string {
   return Buffer.from(bytes, 'latin1').toString('utf8');
+}
+
+/** Removes the spaces and tabs at both ends of a header text. Other characters, such as a non-breaking space, stay. */
+function trimSpaces(text: string): string {
+  return text.replace(/^[ \t]+|[ \t\r]+$/g, '');
 }
 
 export function headerValue(headers: readonly EmailHeader[], name: string): string | undefined {
