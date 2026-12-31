@@ -14,7 +14,7 @@ import { sendControl } from '../../acp/control.js';
 import { runAcpTurn } from '../../acp/turn.js';
 import { probeAdapter, reapOrphans } from '../../acp/doctor.js';
 import { loginReport } from '../../acp/credentials.js';
-import { isPidAlive, isTurnOwnerAlive, listSessions, resolveSessionTarget, saveSession, touch } from '../../acp/registry.js';
+import { isTurnOwnerAlive, listSessions, resolveSessionTarget, saveSession, touch } from '../../acp/registry.js';
 import { AcpError } from '../../acp/jsonrpc.js';
 
 /** Exit code of a turn that was cancelled (SIGINT convention). */
@@ -175,7 +175,7 @@ export function acpCommand(): Command {
       if (!takesCancel && record.status === 'running' && isTurnOwnerAlive(options.cwd, record)) {
         console.error(
           `${record.id} is not closed: its run is still going (pid ${record.ownerPid}). Ctrl-C in its terminal stops it; ` +
-            'a run in the background stops when that process gets SIGTERM. ' +
+            'a run in the background stops when that process gets SIGTERM: check first that the pid still belongs to omc. ' +
             'A run of the acp_run tool has no terminal: that process is the MCP server, and the run ends by itself or at its timeout.',
         );
         process.exitCode = 1;
@@ -188,7 +188,7 @@ export function acpCommand(): Command {
           await sendControl(record.controlEndpoint, { op: 'cancel' }, record.id);
         } catch (error) {
           // No endpoint (a turn started by an older omc) or no listener: if the owner still runs, the turn is still running.
-          if (record.ownerPid !== undefined && isPidAlive(record.ownerPid)) {
+          if (isTurnOwnerAlive(options.cwd, record)) {
             const reason = error instanceof Error ? error.message : String(error);
             console.error(`${record.id} is closed, but its running turn (pid ${record.ownerPid}) did not take the cancel: ${reason}`);
             process.exitCode = 1;
