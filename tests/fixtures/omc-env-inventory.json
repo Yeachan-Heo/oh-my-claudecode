@@ -1730,6 +1730,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PANE_RULES_FILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_PARALLEL_EXECUTION",
       "class": "public"
     },

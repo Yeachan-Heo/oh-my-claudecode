@@ -130,7 +130,7 @@ describe('parsePaneRules', () => {
     providers: { cursor: { busyLines: [{ source: 'ctrl\\+c', flags: 'i' }] } },
   };
 
-  // The error of a file that is refused. A complete file is the bundled or the downloaded one.
+  // The error of a file that is refused. A complete file is the bundled one.
   function refusal(text: string, complete = true): string {
     const result = parsePaneRules(text, { complete });
     if (result.ok) throw new Error('expected the file to be refused');

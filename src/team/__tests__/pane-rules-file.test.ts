@@ -3,29 +3,34 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import type { CliAgentType } from '../model-contract.js';
-import bundledPaneRules from '../pane-rules.json' with { type: 'json' };
-import { resetPaneRulesCacheForTests } from '../pane-rules.js';
+import { activePaneRules, resetPaneRulesCacheForTests } from '../pane-rules.js';
 import { detectPaneTrustPromptKind, paneHasActiveTask, paneLooksReady } from '../pane-readiness.js';
 
-// The rules files read by the pane readers: the file of OMC_PANE_RULES_FILE, and the downloaded file under HOME.
+// Counts the calls of the two file reads that pane-rules.ts makes; each call still runs the real function.
+const fsCalls = vi.hoisted(() => ({ statSync: 0, readFileSync: 0 }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const counted = <F extends (...args: never[]) => unknown>(name: 'statSync' | 'readFileSync', fn: F): F =>
+    ((...args: Parameters<F>) => {
+      fsCalls[name] += 1;
+      return fn(...args);
+    }) as unknown as F;
+  return {
+    ...actual,
+    statSync: counted('statSync', actual.statSync),
+    readFileSync: counted('readFileSync', actual.readFileSync),
+  };
+});
+
+// The rules file read by the pane readers: the file of OMC_PANE_RULES_FILE.
 let dir: string;
 let userFile: string;
-let downloadedFile: string;
 let warn: MockInstance<typeof console.warn>;
-const savedEnv = { HOME: process.env.HOME, OMC_PANE_RULES_FILE: process.env.OMC_PANE_RULES_FILE };
+const savedEnv = { OMC_PANE_RULES_FILE: process.env.OMC_PANE_RULES_FILE };
 
 function writeUser(value: unknown): void {
   writeFileSync(userFile, JSON.stringify(value));
-}
-
-function writeDownloaded(value: unknown): void {
-  mkdirSync(join(downloadedFile, '..'), { recursive: true });
-  writeFileSync(downloadedFile, JSON.stringify(value));
-}
-
-// A downloaded file: the bundled rules at version 2, with `shared.busyLines` replaced.
-function downloadedWithBusy(busyLines: { source: string; flags: string }[]) {
-  return { ...bundledPaneRules, version: 2, shared: { ...bundledPaneRules.shared, busyLines } };
 }
 
 const CODEX = 'codex' as CliAgentType;
@@ -33,9 +38,7 @@ const CURSOR = 'cursor' as CliAgentType;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'pane-rules-file-'));
-  process.env.HOME = join(dir, 'home');
   userFile = join(dir, 'user-rules.json');
-  downloadedFile = join(process.env.HOME, '.omc', 'pane-rules', 'downloaded.json');
   process.env.OMC_PANE_RULES_FILE = userFile;
   resetPaneRulesCacheForTests();
   vi.useFakeTimers();
@@ -98,34 +101,6 @@ describe('the layers of the rules', () => {
     expect(paneHasActiveTask('esc to interrupt', CODEX)).toBe(false);
     expect(paneHasActiveTask('ctrl+c to stop', CURSOR)).toBe(true);
   });
-
-  it('takes the downloaded file when its version is above the bundled one', () => {
-    writeDownloaded(downloadedWithBusy([{ source: 'NEW-BUSY', flags: '' }]));
-    expect(paneHasActiveTask('ctrl+c to stop', CURSOR)).toBe(true);
-    expect(paneHasActiveTask('NEW-BUSY', CODEX)).toBe(true);
-    expect(paneHasActiveTask('esc to interrupt', CODEX)).toBe(false);
-  });
-
-  it('ignores a downloaded file whose version is not above the bundled one', () => {
-    writeDownloaded({ ...downloadedWithBusy([{ source: 'NEW-BUSY', flags: '' }]), version: 1 });
-    expect(paneHasActiveTask('NEW-BUSY', CODEX)).toBe(false);
-    expect(paneHasActiveTask('esc to interrupt', CODEX)).toBe(true);
-  });
-
-  it('lets the user file win over the downloaded file', () => {
-    writeDownloaded(downloadedWithBusy([{ source: 'DOWNLOADED', flags: '' }]));
-    writeUser({ providers: { codex: { busyLines: [{ source: 'FROM-USER', flags: '' }] } } });
-    expect(paneHasActiveTask('FROM-USER', CODEX)).toBe(true);
-    expect(paneHasActiveTask('DOWNLOADED', CODEX)).toBe(false);
-  });
-
-  it('refuses a downloaded file that is incomplete and keeps the bundled rules', () => {
-    writeDownloaded({ schema_version: 1, version: 2, shared: { busyLines: [{ source: 'X', flags: '' }] } });
-    expect(paneHasActiveTask('esc to interrupt', CODEX)).toBe(true);
-    expect(warn).toHaveBeenCalledWith(
-      `Pane rules in ${downloadedFile} were ignored: invalid pane rules at shared.idlePromptLine: missing required field`,
-    );
-  });
 });
 
 describe('a file that does not check', () => {
@@ -187,6 +162,28 @@ describe('a rule of a user file', () => {
   });
 });
 
+describe('without OMC_PANE_RULES_FILE', () => {
+  it('reads no file: the bundled rules are imported with the module, not read on each check', () => {
+    delete process.env.OMC_PANE_RULES_FILE;
+    resetPaneRulesCacheForTests();
+    fsCalls.statSync = 0;
+    fsCalls.readFileSync = 0;
+    activePaneRules();
+    vi.advanceTimersByTime(5_000);
+    activePaneRules();
+    expect(fsCalls).toEqual({ statSync: 0, readFileSync: 0 });
+  });
+
+  it('counts the reads once the variable is set, so the check above is not empty', () => {
+    process.env.OMC_PANE_RULES_FILE = userFile;
+    resetPaneRulesCacheForTests();
+    fsCalls.statSync = 0;
+    fsCalls.readFileSync = 0;
+    activePaneRules();
+    expect(fsCalls.statSync).toBeGreaterThan(0);
+  });
+});
+
 describe('reading the file again', () => {
   const READY_PROMPT = { providers: { codex: { idlePromptLine: { source: '^READY>', flags: '' } } } };
 
@@ -202,7 +199,7 @@ describe('reading the file again', () => {
     expect(paneLooksReady('ZZZ>', CODEX)).toBe(true);
   });
 
-  it('falls back to the layer below when the user file is removed', () => {
+  it('falls back to the bundled rules when the user file is removed', () => {
     writeUser(READY_PROMPT);
     expect(paneLooksReady('READY>', CODEX)).toBe(true);
     unlinkSync(userFile);

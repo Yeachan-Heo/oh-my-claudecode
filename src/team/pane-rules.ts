@@ -1,6 +1,5 @@
 import { readFileSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import bundledPaneRules from './pane-rules.json' with { type: 'json' };
 import { BUILTIN_AGENT_TYPES, isBuiltinAgentType, type BuiltinAgentType } from './providers.js';
 
@@ -13,10 +12,9 @@ import { BUILTIN_AGENT_TYPES, isBuiltinAgentType, type BuiltinAgentType } from '
 // lines are read in their exact form, with or without its spinner, since they can grow long: "Resuming session..."
 // alone or opening its MCP progress, and "Connecting to MCP servers... (n/m)" alone or with the servers it waits for.
 //
-// Two more files may change these patterns without a release: the file named by OMC_PANE_RULES_FILE (the user's) and
-// the downloaded file in ~/.omc/pane-rules/downloaded.json. Each is read at most every 5 seconds and only while the
-// pane readers use it. A field of a provider is taken from the first layer that sets it, in this order: the user's
-// provider field, the downloaded provider field, the bundled provider field, then the same three for `shared`.
+// The file named by OMC_PANE_RULES_FILE may change these patterns without a release. It is read at most every 5 seconds
+// and only when that variable is set. A field of a provider is taken from the first layer that sets it, in this order:
+// the user's provider field, the bundled provider field, the user's shared field, then the bundled shared field.
 
 /** One regular expression as RegExp reports it: its source and its flags. */
 export interface PatternRule {
@@ -61,7 +59,7 @@ export interface PaneRules {
   providers?: Record<string, ProviderRules>;
 }
 
-/** A complete rules file: the bundled one, or a downloaded one. */
+/** A complete rules file: the bundled one. */
 export interface CompleteRules extends PaneRules {
   version: number;
   shared: SharedRules;
@@ -78,7 +76,7 @@ export interface CompiledPaneFields {
   readonly startupStatusLines: readonly RegExp[];
   /** Provider version whose recorded frames are in the pane-frame corpus. */
   readonly verifiedVersion: string | null;
-  /** The fields whose rule comes from the user's or the downloaded file rather than the bundled one. */
+  /** The fields whose rule comes from the user's file rather than the bundled one. */
   readonly external: readonly PatternField[];
 }
 
@@ -344,9 +342,8 @@ function checkRules(value: unknown, complete: boolean): PaneRulesParse {
 }
 
 /**
- * Reads a rules file. A complete one (the bundled and the downloaded file) must set its version and every shared
- * field; the user's file may set one field and needs no version. Never throws: a file that does not check is refused
- * with its error.
+ * Reads a rules file. A complete one (the bundled file) must set its version and every shared field; the user's file may
+ * set one field and needs no version. Never throws: a file that does not check is refused with its error.
  */
 export function parsePaneRules(text: string, options: { complete: boolean }): PaneRulesParse {
   if (Buffer.byteLength(text, 'utf8') > MAX_RULES_FILE_BYTES) {
@@ -467,10 +464,8 @@ interface RulesSource {
 
 let checkedAt = Number.NEGATIVE_INFINITY;
 let userSource: RulesSource | null = null;
-let downloadedSource: RulesSource | null = null;
 let active: CompiledPaneRules | null = null;
 let activeUser: PaneRules | null = null;
-let activeDownloaded: PaneRules | null = null;
 const warnedMessages = new Set<string>();
 
 function warnOnce(path: string, reason: string): void {
@@ -483,10 +478,6 @@ function warnOnce(path: string, reason: string): void {
 function userRulesPath(): string | null {
   const value = process.env.OMC_PANE_RULES_FILE;
   return value === undefined || value.trim() === '' ? null : resolve(value);
-}
-
-function downloadedRulesPath(): string {
-  return join(homedir(), '.omc', 'pane-rules', 'downloaded.json');
 }
 
 function isMissingFile(error: unknown): boolean {
@@ -511,7 +502,7 @@ function sameStamp(a: FileStamp | null, b: FileStamp | null): boolean {
 }
 
 // Reads the file again only when its modification time or size has changed; the previous object is kept otherwise.
-function refreshSource(previous: RulesSource | null, path: string, complete: boolean): RulesSource {
+function refreshSource(previous: RulesSource | null, path: string): RulesSource {
   const stamp = fileStamp(path);
   if (previous !== null && previous.path === path && sameStamp(previous.stamp, stamp)) return previous;
   if (stamp === null) return { path, stamp, rules: null };
@@ -526,7 +517,7 @@ function refreshSource(previous: RulesSource | null, path: string, complete: boo
     warnOnce(path, errorMessage(error));
     return { path, stamp, rules: null };
   }
-  const parsed = parsePaneRules(text, { complete });
+  const parsed = parsePaneRules(text, { complete: false });
   if (!parsed.ok) {
     warnOnce(path, parsed.error);
     return { path, stamp, rules: null };
@@ -535,40 +526,31 @@ function refreshSource(previous: RulesSource | null, path: string, complete: boo
 }
 
 /**
- * The rules the pane readers use: the user's file and the downloaded file layered over the bundled rules. Files are
- * checked at most every 5 seconds, so a long-running process takes a changed file without a restart. A file that is
- * removed falls back to the layer below it.
+ * The rules the pane readers use: the user's file layered over the bundled rules. Without OMC_PANE_RULES_FILE no file is
+ * touched. With it, the file is checked at most every 5 seconds, so a long-running process takes a changed file without a
+ * restart. A file that is removed falls back to the bundled rules.
  */
 export function activePaneRules(now: number = Date.now()): CompiledPaneRules {
   if (active !== null && now >= checkedAt && now - checkedAt < RELOAD_INTERVAL_MS) return active;
   checkedAt = now;
   const userPath = userRulesPath();
-  userSource = userPath === null ? null : refreshSource(userSource, userPath, false);
-  downloadedSource = refreshSource(downloadedSource, downloadedRulesPath(), true);
+  userSource = userPath === null ? null : refreshSource(userSource, userPath);
   const user = userSource?.rules ?? null;
-  // A downloaded file counts only with a version above the bundled one.
-  const downloadedRules = downloadedSource.rules;
-  const downloaded =
-    downloadedRules !== null && (downloadedRules.version ?? 0) > BUNDLED_PANE_RULES.version ? downloadedRules : null;
-  if (active === null || user !== activeUser || downloaded !== activeDownloaded) {
+  if (active === null || user !== activeUser) {
     const layers: RulesLayer[] = [];
     if (user !== null) layers.push({ rules: user, external: true });
-    if (downloaded !== null) layers.push({ rules: downloaded, external: true });
     layers.push({ rules: BUNDLED_PANE_RULES, external: false });
     active = compileLayers(layers, RULES_FILE_PROGRAMS);
     activeUser = user;
-    activeDownloaded = downloaded;
   }
   return active;
 }
 
-/** Forgets the files read, their warnings and the clock of the last check. For tests. */
+/** Forgets the file read, its warnings and the clock of the last check. For tests. */
 export function resetPaneRulesCacheForTests(): void {
   checkedAt = Number.NEGATIVE_INFINITY;
   userSource = null;
-  downloadedSource = null;
   active = null;
   activeUser = null;
-  activeDownloaded = null;
   warnedMessages.clear();
 }
