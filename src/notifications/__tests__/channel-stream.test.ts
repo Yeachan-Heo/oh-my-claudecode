@@ -539,9 +539,9 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
   const sentMessages = () => calls.filter((call) => call.method === 'sendMessage').map((call) => String(call.body.text));
   const blockText = `${'a'.repeat(299)}.`;
 
-  /** Writes assistant entries of a transcript, as Claude Code writes them, timed after the turn started. */
+  /** Writes assistant entries of a transcript, as Claude Code writes them: timed when written, after the turn started and before its end row. */
   const writeTranscript = (path: string, entries: Array<{ uuid: string; text: string }>) => {
-    const at = new Date(Date.now() + 60_000).toISOString();
+    const at = new Date().toISOString();
     writeFileSync(path, entries.map((entry) => JSON.stringify({
       type: 'assistant',
       uuid: entry.uuid,
@@ -738,9 +738,16 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
   const blockTwo = `${'b'.repeat(299)}.`;
   const sentPath = (sid: string) => pointerPath(sid).replace(/\.json$/, '.sent');
 
-  /** Appends an assistant text entry to a transcript, timed after the turn started, as Claude Code appends it. */
+  /** The time of a turn's end row, read from its progress file while its pointer still exists. */
+  const endRowTs = (sid: string) => {
+    const progressPath = JSON.parse(readFileSync(pointerPath(sid), 'utf8')).progressPath as string;
+    const rows = readFileSync(progressPath, 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line) as { kind: string; ts: string });
+    return rows.find((row) => row.kind === 'end')?.ts;
+  };
+
+  /** Appends an assistant text entry to a transcript, timed when written, as Claude Code times it. */
   const appendAssistant = (path: string, uuid: string, text: string) => {
-    const timestamp = new Date(Date.now() + 60_000).toISOString();
+    const timestamp = new Date().toISOString();
     appendFileSync(path, `${JSON.stringify({ type: 'assistant', uuid, timestamp, isSidechain: false, message: { role: 'assistant', content: [{ type: 'text', text }] } })}\n`);
   };
 
@@ -847,40 +854,70 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     expect(sentMessages()).toEqual(['first', blockText, blockTwo, 'second']);
   });
 
-  it('sends nothing for a turn whose .sent file records its final text as sent', async () => {
+  it('sends nothing for a turn whose .sent file records its end as answered', async () => {
     process.env.OMC_NOTIFY_OUTBOX = '1';
     endedTurn('fin', 'done');
     const turnStartedAt = JSON.parse(readFileSync(pointerPath('fin'), 'utf8')).turnStartedAt as string;
-    writeFileSync(sentPath('fin'), JSON.stringify({ turnStartedAt, blockIds: [], final: true }));
+    writeFileSync(sentPath('fin'), JSON.stringify({ turnStartedAt, blockIds: [], answeredEnd: endRowTs('fin') }));
     await blocksStream().tick(0);
     expect(calls).toHaveLength(0);
     expect(existsSync(pointerPath('fin'))).toBe(false);
   });
 
-  it('does not answer a turn again when a tool row comes after its end, and sends its text once', async () => {
+  it('sends the text of each end row once when another hook blocked Stop and the turn went on', async () => {
     process.env.OMC_NOTIFY_OUTBOX = '1';
     const stream = blocksStream();
     await feed(stream, 'UserPromptSubmit', 'tail', 0);
     await feed(stream, 'Stop', 'tail', 1000, { last_assistant_message: 'done' });
     expect(sentMessages()).toEqual(['done']);
     expect(existsSync(pointerPath('tail'))).toBe(false);
-    expect(JSON.parse(readFileSync(sentPath('tail'), 'utf8')).final).toBe(true);
+    expect(JSON.parse(readFileSync(sentPath('tail'), 'utf8')).answeredEnd).toEqual(expect.any(String));
 
-    // Another hook blocked Stop, so the turn goes on: its tool row writes a pointer with the row's time.
-    await stream.tick(1500);
-    recordChannelStreamRow('PostToolUse', { session_id: 'tail', cwd: proj, tool_name: 'Bash', tool_input: { command: 'ls' } }, proj);
+    // Another hook blocked Stop, so the turn goes on: its tool row writes a new pointer.
+    await feed(stream, 'PostToolUse', 'tail', 1500, { tool_name: 'Bash', tool_input: { command: 'ls' } });
     await stream.tick(2000);
     await stream.tick(2500);
     expect(sentMessages()).toEqual(['done']);
+    expect(existsSync(pointerPath('tail'))).toBe(true);
+
+    await feed(stream, 'Stop', 'tail', 3000, { last_assistant_message: 'fixed' });
+    expect(sentMessages()).toEqual(['done', 'fixed']);
     expect(existsSync(pointerPath('tail'))).toBe(false);
   });
 
-  it('records a turn final in its .sent file when the end row has no text, and sends nothing', async () => {
+  it('after a restart between two end rows, sends the second end text once and not the first again', async () => {
+    process.env.OMC_NOTIFY_OUTBOX = '1';
+    const first = blocksStream();
+    await feed(first, 'UserPromptSubmit', 'tail2', 0);
+    await feed(first, 'Stop', 'tail2', 1000, { last_assistant_message: 'done' });
+    await feed(first, 'PostToolUse', 'tail2', 1500, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+
+    const second = blocksStream();
+    await second.tick(2000);
+    expect(sentMessages()).toEqual(['done']);
+    await feed(second, 'Stop', 'tail2', 3000, { last_assistant_message: 'fixed' });
+    expect(sentMessages()).toEqual(['done', 'fixed']);
+    expect(existsSync(pointerPath('tail2'))).toBe(false);
+  });
+
+  it('sends the text of each end row read in one pass, in order', async () => {
+    process.env.OMC_NOTIFY_OUTBOX = '1';
+    const stream = blocksStream();
+    await feed(stream, 'UserPromptSubmit', 'pass', 0);
+    recordChannelStreamRow('Stop', { session_id: 'pass', cwd: proj, last_assistant_message: 'done' }, proj);
+    recordChannelStreamRow('PostToolUse', { session_id: 'pass', cwd: proj, tool_name: 'Bash', tool_input: { command: 'ls' } }, proj);
+    recordChannelStreamRow('Stop', { session_id: 'pass', cwd: proj, last_assistant_message: 'fixed' }, proj);
+    await stream.tick(1000);
+    expect(sentMessages()).toEqual(['done', 'fixed']);
+    expect(existsSync(pointerPath('pass'))).toBe(false);
+  });
+
+  it('records a turn answered in its .sent file when the end row has no text, and sends nothing', async () => {
     const stream = blocksStream();
     await feed(stream, 'UserPromptSubmit', 'notext', 0);
     await feed(stream, 'Stop', 'notext', 1000);
     expect(count('sendMessage')).toBe(0);
-    expect(JSON.parse(readFileSync(sentPath('notext'), 'utf8'))).toEqual({ turnStartedAt: expect.any(String), blockIds: [], final: true });
+    expect(JSON.parse(readFileSync(sentPath('notext'), 'utf8'))).toEqual({ turnStartedAt: expect.any(String), blockIds: [], answeredEnd: expect.any(String) });
     expect(readdirSync(join(process.env.OMC_HOME as string, 'state', 'channel-stream')).filter((name) => name.endsWith('.tmp'))).toEqual([]);
   });
 
@@ -928,19 +965,29 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     expect(existsSync(pointerPath('again'))).toBe(false);
   });
 
-  it('deletes the .sent file of a session with no pointer once it is an hour old, and keeps a newer one', async () => {
+  it('deletes the .sent file of an answered turn with no pointer after an hour, and of an unfinished one after a day', async () => {
     const stream = blocksStream();
     const dir = join(process.env.OMC_HOME as string, 'state', 'channel-stream');
     mkdirSync(dir, { recursive: true });
-    const orphan = join(dir, 'gone.sent');
+    const answered = join(dir, 'answered.sent');
+    const unfinishedHour = join(dir, 'unfinished-hour.sent');
+    const unfinishedDay = join(dir, 'unfinished-day.sent');
     const fresh = join(dir, 'fresh.sent');
-    const record = JSON.stringify({ turnStartedAt: '2026-12-31T10:00:00.000Z', blockIds: [], final: true });
-    writeFileSync(orphan, record);
-    writeFileSync(fresh, record);
+    const answeredRecord = JSON.stringify({ turnStartedAt: '2026-12-31T10:00:00.000Z', blockIds: [], answeredEnd: '2026-12-31T10:00:01.000Z' });
+    const unfinishedRecord = JSON.stringify({ turnStartedAt: '2026-12-31T10:00:00.000Z', blockIds: [] });
+    writeFileSync(answered, answeredRecord);
+    writeFileSync(unfinishedHour, unfinishedRecord);
+    writeFileSync(unfinishedDay, unfinishedRecord);
+    writeFileSync(fresh, answeredRecord);
     const hourAgo = new Date(Date.now() - 60 * 60 * 1000 - 60_000);
-    utimesSync(orphan, hourAgo, hourAgo);
+    const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000 - 60_000);
+    utimesSync(answered, hourAgo, hourAgo);
+    utimesSync(unfinishedHour, hourAgo, hourAgo);
+    utimesSync(unfinishedDay, dayAgo, dayAgo);
     await stream.tick(0);
-    expect(existsSync(orphan)).toBe(false);
+    expect(existsSync(answered)).toBe(false);
+    expect(existsSync(unfinishedHour)).toBe(true);
+    expect(existsSync(unfinishedDay)).toBe(false);
     expect(existsSync(fresh)).toBe(true);
   });
 
