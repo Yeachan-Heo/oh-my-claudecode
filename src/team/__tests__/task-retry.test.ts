@@ -8,11 +8,11 @@ import { registerCustomProviders } from '../custom-providers.js';
 import { withProcessIdentityFileLock } from '../process-identity-lock.js';
 import type { CustomProviderName } from '../providers.js';
 import { ensureRuntimeCheckpoints } from '../runtime-checkpoint.js';
-import { recoverDeadWorkerV2, type RecoverDeadWorkerV2Result } from '../runtime-v2.js';
+import { recoverDeadWorkerV2 } from '../runtime-v2.js';
 import { retryTeamTask, taskRetryLockPath } from '../task-retry.js';
 import { teamCommandErrorText } from '../team-command-errors.js';
 import { stopWorkerProvider, updateWorkerLaunch } from '../worker-restart.js';
-import type { TeamTaskV2, WorkerLaunchDescriptor } from '../types.js';
+import type { RecoverDeadWorkerV2Result, TeamTaskV2, WorkerLaunchDescriptor } from '../types.js';
 
 vi.mock('../worker-restart.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../worker-restart.js')>(),

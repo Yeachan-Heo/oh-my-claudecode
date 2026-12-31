@@ -9,7 +9,7 @@ import { isReplayedReopen } from './state/tasks.js';
 import { isTaskBlockedAfterFailures, readTaskFailureRecord, resolveTaskFailureLimit } from './state/task-failures.js';
 import { stopWorkerProvider, teamMutationBlocker, updateWorkerLaunch } from './worker-restart.js';
 import type { TeamCommandErrorContext } from './team-command-errors.js';
-import type { TeamTaskFailureRecord, WorkerLaunchDescriptor } from './types.js';
+import type { RecoverDeadWorkerV2Error, RecoverDeadWorkerV2Result, TeamTaskFailureRecord, WorkerLaunchDescriptor } from './types.js';
 
 export interface RetryTeamTaskInput {
   teamName: string;
@@ -36,6 +36,11 @@ function runsAsTeamWorker(): boolean {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** The error code of a recovery that did not start the worker, or null when the worker runs. Only a failed result carries `error`. */
+function recoveryStartError(result: RecoverDeadWorkerV2Result): RecoverDeadWorkerV2Error | null {
+  return 'error' in result ? result.error : null;
 }
 
 /** Reasons of the failures that count toward the limit, oldest first. `count` is the number since the last override. */
@@ -157,7 +162,7 @@ async function retryUnderLock(input: RetryTeamTaskInput): Promise<RetryTeamTaskR
   const startAgain = async (): Promise<string | null> => {
     try {
       const restarted = await recoverDeadWorkerV2(teamName, cwd, { workerName, instanceId: config.instance_id });
-      return restarted.outcome === 'recovered' || restarted.outcome === 'already_running' ? null : restarted.error;
+      return recoveryStartError(restarted);
     } catch (error) {
       return errorMessage(error);
     }
@@ -166,7 +171,7 @@ async function retryUnderLock(input: RetryTeamTaskInput): Promise<RetryTeamTaskR
   /** Refuses before the reopen. The task stays as it was, and the worker is started again on its current launch first. */
   const refuseBeforeReopen = async (error: string, context: TeamCommandErrorContext = {}): Promise<RetryTeamTaskResult> => {
     const restartError = await startAgain();
-      return restartError === null
+    return restartError === null
       ? fail(error, { worker: workerName, ...context })
       : fail('worker_stopped_with_task', { worker: workerName, task: heldTaskId, code: restartError });
   };
@@ -194,8 +199,9 @@ async function retryUnderLock(input: RetryTeamTaskInput): Promise<RetryTeamTaskR
         }
       }
       const recovered = await recoverDeadWorkerV2(teamName, cwd, { workerName, instanceId: config.instance_id });
-      if (recovered.outcome !== 'recovered' && recovered.outcome !== 'already_running') {
-        return fail('worker_stopped_with_task', { worker: workerName, task: claimedMeanwhile[0].id, code: recovered.error });
+      const recoveredError = recoveryStartError(recovered);
+      if (recoveredError !== null) {
+        return fail('worker_stopped_with_task', { worker: workerName, task: claimedMeanwhile[0].id, code: recoveredError });
       }
       const ownClaim = claimedMeanwhile.find((entry) => entry.id === taskId);
       if (ownClaim) return fail('task_not_failed', { worker: workerName, task: taskId, status: ownClaim.status });
@@ -233,8 +239,9 @@ async function retryUnderLock(input: RetryTeamTaskInput): Promise<RetryTeamTaskR
     stage = 'launch_written';
 
     const started = await recoverDeadWorkerV2(teamName, cwd, { workerName, instanceId: config.instance_id });
-    if (started.outcome !== 'recovered' && started.outcome !== 'already_running') {
-      return fail('retry_worker_not_started', { worker: workerName, task: taskId, code: started.error });
+    const startedError = recoveryStartError(started);
+    if (startedError !== null) {
+      return fail('retry_worker_not_started', { worker: workerName, task: taskId, code: startedError });
     }
     return succeeded();
   } catch (error) {
