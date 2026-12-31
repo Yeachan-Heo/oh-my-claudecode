@@ -1,15 +1,21 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mcpFingerprint, recordMcpList, type McpServerEntry } from '../../scripts/lib/mcp-list-record.mjs';
+import { configuredServers, type ConfiguredServer, type ServerEntry } from '../../scripts/lib/mcp-config.mjs';
+import { mcpFingerprint, recordMcpList } from '../../scripts/lib/mcp-list-record.mjs';
+
+type RecordOptions = Parameters<typeof recordMcpList>[0];
+type RecordedServers = Record<string, { hash: string; source: string }>;
 
 const ENV_NAMES = ['OMC_HOME', 'OMC_MCP_LIST_RECORD'] as const;
-const DAY_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
 const NOW = Date.UTC(2026, 11, 31, 4, 0, 0);
 const CWD = '/work/app';
 const PANE = '%3';
 const SOCKET = '/tmp/tmux-0/default';
+const HOST = 4242;
 
 let home: string;
 let listDir: string;
@@ -31,18 +37,32 @@ afterEach(() => {
   rmSync(home, { recursive: true, force: true });
 });
 
-function servers(token = 'token-one', args = ['-y', 'linear-mcp']): Record<string, McpServerEntry> {
-  return {
-    linear: { source: 'user', config: { type: 'stdio', command: 'npx', args, env: { TOKEN: token } } },
-    github: {
-      source: 'project',
-      config: {
-        type: 'http',
-        url: 'https://user-secret:pw-secret@api.example.com/mcp?key=query-secret#frag-secret',
-        headers: { Authorization: 'Bearer header-secret' },
-      },
-    },
-  };
+function configured(name: string, source: ConfiguredServer['source'], entry: ServerEntry, disabled = false): ConfiguredServer {
+  return { name, entry, source, disabled };
+}
+
+// The Map configuredServers returns: github is turned off, linear is turned off when linearOff is set.
+function servers(token = 'token-one', args = ['-y', 'linear-mcp'], linearOff = false): Map<string, ConfiguredServer> {
+  return new Map<string, ConfiguredServer>([
+    ['linear', configured('linear', 'user', { type: 'stdio', command: 'npx', args, env: { TOKEN: token } }, linearOff)],
+    [
+      'github',
+      configured(
+        'github',
+        'project',
+        {
+          type: 'http',
+          url: 'https://user-secret:pw-secret@api.example.com/mcp?key=query-secret#frag-secret',
+          headers: { Authorization: 'Bearer header-secret' },
+        },
+        true,
+      ),
+    ],
+  ]);
+}
+
+function iso(ms: number): string {
+  return new Date(ms).toISOString();
 }
 
 function recordFile(sessionId: string): string {
@@ -53,19 +73,48 @@ function readRecord(sessionId: string): Record<string, unknown> {
   return JSON.parse(readFileSync(recordFile(sessionId), 'utf8')) as Record<string, unknown>;
 }
 
-function startup(sessionId: string, overrides: Partial<Parameters<typeof recordMcpList>[0]> = {}): boolean {
-  return recordMcpList({
+function recordedServers(sessionId: string): RecordedServers {
+  return readRecord(sessionId).servers as RecordedServers;
+}
+
+// The file time is the age used by the cleanup. Tests set it to the simulated write time, not the real clock.
+function setFileTime(sessionId: string, ms: number): void {
+  const time = new Date(ms);
+  utimesSync(recordFile(sessionId), time, time);
+}
+
+function startup(sessionId: string, overrides: Partial<RecordOptions> = {}): boolean {
+  const now = overrides.now ?? NOW;
+  const written = recordMcpList({
     sessionId,
     source: 'startup',
     cwd: CWD,
     tmuxPane: PANE,
     tmuxSocket: SOCKET,
+    hostPid: HOST,
     configDir: null,
     servers: servers(),
-    disabled: ['github'],
-    now: NOW,
+    now,
     ...overrides,
   });
+  if (written) setFileTime(sessionId, now);
+  return written;
+}
+
+function clear(sessionId: string, overrides: Partial<RecordOptions> = {}): boolean {
+  const now = overrides.now ?? NOW;
+  const written = recordMcpList({
+    sessionId,
+    source: 'clear',
+    cwd: CWD,
+    tmuxPane: PANE,
+    tmuxSocket: SOCKET,
+    hostPid: HOST,
+    now,
+    ...overrides,
+  });
+  if (written) setFileTime(sessionId, now);
+  return written;
 }
 
 describe('mcpFingerprint', () => {
@@ -82,7 +131,7 @@ describe('mcpFingerprint', () => {
 
   it('changes when an env name changes', () => {
     const renamed = servers();
-    renamed.linear = { source: 'user', config: { type: 'stdio', command: 'npx', args: ['-y', 'linear-mcp'], env: { OTHER: 'x' } } };
+    renamed.set('linear', configured('linear', 'user', { type: 'stdio', command: 'npx', args: ['-y', 'linear-mcp'], env: { OTHER: 'x' } }));
     expect(mcpFingerprint(renamed).linear.hash).not.toBe(mcpFingerprint(servers()).linear.hash);
   });
 
@@ -93,16 +142,37 @@ describe('mcpFingerprint', () => {
   });
 
   it('ignores the credentials, query and fragment of a URL but not its path', () => {
-    const withUrl = (url: string): Record<string, McpServerEntry> => ({
-      remote: { source: 'local', config: { type: 'http', url } },
-    });
+    const withUrl = (url: string): Map<string, ConfiguredServer> =>
+      new Map<string, ConfiguredServer>([['remote', configured('remote', 'local', { type: 'http', url })]]);
     const base = mcpFingerprint(withUrl('https://api.example.com/mcp')).remote.hash;
     expect(mcpFingerprint(withUrl('https://a:b@api.example.com/mcp?key=1#x')).remote.hash).toBe(base);
     expect(mcpFingerprint(withUrl('https://api.example.com/other')).remote.hash).not.toBe(base);
   });
 
+  it('hashes a URL that does not parse yet as text, without its query, fragment or userinfo', () => {
+    const hashOf = (url: string): string =>
+      mcpFingerprint(new Map<string, ConfiguredServer>([['remote', configured('remote', 'local', { type: 'http', url })]])).remote.hash;
+    const base = hashOf('${A}/mcp');
+    expect(hashOf('${A}/mcp?key=1#x')).toBe(base);
+    expect(hashOf('${A}//user:pw@host/mcp')).toBe(hashOf('${A}//other@host/mcp'));
+    expect(hashOf('${A:-https://u:p@x.example}/mcp')).toBe(hashOf('${A:-https://v:q@x.example}/mcp'));
+    expect(hashOf('${B}/mcp')).not.toBe(base);
+    expect(hashOf('${A}/v2')).not.toBe(base);
+  });
+
+  it('throws on a value that is not the Map configuredServers returns', () => {
+    expect(() => mcpFingerprint({} as unknown as Map<string, ConfiguredServer>)).toThrow(TypeError);
+  });
+
+  it('throws on a server without an object entry', () => {
+    const bad = new Map<string, ConfiguredServer>([['linear', { name: 'linear', source: 'user', disabled: false } as unknown as ConfiguredServer]]);
+    expect(() => mcpFingerprint(bad)).toThrow(TypeError);
+  });
+
   it('throws on a server with an unknown source', () => {
-    const bad = { linear: { source: 'elsewhere', config: {} } } as unknown as Record<string, McpServerEntry>;
+    const bad = new Map<string, ConfiguredServer>([
+      ['linear', { ...configured('linear', 'user', { command: 'npx' }), source: 'elsewhere' } as unknown as ConfiguredServer],
+    ]);
     expect(() => mcpFingerprint(bad)).toThrow(TypeError);
   });
 });
@@ -128,10 +198,42 @@ describe('recordMcpList', () => {
       source,
       tmux_pane: PANE,
       tmux_socket: SOCKET,
+      host_pid: HOST,
       config_dir: null,
       servers: mcpFingerprint(servers()),
       disabled: ['github'],
     });
+  });
+
+  it('records the servers configuredServers returns: a changed argument changes its hash, and a turned-off server is listed', () => {
+    const projectDir = join(home, 'project');
+    const claudeConfigPath = join(home, '.claude.json');
+    const warnings: string[] = [];
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(
+      claudeConfigPath,
+      JSON.stringify({ mcpServers: { github: { command: 'gh' } }, projects: { [projectDir]: { disabledMcpServers: ['github'] } } }),
+    );
+    const recordProject = (sessionId: string, args: string[]): boolean => {
+      writeFileSync(join(projectDir, '.mcp.json'), JSON.stringify({ mcpServers: { linear: { command: 'npx', args } } }));
+      const found = configuredServers({
+        projectDir,
+        configDir: join(home, 'claude'),
+        claudeConfigPath,
+        warn: (message) => {
+          warnings.push(message);
+        },
+      });
+      return recordMcpList({ sessionId, source: 'startup', cwd: projectDir, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: found, now: NOW });
+    };
+
+    expect(recordProject('s-1', ['-y', 'linear-mcp'])).toBe(true);
+    expect(recordProject('s-2', ['-y', 'linear-mcp@2'])).toBe(true);
+
+    expect(readRecord('s-1')).toMatchObject({ disabled: ['github'] });
+    expect(recordedServers('s-1').github).toEqual({ hash: expect.stringMatching(/^[0-9a-f]{16}$/), source: 'user' });
+    expect(recordedServers('s-2').linear.hash).not.toBe(recordedServers('s-1').linear.hash);
+    expect(warnings).toEqual([]);
   });
 
   it.skipIf(process.platform === 'win32')('writes the file with mode 0600', () => {
@@ -142,46 +244,57 @@ describe('recordMcpList', () => {
   it('keeps an existing record unchanged on compact', () => {
     startup('s-1');
     const before = readFileSync(recordFile('s-1'), 'utf8');
-    expect(recordMcpList({ sessionId: 's-1', source: 'compact', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, servers: servers('x', ['other']), now: NOW + DAY_MS })).toBe(false);
+    expect(
+      recordMcpList({ sessionId: 's-1', source: 'compact', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: servers('x', ['other']), now: NOW + DAY_MS }),
+    ).toBe(false);
     expect(readFileSync(recordFile('s-1'), 'utf8')).toBe(before);
   });
 
   it('writes nothing on compact when there is no record', () => {
-    expect(recordMcpList({ sessionId: 's-1', source: 'compact', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, now: NOW })).toBe(false);
+    expect(recordMcpList({ sessionId: 's-1', source: 'compact', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, now: NOW })).toBe(false);
     expect(existsSync(recordFile('s-1'))).toBe(false);
   });
 
-  it('a clear copies servers, disabled and recorded_at from the newest record on the same pane, socket and cwd', () => {
+  it('a clear copies servers, disabled and recorded_at from the newest record on the same pane, socket, cwd and host', () => {
     startup('s-1', { now: NOW });
-    startup('s-2', { now: NOW + 60 * 60 * 1000, servers: servers('t', ['newer']), disabled: ['linear'] });
-    startup('other-pane', { tmuxPane: '%9', now: NOW + 2 * 60 * 60 * 1000 });
-    expect(
-      recordMcpList({ sessionId: 's-3', source: 'clear', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, servers: {}, disabled: [], now: NOW + 3 * 60 * 60 * 1000 }),
-    ).toBe(true);
+    startup('s-2', { now: NOW + HOUR_MS, servers: servers('t', ['newer'], true) });
+    startup('other-pane', { tmuxPane: '%9', now: NOW + 2 * HOUR_MS });
+    expect(clear('s-3', { now: NOW + 3 * HOUR_MS })).toBe(true);
     expect(readRecord('s-3')).toMatchObject({
       source: 'clear',
-      recorded_at: '2026-12-31T05:00:00.000Z',
-      servers: mcpFingerprint(servers('t', ['newer'])),
-      disabled: ['linear'],
+      recorded_at: iso(NOW + HOUR_MS),
+      servers: mcpFingerprint(servers('t', ['newer'], true)),
+      disabled: ['github', 'linear'],
+      host_pid: HOST,
     });
   });
 
-  it('a clear keeps its record although the copied record time is older than 30 days', () => {
-    startup('s-1', { now: NOW - 40 * DAY_MS });
-    expect(
-      recordMcpList({ sessionId: 's-2', source: 'clear', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, now: NOW }),
-    ).toBe(true);
-    expect(existsSync(recordFile('s-2'))).toBe(true);
+  it('a clear ignores a newer record of another host process on the same pane', () => {
+    startup('s-1', { now: NOW });
+    startup('child', { hostPid: HOST + 1, servers: servers('child', ['child-only']), now: NOW + HOUR_MS });
+    expect(clear('s-2', { now: NOW + 2 * HOUR_MS })).toBe(true);
+    expect(readRecord('s-2')).toMatchObject({ recorded_at: iso(NOW), servers: mcpFingerprint(servers()) });
   });
 
-  it('a clear writes nothing without a record on the same pane, socket and cwd, or without a tmux pane', () => {
+  it('keeps a clear record through a later cleanup, although the copied recorded_at is older than 30 days', () => {
+    startup('s-1', { now: NOW - 40 * DAY_MS });
+    expect(clear('s-2', { now: NOW })).toBe(true);
+    expect(readRecord('s-2')).toMatchObject({ recorded_at: iso(NOW - 40 * DAY_MS) });
+
+    expect(startup('s-3', { now: NOW })).toBe(true);
+
+    expect(existsSync(recordFile('s-2'))).toBe(true);
+    expect(existsSync(recordFile('s-1'))).toBe(false);
+  });
+
+  it('a clear writes nothing without a record on the same pane, socket, cwd and host, or without a tmux pane or host', () => {
     startup('s-1');
-    const clear = (overrides: Partial<Parameters<typeof recordMcpList>[0]>) =>
-      recordMcpList({ sessionId: 's-2', source: 'clear', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, now: NOW, ...overrides });
-    expect(clear({ tmuxPane: '%9' })).toBe(false);
-    expect(clear({ tmuxSocket: '/tmp/other' })).toBe(false);
-    expect(clear({ cwd: '/work/other' })).toBe(false);
-    expect(clear({ tmuxPane: null })).toBe(false);
+    expect(clear('s-2', { tmuxPane: '%9' })).toBe(false);
+    expect(clear('s-2', { tmuxSocket: '/tmp/other' })).toBe(false);
+    expect(clear('s-2', { cwd: '/work/other' })).toBe(false);
+    expect(clear('s-2', { hostPid: HOST + 1 })).toBe(false);
+    expect(clear('s-2', { tmuxPane: null })).toBe(false);
+    expect(clear('s-2', { hostPid: null })).toBe(false);
     expect(existsSync(recordFile('s-2'))).toBe(false);
   });
 
@@ -195,12 +308,23 @@ describe('recordMcpList', () => {
     expect(() => recordMcpList({ sessionId: 's-1', source: 'bogus' as never, cwd: CWD, now: NOW })).toThrow(TypeError);
   });
 
-  it('removes at most 100 records older than 30 days per call and keeps the newer ones', () => {
+  it('throws on a servers value that is not the Map configuredServers returns', () => {
+    expect(() =>
+      recordMcpList({ sessionId: 's-1', source: 'startup', cwd: CWD, servers: {} as unknown as Map<string, ConfiguredServer>, now: NOW }),
+    ).toThrow(TypeError);
+    expect(existsSync(recordFile('s-1'))).toBe(false);
+  });
+
+  it('removes at most 100 records whose file is older than 30 days per call and keeps the newer ones', () => {
     mkdirSync(listDir, { recursive: true });
+    const oldTime = new Date(NOW - 31 * DAY_MS);
     for (let i = 0; i < 105; i += 1) {
-      writeFileSync(join(listDir, `old-${i}.json`), JSON.stringify({ schema: 1, recorded_at: new Date(NOW - 31 * DAY_MS).toISOString() }));
+      const path = join(listDir, `old-${i}.json`);
+      writeFileSync(path, JSON.stringify({ schema: 1, recorded_at: iso(NOW) }));
+      utimesSync(path, oldTime, oldTime);
     }
-    writeFileSync(join(listDir, 'fresh.json'), JSON.stringify({ schema: 1, recorded_at: new Date(NOW - DAY_MS).toISOString() }));
+    writeFileSync(join(listDir, 'fresh.json'), JSON.stringify({ schema: 1, recorded_at: iso(NOW - 40 * DAY_MS) }));
+    setFileTime('fresh', NOW - DAY_MS);
 
     expect(startup('s-1')).toBe(true);
 

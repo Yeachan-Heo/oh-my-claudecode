@@ -77,14 +77,19 @@ function warn(message: string): void {
   console.error(chalk.yellow(`Warning: ${message}`));
 }
 
-/** The servers of the working directory: the Claude config, the project .mcp.json and the enabled plugins. */
-function configuredServersHere(): Map<string, ConfiguredServer> {
+/** The servers of a working directory and a Claude config directory: the config, the project .mcp.json and the enabled plugins. */
+export function configuredServersFor(projectDir: string, configDir: string = getClaudeConfigDir()): Map<string, ConfiguredServer> {
   return configuredServers({
-    projectDir: process.cwd(),
-    configDir: getClaudeConfigDir(),
-    claudeConfigPath: getClaudeMcpConfigPath(),
+    projectDir,
+    configDir,
+    claudeConfigPath: getClaudeMcpConfigPath(configDir),
     warn,
   });
+}
+
+/** The servers of the working directory. */
+function configuredServersHere(): Map<string, ConfiguredServer> {
+  return configuredServersFor(process.cwd());
 }
 
 function resolveTransport(name: string, entry: ServerEntry): ResolvedTransport {

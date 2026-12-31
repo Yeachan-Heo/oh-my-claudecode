@@ -706,6 +706,36 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
   }
 }
 
+/**
+ * Records the MCP server list this session starts with (mcp-lists/<sessionId>.json) for `omc mcp stale`.
+ * Off unless OMC_MCP_LIST_RECORD=1: the Claude MCP config is not read otherwise. A compact start keeps its record.
+ * Best-effort: a failure here never blocks SessionStart.
+ */
+async function recordMcpListAtStart(directory, sessionId, source) {
+  if (process.env.OMC_MCP_LIST_RECORD !== '1' || !sessionId || source === 'compact') return;
+  try {
+    const { recordMcpList } = await import(pathToFileURL(join(__dirname, 'lib', 'mcp-list-record.mjs')).href);
+    const { configuredServers } = await import(pathToFileURL(join(__dirname, 'lib', 'mcp-config.mjs')).href);
+    // CLAUDE_MCP_CONFIG_PATH wins; otherwise the .claude.json Claude Code reads for this config dir (the default ~/.claude keeps ~/.claude.json).
+    const claudeConfigPath = process.env.CLAUDE_MCP_CONFIG_PATH?.trim()
+      || join(configDir === join(homedir(), '.claude') ? homedir() : configDir, '.claude.json');
+    const tmuxPane = process.env.TMUX_PANE ?? '';
+    recordMcpList({
+      sessionId,
+      source,
+      cwd: directory,
+      tmuxPane: TMUX_PANE_PATTERN.test(tmuxPane) ? tmuxPane : null,
+      tmuxSocket: tmuxSocketFromEnv(process.env.TMUX),
+      hostPid: resolveHostPid(process.env),
+      configDir: process.env.CLAUDE_CONFIG_DIR?.trim() || null,
+      // A warning would repeat at every start; the record is diagnostic and needs none.
+      servers: configuredServers({ projectDir: directory, configDir, claudeConfigPath, warn: () => {} }),
+    });
+  } catch {
+    // Best-effort: an unreadable config or record leaves no record for this session.
+  }
+}
+
 function removeSessionStartedMarker(omcRoot, sessionId) {
   if (!sessionId || !SAFE_SESSION_ID_PATTERN.test(sessionId)) return;
   try {
@@ -2990,6 +3020,7 @@ async function main() {
     // the plugin-root branch below, consumed by the stale-cache GC scan below.
     let occupancyResolution = null;
     writeSessionStartedMarker(omcRoot, directory, sessionId, data.transcript_path);
+    await recordMcpListAtStart(directory, sessionId, data.source);
     // Public boundary rules snapshot (OMC_PUBLIC_BOUNDARY_LOCK=1): the rules this session starts with. A missing snapshot
     // makes the PreToolUse guard refuse sends, so a failure here never blocks the session start.
     if (process.env.OMC_PUBLIC_BOUNDARY_LOCK === '1') {

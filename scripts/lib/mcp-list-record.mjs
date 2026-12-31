@@ -4,7 +4,8 @@
  *
  * SessionStart writes {OMC state}/mcp-lists/<session>.json: one fingerprint per server, never its values. A later check
  * compares the fingerprints of a live session with the servers configured now. Nothing is written unless
- * OMC_MCP_LIST_RECORD=1. A compact keeps the record as it is; a clear copies the record of the session it replaces.
+ * OMC_MCP_LIST_RECORD=1. A compact keeps the record as it is; a clear copies the record of the session it replaces, and
+ * only a record written by the same host process (hostPid), so a claude -p started from the same pane does not count.
  */
 
 import { createHash } from 'node:crypto';
@@ -12,6 +13,7 @@ import { readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
+import { isRecord } from './mcp-config.mjs';
 
 const RECORDS_DIR = 'mcp-lists';
 const SCHEMA_VERSION = 1;
@@ -24,54 +26,58 @@ const CLEANUP_LIMIT = 100;
 const HASH_LENGTH = 16;
 
 function namesOf(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) ? Object.keys(value).sort() : [];
+  return isRecord(value) ? Object.keys(value).sort() : [];
 }
 
-// Only the endpoint is hashed: the user, password, query and fragment of a URL can carry credentials. An unreadable URL is null.
+// Only the endpoint is hashed: the user, password, query and fragment of a URL can carry credentials. A URL that does not
+// parse yet, such as ${API_BASE_URL}/mcp, is hashed as text without its query, fragment and userinfo.
 function endpointOf(value) {
   if (typeof value !== 'string') return null;
-  let url;
   try {
-    url = new URL(value);
+    const url = new URL(value);
+    url.username = '';
+    url.password = '';
+    url.search = '';
+    url.hash = '';
+    return url.href;
   } catch {
-    return null;
+    return value.replace(/[?#].*$/s, '').replace(/\/\/[^/?#]*@/, '//');
   }
-  url.username = '';
-  url.password = '';
-  url.search = '';
-  url.hash = '';
-  return url.href;
 }
 
 /**
- * One fingerprint per server: `hash` is 16 hex characters of the sha256 of the server's type, command, args, endpoint,
- * env and header names, and source; `source` is kept as given. Values of env and headers are never hashed.
+ * One fingerprint per server, keyed by server name. `servers` is the Map that configuredServers returns. `hash` is 16 hex
+ * characters of the sha256 of the server's type, command, args, endpoint, env and header names, and source; `source` is
+ * kept as given. Values of env and headers are never hashed. Throws on any other value, on a server without an object
+ * entry, and on an unknown source.
  */
 export function mcpFingerprint(servers) {
-  const entries = Object.keys(servers ?? {})
+  if (!(servers instanceof Map)) throw new TypeError('servers must be the Map that configuredServers returns');
+  const entries = [...servers.keys()]
     .sort()
     .map((name) => {
-      const entry = servers[name];
-      if (!SERVER_SOURCES.has(entry?.source)) throw new TypeError(`unknown MCP server source for ${name}`);
-      const config = entry.config !== null && typeof entry.config === 'object' ? entry.config : {};
+      const { entry, source } = servers.get(name);
+      if (!SERVER_SOURCES.has(source)) throw new TypeError(`unknown MCP server source for ${name}`);
+      if (!isRecord(entry)) throw new TypeError(`MCP server ${name} has no object entry`);
       // The keys are written in sorted order, so the JSON text is canonical.
       const canonical = JSON.stringify({
-        args: config.args ?? null,
-        command: config.command ?? null,
-        envNames: namesOf(config.env),
-        headerNames: namesOf(config.headers),
-        source: entry.source,
-        type: config.type ?? null,
-        url: endpointOf(config.url),
+        args: entry.args ?? null,
+        command: entry.command ?? null,
+        envNames: namesOf(entry.env),
+        headerNames: namesOf(entry.headers),
+        source,
+        type: entry.type ?? null,
+        url: endpointOf(entry.url),
       });
       const hash = createHash('sha256').update(canonical).digest('hex').slice(0, HASH_LENGTH);
-      return [name, { hash, source: entry.source }];
+      return [name, { hash, source }];
     });
   return Object.fromEntries(entries);
 }
 
-function disabledNames(value) {
-  return Array.isArray(value) ? [...new Set(value.filter((name) => typeof name === 'string'))].sort() : [];
+// The names of the servers configuredServers marks as turned off, sorted.
+function disabledNamesOf(servers) {
+  return [...servers.keys()].filter((name) => servers.get(name).disabled === true).sort();
 }
 
 function recordsDir() {
@@ -85,6 +91,7 @@ function readRecord(path) {
     const valid =
       parsed?.schema === SCHEMA_VERSION &&
       typeof parsed.recorded_at === 'string' &&
+      (parsed.host_pid === null || Number.isInteger(parsed.host_pid)) &&
       parsed.servers !== null &&
       typeof parsed.servers === 'object' &&
       Array.isArray(parsed.disabled);
@@ -94,8 +101,8 @@ function readRecord(path) {
   }
 }
 
-// The newest record of another session on the same tmux pane, socket and working directory: the list a clear carries over.
-function latestRecordOfSameTarget({ sessionId, cwd, tmuxPane, tmuxSocket }) {
+// The newest record of another session on the same tmux pane, socket, working directory and host process: the list a clear carries over.
+function latestRecordOfSameTarget({ sessionId, cwd, tmuxPane, tmuxSocket, hostPid }) {
   let names;
   try {
     names = readdirSync(recordsDir());
@@ -107,7 +114,15 @@ function latestRecordOfSameTarget({ sessionId, cwd, tmuxPane, tmuxSocket }) {
   for (const name of names) {
     if (!SESSION_FILE.test(name) || name === `${sessionId}.json`) continue;
     const record = readRecord(join(recordsDir(), name));
-    if (!record || record.cwd !== cwd || record.tmux_pane !== tmuxPane || record.tmux_socket !== tmuxSocket) continue;
+    if (
+      !record ||
+      record.cwd !== cwd ||
+      record.tmux_pane !== tmuxPane ||
+      record.tmux_socket !== tmuxSocket ||
+      record.host_pid !== hostPid
+    ) {
+      continue;
+    }
     const recordedMs = Date.parse(record.recorded_at);
     if (Number.isNaN(recordedMs) || recordedMs <= latestMs) continue;
     latest = record;
@@ -116,22 +131,9 @@ function latestRecordOfSameTarget({ sessionId, cwd, tmuxPane, tmuxSocket }) {
   return latest;
 }
 
-// The record time, or the file time when the record does not hold a readable one.
-function recordedMsOf(path) {
-  try {
-    const recorded = Date.parse(JSON.parse(readFileSync(path, 'utf-8'))?.recorded_at);
-    if (!Number.isNaN(recorded)) return recorded;
-  } catch {
-    // Unreadable content: judged by the file time below.
-  }
-  try {
-    return statSync(path).mtimeMs;
-  } catch {
-    return NaN;
-  }
-}
-
-// Removes records older than the retention period, at most CLEANUP_LIMIT per call. The record of the session being written is kept.
+// Removes records whose file is older than the retention period, at most CLEANUP_LIMIT per call. The file time is the age,
+// not recorded_at: a clear copies the recorded_at of the session it replaces, and that time can be older. The record of the
+// session being written is kept.
 function removeOldRecords(keepSessionId, nowMs) {
   let names;
   try {
@@ -144,7 +146,13 @@ function removeOldRecords(keepSessionId, nowMs) {
     if (removed >= CLEANUP_LIMIT) break;
     if (!SESSION_FILE.test(name) || name === `${keepSessionId}.json`) continue;
     const path = join(recordsDir(), name);
-    if (!(nowMs - recordedMsOf(path) > RETENTION_MS)) continue;
+    let modifiedMs;
+    try {
+      modifiedMs = statSync(path).mtimeMs;
+    } catch {
+      continue;
+    }
+    if (!(nowMs - modifiedMs > RETENTION_MS)) continue;
     try {
       unlinkSync(path);
       removed += 1;
@@ -157,9 +165,10 @@ function removeOldRecords(keepSessionId, nowMs) {
 /**
  * Writes {OMC state}/mcp-lists/<sessionId>.json and returns true, or returns false and writes nothing when recording is off
  * (OMC_MCP_LIST_RECORD is not 1), the source is compact, the session id is malformed, or a clear has no earlier record on
- * the same tmux pane, socket and working directory. `servers` holds the configured servers ({ config, source }) and
- * `disabled` the names switched off at this moment; a clear ignores both and copies them from the earlier record.
- * Throws on an unknown source or a server with an unknown source, and on I/O errors.
+ * the same tmux pane, socket, working directory and host process (or has no tmux pane or host process). `servers` is the
+ * Map that configuredServers returns; `disabled` is the names of its servers marked disabled. A clear ignores `servers` and
+ * copies servers, disabled and recorded_at from the earlier record. Throws on an unknown source, on an invalid `servers`
+ * value, and on I/O errors.
  */
 export function recordMcpList({
   sessionId,
@@ -167,9 +176,9 @@ export function recordMcpList({
   cwd,
   tmuxPane = null,
   tmuxSocket = null,
+  hostPid = null,
   configDir = null,
-  servers = {},
-  disabled = [],
+  servers = new Map(),
   now = Date.now(),
 }) {
   if (process.env.OMC_MCP_LIST_RECORD !== '1') return false;
@@ -179,12 +188,13 @@ export function recordMcpList({
 
   let body;
   if (source === 'clear') {
-    if (tmuxPane === null) return false;
-    const previous = latestRecordOfSameTarget({ sessionId, cwd, tmuxPane, tmuxSocket });
+    if (tmuxPane === null || hostPid === null) return false;
+    const previous = latestRecordOfSameTarget({ sessionId, cwd, tmuxPane, tmuxSocket, hostPid });
     if (!previous) return false;
     body = { servers: previous.servers, disabled: previous.disabled, recordedAt: previous.recorded_at };
   } else {
-    body = { servers: mcpFingerprint(servers), disabled: disabledNames(disabled), recordedAt: new Date(now).toISOString() };
+    const fingerprints = mcpFingerprint(servers);
+    body = { servers: fingerprints, disabled: disabledNamesOf(servers), recordedAt: new Date(now).toISOString() };
   }
 
   const record = {
@@ -195,6 +205,7 @@ export function recordMcpList({
     source,
     tmux_pane: tmuxPane,
     tmux_socket: tmuxSocket,
+    host_pid: hostPid,
     config_dir: configDir,
     servers: body.servers,
     disabled: body.disabled,

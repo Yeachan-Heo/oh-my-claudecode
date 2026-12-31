@@ -36,16 +36,21 @@ describe('configuredServers', () => {
 
   it('lets local override project, and project override user', () => {
     writeJson(claudeConfigPath, {
-      mcpServers: { shared: { command: 'user-cmd' }, userOnly: { url: 'https://user.example/mcp' } },
+      mcpServers: {
+        shared: { command: 'user-cmd' },
+        userAndProject: { command: 'user-cmd' },
+        userOnly: { url: 'https://user.example/mcp' },
+      },
       projects: { [projectDir]: { mcpServers: { shared: { command: 'local-cmd' } } } },
     });
     writeJson(join(projectDir, '.mcp.json'), {
-      mcpServers: { shared: { command: 'project-cmd' }, projectOnly: { command: 'p' } },
+      mcpServers: { shared: { command: 'project-cmd' }, userAndProject: { command: 'project-cmd' }, projectOnly: { command: 'p' } },
     });
 
     const servers = read();
 
     expect(servers.get('shared')).toMatchObject({ source: 'local', disabled: false, entry: { command: 'local-cmd' } });
+    expect(servers.get('userAndProject')).toMatchObject({ source: 'project', disabled: false, entry: { command: 'project-cmd' } });
     expect(servers.get('userOnly')).toMatchObject({ source: 'user', disabled: false });
     expect(servers.get('projectOnly')).toMatchObject({ source: 'project', disabled: false });
     expect(warnings).toEqual([]);
