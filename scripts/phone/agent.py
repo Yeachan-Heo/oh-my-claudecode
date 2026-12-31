@@ -113,6 +113,7 @@ def build_server(cfg: config.PhoneConfig) -> AgentServer:
         load_threshold=math.inf,
     )
     server.rtc_session(agent_name=dial.AGENT_NAME)(_entry)
+    server.on("worker_registered", _mark_ready)
     return server
 
 
@@ -152,6 +153,16 @@ def _spoken_whole(handle) -> bool:
 def _turns_path() -> str:
     """calls/turns.jsonl beside the runtime file: the TypeScript side keeps both in the phone's state folder."""
     return str(Path(os.environ[config.RUNTIME_ENV]).parent / "calls" / "turns.jsonl")
+
+
+def _ready_path() -> Path:
+    """voice-ready in the run folder beside the runtime file: the TypeScript side keeps both in the phone's state folder."""
+    return Path(os.environ[config.RUNTIME_ENV]).parent / "run" / "voice-ready"
+
+
+def _mark_ready(*_event: object) -> None:
+    """LiveKit registered the worker. The supervisor's start waits for this empty file, mode 0600."""
+    _ready_path().touch(mode=0o600)
 
 
 def _greeting(cfg: config.PhoneConfig, pack: lang.Language) -> str:

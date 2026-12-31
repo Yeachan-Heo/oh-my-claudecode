@@ -4,6 +4,7 @@
  * LiveKit). A stop passes SIGTERM to the voice process, which finishes the call in progress; after stopWaitMs it is
  * killed. During a call the session is asked every STATUS_POLL_MS: a blocked session marks the bridge, so the next turn
  * says why it cannot answer; any other state the session reports removes that mark. A failed check leaves it as it is.
+ * The voice-ready mark is removed before each start and after each exit, so a start waits for the process it started.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync, rmSync } from 'node:fs';
@@ -18,6 +19,7 @@ import {
   callDriverContext,
   venvPythonOf,
   voiceEnvironment,
+  voiceReadyPath,
   voiceVersionDir,
 } from './process.js';
 import { readSecrets } from './secrets.js';
@@ -39,6 +41,8 @@ export interface SupervisorOptions {
   markBlocked(): void;
   /** Removes the blocked mark once the session is no longer blocked. */
   clearBlocked(): void;
+  /** Removes the voice-ready mark: the next start waits for the process it starts, not for an earlier one. */
+  clearReady(): void;
   restartDelayMs: number;
   statusPollMs: number;
   /** How long a stop lets the voice process finish its call before it is killed. */
@@ -51,8 +55,10 @@ export interface SupervisorOptions {
  */
 export async function superviseVoice(options: SupervisorOptions, stop: AbortSignal): Promise<void> {
   while (!stop.aborted) {
+    options.clearReady();
     const child = options.spawnVoice();
     await watchVoice(child, options, stop);
+    options.clearReady();
     if (stop.aborted) return;
     await sleep(options.restartDelayMs, undefined, { signal: stop }).catch(() => {});
   }
@@ -134,6 +140,7 @@ export async function runVoiceSupervisor(options: { driver: SessionDriver }): Pr
       statusOf: async () => driver.status(context),
       markBlocked: () => markBlocked(paths.bridgeDir),
       clearBlocked: () => clearBlocked(paths.bridgeDir),
+      clearReady: () => rmSync(voiceReadyPath(), { force: true }),
       restartDelayMs: RESTART_DELAY_MS,
       statusPollMs: STATUS_POLL_MS,
       stopWaitMs: STOP_WAIT_MS,

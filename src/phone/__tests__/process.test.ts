@@ -8,7 +8,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getRuntimePackageVersion } from '../../lib/version.js';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import type { RunCommand } from '../python-env.js';
-import { callActive, startVoice, stopVoice, venvPythonOf, voiceRunning, voiceVersionDir } from '../process.js';
+import {
+  callActive,
+  startVoice,
+  stopVoice,
+  venvPythonOf,
+  voiceReadyPath,
+  voiceRunning,
+  voiceVersionDir,
+} from '../process.js';
 import { phonePaths } from '../paths.js';
 import { runVoiceSupervisor, type SessionStatus, superviseVoice, type SupervisorOptions } from '../supervisor.js';
 import { writeSecrets } from '../secrets.js';
@@ -48,6 +56,11 @@ function sleeper(): ChildProcess {
   const child = real.spawn(process.execPath, ['-e', SLEEPER], { stdio: 'ignore' });
   started.push(child);
   return child;
+}
+
+/** A supervisor stand-in that registers at once: it writes the voice-ready mark the start waits for, then stays alive. */
+function registeringSleeper(): string {
+  return `require('node:fs').writeFileSync(${JSON.stringify(voiceReadyPath())}, ''); ${SLEEPER}`;
 }
 
 /** A pid of a process that has exited, so nothing owns it. */
@@ -110,7 +123,7 @@ describe('startVoice', () => {
   it('starts a detached supervisor, keeps the keys out of its arguments, and records its pid', async () => {
     const dir = installFixture();
     writeSecrets({ LIVEKIT_API_KEY: LIVEKIT_KEY, LIVEKIT_API_SECRET: LIVEKIT_SECRET, OPENAI_API_KEY: OPENAI_KEY });
-    nextSpawnRuns(SLEEPER);
+    nextSpawnRuns(registeringSleeper());
 
     const started = await startVoice();
 
@@ -129,7 +142,7 @@ describe('startVoice', () => {
   it('writes runtime.json without keys, mode 0600', async () => {
     installFixture();
     writeSecrets({ LIVEKIT_API_KEY: LIVEKIT_KEY, LIVEKIT_API_SECRET: LIVEKIT_SECRET });
-    nextSpawnRuns(SLEEPER);
+    nextSpawnRuns(registeringSleeper());
 
     await startVoice();
 
@@ -140,7 +153,7 @@ describe('startVoice', () => {
 
   it('starts nothing more while the voice process runs', async () => {
     installFixture();
-    nextSpawnRuns(SLEEPER);
+    nextSpawnRuns(registeringSleeper());
     const first = await startVoice();
 
     const second = await startVoice();
@@ -149,17 +162,54 @@ describe('startVoice', () => {
     expect(vi.mocked(spawn)).toHaveBeenCalledTimes(1);
   });
 
-  it('reports a supervisor that exits inside the start window as a failed start, and records nothing', async () => {
+  it('ends at once when the supervisor exits before the voice process registers, and records nothing', async () => {
     installFixture();
     nextSpawnRuns('process.exit(3)');
+    const began = Date.now();
 
-    await expect(startVoice()).rejects.toThrow('The voice process did not start.');
+    await expect(startVoice({ readyWaitMs: 60_000 })).rejects.toThrow('did not register with LiveKit');
+    expect(Date.now() - began).toBeLessThan(10_000);
     expect(existsSync(phonePaths().pidFile)).toBe(false);
+  });
+
+  it('starts when the voice process registers inside the wait', async () => {
+    installFixture();
+    const ready = voiceReadyPath();
+    nextSpawnRuns(`setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(ready)}, ''), 50); ${SLEEPER}`);
+
+    const result = await startVoice({ readyWaitMs: 5_000, readyPollMs: 10 });
+
+    expect(result.alreadyRunning).toBe(false);
+    expect(voiceRunning()).toBe(true);
+  });
+
+  it('stops the supervisor and fails with the log when the voice process never registers', async () => {
+    installFixture();
+    nextSpawnRuns(SLEEPER);
+
+    await expect(startVoice({ readyWaitMs: 100, readyPollMs: 10 })).rejects.toThrow(
+      `did not register with LiveKit; its log is ${join(phonePaths().runDir, 'voice.log')}.`,
+    );
+    const child = started.at(-1) as ChildProcess;
+    await waitFor(() => child.signalCode !== null);
+    expect(child.signalCode).toBe('SIGTERM');
+    expect(voiceRunning()).toBe(false);
+    expect(existsSync(phonePaths().pidFile)).toBe(false);
+  });
+
+  it('does not count a voice-ready mark that an earlier run left', async () => {
+    installFixture();
+    mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
+    writeFileSync(voiceReadyPath(), '');
+    nextSpawnRuns(SLEEPER);
+
+    await expect(startVoice({ readyWaitMs: 100, readyPollMs: 10 })).rejects.toThrow('did not register with LiveKit');
+    expect(existsSync(voiceReadyPath())).toBe(false);
   });
 
   it('writes the pid file as soon as the supervisor is spawned, so a stop finds it inside the start window', async () => {
     installFixture();
-    nextSpawnRuns(SLEEPER);
+    nextSpawnRuns(registeringSleeper());
 
     const starting = startVoice();
     try {
@@ -175,7 +225,7 @@ describe('startVoice', () => {
     installFixture();
     mkdirSync(dirname(phonePaths().bridgeLauncher), { recursive: true });
     writeFileSync(phonePaths().bridgeLauncher, '#!/bin/sh\nexec /old/version/python\n');
-    nextSpawnRuns(SLEEPER);
+    nextSpawnRuns(registeringSleeper());
 
     await startVoice();
 
@@ -210,7 +260,7 @@ describe('startVoice', () => {
       }
       return { code: 0, stdout: '', stderr: '' };
     };
-    nextSpawnRuns(SLEEPER);
+    nextSpawnRuns(registeringSleeper());
 
     await startVoice({ run });
 
@@ -242,7 +292,7 @@ describe('startVoice', () => {
       writeFileSync(join(inbox, name), '1');
     }
     writeFileSync(join(inbox, 'turn-3'), 'the owner spoke');
-    nextSpawnRuns(SLEEPER);
+    nextSpawnRuns(registeringSleeper());
 
     await startVoice();
 
@@ -258,7 +308,7 @@ describe('startVoice', () => {
     const inbox = phonePaths().bridgeDir;
     mkdirSync(inbox, { recursive: true, mode: 0o700 });
     writeFileSync(join(inbox, 'incoming'), '');
-    nextSpawnRuns(SLEEPER);
+    nextSpawnRuns(registeringSleeper());
 
     await startVoice();
 
@@ -348,6 +398,16 @@ describe('stopVoice', () => {
     expect(voiceRunning()).toBe(false);
     expect(existsSync(phonePaths().pidFile)).toBe(false);
   });
+
+  it('removes the voice-ready mark with the pid file', async () => {
+    const child = sleeper();
+    writePidRecord(child.pid as number, null);
+    writeFileSync(voiceReadyPath(), '');
+
+    await stopVoice();
+
+    expect(existsSync(voiceReadyPath())).toBe(false);
+  });
 });
 
 describe('bridge inbox', () => {
@@ -419,6 +479,7 @@ function supervisorOptions(overrides: Partial<SupervisorOptions>): SupervisorOpt
     statusOf: async (): Promise<SessionStatus> => 'working',
     markBlocked: () => {},
     clearBlocked: () => {},
+    clearReady: () => {},
     restartDelayMs: 10,
     statusPollMs: 5,
     stopWaitMs: 50,
@@ -463,6 +524,28 @@ describe('superviseVoice', () => {
     await run;
 
     expect(spawnVoice).toHaveBeenCalledTimes(1);
+  });
+
+  it('removes the voice-ready mark before each start and after each exit', async () => {
+    const events: string[] = [];
+    const children: FakeChild[] = [];
+    const spawnVoice = vi.fn(() => {
+      events.push('spawn');
+      const child = new FakeChild();
+      children.push(child);
+      return asChild(child);
+    });
+    const clearReady = vi.fn(() => events.push('clear'));
+    const stop = new AbortController();
+    const run = superviseVoice(supervisorOptions({ spawnVoice, clearReady }), stop.signal);
+
+    await waitFor(() => children.length === 1);
+    children[0].emit('exit', 0, null);
+    await waitFor(() => children.length === 2);
+    stop.abort();
+    await run;
+
+    expect(events).toEqual(['clear', 'spawn', 'clear', 'clear', 'spawn', 'clear']);
   });
 
   it('starts nothing when stopped before the first start', async () => {

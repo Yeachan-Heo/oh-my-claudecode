@@ -32,8 +32,9 @@ export const STOP_WAIT_MS = 5_460_000;
 /** A stop waits this much longer than the supervisor, so the kill it sends has time to land. */
 const STOP_MARGIN_MS = 10_000;
 const STOP_POLL_MS = 1_000;
-/** A child that exits within this window failed to start. */
-const START_WAIT_MS = 500;
+/** A start waits this long for the voice process to register with LiveKit, looking for its mark every READY_POLL_MS. */
+const READY_WAIT_MS = 30_000;
+const READY_POLL_MS = 250;
 
 const NOT_INSTALLED = 'The phone is not installed. Run omc phone setup.';
 const EXTERNAL_REFUSED = 'External models are disabled for OMC. The phone uses OpenAI and Fish Audio.';
@@ -103,6 +104,11 @@ export function voiceEnvironment(
   };
 }
 
+/** The mark the voice process writes once LiveKit has registered its worker; a start waits for it. */
+export function voiceReadyPath(): string {
+  return join(phonePaths().runDir, 'voice-ready');
+}
+
 /** The context every session driver gets for the session of a call. */
 export function callDriverContext(config: PhoneConfig): DriverContext {
   const paths = phonePaths();
@@ -167,20 +173,29 @@ function recordPid(pid: number, dir: string): void {
   atomicWriteJsonSync(paths.pidFile, { pid, start: getProcessStartIdentitySync(pid), dir }, undefined, undefined, true);
 }
 
-/** Resolves true when the child is still running after the start window, false when it exited inside it. */
-function survivesStart(child: ChildProcess): Promise<boolean> {
-  return new Promise((resolve) => {
-    const finish = (alive: boolean): void => {
-      clearTimeout(timer);
-      child.off('exit', exited);
-      child.off('error', exited);
-      resolve(alive);
-    };
-    const exited = (): void => finish(false);
-    const timer = setTimeout(() => finish(true), START_WAIT_MS);
-    child.once('exit', exited);
-    child.once('error', exited);
-  });
+/**
+ * Resolves true once the voice process has registered (its mark exists), false when the supervisor exits first or the
+ * wait runs out. The mark is looked for every pollMs.
+ */
+async function awaitRegistration(child: ChildProcess, waitMs: number, pollMs: number): Promise<boolean> {
+  let exited = false;
+  const onEnd = (): void => {
+    exited = true;
+  };
+  child.once('exit', onEnd);
+  child.once('error', onEnd);
+  const deadline = Date.now() + waitMs;
+  try {
+    for (;;) {
+      if (exited) return false;
+      if (existsSync(voiceReadyPath())) return true;
+      if (Date.now() >= deadline) return false;
+      await sleep(pollMs);
+    }
+  } finally {
+    child.off('exit', onEnd);
+    child.off('error', onEnd);
+  }
 }
 
 /** The program this CLI runs as, which the supervisor is started from. Refused when the runtime does not name it. */
@@ -243,10 +258,11 @@ function clearBridgeInbox(dir: string): void {
 /**
  * Starts the voice process unless one runs. Installs this package's version first when only an older one is installed.
  * Writes runtime.json first, so the process reads the settings as they are now. Refused when external models are
- * disabled. Rejects when the supervisor exits inside the start window.
+ * disabled. Waits for the voice process to register with LiveKit; when it does not, the supervisor is stopped and the
+ * start rejects.
  */
 export async function startVoice(
-  options: { run?: RunCommand } = {},
+  options: { run?: RunCommand; readyWaitMs?: number; readyPollMs?: number } = {},
 ): Promise<{ pid: number; alreadyRunning: boolean }> {
   if (isExternalLLMDisabled()) throw new Error(EXTERNAL_REFUSED);
   const running = runningRecord();
@@ -263,18 +279,25 @@ export async function startVoice(
     const dir = await installOwnVersion(options.run ?? runProgram);
     // No supervisor runs, so no call does: what a call left behind is cleared before the next one.
     clearBridgeInbox(paths.bridgeDir);
+    // A mark an earlier run left does not count: only the voice process this start starts can write one.
+    rmSync(voiceReadyPath(), { force: true });
     writeRuntimeFile(readPhoneConfig());
     const child = spawnSupervisor(dir, program);
-    // Recorded at once, so a stop finds the supervisor even while the start window is open.
-    if (child.pid !== undefined) recordPid(child.pid, dir);
-    if (child.pid === undefined || !(await survivesStart(child))) {
-      rmSync(paths.pidFile, { force: true });
-      throw new Error('The voice process did not start.');
-    }
     // A failed child is not an error the parent can act on any more; keep it from crashing the command.
     child.on('error', () => {});
+    const { pid } = child;
+    // Recorded at once, so a stop finds the supervisor even while the registration wait is open.
+    if (pid !== undefined) recordPid(pid, dir);
+    const waitMs = options.readyWaitMs ?? READY_WAIT_MS;
+    const pollMs = options.readyPollMs ?? READY_POLL_MS;
+    if (pid === undefined || !(await awaitRegistration(child, waitMs, pollMs))) {
+      // Stopped, so the supervisor restarts nothing; a supervisor that already exited has nothing to stop.
+      await stopVoice();
+      const log = join(paths.runDir, 'voice.log');
+      throw new Error(`The voice process did not register with LiveKit; its log is ${log}.`);
+    }
     child.unref();
-    return { pid: child.pid, alreadyRunning: false };
+    return { pid, alreadyRunning: false };
   } finally {
     releaseFileLockSync(lock);
   }
@@ -287,7 +310,7 @@ export async function startVoice(
 export async function stopVoice(): Promise<void> {
   const record = runningRecord();
   if (record === null) {
-    rmSync(phonePaths().pidFile, { force: true });
+    forgetRun();
     return;
   }
   try {
@@ -300,7 +323,13 @@ export async function stopVoice(): Promise<void> {
     if (Date.now() >= deadline) throw new Error('The voice process did not stop.');
     await sleep(STOP_POLL_MS);
   }
+  forgetRun();
+}
+
+/** Removes what a run leaves in the run folder: the pid file and the voice-ready mark. */
+function forgetRun(): void {
   rmSync(phonePaths().pidFile, { force: true });
+  rmSync(voiceReadyPath(), { force: true });
 }
 
 /** True while a supervisor the pid file names is running. */

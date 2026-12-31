@@ -156,6 +156,7 @@ Other refusals exit with code 1 and print the reason:
 |---|---|
 | The phone is off. Set OMC_PHONE=1 to use it. | Set `OMC_PHONE=1` in the shell. |
 | External models are disabled for OMC. | Enable them. The phone needs OpenAI and Fish Audio. |
+| The voice process did not register with LiveKit; its log is ... | Read the end of that log: a port in use, a wrong LiveKit key or address, or no network. `start` has stopped the process again. |
 | The voice process is not running. Run omc phone start. | Run `omc phone start`. |
 | A call is in progress. | Wait for it to end. |
 | Another call is being placed. | Try again in a moment. |
@@ -175,7 +176,7 @@ Other refusals exit with code 1 and print the reason:
 | Command | What it does |
 |---|---|
 | `omc phone setup` | Installs the phone and asks for the settings. Needs `OMC_PHONE=1`. |
-| `omc phone start` | Starts the voice process and checks the session. Needs `OMC_PHONE=1`. |
+| `omc phone start` | Starts the voice process, waits up to 30 seconds until it is registered with LiveKit, and checks the session. Needs `OMC_PHONE=1`. |
 | `omc phone stop` | Stops the voice process. A call in progress ends first. |
 | `omc phone status` | Shows the switch, whether the phone is installed, the voice process, the call and the session. Shows no numbers and no keys. |
 | `omc phone status --latency` | Also shows the silence before the answers, from the saved turns. |
@@ -239,7 +240,7 @@ way to do these things, for example a script of your own that does them. For tho
 instructions of the session apply. Nothing here is a guarantee.
 
 Your own `ask` rules in Claude Code settings end in a refusal during a call, because nobody can answer a question
-on the phone. The session runs with OMC hooks off (`DISABLE_OMC=1`) so that they do not slow each turn.
+on the phone. The session runs with OMC hooks off (`DISABLE_OMC=1`) so that they do not slow each turn. The check before a start that no managed setting switches the gate off reads only the managed settings files (`managed-settings.json` and `managed-settings.d/`), not settings that an organization delivers from its server or by device management.
 
 The session places a call only when you ask for one in words such as "dzwoń" (call). That is an instruction to the session,
 not a lock: the lock is the limit of 10 calls an hour from a session agent (see Limits). When you say "poczekaj" (wait), the

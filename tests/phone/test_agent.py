@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -269,6 +270,27 @@ class PrewarmAndServerTest(unittest.TestCase):
         with mock.patch.object(agent, "AgentServer", return_value=server):
             agent.build_server(make_config())
         self.assertEqual(server.rtc_session.call_args.kwargs["agent_name"], AGENT_NAME)
+
+
+class ReadyMarkTest(unittest.TestCase):
+    def setUp(self) -> None:
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        os.mkdir(os.path.join(root.name, "run"))
+        self.mark = os.path.join(root.name, "run", "voice-ready")
+        env = mock.patch.dict(os.environ, {config.RUNTIME_ENV: os.path.join(root.name, "runtime.json")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_registration_of_the_worker_writes_an_empty_mark_mode_0600(self):
+        server = agent.build_server(make_config())
+        server.emit("worker_registered", "AW_test", None)
+        self.assertEqual(os.path.getsize(self.mark), 0)
+        self.assertEqual(stat.S_IMODE(os.stat(self.mark).st_mode), 0o600)
+
+    def test_no_registration_no_mark(self):
+        agent.build_server(make_config())
+        self.assertFalse(os.path.exists(self.mark))
 
 
 class MetadataTest(unittest.TestCase):

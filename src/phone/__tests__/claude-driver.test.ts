@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -194,6 +194,11 @@ function startsOf(f: Fixture): string[][] {
 /** The context of the same phone on opus instead of sonnet. */
 function opusOf(ctx: DriverContext): DriverContext {
   return { ...ctx, config: { ...CONFIG, session: { ...CONFIG.session, model: 'opus' } } };
+}
+
+/** The context of the same phone with another effort: the effort is the only change. */
+function effortOf(ctx: DriverContext, effort: string): DriverContext {
+  return { ...ctx, config: { ...CONFIG, session: { ...CONFIG.session, effort } } };
 }
 
 /** The session of the phone has finished its turn (row done, no fresh marker); the next call asks for `next`. */
@@ -398,6 +403,18 @@ describe('settings of a start and of a wake', () => {
     expect(settingsOf(readRecord(f).settingsFile).model).toBe('opus');
   });
 
+  it('replaces the session once when only the effort changed: one stop, one new start, with the new effort', async () => {
+    const f = fixture();
+    const ctx = ctxOf(f);
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
+    const high = effortOf(ctx, 'high');
+    expect(sessionContextKey(high, bridgeAccess(high))).not.toBe(sessionContextKey(ctx, bridgeAccess(ctx)));
+    expect(await finishedThen(f, high)).toEqual({ ok: true });
+    expectReplaced(f);
+    const start = startsOf(f)[1] ?? [];
+    expect(start[start.indexOf('--effort') + 1]).toBe('high');
+  });
+
   it('replaces the session once when the gate moved: one stop and one new start, with the new gate path', async () => {
     const f = fixture();
     const ctx = ctxOf(f);
@@ -411,6 +428,17 @@ describe('settings of a start and of a wake', () => {
     }
     expectReplaced(f);
     expect(settingsOf(readRecord(f).settingsFile).hooks.PreToolUse?.[0]?.hooks[0]?.args[0]).toBe(moved);
+  });
+
+  it('removes the settings file of the session it replaces, once the new session has started', async () => {
+    const f = fixture();
+    const ctx = ctxOf(f);
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
+    const before = readRecord(f).settingsFile as string;
+    expect(await finishedThen(f, opusOf(ctx))).toEqual({ ok: true });
+    expectReplaced(f);
+    expect(existsSync(before)).toBe(false);
+    expect(existsSync(readRecord(f).settingsFile as string)).toBe(true);
   });
 
   it('replaces the session once when its settings file is gone: one stop and one new start', async () => {
@@ -450,6 +478,50 @@ describe('settings of a start and of a wake', () => {
     expect(startsOf(f)).toHaveLength(2);
     expect(readRecord(f).id).toBe('dddddddd');
   });
+
+  it('stops the session of the phone before a new one starts when the resume fails, so two sessions never wait on one bridge', async () => {
+    const f = fixture();
+    const ctx = ctxOf(f);
+    currentRecord(f, ctx, 'aaaaaaaa');
+    setFake(f, {
+      rows: [row('aaaaaaaa', 'omc-phone', 'done')],
+      resume: { status: 1, output: 'no such session' },
+      start: { status: 0, id: 'dddddddd', rowState: 'done', wait: true },
+    });
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
+    const steps = calls(f)
+      .filter((argv) => argv[0] === 'stop' || argv.includes('--bg'))
+      .map((argv) => (argv[0] === 'stop' ? 'stop' : argv.includes('--resume') ? 'resume' : 'start'));
+    expect(steps).toEqual(['resume', 'stop', 'start']);
+  });
+
+  it('replaces an outdated session that waits: its row is working and its marker is fresh; one stop, one start, and not ready on the old marker', async () => {
+    const f = fixture();
+    const ctx = ctxOf(f);
+    setFake(f, {
+      rows: [row('aaaaaaaa', 'omc-phone', 'working')],
+      start: { status: 0, id: 'dddddddd', rowState: 'done', wait: false },
+    });
+    currentRecord(f, ctx, 'aaaaaaaa');
+    writeFileSync(join(f.bridgeDir, 'agent-waiting'), '');
+    expect(await driverOf(f).ensureWaiting(opusOf(ctx), WAITS)).toMatchObject({ ok: false, reason: 'start_failed' });
+    expect(calls(f).filter((argv) => argv[0] === 'stop')).toEqual([['stop', 'aaaaaaaa']]);
+    expect(startsOf(f)).toHaveLength(1);
+  });
+
+  it('is ready once the new session writes its own marker, after the old session of the same model was replaced', async () => {
+    const f = fixture();
+    const ctx = ctxOf(f);
+    setFake(f, {
+      rows: [row('aaaaaaaa', 'omc-phone', 'working')],
+      start: { status: 0, id: 'dddddddd', rowState: 'done', wait: true },
+    });
+    currentRecord(f, ctx, 'aaaaaaaa');
+    writeFileSync(join(f.bridgeDir, 'agent-waiting'), '');
+    expect(await driverOf(f).ensureWaiting(opusOf(ctx), WAITS)).toEqual({ ok: true });
+    expect(calls(f).filter((argv) => argv[0] === 'stop')).toEqual([['stop', 'aaaaaaaa']]);
+    expect(startsOf(f)).toHaveLength(1);
+  });
 });
 
 describe('managed settings and the user settings', () => {
@@ -476,6 +548,14 @@ describe('managed settings and the user settings', () => {
     expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
     expect(settingsOf(readRecord(f).settingsFile).disableAllHooks).toBe(false);
   });
+
+  it('starts although the user settings.json is broken: the managed check reads the managed files only', async () => {
+    const f = fixture();
+    const ctx = ctxOf(f);
+    writeFileSync(join(f.root, 'claude-config', 'settings.json'), '{ not json');
+    expect(await driverOf(f).ensureWaiting(ctx, WAITS)).toEqual({ ok: true });
+    expect(startsOf(f)).toHaveLength(1);
+  });
 });
 
 describe('prepare', () => {
@@ -492,6 +572,12 @@ describe('prepare', () => {
     expect(settings.permissions.allow).toEqual(access.allow);
     expect(settings.env.DISABLE_OMC).toBe('1');
     expect(settings.env.OPENAI_API_KEY).toBe('');
+  });
+
+  it('writes no settings file: the run folder holds only the bridge folder after a prepare', async () => {
+    const f = fixture();
+    await driverOf(f).prepare(ctxOf(f));
+    expect(readdirSync(join(f.root, 'phone', 'run'))).toEqual(['bridge']);
   });
 });
 
