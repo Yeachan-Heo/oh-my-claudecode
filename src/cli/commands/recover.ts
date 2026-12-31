@@ -10,6 +10,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import {
   appendJsonLine,
+  BOOT_CHANGE_TOLERANCE_SECONDS,
   bootTimeNow,
   globalStateRoot,
   processInfo,
@@ -116,24 +117,26 @@ interface AgeVerdict {
 
 /**
  * The sessions `auto` leaves out for their age, by session id. Too old: the last activity is more than 24 h before the boot. Stopped
- * before the restart: it is more than 30 min older than the newest activity of the same previous boot. A session without any readable
- * activity is not judged.
+ * before the restart: it is more than 30 min older than the newest activity of its start, which is the sessions whose boot time differs
+ * from its own by no more than BOOT_CHANGE_TOLERANCE_SECONDS (the rule scan.ts uses to tell a restart). Records without a boot time are
+ * grouped with each other. A session without any readable activity is not judged.
  */
 function ageVerdicts(candidates: RecoverCandidate[], bootTime: number): Map<string, AgeVerdict> {
   const rows = candidates.flatMap((candidate) => {
     const at = lastActivityMs(candidate);
-    const boot = String(readRecoverRecord(candidate.omcRoot, candidate.sessionId)?.bootTime);
-    return at === undefined ? [] : [{ candidate, at, boot }];
+    const recordedBoot = readRecoverRecord(candidate.omcRoot, candidate.sessionId)?.bootTime;
+    return at === undefined ? [] : [{ candidate, at, boot: recordedBoot }];
   });
-  const newest = new Map<string, number>();
-  for (const row of rows) newest.set(row.boot, Math.max(newest.get(row.boot) ?? row.at, row.at));
+  const sameStart = (a: unknown, b: unknown): boolean =>
+    typeof a === 'number' && typeof b === 'number' ? Math.abs(a - b) <= BOOT_CHANGE_TOLERANCE_SECONDS : String(a) === String(b);
   const verdicts = new Map<string, AgeVerdict>();
-  for (const { candidate, at, boot } of rows) {
-    if (isActiveTeamLeader(candidate)) continue;
+  for (const row of rows) {
+    if (isActiveTeamLeader(row.candidate)) continue;
+    const newest = Math.max(...rows.filter((other) => sameStart(other.boot, row.boot)).map((other) => other.at));
     let reason: AgeVerdict['reason'] | null = null;
-    if (at < bootTime * 1000 - TOO_OLD_MS) reason = 'too old';
-    else if ((newest.get(boot) ?? at) - at > STOPPED_BEFORE_RESTART_MS) reason = 'stopped before the restart';
-    if (reason) verdicts.set(candidate.sessionId, { reason, at: new Date(at).toISOString() });
+    if (row.at < bootTime * 1000 - TOO_OLD_MS) reason = 'too old';
+    else if (newest - row.at > STOPPED_BEFORE_RESTART_MS) reason = 'stopped before the restart';
+    if (reason) verdicts.set(row.candidate.sessionId, { reason, at: new Date(row.at).toISOString() });
   }
   return verdicts;
 }
@@ -340,7 +343,10 @@ export async function recoverAutoCommand(
   return recoverResumeCommand(sids, { ...options, auto: true }, out);
 }
 
-/** Dismisses interrupted sessions: they leave `list` and `auto` until their record changes. `resume <id>` still resumes them. */
+/**
+ * Dismisses interrupted sessions: they leave `list` and `auto` until their record changes. `resume <id>` still resumes them. A session
+ * whose resume another live process holds is not dismissed (exit 2), so the dismissal cannot hand it to a second resume.
+ */
 export async function recoverDismissCommand(
   sids: string[],
   options: ScanSettings & { all?: boolean } = {},
@@ -368,12 +374,20 @@ export async function recoverDismissCommand(
       code = 2;
     }
   }
+  let held: string[] = [];
   try {
-    if (found.length > 0) dismissOffers(globalRoot, found.map(targetOf), Date.now());
+    if (found.length > 0) held = dismissOffers(globalRoot, found.map(targetOf), options.processInfo ?? processInfo, Date.now());
   } catch (error) {
     out(`offers.json not updated: ${errorMessage(error)}`);
     return 1;
   }
-  for (const candidate of found) out(`${candidate.sessionId}: dismissed`);
+  for (const candidate of found) {
+    if (held.includes(candidate.sessionId)) {
+      out(`${candidate.sessionId}: another process is resuming it; not dismissed`);
+      code = 2;
+    } else {
+      out(`${candidate.sessionId}: dismissed`);
+    }
+  }
   return code;
 }

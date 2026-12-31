@@ -8,7 +8,7 @@ import {
   recoverListCommand,
   recoverResumeCommand,
 } from '../commands/recover.js';
-import { dismissOffers, interruptionOf, offersPath, settleOffer } from '../../features/session-recovery/offers.js';
+import { dismissOffers, interruptionOf, type OfferTarget, offersPath, reserveOffer, settleOffer } from '../../features/session-recovery/offers.js';
 import type { ProcessLookup } from '../../features/session-recovery/scan.js';
 import { hostnameNow, machineIdNow, recordSessionForRecovery } from '../../../scripts/lib/session-recover.mjs';
 
@@ -116,6 +116,30 @@ function calls(f: Fixture): string[][] {
     .filter((line) => line.length > 0)
     .map((line) => line.split('\t'))
     .filter((argv) => argv[0] === 'tmux' && argv.includes('new-session'));
+}
+
+/** One reservation of the interruption, held by pid 777 with start OWNER, taken at `at`. */
+function writeReservation(f: Fixture, target: OfferTarget, at: number): void {
+  writeFileSync(offersPath(f.globalRoot), JSON.stringify({
+    schema_version: 1,
+    offers: [{ session_id: target.sessionId, interruption: target.interruption, state: 'reserved', at: new Date(at).toISOString(), owner_pid: 777, owner_start: 'OWNER', reason: null }],
+  }));
+}
+
+function savedOffers(f: Fixture): Array<{ session_id: string; state: string }> {
+  return (JSON.parse(readFileSync(offersPath(f.globalRoot), 'utf-8')) as { offers: Array<{ session_id: string; state: string }> }).offers;
+}
+
+/** A team leader: its team state of the session, `active` as given. */
+function teamState(f: Fixture, sid: string, active: boolean): void {
+  const dir = join(f.omcRoot, 'state', 'sessions', sid);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'team-state.json'), JSON.stringify({ active, session_id: sid }));
+}
+
+/** The tmux sessions `resume` started, sorted by name. */
+function startedSessions(f: Fixture): string[] {
+  return calls(f).map((argv) => argv[argv.indexOf('-s') + 1]).sort();
 }
 
 function captured(): { lines: string[]; out: (line: string) => void } {
@@ -226,6 +250,32 @@ describe('omc recover offers', () => {
     expect(started).toEqual(['omc-recover-late', 'omc-recover-near']);
   });
 
+  it('auto groups boot times within the restart tolerance: a 1 s shift does not take a session out of the 30 minute limit', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'late', {}, boot - 3600);
+    sessionRow(f, 'early', { bootTime: 1001 }, boot - 3600 - 59 * 60);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(0);
+    expect(auto.lines.filter((line) => line.includes('skipped'))).toEqual([expect.stringContaining('early: skipped, stopped before the restart')]);
+    expect(startedSessions(f)).toEqual(['omc-recover-late']);
+  });
+
+  it('auto does not group boot times more than the restart tolerance apart: each is judged on its own start', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'late', {}, boot - 3600);
+    sessionRow(f, 'far', { bootTime: 1000 + 121 }, boot - 3600 - 59 * 60);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(0);
+    expect(auto.lines.filter((line) => line.includes('skipped'))).toEqual([]);
+    expect(startedSessions(f)).toEqual(['omc-recover-far', 'omc-recover-late']);
+  });
+
   it('a failed tmux start is recorded as failed with its reason, and auto does not try it again', async () => {
     const f = fixture();
     sessionRow(f, 'abc');
@@ -270,6 +320,50 @@ describe('omc recover offers', () => {
     expect(existsSync(offersPath(f.globalRoot))).toBe(false);
   });
 
+  it('reserve, dismiss, reserve: the live reservation is left as it is and holds the second reserve', () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const target = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
+    const now = Date.now();
+    expect(reserveOffer(f.globalRoot, target, OWNER_ALIVE, now)).toBe('reserved');
+    expect(dismissOffers(f.globalRoot, [target], OWNER_ALIVE, now)).toEqual(['abc']);
+    expect(savedOffers(f)).toMatchObject([{ session_id: 'abc', state: 'reserved' }]);
+    expect(reserveOffer(f.globalRoot, target, OWNER_ALIVE, now)).toBe('held');
+  });
+
+  it('dismiss --all with one held and one free session: the held one is kept (exit 2), the free one is dismissed', async () => {
+    const f = fixture();
+    sessionRow(f, 'held');
+    sessionRow(f, 'free');
+    const settings = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: OWNER_ALIVE };
+    expect(reserveOffer(f.globalRoot, { sessionId: 'held', interruption: interruptionOf(f.omcRoot, 'held') }, OWNER_ALIVE, Date.now())).toBe('reserved');
+    const io = captured();
+    expect(await recoverDismissCommand([], { ...settings, all: true }, io.out)).toBe(2);
+    expect(io.lines.sort()).toEqual(['free: dismissed', 'held: another process is resuming it; not dismissed']);
+    expect(savedOffers(f).map((offer) => [offer.session_id, offer.state]).sort()).toEqual([['free', 'dismissed'], ['held', 'reserved']]);
+    const list = captured();
+    expect(await recoverListCommand(settings, list.out)).toBe(0);
+    expect(list.lines).toEqual(['held  interrupted_turn  boot-changed  ' + f.project]);
+  });
+
+  it('a reservation whose owner is gone does not hold: dismiss takes the interruption', () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const target = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
+    writeReservation(f, target, Date.now());
+    expect(dismissOffers(f.globalRoot, [target], GONE, Date.now())).toEqual([]);
+    expect(savedOffers(f)).toMatchObject([{ session_id: 'abc', state: 'dismissed' }]);
+  });
+
+  it('a reservation older than ten minutes does not hold: dismiss takes the interruption', () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const target = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
+    writeReservation(f, target, Date.now() - 11 * 60_000);
+    expect(dismissOffers(f.globalRoot, [target], OWNER_ALIVE, Date.now())).toEqual([]);
+    expect(savedOffers(f)).toMatchObject([{ session_id: 'abc', state: 'dismissed' }]);
+  });
+
   it('a team worker writes no recovery record, while an ordinary session with the same switch does', () => {
     const f = fixture();
     const base = { omcRoot: f.omcRoot, directory: f.project, data: {}, lookup: GONE };
@@ -311,6 +405,33 @@ describe('omc recover offers', () => {
     expect(calls(f)).toHaveLength(0);
   });
 
+  it.each([[true, true], [false, false]])('a team leader more than 24 h older than the boot is resumed only while its team is active (active %s)', async (active, resumed) => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'lead', {}, boot - 25 * 3600);
+    teamState(f, 'lead', active);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(0);
+    expect(auto.lines.filter((line) => line.includes('skipped'))).toEqual(resumed ? [] : [expect.stringContaining('lead: skipped, too old')]);
+    expect(startedSessions(f)).toEqual(resumed ? ['omc-recover-lead'] : []);
+  });
+
+  it.each([[true, true], [false, false]])('a team leader more than 30 min older than the newest of its boot is resumed only while its team is active (active %s)', async (active, resumed) => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    sessionRow(f, 'lead', {}, boot - 3600 - 31 * 60);
+    sessionRow(f, 'newer', {}, boot - 3600);
+    teamState(f, 'lead', active);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(0);
+    expect(auto.lines.filter((line) => line.includes('skipped'))).toEqual(resumed ? [] : [expect.stringContaining('lead: skipped, stopped before the restart')]);
+    expect(startedSessions(f)).toEqual(resumed ? ['omc-recover-lead', 'omc-recover-newer'] : ['omc-recover-newer']);
+  });
+
   it.each(['dismissed', 'failed'] as const)('auto rechecks a %s offer under the reservation lock and starts nothing', async (state) => {
     const f = fixture();
     sessionRow(f, 'abc');
@@ -321,7 +442,7 @@ describe('omc recover offers', () => {
     const lookup: ProcessLookup = () => {
       if (!settled) {
         settled = true;
-        if (state === 'dismissed') dismissOffers(f.globalRoot, [target], Date.now());
+        if (state === 'dismissed') dismissOffers(f.globalRoot, [target], GONE, Date.now());
         else settleOffer(f.globalRoot, target, 'failed earlier', Date.now());
       }
       return null;

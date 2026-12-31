@@ -172,11 +172,24 @@ export function settleOffer(globalRoot: string, target: OfferTarget, failure: st
   });
 }
 
-/** Dismisses interrupted sessions: they leave `list` and `auto` until their record changes. */
-export function dismissOffers(globalRoot: string, targets: OfferTarget[], nowMs: number): void {
-  locked(globalRoot, () => {
+/**
+ * Dismisses interrupted sessions: they leave `list` and `auto` until their record changes. An interruption a live reservation holds is
+ * left as it is, since another process is resuming it; the ids of those sessions are returned.
+ */
+export function dismissOffers(globalRoot: string, targets: OfferTarget[], lookup: ProcessLookup, nowMs: number): string[] {
+  return locked(globalRoot, () => {
     const owner = { owner_pid: null, owner_start: null, reason: null };
-    const offers = targets.reduce((all, target) => withOffer(all, offerOf(target, 'dismissed', nowMs, owner)), current(globalRoot));
+    let offers = current(globalRoot);
+    const held: string[] = [];
+    for (const target of targets) {
+      const existing = offers.find((offer) => offer.session_id === target.sessionId);
+      if (existing?.interruption === target.interruption && isHeld(existing, nowMs, lookup)) {
+        held.push(target.sessionId);
+        continue;
+      }
+      offers = withOffer(offers, offerOf(target, 'dismissed', nowMs, owner));
+    }
     save(globalRoot, offers, nowMs);
+    return held;
   });
 }

@@ -63,7 +63,8 @@ omc recover dismiss --all
   `skipped, over --max 10`. The limit is fixed for `auto`. Sessions with reason `host-exited` are left to `resume`. It
   needs `OMC_RECOVER=1`. It leaves out, with a row on the output, a session whose last activity (the later of the transcript
   mtime and the `turn.json` mtime) is more than 24 h before the boot (`too old`), or more than 30 minutes older than the newest
-  last activity of the same previous boot (`stopped before the restart`). A session that leads an active team (its `team-state.json`
+  last activity of its start (`stopped before the restart`). The sessions of one start are those whose recorded boot time differs
+  from its own by no more than 120 s (the tolerance `list` uses for `boot-changed`); a boot time one second off does not split them. A session that leads an active team (its `team-state.json`
   is `active: true`) is not judged by these two limits. A session that `list` shows as dismissed or failed is not resumed by `auto`; that check is repeated under the reservation lock, so a dismissal that lands after the scan still keeps the session out.
 
 ```
@@ -88,7 +89,9 @@ the user manager. A user unit may not inherit the shell PATH, so use absolute pa
 
 - `dismiss <session-id...>` marks interrupted sessions as dismissed; `dismiss --all` marks every interrupted session. Each
   prints `<session-id>: dismissed`. A dismissed session leaves `list` and `auto`, and `resume <session-id>` still resumes it.
-  An id that is not an interrupted session exits 2.
+  An id that is not an interrupted session exits 2. A session whose interruption another live process holds for a resume is not
+  dismissed: it prints `<session-id>: another process is resuming it; not dismissed`, its reservation stays as it is, and the
+  command exits 2 (with `--all` too). The other sessions are dismissed as usual.
 
 `OMC_RECOVER_BOOT_TIME` (seconds since the epoch) replaces the current boot time. It exists for tests.
 
@@ -102,6 +105,8 @@ time, so a later interruption, which writes a new record, is a new offer and is 
 - A reservation is taken before tmux starts. While the process that took it is alive and the reservation is under ten minutes
   old, the same interruption cannot be resumed by another process. A reservation whose owner died before tmux started is
   free at once. A started resume keeps its reservation until the record changes or ten minutes pass.
+- `dismiss` does not overwrite a reservation that holds: the entry stays `reserved`, and the session is reported as held. A
+  reservation whose owner is gone, or that is older than ten minutes, does not hold, so `dismiss` takes it like any other.
 - A failed tmux start is recorded as `failed` with its reason. `auto` does not try such an interruption again.
 - Entries older than 30 days are dropped when the file is written.
 
@@ -131,7 +136,7 @@ transcript time against the boot time, so this limit stands. The JSON output lis
   and `dismiss` refuse; `list` still works and shows every interrupted session). A failed tmux start is also `1`.
 - `2`: the session is not an interrupted session (this includes a session whose host still runs), is `degraded_history`,
   its saved directory no longer exists, or another live process holds its reservation. `dismiss` exits 2 for an id that is not
-  an interrupted session.
+  an interrupted session, and also when it leaves a session held by another live process (`--all` included).
 - `3`: the session was resumed three times within five minutes. An `operator_required` row is written to
   `<global state root>/recover/resumes.jsonl`; a person decides what to do next.
 
