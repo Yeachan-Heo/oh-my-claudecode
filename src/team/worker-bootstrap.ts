@@ -271,6 +271,10 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
   const checkpointTaskCommand = formatOmcCliInvocation(`team api write-task-checkpoint --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"worker\\":\\"${workerName}\\",\\"claim_token\\":\\"<claim_token>\\",\\"task_version\\":<current_task_version>,\\"sequence\\":<next_sequence>,\\"resume_payload\\":<safe_boundary_json>}" --json`);
   const teamApiCommand = formatOmcCliInvocation('team api');
   const teamCommand = formatOmcCliInvocation('team');
+  // With the check queue on (OMC_CHECK_QUEUE=1), heavy checks take a shared slot through `omc queue run`, which prints the place in line.
+  const checkQueueSection = process.env.OMC_CHECK_QUEUE === '1'
+    ? `## Check Queue\nRun full test suites, builds and type checks through: \`${formatOmcCliInvocation('queue run -- <command>')}\`\n\n`
+    : '';
   // A read role may not run mkdir or touch, and it changes its protocol files with Edit, which takes a bare absolute path.
   const readOnlyRole = params.readOnlyRole === true;
   const firstAction = readOnlyRole
@@ -369,7 +373,7 @@ ${mandatoryWorkflow}
 - The resume payload must describe a completed safe boundary and the exact next action; never include credentials or future recovery IDs.
 - Checkpoint publication is worker guidance only. Recovery activation is enforced by the runtime wrapper, not by prompt compliance.
 
-## Identity
+${checkQueueSection}## Identity
 - **Team**: ${teamName}
 - **Worker**: ${workerName}
 - **Agent Type**: ${agentType}

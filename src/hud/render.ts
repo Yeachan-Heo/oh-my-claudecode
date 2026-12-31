@@ -55,6 +55,7 @@ import { renderSessionSummary } from "./elements/session-summary.js";
 import { renderLastTool } from "./elements/last-tool.js";
 import { renderJev } from "./elements/jev.js";
 import { renderAttention } from "./elements/attention.js";
+import { renderCheckQueue } from "./elements/check-queue.js";
 
 /**
  * ANSI escape sequence regex (matches the sequences stripped by stringWidth).
@@ -573,6 +574,11 @@ export async function render(
   if (enabledElements.backgroundTasks) {
     const bg = renderBackground(context.backgroundTasks, hudLabels);
     if (bg) rendered.set("background", bg);
+  }
+
+  if (enabledElements.checkQueue) {
+    const queue = renderCheckQueue(context.checkQueue ?? null, hudLabels);
+    if (queue) rendered.set("checkQueue", queue);
   }
 
   const showCounts = enabledElements.showCallCounts ?? true;

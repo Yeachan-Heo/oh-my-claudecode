@@ -45,6 +45,7 @@ import { isHudDebugOn } from "./debug.js";
 import { alignHudOutput, render } from "./render.js";
 import { resolveCostForecastSettings, updateCostForecast } from "./cost-forecast.js";
 import { detectApiKeySource } from "./elements/api-key-source.js";
+import { readCheckQueueWait } from "./elements/check-queue.js";
 import { refreshMissionBoardState } from "./mission-board.js";
 import { sanitizeOutput } from "./sanitize.js";
 import { estimatePayloadFromTranscriptPath } from "./payload-estimate.js";
@@ -616,6 +617,8 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
     const attentionOn = config.elements.attention === true;
     if (attentionOn && process.env.OMC_ATTENTION === "1") spawnAttentionRefresh(cwd);
     const attention = attentionOn ? readAttentionForHud(process.env, cwd) : null;
+    // The queue place is read only when the element is on; readCheckQueueWait itself reads nothing while no queue folder exists.
+    const checkQueue = config.elements.checkQueue && stdin.session_id ? await readCheckQueueWait(stdin.session_id) : null;
     const contextPercent = getContextPercent(stdin);
     const payloadEstimate = estimatePayloadFromTranscriptPath(resolvedTranscriptPath);
 
@@ -698,6 +701,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       accountSession: accountsDir !== null,
       accountPool: accountsDir && config.elements.accountPool !== false ? accountPoolView(accountsDir, stdin.session_id ?? null, Date.now()) : null,
       attention,
+      checkQueue,
       payloadEstimate,
       sessionId: stdin.session_id,
     };

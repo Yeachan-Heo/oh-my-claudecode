@@ -10,7 +10,7 @@ import { Buffer } from 'node:buffer';
 import process from 'node:process';
 import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
-import { existsSync, readFileSync, writeFileSync, mkdirSync, appendFileSync, renameSync, unlinkSync } from 'fs';
+import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync, appendFileSync, renameSync, unlinkSync } from 'fs';
 import { basename, join, dirname, resolve } from 'path';
 import { homedir, tmpdir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -19,6 +19,7 @@ import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { downscaledCopyPath, downscaledSourceStateName, imageMaxPx, isDownscaleSource, takeDownscaledSource } from './lib/png-resize.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
+import { getGlobalOmcStatePath } from './lib/global-state-root.mjs';
 import { isTddWriteCall, isTestCommand, readTddRules, recordTddBackgroundTest, recordTddFields, tddBackgroundOutputPathOfLaunch, tddBackgroundTaskIdOfLaunch, tddFieldsOfBackgroundRead, tddFieldsOfBash, tddFieldsOfBashWrite, tddFieldsOfTaskOutput, tddFieldsOfWrite, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { isBackgroundCall } from './lib/background-call.mjs';
@@ -2143,6 +2144,35 @@ async function settleBackgroundLimitPost(payload) {
   } catch { /* fail-open: the record ends at the next Stop or its expiry */ }
 }
 
+// The check-queue slot of a Bash or Monitor call ends with the call (scripts/lib/check-queue.mjs). A background call keeps the slot for its own
+// command. Without a tool ticket file the queue module is not loaded. Fail-open.
+async function settleCheckQueueTicket(payload) {
+  const toolName = payload.tool_name || payload.toolName || '';
+  if (!/^(bash|monitor)$/i.test(toolName) || typeof payload.session_id !== 'string' || typeof payload.tool_use_id !== 'string') return;
+  if (!hasToolTicketFile()) return;
+  try {
+    const toolInput = payload.tool_input || payload.toolInput || {};
+    const response = payload.tool_response ?? payload.toolOutput;
+    const background = /^monitor$/i.test(toolName) || isBackgroundCall(toolName, toolInput, payload) || typeof response?.backgroundTaskId === 'string';
+    const lib = await import(pathToFileURL(join(__dirname, 'lib', 'check-queue.mjs')).href);
+    lib.settleToolTicket({
+      sessionId: payload.session_id,
+      toolUseId: payload.tool_use_id,
+      command: typeof toolInput.command === 'string' ? toolInput.command : '',
+      background,
+    });
+  } catch { /* fail-open: the ticket ends with its session or after 30 minutes */ }
+}
+
+// Whether the check-queue directory holds a tool ticket file. Read before the queue module is loaded.
+function hasToolTicketFile() {
+  try {
+    return readdirSync(getGlobalOmcStatePath('check-queue')).some((name) => name.startsWith('tool-'));
+  } catch {
+    return false;
+  }
+}
+
 // The requires notice of a run that starts through the Skill tool (ralph, autopilot, team). It is shown once per session: keyword-detector
 // records the notice it shows under the same name, so a run started by /team is not named again here. Without a valid session id the
 // notice is shown and nothing is recorded. Returns '' when there is nothing to show. Never throws.
@@ -2180,6 +2210,7 @@ async function main() {
     const realResponse = parsed.tool_response || parsed.toolOutput || '';
     const maskedData = maskedCallData(data, secretLiterals);
     await settleBackgroundLimitPost(parsed);
+    await settleCheckQueueTicket(parsed);
     // Opt-in shape probe of the tool result (OMC_PROBE_TOOL_RESPONSE=<file>): records the shape and never changes the answer.
     if (process.env.OMC_PROBE_TOOL_RESPONSE) appendToolResponseProbe(process.env.OMC_PROBE_TOOL_RESPONSE, maskedData);
     if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('PostToolUse', maskedData), () => {});

@@ -452,6 +452,37 @@ describe('worker-bootstrap', () => {
 
   });
 
+  describe('check queue instruction', () => {
+    const originalCheckQueue = process.env.OMC_CHECK_QUEUE;
+    const sentence = 'Run full test suites, builds and type checks through:';
+
+    afterEach(() => {
+      if (originalCheckQueue === undefined) {
+        delete process.env.OMC_CHECK_QUEUE;
+      } else {
+        process.env.OMC_CHECK_QUEUE = originalCheckQueue;
+      }
+    });
+
+    it('tells the worker to run heavy checks through omc queue run when OMC_CHECK_QUEUE is 1', () => {
+      process.env.OMC_CHECK_QUEUE = '1';
+      const overlay = generateWorkerOverlay(baseParams);
+      expect(overlay).toContain(sentence);
+      expect(overlay).toContain('queue run -- <command>');
+    });
+
+    it.each([undefined, '0'])('leaves the instruction out when OMC_CHECK_QUEUE is %s', (value) => {
+      if (value === undefined) {
+        delete process.env.OMC_CHECK_QUEUE;
+      } else {
+        process.env.OMC_CHECK_QUEUE = value;
+      }
+      const overlay = generateWorkerOverlay(baseParams);
+      expect(overlay).not.toContain(sentence);
+      expect(overlay).not.toContain('queue run -- <command>');
+    });
+  });
+
   describe('getWorkerEnv', () => {
     it('returns correct env vars', () => {
       const env = getWorkerEnv('my-team', 'worker-2', 'gemini');

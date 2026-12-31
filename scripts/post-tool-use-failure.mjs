@@ -5,12 +5,13 @@
 // Writes last-tool-error-state.json (session-scoped) or last-tool-error.json (legacy)
 // with tool name, input preview, error, and retry count
 
-import { existsSync, readFileSync, mkdirSync } from 'fs';
+import { existsSync, readFileSync, readdirSync, mkdirSync } from 'fs';
 import { join, sep, resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';
 import { clearDeckEntry } from './lib/deck-events.mjs';
 import { isBackgroundCall } from './lib/background-call.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
+import { getGlobalOmcStatePath } from './lib/global-state-root.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { recordTddFields, tddFieldsOfBash, tddFieldsOfTaskOutput, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME, readTddRules, tddFieldsOfBashWrite } from './lib/tdd-guard.mjs';
 // Repeated-failure series (counting, steering texts and the state): see lib/failure-series-state.mjs.
@@ -345,6 +346,27 @@ async function releaseBackgroundLimitReservation(payload) {
   } catch { /* fail-open */ }
 }
 
+// Whether the check-queue directory holds a tool ticket file. Read before the queue module is loaded.
+function hasToolTicketFile() {
+  try {
+    return readdirSync(getGlobalOmcStatePath('check-queue')).some((name) => name.startsWith('tool-'));
+  } catch {
+    return false;
+  }
+}
+
+// The check-queue slot of a failed Bash or Monitor call ends with the call (scripts/lib/check-queue.mjs). The queue module loads only when a
+// tool ticket file exists. Fail-open.
+async function releaseCheckQueueTicket(payload) {
+  const toolName = payload.tool_name || payload.toolName || '';
+  if (!/^(bash|monitor)$/i.test(toolName) || typeof payload.session_id !== 'string' || typeof payload.tool_use_id !== 'string') return;
+  if (!hasToolTicketFile()) return;
+  try {
+    const lib = await import('./lib/check-queue.mjs');
+    lib.releaseToolTicket({ sessionId: payload.session_id, toolUseId: payload.tool_use_id });
+  } catch { /* fail-open */ }
+}
+
 async function main() {
   // Skip guard: honor DISABLE_OMC and OMC_SKIP_HOOKS (see issues #838, #3253).
   // Token `post-tool-use-failure` is preferred; `post-tool-use` is accepted for
@@ -373,6 +395,7 @@ async function main() {
     const data = secretWithheld ? withheldCallData(parsed, secretWithheld) : parsed;
     const maskedData = maskedCallData(data, secretLiterals);
     await releaseBackgroundLimitReservation(parsed);
+    await releaseCheckQueueTicket(parsed);
 
     // A failed tool answers its own Stream Deck entry too; the failure output never reaches PostToolUse.
     clearDeckEntry(data?.session_id || data?.sessionId, { toolUseId: data?.tool_use_id || null, toolName: data?.tool_name || null, toolInput: data?.tool_input || null });

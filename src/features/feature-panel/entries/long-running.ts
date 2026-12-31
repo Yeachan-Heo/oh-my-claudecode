@@ -265,7 +265,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'A command run with omc queue run waits for a free check slot, up to 10 minutes, before it starts.',
+        text: 'A command run with omc queue run waits for a free check slot, up to 10 minutes, before it starts. Set to 1, Claude\'s heavy test, build and type-check commands wait too, up to 9 minutes.',
       },
       {
         kind: 'writes-files',
@@ -275,7 +275,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'removes-protection',
         when: 'off',
-        text: 'Off, a command run with omc queue run starts at once, so full test runs of several sessions can overlap.',
+        text: 'Off (0), a command run with omc queue run starts at once, and so do Claude\'s heavy commands, so full test runs of several sessions can overlap.',
       },
     ],
     surface: 'session',

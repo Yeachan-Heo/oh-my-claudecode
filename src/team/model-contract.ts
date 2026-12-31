@@ -1157,6 +1157,13 @@ export function getWorkerEnv(
   if (env.OMC_TEAM_WORKER_REPORTS === '1') {
     workerEnv.OMC_TEAM_WORKER_REPORTS = '1';
   }
+  // The check queue is shared by the team: a worker takes the leader's switch and slot count, each only when the leader sets it.
+  if (env.OMC_CHECK_QUEUE) {
+    workerEnv.OMC_CHECK_QUEUE = env.OMC_CHECK_QUEUE;
+  }
+  if (env.OMC_CHECK_QUEUE_SLOTS) {
+    workerEnv.OMC_CHECK_QUEUE_SLOTS = env.OMC_CHECK_QUEUE_SLOTS;
+  }
 
   for (const key of WORKER_MODEL_ENV_ALLOWLIST) {
     const value = env[key];

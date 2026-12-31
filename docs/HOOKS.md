@@ -179,6 +179,78 @@ After a failed review, no new review starts for 10 minutes. A session runs one r
 
 The full list of advisor variables is in [REFERENCE.md](REFERENCE.md#environment-variables).
 
+## Check queue (opt-in, `OMC_CHECK_QUEUE=1`)
+
+`omc queue run` and two hooks share the check slots of the computer (see [Check Queue](REFERENCE.md#check-queue)). `OMC_CHECK_QUEUE` has two meanings:
+
+| Value | `omc queue run -- <command...>` | Heavy `Bash` or `Monitor` call of Claude |
+|-------|--------------------------------|------------------------------------------|
+| unset | waits for a slot | starts at once |
+| `1` | waits for a slot | waits for a slot (`check-queue-hook.mjs`) |
+| `0` | starts at once | starts at once |
+
+Any value other than `0` keeps `omc queue run` on the queue; only `1` turns on the hook. Both are bypassed when `CI` is set to a non-empty value, and on Windows.
+
+### `check-queue-hook.mjs` (PreToolUse)
+
+Registered on `PreToolUse` for the matcher `Bash|Monitor`, with a 600 s timeout. With `OMC_CHECK_QUEUE=1`, a call whose command is heavy (see [What counts as heavy](#what-counts-as-heavy)) takes a waiting ticket and waits for a slot before it runs.
+
+- The wait lasts at most 9 minutes. Then the call starts without a slot, and the context says `[OMC] The check queue was full for 9 minutes, so this command starts without a slot.`
+- A wait longer than 5 seconds adds `[OMC] This command waited <n>s for a check slot (started at position <p>).` to the context.
+- The hook never denies the call and never changes its input. A failure at any step lets the call start without a slot.
+- The ticket is `tool-<id>.json` in `check-queue/` under the OMC state root. `<id>` is the first 32 hex digits of the SHA-256 of `session_id:tool_use_id`.
+- Once granted, the session process holds the slot until the call settles (see below).
+
+### `check-queue-release.mjs`
+
+Registered for `PermissionDenied` (matcher `Bash|Monitor`), `PostToolBatch`, `Stop` and `Interrupt` (matcher `*`), each with a 5 s timeout. It frees the tool tickets that PostToolUse never settles:
+
+- `PermissionDenied`: the ticket of the denied call.
+- `PostToolBatch`: the tickets of every call the batch lists. A call denied by hand ends in a batch too, so this covers it.
+- `Stop`: the tool tickets of the main agent. A subagent's tickets stay.
+- `Interrupt`: every tool ticket of the session, its subagents included. Tickets of other sessions stay.
+
+These events free only tool tickets. A command that became a background process keeps its slot until that process ends. `PostToolBatch` is registered without a useful matcher, so each batch starts one short node process even with `OMC_CHECK_QUEUE` unset. The hook exits at once when the queue holds no tool ticket file.
+
+A subagent's tool tickets are freed by `subagent-tracker.mjs stop` after the tracker has settled the subagent's background records. A stop that the tracker blocks keeps them. With `OMC_SKIP_HOOKS=subagent-tracker` the tracker does not run, and those tickets end by the rules in the next section.
+
+### Settling a tool ticket (PostToolUse)
+
+`post-tool-verifier.mjs` frees the ticket of a `Bash` or `Monitor` call when the call returns. A background call (`run_in_background: true`, a `backgroundTaskId` in the result, or any `Monitor` call) keeps the slot for the one command it started: the only child process of the session that started after the slot was granted and whose command line contains the first 80 characters of the command's first line. Zero or several matches free the slot. The command line is read with `ps` and never stored. A failed call (`post-tool-use-failure.mjs`) frees its ticket outright, without that check.
+
+A holding tool ticket ends when its session process ends, and 30 minutes after the slot was granted. A waiting one ends 30 minutes after it was created. The slot of a background command ends with that command's process.
+
+### What counts as heavy
+
+`scripts/lib/heavy-check.mjs` reads the command as a list of simple commands. The first heavy simple command decides, and the call waits once. The ticket stores that command's label: the program and its script, goal or subcommand (for example `npm test`), never the arguments.
+
+| Heavy | Light |
+|-------|-------|
+| `vitest`, `jest`, `pytest`, `phpunit`, `rspec` without a test file, also with only a directory: `pytest tests/`, `vitest run src/` | with a test file or a `::` test id |
+| scripts `test`, `build`, `typecheck`, `type-check`, `tsc`, `test:*`, `build:*` of `npm`, `pnpm`, `yarn` and `bun`, with or without `run` | a script with a member `watch`, `dev`, `serve`, `ui` or `start`; a test script with a test file |
+| `tsc`, `vue-tsc` | `tsc --version`, `tsc --init`, `-w` |
+| `go test ./...`, `go build ./...` | `go test ./pkg/a`, `go test` (no `...` argument) |
+| `cargo test`, `cargo build`, `cargo check`, `cargo clippy` | `cargo test <name>`, `-p <crate>` |
+| `make` without a target, `make test`, `make build`; `mvn` and `gradle` with `test`, `build`, `package` or `verify` | other `make` targets; other Maven or Gradle goals |
+
+Rules:
+
+- A test file is a word that does not start with `-` and ends in `.test.<ext>`, `.spec.<ext>`, `_test.<ext>`, `_spec.rb` or `Test.php` (`.py` as well for pytest), or a word containing `::`. The value after `--config`, `-c`, `--root`, `--dir`, `--project`, `--reporter`, `--outputFile`, `-k`, `-m`, `-t` or `-o` is not a test file.
+- `--help`, `--version`, `--watch`, `--ui` and `--list` make a command light wherever they stand, and so does `watch` or `dev` as the first argument. `-w` makes `tsc`, `vue-tsc`, `vitest` and `jest` light.
+- Skipped before the program name: a leading `NAME=value` assignment, the redirections, `timeout N` (one duration word only), `poetry run`, `bundle exec`, `uv run`, `pnpm exec`, `npx` and `bunx`.
+- For `npm`, `pnpm`, `yarn` and `bun`, the options before the script name are skipped: `--prefix X`, `-C X`, `-w X`, `--workspace X`, `--filter X`, `-r` and `--recursive`.
+- `python -m pytest` and `python3 -m pytest` count as `pytest`, `./gradlew` as `gradle`, and `./mvnw` as `mvn`. A program given by path is read by its name.
+
+Not read, so the command starts at once:
+
+- `$(...)`, backticks, `<(...)` and `>(...)` anywhere in the text, so `echo $(npm test)` is light.
+- A subshell `( ... )`, and a control construct that starts a simple command: `if`, `for`, `while`, `until`, `select`, `case` or `{ ... }`.
+- A here-document (`<<`, `<<-`), text the tokenizer rejects (such as an unclosed quote), a `$'...'` string whose escapes do not decode, and a brace list the splitter cannot read exactly.
+- A trailing `&`: `npm test &` is light.
+- A program that is not in the lists, such as `python -m unittest` or `dotnet test`. A heavy name inside an argument does not count: `echo npm test` is light.
+- Options before the duration of `timeout`: `timeout -s KILL 60 npm test` is light.
+- Other watch flags: `jest --watchAll` is heavy, because only `--watch` and `-w` are read.
+
 ## Five-hour limit guard (opt-in, not part of the plugin hook set)
 
 `tools/five-hour-guard/` holds a guard process and a `PreToolUse` hook for people who run many sessions on one Claude subscription. It works only with a Claude subscription (OAuth login) and only while something keeps OMC's usage cache fresh: the OMC status line with rate limits shown (`elements.rateLimits` is not `false`) or a running `omc wait`; without that the guard holds nothing and says so in its log. The guard reads the five-hour usage that OMC already caches (`.usage-cache-anthropic.json` under `plugins/oh-my-claudecode/` in the Claude Code configuration directory). At a threshold (97 % by default) it writes a pause file, and the hook makes the tool calls of the sessions of the account whose reading started the pause wait until the window resets plus a margin; the sessions of other accounts are not held. Nothing is denied and no signal is sent, so sessions stay alive and keep their id. A dead guard releases the sessions after a heartbeat deadline, and a missing, unreadable or expired pause file means "not paused" (fail-open).
@@ -242,6 +314,7 @@ Fires immediately before Claude uses a tool.
 |--------|------|---------|
 | `pre-tool-enforcer.mjs` | Validates rules before tool use | 60s |
 | `budget-gate.mjs` | Run budget, subagent step limit and repeated-call action (see [budget-gate](#budget-gate-budget-gatemjs)) | 5s |
+| `check-queue-hook.mjs` | With `OMC_CHECK_QUEUE=1`, waits for a check slot before a heavy Bash or Monitor command (matcher Bash and Monitor; see [Check queue](#check-queue-opt-in-omc_check_queue1)) | 600s |
 
 Runs on all tool calls (`matcher: "*"`). Enforces agent permission restrictions (e.g., blocking Write/Edit for read-only agents).
 
@@ -385,7 +458,7 @@ With `OMC_TASK_LIST=1`, the status prefix of PreToolUse messages (`[N active, M 
 
 `jev-task-list-state.mjs` is a second entry point of the same storage, kept for tests and for anyone who registered it by hand before. It is not registered in `hooks/hooks.json`: a registration would start one node process for every list call of every user, also while `OMC_TASK_LIST` is unset. If you register it, keep `run.cjs` and the 3 s timeout: the 1.5 s lock wait is sized for the runner's budget of a 3 s hook. When both entry points see one call, the list keeps the call once: the fold skips the second event that carries the same `tool_use_id`.
 
-`scripts/jev-task-list-batch.mjs` writes one row per batch of tool calls to `<log dir>/batches.jsonl`. It is not registered either, because the `PostToolBatch` event is not used by any hook in this repository and its support by the host is unverified. Register it only after checking that the host sends that event.
+`scripts/jev-task-list-batch.mjs` writes one row per batch of tool calls to `<log dir>/batches.jsonl`. It is not registered. `PostToolBatch` is registered for `check-queue-release.mjs` only (see [Check queue](#check-queue-opt-in-omc_check_queue1)), so registering this script would be a separate decision.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -605,6 +678,7 @@ Fires when Claude finishes a response.
 | `persistent-mode.mjs` | Maintains active mode state (ralph, team, etc.) | 20s |
 | `auto-commit.mjs` | Commits the files the turn changed (opt-in, `OMC_AUTO_COMMIT=1`; see `docs/REFERENCE.md`) | 10s |
 | `code-simplifier.mjs` | Auto-simplifies modified files (opt-in) | 10s |
+| `check-queue-release.mjs` | Frees the check-queue tool tickets of the main agent (see [Check queue](#check-queue-opt-in-omc_check_queue1)) | 5s |
 
 The Stop guard is independent of `omcHud.thresholds` and `omcHud.contextLimitWarning` in `settings.json`. Set `OMC_CONTEXT_GUARD_THRESHOLD` to an integer from 1 to 94. Invalid values, including 95 and above, fall back to 75. The guard never blocks a stop for context. Once per session, when usage reaches the threshold, it prints a `systemMessage` for the user (the model does not read it): `[OMC] Context at 77%. You can run /compact now; the session continues either way.` The notice needs a context percentage: in practice that means the OMC HUD is your `statusLine` (see **Context guard without HUD memory** below). The notice does not claim that Claude Code compacts on its own. It shows nothing at 95% usage or higher, and nothing on a context-limit stop or a user abort.
 
@@ -727,6 +801,7 @@ Fires when the user interrupts a turn.
 | Script | Role | Timeout |
 |--------|------|---------|
 | `pending-ask.mjs` | Removes the saved pending `AskUserQuestion` of the session | 3s |
+| `check-queue-release.mjs` | Frees the check-queue tool tickets of the session, its subagents included (see [Check queue](#check-queue-opt-in-omc_check_queue1)) | 5s |
 
 Only with `OMC_RECOVER=1`: the question the session had open is kept on disk for a later resume (see `docs/RECOVER.md`). The hook writes no context.
 

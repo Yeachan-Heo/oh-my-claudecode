@@ -1160,6 +1160,38 @@ function observationsPreCheck(targetPath, env = process.env) {
   return String(env.OMC_OBSERVATIONS ?? '').trim() === '1' ? null : 0;
 }
 
+// check-queue-hook.mjs waits for a check-queue slot only with OMC_CHECK_QUEUE=1, outside CI and off Windows (the same tests the script makes).
+// Returns 0 to exit without starting it, or null to run it.
+function checkQueuePreCheck(targetPath, env = process.env, platform = process.platform) {
+  if (basename(targetPath) !== 'check-queue-hook.mjs') return null;
+  const enabled = env.OMC_CHECK_QUEUE === '1' && (env.CI ?? '') === '' && platform !== 'win32';
+  return enabled ? null : 0;
+}
+
+// The check-queue directory: getGlobalOmcStateRoot() in scripts/lib/global-state-root.mjs, computed here so run.cjs loads no ESM module.
+function checkQueueDir(env = process.env, platform = process.platform) {
+  const { homedir } = require('os');
+  const explicitRoot = String(env.OMC_HOME ?? '').trim();
+  if (explicitRoot) return join(explicitRoot, 'state', 'check-queue');
+  if (platform === 'win32' || platform === 'darwin') {
+    const home = (platform === 'win32' ? env.USERPROFILE : undefined) || env.HOME || homedir();
+    return join(home, '.omc', 'state', 'check-queue');
+  }
+  return join(env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'omc', 'check-queue');
+}
+
+// check-queue-release.mjs frees tool tickets only when the queue holds a tool ticket file (tool-*.json). Without one it exits here.
+// Returns 0 to exit without starting it, or null to run it.
+function checkQueueReleasePreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'check-queue-release.mjs') return null;
+  const { readdirSync } = require('fs');
+  try {
+    return readdirSync(checkQueueDir(env)).some((name) => name.startsWith('tool-')) ? null : 0;
+  } catch {
+    return 0;
+  }
+}
+
 async function runWorker(targetPath, manifestHook, timeoutMs) {
   let worker;
   let terminal = false;
@@ -1448,7 +1480,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || stopFailureRecordPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || memoryHookPreCheck(target) === 0 || observationsPreCheck(target) === 0 || prWatchWakePreCheck(target) === 0 || budgetGuardPreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || stopFailureRecordPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || memoryHookPreCheck(target) === 0 || observationsPreCheck(target) === 0 || prWatchWakePreCheck(target) === 0 || budgetGuardPreCheck(target) === 0 || checkQueuePreCheck(target) === 0 || checkQueueReleasePreCheck(target) === 0) {
     process.exitCode = 0;
   } else if (codeSimplifierPreCheck(target) === 0) {
     process.stdout.write(CONTINUE_LINE);
@@ -1537,6 +1569,8 @@ module.exports = {
   prWatchWakePreCheck,
   budgetGuardPreCheck,
   codeSimplifierPreCheck,
+  checkQueuePreCheck,
+  checkQueueReleasePreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,
