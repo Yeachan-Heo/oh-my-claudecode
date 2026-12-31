@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameS
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getOmcConfigDir } from './config-dir.mjs';
+import { withStateFileLockSync } from './state-lock.mjs';
 
 export const SUMMARY_CHARS = 1500;
 export const MAX_SESSIONS_PER_RUN = 8;
@@ -107,7 +108,8 @@ export function autoMemoryDir(omcRoot, project) {
 }
 
 // The consent to the autonomous memory, one entry per project: { "<project name>": true } in <Claude config dir>/.omc/auto-memory-consent.json.
-// Only `consent on` (the user's yes in omc-setup) and `omc memory relocate` (for a moved project) write an entry, and `consent off` removes it.
+// Only `consent on` (the user's yes in omc-setup) and `omc memory relocate` (for a moved project) write true; `consent off` writes false.
+// A missing entry and a false one both mean no consent, and a false entry keeps the name from taking the consent of a moved project.
 const CONSENT_FILE = 'auto-memory-consent.json';
 const consentFile = () => join(getOmcConfigDir(), CONSENT_FILE);
 
@@ -121,28 +123,45 @@ function readConsent() {
 }
 
 function writeConsent(entries) {
-  mkdirSync(dirname(consentFile()), { recursive: true });
   atomicWriteFileSync(consentFile(), `${JSON.stringify(entries, null, 2)}\n`);
 }
 
-export function setConsent(cwd, on) {
-  const entries = readConsent();
-  const name = projectNameOf(autoMemoryProjectOf(cwd));
-  if (on) entries[name] = true;
-  else delete entries[name];
-  writeConsent(entries);
+// Reads and changes the consent entries under the lock of their file: `change` edits them and returns true when they must be written.
+// A lock that is not taken is an error, so a caller never reports a consent that was not saved.
+function updateConsent(change) {
+  mkdirSync(dirname(consentFile()), { recursive: true });
+  const result = withStateFileLockSync(consentFile(), () => {
+    const entries = readConsent();
+    if (!change(entries)) return false;
+    writeConsent(entries);
+    return true;
+  });
+  if (!result.acquired) throw new Error(`Auto memory consent is locked: ${consentFile()}`);
+  return result.value;
 }
 
-// Gives the consent of a moved project to its new name: the project at `oldPath` had consent and the new name has no entry yet. The old
-// entry stays. Returns whether the new name got consent; with `dryRun` it returns the same answer and writes nothing.
+export function setConsent(cwd, on) {
+  const name = projectNameOf(autoMemoryProjectOf(cwd));
+  updateConsent((entries) => {
+    entries[name] = on === true;
+    return true;
+  });
+}
+
+// Gives the consent of a moved project to its new name: the project at `oldPath` had consent and the new name has no entry yet (true or
+// false). The old entry stays. Returns whether the new name got consent; with `dryRun` it returns the same answer and writes nothing.
 export function carryConsent(oldPath, project, { dryRun = false } = {}) {
-  const entries = readConsent();
   const name = projectNameOf(project);
-  if (entries[movedProjectName(oldPath)] !== true || Object.hasOwn(entries, name)) return false;
+  const oldName = movedProjectName(oldPath);
+  const carries = (entries) => entries[oldName] === true && !Object.hasOwn(entries, name);
+  // Nothing to carry: no lock, no file. The answer is read again under the lock before anything is written.
+  if (!carries(readConsent())) return false;
   if (dryRun) return true;
-  entries[name] = true;
-  writeConsent(entries);
-  return true;
+  return updateConsent((entries) => {
+    if (!carries(entries)) return false;
+    entries[name] = true;
+    return true;
+  });
 }
 
 // The switch of the autonomous memory for the project of `cwd`. OMC_AUTO_MEMORY=0 or false turns it off for every project. OMC_AUTO_MEMORY=1

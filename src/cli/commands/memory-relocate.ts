@@ -46,9 +46,11 @@ const MEMORY_INDEX = 'MEMORY.md';
 const EVENTS_LABEL = 'state/observations/events.db';
 // The session the command names when it settles a move: it has no session of its own.
 const CLI_SESSION = 'cli';
-// Errors of a file system that has no hard links; the copy then goes through an exclusive copy instead.
-const NO_HARD_LINKS = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']);
+// Errors of a file system that has no hard links; the copy then goes through an exclusive copy instead. libuv reports FAT and exFAT
+// as EISDIR.
+const NO_HARD_LINKS = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EISDIR']);
 
+const NOTHING_COPIED = 'Nothing was copied, so nothing was recorded.';
 const NOT_ON_MESSAGE =
   'Nothing to relocate: OMC finds moved projects only with OMC_PROJECT_MOVE=1. Name the old path with --from <path>, or set OMC_PROJECT_MOVE=1.';
 const NOTHING_KNOWN =
@@ -93,6 +95,8 @@ interface Tally {
   kept: number;
   /** Files that the old place and the new one share as they are: nothing to copy. */
   same: number;
+  /** The automatic memory consent was carried to the new name: the old path held data. */
+  consent: boolean;
   failed: boolean;
 }
 
@@ -226,6 +230,19 @@ function keep(run: Run, label: string, oldPath: string): void {
   console.log(`kept the current ${terminalText(label)}; the old one is at ${terminalText(oldPath)}`);
 }
 
+// The target is a shorter start of the old file: a copy that was cut short (a crash, or the power lost during the copy). Nothing is
+// removed; the message names the file to remove by hand before the next run copies it again.
+function cutShort(current: Buffer, incoming: Buffer): boolean {
+  return current.length < incoming.length && incoming.subarray(0, current.length).equals(current);
+}
+
+function keepCut(run: Run, label: string, to: string): void {
+  run.tally.kept += 1;
+  console.log(
+    `kept the current ${terminalText(label)}: it looks like an interrupted copy; remove ${terminalText(to)} by hand to copy it again`,
+  );
+}
+
 function fail(run: Run, label: string, error: unknown): void {
   run.tally.failed = true;
   console.error(`could not copy ${terminalText(label)}: ${errorMessage(error)}`);
@@ -278,7 +295,9 @@ function copyMissing(run: Run, items: CopyItem[]): void {
         note(run, 'copied', item.label);
         continue;
       }
-      if (readFileSync(item.to).equals(incoming)) run.tally.same += 1;
+      const current = readFileSync(item.to);
+      if (current.equals(incoming)) run.tally.same += 1;
+      else if (cutShort(current, incoming)) keepCut(run, item.label, item.to);
       else keep(run, item.label, item.from);
     } catch (error) {
       fail(run, item.label, error);
@@ -336,9 +355,16 @@ function copyClaudeMemory(source: ProjectPlace, run: Run): void {
         run.tally.same += 1;
         continue;
       }
+      // A symbolic link is shared with another file, so it is never a copy cut short.
+      const cut = !isLinkAt(toPath) && cutShort(readFileSync(toPath), readFileSync(fromPath));
       if (name !== MEMORY_INDEX || isLinkAt(toPath)) {
-        keep(run, name, fromPath);
+        if (cut) keepCut(run, name, toPath);
+        else keep(run, name, fromPath);
         continue;
+      }
+      // MEMORY.md is merged as it is; a cut-short one gets the notice, and the merge adds the lines the old file has.
+      if (cut) {
+        console.log(`${terminalText(name)} looks like an interrupted copy: ${terminalText(toPath)} is merged, check it`);
       }
       const merged = appendMissingLines(current, incoming);
       if (merged === current) {
@@ -497,7 +523,10 @@ async function copyFromSource(source: ProjectPlace, run: Run, ctx: Context): Pro
   copyOmcState(source, run, ctx);
   copyAutoMemory(source, run, ctx);
   try {
-    if (carryConsent(source.path, ctx.autoRoot, { dryRun: run.dryRun })) console.log(STAYS_ON);
+    if (carryConsent(source.path, ctx.autoRoot, { dryRun: run.dryRun })) {
+      run.tally.consent = true;
+      console.log(STAYS_ON);
+    }
   } catch (error) {
     fail(run, 'the automatic memory consent', error);
   }
@@ -544,7 +573,7 @@ export async function memoryRelocateCommand(scope: MemoryRelocateScope = {}): Pr
     dryRun,
     history: memoryHistoryOn(env),
     memoryDir: blocked ? null : (located.dir ?? defaultMemoryDir(directory, env)),
-    tally: { copied: 0, merged: 0, kept: 0, same: 0, failed: false },
+    tally: { copied: 0, merged: 0, kept: 0, same: 0, consent: false, failed: false },
   };
 
   // The newest source first: nothing is overwritten, so the first one to supply a file wins.
@@ -552,8 +581,12 @@ export async function memoryRelocateCommand(scope: MemoryRelocateScope = {}): Pr
   for (const source of newestFirst) await copyFromSource(source, run, ctx);
   if (run.tally.failed) return report(1, 'Run the command again to finish the rest.');
 
-  const { copied, merged, kept, same } = run.tally;
-  if (namedPath !== null && copied + merged + kept + same === 0) {
+  // Copied, merged, kept or already the same files, or a carried consent, is data found under the old path.
+  const { copied, merged, kept, same, consent } = run.tally;
+  const found = copied + merged + kept + same > 0 || consent;
+  // Blocked memory is not searched for, so the copy does not say the memory is missing.
+  if (!found && blocked) return report(1, NOTHING_COPIED);
+  if (namedPath !== null && !found) {
     return report(1, `No memory found under ${terminalText(namedPath)}. Nothing was recorded.`);
   }
 
@@ -571,7 +604,7 @@ export async function memoryRelocateCommand(scope: MemoryRelocateScope = {}): Pr
     .filter((source) => source.omcRoot !== null && isDirAt(source.omcRoot) && !sameDir(source.omcRoot, ctx.omcRoot))
     .map((source) => ` Run state, logs and indexes under ${terminalText(source.omcRoot ?? '')} were not copied.`)
     .join('');
-  if (copied + merged + kept === 0) return report(0, `${NOTHING_LEFT}${stateLeft}`);
+  if (copied + merged + kept === 0 && !consent) return report(0, `${NOTHING_LEFT}${stateLeft}`);
   if (dryRun) {
     return report(0, `Dry run, nothing was written. Would copy ${copied} files, merge ${merged}, keep ${kept}.${stateLeft}`);
   }

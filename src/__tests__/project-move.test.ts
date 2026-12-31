@@ -3,6 +3,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { movedProjectName } from '../../scripts/lib/auto-memory-store.mjs';
+import { encodeProjectPath } from '../../scripts/lib/encode-project-path.mjs';
 import { nativeMemoryDir } from '../../scripts/lib/native-memory-dir.mjs';
 import { checkProjectMove, folderKey, placeOf, settleProjectMove } from '../../scripts/lib/project-move.mjs';
 
@@ -67,6 +68,16 @@ describe('project move detection', () => {
     expect(move?.to.path).toBe(realpathSync(b));
     expect(move?.sources.map((source) => source.path)).toEqual([aReal]);
     expect(move?.memoryFiles).toBe(1);
+  });
+
+  it('keeps the recorded memory folder when the folder that now stands for it does not exist', () => {
+    const a = gitProject('a');
+    const memory = writeMemory(a);
+    expect(check(a)).toBeNull();
+
+    process.env.CLAUDE_CODE_PROJECT_DIR_NAME = 'elsewhere';
+    expect(check(a)).toBeNull();
+    expect(recordOf(a).current.memoryDir).toBe(memory);
   });
 
   it('treats a copy of a project as no move and creates no memory folder for the copy', () => {
@@ -325,6 +336,33 @@ describe('placeOf', () => {
     const missing = join(base, 'gone', 'shop');
 
     expect(placeOf(missing, { omcRoot: join(base, 'omc') }).path).toBe(join(realpathSync(base), 'gone', 'shop'));
+  });
+
+  it('keeps a link at the old path as the old path, not the folder it points to', () => {
+    const now = join(base, 'shop-api');
+    mkdirSync(now);
+    const old = join(base, 'shop');
+    symlinkSync(now, old);
+
+    expect(placeOf(old, { omcRoot: join(base, 'omc'), git: false }).path).toBe(join(realpathSync(base), 'shop'));
+  });
+
+  it('takes the memory folder of the old path from its text, not from a repository above it', () => {
+    mkdirSync(join(base, '.git'));
+    const old = join(base, 'work', 'shop');
+
+    expect(placeOf(old, { omcRoot: join(base, 'omc'), git: false }).memoryDir).toBe(
+      join(process.env.CLAUDE_CONFIG_DIR ?? '', 'projects', encodeProjectPath(old), 'memory'),
+    );
+  });
+
+  it('takes the memory folder of the old path from its text while the automatic memory is switched off', () => {
+    process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
+    const old = join(base, 'work', 'shop');
+
+    expect(placeOf(old, { omcRoot: join(base, 'omc'), git: false }).memoryDir).toBe(
+      join(process.env.CLAUDE_CONFIG_DIR ?? '', 'projects', encodeProjectPath(old), 'memory'),
+    );
   });
 
   it('takes the kind of a path from the caller when the old folder is gone', () => {

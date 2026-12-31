@@ -6,6 +6,8 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSyn
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { unsafeCheckpointRoot, gitRoot } from './auto-checkpoint-switch.mjs';
+import { getClaudeConfigDir } from './config-dir.mjs';
+import { encodeProjectPath } from './encode-project-path.mjs';
 import { movedProjectName, realPathOf } from './auto-memory-store.mjs';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
 import { nativeMemoryDir } from './native-memory-dir.mjs';
@@ -92,21 +94,31 @@ function projectMemoryFileOf(omcRoot, realRoot) {
   return join(omcRoot, 'project-memory', `${name}-${hash}.json`);
 }
 
-// The place of a folder with a known kind. omcRoot is kept only for a git checkout with OMC_STATE_DIR: its state is named after the folder.
-function placeAt(path, git, omcRoot, env) {
-  const memoryDir = nativeMemoryDir(path, env);
+// The Claude Code memory folder of a path, from its text and the config directory only. A path that may be gone has no switch or
+// repository of its own to ask: the settings and the .git folders above it belong to whatever stands there now.
+function memoryDirOfText(path) {
+  return join(getClaudeConfigDir(), 'projects', encodeProjectPath(path), 'memory');
+}
+
+// The place of a folder with a known kind, and its memory folder. omcRoot is kept only for a git checkout with OMC_STATE_DIR: its state
+// is named after the folder.
+function placeAt(path, git, omcRoot, env, memoryDir) {
   if (git) return { path, memoryDir, omcRoot: env.OMC_STATE_DIR ? omcRoot : null, projectMemory: null };
   const projectMemory = findWorkspaceRoot(path, env) === null ? projectMemoryFileOf(omcRoot, path) : null;
   return { path, memoryDir, omcRoot: null, projectMemory };
 }
 
 /**
- * The place a folder has now, which may not exist yet or any more. `omcRoot` is the OMC state root of that folder, passed in because
- * the state root can only be resolved asynchronously. `git` is the kind of the folder as the caller knows it (a renamed checkout no
- * longer has a .git folder at its old path); without it the kind is read from the path.
+ * The place of an old path of the project, which may not exist yet or any more, or be a link to the new folder. Only its parent folder
+ * is resolved: the last name stays as text, so a link at the old path is still the old path. `omcRoot` is the OMC state root of that
+ * folder, passed in because the state root can only be resolved asynchronously. `git` is the kind of the folder as the caller knows it
+ * (a renamed checkout no longer has a .git folder at its old path); without it the kind is read from the path. The memory folder comes
+ * from the text of the path (memoryDirOfText), whatever the auto memory switches say.
  */
 export function placeOf(path, { omcRoot, env = process.env, git = gitRoot(path) !== null }) {
-  return placeAt(realPathNearest(path), git, omcRoot, env);
+  const full = resolve(path);
+  const at = join(realPathNearest(dirname(full)), basename(full));
+  return placeAt(at, git, omcRoot, env, memoryDirOfText(at));
 }
 
 const isPlace = (value) => value !== null && typeof value === 'object' && typeof value.path === 'string';
@@ -158,11 +170,18 @@ function movedRecord(record, place) {
   return { ...record, current: place, sources: sources.filter((source) => source.path !== place.path) };
 }
 
+// The memory folder of the current place: the one now, unless it does not exist while the recorded folder holds memory files.
+function memoryDirNow(recorded, now) {
+  if (now === null) return recorded;
+  if (recorded !== null && !existsSync(now) && mdFilesIn(recorded) > 0) return recorded;
+  return now;
+}
+
 // The same folder: the current place takes the new values, but a value the place does not know (null) keeps the recorded one.
 function refreshedCurrent(current, place) {
   return {
     path: place.path,
-    memoryDir: place.memoryDir ?? current.memoryDir,
+    memoryDir: memoryDirNow(current.memoryDir, place.memoryDir),
     omcRoot: place.omcRoot ?? current.omcRoot,
     projectMemory: place.projectMemory ?? current.projectMemory,
   };
@@ -170,14 +189,19 @@ function refreshedCurrent(current, place) {
 
 const paired = (dismissed, a, b) => dismissed.some((pair) => (pair.a === a && pair.b === b) || (pair.a === b && pair.b === a));
 
-// The count of memory files a source keeps in a memory folder other than the current one.
-function memoryFilesOf(source, place) {
-  if (!source.memoryDir || source.memoryDir === place.memoryDir) return 0;
+// The count of memory files (*.md) in a folder; 0 when it cannot be read.
+function mdFilesIn(dir) {
   try {
-    return readdirSync(source.memoryDir, { withFileTypes: true }).filter((entry) => entry.isFile() && entry.name.endsWith('.md')).length;
+    return readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isFile() && entry.name.endsWith('.md')).length;
   } catch {
     return 0;
   }
+}
+
+// The count of memory files a source keeps in a memory folder other than the current one.
+function memoryFilesOf(source, place) {
+  if (!source.memoryDir || source.memoryDir === place.memoryDir) return 0;
+  return mdFilesIn(source.memoryDir);
 }
 
 // A source has data when it keeps memory files, an OMC state folder of its own, a project memory file, or an auto memory store.
@@ -229,7 +253,8 @@ export function checkProjectMove({ directory, omcRoot, env = process.env, readOn
   try {
     const loc = locate(directory, env);
     if (loc === null) return null;
-    const place = placeAt(realPathNearest(loc.root), loc.git, omcRoot, env);
+    const current = realPathNearest(loc.root);
+    const place = placeAt(current, loc.git, omcRoot, env, nativeMemoryDir(current, env));
     if (readOnly) return advance(loadRecord(loc), place, omcRoot).proposal;
     return inLock(loc, () => {
       const record = loadRecord(loc);

@@ -42,8 +42,12 @@ import { historyDirOf, readChanges, recordMemoryChanges } from '../../../../scri
 import { checkProjectMove } from '../../../../scripts/lib/project-move.mjs';
 import { resolveOmcStateRoot } from '../../../../scripts/lib/state-root.mjs';
 
-// The events database copy can be made to find a database of the new place that appeared in the meantime.
-const hooks = vi.hoisted(() => ({ beforeVacuum: null as (() => void) | null }));
+// The events database copy can be made to find a database of the new place that appeared in the meantime. A file system without hard
+// links makes linkSync fail with EISDIR (FAT and exFAT on Windows); `linkFails` makes every link fail that way, after its hook ran.
+const hooks = vi.hoisted(() => ({
+  beforeVacuum: null as (() => void) | null,
+  linkFails: null as ((to: string) => void) | null,
+}));
 
 vi.mock('../../../../scripts/lib/observation-store.mjs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../../scripts/lib/observation-store.mjs')>();
@@ -52,6 +56,18 @@ vi.mock('../../../../scripts/lib/observation-store.mjs', async (importOriginal) 
     vacuumEventsInto: (from: string, to: string) => {
       hooks.beforeVacuum?.();
       actual.vacuumEventsInto(from, to);
+    },
+  };
+});
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    linkSync: (...args: Parameters<typeof actual.linkSync>) => {
+      if (hooks.linkFails === null) return actual.linkSync(...args);
+      hooks.linkFails(String(args[1]));
+      throw Object.assign(new Error(`EISDIR: illegal operation on a directory, link '${String(args[1])}'`), { code: 'EISDIR' });
     },
   };
 });
@@ -189,6 +205,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   hooks.beforeVacuum = null;
+  hooks.linkFails = null;
   rmSync(root, { recursive: true, force: true });
   for (const [name, value] of Object.entries(savedEnv)) setEnv(name, value);
   for (const name of Object.keys(savedEnv)) delete savedEnv[name];
@@ -239,6 +256,107 @@ describe('omc memory relocate', () => {
 
     expect(await run({ project, from: oldPath })).toBe(0);
     expect(read(join(ccMemoryOf(project), 'x.md'))).toBe('old\n');
+  });
+
+  it('reads the memory of an old path inside another repository, not the one above the old path', async () => {
+    execFileSync('git', ['init', '-q', work]);
+    const project = gitProject('shop-api');
+    const oldPath = join(work, 'shop');
+    write(join(ccMemoryOf(oldPath), 'x.md'), 'old\n');
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(read(join(ccMemoryOf(project), 'x.md'))).toBe('old\n');
+  });
+
+  it('copies the memory of the old path while the automatic memory is switched off', async () => {
+    setEnv('CLAUDE_CODE_DISABLE_AUTO_MEMORY', '1');
+    const project = gitProject('shop-api');
+    const oldPath = join(work, 'shop');
+    write(join(ccMemoryOf(oldPath), 'x.md'), 'old\n');
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(read(join(ccMemoryOf(project), 'x.md'))).toBe('old\n');
+  });
+
+  it('copies through an exclusive copy where the file system refuses hard links with EISDIR', async () => {
+    hooks.linkFails = () => undefined;
+    const project = gitProject('shop-api');
+    const oldPath = join(work, 'shop');
+    write(join(ccMemoryOf(oldPath), 'x.md'), 'X\n');
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(read(join(ccMemoryOf(project), 'x.md'))).toBe('X\n');
+    expect(readdirSync(ccMemoryOf(project))).toEqual(['x.md']);
+  });
+
+  it('keeps a target that appears while the hard link fails, and names the file that was not copied', async () => {
+    const project = gitProject('shop-api');
+    const oldPath = join(work, 'shop');
+    write(join(ccMemoryOf(oldPath), 'x.md'), 'old\n');
+    hooks.linkFails = (to) => write(to, 'other\n');
+
+    expect(await run({ project, from: oldPath })).toBe(1);
+    expect(stderrText()).toContain('could not copy x.md');
+    expect(read(join(ccMemoryOf(project), 'x.md'))).toBe('other\n');
+    expect(readdirSync(ccMemoryOf(project))).toEqual(['x.md']);
+  });
+
+  it('says a target that is a shorter start of the old file looks like an interrupted copy, and names it', async () => {
+    const project = gitProject('shop-api');
+    const oldPath = join(work, 'shop');
+    const target = join(ccMemoryOf(project), 'x.md');
+    write(join(ccMemoryOf(oldPath), 'x.md'), 'old\nlonger\n');
+    write(target, 'old\n');
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(read(target)).toBe('old\n');
+    expect(stdoutText()).toContain(`it looks like an interrupted copy; remove ${target} by hand`);
+  });
+
+  it('counts a carried consent as data found under the old path', async () => {
+    const project = gitProject('shop-api');
+    const oldPath = join(work, 'shop');
+    write(consentFile(), JSON.stringify({ [movedProjectName(oldPath)]: true }));
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(stdoutText()).toContain('Automatic memory stays on for this project.');
+    expect(stderrText()).not.toContain('No memory found');
+    expect(autoMemoryEnabled({}, project)).toBe(true);
+  });
+
+  it('does not say the memory is missing when the settings of the project keep it out of the copy', async () => {
+    const project = gitProject('shop-api');
+    write(join(project, '.claude', 'settings.json'), JSON.stringify({ autoMemoryDirectory: join(work, 'elsewhere') }));
+    const oldPath = join(work, 'shop');
+    write(join(ccMemoryOf(oldPath), 'x.md'), 'old\n');
+
+    expect(await run({ project, from: oldPath })).toBe(1);
+    expect(stdoutText()).toContain('The settings of this project choose where Claude Code keeps its memory, so it was not copied.');
+    expect(stderrText()).toContain('Nothing was copied, so nothing was recorded.');
+    expect(stderrText()).not.toContain('No memory found');
+  });
+
+  it('keeps consent off through a move when the new name was switched off', async () => {
+    const project = gitProject('shop-api');
+    const oldPath = join(work, 'shop');
+    write(join(ccMemoryOf(oldPath), 'x.md'), 'old\n');
+    // `consent off` of the new name writes false under the name of the project (its real path, so movedProjectName gives the same name).
+    write(consentFile(), JSON.stringify({ [movedProjectName(oldPath)]: true, [movedProjectName(project)]: false }));
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(autoMemoryEnabled({}, project)).toBe(false);
+    expect(stdoutText()).not.toContain('Automatic memory stays on for this project.');
+  });
+
+  it('keeps consent off through a move when the old name was switched off', async () => {
+    const project = gitProject('shop-api');
+    const oldPath = join(work, 'shop');
+    write(join(ccMemoryOf(oldPath), 'x.md'), 'old\n');
+    write(consentFile(), JSON.stringify({ [movedProjectName(oldPath)]: false }));
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(autoMemoryEnabled({}, project)).toBe(false);
+    expect(stdoutText()).not.toContain('Automatic memory stays on for this project.');
   });
 
   it('writes nothing in dry-run: the listed decisions, the target files and the consent file stay the same', async () => {
@@ -578,7 +696,7 @@ describe('omc memory relocate', () => {
     expect(await run({ project, from: oldPath })).toBe(1);
     expect(stderrText()).toContain('could not copy state/observations/events.db');
     expect(read(eventsDbPath(newState))).toBe('other');
-    expect(readdirSync(newState).filter((name) => name.includes('.tmp-'))).toEqual([]);
+    expect(readdirSync(dirname(eventsDbPath(newState))).filter((name) => name.includes('.tmp-'))).toEqual([]);
     closeEvents(source);
   });
 
