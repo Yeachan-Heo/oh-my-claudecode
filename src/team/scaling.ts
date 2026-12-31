@@ -132,6 +132,7 @@ import {
   addToWorkerLaunchFencedCapture,
   discardWorkerLaunchFencedCapture,
   loadWorkerLaunchAttempt,
+  observeWorkerLaunchProvider,
   retireAndCleanupCurrentWorkerLaunchAttempt,
 } from "./worker-launch-ack.js";
 import {
@@ -418,6 +419,21 @@ function workerPaneOwnershipInput(
       ? { tmuxServerIdentity: config.tmux_server_identity }
       : {}),
   };
+}
+
+/** Whether a worker names a pane to address. */
+function workerHasPane(worker: WorkerInfo): boolean {
+  return typeof worker.pane_id === "string" && worker.pane_id.trim().length > 0;
+}
+
+/**
+ * Whether a worker without a pane is provably stopped: it was never launched (no launch attempt), or it is parked with no cleanup pending.
+ * These are the facts `stopWorker` in team-sleep.ts reads. Any other worker without a pane has no proof of its death.
+ */
+function workerStoppedWithoutPane(worker: WorkerInfo): boolean {
+  if (workerHasPane(worker)) return false;
+  if (worker.parked) return !worker.parked.cleanup_pending;
+  return !worker.launch_attempt_id;
 }
 
 /**
@@ -2241,6 +2257,14 @@ export async function scaleDownOwned(
           error: "Cannot remove all workers — at least 1 must remain",
         };
       }
+      // A release of a worker without a pane needs proof that the worker is stopped before any fence is written: a refusal leaves the team as it was.
+      if (options.release) {
+        const unproven = targetWorkers
+          .filter((worker) => !workerHasPane(worker) && !workerStoppedWithoutPane(worker))
+          .map((worker) => worker.name);
+        if (unproven.length > 0)
+          return { ok: false, error: `scale_down_worker_liveness_unknown:missing_pane_id:${unproven.join(",")}` };
+      }
       let operationId = randomUUID();
       let selectedNames = targetWorkers.map((worker) => worker.name);
       const workerIdentity = (
@@ -2745,18 +2769,22 @@ export async function scaleDownOwned(
             ),
           );
         }).catch(() => false);
+      // A release takes a worker without a pane only when that worker is provably stopped: it has no drain, no pane close and no final
+      // pane check. Any other worker without a pane fails the fence, as before.
+      const stoppedWithoutPane = new Set(
+        options.release
+          ? targetWorkers.filter(workerStoppedWithoutPane).map((worker) => worker.name)
+          : [],
+      );
       const unaddressableWorkers = targetWorkers
-        .filter(
-          (worker) =>
-            typeof worker.pane_id !== "string" ||
-            worker.pane_id.trim().length === 0,
-        )
+        .filter((worker) => !workerHasPane(worker) && !stoppedWithoutPane.has(worker.name))
         .map((worker) => worker.name);
       if (unaddressableWorkers.length > 0) {
         const reason = `scale_down_worker_liveness_unknown:missing_pane_id:${unaddressableWorkers.join(",")}`;
         await markScaleDownFailed(reason);
         return { ok: false, error: reason };
       }
+      const paneWorkers = targetWorkers.filter((worker) => !stoppedWithoutPane.has(worker.name));
 
       const removedNames: string[] = [];
       const keptWorktrees: ScaleDownKeptWorktree[] = [];
@@ -2843,7 +2871,7 @@ export async function scaleDownOwned(
       };
       const treeKillSwitch = process.env.OMC_TEAM_KILL_PANE_TREE === "1";
       if (treeKillSwitch)
-        await Promise.all(targetWorkers.map(captureEarlyPaneTree));
+        await Promise.all(paneWorkers.map(captureEarlyPaneTree));
       if (captureUnsaved.length > 0) {
         // The tree of a worker that finishes during the drain is then in memory only; no drain request has gone out, so the scale down
         // fails as a retryable operation instead.
@@ -2855,7 +2883,7 @@ export async function scaleDownOwned(
       // Phase 1: Set workers to 'draining' status. Worktree safety is checked
       // after the drain/kill boundary so active workers can finish and clean up
       // ordinary in-progress work before removal is attempted.
-      for (const w of targetWorkers) {
+      for (const w of paneWorkers) {
         const drainingStatus: WorkerStatus = {
           state: "draining",
           reason: "scale_down requested by leader",
@@ -2874,9 +2902,9 @@ export async function scaleDownOwned(
         while (Date.now() < deadline) {
           // A worker that is drained goes on running until it reports done or its pane dies: what it starts meanwhile is read here.
           if (treeKillSwitch)
-            await Promise.all(targetWorkers.map(captureEarlyPaneTree));
+            await Promise.all(paneWorkers.map(captureEarlyPaneTree));
           const allDrained = await Promise.all(
-            targetWorkers.map(async (w) => {
+            paneWorkers.map(async (w) => {
               const status = await teamReadWorkerStatus(
                 sanitized,
                 w.name,
@@ -2926,7 +2954,9 @@ export async function scaleDownOwned(
       }
 
       // Phase 3: Retire and terminate each exact provider before destructive pane cleanup.
-      for (const worker of targetWorkers) {
+      // A cmux surface never reports its own death: the death of its provider is proved by the launch record after the retirement.
+      const providerDeathProven = new Set<string>();
+      for (const worker of paneWorkers) {
         const paneId = worker.pane_id!;
         const provider =
           worker.launch_descriptor?.provider ?? worker.worker_cli;
@@ -3041,6 +3071,9 @@ export async function scaleDownOwned(
                   if (killed) results.push(killed);
                   lastLiveness = await getOwnedWorkerLiveness(paneOwnership);
                   if (lastLiveness === "dead") return true;
+                  // A closed cmux surface reads as unknown, never dead: a release returns here and takes the provider's death from the launch
+                  // record after the retirement (below). The surface is not closed a second time.
+                  if (options.release && paneOwnership.provider === "cmux" && lastLiveness === "unknown") return true;
                 }
                 paneCleanupError =
                   lastLiveness === "alive"
@@ -3072,6 +3105,16 @@ export async function scaleDownOwned(
           await markScaleDownFailed(reason);
           return { ok: false, error: reason };
         }
+        // The provider's death is proved after the retirement, as the sleep proves it: a cmux pane whose launch record does not prove it fails
+        // the release with the same reason an unknown pane gave before.
+        if (options.release && paneOwnership?.provider === "cmux") {
+          if ((await observeWorkerLaunchProvider(attempt)) !== "dead") {
+            const reason = `pane_cleanup_failed:${worker.name}:pane_liveness_unknown`;
+            await markScaleDownFailed(reason);
+            return { ok: false, error: reason };
+          }
+          providerDeathProven.add(worker.name);
+        }
       }
 
       if (!(await assertScaleDownEffectsAuthority())) {
@@ -3081,13 +3124,17 @@ export async function scaleDownOwned(
         return { ok: false, error: "team_mutation_busy" };
       }
       const liveness = await Promise.all(
-        targetWorkers.map(async (w) => {
+        paneWorkers.map(async (w) => {
           const ownership = w.pane_id
             ? configuredPaneOwnership(config, w.pane_id, w.name)
             : null;
           return [
             w.name,
-            ownership ? await getOwnedWorkerLiveness(ownership) : "unknown",
+            providerDeathProven.has(w.name)
+              ? "dead"
+              : ownership
+                ? await getOwnedWorkerLiveness(ownership)
+                : "unknown",
           ] as const;
         }),
       );
