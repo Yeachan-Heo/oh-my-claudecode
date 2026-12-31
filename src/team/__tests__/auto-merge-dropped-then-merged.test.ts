@@ -314,6 +314,25 @@ describe('dropped leader commits that a worker still has', () => {
     expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
   });
 
+  it('releases a worker that deleted the same line in another file after the leader dropped its removal and restoration', async () => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    commit(config.repoRoot, 'a.txt', 'shared text\n');
+    commit(config.repoRoot, 'b.txt', 'shared text\n');
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'a.txt', '');
+    commit(config.repoRoot, 'a.txt', 'shared text\n');
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'b.txt', '');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:a.txt`)).toBe('shared text');
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:b.txt`)).toBe('');
+    expect((await handle.drainAndStop()).unmerged).toEqual([]);
+  });
+
   it.each([
     ['keeps the removal and edits the replaced line', 'merge', false],
     ['keeps the removal of a short line only', 'short', false],

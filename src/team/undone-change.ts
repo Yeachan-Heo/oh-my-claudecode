@@ -239,10 +239,15 @@ function hasLine(repoRoot: string, commit: string, line: string): boolean {
  * whose removal it is: after a squash or a rebase, the one kept from the commit is in a commit of the worker.
  */
 export function dropsLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
-  const removed = new Set(addedLines(repoRoot, commit, `${commit}^`).flat(2));
-  if (removed.size === 0) return false;
-  const inLeader = new Set(addedLines(repoRoot, tip, leaderSha).flat(2));
-  return addedLines(repoRoot, tip, base).flat(2).some((line) => removed.has(line) && inLeader.has(line));
+  const removed = addedByFile(repoRoot, commit, `${commit}^`);
+  const inLeader = addedByFile(repoRoot, tip, leaderSha);
+  const dropped = addedByFile(repoRoot, tip, base);
+  return Array.from(removed).some(([file, hunks]) => {
+    const lines = new Set(hunks.flat());
+    if (lines.size === 0) return false;
+    const leaderLines = new Set(inLeader.get(file)?.flat());
+    return (dropped.get(file)?.flat() ?? []).some((line) => lines.has(line) && leaderLines.has(line));
+  });
 }
 
 /**
