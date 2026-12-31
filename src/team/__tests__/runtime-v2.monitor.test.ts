@@ -399,6 +399,83 @@ describe('monitorTeamV2 pane-based stall inference', () => {
     }
   });
 
+  it('reads a heartbeat without turn_count as no turns and keeps the snapshot writable', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-empty-heartbeat-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    const teamRoot = teamStateRoot(cwd, 'demo-team');
+    const workerDir = join(teamRoot, 'workers', 'worker-1');
+    await mkdir(workerDir, { recursive: true });
+    await writeFile(join(workerDir, 'status.json'), JSON.stringify({
+      state: 'working', current_task_id: '1', updated_at: new Date().toISOString(),
+    }), 'utf-8');
+    // The read-only worker placeholder written before launch.
+    await writeFile(join(workerDir, 'heartbeat.json'), '{}\n', 'utf-8');
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const first = await monitorTeamV2('demo-team', cwd);
+    const second = await monitorTeamV2('demo-team', cwd);
+
+    expect(first?.workers[0]?.turnsWithoutProgress).toBe(0);
+    expect(second?.workers[0]?.turnsWithoutProgress).toBe(0);
+    const snapshot = JSON.parse(await readFile(join(teamRoot, 'monitor-snapshot.json'), 'utf-8'));
+    expect(snapshot.workerTurnCountByName).toEqual({ 'worker-1': 0 });
+    expect(snapshot.workerTurnBaselineByName).toEqual({});
+  });
+
+  it('does not count a poll without heartbeat.json as lost turns when turns resume', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-missing-heartbeat-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    const workerDir = join(teamStateRoot(cwd, 'demo-team'), 'workers', 'worker-1');
+    await mkdir(workerDir, { recursive: true });
+    const heartbeatPath = join(workerDir, 'heartbeat.json');
+    const writeReports = async (turnCount: number | null) => {
+      const updatedAt = new Date().toISOString();
+      await writeFile(join(workerDir, 'status.json'), JSON.stringify({
+        state: 'working', current_task_id: '1', updated_at: updatedAt,
+      }), 'utf-8');
+      if (turnCount === null) {
+        await rm(heartbeatPath, { force: true });
+        return;
+      }
+      await writeFile(heartbeatPath, JSON.stringify({
+        pid: 1, last_turn_at: updatedAt, turn_count: turnCount, alive: true,
+      }), 'utf-8');
+    };
+    mocks.tmuxExecAsync.mockImplementation(async (args: string[]) => ({
+      stdout: args[0] === 'capture-pane' ? '> \n' : '',
+      stderr: '',
+    }));
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-31T11:00:00.000Z'));
+      await writeReports(100);
+      const first = await monitorTeamV2('demo-team', cwd);
+      expect(first?.workers[0]?.turnsWithoutProgress).toBe(0);
+
+      vi.setSystemTime(new Date('2026-12-31T11:00:01.000Z'));
+      await writeReports(null);
+      const missing = await monitorTeamV2('demo-team', cwd);
+      expect(missing?.workers[0]?.turnsWithoutProgress).toBe(0);
+
+      vi.setSystemTime(new Date('2026-12-31T11:00:02.000Z'));
+      await writeReports(100);
+      const back = await monitorTeamV2('demo-team', cwd);
+      expect(back?.workers[0]?.turnsWithoutProgress).toBe(0);
+      expect(back?.workers[0]?.stallReason).toBeUndefined();
+
+      vi.setSystemTime(new Date('2026-12-31T11:00:03.000Z'));
+      await writeReports(103);
+      const resumed = await monitorTeamV2('demo-team', cwd);
+      expect(resumed?.workers[0]?.turnsWithoutProgress).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does not add up the turns of a worker that takes a few turns between polls', async () => {
     cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-turn-pace-'));
     isolateFixtureRoot(cwd);
