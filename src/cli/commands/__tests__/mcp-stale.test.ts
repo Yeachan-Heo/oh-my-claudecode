@@ -3,7 +3,9 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
+import { configuredServers } from '../../../../scripts/lib/mcp-config.mjs';
 import { recordMcpList } from '../../../../scripts/lib/mcp-list-record.mjs';
+import { getClaudeMcpConfigPath } from '../../../installer/mcp-registry.js';
 import { configuredServersFor } from '../mcp-call.js';
 import { findStaleSessions, runMcpStale } from '../mcp-stale.js';
 
@@ -67,7 +69,7 @@ describe.skipIf(process.platform === 'win32')('omc mcp stale', () => {
   /** Records the list of a session at its start, as SessionStart does: the configured servers, with the ones switched off. */
   function recordStart(sessionId = SESSION, now = START, source: 'startup' | 'resume' = 'startup'): void {
     const servers = configuredServersFor(projectDir, configDir);
-    recordMcpList({ sessionId, source, cwd: projectDir, configDir, servers, now });
+    recordMcpList({ sessionId, source, cwd: projectDir, configDir, servers: () => servers, now });
   }
 
   function printed(): string {
@@ -192,8 +194,45 @@ describe.skipIf(process.platform === 'win32')('omc mcp stale', () => {
     expect(result.sessions).toEqual([expect.objectContaining({ session_id: '../escape', state: 'unknown' })]);
   });
 
-  it('does not judge the time of a startup record: it is written at the start', async () => {
+  it('writes no record when the config cannot be read at the start, and reports the session as unknown, not stale', async () => {
+    writeProjectServers({ linear: httpServer('https://linear.example.com/mcp') });
+    writeFileSync(join(projectDir, '.mcp.json'), '{ "mcpServers": ');
+    // As the SessionStart hook reads the list: no list when a file cannot be read completely.
+    const startServers = () => {
+      let unreadable = false;
+      const found = configuredServers({
+        projectDir,
+        configDir,
+        claudeConfigPath: getClaudeMcpConfigPath(configDir),
+        warn: () => {},
+        onUnreadable: () => {
+          unreadable = true;
+        },
+      });
+      return unreadable ? null : found;
+    };
+    expect(recordMcpList({ sessionId: SESSION, source: 'startup', cwd: projectDir, configDir, servers: startServers, now: START })).toBe(false);
+    // The file is readable again, and the list now differs from what the session started with: still no record, so not stale.
+    writeProjectServers({ linear: httpServer('https://linear.example.com/v2/mcp') });
+    setHost([sessionRow(SESSION)]);
+
+    const result = await findStaleSessions(process.env);
+
+    expect(result.sessions).toEqual([expect.objectContaining({ session_id: SESSION, state: 'unknown', added: [], changed: [], removed: [] })]);
+    expect(await runMcpStale({})).toBe(0);
+  });
+
+  it('reports a startup record written more than 120 s before its start as unknown', async () => {
     recordStart(SESSION, START - 86_400_000);
+    setHost([sessionRow(SESSION)]);
+
+    const [session] = (await findStaleSessions(process.env)).sessions;
+
+    expect(session).toMatchObject({ state: 'unknown', added: [] });
+  });
+
+  it('does not judge a startup record written after its start as late: the hook may run a while after the start', async () => {
+    recordStart(SESSION, START + 300_000);
     setHost([sessionRow(SESSION)]);
 
     const [session] = (await findStaleSessions(process.env)).sessions;
@@ -212,7 +251,7 @@ describe.skipIf(process.platform === 'win32')('omc mcp stale', () => {
   });
 
   it('compares a clear with the list it carries over, though that record is older than the start', async () => {
-    recordMcpList({ sessionId: 'previous-session', source: 'startup', cwd: projectDir, configDir, servers: configuredServersFor(projectDir, configDir), now: START - 86_400_000, ...CLEAR_TARGET });
+    recordMcpList({ sessionId: 'previous-session', source: 'startup', cwd: projectDir, configDir, servers: () => configuredServersFor(projectDir, configDir), now: START - 86_400_000, ...CLEAR_TARGET });
     recordMcpList({ sessionId: SESSION, source: 'clear', cwd: projectDir, configDir, now: START, ...CLEAR_TARGET });
     writeClaudeConfig({ github: httpServer('https://github.example.com/mcp'), linear: httpServer('https://linear.example.com/mcp') });
     setHost([sessionRow(SESSION)]);
@@ -223,7 +262,7 @@ describe.skipIf(process.platform === 'win32')('omc mcp stale', () => {
   });
 
   it('reports a clear whose carried-over record came more than 120 s after the start as unknown', async () => {
-    recordMcpList({ sessionId: 'previous-session', source: 'startup', cwd: projectDir, configDir, servers: configuredServersFor(projectDir, configDir), now: START + 300_000, ...CLEAR_TARGET });
+    recordMcpList({ sessionId: 'previous-session', source: 'startup', cwd: projectDir, configDir, servers: () => configuredServersFor(projectDir, configDir), now: START + 300_000, ...CLEAR_TARGET });
     recordMcpList({ sessionId: SESSION, source: 'clear', cwd: projectDir, configDir, now: START + 300_000, ...CLEAR_TARGET });
     setHost([sessionRow(SESSION)]);
 
@@ -260,6 +299,18 @@ describe.skipIf(process.platform === 'win32')('omc mcp stale', () => {
     const installPath = installPlugin('https://demo.example.com/mcp');
     recordStart();
     writeFileSync(join(installPath, '.mcp.json'), '{');
+    setHost([sessionRow(SESSION)]);
+
+    const result = await findStaleSessions(process.env);
+
+    expect(result.sessions).toEqual([expect.objectContaining({ session_id: SESSION, state: 'unknown', removed: [] })]);
+    expect(await runMcpStale({})).toBe(0);
+  });
+
+  it('reports a session as unknown, not as a removed server, when an enabled plugin directory no longer exists', async () => {
+    const installPath = installPlugin('https://demo.example.com/mcp');
+    recordStart();
+    rmSync(installPath, { recursive: true, force: true });
     setHost([sessionRow(SESSION)]);
 
     const result = await findStaleSessions(process.env);

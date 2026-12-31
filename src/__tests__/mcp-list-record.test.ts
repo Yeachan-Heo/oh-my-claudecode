@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { configuredServers, type ConfiguredServer, type ServerEntry } from '../../scripts/lib/mcp-config.mjs';
 import { mcpFingerprint, recordMcpList } from '../../scripts/lib/mcp-list-record.mjs';
+// @ts-expect-error Local helper module is JavaScript, loaded directly by the tests.
 import { processStartIdentity } from '../../scripts/lib/state-lock.mjs';
 
 type RecordOptions = Parameters<typeof recordMcpList>[0];
@@ -97,7 +98,7 @@ function startup(sessionId: string, overrides: Partial<RecordOptions> = {}): boo
     tmuxSocket: SOCKET,
     hostPid: HOST,
     configDir: null,
-    servers: servers(),
+    servers: () => servers(),
     now,
     ...overrides,
   });
@@ -229,7 +230,7 @@ describe('recordMcpList', () => {
           warnings.push(message);
         },
       });
-      return recordMcpList({ sessionId, source: 'startup', cwd: projectDir, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: found, now: NOW });
+      return recordMcpList({ sessionId, source: 'startup', cwd: projectDir, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: () => found, now: NOW });
     };
 
     expect(recordProject('s-1', ['-y', 'linear-mcp'])).toBe(true);
@@ -250,7 +251,7 @@ describe('recordMcpList', () => {
     startup('s-1');
     const before = readFileSync(recordFile('s-1'), 'utf8');
     expect(
-      recordMcpList({ sessionId: 's-1', source: 'compact', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: servers('x', ['other']), now: NOW + DAY_MS }),
+      recordMcpList({ sessionId: 's-1', source: 'compact', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: () => servers('x', ['other']), now: NOW + DAY_MS }),
     ).toBe(false);
     expect(readFileSync(recordFile('s-1'), 'utf8')).toBe(before);
   });
@@ -262,7 +263,7 @@ describe('recordMcpList', () => {
 
   it('a clear copies servers, disabled and recorded_at from the newest record on the same pane, socket, cwd and host', () => {
     startup('s-1', { now: NOW });
-    startup('s-2', { now: NOW + HOUR_MS, servers: servers('t', ['newer'], true) });
+    startup('s-2', { now: NOW + HOUR_MS, servers: () => servers('t', ['newer'], true) });
     startup('other-pane', { tmuxPane: '%9', now: NOW + 2 * HOUR_MS });
     expect(clear('s-3', { now: NOW + 3 * HOUR_MS })).toBe(true);
     expect(readRecord('s-3')).toMatchObject({
@@ -277,7 +278,7 @@ describe('recordMcpList', () => {
   it.each(['resume', 'fork'] as const)('a %s copies servers, disabled and recorded_at of the record its host process wrote at start', (source) => {
     startup('s-1', { now: NOW });
     expect(
-      recordMcpList({ sessionId: 's-2', source, cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: servers('t', ['changed'], true), now: NOW + HOUR_MS }),
+      recordMcpList({ sessionId: 's-2', source, cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: () => servers('t', ['changed'], true), now: NOW + HOUR_MS }),
     ).toBe(true);
     expect(readRecord('s-2')).toMatchObject({
       source,
@@ -289,20 +290,20 @@ describe('recordMcpList', () => {
 
   it('a resume copies the record of its host process without tmux', () => {
     startup('s-1', { now: NOW });
-    expect(recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, hostPid: HOST, servers: servers('t', ['t'], true), now: NOW + HOUR_MS })).toBe(true);
+    expect(recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, hostPid: HOST, servers: () => servers('t', ['t'], true), now: NOW + HOUR_MS })).toBe(true);
     expect(readRecord('s-2')).toMatchObject({ recorded_at: iso(NOW), servers: mcpFingerprint(servers()) });
   });
 
   it('a resume of a session copies its own record of this host process', () => {
     startup('s-1', { now: NOW });
-    expect(recordMcpList({ sessionId: 's-1', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: servers('t', ['t'], true), now: NOW + HOUR_MS })).toBe(true);
+    expect(recordMcpList({ sessionId: 's-1', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: () => servers('t', ['t'], true), now: NOW + HOUR_MS })).toBe(true);
     expect(readRecord('s-1')).toMatchObject({ source: 'resume', recorded_at: iso(NOW), servers: mcpFingerprint(servers()) });
   });
 
   it('start, a changed list, resume and clear in the same process: the clear carries the list of the start', () => {
     startup('s-1', { now: NOW });
     expect(
-      recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: servers('t', ['changed'], true), now: NOW + HOUR_MS }),
+      recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: () => servers('t', ['changed'], true), now: NOW + HOUR_MS }),
     ).toBe(true);
     expect(clear('s-3', { now: NOW + 2 * HOUR_MS })).toBe(true);
     expect(readRecord('s-3')).toMatchObject({
@@ -316,7 +317,7 @@ describe('recordMcpList', () => {
   it('a resume in a new host process writes the current list, not the list of another process', () => {
     startup('s-1', { now: NOW });
     expect(
-      recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST + 1, servers: servers('t', ['t'], true), now: NOW + HOUR_MS }),
+      recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST + 1, servers: () => servers('t', ['t'], true), now: NOW + HOUR_MS }),
     ).toBe(true);
     expect(readRecord('s-2')).toMatchObject({ recorded_at: iso(NOW + HOUR_MS), host_pid: HOST + 1, servers: mcpFingerprint(servers('t', ['t'], true)) });
   });
@@ -327,7 +328,7 @@ describe('recordMcpList', () => {
     expect(clear('s-9', { now: NOW + HOUR_MS })).toBe(false);
 
     expect(
-      recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: servers('t', ['t'], true), now: NOW + HOUR_MS }),
+      recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: () => servers('t', ['t'], true), now: NOW + HOUR_MS }),
     ).toBe(true);
     expect(readRecord('s-2')).toMatchObject({ recorded_at: iso(NOW + HOUR_MS), host_start: HOST_START, servers: mcpFingerprint(servers('t', ['t'], true)) });
   });
@@ -339,14 +340,14 @@ describe('recordMcpList', () => {
     expect(readRecord('s-1')).toMatchObject({ host_start: null });
 
     expect(
-      recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: servers('t', ['t'], true), now: NOW + HOUR_MS }),
+      recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: () => servers('t', ['t'], true), now: NOW + HOUR_MS }),
     ).toBe(true);
     expect(readRecord('s-2')).toMatchObject({ recorded_at: iso(NOW + HOUR_MS), servers: mcpFingerprint(servers('t', ['t'], true)) });
   });
 
   it('a clear ignores a newer record of another host process on the same pane', () => {
     startup('s-1', { now: NOW });
-    startup('child', { hostPid: HOST + 1, servers: servers('child', ['child-only']), now: NOW + HOUR_MS });
+    startup('child', { hostPid: HOST + 1, servers: () => servers('child', ['child-only']), now: NOW + HOUR_MS });
     expect(clear('s-2', { now: NOW + 2 * HOUR_MS })).toBe(true);
     expect(readRecord('s-2')).toMatchObject({ recorded_at: iso(NOW), servers: mcpFingerprint(servers()) });
   });
@@ -385,9 +386,41 @@ describe('recordMcpList', () => {
 
   it('throws on a servers value that is not the Map configuredServers returns', () => {
     expect(() =>
-      recordMcpList({ sessionId: 's-1', source: 'startup', cwd: CWD, servers: {} as unknown as Map<string, ConfiguredServer>, now: NOW }),
+      recordMcpList({ sessionId: 's-1', source: 'startup', cwd: CWD, servers: () => ({} as unknown as Map<string, ConfiguredServer>), now: NOW }),
     ).toThrow(TypeError);
     expect(existsSync(recordFile('s-1'))).toBe(false);
+  });
+
+  it('throws when servers is not a function', () => {
+    expect(() =>
+      recordMcpList({ sessionId: 's-1', source: 'startup', cwd: CWD, servers: new Map() as unknown as () => Map<string, ConfiguredServer>, now: NOW }),
+    ).toThrow(TypeError);
+  });
+
+  it('writes nothing when the configuration cannot be read completely', () => {
+    expect(startup('s-1', { servers: () => null })).toBe(false);
+    expect(existsSync(recordFile('s-1'))).toBe(false);
+  });
+
+  it('a resume copies the list of its start when the configuration cannot be read now', () => {
+    startup('s-1', { now: NOW });
+    expect(
+      recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: () => null, now: NOW + HOUR_MS }),
+    ).toBe(true);
+    expect(readRecord('s-2')).toMatchObject({ recorded_at: iso(NOW), servers: mcpFingerprint(servers()), disabled: ['github'] });
+  });
+
+  it('reads the configuration only when nothing is carried over', () => {
+    let reads = 0;
+    const counted = (): Map<string, ConfiguredServer> => {
+      reads += 1;
+      return servers();
+    };
+    startup('s-1', { now: NOW, servers: counted });
+    expect(reads).toBe(1);
+    expect(recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: counted, now: NOW + HOUR_MS })).toBe(true);
+    expect(clear('s-3', { now: NOW + 2 * HOUR_MS, servers: counted })).toBe(true);
+    expect(reads).toBe(1);
   });
 
   it('removes at most 100 records whose file is older than 30 days per call and keeps the newer ones', () => {

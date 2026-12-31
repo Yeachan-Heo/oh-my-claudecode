@@ -1135,9 +1135,10 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
 /**
  * Records the MCP server list this session starts with (mcp-lists/<sessionId>.json) for `omc mcp stale`.
  * Off unless OMC_MCP_LIST_RECORD=1: the Claude MCP config is not read otherwise. A compact start keeps its record; a resume or
- * fork in the same host process copies the list that process started with. Best-effort: a failure here never blocks SessionStart.
+ * fork in the same host process copies the list that process started with. The list is not written when the config cannot be
+ * read completely. The start identity probe may run until `deadline` (epoch ms). Best-effort: a failure here never blocks SessionStart.
  */
-async function recordMcpListAtStart(directory, sessionId, source) {
+async function recordMcpListAtStart(directory, sessionId, source, deadline) {
   if (process.env.OMC_MCP_LIST_RECORD !== '1' || !sessionId || source === 'compact') return;
   try {
     const { recordMcpList } = await import(pathToFileURL(join(__dirname, 'lib', 'mcp-list-record.mjs')).href);
@@ -1155,8 +1156,19 @@ async function recordMcpListAtStart(directory, sessionId, source) {
       tmuxSocket: tmuxSocketFromEnv(process.env.TMUX),
       hostPid: resolveHostPid(process.env),
       configDir,
-      // A warning would repeat at every start; the record is diagnostic and needs none.
-      servers: configuredServers({ projectDir: directory, configDir, claudeConfigPath, warn: () => {} }),
+      identityTimeoutMs: Math.max(0, deadline - Date.now()),
+      // Read only when no record of this host process is carried over. A warning would repeat at every start, so none is printed.
+      servers: () => {
+        let unreadable = false;
+        const found = configuredServers({
+          projectDir: directory,
+          configDir,
+          claudeConfigPath,
+          warn: () => {},
+          onUnreadable: () => { unreadable = true; },
+        });
+        return unreadable ? null : found;
+      },
     });
   } catch {
     // Best-effort: an unreadable config or record leaves no record for this session.
@@ -1340,8 +1352,6 @@ async function main() {
     }
     const sessionId = data.sessionId || data.session_id || data.sessionid || '';
     if (directory === null) {
-      // Recorded before the no-workspace return: the record lives under the global state, not under a workspace.
-      await recordMcpListAtStart(rawDirectory, sessionId, data.source);
       // No workspace here, but the registry update checks do not need one, so
       // the HUD update cache still refreshes for users who launch Claude Code
       // outside a repo. It runs detached: this path must answer immediately and
@@ -1360,15 +1370,13 @@ async function main() {
       startSilentAutoUpdateInBackground(rawDirectory);
       refreshUpdateCacheInBackground();
       const beadsContext = await beadsDetectMessage({ cwd: rawDirectory, env: process.env }).catch(() => null);
-      if (beadsContext) {
-        const additionalContext = buildSessionStartAdditionalContext([beadsContext]);
-        console.log(JSON.stringify({
-          continue: true,
-          ...(additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {}),
-        }));
-        return;
-      }
-      console.log(JSON.stringify({ continue: true }));
+      const additionalContext = beadsContext ? buildSessionStartAdditionalContext([beadsContext]) : '';
+      console.log(JSON.stringify({
+        continue: true,
+        ...(additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {}),
+      }));
+      // Last, after the output: the record never delays the context.
+      await recordMcpListAtStart(rawDirectory, sessionId, data.source, sessionStartDeadline);
       return;
     }
     // OpenClaw wake (OMC_OPENCLAW=1 only; not awaited). Only inside a workspace: a null directory never reaches it.
@@ -1396,8 +1404,6 @@ async function main() {
     }
     let pendingRestore = null;
     let pendingRestoreMessage = null;
-
-    await recordMcpListAtStart(directory, sessionId, data.source);
 
     // Restore the newest PreCompact checkpoint after compaction (issue #3730).
     // Only fires when Claude Code signals the session resumed from compaction
@@ -1642,6 +1648,8 @@ ${agentsContent}
     } else {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
     }
+    // Last, after the output: the record never delays the context.
+    await recordMcpListAtStart(directory, sessionId, data.source, sessionStartDeadline);
   } catch (error) {
     console.log(JSON.stringify({ continue: true, suppressOutput: true }));
   }

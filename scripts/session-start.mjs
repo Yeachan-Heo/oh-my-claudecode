@@ -709,9 +709,10 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
 /**
  * Records the MCP server list this session starts with (mcp-lists/<sessionId>.json) for `omc mcp stale`.
  * Off unless OMC_MCP_LIST_RECORD=1: the Claude MCP config is not read otherwise. A compact start keeps its record; a resume or
- * fork in the same host process copies the list that process started with. Best-effort: a failure here never blocks SessionStart.
+ * fork in the same host process copies the list that process started with. The list is not written when the config cannot be
+ * read completely. The start identity probe may run until `deadline` (epoch ms). Best-effort: a failure here never blocks SessionStart.
  */
-async function recordMcpListAtStart(directory, sessionId, source) {
+async function recordMcpListAtStart(directory, sessionId, source, deadline) {
   if (process.env.OMC_MCP_LIST_RECORD !== '1' || !sessionId || source === 'compact') return;
   try {
     const { recordMcpList } = await import(pathToFileURL(join(__dirname, 'lib', 'mcp-list-record.mjs')).href);
@@ -728,8 +729,19 @@ async function recordMcpListAtStart(directory, sessionId, source) {
       tmuxSocket: tmuxSocketFromEnv(process.env.TMUX),
       hostPid: resolveHostPid(process.env),
       configDir,
-      // A warning would repeat at every start; the record is diagnostic and needs none.
-      servers: configuredServers({ projectDir: directory, configDir, claudeConfigPath, warn: () => {} }),
+      identityTimeoutMs: Math.max(0, deadline - Date.now()),
+      // Read only when no record of this host process is carried over. A warning would repeat at every start, so none is printed.
+      servers: () => {
+        let unreadable = false;
+        const found = configuredServers({
+          projectDir: directory,
+          configDir,
+          claudeConfigPath,
+          warn: () => {},
+          onUnreadable: () => { unreadable = true; },
+        });
+        return unreadable ? null : found;
+      },
     });
   } catch {
     // Best-effort: an unreadable config or record leaves no record for this session.
@@ -2722,7 +2734,6 @@ async function main() {
       // Session recovery record (OMC_RECOVER=1) outside a workspace: only the home-scoped root above is touched here. Written before
       // the occupancy probe below, which can run out of its deadline and stop the hook.
       const noWorkspaceSessionId = data.session_id || data.sessionId || '';
-      await recordMcpListAtStart(rawDirectory, noWorkspaceSessionId, data.source);
       let recover = null;
       try {
         recover = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);
@@ -2802,9 +2813,11 @@ async function main() {
           ...(noWorkspaceMessage ? { systemMessage: noWorkspaceMessage } : {}),
           ...(additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {}),
         }));
-        return;
+      } else {
+        console.log(JSON.stringify({ continue: true }));
       }
-      console.log(JSON.stringify({ continue: true }));
+      // Last, after the output: the record never delays the context, and its probe stays within the hook budget.
+      await recordMcpListAtStart(rawDirectory, noWorkspaceSessionId, data.source, sessionStartDeadline);
       return;
     }
     // The bridge writes under the state root of this directory, so it reports only for a workspace anchor (validateCwd above).
@@ -3021,7 +3034,6 @@ async function main() {
     // the plugin-root branch below, consumed by the stale-cache GC scan below.
     let occupancyResolution = null;
     writeSessionStartedMarker(omcRoot, directory, sessionId, data.transcript_path);
-    await recordMcpListAtStart(directory, sessionId, data.source);
     // Public boundary rules snapshot (OMC_PUBLIC_BOUNDARY_LOCK=1): the rules this session starts with. A missing snapshot
     // makes the PreToolUse guard refuse sends, so a failure here never blocks the session start.
     if (process.env.OMC_PUBLIC_BOUNDARY_LOCK === '1') {
@@ -3786,6 +3798,8 @@ ${framed}
     } else {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
     }
+    // Last, after the output: the record never delays the context, and its probe stays within the hook budget.
+    await recordMcpListAtStart(directory, sessionId, data.source, sessionStartDeadline);
   } catch (error) {
     console.log(JSON.stringify({ continue: true, suppressOutput: true }));
   }

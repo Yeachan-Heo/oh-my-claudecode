@@ -23,7 +23,7 @@ const HOST_MAX_BUFFER = 8 * 1024 * 1024;
 const RECORDS_DIR = 'mcp-lists';
 const RECORD_SCHEMA = 1;
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
-/** A record of a start other than startup, written this far before or after the start of its process, holds the list of another start. */
+/** A record written this far before the start of its process, or after it, does not hold the list of that start, except the two cases in evaluateSession. */
 const START_SLACK_MS = 120_000;
 /** A user, local or project server takes effect after a restart; a plugin server needs /reload-plugins. */
 const RESTARTABLE_SOURCES = new Set(['user', 'local', 'project']);
@@ -254,13 +254,13 @@ function configuredServersOf(cwd: string, configDir: string, onUnreadable: () =>
 function evaluateSession(session: HostSession): McpStaleSession {
   const record = readRecord(session.sessionId);
   if (record === null) return unknownSession(session, session.cwd);
-  // The startup record is written at the start, so it is not judged by its time. A clear copies the record of the session it
-  // replaces, which is older than the start, so a clear is judged only when it is late.
-  if (record.source !== 'startup' && session.startedAt !== null) {
+  // A startup record written after the start is the hook's own delay, so it is not judged as late. A clear written before
+  // the start copies the record of the session it replaces, which is older, so it is not judged as early.
+  if (session.startedAt !== null) {
     const offset = Date.parse(record.recordedAt) - session.startedAt;
-    if (offset > START_SLACK_MS || (record.source !== 'clear' && offset < -START_SLACK_MS)) {
-      return unknownSession(session, record.cwd);
-    }
+    const late = record.source !== 'startup' && offset > START_SLACK_MS;
+    const early = record.source !== 'clear' && offset < -START_SLACK_MS;
+    if (late || early) return unknownSession(session, record.cwd);
   }
   // A directory that no longer exists has no config to compare with.
   if (!existsSync(record.cwd)) return unknownSession(session, record.cwd);

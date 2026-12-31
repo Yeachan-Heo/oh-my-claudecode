@@ -10,6 +10,7 @@ interface McpListRecord {
   schema: number;
   session_id: string;
   source: string;
+  recorded_at: string;
   host_pid: number | null;
   config_dir: string | null;
   servers: Record<string, { hash: string; source: string }>;
@@ -19,20 +20,29 @@ interface McpListRecord {
 interface HookRun {
   status: number | null;
   stderr: string;
-  omcHome: string;
+}
+
+/** The directories of one test project. Runs on the same fixture share them, as the runs of one user do. */
+interface Fixture {
+  base: string;
+  project: string;
   configDir: string;
+  omcHome: string;
 }
 
 interface HookRunOptions {
   recording: boolean;
   /** The one variable that names the Claude config directory; the other is unset. */
   configVariable?: 'CLAUDE_CONFIG_DIR' | 'OMC_CLAUDE_CONFIG_DIR';
-  /** Whether the project is a git repository. */
-  git?: boolean;
+  /** The session the hook starts. */
+  sessionId?: string;
+  /** The way the session starts: a fresh start, or a resume of an earlier session in the same process. */
+  source?: 'startup' | 'resume';
 }
 
 const SESSION_ID = 'mcp-hook-session-1';
 const MCP_SERVERS = { linear: { type: 'http', url: 'https://mcp.example.com/linear' } };
+const GITHUB_SERVER = { github: { type: 'http', url: 'https://mcp.example.com/github' } };
 // Variables that would change what the hooks record, or start the plugin branch, when inherited from the test host.
 const UNSET_ENV = [
   'OMC_MCP_LIST_RECORD',
@@ -66,38 +76,54 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-/** Runs a SessionStart hook for a fresh project that has one project-scope MCP server, with recording on or off. */
-function runHook(script: string, { recording, configVariable = 'CLAUDE_CONFIG_DIR', git = true }: HookRunOptions): HookRun {
+/** Writes the project .mcp.json; a run after a write sees the changed servers. */
+function writeProjectServers(fixture: Fixture, servers: Record<string, unknown>): void {
+  writeFileSync(join(fixture.project, '.mcp.json'), JSON.stringify({ mcpServers: servers }));
+}
+
+/** A fresh project with the MCP server of MCP_SERVERS, and the config and OMC home its runs use. */
+function createFixture({ git = true }: { git?: boolean } = {}): Fixture {
   const base = mkdtempSync(join(tmpdir(), 'omc-mcp-hooks-'));
   roots.push(base);
-  const project = join(base, 'project');
-  const configDir = join(base, 'claude');
-  const omcHome = join(base, 'omc-home');
-  mkdirSync(project, { recursive: true });
-  mkdirSync(configDir, { recursive: true });
-  writeFileSync(join(project, '.mcp.json'), JSON.stringify({ mcpServers: MCP_SERVERS }));
+  const fixture: Fixture = {
+    base,
+    project: join(base, 'project'),
+    configDir: join(base, 'claude'),
+    omcHome: join(base, 'omc-home'),
+  };
+  mkdirSync(fixture.project, { recursive: true });
+  mkdirSync(fixture.configDir, { recursive: true });
+  writeProjectServers(fixture, MCP_SERVERS);
   // A git repository makes the project a workspace, so the hook takes the path that records the list.
-  if (git) expect(spawnSync('git', ['init', '-q'], { cwd: project, encoding: 'utf8' }).status).toBe(0);
+  if (git) expect(spawnSync('git', ['init', '-q'], { cwd: fixture.project, encoding: 'utf8' }).status).toBe(0);
+  return fixture;
+}
 
+/** Runs a SessionStart hook in a fixture, with recording on or off. */
+function runHook(script: string, fixture: Fixture, { recording, configVariable = 'CLAUDE_CONFIG_DIR', sessionId = SESSION_ID, source = 'startup' }: HookRunOptions): HookRun {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
-    HOME: base,
-    USERPROFILE: base,
-    OMC_HOME: omcHome,
+    HOME: fixture.base,
+    USERPROFILE: fixture.base,
+    OMC_HOME: fixture.omcHome,
     OMC_HOOK_BACKGROUND_CHILD: '1',
   };
   for (const name of UNSET_ENV) delete env[name];
-  env[configVariable] = configDir;
+  env[configVariable] = fixture.configDir;
   if (recording) env.OMC_MCP_LIST_RECORD = '1';
 
   const result = spawnSync(process.execPath, [script], {
-    cwd: project,
+    cwd: fixture.project,
     env,
-    input: JSON.stringify({ session_id: SESSION_ID, source: 'startup', cwd: project }),
+    input: JSON.stringify({ session_id: sessionId, source, cwd: fixture.project }),
     encoding: 'utf8',
     timeout: 60_000,
   });
-  return { status: result.status, stderr: result.stderr, omcHome, configDir };
+  return { status: result.status, stderr: result.stderr };
+}
+
+function readRecord(fixture: Fixture, sessionId: string): McpListRecord {
+  return JSON.parse(readFileSync(join(fixture.omcHome, 'state', 'mcp-lists', `${sessionId}.json`), 'utf8')) as McpListRecord;
 }
 
 describe.each([
@@ -105,12 +131,11 @@ describe.each([
   ['the installed template', join(installedHooks, 'session-start.mjs')],
 ])('MCP list record written by %s', (_name, script) => {
   it('records the configured servers of the session with OMC_MCP_LIST_RECORD=1', () => {
-    const run = runHook(script, { recording: true });
+    const fixture = createFixture();
+    const run = runHook(script, fixture, { recording: true });
     expect(run.status, run.stderr).toBe(0);
 
-    const recordPath = join(run.omcHome, 'state', 'mcp-lists', `${SESSION_ID}.json`);
-    expect(existsSync(recordPath)).toBe(true);
-    const record = JSON.parse(readFileSync(recordPath, 'utf8')) as McpListRecord;
+    const record = readRecord(fixture, SESSION_ID);
     expect(record).toMatchObject({ schema: 1, session_id: SESSION_ID, source: 'startup', disabled: [] });
     // The hook runs as a child of this test process, so its host process is this process.
     expect(record.host_pid).toBe(process.pid);
@@ -119,27 +144,55 @@ describe.each([
   }, 60_000);
 
   it('writes no record without OMC_MCP_LIST_RECORD=1', () => {
-    const run = runHook(script, { recording: false });
+    const fixture = createFixture();
+    const run = runHook(script, fixture, { recording: false });
     expect(run.status, run.stderr).toBe(0);
-    expect(existsSync(join(run.omcHome, 'state', 'mcp-lists'))).toBe(false);
+    expect(existsSync(join(fixture.omcHome, 'state', 'mcp-lists'))).toBe(false);
   }, 60_000);
 
   it('records the config directory of OMC_CLAUDE_CONFIG_DIR when it is the only one set', () => {
-    const run = runHook(script, { recording: true, configVariable: 'OMC_CLAUDE_CONFIG_DIR' });
+    const fixture = createFixture();
+    const run = runHook(script, fixture, { recording: true, configVariable: 'OMC_CLAUDE_CONFIG_DIR' });
     expect(run.status, run.stderr).toBe(0);
 
-    const recordPath = join(run.omcHome, 'state', 'mcp-lists', `${SESSION_ID}.json`);
-    const record = JSON.parse(readFileSync(recordPath, 'utf8')) as McpListRecord;
-    expect(record.config_dir).toBe(run.configDir);
+    expect(readRecord(fixture, SESSION_ID).config_dir).toBe(fixture.configDir);
   }, 60_000);
 
   it('records the session of a directory without .git', () => {
-    const run = runHook(script, { recording: true, git: false });
+    const fixture = createFixture({ git: false });
+    const run = runHook(script, fixture, { recording: true });
     expect(run.status, run.stderr).toBe(0);
 
-    const recordPath = join(run.omcHome, 'state', 'mcp-lists', `${SESSION_ID}.json`);
-    expect(existsSync(recordPath)).toBe(true);
-    const record = JSON.parse(readFileSync(recordPath, 'utf8')) as McpListRecord;
-    expect(Object.keys(record.servers)).toEqual(['linear']);
+    expect(Object.keys(readRecord(fixture, SESSION_ID).servers)).toEqual(['linear']);
+  }, 60_000);
+
+  it('records the list of a start made after .mcp.json changed', () => {
+    const fixture = createFixture();
+    const first = runHook(script, fixture, { recording: true, sessionId: 'first-session' });
+    expect(first.status, first.stderr).toBe(0);
+    writeProjectServers(fixture, { ...MCP_SERVERS, ...GITHUB_SERVER });
+
+    const second = runHook(script, fixture, { recording: true, sessionId: 'second-session' });
+    expect(second.status, second.stderr).toBe(0);
+
+    expect(Object.keys(readRecord(fixture, 'second-session').servers).sort()).toEqual(['github', 'linear']);
+    expect(Object.keys(readRecord(fixture, 'first-session').servers)).toEqual(['linear']);
+  }, 60_000);
+
+  it('keeps the list and recorded_at of the start when a resume gets a new session id', () => {
+    const fixture = createFixture();
+    const started = runHook(script, fixture, { recording: true, sessionId: 'first-session' });
+    expect(started.status, started.stderr).toBe(0);
+    const startRecord = readRecord(fixture, 'first-session');
+    writeProjectServers(fixture, { ...MCP_SERVERS, ...GITHUB_SERVER });
+
+    const resumed = runHook(script, fixture, { recording: true, sessionId: 'resumed-session', source: 'resume' });
+    expect(resumed.status, resumed.stderr).toBe(0);
+
+    // The resume runs in the same process as the start, so it carries the record of that start: the old list and the old time.
+    const resumeRecord = readRecord(fixture, 'resumed-session');
+    expect(resumeRecord).toMatchObject({ session_id: 'resumed-session', source: 'resume', recorded_at: startRecord.recorded_at });
+    expect(Object.keys(resumeRecord.servers)).toEqual(['linear']);
+    expect(resumeRecord.servers).toEqual(startRecord.servers);
   }, 60_000);
 });

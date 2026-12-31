@@ -21,8 +21,13 @@ export interface RecordMcpListOptions {
   /** The process that runs the hook. A resume, fork or clear copies only a record written by the same process (pid and start time). */
   hostPid?: number | null;
   configDir?: string | null;
-  /** The Map that configuredServers returns. Its servers marked disabled are recorded by name. */
-  servers?: ReadonlyMap<string, ConfiguredServer>;
+  /**
+   * Returns the Map that configuredServers returns, or null when the configuration cannot be read completely. Called only when no
+   * earlier record of the same host process is carried over; null then writes nothing.
+   */
+  servers?: () => ReadonlyMap<string, ConfiguredServer> | null;
+  /** Upper bound in milliseconds for the start identity probe of the host process (Windows starts PowerShell for it). Default 3000. */
+  identityTimeoutMs?: number;
   /** Milliseconds since the epoch, for recorded_at. */
   now?: number;
 }
@@ -35,9 +40,10 @@ export function mcpFingerprint(servers: ReadonlyMap<string, ConfiguredServer>): 
 
 /**
  * Writes {OMC state}/mcp-lists/<sessionId>.json (mode 0600) and returns true. Writes only when OMC_MCP_LIST_RECORD is 1.
- * Returns false, and writes nothing, for a compact, a malformed session id, or a clear with no earlier record of the same
- * tmux pane, socket, working directory and host process (or with no tmux pane or host process). A resume, fork or clear with
- * an earlier record of the same host process copies servers, disabled and recorded_at from it; otherwise a resume or fork writes
- * the current list. Throws on an unknown source, on an invalid servers value, and on I/O errors.
+ * Returns false, and writes nothing, for a compact, a malformed session id, a clear with no earlier record of the same
+ * tmux pane, socket, working directory and host process (or with no tmux pane or host process), or a `servers` call that
+ * returns null. A resume, fork or clear with an earlier record of the same host process copies servers, disabled and recorded_at
+ * from it without calling `servers`; otherwise a resume or fork writes the current list. Throws on an unknown source, on a
+ * `servers` that is not a function, on an invalid value it returns, and on I/O errors.
  */
 export function recordMcpList(options: RecordMcpListOptions): boolean;

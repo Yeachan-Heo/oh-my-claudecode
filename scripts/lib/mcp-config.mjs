@@ -250,8 +250,12 @@ function pluginMcpServers(installPath, sink) {
   return servers;
 }
 
-/** The servers of one plugin. A plugin whose files cannot be read is skipped with a warning, so the other plugins and the config still load. */
+/** The servers of one plugin. A plugin whose directory is missing or whose files cannot be read is skipped with a warning, so the other plugins and the config still load. */
 function pluginMcpServersOrWarn(id, installPath, sink) {
+  if (!existsSync(installPath)) {
+    sink.unreadable(`skipped plugin ${id}: its directory does not exist`);
+    return {};
+  }
   try {
     return pluginMcpServers(installPath, sink);
   } catch (error) {

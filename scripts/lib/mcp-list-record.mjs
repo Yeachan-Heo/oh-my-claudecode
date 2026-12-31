@@ -105,10 +105,11 @@ function readRecord(path) {
 }
 
 // The start identity of a host process, or null when it is unknown or the process is gone. A pid is reused after a restart, so
-// the pid alone does not identify the process; its start time does (the identity the state locks use).
-function startIdentityOf(hostPid) {
+// the pid alone does not identify the process; its start time does (the identity the state locks use). On Windows the probe
+// starts PowerShell and is bounded by `timeoutMs`; with no time left it identifies nothing.
+function startIdentityOf(hostPid, timeoutMs) {
   if (hostPid === null) return null;
-  const identity = processStartIdentity(hostPid);
+  const identity = processStartIdentity(hostPid, timeoutMs);
   return identity === null || identity === 'absent' ? null : identity;
 }
 
@@ -177,11 +178,13 @@ function removeOldRecords(keepSessionId, nowMs) {
 
 /**
  * Writes {OMC state}/mcp-lists/<sessionId>.json and returns true, or returns false and writes nothing when recording is off
- * (OMC_MCP_LIST_RECORD is not 1), the source is compact, the session id is malformed, or a clear has no earlier record of the
- * same host process, working directory, tmux pane and socket (or has no tmux pane or host process). `servers` is the Map that
- * configuredServers returns; `disabled` is the names of its servers marked disabled. A resume, fork or clear with an earlier
- * record of the same host process copies servers, disabled and recorded_at from it and ignores `servers`; otherwise a resume or
- * fork writes the current list. Throws on an unknown source, on an invalid `servers` value, and on I/O errors.
+ * (OMC_MCP_LIST_RECORD is not 1), the source is compact, the session id is malformed, a clear has no tmux pane or host process,
+ * a clear has no earlier record of the same host process, working directory, tmux pane and socket, or `servers` returns null.
+ * `servers` is a function that returns the Map configuredServers returns, or null when the configuration cannot be read
+ * completely. It is called only when nothing is carried over. `identityTimeoutMs` bounds the start identity probe of the host
+ * process. A resume, fork or clear with an earlier record of the same host process copies servers, disabled and recorded_at from
+ * it and does not call `servers`; otherwise a resume or fork writes the current list. Throws on an unknown source, on a `servers`
+ * that is not a function, on a value it returns that is neither a Map nor null, and on I/O errors.
  */
 export function recordMcpList({
   sessionId,
@@ -191,29 +194,38 @@ export function recordMcpList({
   tmuxSocket = null,
   hostPid = null,
   configDir = null,
-  servers = new Map(),
+  servers = () => new Map(),
+  identityTimeoutMs = 3000,
   now = Date.now(),
 }) {
   if (process.env.OMC_MCP_LIST_RECORD !== '1') return false;
   if (!RECORD_SOURCES.has(source)) throw new TypeError(`unknown MCP list record source: ${source}`);
+  if (typeof servers !== 'function') throw new TypeError('servers must be a function that returns a Map or null');
   if (source === 'compact') return false;
   if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return false;
+  // A clear continues the record of its tmux pane and host process: without either there is nothing to continue, so no probe runs.
+  if (source === 'clear' && (tmuxPane === null || hostPid === null)) return false;
 
-  const hostStart = startIdentityOf(hostPid);
+  const hostStart = startIdentityOf(hostPid, identityTimeoutMs);
   // A resume, fork or clear continues the record of its host process when that process wrote one: its connections are to the
   // servers of that record, not to the ones configured now.
   let carried = null;
   if (source === 'clear') {
-    if (tmuxPane === null || hostPid === null) return false;
     carried = latestRecordOfSameProcess({ cwd, hostPid, hostStart, tmux: { pane: tmuxPane, socket: tmuxSocket } });
     if (!carried) return false;
   } else if (source === 'resume' || source === 'fork') {
     carried = latestRecordOfSameProcess({ cwd, hostPid, hostStart, tmux: null });
   }
 
-  const body = carried
-    ? { servers: carried.servers, disabled: carried.disabled, recordedAt: carried.recorded_at }
-    : { servers: mcpFingerprint(servers), disabled: disabledNamesOf(servers), recordedAt: new Date(now).toISOString() };
+  let body;
+  if (carried) {
+    body = { servers: carried.servers, disabled: carried.disabled, recordedAt: carried.recorded_at };
+  } else {
+    const current = servers();
+    // null: the configuration is not read completely, so the current list is not a record of this session.
+    if (current === null) return false;
+    body = { servers: mcpFingerprint(current), disabled: disabledNamesOf(current), recordedAt: new Date(now).toISOString() };
+  }
 
   const record = {
     schema: SCHEMA_VERSION,
