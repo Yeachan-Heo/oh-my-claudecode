@@ -76,6 +76,7 @@ import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semant
 import { spendAlertMessage } from './lib/spend-alert.mjs';
 import { batchDeliver } from './lib/batch-deliver.mjs';
 import { ensureNonInteractiveEnv } from './lib/non-interactive-env.mjs';
+import { ensureGithubAccountEnv } from './lib/github-account.mjs';
 import { isTopLevelSession, leanWorkerStart } from './lib/top-level-session.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
@@ -2806,6 +2807,9 @@ async function main() {
         clearTimeout(handoverTimer);
       }
     }
+    // The project's GitHub account goes to CLAUDE_ENV_FILE (scripts/lib/github-account.mjs). It runs before the no-workspace branch, so a
+    // repository outside a workspace (its root is HOME) gets its account too. A directory outside git has none.
+    const githubAccountWarning = ensureGithubAccountEnv(process.env.CLAUDE_ENV_FILE, directory ?? rawDirectory, process.env, process.platform);
     if (directory === null) {
       // No workspace here, but the registry update checks do not need one, so
       // the HUD update cache still refreshes for users who launch Claude Code
@@ -2873,7 +2877,7 @@ async function main() {
       const noWorkspaceRetired = await retiredSettingsNotice(rawDirectory);
       const noWorkspaceRemoteKey = remoteKeyNameNoticeAtSessionStart(noWorkspaceSessionId);
       const moveNotice = await projectMoveNotice(data, rawDirectory);
-      const noWorkspaceMessage = boundMessages([cleanBlock([guardMessage].filter(Boolean).join('\n')), noWorkspaceRetired, noWorkspaceRemoteKey?.notice, moveNotice].filter(Boolean).join('\n'));
+      const noWorkspaceMessage = boundMessages([cleanBlock([githubAccountWarning, guardMessage].filter(Boolean).join('\n')), noWorkspaceRetired, noWorkspaceRemoteKey?.notice, moveNotice].filter(Boolean).join('\n'));
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
@@ -2968,8 +2972,9 @@ async function main() {
     if (!offRecord) startSemanticIndexBuild(directory, { script: __filename });
     // Nor does it start a tuner run: the run sends session transcripts to a model.
     if (!offRecord) await startTunerInBackground(directory, sessionId);
-    let messages = [];
-    const userMessages = [];
+    let messages = githubAccountWarning ? [githubAccountWarning] : [];
+    // The account warning also reaches the user, not only the model.
+    const userMessages = githubAccountWarning ? [githubAccountWarning] : [];
     if (!leanStart) {
       const moveNotice = await projectMoveNotice(data, directory);
       if (moveNotice) userMessages.push(moveNotice);

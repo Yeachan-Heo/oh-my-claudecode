@@ -8,6 +8,7 @@ import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { whatsNewNotice } from './lib/whats-new-notice.mjs';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { stripJsoncComments } from './lib/agent-model-config.mjs';
+import { ensureGithubAccountEnv } from './lib/github-account.mjs';
 
 import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync, renameSync, unlinkSync, rmSync, statSync, lstatSync } from 'fs';
 import { join, dirname, normalize, resolve } from 'path';
@@ -1357,6 +1358,9 @@ async function main() {
       }
     }
     const sessionId = data.sessionId || data.session_id || data.sessionid || '';
+    // The project's GitHub account goes to CLAUDE_ENV_FILE (lib/github-account.mjs). It runs before the no-workspace branch, so a
+    // repository outside a workspace (its root is HOME) gets its account too. A directory outside git has none.
+    const githubAccountWarning = ensureGithubAccountEnv(process.env.CLAUDE_ENV_FILE, directory ?? rawDirectory, process.env, process.platform);
     if (directory === null) {
       // No workspace here, but the registry update checks do not need one, so
       // the HUD update cache still refreshes for users who launch Claude Code
@@ -1380,6 +1384,7 @@ async function main() {
       const additionalContext = beadsContext ? buildSessionStartAdditionalContext([beadsContext]) : '';
       console.log(JSON.stringify({
         continue: true,
+        ...(githubAccountWarning ? { systemMessage: githubAccountWarning } : {}),
         ...(additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {}),
       }));
       // Last, after the output: the context is already written, so a timeout here loses none of it.
@@ -1402,8 +1407,9 @@ async function main() {
     if (process.env.CLAUDE_PLUGIN_ROOT) {
       occupancyResolution = resolveSessionPluginOccupancy(sessionStartDeadline);
     }
-    let messages = [];
-    const userMessages = [];
+    let messages = githubAccountWarning ? [githubAccountWarning] : [];
+    // The account warning also reaches the user, not only the model.
+    const userMessages = githubAccountWarning ? [githubAccountWarning] : [];
     // Autonomous memory (OMC_AUTO_MEMORY=1) runs only with the plugin: scripts/auto-memory.mjs and its helpers are not in a
     // standalone install. Say so instead of letting the switch do nothing.
     if (process.env.OMC_AUTO_MEMORY === '1') {

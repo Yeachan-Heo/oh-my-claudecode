@@ -73,6 +73,7 @@ import { doctorClaudeMdCommand } from './commands/doctor-claude-md.js';
 import { doctorCacheCommand } from './commands/doctor-cache.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { runTmpCommand, type TmpAction, type TmpResult } from './commands/tmp.js';
+import { githubAccountClearCommand, githubAccountSetCommand, githubAccountShowCommand } from './commands/github-account.js';
 import { deliveryCheckCommand } from './commands/delivery.js';
 import { kmCommand } from './commands/km.js';
 import { docsExportCommand } from './commands/docs-export.js';
@@ -2632,6 +2633,40 @@ capabilitiesCmd
   .action(async (options) => {
     const exitCode = await capabilitiesCheckCommand(options);
     process.exit(exitCode);
+  });
+
+/**
+ * GitHub account of this clone: set, show and clear the account gh and git push over HTTPS use (commands/github-account.ts)
+ */
+const githubAccountCmd = program
+  .command('github-account')
+  .description('Assign this git clone to one GitHub account for gh and git push over HTTPS');
+
+githubAccountCmd
+  .command('set <login>')
+  .description('Assign the account to this clone and every worktree of it; exit 1 and nothing changed when a check fails')
+  .option('--host <host>', 'GitHub host of the account', 'github.com')
+  .addHelpText('after', `
+Examples:
+  $ omc github-account set work
+  $ omc github-account set work --host github.example.com`)
+  .action(async (login: string, options: { host: string }) => {
+    process.exitCode = await githubAccountSetCommand(login, options.host);
+  });
+
+githubAccountCmd
+  .command('show')
+  .description('Check the assigned account: its gh login and the push URLs of the remotes')
+  .option('--json', 'Output as JSON')
+  .action(async (options: { json?: boolean }) => {
+    process.exitCode = await githubAccountShowCommand({ json: options.json === true });
+  });
+
+githubAccountCmd
+  .command('clear')
+  .description('Remove the account and the entries omc wrote for it; other config is kept')
+  .action(async () => {
+    process.exitCode = await githubAccountClearCommand();
   });
 
 /**
