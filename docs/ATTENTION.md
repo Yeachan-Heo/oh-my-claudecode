@@ -25,7 +25,7 @@
 Each row shows:
 
 - `state`: `waiting` (it waits for a person), `dead`, `working`, `idle`, or `unknown`.
-- `since`: for a session, the time of the entry that sets the state (the last user message while `working`, the last entry otherwise). For a team worker, the time its state was written: when it was put to sleep or stopped by a restart, the last entry of its session, its own status, or its provider state. `since unknown` when no such time is known.
+- `since`: for a session, the time of the entry that sets the state (the last user message while `working`, the last entry otherwise). For a team worker, the time its state was written: when it was put to sleep or stopped by a restart, the time of its host session when the host lists it (counted as for a session: the last user message while `working`, the last entry otherwise), its own status, or its provider state. `since unknown` when no such time is known.
 - `waiting_on`: what the row waits for, for example `permission prompt`, `trust dialog`, or `omc team wake <team>`.
 - `last:`: the last answer, one line of at most 200 characters. It comes from the transcript when there is one; a team worker without a transcript shows the last three non-empty lines of its pane.
 

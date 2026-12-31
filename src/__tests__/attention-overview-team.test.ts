@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cdCommand } from '../../scripts/lib/wishlist.mjs';
 import { collectOverview, renderOverviewText, type Overview } from '../features/attention/overview.js';
-import { getWorktreeRoot } from '../lib/worktree-paths.js';
+import { getWorktreeRoot, resolveSessionStatePaths } from '../lib/worktree-paths.js';
 import type { WorkerPaneLiveness } from '../team/tmux-session.js';
 import type { WorkerProviderLiveness } from '../team/worker-provider-liveness.js';
 import { registerLocalTeam } from '../team/local-teams.js';
@@ -172,6 +172,32 @@ function writeUltragoalPlan(goals: Record<string, unknown>[]): void {
   );
 }
 
+/** Writes one blocked mission of a session in the state file the mission board reads, under the repository's state root. */
+function writeBlockedMission(sessionId: string, name: string): void {
+  const path = resolveSessionStatePaths('mission-state', sessionId, repo).sessionScoped;
+  writeAt(
+    path,
+    JSON.stringify({
+      updatedAt: NOW,
+      missions: [
+        {
+          id: `session:${sessionId}:ultrawork:0`,
+          source: 'session',
+          name,
+          objective: 'Ship the login',
+          createdAt: NOW,
+          updatedAt: NOW,
+          status: 'blocked',
+          workerCount: 1,
+          taskCounts: { total: 1, pending: 0, blocked: 1, inProgress: 0, completed: 0, failed: 0 },
+          agents: [],
+          timeline: [],
+        },
+      ],
+    }),
+  );
+}
+
 /** Every file of a directory with its digest, so a read that writes anything changes the list. */
 function stateDigest(dir: string): string[] {
   const entries: string[] = [];
@@ -266,7 +292,7 @@ describe('collectOverview: team workers', () => {
     expect(rowOf(overview, 'codex-blocked')).toMatchObject({ state: 'waiting', waiting_on: 'need API key' });
   });
 
-  it('marks a worker dead when its provider is dead, and a worker whose pane and provider are both dead', async () => {
+  it('marks a worker dead when its provider is dead, and a worker whose pane is dead while its provider is unknown', async () => {
     writeTeam([workerEntry('provider-dead', 1, 'codex'), workerEntry('pane-dead', 2, 'claude')]);
     writeStatus('provider-dead', { state: 'working', updated_at: ago(60_000) });
     panel.providerLiveness.set('provider-dead', 'dead');
@@ -362,6 +388,27 @@ describe('collectOverview: team workers', () => {
 
     expect(overview.rows).toHaveLength(1);
     expect(overview.rows[0]).toMatchObject({ kind: 'worker', id: `${TEAM}/shared` });
+  });
+
+  it('gives a Claude helper its last answer when 30 tool calls follow it', async () => {
+    writeTeam([workerEntry('done-worker', 1, 'claude')]);
+    conversation('done-worker', 'claude', 'done-worker');
+    const timestamp = ago(120_000);
+    const records = [
+      { type: 'user', timestamp, sessionId: 'done-worker', message: { role: 'user', content: 'Run it' } },
+      { type: 'assistant', timestamp, sessionId: 'done-worker', message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] } },
+      ...Array.from({ length: 30 }, (_, index) => ({
+        type: 'assistant',
+        timestamp,
+        sessionId: 'done-worker',
+        message: { role: 'assistant', content: [{ type: 'tool_use', id: `tool-${index}`, name: 'Bash', input: { command: 'ls' } }] },
+      })),
+    ];
+    writeAt(join(configDir, 'projects', 'fixture', 'done-worker.jsonl'), `${records.map((record) => JSON.stringify(record)).join('\n')}\n`);
+
+    const overview = await collectOverview({ cwd: repo, env });
+
+    expect(rowOf(overview, 'done-worker')).toMatchObject({ last_answer: 'Done.', last_answer_source: 'transcript' });
   });
 
   it('keeps the team worker in the list when claude exits with an error', async () => {
@@ -484,15 +531,16 @@ describe('collectOverview: team workers', () => {
     expect(rowOf(idle, 'limited')).toMatchObject({ state: 'waiting', waiting_on: 'the provider returned rate_limit' });
 
     hostRows([{ sessionId: 'claude-19', kind: 'interactive', status: 'busy', name: 'limited-host', cwd: repo }]);
+    const hostBusy = await collectOverview({ cwd: repo, env });
+    expect(rowOf(hostBusy, 'limited')).toMatchObject({ state: 'working' });
+
     screen('%1', BUSY_CLAUDE);
     const busy = await collectOverview({ cwd: repo, env });
     expect(rowOf(busy, 'limited')).toMatchObject({ state: 'working' });
   });
 
-  it('lists an idle session and its blocked goal, and leaves a waiting session out of the also list', async () => {
-    writeUltragoalPlan([
-      { id: 'g1', title: 'Ship login', objective: 'ship', status: 'review_blocked', attempt: 1, createdAt: NOW, updatedAt: NOW, reviewBlockedAt: NOW, failureReason: 'tests red' },
-    ]);
+  it('lists an idle session with its own blocked mission, and leaves a waiting session out of the also list', async () => {
+    writeBlockedMission('idle-20', 'Ship login');
     hostRows([
       { sessionId: 'idle-20', kind: 'interactive', status: 'idle', name: 'a-name', cwd: repo },
       { sessionId: 'wait-20', kind: 'interactive', status: 'waiting', waitingFor: 'permission prompt', name: 'waiting-b', cwd: repo },
@@ -506,6 +554,7 @@ describe('collectOverview: team workers', () => {
 
     expect(also).toBeGreaterThan(-1);
     expect(lines.some((line) => line.startsWith('  idle') && line.includes('a-name'))).toBe(true);
+    expect(overview.items).toContainEqual(expect.objectContaining({ source: 'mission', session_id: 'idle-20', summary: 'Ship login' }));
     expect(alsoText).toContain('      Ship login');
     expect(alsoText).not.toContain('wait-20');
     expect(lines.filter((line) => line.includes('waiting-b'))).toHaveLength(1);

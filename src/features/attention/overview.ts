@@ -525,8 +525,9 @@ export async function collectOverview(options: {
   }
 
   for (const facts of workerFacts) {
-    const { team, worker, conversation } = facts;
-    const off = conversation !== null && isOff(conversation.session_id);
+    const { team, worker, conversation, entries } = facts;
+    // A conversation that timed out is null, so the session the read followed counts too.
+    const off = [conversation?.session_id, entries?.session_id].some((id) => typeof id === 'string' && isOff(id));
     if (excludeOffRecord && off) {
       hiddenOffRecord += 1;
       continue;
