@@ -243,7 +243,7 @@ describe('omc recover offers', () => {
       if (pid === 4242 && !changed) {
         changed = true;
         // Another window starts it with OMC_RECOVER off: the host is cleared, the old boot time stays, and its transcript is written.
-        sessionRow(f, 'restarted', { hostPid: null, hostStart: null }, boot - 60);
+        sessionRow(f, 'restarted', { hostPid: null, hostStart: null }, boot + 60);
       }
       return null;
     };

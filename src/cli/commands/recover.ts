@@ -99,8 +99,8 @@ function targetOf(candidate: RecoverCandidate): OfferTarget {
   return { sessionId: candidate.sessionId, interruption: candidate.interruption };
 }
 
-/** The fields `list --json` prints: the interruption is the offers key, not a field of the listing. */
-function listedFields({ interruption: _interruption, ...fields }: RecoverCandidate): Omit<RecoverCandidate, 'interruption'> {
+/** The fields `list --json` prints: the interruption is the offers key and the boot time is for the age limits, not fields of the listing. */
+function listedFields({ interruption: _interruption, bootTime: _bootTime, ...fields }: RecoverCandidate): Omit<RecoverCandidate, 'interruption' | 'bootTime'> {
   return fields;
 }
 
@@ -300,17 +300,14 @@ function ageVerdicts(
   const rows: AgeRow[] = candidates.flatMap((candidate) => {
     // Host-exited sessions do not end with a restart: they are neither judged nor part of another start's cohort.
     if (candidate.reason !== 'boot-changed') return [];
-    // Another window may have started the session since the scan: its record no longer names this interruption, so its new
-    // activity is not part of the cohort.
-    // A record that cannot be read now is not a changed one: without its activity, older sessions of its start would be resumed.
-    const record = readSessionRecoverRecordStrict(candidate.omcRoot, candidate.sessionId);
-    if (interruptionOfRecord(record) !== candidate.interruption) return [];
     const at = lastActivityMs(candidate);
-    // A resume before the activity was read can have changed it.
-    if (interruptionOfRecord(readSessionRecoverRecordStrict(candidate.omcRoot, candidate.sessionId)) !== candidate.interruption) return [];
-    const recordedBoot = record?.bootTime;
-    const boot = typeof recordedBoot === 'number' ? recordedBoot : null;
-    return at === undefined ? [] : [{ candidate, at, boot }];
+    // Another window may have resumed the session since the scan: its record then no longer names this interruption. What it did
+    // since this boot can come from that resume and is not part of the cohort. Activity from before this boot cannot, so it
+    // still counts: without it, older sessions of its start would be resumed. The record is read after the activity, so a resume
+    // that changed the activity shows. One that cannot be read now is not a changed one: it stops the run.
+    const resumed = interruptionOfRecord(readSessionRecoverRecordStrict(candidate.omcRoot, candidate.sessionId)) !== candidate.interruption;
+    if (at === undefined || (resumed && at > bootTime * 1000)) return [];
+    return [{ candidate, at, boot: candidate.bootTime }];
   });
   const verdicts = new Map<string, AgeVerdict>();
   const machineId = machineIdNow();

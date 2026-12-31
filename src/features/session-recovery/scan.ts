@@ -40,6 +40,8 @@ export interface RecoverCandidate {
   sessionId: string;
   /** The interruption this scan judged (see interruptionOfRecord): the offers key. The record it was read from may change later. */
   interruption: string;
+  /** The boot time in the record this scan judged; null when it names none. */
+  bootTime: number | null;
   kind: RecoverKind;
   reason: RecoverReason;
   projectRoot: string;
@@ -299,6 +301,7 @@ function ageSessionOf(session: JudgedSession, bootTime: number): AgeSession {
   return {
     sessionId: session.sessionId,
     interruption: interruptionOfRecord(record),
+    bootTime: typeof record.bootTime === 'number' ? record.bootTime : null,
     reason: restarted ? 'boot-changed' : 'host-exited',
     projectRoot: session.projectRoot,
     omcRoot: session.omcRoot,
