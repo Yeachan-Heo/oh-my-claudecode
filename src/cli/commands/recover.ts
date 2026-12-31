@@ -131,15 +131,18 @@ function lastActivityMs(candidate: RecoverCandidate): number | undefined {
 /**
  * A session that leads an active team (its team mode state is active). The age limits do not apply to it. Only the session's own
  * state counts: the project-wide legacy file does not say which session leads, so it would lift the limits for every session.
+ * Only a missing file means no team; any other failure throws, because the limits would then apply to a leader.
  */
 function isActiveTeamLeader(candidate: RecoverCandidate): boolean {
+  const { sessionScoped } = resolveSessionStatePaths('team', candidate.sessionId, undefined, { omcRoot: candidate.omcRoot });
+  let text: string;
   try {
-    const { sessionScoped } = resolveSessionStatePaths('team', candidate.sessionId, undefined, { omcRoot: candidate.omcRoot });
-    const state = JSON.parse(readFileSync(sessionScoped, 'utf8')) as { active?: unknown };
-    return state.active === true;
-  } catch {
-    return false;
+    text = readFileSync(sessionScoped, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
   }
+  return (JSON.parse(text) as { active?: unknown }).active === true;
 }
 
 interface AgeVerdict {
@@ -511,7 +514,7 @@ export async function recoverAutoCommand(
     out(offersUnreadableMessage(globalRoot));
     return 1;
   }
-  const { candidates, unknown, unreadable } = scanAll(options);
+  const { candidates, unknown, ageOnly, unreadable } = scanAll(options);
   // A session missing from the scan could be the newest of its start: without it, the older ones would look recent enough.
   if (unreadable.length > 0) {
     for (const file of unreadable) out(`could not be read: ${file}`);
@@ -522,9 +525,8 @@ export async function recoverAutoCommand(
   for (const session of unknown) out(`${session.sessionId}: host could not be read; not resumed`);
   let verdicts: Map<string, AgeVerdict>;
   try {
-    // A session with an unknown host can be the newest of its start: it is not resumed, but its activity counts.
-    const hostless = unknown.flatMap((session) => session.beforeRestart ?? []);
-    verdicts = ageVerdictsLocked(globalRoot, [...candidates, ...hostless], bootTime);
+    // A session that cannot be judged can be the newest of its start: it is not resumed, but its activity counts.
+    verdicts = ageVerdictsLocked(globalRoot, [...candidates, ...ageOnly], bootTime);
   } catch (error) {
     // A resumed session leaves the scan, and only the saved cutoff then keeps the older ones of its start out of a later run.
     out(`age cutoffs not available: ${errorMessage(error)}; nothing resumed`);

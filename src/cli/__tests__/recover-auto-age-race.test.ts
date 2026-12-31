@@ -144,19 +144,19 @@ describe('omc recover auto while another window resumes the newest session', () 
     expect(startedSessions(f)).toHaveLength(1);
   });
 
-  it('counts the activity of a session whose host cannot be checked, in this run and in a later one', async () => {
+  it.each([
+    ['whose host cannot be checked', () => { throw new Error('ps failed'); }, true],
+    ['whose pid another live Claude process has', () => ({ ppid: 1, start: 'NEW', args: 'claude' }), false],
+  ] as Array<[string, () => ReturnType<ProcessLookup>, boolean]>)('counts the activity of a session %s, in this run and in a later one', async (_name, hostOf, reported) => {
     const f = fixture();
     sessionRow(f, 'late', { hostPid: 4343, hostStart: 'OTHER' }, BOOT - 3600);
     sessionRow(f, 'early', {}, BOOT - 3600 - 40 * 60);
     sessionRow(f, 'recent', {}, BOOT - 3600 - 20 * 60);
     useFake(f);
-    const failing: ProcessLookup = (pid) => {
-      if (pid === 4343) throw new Error('ps failed');
-      return null;
-    };
+    const lookup: ProcessLookup = (pid) => (pid === 4343 ? hostOf() : null);
     const first = captured();
-    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: failing }, first.out)).toBe(0);
-    expect(first.lines).toContain('late: host could not be read; not resumed');
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: lookup }, first.out)).toBe(0);
+    expect(first.lines.includes('late: host could not be read; not resumed')).toBe(reported);
     expect(first.lines).toContainEqual(expect.stringContaining('early: skipped, stopped before the restart'));
     expect(startedSessions(f)).toEqual(['omc-recover-recent']);
 
@@ -166,6 +166,29 @@ describe('omc recover auto while another window resumes the newest session', () 
     await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: () => null }, second.out);
     expect(second.lines).toContainEqual(expect.stringContaining('early: skipped, stopped before the restart'));
     expect(startedSessions(f)).not.toContain('omc-recover-early');
+  });
+
+  it('resumes nothing when the team state of a leader can no longer be read after the scan, and works again when it can', async () => {
+    const f = fixture();
+    sessionRow(f, 'leader', {}, BOOT - 25 * 60 * 60);
+    useFake(f);
+    const state = join(f.omcRoot, 'state', 'sessions', 'leader', 'team-state.json');
+    writeFileSync(state, JSON.stringify({ active: true }));
+    // The host lookup runs after the scan read the mode states and before the age is judged.
+    const breaking: ProcessLookup = () => {
+      rmSync(state, { force: true });
+      symlinkSync(state, state);
+      return null;
+    };
+    const blocked = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: breaking }, blocked.out)).toBe(1);
+    expect(blocked.lines.at(-1)).toMatch(/^age cutoffs not available: ELOOP.*; nothing resumed$/);
+    expect(startedSessions(f)).toEqual([]);
+
+    rmSync(state);
+    writeFileSync(state, JSON.stringify({ active: true }));
+    await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: () => null }, captured().out);
+    expect(startedSessions(f)).toEqual(['omc-recover-leader']);
   });
 
   it.each(['transcript', 'turn state'])('resumes nothing when the time of the %s of the newest session cannot be read', async (which) => {

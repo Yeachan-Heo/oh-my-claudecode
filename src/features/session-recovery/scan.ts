@@ -54,14 +54,17 @@ export interface UnknownSession {
   sessionId: string;
   projectRoot: string;
   cwd: string;
-  /** Set when its record is from before a restart: its activity still counts for the age of the other sessions of that start. */
-  beforeRestart?: RecoverCandidate;
 }
 
 /** The interrupted sessions (resumable) and the sessions whose host state is unknown. */
 export interface SessionScan {
   candidates: RecoverCandidate[];
   unknown: UnknownSession[];
+  /**
+   * Sessions with a record from before a restart that are not candidates: the host could not be read, or another live Claude process
+   * has its pid now. They are never resumed, but their activity counts for the age of the other sessions of their start.
+   */
+  ageOnly: RecoverCandidate[];
   /** Files that exist but could not be read or parsed, each with its error. Sessions can be missing from this scan because of them. */
   unreadable: string[];
 }
@@ -213,7 +216,6 @@ function judgeSessions(reader: ScanReader, options: ScanOptions): JudgedSession[
       const record = reader.object(recoverRecordPath(omcRoot, sessionId)) as RecoverRecord | undefined;
       if (!record) continue;
       const alive = hostAlive(record, lookup);
-      if (alive === true) continue;
       if (alive === false) gone.add(sessionId);
       judged.push({ sessionId, record, projectRoot, omcRoot, alive });
     }
@@ -264,6 +266,7 @@ export function scanSessions(options: ScanOptions = {}): SessionScan {
   const bootTime = options.bootTime ?? bootTimeNow();
   const candidates: RecoverCandidate[] = [];
   const unknown: UnknownSession[] = [];
+  const ageOnly: RecoverCandidate[] = [];
   const reader = new ScanReader();
   for (const session of judgeSessions(reader, options)) {
     // A session is listed once, even when more than one state root holds it with a gone host.
@@ -272,18 +275,22 @@ export function scanSessions(options: ScanOptions = {}): SessionScan {
     const lostAcrossRestart = session.record.hostUnreadable === true && restartedSince(session.record, bootTime) && !foreignHost(session.record);
     if (session.alive === false || lostAcrossRestart) {
       candidates.push(candidateOf(session, bootTime));
-    } else if (hostUnknown(session.record) && !foreignHost(session.record) && !unknown.some((u) => u.sessionId === session.sessionId)) {
+      continue;
+    }
+    if (foreignHost(session.record) || !hostUnknown(session.record)) continue;
+    if (restartedSince(session.record, bootTime)) ageOnly.push(candidateOf(session, bootTime));
+    if (session.alive !== true && !unknown.some((u) => u.sessionId === session.sessionId)) {
       unknown.push({
         sessionId: session.sessionId,
         projectRoot: session.projectRoot,
         cwd: typeof session.record.cwd === 'string' ? session.record.cwd : session.projectRoot,
-        ...(restartedSince(session.record, bootTime) ? { beforeRestart: candidateOf(session, bootTime) } : {}),
       });
     }
   }
   return {
     candidates,
     unknown: unknown.filter((u) => !candidates.some((c) => c.sessionId === u.sessionId)),
+    ageOnly: ageOnly.filter((a) => !candidates.some((c) => c.sessionId === a.sessionId)),
     unreadable: reader.unreadable,
   };
 }
