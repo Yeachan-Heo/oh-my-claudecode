@@ -118,6 +118,34 @@ describe('pending registration bases after worker amendments', () => {
     expect(readFileSync(join(repoRoot, 'worker.txt'), 'utf-8')).toBe('amended result\n');
   }, 30_000);
 
+  it('merges an amended saved tip after an aborted rebase between owners', async () => {
+    const teamName = `pending-amend-aborted-rebase-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, worker, config } = await setup(teamName);
+    const original = await fixture.commitFile(worker.name, 'worker.txt', 'original\n');
+    await saveUnmergedTip(config, worker.name, base);
+    git(repoRoot, 'checkout', '-q', '-b', 'foreign', base);
+    writeFileSync(join(repoRoot, 'worker.txt'), 'foreign\n');
+    git(repoRoot, 'add', 'worker.txt');
+    git(repoRoot, 'commit', '-qm', 'foreign work');
+    git(repoRoot, 'checkout', '-q', fixture.leaderBranch);
+    expect(() => git(worker.worktreePath, 'rebase', '-q', 'foreign')).toThrow();
+    git(worker.worktreePath, 'rebase', '--abort');
+    const amended = amendsWorkerTip(worker, 'amended after aborted rebase');
+    expect(amended).not.toBe(original);
+
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name, base);
+    for (let poll = 0; poll < 5; poll += 1) await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(isAncestorOfLeader(amended)).toBe(true);
+    expect(isAncestorOfLeader(original)).toBe(false);
+    expect(drained.unmerged).toEqual([]);
+    expect(readFileSync(join(repoRoot, 'worker.txt'), 'utf-8')).toBe('amended after aborted rebase\n');
+  }, 30_000);
+
   it('keeps an amended saved tip held when the saved leader evidence is missing', async () => {
     const teamName = `pending-amend-no-leader-${randomUUID().slice(0, 12)}`;
     const { repoRoot, base, worker, config } = await setup(teamName);

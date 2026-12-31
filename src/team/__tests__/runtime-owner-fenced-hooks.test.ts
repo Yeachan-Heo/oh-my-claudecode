@@ -355,6 +355,80 @@ describe.skipIf(process.platform !== 'linux')('fenced owner hooks that left the 
     }
   }, 20_000);
 
+  it('keeps a marked Git hook inconclusive when it acquires its own controlling terminal', async () => {
+    const root = tempDir('omc-fenced-self-tty-hook-');
+    const instanceId = 'fenced-instance-self-tty';
+    const { processStartedAt, strictStartedAt } = startTicksForDeadOwner();
+    const hookPidFile = join(root, 'hook.pid');
+    const hookScript = join(root, 'hook.py');
+    writeFileSync(hookScript, `
+import fcntl, os, pty, termios, time
+os.setsid()
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+with open(${JSON.stringify(hookPidFile)}, 'w') as handle:
+    handle.write(str(os.getpid()))
+while True:
+    time.sleep(1)
+`);
+    const env: NodeJS.ProcessEnv = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: instanceId };
+    delete env.GIT_PREFIX;
+    const git = (...args: string[]) => execFileSync(
+      'git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: root, env, stdio: 'ignore' },
+    );
+    git('init');
+    git('commit', '--allow-empty', '-m', 'base');
+    const hook = join(root, '.git', 'hooks', 'post-checkout');
+    mkdirSync(join(root, '.git', 'hooks'), { recursive: true });
+    writeFileSync(hook, `#!/bin/sh\nexec python3 '${hookScript}'\n`);
+    chmodSync(hook, 0o755);
+    const gitChild = track(spawn('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'checkout', '-b', 'next'], {
+      cwd: root, env, stdio: 'ignore',
+    }));
+    let hookPid = 0;
+    try {
+      await waitFor(() => {
+        try {
+          const pid = Number(readFileSync(hookPidFile, 'utf8').trim());
+          if (!(pid > 0)) return false;
+          const stat = readLinuxProcStat(pid);
+          if (!stat || stat.tty === 0) return false;
+          hookPid = pid;
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      expect(readFileSync(`/proc/${hookPid}/environ`, 'utf8').split('\0')
+        .some((entry) => entry.startsWith('GIT_PREFIX='))).toBe(true);
+      const inspect = () => inspectServiceOwnerGroup(
+        DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], instanceId,
+      );
+      const terminate = () => terminateServiceOwnerProcessGroup(
+        DEAD_OWNER_PID, processStartedAt, strictStartedAt, 5_000, [root], instanceId,
+      );
+      expect(inspect().status).toBe('unknown');
+      await expect(terminate()).resolves.toBe('unknown');
+      expect(readLinuxProcStat(hookPid)?.state).not.toMatch(/^[ZX]$/);
+
+      process.kill(-hookPid, 'SIGKILL');
+      await waitFor(() => inspect().status === 'stopped');
+      await expect(terminate()).resolves.toBe('already-dead');
+    } finally {
+      try {
+        if (hookPid > 0) process.kill(-hookPid, 'SIGKILL');
+      } catch {
+        // already gone
+      }
+      await Promise.race([
+        gitChild.exitCode !== null || gitChild.signalCode !== null
+          ? Promise.resolve()
+          : new Promise<void>(resolve => gitChild.once('exit', () => resolve())),
+        new Promise<void>(resolve => setTimeout(resolve, 2_000)),
+      ]);
+    }
+  }, 20_000);
+
   it('finds and kills a surviving marked hook when the owner PID was reused, leaving the replacement group alive', async () => {
     const root = tempDir('omc-reused-owner-hook-');
     const instanceId = 'reused-owner-hook';

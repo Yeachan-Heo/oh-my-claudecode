@@ -209,8 +209,12 @@ export function classifyFencedOwnerHook(
   if (owner === 'gone') return { status: 'exited' };
   if (owner === 'unknown') return { status: 'inconclusive' };
   if (owner === 'other') return { status: 'skip' };
+  // Git sets GIT_PREFIX, even if empty, for every hook; the owner does not set it for what it starts itself.
+  const startedByGit = environment.value.split('\0').some((entry) => entry.startsWith('GIT_PREFIX='));
   const terminal = hookTerminalMembership(pid);
-  if (terminal === 'terminal') return { status: 'skip' };
+  // A foreground Git hook can acquire its own controlling terminal after leaving the owner session while still
+  // able to update refs: keep it inconclusive instead of skipping it like a daemon behind a terminal.
+  if (terminal === 'terminal') return startedByGit ? { status: 'inconclusive' } : { status: 'skip' };
   if (terminal === 'inconclusive') return { status: 'inconclusive' };
   let current: ReturnType<typeof readLinuxProcStat>;
   try {
@@ -224,9 +228,7 @@ export function classifyFencedOwnerHook(
   return {
     status: 'hook',
     member: {
-      pid, session: current.session, startTicks: current.startTicks, hookMarker: context.marker,
-      // Git sets GIT_PREFIX, even if empty, for every hook; the owner does not set it for what it starts itself.
-      startedByGit: environment.value.split('\0').some((entry) => entry.startsWith('GIT_PREFIX=')),
+      pid, session: current.session, startTicks: current.startTicks, hookMarker: context.marker, startedByGit,
     },
   };
 }

@@ -1718,6 +1718,7 @@ export async function startMergeOrchestrator(
       startedFrom: string;
       target: string;
       aborted: boolean;
+      abortIndex?: number;
       resets: Array<{ to: string; headsSince: string[] }>;
       finished?: boolean;
       finishReturn?: string;
@@ -1739,6 +1740,7 @@ export async function startMergeOrchestrator(
         attempts.push({ startIndex: boundary + offset, startedFrom: entry.oldSha, target: entry.newSha, aborted: false, resets: [] });
       } else if (phase === 'abort' && latest && entry.newSha === latest.startedFrom) {
         latest.aborted = true;
+        latest.abortIndex = boundary + offset;
       } else if (phase === 'reset') {
         if (!isNoOpReflogEntry(entry)) {
           for (const attempt of attempts) attempt.resets.push({ to: entry.newSha, headsSince: [entry.newSha] });
@@ -1754,6 +1756,16 @@ export async function startMergeOrchestrator(
         for (const attempt of attempts) attempt.resets.push({ to: entry.newSha, headsSince: [entry.newSha] });
       }
     }
+    const abortedRanges = attempts
+      .filter((attempt) => attempt.aborted && attempt.abortIndex !== undefined)
+      .map((attempt) => [attempt.startIndex, attempt.abortIndex!] as const);
+    /** Entries before `upTo` without verified aborted rebases, whose discarded history the worker reflog returned from. */
+    const amendmentChain = (upTo: number, tip: string, rebasesChecked = false): boolean => {
+      const kept = entries.filter((_, index) =>
+        index < upTo && !abortedRanges.some(([start, end]) => index >= start && index <= end));
+      const index = kept.findIndex((entry) => entry.oldSha === originalSha || entry.newSha === originalSha);
+      return index >= 0 && provenAmendOnlyChain(kept, index, originalSha, tip, rebasesChecked);
+    };
     const workerRef = `refs/heads/${workerBranch}`;
     const fromLeader: string[] = [];
     let counted = 0;
@@ -1780,17 +1792,17 @@ export async function startMergeOrchestrator(
       if (current) continue;
       // A commit the worker itself made after originalSha is its own as well.
       const own = isAncestor(target, originalSha) || (allProven && isAncestor(target, startedFrom)
-        && provenAmendOnlyChain(entries.slice(0, startIndex), boundary, originalSha, startedFrom, true));
+        && amendmentChain(startIndex, startedFrom, true));
       if (removed || !originalWasFirst || !own) allProven = false;
     }
     // The leader's reflog cannot settle this: Git can expire a dropped commit and the reset that dropped it without a gap.
     if (allProven && movedOntoUnknownCommit(entries.slice(first.newSha === originalSha ? boundary + 1 : boundary), originalSha, leaderSha, workerBranch)) allProven = false;
     if (counted === 0 && !isAncestor(originalSha, workerSha)) {
-      if (!provenAmendOnlyChain(entries, boundary, originalSha, workerSha)) return undefined;
+      if (!amendmentChain(entries.length, workerSha)) return undefined;
       return { fromLeader, allProven, amended: true };
     }
     if (counted > 0 && allProven && fromLeader.length === 0 && !isAncestor(originalSha, workerSha)
-      && provenAmendOnlyChain(entries, boundary, originalSha, workerSha, true)) return { fromLeader, allProven, ownRewrite: true };
+      && amendmentChain(entries.length, workerSha, true)) return { fromLeader, allProven, ownRewrite: true };
     return { fromLeader, allProven };
   }
 
@@ -1933,7 +1945,12 @@ export async function startMergeOrchestrator(
     if (gitOutput(config.repoRoot, 'rev-list', '--max-count=1', '--merges', `${originalSha}..${workerSha}`) !== '') return true;
     // A linear history keeps originalSha through a rebase only if that leader version contained it.
     const originalInLeader = isAncestor(originalSha, leaderSha);
-    if (isAncestor(leaderTip, workerSha)) return originalInLeader || !isAncestor(leaderTip, originalSha);
+    if (isAncestor(leaderTip, workerSha)) {
+      // A worker rebased onto leader work that included its saved tip after an unseen publication cycle keeps that
+      // tip in its history while the leader rewound; ORIG_HEAD still names the saved tip it moved away from.
+      return originalInLeader || !isAncestor(leaderTip, originalSha)
+        || (isAncestor(originalSha, workerSha) && workerMovedAfter(originalSha, worktreePath));
+    }
     // An amended, replaced or rebased leader commit does not contain leaderTip and looks like the worker's own commit.
     return originalInLeader && workerMovedAfter(originalSha, worktreePath);
   }
