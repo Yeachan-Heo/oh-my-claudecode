@@ -82,17 +82,17 @@ function mailboxPath(worker: string): string {
   return join(wd, '.omc', 'state', 'team', TEAM, 'mailbox', `${worker}.json`);
 }
 
-function initTeamState(): void {
+function initTeamState(workerNames: string[] = ['worker-1']): void {
   const base = join(wd, '.omc', 'state', 'team', TEAM);
-  for (const dir of ['tasks', 'workers/worker-1', 'mailbox', 'events']) {
+  for (const dir of ['tasks', ...workerNames.map((name) => `workers/${name}`), 'mailbox', 'events']) {
     mkdirSync(join(base, dir), { recursive: true });
   }
   writeFileSync(join(base, 'config.json'), JSON.stringify({
     name: TEAM,
     task: 'test',
     agent_type: 'executor',
-    worker_count: 1,
-    workers: [{ name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [] }],
+    worker_count: workerNames.length,
+    workers: workerNames.map((name, i) => ({ name, index: i + 1, role: 'executor', assigned_tasks: [] })),
     created_at: new Date().toISOString(),
     tmux_session: 'test-session:0',
   }));
@@ -188,6 +188,28 @@ describe('omc team api standard input', () => {
     const mailbox = JSON.parse(readFileSync(mailboxPath('leader-fixed'), 'utf-8')) as { messages: Array<{ body: string }> };
     expect(mailbox.messages[0].body).toBe(body);
   }, CLI_TIMEOUT_MS);
+
+  it('delivers a broadcast body typed on standard input exactly to every other worker, not back to the sender', () => {
+    const body = [
+      "  broadcast $(id) it's \"all\"   ",
+      '    second line   ',
+    ].join('\n');
+    initTeamState(['worker-1', 'worker-2', 'worker-3']);
+
+    const run = runTeamApi(
+      ['broadcast', '--input', JSON.stringify({ team_name: TEAM, from_worker: 'worker-1' }), '--text-stdin', 'body', '--json'],
+      `${body}\n`,
+    );
+
+    expect(run.status, run.stderr).toBe(0);
+    expect(envelopeOf(run).ok).toBe(true);
+    for (const recipient of ['worker-2', 'worker-3']) {
+      const mailbox = JSON.parse(readFileSync(mailboxPath(recipient), 'utf-8')) as { messages: Array<{ body: string }> };
+      expect(mailbox.messages).toHaveLength(1);
+      expect(mailbox.messages[0].body).toBe(body);
+    }
+    expect(existsSync(mailboxPath('worker-1'))).toBe(false);
+  });
 
   it('stores a task result typed on standard input exactly', () => {
     const result = '  result line one\n    result line two   ';
