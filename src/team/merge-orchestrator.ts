@@ -1708,10 +1708,17 @@ export async function startMergeOrchestrator(
       finishReturn?: string;
       leftForWorker?: boolean;
     }> = [];
+    let rebasing = false;
     for (const [offset, entry] of entries.slice(boundary).entries()) {
       const latest = attempts[attempts.length - 1];
       const phase = parseRebaseReflogPhase(entry.message);
       if (phase === 'ambiguous') return undefined;
+      // A step without its start names no target. `git reflog expire --rewrite` can close the gap that the start left.
+      // The step that made originalSha belongs to an earlier rebase.
+      const madeOriginal = offset === 0 && entry.newSha === originalSha;
+      if (['other', 'finish', 'abort'].includes(phase) && !rebasing && !madeOriginal && entry.oldSha !== entry.newSha) return undefined;
+      if (phase === 'start') rebasing = true;
+      else if (phase === 'finish' || phase === 'abort') rebasing = false;
       for (const attempt of attempts) for (const reset of attempt.resets) reset.headsSince.push(entry.newSha);
       if (phase === 'start') {
         attempts.push({ startIndex: boundary + offset, startedFrom: entry.oldSha, target: entry.newSha, aborted: false, resets: [] });
@@ -1725,6 +1732,7 @@ export async function startMergeOrchestrator(
       } else if (/^checkout: moving from \S+ to (.+)$/.exec(entry.message)?.[1] === workerBranch) {
         // Git records no finish for a rebase of a detached HEAD: checking out the worker branch afterwards left its result.
         for (const attempt of attempts) if (!attempt.finished) attempt.leftForWorker = true;
+        rebasing = false;
         // `git checkout -B` moves the worker branch like a reset, but only this entry records it.
         for (const attempt of attempts) attempt.resets.push({ to: entry.newSha, headsSince: [entry.newSha] });
       }
@@ -1758,6 +1766,8 @@ export async function startMergeOrchestrator(
         && provenAmendOnlyChain(entries.slice(0, startIndex), boundary, originalSha, startedFrom, true));
       if (removed || !originalWasFirst || !own) allProven = false;
     }
+    if (allProven && !leaderReflogIsComplete(leaderSha)
+      && movedOntoUnknownCommit(entries.slice(first.newSha === originalSha ? boundary + 1 : boundary), originalSha, leaderSha, workerBranch)) allProven = false;
     if (counted === 0 && !isAncestor(originalSha, workerSha)) {
       if (!provenAmendOnlyChain(entries, boundary, originalSha, workerSha)) return undefined;
       return { fromLeader, allProven, amended: true };
@@ -1765,6 +1775,35 @@ export async function startMergeOrchestrator(
     if (counted > 0 && allProven && fromLeader.length === 0 && !isAncestor(originalSha, workerSha)
       && provenAmendOnlyChain(entries, boundary, originalSha, workerSha, true)) return { fromLeader, allProven, ownRewrite: true };
     return { fromLeader, allProven };
+  }
+
+  /**
+   * Whether a reset, checkout or merge brought the worker branch a commit that is neither its own nor in the leader. It
+   * can be a leader commit that was dropped since, which only a complete leader reflog could show. Rebases are judged
+   * by their targets. A later return to an own or current commit discards it again.
+   */
+  function movedOntoUnknownCommit(entries: HeadReflogEntry[], originalSha: string, leaderSha: string, workerBranch: string): boolean {
+    const own = [originalSha];
+    const isKnown = (sha: string): boolean => isAncestor(sha, leaderSha) || own.some((head) => isAncestor(sha, head));
+    let onBranch = true;
+    let unknown = false;
+    for (const { oldSha, newSha, message } of entries) {
+      const phase = parseRebaseReflogPhase(message);
+      const checkedOut = /^checkout: moving from \S+ to (.+)$/.exec(message)?.[1];
+      if (phase === 'start') onBranch = false;
+      else if (phase === 'abort') onBranch = true;
+      else if (phase === 'finish') onBranch = [undefined, `refs/heads/${workerBranch}`].includes(parseRebaseFinishReturn(message));
+      else if (checkedOut !== undefined) onBranch = checkedOut === workerBranch;
+      if (!onBranch || phase === 'abort' || phase === 'other' || (oldSha === newSha && checkedOut === undefined)) continue;
+      if (/^(?:merge |pull|commit \(merge\):)/.test(message)) {
+        const parents = gitOutput(config.repoRoot, 'rev-list', '--max-count=1', '--parents', newSha).trim().split(/\s+/).slice(1);
+        if (!isKnown(newSha) && (parents.length < 2 || !parents.filter((parent) => parent !== oldSha).every(isKnown))) unknown = true;
+      } else if (phase !== 'finish' && !/^(?:commit|cherry-pick|revert)\b/.test(message)) {
+        unknown = !isKnown(newSha);
+      }
+      if (!unknown) own.push(newSha);
+    }
+    return unknown;
   }
 
   /** True when the commit has more than one parent. */
