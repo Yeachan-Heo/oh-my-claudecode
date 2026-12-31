@@ -69,8 +69,8 @@ function ingestEnv(url) {
   return {
     OMC_MEMORY_REMOTE_INGEST: '1',
     OMC_MEMORY_REMOTE_URL: url,
-    OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_TEST_REMOTE_KEY',
-    OMC_TEST_REMOTE_KEY: 'test-remote-key',
+    OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_MEMORY_TEST_REMOTE_KEY',
+    OMC_MEMORY_TEST_REMOTE_KEY: 'test-remote-key',
   };
 }
 
@@ -767,8 +767,8 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     const cwd = tempDir('remote-none-');
     const hook = await runObservation(bashPayload(cwd, 'ingest-7', 'tu-none', 'echo none'), {
       OMC_MEMORY_REMOTE_URL: server.url,
-      OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_TEST_REMOTE_KEY',
-      OMC_TEST_REMOTE_KEY: 'test-remote-key',
+      OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_MEMORY_TEST_REMOTE_KEY',
+      OMC_MEMORY_TEST_REMOTE_KEY: 'test-remote-key',
     });
     expect(hook.status).toBe(0);
     expect(hook.stdout.trim()).toBe('');
@@ -810,9 +810,11 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     expect(inboxFiles(cwd)).toEqual([]);
   });
 
-  it('reads the key only from an OMC_ variable name: any other name gives no configuration, so nothing is sent', () => {
+  it('reads the key only from an OMC_MEMORY_ variable name: any other name gives no configuration, so nothing is sent', () => {
     const base = ingestEnv('https://ingest.example.com');
     expect(loadRemoteIngestConfig(base)).not.toBeNull();
+    expect(loadRemoteIngestConfig({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_TEST_REMOTE_KEY', OMC_TEST_REMOTE_KEY: 'test-remote-key' })).toBeNull();
+    expect(loadRemoteIngestConfig({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_TELEGRAM_BOT_TOKEN', OMC_TELEGRAM_BOT_TOKEN: 'test-remote-key' })).toBeNull();
     expect(loadRemoteIngestConfig({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'TEST_REMOTE_KEY', TEST_REMOTE_KEY: 'test-remote-key' })).toBeNull();
     expect(loadRemoteIngestConfig({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'GITHUB_TOKEN', GITHUB_TOKEN: 'test-remote-key' })).toBeNull();
   });

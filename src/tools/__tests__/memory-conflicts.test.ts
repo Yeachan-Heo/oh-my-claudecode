@@ -122,13 +122,16 @@ describe('memory_conflicts', () => {
   it('revise masks a secret in the replacement page and its title when OMC_REDACT_TOOL_OUTPUT is on', async () => {
     process.env.OMC_REDACT_TOOL_OUTPUT = '1';
     const result = await resolve('wiki:deploy-plan', 'revise', {
-      title: 'Deploy plan v2',
+      title: 'Deploy plan v2 DB_PASSWORD=hunter2!',
       content: 'Deploy runs every week on monday at noon in production.\nDB_PASSWORD=hunter2!',
     });
 
     expect(result.isError).toBeUndefined();
-    expect(page('deploy-plan-v2.md')?.content).toContain('DB_PASSWORD=***');
-    expect(page('deploy-plan-v2.md')?.content).not.toContain('hunter2');
+    // The file is named from the masked title: the slug of 'Deploy plan v2 DB_PASSWORD=***'.
+    const replacement = page('deploy-plan-v2-db-password.md');
+    expect(replacement?.frontmatter.title).toContain('DB_PASSWORD=***');
+    expect(replacement?.content).toContain('DB_PASSWORD=***');
+    expect(replacement?.content).not.toContain('hunter2');
   });
 
   it('refuses a resolution for a pair that is not in conflict', async () => {

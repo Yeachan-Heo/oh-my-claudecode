@@ -50,9 +50,9 @@ const REFUSALS_BEFORE_PAUSE = 3;
 const PAUSE_FIRST_S = 60;
 const PAUSE_MAX_S = 900;
 const RETRY_AFTER_DEFAULT_S = 60;
-// The key variable must carry the OMC_ prefix, as the credential of the external memory provider does: project settings can set
-// any variable, and a name outside the prefix would send another tool's token to the remote address.
-const KEY_ENV_NAME = /^OMC_[A-Z0-9_]+$/;
+// The key variable must carry the OMC_MEMORY_ prefix, as the judge key does (JUDGE_KEY_NAME in judge.ts): project settings can set
+// any variable, and a name outside the prefix (OMC_TELEGRAM_BOT_TOKEN, GITHUB_TOKEN) would send another tool's token to the remote address.
+const KEY_ENV_NAME = /^OMC_MEMORY_[A-Z0-9_]+$/;
 
 export interface RemoteIngestConfig {
   /** Origin of the service (scheme, host, port). */
