@@ -141,7 +141,9 @@ const PROTOCOL_SOURCE_IDLE_MS = 80;
 // These hooks run synchronous git probes that a Worker cannot interrupt, so they are deliberately
 // absent and stay on the killable child path: budget-guard.mjs, workflow-drift-guard.mjs,
 // code-simplifier.mjs, persistent-mode.mjs, session-start.mjs, subagent-tracker.mjs and
-// post-tool-use-failure.mjs.
+// post-tool-use-failure.mjs. budget-gate.mjs is included: its state-root resolution reaches the
+// same bounded synchronous git probe (5 s) as git-guardrails.mjs and pre-tool-enforcer.mjs,
+// which already run as Workers.
 const TRUSTED_WORKER_HOOKS = new Map([
   ['keyword-detector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 8000 }],
   // The media step of skill-injector (OMC_MEDIA_UNDERSTANDING=1) can run for its whole media deadline, so the cap is lifted
@@ -149,6 +151,7 @@ const TRUSTED_WORKER_HOOKS = new Map([
   ['skill-injector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 12000, timeoutCapLiftedBy: 'OMC_MEDIA_UNDERSTANDING' }],
   ['git-guardrails.mjs', { event: 'PreToolUse' }],
   ['pre-tool-enforcer.mjs', { event: 'PreToolUse' }],
+  ['budget-gate.mjs', { event: 'PreToolUse' }],
   ['post-tool-verifier.mjs', { event: 'PostToolUse' }],
   ['project-memory-posttool.mjs', { event: 'PostToolUse' }],
   ['post-tool-rules-injector.mjs', { event: 'PostToolUse' }],
