@@ -12,6 +12,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [v5.31.0: `project_memory_add_note` Removed](#v5310-project_memory_add_note-removed)
 - [v5.31.0: Removed CLI Commands](#v5310-removed-cli-commands)
 - [v5.31.0: Deprecated APIs](#v5310-deprecated-apis)
+- [After v5.31.0: `omc acp close` Refuses a Running One-Shot Run](#after-v5310-omc-acp-close-refuses-a-running-one-shot-run)
 - [v5.31.0: babysit Skill Deprecated](#v5310-babysit-skill-deprecated)
 - [v5.31.0: Deprecated Names](#v5310-deprecated-names)
 - [v5.31.0: Deprecated MCP Tools](#v5310-deprecated-mcp-tools)
@@ -89,6 +90,14 @@ These symbols are deprecated in the next release and are removed in the next maj
 | Context injector (`ContextCollector`, `contextCollector`, `injectPendingContext`, `injectContextIntoText`, `createContextInjectorHook`, and their types) | no replacement; removed in the next major | #6212 |
 | Commands module (`expandCommand`, `expandCommandPrompt`, `getCommand`, `getAllCommands`, `listCommands`, `commandExists`, `expandCommands`, `getCommandsDir`, `ExpandedCommand`). The root `CommandInfo` export is not deprecated | the plugin's `commands/` and `skills/` directories, which Claude Code loads; removed in the next major | #6212 |
 | CLI `omc autoresearch` (prints a hard-deprecation message only) | `/oh-my-claudecode:autoresearch` skill (`skills/autoresearch/`); removed in the next major | #6212 |
+
+---
+
+## After v5.31.0: `omc acp close` Refuses a Running One-Shot Run
+
+`omc acp close` on a one-shot run (`--mode run`) that is still going exits with code 1 and leaves its record as it is. Up to v5.31.0 it marked the record closed and exited with code 0, while the agent kept working.
+
+A script that closes runs must wait until the run ends, or stop it first: Ctrl-C in its terminal, or SIGTERM to its `omc` process. Then `close` works as before. To be able to cancel from another terminal, start the agent with `--mode session`.
 
 ---
 

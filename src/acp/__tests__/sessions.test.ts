@@ -17,6 +17,11 @@ async function waitForLog(log: string, line: string): Promise<void> {
   throw new Error(`the stub did not log "${line}"`);
 }
 
+/** Waits for the line while the turn runs. A turn that fails to start is reported at once, not as a missing line. */
+async function waitDuring(turn: Promise<unknown>, log: string, line: string): Promise<void> {
+  await Promise.race([waitForLog(log, line), turn.then(() => { throw new Error('the turn ended first'); })]);
+}
+
 const OLD = '2000-01-01T00:00:00.000Z';
 
 describe('omc acp spawn, sessions, steer and cancel (end to end through the stub agent)', () => {
@@ -154,7 +159,7 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
       id, alias: 'stub', cwd, mode: 'run', status: 'running', agentSessionId: 'agent-s1', ownerPid: await deadPid(), createdAt: OLD, updatedAt: OLD,
     });
     const turn = runAcp(['spawn', '--cwd', cwd, '--task', 'again', '--resume', id]);
-    await waitForLog(log, 'prompt again');
+    await waitDuring(turn, log, 'prompt again');
 
     expect(await runAcp(['close', id, '--cwd', cwd])).toEqual([`closed ${id}`]);
     await turn;
@@ -164,7 +169,7 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
   it('close still closes a session and cancels its running turn', async () => {
     const { cwd, log } = projectWithAlias(['--mode', 'pong', '--delay-ms', '5000']);
     const turn = runAcp(['spawn', 'stub', '--cwd', cwd, '--task', 'ping', '--mode', 'session', '--label', 'demo']);
-    await waitForLog(log, 'prompt ping');
+    await waitDuring(turn, log, 'prompt ping');
     const { id } = resolveSessionTarget(cwd, 'demo');
 
     expect(await runAcp(['close', 'demo', '--cwd', cwd])).toEqual([`closed ${id}`]);
