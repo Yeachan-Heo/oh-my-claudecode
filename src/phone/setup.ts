@@ -267,7 +267,7 @@ async function collect(io: SetupIo): Promise<Answers> {
 
   let storeText = current.storeText;
   if (!storeTextAnswered()) {
-    io.print('If yes, call text is saved to calls/turns.jsonl, mode 0600, removed by omc phone remove. The words also stay in the Claude Code session transcript.');
+    io.print('If yes, call text is saved to calls/turns.jsonl, mode 0600, removed by omc phone remove. Whatever you answer, the words also stay in the Claude Code session transcript, which omc phone remove does not delete.');
     const answer = await askUntil(io, 'Save the text of calls? (default: no)', (value) => (value === '' || value === 'yes' || value === 'no' ? null : 'Answer yes or no, or press Enter for no.'), { choices: ['yes', 'no'] });
     storeText = answer === 'yes';
   }

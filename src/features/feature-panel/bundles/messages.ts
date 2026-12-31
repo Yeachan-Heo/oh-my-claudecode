@@ -415,6 +415,11 @@ export const bundles: readonly BundleEntry[] = [
 
 export const standalone: readonly StandaloneEntry[] = [
   {
+    feature: 'phone',
+    kind: 'OWN_SERVICE',
+    reason: 'Runs its own voice process and calls through Twilio, LiveKit, OpenAI and Fish Audio, not through a chat app.',
+  },
+  {
     feature: 'openclaw',
     kind: 'OWN_SERVICE',
     reason: 'Needs your own OpenClaw, a separate agent program, and a config file that lists the events.',

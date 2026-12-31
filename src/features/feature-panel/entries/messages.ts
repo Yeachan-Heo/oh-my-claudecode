@@ -138,6 +138,24 @@ const group: GroupFile = {
       docs: 'README.md',
     },
     {
+      id: 'phone',
+      group: 'messages',
+      title: 'Phone calls to a Claude session',
+      summary: 'Call your own phone and talk with a Claude Code session on your computer while it works.',
+      // cli/commands/phone.ts refuses setup, start, call and supervise unless phone/config.ts phoneEnabled: OMC_PHONE === "1"
+      switch: { kind: 'env', env: 'OMC_PHONE', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        { kind: 'costs-money', when: 'on', text: 'Twilio bills each call; OpenAI, Fish Audio and LiveKit bill the speech recognition, the voice and the room.' },
+        { kind: 'sends-data', when: 'on', text: 'The call audio goes to LiveKit and OpenAI, and each answer of the session goes to Fish Audio to be spoken.' },
+        { kind: 'runs-program', when: 'on', text: 'A voice process runs in the background from omc phone start until omc phone stop.' },
+        { kind: 'writes-files', when: 'on', text: 'Settings and keys are kept in the phone folder under the OMC state directory; the words of calls stay in the session transcript.' },
+      ],
+      surface: 'cli',
+      needs: [{ kind: 'command', run: 'omc phone setup' }],
+      docs: 'docs/PHONE.md',
+    },
+    {
       id: 'channel',
       group: 'messages',
       title: 'Open a session to outside events',
