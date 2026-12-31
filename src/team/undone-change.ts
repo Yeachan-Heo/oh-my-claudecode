@@ -463,10 +463,10 @@ const NAME_START = /(?:^(?:-\s*)*|[{,]\s*|\bcase\s+)$/;
  * The line without its numbers, quoted texts, and switches such as `true` or `off` that are the whole value of a setting: what is
  * left of `const limit = 100;` when only the value may differ. Signs, a leading
  * point and an exponent belong to the number, as in `-250`, `.5` and `1e-5`. A quoted property name stays, because `"timeout": 3` and
- * `"retries": 3` are different settings. `return true;` stays too, because such lines are common in unrelated work.
+ * `"retries": 3` are different settings. A backslash escapes the next character, unless the text would then have no end, as in `'C:\'`. `return true;` stays too, because such lines are common in unrelated work.
  */
 const withoutValues = (line: string): string => line.replace(
-  /("[^"]*"|'[^']*'|`[^`]*`|(?<![\p{L}\p{N}_$])[-+]?\.?\d[\p{L}\p{N}_.]*(?:(?<=[\d.]e)[-+]\d+)?|(?<=[:=]\s*)(?:true|false|yes|no|on|off|null)(?=\s*(?:[,;)}\]#]|\/[/*]|$)))(\s*:)?/giu,
+  /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|"[^"]*"|'[^']*'|`[^`]*`|(?<![\p{L}\p{N}_$])[-+]?\.?\d[\p{L}\p{N}_.]*(?:(?<=[\d.]e)[-+]\d+)?|(?<=[:=]\s*)(?:true|false|yes|no|on|off|null)(?=\s*(?:[,;)}\]#]|\/[/*]|$)))(\s*:)?/giu,
   (text: string, _value: string, colon: string | undefined, at: number) => (
     colon === undefined ? '#' : NAME_START.test(line.slice(0, at)) ? text : `#${colon}`
   ),
