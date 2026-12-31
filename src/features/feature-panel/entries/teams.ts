@@ -1622,6 +1622,11 @@ const settings: SettingEntry[] = [
     feature: 'team-runtime',
   },
   {
+    kind: 'value',
+    name: 'OMC_PANE_RULES_FILE',
+    feature: 'team-runtime',
+  },
+  {
     kind: 'option',
     name: 'OMC_TEAM_WORKER_PERMISSIONS',
     feature: 'team-read-guard',
