@@ -396,6 +396,43 @@ describe('dropped leader commits that a worker still has', () => {
     });
   });
 
+  describe.each([false, true])('after the leader added a line, the worker edited it and the leader removed it again, with a restart: %s', (restart) => {
+    it.each([
+      ['keeps the edited line', false],
+      ['takes the line out', true],
+    ])('handles a worker that %s', async (_name, expected) => {
+      const cwd = fixture.workers[0]!.worktreePath;
+      const lines = Array.from({ length: 12 }, (_, i) => `const line${i} = ${i};`);
+      const body = (added: string[] = []): string => (
+        `${lines.flatMap((line, i) => [...(i === 5 ? added : []), line]).join('\n')}\n`
+      );
+      const edited = body(['const limit = 250;']);
+      commit(config.repoRoot, 'x.ts', body());
+      git(cwd, 'reset', '--hard', config.leaderBranch);
+      const base = fixture.getBranchSha(config.leaderBranch);
+      let handle = await start(base);
+      commit(config.repoRoot, 'x.ts', body(['const limit = 100;']));
+      git(cwd, 'merge', '--ff-only', config.leaderBranch);
+      if (!expected) commit(cwd, 'x.ts', edited);
+      commit(config.repoRoot, 'x.ts', body());
+      if (spawnSync('git', ['merge', '--no-edit', config.leaderBranch], { cwd }).status !== 0) {
+        writeFileSync(join(cwd, 'x.ts'), edited);
+        git(cwd, 'commit', '--no-edit', '-a');
+      }
+      commit(cwd, 'worker.txt', 'worker work\n');
+      git(config.repoRoot, 'reset', '--hard', base);
+      if (restart) {
+        await handle.drainAndStop();
+        handle = await start(base);
+      }
+      await poll(handle);
+
+      expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe(body().trim());
+      expect(leaderFiles().includes('worker.txt')).toBe(expected);
+      expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+    });
+  });
+
   it.each([
     ['and the amend adds a file', true, false],
     ['and the worker edits the line after it', false, true],
