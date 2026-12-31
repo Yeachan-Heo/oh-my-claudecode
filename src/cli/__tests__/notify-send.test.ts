@@ -6,6 +6,8 @@ const telegram = vi.hoisted(() => ({
   requests: [] as Array<{ path: unknown; body: string }>,
   status: 200,
   responseBody: JSON.stringify({ ok: true, result: { message_id: 7 } }),
+  /** When set, the request fails with this network error instead of an answer. */
+  error: undefined as string | undefined,
 }));
 
 // The handoff gate asks the screen lock of the machine the tests run on. This stands in for that probe; each test sets the state.
@@ -33,6 +35,11 @@ vi.mock("https", async () => {
       };
       req.destroy = () => {};
       req.end = () => {
+        if (telegram.error !== undefined) {
+          const message = telegram.error;
+          setImmediate(() => req.emit("error", new Error(message)));
+          return;
+        }
         setImmediate(() => {
           const res = new EventEmitter() as import("events").EventEmitter & Record<string, unknown>;
           res.statusCode = telegram.status;
@@ -46,6 +53,15 @@ vi.mock("https", async () => {
   };
 });
 
+// The worker spawn is recorded: a test must not start a detached process.
+const spawned = vi.hoisted(() => ({ calls: [] as boolean[] }));
+vi.mock("../../notifications/outbox.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../notifications/outbox.js")>()),
+  spawnOutboxFlush: (chat: boolean = false) => {
+    spawned.calls.push(chat);
+  },
+}));
+
 // The screen lock the handoff gate reads: unknown on a machine without a desktop session, set by the test that needs it.
 const screen = vi.hoisted(() => ({ state: "unknown" as "locked" | "unlocked" | "unknown" }));
 
@@ -55,11 +71,12 @@ vi.mock("../../lib/presence.js", async (importOriginal) => ({
 }));
 
 import { notifyCommand, runNotifySend, type NotifySendDeps } from "../commands/notify.js";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { setOffRecord } from "../../../scripts/lib/off-record-gate.mjs";
+import { outboxRoot } from "../../notifications/outbox.js";
 import { issuePairingCode, pairingPaths } from "../../notifications/platforms/pairing.js";
 import { registerPlatform } from "../../notifications/platforms/registry.js";
 
@@ -101,8 +118,11 @@ const ENV_KEYS = [
   "OMC_NTFY_TOPIC",
   "OMC_NTFY_HANDOFF_IDLE_SECONDS",
   "OMC_NTFY_HANDOFF_PRESENCE_CMD",
+  "OMC_NOTIFY_OUTBOX",
+  "OMC_HOME",
 ] as const;
 let saved: Record<string, string | undefined>;
+let outboxHomes: string[] = [];
 
 beforeEach(() => {
   saved = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
@@ -112,9 +132,12 @@ beforeEach(() => {
   delete process.env.OMC_OFF_RECORD;
   delete process.env.CLAUDE_CODE_SESSION_ID;
   delete process.env.OMC_NOTIFY_SEND_FILE_IN_PROJECT;
+  delete process.env.OMC_NOTIFY_OUTBOX;
   telegram.requests.length = 0;
   telegram.status = 200;
   telegram.responseBody = JSON.stringify({ ok: true, result: { message_id: 7 } });
+  telegram.error = undefined;
+  spawned.calls.length = 0;
 });
 
 afterEach(() => {
@@ -122,7 +145,22 @@ afterEach(() => {
     if (saved[key] === undefined) delete process.env[key];
     else process.env[key] = saved[key];
   }
+  for (const home of outboxHomes) rmSync(home, { recursive: true, force: true });
+  outboxHomes = [];
 });
+
+/** Points the outbox at a fresh state root, so the queue writes nowhere a real user's state lives. */
+function isolatedOutbox(): void {
+  const home = mkdtempSync(join(tmpdir(), "omc-notify-send-outbox-"));
+  outboxHomes.push(home);
+  process.env.OMC_HOME = home;
+}
+
+/** The queued entries of the chat queue, read at call time. */
+function queueFiles(): string[] {
+  const dir = join(outboxRoot(), "chat");
+  return existsSync(dir) ? readdirSync(dir).filter((name) => name.endsWith(".json")) : [];
+}
 
 function sentText(index = 0): string {
   return JSON.parse(telegram.requests[index].body).text as string;
@@ -378,6 +416,49 @@ describe("runNotifySend", () => {
 
     expect(outcome.code).toBe(0);
     expect(telegram.requests).toHaveLength(1);
+  });
+
+  // Fails today: a network failure is a stderr line with exit 1, and nothing is queued or started.
+  it("queues a Telegram send that failed with a network error: exit 0, queued for retry, one entry and a worker start", async () => {
+    process.env.OMC_NOTIFY_OUTBOX = "1";
+    isolatedOutbox();
+    telegram.error = "connect ECONNREFUSED 149.154.167.220:443";
+
+    const outcome = await runNotifySend({ to: "telegram", message: "hello" }, deps());
+
+    expect(outcome.code).toBe(0);
+    expect(outcome.stdout).toEqual(["telegram: queued for retry"]);
+    expect(outcome.stderr).toEqual([]);
+    expect(queueFiles()).toHaveLength(1);
+    expect(spawned.calls).toEqual([true]);
+  });
+
+  // Fails today: the JSON result has no queued flag, and the failed send makes the exit code 1.
+  it("prints a queued Telegram send in --json with queued: true and exits 0", async () => {
+    process.env.OMC_NOTIFY_OUTBOX = "1";
+    isolatedOutbox();
+    telegram.error = "connect ECONNREFUSED 149.154.167.220:443";
+
+    const outcome = await runNotifySend({ to: "telegram", message: "hello", json: true }, deps());
+
+    expect(outcome.code).toBe(0);
+    expect(outcome.stderr).toEqual([]);
+    const parsed = JSON.parse(outcome.stdout[0]) as { results: Array<Record<string, unknown>> };
+    expect(parsed.results).toEqual([expect.objectContaining({ platform: "telegram", success: false, queued: true })]);
+  });
+
+  // A guard: this passes on today's code too. With the switch off the same network failure stays a failure, with no queue.
+  it("keeps a network failure a failure with the queue switched off: exit 1, no queued key, nothing queued or started", async () => {
+    isolatedOutbox();
+    telegram.error = "connect ECONNREFUSED 149.154.167.220:443";
+
+    const outcome = await runNotifySend({ to: "telegram", message: "hello", json: true }, deps());
+
+    expect(outcome.code).toBe(1);
+    expect(outcome.stdout[0]).not.toContain("queued");
+    expect(outcome.stderr.join("\n")).toContain("telegram: ");
+    expect(queueFiles()).toEqual([]);
+    expect(spawned.calls).toEqual([]);
   });
 });
 

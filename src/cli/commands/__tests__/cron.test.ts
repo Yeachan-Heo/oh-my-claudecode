@@ -399,6 +399,44 @@ describe('omc cron run', () => {
     expect(await runCli(['run', 'disk', '--cwd', cwd])).toBe(0);
   });
 
+  // Fails today: a queued result has no success, so the platform is named as not delivered and the run exits 1.
+  it('a platform whose message the chat queue took is delivered: the run exits 0 and names no platform', async () => {
+    registerJob('disk', "printf 'disk 91%%\\n'\n", { platforms: ['telegram'] });
+    dispatchNotifications.mockResolvedValueOnce({
+      event: 'cron-output',
+      results: [{ platform: 'telegram', success: false, queued: true }],
+      anySuccess: true,
+    });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(await runCli(['run', 'disk', '--cwd', cwd])).toBe(0);
+      expect(errors.mock.calls.join('\n')).not.toContain('not delivered');
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  // Fails today: the queued telegram is named with the failed webhook as not delivered.
+  it('a queued platform is not named as undelivered when another platform of the job fails', async () => {
+    registerJob('disk', "printf 'disk 91%%\\n'\n", { platforms: ['telegram', 'webhook'] });
+    dispatchNotifications.mockResolvedValueOnce({
+      event: 'cron-output',
+      results: [
+        { platform: 'telegram', success: false, queued: true },
+        { platform: 'webhook', success: false },
+      ],
+      anySuccess: true,
+    });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(await runCli(['run', 'disk', '--cwd', cwd])).toBe(1);
+      expect(errors.mock.calls.join('\n')).toContain('not delivered to webhook');
+      expect(errors.mock.calls.join('\n')).not.toContain('telegram');
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
   it('refuses to register deliver notify without a platform, so no run ends in a delivery failure', () => {
     const host = fakeHost('');
     writeScript('.omc/cron-scripts/disk.sh', "printf 'disk 91%%\\n'\n");

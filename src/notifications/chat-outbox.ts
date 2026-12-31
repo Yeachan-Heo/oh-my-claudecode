@@ -36,16 +36,27 @@ import {
   telegramDestination,
   type ChannelDestination,
 } from "./channel-transports.js";
-import { chatConfigFor, type ChatPlatformConfig } from "./chat-delivery.js";
-import { maskedQueueBody, outboxEnabled, outboxRoot, spawnOutboxFlush } from "./outbox.js";
-import { replyMessageIds, sendDiscord, sendDiscordBot, sendSlack, sendSlackBot, sendTelegram } from "./dispatcher.js";
-import { registerMessage, type SessionMapping } from "./session-registry.js";
+import { chatConfigFor, chatTarget, type ChatPlatformConfig } from "./chat-delivery.js";
+import { deliverySessionIds, maskedQueueBody, outboxEnabled, outboxRoot, spawnOutboxFlush } from "./outbox.js";
+import {
+  getEffectivePlatformConfig,
+  replyMessageIds,
+  sendDiscord,
+  sendDiscordBot,
+  sendSlack,
+  sendSlackBot,
+  sendTelegram,
+} from "./dispatcher.js";
+import { registerMessage } from "./session-registry.js";
 import type { RetryHint } from "./send-failure.js";
+import { replyMappingOf, type ReplyMapping } from "./reply-mapping.js";
 import type {
   DiscordBotNotificationConfig,
   DiscordNotificationConfig,
+  NotificationConfig,
   NotificationEvent,
   NotificationPayload,
+  NotificationPlatform,
   NotificationResult,
   SlackBotNotificationConfig,
   SlackNotificationConfig,
@@ -54,9 +65,6 @@ import type {
 import { offRecordMarkerExists } from "../../scripts/lib/off-record-gate.mjs";
 
 export type ChatPlatform = "telegram" | "discord" | "discord-bot" | "slack" | "slack-bot";
-
-/** What a registered reply needs from the session registry; the send adds platform, messageId and createdAt. */
-export type ReplyMapping = Omit<SessionMapping, "platform" | "messageId" | "threadId" | "createdAt">;
 
 export interface ChatEntry {
   v: 1;
@@ -148,6 +156,11 @@ interface Stored {
 
 export function chatOutboxEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return outboxEnabled(env);
+}
+
+/** Whether a platform name is one the chat queue sends to. */
+export function isChatPlatform(platform: string): platform is ChatPlatform {
+  return PLATFORMS.has(platform);
 }
 
 function chatDir(): string {
@@ -464,6 +477,85 @@ export function ensureChatWorker(): void {
     if (chatOutboxEnabled() && listChatFiles().length > 0) spawnOutboxFlush(true);
   } catch {
     // The next notification or relay flush starts the worker.
+  }
+}
+
+/** The message of one chat platform: the parts to send and, for a failed send, the hint that says when to try again. */
+interface ChatMessage {
+  parts?: string[];
+  failed?: RetryHint;
+}
+
+/**
+ * The queue entry for one chat platform's message of a notification, or undefined when the configuration has no chat
+ * target for the platform. The text is the one the direct send would have sent, unless the caller gives the parts.
+ */
+function chatInput(
+  platform: ChatPlatform,
+  config: NotificationConfig,
+  event: NotificationEvent,
+  payload: NotificationPayload,
+  platformMessages: Map<NotificationPlatform, string> | undefined,
+  message: ChatMessage = {},
+): ChatEnqueueInput | undefined {
+  const chat = getEffectivePlatformConfig<ChatPlatformConfig>(platform, config, event);
+  const target = chat === undefined ? undefined : chatTarget(platform, chat);
+  if (target === undefined) return undefined;
+  return {
+    purpose: "alert",
+    platform,
+    target,
+    event,
+    ownerSessionId: payload.sessionId,
+    sessionIds: deliverySessionIds(payload.sessionId),
+    parts: message.parts ?? [platformMessages?.get(platform) ?? payload.message],
+    failed: message.failed,
+    mapping: replyMappingOf(payload),
+    tmuxPaneId: payload.tmuxPaneId,
+  };
+}
+
+/**
+ * Stores the chat platforms' messages of a session-end notification for an immediate send by the queue, so the hook does
+ * not wait for the network. Returns one result per platform stored; the caller takes those platforms out of the direct
+ * send. A platform the queue does not take (no chat target, a full queue, a failed write) gets no result and is sent
+ * directly, as before.
+ */
+export function queueChatNow(
+  config: NotificationConfig,
+  event: NotificationEvent,
+  payload: NotificationPayload,
+  platformMessages: Map<NotificationPlatform, string> | undefined,
+  platforms: ReadonlySet<NotificationPlatform>,
+): NotificationResult[] {
+  const stored: NotificationResult[] = [];
+  for (const platform of platforms) {
+    if (!isChatPlatform(platform)) continue;
+    const input = chatInput(platform, config, event, payload, platformMessages);
+    if (input !== undefined && enqueueChat(input)) stored.push({ platform, success: false, queued: true });
+  }
+  return stored;
+}
+
+/**
+ * Stores the messages of failed chat sends that may be repeated. A result with a retry hint on a chat platform is queued
+ * with its unsent parts, and gets `queued` when the queue took it. Any other result, and one the queue did not take, keeps
+ * its failure as it was. The worker is started by the caller.
+ */
+export function queueFailedChats(
+  config: NotificationConfig,
+  event: NotificationEvent,
+  payload: NotificationPayload,
+  platformMessages: Map<NotificationPlatform, string> | undefined,
+  results: NotificationResult[],
+): void {
+  for (const result of results) {
+    if (result.retry === undefined || !isChatPlatform(result.platform)) continue;
+    const input = chatInput(result.platform, config, event, payload, platformMessages, {
+      parts: result.retry.unsent,
+      failed: result.retry,
+    });
+    if (input !== undefined && enqueueChat(input)) result.queued = true;
   }
 }
 

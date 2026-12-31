@@ -56,6 +56,9 @@ function parseSeverity(raw: string | undefined): EscalationSeverity | null {
 function deliveryLine(routePlatforms: NotificationPlatform[], result: DispatchResult | null): string {
   if (routePlatforms.length === 0) return "Not sent: the route has no platform; the entry shows only in the inbox view.";
   if (result === null) return "Not sent: notifications are off, not configured, or the escalation event is disabled.";
+  // The chat queue took a message: it is accepted and waits for a later try, so it is not counted as sent.
+  const queued = result.results.filter((r) => r.queued).map((r) => r.platform);
+  if (queued.length > 0 && !result.results.some((r) => r.success)) return `Queued for retry on ${queued.join(", ")}.`;
   if (result.anySuccess) return `Sent to ${result.results.filter((r) => r.success).map((r) => r.platform).join(", ")}.`;
   const failed = result.results.map((r) => (r.error ? `${r.platform} (${r.error})` : r.platform)).join(", ");
   return `Not sent${failed ? `: ${failed}` : ""}.`;

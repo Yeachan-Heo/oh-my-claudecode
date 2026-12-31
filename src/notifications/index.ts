@@ -150,6 +150,8 @@ import {
 } from "../lib/presence.js";
 import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
 import { isAdapterActivated, platformAdapter, platformAdapters } from "./platforms/registry.js";
+import { replyMappingOf } from "./reply-mapping.js";
+import { outboxEnabled } from "./outbox.js";
 
 import { replyMessageIds } from "./dispatcher.js";
 
@@ -177,25 +179,10 @@ async function registerReplyMessage(
   messageId: string,
   threadId?: string,
 ): Promise<void> {
+  const mapping = replyMappingOf(payload);
+  if (mapping === undefined) return;
   const { registerMessage } = await import("./session-registry.js");
-  registerMessage({
-    platform,
-    messageId,
-    threadId,
-    sessionId: payload.sessionId,
-    tmuxPaneId: payload.tmuxPaneId ?? "",
-    tmuxSessionName: payload.tmuxSession || "",
-    event: payload.event,
-    createdAt: new Date().toISOString(),
-    projectPath: payload.projectPath,
-    ...(payload.approval ? { approvalRef: payload.approval } : {}),
-    ...(payload.event === "ask-user-question" && payload.askUserQuestionPrompts?.[0]
-      ? {
-          askUserQuestionOptionCount: payload.askUserQuestionPrompts[0].options.length,
-          askUserQuestionAllowOther: payload.askUserQuestionPrompts[0].allowOther !== false,
-        }
-      : {}),
-  });
+  registerMessage({ ...mapping, platform, messageId, threadId, createdAt: new Date().toISOString() });
 }
 
 /** Whether a voice note is due: the last incoming voice message reached this session within the reply window. */
@@ -496,9 +483,28 @@ export async function notify(
         ? enabledPlatforms
         : enabledPlatforms.filter((platform) => data.platforms!.includes(platform)),
     );
-    const result = await dispatchNotifications(
+    // With the chat queue on (OMC_NOTIFY_OUTBOX=1), a session-end message for a chat goes to the queue at once: the hook
+    // does not wait for the network, and the queue's worker sends it. A platform the queue did not take is sent directly.
+    const chatQueue = outboxEnabled() ? await import("./chat-outbox.js") : undefined;
+    const queuedNow = chatQueue !== undefined && event === "session-end"
+      ? chatQueue.queueChatNow(config, event, payload, platformMessages, activePlatforms)
+      : [];
+    for (const queued of queuedNow) activePlatforms.delete(queued.platform);
+    const dispatched = await dispatchNotifications(
       config, event, payload, platformMessages, activePlatforms,
     );
+    const result: DispatchResult = {
+      event,
+      results: [...dispatched.results, ...queuedNow],
+      anySuccess: dispatched.anySuccess || queuedNow.length > 0,
+    };
+    if (chatQueue !== undefined) {
+      // A failed chat send that may be repeated is queued. The worker is started once here, also when nothing failed, so
+      // entries left by an earlier run go out. A queued message counts as accepted, so no other path sends it again.
+      chatQueue.queueFailedChats(config, event, payload, platformMessages, result.results);
+      if (result.results.some((r) => r.queued)) result.anySuccess = true;
+      chatQueue.ensureChatWorker();
+    }
 
     if (ledgerRecord !== null && result.anySuccess) {
       // The notification is delivered; a record that cannot be written does not undo that.
@@ -508,12 +514,7 @@ export async function notify(
     // NEW: Register message IDs for reply correlation. A cron output and an event-watch event take no reply, so
     // they never register a pane: a chat reply to them would otherwise be typed into that shell.
     // A series that failed after some parts went out still registers those parts, so a reply to them reaches the session.
-    if (
-      result.results.some((r) => replyMessageIds(r).length > 0) &&
-      payload.event !== "cron-output" &&
-      !isEventWatchEvent(payload.event) &&
-      (payload.tmuxPaneId || payload.event === "approval-request")
-    ) {
+    if (replyMappingOf(payload) !== undefined && result.results.some((r) => replyMessageIds(r).length > 0)) {
       try {
         await registerDispatchReplies(payload, result.results);
       } catch {

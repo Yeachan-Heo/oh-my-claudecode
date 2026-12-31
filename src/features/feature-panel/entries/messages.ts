@@ -291,18 +291,18 @@ const group: GroupFile = {
     {
       id: 'notify-outbox',
       group: 'messages',
-      title: 'Retry failed webhook sends',
-      summary: 'Save webhook and relay messages that could not be delivered, and send them again later.',
+      title: 'Retry failed notifications',
+      summary: 'Save chat, webhook and relay messages that could not be delivered, and send them again later.',
       // notifications/outbox.ts outboxEnabled: OMC_NOTIFY_OUTBOX === "1"
       switch: { kind: 'env', env: 'OMC_NOTIFY_OUTBOX', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'writes-files', when: 'on', text: 'Failed webhook deliveries are written as files in the notification outbox.' },
-        { kind: 'runs-program', when: 'on', text: 'Starts a detached background process that sends the queued deliveries.' },
+        { kind: 'writes-files', when: 'on', text: 'Failed chat, webhook and relay messages are written as files in the notification outbox.' },
+        { kind: 'runs-program', when: 'on', text: 'Starts a detached background process that sends the queued messages.' },
       ],
       surface: 'session',
-      needs: [{ kind: 'feature', anyOf: ['webhook', 'relay'] }],
-      docs: 'docs/HOOKS.md',
+      needs: [{ kind: 'feature', anyOf: ['webhook', 'relay', 'telegram', 'discord', 'slack'] }],
+      docs: 'docs/NOTIFICATIONS.md',
     },
     {
       id: 'reply-enabled',

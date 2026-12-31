@@ -8,6 +8,7 @@ import { platformAdapter, platformSwitchName } from '../../notifications/platfor
 import { getEnabledPlatforms, getNotificationConfig } from '../../notifications/config.js';
 import { dispatchNotifications } from '../../notifications/dispatcher.js';
 import { redactTokens } from '../../notifications/redact.js';
+import { outboxEnabled } from '../../notifications/outbox.js';
 import { projectFile } from '../../notifications/channel-actions.js';
 import type { NotificationConfig, NotificationPayload, NotificationResult } from '../../notifications/types.js';
 
@@ -110,6 +111,13 @@ export async function runNotifySend(options: NotifySendOptions, deps: NotifySend
     timestamp: new Date().toISOString(),
   };
   const dispatch = await dispatchNotifications(deps.config, SEND_EVENT, payload, undefined, targets);
+  if (outboxEnabled()) {
+    // A failed chat send that may be repeated is queued for a later try, and the chat worker is started for it.
+    // Loaded here, not at import, so the queue stays out of the command while the switch is off.
+    const chatQueue = await import('../../notifications/chat-outbox.js');
+    chatQueue.queueFailedChats(deps.config, SEND_EVENT, payload, undefined, dispatch.results);
+    chatQueue.ensureChatWorker();
+  }
   // A target without a result was held by its handoff gate or did not run: it is reported as failed, never as sent.
   const answered = new Set(dispatch.results.map((result) => result.platform));
   const unanswered: NotificationResult[] = targets
@@ -126,16 +134,20 @@ export async function runNotifySend(options: NotifySendOptions, deps: NotifySend
   for (const result of results) {
     if (result.success) {
       stdout.push(`${result.platform}: sent`);
+    } else if (result.queued) {
+      stdout.push(`${result.platform}: queued for retry`);
     } else {
       stderr.push(`${result.platform}: ${redactTokens(result.error ?? 'unknown error')}`);
     }
   }
-  const sent = results.length > 0 && results.every((result) => result.success);
+  // A message the queue took is accepted for a later try: it does not fail the command.
+  const sent = results.length > 0 && results.every((result) => result.success || result.queued === true);
   if (options.json) {
     const jsonResults = results.map((result) => ({
       platform: result.platform,
       success: result.success,
       ...(result.messageId !== undefined && { messageId: result.messageId }),
+      ...(result.queued === true && { queued: true }),
       ...(result.error !== undefined && { error: redactTokens(result.error) }),
     }));
     return { code: sent ? 0 : 1, stdout: [JSON.stringify({ results: jsonResults })], stderr };

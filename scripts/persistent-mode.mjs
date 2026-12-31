@@ -25,11 +25,11 @@ import { recordTurnCompleted } from './lib/coordinator-events.mjs';
 import { recordTurnEnd as recordRecoveryTurnEnd } from './lib/session-recover.mjs';
 import { clearDeckEntry } from './lib/deck-events.mjs';
 import { createHash } from "node:crypto";
-import { spawn, spawnSync } from "child_process";
+import { spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
 import { homedir } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
-import { offRecordMarkedSync } from "./lib/off-record-gate.mjs";
+import { dispatchNotificationInBackground } from "./lib/notify-background.mjs";
 import { isJevShadowOptedIn, jevLastModel, jevLastRequestId, jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from "./lib/jev-shadow.mjs";
 import { ProgressState, classifyTranscript, isAcknowledgedBlockedExit, MAX_BLOCKS_WITHOUT_PROGRESS } from "./lib/jev-progress.mjs";
 import { CADENCE_WINDOW, cadenceHint, trailingThinStreak } from "./lib/cadence-hint.mjs";
@@ -690,46 +690,6 @@ function recordIdleNotificationSent(stateDir) {
   const stored = readJsonFile(cooldownPath);
   const kept = stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
   writeJsonFile(cooldownPath, { ...kept, lastSentAt: new Date().toISOString() });
-}
-
-// Hands one notification to a detached child that loads the built notification module and calls notify(event).
-// The payload travels on stdin, never in the child's argv, so a secret in it cannot be read from process arguments
-// before notify() redacts it.
-function dispatchNotificationInBackground(event, payload) {
-  if (process.env.OMC_NOTIFY === "0") return false;
-  // An off-record session sends nothing out; the built notification module this child loads does not check it.
-  if (offRecordMarkedSync(payload.sessionId)) return false;
-
-  const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
-  if (!pluginRoot) return false;
-
-  const notificationsModuleUrl = pathToFileURL(join(pluginRoot, "dist", "notifications", "index.js")).href;
-  const childSource = `import(${JSON.stringify(notificationsModuleUrl)})\n` +
-    `  .then(async ({ notify }) => {\n` +
-    `    let raw = "";\n` +
-    `    process.stdin.setEncoding("utf8");\n` +
-    `    for await (const chunk of process.stdin) raw += chunk;\n` +
-    `    await notify(${JSON.stringify(event)}, JSON.parse(raw));\n` +
-    `  })\n` +
-    `  .catch(() => {});`;
-
-  try {
-    const child = spawn(process.execPath, ["--input-type=module", "-e", childSource], {
-      detached: true,
-      stdio: ["pipe", "ignore", "ignore"],
-      windowsHide: true,
-      env: {
-        ...process.env,
-        OMC_HOOK_BACKGROUND_CHILD: "1",
-      },
-    });
-    child.stdin.on("error", () => {});
-    child.stdin.end(JSON.stringify(payload));
-    child.unref();
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function dispatchIdleNotificationInBackground(sessionId, directory, lastMessage) {

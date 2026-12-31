@@ -341,8 +341,8 @@ export interface NotificationResult {
   threadId?: string;
   /** Set on a failed send that may be repeated: whether the message went out, and the unsent parts of a split message. */
   retry?: RetryHint;
-  /** Set when the message waits in the queue for a later try. */
-  queued?: true;
+  /** Set when the chat queue took the message for a later try: it is accepted for delivery, not yet delivered. */
+  queued?: boolean;
   /** Text of the last part, set when every part of a split message went out. */
   lastText?: string;
 }
