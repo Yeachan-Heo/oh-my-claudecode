@@ -155,6 +155,31 @@ describe("dispatch to chat adapters", () => {
     }
   });
 
+  it("marks a hanging chat send as unknown delivery at the dispatch deadline and keeps the settled results", async () => {
+    const fetchMock = vi.fn(() => new Promise<Response>(() => {}));
+    vi.stubGlobal("fetch", fetchMock);
+    const chatConfig: NotificationConfig = {
+      ...config,
+      discord: { enabled: true, webhookUrl: "https://discord.com/api/webhooks/1/token" },
+    };
+    process.env.OMC_DISPATCH_FAKE = "1";
+    vi.useFakeTimers();
+    try {
+      const pending = dispatchNotifications(chatConfig, "session-start", payload);
+      await vi.advanceTimersByTimeAsync(15_000);
+      const result = await pending;
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(result.results).toEqual([
+        { platform: "discord", success: false, error: "Dispatch timeout", retry: { delivered: "unknown" } },
+        { platform: "dispatch-fake", success: true },
+      ]);
+      expect(result.anySuccess).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("lists the adapter among the enabled platforms only with the switch", () => {
     expect(getEnabledPlatforms(config, "session-start")).not.toContain("dispatch-fake");
     process.env.OMC_DISPATCH_FAKE = "1";
