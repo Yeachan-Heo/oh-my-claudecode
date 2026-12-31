@@ -151,14 +151,14 @@ describe('parsePaneRules', () => {
       startupStatusLines: [],
     };
     expect(() => parsePaneRules(JSON.stringify({ ...VALID, shared }))).toThrow(
-      /invalid pane rules at shared\.loadingLines: Required/,
+      /invalid pane rules at shared\.loadingLines: missing required field/,
     );
   });
 
   it('names an unknown key inside a provider', () => {
     const providers = { cursor: { busyLines: [], extra: 1 } };
     expect(() => parsePaneRules(JSON.stringify({ ...VALID, providers }))).toThrow(
-      /invalid pane rules at providers\.cursor: Unrecognized key/,
+      /invalid pane rules at providers\.cursor: unrecognized key "extra"/,
     );
   });
 

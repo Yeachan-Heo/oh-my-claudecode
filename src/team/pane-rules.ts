@@ -1,4 +1,3 @@
-import { z } from 'zod';
 import bundledPaneRules from './pane-rules.json' with { type: 'json' };
 import { isBuiltinAgentType, type BuiltinAgentType } from './providers.js';
 
@@ -11,61 +10,35 @@ import { isBuiltinAgentType, type BuiltinAgentType } from './providers.js';
 // lines are read in their exact form, with or without its spinner, since they can grow long: "Resuming session..."
 // alone or opening its MCP progress, and "Connecting to MCP servers... (n/m)" alone or with the servers it waits for.
 
-const PatternSchema = z
-  .object({
-    source: z.string(),
-    flags: z.string().regex(/^[imsu]*$/, 'flags must only contain i, m, s or u'),
-  })
-  .strict()
-  .superRefine((pattern, ctx) => {
-    try {
-      compilePattern(pattern);
-    } catch (error) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: `not a regular expression: ${(error as SyntaxError).message}`,
-      });
-    }
-  });
+/** One regular expression as RegExp reports it: its source and its flags. */
+export interface PatternRule {
+  source: string;
+  flags: string;
+}
 
-const PatternListSchema = z.array(PatternSchema);
+/** The rules of one provider. A field it leaves out is the shared one. */
+export interface ProviderRules {
+  idlePromptLine?: PatternRule;
+  busyLines?: PatternRule[];
+  startupBannerLines?: PatternRule[];
+  loadingLines?: PatternRule[];
+  startupStatusLines?: PatternRule[];
+  verifiedVersion?: string;
+}
 
-const ProviderRulesSchema = z
-  .object({
-    idlePromptLine: PatternSchema.optional(),
-    busyLines: PatternListSchema.optional(),
-    startupBannerLines: PatternListSchema.optional(),
-    loadingLines: PatternListSchema.optional(),
-    startupStatusLines: PatternListSchema.optional(),
-    verifiedVersion: z.string().regex(/^\d+(\.\d+)+$/, 'verifiedVersion must look like 2.1.325').optional(),
-  })
-  .strict();
-
-const PaneRulesSchema = z
-  .object({
-    schema_version: z.literal(1),
-    version: z.number().int().positive(),
-    shared: z
-      .object({
-        idlePromptLine: PatternSchema,
-        busyLines: PatternListSchema,
-        startupBannerLines: PatternListSchema,
-        loadingLines: PatternListSchema,
-        startupStatusLines: PatternListSchema,
-      })
-      .strict(),
-    // A provider present here replaces each field it names; a field it leaves out is the shared one.
-    providers: z.record(z.string(), ProviderRulesSchema).superRefine((providers, ctx) => {
-      for (const name of Object.keys(providers)) {
-        if (!isBuiltinAgentType(name)) {
-          ctx.addIssue({ code: z.ZodIssueCode.custom, path: [name], message: 'not a built-in provider' });
-        }
-      }
-    }),
-  })
-  .strict();
-
-export type PaneRules = z.infer<typeof PaneRulesSchema>;
+export interface PaneRules {
+  schema_version: 1;
+  version: number;
+  shared: {
+    idlePromptLine: PatternRule;
+    busyLines: PatternRule[];
+    startupBannerLines: PatternRule[];
+    loadingLines: PatternRule[];
+    startupStatusLines: PatternRule[];
+  };
+  // A provider present here replaces each field it names; a field it leaves out is the shared one.
+  providers: Record<string, ProviderRules>;
+}
 
 export interface CompiledPaneFields {
   readonly idlePromptLine: RegExp;
@@ -83,13 +56,125 @@ export interface CompiledPaneRules {
   readonly providers: Partial<Record<BuiltinAgentType, CompiledPaneFields>>;
 }
 
-function validatePaneRules(value: unknown): PaneRules {
-  const parsed = PaneRulesSchema.safeParse(value);
-  if (!parsed.success) {
-    const issue = parsed.error.issues[0];
-    throw new Error(`invalid pane rules at ${issue.path.join('.') || '(root)'}: ${issue.message}`);
+// Hand-written on purpose: the plugin and hook dist is loaded without node_modules
+// (tests/integration/plugin-hud-node-modules-free.test.ts), and this module is part of that closure, so it cannot import
+// zod like the rest of src does. Each check throws for the first field it refuses, named by its path.
+type FieldPath = readonly (string | number)[];
+
+function reject(path: FieldPath, reason: string): never {
+  throw new Error(`invalid pane rules at ${path.join('.') || '(root)'}: ${reason}`);
+}
+
+function objectAt(value: unknown, path: FieldPath, keys: readonly string[]): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) reject(path, 'expected an object');
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!keys.includes(key)) reject(path, `unrecognized key "${key}"`);
   }
-  return parsed.data;
+  return record;
+}
+
+function requiredField(record: Record<string, unknown>, key: string, path: FieldPath): unknown {
+  const value = record[key];
+  if (value === undefined) reject([...path, key], 'missing required field');
+  return value;
+}
+
+function stringAt(value: unknown, path: FieldPath): string {
+  if (typeof value !== 'string') reject(path, 'expected a string');
+  return value;
+}
+
+function patternAt(value: unknown, path: FieldPath): PatternRule {
+  const record = objectAt(value, path, ['source', 'flags']);
+  const source = stringAt(requiredField(record, 'source', path), [...path, 'source']);
+  const flags = stringAt(requiredField(record, 'flags', path), [...path, 'flags']);
+  if (!/^[imsu]*$/.test(flags)) reject([...path, 'flags'], 'flags must only contain i, m, s or u');
+  try {
+    compilePattern({ source, flags });
+  } catch (error) {
+    reject(path, `not a regular expression: ${(error as SyntaxError).message}`);
+  }
+  return { source, flags };
+}
+
+function patternListAt(value: unknown, path: FieldPath): PatternRule[] {
+  if (!Array.isArray(value)) reject(path, 'expected an array');
+  return value.map((item, index) => patternAt(item, [...path, index]));
+}
+
+function providerRulesAt(value: unknown, path: FieldPath): ProviderRules {
+  const record = objectAt(value, path, [
+    'idlePromptLine',
+    'busyLines',
+    'startupBannerLines',
+    'loadingLines',
+    'startupStatusLines',
+    'verifiedVersion',
+  ]);
+  const rules: ProviderRules = {};
+  if (record.idlePromptLine !== undefined) {
+    rules.idlePromptLine = patternAt(record.idlePromptLine, [...path, 'idlePromptLine']);
+  }
+  if (record.busyLines !== undefined) rules.busyLines = patternListAt(record.busyLines, [...path, 'busyLines']);
+  if (record.startupBannerLines !== undefined) {
+    rules.startupBannerLines = patternListAt(record.startupBannerLines, [...path, 'startupBannerLines']);
+  }
+  if (record.loadingLines !== undefined) {
+    rules.loadingLines = patternListAt(record.loadingLines, [...path, 'loadingLines']);
+  }
+  if (record.startupStatusLines !== undefined) {
+    rules.startupStatusLines = patternListAt(record.startupStatusLines, [...path, 'startupStatusLines']);
+  }
+  if (record.verifiedVersion !== undefined) {
+    const version = stringAt(record.verifiedVersion, [...path, 'verifiedVersion']);
+    if (!/^\d+(\.\d+)+$/.test(version)) reject([...path, 'verifiedVersion'], 'verifiedVersion must look like 2.1.325');
+    rules.verifiedVersion = version;
+  }
+  return rules;
+}
+
+function sharedAt(value: unknown, path: FieldPath): PaneRules['shared'] {
+  const record = objectAt(value, path, [
+    'idlePromptLine',
+    'busyLines',
+    'startupBannerLines',
+    'loadingLines',
+    'startupStatusLines',
+  ]);
+  return {
+    idlePromptLine: patternAt(requiredField(record, 'idlePromptLine', path), [...path, 'idlePromptLine']),
+    busyLines: patternListAt(requiredField(record, 'busyLines', path), [...path, 'busyLines']),
+    startupBannerLines: patternListAt(
+      requiredField(record, 'startupBannerLines', path),
+      [...path, 'startupBannerLines'],
+    ),
+    loadingLines: patternListAt(requiredField(record, 'loadingLines', path), [...path, 'loadingLines']),
+    startupStatusLines: patternListAt(
+      requiredField(record, 'startupStatusLines', path),
+      [...path, 'startupStatusLines'],
+    ),
+  };
+}
+
+function validatePaneRules(value: unknown): PaneRules {
+  const root = objectAt(value, [], ['schema_version', 'version', 'shared', 'providers']);
+  if (requiredField(root, 'schema_version', []) !== 1) reject(['schema_version'], 'must be 1');
+  const version = requiredField(root, 'version', []);
+  if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) {
+    reject(['version'], 'must be a positive integer');
+  }
+  const shared = sharedAt(requiredField(root, 'shared', []), ['shared']);
+  const providersValue = requiredField(root, 'providers', []);
+  if (typeof providersValue !== 'object' || providersValue === null || Array.isArray(providersValue)) {
+    reject(['providers'], 'expected an object');
+  }
+  const providers: Record<string, ProviderRules> = {};
+  for (const [name, entry] of Object.entries(providersValue)) {
+    if (!isBuiltinAgentType(name)) reject(['providers', name], 'not a built-in provider');
+    providers[name] = providerRulesAt(entry, ['providers', name]);
+  }
+  return { schema_version: 1, version, shared, providers };
 }
 
 export function parsePaneRules(text: string): PaneRules {
@@ -104,11 +189,11 @@ export function parsePaneRules(text: string): PaneRules {
 
 export const BUNDLED_PANE_RULES: PaneRules = validatePaneRules(bundledPaneRules);
 
-function compilePattern(pattern: z.infer<typeof PatternSchema>): RegExp {
+function compilePattern(pattern: PatternRule): RegExp {
   return new RegExp(pattern.source, pattern.flags);
 }
 
-function compilePatterns(patterns: z.infer<typeof PatternListSchema>): RegExp[] {
+function compilePatterns(patterns: readonly PatternRule[]): RegExp[] {
   return patterns.map(compilePattern);
 }
 
