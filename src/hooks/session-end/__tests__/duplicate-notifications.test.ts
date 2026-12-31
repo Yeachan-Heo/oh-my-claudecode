@@ -36,6 +36,7 @@ vi.mock('../../../notifications/config.js', async () => {
 
 vi.mock('../../../notifications/index.js', () => ({
   notify: vi.fn(async () => undefined),
+  teamWorkerQuiet: () => false,
 }));
 
 vi.mock('../../../tools/python-repl/bridge-manager.js', () => ({

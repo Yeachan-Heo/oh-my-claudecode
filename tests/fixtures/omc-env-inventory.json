@@ -2686,6 +2686,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TEAM_WORKER_NOTIFY",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_WORKER_PERMISSIONS",
       "class": "public"
     },

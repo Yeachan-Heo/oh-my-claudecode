@@ -670,6 +670,12 @@ function getIdleCooldownSeconds() {
   return typeof val === "number" ? val : 60;
 }
 
+// A team worker whose leader set OMC_TEAM_WORKER_NOTIFY=0 sends no session-idle notice (teamWorkerQuiet in notifications/index.ts).
+// It must not record the shared cooldown either, or the leader's own notice within that window is skipped.
+function teamWorkerIdleNoticeOff() {
+  return process.env.OMC_TEAM_WORKER_NOTIFY === "0" && Boolean(process.env.OMC_TEAM_WORKER || process.env.OMX_TEAM_WORKER);
+}
+
 function shouldSendIdleNotification(stateDir) {
   const cooldownSecs = getIdleCooldownSeconds();
   const cooldownPath = join(stateDir, "idle-notif-cooldown.json");
@@ -3454,7 +3460,7 @@ async function main() {
     // OpenClaw wake for stop (non-blocking; loaded only when OMC_OPENCLAW=1, never awaited). The bridge rule runs in the
     // sender, so the idle cooldown below does not gate it.
     if (sessionId && process.env.OMC_OPENCLAW === '1') import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('stop', { sessionId, projectPath: directory, stateDir }), () => {});
-    if (sessionId && shouldSendIdleNotification(stateDir)) {
+    if (sessionId && !teamWorkerIdleNoticeOff() && shouldSendIdleNotification(stateDir)) {
       if (dispatchIdleNotificationInBackground(sessionId, directory, data.last_assistant_message)) {
         recordIdleNotificationSent(stateDir);
       }

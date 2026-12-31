@@ -19,7 +19,7 @@ const RELEASE_RETRY_BUDGET_MS = 6_000;
 const RELEASE_LOCK_WAIT_MS = 5_000;
 export interface SessionEndWorkerPayload { directory: string; sessionId: string; }
 
-/** Durable OpenClaw routing is supplied from the manifest to the action runner, never from worker ambient state. */
+/** Durable OpenClaw routing and team worker switches are supplied from the manifest to the action runner, never from worker ambient state. */
 export function workerEnvironment(): NodeJS.ProcessEnv {
   // APPDATA/LOCALAPPDATA are required for gh keyring-free auth lookup on Windows
   // (hosts.yml lives in %AppData%\GitHub CLI); without them every
