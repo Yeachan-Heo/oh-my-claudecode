@@ -7,6 +7,7 @@ import {
   cleanupTeamWorktrees,
   ensureWorkerWorktree,
   checkWorkerWorktreeRemovalSafety,
+  composeRootAgents,
   installWorktreeRootAgents,
 } from '../git-worktree.js';
 import type { EnsureWorkerWorktreeResult } from '../git-worktree.js';
@@ -853,7 +854,7 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
       expect(claimed).toMatchObject({ ok: true });
       expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);
-      expect(readFileSync(join(dependent.path, 'AGENTS.md'), 'utf-8')).toBe('# managed overlay\n');
+      expect(readFileSync(join(dependent.path, 'AGENTS.md'), 'utf-8')).toBe(composeRootAgents('# managed overlay\n', '# base agents\n'));
     });
 
     it('keeps the overlay when the base commit changes a root AGENTS.md that the worker tracks', async () => {
@@ -864,7 +865,7 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
       expect(claimed).toMatchObject({ ok: true });
       expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);
-      expect(readFileSync(join(dependent.path, 'AGENTS.md'), 'utf-8')).toBe('# managed overlay\n');
+      expect(readFileSync(join(dependent.path, 'AGENTS.md'), 'utf-8')).toBe(composeRootAgents('# managed overlay\n', '# base agents\n'));
     });
   });
 
