@@ -24,6 +24,8 @@ interface Style {
 interface Located {
   agent: 'claude' | 'codex';
   shell: boolean;
+  /** Screen row index of the prompt marker; the lower field is the live composer. */
+  row: number;
   rows: Cell[][];
   hasFooter?: boolean;
 }
@@ -38,13 +40,14 @@ const CODEX_PROMPT = /^›(?:\s|$)/u;
 // directory, then the key hints. A draft can hold blank rows and rows that look
 // like a footer, so only a footer block confirmed by a known footer row at the
 // bottom of the screen is cut off, and trimming stops at the blank separator.
-const CODEX_FOOTER = /^\s*(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|(?:GPT-|gpt-).*·|.*\s·\s(?:\/|~|<|[A-Za-z]:[\\/]))/u;
-const CODEX_FOOTER_ANCHOR = /^\s*(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|(?:GPT-|gpt-).*·)/u;
+const CODEX_STATUS_HINT = /^\s*(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt)/u;
+const CODEX_FOOTER = /^\s*(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt|(?:GPT-|gpt-).*·|.*\s·\s(?:\/|~|<|[A-Za-z]:[\\/]))/u;
+const CODEX_FOOTER_ANCHOR = /^\s*(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt|(?:GPT-|gpt-).*·)/u;
 const CODEX_MAX_LINES = 6;
 
 export function readPaneInputField(captured: string): PaneInputField {
   const rows = parseRows(captured);
-  const located = locateClaudeField(rows) ?? locateCodexField(rows);
+  const located = pickLocated(locateClaudeField(rows), locateCodexField(rows));
   if (located === undefined || located === 'unknown') return { kind: 'unknown' };
   const text = located.rows
     .map(row => visibleCells(row).map(cell => cell.ch).join('').trimEnd())
@@ -167,6 +170,7 @@ function locateClaudeField(rows: Cell[][]): Located | 'unknown' | undefined {
     return {
       agent: 'claude',
       shell: rows[prompt][marker].ch === '!',
+      row: prompt,
       rows: [afterMarker(rows[prompt], marker), ...rows.slice(prompt + 1, bottom)],
     };
   }
@@ -186,9 +190,22 @@ function locateCodexField(rows: Cell[][]): Located | 'unknown' | undefined {
   return {
     agent: 'codex',
     shell: false,
+    row: prompt,
     hasFooter: boundary.footer,
     rows: [afterMarker(rows[prompt], markerIndex(rows[prompt])), ...rows.slice(prompt + 1, boundary.end)],
   };
+}
+
+/** Chooses the live composer when both layouts match, preferring the lower prompt. */
+function pickLocated(
+  claude: Located | 'unknown' | undefined,
+  codex: Located | 'unknown' | undefined,
+): Located | 'unknown' | undefined {
+  if (claude === 'unknown' || codex === 'unknown') return 'unknown';
+  if (claude === undefined) return codex;
+  if (codex === undefined) return claude;
+  if (claude.row === codex.row) return 'unknown';
+  return claude.row > codex.row ? claude : codex;
 }
 
 /** Index where the Codex draft ends, after cutting a confirmed footer block. */
@@ -206,8 +223,11 @@ function codexContentEnd(lines: string[], prompt: number): { end: number; footer
   // A footer-shaped row without a known footer row may be draft text.
   if (!anchored) return 'unknown';
   const footerStart = top + 1;
-  // Without a blank separator, a generic top row could be the last draft row.
-  if (!CODEX_FOOTER_ANCHOR.test(lines[footerStart]) && footerStart > prompt && lines[footerStart - 1].trim() !== '') {
+  // Without a blank separator, the top row of the footer block could be the
+  // last draft row, even when it is shaped like a footer anchor. Only a single
+  // status hint cannot be draft text.
+  if (footerStart > prompt && lines[footerStart - 1].trim() !== ''
+    && (bottom !== footerStart || !CODEX_STATUS_HINT.test(lines[footerStart]))) {
     return 'unknown';
   }
   let end = footerStart;

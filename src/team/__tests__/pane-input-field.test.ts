@@ -198,6 +198,33 @@ describe('readPaneInputField', () => {
     expect(readPaneInputField(captured)).toEqual({ kind: 'unknown' });
   });
 
+  it('reports an anchor-shaped Codex draft row touching the footer as unknown', () => {
+    const captured = [
+      '› look here',
+      '  GPT-6-Astra medium · /path',
+      '  GPT-6-Astra medium · /private/tmp/work',
+      '  ← for agents · ? for shortcuts',
+    ].join('\n');
+    expect(readPaneInputField(captured)).toEqual({ kind: 'unknown' });
+  });
+
+  it('keeps an anchor-shaped Codex draft row separated from the footer by a blank row', () => {
+    const captured = [
+      '› look here',
+      '  GPT-6-Astra medium · /path',
+      ' ',
+      '  GPT-6-Astra medium · /private/tmp/work',
+      '  ← for agents · ? for shortcuts',
+    ].join('\n');
+    expect(readPaneInputField(captured)).toEqual({
+      kind: 'text',
+      agent: 'codex',
+      shell: false,
+      text: 'look here\n  GPT-6-Astra medium · /path',
+      styled: false,
+    });
+  });
+
   it('reads the same Codex screen as text when a blank row separates the draft from the footer block', () => {
     const captured = [
       '› look here',
@@ -216,6 +243,12 @@ describe('readPaneInputField', () => {
     expect(inputFieldHolds(field, 'Reply with OK')).toBe(false);
   });
 
+  it('keeps the recorded interrupt hint out of Codex draft text', () => {
+    const field = readPaneInputField(frame('codex', 'unversioned', 'busy-esc.txt'));
+    expect(field).toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'Read inbox.md', styled: false });
+    expect(inputFieldHolds(field, 'esc to interrupt')).toBe(false);
+  });
+
   it('reports the Codex shell prompt after exit as unknown instead of an empty composer', () => {
     expect(readPaneInputField(frame('codex', 'synthetic', 'shell-prompt-after-exit-single-angle.txt')))
       .toEqual({ kind: 'unknown' });
@@ -229,6 +262,21 @@ describe('readPaneInputField', () => {
 
   it('reports a Claude draft with a quoted line below a divider row as unknown', () => {
     expect(readPaneInputField(`${RULE}\n❯ first\n  ${RULE}\n  > quoted\n${RULE}`)).toEqual({ kind: 'unknown' });
+  });
+
+  it('selects the lower live Codex composer over a Claude-shaped example above it', () => {
+    const captured = [
+      RULE,
+      '❯ stale',
+      RULE,
+      '› fresh',
+      ' ',
+      '  GPT-6-Astra medium · /private/tmp/work',
+      '  ← for agents · ? for shortcuts',
+    ].join('\n');
+    const field = readPaneInputField(captured);
+    expect(field).toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'fresh', styled: false });
+    expect(inputFieldHolds(field, 'stale')).toBe(false);
   });
 
   it('reports a plain shell line as unknown', () => {
