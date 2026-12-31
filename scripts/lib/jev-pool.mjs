@@ -385,12 +385,12 @@ export const refusalText = (occupied, limit) =>
  * Read the rows of `claude agents --json` (the reader behind the session counter and the session coordinator).
  * The three supported shapes: a top-level array, or an object with an `agents` or a `sessions` array. The rows are returned
  * as the host wrote them. A missing command, a non-zero exit, a non-JSON output or an unknown shape is a read error ({error}).
- * `argv` is the command split into its arguments (default: `claude agents --json`).
+ * `argv` is the command split into its arguments (default: `claude agents --json`). `timeoutMs` bounds the command (default 10 s).
  */
-export function readClaudeAgents({ argv = ['claude', 'agents', '--json'], env = process.env } = {}) {
+export function readClaudeAgents({ argv = ['claude', 'agents', '--json'], env = process.env, timeoutMs = 10_000 } = {}) {
   let result;
   try {
-    result = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', timeout: 10_000, env });
+    result = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', timeout: timeoutMs, env });
   } catch (error) {
     return { error: `command: ${String(error?.code || error?.message || error).slice(0, 80)}` };
   }

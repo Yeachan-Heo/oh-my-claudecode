@@ -1,0 +1,216 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { execFileSync, spawnSync } from 'child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join, resolve } from 'path';
+import { getGlobalOmcStatePath } from '../../scripts/lib/global-state-root.mjs';
+import {
+  claimConflicts,
+  findWorkRefs,
+  recordWorkRef,
+  recordWorktreeRef,
+  refFromBranch,
+  refFromPrompt,
+  repoName,
+  workRefsOn,
+  type StoredWorkRef,
+  type WorkIntent,
+} from '../../scripts/lib/work-refs.mjs';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+let home: string;
+let savedOmcHome: string | undefined;
+
+function recordFile(sessionId: string): string {
+  return getGlobalOmcStatePath('work-refs', `session-${sessionId}.json`);
+}
+
+/** The pid of a process that has already exited: spawnSync returns after the child is reaped. */
+function deadPid(): number {
+  return spawnSync(process.execPath, ['-e', '']).pid;
+}
+
+function recordRef(sessionId: string, pid: number, number: number, intent: WorkIntent, repo = 'shop'): StoredWorkRef {
+  const stored = recordWorkRef({
+    sessionId,
+    cwd: join(home, sessionId),
+    pid,
+    ref: { number, repo, intent, source: 'prompt' },
+  });
+  if (stored === null) throw new Error(`ref of ${sessionId} was not recorded`);
+  return stored;
+}
+
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), 'omc-work-refs-'));
+  savedOmcHome = process.env.OMC_HOME;
+  process.env.OMC_HOME = home;
+});
+
+afterEach(() => {
+  if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = savedOmcHome;
+  rmSync(home, { recursive: true, force: true });
+});
+
+describe('workRefsOn', () => {
+  it('is on only for the value 1 of OMC_WORK_REFS', () => {
+    expect(workRefsOn({ OMC_WORK_REFS: '1' })).toBe(true);
+    expect(workRefsOn({ OMC_WORK_REFS: '0' })).toBe(false);
+    expect(workRefsOn({ OMC_WORK_REFS: 'true' })).toBe(false);
+    expect(workRefsOn({ OMC_WORK_REFS: '' })).toBe(false);
+    expect(workRefsOn({})).toBe(false);
+  });
+});
+
+describe('refFromPrompt', () => {
+  type Expected = { number: number; repo: string | null; intent: WorkIntent } | null;
+
+  it.each<[string, Expected]>([
+    ['fix issue #123', { number: 123, repo: null, intent: 'work' }],
+    ['Napraw #123, ciąg dalszy #120', { number: 123, repo: null, intent: 'work' }],
+    ['review PR #45', { number: 45, repo: null, intent: 'work' }],
+    ['pracuj nad #45', { number: 45, repo: null, intent: 'work' }],
+    ['zrób #12', { number: 12, repo: null, intent: 'work' }],
+    ['co ustaliliśmy w #123?', { number: 123, repo: null, intent: 'mention' }],
+    ['fix the thing. Then look at #123', { number: 123, repo: null, intent: 'mention' }],
+    ['compare #12 and #13', null],
+    ['color #112233', null],
+    ['step #3', null],
+  ])('reads %j', (text, expected) => {
+    expect(refFromPrompt(text)).toEqual(expected);
+  });
+
+  it('reads a URL of an issue or a merge request, and keeps only the repository name in lower case', () => {
+    expect(refFromPrompt('Please fix https://github.com/Acme/Shop/pull/77')).toEqual({ number: 77, repo: 'shop', intent: 'work' });
+    expect(refFromPrompt('see https://gitlab.example/group/Shop/-/merge_requests/5')).toEqual({ number: 5, repo: 'shop', intent: 'mention' });
+  });
+
+  it('reads owner/repo#N with the repository name', () => {
+    expect(refFromPrompt('fix acme/Shop#9')).toEqual({ number: 9, repo: 'shop', intent: 'work' });
+  });
+
+  it('reads only the first 4000 characters', () => {
+    expect(refFromPrompt(`${'x'.repeat(4000)} fix #123`)).toBeNull();
+  });
+});
+
+describe('refFromBranch', () => {
+  it('reads the number of a work branch and nothing from other branches', () => {
+    expect(refFromBranch('fix/123-login')).toEqual({ number: 123, repo: null, intent: 'work' });
+    expect(refFromBranch('feature-45_x')).toEqual({ number: 45, repo: null, intent: 'work' });
+    expect(refFromBranch('release/2026')).toBeNull();
+  });
+});
+
+describe('repoName', () => {
+  it('is the last part of the origin URL, without .git, in lower case', () => {
+    const dir = join(home, 'Work-Clone');
+    mkdirSync(dir);
+    execFileSync('git', ['init', '-q', dir]);
+    execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', 'https://example.com/Owner/Shop.git']);
+    expect(repoName(dir)).toBe('shop');
+  });
+
+  it('is the lower-case directory name when there is no origin', () => {
+    const dir = join(home, 'Plain-Dir');
+    mkdirSync(dir);
+    expect(repoName(dir)).toBe('plain-dir');
+  });
+});
+
+describe('claimConflicts', () => {
+  it('warns a second live session that works on the same number', () => {
+    recordRef('alpha', process.pid, 123, 'work');
+    const stored = recordRef('beta', process.pid, 123, 'work');
+    expect(claimConflicts({ sessionId: 'beta', refs: [stored] })).toEqual([
+      { sessionId: 'alpha', cwd: resolve(home, 'alpha'), number: 123, repo: 'shop', theirIntent: 'work' },
+    ]);
+  });
+
+  it('reports a mention from the other session when this session works on the number', () => {
+    recordRef('alpha', process.pid, 123, 'mention');
+    const stored = recordRef('beta', process.pid, 123, 'work');
+    expect(claimConflicts({ sessionId: 'beta', refs: [stored] })).toEqual([
+      { sessionId: 'alpha', cwd: resolve(home, 'alpha'), number: 123, repo: 'shop', theirIntent: 'mention' },
+    ]);
+  });
+
+  it('stays silent when both sessions only mention the number', () => {
+    recordRef('alpha', process.pid, 123, 'mention');
+    const stored = recordRef('beta', process.pid, 123, 'mention');
+    expect(claimConflicts({ sessionId: 'beta', refs: [stored] })).toEqual([]);
+  });
+
+  it('reports a pair once, so the same command a second time is silent', () => {
+    recordRef('alpha', process.pid, 123, 'work');
+    const stored = recordRef('beta', process.pid, 123, 'work');
+    expect(claimConflicts({ sessionId: 'beta', refs: [stored] })).toHaveLength(1);
+    expect(claimConflicts({ sessionId: 'beta', refs: [stored] })).toEqual([]);
+  });
+
+  it('stays silent when the other session is dead', () => {
+    recordRef('alpha', deadPid(), 123, 'work');
+    const stored = recordRef('beta', process.pid, 123, 'work');
+    expect(claimConflicts({ sessionId: 'beta', refs: [stored] })).toEqual([]);
+  });
+
+  it('stays silent for the same number in another repository', () => {
+    recordRef('alpha', process.pid, 123, 'work', 'other');
+    const stored = recordRef('beta', process.pid, 123, 'work', 'shop');
+    expect(claimConflicts({ sessionId: 'beta', refs: [stored] })).toEqual([]);
+  });
+});
+
+describe('recordWorkRef', () => {
+  it('keeps the newest ten numbers of a session', () => {
+    for (let number = 101; number <= 112; number += 1) recordRef('alpha', process.pid, number, 'mention');
+    const numbers = findWorkRefs().map((ref) => ref.number).sort((a, b) => a - b);
+    expect(numbers).toEqual(Array.from({ length: 10 }, (_, index) => 103 + index));
+  });
+
+  it('keeps a work intent when a mention of the same number follows', () => {
+    recordRef('alpha', process.pid, 123, 'work');
+    recordRef('alpha', process.pid, 123, 'mention');
+    expect(findWorkRefs({ number: 123 }).map((ref) => ref.intent)).toEqual(['work']);
+  });
+});
+
+describe('findWorkRefs and worktrees', () => {
+  it('lists only live sessions', () => {
+    recordRef('alpha', deadPid(), 123, 'work');
+    recordRef('beta', process.pid, 123, 'work');
+    expect(findWorkRefs({ number: 123 }).map((ref) => ref.sessionId)).toEqual(['beta']);
+  });
+
+  it('lists a teleported worktree while its directory exists', () => {
+    const worktree = join(home, 'worktree-9');
+    mkdirSync(worktree);
+    recordWorktreeRef({ cwd: worktree, number: 9, repo: 'shop' });
+    expect(findWorkRefs({ number: 9 })).toEqual([
+      { sessionId: null, cwd: resolve(worktree), number: 9, repo: 'shop', intent: 'work', source: 'teleport', at: expect.any(String) },
+    ]);
+    rmSync(worktree, { recursive: true, force: true });
+    expect(findWorkRefs({ number: 9 })).toEqual([]);
+  });
+});
+
+describe('cleanup', () => {
+  it('removes dead records last written more than seven days ago on the next write, and keeps the rest', () => {
+    recordRef('dead-old', deadPid(), 5, 'work');
+    recordRef('live-old', process.pid, 6, 'work');
+    recordRef('dead-new', deadPid(), 7, 'work');
+    const garbage = getGlobalOmcStatePath('work-refs', 'session-garbage.json');
+    writeFileSync(garbage, '{not json');
+    const old = (Date.now() - 8 * DAY_MS) / 1000;
+    for (const path of [recordFile('dead-old'), recordFile('live-old'), garbage]) utimesSync(path, old, old);
+
+    recordRef('writer', process.pid, 8, 'mention');
+
+    expect(existsSync(recordFile('dead-old'))).toBe(false);
+    expect(existsSync(recordFile('live-old'))).toBe(true);
+    expect(existsSync(recordFile('dead-new'))).toBe(true);
+    expect(existsSync(garbage)).toBe(true);
+  });
+});

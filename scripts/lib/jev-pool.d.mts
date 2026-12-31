@@ -8,8 +8,8 @@ export interface ClaudeAgentsError {
   error: string;
 }
 
-/** Read the rows of `claude agents --json` (or of the given argv). A failure is {error}, never rows. */
-export function readClaudeAgents(options?: { argv?: string[]; env?: NodeJS.ProcessEnv }): ClaudeAgentsRead | ClaudeAgentsError;
+/** Read the rows of `claude agents --json` (or of the given argv). A failure is {error}, never rows. `timeoutMs` bounds the command (default 10 s). */
+export function readClaudeAgents(options?: { argv?: string[]; env?: NodeJS.ProcessEnv; timeoutMs?: number }): ClaudeAgentsRead | ClaudeAgentsError;
 
 /** The number of main sessions from the counter command. */
 export function countSessions(options?: { env?: NodeJS.ProcessEnv; readCmdline?: (path: string, encoding: 'utf8') => string }): { sessions: number } | { error: string };
