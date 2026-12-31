@@ -149,6 +149,11 @@ describe('truncateLineToMaxWidth', () => {
       expect(truncateLineToMaxWidth(`\x1b[31m${family.repeat(4)}\x1b[0m`, 7)).toBe(`\x1b[31m${family.repeat(2)}\x1b[0m...`);
     });
 
+    it('keeps the escape code that closes a hyperlink right before the cut', () => {
+      const link = '\x1b]8;;https://example.com\x07ab\x1b]8;;\x07';
+      expect(truncateLineToMaxWidth(`${link}cdefgh`, 5)).toBe(`${link}\x1b[0m...`);
+    });
+
     it('recognizes an emoji sequence split by an ANSI escape code', () => {
       const line = '\u2764\x1b[31m\uFE0F'.repeat(4);
       const result = truncateLineToMaxWidth(line, 5);

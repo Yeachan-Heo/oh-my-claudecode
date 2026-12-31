@@ -64,9 +64,9 @@ const ANSI_REGEX = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x
 const ANSI_STICKY = new RegExp(ANSI_REGEX.source, "y");
 
 interface VisibleUnit {
-  raw: string;
+  /** Escape sequences right before the character. */
+  ansi: string;
   char: string;
-  hasAnsi: boolean;
 }
 
 /**
@@ -90,11 +90,7 @@ function scanVisibleUnits(line: string): VisibleUnit[] {
     const codePoint = line.codePointAt(i);
     if (codePoint === undefined) break;
     const char = String.fromCodePoint(codePoint);
-    units.push({
-      raw: pendingAnsi + char,
-      char,
-      hasAnsi: pendingAnsi.length > 0,
-    });
+    units.push({ ansi: pendingAnsi, char });
     pendingAnsi = "";
     i += char.length;
   }
@@ -162,14 +158,21 @@ export function truncateLineToMaxWidth(line: string, maxWidth: number): string {
     let consumed = 0;
     while (consumed < char.length && unitIndex < units.length) {
       const unit = units[unitIndex];
-      result += unit.raw;
-      if (unit.hasAnsi) hasAnsi = true;
+      result += unit.ansi + unit.char;
+      if (unit.ansi) hasAnsi = true;
       consumed += unit.char.length;
       unitIndex += 1;
     }
 
     visibleWidth += charWidth;
     visibleIndex += char.length;
+  }
+
+  // Keep the escape codes right before the cut: they can close a hyperlink.
+  const ansiAtCut = units[unitIndex]?.ansi;
+  if (ansiAtCut) {
+    result += ansiAtCut;
+    hasAnsi = true;
   }
 
   // Append ANSI reset before ellipsis if any escape codes were seen,
