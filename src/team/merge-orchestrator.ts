@@ -909,7 +909,7 @@ export async function startMergeOrchestrator(
       heldWorkers.set(heldName, saved);
       if (!saved) entry.noticeOwed = true; // the next poll checks the worker again, although nothing moved
     }
-    const carriedDropped = carriedDroppedLeaderCommits(tips)
+    const carriedDropped = carriedDroppedLeaderCommits(entry.workerBranch, tips)
       .filter((sha) => !recordedDroppedCommits.has(sha));
     if (carriedDropped.length > 0) {
       try {
@@ -1133,27 +1133,68 @@ export async function startMergeOrchestrator(
   }
 
   /**
-   * Commits the leader dropped whose change the worker has under any commit id and still adds to the merge base.
+   * True when the leader took a dropped change back and removed it later, and the worker added it again on top of that.
+   * A commit of the worker that has the change, or adds lines of it, without that history still carries it from before.
+   */
+  function addedAgainAfterRemoval(sha: string, bases: string[], { workerSha, leaderSha }: WorkerTips): boolean {
+    const hasChange = (commit: string): boolean => remerge(config.repoRoot, `${sha}^`, sha, commit) === 'same';
+    const list = (...args: string[]): string[] => gitOutput(config.repoRoot, 'rev-list', ...args).split('\n').filter((line) => OBJECT_SHA.test(line));
+    const paths = gitOutput(config.repoRoot, 'diff-tree', '-r', '-z', '--name-only', '--no-commit-id', '--no-renames', `${sha}^`, sha)
+      .split('\0').filter(Boolean).map((path) => `:(top,literal)${path}`);
+    return bases.every((base) => {
+      // Without --full-history, Git leaves out a branch that had the change and its revert.
+      const restored = list('--full-history', base, `^${sha}^`, '--', ...paths).find(hasChange);
+      if (!restored) return false;
+      const later = new Set(list('--ancestry-path', `${restored}..${workerSha}`));
+      const addsLines = new Set(list('--min-parents=1', '--max-parents=1', workerSha, `^${leaderSha}`)
+        .filter((commit) => !later.has(commit) && addsLinesOf(config.repoRoot, [sha], `${commit}^`, commit)));
+      return !list(workerSha, `^${leaderSha}`).some((commit) => !later.has(commit) && (addsLines.has(commit) || hasChange(commit)));
+    });
+  }
+
+  /** Whether a tip in the worker branch's reflog contained this commit. */
+  function workerOnceHad(workerBranch: string, sha: string): boolean {
+    const tips = gitOutput(config.repoRoot, 'log', '-g', '--format=%H', `refs/heads/${workerBranch}`, '--').split('\n');
+    return Array.from(new Set(tips)).some((tip) => OBJECT_SHA.test(tip) && isAncestor(sha, tip));
+  }
+
+  /**
+   * Whether the worker still adds a part of a dropped commit that it once had: it edited the work, which then conflicts
+   * with the commit, or kept or moved only some of it. A worker that never had the commit wrote such lines itself.
+   */
+  function addsEditedDroppedWork(sha: string, inWorker: 'altered' | 'conflict', bases: string[], workerBranch: string, workerSha: string): boolean {
+    return bases.some((base) => (inWorker === 'conflict' && addsLinesOf(config.repoRoot, [sha], base, workerSha))
+      || movesLinesOf(config.repoRoot, sha, base, workerSha)) && workerOnceHad(workerBranch, sha);
+  }
+
+  /**
+   * Commits the leader dropped whose change the worker has under any commit id, whole or edited, and still adds to the merge base.
    * Merging it again would bring back work the leader removed.
    */
-  function carriedDroppedLeaderCommits({ workerSha, leaderSha }: WorkerTips): string[] {
+  function carriedDroppedLeaderCommits(workerBranch: string, tips: WorkerTips): string[] {
+    const { workerSha, leaderSha } = tips;
     const dropped = droppedLeaderEvidence(leaderSha);
     if (dropped.length === 0) return [];
     const carried: string[] = [];
     let bases: string[] | undefined;
     for (const sha of dropped) {
-      if (remerge(config.repoRoot, `${sha}^`, sha, workerSha) !== 'same') continue;
+      const inWorker = remerge(config.repoRoot, `${sha}^`, sha, workerSha);
       bases ??= mergeBases(workerSha, leaderSha);
+      if (inWorker !== 'same') {
+        if (addsEditedDroppedWork(sha, inWorker, bases, workerBranch, workerSha) && !addedAgainAfterRemoval(sha, bases, tips)) carried.push(sha);
+        continue;
+      }
       // Work already in the merge base is not added again by merging the worker.
-      if (bases.length === 0 || bases.some((base) => remerge(config.repoRoot, `${sha}^`, sha, base) !== 'same')) {
+      if (bases.length === 0 || (bases.some((base) => remerge(config.repoRoot, `${sha}^`, sha, base) !== 'same')
+        && !addedAgainAfterRemoval(sha, bases, tips))) {
         carried.push(sha);
       }
     }
     return carried;
   }
 
-  function carriesDroppedLeaderWork(tips: WorkerTips): boolean {
-    return carriedDroppedLeaderCommits(tips).length > 0;
+  function carriesDroppedLeaderWork(workerBranch: string, tips: WorkerTips): boolean {
+    return carriedDroppedLeaderCommits(workerBranch, tips).length > 0;
   }
 
   // The dropped leader commits for the last reflog content seen.
@@ -1404,7 +1445,7 @@ export async function startMergeOrchestrator(
         // The worker may have picked up a later leader commit that the leader dropped since. Only a worker released
         // by a restored change still contains such commits rightly.
         if ((i === 0 || baseSha === entry.heldTipSha) && formerLeaderCommit(tips)) continue;
-        if (carriesDroppedLeaderWork(tips)) return 'withdrawn';
+        if (carriesDroppedLeaderWork(entry.workerBranch, tips)) return 'withdrawn';
         entry.baseSha = baseSha;
         entry.withdrawnBaseSha = undefined;
         return 'eligible';
