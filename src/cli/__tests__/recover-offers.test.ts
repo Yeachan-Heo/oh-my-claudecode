@@ -8,7 +8,16 @@ import {
   recoverListCommand,
   recoverResumeCommand,
 } from '../commands/recover.js';
-import { dismissOffers, interruptionOf, type OfferTarget, offersPath, reserveOffer, settleOffer } from '../../features/session-recovery/offers.js';
+import {
+  dismissOffers,
+  interruptionOf,
+  type OfferTarget,
+  offersPath,
+  type ReservationOwner,
+  type ReserveResult,
+  reserveOffer,
+  settleOffer,
+} from '../../features/session-recovery/offers.js';
 import type { ProcessLookup } from '../../features/session-recovery/scan.js';
 import { hostnameNow, machineIdNow, recordSessionForRecovery } from '../../../scripts/lib/session-recover.mjs';
 
@@ -81,6 +90,27 @@ function useFake(f: Fixture, bin = f.bin): void {
 const GONE: ProcessLookup = () => null;
 const OWNER_ALIVE: ProcessLookup = (pid) => (pid === 4242 ? null : { ppid: 1, start: 'OWNER', args: 'node worker.js' });
 const BOOT = 5000;
+
+/** The owner of a reservation the test expects to be taken. */
+function ownerOf(result: ReserveResult): ReservationOwner {
+  if (result.outcome !== 'reserved') throw new Error(`expected a reservation, got ${result.outcome}`);
+  return result.owner;
+}
+
+/**
+ * This process's own start, read in turn: each entry is the start one read returns, or null for a read that throws (ps fails). The last
+ * entry serves every later read. Every other pid is gone.
+ */
+function ownStarts(reads: Array<string | null>): ProcessLookup {
+  let read = 0;
+  return (pid) => {
+    if (pid !== process.pid) return null;
+    const start = reads[Math.min(read, reads.length - 1)] ?? null;
+    read += 1;
+    if (start === null) throw new Error('ps failed');
+    return { ppid: 1, start, args: 'node worker.js' };
+  };
+}
 
 /** One session with an open ralph mode, a recover record (boot 1000, host 4242) and a transcript; returns the transcript path. */
 function sessionRow(f: Fixture, sid: string, record: Record<string, unknown> = {}, mtimeSec?: number): string {
@@ -317,6 +347,26 @@ describe('omc recover offers', () => {
     expect(calls(f)).toHaveLength(1);
   });
 
+  it.each([
+    ['fails to read at the reservation', [null, 'SELF']],
+    ['fails to read at the settle', ['SELF', null]],
+    ['reads a second later at the settle', ['SELF', 'SELF 06:56:02']],
+  ])('a failed tmux start is recorded as failed with its reason when the process start %s, and auto does not resume it', async (_label, reads) => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    useFake(f, f.failBin);
+    process.env.OMC_RECOVER = '1';
+    const settings = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: ownStarts(reads) };
+    const first = captured();
+    expect(await recoverAutoCommand(settings, first.out)).toBe(1);
+    expect(first.lines.join('\n')).toContain('tmux did not start the session');
+    const saved = JSON.parse(readFileSync(offersPath(f.globalRoot), 'utf-8')) as { offers: Array<{ session_id: string; state: string; reason: string }> };
+    expect(saved.offers).toMatchObject([{ session_id: 'abc', state: 'failed' }]);
+    expect(saved.offers[0].reason).toContain('tmux did not start the session');
+    expect(await recoverAutoCommand(settings, captured().out)).toBe(0);
+    expect(calls(f)).toHaveLength(1);
+  });
+
   it('an unreadable offers file: list still works, auto and resume exit 1 and launch nothing', async () => {
     const f = fixture();
     sessionRow(f, 'abc');
@@ -346,10 +396,10 @@ describe('omc recover offers', () => {
     sessionRow(f, 'abc');
     const target = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
     const now = Date.now();
-    expect(reserveOffer(f.globalRoot, f.omcRoot, target, OWNER_ALIVE, now)).toBe('reserved');
+    expect(reserveOffer(f.globalRoot, f.omcRoot, target, OWNER_ALIVE, now).outcome).toBe('reserved');
     expect(dismissOffers(f.globalRoot, [{ ...target, omcRoot: f.omcRoot }], OWNER_ALIVE, now)).toEqual({ held: ['abc'], changed: [] });
     expect(savedOffers(f)).toMatchObject([{ session_id: 'abc', state: 'reserved' }]);
-    expect(reserveOffer(f.globalRoot, f.omcRoot, target, OWNER_ALIVE, now)).toBe('held');
+    expect(reserveOffer(f.globalRoot, f.omcRoot, target, OWNER_ALIVE, now).outcome).toBe('held');
   });
 
   it('reserveOffer reports a record that no longer names the interruption as changed, and writes nothing', () => {
@@ -357,7 +407,7 @@ describe('omc recover offers', () => {
     sessionRow(f, 'abc');
     const target = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
     sessionRow(f, 'abc', { hostPid: 4343, hostStart: 'OTHER' });
-    expect(reserveOffer(f.globalRoot, f.omcRoot, target, GONE, Date.now())).toBe('changed');
+    expect(reserveOffer(f.globalRoot, f.omcRoot, target, GONE, Date.now()).outcome).toBe('changed');
     expect(existsSync(offersPath(f.globalRoot))).toBe(false);
   });
 
@@ -366,8 +416,9 @@ describe('omc recover offers', () => {
     sessionRow(f, 'abc');
     const now = Date.now();
     const target = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
-    expect(reserveOffer(f.globalRoot, f.omcRoot, target, OWNER_ALIVE, now)).toBe('reserved');
-    settleOffer(f.globalRoot, target, 'failed later', OWNER_ALIVE, now);
+    const mine = ownerOf(reserveOffer(f.globalRoot, f.omcRoot, target, OWNER_ALIVE, now));
+    expect(mine).toEqual({ pid: process.pid, start: 'OWNER' });
+    settleOffer(f.globalRoot, target, mine, 'failed later', now);
     expect(savedOffers(f)).toMatchObject([{ session_id: 'abc', interruption: target.interruption, state: 'failed', reason: 'failed later' }]);
     const saved = JSON.parse(readFileSync(offersPath(f.globalRoot), 'utf-8')) as { offers: Array<Record<string, unknown>> };
     expect(saved.offers[0]).toMatchObject({ owner_pid: null, owner_start: null });
@@ -378,11 +429,11 @@ describe('omc recover offers', () => {
     sessionRow(f, 'abc');
     const now = Date.now();
     const scanned = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
-    expect(reserveOffer(f.globalRoot, f.omcRoot, scanned, GONE, now)).toBe('reserved');
+    const mine = ownerOf(reserveOffer(f.globalRoot, f.omcRoot, scanned, GONE, now));
     sessionRow(f, 'abc', { hostPid: 4343, hostStart: 'OTHER' });
     const newer = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
     writeReservation(f, newer, now);
-    settleOffer(f.globalRoot, scanned, null, GONE, now);
+    settleOffer(f.globalRoot, scanned, mine, null, now);
     expect(savedOffers(f)).toMatchObject([{
       session_id: 'abc',
       interruption: newer.interruption,
@@ -400,9 +451,9 @@ describe('omc recover offers', () => {
     sessionRow(f, 'abc');
     const now = Date.now();
     const target = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
-    expect(reserveOffer(f.globalRoot, f.omcRoot, target, OWNER_ALIVE, now)).toBe('reserved');
+    const mine = ownerOf(reserveOffer(f.globalRoot, f.omcRoot, target, OWNER_ALIVE, now));
     writeReservation(f, target, now, owner);
-    settleOffer(f.globalRoot, target, 'failed later', OWNER_ALIVE, now);
+    settleOffer(f.globalRoot, target, mine, 'failed later', now);
     expect(savedOffers(f)).toMatchObject([{
       session_id: 'abc',
       interruption: target.interruption,
@@ -555,7 +606,7 @@ describe('omc recover offers', () => {
     sessionRow(f, 'held');
     sessionRow(f, 'free');
     const settings = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: OWNER_ALIVE };
-    expect(reserveOffer(f.globalRoot, f.omcRoot, { sessionId: 'held', interruption: interruptionOf(f.omcRoot, 'held') }, OWNER_ALIVE, Date.now())).toBe('reserved');
+    expect(reserveOffer(f.globalRoot, f.omcRoot, { sessionId: 'held', interruption: interruptionOf(f.omcRoot, 'held') }, OWNER_ALIVE, Date.now()).outcome).toBe('reserved');
     const io = captured();
     expect(await recoverDismissCommand([], { ...settings, all: true }, io.out)).toBe(2);
     expect(io.lines.sort()).toEqual(['free: dismissed', 'held: another process is resuming it; not dismissed']);
@@ -665,8 +716,8 @@ describe('omc recover offers', () => {
         if (state === 'dismissed') {
           dismissOffers(f.globalRoot, [{ ...target, omcRoot: f.omcRoot }], GONE, now);
         } else {
-          reserveOffer(f.globalRoot, f.omcRoot, target, GONE, now);
-          settleOffer(f.globalRoot, target, 'failed earlier', GONE, now);
+          const mine = ownerOf(reserveOffer(f.globalRoot, f.omcRoot, target, GONE, now));
+          settleOffer(f.globalRoot, target, mine, 'failed earlier', now);
         }
       }
       return null;

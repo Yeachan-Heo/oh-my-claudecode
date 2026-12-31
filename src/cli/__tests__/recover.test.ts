@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -450,6 +450,19 @@ describe('omc recover', () => {
     process.env.OMC_RECOVER = '1';
     const code = await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, captured().out);
     expect(code).toBe(0);
+    expect(calls(f)).toHaveLength(1);
+  });
+
+  it('auto takes the last activity of a plain session from its turn state: a fresh turn keeps an old transcript inside the 24 h limit', async () => {
+    const f = fixture();
+    const boot = Math.floor(Date.now() / 1000);
+    plainSession(f, 'mid', 'started');
+    utimesSync(join(f.project, 'mid.jsonl'), boot - 25 * 3600, boot - 25 * 3600);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const io = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, io.out)).toBe(0);
+    expect(io.lines).toEqual([]);
     expect(calls(f)).toHaveLength(1);
   });
 

@@ -144,13 +144,21 @@ function ownStart(lookup: ProcessLookup): string | null {
   }
 }
 
-export type ReserveResult = 'reserved' | 'held' | 'settled' | 'changed';
+/** The process a reservation was taken by: its pid and its start as read then (null when the start did not read). */
+export interface ReservationOwner {
+  pid: number;
+  start: string | null;
+}
+
+export type ReserveResult =
+  | { outcome: 'reserved'; owner: ReservationOwner }
+  | { outcome: 'held' | 'settled' | 'changed' };
 
 /**
- * Reserves the resume of one interruption for this process. `changed` when the session record in `omcRoot` no longer names the
- * interruption of `target` (it changed after the scan): nothing is written. `held` when a live reservation of it is held by
- * another process. With `auto`, an interruption already dismissed or failed is not offered again: `settled`, and the existing
- * entry is left as it is.
+ * Reserves the resume of one interruption for this process and returns the owner it wrote, which `settleOffer` needs to end the
+ * reservation. `changed` when the session record in `omcRoot` no longer names the interruption of `target` (it changed after the
+ * scan): nothing is written. `held` when a live reservation of it is held by another process. With `auto`, an interruption already
+ * dismissed or failed is not offered again: `settled`, and the existing entry is left as it is.
  */
 export function reserveOffer(
   globalRoot: string,
@@ -160,30 +168,32 @@ export function reserveOffer(
   nowMs: number,
   options: { auto?: boolean } = {},
 ): ReserveResult {
-  return locked(globalRoot, () => {
-    if (interruptionOf(omcRoot, target.sessionId) !== target.interruption) return 'changed';
+  return locked(globalRoot, (): ReserveResult => {
+    if (interruptionOf(omcRoot, target.sessionId) !== target.interruption) return { outcome: 'changed' };
     const offers = current(globalRoot);
     const existing = offers.find((offer) => offer.session_id === target.sessionId);
     if (existing?.interruption === target.interruption) {
-      if (options.auto && (existing.state === 'dismissed' || existing.state === 'failed')) return 'settled';
-      if (isHeld(existing, nowMs, lookup)) return 'held';
+      if (options.auto && (existing.state === 'dismissed' || existing.state === 'failed')) return { outcome: 'settled' };
+      if (isHeld(existing, nowMs, lookup)) return { outcome: 'held' };
     }
-    const owner = { owner_pid: process.pid, owner_start: ownStart(lookup), reason: null };
-    save(globalRoot, withOffer(offers, offerOf(target, 'reserved', nowMs, owner)), nowMs);
-    return 'reserved';
+    const owner: ReservationOwner = { pid: process.pid, start: ownStart(lookup) };
+    const reserved = offerOf(target, 'reserved', nowMs, { owner_pid: owner.pid, owner_start: owner.start, reason: null });
+    save(globalRoot, withOffer(offers, reserved), nowMs);
+    return { outcome: 'reserved', owner };
   });
 }
 
 /**
- * Ends the reservation this process still owns for the interruption: a started resume (`failure` null) keeps it until the record
- * changes or the time runs out; a failed one is recorded with its reason. The offer is left untouched when it is no longer this
- * resume's reservation (its interruption changed or another owner took it over).
+ * Ends the reservation `owner` took for the interruption: a started resume (`failure` null) keeps it until the record changes or the
+ * time runs out; a failed one is recorded with its reason. The offer is left untouched when it is no longer that reservation: its
+ * interruption changed, or another owner (or another start of the same pid) holds it now. The owner is compared with the offers file
+ * only; the process table is not read again.
  */
 export function settleOffer(
   globalRoot: string,
   target: OfferTarget,
+  owner: ReservationOwner,
   failure: string | null,
-  lookup: ProcessLookup,
   nowMs: number,
 ): void {
   locked(globalRoot, () => {
@@ -191,10 +201,10 @@ export function settleOffer(
     const existing = offers.find((offer) => offer.session_id === target.sessionId);
     if (existing?.interruption !== target.interruption) return;
     if (existing.state !== 'reserved') return;
-    if (existing.owner_pid !== process.pid || existing.owner_start !== ownStart(lookup)) return;
-    const owner = { owner_pid: null, owner_start: null, reason: failure };
+    if (existing.owner_pid !== owner.pid || existing.owner_start !== owner.start) return;
+    const ended = { owner_pid: null, owner_start: null, reason: failure };
     const state: OfferState = failure === null ? 'reserved' : 'failed';
-    save(globalRoot, withOffer(offers, offerOf(target, state, nowMs, owner)), nowMs);
+    save(globalRoot, withOffer(offers, offerOf(target, state, nowMs, ended)), nowMs);
   });
 }
 

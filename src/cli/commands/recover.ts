@@ -17,7 +17,6 @@ import {
   readJsonLinesFile,
   readRecoverRecord,
   resumeLogPath,
-  turnStatePath,
 } from '../../../scripts/lib/session-recover.mjs';
 import { type ProcessLookup, type RecoverCandidate, type SessionScan, scanSessions } from '../../features/session-recovery/scan.js';
 import {
@@ -27,7 +26,9 @@ import {
   offerOfInterruption,
   offersUnreadableMessage,
   readOffers,
+  type ReservationOwner,
   reserveOffer,
+  type ReserveResult,
   settleOffer,
 } from '../../features/session-recovery/offers.js';
 import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
@@ -88,9 +89,22 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** The turn state file of the session; undefined when its session id is not valid for a state path. */
+function turnStateFileOf(candidate: RecoverCandidate): string | undefined {
+  try {
+    const { sessionScoped } = resolveSessionStatePaths('turn', candidate.sessionId, undefined, {
+      omcRoot: candidate.omcRoot,
+      fileName: 'turn.json',
+    });
+    return sessionScoped;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The newer mtime of the transcript and the turn state, in ms; undefined when neither can be read. */
 function lastActivityMs(candidate: RecoverCandidate): number | undefined {
-  const times = [candidate.transcriptPath, turnStatePath(candidate.omcRoot, candidate.sessionId)].flatMap((path) => {
+  const times = [candidate.transcriptPath, turnStateFileOf(candidate)].flatMap((path) => {
     if (!path) return [];
     try {
       return [statSync(path).mtimeMs];
@@ -208,12 +222,12 @@ function settleSafely(
   sid: string,
   globalRoot: string,
   target: OfferTarget,
+  owner: ReservationOwner,
   failure: string | null,
-  lookup: ProcessLookup,
   out: Out,
 ): void {
   try {
-    settleOffer(globalRoot, target, failure, lookup, Date.now());
+    settleOffer(globalRoot, target, owner, failure, Date.now());
   } catch (error) {
     out(`${sid}: offers.json not updated: ${errorMessage(error)}`);
   }
@@ -268,23 +282,25 @@ function resumeOne(
   // Reserved before tmux starts: another process resuming the same interruption is refused until this one settles it.
   const target = targetOf(candidate);
   const lookup = options.processInfo ?? processInfo;
+  let reserved: ReserveResult;
   try {
-    const reserved = reserveOffer(globalRoot, candidate.omcRoot, target, lookup, Date.now(), {
+    reserved = reserveOffer(globalRoot, candidate.omcRoot, target, lookup, Date.now(), {
       auto: options.auto,
     });
-    if (reserved === 'settled') return 0;
-    if (reserved === 'held') {
-      out(`${sid}: another process is resuming it; not resumed`);
-      return 2;
-    }
-    if (reserved === 'changed') {
-      out(`${sid}: session record changed after the scan; not resumed`);
-      return 2;
-    }
   } catch (error) {
     out(`${sid}: ${errorMessage(error)}; not resumed`);
     return 1;
   }
+  if (reserved.outcome !== 'reserved') {
+    if (reserved.outcome === 'settled') return 0;
+    if (reserved.outcome === 'held') {
+      out(`${sid}: another process is resuming it; not resumed`);
+      return 2;
+    }
+    out(`${sid}: session record changed after the scan; not resumed`);
+    return 2;
+  }
+  const { owner } = reserved;
 
   // A tmux server started here takes its environment from this process: the switches loaded from the default folder stay out of it.
   takeLoadedSwitches();
@@ -292,11 +308,11 @@ function resumeOne(
     tmuxExec(['new-session', '-d', '-s', sessionName(sid), '-c', candidate.cwd, command], { stripTmux: true });
   } catch (error) {
     const reason = `tmux did not start the session: ${errorMessage(error)}`;
-    settleSafely(sid, globalRoot, target, reason, lookup, out);
+    settleSafely(sid, globalRoot, target, owner, reason, out);
     out(`${sid}: ${reason}`);
     return 1;
   }
-  settleSafely(sid, globalRoot, target, null, lookup, out);
+  settleSafely(sid, globalRoot, target, owner, null, out);
   appendJsonLine(resumeLogPath(globalRoot), { ts: new Date().toISOString(), sessionId: sid, event: 'resume' });
   out(`${sid}: resumed in tmux session ${sessionName(sid)} (cwd ${candidate.cwd})`);
   return 0;
