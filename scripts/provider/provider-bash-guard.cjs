@@ -439,28 +439,28 @@ const TEAM_API_STDIN_TEXT_HEAD = new RegExp(`^${TEAM_API_PREFIX_PATTERN} (?:${TE
 const TEAM_API_STDIN_JSON_HEAD = new RegExp(`^${TEAM_API_PREFIX_PATTERN} (?:${TEAM_API_VERBS.join('|')}) --input - --json$`);
 // The same canonical spelling as scripts/lib/team-api-text-command.mjs: the header, the quoted here-document marker alone on the last line, no marker line inside the body,
 // and JSON that re-serializes to the exact text OMC renders. Anything else (an unquoted delimiter, a second command, trailing text on the marker line) is read as any other command.
-function teamApiStdinChannel(raw) {
+function teamApiStdinHead(raw) {
   // Bash drops NUL bytes when it reads the script, so a command with NUL is never a rendered form.
-  if (raw.includes('\0')) return false;
+  if (raw.includes('\0')) return null;
   const lines = raw.split('\n');
-  if (lines.length < 3 || lines[lines.length - 1] !== TEAM_API_STDIN_MARKER) return false;
+  if (lines.length < 3 || lines[lines.length - 1] !== TEAM_API_STDIN_MARKER) return null;
   const first = lines[0];
-  if (!first.endsWith(TEAM_API_STDIN_HEREDOC)) return false;
+  if (!first.endsWith(TEAM_API_STDIN_HEREDOC)) return null;
   const head = first.slice(0, -TEAM_API_STDIN_HEREDOC.length);
   const text = TEAM_API_STDIN_TEXT_HEAD.exec(head);
   const json = text ? null : TEAM_API_STDIN_JSON_HEAD.exec(head);
-  if (!text && !json) return false;
+  if (!text && !json) return null;
   const bodyLines = lines.slice(1, -1);
-  if (bodyLines.includes(TEAM_API_STDIN_MARKER)) return false;
+  if (bodyLines.includes(TEAM_API_STDIN_MARKER)) return null;
   try {
-    if (text) return JSON.stringify(JSON.parse(text[1])).replace(/'/g, '\\u0027') === text[1];
+    if (text) return JSON.stringify(JSON.parse(text[1])).replace(/'/g, '\\u0027') === text[1] ? head : null;
     const body = bodyLines.join('\n');
-    return JSON.stringify(JSON.parse(body)) === body;
+    return JSON.stringify(JSON.parse(body)) === body ? head : null;
   } catch {
-    return false;
+    return null;
   }
 }
-const isTeamApiChannel = (raw) => TEAM_API_CHANNEL.test(raw.trim()) || teamApiStdinChannel(raw);
+const isTeamApiChannel = (raw) => TEAM_API_CHANNEL.test(raw.trim()) || teamApiStdinHead(raw) !== null;
 // An instruction that starts like the worker channel but is not exactly its form: the refusal of the built program name gets the advice that fits `omc team api` (it takes the JSON as the --input word only, not as a file).
 const TEAM_API_PREFIX = /^(?:omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api(?![\w-])/;
 const TEAM_API_INPUT_MESSAGE = `this instruction starts like the worker channel (omc team api) but is not exactly its form, so the guard reads it as any other command and refuses a word that an expansion or a glob builds ($, backtick, * ? [ {, ~ inside the word); omc team api takes the JSON only as the word behind --input, not as a file; instead put the JSON in single quotes (omc team api <verb> --input '{"team_name":"t",...}' [--json], one verb of: ${TEAM_API_VERBS.join(', ')}) and run no other command in the same instruction; the JSON in double quotes passes only without $ and backtick`;
@@ -1148,7 +1148,8 @@ function reason(command, config = guardConfig(), depth = 0) {
   // The exact form of the worker channel is exempt from the word backstop only; the credential file and variable rules still apply to it.
   if (config.scope === 'credentials') return credentialReason(raw, config, depth === 0 && isTeamApiChannel(raw));
   if (depth > 4) return 'command nesting deeper than the analysis limit of the guard (five nested command bodies); simplify the invocation'; // fail-closed
-  const channel = depth === 0 && (isTeamApiChannel(raw) || plainTmuxCall(raw, config)); // the worker channel and one plain read-only tmux call are exempt from the text rules
+  const stdinHead = depth === 0 ? teamApiStdinHead(raw) : null;
+  const channel = depth === 0 && (stdinHead !== null || TEAM_API_CHANNEL.test(raw.trim()) || plainTmuxCall(raw, config)); // the worker channel and one plain read-only tmux call are exempt from the text rules
   if (depth === 0 && !channel) { const t = tmuxRuleDenial(raw, config); if (t) return t; }
   if (!channel) { // a heredoc fed to a shell is a script, and so is the -c operand of a shell or the command of a find action, with its quoting kept
     for (const body of shellHeredocBodies(raw)) { const w = reason(body, config, depth + 1); if (w) return w; }
@@ -1185,9 +1186,11 @@ function reason(command, config = guardConfig(), depth = 0) {
     const program = programDenial(plain); if (program) return program; const anywhere = builtWordDenial(plain); if (anywhere) return anywhere; // a glob or a brace that spells a stop or environment word is refused in any position: echo 1 > /sys/fs/cgroup/cgroup.k?ll writes cgroup.kill // a program word that a glob, a brace or an expansion spells as kill, tmux, env or the like
   }
   // Only the rule that finds `claude` at the start of a statement reads the text without the message of git commit/tag (-m/-F/-C): a message line that starts with a blocked name is no command.
-  // Every rule above reads the whole text, message included.
-  const gitCommitTag = /\bgit\b[^;&|\n]*\b(?:commit|tag)\b/.test(plain);
-  const commandText = gitCommitTag ? decodeAnsiC(joined.replace(/(-m|--message|-F|--file|-C|--reuse-message|--reedit-message)(\s+(?:"[^"]*"|'[^']*'|[^\s;&|()`"\\]+))?/g, '$1')).replace(/["'\\]/g, '') : plain;
+  // Every rule above reads the whole text, message included. In a canonical stdin form the here-document body is data, so the command-position checks read only the validated command head.
+  const positionJoined = stdinHead === null ? joined : stdinHead.replace(/\\\n/g, '');
+  const positionPlain = stdinHead === null ? plain : decodeAnsiC(positionJoined).replace(/["'\\]/g, '');
+  const gitCommitTag = /\bgit\b[^;&|\n]*\b(?:commit|tag)\b/.test(positionPlain);
+  const commandText = gitCommitTag ? decodeAnsiC(positionJoined.replace(/(-m|--message|-F|--file|-C|--reuse-message|--reedit-message)(\s+(?:"[^"]*"|'[^']*'|[^\s;&|()`"\\]+))?/g, '$1')).replace(/["'\\]/g, '') : positionPlain;
   const segments = normalizeRedirects(commandText).split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   for (const segment of segments) {
     const t = segment.trim().split(/\s+/).filter(Boolean);

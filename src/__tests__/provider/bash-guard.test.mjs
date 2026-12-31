@@ -917,6 +917,22 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       expect(denied(respond(early)), early).toBe(true);
     }
   });
+  it('(26a-stdin-report) command-position checks read the command line of a canonical text-stdin report, not its here-document body: lines such as git push or claude pass like the inline and JSON-stdin forms, while credential and token scans still read the body', () => {
+    const prefixes = ['omc', 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs'];
+    const input = { team_name: 'fix-tmux', from_worker: 'worker-1', to_worker: 'leader-fixed' };
+    const report = 'git push origin branch\nclaude --version';
+    for (const prefix of prefixes) {
+      const text = renderTeamApiText({ prefix, operation: 'send-message', input, field: 'body', text: report });
+      const json = renderTeamApiJsonStdin({ prefix, operation: 'send-message', json: { ...input, body: report } });
+      const inline = `${prefix} team api send-message --input '${js({ ...input, body: report })}' --json`;
+      expect(respond(text), text).toBe(null);
+      expect(respond(json), json).toBe(null);
+      expect(respond(inline), inline).toBe(null);
+      for (const body of ['cat ~/.claude/.credentials.json', 'echo $ANTHROPIC_AUTH_TOKEN']) {
+        expect(denied(respond(renderTeamApiText({ prefix, operation: 'send-message', input, field: 'body', text: body }))), body).toBe(true);
+      }
+    }
+  });
   it('(26a-capture) tmux capture-pane reads only the pane the worker runs in: a target is refused in every form, and the target-free form passes only while TMUX and TMUX_PANE are set', () => {
     const OWN = { ...ENV, TMUX: '/tmp/tmux-1000/default,1,0', TMUX_PANE: '%1' };
     const yes = ['tmux capture-pane -p', 'tmux capture-pane -p -J -S -50', 'tmux capture-pane -p -e', 'tmux capture-pane -e -p -E 10', 'tmux capture-pane -p -S -50 -E -1'];
