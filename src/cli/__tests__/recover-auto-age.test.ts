@@ -665,7 +665,7 @@ describe('omc recover offers', () => {
     process.env.OMC_RECOVER = '1';
     const auto = captured();
     expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, auto.out)).toBe(1);
-    expect(auto.lines).toEqual([expect.stringContaining(`could not be read: ${path}: not a valid state: ${field} is not a `), 'the scan is not complete; nothing resumed']);
+    expect(auto.lines).toEqual([expect.stringContaining(`could not be read: ${path}: not a valid state: ${field} is not `), 'the scan is not complete; nothing resumed']);
     expect(startedSessions(f)).toEqual([]);
     expect(existsSync(join(f.globalRoot, 'recover', 'age-cutoffs.json'))).toBe(false);
   });

@@ -49,6 +49,7 @@ function changeLastRow(path: string, change: Record<string, unknown>): void {
 describe('omc recover auto with a wrong field in a valid JSON file', () => {
   it.each([
     ['hostPid', '4242', 'hostPid has the wrong type'],
+    ['hostPid', 0, 'hostPid has the wrong type'],
     ['hostStart', 5, 'hostStart has the wrong type'],
     ['hostStart', null, 'only one of hostPid and hostStart is set'],
     ['bootTime', '1000', 'bootTime has the wrong type'],
@@ -62,13 +63,21 @@ describe('omc recover auto with a wrong field in a valid JSON file', () => {
 
   it.each([
     [{ run: 42 }, 'run is not a mode name'],
-    [{ sessionId: 42 }, 'sessionId is not a string'],
+    [{ sessionId: 42 }, 'sessionId is not a session ID'],
+    [{ sessionId: 'late?' }, 'sessionId is not a session ID'],
     [{ event: 1 }, 'event is not start or end'],
   ])('resumes nothing when the ledger row of the newest session has %j', async (change, problem) => {
     const f = twoSessions();
     const ledger = join(f.omcRoot, 'state', 'runs', 'ledger.jsonl');
     changeLastRow(ledger, change);
     await expectNothingResumed(f, `${ledger}: line 2 is not valid: ${problem}`);
+  });
+
+  it('resumes nothing when the turn state of a session is neither started nor ended', async () => {
+    const f = twoSessions();
+    const turn = join(f.omcRoot, 'state', 'sessions', 'late', 'turn.json');
+    writeFileSync(turn, JSON.stringify({ state: 'start' }));
+    await expectNothingResumed(f, `${turn}: not a valid state: state is not started or ended`);
   });
 
   it('resumes nothing when a row of the project index names no state root', async () => {

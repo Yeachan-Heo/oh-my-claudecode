@@ -12,6 +12,7 @@ import { withFileLockSync } from '../../lib/file-lock.js';
 import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { isSafeSessionId, type RecoverRecord } from '../../../scripts/lib/session-recover.mjs';
 import { interruptionOfRecord } from './interruption.js';
+import { recordProblem } from './record-check.js';
 import type { ProcessLookup } from './scan.js';
 
 export type OfferState = 'dismissed' | 'reserved' | 'failed';
@@ -74,7 +75,7 @@ function parseRecoverRecord(text: string): RecoverRecord | null {
 
 /**
  * The same for a decision that must not take an unreadable record for a missing one: only a file that does not exist gives null.
- * Any other failure to read or parse it throws.
+ * Any other failure to read or parse it throws, and so does a field that the scan would refuse.
  */
 export function readSessionRecoverRecordStrict(omcRoot: string, sessionId: string): RecoverRecord | null {
   const path = resolveSessionStatePaths('recover', sessionId, undefined, { omcRoot, fileName: 'recover.json' }).sessionScoped;
@@ -87,6 +88,8 @@ export function readSessionRecoverRecordStrict(omcRoot: string, sessionId: strin
   }
   const record = parseRecoverRecord(text);
   if (!record) throw new Error(`${path} is not a session record`);
+  const problem = recordProblem({ ...record });
+  if (problem) throw new Error(`${path} is not a valid session record: ${problem}`);
   return record;
 }
 
