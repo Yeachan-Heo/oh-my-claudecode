@@ -31,6 +31,10 @@ const CLAUDE_PROMPT = /^\s*[❯>!](?:[\s\u00a0]|$)/u;
 const RULE = /^\s*[─━]{10,}/u;
 const CLAUDE_CHOICE_FOOTER = /Esc to cancel|Enter to select/iu;
 const CODEX_PROMPT = /^\s{0,2}›(?:\s|$)/u;
+// Codex draws a status footer under the composer: the model and working
+// directory, then the key hints. A draft's continuation rows may be blank, so
+// the footer (or the screen's bottom padding after trimming) ends the field.
+const CODEX_FOOTER = /^\s*(?:←\s+for agents|\?\s+for shortcuts|(?:GPT-|gpt-).*·|.*\s·\s(?:\/|~|<|[A-Za-z]:[\\/]))/u;
 const CODEX_MAX_LINES = 6;
 
 export function readPaneInputField(captured: string): PaneInputField {
@@ -166,8 +170,14 @@ function locateCodexField(rows: Cell[][]): Located | 'unknown' | undefined {
   if (detectPaneTrustPromptKind(lines.join('\n'), 'codex') !== null) return 'unknown';
   const prompt = lines.findLastIndex(line => CODEX_PROMPT.test(line));
   if (prompt < 0) return undefined;
-  let end = prompt + 1;
-  while (end < rows.length && lines[end].trim() !== '') end += 1;
+  let end = rows.length;
+  for (let i = prompt + 1; i < rows.length; i += 1) {
+    if (CODEX_FOOTER.test(lines[i])) {
+      end = i;
+      break;
+    }
+  }
+  while (end > prompt + 1 && lines[end - 1].trim() === '') end -= 1;
   if (end - prompt - 1 > CODEX_MAX_LINES) return 'unknown';
   return {
     agent: 'codex',
