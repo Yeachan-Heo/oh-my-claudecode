@@ -47,6 +47,10 @@ To attach to your own browser, start it with its own data directory; the command
 
 The dialog guard watches every tab of an attached browser, not only this agent's. Any dialog in your tabs is answered by the guard: under `must_respond` it is rejected after 300 seconds if nobody answers it, and `auto_dismiss` cancels it at once.
 
+## Reading a page
+
+With `OMC_BROWSER_SNAPSHOT_DELTA=1` (off by default; native Chrome profiles only), the first read of a page (`take_snapshot`, or an action that returns a snapshot) gives the whole tree. A later read gives only the changed lines, marked `-` and `+`, or `No change on page <id> since snapshot #<k>.`; when the address changes or most of the tree changed, the whole tree comes back. An element that did not change keeps its uid. A uid whose element is gone is refused before it reaches the page: take a new snapshot with `take_snapshot` and use the uids it gives. `full: true` on a read gives the whole tree.
+
 ## Dialogs
 
 A page `alert`, `confirm` or `prompt` blocks the page until it is answered. Answer with `handle_dialog` (Chrome, native), `accept_dialog` or `dismiss_dialog` (Firefox, native), or `browser_handle_dialog` (playwright). On Chrome, under `must_respond`, an unanswered dialog is rejected after 300 seconds so the page is not stuck forever. Native windows (file pickers, permission prompts) are not dialogs: use the dialog tool if the page offers one, else send Escape.
