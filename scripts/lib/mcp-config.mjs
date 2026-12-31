@@ -1,7 +1,7 @@
 /**
  * Reads the MCP servers that apply to a project: the Claude config (user scope and this project's local scope), the
- * project .mcp.json and the enabled plugins. It reads files only and starts nothing. The config paths and the warning
- * sink are arguments, so the module needs only Node (mcp-config.d.mts).
+ * project .mcp.json and the enabled plugins. It reads files only and starts nothing. The config paths and the warning and
+ * unreadable sinks are arguments, so the module needs only Node (mcp-config.d.mts).
  */
 
 import { existsSync, readFileSync, statSync } from 'node:fs';
@@ -28,12 +28,12 @@ function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Reads a file other than the Claude config: a broken one is skipped with a warning, so the command goes on without it. */
-function readOptionalJson(path, warn) {
+/** Reads a file other than the Claude config: a broken one is reported as unreadable and counts as missing, so the command goes on without it. */
+function readOptionalJson(path, sink) {
   try {
     return readJsonFile(path);
   } catch (error) {
-    warn(errorMessage(error));
+    sink.unreadable(errorMessage(error));
     return undefined;
   }
 }
@@ -83,13 +83,13 @@ function sharedDirOf(worktreeRoot, marker) {
   return resolve(linkedDir, commondir.trim());
 }
 
-/** Where Claude Code keeps the config of a directory. root is the root of its checkout, where the local settings file lives (undefined outside a repository). keys are the keys that config is stored under: the repository's key, then the directory itself. pluginKeys are the projectPath values of a plugin install that apply here: the checkout root, then the directory itself. Undefined when the repository cannot be read: it warns, since what the repository holds is then unknown. */
-function projectScopeOf(projectDir, warn) {
+/** Where Claude Code keeps the config of a directory. root is the root of its checkout, where the local settings file lives (undefined outside a repository). keys are the keys that config is stored under: the repository's key, then the directory itself. pluginKeys are the projectPath values of a plugin install that apply here: the checkout root, then the directory itself. Undefined when the repository cannot be read: it is reported as unreadable, since what the repository holds is then unknown. */
+function projectScopeOf(projectDir, sink) {
   let repository;
   try {
     repository = repositoryOf(projectDir);
   } catch (error) {
-    warn(`cannot read the repository of ${projectDir}: ${errorMessage(error)}`);
+    sink.unreadable(`cannot read the repository of ${projectDir}: ${errorMessage(error)}`);
     return undefined;
   }
   if (repository === undefined) return { root: undefined, keys: [projectDir], pluginKeys: [projectDir] };
@@ -155,7 +155,7 @@ function localSettingsPaths(projectDir, root) {
 }
 
 /** The settings files that decide which plugins start and which project servers run, parsed, in the order they override each other: user, project shared, then local. Undefined when one of them cannot be read; its warning names it. */
-function readSettings(configDir, projectDir, root, warn) {
+function readSettings(configDir, projectDir, root, sink) {
   const settings = [];
   for (const path of [join(configDir, 'settings.json'), join(projectDir, '.claude', 'settings.json'), ...localSettingsPaths(projectDir, root)]) {
     let parsed;
@@ -163,7 +163,7 @@ function readSettings(configDir, projectDir, root, warn) {
       // A blank settings file holds nothing, the same as a missing one.
       parsed = readJsonFile(path, { blankIsMissing: true });
     } catch (error) {
-      warn(errorMessage(error));
+      sink.unreadable(errorMessage(error));
       return undefined;
     }
     if (isRecord(parsed)) settings.push(parsed);
@@ -206,12 +206,12 @@ function serverNameKey(name) {
 }
 
 /** A plugin with no enabledPlugins flag starts enabled, unless its manifest sets defaultEnabled to false. The marketplace entry's override is not read. A manifest that cannot be read leaves the plugin off: its state is unknown, so it is skipped with a warning. */
-function defaultEnabledOf(id, installPath, warn) {
+function defaultEnabledOf(id, installPath, sink) {
   try {
     const manifest = readJsonFile(join(installPath, '.claude-plugin', 'plugin.json'));
     return !(isRecord(manifest) && manifest.defaultEnabled === false);
   } catch (error) {
-    warn(`skipped plugin ${id}: ${errorMessage(error)}`);
+    sink.unreadable(`skipped plugin ${id}: ${errorMessage(error)}`);
     return false;
   }
 }
@@ -228,7 +228,7 @@ function shownOf(item) {
 }
 
 /** The servers of a plugin: its .mcp.json, then the mcpServers of its manifest, which is a path to a file, an inline map, or an array of both. A later entry overrides an earlier one of the same name. An MCP bundle (.mcpb, .dxt) or a URL is not read; it is skipped with a warning. */
-function pluginMcpServers(installPath, warn) {
+function pluginMcpServers(installPath, sink) {
   const manifest = readJsonFile(join(installPath, '.claude-plugin', 'plugin.json'));
   const declared = isRecord(manifest) ? manifest.mcpServers : undefined;
   let servers = serversInFile(readJsonFile(join(installPath, '.mcp.json')));
@@ -236,33 +236,33 @@ function pluginMcpServers(installPath, warn) {
     if (typeof item === 'string') {
       if (item.endsWith('.json') && !/^[a-z]+:\/\//i.test(item)) {
         const parsed = readJsonFile(join(installPath, item));
-        if (parsed === undefined) warn(`skipped ${item} in ${installPath}: the file does not exist`);
+        if (parsed === undefined) sink.unreadable(`skipped ${item} in ${installPath}: the file does not exist`);
         servers = { ...servers, ...serversInFile(parsed) };
       } else {
-        warn(`skipped ${shownOf(item)} in ${installPath}: only .json server files are read`);
+        sink.warn(`skipped ${shownOf(item)} in ${installPath}: only .json server files are read`);
       }
     } else if (isRecord(item)) {
       servers = { ...servers, ...item };
     } else if (item !== undefined) {
-      warn(`skipped an mcpServers entry in ${installPath}: it is neither a path nor a map`);
+      sink.warn(`skipped an mcpServers entry in ${installPath}: it is neither a path nor a map`);
     }
   }
   return servers;
 }
 
 /** The servers of one plugin. A plugin whose files cannot be read is skipped with a warning, so the other plugins and the config still load. */
-function pluginMcpServersOrWarn(id, installPath, warn) {
+function pluginMcpServersOrWarn(id, installPath, sink) {
   try {
-    return pluginMcpServers(installPath, warn);
+    return pluginMcpServers(installPath, sink);
   } catch (error) {
-    warn(`skipped plugin ${id}: ${errorMessage(error)}`);
+    sink.unreadable(`skipped plugin ${id}: ${errorMessage(error)}`);
     return {};
   }
 }
 
 /** The servers of the enabled plugins that apply here, named plugin:<plugin>:<server> as Claude Code names them, so they never share a name with a config entry. */
-function pluginServers(configDir, projectDir, keys, settings, warn) {
-  const installed = readOptionalJson(join(configDir, 'plugins', 'installed_plugins.json'), warn);
+function pluginServers(configDir, projectDir, keys, settings, sink) {
+  const installed = readOptionalJson(join(configDir, 'plugins', 'installed_plugins.json'), sink);
   const plugins = isRecord(installed) && isRecord(installed.plugins) ? installed.plugins : {};
   const flags = enabledFlags(settings);
   const normalizedKeys = keys.map(normalizeKey);
@@ -273,14 +273,14 @@ function pluginServers(configDir, projectDir, keys, settings, warn) {
     const record = applying.sort((a, b) => scopeRankOf(a) - scopeRankOf(b))[0];
     if (record === undefined) continue;
     const installPath = record.installPath;
-    if (!(flags.get(id) ?? defaultEnabledOf(id, installPath, warn))) continue;
+    if (!(flags.get(id) ?? defaultEnabledOf(id, installPath, sink))) continue;
     const pluginName = id.split('@')[0] ?? id;
     const variables = {
       root: installPath,
       data: join(configDir, 'plugins', 'data', id.replace(/[^A-Za-z0-9_-]/g, '-')),
       projectDir,
     };
-    for (const [server, entry] of Object.entries(pluginMcpServersOrWarn(id, installPath, warn))) {
+    for (const [server, entry] of Object.entries(pluginMcpServersOrWarn(id, installPath, sink))) {
       found.push([`plugin:${pluginName}:${server}`, entry, variables]);
     }
   }
@@ -288,14 +288,22 @@ function pluginServers(configDir, projectDir, keys, settings, warn) {
 }
 
 /** Servers by name from the Claude config (user scope, then this project's local scope), the project .mcp.json and the enabled plugins. Local overrides project, and project overrides user, as Claude Code resolves them. configDir is the Claude config directory, claudeConfigPath the Claude config file (.claude.json). */
-export function configuredServers({ projectDir, configDir, claudeConfigPath, warn }) {
+export function configuredServers({ projectDir, configDir, claudeConfigPath, warn, onUnreadable = () => {} }) {
+  // A file or plugin that cannot be read goes to warn and to onUnreadable: the servers it held are missing from the list, which a skip does not cause.
+  const sink = {
+    warn,
+    unreadable(message) {
+      warn(message);
+      onUnreadable(message);
+    },
+  };
   const claudeConfig = readJsonFile(claudeConfigPath);
   // Without the repository, the servers the user turned off here are unknown: every server of this project is off, and no plugin starts.
-  const scope = projectScopeOf(projectDir, warn);
-  const settings = scope === undefined ? undefined : readSettings(configDir, projectDir, scope.root, warn);
+  const scope = projectScopeOf(projectDir, sink);
+  const settings = scope === undefined ? undefined : readSettings(configDir, projectDir, scope.root, sink);
   // Without every settings file the enabled flags and the project servers the user rejected are unknown, so nothing that depends on them starts.
   if (scope !== undefined && settings === undefined) {
-    warn('no plugin server starts, and no project server runs, until the settings file named above can be read');
+    sink.warn('no plugin server starts, and no project server runs, until the settings file named above can be read');
   }
   const keys = scope?.keys ?? [];
   const disabled = scope === undefined ? new Set() : disabledServersOf(claudeConfig, keys);
@@ -310,13 +318,13 @@ export function configuredServers({ projectDir, configDir, claudeConfigPath, war
   add('user', Object.entries(mcpServersOf(claudeConfig)), turnedOff);
   add(
     'project',
-    Object.entries(mcpServersOf(readOptionalJson(join(projectDir, '.mcp.json'), warn))),
+    Object.entries(mcpServersOf(readOptionalJson(join(projectDir, '.mcp.json'), sink))),
     (name) => turnedOff(name) || rejected === undefined || rejected.some((item) => sameServerName(item, name)),
   );
   add('local', Object.entries(localServersOf(claudeConfig, keys)), turnedOff);
   add(
     'plugin',
-    scope === undefined || settings === undefined ? [] : pluginServers(configDir, projectDir, scope.pluginKeys, settings, warn),
+    scope === undefined || settings === undefined ? [] : pluginServers(configDir, projectDir, scope.pluginKeys, settings, sink),
     turnedOff,
   );
   return servers;

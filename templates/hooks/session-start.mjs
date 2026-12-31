@@ -1134,8 +1134,8 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
 
 /**
  * Records the MCP server list this session starts with (mcp-lists/<sessionId>.json) for `omc mcp stale`.
- * Off unless OMC_MCP_LIST_RECORD=1: the Claude MCP config is not read otherwise. A compact start keeps its record.
- * Best-effort: a failure here never blocks SessionStart.
+ * Off unless OMC_MCP_LIST_RECORD=1: the Claude MCP config is not read otherwise. A compact start keeps its record; a resume or
+ * fork in the same host process copies the list that process started with. Best-effort: a failure here never blocks SessionStart.
  */
 async function recordMcpListAtStart(directory, sessionId, source) {
   if (process.env.OMC_MCP_LIST_RECORD !== '1' || !sessionId || source === 'compact') return;
@@ -1154,7 +1154,7 @@ async function recordMcpListAtStart(directory, sessionId, source) {
       tmuxPane: TMUX_PANE_PATTERN.test(tmuxPane) ? tmuxPane : null,
       tmuxSocket: tmuxSocketFromEnv(process.env.TMUX),
       hostPid: resolveHostPid(process.env),
-      configDir: process.env.CLAUDE_CONFIG_DIR?.trim() || null,
+      configDir,
       // A warning would repeat at every start; the record is diagnostic and needs none.
       servers: configuredServers({ projectDir: directory, configDir, claudeConfigPath, warn: () => {} }),
     });
@@ -1338,7 +1338,10 @@ async function main() {
         clearTimeout(handoverTimer);
       }
     }
+    const sessionId = data.sessionId || data.session_id || data.sessionid || '';
     if (directory === null) {
+      // Recorded before the no-workspace return: the record lives under the global state, not under a workspace.
+      await recordMcpListAtStart(rawDirectory, sessionId, data.source);
       // No workspace here, but the registry update checks do not need one, so
       // the HUD update cache still refreshes for users who launch Claude Code
       // outside a repo. It runs detached: this path must answer immediately and
@@ -1372,7 +1375,6 @@ async function main() {
     if ((data.session_id || data.sessionId) && process.env.OMC_OPENCLAW === '1') {
       import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('session-start', { sessionId: data.session_id || data.sessionId, projectPath: directory }), () => {});
     }
-    const sessionId = data.sessionId || data.session_id || data.sessionid || '';
     const omcRoot = await resolveOmcStateRoot(directory);
     writeSessionStartedMarker(omcRoot, directory, sessionId, data.transcript_path);
     await purgeLegacyToolFailureState(omcRoot);

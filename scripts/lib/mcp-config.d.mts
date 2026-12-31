@@ -37,6 +37,8 @@ export interface ConfiguredServersOptions {
   claudeConfigPath: string;
   /** Prints a warning; it names the file or plugin that was skipped, never the content. */
   warn: (message: string) => void;
+  /** Called with the same message as warn when a file or plugin cannot be read. Its servers are then missing from the list, unlike a skipped one. Optional: a caller that does not compare lists needs none. */
+  onUnreadable?: (message: string) => void;
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown>;

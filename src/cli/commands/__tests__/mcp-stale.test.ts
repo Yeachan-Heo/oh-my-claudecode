@@ -20,6 +20,9 @@ function sessionRow(sessionId: string, overrides: Record<string, unknown> = {}):
   return { sessionId, status: 'idle', kind: 'interactive', pid: process.pid, startedAt: START, ...overrides };
 }
 
+/** The pane and host process a clear needs to find the record of the session it replaces. */
+const CLEAR_TARGET = { tmuxPane: '%1', tmuxSocket: '/tmp/omc-mcp-stale-tmux/default', hostPid: process.pid };
+
 describe.skipIf(process.platform === 'win32')('omc mcp stale', () => {
   let root: string;
   let projectDir: string;
@@ -32,6 +35,22 @@ describe.skipIf(process.platform === 'win32')('omc mcp stale', () => {
   function writeClaudeConfig(mcpServers: Record<string, unknown>, disabled: string[] = []): void {
     const projects = { [projectDir]: { disabledMcpServers: disabled } };
     writeFileSync(join(root, 'claude.json'), JSON.stringify({ mcpServers, projects }));
+  }
+
+  /** The project .mcp.json: project-scope servers, which a session starts with and which a broken file takes away. */
+  function writeProjectServers(mcpServers: Record<string, unknown>): void {
+    writeFileSync(join(projectDir, '.mcp.json'), JSON.stringify({ mcpServers }));
+  }
+
+  /** Installs a user-scope plugin whose only server is `demo`, and returns its install path. Its server is named plugin:demo:demo. */
+  function installPlugin(endpoint: string): string {
+    const installPath = join(root, 'demo-plugin');
+    mkdirSync(installPath, { recursive: true });
+    writeFileSync(join(installPath, '.mcp.json'), JSON.stringify({ demo: httpServer(endpoint) }));
+    mkdirSync(join(configDir, 'plugins'), { recursive: true });
+    const plugins = { 'demo@market': [{ scope: 'user', installPath, version: '1.0.0' }] };
+    writeFileSync(join(configDir, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins }));
+    return installPath;
   }
 
   /** A fake `claude`: `agents` prints the rows; 'fail' makes it exit 1 as an unavailable host does. */
@@ -144,13 +163,14 @@ describe.skipIf(process.platform === 'win32')('omc mcp stale', () => {
     expect(await runMcpStale({})).toBe(0);
   });
 
-  it('reports a session with no record as unknown, not stale', async () => {
+  it('reports a session with no record as unknown, not stale, and says why', async () => {
     setHost([sessionRow(SESSION)]);
 
     const result = await findStaleSessions(process.env);
 
     expect(result.sessions).toEqual([expect.objectContaining({ session_id: SESSION, state: 'unknown' })]);
     expect(await runMcpStale({})).toBe(0);
+    expect(printed()).toContain('cannot be compared: no usable record of its start, or its config cannot be read now.');
   });
 
   it('reports a resumed session whose record came more than 120 s after its start as unknown', async () => {
@@ -170,6 +190,107 @@ describe.skipIf(process.platform === 'win32')('omc mcp stale', () => {
     const result = await findStaleSessions(process.env);
 
     expect(result.sessions).toEqual([expect.objectContaining({ session_id: '../escape', state: 'unknown' })]);
+  });
+
+  it('does not judge the time of a startup record: it is written at the start', async () => {
+    recordStart(SESSION, START - 86_400_000);
+    setHost([sessionRow(SESSION)]);
+
+    const [session] = (await findStaleSessions(process.env)).sessions;
+
+    expect(session).toMatchObject({ state: 'current' });
+  });
+
+  it('reports a resumed session whose record came before its start as unknown', async () => {
+    recordStart(SESSION, START - 300_000, 'resume');
+    writeClaudeConfig({ github: httpServer('https://github.example.com/mcp'), linear: httpServer('https://linear.example.com/mcp') });
+    setHost([sessionRow(SESSION)]);
+
+    const [session] = (await findStaleSessions(process.env)).sessions;
+
+    expect(session).toMatchObject({ state: 'unknown', added: [] });
+  });
+
+  it('compares a clear with the list it carries over, though that record is older than the start', async () => {
+    recordMcpList({ sessionId: 'previous-session', source: 'startup', cwd: projectDir, configDir, servers: configuredServersFor(projectDir, configDir), now: START - 86_400_000, ...CLEAR_TARGET });
+    recordMcpList({ sessionId: SESSION, source: 'clear', cwd: projectDir, configDir, now: START, ...CLEAR_TARGET });
+    writeClaudeConfig({ github: httpServer('https://github.example.com/mcp'), linear: httpServer('https://linear.example.com/mcp') });
+    setHost([sessionRow(SESSION)]);
+
+    const [session] = (await findStaleSessions(process.env)).sessions;
+
+    expect(session).toMatchObject({ state: 'stale', added: ['linear'] });
+  });
+
+  it('reports a clear whose carried-over record came more than 120 s after the start as unknown', async () => {
+    recordMcpList({ sessionId: 'previous-session', source: 'startup', cwd: projectDir, configDir, servers: configuredServersFor(projectDir, configDir), now: START + 300_000, ...CLEAR_TARGET });
+    recordMcpList({ sessionId: SESSION, source: 'clear', cwd: projectDir, configDir, now: START + 300_000, ...CLEAR_TARGET });
+    setHost([sessionRow(SESSION)]);
+
+    const [session] = (await findStaleSessions(process.env)).sessions;
+
+    expect(session).toMatchObject({ state: 'unknown' });
+  });
+
+  it('reports a session as unknown, not stale, when its project .mcp.json cannot be read', async () => {
+    writeProjectServers({ linear: httpServer('https://linear.example.com/mcp') });
+    recordStart();
+    writeFileSync(join(projectDir, '.mcp.json'), '{ "mcpServers": ');
+    setHost([sessionRow(SESSION)]);
+
+    const result = await findStaleSessions(process.env);
+
+    expect(result.sessions).toEqual([expect.objectContaining({ session_id: SESSION, state: 'unknown', removed: [] })]);
+    expect(await runMcpStale({})).toBe(0);
+  });
+
+  it('reports a session as unknown, not stale, when settings.json cannot be read', async () => {
+    writeProjectServers({ linear: httpServer('https://linear.example.com/mcp') });
+    recordStart();
+    writeFileSync(join(configDir, 'settings.json'), '{');
+    setHost([sessionRow(SESSION)]);
+
+    const result = await findStaleSessions(process.env);
+
+    expect(result.sessions).toEqual([expect.objectContaining({ session_id: SESSION, state: 'unknown', removed: [] })]);
+    expect(await runMcpStale({})).toBe(0);
+  });
+
+  it('reports a session as unknown, not stale, when a plugin file cannot be read', async () => {
+    const installPath = installPlugin('https://demo.example.com/mcp');
+    recordStart();
+    writeFileSync(join(installPath, '.mcp.json'), '{');
+    setHost([sessionRow(SESSION)]);
+
+    const result = await findStaleSessions(process.env);
+
+    expect(result.sessions).toEqual([expect.objectContaining({ session_id: SESSION, state: 'unknown', removed: [] })]);
+    expect(await runMcpStale({})).toBe(0);
+  });
+
+  it('reports a session as unknown when the directory of its record no longer exists', async () => {
+    recordStart();
+    rmSync(projectDir, { recursive: true, force: true });
+    setHost([sessionRow(SESSION)]);
+
+    const result = await findStaleSessions(process.env);
+
+    expect(result.sessions).toEqual([expect.objectContaining({ session_id: SESSION, state: 'unknown', removed: [] })]);
+    expect(await runMcpStale({})).toBe(0);
+  });
+
+  it('reports a changed plugin server as ~name, plugins only, and says to run /reload-plugins', async () => {
+    installPlugin('https://demo.example.com/mcp');
+    recordStart();
+    installPlugin('https://demo.example.com/v2/mcp');
+    setHost([sessionRow(SESSION)]);
+
+    const [session] = (await findStaleSessions(process.env)).sessions;
+
+    expect(session).toMatchObject({ state: 'stale', changed: ['plugin:demo:demo'], restartable: false, plugins_only: true });
+    expect(await runMcpStale({})).toBe(1);
+    expect(printed()).toContain('~plugin:demo:demo; run /reload-plugins in that session');
+    expect(printed()).not.toContain('; or run');
   });
 
   it('exits 2 when the host does not list its sessions', async () => {

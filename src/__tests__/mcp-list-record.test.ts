@@ -4,18 +4,22 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { configuredServers, type ConfiguredServer, type ServerEntry } from '../../scripts/lib/mcp-config.mjs';
 import { mcpFingerprint, recordMcpList } from '../../scripts/lib/mcp-list-record.mjs';
+import { processStartIdentity } from '../../scripts/lib/state-lock.mjs';
 
 type RecordOptions = Parameters<typeof recordMcpList>[0];
 type RecordedServers = Record<string, { hash: string; source: string }>;
 
-const ENV_NAMES = ['OMC_HOME', 'OMC_MCP_LIST_RECORD'] as const;
+const ENV_NAMES = ['NODE_ENV', 'OMC_HOME', 'OMC_MCP_LIST_RECORD', 'OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID'] as const;
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const NOW = Date.UTC(2026, 11, 31, 4, 0, 0);
 const CWD = '/work/app';
 const PANE = '%3';
 const SOCKET = '/tmp/tmux-0/default';
-const HOST = 4242;
+// The test process is the host process: its start identity is read, so a record written here matches it. A pid that is not alive
+// has no start identity, and no record of it is ever taken for the same process.
+const HOST = process.pid;
+const HOST_START = processStartIdentity(process.pid);
 
 let home: string;
 let listDir: string;
@@ -184,7 +188,7 @@ describe('recordMcpList', () => {
     expect(existsSync(listDir)).toBe(false);
   });
 
-  it.each(['startup', 'resume'] as const)('writes the record of a %s without any server value', (source) => {
+  it.each(['startup', 'resume', 'fork'] as const)('writes the record of a %s without any server value', (source) => {
     expect(startup('s-1', { source })).toBe(true);
     const file = readFileSync(recordFile('s-1'), 'utf8');
     for (const secret of ['token-one', 'user-secret', 'pw-secret', 'query-secret', 'frag-secret', 'header-secret']) {
@@ -199,6 +203,7 @@ describe('recordMcpList', () => {
       tmux_pane: PANE,
       tmux_socket: SOCKET,
       host_pid: HOST,
+      host_start: HOST_START,
       config_dir: null,
       servers: mcpFingerprint(servers()),
       disabled: ['github'],
@@ -267,6 +272,76 @@ describe('recordMcpList', () => {
       disabled: ['github', 'linear'],
       host_pid: HOST,
     });
+  });
+
+  it.each(['resume', 'fork'] as const)('a %s copies servers, disabled and recorded_at of the record its host process wrote at start', (source) => {
+    startup('s-1', { now: NOW });
+    expect(
+      recordMcpList({ sessionId: 's-2', source, cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: servers('t', ['changed'], true), now: NOW + HOUR_MS }),
+    ).toBe(true);
+    expect(readRecord('s-2')).toMatchObject({
+      source,
+      recorded_at: iso(NOW),
+      servers: mcpFingerprint(servers()),
+      disabled: ['github'],
+    });
+  });
+
+  it('a resume copies the record of its host process without tmux', () => {
+    startup('s-1', { now: NOW });
+    expect(recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, hostPid: HOST, servers: servers('t', ['t'], true), now: NOW + HOUR_MS })).toBe(true);
+    expect(readRecord('s-2')).toMatchObject({ recorded_at: iso(NOW), servers: mcpFingerprint(servers()) });
+  });
+
+  it('a resume of a session copies its own record of this host process', () => {
+    startup('s-1', { now: NOW });
+    expect(recordMcpList({ sessionId: 's-1', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: servers('t', ['t'], true), now: NOW + HOUR_MS })).toBe(true);
+    expect(readRecord('s-1')).toMatchObject({ source: 'resume', recorded_at: iso(NOW), servers: mcpFingerprint(servers()) });
+  });
+
+  it('start, a changed list, resume and clear in the same process: the clear carries the list of the start', () => {
+    startup('s-1', { now: NOW });
+    expect(
+      recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: servers('t', ['changed'], true), now: NOW + HOUR_MS }),
+    ).toBe(true);
+    expect(clear('s-3', { now: NOW + 2 * HOUR_MS })).toBe(true);
+    expect(readRecord('s-3')).toMatchObject({
+      source: 'clear',
+      recorded_at: iso(NOW),
+      servers: mcpFingerprint(servers()),
+      disabled: ['github'],
+    });
+  });
+
+  it('a resume in a new host process writes the current list, not the list of another process', () => {
+    startup('s-1', { now: NOW });
+    expect(
+      recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST + 1, servers: servers('t', ['t'], true), now: NOW + HOUR_MS }),
+    ).toBe(true);
+    expect(readRecord('s-2')).toMatchObject({ recorded_at: iso(NOW + HOUR_MS), host_pid: HOST + 1, servers: mcpFingerprint(servers('t', ['t'], true)) });
+  });
+
+  it('a resume ignores a record that had the same pid before a restart, so a clear does too', () => {
+    startup('s-1', { now: NOW });
+    writeFileSync(recordFile('s-1'), JSON.stringify({ ...readRecord('s-1'), host_start: 'an earlier process' }));
+    expect(clear('s-9', { now: NOW + HOUR_MS })).toBe(false);
+
+    expect(
+      recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: servers('t', ['t'], true), now: NOW + HOUR_MS }),
+    ).toBe(true);
+    expect(readRecord('s-2')).toMatchObject({ recorded_at: iso(NOW + HOUR_MS), host_start: HOST_START, servers: mcpFingerprint(servers('t', ['t'], true)) });
+  });
+
+  it('a resume writes the current list when the start identity of its host process is unknown', () => {
+    process.env.NODE_ENV = 'test';
+    process.env.OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID = String(HOST);
+    startup('s-1', { now: NOW });
+    expect(readRecord('s-1')).toMatchObject({ host_start: null });
+
+    expect(
+      recordMcpList({ sessionId: 's-2', source: 'resume', cwd: CWD, tmuxPane: PANE, tmuxSocket: SOCKET, hostPid: HOST, servers: servers('t', ['t'], true), now: NOW + HOUR_MS }),
+    ).toBe(true);
+    expect(readRecord('s-2')).toMatchObject({ recorded_at: iso(NOW + HOUR_MS), servers: mcpFingerprint(servers('t', ['t'], true)) });
   });
 
   it('a clear ignores a newer record of another host process on the same pane', () => {

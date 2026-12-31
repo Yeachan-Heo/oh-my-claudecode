@@ -265,6 +265,25 @@ const file: GroupFile = {
       docs: 'docs/REFERENCE.md',
     },
     {
+      id: 'mcp-list-record',
+      group: 'browser',
+      title: 'Record MCP servers at session start',
+      summary: 'Save the MCP servers each session starts with, so omc mcp stale finds sessions whose list has changed.',
+      // scripts/session-start.mjs records the list only when OMC_MCP_LIST_RECORD === '1'; src/cli/commands/mcp-stale.ts reads it.
+      switch: { kind: 'env', env: 'OMC_MCP_LIST_RECORD', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Writes one file per session under the OMC state folder with the names and fingerprints of its MCP servers, never their values.',
+        },
+      ],
+      surface: 'both',
+      needs: [],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
       id: 'mcp-health',
       group: 'browser',
       title: 'Check MCP servers at session start',

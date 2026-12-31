@@ -10,7 +10,7 @@ export interface McpFingerprint {
   source: McpServerSource;
 }
 
-export type McpListRecordSource = 'startup' | 'resume' | 'compact' | 'clear';
+export type McpListRecordSource = 'startup' | 'resume' | 'fork' | 'compact' | 'clear';
 
 export interface RecordMcpListOptions {
   sessionId: string;
@@ -18,7 +18,7 @@ export interface RecordMcpListOptions {
   cwd: string;
   tmuxPane?: string | null;
   tmuxSocket?: string | null;
-  /** The process that runs the hook. A clear copies only a record written by the same process. */
+  /** The process that runs the hook. A resume, fork or clear copies only a record written by the same process (pid and start time). */
   hostPid?: number | null;
   configDir?: string | null;
   /** The Map that configuredServers returns. Its servers marked disabled are recorded by name. */
@@ -35,8 +35,9 @@ export function mcpFingerprint(servers: ReadonlyMap<string, ConfiguredServer>): 
 
 /**
  * Writes {OMC state}/mcp-lists/<sessionId>.json (mode 0600) and returns true. Writes only when OMC_MCP_LIST_RECORD is 1.
- * Returns false, and writes nothing, for a compact, a malformed session id, or a clear with no earlier record on the same
- * tmux pane, socket, working directory and host process (or with no tmux pane or host process). A clear copies servers,
- * disabled and recorded_at from that earlier record. Throws on an unknown source, on an invalid servers value, and on I/O errors.
+ * Returns false, and writes nothing, for a compact, a malformed session id, or a clear with no earlier record of the same
+ * tmux pane, socket, working directory and host process (or with no tmux pane or host process). A resume, fork or clear with
+ * an earlier record of the same host process copies servers, disabled and recorded_at from it; otherwise a resume or fork writes
+ * the current list. Throws on an unknown source, on an invalid servers value, and on I/O errors.
  */
 export function recordMcpList(options: RecordMcpListOptions): boolean;

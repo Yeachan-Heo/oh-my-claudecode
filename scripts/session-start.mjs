@@ -708,8 +708,8 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
 
 /**
  * Records the MCP server list this session starts with (mcp-lists/<sessionId>.json) for `omc mcp stale`.
- * Off unless OMC_MCP_LIST_RECORD=1: the Claude MCP config is not read otherwise. A compact start keeps its record.
- * Best-effort: a failure here never blocks SessionStart.
+ * Off unless OMC_MCP_LIST_RECORD=1: the Claude MCP config is not read otherwise. A compact start keeps its record; a resume or
+ * fork in the same host process copies the list that process started with. Best-effort: a failure here never blocks SessionStart.
  */
 async function recordMcpListAtStart(directory, sessionId, source) {
   if (process.env.OMC_MCP_LIST_RECORD !== '1' || !sessionId || source === 'compact') return;
@@ -727,7 +727,7 @@ async function recordMcpListAtStart(directory, sessionId, source) {
       tmuxPane: TMUX_PANE_PATTERN.test(tmuxPane) ? tmuxPane : null,
       tmuxSocket: tmuxSocketFromEnv(process.env.TMUX),
       hostPid: resolveHostPid(process.env),
-      configDir: process.env.CLAUDE_CONFIG_DIR?.trim() || null,
+      configDir,
       // A warning would repeat at every start; the record is diagnostic and needs none.
       servers: configuredServers({ projectDir: directory, configDir, claudeConfigPath, warn: () => {} }),
     });
@@ -2722,6 +2722,7 @@ async function main() {
       // Session recovery record (OMC_RECOVER=1) outside a workspace: only the home-scoped root above is touched here. Written before
       // the occupancy probe below, which can run out of its deadline and stop the hook.
       const noWorkspaceSessionId = data.session_id || data.sessionId || '';
+      await recordMcpListAtStart(rawDirectory, noWorkspaceSessionId, data.source);
       let recover = null;
       try {
         recover = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);

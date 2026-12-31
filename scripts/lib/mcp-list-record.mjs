@@ -4,8 +4,9 @@
  *
  * SessionStart writes {OMC state}/mcp-lists/<session>.json: one fingerprint per server, never its values. A later check
  * compares the fingerprints of a live session with the servers configured now. Nothing is written unless
- * OMC_MCP_LIST_RECORD=1. A compact keeps the record as it is; a clear copies the record of the session it replaces, and
- * only a record written by the same host process (hostPid), so a claude -p started from the same pane does not count.
+ * OMC_MCP_LIST_RECORD=1. A compact keeps the record as it is. A resume, fork or clear copies the record of the same host
+ * process (hostPid, its start identity and the working directory): the servers that process is connected to are the ones
+ * it started with. A process with no such record writes the current list. A clear also needs the same tmux pane and socket.
  */
 
 import { createHash } from 'node:crypto';
@@ -14,13 +15,14 @@ import { join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
 import { isRecord } from './mcp-config.mjs';
+import { processStartIdentity } from './state-lock.mjs';
 
 const RECORDS_DIR = 'mcp-lists';
 const SCHEMA_VERSION = 1;
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const SESSION_FILE = /^[A-Za-z0-9_-]{1,128}\.json$/;
 const SERVER_SOURCES = new Set(['user', 'local', 'project', 'plugin']);
-const RECORD_SOURCES = new Set(['startup', 'resume', 'compact', 'clear']);
+const RECORD_SOURCES = new Set(['startup', 'resume', 'fork', 'compact', 'clear']);
 const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const CLEANUP_LIMIT = 100;
 const HASH_LENGTH = 16;
@@ -92,6 +94,7 @@ function readRecord(path) {
       parsed?.schema === SCHEMA_VERSION &&
       typeof parsed.recorded_at === 'string' &&
       (parsed.host_pid === null || Number.isInteger(parsed.host_pid)) &&
+      (parsed.host_start === null || typeof parsed.host_start === 'string') &&
       parsed.servers !== null &&
       typeof parsed.servers === 'object' &&
       Array.isArray(parsed.disabled);
@@ -101,8 +104,18 @@ function readRecord(path) {
   }
 }
 
-// The newest record of another session on the same tmux pane, socket, working directory and host process: the list a clear carries over.
-function latestRecordOfSameTarget({ sessionId, cwd, tmuxPane, tmuxSocket, hostPid }) {
+// The start identity of a host process, or null when it is unknown or the process is gone. A pid is reused after a restart, so
+// the pid alone does not identify the process; its start time does (the identity the state locks use).
+function startIdentityOf(hostPid) {
+  if (hostPid === null) return null;
+  const identity = processStartIdentity(hostPid);
+  return identity === null || identity === 'absent' ? null : identity;
+}
+
+// The newest record of the same host process in the same working directory, with the same start identity: the list a resume,
+// fork or clear continues. `tmux` (a clear only) also requires the same pane and socket. Any session id counts, the own one too.
+function latestRecordOfSameProcess({ cwd, hostPid, hostStart, tmux }) {
+  if (hostStart === null) return null;
   let names;
   try {
     names = readdirSync(recordsDir());
@@ -112,14 +125,14 @@ function latestRecordOfSameTarget({ sessionId, cwd, tmuxPane, tmuxSocket, hostPi
   let latest = null;
   let latestMs = -Infinity;
   for (const name of names) {
-    if (!SESSION_FILE.test(name) || name === `${sessionId}.json`) continue;
+    if (!SESSION_FILE.test(name)) continue;
     const record = readRecord(join(recordsDir(), name));
     if (
       !record ||
       record.cwd !== cwd ||
-      record.tmux_pane !== tmuxPane ||
-      record.tmux_socket !== tmuxSocket ||
-      record.host_pid !== hostPid
+      record.host_pid !== hostPid ||
+      record.host_start !== hostStart ||
+      (tmux !== null && (record.tmux_pane !== tmux.pane || record.tmux_socket !== tmux.socket))
     ) {
       continue;
     }
@@ -132,8 +145,8 @@ function latestRecordOfSameTarget({ sessionId, cwd, tmuxPane, tmuxSocket, hostPi
 }
 
 // Removes records whose file is older than the retention period, at most CLEANUP_LIMIT per call. The file time is the age,
-// not recorded_at: a clear copies the recorded_at of the session it replaces, and that time can be older. The record of the
-// session being written is kept.
+// not recorded_at: a resume, fork or clear copies the recorded_at of the record it continues, and that time can be older. The
+// record of the session being written is kept.
 function removeOldRecords(keepSessionId, nowMs) {
   let names;
   try {
@@ -164,11 +177,11 @@ function removeOldRecords(keepSessionId, nowMs) {
 
 /**
  * Writes {OMC state}/mcp-lists/<sessionId>.json and returns true, or returns false and writes nothing when recording is off
- * (OMC_MCP_LIST_RECORD is not 1), the source is compact, the session id is malformed, or a clear has no earlier record on
- * the same tmux pane, socket, working directory and host process (or has no tmux pane or host process). `servers` is the
- * Map that configuredServers returns; `disabled` is the names of its servers marked disabled. A clear ignores `servers` and
- * copies servers, disabled and recorded_at from the earlier record. Throws on an unknown source, on an invalid `servers`
- * value, and on I/O errors.
+ * (OMC_MCP_LIST_RECORD is not 1), the source is compact, the session id is malformed, or a clear has no earlier record of the
+ * same host process, working directory, tmux pane and socket (or has no tmux pane or host process). `servers` is the Map that
+ * configuredServers returns; `disabled` is the names of its servers marked disabled. A resume, fork or clear with an earlier
+ * record of the same host process copies servers, disabled and recorded_at from it and ignores `servers`; otherwise a resume or
+ * fork writes the current list. Throws on an unknown source, on an invalid `servers` value, and on I/O errors.
  */
 export function recordMcpList({
   sessionId,
@@ -186,16 +199,21 @@ export function recordMcpList({
   if (source === 'compact') return false;
   if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return false;
 
-  let body;
+  const hostStart = startIdentityOf(hostPid);
+  // A resume, fork or clear continues the record of its host process when that process wrote one: its connections are to the
+  // servers of that record, not to the ones configured now.
+  let carried = null;
   if (source === 'clear') {
     if (tmuxPane === null || hostPid === null) return false;
-    const previous = latestRecordOfSameTarget({ sessionId, cwd, tmuxPane, tmuxSocket, hostPid });
-    if (!previous) return false;
-    body = { servers: previous.servers, disabled: previous.disabled, recordedAt: previous.recorded_at };
-  } else {
-    const fingerprints = mcpFingerprint(servers);
-    body = { servers: fingerprints, disabled: disabledNamesOf(servers), recordedAt: new Date(now).toISOString() };
+    carried = latestRecordOfSameProcess({ cwd, hostPid, hostStart, tmux: { pane: tmuxPane, socket: tmuxSocket } });
+    if (!carried) return false;
+  } else if (source === 'resume' || source === 'fork') {
+    carried = latestRecordOfSameProcess({ cwd, hostPid, hostStart, tmux: null });
   }
+
+  const body = carried
+    ? { servers: carried.servers, disabled: carried.disabled, recordedAt: carried.recorded_at }
+    : { servers: mcpFingerprint(servers), disabled: disabledNamesOf(servers), recordedAt: new Date(now).toISOString() };
 
   const record = {
     schema: SCHEMA_VERSION,
@@ -206,6 +224,7 @@ export function recordMcpList({
     tmux_pane: tmuxPane,
     tmux_socket: tmuxSocket,
     host_pid: hostPid,
+    host_start: hostStart,
     config_dir: configDir,
     servers: body.servers,
     disabled: body.disabled,

@@ -11,6 +11,7 @@ interface McpListRecord {
   session_id: string;
   source: string;
   host_pid: number | null;
+  config_dir: string | null;
   servers: Record<string, { hash: string; source: string }>;
   disabled: string[];
 }
@@ -19,6 +20,15 @@ interface HookRun {
   status: number | null;
   stderr: string;
   omcHome: string;
+  configDir: string;
+}
+
+interface HookRunOptions {
+  recording: boolean;
+  /** The one variable that names the Claude config directory; the other is unset. */
+  configVariable?: 'CLAUDE_CONFIG_DIR' | 'OMC_CLAUDE_CONFIG_DIR';
+  /** Whether the project is a git repository. */
+  git?: boolean;
 }
 
 const SESSION_ID = 'mcp-hook-session-1';
@@ -29,6 +39,8 @@ const UNSET_ENV = [
   'OMC_SESSION_OWNER_PID',
   'OMC_TEAM_WORKER',
   'CLAUDE_PLUGIN_ROOT',
+  'CLAUDE_CONFIG_DIR',
+  'OMC_CLAUDE_CONFIG_DIR',
   'CLAUDE_MCP_CONFIG_PATH',
   'TMUX',
   'TMUX_PANE',
@@ -55,7 +67,7 @@ afterEach(() => {
 });
 
 /** Runs a SessionStart hook for a fresh project that has one project-scope MCP server, with recording on or off. */
-function runHook(script: string, recording: boolean): HookRun {
+function runHook(script: string, { recording, configVariable = 'CLAUDE_CONFIG_DIR', git = true }: HookRunOptions): HookRun {
   const base = mkdtempSync(join(tmpdir(), 'omc-mcp-hooks-'));
   roots.push(base);
   const project = join(base, 'project');
@@ -65,17 +77,17 @@ function runHook(script: string, recording: boolean): HookRun {
   mkdirSync(configDir, { recursive: true });
   writeFileSync(join(project, '.mcp.json'), JSON.stringify({ mcpServers: MCP_SERVERS }));
   // A git repository makes the project a workspace, so the hook takes the path that records the list.
-  expect(spawnSync('git', ['init', '-q'], { cwd: project, encoding: 'utf8' }).status).toBe(0);
+  if (git) expect(spawnSync('git', ['init', '-q'], { cwd: project, encoding: 'utf8' }).status).toBe(0);
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: base,
     USERPROFILE: base,
-    CLAUDE_CONFIG_DIR: configDir,
     OMC_HOME: omcHome,
     OMC_HOOK_BACKGROUND_CHILD: '1',
   };
   for (const name of UNSET_ENV) delete env[name];
+  env[configVariable] = configDir;
   if (recording) env.OMC_MCP_LIST_RECORD = '1';
 
   const result = spawnSync(process.execPath, [script], {
@@ -85,7 +97,7 @@ function runHook(script: string, recording: boolean): HookRun {
     encoding: 'utf8',
     timeout: 60_000,
   });
-  return { status: result.status, stderr: result.stderr, omcHome };
+  return { status: result.status, stderr: result.stderr, omcHome, configDir };
 }
 
 describe.each([
@@ -93,7 +105,7 @@ describe.each([
   ['the installed template', join(installedHooks, 'session-start.mjs')],
 ])('MCP list record written by %s', (_name, script) => {
   it('records the configured servers of the session with OMC_MCP_LIST_RECORD=1', () => {
-    const run = runHook(script, true);
+    const run = runHook(script, { recording: true });
     expect(run.status, run.stderr).toBe(0);
 
     const recordPath = join(run.omcHome, 'state', 'mcp-lists', `${SESSION_ID}.json`);
@@ -107,8 +119,27 @@ describe.each([
   }, 60_000);
 
   it('writes no record without OMC_MCP_LIST_RECORD=1', () => {
-    const run = runHook(script, false);
+    const run = runHook(script, { recording: false });
     expect(run.status, run.stderr).toBe(0);
     expect(existsSync(join(run.omcHome, 'state', 'mcp-lists'))).toBe(false);
+  }, 60_000);
+
+  it('records the config directory of OMC_CLAUDE_CONFIG_DIR when it is the only one set', () => {
+    const run = runHook(script, { recording: true, configVariable: 'OMC_CLAUDE_CONFIG_DIR' });
+    expect(run.status, run.stderr).toBe(0);
+
+    const recordPath = join(run.omcHome, 'state', 'mcp-lists', `${SESSION_ID}.json`);
+    const record = JSON.parse(readFileSync(recordPath, 'utf8')) as McpListRecord;
+    expect(record.config_dir).toBe(run.configDir);
+  }, 60_000);
+
+  it('records the session of a directory without .git', () => {
+    const run = runHook(script, { recording: true, git: false });
+    expect(run.status, run.stderr).toBe(0);
+
+    const recordPath = join(run.omcHome, 'state', 'mcp-lists', `${SESSION_ID}.json`);
+    expect(existsSync(recordPath)).toBe(true);
+    const record = JSON.parse(readFileSync(recordPath, 'utf8')) as McpListRecord;
+    expect(Object.keys(record.servers)).toEqual(['linear']);
   }, 60_000);
 });

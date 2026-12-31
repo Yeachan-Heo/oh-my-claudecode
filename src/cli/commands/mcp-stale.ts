@@ -7,23 +7,24 @@
  */
 
 import { execFile } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import chalk from 'chalk';
 import type { Command } from 'commander';
+import { getClaudeMcpConfigPath } from '../../installer/mcp-registry.js';
 import { HOST_READ_TIMEOUT_MS, hostInvocation } from '../../features/attention/index.js';
 import { isProcessAlive } from '../../platform/process-utils.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getGlobalOmcStatePath } from '../../../scripts/lib/global-state-root.mjs';
-import { isRecord, type ConfiguredServer } from '../../../scripts/lib/mcp-config.mjs';
+import { configuredServers, isRecord, type ConfiguredServer } from '../../../scripts/lib/mcp-config.mjs';
 import { mcpFingerprint, type McpFingerprint } from '../../../scripts/lib/mcp-list-record.mjs';
-import { configuredServersFor } from './mcp-call.js';
 
 const HOST_MAX_BUFFER = 8 * 1024 * 1024;
 const RECORDS_DIR = 'mcp-lists';
 const RECORD_SCHEMA = 1;
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
-/** A resumed session whose record came this much later than its start holds the list of the resume, not of the start. */
-const RESUME_SLACK_MS = 120_000;
+/** A record of a start other than startup, written this far before or after the start of its process, holds the list of another start. */
+const START_SLACK_MS = 120_000;
 /** A user, local or project server takes effect after a restart; a plugin server needs /reload-plugins. */
 const RESTARTABLE_SOURCES = new Set(['user', 'local', 'project']);
 
@@ -239,14 +240,37 @@ function diffSession(session: HostSession, record: McpListRecord, current: Map<s
   };
 }
 
+/** The servers a directory loads now, with the Claude config of its config directory. A file that cannot be read goes to onUnreadable. */
+function configuredServersOf(cwd: string, configDir: string, onUnreadable: () => void): Map<string, ConfiguredServer> {
+  return configuredServers({
+    projectDir: cwd,
+    configDir,
+    claudeConfigPath: getClaudeMcpConfigPath(configDir),
+    warn: (message) => console.error(chalk.yellow(`Warning: ${message}`)),
+    onUnreadable,
+  });
+}
+
 function evaluateSession(session: HostSession): McpStaleSession {
   const record = readRecord(session.sessionId);
   if (record === null) return unknownSession(session, session.cwd);
-  if (record.source === 'resume' && session.startedAt !== null && Date.parse(record.recordedAt) - session.startedAt > RESUME_SLACK_MS) {
-    return unknownSession(session, record.cwd);
+  // The startup record is written at the start, so it is not judged by its time. A clear copies the record of the session it
+  // replaces, which is older than the start, so a clear is judged only when it is late.
+  if (record.source !== 'startup' && session.startedAt !== null) {
+    const offset = Date.parse(record.recordedAt) - session.startedAt;
+    if (offset > START_SLACK_MS || (record.source !== 'clear' && offset < -START_SLACK_MS)) {
+      return unknownSession(session, record.cwd);
+    }
   }
+  // A directory that no longer exists has no config to compare with.
+  if (!existsSync(record.cwd)) return unknownSession(session, record.cwd);
+  let unreadable = false;
   try {
-    const configured = configuredServersFor(record.cwd, record.configDir ?? getClaudeConfigDir());
+    const configured = configuredServersOf(record.cwd, record.configDir ?? getClaudeConfigDir(), () => {
+      unreadable = true;
+    });
+    // A server whose file cannot be read is missing from the list, which is not a removal: the list cannot be compared.
+    if (unreadable) return unknownSession(session, record.cwd);
     const current = new Map(Object.entries(mcpFingerprint(enabledServersOf(configured))));
     return diffSession(session, record, current);
   } catch {
@@ -276,7 +300,7 @@ function lineOf(session: McpStaleSession): string {
     ...session.changed.map((name) => `~${name}`),
     ...session.removed.map((name) => `-${name}`),
   ];
-  const hint = session.plugins_only ? '; or run /reload-plugins in that session' : '';
+  const hint = session.plugins_only ? '; run /reload-plugins in that session' : '';
   return `  ${session.session_id.slice(0, 4)}...  ${session.cwd ?? '-'}  ${session.status ?? '-'}  ${changes.join(' ')}${hint}`;
 }
 
@@ -302,7 +326,9 @@ function printHuman(result: McpStaleResult): void {
     for (const session of stale) console.log(lineOf(session));
   }
   const unknown = result.sessions.filter((session) => session.state === 'unknown').length;
-  if (unknown > 0) console.log(`${unknown} open ${unknown === 1 ? 'session' : 'sessions'} cannot be compared (no record of its start).`);
+  if (unknown > 0) {
+    console.log(`${unknown} open ${unknown === 1 ? 'session' : 'sessions'} cannot be compared: no usable record of its start, or its config cannot be read now.`);
+  }
 }
 
 /** Prints the stale sessions (or all sessions as JSON) and returns the exit code: 1 when a session is stale, 2 when the host did not answer. */

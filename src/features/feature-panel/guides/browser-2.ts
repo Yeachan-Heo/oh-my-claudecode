@@ -83,6 +83,12 @@ export const guide: GuideFile = {
       after: 'First add "dormant": true to a server in ~/.config/omc/mcp-registry.json (macOS and Windows: ~/.omc/mcp-registry.json), run omc setup and restart Claude Code. Only servers started by a command can be woken; one with a web address stays unavailable. After you turn this off, run omc setup again to get them back.',
       with: [],
     },
+    'mcp-list-record': {
+      does: 'Each new Claude Code session notes which MCP servers it starts with. Later, omc mcp stale lists the open sessions whose server list now differs, so you see which of them still run with the old list.',
+      when: 'You changed your MCP servers and want to know which open sessions still have the previous ones.',
+      after: 'Of each server only its name and a fingerprint are saved, never the values of env settings or headers. A file is deleted after 30 days. A compact start keeps the record of the session before it. omc mcp stale only reads: it starts and restarts no server, and it reports that recording is off while this is off.',
+      with: [],
+    },
     'mcp-call': {
       does: 'You run one tool of an MCP server, a program made to give Claude extra tools, without asking Claude. omc mcp tools lists what a server offers, and omc mcp call runs one of its tools and prints the answer.',
       when: 'A nightly script should fetch data from a server, or you want to try a new server before Claude uses it.',

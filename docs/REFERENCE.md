@@ -185,6 +185,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_AGENT_REMINDER` | _(unset)_ | Set to `1` to show, once per session, a reminder that a wider search can go to an agent. It is shown after more than ten searches by the main session (`Grep`, `Glob`, `WebFetch`, `WebSearch`), while the main session has not called `Agent` or `Task` yet. Subagent calls are skipped and not counted. It stays once per session across a compact or clear, and never blocks. Without a session id it is not shown. |
 | `OMC_SUBAGENT_QUESTIONS` | _(unset)_ | Set to `1` to let a subagent ask its parent a question: the first line of its report `NEED: question \| option \| option` makes the parent ask the user and resume the agent with SendMessage. Unset, the hook output is unchanged. |
 | `OMC_MCP_PAYLOAD_FILTER` | _(unset)_ | Set to `1` to filter the payloads of one MCP server run as `omc mcp-filter -- <server command>`, against the terms in `mcp-payload-filter.json` (or the file named by `--config`). Both the switch and a non-empty term list are needed; otherwise the traffic is forwarded unchanged. Protocol keys (for example `tools`, `inputSchema`, `jsonrpc`) are never rewritten; a term inside an MCP word is reported on stderr at start. A line that no term changes is forwarded byte for byte; in a line that a term changes, numbers beyond 2^53 may lose digits. |
+| `OMC_MCP_LIST_RECORD` | _(unset)_ | Set to `1` to record the MCP server list of each session at its start (`mcp-lists/<session id>.json` in the OMC state directory, names and hashes only) and to let `omc mcp stale` compare it with the list now. Unset, SessionStart reads no MCP config and writes nothing, and `omc mcp stale` checks nothing. See [omc mcp stale](#omc-mcp-stale). |
 | `OMC_MCP_HEALTH` | _(unset)_ | Set to `1` to add a SessionStart notice of the MCP servers that are not connected, from the record of `claude mcp list` that a detached refresh (60 s limit) or `omc doctor mcp` stores per directory. Unset, nothing is read and no `claude` call is made. See HOOKS.md, MCP health. |
 | `OMC_RTK_CHECK` | _(unset)_ | Set to `1` to run `omc rtk-check <command...> [--json]`, a dry run of RTK's rewrite of a command (`rtk rewrite`) that never runs the command. Turn it on with `omc features enable rtk-check`, which writes it to settings.json; `omc rtk-check` reads it there, so it also works in a plain shell. Exit 0 on a verdict, 1 when RTK fails or is not installed, 2 when the switch is off. `rtk rewrite` may record a tee-read entry in RTK's own state. |
 | `OMC_DISABLE_MULTIREPO`    | _(unset)_            | Set to `1` to disable workspace-marker resolution and fall back to git-root + cwd resolution order. `OMC_STATE_DIR` is still honoured. See [Rollback / disable multi-repo](#rollback--disable-multi-repo-omc_disable_multirepo) below.                                       |
@@ -1848,6 +1849,22 @@ OMC_MCP_CALL=1 omc mcp call scratch echo text=hi --stdio 'node ./server.mjs'
 - `call` takes `key=value` pairs; a value that parses as JSON keeps its type (`3`, `true`, `{...}`), any other value is text. An integer beyond 2^53 stays text, so its digits are not rounded; `--args` is parsed by `JSON.parse`, which does round such numbers. `--args` takes a JSON object; a key given in both is an error
 - `servers` prints names, sources (`user`, `local`, `project` or `plugin`) and transports only, never env or header values
 - Exit codes: `0` success, `1` the server failed, the tool is unknown, the tool reported an error, or the server answered `401` (OMC keeps no OAuth tokens and does not use Claude Code's login: put a token in the server's `headers`, or make the call from a Claude Code session; for `--url` the message names no login command), `2` usage error or the switch is off
+
+### `omc mcp stale`
+
+Lists the open Claude Code sessions whose MCP server list differs from the list they started with. Read-only: it starts and restarts nothing, and it prints server names and hashes only, never env or header values.
+
+```bash
+OMC_MCP_LIST_RECORD=1 omc mcp stale
+OMC_MCP_LIST_RECORD=1 omc mcp stale --json
+```
+
+- Needs `OMC_MCP_LIST_RECORD=1` both when the session starts (SessionStart writes the record only then) and when the command runs. Without it, the command reports that recording is off, checks nothing and exits `0`
+- Sessions come from `claude agents --json --all` (2 seconds limit); each one with a live pid is compared with its record, `{OMC state}/mcp-lists/<session id>.json`. The record holds, per server, its name, its source and a 16-character sha256 hash of its type, command, args, endpoint, source, env names and header names. Env and header values are never stored or hashed
+- In the human output, `+name` is a server configured now that was not on at the start, `~name` a server that was on at the start and whose definition has changed since, and `-name` a server that was on at the start and is off or gone now. A server that was off at the start is not a difference, whether it is still off or was turned on since
+- Each session is `current` (no difference), `stale` (at least one difference) or `unknown`. `unknown` means no usable record of its start, a resumed session whose record was written more than 2 minutes after the session started (that record holds the list of the resume), or a config that cannot be read now. An unknown session is never stale
+- The human output lists only stale sessions, one line each (short id, directory, status and the changes), and a count of unknown ones. Its `--json` form prints every session with `host`, `session_id`, `cwd`, `status`, `state`, the names `added`, `changed` and `removed`, `restartable` (a user, local or project server was added or changed: a restart of that session applies it) and `plugins_only` (every difference is a plugin server: `/reload-plugins` in that session applies it)
+- Exit codes: `0` no stale session, or recording is off; `1` at least one session is stale; `2` Claude Code did not answer in time, failed, or printed no list the command can read
 
 ### `omc tracker`
 
