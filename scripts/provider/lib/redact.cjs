@@ -17,7 +17,7 @@ const CREDENTIAL_SHAPE_PATTERNS = [
   [/\b(gsk_|xai-)[A-Za-z0-9]{20}[A-Za-z0-9_-]*/g, '$1[REDACTED]'],
   // AWS access key ids, permanent (AKIA) and temporary (ASIA).
   [/\b(AKIA|ASIA)[0-9A-Z]{16}\b/g, '$1[REDACTED]'],
-  [/((?:[?&;_]|^)token=)[^&\s"']{4,}/gi, '$1[REDACTED]'],
+  [/((?:[?&;_]|^)token=)(?!=)[^&\s"']{4,}/gi, '$1[REDACTED]'],
   [/("(?:api_key|authorization|x-api-key|token|access_token|bearer)"\s*:\s*)"[^"]*"/gi, '$1"[REDACTED]"'],
   // PEM and OpenSSH private key blocks: from the BEGIN line to the END line, body included. Without an END line, the header and the key lines after it are masked when at least one key line follows; the first other line ends the block, so a header quoted in prose masks nothing after it. The newlines of a match are kept,
   // so a masked text keeps its line numbers. A JSON-escaped line break (\r\n or \n) and a quote after the last line also end a block. A body line is base64 with a JSON-escaped slash (\/) allowed; a short last line (1 to 15 characters, ending the text, the quote or a line break) is masked only when it ends with `=`, or holds a digit, `+`, `/`, or both upper and lower case letters.

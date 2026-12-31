@@ -122,16 +122,19 @@ describe('omc instructions plan', () => {
     expect(output).not.toContain(token);
   });
 
-  it.each([OPENAI_PROJECT_KEY.value, 'token=examplevalue'])('masks a secret in the old line of a rule that it replaces: %s', async (secret) => {
+  it.each([
+    ['- ', OPENAI_PROJECT_KEY.value],
+    ...['- ', '-  ', '  - ', '* ', '1. ', ''].map((bullet) => [bullet, 'token=examplevalue']),
+  ])('masks a secret in the old line of a rule that it replaces: %j%s', async (bullet, secret) => {
     await writeMemory(sandbox.root, [directiveFixture(`${secret} is the key`, 'dir-1a2b3c4d')], []);
-    const block = [INSTRUCTIONS_START, `- ${secret} is the key <!-- omc:dir-1a2b3c4d -->`, INSTRUCTIONS_END, ''].join('\n');
+    const block = [INSTRUCTIONS_START, `${bullet}${secret} is the key <!-- omc:dir-1a2b3c4d -->`, INSTRUCTIONS_END, ''].join('\n');
     writeFileSync(join(sandbox.root, 'AGENTS.md'), block);
     const logger = captureLogger();
 
     const code = await instructionsPlanCommand({ cwd: sandbox.root }, logger);
 
     expect(code).toBe(0);
-    expect(logger.logs.some((line) => line.startsWith('-- '))).toBe(true);
+    expect(logger.logs.some((line) => line.startsWith(`-${bullet}`))).toBe(true);
     expect(logger.logs.join('\n')).not.toContain(secret);
   });
 

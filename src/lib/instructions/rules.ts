@@ -84,5 +84,6 @@ export function renderRuleLines(rules: InstructionRule[]): string[] {
 
 /** A block line of an instruction file with its secrets masked as in a rule, for output. */
 export function maskRuleLine(line: string): string {
-  return line.startsWith('- ') ? `- ${maskRuleSecrets(line.slice(2))}` : maskRuleSecrets(line);
+  const bullet = /^\s*(?:(?:[-*+]|\d+[.)])\s+)?/.exec(line)![0];
+  return `${bullet}${maskRuleSecrets(line.slice(bullet.length))}`;
 }

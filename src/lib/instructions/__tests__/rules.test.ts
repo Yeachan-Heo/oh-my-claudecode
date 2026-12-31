@@ -63,7 +63,7 @@ describe('collectRules', () => {
     ]);
   });
 
-  it.each([...ORDINARY_SENTENCES, 'Local tests use PASSWORD=short'])('keeps text without a known key shape: %s', (sentence) => {
+  it.each([...ORDINARY_SENTENCES, 'Local tests use PASSWORD=short', 'Return 401 if access_token===undefined'])('keeps text without a known key shape: %s', (sentence) => {
     const memory = memoryFixture('/project', [], [noteFixture(sentence)]);
 
     expect(collectRules(memory, NOW).map((rule) => rule.text)).toEqual([sentence]);
