@@ -41,7 +41,9 @@ describe('omc gate check --tasks reports gh diagnoses of task gates', () => {
       open: 1,
       diagnoses: [{ task: 'Merge the pull request', diagnosis: 'gh call failed' }],
     });
-    expect(renderGateCheck(result)).toContain('open, check failed: task Merge the pull request: gh call failed');
+    const text = renderGateCheck(result);
+    expect(text).toContain('check failed: task Merge the pull request: gh call failed');
+    expect(text).not.toContain('open, check failed: task');
   });
 
   it('names gh unavailable for a run gate when gh is not on PATH', () => {
@@ -52,7 +54,7 @@ describe('omc gate check --tasks reports gh diagnoses of task gates', () => {
     const result = runGateCheck({ runsRoot, now: START, ghRunner: unavailable, tasksFile });
 
     expect(result.tasks?.diagnoses).toEqual([{ task: 'Wait for the run', diagnosis: 'gh unavailable' }]);
-    expect(renderGateCheck(result)).toContain('open, check failed: task Wait for the run: gh unavailable');
+    expect(renderGateCheck(result)).toContain('check failed: task Wait for the run: gh unavailable');
   });
 
   it('adds no diagnosis when gh answers', () => {

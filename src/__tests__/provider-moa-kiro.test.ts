@@ -10,6 +10,7 @@ import { createRequire } from 'node:module';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+// @ts-expect-error the test helper is a plain .mjs module without a declaration file
 import { fakeKeyFile, makeTmp, writeProfile } from './provider/_helpers.mjs';
 
 const require = createRequire(import.meta.url);

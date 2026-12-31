@@ -165,6 +165,27 @@ describe('quota guard process tree on Windows: a child that started before its p
     expect(pids).toEqual([501, 502]);
   });
 
+  it('win32: start times are UTC, so the order holds on the night the clocks change in Europe/Warsaw', () => {
+    // 29 Mar 2026 in Warsaw: local 02:00-02:59 does not exist, so local readings of 02:30 and 03:10 reorder. Both starts are UTC here.
+    const table = new Map<number, Row>([
+      [600, { ppid: 1, start: 'Sun Mar 29 02:30:00 2026', cmd: 'parent started 02:30 UTC' }],
+      [601, { ppid: 600, start: 'Sun Mar 29 03:10:00 2026', cmd: 'child started 03:10 UTC' }],
+      [700, { ppid: 1, start: 'Sun Mar 29 03:10:00 2026', cmd: 'parent started 03:10 UTC' }],
+      [701, { ppid: 700, start: 'Sun Mar 29 02:30:00 2026', cmd: 'reused pid started 02:30 UTC, before its parent' }],
+    ]);
+    const savedTz = process.env.TZ;
+    process.env.TZ = 'Europe/Warsaw';
+    try {
+      expect(new Date(2026, 2, 29, 12).getTimezoneOffset(), 'zone in effect: Warsaw summer time (UTC+2)').toBe(-120);
+      const guard = loadGuardAs('win32');
+      expect(guard.descendantTree(600, new Set(), undefined, table).map((d) => d.pid), 'child started after its parent').toEqual([601]);
+      expect(guard.descendantTree(700, new Set(), undefined, table).map((d) => d.pid), 'child started before its parent').toEqual([]);
+    } finally {
+      if (savedTz === undefined) delete process.env.TZ;
+      else process.env.TZ = savedTz;
+    }
+  });
+
   it('control: off Windows the same table gives every row with ppid 500 (no start check)', () => {
     const guard = loadGuardAs('darwin');
     const pids = guard.descendantTree(500, new Set(), undefined, TABLE).map((d) => d.pid).sort();

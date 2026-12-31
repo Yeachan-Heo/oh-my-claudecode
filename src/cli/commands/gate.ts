@@ -172,7 +172,7 @@ export function renderGateCheck(result: GateCheckResult): string {
     lines.push(`open, check failed: run ${gate.run_id}, activation ${gate.activation_id}: ${gate.diagnosis}`);
   }
   for (const task of result.tasks?.diagnoses ?? []) {
-    lines.push(`open, check failed: task ${task.task}: ${task.diagnosis}`);
+    lines.push(`check failed: task ${task.task}: ${task.diagnosis}`);
   }
   if (result.tasks !== undefined) {
     lines.push(`tasks ${result.tasks.file}: satisfied ${result.tasks.satisfied}, open ${result.tasks.open}`);

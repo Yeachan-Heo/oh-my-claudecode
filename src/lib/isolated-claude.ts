@@ -9,10 +9,10 @@
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { claudeInvocation } from '../platform/claude-invocation.js';
+import { commandInvocation, findWindowsCommand } from '../../scripts/lib/windows-shim.mjs';
 
 const OUTPUT_MAX_BYTES = 64 * 1024;
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -28,25 +28,36 @@ export interface IsolatedClaudeOptions {
   timeoutMs?: number;
 }
 
-/** A system prompt as claude takes it: the text in argv, or the file that holds it (`--system-prompt-file`). */
-export type SystemPrompt = string | { file: string };
+/** The program and arguments that spawn takes to start claude, with the flag its arguments need. */
+export interface ClaudeLaunch {
+  file: string;
+  args: string[];
+  windowsVerbatimArguments: boolean;
+}
 
 /**
- * The system prompt of a run. On Windows it is written to a file in the run directory, because cmd.exe cannot carry the line
- * breaks of an argument; the file is removed with that directory. Elsewhere the text stays in argv.
+ * How to start claude with `args`. Off Windows that is `claude` on PATH. On Windows the program is looked up first, so a missing
+ * claude fails before anything starts, with ENOENT. An npm install (claude.cmd) starts through node and the script it names, so
+ * the process that runs is claude itself and a kill reaches it; cmd.exe is used only for a command file that names no script.
  */
-export function systemPromptArg(dir: string, systemPrompt: string): SystemPrompt {
-  if (process.platform !== 'win32') return systemPrompt;
-  const file = join(dir, 'system-prompt.txt');
-  writeFileSync(file, systemPrompt, { mode: 0o600 });
-  return { file };
+export function claudeLaunch(args: string[]): ClaudeLaunch {
+  if (process.platform !== 'win32') return { file: 'claude', args, windowsVerbatimArguments: false };
+  const program = findWindowsCommand('claude');
+  if (program === null) {
+    throw Object.assign(new Error('spawn claude ENOENT: claude is not on the PATH'), {
+      code: 'ENOENT',
+      syscall: 'spawn claude',
+      path: 'claude',
+    });
+  }
+  return commandInvocation(program, args);
 }
 
 /**
  * The argv of an isolated run. `--tools ""` alone leaves MCP tools in place, so MCP is disabled as well. `maxTurns` null
  * leaves out `--max-turns`, for a process that serves many turns in one session.
  */
-export function isolatedClaudeArgs(systemPrompt: SystemPrompt, model: string, maxTurns: number | null = MAX_TURNS): string[] {
+export function isolatedClaudeArgs(systemPrompt: string, model: string, maxTurns: number | null = MAX_TURNS): string[] {
   return [
     '-p',
     '--model',
@@ -62,7 +73,8 @@ export function isolatedClaudeArgs(systemPrompt: SystemPrompt, model: string, ma
     '--permission-prompts',
     'none',
     '--no-session-persistence',
-    ...(typeof systemPrompt === 'string' ? ['--system-prompt', systemPrompt] : ['--system-prompt-file', systemPrompt.file]),
+    '--system-prompt',
+    systemPrompt,
   ];
 }
 
@@ -78,11 +90,9 @@ export function runIsolatedClaude(options: IsolatedClaudeOptions): Promise<strin
     const removeDir = (): void => rmSync(dir, { recursive: true, force: true });
     let child: ChildProcessWithoutNullStreams;
     try {
-      const args = isolatedClaudeArgs(systemPromptArg(dir, options.systemPrompt), options.model);
-      // On Windows claude is an npm .cmd shim, which only cmd.exe starts.
-      const launch = claudeInvocation(args);
+      const launch = claudeLaunch(isolatedClaudeArgs(options.systemPrompt, options.model));
       // The text comes from outside, so the owner's CLAUDE.md files stay out: the answer must not repeat them.
-      child = spawn(launch.command, launch.args, {
+      child = spawn(launch.file, launch.args, {
         cwd: dir,
         env: { ...process.env, DISABLE_OMC: '1', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1' },
         stdio: ['pipe', 'pipe', 'pipe'],

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -59,5 +59,42 @@ describe('omc board from a subdirectory of a repository', () => {
     await board(project, ['add', 'added at root', '--json']);
 
     expect(subjectsOf(await board(subdir, ['list', '--json']))).toEqual(['added at root']);
+  });
+});
+
+describe('omc board warns about a board an older version kept in a subdirectory', () => {
+  const legacyTasks = () => join(subdir, '.omc', 'state', 'board', 'tasks');
+
+  /** One task file where an older version kept the board of the subdirectory. */
+  function olderBoardInSubdirectory(): void {
+    mkdirSync(legacyTasks(), { recursive: true });
+    writeFileSync(join(legacyTasks(), 'task-1.json'), '{}');
+  }
+
+  it('names the older board on stderr when listing from that subdirectory, and keeps the JSON on stdout', async () => {
+    olderBoardInSubdirectory();
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    expect(await board(subdir, ['list', '--json'])).toBe('[]');
+
+    expect(errors).toHaveBeenCalledTimes(1);
+    expect(String(errors.mock.calls[0][0])).toContain(legacyTasks());
+  });
+
+  it('names the older board on stderr when adding from that subdirectory, and keeps the JSON on stdout', async () => {
+    olderBoardInSubdirectory();
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    expect((JSON.parse(await board(subdir, ['add', 'added deep', '--json'])) as { subject: string }).subject).toBe('added deep');
+
+    expect(String(errors.mock.calls[0][0])).toContain(legacyTasks());
+  });
+
+  it('stays silent when the subdirectory holds no older board', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    expect(await board(subdir, ['list', '--json'])).toBe('[]');
+
+    expect(errors).not.toHaveBeenCalled();
   });
 });

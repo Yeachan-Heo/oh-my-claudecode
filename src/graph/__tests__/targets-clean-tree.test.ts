@@ -1,11 +1,12 @@
 /**
- * The clean-tree check of a first start on a graph target: the graph run state files that a run writes
- * under the OMC state root are runtime state, not changes of the user.
+ * The clean-tree check of a first start on a graph target: the files of the OMC state directory (graph run
+ * state files, budget-report.md, run-limit.json) are runtime state, not changes of the user, while the same
+ * files once tracked still count.
  */
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { addGraphTarget, GraphTargetError, prepareGraphTarget } from "../runtime/targets.js";
@@ -53,11 +54,16 @@ function prepareRun(fx: Fixture, runId: string) {
   });
 }
 
+/** Writes a file under the state directory of the OMC state root, creating its folders. */
+function writeStateFile(fx: Fixture, relative: string, content: string): void {
+  const path = join(fx.stateRoot, "state", relative);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+}
+
 /** The state file the CLI writes for a run (see setGraphRunState in src/cli/graph.ts). */
 function writeGraphRunState(fx: Fixture, runId: string): void {
-  const dir = join(fx.stateRoot, "state", "graph-runs");
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, `${encodeURIComponent(runId)}.json`), `${JSON.stringify({ active: false, run_id: runId })}\n`);
+  writeStateFile(fx, join("graph-runs", `${encodeURIComponent(runId)}.json`), `${JSON.stringify({ active: false, run_id: runId })}\n`);
 }
 
 describe.skipIf(!POSIX)("graph target clean-tree check and graph run state files", () => {
@@ -92,6 +98,25 @@ describe.skipIf(!POSIX)("graph target clean-tree check and graph run state files
     writeFileSync(join(fx.repo, "notes.txt"), "mine\n");
 
     expect(() => prepareRun(fx, "run-2")).toThrow(GraphTargetError);
+  });
+
+  it("the budget report and the run limit file of the state directory do not refuse a second start", () => {
+    const fx = fixture("budget-files");
+    expect(prepareRun(fx, "run-1")).toBeDefined();
+    writeStateFile(fx, "budget-report.md", "# Budget\n");
+    writeStateFile(fx, "run-limit.json", `${JSON.stringify({ mode: "graph", usd: 1 })}\n`);
+
+    expect(() => prepareRun(fx, "run-2")).not.toThrow();
+  });
+
+  it("an edited tracked file in the state directory refuses a start on a target", () => {
+    const fx = fixture("tracked-state-edit");
+    writeStateFile(fx, "tracked.json", "{}\n");
+    git(fx.repo, ["add", ".omc/state/tracked.json"]);
+    git(fx.repo, ["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "state"]);
+    writeStateFile(fx, "tracked.json", `${JSON.stringify({ edited: true })}\n`);
+
+    expect(() => prepareRun(fx, "run-1")).toThrow(GraphTargetError);
   });
 
   it("an edited tracked file still refuses a start on a target inside the state root", () => {

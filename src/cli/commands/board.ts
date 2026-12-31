@@ -5,11 +5,12 @@
  * A claim token is printed by `claim` only; no other output contains it.
  */
 
+import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { Command } from 'commander';
 import { listBoardTaskIds, parseMaxUsd, runBoardDispatcher, terminalText } from '../../features/board/dispatcher.js';
 import { openBoard, type AddTaskInput, type Board, type BoardLease } from '../../features/board/store.js';
-import { getWorktreeRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, getWorktreeRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import type { TeamTaskV2 } from '../../team/types.js';
 import { afkFeedbackCommands } from './ralph.js';
 
@@ -58,6 +59,21 @@ function boardCwd(): string {
   return getWorktreeRoot(cwd) === null ? cwd : resolveToWorktreeRoot(cwd);
 }
 
+/**
+ * Older versions kept a board per directory, so the directory this runs from may hold tasks the root board does not show.
+ * Names their path on stderr; stdout is not changed. Best-effort: an unreadable directory is not a refusal.
+ */
+async function warnOlderSubdirectoryBoard(): Promise<void> {
+  const cwd = process.cwd();
+  if (getOmcRoot(cwd) === getOmcRoot(boardCwd())) return;
+  try {
+    if ((await listBoardTaskIds(cwd)).length === 0) return;
+  } catch {
+    return;
+  }
+  console.error(`omc board: tasks from an older board of this directory are at ${join(getOmcRoot(cwd), 'state', 'board', 'tasks')}; they are not shown or run here`);
+}
+
 /** Asks on the terminal. Only y or yes answers yes. */
 async function askYesNo(question: string): Promise<boolean> {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
@@ -87,6 +103,7 @@ export function boardCommand(): Command {
     .option('--verify <cmd>', 'a verify command the loop gate accepts')
     .option('--json', 'Print the task as JSON')
     .action((text: string, options: JsonOption & { after?: string; verify?: string }) => run(options.json, async () => {
+      await warnOlderSubdirectoryBoard();
       if (options.verify !== undefined && afkFeedbackCommands([options.verify]).length === 0) {
         refuse(options.json, 'verify_refused', { reason: 'the loop gate does not accept this command' });
         return;
@@ -106,6 +123,7 @@ export function boardCommand(): Command {
     .description('List the tasks. Tokens are never printed')
     .option('--json', 'Print the tasks as JSON')
     .action((options: JsonOption) => run(options.json, async () => {
+      await warnOlderSubdirectoryBoard();
       const cwd = boardCwd();
       const board = openBoard(cwd);
       const tasks: PrintedTask[] = [];
@@ -126,6 +144,7 @@ Notes:
   verify runs after each session, in the same checkout: it runs the code the session may have changed.
   Closing the terminal stops the run, also under nohup. The project's and local permission rules apply to each session.`)
     .action((options: { maxUsd: string; yes?: boolean }) => run(undefined, async () => {
+      await warnOlderSubdirectoryBoard();
       const maxUsd = parseMaxUsd(options.maxUsd);
       if (maxUsd === null) {
         refuse(undefined, 'max_usd_must_be_positive');

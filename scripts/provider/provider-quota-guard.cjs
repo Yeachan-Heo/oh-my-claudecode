@@ -41,7 +41,7 @@ function killDelayFromEnv(env) {
 }
 
 // Linux reads /proc and pgrep. macOS has no /proc, Windows has no pgrep and no ps: off Linux one process table gives pid, parent, start and command line
-// (`ps` on macOS, Win32_Process on Windows). The start is the text the table prints; it is compared only with itself. An unreadable table throws.
+// (`ps` on macOS, Win32_Process on Windows). The start is the text the table prints (Windows: UTC, see startedNotBefore); elsewhere it is compared only with itself. An unreadable table throws.
 const LINUX = process.platform === 'linux';
 const MACOS = process.platform === 'darwin';
 const WIN32 = process.platform === 'win32';
@@ -66,10 +66,12 @@ function processTable() {
   return rows;
 }
 // Windows keeps ParentProcessId of a child after its parent has died, and reuses pids: there a row is a child only when it did not start
-// before its parent. A start that does not parse proves nothing, so such a row is not taken.
+// before its parent. A start that does not parse proves nothing, so such a row is not taken. The Windows start is UTC text without a zone
+// (see processTable), so it is read as UTC: a local-time reading would reorder starts on the days the clocks change.
+const utcMs = (start) => (start ? Date.parse(`${start} UTC`) : NaN);
 const startedNotBefore = (childStart, parentStart) => {
-  const c = Date.parse(childStart);
-  const q = Date.parse(parentStart);
+  const c = utcMs(childStart);
+  const q = utcMs(parentStart);
   return Number.isFinite(c) && Number.isFinite(q) && c >= q;
 };
 // Child pids of `p`: from the table off Linux, else from /proc/<p>/task/*/children. null when the process is gone.

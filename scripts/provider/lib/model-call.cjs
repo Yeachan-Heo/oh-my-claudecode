@@ -33,8 +33,8 @@ async function callModel(profile, ref, request, { env = process.env, fetchImpl =
     path = prepared.path;
     payload = prepared.body;
   } else {
-    // The model goes out without the context-window suffix, as the translated wires send it (see wire.providerModel).
-    payload = { ...body, model: wire.providerModel(entry.id) };
+    // The model goes out without the context-window suffix only (wire.bareModelId); a local/ prefix stays, since that rule belongs to the translated wires (wire.providerModel).
+    payload = { ...body, model: wire.bareModelId(entry.id) };
   }
   // As the gateway does: the profile's extra fields are merged into the request body last, for every wire format.
   payload = { ...payload, ...(profile.extraBody ?? {}) };

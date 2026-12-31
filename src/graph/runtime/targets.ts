@@ -176,7 +176,7 @@ export interface PrepareGraphTargetOptions {
   /** Directory the run starts in. The committed HEAD of its repository is executed; the directory is the node start directory. */
   readonly repoDir: string;
   readonly registryPath: string;
-  /** OMC state root of the run. Its state/graph-runs directory is runtime state, so it does not count as a change. */
+  /** OMC state root of the run. Its state directory is runtime state, so it does not count as a change. */
   readonly stateRoot?: string;
 }
 
@@ -277,9 +277,10 @@ function repoRelativePath(repoDir: string, path: string): string | undefined {
 
 /**
  * Refuses a first start on a working tree with changes. Runtime state is not a change: the run
- * directories of this repo's own runs (default .omc/graph-runs), the target registry and the graph run
- * state files (state/graph-runs of the OMC state root) are left out when they are untracked. Only untracked
- * entries are left out, so an edited tracked file stays dirty even inside a state root.
+ * directories of this repo's own runs (default .omc/graph-runs), the target registry and the state
+ * directory of the OMC state root (graph run state files, budget-report.md, run-limit.json) are left out
+ * when they are untracked. Only untracked entries are left out, so an edited tracked file stays dirty even
+ * inside a state root.
  */
 function assertCleanTree(repoDir: string, stateRoots: readonly string[]): void {
   // The state roots are excluded in the git command itself, so their files never reach the output.
@@ -366,11 +367,11 @@ export function prepareGraphTarget(options: PrepareGraphTargetOptions): Resolved
     if (!existsSync(workspace)) extractRevisionArchive(archive, workspace);
     return resolved;
   }
-  const graphRunStateDir = options.stateRoot === undefined ? undefined : join(options.stateRoot, "state", "graph-runs");
+  const stateDir = options.stateRoot === undefined ? undefined : join(options.stateRoot, "state");
   assertCleanTree(repoDir, [
     runsRoot,
     options.registryPath,
-    ...(graphRunStateDir === undefined ? [] : [graphRunStateDir]),
+    ...(stateDir === undefined ? [] : [stateDir]),
   ]);
   writeRevisionArchive(repoDir, revision, archive);
   extractRevisionArchive(archive, workspace);

@@ -9,7 +9,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 type BreakerModule = typeof import('../../scripts/lib/jev-breaker.mjs');
 type ProfileModule = typeof import('../../scripts/lib/jev-profile.mjs');
+// @ts-expect-error jev-resolve.mjs is a plain .mjs module without a declaration file
 type ResolveModule = typeof import('../../scripts/jev-resolve.mjs');
+// @ts-expect-error jev-shadow.mjs is a plain .mjs module without a declaration file
 type ShadowModule = typeof import('../../scripts/lib/jev-shadow.mjs');
 
 const DEFAULT_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
@@ -71,6 +73,7 @@ beforeAll(async () => {
   const saved = process.env.OMC_JEV_BREAKER;
   process.env.OMC_JEV_BREAKER = '1';
   try {
+    // @ts-expect-error jev-shadow.mjs is a plain .mjs module without a declaration file
     shadow = await import('../../scripts/lib/jev-shadow.mjs');
   } finally {
     if (saved === undefined) delete process.env.OMC_JEV_BREAKER;
@@ -78,6 +81,7 @@ beforeAll(async () => {
   }
   breaker = await import('../../scripts/lib/jev-breaker.mjs');
   profiles = await import('../../scripts/lib/jev-profile.mjs');
+  // @ts-expect-error jev-resolve.mjs is a plain .mjs module without a declaration file
   resolver = await import('../../scripts/jev-resolve.mjs');
 });
 
