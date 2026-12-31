@@ -99,10 +99,16 @@ describe('collectRules', () => {
     expect(texts.flatMap((text) => textsOf([text]))).toEqual(around.map(([before, after]) => `Use ${before}${masked}${after}`));
   });
 
-  it('keeps the emphasis around a phrase that ends with a key, and masks a key that ends with an underscore', () => {
-    expect(textsOf([`_Never use ghp_${'a'.repeat(36)}_.`, `__Never use ${OPENAI_PROJECT_KEY.value}__`])).toEqual(['_Never use ghp_****_.', '__Never use sk-proj-[REDACTED]__']);
-    const [masked] = textsOf([`Use ${'0a'.repeat(12)}.abcdefg_ only`]);
-    expect(masked).toBe('Use [REDACTED] only');
+  it.each(['', '1'])('keeps the emphasis around a phrase that ends with a key (OMC_REDACT_KEY_SHAPES=%s)', (keyShapes) => {
+    vi.stubEnv('OMC_REDACT_KEY_SHAPES', keyShapes);
+    expect(textsOf([`_Never use ghp_${'a'.repeat(36)}_.`, `__Never use ${hexKey}__`])).toEqual(['_Never use ghp_****_.', '__Never use [REDACTED]__']);
+  });
+
+  it('masks a key with an underscore at an edge of its parts', () => {
+    const hex = '0a'.repeat(12);
+    const texts = [`Use ${hex}.abcdefg_ only`, `Use api_key=${hex}.abcdefg_ only`, `Use api_key=${hex}._${'b'.repeat(14)} only`];
+    for (const [i, text] of textsOf(texts).entries()) expect(text, texts[i]).not.toContain(hex);
+    expect(textsOf([`Send Bearer eyJ${'a'.repeat(20)}.${'b'.repeat(20)}._${'c'.repeat(20)} here`])).toEqual(['Send Bearer **** here']);
   });
 
   it('builds no marker from a delimiter that holds a NUL', () => {

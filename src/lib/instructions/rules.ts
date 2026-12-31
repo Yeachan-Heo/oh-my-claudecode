@@ -4,7 +4,7 @@
  */
 
 import { createHash } from 'crypto';
-import { keyShapesEnabled, redactTokens } from '../../notifications/redact.js';
+import { redactTokens } from '../../notifications/redact.js';
 import { directiveId, isDirectiveActive } from '../../hooks/project-memory/directive-lifecycle.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
 import { PRIVATE_KEY_BLOCK } from './file.js';
@@ -21,11 +21,13 @@ export interface InstructionRule {
 // end can be Markdown emphasis and stays.
 const UNMASKED_TAIL = /(gh[pos]_|github_pat_|xox[bpae]-|xapp-)\*{4}(?:[A-Za-z0-9_-]*[A-Za-z0-9-])?(?:\.[A-Za-z0-9_-]{10,})*/g;
 
-const maskKeys = (text: string, keyShapes: boolean): string =>
-  maskKeyShapes(redactTokens(text, { tokenShapedAuthorization: true, keyShapes }).replace(UNMASKED_TAIL, '$1****'));
+// A NUL is a word boundary for every pattern. The pattern of a `<hex>.<chars>` key does not look after a `=`.
+const maskKeys = (text: string, keyShapes?: boolean): string =>
+  maskKeyShapes(redactTokens(text, { tokenShapedAuthorization: true, keyShapes }).replace(UNMASKED_TAIL, '$1****').replace(/=(?=[0-9a-f]{24})/g, '=\0'))
+    .replaceAll('\0', '');
 
-// What can touch a key in a rule and hides its edge from the patterns: the `_` of Markdown emphasis, the end of a sentence, a `=`.
-const RULE_EDGES = /(?<![A-Za-z0-9_-])_+(?=[A-Za-z0-9])|=(?=[0-9a-f])|(?<=[A-Za-z0-9_-])(?=(?<![_.])[_.]+(?![A-Za-z0-9_.-]))/g;
+// The `_` of Markdown emphasis and the end of a sentence hide the edge of a key from the patterns.
+const RULE_EDGES = /(?<![A-Za-z0-9_.-])_+(?=[A-Za-z0-9])|(?<=[A-Za-z0-9-])(?=[_.]+(?![A-Za-z0-9_.-]))/g;
 
 const RULE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -41,10 +43,8 @@ function sha1(text: string): string {
  */
 export function maskRuleSecrets(text: string): string {
   if (PRIVATE_KEY_BLOCK.test(text)) return text;
-  // OMC_REDACT_KEY_SHAPES=1 looks for names before values, so it reads the text first.
-  const seen = keyShapesEnabled() ? maskKeys(text, true) : text;
-  // A NUL at each edge is a word boundary for every pattern. The last pass finds a key whose own `_` or `.` was set apart.
-  return maskKeys(maskKeys(seen.replace(RULE_EDGES, '$&\0'), false).replaceAll('\0', ''), false);
+  // The text as it is comes first, so the edges only add to what is masked. The names that OMC_REDACT_KEY_SHAPES=1 looks for are read there too.
+  return maskKeys(maskKeys(text).replace(RULE_EDGES, '$&\0'), false);
 }
 
 /**

@@ -71,7 +71,15 @@ function maskCredentialShapesExceptBearer(text) {
 const NAMED_VALUE_PATTERNS = [BEARER_PATTERN, TOKEN_PARAMETER_PATTERN, JSON_CREDENTIAL_PATTERN];
 const KEY_SHAPE_PATTERNS = CREDENTIAL_SHAPE_PATTERNS.filter((pattern) => !NAMED_VALUE_PATTERNS.includes(pattern));
 function maskKeyShapes(text) {
-  return applyPatterns(text, KEY_SHAPE_PATTERNS);
+  let s = String(text ?? '');
+  for (const [re, replacement] of KEY_SHAPE_PATTERNS) {
+    // The `_` at the end of a match can be Markdown emphasis, so it stays.
+    s = s.replace(re, (match, head) => {
+      const masked = typeof replacement === 'function' ? replacement(match) : replacement.replace('$1', () => head);
+      return masked + (/(?<!_)_+$/.exec(match) ?? [''])[0];
+    });
+  }
+  return s;
 }
 
 module.exports = { mask, maskSpecific, maskCredentialShapes, maskCredentialShapesExceptBearer, maskKeyShapes, SECRET_PATTERNS };
