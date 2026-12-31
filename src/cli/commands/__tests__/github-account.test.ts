@@ -12,6 +12,7 @@ import { teamOmcRoot } from '../../../team/state-paths.js';
 import { githubAccountClearCommand, githubAccountSetCommand, githubAccountShowCommand } from '../github-account.js';
 
 const FAKE_GH = `#!/bin/sh
+if [ -n "\${FAKE_GH_LOG:-}" ]; then echo "$*" >> "\${FAKE_GH_LOG}"; fi
 if [ "$1" = "--version" ]; then echo "gh version \${FAKE_GH_VERSION:-2.45.0} (2024-01-01)"; exit 0; fi
 if [ "$1" != "auth" ] || [ "$2" != "token" ]; then exit 2; fi
 user=""
@@ -20,6 +21,17 @@ if [ -z "$user" ]; then printf 'tok-home\\n'; exit 0; fi
 if { [ "$user" = "work" ] || [ "$user" = "alice" ]; } && [ -z "$FAKE_GH_REFUSE" ]; then printf 'tok-%s\\n' "$user"; exit 0; fi
 exit 1
 `;
+
+// Stands in for git: a probe of the omc keys (--get-regexp) fails while FAKE_GIT_FAIL is set; every other call runs the real git.
+const fakeGit = (realGit: string): string => `#!/bin/sh
+case " $* " in
+  *" --get-regexp "*) if [ -n "$FAKE_GIT_FAIL" ]; then echo 'fatal: simulated failure' >&2; exit 2; fi ;;
+esac
+exec '${realGit}' "$@"
+`;
+
+const UNREADABLE =
+  'The GitHub account of this project could not be read from git config (git failed or took longer than 2 s).';
 
 const FAKE_SSH = `#!/bin/sh
 if [ "$1" = "-G" ] && [ "$2" = "gh-alias" ]; then echo "hostname github.com"; exit 0; fi
@@ -38,6 +50,8 @@ const ENV_NAMES = [
   'CLAUDE_CODE_USE_POWERSHELL_TOOL',
   'FAKE_GH_REFUSE',
   'FAKE_GH_VERSION',
+  'FAKE_GH_LOG',
+  'FAKE_GIT_FAIL',
 ];
 
 const WINDOWS = process.platform === 'win32';
@@ -103,10 +117,13 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'omc-github-account-'));
   const bin = join(root, 'bin');
   mkdirSync(bin);
+  const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
   writeFileSync(join(bin, 'gh'), FAKE_GH);
   writeFileSync(join(bin, 'ssh'), FAKE_SSH);
+  writeFileSync(join(bin, 'git'), fakeGit(realGit));
   chmodSync(join(bin, 'gh'), 0o755);
   chmodSync(join(bin, 'ssh'), 0o755);
+  chmodSync(join(bin, 'git'), 0o755);
   globalConfig = join(root, 'gitconfig');
   writeFileSync(globalConfig, '');
   process.env.PATH = `${bin}${delimiter}${saved.PATH ?? ''}`;
@@ -119,6 +136,8 @@ beforeEach(() => {
   delete process.env.CLAUDE_CODE_USE_POWERSHELL_TOOL;
   delete process.env.FAKE_GH_REFUSE;
   delete process.env.FAKE_GH_VERSION;
+  delete process.env.FAKE_GH_LOG;
+  delete process.env.FAKE_GIT_FAIL;
 
   repo = join(root, 'repo');
   mkdirSync(repo);
@@ -190,6 +209,26 @@ describe.skipIf(WINDOWS)('omc github-account set', () => {
     expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(1);
     expect(err.join('\n')).toContain('gh 2.40 or later is required.');
     expect(localConfig()).toBe(before);
+  });
+
+  it('refuses when git fails to read the config, before any write', async () => {
+    const before = localConfig();
+    process.env.FAKE_GIT_FAIL = '1';
+
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(1);
+    expect(err.join('\n')).toContain(`${UNREADABLE} Nothing was changed.`);
+    expect(localConfig()).toBe(before);
+  });
+
+  it('keeps the account already set when git fails to read the config', async () => {
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+    const before = localConfig();
+    process.env.FAKE_GIT_FAIL = '1';
+
+    expect(await githubAccountSetCommand('alice', 'github.com', repo)).toBe(1);
+    expect(localConfig()).toBe(before);
+    delete process.env.FAKE_GIT_FAIL;
+    expect(gitIn(repo, ['config', '--local', '--get', 'omc.githubAccount']).trim()).toBe('work');
   });
 
   it('refuses while a team with the pull request flow exists, and changes nothing', async () => {
@@ -328,6 +367,29 @@ describe.skipIf(WINDOWS)('omc github-account show', () => {
     expect(await githubAccountShowCommand({ json: false }, repo)).toBe(0);
     expect(out.join('\n')).toContain('This project has no GitHub account set.');
   });
+
+  it('reports the unreadable config with exit 1, and does not call gh', async () => {
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+    out = [];
+    process.env.FAKE_GIT_FAIL = '1';
+    process.env.FAKE_GH_LOG = join(root, 'gh.log');
+
+    expect(await githubAccountShowCommand({ json: false }, repo)).toBe(1);
+    expect(err.join('\n')).toContain(UNREADABLE);
+    expect(out).toEqual([]);
+    expect(existsSync(join(root, 'gh.log'))).toBe(false);
+  });
+
+  it('prints the unreadable config as a JSON problem, with exit 1 and no gh call', async () => {
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+    out = [];
+    process.env.FAKE_GIT_FAIL = '1';
+    process.env.FAKE_GH_LOG = join(root, 'gh.log');
+
+    expect(await githubAccountShowCommand({ json: true }, repo)).toBe(1);
+    expect(JSON.parse(out.join('\n'))).toEqual({ login: null, host: null, ok: false, problem: UNREADABLE });
+    expect(existsSync(join(root, 'gh.log'))).toBe(false);
+  });
 });
 
 describe.skipIf(WINDOWS)('omc github-account clear', () => {
@@ -393,6 +455,17 @@ describe.skipIf(WINDOWS)('omc github-account clear', () => {
 
     expect(await githubAccountClearCommand(repo)).toBe(0);
     expect(out.join('\n')).toContain('This project has no GitHub account set. Nothing was changed.');
+    expect(localConfig()).toBe(before);
+  });
+
+  it('refuses when git fails to read the config, and changes nothing', async () => {
+    expect(await githubAccountSetCommand('work', 'github.com', repo)).toBe(0);
+    const before = localConfig();
+    process.env.FAKE_GIT_FAIL = '1';
+
+    expect(await githubAccountClearCommand(repo)).toBe(1);
+    expect(err.join('\n')).toContain(`${UNREADABLE} Nothing was changed.`);
+    delete process.env.FAKE_GIT_FAIL;
     expect(localConfig()).toBe(before);
   });
 });

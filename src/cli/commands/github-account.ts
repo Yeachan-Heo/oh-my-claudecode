@@ -39,6 +39,8 @@ const HOST_RULE = 'The GitHub host may hold only letters, digits, "." and "-". N
 const NOT_REPO = 'This directory is not inside a git repository. Nothing was changed.';
 const INVALID_STORED =
   'The GitHub account of this project is not valid in git config (omc.githubAccount, omc.githubHost). Run: omc github-account clear, then set it again. Nothing was changed.';
+const UNREADABLE =
+  'The GitHub account of this project could not be read from git config (git failed or took longer than 2 s).';
 const TEAM_PR_FLOW = (team: string): string =>
   `Team ${team} is running with the pull request flow. Shut it down first. Nothing was changed.`;
 const GH_VERSION = 'gh 2.40 or later is required.';
@@ -334,6 +336,7 @@ export async function githubAccountSetCommand(login: string, host: string, cwd: 
     const account: GithubAccount = { login, host: host.toLowerCase() };
     const previous = readGithubAccount(cwd);
     if (previous !== null && 'invalid' in previous) return fail(INVALID_STORED);
+    if (previous !== null && 'unreadable' in previous) return fail(`${UNREADABLE} Nothing was changed.`);
     const tokenIssue = await tokenProblem(account);
     if (tokenIssue !== null) return fail(tokenIssue);
     const team = await teamWithPrFlow(cwd);
@@ -372,6 +375,7 @@ export async function githubAccountShowCommand(options: { json: boolean }, cwd: 
     if (!(await isGitRepo(cwd))) return report({ login: null, host: null, ok: true, problem: null }, 'This project has no GitHub account set.', 0);
     const account = readGithubAccount(cwd);
     if (account === null) return report({ login: null, host: null, ok: true, problem: null }, 'This project has no GitHub account set.', 0);
+    if ('unreadable' in account) return report({ login: null, host: null, ok: false, problem: UNREADABLE }, UNREADABLE, 1);
     if ('invalid' in account) return report({ login: null, host: null, ok: false, problem: INVALID_STORED }, INVALID_STORED, 1);
 
     const problem = (await tokenProblem(account)) ?? (await remoteProblem(cwd, account.host));
@@ -393,6 +397,8 @@ export async function githubAccountClearCommand(cwd: string = process.cwd()): Pr
       console.log('This project has no GitHub account set. Nothing was changed.');
       return 0;
     }
+    const current = readGithubAccount(cwd);
+    if (current !== null && 'unreadable' in current) return fail(`${UNREADABLE} Nothing was changed.`);
     const team = await teamWithPrFlow(cwd);
     if (team !== null) return fail(TEAM_PR_FLOW(team));
 
