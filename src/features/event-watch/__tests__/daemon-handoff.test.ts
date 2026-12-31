@@ -7,7 +7,7 @@ import { getGlobalOmcStatePath } from '../../../utils/paths.js';
 import { isProcessAlive, runForeground, runningDaemon, startBackground, stopBackground } from '../daemon.js';
 import { createGithubState, observeGithub, saveGithubHandoff, type GhExec } from '../github.js';
 import type { WatchDeps, WatchOptions } from '../loop.js';
-import { subscriptionStateFile } from '../paths.js';
+import { eventWatchDaemonFile, subscriptionStateFile } from '../paths.js';
 import { createStatusState, observeGithubStatus, saveStatusHandoff } from '../statuspage.js';
 import type { WatchEvent } from '../types.js';
 
@@ -440,6 +440,7 @@ describe('background daemon handoff to newer installed code', () => {
     expect(await run).toBe(0);
     expect(recordWrites.count).toBe(3);
     expect(runningDaemon()).toBeNull();
+    expect(existsSync(eventWatchDaemonFile())).toBe(false);
   }, TEST_MS);
 
   it('does not pass the service variables to a detached process', async () => {

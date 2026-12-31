@@ -300,6 +300,12 @@ async function handOff(observer: Observer, next: { version: string; root: string
     } catch (error) {
       // Without a record that names this process nothing can find the daemon, so it ends here rather than run on unrecorded.
       console.error(`[event-watch] could not take back its record: ${errorText(error)}`);
+      // The record on disk still names the successor that was ended; a reused pid would then be stopped as the daemon.
+      try {
+        if (child?.pid !== undefined && readDaemonRecord()?.pid === child.pid) rmSync(eventWatchDaemonFile(), { force: true });
+      } catch (removeError) {
+        console.error(`[event-watch] could not remove the successor record: ${errorText(removeError)}`);
+      }
       discardHandoffs();
       return true;
     }
