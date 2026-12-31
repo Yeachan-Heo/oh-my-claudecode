@@ -9,6 +9,7 @@ import { checkOutwardEntry } from './guard.js';
 import {
   listPublishQueue,
   publishQueueDir,
+  publishExcludedBy,
   readPublishEntry,
   type PublishEntry,
   type PublishSinkName,
@@ -70,8 +71,10 @@ export async function drainPublishQueue(project: string, sinks: PublishSink[], o
   const entries = new Map<string, PublishEntry>();
   for (const name of names) {
     const entry = readPublishEntry(dir, name);
-    if (entry) entries.set(name, entry);
-    else {
+    if (entry) {
+      // Repositories of one workspace share a queue: an entry of an excluded one stays in it, whichever of them starts the drain.
+      if (publishExcludedBy(entry.project) === undefined) entries.set(name, entry);
+    } else {
       rmSync(join(dir, name), { force: true });
       log(`[memory-publish] removed an unreadable queue file ${name}`);
     }

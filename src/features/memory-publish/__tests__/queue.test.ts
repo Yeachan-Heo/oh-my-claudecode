@@ -451,6 +451,18 @@ describe('stored secrets in a queued entry', () => {
 });
 
 describe('drainPublishQueue', () => {
+  it('leaves an entry of an excluded project in a queue that projects share', async () => {
+    enqueuePublish(project, [entry('a.md'), entry('b.md')]);
+    const [name] = listPublishQueue(project);
+    const file = join(publishQueueDir(project), name);
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), project: '/work/secret' }));
+    vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', 'secret');
+    const sink = fakeSink('obsidian');
+    await drainPublishQueue(project, [sink], { sleep: noSleep, log: () => {} });
+    expect(sink.calls).toEqual(['b.md']);
+    expect(listPublishQueue(project)).toEqual([name]);
+  });
+
   it('writes a sink progress into the queue file during the pass, so the next pass finds it', async () => {
     enqueuePublish(project, [entry('a.md')]);
     const sink: PublishSink = {
