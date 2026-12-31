@@ -309,6 +309,9 @@ export interface RecoverDeadWorkerV2OutcomeBase {
   workerName: string;
   committed: boolean;
   updatedAt: string;
+  /** Whether the replacement worker resumed its provider conversation or started a fresh one. */
+  conversation?: 'resumed' | 'fresh';
+  conversation_reason?: string;
 }
 
 export interface RecoverDeadWorkerV2Success extends RecoverDeadWorkerV2OutcomeBase {

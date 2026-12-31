@@ -218,11 +218,13 @@ function claudeTrustQuestionStartsAt(lines: readonly string[], index: number): b
 // bypass warning and the renderer offer after it (recorded on 2.1.328). Only
 // the Claude startup wait reads them; every other pane reader sees what it saw
 // before them. 'claude_startup_dialog_unidentified' is a dialog whose choices
-// are off screen or not drawn yet.
+// are off screen or not drawn yet. 'claude_resume_choice' is the "Resume this
+// conversation?" offer for a long saved conversation.
 export type ClaudeStartupDialogKind =
   | 'claude_onboarding'
   | 'claude_bypass_permissions'
   | 'claude_fullscreen_renderer'
+  | 'claude_resume_choice'
   | 'claude_startup_dialog_unidentified';
 export type ClaudeDialogKind = 'claude_directory' | 'claude_bypass_permissions' | 'claude_fullscreen_renderer';
 
@@ -275,6 +277,7 @@ const CLAUDE_CHOICES: readonly string[] = [
 ];
 
 const squeeze = (text: string) => text.replace(/\s+/g, '');
+const squeezeFramed = (text: string) => squeeze(text.replace(/[│┃║▌▐▏▕╎┆┊]/gu, ''));
 
 // A line the ready detector reads as an input prompt can instead be a dialog
 // choice focused with ❯ (a theme choice also with ✔), wrapped over the next
@@ -345,8 +348,43 @@ function claudeTrustDialogDrawing(lines: readonly string[]): boolean {
   return after.length === 0 && /^(?:❯\s*)?No,\s*exit$/i.test(below[prompt - 1] ?? '') && startsYes(drawn);
 }
 
+// The question Claude Code asks before it resumes a long saved conversation. "Resume from summary" is the
+// other option of that offer, so either text opens it.
+const CLAUDE_RESUME_QUESTION = /Resumethisconversation\?|Resumefromsummary/;
+// The options of the offer, squeezed, with their numbers removed: "Resume", "Start a new conversation", "Don't ask again".
+const CLAUDE_RESUME_OPTION = /^(?:Resume|Startanewconversation|Don['’]taskagain)/;
+
+function claudeResumeQuestionStartsAt(lines: readonly string[], index: number): boolean {
+  return CLAUDE_RESUME_QUESTION.test(squeezeFramed(lines.slice(index, index + 3).join('')));
+}
+
+// An option line's text: its focus marker, number and frame border left out, white space removed.
+function claudeResumeOption(line: string): string {
+  return squeezeFramed(line.replace(PANE_PATTERNS.claude.idlePromptLine, '')).replace(/^\d+[.)]/, '');
+}
+
+// The focused line of the resume offer, or null. The offer's question must be on screen above the last input
+// prompt, and that prompt must be its focused option: a known option or a numbered choice. Any other line there is
+// an input field, so a conversation that quotes the question above its input is not the offer.
+function claudeResumeChoiceLine(lines: readonly string[]): string | null {
+  const question = lines.findIndex((_, index) => claudeResumeQuestionStartsAt(lines, index));
+  const prompt = lines.findLastIndex((line) => PANE_PATTERNS.claude.idlePromptLine.test(line));
+  if (question < 0 || prompt < question) return null;
+  const focused = lines[prompt]!;
+  return CLAUDE_RESUME_OPTION.test(claudeResumeOption(focused)) || FOCUSED_CHOICE_LINE.test(focused) ? focused : null;
+}
+
+// Which option of the resume offer is focused: 'resume' only for "Resume" itself, 'other' for any other option,
+// null while the offer is not on screen.
+export function claudeResumeChoiceFocus(captured: string): 'resume' | 'other' | null {
+  const focused = claudeResumeChoiceLine(paneLines(captured));
+  if (focused === null) return null;
+  return claudeResumeOption(focused) === 'Resume' ? 'resume' : 'other';
+}
+
 // Read only by the Claude startup wait, before it reads the trust dialogs.
 export function detectClaudeStartupDialog(captured: string): ClaudeStartupDialogKind | null {
+  if (claudeResumeChoiceLine(paneLines(captured)) !== null) return 'claude_resume_choice';
   return claudeStartupDialogIn(claudeDialogTail(captured), captured)
     ?? (claudeTrustDialogDrawing(paneLines(captured)) ? 'claude_startup_dialog_unidentified' : null);
 }

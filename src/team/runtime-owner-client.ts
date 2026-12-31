@@ -52,6 +52,8 @@ export interface RecoverDeadWorkerOwnerInput {
   requestId: string;
   instanceId: string;
   timeoutMs?: number;
+  /** Re-open the worker's provider conversation when it was recorded; absent means a fresh start. */
+  resumeConversation?: boolean;
   bootstrap?: RecoveryOwnerBootstrap;
 }
 
@@ -159,6 +161,8 @@ export interface RecoveryIntentRecord {
   operation: 'recover-worker';
   workspace_hash: string;
   payload_hash: string;
+  /** Present only for requests that resume the conversation; never part of payload_hash. */
+  resume_conversation?: true;
   created_at: string;
 }
 interface RecoveryOwnerBootstrapCandidate {
@@ -353,6 +357,7 @@ export function parseRecoveryIntent(raw: string): RecoveryIntentRecord {
     || typeof intent.team_name !== 'string' || intent.team_name.length === 0
     || typeof intent.worker_name !== 'string' || intent.worker_name.length === 0
     || !isValidTeamInstanceId(intent.instance_id)
+    || (intent.resume_conversation !== undefined && intent.resume_conversation !== true)
     || intent.payload_hash !== canonicalRecoveryPayloadHash({ operation: intent.operation,
       workspaceHash: intent.workspace_hash, teamName: intent.team_name, workerName: intent.worker_name,
       instanceId: intent.instance_id })
@@ -369,8 +374,20 @@ function validateRecoveryIntent(intent: RecoveryIntentRecord, input: RecoverDead
   if (intent.request_id !== input.requestId || intent.recovery_id !== recoveryId || intent.operation !== 'recover-worker'
     || intent.workspace_hash !== expectedWorkspaceHash || intent.payload_hash !== expectedPayloadHash
     || intent.team_name !== input.teamName || intent.worker_name !== input.workerName
-    || intent.instance_id.toLowerCase() !== normalizeRecoveryInstanceId(input.instanceId)) {
+    || intent.instance_id.toLowerCase() !== normalizeRecoveryInstanceId(input.instanceId)
+    || (intent.resume_conversation === true) !== (input.resumeConversation === true)) {
     throw new Error('invalid_persisted_state');
+  }
+}
+
+/** A missing intent, or one without the flag, is a request that does not resume the conversation. */
+async function intentResumesConversation(cwd: string, teamName: string, recoveryId: string): Promise<boolean> {
+  try {
+    return parseRecoveryIntent(await readFile(absPath(cwd, TeamPaths.recoveryIntent(teamName, recoveryId)), 'utf8'))
+      .resume_conversation === true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
   }
 }
 
@@ -389,6 +406,7 @@ async function publishIntent(input: RecoverDeadWorkerOwnerInput, recoveryId: str
     recovery_id: recoveryId, operation: intentPayload.operation, workspace_hash: intentPayload.workspaceHash,
     payload_hash: canonicalRecoveryPayloadHash(intentPayload), team_name: input.teamName, worker_name: input.workerName,
     instance_id: intentPayload.instanceId,
+    ...(input.resumeConversation === true ? { resume_conversation: true as const } : {}),
     created_at: new Date().toISOString() };
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const candidate = `${path}.candidate.${process.pid}.${randomUUID()}`;
@@ -665,6 +683,11 @@ export function createRecoveryOwnerClient(
             }
           }
           const active = findActiveIdenticalReservation(normalized.cwd, payload);
+          // An identical request in flight is joined only when it asks for the same conversation mode.
+          if (active && await intentResumesConversation(normalized.cwd, normalized.teamName, active.recovery_id)
+            !== (normalized.resumeConversation === true)) {
+            return { kind: 'busy' as const, recoveryId: active.recovery_id };
+          }
           // Any reservation/intent publication must first prove that the
           // caller's intended instance still owns the canonical name.  A
           // stale request from instance A therefore remains pending when B
@@ -707,6 +730,12 @@ export function createRecoveryOwnerClient(
       );
       if (admitted.kind === 'blocked') {
         return timeoutResult(normalized, admitted.recoveryId);
+      }
+      if (admitted.kind === 'busy') {
+        return { outcome: 'failed', committed: false, error: 'team_mutation_busy', requestId,
+          recoveryId: admitted.recoveryId, teamName: normalized.teamName, workerName: normalized.workerName,
+          updatedAt: new Date().toISOString(),
+          message: 'An identical recovery request with a different conversation mode is already in progress.' };
       }
       if (admitted.kind === 'terminal') return admitted.result;
       if (admitted.kind === 'conflict') {

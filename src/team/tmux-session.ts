@@ -76,6 +76,7 @@ import {
   paneHasTrustPrompt,
   paneLooksReady,
   claudeDialogFocus,
+  claudeResumeChoiceFocus,
   detectClaudeStartupDialog,
   paneShowsChoiceDialog,
   startupActivitySignal,
@@ -4860,6 +4861,7 @@ export type StartupPaneReadyResult =
         | "claude_bypass_permissions_consent_required"
         | "claude_directory_consent_required"
         | "claude_onboarding_required"
+        | "claude_resume_choice_pending"
         | "pane_busy"
         | "provider_exited"
         | "readiness_timeout";
@@ -4922,6 +4924,8 @@ export async function startupProviderExited(
 
 // A Down sent 530ms after the trust dialog drew took effect (recording E0).
 const CLAUDE_TRUST_DOWN_RESEND_MS = 1_000;
+// How long the wait reads the screen after Enter answered "Resume this conversation?".
+const CLAUDE_RESUME_CHOICE_GRACE_MS = 5_000;
 
 export async function waitForStartupPaneReady(
   context: StartupPaneContext,
@@ -4947,8 +4951,12 @@ export async function waitForStartupPaneReady(
   // Set right after Enter answers Claude's trust dialog: the pane is read once
   // more even when that Enter went out at the last poll before the deadline.
   let readAfterTrustAnswer = false;
+  // Enter answers "Resume this conversation?" at most once. While the grace
+  // after it is open, the wait keeps reading past the deadline.
+  let resumeEnterAt: number | null = null;
+  let resumeGraceOpen = false;
 
-  while (Date.now() < deadline || readAfterTrustAnswer) {
+  while (Date.now() < deadline || readAfterTrustAnswer || resumeGraceOpen) {
     readAfterTrustAnswer = false;
     if (!(await startupContextIsActive(context, opts.attemptAlreadyFenced)))
       return { ok: false, reason: "attempt_inactive" };
@@ -4971,6 +4979,30 @@ export async function waitForStartupPaneReady(
     const selector =
       (context.provider === "claude" ? detectClaudeStartupDialog(captured) : null) ??
       detectPaneTrustPromptKind(captured, context.provider);
+    if (selector === "claude_resume_choice") {
+      // The same conversation is what the user asked for, so "Resume" gets one
+      // Enter. Any other option gets no key. A window still drawn when the
+      // grace after that Enter ends is reported, not waited out.
+      const focus = claudeResumeChoiceFocus(captured);
+      if (
+        focus !== "resume" ||
+        (resumeEnterAt !== null &&
+          (!resumeGraceOpen || Date.now() - resumeEnterAt >= CLAUDE_RESUME_CHOICE_GRACE_MS))
+      )
+        return { ok: false, reason: "claude_resume_choice_pending" };
+      if (resumeEnterAt === null) {
+        await sendTeamPaneKey(
+          context.ownership.paneId,
+          "Enter",
+          context.ownership.tmuxServerIdentity,
+        );
+        resumeEnterAt = Date.now();
+        resumeGraceOpen = true;
+      }
+      await sleep(pollIntervalMs);
+      continue;
+    }
+    resumeGraceOpen = false;
     if (selector) {
       // This Codex dialog persists workspace trust and can enable folder
       // settings. Never type a task or grant that trust on the user's behalf.

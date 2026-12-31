@@ -201,6 +201,7 @@ export async function processPendingRecoveryIntents(
         workerName: intent.worker_name,
         requestId: intent.request_id,
         instanceId: intent.instance_id,
+        ...(intent.resume_conversation === true ? { resumeConversation: true } : {}),
       };
       const finalState = readRecoveryFinalState(cwd, intent.request_id);
       if (finalState.kind === 'invalid') throw new Error('invalid_persisted_state');

@@ -4,7 +4,7 @@
  * A Codex worker without one is matched here: by the launch marker in the rollout, or, when the worker has a worktree of
  * its own, by the single rollout started since the launch.
  */
-import { closeSync, existsSync, openSync, readSync } from 'fs';
+import { closeSync, existsSync, openSync, readdirSync, readSync } from 'fs';
 import { readFile } from 'fs/promises';
 import { homedir } from 'os';
 import { join } from 'path';
@@ -19,6 +19,11 @@ import { codexWorkerHome } from './worker-permissions.js';
 const RECORD_FILE = 'provider-session.json';
 const SCHEMA_VERSION = 1;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+/**
+ * Ids given to a provider CLI as an argument or looked up as a file name: no leading `-` (read as an option), no path
+ * separator. The same shape as SESSION_ID_PATTERN in scripts/lib/auto-memory-store.mjs.
+ */
+const RESUMABLE_SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 /** Rollouts are matched from this long before the provider start: the start record and the rollout clock may differ. */
 const START_SLACK_MS = 5_000;
 const CHUNK_BYTES = 64 * 1024;
@@ -209,4 +214,56 @@ export async function resolveWorkerConversation(
     atomicWriteJson(recordPath(config.name, worker.name, cwd), record);
   }
   return record;
+}
+
+/**
+ * The arguments that resume a conversation, with the launch arguments. Claude takes `--resume <id>` first, so the id is never
+ * read as the value of a variadic option in `args`. Codex takes `resume <id>` last, as its subcommand. Other providers have no
+ * resume here, and an id outside RESUMABLE_SESSION_ID_PATTERN has none for any provider.
+ */
+export function withConversationResume(
+  provider: WorkerInfo['worker_cli'],
+  args: readonly string[],
+  sessionId: string,
+): string[] | null {
+  if (!RESUMABLE_SESSION_ID_PATTERN.test(sessionId)) return null;
+  if (provider === 'claude') return ['--resume', sessionId, ...args];
+  if (provider === 'codex') return [...args, 'resume', sessionId];
+  return null;
+}
+
+/** Regular files under `dir`, recursively, whose name starts with `rollout-` and ends with `suffix`. Symbolic links are skipped. */
+function rolloutsEndingWith(dir: string, suffix: string): string[] {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const found: string[] = [];
+  for (const entry of entries) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) found.push(...rolloutsEndingWith(path, suffix));
+    else if (entry.isFile() && entry.name.startsWith('rollout-') && entry.name.endsWith(suffix)) found.push(path);
+  }
+  return found;
+}
+
+/**
+ * Where the transcript of a conversation is now, or null when it cannot be found. Claude keeps the path it was recorded at,
+ * for as long as that file exists. Codex has the rollout `rollout-*-<session_id>.jsonl` under the sessions of
+ * `codexHomeOfWorker(worker)`, which follows an account change; it counts only when exactly one such rollout exists. Links
+ * are not followed, so nothing outside that tree is read, and a missing Codex home is no transcript, not an error.
+ */
+export function locateTranscript(worker: WorkerInfo, conversation: WorkerConversation): string | null {
+  if (!RESUMABLE_SESSION_ID_PATTERN.test(conversation.session_id)) return null;
+  if (conversation.provider === 'claude') {
+    const path = conversation.transcript_path;
+    return path !== null && existsSync(path) ? path : null;
+  }
+  if (conversation.provider !== 'codex') return null;
+  const codexHome = codexHomeOfWorker(worker);
+  if (codexHome === null) return null;
+  const found = rolloutsEndingWith(join(codexHome, 'sessions'), `-${conversation.session_id}.jsonl`);
+  return found.length === 1 ? found[0]! : null;
 }

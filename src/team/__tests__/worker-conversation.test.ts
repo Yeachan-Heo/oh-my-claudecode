@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { absPath, TeamPaths } from '../state-paths.js';
@@ -7,8 +7,11 @@ import type { WorkerInfo } from '../types.js';
 import {
   codexHomeOfWorker,
   findCodexWorkerConversation,
+  locateTranscript,
   readWorkerConversation,
   resolveWorkerConversation,
+  withConversationResume,
+  type WorkerConversation,
 } from '../worker-conversation.js';
 
 const TEAM = 'team-a';
@@ -205,6 +208,146 @@ describe('worker conversation', () => {
     it('ignores a new rollout that started before the launch', () => {
       rollout(codexHome, 'before', { startedAt: new Date(Date.parse(STARTED_AT) - 3_600_000).toISOString() });
       expect(findCodexWorkerConversation(query(true))).toBeNull();
+    });
+  });
+
+  describe('withConversationResume', () => {
+    it('puts --resume first for claude, before the launch arguments', () => {
+      expect(withConversationResume('claude', ['--dangerously-skip-permissions', '--model', 'opus'], 's-1')).toEqual([
+        '--resume',
+        's-1',
+        '--dangerously-skip-permissions',
+        '--model',
+        'opus',
+      ]);
+    });
+
+    it('gives only --resume and the id for claude without launch arguments', () => {
+      expect(withConversationResume('claude', [], 's-1')).toEqual(['--resume', 's-1']);
+    });
+
+    it('puts resume and the id last for codex, after the launch arguments', () => {
+      expect(withConversationResume('codex', ['--model', 'gpt-5'], 'c-1')).toEqual(['--model', 'gpt-5', 'resume', 'c-1']);
+    });
+
+    it('does not change the launch arguments it is given', () => {
+      const args = ['--model', 'opus'];
+      withConversationResume('claude', args, 's-1');
+      withConversationResume('codex', args, 'c-1');
+      expect(args).toEqual(['--model', 'opus']);
+    });
+
+    it.each(['gemini', 'opencode', undefined])('has no resume for the provider %s', (provider) => {
+      expect(withConversationResume(provider as WorkerInfo['worker_cli'], [], 's-1')).toBeNull();
+    });
+
+    it.each(['', '-x', '--resume', 'a/b', '../s-1', 'a b', 'a'.repeat(129)])(
+      'has no resume for the session id %j',
+      (sessionId) => {
+        expect(withConversationResume('claude', [], sessionId)).toBeNull();
+        expect(withConversationResume('codex', [], sessionId)).toBeNull();
+      },
+    );
+  });
+
+  describe('locateTranscript', () => {
+    const CODEX_CONVERSATION: WorkerConversation = {
+      schema_version: 1,
+      provider: 'codex',
+      session_id: 'c-1',
+      transcript_path: null,
+      cwd: '/work',
+      launch_attempt_id: ATTEMPT,
+      host_pid: null,
+      source: 'rollout',
+      recorded_at: '2026-12-31T04:00:00.000Z',
+    };
+    const CLAUDE_CONVERSATION: WorkerConversation = { ...HOOK_RECORD, session_id: 's-1', transcript_path: null };
+
+    /** A Codex rollout named as Codex names it: `rollout-<start>-<session id>.jsonl`, under `<codexDir>/sessions`. */
+    function codexRollout(codexDir: string, sessionId: string, start = '2026-12-31T04-00-00'): string {
+      const dir = join(codexDir, 'sessions', '2026', '12', '31');
+      mkdirSync(dir, { recursive: true });
+      const path = join(dir, `rollout-${start}-${sessionId}.jsonl`);
+      writeFileSync(path, '');
+      return path;
+    }
+
+    it('returns the recorded transcript of claude while the file exists', () => {
+      const transcript = join(root, 'claude-s-1.jsonl');
+      writeFileSync(transcript, '');
+      expect(locateTranscript(workerInfo({ worker_cli: 'claude' }), { ...CLAUDE_CONVERSATION, transcript_path: transcript })).toBe(transcript);
+    });
+
+    it('returns null for claude when the recorded transcript is gone', () => {
+      const transcript = join(root, 'gone.jsonl');
+      expect(locateTranscript(workerInfo({ worker_cli: 'claude' }), { ...CLAUDE_CONVERSATION, transcript_path: transcript })).toBeNull();
+    });
+
+    it('returns null for claude when no transcript was recorded', () => {
+      expect(locateTranscript(workerInfo({ worker_cli: 'claude' }), CLAUDE_CONVERSATION)).toBeNull();
+    });
+
+    it('finds the codex rollout of the session by its id under the worker home', () => {
+      const path = codexRollout(join(home, '.codex'), 'c-1');
+      expect(locateTranscript(workerInfo(), CODEX_CONVERSATION)).toBe(path);
+    });
+
+    it('looks in the account home of the worker, not in the default home', () => {
+      const dir = join(root, 'account');
+      codexRollout(join(home, '.codex'), 'c-1');
+      const path = codexRollout(dir, 'c-1');
+      const worker = workerInfo({ cli_home: { account: 'codex-2', variable: 'CODEX_HOME', dir } });
+      expect(locateTranscript(worker, CODEX_CONVERSATION)).toBe(path);
+    });
+
+    it('returns null for codex when the home has no sessions directory', () => {
+      expect(locateTranscript(workerInfo(), CODEX_CONVERSATION)).toBeNull();
+    });
+
+    it('returns null for codex when the home of the worker is unknown, without reading the default home', () => {
+      codexRollout(join(home, '.codex'), 'c-1');
+      expect(locateTranscript(workerInfo({ launch_env: undefined }), CODEX_CONVERSATION)).toBeNull();
+    });
+
+    it('returns null for codex when the home does not exist', () => {
+      const dir = join(root, 'missing-account');
+      const worker = workerInfo({ cli_home: { account: 'codex-2', variable: 'CODEX_HOME', dir } });
+      expect(() => locateTranscript(worker, CODEX_CONVERSATION)).not.toThrow();
+      expect(locateTranscript(worker, CODEX_CONVERSATION)).toBeNull();
+    });
+
+    it('returns null for codex when two rollouts carry the same session id', () => {
+      codexRollout(join(home, '.codex'), 'c-1', '2026-12-30T04-00-00');
+      codexRollout(join(home, '.codex'), 'c-1', '2026-12-31T04-00-00');
+      expect(locateTranscript(workerInfo(), CODEX_CONVERSATION)).toBeNull();
+    });
+
+    it('does not match a rollout whose id only ends with the session id', () => {
+      codexRollout(join(home, '.codex'), 'xc-1');
+      expect(locateTranscript(workerInfo(), CODEX_CONVERSATION)).toBeNull();
+    });
+
+    it('does not follow a link to a directory outside the sessions tree', () => {
+      const outside = join(root, 'outside');
+      codexRollout(outside, 'c-1');
+      const sessions = join(home, '.codex', 'sessions');
+      mkdirSync(sessions, { recursive: true });
+      symlinkSync(outside, join(sessions, 'linked'), 'dir');
+      expect(locateTranscript(workerInfo(), CODEX_CONVERSATION)).toBeNull();
+    });
+
+    it('does not return a rollout that is a link', () => {
+      const target = codexRollout(join(root, 'outside'), 'c-1');
+      const dir = join(home, '.codex', 'sessions', '2026', '12', '31');
+      mkdirSync(dir, { recursive: true });
+      symlinkSync(target, join(dir, 'rollout-2026-12-31T04-00-00-c-1.jsonl'));
+      expect(locateTranscript(workerInfo(), CODEX_CONVERSATION)).toBeNull();
+    });
+
+    it('returns null for an id outside the resumable shape, whatever the provider', () => {
+      expect(locateTranscript(workerInfo(), { ...CODEX_CONVERSATION, session_id: '../c-1' })).toBeNull();
+      expect(locateTranscript(workerInfo({ worker_cli: 'claude' }), { ...CLAUDE_CONVERSATION, session_id: '-s-1' })).toBeNull();
     });
   });
 
