@@ -299,6 +299,7 @@ Tasks are tagged with an execution mode during decomposition:
 
 - `/team N:codex "<task>"`, `N:gemini`, and `N:antigravity` start the CLI workers with `omc team N:<agent> "<task>"`, for example `omc team 2:codex "review architecture"`.
 - How CLI workers run in tmux panes and their startup evidence timeouts are in [reference.md](reference.md).
+- After the start command, wait with `omc team wait <team-name>` in the background and end your turn; see [CLI workers](SKILL.md#cli-workers-omc-team).
 
 ### When to Route Where
 

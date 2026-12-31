@@ -86,6 +86,8 @@ Examples:
 
 Without a worker spec, quote a multi-word positional task as one shell argument. Use --task for single-word tasks.
 
+omc team wait without --timeout ends after 90 minutes with reason timeout; run it again while tasks remain open.
+
 Worktrees (opt-in): set team.ops.worktreeMode or OMC_TEAM_WORKTREE_MODE=detached|branch to launch workers from .omc/team/<team>/worktrees/<worker>. Status includes workspace/worktree metadata.
 
 Auto-merge (v2-only):
@@ -1197,10 +1199,12 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
 // ---------------------------------------------------------------------------
 
 const TEAM_WAIT_USAGE = 'Usage: omc team wait <team-name> [--timeout <minutes>] [--silence <minutes>] [--json]';
+/** Time limit of `omc team wait` when --timeout is not given; kept under the 2 h after which the Stop hook treats an unrefreshed leader mode state as dead. */
+const TEAM_WAIT_DEFAULT_TIMEOUT_MINUTES = 90;
 
 interface TeamWaitArgs {
   team: string;
-  timeoutMs?: number;
+  timeoutMs: number;
   silenceMs?: number;
   json: boolean;
 }
@@ -1225,7 +1229,7 @@ function parseTeamWaitArgs(args: string[]): TeamWaitArgs {
     else throw new Error(TEAM_WAIT_USAGE);
   }
   if (team === undefined) throw new Error(TEAM_WAIT_USAGE);
-  return { team, timeoutMs, silenceMs, json };
+  return { team, timeoutMs: timeoutMs ?? TEAM_WAIT_DEFAULT_TIMEOUT_MINUTES * 60_000, silenceMs, json };
 }
 
 async function handleTeamWait(args: string[], cwd: string): Promise<void> {

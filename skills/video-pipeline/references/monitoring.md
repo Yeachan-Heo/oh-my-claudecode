@@ -5,6 +5,9 @@ After the team starts, the workers run on their own. Your job is to spot stalls 
 ## Commands
 
 ```bash
+# Waits until the team needs the leader: run in the background, then end the turn
+omc team wait <team>
+
 # Team state: workers, panes, and task counts
 omc team status <team>
 
