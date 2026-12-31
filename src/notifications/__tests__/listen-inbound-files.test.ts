@@ -500,7 +500,7 @@ describe("a reply to a progress draft the channel stream sent reaches the projec
 });
 
 describe("a sender's text cannot pass maxMessageLength through the separator when the mapping has no project path", () => {
-  // The cut is what these tests check: a long reply to a pane is saved to a file unless OMC_REPLY_TEXT_FILE is 0.
+  // These tests check the cut, so OMC_REPLY_TEXT_FILE is 0 here. Only the value 1 saves a long reply to a file instead.
   let savedTextFile: string | undefined;
   beforeEach(() => {
     savedTextFile = process.env.OMC_REPLY_TEXT_FILE;

@@ -286,6 +286,7 @@ describe("Feishu reply channel", () => {
   });
 
   it("saves a 600-character reply to a file and types the envelope with the path of that file", async () => {
+    process.env.OMC_REPLY_TEXT_FILE = "1";
     const projectDir = mkdtempSync(join(tmpdir(), "omc-feishu-reply-"));
     vi.mocked(lookupByMessageId).mockReturnValue({ ...mapping, projectPath: projectDir } as SessionMapping);
     try {

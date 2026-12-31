@@ -104,7 +104,7 @@ afterAll(() => {
 describe("reply text file", () => {
   beforeEach(() => {
     for (const key of ENV_KEYS) savedEnv.set(key, process.env[key]);
-    delete process.env.OMC_REPLY_TEXT_FILE;
+    process.env.OMC_REPLY_TEXT_FILE = "1";
     delete process.env.OMC_REPLY_STOP;
     projectDir = mkdtempSync(join(tmpdir(), "omc-reply-text-"));
     vi.mocked(sendToPane).mockClear();
@@ -225,6 +225,15 @@ describe("reply text file", () => {
     expect(existsSync(repliesDir())).toBe(false);
   });
 
+  it("without OMC_REPLY_TEXT_FILE types the multi-line reply on one line, as before, and writes no file", async () => {
+    delete process.env.OMC_REPLY_TEXT_FILE;
+
+    expect(await injectReply(PANE, "line one\nline two", "telegram", configWith(), mappingWith())).toBe(true);
+
+    expect(typedSent()).toBe("line one line two");
+    expect(existsSync(repliesDir())).toBe(false);
+  });
+
   // Routes (no mapping) and the file itself
 
   it("saves a multi-line route reply cut to the limit, in the inbox of the pane's directory", async () => {
@@ -296,10 +305,12 @@ describe("reply text file", () => {
     expect(readFileSync(pathIn(typed), "utf-8")).toBe("first line\nsecond line");
   });
 
-  it("switches the file off with OMC_REPLY_TEXT_FILE=0 only", () => {
-    expect(replyTextFileEnabled({})).toBe(true);
+  it("is on only with OMC_REPLY_TEXT_FILE=1; unset, 0 and any other value leave it off", () => {
+    expect(replyTextFileEnabled({})).toBe(false);
     expect(replyTextFileEnabled({ OMC_REPLY_TEXT_FILE: "1" })).toBe(true);
     expect(replyTextFileEnabled({ OMC_REPLY_TEXT_FILE: "0" })).toBe(false);
+    expect(replyTextFileEnabled({ OMC_REPLY_TEXT_FILE: "" })).toBe(false);
+    expect(replyTextFileEnabled({ OMC_REPLY_TEXT_FILE: "true" })).toBe(false);
   });
 
   it("writes the same text to the same file, with owner-only modes and normalized line ends", () => {

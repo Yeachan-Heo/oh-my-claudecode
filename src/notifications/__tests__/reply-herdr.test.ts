@@ -244,7 +244,7 @@ describe("injectReplyIntoHerdrPane and the reply file", () => {
     herdrMocks.captureHerdrWorkerPane.mockResolvedValue("Claude Code session output");
     herdrMocks.herdrSendPrompt.mockResolvedValue(undefined);
     savedTextFile = process.env.OMC_REPLY_TEXT_FILE;
-    delete process.env.OMC_REPLY_TEXT_FILE;
+    process.env.OMC_REPLY_TEXT_FILE = "1";
     projectDir = mkdtempSync(join(tmpdir(), "omc-herdr-project-"));
   });
 
@@ -318,6 +318,18 @@ describe("injectReplyIntoHerdrPane and the reply file", () => {
 
     expect(promptSent()).toBe("[reply:discord] line one line two");
     expect(existsSync(join(projectDir, ".omc"))).toBe(false);
+  });
+
+  it("without OMC_REPLY_TEXT_FILE types a multi-line reply on one line, as before, with no file", async () => {
+    delete process.env.OMC_REPLY_TEXT_FILE;
+
+    await expect(
+      injectReplyIntoHerdrPane(PANE, "line one\nline two", "discord", config, mappingWith({ projectPath: projectDir })),
+    ).resolves.toBe(true);
+
+    expect(promptSent()).toBe("[reply:discord] line one line two");
+    expect(existsSync(join(projectDir, ".omc"))).toBe(false);
+    expect(existsSync(join(stateRoot, "notify"))).toBe(false);
   });
 });
 

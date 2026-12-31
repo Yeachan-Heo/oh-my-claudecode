@@ -4,8 +4,12 @@ import { join } from "path";
 
 const REPLY_FILE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
+/**
+ * Off unless OMC_REPLY_TEXT_FILE is exactly "1". Unset, "0" and any other value keep the old reply:
+ * one line, cut at maxMessageLength, with no file written.
+ */
 export function replyTextFileEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env.OMC_REPLY_TEXT_FILE !== "0";
+  return env.OMC_REPLY_TEXT_FILE === "1";
 }
 
 /** Removes the control characters (tab, LF and CR are kept) and the bidi override characters. */
