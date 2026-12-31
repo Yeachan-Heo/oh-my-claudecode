@@ -2626,6 +2626,8 @@ describe('scaleUp duplicate worker guard', () => {
 
       // The retry finds the surface no longer listed: it is refused as foreign, and nothing is closed a second time.
       tmuxSessionMocks.adoptWorkerPaneOwnership.mockImplementationOnce(async () => ({ ok: false, reason: 'pane_foreign' }));
+      // The closed surface is no longer in the workspace: the membership read used by the cleanup is false, once.
+      tmuxSessionMocks.workerPaneBelongsToOwnedProviderTarget.mockImplementationOnce(async () => false);
       const retry = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
 
       expect(retry).toMatchObject({ ok: true, removedWorkers: ['worker-2'], newWorkerCount: 1 });
@@ -2650,6 +2652,8 @@ describe('scaleUp duplicate worker guard', () => {
     tmuxSessionMocks.getWorkerLiveness.mockImplementation(async (paneId?: string) => (paneId === 'surface-2' ? 'unknown' : 'alive'));
     teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'done', updated_at: new Date().toISOString() });
     tmuxSessionMocks.adoptWorkerPaneOwnership.mockImplementationOnce(async () => ({ ok: false, reason: 'pane_foreign' }));
+    // The surface is not in the workspace: the membership read used by the cleanup is false, once.
+    tmuxSessionMocks.workerPaneBelongsToOwnedProviderTarget.mockImplementationOnce(async () => false);
     workerLaunchMocks.observeWorkerLaunchProvider.mockResolvedValue('dead');
     try {
       const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
@@ -2677,6 +2681,8 @@ describe('scaleUp duplicate worker guard', () => {
     tmuxSessionMocks.getWorkerLiveness.mockImplementation(async (paneId?: string) => (paneId === 'surface-2' ? 'unknown' : 'alive'));
     teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'done', updated_at: new Date().toISOString() });
     tmuxSessionMocks.adoptWorkerPaneOwnership.mockImplementationOnce(async () => ({ ok: false, reason: 'pane_foreign' }));
+    // The surface is not in the workspace: the membership read used by the cleanup is false, once.
+    tmuxSessionMocks.workerPaneBelongsToOwnedProviderTarget.mockImplementationOnce(async () => false);
     workerLaunchMocks.observeWorkerLaunchProvider.mockResolvedValue('unknown');
     try {
       const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
