@@ -113,7 +113,7 @@ describe('getWorkerProviderLiveness', () => {
     await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id)))
       .resolves.toBe('unknown');
     await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
-      earlierBoot: { currentBootTime: nowBoot.boot_time, bootIdChanged: true },
+      earlierBoot: { currentBootTime: nowBoot.boot_time },
     }))
       .resolves.toBe('dead');
     await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
@@ -133,7 +133,7 @@ describe('getWorkerProviderLiveness', () => {
     }));
 
     await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
-      earlierBoot: { currentBootTime: nowBoot.boot_time, bootIdChanged: true },
+      earlierBoot: { currentBootTime: nowBoot.boot_time },
     }))
       .resolves.toBe('alive');
     await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
@@ -156,7 +156,7 @@ describe('getWorkerProviderLiveness', () => {
     }));
 
     await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
-      earlierBoot: { currentBootTime: shifted.boot_time, bootIdChanged: false },
+      earlierBoot: { currentBootTime: shifted.boot_time },
     }))
       .resolves.toBe('alive');
     await expect(readFile(`${attempt.startedPath}.termination-complete`, 'utf8'))
@@ -181,7 +181,7 @@ describe('getWorkerProviderLiveness', () => {
     const identitySpy = vi.spyOn(processUtils, 'isProcessIdentityLive').mockResolvedValue('unknown');
     try {
       await expect(getWorkerProviderLiveness(TEAM, cwd, INSTANCE_ID, worker(attempt.attempt_id), {
-        earlierBoot: { currentBootTime: nowBoot.boot_time, bootIdChanged: true },
+        earlierBoot: { currentBootTime: nowBoot.boot_time },
       }))
         .resolves.toBe('unknown');
     } finally {

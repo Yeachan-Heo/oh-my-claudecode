@@ -31,7 +31,8 @@ function readIoPlatformMachineId(): string | null {
   }
 }
 
-function readBootId(): string | null {
+/** The kernel boot id of this boot on Linux; null where the platform has none or it cannot be read. */
+export function readBootId(): string | null {
   if (process.platform !== 'linux') return null;
   try {
     return readFileSync(BOOT_ID_PATH, 'utf8').trim() || null;
@@ -49,12 +50,6 @@ export function hostBootNow(): HostBoot {
     boot_id: readBootId(),
     boot_time: bootTimeNow(),
   };
-}
-
-/** Whether two known boot ids differ: proof of a restart that does not depend on the clock. */
-export function isBootIdChanged(config: Pick<TeamConfig, 'host_boot'>, now: HostBoot = hostBootNow()): boolean {
-  const recorded = config.host_boot?.boot_id ?? null;
-  return recorded !== null && now.boot_id !== null && recorded !== now.boot_id;
 }
 
 /**
