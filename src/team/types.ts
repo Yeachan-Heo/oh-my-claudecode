@@ -69,6 +69,25 @@ export function isValidLeaderSessionId(value: unknown): value is string {
   return typeof value === 'string' && LEADER_SESSION_ID_PATTERN.test(value);
 }
 
+/** Machine and boot the team was started or last rebound on. `boot_id` is null where the platform has none. */
+export interface TeamHostBoot {
+  machine_id: string;
+  hostname: string;
+  boot_id: string | null;
+  /** Seconds since the epoch at which the machine booted. */
+  boot_time: number;
+}
+
+/** Structural validation for persisted host boot records. */
+export function isValidTeamHostBoot(value: unknown): value is TeamHostBoot {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  return typeof candidate.machine_id === 'string' && candidate.machine_id.length > 0
+    && typeof candidate.hostname === 'string' && candidate.hostname.length > 0
+    && (candidate.boot_id === null || (typeof candidate.boot_id === 'string' && candidate.boot_id.length > 0))
+    && Number.isSafeInteger(candidate.boot_time) && (candidate.boot_time as number) > 0;
+}
+
 // ---------------------------------------------------------------------------
 // OMX-aligned types for event-driven team coordination
 // ---------------------------------------------------------------------------
@@ -93,6 +112,34 @@ export interface TeamTaskEscalation {
   lane: string;
   source: 'terminal_result';
   recorded_at: string;
+}
+
+export interface TeamTaskFailure {
+  at: string;
+  worker: string;
+  reason: string;
+  source: 'worker' | 'verdict';
+}
+
+export interface TeamTaskRetry {
+  at: string;
+  worker: string;
+  after_failures: number;
+  model?: string;
+  reasoning_effort?: string;
+  override_reason?: string;
+}
+
+/** Failures and retries of one task. The task file is their only store. */
+export interface TeamTaskFailureRecord {
+  /** Failures since the last override; the limit applies to this number. */
+  count: number;
+  /** All failures of the task, overrides included. */
+  total: number;
+  failures: TeamTaskFailure[];
+  retries: TeamTaskRetry[];
+  /** Unplanned worker deaths during this task. Shown, never blocking. */
+  interruptions?: { count: number; last_recovery_id: string };
 }
 
 export interface TeamTaskDelegationPlan {
@@ -140,6 +187,7 @@ export interface TeamTask {
   delegation?: TeamTaskDelegationPlan;
   delegation_compliance?: TeamTaskDelegationComplianceEvidence;
   escalation?: TeamTaskEscalation;
+  failure_record?: TeamTaskFailureRecord;
   recovery_reservation?: TeamTaskRecoveryReservation;
   recovery_adoption?: TaskRecoveryAdoption;
 }
@@ -261,6 +309,9 @@ export interface RecoverDeadWorkerV2OutcomeBase {
   workerName: string;
   committed: boolean;
   updatedAt: string;
+  /** Whether the replacement worker resumed its provider conversation or started a fresh one. */
+  conversation?: 'resumed' | 'fresh';
+  conversation_reason?: string;
 }
 
 export interface RecoverDeadWorkerV2Success extends RecoverDeadWorkerV2OutcomeBase {
@@ -411,6 +462,8 @@ export interface TeamManifestV2 {
   pr_flow_base_branch?: string;
   /** Track record switch decided at team start from OMC_TEAM_TRACK_RECORD=1. Absent in older teams: off. */
   track_record_enabled?: boolean;
+  /** Failures after which a task is not handed out again, from OMC_TEAM_TASK_FAILURE_LIMIT at team start. 0 turns the limit off. Absent: 3. */
+  task_failure_limit?: number;
   /** Stacked task bases (OMC_TEAM_STACK_BASE=1 at team start). Absent when the switch was off. Read by the process that completes a task. */
   stack_base?: true;
   lifecycle_profile?: 'default' | 'linked_ralph';
@@ -423,6 +476,8 @@ export interface TeamManifestV2 {
   resolved_routing_roles?: CanonicalTeamRole[];
   external_models_defaults?: ExternalModelsDefaults;
   service_descriptor?: TeamServiceDescriptor;
+  /** Host and boot the team was started or rebound on. Absent on teams created before this field. */
+  host_boot?: TeamHostBoot;
 }
 
 /** Worker info within a team config */
@@ -467,6 +522,59 @@ export interface WorkerInfo {
    * guards a read-role worker (isReadOnlyTeamWorker) and leaves any other worker unguarded.
    */
   read_guard?: boolean;
+  /**
+   * Environment the worker was launched with, so a recovered worker starts with the same provider settings. Holds only values
+   * recordableLaunchEnv allows on disk. Absent on records written before this field existed.
+   */
+  launch_env?: Record<string, string>;
+  /** Names of launch variables whose values are not kept (see recordableLaunchEnv). Written to the record only; nothing reads them back or reports them. */
+  launch_env_missing_names?: string[];
+  /**
+   * Set while the worker is parked by a sleep or a restart. Without the worker's own pane_id the worker is stopped; with pane_id a return is
+   * under way and not yet confirmed.
+   */
+  parked?: WorkerParked;
+}
+
+/** A worker taken out of its pane on purpose. */
+export interface WorkerParked {
+  /** Pane the worker had when it was parked. */
+  pane_id: string;
+  reason: 'sleep' | 'restart';
+  /** The worker was interrupted before it was parked. */
+  interrupted: boolean;
+  parked_at: string;
+  /** Conversation the worker resumes from; null when none was recorded. */
+  conversation: { provider: string; session_id: string; transcript_path: string | null } | null;
+  /** Set when a restart could not close the old launch. Only the recovery cleanup sets or clears it. */
+  cleanup_pending?: true;
+}
+
+/** A launch environment variable name: the same shape the worker launch accepts for passthrough and provider keys. */
+export const WORKER_LAUNCH_ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** Longest value a recorded launch environment keeps. */
+export const WORKER_LAUNCH_ENV_VALUE_MAX_LENGTH = 4096;
+
+/**
+ * Structural check of a worker's recorded launch environment. A record without either field predates them and is valid, and so
+ * are `{}` and an empty name list.
+ */
+export function isValidWorkerLaunchEnv(worker: unknown): boolean {
+  if (!worker || typeof worker !== 'object' || Array.isArray(worker)) return false;
+  const { launch_env, launch_env_missing_names } = worker as Record<string, unknown>;
+  if (launch_env !== undefined) {
+    if (!launch_env || typeof launch_env !== 'object' || Array.isArray(launch_env)) return false;
+    for (const [name, value] of Object.entries(launch_env)) {
+      if (!WORKER_LAUNCH_ENV_NAME_PATTERN.test(name)) return false;
+      if (typeof value !== 'string' || value.length > WORKER_LAUNCH_ENV_VALUE_MAX_LENGTH) return false;
+    }
+  }
+  if (launch_env_missing_names !== undefined) {
+    if (!Array.isArray(launch_env_missing_names)) return false;
+    return launch_env_missing_names.every((name) => typeof name === 'string' && WORKER_LAUNCH_ENV_NAME_PATTERN.test(name));
+  }
+  return true;
 }
 
 export interface TeamScaleDownAttempt {
@@ -501,6 +609,31 @@ export interface TeamShutdownAttempt {
   created_at: string;
 }
 
+/** Process that runs the leader session. Absent when its start identity cannot be read. */
+export interface TeamLeaderProcess {
+  pid: number;
+  start_identity: string;
+  /** Boot of the host, or null when the platform does not report one. */
+  boot_id: string | null;
+  /** PID namespace of the process, or null outside Linux. */
+  pid_namespace: string | null;
+}
+
+/** A leader session the team had before the current one. */
+export interface TeamFormerLeader {
+  session_id: string;
+  replaced_at: string;
+}
+
+/** Sleep state of a team. Absent while the team is awake. */
+export interface TeamSleepState {
+  phase: 'stopping' | 'partial' | 'asleep' | 'waking';
+  reason: 'user' | 'leader_gone' | 'restart';
+  owner: { pid: number; process_started_at: string };
+  requested_at: string;
+  updated_at: string;
+}
+
 /** Team configuration (V1 compat) */
 export interface TeamConfig {
   name: string;
@@ -533,6 +666,8 @@ export interface TeamConfig {
   pr_flow_base_branch?: string;
   /** Track record switch decided at team start from OMC_TEAM_TRACK_RECORD=1. Absent in older teams: off. */
   track_record_enabled?: boolean;
+  /** Failures after which a task is not handed out again, from OMC_TEAM_TASK_FAILURE_LIMIT at team start. 0 turns the limit off. Absent: 3. */
+  task_failure_limit?: number;
   /** Stacked task bases (OMC_TEAM_STACK_BASE=1 at team start). Absent when the switch was off. Read by the process that completes a task. */
   stack_base?: true;
   lifecycle_profile?: 'default' | 'linked_ralph';
@@ -561,6 +696,12 @@ export interface TeamConfig {
   service_descriptor?: TeamServiceDescriptor;
   lifecycle_state?: 'starting' | 'active' | 'shutting_down' | 'stopped';
   shutdown_attempt?: TeamShutdownAttempt;
+  /** Host and boot the team was started or rebound on. Absent on teams created before this field. */
+  host_boot?: TeamHostBoot;
+  leader_process?: TeamLeaderProcess;
+  /** Leader sessions replaced by a takeover, newest last. At most 10. */
+  former_leaders?: TeamFormerLeader[];
+  sleep?: TeamSleepState;
 }
 
 // ---------------------------------------------------------------------------
@@ -846,6 +987,14 @@ export interface TeamMonitorSnapshotState {
   workerStateByName: Record<string, string>;
   workerTurnCountByName: Record<string, number>;
   workerTaskIdByName: Record<string, string>;
+  /** Task and turn count per worker from which turns without progress are counted; kept while no new turns arrive. */
+  workerTurnBaselineByName?: Record<string, { task_id: string; turn_count: number }>;
+  /**
+   * Pane activity digest per worker and when it last changed; unset when no pane read succeeded yet. `status` is the last
+   * status that could be read. `observed` is true when `changed_at` is a digest change seen between two reads while `status`
+   * stayed the same; the first read and a status write are not observed.
+   */
+  workerActivityByName?: Record<string, { digest: string; changed_at: string; observed?: boolean; status?: string }>;
   mailboxNotifiedByMessageId: Record<string, string>;
   completedEventTaskIds: Record<string, boolean>;
   monitorTimings?: {

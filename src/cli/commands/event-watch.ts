@@ -114,7 +114,7 @@ function isGitRepository(path: string): boolean {
  * gh must be installed and have a login token. `gh auth token` reads the token locally, so a network outage
  * does not fail the check. Only a missing gh or a missing token is fatal; a timeout is left to the first poll.
  */
-function checkGh(): string | undefined {
+export function checkGh(): string | undefined {
   const result = spawnSync('gh', ['auth', 'token'], {
     stdio: 'ignore',
     windowsHide: true,

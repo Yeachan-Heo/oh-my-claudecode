@@ -218,6 +218,34 @@ describe("notification outbox", () => {
     expect(queuedFiles()).toHaveLength(0);
   });
 
+  it("marks a webhook result queued only when the failed delivery was persisted", async () => {
+    receiver.status = 503;
+    expect(await sendWebhook({ enabled: true, url: receiver.url }, payload())).toEqual({
+      platform: "webhook",
+      success: false,
+      error: "HTTP 503",
+      queued: true,
+    });
+
+    expect(await sendWebhook({ enabled: true, url: receiver.url, retry: false }, payload())).toEqual({
+      platform: "webhook",
+      success: false,
+      error: "HTTP 503",
+    });
+  });
+
+  it("marks a thrown webhook send queued when the delivery was persisted", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("down")));
+
+    expect(await sendWebhook({ enabled: true, url: receiver.url }, payload())).toEqual({
+      platform: "webhook",
+      success: false,
+      error: "down",
+      queued: true,
+    });
+    expect(queuedFiles()).toHaveLength(1);
+  });
+
   it("does not queue a failed delivery when the webhook sets retry: false", async () => {
     notificationConfig.current = { enabled: true, webhook: { enabled: true, url: receiver.url, retry: false } };
     receiver.status = 503;
@@ -617,6 +645,22 @@ describe("notification outbox", () => {
     expect(flag).toBe("-e");
     expect(script).toContain(JSON.stringify(pathToFileURL(dist).href));
     expect(script).toContain("drainOutbox");
+    expect(script).not.toContain("cli.cjs");
+  });
+
+  it("runs the chat worker with relay flush --chat-worker from the CLI bundles and imports chat-outbox elsewhere", () => {
+    const bundle = join(home, "bridge", "cli.cjs");
+    expect(flushChildArgs(pathToFileURL(bundle).href, true)).toEqual([bundle, "relay", "flush", "--chat-worker"]);
+
+    const mcpBundle = join(home, "bridge", "mcp-server.cjs");
+    expect(flushChildArgs(pathToFileURL(mcpBundle).href, true)).toEqual([bundle, "relay", "flush", "--chat-worker"]);
+
+    const dist = join(home, "dist", "notifications", "outbox.js");
+    const [flag, script] = flushChildArgs(pathToFileURL(dist).href, true);
+    expect(flag).toBe("-e");
+    expect(script).toContain(JSON.stringify(new URL("chat-outbox.js", pathToFileURL(dist)).href));
+    expect(script).toContain("runChatOutbox");
+    expect(script).not.toContain("drainOutbox");
     expect(script).not.toContain("cli.cjs");
   });
 });

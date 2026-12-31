@@ -90,6 +90,9 @@ interface WorktreeRootAgentsBackup {
   originalContent?: string;
   /** Target of a symlinked AGENTS.md, recorded by the first install. Restored as a link, even when the target is missing. */
   originalLink?: string;
+  /** The worker overlay alone, as passed to installWorktreeRootAgents. Reinstalls compose from it, so the block never nests. */
+  overlayContent?: string;
+  /** The whole file as written: the overlay block followed by the original AGENTS.md. */
   installedContent: string;
   installedAt: string;
 }
@@ -382,10 +385,30 @@ function readRootAgentsBackup(
 }
 
 /**
+ * The root AGENTS.md a worker reads: the worker overlay block first, then the repository's own AGENTS.md. Without an
+ * original (missing or blank), the overlay alone.
+ */
+export function composeRootAgents(overlay: string, original: string | undefined): string {
+  if (original === undefined || original.trim() === '') return overlay;
+  return [
+    '<!-- OMC:TEAM:WORKER:START -->',
+    overlay.trimEnd(),
+    '',
+    'The rules of this repository follow this block. Follow them for code, style, tests and safety. For how to claim, report and finish team tasks, follow this block.',
+    'If the rules look cut off at the end, read the rest of AGENTS.md from disk.',
+    'Do not edit or commit AGENTS.md in this copy; report a needed change to the leader.',
+    '<!-- OMC:TEAM:WORKER:END -->',
+    '',
+    original,
+  ].join('\n');
+}
+
+/**
  * Install the generated worker overlay into the root of a native worker worktree.
  * Existing root AGENTS.md content is backed up under leader-owned state so cleanup
  * can safely restore it. Reinstalling preserves the first original backup instead
- * of treating an older managed overlay as user content.
+ * of treating an older managed overlay as user content. The file holds the overlay
+ * followed by the original, so the worker still gets the repository rules.
  */
 export function installWorktreeRootAgents(
   teamName: string,
@@ -419,22 +442,25 @@ export function installWorktreeRootAgents(
     throw error;
   }
 
+  // The original is the file before the first install, so a reinstall never nests the overlay block inside itself.
+  const composed = composeRootAgents(overlayContent, previous ? previous.originalContent : currentContent);
   const originalLink = previous ? undefined : linkTarget;
   const backup: WorktreeRootAgentsBackup = previous
-    ? { ...previous, worktreePath, installedContent: overlayContent, installedAt: new Date().toISOString() }
+    ? { ...previous, worktreePath, overlayContent, installedContent: composed, installedAt: new Date().toISOString() }
     : {
       worktreePath,
       hadOriginal: currentContent !== undefined,
       ...(currentContent !== undefined ? { originalContent: currentContent } : {}),
       ...(originalLink !== undefined ? { originalLink } : {}),
-      installedContent: overlayContent,
+      overlayContent,
+      installedContent: composed,
       installedAt: new Date().toISOString(),
     };
   atomicWriteJson(backupPath, backup);
   // Never write through a symlinked AGENTS.md (e.g. one pointing at the user's CLAUDE.md):
-  // drop the link first so the overlay is written to the worktree file itself.
+  // drop the link first so the composed file is written to the worktree file itself.
   if (lstatSync(agentsPath, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(agentsPath);
-  writeFileSync(agentsPath, overlayContent, 'utf-8');
+  writeFileSync(agentsPath, composed, 'utf-8');
 }
 
 /**
@@ -918,7 +944,7 @@ export function advanceWorkerWorktreeToBase(
     // installed again from the saved copy. When that fails, the error names the saved copy and what to do with it.
     if (current === undefined && !backup.hadOriginal) {
       try {
-        installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, backup.installedContent);
+        installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, backup.overlayContent ?? backup.installedContent);
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         fail(`agents_dirty: the managed root AGENTS.md of ${workerName} is missing and could not be installed again (${reason}). `
@@ -947,7 +973,7 @@ export function advanceWorkerWorktreeToBase(
     try {
       git(repoRoot, ['merge', '--ff-only', baseRef], wtPath);
     } finally {
-      installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, backup.installedContent);
+      installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, backup.overlayContent ?? backup.installedContent);
     }
     return;
   }

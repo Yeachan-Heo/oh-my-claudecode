@@ -158,6 +158,7 @@ describe('scheduleTeamReport', () => {
         deliver: 'local',
         platforms: [],
         timeoutSec: 600,
+        addedAt: expect.any(String),
       },
     ]);
   });

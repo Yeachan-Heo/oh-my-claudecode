@@ -175,7 +175,7 @@ describe('runtime-cli v2 terminal decision', () => {
     expect(nudges.filter((event) => event.reason?.startsWith('no_alive_workers'))).toHaveLength(1);
   });
 
-  it('keeps checking status without the switch when a dead provider still has a live pane', async () => {
+  it('waits for the team without the switch when a dead provider still has a live pane', async () => {
     vi.stubEnv('OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS', undefined);
     await writeTeam();
     const stalled = snapshot({ pending: 2, blocked: 0, in_progress: 0, completed: 0, failed: 0 }, 'executing', [deadProviderWorker()]);
@@ -186,9 +186,55 @@ describe('runtime-cli v2 terminal decision', () => {
     vi.mocked(waitForSentinelReadiness).mockResolvedValue({ ready: true, blockers: [], skipped: false, timedOut: false, elapsedMs: 0, attempts: 1 });
 
     expect(await runMain()).toBe(0);
-    expect(stderr).toContain('leader_next_action=keep-checking-status');
+    expect(stderr).toContain('leader_next_action=wait-for-team');
     const nudges = await readTeamEventsByType(TEAM, 'team_leader_nudge', cwd);
     expect(nudges.filter((event) => event.reason?.startsWith('no_alive_workers'))).toHaveLength(0);
+  });
+
+  it('logs worker attention with the reason and since time while waiting', async () => {
+    await writeTeam();
+    const waiting = {
+      ...snapshot({ pending: 1, blocked: 0, in_progress: 1, completed: 0, failed: 0 }, 'executing', [{
+        name: 'worker-1', alive: false, liveness: 'dead', providerLiveness: 'dead',
+        status: { state: 'working', updated_at: '' }, heartbeat: null, assignedTasks: ['1'], turnsWithoutProgress: 0,
+      }]),
+      tasks: {
+        total: 2, pending: 1, blocked: 0, in_progress: 1, completed: 0, failed: 0,
+        items: [{ id: '1', status: 'in_progress', owner: 'worker-1' }],
+      },
+    } as unknown as TeamSnapshotV2;
+    vi.mocked(monitorTeamV2)
+      .mockResolvedValueOnce(waiting)
+      .mockResolvedValue(snapshot({ pending: 0, blocked: 0, in_progress: 0, completed: 2, failed: 0 }, 'completed'));
+    vi.mocked(waitForSentinelReadiness).mockResolvedValue({ ready: true, blockers: [], skipped: false, timedOut: false, elapsedMs: 0, attempts: 1 });
+
+    expect(await runMain()).toBe(0);
+    expect(stderr).toContain(
+      '[runtime-cli/v2] attention worker=worker-1 kind=dead tasks=1 since=unknown reason="the worker process has exited"',
+    );
+  });
+
+  it('logs attention for an unowned pending task assigned to a dead worker while waiting', async () => {
+    await writeTeam();
+    const waiting = {
+      ...snapshot({ pending: 1, blocked: 0, in_progress: 1, completed: 0, failed: 0 }, 'executing', [{
+        name: 'worker-1', alive: false, liveness: 'dead', providerLiveness: 'dead',
+        status: { state: 'working', updated_at: '' }, heartbeat: null, assignedTasks: ['1'], turnsWithoutProgress: 0,
+      }]),
+      tasks: {
+        total: 2, pending: 1, blocked: 0, in_progress: 1, completed: 0, failed: 0,
+        items: [{ id: '1', status: 'pending' }],
+      },
+    } as unknown as TeamSnapshotV2;
+    vi.mocked(monitorTeamV2)
+      .mockResolvedValueOnce(waiting)
+      .mockResolvedValue(snapshot({ pending: 0, blocked: 0, in_progress: 0, completed: 2, failed: 0 }, 'completed'));
+    vi.mocked(waitForSentinelReadiness).mockResolvedValue({ ready: true, blockers: [], skipped: false, timedOut: false, elapsedMs: 0, attempts: 1 });
+
+    expect(await runMain()).toBe(0);
+    expect(stderr).toContain(
+      '[runtime-cli/v2] attention worker=worker-1 kind=dead tasks=1 since=unknown reason="the worker process has exited"',
+    );
   });
 
   it('counts blocked tasks as outstanding instead of failing fast on a task-count mismatch', async () => {
@@ -214,7 +260,10 @@ describe('runtime-cli v2 terminal decision', () => {
     }));
     const deadWorkers = {
       ...snapshot({ pending: 0, blocked: 2, in_progress: 0, completed: 0, failed: 0 }, 'executing'),
-      workers: [{ liveness: 'dead', providerLiveness: 'dead' }],
+      workers: [{
+        name: 'worker-1', alive: false, liveness: 'dead', providerLiveness: 'dead',
+        status: { state: 'unknown', updated_at: '' }, heartbeat: null, assignedTasks: ['1'], turnsWithoutProgress: 0,
+      }],
     } as unknown as TeamSnapshotV2;
     vi.mocked(monitorTeamV2)
       .mockResolvedValueOnce(deadWorkers)

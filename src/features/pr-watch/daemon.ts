@@ -13,6 +13,7 @@ import { createBudgetGate, parseRateLimit, type BudgetGate } from './budget.js';
 import { commentsEvents, fetchPrComments, isGapExceeded, type CommentRead } from './comments.js';
 import { fetchPrFacts, runGh, type GhRunner } from './gh.js';
 import { acquireFileLockSync, releaseFileLockSync } from '../../lib/file-lock.js';
+import { RUNNING_VERSION } from '../../lib/daemon-code.js';
 import { listRecords, mutateRecord, prWatchRoot, type PrKey, type PrWatchRecord } from './store.js';
 import { transitionPr } from './transitions.js';
 
@@ -317,7 +318,9 @@ function spawnDaemon(root: string, env: NodeJS.ProcessEnv, options: { modulePath
     child.kill();
     return { success: false, message: 'pr-watch daemon started, but its start time could not be read, so it cannot be identified later' };
   }
-  writeFileSync(join(root, PID_FILE), JSON.stringify({ pid: child.pid, startToken }), { mode: 0o600 });
+  // The version is recorded only while OMC_DAEMON_HANDOFF=1; the daemon runs this same code.
+  const version = env.OMC_DAEMON_HANDOFF === '1' ? { version: RUNNING_VERSION } : {};
+  writeFileSync(join(root, PID_FILE), JSON.stringify({ pid: child.pid, startToken, ...version }), { mode: 0o600 });
   return { success: true, message: `pr-watch daemon started (pid ${child.pid})`, pid: child.pid };
 }
 

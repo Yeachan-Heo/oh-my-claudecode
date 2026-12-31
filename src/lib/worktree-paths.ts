@@ -19,6 +19,7 @@ import { pathToFileURL } from 'url';
 import { openRegularFile, readRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
+import type { WorkspaceCopy } from './workspace-copies.js';
 
 /**
  * Workspace marker filename. A directory containing this file is treated as
@@ -105,8 +106,21 @@ function gitProbeEnvironmentSignature(): string {
  */
 const workspaceCacheMap = new Map<string, string | null>();
 
-interface WorkspaceMarkerConfig {
+/**
+ * Parsed `.omc-workspace` marker. Every field is optional; a marker with only `id` stays valid.
+ */
+export interface WorkspaceMarkerConfig {
   id?: string;
+  /** Folder names, relative to the marker folder, of the repositories a task copies. */
+  repos?: string[];
+  /** Task folder last created in this workspace, with the copies it holds. */
+  task?: {
+    schemaVersion: 1;
+    name: string;
+    workspaceRoot: string;
+    createdAt: string;
+    copies: WorkspaceCopy[];
+  };
 }
 
 /**

@@ -3,12 +3,13 @@
  * send the queued deliveries now. Each function returns its exit code; the CLI
  * sets process.exitCode from it.
  */
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import { readFileSync, statSync } from "node:fs";
 import { integerOption } from "../utils/integer-option.js";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
 import { isOffRecordEgress } from "../../../scripts/lib/off-record-gate.mjs";
 import { drainOutbox, outboxStatus } from "../../notifications/outbox.js";
+import { chatOutboxEnabled, chatQueueStatus, runChatOutbox } from "../../notifications/chat-outbox.js";
 import { createRelayServer, RELAY_DEFAULT_PORT } from "../../relay/server.js";
 import { connectorSecretFile, createRelayConnector, type ConnectorPlatforms } from "../../relay/connector.js";
 import { enrollRelay } from "../../relay/enroll.js";
@@ -59,7 +60,9 @@ export async function relayServeCommand(
 }
 
 export function relayStatusCommand(): number {
-  console.log(JSON.stringify(outboxStatus(), null, 2));
+  const status = outboxStatus();
+  // The chat queue shows only with OMC_NOTIFY_OUTBOX=1, so the output without it is unchanged.
+  console.log(JSON.stringify(chatOutboxEnabled() ? { ...status, chat: chatQueueStatus() } : status, null, 2));
   return 0;
 }
 
@@ -69,7 +72,15 @@ export async function relayFlushCommand(): Promise<number> {
     console.error("omc relay flush is off: this session is off-record (omc: off-record), so nothing is sent.");
     return 2;
   }
-  console.log(JSON.stringify(await drainOutbox(), null, 2));
+  const report = await drainOutbox();
+  const chat = chatOutboxEnabled() ? await runChatOutbox({ once: true }) : undefined;
+  console.log(JSON.stringify(chat === undefined ? report : { ...report, chat }, null, 2));
+  return 0;
+}
+
+/** The hidden `relay flush --chat-worker`: runs the chat queue worker until its queue is empty. */
+export async function relayChatWorkerCommand(): Promise<number> {
+  await runChatOutbox();
   return 0;
 }
 
@@ -198,8 +209,9 @@ export function relayCommand(): Command {
   relay
     .command("flush")
     .description("Send the queued deliveries now")
-    .action(async () => {
-      process.exitCode = await relayFlushCommand();
+    .addOption(new Option("--chat-worker", "Run the chat queue worker (started by OMC, not by hand)").hideHelp())
+    .action(async (options: { chatWorker?: boolean }) => {
+      process.exitCode = options.chatWorker ? await relayChatWorkerCommand() : await relayFlushCommand();
     });
 
   relay

@@ -76,6 +76,7 @@ import {
   paneHasTrustPrompt,
   paneLooksReady,
   claudeDialogFocus,
+  claudeResumeChoiceFocus,
   detectClaudeStartupDialog,
   paneShowsChoiceDialog,
   startupActivitySignal,
@@ -4741,6 +4742,11 @@ export interface WaitForPaneReadyOptions {
   tmuxServerIdentity?: TmuxServerIdentity;
 }
 
+export interface WaitForStartupPaneReadyOptions extends WaitForPaneReadyOptions {
+  // Set only when the caller resumes a conversation: Claude's "Resume this conversation?" offer is answered only then.
+  resumeChoice?: boolean;
+}
+
 export async function waitForPaneReady(
   paneId: string,
   opts: WaitForPaneReadyOptions = {},
@@ -4860,6 +4866,7 @@ export type StartupPaneReadyResult =
         | "claude_bypass_permissions_consent_required"
         | "claude_directory_consent_required"
         | "claude_onboarding_required"
+        | "claude_resume_choice_pending"
         | "pane_busy"
         | "provider_exited"
         | "readiness_timeout";
@@ -4922,10 +4929,12 @@ export async function startupProviderExited(
 
 // A Down sent 530ms after the trust dialog drew took effect (recording E0).
 const CLAUDE_TRUST_DOWN_RESEND_MS = 1_000;
+// How long the wait reads the screen after Enter answered "Resume this conversation?".
+const CLAUDE_RESUME_CHOICE_GRACE_MS = 5_000;
 
 export async function waitForStartupPaneReady(
   context: StartupPaneContext,
-  opts: WaitForPaneReadyOptions = {},
+  opts: WaitForStartupPaneReadyOptions = {},
 ): Promise<StartupPaneReadyResult> {
   if (
     context.ownership.paneId !== context.attempt.pane_id ||
@@ -4947,8 +4956,12 @@ export async function waitForStartupPaneReady(
   // Set right after Enter answers Claude's trust dialog: the pane is read once
   // more even when that Enter went out at the last poll before the deadline.
   let readAfterTrustAnswer = false;
+  // Enter answers "Resume this conversation?" at most once. While the grace
+  // after it is open, the wait keeps reading past the deadline.
+  let resumeEnterAt: number | null = null;
+  let resumeGraceOpen = false;
 
-  while (Date.now() < deadline || readAfterTrustAnswer) {
+  while (Date.now() < deadline || readAfterTrustAnswer || resumeGraceOpen) {
     readAfterTrustAnswer = false;
     if (!(await startupContextIsActive(context, opts.attemptAlreadyFenced)))
       return { ok: false, reason: "attempt_inactive" };
@@ -4969,8 +4982,34 @@ export async function waitForStartupPaneReady(
     if (!observation.ok) return { ok: false, reason: "capture_failed" };
     const captured = observation.captured;
     const selector =
-      (context.provider === "claude" ? detectClaudeStartupDialog(captured) : null) ??
+      (context.provider === "claude"
+        ? detectClaudeStartupDialog(captured, { resumeChoice: opts.resumeChoice })
+        : null) ??
       detectPaneTrustPromptKind(captured, context.provider);
+    if (selector === "claude_resume_choice") {
+      // The same conversation is what the user asked for, so "Resume" gets one
+      // Enter. Any other option gets no key. A window still drawn when the
+      // grace after that Enter ends is reported, not waited out.
+      const focus = claudeResumeChoiceFocus(captured);
+      if (
+        focus !== "resume" ||
+        (resumeEnterAt !== null &&
+          (!resumeGraceOpen || Date.now() - resumeEnterAt >= CLAUDE_RESUME_CHOICE_GRACE_MS))
+      )
+        return { ok: false, reason: "claude_resume_choice_pending" };
+      if (resumeEnterAt === null) {
+        await sendTeamPaneKey(
+          context.ownership.paneId,
+          "Enter",
+          context.ownership.tmuxServerIdentity,
+        );
+        resumeEnterAt = Date.now();
+        resumeGraceOpen = true;
+      }
+      await sleep(pollIntervalMs);
+      continue;
+    }
+    resumeGraceOpen = false;
     if (selector) {
       // This Codex dialog persists workspace trust and can enable folder
       // settings. Never type a task or grant that trust on the user's behalf.
@@ -5117,7 +5156,7 @@ async function startupPaneSubmitBlockReason(
 export async function deliverStartupInbox(
   context: StartupPaneContext,
   message: string,
-  options: { attemptAlreadyFenced?: boolean } = {},
+  options: { attemptAlreadyFenced?: boolean; resumeChoice?: boolean } = {},
 ): Promise<
   { ok: true; kind: "attempted_unconfirmed" } | { ok: false; reason: string }
 > {
@@ -5125,6 +5164,7 @@ export async function deliverStartupInbox(
   const ready = await waitForStartupPaneReady(context, {
     timeoutMs: resolveStartupReadyTimeoutMs(process.env),
     attemptAlreadyFenced: options.attemptAlreadyFenced,
+    resumeChoice: options.resumeChoice,
   });
   if (!ready.ok) return { ok: false, reason: ready.reason };
   try {
@@ -5138,6 +5178,7 @@ export async function deliverStartupInbox(
       const answered = await waitForStartupPaneReady(context, {
         timeoutMs: resolveStartupReadyTimeoutMs(process.env),
         attemptAlreadyFenced: options.attemptAlreadyFenced,
+        resumeChoice: options.resumeChoice,
       });
       if (!answered.ok) return { ok: false, reason: answered.reason };
       preInputBlockReason = await startupPaneSubmitBlockReason(

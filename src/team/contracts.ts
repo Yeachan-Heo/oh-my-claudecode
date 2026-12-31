@@ -11,6 +11,7 @@ export const TEAM_TASK_STATUS_TRANSITIONS: Readonly<Record<TeamTaskStatus, reado
   blocked: [],
   in_progress: ['completed', 'failed'],
   completed: [],
+  // failed -> pending goes only through reopenFailedTask, which checks the failure limit.
   failed: [],
 };
 

@@ -579,6 +579,60 @@ assert_equals "absolute filter: the worktree function succeeds" "0" "$rc"
 assert_contains "absolute filter: the result is a created record" "created|" "$out"
 
 echo ""
+echo "=== a clean filter with a relative command is refused before the worktree is added ==="
+
+case_dir="$(new_case "relative-clean-filter")"
+make_pr_repo "$case_dir"
+seed="${case_dir}/seed"
+printf 'pr.txt filter=rel\n' > "${seed}/.gitattributes"
+printf '#!/bin/sh\ntouch "%s"\ncat\n' "${case_dir}/clean-ran" > "${seed}/clean.sh"
+git -C "$seed" add .gitattributes clean.sh
+git -C "$seed" -c user.name=test -c user.email=test@example.com commit -q -m 'PR with a clean filter'
+git -C "$seed" push -q "${case_dir}/origin.git" HEAD:refs/pull/1/head
+git -C "${case_dir}/local" config filter.rel.clean "sh ./clean.sh"
+rc=0
+out="$(
+    export HOME="${case_dir}/home"
+    source "${SCRIPT_DIR}/../lib/config.sh"
+    source "${SCRIPT_DIR}/../lib/worktree.sh"
+    psm_init >/dev/null
+    psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
+)" || rc=$?
+assert_equals "relative clean filter: the worktree function fails" "1" "$rc"
+assert_contains "relative clean filter: the result names the clean filter key and is the refusal" "error|A git filter (filter.rel.clean) uses a relative path" "$out"
+assert_equals "relative clean filter: no worktree is made" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
+assert_equals "relative clean filter: no PR branch is fetched" "no" "$(branch_exists "${case_dir}/local" psm-pr-1-review)"
+assert_equals "relative clean filter: the filter does not run" "no" "$(exists "${case_dir}/clean-ran")"
+
+case_dir="$(new_case "bare-name-clean-filter")"
+make_pr_repo "$case_dir"
+git -C "${case_dir}/local" config filter.lfs.clean "git-lfs clean -- %f"
+rc=0
+out="$(
+    export HOME="${case_dir}/home"
+    source "${SCRIPT_DIR}/../lib/config.sh"
+    source "${SCRIPT_DIR}/../lib/worktree.sh"
+    psm_init >/dev/null
+    psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
+)" || rc=$?
+assert_equals "bare-name clean filter: the worktree function succeeds" "0" "$rc"
+assert_contains "bare-name clean filter: the result is a created record" "created|" "$out"
+
+case_dir="$(new_case "absolute-clean-filter")"
+make_pr_repo "$case_dir"
+git -C "${case_dir}/local" config filter.rel.clean "/bin/cat"
+rc=0
+out="$(
+    export HOME="${case_dir}/home"
+    source "${SCRIPT_DIR}/../lib/config.sh"
+    source "${SCRIPT_DIR}/../lib/worktree.sh"
+    psm_init >/dev/null
+    psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
+)" || rc=$?
+assert_equals "absolute clean filter: the worktree function succeeds" "0" "$rc"
+assert_contains "absolute clean filter: the result is a created record" "created|" "$out"
+
+echo ""
 echo "=== an interpreter that runs a relative script is refused; an ordinary filter is not ==="
 
 # The filters with an inline program or an option operand can load a file of the PR tree as well.

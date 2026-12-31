@@ -22,7 +22,7 @@ export interface RateLimitStatus {
   weeklyResetsAt: Date | null;
   /** When monthly limit resets (if available from API) */
   monthlyResetsAt: Date | null;
-  /** Earliest reset time */
+  /** When every exhausted window has reset; null when one of them has no known reset time */
   nextResetAt: Date | null;
   /** Time until reset in milliseconds */
   timeUntilResetMs: number | null;
@@ -90,6 +90,8 @@ export interface DaemonState {
   isRunning: boolean;
   /** Process ID if running */
   pid: number | null;
+  /** omc version the daemon runs; recorded only while OMC_DAEMON_HANDOFF=1 */
+  version?: string;
   /** When daemon started */
   startedAt: Date | null;
   /** Last poll timestamp */

@@ -10,6 +10,7 @@
  */
 import { createHash } from 'crypto';
 import { delimiter, isAbsolute, resolve } from 'path';
+import { NO_PROMPT_PAIRS } from '../../scripts/lib/non-interactive-env.mjs';
 
 export type ExecutionBackend = 'host' | 'docker' | 'podman';
 export type ContainerRuntime = Exclude<ExecutionBackend, 'host'>;
@@ -93,7 +94,9 @@ export function readContainerTeamConfig(env: NodeJS.ProcessEnv = process.env): C
   // OMC_TEAM_WORKER turns saved work on inside the container, so an opt-out goes with it (getWorkerEnv). Only one that is set: `-e NAME`
   // without a value unsets the variable of the image.
   const optOuts = ['OMC_PRESERVE_DIRTY', 'OMC_AUTO_CHECKPOINT'].filter((name) => env[name] === '0');
-  const envNames = [...new Set([...splitList(env.OMC_TEAM_CONTAINER_ENV, ','), ...optOuts])];
+  // The reports switch is opt-in: the worker gets it only at 1 (getWorkerEnv), so it is forwarded only then.
+  const reports = env.OMC_TEAM_WORKER_REPORTS === '1' ? ['OMC_TEAM_WORKER_REPORTS'] : [];
+  const envNames = [...new Set([...splitList(env.OMC_TEAM_CONTAINER_ENV, ','), ...optOuts, ...reports])];
   for (const name of envNames) {
     if (!ENV_NAME.test(name)) {
       throw new Error(`team_container_unavailable: invalid variable name in OMC_TEAM_CONTAINER_ENV: ${name}`);
@@ -127,6 +130,17 @@ export function containerForwardedEnv(env: NodeJS.ProcessEnv = process.env): Rec
     if (typeof value === 'string' && value.length > 0) forwarded[name] = value;
   }
   return forwarded;
+}
+
+/**
+ * The git and ssh prompt pairs a container worker gets with OMC_GIT_NO_PROMPTS=1, as literal `NAME=value` variables. The values are the
+ * fixed ones of NO_PROMPT_PAIRS, never the host's: no host askpass path enters the container and no host git configuration is read.
+ * A name the user lists in OMC_TEAM_CONTAINER_ENV keeps its forwarded value, so it is left out here and passed only once.
+ */
+export function containerNoPromptEnv(env: NodeJS.ProcessEnv, forwardedNames: readonly string[]): Record<string, string> {
+  if (env.OMC_GIT_NO_PROMPTS !== '1') return {};
+  const forwarded = new Set(forwardedNames);
+  return Object.fromEntries(NO_PROMPT_PAIRS.filter(([name]) => !forwarded.has(name)));
 }
 
 /**

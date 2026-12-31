@@ -43,6 +43,7 @@ import {
 import { SESSION_END_MODE_STATE_FILES } from "../lib/mode-names.js";
 import { formatOmcCliInvocation } from "../utils/omc-cli-rendering.js";
 import { decodedWordValue, tokenizeBash, walkParts, type Part, type Token } from "../../scripts/lib/shell-parse.mjs";
+import { teamApiCommandHead } from "../../scripts/lib/team-api-text-command.mjs";
 import { dispatchNotificationInBackground } from "./background-notifications.js";
 import { readCanonicalTeamStateCandidate } from "./team-canonical-state.js";
 
@@ -1366,6 +1367,8 @@ function isShellCommandCall(toolName: string | undefined, toolInput: unknown): b
  * checked in full.
  */
 function workerBashBlockReason(command: string, depth = 0, quotedWord = false): string | null {
+  // At depth 0, the text between the OMC_TEXT markers of a team API text form is data: only its command line is checked.
+  if (depth === 0) command = teamApiCommandHead(command);
   if (!command.trim()) return null;
   if (depth > WORKER_BASH_MAX_DEPTH) {
     return "Team worker cannot run a command nested this deeply; the guard cannot read it.";

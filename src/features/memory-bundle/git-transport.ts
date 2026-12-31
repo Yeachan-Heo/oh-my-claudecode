@@ -199,7 +199,7 @@ function comparable(address: string, projectRoot: string): string {
 }
 
 /** The owner and repository of a GitHub address, or undefined for any other address. */
-function githubRepoOf(address: string): { owner: string; repo: string } | undefined {
+export function githubRepoOf(address: string): { owner: string; repo: string } | undefined {
   const match = /^(?:(?:https?|ssh|git):\/\/)?(?:[^@/\s]+@)?github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(address.trim());
   if (!match || !GIT_NAME.test(match[1]) || !GIT_NAME.test(match[2])) return undefined;
   return { owner: match[1], repo: match[2] };

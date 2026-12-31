@@ -6,16 +6,38 @@
  * flag only with --allow-bypass. A session resumed three times within five minutes is not resumed again (exit 3).
  */
 
-import { existsSync, realpathSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, join, resolve, sep } from 'node:path';
+import { z } from 'zod';
 import {
   appendJsonLine,
+  BOOT_CHANGE_TOLERANCE_SECONDS,
   bootTimeNow,
   globalStateRoot,
+  processInfo,
   readJsonLinesFile,
   resumeLogPath,
 } from '../../../scripts/lib/session-recover.mjs';
 import { type ProcessLookup, type RecoverCandidate, type SessionScan, scanSessions } from '../../features/session-recovery/scan.js';
+import {
+  type DismissResult,
+  dismissOffers,
+  interruptionOf,
+  type OfferTarget,
+  offerOfInterruption,
+  offersUnreadableMessage,
+  readOffers,
+  readSessionRecoverRecord,
+  markLaunching,
+  type ReservationOwner,
+  reserveOffer,
+  type ReserveResult,
+  settleOffer,
+} from '../../features/session-recovery/offers.js';
+import { interruptionOfRecord } from '../../features/session-recovery/interruption.js';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { withFileLockSync } from '../../lib/file-lock.js';
+import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { getDefaultClaudeConfigDir } from '../../utils/config-dir.js';
 import { buildTmuxShellCommandWithEnv, isClaudeAvailable, isTmuxAvailable, tmuxExec } from '../tmux-utils.js';
 import { takeLoadedSwitches } from '../settings-env.js';
@@ -23,6 +45,13 @@ import { takeLoadedSwitches } from '../settings-env.js';
 export const RESUME_WINDOW_MS = 5 * 60_000;
 export const RESUMES_PER_WINDOW = 3;
 export const DEFAULT_MAX_RESUMES = 10;
+/** `auto` leaves out a session whose last activity is older than this before the boot it was interrupted by. */
+const TOO_OLD_MS = 24 * 60 * 60_000;
+/** `auto` leaves out a session whose last activity is this much older than the newest of its previous boot. */
+const STOPPED_BEFORE_RESTART_MS = 30 * 60_000;
+/** Saved start cutoffs that no session of their start has touched for this long are dropped. */
+const AGE_CUTOFF_RETENTION_MS = 30 * 24 * 60 * 60_000;
+const AGE_CUTOFF_LOCK_OPTIONS = { timeoutMs: 5_000, retryDelayMs: 25 };
 export const DEFAULT_RESUME_PROMPT = 'Check the state of the active mode and continue. Before repeating a push or a send, check whether its effect already happened (the remote branch, the sent message); do not repeat work that is already finished.';
 
 type Out = (line: string) => void;
@@ -38,6 +67,8 @@ export interface ResumeOptions extends ScanSettings {
   prompt?: string;
   allowBypass?: boolean;
   dryRun?: boolean;
+  /** Internal: the call comes from `auto`, so an interruption dismissed or failed after the snapshot is not claimed. */
+  auto?: boolean;
 }
 
 function settings(options: ScanSettings): { globalRoot: string; bootTime: number } {
@@ -53,14 +84,199 @@ function scanAll(options: ScanSettings): SessionScan {
   return scanSessions({ globalRoot, bootTime, processInfo: options.processInfo });
 }
 
+/** The interruption of a candidate as the scan judged it, which is how the offers file keys it. */
+function targetOf(candidate: RecoverCandidate): OfferTarget {
+  return { sessionId: candidate.sessionId, interruption: candidate.interruption };
+}
+
+/** The fields `list --json` prints: the interruption is the offers key, not a field of the listing. */
+function listedFields({ interruption: _interruption, ...fields }: RecoverCandidate): Omit<RecoverCandidate, 'interruption'> {
+  return fields;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** The turn state file of the session; undefined when its session id is not valid for a state path. */
+function turnStateFileOf(candidate: RecoverCandidate): string | undefined {
+  try {
+    const { sessionScoped } = resolveSessionStatePaths('turn', candidate.sessionId, undefined, {
+      omcRoot: candidate.omcRoot,
+      fileName: 'turn.json',
+    });
+    return sessionScoped;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The newer mtime of the transcript and the turn state, in ms; undefined when neither can be read. */
+function lastActivityMs(candidate: RecoverCandidate): number | undefined {
+  const times = [candidate.transcriptPath, turnStateFileOf(candidate)].flatMap((path) => {
+    if (!path) return [];
+    try {
+      return [statSync(path).mtimeMs];
+    } catch {
+      return [];
+    }
+  });
+  return times.length > 0 ? Math.max(...times) : undefined;
+}
+
+/**
+ * A session that leads an active team (its team mode state is active). The age limits do not apply to it. Only the session's own
+ * state counts: the project-wide legacy file does not say which session leads, so it would lift the limits for every session.
+ */
+function isActiveTeamLeader(candidate: RecoverCandidate): boolean {
+  try {
+    const { sessionScoped } = resolveSessionStatePaths('team', candidate.sessionId, undefined, { omcRoot: candidate.omcRoot });
+    const state = JSON.parse(readFileSync(sessionScoped, 'utf8')) as { active?: unknown };
+    return state.active === true;
+  } catch {
+    return false;
+  }
+}
+
+interface AgeVerdict {
+  reason: 'too old' | 'stopped before the restart';
+  at: string;
+}
+
+/** The newest activity of one start, kept across `auto` runs after its newest session resumed and left the scan. */
+interface AgeCutoff {
+  boot_time: number | null;
+  newest_ms: number;
+  at: string;
+}
+
+interface AgeRow {
+  candidate: RecoverCandidate;
+  at: number;
+  boot: number | null;
+}
+
+function ageCutoffsPath(globalRoot: string): string {
+  return join(globalRoot, 'recover', 'age-cutoffs.json');
+}
+
+const AgeCutoffSchema = z
+  .object({
+    boot_time: z.number().finite().nullable(),
+    newest_ms: z.number().finite(),
+    at: z.string().refine((at) => !Number.isNaN(Date.parse(at))),
+  })
+  .passthrough();
+
+const AgeCutoffFileSchema = z.object({ schema_version: z.literal(1), cutoffs: z.array(AgeCutoffSchema) }).passthrough();
+
+/** The saved cutoffs file. A field this code does not know is kept on the file and on each cutoff, so a later write does not drop it. */
+type AgeCutoffFile = { schema_version: 1; cutoffs: AgeCutoff[]; [field: string]: unknown };
+
+/** The saved cutoffs file; an empty one when the file is missing or unreadable (an unreadable file is replaced on the next save). */
+function readAgeCutoffs(globalRoot: string): AgeCutoffFile {
+  const path = ageCutoffsPath(globalRoot);
+  const empty: AgeCutoffFile = { schema_version: 1, cutoffs: [] };
+  if (!existsSync(path)) return empty;
+  try {
+    const parsed = AgeCutoffFileSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')));
+    if (parsed.success) return parsed.data;
+  } catch {
+    // Not JSON: treated as none below.
+  }
+  return empty;
+}
+
+function sameStart(a: unknown, b: unknown): boolean {
+  return typeof a === 'number' && typeof b === 'number'
+    ? Math.abs(a - b) <= BOOT_CHANGE_TOLERANCE_SECONDS
+    : String(a) === String(b);
+}
+
+/**
+ * Records the newest activity of each start among the sessions a restart interrupted (`boot-changed`), so a later `auto` run keeps its
+ * cutoff after the newest of them resumed. A host-exited session did not end with a restart, so its activity is not recorded.
+ */
+function saveAgeCutoffs(globalRoot: string, rows: AgeRow[]): void {
+  const path = ageCutoffsPath(globalRoot);
+  const nowMs = Date.now();
+  mkdirSync(dirname(path), { recursive: true });
+  withFileLockSync(`${path}.lock`, () => {
+    const file = readAgeCutoffs(globalRoot);
+    const cutoffs = file.cutoffs;
+    for (const row of rows) {
+      // A resume by another window can update the record after the scan judged it: its new boot and activity are not this candidate.
+      if (interruptionOf(row.candidate.omcRoot, row.candidate.sessionId) !== row.candidate.interruption) continue;
+      // Each distinct boot estimate is kept on its own: tolerance matches pairwise at verdict time, so merging into one entry would
+      // hide the estimate from sessions that are not within tolerance of it.
+      const existing = cutoffs.find((entry) => entry.boot_time === row.boot);
+      if (existing) {
+        existing.newest_ms = Math.max(existing.newest_ms, row.at);
+        existing.at = new Date(nowMs).toISOString();
+      } else {
+        cutoffs.push({ boot_time: row.boot, newest_ms: row.at, at: new Date(nowMs).toISOString() });
+      }
+    }
+    const kept = cutoffs.filter((entry) => nowMs - Date.parse(entry.at) < AGE_CUTOFF_RETENTION_MS);
+    atomicWriteFileSync(path, `${JSON.stringify({ ...file, schema_version: 1, cutoffs: kept }, null, 2)}\n`);
+  }, AGE_CUTOFF_LOCK_OPTIONS);
+}
+
+/**
+ * The sessions `auto` leaves out for their age, by session id. Too old: the last activity is more than 24 h before the boot. Stopped
+ * before the restart: it is more than 30 min older than the newest activity of its start, which is the sessions whose boot time differs
+ * from its own by no more than BOOT_CHANGE_TOLERANCE_SECONDS (the rule scan.ts uses to tell a restart). Records without a boot time are
+ * grouped with each other. Saved cutoffs count as the newest of their start, so a start does not shrink when its newest session resumed
+ * and left the scan. A session without any readable activity is not judged.
+ */
+function ageVerdicts(
+  candidates: RecoverCandidate[],
+  bootTime: number,
+  savedCutoffs: readonly AgeCutoff[],
+): { verdicts: Map<string, AgeVerdict>; rows: AgeRow[] } {
+  const rows: AgeRow[] = candidates.flatMap((candidate) => {
+    // Another window may have started the session since the scan: its record no longer names this interruption, so its new
+    // activity is not part of the cohort.
+    const record = readSessionRecoverRecord(candidate.omcRoot, candidate.sessionId);
+    if (interruptionOfRecord(record) !== candidate.interruption) return [];
+    const at = lastActivityMs(candidate);
+    const recordedBoot = record?.bootTime;
+    const boot = typeof recordedBoot === 'number' ? recordedBoot : null;
+    return at === undefined ? [] : [{ candidate, at, boot }];
+  });
+  const verdicts = new Map<string, AgeVerdict>();
+  for (const row of rows) {
+    if (isActiveTeamLeader(row.candidate)) continue;
+    const newest = Math.max(
+      ...rows.filter((other) => sameStart(other.boot, row.boot)).map((other) => other.at),
+      ...savedCutoffs.filter((entry) => sameStart(entry.boot_time, row.boot)).map((entry) => entry.newest_ms),
+    );
+    let reason: AgeVerdict['reason'] | null = null;
+    if (row.at < bootTime * 1000 - TOO_OLD_MS) reason = 'too old';
+    else if (newest - row.at > STOPPED_BEFORE_RESTART_MS) reason = 'stopped before the restart';
+    if (reason) verdicts.set(row.candidate.sessionId, { reason, at: new Date(row.at).toISOString() });
+  }
+  return { verdicts, rows };
+}
+
 export async function recoverListCommand(options: ScanSettings & { json?: boolean } = {}, out: Out = console.log): Promise<number> {
-  const { candidates, unknown } = scanAll(options);
+  const { globalRoot } = settings(options);
+  const { candidates: scanned, unknown } = scanAll(options);
+  const offers = readOffers(globalRoot);
+  // Without a readable offers file nothing is dismissed or marked failed: the list still works.
+  const shown = scanned
+    .map((candidate) => ({ candidate, offer: offers.ok ? offerOfInterruption(offers.offers, targetOf(candidate)) : undefined }))
+    .filter(({ offer }) => offer?.state !== 'dismissed');
   if (options.json) {
-    out(JSON.stringify(candidates));
+    out(JSON.stringify(shown.map(({ candidate }) => listedFields(candidate))));
     return 0;
   }
-  if (candidates.length === 0 && unknown.length === 0) out('no interrupted sessions');
-  for (const candidate of candidates) out(`${candidate.sessionId}  ${candidate.kind}  ${candidate.reason}  ${candidate.cwd}`);
+  if (!offers.ok) out(`${offersUnreadableMessage(globalRoot)}: dismissed and failed offers are not applied`);
+  if (shown.length === 0 && unknown.length === 0) out('no interrupted sessions');
+  for (const { candidate, offer } of shown) {
+    const failed = offer?.state === 'failed' ? `  failed: ${offer.reason ?? 'unknown reason'}` : '';
+    out(`${candidate.sessionId}  ${candidate.kind}  ${candidate.reason}  ${candidate.cwd}${failed}`);
+  }
   // The host of these could not be read this time, so their state is unknown. Neither resume nor auto touches them.
   for (const session of unknown) out(`${session.sessionId}  unknown  host-unreadable  ${session.cwd}`);
   return 0;
@@ -98,6 +314,22 @@ function resumesWithin(globalRoot: string, sid: string, nowMs: number): number {
       && typeof entry.ts === 'string'
       && nowMs - Date.parse(entry.ts) < RESUME_WINDOW_MS;
   }).length;
+}
+
+/** Records the end of a reservation. A write that fails is reported, not thrown: the resume has already happened or failed. */
+function settleSafely(
+  sid: string,
+  globalRoot: string,
+  target: OfferTarget,
+  owner: ReservationOwner,
+  failure: string | null,
+  out: Out,
+): void {
+  try {
+    settleOffer(globalRoot, target, owner, failure, Date.now());
+  } catch (error) {
+    out(`${sid}: offers.json not updated: ${errorMessage(error)}`);
+  }
 }
 
 function resumeOne(
@@ -146,14 +378,50 @@ function resumeOne(
     return 3;
   }
 
+  // Reserved before tmux starts: another process resuming the same interruption is refused until this one settles it.
+  const target = targetOf(candidate);
+  const lookup = options.processInfo ?? processInfo;
+  let reserved: ReserveResult;
+  try {
+    reserved = reserveOffer(globalRoot, candidate.omcRoot, target, lookup, Date.now(), {
+      auto: options.auto,
+    });
+  } catch (error) {
+    out(`${sid}: ${errorMessage(error)}; not resumed`);
+    return 1;
+  }
+  if (reserved.outcome !== 'reserved') {
+    if (reserved.outcome === 'settled') return 0;
+    if (reserved.outcome === 'held') {
+      out(`${sid}: another process is resuming it; not resumed`);
+      return 2;
+    }
+    out(`${sid}: session record changed after the scan; not resumed`);
+    return 2;
+  }
+  const { owner } = reserved;
+
   // A tmux server started here takes its environment from this process: the switches loaded from the default folder stay out of it.
   takeLoadedSwitches();
   try {
-    tmuxExec(['new-session', '-d', '-s', sessionName(sid), '-c', candidate.cwd, command], { stripTmux: true });
+    const marked = markLaunching(globalRoot, candidate.omcRoot, target, owner, Date.now());
+    if (marked !== 'marked') {
+      out(`${sid}: ${marked === 'held' ? 'another process is resuming it' : 'session record changed after the scan'}; not resumed`);
+      return 2;
+    }
   } catch (error) {
-    out(`${sid}: tmux did not start the session: ${error instanceof Error ? error.message : String(error)}`);
+    out(`${sid}: ${errorMessage(error)}; not resumed`);
     return 1;
   }
+  try {
+    tmuxExec(['new-session', '-d', '-s', sessionName(sid), '-c', candidate.cwd, command], { stripTmux: true });
+  } catch (error) {
+    const reason = `tmux did not start the session: ${errorMessage(error)}`;
+    settleSafely(sid, globalRoot, target, owner, reason, out);
+    out(`${sid}: ${reason}`);
+    return 1;
+  }
+  settleSafely(sid, globalRoot, target, owner, null, out);
   appendJsonLine(resumeLogPath(globalRoot), { ts: new Date().toISOString(), sessionId: sid, event: 'resume' });
   out(`${sid}: resumed in tmux session ${sessionName(sid)} (cwd ${candidate.cwd})`);
   return 0;
@@ -161,6 +429,10 @@ function resumeOne(
 
 export async function recoverResumeCommand(sids: string[], options: ResumeOptions = {}, out: Out = console.log): Promise<number> {
   const { globalRoot, bootTime } = settings(options);
+  if (!readOffers(globalRoot).ok) {
+    out(offersUnreadableMessage(globalRoot));
+    return 1;
+  }
   const max = options.max ?? DEFAULT_MAX_RESUMES;
   for (const sid of sids.slice(max)) out(`${sid}: skipped, over --max ${max}`);
 
@@ -188,12 +460,93 @@ export async function recoverAutoCommand(
     out('omc recover auto needs OMC_RECOVER=1');
     return 1;
   }
+  const { globalRoot, bootTime } = settings(options);
+  const offers = readOffers(globalRoot);
+  if (!offers.ok) {
+    out(offersUnreadableMessage(globalRoot));
+    return 1;
+  }
   const { candidates, unknown } = scanAll(options);
   // These hosts could not be read this time: nothing is resumed for them, and the operator is told why.
   for (const session of unknown) out(`${session.sessionId}: host could not be read; not resumed`);
-  const sids = candidates
-    .filter((candidate) => candidate.reason === 'boot-changed' && candidate.kind !== 'degraded_history')
-    .map((candidate) => candidate.sessionId);
+  const { verdicts, rows } = ageVerdicts(candidates, bootTime, readAgeCutoffs(globalRoot).cutoffs);
+  // Only the sessions a restart interrupted are recorded: a host-exited session of the current start is not resumed by auto.
+  const restartRows = rows.filter((row) => row.candidate.reason === 'boot-changed');
+  if (restartRows.length > 0) {
+    try {
+      saveAgeCutoffs(globalRoot, restartRows);
+    } catch (error) {
+      out(`age cutoffs not saved: ${errorMessage(error)}`);
+    }
+  }
+  const sids: string[] = [];
+  for (const candidate of candidates) {
+    if (candidate.reason !== 'boot-changed' || candidate.kind === 'degraded_history') continue;
+    // A dismissed or failed interruption is not offered again by auto; an explicit resume still takes it.
+    const offer = offerOfInterruption(offers.offers, targetOf(candidate));
+    if (offer?.state === 'dismissed' || offer?.state === 'failed') continue;
+    const verdict = verdicts.get(candidate.sessionId);
+    if (verdict) {
+      out(`${candidate.sessionId}: skipped, ${verdict.reason} (last activity ${verdict.at})`);
+      continue;
+    }
+    sids.push(candidate.sessionId);
+  }
   if (sids.length === 0) return 0;
-  return recoverResumeCommand(sids, options, out);
+  return recoverResumeCommand(sids, { ...options, auto: true }, out);
+}
+
+/**
+ * Dismisses interrupted sessions: they leave `list` and `auto` until their record changes. `resume <id>` still resumes them. A session
+ * whose resume another live process holds is not dismissed (exit 2), so the dismissal cannot hand it to a second resume.
+ */
+export async function recoverDismissCommand(
+  sids: string[],
+  options: ScanSettings & { all?: boolean } = {},
+  out: Out = console.log,
+): Promise<number> {
+  const { globalRoot } = settings(options);
+  if (!readOffers(globalRoot).ok) {
+    out(offersUnreadableMessage(globalRoot));
+    return 1;
+  }
+  const { candidates } = scanAll(options);
+  const wanted = options.all ? candidates.map((candidate) => candidate.sessionId) : sids;
+  if (wanted.length === 0) {
+    out('no interrupted sessions');
+    return 0;
+  }
+  let code = 0;
+  const found: RecoverCandidate[] = [];
+  for (const sid of wanted) {
+    const candidate = candidates.find((item) => item.sessionId === sid);
+    if (candidate) {
+      found.push(candidate);
+    } else {
+      out(`${sid}: not an interrupted session`);
+      code = 2;
+    }
+  }
+  let result: DismissResult = { held: [], changed: [] };
+  try {
+    if (found.length > 0) {
+      const targets = found.map((candidate) => ({ ...targetOf(candidate), omcRoot: candidate.omcRoot }));
+      result = dismissOffers(globalRoot, targets, options.processInfo ?? processInfo, Date.now());
+    }
+  } catch (error) {
+    out(`offers.json not updated: ${errorMessage(error)}`);
+    return 1;
+  }
+  for (const candidate of found) {
+    if (result.held.includes(candidate.sessionId)) {
+      out(`${candidate.sessionId}: another process is resuming it; not dismissed`);
+      code = 2;
+    } else if (result.changed.includes(candidate.sessionId)) {
+      out(`${candidate.sessionId}: session record changed after the scan; not dismissed`);
+      code = 2;
+    } else {
+      out(`${candidate.sessionId}: dismissed`);
+    }
+  }
+  return code;
 }

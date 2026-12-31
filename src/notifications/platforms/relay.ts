@@ -166,7 +166,7 @@ function queueOrFail(
       body: queued,
     });
     const retry = stored ? "queued for retry" : "the retry could not be queued";
-    return { platform: RELAY_PLATFORM_ID, success: false, error: `${error}; ${retry}` };
+    return { platform: RELAY_PLATFORM_ID, success: false, error: `${error}; ${retry}`, ...(stored ? { queued: true as const } : {}) };
   }
   return { platform: RELAY_PLATFORM_ID, success: false, error };
 }

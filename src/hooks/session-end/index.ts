@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as readline from 'readline';
+import { spawnSync } from 'child_process';
 import { runSessionEndDeferredAction } from './callbacks.js';
 import { getOMCConfig } from '../../features/auto-update.js';
 import { buildConfigFromEnv, getEnabledPlatforms, getNotificationConfig } from '../../notifications/config.js';
@@ -14,7 +15,7 @@ import { sweepStaleCheckpoints, sweepStaleSessionState } from './stale-state.js'
 import { releaseOwnerClaims } from '../../../scripts/lib/file-edit-claims.mjs';
 import { presenceProfileForState, presenceProfilesConfigured, type PresenceReading } from '../../lib/presence.js';
 import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, readModeStateWithMeta } from '../../lib/mode-state-io.js';
-import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareSessionEndManifest, readSessionEndJob } from './cleanup-manifest.js';
+import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, keepTeamsAfterRestart, prepareSessionEndManifest, readSessionEndJob } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
 import { spawnSessionEndWorker } from './worker.js';
 import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
@@ -986,6 +987,12 @@ export async function rebindSessionOwnedTeamsOnTransition(directory: string, ses
   return moved;
 }
 
+/** `systemctl is-system-running` answers `stopping` while the system shuts down. No answer within a second counts as not stopping. */
+function systemIsStopping(): boolean {
+  const probe = spawnSync('systemctl', ['is-system-running'], { encoding: 'utf8', timeout: 1_000, windowsHide: true });
+  return probe.error === undefined && typeof probe.stdout === 'string' && probe.stdout.trim() === 'stopping';
+}
+
 export async function cleanupSessionOwnedTeams(
   directory: string,
   sessionId: string,
@@ -1006,6 +1013,11 @@ export async function cleanupSessionOwnedTeams(
   ];
 
   if (teamNames.length === 0) {
+    return { attempted, cleaned, failed };
+  }
+
+  // A system that is stopping is going down: its teams are kept for the next start instead of being shut down now.
+  if (keepTeamsAfterRestart() && process.platform === 'linux' && systemIsStopping()) {
     return { attempted, cleaned, failed };
   }
 
@@ -1074,6 +1086,7 @@ export async function cleanupSessionOwnedTeams(
         instanceId,
         force: true,
         timeoutMs: 0,
+        closedBy: 'leader-session-ended',
       });
       if (shutdown.outcome === 'cleaned') {
         cleaned.push(teamName);

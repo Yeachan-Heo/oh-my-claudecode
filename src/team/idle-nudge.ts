@@ -16,9 +16,11 @@ import {
   classifyPane,
   observePane,
   paneHasActiveTask,
+  paneHasChoiceDialog,
   paneLooksReady,
 } from './pane-readiness.js';
 import type { CliAgentType } from './model-contract.js';
+import { reconcileWithPane, type ProviderStateRecord } from './provider-state.js';
 import {
   captureOwnedTeamPane,
   type WorkerPaneOwnership,
@@ -70,6 +72,11 @@ export interface NudgeAuthority {
    */
   getProviderLiveness: (paneId: string) => Promise<WorkerProviderLiveness>;
   /**
+   * Provider state of one persisted worker pane, as the provider reported it for
+   * this launch attempt. Without it, or when it yields null, nudging follows the screen alone.
+   */
+  getProviderState?: (paneId: string) => Promise<ProviderStateRecord | null>;
+  /**
    * Perform final authority validation and transport while holding the
    * original instance lifecycle lock. Returning false means no delivery was
    * proven and must not increment counters.
@@ -107,13 +114,69 @@ export async function isPaneIdle(
   ownership: WorkerPaneOwnership,
   provider?: CliAgentType,
 ): Promise<boolean> {
-  const captured = await capturePane(ownership);
+  return isCapturedPaneIdle(await capturePane(ownership), provider);
+}
+
+function isCapturedPaneIdle(captured: string, provider: CliAgentType | undefined): boolean {
   if (!captured) return false;
   return (
     classifyPane(observePane(captured, provider)).kind === 'idle' &&
     paneLooksReady(captured, provider) &&
     !paneHasActiveTask(captured, provider)
   );
+}
+
+/** Reads the provider state for a pane. A read that throws counts as no state. */
+export async function readNudgeProviderState(
+  authority: Pick<NudgeAuthority, 'getProviderState'>,
+  paneId: string,
+): Promise<ProviderStateRecord | null> {
+  try {
+    return (await authority.getProviderState?.(paneId)) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the provider state holds a nudge back against one capture of its pane.
+ * A working or waiting provider is in a turn or on a question, and a usage-limit
+ * failure is not answered by a nudge. Any other state, or none, leaves the screen to decide.
+ */
+export function nudgeHeldByProviderState(
+  state: ProviderStateRecord | null,
+  captured: string,
+  provider: CliAgentType | undefined,
+  nowMs: number,
+): boolean {
+  if (state === null) return false;
+  const signals = observePane(captured, provider);
+  const reconciled = reconcileWithPane(state, {
+    busy: signals.busy,
+    idle: classifyPane(signals).kind === 'idle',
+    choiceOpen: paneHasChoiceDialog(captured, provider),
+  }, nowMs);
+  if (reconciled === null) return false;
+  return reconciled.state === 'working'
+    || reconciled.state === 'waiting'
+    || (reconciled.state === 'failed' && reconciled.reason === 'usage_limit_exceeded');
+}
+
+/**
+ * Idle and not held back by provider state. The pane is captured once, and the
+ * provider state, when there is one, is reconciled against that same capture.
+ */
+async function isPaneTakingNudge(
+  paneId: string,
+  ownership: WorkerPaneOwnership,
+  authority: NudgeAuthority,
+  nowMs: number,
+): Promise<boolean> {
+  const provider = authority.getWorkerProvider?.(paneId);
+  const captured = await capturePane(ownership);
+  if (!isCapturedPaneIdle(captured, provider)) return false;
+  const state = await readNudgeProviderState(authority, paneId);
+  return !nudgeHeldByProviderState(state, captured, provider, nowMs);
 }
 
 // ---------------------------------------------------------------------------
@@ -210,7 +273,7 @@ export class NudgeTracker {
       }
 
       const idle = (await authority.getProviderLiveness(paneId)) !== 'dead'
-        && await isPaneIdle(ownership, authority.getWorkerProvider?.(paneId));
+        && await isPaneTakingNudge(paneId, ownership, authority, now);
 
       if (!idle) {
         // Pane is active — reset idle tracking

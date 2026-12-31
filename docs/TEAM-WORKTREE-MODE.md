@@ -18,7 +18,7 @@ When worktree mode is active, OMC uses this stable layout:
 | Team-specific coordination root | `<repo>/.omc/state/team/<team-name>` in the leader workspace; `<repo>` is the repository root even when the team was started from a subdirectory |
 | Worker cwd | The worker's `worktree_path` |
 | Worker coordination | `OMC_TEAM_STATE_ROOT` points back to the team-specific leader-owned coordination root |
-| Worker instructions | Worktree-root `AGENTS.md` is installed with backup/restore safeguards |
+| Worker instructions | Worktree-root AGENTS.md holds the worker block first and the repository's own AGENTS.md below it; the original is restored at cleanup |
 
 Workers must keep using `omc team api ...` lifecycle and mailbox operations against the team-specific coordination root. They must not create or mutate a separate local `.omc/state` inside their worker worktree when `OMC_TEAM_STATE_ROOT` is available; for worktree-backed workers it should point at `<repo>/.omc/state/team/<team-name>`.
 
@@ -86,9 +86,11 @@ When OMC fast-forwards a leader checkout to a published merge and a hook refuses
 
 Once the blocker is gone, the next poll retries publication from that left-over checkout. A retry succeeds when the checkout still matches the candidate on the paths the merge updates; if a hook or user staged a differing edit to a merged path, Git refuses the retry with its local-changes error and the checkout keeps the content until that edit is committed or set aside. Locks, rebase-in-progress and multiple-holder checks still decide whether the merge may be attempted.
 
-## Claude Code folder trust
+## Folder trust
 
-A worker's Claude Code session stops at the "Yes, I trust this folder" dialog when it starts in a folder Claude Code has not seen before, such as a new worktree. `omc team` never answers that dialog, because trusting a folder enables its settings and hooks. The start then fails with `claude_directory_consent_required`, and `omc team` prints the folder to trust. Run `claude` once in that folder (the worker worktree, listed by `git worktree list`), choose "Yes, I trust this folder", exit Claude Code, and run `omc team` again.
+- Claude Code asks whether to trust a folder when a worker starts in one it has not trusted. A worktree uses the trust of the repository's main checkout, so the question appears only when that checkout is untrusted; `git worktree list` shows the main checkout first. A separate nested repository, such as a submodule, needs its own trust. The start then fails with `claude_directory_consent_required`, and `omc team` prints how to trust the main checkout.
+- Codex asks the same kind of question about the folder a worker starts in. The start then fails with `codex_workspace_untrusted`, and `omc team` prints how to trust the folder. Whether trust of the main checkout also covers a worktree for Codex is not verified; the printed hint names both folders.
+- OMC never answers these questions, because trusting a folder enables its settings and hooks.
 
 ## CLI and status expectations
 

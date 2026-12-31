@@ -74,6 +74,7 @@ import type {
   RecoverDeadWorkerV2Result,
   RecoverDeadWorkerV2Warning,
 } from './types.js';
+import { isValidTeamHostBoot } from './types.js';
 
 import {
   adoptRecoveryReservations as adoptRecoveryReservationsImpl,
@@ -83,6 +84,9 @@ import {
   transitionTaskStatus as transitionTaskStatusImpl,
   releaseTaskClaim as releaseTaskClaimImpl,
   renewTaskClaim as renewTaskClaimImpl,
+  reopenFailedTask as reopenFailedTaskImpl,
+  type ReopenFailedTaskInput,
+  type ReopenFailedTaskResult,
   listTasks as listTasksImpl,
   createTaskRecord,
   validateTaskDependencies,
@@ -95,6 +99,7 @@ import {
 } from './task-recovery-checkpoint.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
 import { isTeamRoutingEnabled } from './routing-state.js';
+import { resolveTaskFailureLimit } from './state/task-failures.js';
 import { recordTrackRecordOutcome, trackRecordKey } from './track-record.js';
 
 // Re-export types for consumers
@@ -376,6 +381,7 @@ function configFromManifest(manifest: TeamManifestV2): TeamConfig {
     name: manifest.name,
     ...(manifest.instance_id ? { instance_id: manifest.instance_id } : {}),
     ...(manifest.tmux_server_identity ? { tmux_server_identity: manifest.tmux_server_identity } : {}),
+    ...(manifest.host_boot !== undefined ? { host_boot: manifest.host_boot } : {}),
     task: manifest.task,
     agent_type: 'claude',
     policy: manifest.policy,
@@ -393,6 +399,7 @@ function configFromManifest(manifest: TeamManifestV2): TeamConfig {
     worktree_mode: manifest.worktree_mode,
     ...(manifest.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: manifest.pr_flow_base_branch } : {}),
     ...(manifest.track_record_enabled !== undefined ? { track_record_enabled: manifest.track_record_enabled } : {}),
+    ...(manifest.task_failure_limit !== undefined ? { task_failure_limit: resolveTaskFailureLimit(manifest.task_failure_limit) } : {}),
     ...(manifest.stack_base === true ? { stack_base: true } : {}),
     leader_pane_id: manifest.leader_pane_id,
     hud_pane_id: manifest.hud_pane_id,
@@ -432,6 +439,7 @@ export async function teamReadConfig(teamName: string, cwd: string): Promise<Tea
   ]);
   if (!config && existsSync(configPath)) throw new Error('invalid_persisted_state');
   if (config && !isValidPersistedMaxWorkers(config.max_workers)) throw new Error('invalid_persisted_state');
+  if (config && config.host_boot !== undefined && !isValidTeamHostBoot(config.host_boot)) throw new Error('invalid_persisted_state');
   // Preserve raw V1 agentTypes provenance before any worker canonicalization.
   // Canonicalization must not erase the only signal used to route legacy cleanup.
   if (config && Array.isArray((config as { agentTypes?: unknown[] }).agentTypes)) {
@@ -457,6 +465,7 @@ export async function teamReadManifest(teamName: string, cwd: string): Promise<T
   const manifestPath = absPath(cwd, TeamPaths.manifest(teamName));
   const manifest = await readJsonSafe<TeamManifestV2>(manifestPath);
   if (!manifest && existsSync(manifestPath)) throw new Error('invalid_persisted_state');
+  if (manifest && manifest.host_boot !== undefined && !isValidTeamHostBoot(manifest.host_boot)) throw new Error('invalid_persisted_state');
   return manifest ? normalizeTeamManifest(manifest) : null;
 }
 
@@ -739,6 +748,37 @@ async function readStackBase(teamName: string, taskId: string, cwd: string): Pro
 }
 
 /**
+ * The commit a stacked task starts from, or the reason its base cannot supply one. Pure: it reads only the base's record.
+ * The claim applies this rule before its worktree step, and so does the owned-task choice of a recovery.
+ */
+function stackBaseCommit(stackBase: StackBase): { ok: true; commit: string } | { ok: false; reason: string } {
+  if (stackBase.owner === null) return { ok: false, reason: 'the base task has no owner yet' };
+  if (stackBase.completionCommit === undefined) {
+    if (stackBase.completionRefusal !== undefined) {
+      return {
+        ok: false,
+        reason: `the base task ${stackBase.id} has no completion commit: ${stackBase.completionRefusal}. `
+          + 'Create a new base task, or create this task without base_task_id.',
+      };
+    }
+    return {
+      ok: false,
+      reason: `the base task ${stackBase.id} has no completion commit: its worker had no worktree when it completed. `
+        + 'Create a new base task, or create this task without base_task_id.',
+    };
+  }
+  return { ok: true, commit: stackBase.completionCommit };
+}
+
+/** The reason the stacked base refuses a claim of this task, undefined when the base does not refuse it. */
+export async function teamStackBaseRefusal(teamName: string, taskId: string, cwd: string): Promise<string | undefined> {
+  const stackBase = await readStackBase(teamName, taskId, cwd);
+  if (stackBase === undefined) return undefined;
+  const base = stackBaseCommit(stackBase);
+  return base.ok ? undefined : base.reason;
+}
+
+/**
  * The roster a claim sees. While a team starts up the leader may have written worker_count but not
  * the workers array yet, so worker_count alone announces worker-1..N (without launch data).
  */
@@ -783,6 +823,20 @@ async function isTeamWorkerClaimFenced(
   return current?.attempt_id !== launchAttemptId;
 }
 
+/**
+ * Whether a claim refuses this task for want of an approved plan: the team requires plan approval and the task changes
+ * code. The claim applies it, and so does the owned-task choice of a recovery, so both refuse the same tasks.
+ */
+export async function claimRefusedForPlanApproval(
+  teamName: string,
+  cwd: string,
+  governance: { plan_approval_required: boolean },
+  task: Pick<TeamTask, 'id' | 'requires_code_change'>,
+): Promise<boolean> {
+  if (!governance.plan_approval_required || !task.requires_code_change) return false;
+  return (await teamReadTaskApproval(teamName, task.id, cwd))?.status !== 'approved';
+}
+
 export async function teamClaimTask(
   teamName: string,
   taskId: string,
@@ -793,14 +847,9 @@ export async function teamClaimTask(
   const stackBase = await readStackBase(teamName, taskId, cwd);
   const config = await teamReadConfig(teamName, cwd);
   const governance = normalizeTeamGovernance(config?.governance, config?.policy);
-  if (governance.plan_approval_required) {
-    const task = await teamReadTask(teamName, taskId, cwd);
-    if (task?.requires_code_change) {
-      const approval = await teamReadTaskApproval(teamName, taskId, cwd);
-      if (!approval || approval.status !== 'approved') {
-        return { ok: false, error: 'blocked_dependency', dependencies: ['approval-required'] };
-      }
-    }
+  const task = await teamReadTask(teamName, taskId, cwd);
+  if (task && await claimRefusedForPlanApproval(teamName, cwd, governance, task)) {
+    return { ok: false, error: 'blocked_dependency', dependencies: ['approval-required'] };
   }
 
   const launchAttemptId = process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID;
@@ -809,8 +858,7 @@ export async function teamClaimTask(
     cwd,
     readTask: teamReadTask,
     claimGate: governance.plan_approval_required
-      ? async (task) => !task.requires_code_change
-        || (await teamReadTaskApproval(teamName, task.id, cwd))?.status === 'approved'
+      ? async (claimed) => !(await claimRefusedForPlanApproval(teamName, cwd, governance, claimed))
       : undefined,
     readTeamConfig: async (tn: string, c: string) => {
       const cfg = await teamReadConfig(tn, c);
@@ -833,22 +881,15 @@ export async function teamClaimTask(
     },
     prepareWorktree: () => {
       if (stackBase === undefined) return undefined;
-      if (stackBase.owner === null) return 'the base task has no owner yet';
       // The claim runs in the worker pane, which does not carry the leader's switch. Creation is the gate.
-      if (stackBase.completionCommit === undefined) {
-        if (stackBase.completionRefusal !== undefined) {
-          return `the base task ${stackBase.id} has no completion commit: ${stackBase.completionRefusal}. `
-            + 'Create a new base task, or create this task without base_task_id.';
-        }
-        return `the base task ${stackBase.id} has no completion commit: its worker had no worktree when it completed. `
-          + 'Create a new base task, or create this task without base_task_id.';
-      }
+      const base = stackBaseCommit(stackBase);
+      if (!base.ok) return base.reason;
       try {
         // The base is the commit the base task completed with, never the owner's live HEAD, which moves on afterwards.
         if (stackBase.owner === workerName) {
-          assertWorkerWorktreeHasBase(teamName, workerName, cwd, stackBase.completionCommit);
+          assertWorkerWorktreeHasBase(teamName, workerName, cwd, base.commit);
         } else {
-          advanceWorkerWorktreeToBase(teamName, workerName, cwd, stackBase.completionCommit);
+          advanceWorkerWorktreeToBase(teamName, workerName, cwd, base.commit);
         }
         return undefined;
       } catch (error) {
@@ -993,6 +1034,25 @@ export async function teamReleaseTaskClaim(
   cwd: string,
 ): Promise<ReleaseTaskClaimResult> {
   return releaseTaskClaimImpl(taskId, claimToken, workerName, {
+    teamName,
+    cwd,
+    readTask: teamReadTask,
+    readTeamConfig: teamReadConfig as (tn: string, c: string) => Promise<{ workers: Array<{ name: string }> } | null>,
+    withTaskClaimLock,
+    normalizeTask,
+    isTerminalTaskStatus: isTerminalTeamTaskStatus,
+    taskFilePath: (tn: string, tid: string, c: string) => canonicalTaskFilePath(tn, tid, c),
+    writeAtomic,
+  });
+}
+
+export async function teamReopenFailedTask(
+  teamName: string,
+  taskId: string,
+  input: ReopenFailedTaskInput,
+  cwd: string,
+): Promise<ReopenFailedTaskResult> {
+  return reopenFailedTaskImpl(taskId, input, {
     teamName,
     cwd,
     readTask: teamReadTask,
@@ -1527,9 +1587,14 @@ function isMonitorSnapshotState(value: unknown): value is TeamMonitorSnapshotSta
   if (!isPlainRecord(value.completedEventTaskIds)) return false;
   if (!mapFields.every((field) => value[field] === undefined || isPlainRecord(value[field]))) return false;
   if (value.workerLivenessByName !== undefined && !isPlainRecord(value.workerLivenessByName)) return false;
+  if (value.workerActivityByName !== undefined && !isPlainRecord(value.workerActivityByName)) return false;
+  if (value.workerTurnBaselineByName !== undefined && !isPlainRecord(value.workerTurnBaselineByName)) return false;
   if (!recordValuesAre('taskStatusById', (entry) => typeof entry === 'string')
     || !recordValuesAre('workerAliveByName', (entry) => typeof entry === 'boolean')
     || !recordValuesAre('workerLivenessByName', (entry) => entry === 'alive' || entry === 'dead' || entry === 'unknown')
+    || !recordValuesAre('workerActivityByName', (entry) => isPlainRecord(entry) && typeof entry.digest === 'string' && typeof entry.changed_at === 'string'
+      && (entry.status === undefined || typeof entry.status === 'string'))
+    || !recordValuesAre('workerTurnBaselineByName', (entry) => isPlainRecord(entry) && typeof entry.task_id === 'string' && typeof entry.turn_count === 'number' && Number.isFinite(entry.turn_count))
     || !recordValuesAre('workerStateByName', (entry) => typeof entry === 'string')
     || !recordValuesAre('workerTurnCountByName', (entry) => typeof entry === 'number' && Number.isFinite(entry))
     || !recordValuesAre('workerTaskIdByName', (entry) => typeof entry === 'string')
@@ -1568,6 +1633,8 @@ export async function teamReadMonitorSnapshot(
     workerStateByName: state.value.workerStateByName ?? {},
     workerTurnCountByName: state.value.workerTurnCountByName ?? {},
     workerTaskIdByName: state.value.workerTaskIdByName ?? {},
+    ...(state.value.workerTurnBaselineByName ? { workerTurnBaselineByName: state.value.workerTurnBaselineByName } : {}),
+    ...(state.value.workerActivityByName ? { workerActivityByName: state.value.workerActivityByName } : {}),
     mailboxNotifiedByMessageId: state.value.mailboxNotifiedByMessageId ?? {},
     completedEventTaskIds: state.value.completedEventTaskIds,
     ...(state.value.monitorTimings ? { monitorTimings: state.value.monitorTimings } : {}),

@@ -60,6 +60,12 @@ export const guide: GuideFile = {
         { feature: 'team-routing', why: 'There you choose the program for each role, for example by these counts.' },
       ],
     },
+    'team-history': {
+      does: 'Keeps a record of each closed omc team: its workers and their branches, its tasks with titles and outcomes, and when and why it closed. omc team list and show read the records, so a closed team can still be looked up after its state files are gone.',
+      when: 'You shut a team down and want to look up later which worker had which branch, or why one task failed.',
+      after: 'Only a team that closes with OMC_TEAM_HISTORY=1 set gets a record, so set it before omc team shutdown. Descriptions and messages are not stored; titles and outcomes of up to 200 tasks are. Only the 50 newest records of a project are kept. A failed write is reported and the team still closes.',
+      with: [],
+    },
     'file-locks': {
       does: 'Tells Claude who else is working on a file. The first edit marks the file as taken. When another Claude agent or session in the same project folder writes to it, that one gets a line with the holder, its session, its branch and the time.',
       when: 'Two Claude sessions work in one folder, and the second is about to overwrite what the first wrote a minute ago.',
@@ -179,15 +185,19 @@ export const guide: GuideFile = {
   },
   options: {
     OMC_HOST_LOAD_GATE_DISABLED: 'For a start that must go through although the check is set to refuse. Set OMC_HOST_LOAD_GATE_DISABLED=1 in your terminal; any value counts, even 0. Remove it afterwards, or no later start is checked.',
+    OMC_KEEP_TEAMS_AFTER_RESTART: 'Off by default. Set it to 1 and the cleanup of an old session leaves its team in place while the computer shuts down and after it restarted. Off, the team is shut down. On macOS and Windows it works only after the restart.',
     OMC_TEAM_ALLOW_KILL_CURRENT_SESSION: 'For people who work inside the team\'s own tmux session and want cleanup to close it. Your terminal there closes as well, with everything that runs in it. Off, cleanup refuses to end the session you are in.',
     OMC_TEAM_AUTO_INTERRUPT_RETRY: 'On by default, and only for teams in the terminal app cmux. A message left unsent in the input line of a busy worker is sent once more when the worker is free. Turn it off if you want to send such messages yourself.',
     OMC_TEAM_KILL_PANE_TREE: 'Turn it on if test servers or other programs keep running after a team has ended. OMC then ends every program started in the tmux pane of a worker before it closes the pane, also one you wanted to keep.',
     OMC_TEAM_NO_RC: 'Turn it on if .bashrc or .zshrc slows or breaks the start of workers. OMC then does not load it again in the start command. The pane\'s own shell may still read it first (zsh always does). What only that file sets may be missing.',
+    OMC_TEAM_PREFLIGHT: 'Off by default. Set OMC_TEAM_PREFLIGHT=1 to check a team before any pane opens and refuse a start that would fail, such as Claude workers under the root account. To skip one check, list its code in OMC_TEAM_PREFLIGHT_SKIP.',
     OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS: 'Turn it on if omc team status tells you to keep waiting although the AI programs have ended and only their panes are open. When no program is left running, the advice becomes to start a new team or bring the workers back.',
     OMC_TEAM_SERVER_DISABLE_AUTOSTART: 'Only for people who once added the old team MCP server to their settings by hand. The server no longer starts, so Claude loses its team tools. The command omc team does not need it.',
     OMC_TEAM_PHASE_STRICT_FAILURES: 'For people or scripts that watch the state of a team. When no work is left and a task has failed for good, the team counts as failed even if other tasks succeeded. Off, it can go on showing that it is working or fixing.',
     OMC_TEAM_STRICT_MANIFEST_READ: 'For people who look for the cause of damaged team files. OMC keeps two files about each team. With this on, commands for the team stop with an error when manifest.json is damaged. Off, OMC goes on if config.json is sound.',
+    OMC_TEAM_TASK_FAILURE_LIMIT: 'For people who want a record of failed team tasks. OMC writes each failure and this limit into the team files; 0 turns the limit off. Refusing a task at the limit comes later, so for now the number changes nothing a worker does.',
     OMC_TEAM_WORKER_PERMISSIONS: 'guarded gives Claude and Codex workers fixed limits and refuses the rest without asking; team.workerAllow in your config allows Claude more. probe uses your own permission rules, if you have any. Other programs keep full rights.',
+    OMC_TEAM_WORKER_REPORTS: 'Off by default. Set it to 1 to learn that a usage limit or login problem stopped a Claude worker. The leader gets one message; omc team status and omc team wait show the error. Nothing is restarted. Needs OMC installed as a plugin.',
     OMC_TEAM_CONTAINER_MASK_GIT: 'For work you do not trust. Workers in containers cannot change git\'s folder or the hooks in it, scripts git runs here. Hooks kept in the project (.husky) stay writable. They cannot commit, so do not use it with pull requests or auto-merge.',
   },
 };

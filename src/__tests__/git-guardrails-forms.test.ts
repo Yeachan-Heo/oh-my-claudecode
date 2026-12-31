@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { renderTeamApiJsonStdin, renderTeamApiText } from '../../scripts/lib/team-api-text-command.mjs';
 
 const REPO_ROOT = resolve(__dirname, '..', '..');
 const GUARD = resolve(REPO_ROOT, 'scripts', 'git-guardrails.mjs');
@@ -105,5 +106,30 @@ describe('git guardrails: destructive forms missing from the block list', () => 
     const r = runGuard(command);
     expect(Date.now() - started).toBeLessThan(2000);
     expect(r.status, r.stderr).toBe(2);
+  });
+});
+
+describe('git guardrails: report text of a rendered team API command', () => {
+  const report = "The bug needs this:\ngit reset --hard\nthen it's gone";
+  const forms = ['omc', 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs'].flatMap((prefix): Array<[string, string]> => [
+    [`${prefix}, text form`, renderTeamApiText({ prefix, operation: 'send-message', input: { team_name: 't' }, field: 'body', text: report })],
+    [`${prefix}, text form with --json`, renderTeamApiText({ prefix, operation: 'send-message', input: { team_name: 't' }, field: 'body', text: report, jsonOutput: true })],
+    [`${prefix}, JSON form`, renderTeamApiJsonStdin({ prefix, operation: 'send-message', json: { team_name: 't', body: 'run `git reset --hard` or $(git clean -fd)' } })],
+  ]);
+
+  it.each(forms)('lets the report through: %s', (_name, command) => {
+    expect(runGuard(command)).toEqual({ status: 0, stderr: '' });
+  });
+
+  it.each(forms)('still refuses a command after the report: %s', (_name, command) => {
+    expect(runGuard(`${command}\ngit reset --hard`).status).toBe(2);
+  });
+
+  it.each([
+    ['an unquoted marker, whose text the shell expands', (command: string) => command.replace("<<'OMC_TEXT'", '<<OMC_TEXT').replace('git reset --hard', '$(git reset --hard)')],
+    ['a pipe into a shell', (command: string) => command.replace("<<'OMC_TEXT'", "<<'OMC_TEXT' | sh")],
+    ['a marker line inside the text', (command: string) => command.replace('git reset --hard', 'OMC_TEXT\ngit reset --hard')],
+  ])('still refuses %s', (_name, change) => {
+    expect(runGuard(change(forms[0]![1])).status).toBe(2);
   });
 });

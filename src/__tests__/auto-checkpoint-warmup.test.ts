@@ -1,0 +1,243 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { listCheckpoints } from '../features/checkpoint/index.js';
+// @ts-expect-error Hook helper is a JS module loaded directly by the tests; it has no declaration file.
+import { AUTO_CHECKPOINT_STREAK_NOTICE, AUTO_CHECKPOINT_TIMEOUT_NOTICE, onPreTool, onTurn } from '../../scripts/lib/auto-checkpoint.mjs';
+// @ts-expect-error Launcher is a JS module loaded directly by the tests; it has no declaration file.
+import { startCheckpointWarmup } from '../../scripts/lib/checkpoint-warmup-launch.mjs';
+
+const WARMUP_SCRIPT = fileURLToPath(new URL('../../scripts/checkpoint-warmup.mjs', import.meta.url));
+const WARMUP_TEXT = 'indexes the files in the background';
+
+const dirs: string[] = [];
+const savedWarmupSwitch = process.env.OMC_CHECKPOINT_WARMUP;
+
+/** Sets OMC_CHECKPOINT_WARMUP to a value, or unsets it for undefined. The afterEach below puts back the value the run started with. */
+function setWarmupSwitch(value: string | undefined): void {
+  if (value === undefined) delete process.env.OMC_CHECKPOINT_WARMUP;
+  else process.env.OMC_CHECKPOINT_WARMUP = value;
+}
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  setWarmupSwitch(savedWarmupSwitch);
+  while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  dirs.push(dir);
+  return dir;
+}
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+}
+
+/** A repository with one commit and one untracked file that the snapshot takes. */
+function gitRepo(): string {
+  const dir = tempDir('omc-warm-repo-');
+  git(dir, ['init', '-q']);
+  git(dir, ['config', 'core.autocrlf', 'false']);
+  writeFileSync(join(dir, 'a.txt'), 'a\n');
+  git(dir, ['add', 'a.txt']);
+  git(dir, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'init']);
+  return dir;
+}
+
+/** A PreToolUse call of the Write tool, the first write of the agent in the current turn. */
+function writeCall(cwd: string, stateDir: string, extra: Record<string, unknown>): Promise<string | undefined> {
+  return onPreTool({ sessionId: 's1', toolName: 'Write', agentId: 'ag1', cwd, stateDir, ...extra });
+}
+
+describe('without OMC_CHECKPOINT_WARMUP=1', () => {
+  beforeEach(() => setWarmupSwitch(undefined));
+
+  it.each([
+    ['unset', undefined],
+    ['0', '0'],
+    ['true', 'true'],
+  ])('starts no warm-up and keeps the old notice once a session when the switch is %s', async (_label: string, value: string | undefined) => {
+    setWarmupSwitch(value);
+    vi.stubEnv('OMC_AUTO_COMMIT', '');
+    const dir = gitRepo();
+    const stateDir = tempDir('omc-warm-state-');
+    const startWarmup = vi.fn((_directory: string, _options: unknown) => true);
+    const notices: Array<string | undefined> = [];
+    for (const turn of [1, 2]) {
+      await onTurn({ sessionId: 's1', prompt: `turn ${turn}`, cwd: dir, stateDir });
+      notices.push(await writeCall(dir, stateDir, { timeoutMs: 0, startWarmup }));
+    }
+
+    expect(startWarmup).not.toHaveBeenCalled();
+    expect(notices).toEqual([AUTO_CHECKPOINT_TIMEOUT_NOTICE, undefined]);
+    // The state keeps no counter of the warm-up: it is the state of the hook without warm-up.
+    const state = JSON.parse(readFileSync(join(stateDir, 'sessions', 's1', 'auto-checkpoint.json'), 'utf8'));
+    expect(state).not.toHaveProperty('snapshotTimeoutTurns');
+    expect(state).not.toHaveProperty('lastTimeoutTurn');
+  });
+
+  it('never gives the streak notice, however many turns time out', async () => {
+    vi.stubEnv('OMC_AUTO_COMMIT', '');
+    const dir = gitRepo();
+    const stateDir = tempDir('omc-warm-state-');
+    const startWarmup = vi.fn((_directory: string, _options: unknown) => false);
+    const notices: Array<string | undefined> = [];
+    for (const turn of [1, 2, 3]) {
+      await onTurn({ sessionId: 's1', prompt: `turn ${turn}`, cwd: dir, stateDir });
+      notices.push(await writeCall(dir, stateDir, { timeoutMs: 0, startWarmup }));
+    }
+
+    expect(notices).toEqual([AUTO_CHECKPOINT_TIMEOUT_NOTICE, undefined, undefined]);
+    expect(notices).not.toContain(AUTO_CHECKPOINT_STREAK_NOTICE);
+  });
+
+  it('does not reset the notice after a turn that gets its point', async () => {
+    vi.stubEnv('OMC_AUTO_COMMIT', '');
+    const dir = gitRepo();
+    const stateDir = tempDir('omc-warm-state-');
+    const startWarmup = vi.fn((_directory: string, _options: unknown) => false);
+    await onTurn({ sessionId: 's1', prompt: 'turn 1', cwd: dir, stateDir });
+    expect(await writeCall(dir, stateDir, { timeoutMs: 0, startWarmup })).toBe(AUTO_CHECKPOINT_TIMEOUT_NOTICE);
+
+    await onTurn({ sessionId: 's1', prompt: 'turn 2', cwd: dir, stateDir });
+    expect(await writeCall(dir, stateDir, { startWarmup })).toBeUndefined();
+    expect(listCheckpoints(dir).some((entry) => entry.label.startsWith('auto t2 '))).toBe(true);
+
+    await onTurn({ sessionId: 's1', prompt: 'turn 3', cwd: dir, stateDir });
+    expect(await writeCall(dir, stateDir, { timeoutMs: 0, startWarmup })).toBeUndefined();
+  });
+});
+
+describe('warm-up after a timed-out snapshot', () => {
+  beforeEach(() => setWarmupSwitch('1'));
+
+  it('starts the warm-up of the repository and says so in the timeout notice', async () => {
+    vi.stubEnv('OMC_AUTO_COMMIT', '');
+    const dir = gitRepo();
+    const stateDir = tempDir('omc-warm-state-');
+    const startWarmup = vi.fn((_directory: string, _options: unknown) => true);
+    await onTurn({ sessionId: 's1', prompt: 'fix bug', cwd: dir, stateDir });
+
+    const notice = await writeCall(dir, stateDir, { timeoutMs: 0, startWarmup });
+
+    expect(startWarmup).toHaveBeenCalledTimes(1);
+    expect(startWarmup.mock.calls[0][0]).toBe(dir);
+    expect(notice).toContain(AUTO_CHECKPOINT_TIMEOUT_NOTICE);
+    expect(notice).toContain(WARMUP_TEXT);
+  });
+
+  it('leaves the warm-up out of the notice when the warm-up does not start', async () => {
+    vi.stubEnv('OMC_AUTO_COMMIT', '');
+    const dir = gitRepo();
+    const stateDir = tempDir('omc-warm-state-');
+    const startWarmup = vi.fn((_directory: string, _options: unknown) => false);
+    await onTurn({ sessionId: 's1', prompt: 'fix bug', cwd: dir, stateDir });
+
+    const notice = await writeCall(dir, stateDir, { timeoutMs: 0, startWarmup });
+
+    expect(startWarmup).toHaveBeenCalledTimes(1);
+    expect(notice).toBe(AUTO_CHECKPOINT_TIMEOUT_NOTICE);
+  });
+
+  it('starts the warm-up once for a directory outside git, too', async () => {
+    vi.stubEnv('OMC_AUTO_COMMIT', '');
+    vi.stubEnv('OMC_AUTO_CHECKPOINT', '1');
+    const dir = tempDir('omc-warm-plain-');
+    const stateDir = tempDir('omc-warm-state-');
+    const startWarmup = vi.fn((_directory: string, _options: unknown) => false);
+    await onTurn({ sessionId: 's1', prompt: 'fix bug', cwd: dir, stateDir });
+
+    await writeCall(dir, stateDir, { timeoutMs: 0, startWarmup });
+
+    expect(startWarmup).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives the timeout notice on the first timed-out turn and the streak notice on the third, once', async () => {
+    vi.stubEnv('OMC_AUTO_COMMIT', '');
+    const dir = gitRepo();
+    const stateDir = tempDir('omc-warm-state-');
+    const startWarmup = vi.fn((_directory: string, _options: unknown) => false);
+    const notices: Array<string | undefined> = [];
+
+    for (const turn of [1, 2, 3]) {
+      await onTurn({ sessionId: 's1', prompt: `turn ${turn}`, cwd: dir, stateDir });
+      notices.push(await writeCall(dir, stateDir, { timeoutMs: 0, startWarmup }));
+    }
+
+    expect(notices).toEqual([AUTO_CHECKPOINT_TIMEOUT_NOTICE, undefined, AUTO_CHECKPOINT_STREAK_NOTICE]);
+  });
+
+  it('lets the timeout notice come back after a turn that gets its point', async () => {
+    vi.stubEnv('OMC_AUTO_COMMIT', '');
+    const dir = gitRepo();
+    const stateDir = tempDir('omc-warm-state-');
+    const startWarmup = vi.fn((_directory: string, _options: unknown) => false);
+    for (const turn of [1, 2]) {
+      await onTurn({ sessionId: 's1', prompt: `turn ${turn}`, cwd: dir, stateDir });
+      await writeCall(dir, stateDir, { timeoutMs: 0, startWarmup });
+    }
+
+    await onTurn({ sessionId: 's1', prompt: 'turn 3', cwd: dir, stateDir });
+    expect(await writeCall(dir, stateDir, { startWarmup })).toBeUndefined();
+    expect(listCheckpoints(dir).some((entry) => entry.label.startsWith('auto t3 '))).toBe(true);
+
+    await onTurn({ sessionId: 's1', prompt: 'turn 4', cwd: dir, stateDir });
+    expect(await writeCall(dir, stateDir, { timeoutMs: 0, startWarmup })).toBe(AUTO_CHECKPOINT_TIMEOUT_NOTICE);
+  });
+
+  it('gives the timeout notice without the warm-up text when starting the warm-up throws', async () => {
+    vi.stubEnv('OMC_AUTO_COMMIT', '');
+    const dir = gitRepo();
+    const stateDir = tempDir('omc-warm-state-');
+    const startWarmup = vi.fn((_directory: string, _options: unknown): boolean => {
+      throw new Error('spawn failed');
+    });
+    await onTurn({ sessionId: 's1', prompt: 'fix bug', cwd: dir, stateDir });
+
+    const notice = await writeCall(dir, stateDir, { timeoutMs: 0, startWarmup });
+
+    expect(startWarmup).toHaveBeenCalledTimes(1);
+    expect(notice).toBe(AUTO_CHECKPOINT_TIMEOUT_NOTICE);
+  });
+
+  it('runs as a process: writes the index of the repository and exits 0', () => {
+    const dir = gitRepo();
+    writeFileSync(join(dir, 'big.txt'), 'x'.repeat(2048));
+
+    const result = spawnSync(process.execPath, [WARMUP_SCRIPT, dir], { encoding: 'utf8', timeout: 60_000 });
+
+    expect(result.status).toBe(0);
+    const index = join(dir, '.git', 'omc-checkpoint-index');
+    expect(existsSync(index)).toBe(true);
+    const tracked = execFileSync('git', ['ls-files'], { cwd: dir, encoding: 'utf8', env: { ...process.env, GIT_INDEX_FILE: index } });
+    expect(tracked).toContain('big.txt');
+  });
+
+  describe('startCheckpointWarmup', () => {
+    it('starts the warm-up script as a detached child and does not wait for it', () => {
+      const child = { on: vi.fn(), unref: vi.fn() };
+      const spawn = vi.fn((_command: string, _args: string[], _options: object) => child);
+
+      expect(startCheckpointWarmup('/repo', { env: {}, spawn })).toBe(true);
+
+      const [command, args, options] = spawn.mock.calls[0];
+      expect(command).toBe(process.execPath);
+      expect(existsSync(args[0])).toBe(true);
+      expect(args[1]).toBe('/repo');
+      expect(options).toMatchObject({ detached: true });
+      expect(child.unref).toHaveBeenCalledTimes(1);
+    });
+
+    it('starts nothing from a background child', () => {
+      const spawn = vi.fn((_command: string, _args: string[], _options: object) => ({ on: vi.fn(), unref: vi.fn() }));
+
+      expect(startCheckpointWarmup('/repo', { env: { OMC_HOOK_BACKGROUND_CHILD: '1' }, spawn })).toBe(false);
+      expect(spawn).not.toHaveBeenCalled();
+    });
+  });
+});

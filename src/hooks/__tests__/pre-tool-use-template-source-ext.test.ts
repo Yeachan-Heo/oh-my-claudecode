@@ -282,6 +282,38 @@ describe('pre-tool-use template team-worker delegation', () => {
   });
 });
 
+describe('team api text form', () => {
+  const worker = { OMC_TEAM_WORKER: 'demo-team/worker-1' };
+  const input = '{"team_name":"demo-team","from_worker":"worker-1","to_worker":"leader-fixed"}';
+  const head = `omc team api send-message --input '${input}' --text-stdin body <<'OMC_TEXT'`;
+  const textForm = (text: string) => `${head}\n${text}\nOMC_TEXT`;
+
+  it.each([
+    ['tmux, omc team and $team words', 'use tmux split-window, omc team 3:executor and $team'],
+    ['command substitution, backticks, an apostrophe and a backslash', "$(touch pwned) `id` it's \\bfoo"],
+  ])('lets a text form through when the body holds %s', (_name, text) => {
+    const output = runPreToolUseHookRaw('Bash', { command: textForm(text) }, process.cwd(), worker);
+    expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+
+  it('lets a text form with --json through when the body holds a tmux command', () => {
+    const command = `omc team api send-message --input '${input}' --text-stdin body --json <<'OMC_TEXT'\nuse tmux split-window\nOMC_TEXT`;
+    const output = runPreToolUseHookRaw('Bash', { command }, process.cwd(), worker);
+    expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+
+  it.each([
+    ['a tmux command on the line after the closing marker', `${textForm('hello')}\ntmux split-window -h`],
+    ['an unquoted marker with tmux in the body', `omc team api send-message --input '${input}' --text-stdin body <<OMC_TEXT\nuse tmux split-window\nOMC_TEXT`],
+    ['a team spawn after a semicolon on the command line', `omc team api send-message --input '${input}' --text-stdin body; omc team 3:executor x <<'OMC_TEXT'\nhello\nOMC_TEXT`],
+    ['$team in the JSON on the command line', `omc team api send-message --input '{"team_name":"demo-team","to_worker":"$team"}' --text-stdin body <<'OMC_TEXT'\nhello\nOMC_TEXT`],
+  ])('denies %s without stopping the turn', (_name, command) => {
+    const output = runPreToolUseHookRaw('Bash', { command }, process.cwd(), worker);
+    expect(output.continue).toBe(true);
+    expect(output.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+});
+
 describe('pre-tool-use template retired skill names', () => {
   it.each(RETIRED_SKILL_NAMES)('writes no skill state when the retired %s is invoked', (skill) => {
     const { root, project, env } = makeSkillFixture();

@@ -14,6 +14,7 @@ import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import process from 'node:process';
 import { splitSimpleCommands } from './bash-segments.mjs';
+import { teamApiCommandHead } from './team-api-text-command.mjs';
 import { parseGetopt, perlInPlaceFiles, sedInPlaceFiles, unwrapCommand } from './bash-write-targets.mjs';
 import { longOption } from './shell-wrappers.mjs';
 import { SANDBOX_TOOL_PATTERN, sandboxRuns } from './sandbox-guard.mjs';
@@ -382,7 +383,10 @@ function readonlySegment(segment, options) {
 }
 
 function evaluateReadonly(command, options) {
-  const split = splitSimpleCommands(command);
+  // The rendered stdin forms of `omc team api` carry a quoted here-document whose body is data. teamApiCommandHead
+  // recognizes only the exact rendered text and JSON forms and returns every other command unchanged, so any other
+  // here-document still reaches the splitter and is refused there.
+  const split = splitSimpleCommands(options.teamApi ? teamApiCommandHead(command) : command);
   if (!split.ok) return refuse(split.reason);
   for (const segment of split.segments) {
     const verdict = readonlySegment(segment, options);

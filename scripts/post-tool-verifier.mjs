@@ -1285,6 +1285,35 @@ function hasStructuredWriteFailure(rawResponse) {
   return hasExplicitStructuredFailureIndicator(rawResponse);
 }
 
+// Memory history (OMC_MEMORY_HISTORY=1, scripts/lib/memory-history.mjs): a call that can change Claude's memory files is recorded after it
+// ran. A Write or Edit that the result reports as written, to a file directly in the memory directory, gives the text before the write (from
+// the result) and the text after it (from the input); any other call is recorded as an uncertain change. The switch is read first, so with it
+// off no file is loaded. Best-effort, and the detached child of a hook writes nothing.
+const MEMORY_HISTORY_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'Bash', 'PowerShell']);
+async function recordMemoryHistoryAfterTool({ directory, sessionId, toolName, toolInput, rawResponse, structuredWriteSuccess }) {
+  if (process.env.OMC_MEMORY_HISTORY !== '1' || process.env.OMC_HOOK_BACKGROUND_CHILD === '1' || !MEMORY_HISTORY_TOOLS.has(toolName)) return;
+  try {
+    const { nativeMemoryDir } = await import(pathToFileURL(join(__dirname, 'lib', 'native-memory-dir.mjs')).href);
+    const memoryDir = nativeMemoryDir(process.env.CLAUDE_PROJECT_DIR || directory);
+    if (!memoryDir) return;
+    const { recordMemoryChanges, textAfterWrite } = await import(pathToFileURL(join(__dirname, 'lib', 'memory-history.mjs')).href);
+    const own = {};
+    const filePath = typeof toolInput.file_path === 'string' ? resolve(toolInput.file_path) : '';
+    if ((toolName === 'Write' || toolName === 'Edit') && structuredWriteSuccess && filePath && dirname(filePath) === resolve(memoryDir)) {
+      const { textBeforeWrite } = await import(pathToFileURL(join(__dirname, 'lib', 'write-before.mjs')).href);
+      const before = textBeforeWrite(rawResponse);
+      if (before !== undefined) {
+        // The text after comes from the input; without it the write is recorded as uncertain (the text before alone).
+        const after = textAfterWrite(toolName, toolInput, before);
+        own[basename(filePath)] = after === undefined ? before : { before, after };
+      }
+    }
+    recordMemoryChanges({ memoryDir, sessionId, event: 'tool', own });
+  } catch {
+    // best-effort: never breaks the hook
+  }
+}
+
 // Get agent completion summary from tracking state.
 // Checks session-scoped path first (Wave A migration), falls back to legacy path.
 // sessionId is extracted from the hook payload; when absent only the legacy path is tried.
@@ -2289,6 +2318,8 @@ async function main() {
         });
       } catch { /* best-effort: never breaks the hook */ }
     }
+
+    await recordMemoryHistoryAfterTool({ directory, sessionId: data.session_id || data.sessionId || '', toolName, toolInput, rawResponse, structuredWriteSuccess });
 
     // Opt-in temp tracking (OMC_TEMP_CLEANUP=track|clean): record the test and temp files this call created. The module loads only when the switch is set.
     if (process.env.OMC_TEMP_CLEANUP && sessionId !== 'unknown') {

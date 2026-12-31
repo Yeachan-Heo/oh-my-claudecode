@@ -408,6 +408,21 @@ describe('model-contract', () => {
       expect(args).not.toContain('--full-auto');
       expect(args).toContain('--dangerously-bypass-approvals-and-sandbox');
     });
+    it('codex passes the update-check opt-out after the permission flag and before --model', () => {
+      expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp', model: 'gpt-5.5' })).toEqual([
+        '--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false', '--model', 'gpt-5.5',
+      ]);
+    });
+    it('codex passes the update-check opt-out without a model', () => {
+      expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp' })).toEqual([
+        '--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false',
+      ]);
+    });
+    it('codex keeps extraFlags last, after the update-check opt-out and --model', () => {
+      expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp', model: 'gpt-5.5', extraFlags: ['--foo'] })).toEqual([
+        '--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false', '--model', 'gpt-5.5', '--foo',
+      ]);
+    });
     it('gemini includes --approval-mode yolo', () => {
       const args = buildLaunchArgs('gemini', { teamName: 't', workerName: 'w', cwd: '/tmp' });
       expect(args).toContain('--approval-mode');
@@ -585,7 +600,7 @@ describe('model-contract', () => {
     const base = { teamName: 't', workerName: 'w', cwd: '/tmp' };
 
     it('codex keeps the bypass when no restriction is requested', () => {
-      expect(buildLaunchArgs('codex', base)).toEqual(['--dangerously-bypass-approvals-and-sandbox']);
+      expect(buildLaunchArgs('codex', base)).toEqual(['--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false']);
     });
 
     it('codex runs under the sandbox OMC_SANDBOX_MODE names and grants the team state root outside the cwd', () => {
@@ -593,11 +608,11 @@ describe('model-contract', () => {
       const stateRoot = teamStateRoot('/tmp', 't');
       expect(stateRoot.startsWith('/tmp/')).toBe(false);
       expect(buildLaunchArgs('codex', { ...base, sandboxMode: 'workspace-write' }))
-        .toEqual(['--sandbox', 'workspace-write', '--ask-for-approval', 'never', '--add-dir', stateRoot]);
+        .toEqual(['--sandbox', 'workspace-write', '--ask-for-approval', 'never', '-c', 'check_for_update_on_startup=false', '--add-dir', stateRoot]);
     });
 
     it('a read-only role leaves the codex launch arguments unchanged', () => {
-      expect(buildLaunchArgs('codex', { ...base, role: 'code-reviewer' })).toEqual(['--dangerously-bypass-approvals-and-sandbox']);
+      expect(buildLaunchArgs('codex', { ...base, role: 'code-reviewer' })).toEqual(['--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false']);
     });
 
     it('refuses OMC_SANDBOX_MODE=read-only because a team worker must write its verdict', () => {
@@ -629,7 +644,7 @@ describe('model-contract', () => {
     });
 
     it('treats a blank OMC_SANDBOX_MODE as no restriction', () => {
-      expect(buildLaunchArgs('codex', { ...base, sandboxMode: '  ' })).toEqual(['--dangerously-bypass-approvals-and-sandbox']);
+      expect(buildLaunchArgs('codex', { ...base, sandboxMode: '  ' })).toEqual(['--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false']);
     });
   });
 
@@ -853,6 +868,8 @@ describe('model-contract', () => {
       expect(argv).toEqual([
         'codex',
         '--dangerously-bypass-approvals-and-sandbox',
+        '-c',
+        'check_for_update_on_startup=false',
       ]);
       expect(argv).not.toContain('exec');
       expect(mockSpawnSync).toHaveBeenCalledWith('which', ['codex'], { timeout: 5000, encoding: 'utf8' });
@@ -1387,6 +1404,67 @@ describe('worker environment: saving work before a program call', () => {
   it.each(SWITCHES)('leaves %s unset in the worker for any other value of the leader', (name) => {
     for (const env of [{}, { [name]: '' }, { [name]: '1' }]) {
       expect(getWorkerEnv('save-team', 'worker-1', 'claude', env)).not.toHaveProperty(name);
+    }
+  });
+});
+
+describe('worker environment: git and ssh do not wait for a person', () => {
+  const NO_PROMPT_NAMES = ['GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE', 'GIT_ASKPASS', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE'];
+
+  it('gives the worker the prompt defaults when OMC_GIT_NO_PROMPTS is 1', () => {
+    const env = getWorkerEnv('no-prompt-team', 'worker-1', 'codex', { OMC_GIT_NO_PROMPTS: '1' });
+    expect(env.GIT_TERMINAL_PROMPT).toBe('0');
+    expect(env.SSH_ASKPASS_REQUIRE).toBe('force');
+  });
+
+  it('copies the leader values of the five names, empty ones too, when OMC_GIT_NO_PROMPTS is 1', () => {
+    const leader = {
+      OMC_GIT_NO_PROMPTS: '1',
+      GIT_TERMINAL_PROMPT: '0',
+      GCM_INTERACTIVE: 'never',
+      GIT_ASKPASS: '',
+      SSH_ASKPASS: '',
+      SSH_ASKPASS_REQUIRE: 'force',
+    };
+    const env = getWorkerEnv('no-prompt-team', 'worker-1', 'codex', leader);
+    expect(env).toMatchObject({
+      GIT_TERMINAL_PROMPT: '0',
+      GCM_INTERACTIVE: 'never',
+      GIT_ASKPASS: '',
+      SSH_ASKPASS: '',
+      SSH_ASKPASS_REQUIRE: 'force',
+    });
+  });
+
+  it('keeps the leader GCM_INTERACTIVE value when it is not the default', () => {
+    const env = getWorkerEnv('no-prompt-team', 'worker-1', 'codex', { OMC_GIT_NO_PROMPTS: '1', GCM_INTERACTIVE: 'auto' });
+    expect(env.GCM_INTERACTIVE).toBe('auto');
+  });
+
+  it.each(['0', 'true'])('gives the worker none of the five names when OMC_GIT_NO_PROMPTS is %j', (flag) => {
+    const leader = { OMC_GIT_NO_PROMPTS: flag, GIT_TERMINAL_PROMPT: '1', GCM_INTERACTIVE: 'auto', GIT_ASKPASS: '/bin/ask', SSH_ASKPASS: '/x', SSH_ASKPASS_REQUIRE: 'prefer' };
+    const env = getWorkerEnv('no-prompt-team', 'worker-1', 'codex', leader);
+    for (const name of NO_PROMPT_NAMES) {
+      expect(env).not.toHaveProperty(name);
+    }
+  });
+
+  it('gives the worker none of the five names when the flag is absent', () => {
+    const env = getWorkerEnv('no-prompt-team', 'worker-1', 'codex', {});
+    for (const name of NO_PROMPT_NAMES) {
+      expect(env).not.toHaveProperty(name);
+    }
+  });
+});
+
+describe('worker environment: team worker reports', () => {
+  it('gives the worker OMC_TEAM_WORKER_REPORTS=1 of the leader', () => {
+    expect(getWorkerEnv('report-team', 'worker-1', 'claude', { OMC_TEAM_WORKER_REPORTS: '1' }).OMC_TEAM_WORKER_REPORTS).toBe('1');
+  });
+
+  it('leaves it unset in the worker for no value, 0 and any other value of the leader', () => {
+    for (const env of [{}, { OMC_TEAM_WORKER_REPORTS: '' }, { OMC_TEAM_WORKER_REPORTS: '0' }, { OMC_TEAM_WORKER_REPORTS: 'true' }]) {
+      expect(getWorkerEnv('report-team', 'worker-1', 'claude', env)).not.toHaveProperty('OMC_TEAM_WORKER_REPORTS');
     }
   });
 });
