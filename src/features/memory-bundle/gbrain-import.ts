@@ -232,7 +232,8 @@ function withoutPrivate(page: FetchedPage): FetchedPage {
     ...page,
     title: importText(page.title),
     type: importText(page.type),
-    tags: page.tags.map(tag => importText(tag)),
+    // One text, as pageText writes it: a block can start in one tag and end in another.
+    tags: page.tags.length > 0 ? [importText(page.tags.join(', '))] : [],
     compiledTruth,
     timeline: importText(`${page.compiledTruth}\n${page.timeline}`).slice(compiledTruth.length),
   };
@@ -262,9 +263,10 @@ function contentOf(title: string, body: string, previous: string | undefined): s
   return `${head.trimEnd()}${previous.slice(at).trimEnd()}\n`;
 }
 
-/** Whether an earlier import wrote this gbrain page under the title, or under the title with the slug (see placePage). */
-function isImported(root: string, title: string, page: ListedPage): boolean {
-  return [title, `${title} (${page.slug})`].some(name => readPage(root, resolvePageFilename(root, name))?.frontmatter.sources.includes(sourceTagOf(page)));
+/** The files of the wiki pages that earlier imports of this gbrain page wrote, whatever their titles are now. */
+function ownPages(root: string, page: ListedPage): string[] {
+  const tag = sourceTagOf(page);
+  return listPages(root).filter(name => readPage(root, name)?.frontmatter.sources.includes(tag));
 }
 
 /**
@@ -272,47 +274,56 @@ function isImported(root: string, title: string, page: ListedPage): boolean {
  * tag). Any other page under the title, written by hand, by another import, or unreadable, is left alone, and the gbrain page goes under
  * `<title> (<gbrain slug>)`. When that name is taken by a page that is not this gbrain page's own, nothing is written: `title-taken`.
  * A replaced page keeps its creation time and its other frontmatter; the gbrain part of its content is replaced, and the `## Update` blocks
- * added after the import are kept.
+ * added after the import are kept. With `hidden` (private blocks were left out) every page that this gbrain page wrote before is replaced,
+ * also under an older title: each may hold the text that is private now.
  */
-function placePage(root: string, title: string, page: ListedPage, body: string, now: string): 'written' | 'title-taken' {
+function placePage(root: string, title: string, page: ListedPage, body: string, now: string, hidden: boolean): 'written' | 'title-taken' {
   const tag = sourceTagOf(page);
   return withWikiLock(root, () => {
     const names = new Set(listPages(root));
     const isThisPage = (name: string): boolean => readPage(root, name)?.frontmatter.sources.includes(tag) === true;
+    const replaceOrCreate = (target: { name: string; title: string }): void => {
+      const existing = names.has(target.name) ? readPage(root, target.name) : null;
+      const links = [...new Set(extractWikiLinkNames(body).map(name => resolvePageFilename(root, name)))];
+      const frontmatter: WikiPageFrontmatter = existing
+        ? { ...existing.frontmatter, tags: [...new Set([...existing.frontmatter.tags, ...IMPORT_TAGS])], updated: now, links, ...(hidden ? { title: target.title } : {}) }
+        : {
+          title: target.title,
+          tags: [...IMPORT_TAGS],
+          created: now,
+          updated: now,
+          sources: [tag],
+          links,
+          category: 'reference',
+          confidence: 'medium',
+          schemaVersion: WIKI_SCHEMA_VERSION,
+        };
+      const next: WikiPage = { filename: target.name, frontmatter, content: contentOf(target.title, body, existing?.content) };
+      writePageUnsafe(root, next);
+      updateIndexUnsafe(root);
+      appendLogUnsafe(root, {
+        timestamp: now,
+        operation: 'ingest',
+        pagesAffected: [target.name],
+        summary: existing
+          ? `Replaced "${target.title}" with the gbrain page ${page.slug}`
+          : `Created "${target.title}" from the gbrain page ${page.slug}`,
+      });
+    };
     const plain = resolvePageFilename(root, title);
+    const suffixedTitle = `${title} (${page.slug})`;
+    const suffixed = resolvePageFilename(root, suffixedTitle);
+    const earlier = hidden ? ownPages(root, page) : [];
+    if (earlier.length > 0) {
+      for (const name of earlier) replaceOrCreate({ name, title: name === suffixed ? suffixedTitle : title });
+      return 'written';
+    }
     let target = { name: plain, title };
     if (names.has(plain) && !isThisPage(plain)) {
-      const suffixedTitle = `${title} (${page.slug})`;
-      const suffixed = resolvePageFilename(root, suffixedTitle);
       if (names.has(suffixed) && !isThisPage(suffixed)) return 'title-taken';
       target = { name: suffixed, title: suffixedTitle };
     }
-    const existing = names.has(target.name) ? readPage(root, target.name) : null;
-    const links = [...new Set(extractWikiLinkNames(body).map(name => resolvePageFilename(root, name)))];
-    const frontmatter: WikiPageFrontmatter = existing
-      ? { ...existing.frontmatter, tags: [...new Set([...existing.frontmatter.tags, ...IMPORT_TAGS])], updated: now, links }
-      : {
-        title: target.title,
-        tags: [...IMPORT_TAGS],
-        created: now,
-        updated: now,
-        sources: [tag],
-        links,
-        category: 'reference',
-        confidence: 'medium',
-        schemaVersion: WIKI_SCHEMA_VERSION,
-      };
-    const next: WikiPage = { filename: target.name, frontmatter, content: contentOf(target.title, body, existing?.content) };
-    writePageUnsafe(root, next);
-    updateIndexUnsafe(root);
-    appendLogUnsafe(root, {
-      timestamp: now,
-      operation: 'ingest',
-      pagesAffected: [target.name],
-      summary: existing
-        ? `Replaced "${target.title}" with the gbrain page ${page.slug}`
-        : `Created "${target.title}" from the gbrain page ${page.slug}`,
-    });
+    replaceOrCreate(target);
     return 'written';
   });
 }
@@ -351,6 +362,11 @@ export async function importGbrainPages(options: GbrainImportOptions): Promise<G
   let readFailures = 0;
   for (const page of fresh) {
     if (taken >= limit) break;
+    // The slug names the page in the wiki and in its sources, so a private block in it cannot be left out.
+    if (importText(page.slug) !== page.slug) {
+      report.failed += 1;
+      continue;
+    }
     const fetched = await fetchPage(options, run, page);
     if ('error' in fetched) {
       report.failed += 1;
@@ -365,19 +381,19 @@ export async function importGbrainPages(options: GbrainImportOptions): Promise<G
     const key = keyOf(page);
     const content = withoutPrivate(fetched.page);
     const title = [content.title, importText(page.title)].find(text => text.trim() !== '') ?? page.slug;
-    // A page that turned private as a whole still replaces the page an earlier import wrote: that one holds the text.
-    const turnedPrivate = isEmpty(content) && !isEmpty(fetched.page) && isImported(options.projectRoot, title, page);
-    if (isEmpty(content) && !turnedPrivate) {
+    const body = pageText(content, page.slug);
+    const hidden = content.title !== fetched.page.title || body !== pageText(fetched.page, page.slug);
+    // A page that is private as a whole still replaces what an earlier import wrote: that holds the text.
+    if (isEmpty(content) && !(hidden && ownPages(options.projectRoot, page).length > 0)) {
       report.skippedEmpty += 1;
     } else {
-      const body = pageText(content, page.slug);
       // Before the write: a text on the blacklist refuses the import, as it does for the other import sources.
       try {
         assertNotBlacklisted(options.projectRoot, [title, body]);
       } catch (error) {
         throw new Error(`${(error as Error).message} in import item ${sourceTagOf(page)} "${title}"`);
       }
-      const outcome = placePage(options.projectRoot, title, page, body, new Date().toISOString());
+      const outcome = placePage(options.projectRoot, title, page, body, new Date().toISOString(), hidden);
       if (outcome === 'title-taken') report.titleTaken += 1;
       else report.wikiPagesWritten += 1;
     }

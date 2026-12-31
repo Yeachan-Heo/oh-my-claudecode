@@ -12,7 +12,7 @@ import { importGbrainPages } from '../gbrain-import.js';
 import { ingestKnowledge } from '../../../hooks/wiki/ingest.js';
 import { addBlacklistEntry } from '../../../lib/memory-guard/blacklist.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
-import { listPages, readPage, resolvePageFilename } from '../../../hooks/wiki/storage.js';
+import { deletePage, listPages, readPage, resolvePageFilename } from '../../../hooks/wiki/storage.js';
 
 const FAKE_GBRAIN = `#!/bin/sh
 printf '%s\\n' "$*" >> "$GBRAIN_LOG"
@@ -298,6 +298,53 @@ describe('importGbrainPages', () => {
       expect(report).toMatchObject({ wikiPagesWritten: 1, skippedEmpty: 0 });
       expect(wikiText()).toContain('A local update.');
       expect(storedText()).not.toMatch(/hidden|private>/i);
+    });
+
+    it('are cleared from the page of an earlier import when the title turns private too', async () => {
+      onePage('Hidden body.');
+      await importGbrainPages({ ...base(), apply: true });
+      vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+      pageFile('people-ana', 'Open part. <private>Hidden body.</private>', '', '<private>Ana</private>');
+      listing([{ slug: 'people-ana', updated: '2026-12-05T10:00:00.000Z', title: '<private>Ana</private>' }]);
+      await importGbrainPages({ ...base(), apply: true });
+      expect(wikiTitles()).toHaveLength(1);
+      expect(readPage(project, wikiTitles()[0])).toMatchObject({ frontmatter: { title: 'people-ana' }, content: expect.stringContaining('Open part.') });
+      expect(wikiText()).not.toMatch(/hidden|private>/i);
+
+      pageFile('people-ana', '<private>Hidden body.</private>', '', '<private>Ana</private>');
+      listing([{ slug: 'people-ana', updated: '2026-12-06T10:00:00.000Z', title: '<private>Ana</private>' }]);
+      expect(await importGbrainPages({ ...base(), apply: true })).toMatchObject({ wikiPagesWritten: 1, skippedEmpty: 0 });
+      expect(wikiText()).not.toContain('Open part.');
+    });
+
+    it('are cleared from a page under its title and slug, also once the plain title is free', async () => {
+      vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+      ingestKnowledge(project, { title: 'Ana', content: 'Written by hand.', tags: [], category: 'reference', sources: [] });
+      onePage('Hidden body.');
+      await importGbrainPages({ ...base(), apply: true });
+      deletePage(project, resolvePageFilename(project, 'Ana'));
+      pageFile('people-ana', '<private>Hidden body.</private>', '', 'Ana');
+      listing([{ slug: 'people-ana', updated: '2026-12-05T10:00:00.000Z', title: 'Ana' }]);
+      await importGbrainPages({ ...base(), apply: true });
+      expect(wikiTitles()).toEqual([resolvePageFilename(project, 'Ana (people-ana)')]);
+      expect(wikiText()).not.toMatch(/hidden/i);
+    });
+
+    it('are kept out when they span two tags', async () => {
+      vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+      onePage('Ana runs the team.');
+      const file = join(fakeDir, 'people-ana.json');
+      writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), tags: ['people', '<private>hidden', 'hidden too</private>'] }));
+      await importGbrainPages({ ...base(), apply: true });
+      expect(wikiText()).toContain('Tags: people');
+      expect(storedText()).not.toMatch(/hidden|private>/i);
+    });
+
+    it('in a slug leave the page out, and it counts as not read', async () => {
+      vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+      listing([{ slug: 'ana<private>hidden</private>', updated: '2026-12-01T10:00:00.000Z', title: 'Ana' }]);
+      expect(await importGbrainPages({ ...base(), apply: true })).toMatchObject({ failed: 1, wikiPagesWritten: 0 });
+      expect(wikiTitles()).toEqual([]);
     });
 
     it('are kept out of the tags line', async () => {
