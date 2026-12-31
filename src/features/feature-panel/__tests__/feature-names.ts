@@ -247,6 +247,8 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'BOARD',
     'OBSERVATIONS',
     'LOCK_DEBUG',
+    'omc-jsonc:requires.env',
+    'omc-jsonc:requires.bin',
   ],
   planning: [
     'RALPLAN_INTENT',
