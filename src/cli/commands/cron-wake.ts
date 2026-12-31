@@ -21,6 +21,8 @@ const WAKE_MAX_TURNS_LIMIT = 50;
 /** Time limit of one model call: the child is killed when it is reached. */
 const WAKE_TIMEOUT_MS = 600_000;
 const WAKE_ID = /^[0-9a-f]{16}$/;
+/** A model name as `claude --model` takes it. It starts with a letter or digit, so it can never read as an option. */
+export const CLAUDE_MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:\/@\[\]-]{0,99}$/;
 /** The whole answer of a model with nothing to report; a quiet job sends nothing for it. */
 export const WAKE_QUIET_REPLY = 'NOTHING_TO_REPORT';
 const QUIET_REPLY = new RegExp(`^[\`*"']*${WAKE_QUIET_REPLY}[\`*"'.]*$`);
@@ -43,6 +45,8 @@ export interface CronWake {
   maxTurns: number;
   /** The claude binary that `add` found; a run starts this file, not whatever is on PATH then. */
   claude: string;
+  /** The model of each call (claude --model), e.g. haiku. Absent means the default model of claude. */
+  model?: string;
   /** With true, a model answer that is only WAKE_QUIET_REPLY is not sent (`cron add --allow-silence`). Absent means every answer is sent. */
   quiet?: boolean;
 }
@@ -94,6 +98,8 @@ export function checkWake(value: unknown): WakeCheck {
     return no(`wake maxTurns must be a whole number from 1 to ${WAKE_MAX_TURNS_LIMIT}`);
   }
   if (typeof w.claude !== 'string' || w.claude.trim() === '') return no('wake claude binary is missing');
+  const model = w.model;
+  if (model !== undefined && (typeof model !== 'string' || !CLAUDE_MODEL_NAME.test(model))) return no('wake model is not a model name');
   const quiet = w.quiet;
   if (quiet !== undefined && typeof quiet !== 'boolean') return no('wake quiet must be true or false');
   return {
@@ -107,6 +113,7 @@ export function checkWake(value: unknown): WakeCheck {
       tools: tools as string[],
       maxTurns: w.maxTurns,
       claude: w.claude,
+      ...(typeof model === 'string' ? { model } : {}),
       ...(typeof quiet === 'boolean' ? { quiet } : {}),
     },
   };
@@ -132,6 +139,7 @@ export function wakeArgs(wake: CronWake): string[] {
     '-p',
     '--output-format',
     'json',
+    ...(wake.model === undefined ? [] : ['--model', wake.model]),
     '--tools',
     wake.tools.join(','),
     '--disallowedTools',

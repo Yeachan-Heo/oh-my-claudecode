@@ -3,7 +3,7 @@
  *
  *   omc cron add --name <name> --cron <expr> --script .omc/cron-scripts/<file>
  *       [--prompt-file .omc/cron-scripts/<file.md> --until <iso> --max-usd <n> --max-total-usd <n>
- *        [--tools Read,Grep,Glob] [--max-turns 5] [--allow-silence]]
+ *        [--tools Read,Grep,Glob] [--max-turns 5] [--allow-silence] [--model <name>]]
  *   omc cron list [--json]
  *   omc cron remove <name>
  *   omc cron run <name>          (what the crontab entry calls)
@@ -108,6 +108,8 @@ export interface AddCronOptions {
   maxTurns?: number;
   /** With promptFile: a model answer of exactly the quiet marker is not sent. Absent means every answer is sent. */
   allowSilence?: boolean;
+  /** With promptFile: the model of each call (claude --model). Absent means the default model of claude. */
+  model?: string;
 }
 
 const JOB_NAME = /^[a-z][a-z0-9-]{0,39}$/;
@@ -144,6 +146,7 @@ const WAKE_FLAGS = {
   tools: '--tools',
   maxTurns: '--max-turns',
   allowSilence: '--allow-silence',
+  model: '--model',
 } as const;
 const PROMPT_EXTENSIONS = ['.md', '.txt'];
 
@@ -513,6 +516,7 @@ function planWake(cwd: string, options: AddCronOptions): { ok: true; wake?: Cron
     tools: options.tools ?? [...WAKE_TOOLS],
     maxTurns: options.maxTurns ?? WAKE_DEFAULT_MAX_TURNS,
     claude,
+    model: options.model,
     ...(options.allowSilence === true ? { quiet: true } : {}),
   });
   return checked.ok ? { ok: true, wake: checked.wake } : { ok: false, reason: checked.reason };
@@ -813,6 +817,7 @@ export function cronCommand(): Command {
     .option('--tools <list>', `with --prompt-file: comma-separated subset of ${WAKE_TOOLS.join(', ')} (default all)`)
     .option('--max-turns <n>', `with --prompt-file: turns of one model call (default ${WAKE_DEFAULT_MAX_TURNS})`)
     .option('--allow-silence', `with --prompt-file: send nothing when the model answers ${WAKE_QUIET_REPLY} (default: every answer is sent; not for security watches)`)
+    .option('--model <name>', 'with --prompt-file: model of the call, e.g. haiku (default: the default model of claude)')
     .option('--cwd <dir>', 'project directory (defaults to the working directory)')
     .action((options: {
       name: string;
@@ -828,6 +833,7 @@ export function cronCommand(): Command {
       tools?: string;
       maxTurns?: string;
       allowSilence?: boolean;
+      model?: string;
       cwd?: string;
     }) => {
       report(addCronJob({
@@ -845,6 +851,7 @@ export function cronCommand(): Command {
         tools: options.tools?.split(',').map((tool) => tool.trim()),
         maxTurns: optionalNumber(options.maxTurns),
         allowSilence: options.allowSilence,
+        model: options.model,
       }));
     });
 
