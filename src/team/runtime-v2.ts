@@ -98,6 +98,7 @@ import type {
   TeamInstanceDisposalAuthorization,
   TeamInstanceId,
   TeamInstanceReservation,
+  TeamMonitorSnapshotState,
   TmuxServerIdentity,
   TeamTask,
   TeamTaskDelegationPlan,
@@ -1564,6 +1565,8 @@ export interface TeamSnapshotV2 {
     unchangedSince?: string;
     /** Set while the worker is stopped on purpose by a sleep or a parked record: not dead, no attention. */
     stoppedOnPurpose?: true;
+    /** True when unchangedSince is a pane change seen between two reads while the reported status stayed the same. */
+    unchangedObserved?: boolean;
   }>;
   tasks: {
     total: number;
@@ -12021,7 +12024,7 @@ export async function monitorTeamV2(
   const deadWorkers: string[] = [];
   const nonReportingWorkers: string[] = [];
   const recommendations: string[] = [];
-  const workerActivityByName: Record<string, { digest: string; changed_at: string }> = {};
+  const workerActivityByName: NonNullable<TeamMonitorSnapshotState["workerActivityByName"]> = {};
   const workerTurnCountByName: Record<string, number> = {};
   const workerTurnBaselineByName: Record<string, { task_id: string; turn_count: number }> = {};
 
@@ -12085,12 +12088,18 @@ export async function monitorTeamV2(
       outstandingTask?.id ??
       w.assigned_tasks[0] ??
       "";
+    // A status that cannot be read for one poll is not a transition out of working.
+    const statusUnread = status.state === "unknown" && status.updated_at === "";
     // The tracked task is status.current_task_id; without it, the task inferred for the worker.
-    const trackedTask = status.current_task_id
-      ? currentTask
-      : findOutstandingWorkerTask(w, taskById, inProgressByOwner);
+    // While the status cannot be read, it stays the task of the saved baseline as long as that task is open.
+    const previousBaseline = previousSnapshot?.workerTurnBaselineByName?.[w.name];
+    const trackedTask = statusUnread
+      ? (previousBaseline ? taskById.get(previousBaseline.task_id) ?? null : null)
+      : status.current_task_id
+        ? currentTask
+        : findOutstandingWorkerTask(w, taskById, inProgressByOwner);
     const trackedTaskId =
-      status.state === "working" &&
+      (status.state === "working" || statusUnread) &&
       trackedTask !== null &&
       (trackedTask.status === "pending" || trackedTask.status === "in_progress")
         ? trackedTask.id
@@ -12100,7 +12109,7 @@ export async function monitorTeamV2(
       trackedTaskId,
       turnCount: typeof turnCount === "number" && Number.isFinite(turnCount) ? turnCount : undefined,
       previousTurnCount: previousSnapshot?.workerTurnCountByName[w.name],
-      previousBaseline: previousSnapshot?.workerTurnBaselineByName?.[w.name],
+      previousBaseline,
     });
     if (turnProgress.turnCount !== undefined) {
       workerTurnCountByName[w.name] = turnProgress.turnCount;
@@ -12204,14 +12213,18 @@ export async function monitorTeamV2(
         paneCapture,
         w.launch_descriptor?.provider ?? w.worker_cli,
       );
+      // A status that cannot be read for one poll is not activity: the last one read stays in the digest.
+      const reportedStatus = statusUnread
+        ? previousActivity?.status
+        : JSON.stringify([status.state, status.updated_at]);
       const digest = createHash("sha256")
         .update(
           JSON.stringify([
             w.launch_attempt_id ?? "",
             activityText,
-            status.state,
-            status.updated_at,
-            heartbeat?.turn_count ?? 0,
+            reportedStatus ?? "",
+            // The kept count: a heartbeat that cannot be read for one poll is not activity.
+            turnProgress.turnCount ?? 0,
           ]),
         )
         .digest("hex");
@@ -12219,8 +12232,23 @@ export async function monitorTeamV2(
         previousActivity?.digest === digest
           ? previousActivity.changed_at
           : new Date().toISOString();
-      workerActivityByName[w.name] = { digest, changed_at: changedAt };
+      // Observed only when the digest moved between two reads while the reported status did not: a status write is not
+      // a pane change. An unchanged digest carries the mark of the earlier entry. The first read stays unobserved, and so
+      // does a read whose status differs from the earlier entry's. An entry saved without a status counts as no status.
+      const statusChanged = previousActivity?.status !== reportedStatus;
+      const observed =
+        previousActivity !== undefined &&
+        (previousActivity.digest === digest
+          ? previousActivity.observed === true
+          : !statusChanged);
+      workerActivityByName[w.name] = {
+        digest,
+        changed_at: changedAt,
+        observed,
+        ...(reportedStatus !== undefined ? { status: reportedStatus } : {}),
+      };
       entry.unchangedSince = changedAt;
+      entry.unchangedObserved = observed;
     } else if (previousActivity) {
       workerActivityByName[w.name] = previousActivity;
     }

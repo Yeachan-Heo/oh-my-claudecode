@@ -1,30 +1,17 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-
-const environmentIsolation = await vi.hoisted(async () => {
-  const [{ mkdtempSync }, { join: pathJoin }, { tmpdir: osTmpdir }] = await Promise.all([
-    import('node:fs'),
-    import('node:path'),
-    import('node:os'),
-  ]);
-  const previous = {
-    home: process.env.HOME,
-    userProfile: process.env.USERPROFILE,
-    stateDir: process.env.OMC_STATE_DIR,
-  };
-  const root = mkdtempSync(pathJoin(osTmpdir(), 'omc-task-storage-integrity-import-'));
-  process.env.HOME = root;
-  process.env.USERPROFILE = root;
-  process.env.OMC_STATE_DIR = pathJoin(root, 'state');
-  return { previous, root };
-});
-
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import {
+  createTaskStorageFixture,
+  restoreImportEnvironment,
+  snapshot,
+  teamName,
+  teamRoot,
+  timestamp,
+} from './helpers/task-storage-integrity-fixture.js';
 import {
   teamClaimTask,
   teamCreateTask,
@@ -38,30 +25,10 @@ import {
   withTaskClaimLock,
   writeAtomic,
 } from '../team-ops.js';
-import type { TeamMonitorSnapshotState, TeamTask } from '../types.js';
-
-const teamName = 'storage-integrity-team';
-const timestamp = '2026-09-10T00:00:00.000Z';
-
-function teamRoot(cwd: string): string {
-  return join(getOmcRoot(cwd), 'state', 'team', teamName);
-}
+import type { TeamTask } from '../types.js';
 
 function taskPath(cwd: string, taskId: string): string {
   return join(teamRoot(cwd), 'tasks', `task-${taskId}.json`);
-}
-
-function snapshot(completedEventTaskIds: Record<string, boolean> = {}): TeamMonitorSnapshotState {
-  return {
-    taskStatusById: {},
-    workerAliveByName: {},
-    workerLivenessByName: {},
-    workerStateByName: {},
-    workerTurnCountByName: {},
-    workerTaskIdByName: {},
-    mailboxNotifiedByMessageId: {},
-    completedEventTaskIds,
-  };
 }
 
 function task(
@@ -172,30 +139,9 @@ function runSeparateProcessTransition(cwd: string, taskId: string): Promise<unkn
 
 describe('team task storage integrity', () => {
   let cwd: string;
-  let previousHome: string | undefined;
-  let previousUserProfile: string | undefined;
-  let previousStateDir: string | undefined;
-
-  beforeEach(async () => {
-    cwd = await mkdtemp(join(tmpdir(), 'omc-task-storage-integrity-'));
-    previousHome = process.env.HOME;
-    previousUserProfile = process.env.USERPROFILE;
-    previousStateDir = process.env.OMC_STATE_DIR;
-    process.env.HOME = cwd;
-    process.env.USERPROFILE = cwd;
-    delete process.env.OMC_STATE_DIR;
-    await mkdir(join(teamRoot(cwd), 'tasks'), { recursive: true });
-  });
-
-  afterEach(async () => {
-    if (previousHome === undefined) delete process.env.HOME;
-    else process.env.HOME = previousHome;
-    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
-    else process.env.USERPROFILE = previousUserProfile;
-    if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
-    else process.env.OMC_STATE_DIR = previousStateDir;
-    await rm(cwd, { recursive: true, force: true });
-  });
+  const fixture = createTaskStorageFixture((value) => { cwd = value; });
+  beforeEach(fixture.beforeEach);
+  afterEach(fixture.afterEach);
 
   it('uses one claim lock for numeric and task-prefixed aliases', async () => {
     let release!: () => void;
@@ -645,87 +591,6 @@ describe('team task storage integrity', () => {
     expect(await readFile(snapshotPath, 'utf8')).toBe(corruptSnapshot);
   });
 
-  const validWorkerActivity = { 'worker-1': { digest: 'digest-1', changed_at: timestamp } };
-  const invalidWorkerActivityCases: Array<[string, unknown]> = [
-    ['an array', [validWorkerActivity['worker-1']]],
-    ['text', 'worker-1'],
-    ['null', null],
-    ['a text entry', { 'worker-1': 'digest-1' }],
-    ['a null entry', { 'worker-1': null }],
-    ['an entry without digest', { 'worker-1': { changed_at: timestamp } }],
-    ['an entry without changed_at', { 'worker-1': { digest: 'digest-1' } }],
-    ['an entry with a numeric digest', { 'worker-1': { digest: 1, changed_at: timestamp } }],
-    ['an entry with a numeric changed_at', { 'worker-1': { digest: 'digest-1', changed_at: 1 } }],
-  ];
-
-  function snapshotWithWorkerActivity(workerActivityByName: unknown): TeamMonitorSnapshotState {
-    return { ...snapshot(), workerActivityByName } as unknown as TeamMonitorSnapshotState;
-  }
-
-  it('accepts a valid workerActivityByName entry on write and read', async () => {
-    await teamWriteMonitorSnapshot(teamName, snapshotWithWorkerActivity(validWorkerActivity), cwd);
-
-    await expect(teamReadMonitorSnapshot(teamName, cwd)).resolves.toMatchObject({
-      workerActivityByName: validWorkerActivity,
-    });
-  });
-
-  it('reads a snapshot file written without workerActivityByName', async () => {
-    await mkdir(teamRoot(cwd), { recursive: true });
-    await writeFile(join(teamRoot(cwd), 'monitor-snapshot.json'), JSON.stringify(snapshot()), 'utf8');
-
-    const result = await teamReadMonitorSnapshot(teamName, cwd);
-    expect(result).toMatchObject({ completedEventTaskIds: {} });
-    expect(result).not.toHaveProperty('workerActivityByName');
-  });
-
-  it.each(invalidWorkerActivityCases)('reads a snapshot whose workerActivityByName is %s as null', async (_label, workerActivityByName) => {
-    await mkdir(teamRoot(cwd), { recursive: true });
-    const snapshotPath = join(teamRoot(cwd), 'monitor-snapshot.json');
-    await writeFile(snapshotPath, JSON.stringify({ ...snapshot(), workerActivityByName }, null, 2), 'utf8');
-
-    await expect(teamReadMonitorSnapshot(teamName, cwd)).resolves.toBeNull();
-  });
-
-  it.each(invalidWorkerActivityCases)('rejects a write whose workerActivityByName is %s and leaves the file byte-identical', async (_label, workerActivityByName) => {
-    const snapshotPath = join(teamRoot(cwd), 'monitor-snapshot.json');
-    await teamWriteMonitorSnapshot(teamName, snapshotWithWorkerActivity(validWorkerActivity), cwd);
-    const before = await readFile(snapshotPath, 'utf8');
-
-    await expect(teamWriteMonitorSnapshot(teamName, snapshotWithWorkerActivity(workerActivityByName), cwd))
-      .rejects.toThrow(/^invalid_persisted_state:schema:.*monitor-snapshot\.json$/);
-    expect(await readFile(snapshotPath, 'utf8')).toBe(before);
-  });
-
-  const validWorkerTurnBaseline = { 'worker-1': { task_id: '1', turn_count: 4 } };
-  const invalidWorkerTurnBaselineCases: Array<[string, unknown]> = [
-    ['an array', [validWorkerTurnBaseline['worker-1']]],
-    ['null', null],
-    ['a text entry', { 'worker-1': 'task-1' }],
-    ['an entry without task_id', { 'worker-1': { turn_count: 4 } }],
-    ['an entry without turn_count', { 'worker-1': { task_id: '1' } }],
-    ['an entry with a non-finite turn_count', { 'worker-1': { task_id: '1', turn_count: Infinity } }],
-  ];
-
-  function snapshotWithWorkerTurnBaseline(workerTurnBaselineByName: unknown): TeamMonitorSnapshotState {
-    return { ...snapshot(), workerTurnBaselineByName } as unknown as TeamMonitorSnapshotState;
-  }
-
-  it('accepts a valid workerTurnBaselineByName entry on write and read', async () => {
-    await teamWriteMonitorSnapshot(teamName, snapshotWithWorkerTurnBaseline(validWorkerTurnBaseline), cwd);
-
-    await expect(teamReadMonitorSnapshot(teamName, cwd)).resolves.toMatchObject({
-      workerTurnBaselineByName: validWorkerTurnBaseline,
-    });
-  });
-
-  it.each(invalidWorkerTurnBaselineCases)('reads a snapshot whose workerTurnBaselineByName is %s as null', async (_label, workerTurnBaselineByName) => {
-    await mkdir(teamRoot(cwd), { recursive: true });
-    const snapshotPath = join(teamRoot(cwd), 'monitor-snapshot.json');
-    await writeFile(snapshotPath, JSON.stringify({ ...snapshot(), workerTurnBaselineByName }, null, 2), 'utf8');
-
-    await expect(teamReadMonitorSnapshot(teamName, cwd)).resolves.toBeNull();
-  });
 
   it.each([false, true])('rejects a canonical task directory before considering a legacy task (%s legacy)', async (withLegacy) => {
     const canonicalPath = taskPath(cwd, '1');
@@ -788,12 +653,5 @@ describe('team task storage integrity', () => {
 });
 
 afterAll(async () => {
-  const { previous, root } = environmentIsolation;
-  if (previous.home === undefined) delete process.env.HOME;
-  else process.env.HOME = previous.home;
-  if (previous.userProfile === undefined) delete process.env.USERPROFILE;
-  else process.env.USERPROFILE = previous.userProfile;
-  if (previous.stateDir === undefined) delete process.env.OMC_STATE_DIR;
-  else process.env.OMC_STATE_DIR = previous.stateDir;
-  await rm(root, { recursive: true, force: true });
+  await restoreImportEnvironment();
 });

@@ -55,16 +55,13 @@ function textOrNull(value: unknown): string | null {
   return typeof value === 'string' && value !== '' ? value : null;
 }
 
-/** The later valid of the status and heartbeat timestamps, never after `now`. */
-function lastReportMs(worker: SnapshotWorker, now: number): number | null {
-  const times = [worker.status.updated_at, worker.heartbeat?.last_turn_at]
-    .map((value) => {
-      const text = textOrNull(value);
-      return text === null ? Number.NaN : Date.parse(text);
-    })
-    .filter(Number.isFinite);
-  if (times.length === 0) return null;
-  return Math.min(Math.max(...times), now);
+/**
+ * When the worker last wrote its status, never after `now`; null without a valid time. The heartbeat is left out: workers
+ * send one every few minutes, and it stamps last_turn_at even when nothing was done.
+ */
+function lastStatusMs(worker: SnapshotWorker, now: number): number | null {
+  const time = Date.parse(textOrNull(worker.status.updated_at) ?? '');
+  return Number.isNaN(time) ? null : Math.min(time, now);
 }
 
 /** The provider's reason in parentheses, or nothing when the state gives none. */
@@ -151,12 +148,20 @@ function attentionFor(
   if (worker.stallReason && unchangedSince !== null) {
     const taskIds = worker.stallReason === 'missing_dependency' ? open : workable;
     if (idleMs >= stallGraceMs && taskIds.length > 0) {
-      const lastReport = lastReportMs(worker, now);
+      // Stale reports use the screen clock: a heartbeat-only refresh does not move
+      // unchangedSince (the runtime-v2 digest leaves out last_turn_at), so report times
+      // are not used here. Other reasons keep the time of the last status write, unless
+      // the screen change was observed between two reads and is newer than that write.
+      const lastReport =
+        worker.stallReason === 'stale_or_missing_worker_reports' ? null : lastStatusMs(worker, now);
       return {
         worker: worker.name,
         kind: 'not_reporting',
         reason: textOrNull(worker.stallDetail) ?? worker.stallReason,
-        since: lastReport === null ? unchangedSince : new Date(lastReport).toISOString(),
+        since:
+          lastReport === null || (worker.unchangedObserved === true && Date.parse(unchangedSince) > lastReport)
+            ? unchangedSince
+            : new Date(lastReport).toISOString(),
         task_ids: taskIds,
         key: `not_reporting:${worker.name}:${worker.stallReason}`,
       };

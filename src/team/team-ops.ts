@@ -1592,7 +1592,8 @@ function isMonitorSnapshotState(value: unknown): value is TeamMonitorSnapshotSta
   if (!recordValuesAre('taskStatusById', (entry) => typeof entry === 'string')
     || !recordValuesAre('workerAliveByName', (entry) => typeof entry === 'boolean')
     || !recordValuesAre('workerLivenessByName', (entry) => entry === 'alive' || entry === 'dead' || entry === 'unknown')
-    || !recordValuesAre('workerActivityByName', (entry) => isPlainRecord(entry) && typeof entry.digest === 'string' && typeof entry.changed_at === 'string')
+    || !recordValuesAre('workerActivityByName', (entry) => isPlainRecord(entry) && typeof entry.digest === 'string' && typeof entry.changed_at === 'string'
+      && (entry.status === undefined || typeof entry.status === 'string'))
     || !recordValuesAre('workerTurnBaselineByName', (entry) => isPlainRecord(entry) && typeof entry.task_id === 'string' && typeof entry.turn_count === 'number' && Number.isFinite(entry.turn_count))
     || !recordValuesAre('workerStateByName', (entry) => typeof entry === 'string')
     || !recordValuesAre('workerTurnCountByName', (entry) => typeof entry === 'number' && Number.isFinite(entry))

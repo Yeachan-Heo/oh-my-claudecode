@@ -269,6 +269,33 @@ describe('deriveWorkerAttention', () => {
     ]);
   });
 
+  it('a positive silenceMs override sets the silence threshold', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-19', unchangedSince: minutesAgo(10), assignedTasks: ['21'] })],
+      [task('21', 'in_progress', { owner: 'worker-19' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW, silenceMs: 20 * 60_000 })).toEqual([]);
+    expect(deriveWorkerAttention(snapshot, { now: NOW, silenceMs: 5 * 60_000 })).toEqual([
+      {
+        worker: 'worker-19',
+        kind: 'silent',
+        reason: 'no change on screen for 10m',
+        since: minutesAgo(10),
+        task_ids: ['21'],
+        key: 'silent:worker-19',
+      },
+    ]);
+  });
+
+  it.each([0, -1])('a nonpositive silenceMs (%i) disables silence detection', (silenceMs) => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-20', unchangedSince: minutesAgo(600), assignedTasks: ['22'] })],
+      [task('22', 'in_progress', { owner: 'worker-20' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW, silenceMs })).toEqual([]);
+    expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual(['silent']);
+  });
+
   it('a pending task waiting on an unfinished dependency is not runnable until the dependency completes', () => {
     const waiting = snapshotOf(
       [worker({ name: 'worker-2', unchangedSince: minutesAgo(40), assignedTasks: ['3'] })],
@@ -443,6 +470,42 @@ describe('deriveWorkerAttention', () => {
     ]);
   });
 
+  it('not_reporting row: an observed screen change newer than the last status write is the time', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-21',
+          stallReason: 'no_work_start_evidence',
+          stallDetail: 'no turn progress',
+          unchangedSince: minutesAgo(5),
+          unchangedObserved: true,
+          status: { state: 'idle', updated_at: minutesAgo(60) },
+          assignedTasks: ['22'],
+        }),
+      ],
+      [task('22', 'pending', { owner: 'worker-21' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.since)).toEqual([minutesAgo(5)]);
+  });
+
+  it('not_reporting row: an observed screen change older than the last status write keeps the status time', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-22',
+          stallReason: 'no_work_start_evidence',
+          stallDetail: 'no turn progress',
+          unchangedSince: minutesAgo(30),
+          unchangedObserved: true,
+          status: { state: 'working', updated_at: minutesAgo(10) },
+          assignedTasks: ['23'],
+        }),
+      ],
+      [task('23', 'pending', { owner: 'worker-22' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.since)).toEqual([minutesAgo(10)]);
+  });
+
   // Passes on the previous code too: it pins that no report falls back to the screen time.
   it('not_reporting row: with no report at all, the time is when the screen last changed', () => {
     const snapshot = snapshotOf(
@@ -471,14 +534,128 @@ describe('deriveWorkerAttention', () => {
     ]);
   });
 
-  // Passes on the previous code too: lastReportMs already clamps a future report time to now.
+  it('not_reporting row: a fresh heartbeat-only update does not advance the stale status clock', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-16',
+          stallReason: 'stale_or_missing_worker_reports',
+          stallDetail: 'pane is idle while status/heartbeat are stale or missing',
+          unchangedSince: minutesAgo(10),
+          status: { state: 'working', updated_at: minutesAgo(12) },
+          heartbeat: { pid: 1, last_turn_at: minutesAgo(0), turn_count: 3, alive: true },
+          assignedTasks: ['18'],
+        }),
+      ],
+      [task('18', 'pending', { owner: 'worker-16' })],
+    );
+    const entries = deriveWorkerAttention(snapshot, { now: NOW });
+    expect(entries).toEqual([
+      {
+        worker: 'worker-16',
+        kind: 'not_reporting',
+        reason: 'pane is idle while status/heartbeat are stale or missing',
+        since: minutesAgo(10),
+        task_ids: ['18'],
+        key: 'not_reporting:worker-16:stale_or_missing_worker_reports',
+      },
+    ]);
+    expect(formatWorkerAttention(entries[0], NOW)).toBe(
+      `attention worker=worker-16 kind=not_reporting tasks=1 since=${minutesAgo(10)} for=10m reason="pane is idle while status/heartbeat are stale or missing"`,
+    );
+  });
+
+  // Fails on the previous code: lastReportMs took min(status, heartbeat) = 43 min ago, so the
+  // displayed clock was 43 min although the screen changed 3 min ago. The screen (unchangedSince)
+  // is the clock for this reason; a heartbeat-only refresh does not move it.
+  it('not_reporting row: stale reports use the screen clock, not the old status time', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-18',
+          stallReason: 'stale_or_missing_worker_reports',
+          stallDetail: 'pane is idle while status/heartbeat are stale or missing',
+          unchangedSince: minutesAgo(3),
+          status: { state: 'working', updated_at: minutesAgo(43) },
+          heartbeat: { pid: 1, last_turn_at: minutesAgo(3), turn_count: 3, alive: true },
+          assignedTasks: ['20'],
+        }),
+      ],
+      [task('20', 'pending', { owner: 'worker-18' })],
+    );
+    const entries = deriveWorkerAttention(snapshot, { now: NOW });
+    expect(entries).toEqual([
+      {
+        worker: 'worker-18',
+        kind: 'not_reporting',
+        reason: 'pane is idle while status/heartbeat are stale or missing',
+        since: minutesAgo(3),
+        task_ids: ['20'],
+        key: 'not_reporting:worker-18:stale_or_missing_worker_reports',
+      },
+    ]);
+    expect(formatWorkerAttention(entries[0], NOW)).toBe(
+      `attention worker=worker-18 kind=not_reporting tasks=1 since=${minutesAgo(3)} for=3m reason="pane is idle while status/heartbeat are stale or missing"`,
+    );
+  });
+
+  it('not_reporting row: heartbeat-only updates without a status time keep the activity start', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-17',
+          stallReason: 'stale_or_missing_worker_reports',
+          unchangedSince: minutesAgo(10),
+          status: { state: 'unknown', updated_at: '' },
+          heartbeat: { pid: 1, last_turn_at: minutesAgo(0), turn_count: 3, alive: true },
+          assignedTasks: ['19'],
+        }),
+      ],
+      [task('19', 'pending', { owner: 'worker-17' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-17',
+        kind: 'not_reporting',
+        reason: 'stale_or_missing_worker_reports',
+        since: minutesAgo(10),
+        task_ids: ['19'],
+        key: 'not_reporting:worker-17:stale_or_missing_worker_reports',
+      },
+    ]);
+  });
+
+  it.each(['no_meaningful_turn_progress', 'no_work_start_evidence', 'missing_dependency'] as const)(
+    'not_reporting row: heartbeats alone do not reset the time of a %s stall',
+    (stallReason) => {
+      const sinceAfterHeartbeat = (heartbeatAt: string, updatedAt: string) => deriveWorkerAttention(snapshotOf(
+        [
+          worker({
+            name: 'worker-19',
+            stallReason,
+            unchangedSince: minutesAgo(10),
+            status: { state: 'working', updated_at: updatedAt },
+            heartbeat: { pid: 1, last_turn_at: heartbeatAt, turn_count: 3, alive: true },
+            assignedTasks: ['21'],
+          }),
+        ],
+        [task('21', 'pending', { owner: 'worker-19' })],
+      ), { now: NOW }).map((entry) => entry.since);
+
+      expect(sinceAfterHeartbeat(minutesAgo(4), minutesAgo(12))).toEqual([minutesAgo(12)]);
+      expect(sinceAfterHeartbeat(minutesAgo(0), minutesAgo(12))).toEqual([minutesAgo(12)]);
+      expect(sinceAfterHeartbeat(minutesAgo(0), '')).toEqual([minutesAgo(10)]);
+    },
+  );
+
+  // Passes on the previous code too: lastStatusMs clamps a future report time to now.
   it('not_reporting row: a report time in the future is cut to now', () => {
     const snapshot = snapshotOf(
       [
         worker({
           name: 'worker-6',
-          stallReason: 'stale_or_missing_worker_reports',
-          stallDetail: 'pane is idle at prompt while status/heartbeat are stale or missing',
+          stallReason: 'no_meaningful_turn_progress',
+          stallDetail: 'no meaningful turn progress and pane is idle at prompt',
           unchangedSince: minutesAgo(10),
           status: { state: 'working', updated_at: minutesAgo(-30) },
           heartbeat: null,
@@ -491,10 +668,10 @@ describe('deriveWorkerAttention', () => {
       {
         worker: 'worker-6',
         kind: 'not_reporting',
-        reason: 'pane is idle at prompt while status/heartbeat are stale or missing',
+        reason: 'no meaningful turn progress and pane is idle at prompt',
         since: new Date(NOW).toISOString(),
         task_ids: ['7'],
-        key: 'not_reporting:worker-6:stale_or_missing_worker_reports',
+        key: 'not_reporting:worker-6:no_meaningful_turn_progress',
       },
     ]);
   });
