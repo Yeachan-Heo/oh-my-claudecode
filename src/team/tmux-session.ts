@@ -4648,24 +4648,24 @@ export async function terminatePaneProcessTree(
         remaining = remaining.filter((pid) => stateOf(pid) !== "ended");
       }
     };
-    const termSent = [...candidates]
-      .reverse()
-      .filter((pid) => stateOf(pid) === "live");
-    for (const pid of termSent) {
+    // The identity of a PID is read and its signal sent before the next PID is looked at, so each signal rests on a check made just before it.
+    const signalIfLive = (pid: number, signal: "SIGTERM" | "SIGKILL"): boolean => {
+      if (stateOf(pid) !== "live") return false;
       try {
-        killProcess(pid, "SIGTERM");
+        killProcess(pid, signal);
       } catch {
         /* already exited, or still alive: the checks below decide */
       }
+      return true;
+    };
+    const termSent: number[] = [];
+    for (const pid of [...candidates].reverse()) {
+      if (signalIfLive(pid, "SIGTERM")) termSent.push(pid);
     }
     await waitForEnd(termSent, PANE_TREE_TERM_CHECKS);
-    const killed = termSent.filter((pid) => stateOf(pid) === "live");
-    for (const pid of killed) {
-      try {
-        killProcess(pid, "SIGKILL");
-      } catch {
-        /* the checks below decide */
-      }
+    const killed: number[] = [];
+    for (const pid of termSent) {
+      if (signalIfLive(pid, "SIGKILL")) killed.push(pid);
     }
     await waitForEnd(killed, PANE_TREE_KILL_CHECKS);
     const survivors = candidates.filter((pid) => stateOf(pid) !== "ended");
@@ -4692,8 +4692,10 @@ export function warnPaneTreeSurvivors(
   );
   if (pids.length === 0) return;
   const list = pids.join(",");
+  const check =
+    process.platform === "win32" ? `Get-Process -Id ${list}` : `ps -p ${list}`;
   console.warn(
-    `[OMC] ${workerName} was closed, but these processes may still be running: ${list}. Check them with: ps -p ${list}`,
+    `[OMC] ${workerName}: these processes started in its pane may still be running: ${list}. Check them with: ${check}`,
   );
 }
 
@@ -4785,6 +4787,8 @@ export async function killOwnedWorkerPane(
     tmuxCommandString(["kill-pane", "-t", ownership.paneId]),
   );
   if (result.outcome !== "executed") {
+    // The tree is already terminated and the pane is still there: its survivors are reported here, since the caller gets no result.
+    warnPaneTreeSurvivors(`pane ${ownership.paneId}`, [termination]);
     throw new Error("owned_pane_tmux_server_guard_failed");
   }
   return termination;

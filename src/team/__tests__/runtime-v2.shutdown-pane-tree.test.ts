@@ -433,6 +433,31 @@ describe.skipIf(currentStrictProcessStartIdentity(process.pid) === null)('shutdo
     }
   }, 60_000);
 
+  // A descendant that only the kill of the pane reports as surviving is named for its worker too: the pane's result joins the trees' results.
+  it('warns for a worker whose descendant survives only the kill of its pane', async () => {
+    process.env.OMC_TEAM_KILL_PANE_TREE = '1';
+    // This process is alive for as long as the test runs, so the warning keeps it as a survivor.
+    const survivor = process.pid;
+    tmuxSessionMocks.killOwnedWorkerPane.mockImplementationOnce(async () => {
+      paneState.events.push('kill-pane');
+      paneState.killed = true;
+      return { outcome: 'unverifiable', survivors: [survivor] };
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await withAcceptedProvider('pane-kill-survivor-team', async () => {
+        const { shutdownTeamV2 } = await import('../runtime-v2.js');
+        await expect(shutdownTeamV2('pane-kill-survivor-team', cwd, { timeoutMs: 0, force: true })).resolves.toMatchObject({ outcome: 'cleaned' });
+      });
+      const survivorWarnings = warn.mock.calls.filter(([message]) => String(message).includes('may still be running'));
+      expect(survivorWarnings).toHaveLength(1);
+      expect(String(survivorWarnings[0]?.[0])).toContain('worker-1');
+      expect(String(survivorWarnings[0]?.[0])).toContain(`${survivor}`);
+    } finally {
+      warn.mockRestore();
+    }
+  }, 60_000);
+
   // The tree read at the fence is persisted with the retirement before the provider is terminated. A shutdown that ends after the provider is gone
   // and before the pane is confirmed gone is retried, and its read at the fence then finds nothing below the pane's root: the descendants that
   // left the provider's process group are named only by the capture the first run persisted.

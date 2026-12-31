@@ -4011,16 +4011,24 @@ async function cleanupRecoveryPaneAttempt(
     return false;
   }
   let liveness: WorkerPaneLiveness = "unknown";
-  for (let attempt = 0; attempt < 2; attempt++) {
-    await killOwnedWorkerPane(pending.ownership).catch(() => undefined);
-    liveness = await getOwnedWorkerLiveness(pending.ownership).catch(
-      () => "unknown" as const,
-    );
-    if (liveness === "dead" && providerStopped) {
-      pendingRecoveryPanes.delete(recoveryId);
-      await clearRecoveryPaneSplit(input, recoveryId, pending.paneAttemptId);
-      return true;
+  const results: PaneTreeTermination[] = [];
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const killed = await killOwnedWorkerPane(pending.ownership).catch(
+        () => null,
+      );
+      if (killed) results.push(killed);
+      liveness = await getOwnedWorkerLiveness(pending.ownership).catch(
+        () => "unknown" as const,
+      );
+      if (liveness === "dead" && providerStopped) {
+        pendingRecoveryPanes.delete(recoveryId);
+        await clearRecoveryPaneSplit(input, recoveryId, pending.paneAttemptId);
+        return true;
+      }
     }
+  } finally {
+    warnPaneTreeSurvivors(pending.worker.name, results);
   }
   await recordRecoveryPaneRollbackFailure(
     input,

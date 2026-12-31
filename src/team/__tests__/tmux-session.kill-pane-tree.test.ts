@@ -918,8 +918,61 @@ describe("pane process tree termination result (injected dependencies, no real s
     const list = `${CHILD},${GRANDCHILD}`;
     expect(warn).toHaveBeenCalledTimes(1);
     expect(warn).toHaveBeenCalledWith(
-      `[OMC] worker-1 was closed, but these processes may still be running: ${list}. Check them with: ps -p ${list}`,
+      `[OMC] worker-1: these processes started in its pane may still be running: ${list}. Check them with: ps -p ${list}`,
     );
+  });
+
+  it("names Get-Process as the check on native Windows", async () => {
+    const REAL_PLATFORM = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    processUtilsMocks.hasProcessEnded = () => false;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      warnPaneTreeSurvivors("worker-1", [{ outcome: "unverifiable", survivors: [CHILD] }]);
+    } finally {
+      Object.defineProperty(process, "platform", REAL_PLATFORM);
+    }
+
+    expect(warn).toHaveBeenCalledWith(
+      `[OMC] worker-1: these processes started in its pane may still be running: ${CHILD}. Check them with: Get-Process -Id ${CHILD}`,
+    );
+  });
+
+  it("reads each PID's identity right before signalling that same PID, for SIGTERM and SIGKILL", async () => {
+    const log: string[] = [];
+    await terminatePaneProcessTree(
+      {
+        panePid: FAKE_PANE_PID,
+        pids: [CHILD, GRANDCHILD],
+        startIdentities: new Map([
+          [CHILD, start(CHILD)],
+          [GRANDCHILD, start(GRANDCHILD)],
+        ]),
+      },
+      {
+        processIdentity: (pid) => {
+          log.push(`identity ${pid}`);
+          return start(pid);
+        },
+        hasEnded: () => false,
+        killProcess: (pid, signal) => {
+          log.push(`${signal} ${pid}`);
+        },
+        sleep: async () => undefined,
+      },
+    );
+
+    const signalled = log.flatMap((entry, index) => (entry.startsWith("SIG") ? [{ entry, index }] : []));
+    expect(signalled.map(({ entry }) => entry)).toEqual([
+      `SIGTERM ${GRANDCHILD}`,
+      `SIGTERM ${CHILD}`,
+      `SIGKILL ${GRANDCHILD}`,
+      `SIGKILL ${CHILD}`,
+    ]);
+    for (const { entry, index } of signalled) {
+      const pid = entry.split(" ")[1];
+      expect(log[index - 1]).toBe(`identity ${pid}`);
+    }
   });
 
   it("leaves out a survivor that has ended since the termination", async () => {
@@ -929,7 +982,7 @@ describe("pane process tree termination result (injected dependencies, no real s
     warnPaneTreeSurvivors("worker-1", [{ outcome: "unverifiable", survivors: [CHILD, GRANDCHILD] }]);
 
     expect(warn).toHaveBeenCalledWith(
-      `[OMC] worker-1 was closed, but these processes may still be running: ${GRANDCHILD}. Check them with: ps -p ${GRANDCHILD}`,
+      `[OMC] worker-1: these processes started in its pane may still be running: ${GRANDCHILD}. Check them with: ps -p ${GRANDCHILD}`,
     );
   });
 });

@@ -166,7 +166,7 @@ const tmuxSessionMocks = vi.hoisted(() => {
     }),
     waitForPaneReady: vi.fn(),
     capturePaneProcessTree: vi.fn(async (): Promise<PaneProcessTree | null> => null),
-    terminatePaneProcessTree: vi.fn(async (): Promise<PaneTreeTermination> => ({ outcome: 'exited', survivors: [] })),
+    terminatePaneProcessTree: vi.fn<(tree: unknown) => Promise<PaneTreeTermination>>(async () => ({ outcome: 'exited', survivors: [] })),
     warnPaneTreeSurvivors: vi.fn(),
     // The proof that a pane is still a pane of the team's provider target, asked before a pane tree is read; owned unless a test says otherwise.
     verifyTeamTargetOwnership: vi.fn(async (_target: { paneId: string }): Promise<{ kind: string }> => ({ kind: 'owned' })),
@@ -1487,7 +1487,7 @@ describe('scaleUp duplicate worker guard', () => {
       return providerGone ? null : tree;
     });
     tmuxSessionMocks.terminatePaneProcessTree.mockReset();
-    tmuxSessionMocks.terminatePaneProcessTree.mockImplementation(async () => { events.push('terminate'); return { outcome: 'exited', survivors: [] }; });
+    tmuxSessionMocks.terminatePaneProcessTree.mockImplementation(async () => { events.push('terminate'); return { outcome: 'unverifiable', survivors: [4001] }; });
     workerLaunchMocks.retireAndCleanupCurrentWorkerLaunchAttempt.mockImplementationOnce(async (_attempt, _reason, cleanup, beforeProviderTermination) => {
       await beforeProviderTermination?.();
       providerGone = true;
@@ -1501,6 +1501,8 @@ describe('scaleUp duplicate worker guard', () => {
       expect(result).toMatchObject({ ok: false });
       expect(tmuxSessionMocks.capturePaneProcessTree).toHaveBeenCalledWith(tmuxSessionMocks.tmuxServerIdentity, '%12');
       expect(tmuxSessionMocks.terminatePaneProcessTree).toHaveBeenCalledWith(tree);
+      // The survivor of the tree is named for the new worker, whichever of the rollback's cleanups reads it.
+      expect(tmuxSessionMocks.warnPaneTreeSurvivors).toHaveBeenCalledWith('worker-2', expect.arrayContaining([{ outcome: 'unverifiable', survivors: [4001] }]));
       expect(events).toEqual(paneDeadWithProvider ? ['capture', 'provider-ended', 'terminate'] : ['capture', 'provider-ended', 'terminate', 'kill-pane']);
     } finally {
       if (previousSwitch === undefined) delete process.env.OMC_TEAM_KILL_PANE_TREE;
@@ -2285,7 +2287,7 @@ describe('scaleUp duplicate worker guard', () => {
       return rootGone ? null : tree;
     });
     tmuxSessionMocks.terminatePaneProcessTree.mockReset();
-    tmuxSessionMocks.terminatePaneProcessTree.mockImplementation(async () => { events.push('terminate'); return { outcome: 'exited', survivors: [] }; });
+    tmuxSessionMocks.terminatePaneProcessTree.mockImplementation(async () => { events.push('terminate'); return { outcome: 'unverifiable', survivors: [4001] }; });
     teamOpsMocks.writeAtomic.mockReset();
     teamOpsMocks.writeAtomic.mockImplementation(async (_path: string, text: string) => {
       if (String(text).includes('"draining"')) events.push('drain-request');
@@ -2308,6 +2310,7 @@ describe('scaleUp duplicate worker guard', () => {
       expect(tmuxSessionMocks.terminatePaneProcessTree).toHaveBeenCalledTimes(1);
       expect(tmuxSessionMocks.terminatePaneProcessTree).toHaveBeenCalledWith(tree);
       expect(tmuxSessionMocks.killOwnedWorkerPane).not.toHaveBeenCalled(); // the pane is dead: the tree is all that was left to signal
+      expect(tmuxSessionMocks.warnPaneTreeSurvivors).toHaveBeenCalledWith('worker-2', [{ outcome: 'unverifiable', survivors: [4001] }]);
     } finally {
       if (previousSwitch === undefined) delete process.env.OMC_TEAM_KILL_PANE_TREE;
       else process.env.OMC_TEAM_KILL_PANE_TREE = previousSwitch;
