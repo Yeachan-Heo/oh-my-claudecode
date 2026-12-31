@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { importGbrainPages } from '../gbrain-import.js';
 import { ingestKnowledge } from '../../../hooks/wiki/ingest.js';
 import { addBlacklistEntry } from '../../../lib/memory-guard/blacklist.js';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { listPages, readPage, resolvePageFilename } from '../../../hooks/wiki/storage.js';
 
 const FAKE_GBRAIN = `#!/bin/sh
@@ -229,6 +230,105 @@ describe('importGbrainPages', () => {
     expect(calls().filter(line => line.startsWith('get '))).toHaveLength(5);
     expect(existsSync(stateFile())).toBe(false);
     expect(wikiTitles()).toEqual([]);
+  });
+
+  describe('private blocks', () => {
+    /** The name and text of every file the import wrote: pages, index, log and state. */
+    function storedText(): string {
+      const files = readdirSync(getOmcRoot(project), { recursive: true, withFileTypes: true }).filter(entry => entry.isFile());
+      return files.map(entry => `${entry.name}\n${readFileSync(join(entry.parentPath, entry.name), 'utf8')}`).join('\n');
+    }
+
+    function onePage(compiledTruth: string, timeline = '', title = 'Ana'): void {
+      pageFile('people-ana', compiledTruth, timeline, title);
+      listing([{ slug: 'people-ana', updated: '2026-12-01T10:00:00.000Z', title }]);
+    }
+
+    it('are kept out of the page, its title, its links, the index and the log with OMC_PRIVATE_TAGS=1', async () => {
+      vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+      onePage(
+        'Ana runs the team. <private>Hidden body, see [[Hidden Link]].</private>',
+        '- joined\n- <private>hidden event</private>',
+        'Ana <private>hidden title</private>',
+      );
+      const report = await importGbrainPages({ ...base(), apply: true });
+      expect(report.wikiPagesWritten).toBe(1);
+      const page = readPage(project, resolvePageFilename(project, 'Ana'));
+      expect(page?.content).toContain('Ana runs the team.');
+      expect(page?.content).toContain('## Timeline\n\n- joined');
+      expect(page?.frontmatter.links).toEqual([]);
+      expect(storedText()).not.toMatch(/hidden|private>/i);
+    });
+
+    it('are removed when they start in the compiled truth and end in the timeline', async () => {
+      vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+      onePage('Ana runs the team. <private>hidden start', 'hidden end</private>\n- joined');
+      await importGbrainPages({ ...base(), apply: true });
+      expect(wikiText()).toContain('Ana runs the team.\n\n## Timeline\n\n- joined');
+      expect(storedText()).not.toMatch(/hidden|private>/i);
+    });
+
+    it('are kept out of the tags line', async () => {
+      vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+      onePage('Ana runs the team.');
+      const file = join(fakeDir, 'people-ana.json');
+      writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), tags: ['team', 'lead<private>hidden</private>'] }));
+      await importGbrainPages({ ...base(), apply: true });
+      expect(wikiText()).toContain('Tags: team, lead\n');
+    });
+
+    it('are removed before a long page is cut', async () => {
+      vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+      onePage(`<private>${'hidden '.repeat(3000)}</private>Ana runs the team.`);
+      await importGbrainPages({ ...base(), apply: true });
+      expect(wikiText()).toContain('Ana runs the team.');
+      expect(wikiText()).not.toContain('[truncated]');
+    });
+
+    it('leave the slug as the title when nothing else is left of the title', async () => {
+      vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+      onePage('Ana runs the team.', '', ' <private>hidden title</private> ');
+      await importGbrainPages({ ...base(), apply: true });
+      expect(readPage(project, resolvePageFilename(project, 'people-ana'))?.frontmatter.title).toBe('people-ana');
+      expect(storedText()).not.toMatch(/hidden|private>/i);
+    });
+
+    it('make a page empty when nothing else is in it, and the page is not read again', async () => {
+      vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+      onePage('<private>hidden body</private>', '<private>hidden event</private>');
+      const report = await importGbrainPages({ ...base(), apply: true });
+      expect(report).toMatchObject({ wikiPagesWritten: 0, skippedEmpty: 1 });
+      expect(wikiTitles()).toEqual([]);
+      const again = await importGbrainPages({ ...base(), apply: true });
+      expect(again).toMatchObject({ known: 1, fresh: 0, skippedEmpty: 0 });
+      expect(calls().filter(line => line.startsWith('get '))).toHaveLength(1);
+    });
+
+    it('do not make an unchanged page new again', async () => {
+      vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+      onePage('Ana runs the team. <private>hidden</private>');
+      await importGbrainPages({ ...base(), apply: true });
+      expect(await importGbrainPages({ ...base(), apply: true })).toMatchObject({ known: 1, fresh: 0, wikiPagesWritten: 0 });
+    });
+
+    it('are not checked against the blacklist, since they are not stored', async () => {
+      vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+      vi.stubEnv('OMC_MEMORY_GUARD', '1');
+      addBlacklistEntry(project, { pattern: 'in negotiation', kind: 'substring', reason: 'test' });
+      onePage('Ana runs the team. <private>in negotiation</private>');
+      expect((await importGbrainPages({ ...base(), apply: true })).wikiPagesWritten).toBe(1);
+    });
+
+    it('stay in the page and the title without the variable', async () => {
+      vi.stubEnv('OMC_PRIVATE_TAGS', undefined);
+      onePage('Ana. <private>kept body</private>', '- <private>kept event</private>', 'Ana <private>kept title</private>');
+      const report = await importGbrainPages({ ...base(), apply: true });
+      expect(report.wikiPagesWritten).toBe(1);
+      expect(wikiText().trim()).toBe(
+        '# Ana <private>kept title</private>\n\nSlug: people-ana\nType: person\nTags: team\n\n'
+        + 'Ana. <private>kept body</private>\n\n## Timeline\n\n- <private>kept event</private>',
+      );
+    });
   });
 
   it('moves an unreadable state file aside and starts from nothing', async () => {

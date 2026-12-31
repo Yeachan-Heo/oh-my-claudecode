@@ -7,6 +7,7 @@
  * A written page carries the sources tag `import:gbrain:<digest>` of its gbrain page. A later run replaces that page when gbrain changed
  * it. A page of another origin under the same title is never touched: the gbrain page is written beside it, under a title that ends with
  * the gbrain slug. Five `gbrain get` failures in a row stop the import.
+ * With OMC_PRIVATE_TAGS=1 the private blocks of a page are removed before anything else is done with its text.
  * With the memory guard on, a page whose title or text matches the blacklist stops the import; that page is not written or recorded.
  * The design follows claude-mem's gbrain import (src/integrations/gbrain-import, Apache-2.0).
  */
@@ -28,7 +29,7 @@ import {
 import { WIKI_SCHEMA_VERSION, type WikiPage, type WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { type GbrainCommandResult, type GbrainCommandRunner, runGbrainCommand } from '../memory-publish/gbrain.js';
 import { GBRAIN_IMPORT_SOURCE_PREFIX } from '../memory-publish/queue.js';
-import { normalizedDigest } from './imported.js';
+import { importText, normalizedDigest } from './imported.js';
 
 /** Pages taken per run when `--limit` is not given. */
 export const GBRAIN_IMPORT_DEFAULT_LIMIT = 50;
@@ -221,6 +222,21 @@ async function fetchPage(options: GbrainImportOptions, run: GbrainCommandRunner,
   };
 }
 
+/**
+ * The page without its private blocks (OMC_PRIVATE_TAGS=1). The compiled truth and the timeline are two parts of one text, so a block
+ * can start in the first and end in the second: the timeline is what the two together leave after the compiled truth.
+ */
+function withoutPrivate(page: FetchedPage): FetchedPage {
+  const compiledTruth = importText(page.compiledTruth);
+  return {
+    ...page,
+    title: importText(page.title),
+    tags: page.tags.map(tag => importText(tag)),
+    compiledTruth,
+    timeline: importText(`${page.compiledTruth}\n${page.timeline}`).slice(compiledTruth.length),
+  };
+}
+
 function pageText(page: FetchedPage, slug: string): string {
   const head = [`Slug: ${slug}`, `Type: ${page.type || 'page'}`];
   if (page.tags.length > 0) head.push(`Tags: ${page.tags.join(', ')}`);
@@ -339,11 +355,12 @@ export async function importGbrainPages(options: GbrainImportOptions): Promise<G
     readFailures = 0;
     taken += 1;
     const key = keyOf(page);
-    if (fetched.page.compiledTruth.trim() === '' && fetched.page.timeline.trim() === '') {
+    const content = withoutPrivate(fetched.page);
+    if (content.compiledTruth.trim() === '' && content.timeline.trim() === '') {
       report.skippedEmpty += 1;
     } else {
-      const title = fetched.page.title || page.title || page.slug;
-      const body = pageText(fetched.page, page.slug);
+      const title = [content.title, importText(page.title)].find(text => text.trim() !== '') ?? page.slug;
+      const body = pageText(content, page.slug);
       // Before the write: a text on the blacklist refuses the import, as it does for the other import sources.
       try {
         assertNotBlacklisted(options.projectRoot, [title, body]);
