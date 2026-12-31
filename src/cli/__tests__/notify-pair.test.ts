@@ -45,8 +45,8 @@ function writeConfig(config: unknown): void {
   writeFileSync(join(configDir, ".omc-config.json"), JSON.stringify(config));
 }
 
-function run(...args: string[]): Promise<void> {
-  return notifyCommand().parseAsync(["pair", ...args], { from: "user" });
+async function run(...args: string[]): Promise<void> {
+  await notifyCommand().parseAsync(["pair", ...args], { from: "user" });
 }
 
 beforeEach(() => {
