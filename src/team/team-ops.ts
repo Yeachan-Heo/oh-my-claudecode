@@ -1531,9 +1531,14 @@ function isMonitorSnapshotState(value: unknown): value is TeamMonitorSnapshotSta
   if (!isPlainRecord(value.completedEventTaskIds)) return false;
   if (!mapFields.every((field) => value[field] === undefined || isPlainRecord(value[field]))) return false;
   if (value.workerLivenessByName !== undefined && !isPlainRecord(value.workerLivenessByName)) return false;
+  if (value.workerActivityByName !== undefined && !isPlainRecord(value.workerActivityByName)) return false;
+  if (value.workerTurnBaselineByName !== undefined && !isPlainRecord(value.workerTurnBaselineByName)) return false;
   if (!recordValuesAre('taskStatusById', (entry) => typeof entry === 'string')
     || !recordValuesAre('workerAliveByName', (entry) => typeof entry === 'boolean')
     || !recordValuesAre('workerLivenessByName', (entry) => entry === 'alive' || entry === 'dead' || entry === 'unknown')
+    || !recordValuesAre('workerActivityByName', (entry) => isPlainRecord(entry) && typeof entry.digest === 'string' && typeof entry.changed_at === 'string'
+      && (entry.status === undefined || typeof entry.status === 'string'))
+    || !recordValuesAre('workerTurnBaselineByName', (entry) => isPlainRecord(entry) && typeof entry.task_id === 'string' && typeof entry.turn_count === 'number' && Number.isFinite(entry.turn_count))
     || !recordValuesAre('workerStateByName', (entry) => typeof entry === 'string')
     || !recordValuesAre('workerTurnCountByName', (entry) => typeof entry === 'number' && Number.isFinite(entry))
     || !recordValuesAre('workerTaskIdByName', (entry) => typeof entry === 'string')
@@ -1572,6 +1577,8 @@ export async function teamReadMonitorSnapshot(
     workerStateByName: state.value.workerStateByName ?? {},
     workerTurnCountByName: state.value.workerTurnCountByName ?? {},
     workerTaskIdByName: state.value.workerTaskIdByName ?? {},
+    ...(state.value.workerTurnBaselineByName ? { workerTurnBaselineByName: state.value.workerTurnBaselineByName } : {}),
+    ...(state.value.workerActivityByName ? { workerActivityByName: state.value.workerActivityByName } : {}),
     mailboxNotifiedByMessageId: state.value.mailboxNotifiedByMessageId ?? {},
     completedEventTaskIds: state.value.completedEventTaskIds,
     ...(state.value.monitorTimings ? { monitorTimings: state.value.monitorTimings } : {}),
