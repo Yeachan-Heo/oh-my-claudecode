@@ -264,6 +264,11 @@ export const bundles: readonly BundleEntry[] = [
             without: 'omc mcp tools and omc mcp call refuse to run in the terminal.',
             startsOff: 'Claude could call servers through Bash, past your permission rules for them.',
           },
+          {
+            feature: 'mcp-list-record',
+            without: 'omc mcp stale checks no session and reports that recording is off.',
+            startsOff: 'It writes a file for each session, so it stays off until you want the check.',
+          },
         ],
       },
     ],

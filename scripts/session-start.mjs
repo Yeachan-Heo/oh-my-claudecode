@@ -230,6 +230,8 @@ const POST_TOOL_FAILURE_PROCESS_PROBE_MAX_MS = 2000;
 const SESSION_START_HOOK_TIMEOUT_MS = 5000;
 const SESSION_START_OCCUPANCY_PROBE_MAX_MS = 2000;
 const SESSION_START_OUTPUT_RESERVE_MS = 750;
+// The MCP list record is written last: this much of the hook budget stays free for the write after its start identity probe.
+const MCP_LIST_RECORD_WRITE_RESERVE_MS = 300;
 // The presence line is the least important context, so its read gets a short share of the inner budget.
 const SESSION_START_PRESENCE_BUDGET_MS = 1000;
 const ABSORBED_STEP_BUDGET_MS = 1000;
@@ -703,6 +705,52 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
     );
   } catch {
     // Best-effort only; SessionStart must remain non-blocking.
+  }
+}
+
+/**
+ * Records the MCP server list this session starts with (mcp-lists/<sessionId>.json) for `omc mcp stale`.
+ * Off unless OMC_MCP_LIST_RECORD=1: the Claude MCP config is not read otherwise. A compact start keeps its record; a resume or
+ * fork in the same host process copies the list that process started with. The list is not written when the config cannot be
+ * read completely. The start identity probe may run until 300 ms before `deadline` (epoch ms); it is skipped when `occupancy`, the
+ * resolveSessionPluginOccupancy result, read this host's identity already. Best-effort: a failure here never blocks SessionStart.
+ */
+async function recordMcpListAtStart(directory, sessionId, source, deadline, occupancy) {
+  if (process.env.OMC_MCP_LIST_RECORD !== '1' || !sessionId || source === 'compact') return;
+  try {
+    const { recordMcpList } = await import(pathToFileURL(join(__dirname, 'lib', 'mcp-list-record.mjs')).href);
+    const { configuredServers } = await import(pathToFileURL(join(__dirname, 'lib', 'mcp-config.mjs')).href);
+    // CLAUDE_MCP_CONFIG_PATH wins; otherwise the .claude.json Claude Code reads for this config dir (the default ~/.claude keeps ~/.claude.json).
+    const claudeConfigPath = process.env.CLAUDE_MCP_CONFIG_PATH?.trim()
+      || join(configDir === join(homedir(), '.claude') ? homedir() : configDir, '.claude.json');
+    const tmuxPane = process.env.TMUX_PANE ?? '';
+    const hostPid = resolveHostPid(process.env);
+    recordMcpList({
+      sessionId,
+      source,
+      cwd: directory,
+      tmuxPane: TMUX_PANE_PATTERN.test(tmuxPane) ? tmuxPane : null,
+      tmuxSocket: tmuxSocketFromEnv(process.env.TMUX),
+      hostPid,
+      configDir,
+      // The occupancy resolution read this host's identity already; the probe is skipped, so on Windows no second PowerShell starts.
+      knownHostStart: occupancy?.identities.has(hostPid) ? occupancy.identities.get(hostPid) : undefined,
+      identityTimeoutMs: Math.max(0, deadline - Date.now() - MCP_LIST_RECORD_WRITE_RESERVE_MS),
+      // Read only when no record of this host process is carried over. A warning would repeat at every start, so none is printed.
+      servers: () => {
+        let unreadable = false;
+        const found = configuredServers({
+          projectDir: directory,
+          configDir,
+          claudeConfigPath,
+          warn: () => {},
+          onUnreadable: () => { unreadable = true; },
+        });
+        return unreadable ? null : found;
+      },
+    });
+  } catch {
+    // Best-effort: an unreadable config or record leaves no record for this session.
   }
 }
 
@@ -2777,8 +2825,9 @@ async function main() {
       } catch {
         // Recovery records are advisory: never break session start on a write error.
       }
+      let noWorkspaceOccupancy = null;
       try {
-        resolveSessionPluginOccupancy(sessionStartDeadline);
+        noWorkspaceOccupancy = resolveSessionPluginOccupancy(sessionStartDeadline);
         await purgeLegacyToolFailureState(unscopedOmcRoot);
         deferToolFailureCleanupStabilization(unscopedOmcRoot);
       } catch {
@@ -2852,9 +2901,11 @@ async function main() {
           ...(additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {}),
         }));
         if (noWorkspaceRemoteKey && noWorkspaceMessage.includes(noWorkspaceRemoteKey.notice)) noWorkspaceRemoteKey.commit();
-        return;
+      } else {
+        console.log(JSON.stringify({ continue: true }));
       }
-      console.log(JSON.stringify({ continue: true }));
+      // Last, after the output: the context is already written, so a timeout here loses none of it. The probe leaves a reserve for the write.
+      await recordMcpListAtStart(rawDirectory, noWorkspaceSessionId, data.source, sessionStartDeadline, noWorkspaceOccupancy);
       return;
     }
     // The bridge writes under the state root of this directory, so it reports only for a workspace anchor (validateCwd above).
@@ -3856,6 +3907,8 @@ ${framed}
     } else {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
     }
+    // Last, after the output: the context is already written, so a timeout here loses none of it. The probe leaves a reserve for the write.
+    await recordMcpListAtStart(directory, sessionId, data.source, sessionStartDeadline, occupancyResolution);
   } catch (error) {
     console.log(JSON.stringify({ continue: true, suppressOutput: true }));
   }

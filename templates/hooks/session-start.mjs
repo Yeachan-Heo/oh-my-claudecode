@@ -137,6 +137,8 @@ const POST_TOOL_FAILURE_PROCESS_PROBE_MAX_MS = 2000;
 const SESSION_START_HOOK_TIMEOUT_MS = 5000;
 const SESSION_START_OCCUPANCY_PROBE_MAX_MS = 2000;
 const SESSION_START_OUTPUT_RESERVE_MS = 750;
+// The MCP list record is written last: this much of the hook budget stays free for the write after its start identity probe.
+const MCP_LIST_RECORD_WRITE_RESERVE_MS = 300;
 const POST_TOOL_FAILURE_DEFERRED_WAIT_MS = 30_000;
 const POST_TOOL_FAILURE_LOCK_RETRY_MS = 50;
 const DEFERRED_TOOL_FAILURE_CLEANUP_FLAG = '--purge-legacy-tool-failure-state';
@@ -1132,6 +1134,53 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
   }
 }
 
+/**
+ * Records the MCP server list this session starts with (mcp-lists/<sessionId>.json) for `omc mcp stale`.
+ * Off unless OMC_MCP_LIST_RECORD=1: the Claude MCP config is not read otherwise. A compact start keeps its record; a resume or
+ * fork in the same host process copies the list that process started with. The list is not written when the config cannot be
+ * read completely. The start identity probe may run until 300 ms before `deadline` (epoch ms); it is skipped when `occupancy`, the
+ * resolveSessionPluginOccupancy result, read this host's identity already. Best-effort: a failure here never blocks SessionStart.
+ */
+async function recordMcpListAtStart(directory, sessionId, source, deadline, occupancy) {
+  if (process.env.OMC_MCP_LIST_RECORD !== '1' || !sessionId || source === 'compact') return;
+  try {
+    const { recordMcpList } = await import(pathToFileURL(join(__dirname, 'lib', 'mcp-list-record.mjs')).href);
+    const { configuredServers } = await import(pathToFileURL(join(__dirname, 'lib', 'mcp-config.mjs')).href);
+    const { resolveHostPid } = await import(pathToFileURL(join(__dirname, 'lib', 'session-owner.mjs')).href);
+    // CLAUDE_MCP_CONFIG_PATH wins; otherwise the .claude.json Claude Code reads for this config dir (the default ~/.claude keeps ~/.claude.json).
+    const claudeConfigPath = process.env.CLAUDE_MCP_CONFIG_PATH?.trim()
+      || join(configDir === join(homedir(), '.claude') ? homedir() : configDir, '.claude.json');
+    const tmuxPane = process.env.TMUX_PANE ?? '';
+    const hostPid = resolveHostPid(process.env);
+    recordMcpList({
+      sessionId,
+      source,
+      cwd: directory,
+      tmuxPane: TMUX_PANE_PATTERN.test(tmuxPane) ? tmuxPane : null,
+      tmuxSocket: tmuxSocketFromEnv(process.env.TMUX),
+      hostPid,
+      configDir,
+      // The occupancy resolution read this host's identity already; the probe is skipped, so on Windows no second PowerShell starts.
+      knownHostStart: occupancy?.identities.has(hostPid) ? occupancy.identities.get(hostPid) : undefined,
+      identityTimeoutMs: Math.max(0, deadline - Date.now() - MCP_LIST_RECORD_WRITE_RESERVE_MS),
+      // Read only when no record of this host process is carried over. A warning would repeat at every start, so none is printed.
+      servers: () => {
+        let unreadable = false;
+        const found = configuredServers({
+          projectDir: directory,
+          configDir,
+          claudeConfigPath,
+          warn: () => {},
+          onUnreadable: () => { unreadable = true; },
+        });
+        return unreadable ? null : found;
+      },
+    });
+  } catch {
+    // Best-effort: an unreadable config or record leaves no record for this session.
+  }
+}
+
 const NOTEPAD_FILENAME = 'notepad.md';
 const PRIORITY_HEADER = '## Priority Context';
 const WORKING_MEMORY_HEADER = '## Working Memory';
@@ -1307,17 +1356,19 @@ async function main() {
         clearTimeout(handoverTimer);
       }
     }
+    const sessionId = data.sessionId || data.session_id || data.sessionid || '';
     if (directory === null) {
       // No workspace here, but the registry update checks do not need one, so
       // the HUD update cache still refreshes for users who launch Claude Code
       // outside a repo. It runs detached: this path must answer immediately and
       // must not touch workspace state. Only the home-scoped or configured
       // non-git fallback can be touched here.
+      let noWorkspaceOccupancy = null;
       try {
         const unscopedOmcRoot = process.env.OMC_STATE_DIR
           ? resolve(process.env.OMC_STATE_DIR, 'non-git')
           : join(homedir(), '.omc');
-        resolveSessionPluginOccupancy(sessionStartDeadline);
+        noWorkspaceOccupancy = resolveSessionPluginOccupancy(sessionStartDeadline);
         await purgeLegacyToolFailureState(unscopedOmcRoot);
         deferToolFailureCleanupStabilization(unscopedOmcRoot);
       } catch {
@@ -1326,33 +1377,30 @@ async function main() {
       startSilentAutoUpdateInBackground(rawDirectory);
       refreshUpdateCacheInBackground();
       const beadsContext = await beadsDetectMessage({ cwd: rawDirectory, env: process.env }).catch(() => null);
-      if (beadsContext) {
-        const additionalContext = buildSessionStartAdditionalContext([beadsContext]);
-        console.log(JSON.stringify({
-          continue: true,
-          ...(additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {}),
-        }));
-        return;
-      }
-      console.log(JSON.stringify({ continue: true }));
+      const additionalContext = beadsContext ? buildSessionStartAdditionalContext([beadsContext]) : '';
+      console.log(JSON.stringify({
+        continue: true,
+        ...(additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {}),
+      }));
+      // Last, after the output: the context is already written, so a timeout here loses none of it.
+      await recordMcpListAtStart(rawDirectory, sessionId, data.source, sessionStartDeadline, noWorkspaceOccupancy);
       return;
     }
     // OpenClaw wake (OMC_OPENCLAW=1 only; not awaited). Only inside a workspace: a null directory never reaches it.
     if ((data.session_id || data.sessionId) && process.env.OMC_OPENCLAW === '1') {
       import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('session-start', { sessionId: data.session_id || data.sessionId, projectPath: directory }), () => {});
     }
-    const sessionId = data.sessionId || data.session_id || data.sessionid || '';
     const omcRoot = await resolveOmcStateRoot(directory);
     writeSessionStartedMarker(omcRoot, directory, sessionId, data.transcript_path);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
+    // Issue #3995: resolve plugin-cache occupancy ONCE per session start.
+    // win32 batched identity host (the only PowerShell spawn on this
+    // path) runs a single time; its identities map feeds the owner publish
+    // below and the MCP list record at the end.
+    let occupancyResolution = null;
     if (process.env.CLAUDE_PLUGIN_ROOT) {
-      // Issue #3995: resolve plugin-cache occupancy ONCE per session start.
-      // win32 batched identity host (the only PowerShell spawn on this
-      // path) runs a single time; its identities map feeds the owner publish
-      // below. The template has no stale-cache GC consumer, so no occupancy
-      // state is carried past this point.
-      resolveSessionPluginOccupancy(sessionStartDeadline);
+      occupancyResolution = resolveSessionPluginOccupancy(sessionStartDeadline);
     }
     let messages = [];
     const userMessages = [];
@@ -1607,6 +1655,8 @@ ${agentsContent}
     } else {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
     }
+    // Last, after the output: the context is already written, so a timeout here loses none of it.
+    await recordMcpListAtStart(directory, sessionId, data.source, sessionStartDeadline, occupancyResolution);
   } catch (error) {
     console.log(JSON.stringify({ continue: true, suppressOutput: true }));
   }

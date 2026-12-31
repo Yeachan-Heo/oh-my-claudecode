@@ -171,6 +171,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'PAGE_RECOVERY',
     'CONNECTORS',
     'MCP_CALL',
+    'MCP_LIST_RECORD',
     'MCP_HEALTH',
     'EXT_MANAGER',
     'SPARKSHELL',

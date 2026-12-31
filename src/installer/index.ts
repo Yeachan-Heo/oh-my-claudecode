@@ -356,6 +356,8 @@ export const STANDALONE_HOOK_LIB_FILES = [
   'edit-apply.mjs',
   'edit-file-targets.mjs',
   'effect-guard.mjs',
+  'mcp-config.mjs',
+  'mcp-list-record.mjs',
   'model-routing-override-message.mjs',
   'off-record-gate.mjs',
   'onepassword.mjs',
