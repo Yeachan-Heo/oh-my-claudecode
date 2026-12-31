@@ -174,25 +174,58 @@ export function reserveOffer(
   });
 }
 
-/** Ends a reservation: a started resume (`failure` null) keeps it until the record changes or the time runs out; a failed one is recorded with its reason. */
-export function settleOffer(globalRoot: string, target: OfferTarget, failure: string | null, nowMs: number): void {
+/**
+ * Ends the reservation this process still owns for the interruption: a started resume (`failure` null) keeps it until the record
+ * changes or the time runs out; a failed one is recorded with its reason. The offer is left untouched when it is no longer this
+ * resume's reservation (its interruption changed or another owner took it over).
+ */
+export function settleOffer(
+  globalRoot: string,
+  target: OfferTarget,
+  failure: string | null,
+  lookup: ProcessLookup,
+  nowMs: number,
+): void {
   locked(globalRoot, () => {
+    const offers = current(globalRoot);
+    const existing = offers.find((offer) => offer.session_id === target.sessionId);
+    if (existing?.interruption !== target.interruption) return;
+    if (existing.state !== 'reserved') return;
+    if (existing.owner_pid !== process.pid || existing.owner_start !== ownStart(lookup)) return;
     const owner = { owner_pid: null, owner_start: null, reason: failure };
     const state: OfferState = failure === null ? 'reserved' : 'failed';
-    save(globalRoot, withOffer(current(globalRoot), offerOf(target, state, nowMs, owner)), nowMs);
+    save(globalRoot, withOffer(offers, offerOf(target, state, nowMs, owner)), nowMs);
   });
+}
+
+export interface DismissTarget extends OfferTarget {
+  omcRoot: string;
+}
+
+export interface DismissResult {
+  /** Interruptions a live reservation holds; left as they are. */
+  held: string[];
+  /** Sessions whose record no longer names the interruption of the scan; left untouched. */
+  changed: string[];
 }
 
 /**
  * Dismisses interrupted sessions: they leave `list` and `auto` until their record changes. An interruption a live reservation holds is
- * left as it is, since another process is resuming it; the ids of those sessions are returned.
+ * left as it is, since another process is resuming it. A target whose session record no longer names the interruption of the scan is
+ * left untouched, so a newer offer is neither replaced nor dropped.
  */
-export function dismissOffers(globalRoot: string, targets: OfferTarget[], lookup: ProcessLookup, nowMs: number): string[] {
+export function dismissOffers(globalRoot: string, targets: DismissTarget[], lookup: ProcessLookup, nowMs: number): DismissResult {
   return locked(globalRoot, () => {
     const owner = { owner_pid: null, owner_start: null, reason: null };
-    let offers = current(globalRoot);
+    let offers: Offer[] | null = null;
     const held: string[] = [];
+    const changed: string[] = [];
     for (const target of targets) {
+      if (interruptionOf(target.omcRoot, target.sessionId) !== target.interruption) {
+        changed.push(target.sessionId);
+        continue;
+      }
+      offers ??= current(globalRoot);
       const existing = offers.find((offer) => offer.session_id === target.sessionId);
       if (existing?.interruption === target.interruption && isHeld(existing, nowMs, lookup)) {
         held.push(target.sessionId);
@@ -200,7 +233,7 @@ export function dismissOffers(globalRoot: string, targets: OfferTarget[], lookup
       }
       offers = withOffer(offers, offerOf(target, 'dismissed', nowMs, owner));
     }
-    save(globalRoot, offers, nowMs);
-    return held;
+    if (offers !== null) save(globalRoot, offers, nowMs);
+    return { held, changed };
   });
 }
