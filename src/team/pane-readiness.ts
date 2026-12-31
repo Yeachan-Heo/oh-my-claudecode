@@ -524,19 +524,29 @@ export function classifyPane(signals: PaneSignals): PaneState {
 
 const DURATION = /\b\d+(?:\.\d+)?\s*(?:ms|s|sec|m|min|h)\b/gi;
 
-// A prompt row can be edited only while it holds no text after its marker (padding
-// aside). A submitted prompt echoed into the scrollback keeps its text and is output,
-// not the input box.
-function isEditableInputRow(line: string, promptLine: RegExp): boolean {
-  const match = promptLine.exec(line);
-  return match !== null && line.slice(match[0].length).trim() === '';
+// The rule Claude Code draws above its input box.
+const INPUT_BOX_RULE = /^─{10,}/u;
+
+// An input box has at most its own status rows below it. Codex draws a model row and a key hint row.
+const MAX_ROWS_BELOW_INPUT = 3;
+
+/**
+ * Whether a prompt row is the input box. An input box can hold a draft or a placeholder, so its text says nothing. A
+ * submitted prompt has the same marker, but it has no rule above it, and the worker's spinner or output is below it.
+ */
+function isInputRow(lines: readonly string[], index: number, patterns: ProviderPanePatterns): boolean {
+  const match = patterns.idlePromptLine.exec(lines[index]!);
+  if (!match) return false;
+  if (lines[index]!.slice(match[0].length).trim() === '' || INPUT_BOX_RULE.test(lines[index - 1] ?? '')) return true;
+  const below = lines.slice(index + 1);
+  return below.length <= MAX_ROWS_BELOW_INPUT && !anyLineMatches(below, patterns.busyLines);
 }
 
 /** Pane text for change detection: no input box, status line, timers or spinner glyphs. */
 export function paneActivityText(captured: string, provider?: CliAgentType): string {
   const lines = paneLines(captured);
-  const promptLine = patternsFor(provider).idlePromptLine;
-  const prompt = lines.findLastIndex((line) => isEditableInputRow(line, promptLine));
+  const patterns = patternsFor(provider);
+  const prompt = lines.findLastIndex((_line, index) => isInputRow(lines, index, patterns));
   const body = prompt >= 0 ? lines.slice(0, prompt) : lines;
   return body.join('\n').replace(DURATION, ' ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 }

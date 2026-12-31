@@ -683,4 +683,40 @@ describe('formatWorkerAttention', () => {
     const comment = `${new Date(NOW).toUTCString()} (reason="forged")`;
     expect(formatWorkerAttention({ ...injected, since: comment }, NOW)).not.toContain('forged');
   });
+
+  it.each([
+    ['ESC ]', '\x1b]', 'BEL', '\x07'],
+    ['ESC ]', '\x1b]', 'U+009C', '\u009c'],
+    ['ESC ]', '\x1b]', 'ESC \\', '\x1b\\'],
+    ['U+009D', '\u009d', 'BEL', '\x07'],
+    ['U+009D', '\u009d', 'U+009C', '\u009c'],
+    ['U+009D', '\u009d', 'ESC \\', '\x1b\\'],
+  ])('strips an OSC sequence opened by %s and ended by %s from the reason', (_opener, open, _end, end) => {
+    const entry: WorkerAttention = {
+      worker: 'w',
+      kind: 'blocked',
+      reason: `before ${open}0;hidden title${end}after`,
+      since: null,
+      task_ids: [],
+      key: 'k',
+    };
+    const line = formatWorkerAttention(entry, NOW);
+    expect(line).toBe('attention worker=w kind=blocked tasks=0 since=unknown reason="before after"');
+    expect(line).not.toContain('hidden title');
+    expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+  });
+
+  it('keeps the text after an unterminated U+009D opener visible', () => {
+    const entry: WorkerAttention = {
+      worker: 'w',
+      kind: 'blocked',
+      reason: '\u009dneeds API decision',
+      since: null,
+      task_ids: [],
+      key: 'k',
+    };
+    expect(formatWorkerAttention(entry, NOW)).toBe(
+      'attention worker=w kind=blocked tasks=0 since=unknown reason="needs API decision"',
+    );
+  });
 });

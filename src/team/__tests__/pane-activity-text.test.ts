@@ -27,6 +27,20 @@ describe('paneActivityText', () => {
     );
   });
 
+  it('ignores the status rows below a Codex input box that shows its placeholder', () => {
+    const frame = readFileSync(join(FRAMES_ROOT, 'codex/0.167.0/idle.txt'), 'utf8');
+    const early = paneActivityText(frame, 'codex');
+    expect(frame).toContain('for shortcuts');
+    expect(early).not.toContain('shortcuts');
+    expect(paneActivityText(frame.replace('? for shortcuts', '41% context left'), 'codex')).toBe(early);
+  });
+
+  it('ignores the HUD below a Claude input box that holds a draft', () => {
+    const rule = '─'.repeat(40);
+    const screen = (hud: string): string => ['⏺ Done', rule, '❯ a draft', rule, hud, 'row 2', 'row 3', 'row 4'].join('\n');
+    expect(paneActivityText(screen('HUD 58%'), 'claude')).toBe(paneActivityText(screen('HUD 41%'), 'claude'));
+  });
+
   it('keeps the token counter, which grows while the worker makes progress', () => {
     expect(paneActivityText('↓ 3.9k tokens')).not.toBe(paneActivityText('↓ 3.2k tokens'));
   });
