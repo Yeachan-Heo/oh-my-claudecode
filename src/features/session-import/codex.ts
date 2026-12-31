@@ -19,7 +19,7 @@ function textFromContent(content: unknown): string {
   return parts.join('\n');
 }
 
-function summarizeArguments(args: unknown, redact: (text: string) => string): string {
+export function summarizeArguments(args: unknown, redact: (text: string) => string): string {
   if (typeof args !== 'string' || args.length === 0) return '';
   const trimmed = args.trim();
   try {
@@ -70,15 +70,15 @@ function readRolloutLines(text: string): RolloutLine[] {
   return rows;
 }
 
-type MessageRole = 'user' | 'assistant';
+export type MessageRole = 'user' | 'assistant';
 
-interface RolloutMessage {
+export interface RolloutMessage {
   role: MessageRole;
   text: string;
 }
 
 /** A response item's conversation message, or undefined for a non-message item, another role, or a user preamble. */
-function responseMessage(record: Record<string, unknown>): RolloutMessage | undefined {
+export function responseMessage(record: Record<string, unknown>): RolloutMessage | undefined {
   const payload = record.payload;
   if (!isRecord(payload) || payload.type !== 'message') return undefined;
   const role = payload.role;
@@ -89,7 +89,7 @@ function responseMessage(record: Record<string, unknown>): RolloutMessage | unde
 }
 
 /** The conversation message of a `user_message` or `agent_message` event, or undefined for another event type. */
-function eventMessage(payload: Record<string, unknown>): RolloutMessage | undefined {
+export function eventMessage(payload: Record<string, unknown>): RolloutMessage | undefined {
   if (payload.type !== 'user_message' && payload.type !== 'agent_message') return undefined;
   return {
     role: payload.type === 'user_message' ? 'user' : 'assistant',
@@ -97,7 +97,7 @@ function eventMessage(payload: Record<string, unknown>): RolloutMessage | undefi
   };
 }
 
-function messageKey(message: RolloutMessage): string {
+export function messageKey(message: RolloutMessage): string {
   return `${message.role}\u0000${message.text.trim()}`;
 }
 
