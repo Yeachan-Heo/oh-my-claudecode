@@ -10,7 +10,8 @@ import chalk from 'chalk';
 import { ZodError } from 'zod';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { budgetOmcRoot } from '../lib/worktree-paths.js';
 import {
   canonicalJson,
@@ -481,16 +482,28 @@ async function runAction(
 }
 
 /**
+ * Arguments of the child that settles a chat question with open-alerts.ts. The child imports the module that sits next to
+ * moduleUrl. In the CLI and MCP bundles (bridge/*.cjs) that module is in the package's dist build, where the bundle's
+ * import.meta.url points one level too shallow; flushChildArgs (outbox.ts) recognises the bundles the same way.
+ */
+export function settleChildArgs(moduleUrl: string, subject: string, outcome: SettleOutcome): string[] {
+  const file = fileURLToPath(moduleUrl);
+  const base = basename(file);
+  const bundled = basename(dirname(file)) === 'bridge' && (base === 'cli.cjs' || base === 'mcp-server.cjs');
+  const openAlertsUrl = new URL(bundled ? '../dist/notifications/open-alerts.js' : '../notifications/open-alerts.js', moduleUrl).href;
+  const childSource = `import(${JSON.stringify(openAlertsUrl)})\n` +
+    `  .then((alerts) => alerts.settleAlert(${JSON.stringify(subject)}, ${JSON.stringify(outcome)}))\n` +
+    `  .catch(() => {});`;
+  return ['--input-type=module', '-e', childSource];
+}
+
+/**
  * Settles a chat question in a detached process (open-alerts.ts), as the session end does: the edit makes its own requests and
  * retries, so the command never waits for it. Never throws.
  */
 async function settleChatQuestionDetached(subject: string, outcome: SettleOutcome): Promise<void> {
   try {
-    const openAlertsUrl = new URL('../notifications/open-alerts.js', import.meta.url).href;
-    const childSource = `import(${JSON.stringify(openAlertsUrl)})\n` +
-      `  .then((alerts) => alerts.settleAlert(${JSON.stringify(subject)}, ${JSON.stringify(outcome)}))\n` +
-      `  .catch(() => {});`;
-    const child = spawn(process.execPath, ['--input-type=module', '-e', childSource], {
+    const child = spawn(process.execPath, settleChildArgs(import.meta.url, subject, outcome), {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,

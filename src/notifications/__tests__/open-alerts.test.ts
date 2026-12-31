@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { addChatTask, updateChatTasks, type ChatTaskKey } from "../chat-tasks.js";
-import { runChatOutbox, type ChatEntry } from "../chat-outbox.js";
+import { enqueueChat, runChatOutbox, type ChatEntry } from "../chat-outbox.js";
 import { notify } from "../index.js";
 import { addAlertMessages, isAlertOpen, openAlert, settleAlert } from "../open-alerts.js";
 import { outboxRoot } from "../outbox.js";
@@ -308,6 +308,131 @@ describe("open questions with the chat queue on", () => {
 
     expect(String(edits()[0].body.text)).toBe(
       "Question: Use **kwargs** or `2 ** 10`?\n\nClaude is waiting for your response.\n\ntmux: main | project: proj\n\n✅ Answered. No reply is needed.",
+    );
+  });
+
+  it("notes a question closed during its send before the worker sleeps for another chat's retry", async () => {
+    telegram.reply = () => ECONNREFUSED;
+    await question("s1");
+    writeFileSync(
+      join(home, "claude", ".omc-config.json"),
+      JSON.stringify({
+        notifications: {
+          enabled: true,
+          telegram: { enabled: true, botToken: "123456:TESTTOKEN", chatId: "chat-1" },
+          "discord-bot": { enabled: true, botToken: "tok-d", channelId: "chan-d" },
+        },
+      }),
+    );
+    // The other chat's message waits for a retry for ten minutes, so the worker sleeps while the question's message is sent.
+    expect(
+      enqueueChat({
+        purpose: "alert",
+        platform: "discord-bot",
+        target: "chan-d",
+        event: "session-end",
+        ownerSessionId: "s2",
+        sessionIds: ["s2"],
+        parts: ["Other chat"],
+        failed: { delivered: "no", afterMs: 600_000 },
+      }),
+    ).toBe(true);
+    telegram.reply = (path) => {
+      if (path.endsWith("/editMessageText")) return { status: 200, body: '{"ok":true,"result":{"message_id":1}}' };
+      // The question is answered while its own message is on its way.
+      void settleAlert("ask:s1", "answered");
+      return { status: 200, body: '{"ok":true,"result":{"message_id":7}}' };
+    };
+    const editsAtSleep: number[] = [];
+    const stop = new Error("stop at the first wait");
+
+    await expect(
+      runChatOutbox({
+        now: () => Date.now() + 60_000,
+        sleep: async () => {
+          editsAtSleep.push(edits().length);
+          throw stop;
+        },
+      }),
+    ).rejects.toBe(stop);
+
+    expect(editsAtSleep).toEqual([1]);
+    expect(edits()).toHaveLength(1);
+    expect(edits()[0].body).toMatchObject({ chat_id: "chat-1", message_id: 7 });
+    expect(String(edits()[0].body.text)).toMatch(/\n\n✅ Answered\. No reply is needed\.$/);
+  });
+
+  it("edits a human-ask as sent: its identifiers and fences go, its question and answer command stay as they are", async () => {
+    const subject = "ask:run-1:act-1";
+    const opened = openAlert(subject, ["run-1"]);
+    const text = [
+      "Question from graph run `run-1` (node `ask`).",
+      "",
+      "```",
+      "Use `make` or **bold** here?",
+      "```",
+      "",
+      "Fields:",
+      "```",
+      "- env (enum, required: staging | prod)",
+      "```",
+      "",
+      "Deadline: 2027-01-07T00:00:00.000Z",
+      "Answer: `omc graph approvals answer run-1 act-1 --input answer.json`",
+    ].join("\n");
+    expect(
+      addAlertMessages(subject, opened.id, [
+        { platform: "telegram", target: TELEGRAM_TARGET, event: "human-ask", messageId: "7", text },
+      ]),
+    ).toBe(true);
+
+    await settleAlert(subject, "answered");
+
+    expect(String(edits()[0].body.text)).toBe(
+      [
+        "Question from graph run run-1 (node ask).",
+        "",
+        "Use `make` or **bold** here?",
+        "",
+        "Fields:",
+        "- env (enum, required: staging | prod)",
+        "",
+        "Deadline: 2027-01-07T00:00:00.000Z",
+        "Answer: `omc graph approvals answer run-1 act-1 --input answer.json`",
+        "",
+        "✅ Answered. No reply is needed.",
+      ].join("\n"),
+    );
+  });
+
+  it("edits an approval-request as sent: its first line's identifiers lose their grave accents, its prompt stays as it is", async () => {
+    const subject = "approval:run-2:act-2";
+    const opened = openAlert(subject, ["run-2"]);
+    const text = [
+      "🔔 Approval required for graph run `run-2` (node `deploy`, activation `act-2`).",
+      "",
+      "Deploy `app` with **flags** and:",
+      "```",
+      'Reply "approved" or "denied" to decide, or run: omc graph approvals decide run-2 act-2 <approved|denied>',
+    ].join("\n");
+    expect(
+      addAlertMessages(subject, opened.id, [
+        { platform: "telegram", target: TELEGRAM_TARGET, event: "approval-request", messageId: "7", text },
+      ]),
+    ).toBe(true);
+
+    await settleAlert(subject, "answered");
+
+    expect(String(edits()[0].body.text)).toBe(
+      [
+        "🔔 Approval required for graph run run-2 (node deploy, activation act-2).",
+        "",
+        "Deploy `app` with **flags** and:",
+        "```",
+        'Reply "approved" or "denied" to decide, or run: omc graph approvals decide run-2 act-2 <approved|denied>',
+        "",
+        "✅ Answered. No reply is needed.",
+      ].join("\n"),
     );
   });
 

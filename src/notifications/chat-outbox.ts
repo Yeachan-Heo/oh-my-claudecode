@@ -707,7 +707,7 @@ interface Context {
   now: () => number;
   log: Log;
   report: ChatDrainReport;
-  /** Messages of questions closed while their alert was sent; noted closed at the end of the run. */
+  /** Messages of questions closed while their alert was sent; noted closed after the pass that sent them (noteClosed). */
   closed: OpenMessage[];
 }
 
@@ -795,7 +795,7 @@ async function sendPart(entry: ChatEntry, config: ChatPlatformConfig, at: number
 /**
  * Records a sent alert part under its open question, so a later answer can edit it. The message is recorded with the text it
  * was sent with: the last message of a split part is the one an edit reaches. A question that was closed while the part was
- * on its way is queued for the note, which runChatOutbox sends at the end of the run. Best effort: the part is sent either way.
+ * on its way is queued for the note, which noteClosed sends after the pass. Best effort: the part is sent either way.
  */
 function recordAlertPart(entry: ChatEntry, alert: AlertRef, part: PartResult, at: number, ctx: Context): void {
   const messageId = part.messageIds.at(-1);
@@ -1095,9 +1095,24 @@ async function runPass(held: Map<string, HeldGroup>, ctx: Context): Promise<Pass
 }
 
 /**
+ * Notes the questions closed since the last call, taking them out of the list first, so each question is noted once. A
+ * failure is logged and does not stop the queue.
+ */
+async function noteClosed(ctx: Context): Promise<void> {
+  const closed = ctx.closed.splice(0);
+  if (closed.length === 0) return;
+  try {
+    await noteSettled(closed, "closed");
+  } catch {
+    ctx.log("notify: the notes of closed open questions could not be sent");
+  }
+}
+
+/**
  * Sends the queued chat messages. Takes one lock per chat target that has sendable entries, sleeps until the next one
  * is due (at most five seconds) and returns once it holds no lock. With `once`, one pass only; the locks are released
- * and the entries stay queued. Releases its locks before it rejects on an unexpected error.
+ * and the entries stay queued. The questions a pass closed are noted before the worker sleeps. Releases its locks before
+ * it rejects on an unexpected error.
  */
 export async function runChatOutbox(options: ChatOutboxOptions = {}): Promise<ChatDrainReport> {
   const report: ChatDrainReport = { sent: 0, dropped: 0, pending: 0, busy: false };
@@ -1108,6 +1123,7 @@ export async function runChatOutbox(options: ChatOutboxOptions = {}): Promise<Ch
   try {
     for (;;) {
       const pass = await runPass(held, ctx);
+      await noteClosed(ctx);
       if (options.once) {
         report.busy = held.size === 0 && pass.busy;
         break;
@@ -1124,8 +1140,8 @@ export async function runChatOutbox(options: ChatOutboxOptions = {}): Promise<Ch
     for (const group of held.values()) releaseGroupLock(group);
     held.clear();
     report.pending = listChatFiles().length;
-    // The sends are done and the locks are released: the questions closed meanwhile get their note now, not during a send.
-    await noteSettled(ctx.closed, "closed");
+    // Questions closed by a pass that threw before its note: the locks are released, so the notes go out now.
+    await noteClosed(ctx);
   }
   return report;
 }

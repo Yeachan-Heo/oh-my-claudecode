@@ -5,10 +5,13 @@
  * is faked for that. Telegram is answered by a fake https module that records each request, so an edit can be told apart.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 
+import { settleChildArgs } from "../cli/graph.js";
 import type { GraphHumanAnswer } from "../graph/types.js";
 import {
   createRemoteApprovalGate,
@@ -267,4 +270,46 @@ describe("human-ask settlement", () => {
 
     await expect(wrapped.settled()).resolves.toBeUndefined();
   });
+});
+
+describe("detached settlement module path", () => {
+  // The child imports open-alerts.js from <package>/dist/notifications. The source file sits in dist/cli (dist build) or
+  // in bridge/ (CLI bundle, where import.meta.url is the bundle). Both layouts must reach the same module.
+  const LAYOUTS: Array<[string, string]> = [
+    ["dist build", join("dist", "cli", "graph.js")],
+    ["CLI bundle", join("bridge", "cli.cjs")],
+  ];
+
+  for (const [layout, entry] of LAYOUTS) {
+    for (const name of ["package", "package with space"]) {
+      it(`settles through the dist module from the ${layout} in a ${name} directory`, () => {
+        const root = mkdtempSync(join(realpathSync(tmpdir()), "omc-settle-child-"));
+        tempDirs.push(root);
+        const pkg = join(root, name);
+        // A stub in place of the real module: it records the call. The package type makes the .js stub an ES module.
+        const alerts = join(pkg, "dist", "notifications", "open-alerts.js");
+        mkdirSync(dirname(alerts), { recursive: true });
+        writeFileSync(join(pkg, "package.json"), JSON.stringify({ type: "module" }));
+        writeFileSync(
+          alerts,
+          [
+            'import { writeFileSync } from "node:fs";',
+            "export function settleAlert(subject, outcome) {",
+            "  writeFileSync(process.env.SETTLE_RECORD, JSON.stringify({ subject, outcome }));",
+            "}",
+          ].join("\n"),
+        );
+        const record = join(root, "settled.json");
+
+        const args = settleChildArgs(pathToFileURL(join(pkg, entry)).href, "ask:run-1:act-1", "answered");
+        const child = spawnSync(process.execPath, args, {
+          env: { ...process.env, SETTLE_RECORD: record },
+          stdio: "ignore",
+        });
+
+        expect(child.status).toBe(0);
+        expect(JSON.parse(readFileSync(record, "utf8"))).toEqual({ subject: "ask:run-1:act-1", outcome: "answered" });
+      });
+    }
+  }
 });

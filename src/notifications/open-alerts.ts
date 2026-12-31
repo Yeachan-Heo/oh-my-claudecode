@@ -108,19 +108,37 @@ function maskMessages(messages: OpenMessage[]): OpenMessage[] {
   return kept;
 }
 
+/** The first line of a graph approval: run, node and activation are identifiers in grave accents. An optional task label leads. */
+const APPROVAL_HEAD_RE = /^((?:\[[^\]\n]*\] )?🔔 Approval required for graph run )`([^`\n]*)` \(node `([^`\n]*)`, activation `([^`\n]*)`\)\./;
+/** The first line of a human-ask question: run and node are identifiers in grave accents. An optional task label leads. */
+const QUESTION_HEAD_RE = /^((?:\[[^\]\n]*\] )?Question from graph run )`([^`\n]*)` \(node `([^`\n]*)`\)\./;
+
 /**
- * A Telegram edit carries no formatting, so the markers the formatter (formatter.ts) puts around the labels of a question are
- * taken out: the bold label at the start of a line, and the bold name and code of the footer. The question and its options are
- * kept character for character.
+ * A Telegram edit carries no formatting, so the markers of the message's template are taken out; the text itself is kept.
+ * Other events (ask-user-question, formatter output) lose the bold label at the start of a line and the bold name and code of
+ * the footer, wherever they stand. An approval-request or a human-ask is the graph's own text (cli/graph.ts), and its content
+ * is free: its `**`, grave accents and fences stay. Only its template goes: the identifiers of the first line lose their grave
+ * accents, and a human-ask loses its fence lines (fenceText turns every run of three backticks in the question or the fields
+ * into apostrophes, so a line that reads exactly "```" is a fence). Not taken out, as the template cannot be told from the
+ * content: the markers of a gate's approval-request, which is free text, and "```" lines in an approval's prompt, which is not
+ * fenced. The command of a human-ask's "Answer:" line keeps its grave accents: it is text the user copies.
  */
-function plainTelegramText(text: string): string {
+function plainTelegramText(text: string, event: OpenMessage["event"]): string {
+  if (event === "approval-request") return text.replace(APPROVAL_HEAD_RE, "$1$2 (node $3, activation $4).");
+  if (event === "human-ask") {
+    return text
+      .replace(QUESTION_HEAD_RE, "$1$2 (node $3).")
+      .split("\n")
+      .filter((line) => line !== "```")
+      .join("\n");
+  }
   return text.replace(/\*\*(tmux|project):\*\* `([^`\n]*)`/g, "$1: $2").replace(/^\*\*([^*\n]+):\*\*/gm, "$1:");
 }
 
 /** The text of an edit, cut to the limit, with the note after a blank line. Telegram's text is plain, see plainTelegramText. */
-function settledText(platform: ChatPlatform, text: string, outcome: AlertOutcome, limit: number): string {
+function settledText(message: OpenMessage, outcome: AlertOutcome, limit: number): string {
   const note = NOTES[outcome];
-  const plain = platform === "telegram" ? plainTelegramText(text) : text;
+  const plain = message.platform === "telegram" ? plainTelegramText(message.text, message.event) : message.text;
   const room = limit - note.length - 2;
   let body = plain.length <= room ? plain : plain.slice(0, room);
   // Do not keep half of a surrogate pair at the end of the cut.
@@ -142,7 +160,7 @@ async function editWithNote(message: OpenMessage, outcome: AlertOutcome): Promis
   const config = chatConfigFor(message.platform, message.target, message.event);
   const destination = config === undefined ? undefined : replyDestination(message.platform, config);
   if (destination === undefined) throw new Error("no destination for the message");
-  const text = settledText(message.platform, message.text, outcome, destination.textLimit);
+  const text = settledText(message, outcome, destination.textLimit);
   for (const waitMs of [...EDIT_WAITS_MS, undefined]) {
     try {
       await destination.editText(message.messageId, text);
