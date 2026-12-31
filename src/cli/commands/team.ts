@@ -17,7 +17,7 @@ import {
 import { teamApiNextStep } from '../../team/api-next-step.js';
 import { inferDelegationPlanForTeamTask } from '../../team/delegation-evidence.js';
 import type { CliAgentType } from '../../team/model-contract.js';
-import type { PreflightFinding } from '../../team/start-preflight.js';
+import type { PreflightFinding, PreflightWorker } from '../../team/start-preflight.js';
 import type { TeamWaitResult } from '../../team/team-wait.js';
 import { isValidTeamInstanceId, type TeamTaskDelegationPlan } from '../../team/types.js';
 import { loadConfig } from '../../config/loader.js';
@@ -998,17 +998,19 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   // computes. A directory with another state root never releases it.
   const stateRoot = getOmcRoot(replanStateAnchor(cwd));
   const launchStateRoot = canonicalTeamOmcRoot(cwd);
-  const { plan } = await startupPlanOf(parsed, tasks, effectiveWorkerCount, launchTeamName, cwd);
+  const { config, plan } = await startupPlanOf(parsed, tasks, effectiveWorkerCount, launchTeamName, cwd);
 
   // Before the spend admission, so a refused start reserves nothing. Problems stop the start; the result goes to stderr,
   // which keeps stdout clean for --json.
-  const { preflightEnabled, preflightInput, runTeamStartPreflight, assertNoPreflightProblems, formatPreflight } = await import('../../team/start-preflight.js');
+  const { preflightEnabled, preflightInput, preflightWorkers, runTeamStartPreflight, assertNoPreflightProblems, formatPreflight } = await import('../../team/start-preflight.js');
   let preflightFindings: PreflightFinding[] = [];
+  let preflightWorkerList: PreflightWorker[] = [];
   if (preflightEnabled(process.env)) {
     const input = preflightInput(plan);
     preflightFindings = (await runTeamStartPreflight(input)).findings;
-    assertNoPreflightProblems(input, preflightFindings, process.env);
-    console.error(formatPreflight(input.workers.length, preflightFindings, process.env));
+    preflightWorkerList = preflightWorkers(config, plan);
+    assertNoPreflightProblems(input, preflightFindings, process.env, preflightWorkerList);
+    console.error(formatPreflight(input.workers.length, preflightFindings, process.env, preflightWorkerList));
   }
   const spend = await admitTeamStartOf(stateRoot, {
     agentTypes: [...plan.startupAssignments.values()].map((assignment) => assignment.agentType),
@@ -1083,7 +1085,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       startupFailures,
       ...(hints.length > 0 ? { hints } : {}),
       ...(ok ? { next: waitGuidance } : {}),
-      ...(preflightEnabled(process.env) ? { preflight: { findings: preflightFindings } } : {}),
+      ...(preflightEnabled(process.env) ? { preflight: { findings: preflightFindings }, workers: preflightWorkerList } : {}),
       ...(parsed.autoMerge
         ? {
           autoMerge: autoMergeError !== undefined

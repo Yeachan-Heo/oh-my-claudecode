@@ -402,6 +402,7 @@ vi.mock('../model-contract.js', async (importOriginal) => ({
   getWorkerEnv: modelContractMocks.getWorkerEnv,
   withPrFlowEnv: (env: NodeJS.ProcessEnv) => env,
   hostLaunchBinary: (await importOriginal<typeof import('../model-contract.js')>()).hostLaunchBinary,
+  launchSelection: (await importOriginal<typeof import('../model-contract.js')>()).launchSelection,
   readGuardDecision: (await importOriginal<typeof import('../model-contract.js')>()).readGuardDecision,
   recordableLaunchEnv: (await importOriginal<typeof import('../model-contract.js')>()).recordableLaunchEnv,
   isPromptModeAgent: modelContractMocks.isPromptModeAgent,

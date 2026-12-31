@@ -4,8 +4,10 @@ import {
   localFindings,
   preflightEnabled,
   preflightInput,
+  preflightWorkers,
   type PreflightFinding,
   type PreflightHost,
+  type PreflightWorker,
 } from './start-preflight.js';
 
 /**
@@ -22,6 +24,10 @@ export interface TeamStartupPreview {
     binary_error: string | null;
     /** Null when the track record is not loaded (OMC_TEAM_TRACK_RECORD is off). */
     trust_level: TrustLevel | null;
+    /** Present only when OMC_TEAM_PREFLIGHT is on: the model and effort passed to the CLI. */
+    model?: string | null;
+    effort?: string | null;
+    effort_source?: PreflightWorker['effort_source'];
   }>;
   /** `task_index` is one-based, matching the task ids written to team state. */
   task_assignments: Array<{
@@ -67,11 +73,16 @@ export function buildTeamStartupPreview(
   const preflightOn = preflightEnabled(host.env ?? process.env);
   const findings = preflightOn ? localFindings(preflightInput(plan), host) : [];
   const hasProblem = findings.some((finding) => finding.level === 'problem');
+  const launchByWorker = new Map<string, PreflightWorker>();
+  if (preflightOn) {
+    for (const launch of preflightWorkers(config, plan, host)) launchByWorker.set(launch.name, launch);
+  }
   const configuredAgents = plan.workerNames.map((worker, index) => {
     const agentType = plan.startupAssignments.get(worker)!.agentType;
     const binaryError = plan.missingBinaryReasons.find(
       (entry) => entry.agentType === agentType,
     );
+    const launch = launchByWorker.get(worker);
     return {
       worker,
       agent_type: agentType,
@@ -79,6 +90,7 @@ export function buildTeamStartupPreview(
       binary_path: plan.resolvedBinaryPaths.get(agentType) ?? null,
       binary_error: binaryError?.reason ?? null,
       trust_level: plan.workerTrust.get(worker) ?? null,
+      ...(launch ? { model: launch.model, effort: launch.effort, effort_source: launch.effort_source } : {}),
     };
   });
 
