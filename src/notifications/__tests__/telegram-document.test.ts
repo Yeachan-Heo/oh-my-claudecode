@@ -16,6 +16,8 @@ const telegram = vi.hoisted(() => ({
     responseTimeoutMs?: number;
     writes: number;
     endCalls: number;
+    socketConnecting?: boolean;
+    secureConnectEvents: number;
   }>,
   status: 200,
   responseBody: JSON.stringify({ ok: true, result: { message_id: 12345 } }),
@@ -24,6 +26,8 @@ const telegram = vi.hoisted(() => ({
   responseEnd: "complete" as "complete" | "aborted" | "closed" | "timeout",
   // Whether the socket reaches secureConnect. False models a failure while DNS/connect is still in flight.
   socketConnected: true,
+  // Model a keep-alive socket that is already connected when the request takes it.
+  reusedSocket: false,
   // Emit body bytes before an aborted/closed response interrupts, as a mid-body cut-off does.
   bodyBeforeAbort: false,
   // A request-level error or timeout in place of any answer.
@@ -64,6 +68,8 @@ vi.mock("https", async () => {
         responseTimeoutMs: undefined as number | undefined,
         writes: 0,
         endCalls: 0,
+        socketConnecting: undefined as boolean | undefined,
+        secureConnectEvents: 0,
       };
       telegram.requests.push(record);
       const req = new EventEmitter() as import("events").EventEmitter & {
@@ -111,9 +117,13 @@ vi.mock("https", async () => {
       req.write = (chunk: Buffer | string) => {
         record.writes += 1;
         if (record.writes === 1) {
-          const socket = Object.assign(new EventEmitter(), { connecting: true });
+          const socket = Object.assign(new EventEmitter(), { connecting: !telegram.reusedSocket });
+          record.socketConnecting = socket.connecting;
           req.emit("socket", socket);
-          if (telegram.socketConnected) socket.emit("secureConnect");
+          if (!telegram.reusedSocket && telegram.socketConnected) {
+            record.secureConnectEvents += 1;
+            socket.emit("secureConnect");
+          }
         }
         record.body = Buffer.concat([record.body, Buffer.from(chunk)]);
         // The first write is the multipart head; the second is the first file chunk.
@@ -157,6 +167,7 @@ beforeEach(() => {
   telegram.responseHeaders = {};
   telegram.responseEnd = "complete";
   telegram.socketConnected = true;
+  telegram.reusedSocket = false;
   telegram.bodyBeforeAbort = false;
   telegram.requestError = undefined;
   telegram.requestTimeout = false;
@@ -587,6 +598,33 @@ describe("sendTelegramDocument", () => {
       error: "getaddrinfo ENOTFOUND api.telegram.org",
       retry: { delivered: "no" },
     });
+  });
+
+  it("marks a request error after sending on a reused socket as possibly delivered", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.reusedSocket = true;
+    telegram.requestError = "socket hang up";
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({ platform: "telegram", success: false, error: "socket hang up", retry: { delivered: "unknown" } });
+    expect(telegram.requests[0].socketConnecting).toBe(false);
+    expect(telegram.requests[0].secureConnectEvents).toBe(0);
+  });
+
+  it("marks a request timeout after sending on a reused socket as possibly delivered", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.reusedSocket = true;
+    telegram.requestTimeout = true;
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({ platform: "telegram", success: false, error: "Request timeout", retry: { delivered: "unknown" } });
+    expect(telegram.requests[0].destroyed).toBe(true);
+    expect(telegram.requests[0].socketConnecting).toBe(false);
+    expect(telegram.requests[0].secureConnectEvents).toBe(0);
   });
 
   it("waits 60 s for the answer once the file is sent, not the 10 s limit of the upload", async () => {
