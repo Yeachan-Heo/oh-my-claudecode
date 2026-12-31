@@ -36,6 +36,7 @@ const teamOpsMocks = vi.hoisted(() => ({
   teamReadWorkerStatus: vi.fn(),
   teamAppendEvent: vi.fn(),
   writeAtomic: vi.fn(),
+  teamReturnTasksOfReleasedWorker: vi.fn(async (_teamName: string, _workerName: string, _cwd: string): Promise<string[]> => []),
 }));
 
 const monitorMocks = vi.hoisted(() => ({
@@ -221,6 +222,7 @@ vi.mock('../team-ops.js', () => ({
   teamReadWorkerStatus: teamOpsMocks.teamReadWorkerStatus,
   teamAppendEvent: teamOpsMocks.teamAppendEvent,
   writeAtomic: teamOpsMocks.writeAtomic,
+  teamReturnTasksOfReleasedWorker: teamOpsMocks.teamReturnTasksOfReleasedWorker,
 }));
 
 vi.mock('../monitor.js', () => ({
@@ -2021,6 +2023,145 @@ describe('scaleUp duplicate worker guard', () => {
       { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
 
     expect(result).toEqual({ ok: false, error: 'team_mutation_busy' });
+  });
+
+  function stubLiveDrainedWorker(): void {
+    teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'done', updated_at: new Date().toISOString() });
+    tmuxSessionMocks.getWorkerLiveness.mockResolvedValue('dead');
+  }
+
+  it('scale-down runs without OMC_TEAM_SCALING_ENABLED', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+    stubLiveDrainedWorker();
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000 });
+
+    expect(result).toEqual({ ok: true, removedWorkers: ['worker-2'], newWorkerCount: 1 });
+  });
+
+  it('a release may take the last worker, and without release that stays refused', async () => {
+    config = makeConfig({ state_revision: 4 });
+    stubLiveDrainedWorker();
+
+    const refused = await scaleDown('demo-team', cwd, { workerNames: ['worker-1'], drainTimeoutMs: 1_000 });
+    expect(refused).toMatchObject({ ok: false, error: expect.stringContaining('Cannot remove all workers') });
+
+    const released = await scaleDown('demo-team', cwd, { workerNames: ['worker-1'], drainTimeoutMs: 1_000, release: true });
+    expect(released).toMatchObject({ ok: true, removedWorkers: ['worker-1'], newWorkerCount: 0 });
+    expect(config.workers).toEqual([]);
+  });
+
+  it('a release names exactly one worker', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2' },
+      ],
+    });
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-1', 'worker-2'], release: true });
+
+    expect(result).toEqual({ ok: false, error: 'release_requires_one_worker' });
+    expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
+  });
+
+  it('a release refuses to retarget the unfinished failed attempt of another worker, before it changes anything', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2' },
+      ],
+      active_scale_down: {
+        operation_id: 'failed-worker-2', phase: 'failed', instance_id: TEAM_INSTANCE_ID, pid: 999_999,
+        process_started_at: 'dead-process', workers: [{ name: 'worker-2', pane_id: '%2' }],
+        state_revision: 4, failure_reason: 'pane_cleanup_failed',
+        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      },
+    });
+    processIdentityMocks.isProcessIdentityDead.mockReturnValue(true);
+    processIdentityMocks.currentProcessStartIdentity.mockReturnValue('linux:live');
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-1'], drainTimeoutMs: 1_000, release: true });
+
+    expect(result).toEqual({ ok: false, error: 'release_unfinished:worker-2' });
+    expect(monitorMocks.saveTeamConfigAtRevision).not.toHaveBeenCalled();
+    expect(config.active_scale_down).toMatchObject({ operation_id: 'failed-worker-2', phase: 'failed' });
+  });
+
+  it('a release resumes the effects of a dead owner and reports the returned tasks and the record', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+      active_scale_down: {
+        operation_id: 'effects-dead-owner', phase: 'effects', instance_id: TEAM_INSTANCE_ID, pid: 999_999,
+        process_started_at: 'dead-process',
+        workers: [{ name: 'worker-2', pane_id: '%2', launch_attempt_id: 'attempt-2', provider: 'claude', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR }],
+        state_revision: 4,
+        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      },
+    });
+    processIdentityMocks.isProcessIdentityDead.mockReturnValue(true);
+    processIdentityMocks.currentProcessStartIdentity.mockReturnValue('linux:live');
+    stubLiveDrainedWorker();
+    teamOpsMocks.teamReturnTasksOfReleasedWorker.mockResolvedValueOnce(['3', '5']);
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+    expect(result).toMatchObject({
+      ok: true,
+      removedWorkers: ['worker-2'],
+      newWorkerCount: 1,
+      returnedTaskIds: ['3', '5'],
+      keptWorktrees: [],
+      releaseRecordPath: expect.stringContaining('releases/worker-2-effects-dead-owner.json'),
+    });
+    expect(teamOpsMocks.teamReturnTasksOfReleasedWorker).toHaveBeenCalledWith('demo-team', 'worker-2', resolve(cwd));
+    expect(teamOpsMocks.writeAtomic).toHaveBeenCalledWith(
+      expect.stringContaining('releases/worker-2-effects-dead-owner.json'),
+      expect.stringContaining('"returned_task_ids": ['),
+    );
+  });
+
+  it('a release whose task return fails stops before the config drops the worker, failed and resumable', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+    stubLiveDrainedWorker();
+    teamOpsMocks.teamReturnTasksOfReleasedWorker.mockRejectedValueOnce(Object.assign(new Error('task 3 claim is held'), { taskId: '3' }));
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+    expect(result).toEqual({ ok: false, error: 'task_release_failed:3' });
+    expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
+    expect(config.active_scale_down).toMatchObject({ phase: 'failed', failure_reason: 'task_release_failed:3' });
+  });
+
+  it('scale-up still refuses to run without OMC_TEAM_SCALING_ENABLED', async () => {
+    await expect(scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd, {} as NodeJS.ProcessEnv))
+      .rejects.toThrow('Dynamic scaling is disabled');
   });
 
   it('reclaims a committed scale-up fence after release write failure without duplicating workers', async () => {

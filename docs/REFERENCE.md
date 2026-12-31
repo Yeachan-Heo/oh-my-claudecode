@@ -1048,10 +1048,11 @@ OMC_INFER=1 omc infer list --json
 omc team 2:codex "review auth flow"
 omc team status review-auth-flow
 omc team shutdown review-auth-flow --force
+omc team release review-auth-flow worker-2
 omc team api claim-task --input '{"team_name":"auth-review","task_id":"1","worker":"worker-1"}' --json
 ```
 
-Supported entrypoints: direct start (`omc team [N:agent] "<task>"`), `status`, `shutdown`, and `api`.
+Supported entrypoints: direct start (`omc team [N:agent] "<task>"`), `status`, `shutdown`, `api`, and `release <team-name> <worker> [--force]`. `release` removes one worker while the other workers keep running: its unfinished tasks go back to the queue, and its worktree stays when it has unsaved work.
 
 Startup reserves the team name for an immutable instance. Shutdown and job cleanup
 require matching instance and worker-launch evidence; `--force` skips graceful

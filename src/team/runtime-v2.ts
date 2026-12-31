@@ -1154,6 +1154,9 @@ export async function runAutoMergeServiceLoop(
     return stalledSince === undefined ? 0 : clock() - stalledSince;
   };
   let synced = false;
+  // Worker names of the config that the last successful reconcile matched. Only a reconcile unregisters a removed worker,
+  // so a changed list must reconcile again; an unchanged list must not.
+  let syncedWorkers: string | undefined;
   publish("starting");
   for (;;) {
     let current: Awaited<ReturnType<typeof readRevisionedTeamConfig>>;
@@ -1199,6 +1202,8 @@ export async function runAutoMergeServiceLoop(
       continue;
     }
     stalledFor(undefined);
+    const workerNames = JSON.stringify(current.config.workers.map((worker) => worker.name).sort());
+    if (workerNames !== syncedWorkers) synced = false;
     // Reconcile until the team is synced, not merely until an orchestrator exists: a partial reconcile is retried.
     if (!synced) {
       const outcome = await reconcileCommittedTeamServices(current.config, input.cwd);
@@ -1210,6 +1215,7 @@ export async function runAutoMergeServiceLoop(
         continue;
       }
       synced = true;
+      syncedWorkers = workerNames;
       publish("ready");
     }
     failures = 0;

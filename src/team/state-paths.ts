@@ -305,6 +305,11 @@ export const TeamPaths = {
     `.omc/state/team-recovery/index-locks/${workspaceHash}/${teamName}/${recoveryId}.lock`,
   scalingRollbackFailure: (teamName: string, recordedAt: number) =>
     `.omc/state/team/${teamName}/scaling-rollback/${recordedAt}.json`,
+  releaseRecord: (teamName: string, workerName: string, operationId: string) => {
+    const pattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+    if (!pattern.test(workerName) || !pattern.test(operationId)) throw new Error('invalid_release_record_path');
+    return `.omc/state/team/${teamName}/releases/${workerName}-${operationId}.json`;
+  },
   recoveryPaneRollbackFailures: (teamName: string, recoveryId: string) =>
     `.omc/state/team/${teamName}/recovery/rollback-failures/${recoveryId}`,
   recoveryPaneSplits: (teamName: string, recoveryId: string) =>
