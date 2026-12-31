@@ -3670,7 +3670,8 @@ export async function startMergeOrchestrator(
         const renamed = renamedAfterRestore(repoRoot, sha, tip, workerSha);
         return editsPlaceOf(repoRoot, sha, tip, leaderSha, workerSha)
           || (remerge(repoRoot, sha, parent, leaderSha) === 'same' && remerge(repoRoot, sha, parent, workerSha, renamed) === 'altered')
-          || workerBases.some((base) => dropsLinesOf(repoRoot, sha, base, leaderSha, workerSha, renamed));
+          || workerBases.some((base) => dropsLinesOf(repoRoot, sha, base, leaderSha, workerSha, renamed)
+            || keepsLinesOf(repoRoot, sha, base, leaderSha, workerSha));
       };
       if (leaderHasChangesOf(repoRoot, tip, bases, leaderSha)) {
         // The leader has the result again. Text that one of these commits added and a later one removed is not in that
@@ -3679,8 +3680,7 @@ export async function startMergeOrchestrator(
         const copies = patchSetNotIn(leaderSha, tip).ids;
         const patches = patchSetNotIn(tip, leaderSha).byCommit;
         return missing.some(([sha, parent]) => parent && !copies.has(patches.get(sha) ?? '')
-          && (movesLinesOf(repoRoot, sha, leaderSha, workerSha) || keepsUndone(sha, parent)
-            || workerBases.some((base) => keepsLinesOf(repoRoot, sha, base, leaderSha, workerSha))));
+          && (movesLinesOf(repoRoot, sha, leaderSha, workerSha) || keepsUndone(sha, parent)));
       }
       if (missing.some(([, parent]) => !parent)) return true;
       // The worker can have taken the commits out together, where one of them alone would conflict.

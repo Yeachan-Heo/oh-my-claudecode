@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
@@ -79,9 +79,12 @@ describe('auto-merge configuration refresh', () => {
     expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:shared.txt`)).toBe('driver merge');
   });
 
-  it('commits the merge when the leader has --no-commit in its merge options', async () => {
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it.each(['--no-commit', '--edit', '-e'])('commits the merge without an editor when the leader has %s in its merge options', async (option) => {
+    vi.stubEnv('GIT_EDITOR', 'false');
     const { repoRoot, leaderBranch } = config;
-    git(repoRoot, 'config', `branch.${leaderBranch}.mergeOptions`, '--no-commit');
+    git(repoRoot, 'config', `branch.${leaderBranch}.mergeOptions`, option);
     const handle = await start();
     const worker = fixture.workers[0];
     await handle.registerWorker(worker.name);

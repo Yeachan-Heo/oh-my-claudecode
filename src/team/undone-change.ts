@@ -240,6 +240,11 @@ function entryAt(repoRoot: string, commit: string, path: string): Side | undefin
   return entry ? { mode: entry[1]!, sha: entry[2]! } : undefined;
 }
 
+/** Whether the commit has a regular file at this path, and not a folder, a link or a submodule. */
+function hasFile(repoRoot: string, commit: string, path: string): boolean {
+  return git(repoRoot, '--literal-pathspecs', 'ls-tree', '-z', '--full-tree', commit, '--', path).toString('utf-8').startsWith('100');
+}
+
 /** Whether a file of this commit has this line, without surrounding space. */
 function hasLine(repoRoot: string, commit: string, line: string): boolean {
   // An argument cannot have a NUL byte, and bytes that are not UTF-8 were replaced. Search for a part without them.
@@ -299,7 +304,7 @@ function lackedLines(repoRoot: string, from: string, to: string, blank = false):
 function deletedFiles(repoRoot: string, from: string, to: string, paths: string[] = []): Set<string> {
   return new Set(git(
     repoRoot, '--literal-pathspecs', 'diff-tree', '-r', '-p', '--text', '--unified=0', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color',
-    '--diff-filter=D', from, to, '--', ...paths,
+    '--diff-filter=DT', from, to, '--', ...paths,
   ).toString('utf-8').split('\n').filter((line) => line.startsWith('diff ')));
 }
 
@@ -369,7 +374,7 @@ function isCommonLine(repoRoot: string, line: string, dropped: Set<string>, hunk
 function inheritedLines(repoRoot: string, commit: string, tip: string): Map<string, Set<string>> {
   const files = new Map<string, Set<string>>();
   for (const [path, { to }] of changedPaths(repoRoot, `${commit}^`, commit)) {
-    if (!to.mode.startsWith('100') || !hasPath(repoRoot, tip, path)) continue;
+    if (!to.mode.startsWith('100') || !hasFile(repoRoot, tip, path)) continue;
     const lines = new Set<string>();
     for (const file of addedByFile(repoRoot, `${commit}^`, commit, 0, [path]).keys()) files.set(file, lines);
     let mine = false;
@@ -387,7 +392,8 @@ function inheritedLines(repoRoot: string, commit: string, tip: string): Map<stri
 /**
  * Whether merging `tip` into the leader would add a line that this commit added, in the same place. One line is enough:
  * the worker can have kept a part of the commit where a later commit removed all of it. Lines without a letter or digit,
- * such as `}`, count only if the commit added no others, and blank ones if the worker has them from the commit. The
+ * such as `}`, count beside others only if the worker has them from the commit and they are not there by chance, and blank ones
+ * if the worker has them from the commit. The
  * same text in new code of the worker says nothing.
  * movesLinesOf() finds lines in other places, where one line can match by chance.
  */
@@ -398,13 +404,15 @@ export function keepsLinesOf(repoRoot: string, commit: string, base: string, lea
   let inherited: Map<string, Set<string>> | undefined;
   // Where the commit also added lines that the leader has nowhere, the worker's new code can match a common one by chance.
   // A blank line has no text that could match: blame alone tells whether the worker has it from the commit.
+  const isFromCommit = (file: string, line: string): boolean => (
+    (inherited ??= inheritedLines(repoRoot, commit, tip)).get(file)?.has(line) === true
+  );
   const isInherited = (file: string, line: string, others: string[]): boolean => (
-    (line === '' || others.every((other) => other === '' || hasLine(repoRoot, leaderSha, other)))
-      && (inherited ??= inheritedLines(repoRoot, commit, tip)).get(file)?.has(line) === true
+    (line === '' || others.every((other) => other === '' || hasLine(repoRoot, leaderSha, other))) && isFromCommit(file, line)
   );
   return keptLines(repoRoot, `${commit}^`, commit, tip, true).some(([file, line]) => {
     const lines = own.get(file)?.flat() ?? [];
-    if (line !== '' && !word(line) && lines.some(word)) return false;
+    if (line !== '' && !word(line) && lines.some(word) && !isFromCommit(file, line)) return false;
     return [added, notInLeader].every((byFile) => byFile.get(file)?.flat().includes(line))
       && ((line !== '' && !isCommonLine(repoRoot, line, new Set(lines), notInLeader.get(file)!, leaderSha)) || isInherited(file, line, lines));
   });
@@ -472,6 +480,23 @@ const withoutValues = (line: string): string => line.replace(
   ),
 );
 
+const KEYWORDS = new Set((
+  'as async await break case class const continue default delete do else enum export extends false final fn for from func function '
+  + 'if import in instanceof interface let mut new null of private protected public readonly return static switch this throw true try '
+  + 'type typeof undefined val var void while yield'
+).split(' '));
+
+/** The names in a line, in order, without its comments, numbers and quoted texts: `limit` for `const limit = 100; // max`. */
+const namesOf = (line: string): string[] => Array.from(new Set(line
+  .replace(/"[^"]*"|'[^']*'|`[^`]*`/g, ' ').replace(/\/\*.*?\*\/|\/\/.*$|\s#\s.*$/g, ' ')
+  .match(/[\p{L}\p{N}_$]+/gu))).filter((word) => !/^\d/.test(word) && !KEYWORDS.has(word));
+
+/** Whether a line still names all that this one named, the first name first: a new line only uses it, as `size = limit`. */
+function namesTheSame(line: string, own: string): boolean {
+  const [names, ownNames] = [namesOf(line), namesOf(own)];
+  return names.length > 0 ? names[0] === ownNames[0] && names.every((name) => ownNames.includes(name)) : false;
+}
+
 /** The name and sign of a line that only sets a value, such as `mode:` of `mode: fast`: the value can be any text without quotes. */
 const settingOf = (line: string): string | undefined => (
   /^(?:-\s+)?((["'`]?)[\p{L}\p{N}_$.-]+\2\s*(?::(?=\s)|=(?![=>])))\s*\S/u.exec(line)?.[1]!.replace(/\s+/g, '')
@@ -479,7 +504,8 @@ const settingOf = (line: string): string | undefined => (
 
 /**
  * Whether `mine` has an edited form of a line that `theirs` adds. Lines that share a word and differ only in a value are one,
- * such as `timeout: 100` and `timeout: 250`, and so are lines that set the same name, such as `mode: fast` and `mode: slow`. Otherwise more than half of the words must be the same, and one of them must not be
+ * such as `timeout: 100` and `timeout: 250`, and so are lines that set the same name, such as `mode: fast` and `mode: slow`. So is one that still names the same things, the first one first,
+ * such as `const limit = 250; // max`. Otherwise more than half of the words must be the same, and one of them must not be
  * in the leader's file, which can have common words such as `const` too. Equal lines are not edited.
  */
 function editsLineOf(mine: Place, theirs: Place, known: Set<string>): boolean {
@@ -489,7 +515,7 @@ function editsLineOf(mine: Place, theirs: Place, known: Set<string>): boolean {
     const [words, ownWords] = [wordsOf(line), wordsOf(own)];
     const shared = Array.from(words).filter((word) => ownWords.has(word));
     const setting = settingOf(line);
-    return (shared.length > 0 && withoutValues(line) === withoutValues(own))
+    return namesTheSame(line, own) || (shared.length > 0 && withoutValues(line) === withoutValues(own))
       || (setting !== undefined && setting === settingOf(own))
       || (shared.length * 2 > words.size && shared.some((word) => !known.has(word)));
   }));
@@ -504,20 +530,20 @@ function editsWordless(mine: Place, theirs: Place): boolean {
 }
 
 /**
- * Whether `theirs` adds only blank lines, and `mine` has one with other spaces: they are content in a YAML block, for example. A
+ * Whether `theirs` adds a line of only spaces, and `mine` has one with other spaces: they are content in a YAML block, for example. A
  * line without any space does not count on either side, because the worker's own blank lines look the same.
  */
 function editsSpaces(mine: Place, theirs: Place): boolean {
   const added = ({ text }: Place): string[] => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!);
   const [own, dropped] = [added(mine), added(theirs)];
   const spaces = (line: string): boolean => /^\s+$/.test(line);
-  return dropped.every((line) => line.trim() === '') && dropped.some(spaces)
+  return dropped.some(spaces)
     && own.some((line) => spaces(line) && !dropped.includes(line));
 }
 
 /**
- * Whether the history from `commit` to `tip` put a line of `mine` in place of a line of `theirs`: a single line for a single one with words, or
- * as many list entries, but not a setting with another name. Two entries such as `- fast` and `- slow` have nothing in common, and only this tells an edit from an own new entry.
+ * Whether the history from `commit` to `tip` put a line of `mine` in place of a line of `theirs`: as many list
+ * entries for list entries, but not a setting with another name. Two entries such as `- fast` and `- slow` have nothing in common, and only this tells an edit from an own new entry.
  */
 function replacesLineOf(repoRoot: string, commit: string, tip: string, path: string, pairs: ReadonlyArray<readonly [Place, Place]>): boolean {
   const changed = (text: string, sign: '+' | '-'): string[] => (
@@ -528,7 +554,7 @@ function replacesLineOf(repoRoot: string, commit: string, tip: string, path: str
     repoRoot, '--literal-pathspecs', ...LOG_CONFIG, 'log', '-m', '-p', '--format=', '--text', '--unified=0', '--inter-hunk-context=0', '--no-renames',
     '--no-ext-diff', '--no-textconv', '--no-color', `${commit}..${tip}`, '--', path,
   ).toString('utf-8').split(/^diff --git /m).flatMap(parseHunks).map(({ text }) => [changed(text, '-'), changed(text, '+')] as const)
-    .filter(([from, to]) => from.length === to.length && ((from.length === 1 && /[\p{L}\p{N}]/u.test(from[0]!)) || [...from, ...to].every(isEntry)));
+    .filter(([from, to]) => from.length === to.length && [...from, ...to].every(isEntry));
   return pairs.some(([mine, theirs]) => {
     const [own, dropped] = [changed(mine.text, '+'), changed(theirs.text, '+').filter(Boolean)];
     return steps.some(([from, to]) => from.some((line, i) => !own.includes(line) && dropped.includes(line) && to[i] !== '' && own.includes(to[i]!)
@@ -623,7 +649,8 @@ export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string
     // A file that the worker has is no edited form of its deletion.
     if (to.mode === NO_FILE) return false;
     const own = edited.get(path);
-    if (own && own.to.mode !== NO_FILE) {
+    // A worker that put a link or a submodule in place of the file has nothing of its content left, as if it had deleted the file.
+    if (own && own.to.mode !== NO_FILE && (own.from.mode === NO_FILE || own.to.mode.slice(0, 3) === own.from.mode.slice(0, 3))) {
       const undone = undoneIn(path);
       if (undone.length > 0 && (editsSymlink(own.to, to) || editsHunksOf(repoRoot, leaderSha, tip, path, undone, undefined, { commit, path }))) return true;
     }
