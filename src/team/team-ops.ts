@@ -377,6 +377,7 @@ function configFromManifest(manifest: TeamManifestV2): TeamConfig {
     name: manifest.name,
     ...(manifest.instance_id ? { instance_id: manifest.instance_id } : {}),
     ...(manifest.tmux_server_identity ? { tmux_server_identity: manifest.tmux_server_identity } : {}),
+    ...(manifest.host_boot !== undefined ? { host_boot: manifest.host_boot } : {}),
     task: manifest.task,
     agent_type: 'claude',
     policy: manifest.policy,

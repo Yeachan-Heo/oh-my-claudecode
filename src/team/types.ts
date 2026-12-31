@@ -69,6 +69,25 @@ export function isValidLeaderSessionId(value: unknown): value is string {
   return typeof value === 'string' && LEADER_SESSION_ID_PATTERN.test(value);
 }
 
+/** Machine and boot the team was started or last rebound on. `boot_id` is null where the platform has none. */
+export interface TeamHostBoot {
+  machine_id: string;
+  hostname: string;
+  boot_id: string | null;
+  /** Seconds since the epoch at which the machine booted. */
+  boot_time: number;
+}
+
+/** Structural validation for persisted host boot records. */
+export function isValidTeamHostBoot(value: unknown): value is TeamHostBoot {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  return typeof candidate.machine_id === 'string' && candidate.machine_id.length > 0
+    && typeof candidate.hostname === 'string' && candidate.hostname.length > 0
+    && (candidate.boot_id === null || (typeof candidate.boot_id === 'string' && candidate.boot_id.length > 0))
+    && Number.isSafeInteger(candidate.boot_time) && (candidate.boot_time as number) > 0;
+}
+
 // ---------------------------------------------------------------------------
 // OMX-aligned types for event-driven team coordination
 // ---------------------------------------------------------------------------
@@ -454,6 +473,8 @@ export interface TeamManifestV2 {
   resolved_routing_roles?: CanonicalTeamRole[];
   external_models_defaults?: ExternalModelsDefaults;
   service_descriptor?: TeamServiceDescriptor;
+  /** Host and boot the team was started or rebound on. Absent on teams created before this field. */
+  host_boot?: TeamHostBoot;
 }
 
 /** Worker info within a team config */
@@ -628,6 +649,8 @@ export interface TeamConfig {
   service_descriptor?: TeamServiceDescriptor;
   lifecycle_state?: 'starting' | 'active' | 'shutting_down' | 'stopped';
   shutdown_attempt?: TeamShutdownAttempt;
+  /** Host and boot the team was started or rebound on. Absent on teams created before this field. */
+  host_boot?: TeamHostBoot;
 }
 
 // ---------------------------------------------------------------------------

@@ -415,6 +415,7 @@ import {
   TeamInstanceError,
   withTeamInstanceLifecycleLock,
 } from "./team-instance.js";
+import { hostBootNow } from "./host-boot.js";
 
 export interface RecoverDeadWorkerV2Options {
   workerName: string;
@@ -9460,6 +9461,7 @@ export async function startTeamV2(
     });
 
     // Write initial v2 config
+    const hostBoot = hostBootNow();
     const teamConfig: TeamConfig = {
       name: sanitized,
       instance_id: instance.instance_id,
@@ -9467,6 +9469,7 @@ export async function startTeamV2(
         ? { tmux_server_identity: session.tmuxServerIdentity }
         : {}),
       state_revision: 0,
+      host_boot: hostBoot,
       task: config.tasks.map((t) => t.subject).join("; "),
       agent_type: agentTypes[0] || "claude",
       worker_launch_mode: "interactive",
@@ -9545,6 +9548,7 @@ export async function startTeamV2(
       schema_version: 2,
       state_revision: 0,
       name: sanitized,
+      host_boot: hostBoot,
       instance_id: instance.instance_id,
       ...(session.tmuxServerIdentity
         ? { tmux_server_identity: session.tmuxServerIdentity }

@@ -35,7 +35,7 @@ import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
 import { resolveTaskFailureLimit } from './state/task-failures.js';
 import { assertTeamInstanceUnderLock } from './team-instance.js';
-import { isValidLeaderSessionId, isValidTeamInstanceId, isValidTmuxServerIdentity, isValidWorkerLaunchEnv } from './types.js';
+import { isValidLeaderSessionId, isValidTeamHostBoot, isValidTeamInstanceId, isValidTmuxServerIdentity, isValidWorkerLaunchEnv } from './types.js';
 import { mergeWorkerInboxPreservingNotices, readExistingInbox, withWorkerInboxLock } from './worker-inbox.js';
 
 // ---------------------------------------------------------------------------
@@ -94,6 +94,7 @@ function configFromManifest(manifest: TeamManifestV2): TeamConfig {
     name: manifest.name,
     instance_id: manifest.instance_id,
     tmux_server_identity: manifest.tmux_server_identity,
+    ...(manifest.host_boot !== undefined ? { host_boot: manifest.host_boot } : {}),
     task: manifest.task,
     agent_type: 'claude',
     policy: manifest.policy,
@@ -265,6 +266,7 @@ function isTeamConfig(value: unknown, requireRevision: boolean, expectedTeamName
   if (!isRecord(value) || !isNonEmptyString(value.name) || (expectedTeamName !== undefined && value.name !== expectedTeamName)
     || (value.instance_id !== undefined && !isValidTeamInstanceId(value.instance_id))
     || (value.tmux_server_identity !== undefined && !isValidTmuxServerIdentity(value.tmux_server_identity))
+    || (value.host_boot !== undefined && !isValidTeamHostBoot(value.host_boot))
     || !isNonEmptyString(value.agent_type)
     || (value.task !== undefined && typeof value.task !== 'string')
     || (value.worker_launch_mode !== undefined && !['interactive', 'prompt'].includes(value.worker_launch_mode as string))
