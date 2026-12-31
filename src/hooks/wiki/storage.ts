@@ -28,6 +28,7 @@ import {
   type WikiPageFrontmatter,
   type WikiLifecycle,
   type WikiLogEntry,
+  type WikiOrigin,
   type WikiRelation,
   WIKI_SCHEMA_VERSION,
 } from './types.js';
@@ -170,6 +171,8 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
     const mergedFrom = listValue('merged_from', fm.merged_from);
     const supersedes = listValue('supersedes', fm.supersedes);
     const conflictWith = listValue('conflict_with', fm.conflict_with);
+    const about = listValue('about', fm.about);
+    const origin = ORIGIN_VALUES.find(value => value === fm.origin);
     const revision = Number(fm.revision);
     const lifecycle = LIFECYCLE_VALUES.find(value => value === fm.lifecycle);
     const claimed = new Set(KNOWN_FRONTMATTER_KEYS);
@@ -183,6 +186,9 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
     // A supersedes or merged_from key that yields no items keeps its raw lines, so the next write keeps them.
     if (supersedes.length === 0) claimed.delete('supersedes');
     if (mergedFrom.length === 0) claimed.delete('merged_from');
+    if (origin === undefined) claimed.delete('origin');
+    if (!fm.evidence) claimed.delete('evidence');
+    if (about.length === 0) claimed.delete('about');
     const extra = unknownFrontmatterLines(yamlBlock, claimed);
     const frontmatter: WikiPageFrontmatter = {
       title: String(fm.title || ''),
@@ -210,6 +216,9 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       ...(conflictWith.length > 0 ? { conflict_with: conflictWith } : {}),
       ...(isYamlTrue(fm.recall) ? { recall: true } : {}),
       ...(fm.recall_summary ? { recall_summary: fm.recall_summary } : {}),
+      ...(origin ? { origin } : {}),
+      ...(fm.evidence ? { evidence: fm.evidence } : {}),
+      ...(about.length > 0 ? { about } : {}),
       ...(extra.length > 0 ? { extra } : {}),
     };
     return { frontmatter, content };
@@ -223,10 +232,11 @@ const KNOWN_FRONTMATTER_KEYS = new Set([
   'title', 'tags', 'created', 'updated', 'sources', 'links', 'category', 'confidence', 'schemaVersion',
   'aliases', 'relations', 'merged_from',
   'revision', 'lifecycle', 'superseded_by', 'supersedes', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason',
-  'conflicted', 'conflict_with', 'recall', 'recall_summary',
+  'conflicted', 'conflict_with', 'recall', 'recall_summary', 'origin', 'evidence', 'about',
 ]);
 
 const LIFECYCLE_VALUES: readonly WikiLifecycle[] = ['active', 'superseded', 'withdrawn'];
+const ORIGIN_VALUES: readonly WikiOrigin[] = ['owner', 'agent', 'imported', 'team'];
 
 /**
  * Parse the relations line: one JSON array, which is also valid YAML flow style.
@@ -294,7 +304,7 @@ function unknownFrontmatterLines(yamlBlock: string, claimed: Set<string>): strin
 
 /** Keys whose list may be written as "- item" lines under the key, not only as one flow line. */
 const BLOCK_LIST_KEYS = new Set([
-  'tags', 'sources', 'links', 'aliases', 'supersedes', 'merged_from', 'conflict_with',
+  'tags', 'sources', 'links', 'aliases', 'supersedes', 'merged_from', 'conflict_with', 'about',
 ]);
 
 /** A list item line: indentation, a dash, a space, then text. */
@@ -408,6 +418,9 @@ export function serializePage(page: WikiPage): string {
     ...(fm.conflict_with?.length ? [`conflict_with: [${fm.conflict_with.map(c => `"${escapeYamlString(c)}"`).join(', ')}]`] : []),
     ...(fm.recall ? ['recall: true'] : []),
     ...(fm.recall_summary ? [`recall_summary: "${escapeYamlString(fm.recall_summary)}"`] : []),
+    ...(fm.origin ? [`origin: ${fm.origin}`] : []),
+    ...(fm.evidence ? [`evidence: "${escapeYamlString(fm.evidence)}"`] : []),
+    ...(fm.about?.length ? [`about: [${fm.about.map(a => `"${escapeYamlString(a)}"`).join(', ')}]`] : []),
     ...(fm.aliases?.length ? [`aliases: [${fm.aliases.map(a => `"${escapeYamlString(a)}"`).join(', ')}]`] : []),
     ...(fm.relations?.length ? [`relations: ${JSON.stringify(fm.relations)}`] : []),
     ...(fm.merged_from?.length ? [`merged_from: [${fm.merged_from.map(m => `"${escapeYamlString(m)}"`).join(', ')}]`] : []),
