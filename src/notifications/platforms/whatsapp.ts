@@ -242,10 +242,11 @@ async function connectOnce(
 
 /**
  * Keeps the Baileys session connected until the signal aborts or WhatsApp refuses it: a logout (401), a forbidden (403)
- * or a multidevice mismatch (411) is not retried. A replacement (440) is reconnected once, because a send on the same session
- * causes it; a second replacement in a row on a connection that did not stay open for a minute means another client keeps
- * taking the session, so the listener stops. A close with any other code reconnects after a pause that doubles with
- * each failed connection, and the pause starts again at one second only after a connection that stayed open for a minute.
+ * or a multidevice mismatch (411) is not retried. Every other close reconnects after a pause that doubles with each failed
+ * connection, capped at one minute, and the pause starts again at one second only after a connection that stayed open for a
+ * minute. A replacement (440) is a close like any other: a send on the same session causes it, so the listener never stops
+ * for it. A second replacement in a row on a connection that did not stay open for a minute logs one WARN that another
+ * client may use the session.
  * Baileys closes the socket after a scan and expects a new one at once, so a restart request (515) has no pause when it is
  * the first of such closes in a row or follows a connection that stayed open for a minute.
  */
@@ -265,6 +266,7 @@ export async function runWhatsAppInbound(options: {
   let failures = 0;
   let previousRestart = false;
   let previousReplaced = false;
+  let warnedOtherClient = false;
   try {
     while (!signal.aborted) {
       const end = await connectOnce(baileys, settings, onMessage, signal, log, options.renderQr ?? renderQrText);
@@ -280,9 +282,9 @@ export async function runWhatsAppInbound(options: {
         return;
       }
       const replaced = end.statusCode === baileys.DisconnectReason.connectionReplaced;
-      if (replaced && previousReplaced && !end.stable) {
-        log(`ERROR: WhatsApp replaced the connection again right after a reconnect (status ${end.statusCode}); another client uses this session. Not reconnecting. Stop that client, then restart the reply listener`);
-        return;
+      if (replaced && previousReplaced && !end.stable && !warnedOtherClient) {
+        warnedOtherClient = true;
+        log(`WARN: WhatsApp replaced the connection again right after a reconnect (status ${end.statusCode}); another client may use this session. The listener keeps reconnecting; stop any other client to get replies`);
       }
       previousReplaced = replaced && !end.stable;
       const restart = end.statusCode === baileys.DisconnectReason.restartRequired;

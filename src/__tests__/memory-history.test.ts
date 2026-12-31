@@ -280,6 +280,7 @@ describe('recordMemoryChanges', () => {
     put('MEMORY.md', 'A\nX\n');
     const own = { 'MEMORY.md': { before: 'A\n', after: 'A\nX\n' } };
     // A folder in place of texts.json makes saving the state fail after the row is written.
+    rmSync(historyFile('texts.json'));
     mkdirSync(historyFile('texts.json'));
     expect(() => record('s1', 'tool', own, T0 + 1000)).toThrow();
     rmSync(historyFile('texts.json'), { recursive: true });

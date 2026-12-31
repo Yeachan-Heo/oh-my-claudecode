@@ -720,7 +720,7 @@ describe('sleepTeam', () => {
 
   it('refuses a team from an earlier boot, and changes nothing', async () => {
     const now = hostBootNow();
-    const config = baseConfig({ host_boot: { ...now, boot_id: 'earlier-boot', boot_time: now.boot_time - 100_000 } });
+    const config = baseConfig({ host_boot: { ...now, boot_id: now.boot_id && 'earlier-boot', boot_time: now.boot_time - 100_000 } });
     writeConfig(config);
 
     await expect(sleep()).resolves.toEqual({ outcome: 'refused', reason: 'earlier_boot', workers: [] });

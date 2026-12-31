@@ -13,7 +13,7 @@ const NOVA_PATH =
   '/v1/listen?model=nova-3&language=pl&encoding=mulaw&sample_rate=8000&channels=1&interim_results=true&endpointing=300&punctuate=true';
 const CLOSE_STREAM = JSON.stringify({ type: 'CloseStream' });
 const FINALIZE = JSON.stringify({ type: 'Finalize' });
-/** Finalize wait for tests that do not check the limit: far longer than any test takes, so the limit never decides. */
+/** Limits for tests that do not check them: far longer than any test takes, so they never decide. */
 const SLOW = 5000;
 
 /** What the local server has seen on one of its sockets. */
@@ -77,6 +77,7 @@ interface Recorder {
 interface EarsOptions {
   idleTimeoutMs?: number;
   finalizeWaitMs?: number;
+  novaSilenceMs?: number;
 }
 
 let server: Server;
@@ -175,6 +176,16 @@ function feed(ears: Ears, seconds: number): void {
   for (let i = 0; i < seconds * 50; i += 1) ears.hear(new Uint8Array(160));
 }
 
+/** Audio keeps flowing, one 20 ms piece every 20 ms, until `check` holds: silence counts only while audio is sent. */
+async function hearUntil(ears: Ears, check: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('condition not met in time');
+    ears.hear(new Uint8Array(160));
+    await sleep(20);
+  }
+}
+
 async function waitUntil(check: () => boolean, timeoutMs = 2000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!check()) {
@@ -194,17 +205,25 @@ function settle(): Promise<void> {
 
 /** Ears with the stand-in for Nova-3. */
 async function openEars(rec: Recorder, options: EarsOptions = {}): Promise<Ears> {
-  const ears = await fluxEars(KEY, { baseUrl: `ws://127.0.0.1:${port}`, openWords: words.open, finalizeWaitMs: SLOW, ...options })(
-    'pl-PL',
-    rec.events,
-  );
+  const ears = await fluxEars(KEY, {
+    baseUrl: `ws://127.0.0.1:${port}`,
+    openWords: words.open,
+    finalizeWaitMs: SLOW,
+    novaSilenceMs: SLOW,
+    ...options,
+  })('pl-PL', rec.events);
   opened.push(ears);
   return ears;
 }
 
 /** Ears with Nova-3 on the local server, as in production. */
 async function openRealEars(rec: Recorder, options: EarsOptions = {}): Promise<Ears> {
-  const ears = await fluxEars(KEY, { baseUrl: `ws://127.0.0.1:${port}`, finalizeWaitMs: SLOW, ...options })('pl-PL', rec.events);
+  const ears = await fluxEars(KEY, {
+    baseUrl: `ws://127.0.0.1:${port}`,
+    finalizeWaitMs: SLOW,
+    novaSilenceMs: SLOW,
+    ...options,
+  })('pl-PL', rec.events);
   opened.push(ears);
   return ears;
 }
@@ -795,23 +814,87 @@ describe('fluxEars', () => {
       expect(words.closed).toBe(true);
     });
 
-    it('takes Nova-3 as unavailable when it sends no result after a Finalize, so later turns take Flux text at once', async () => {
+    it('a Nova-3 result that comes after 1.5 windows does not take Nova-3 as unavailable', async () => {
       const rec = recorder();
-      const ears = await openEars(rec, { finalizeWaitMs: 150 });
+      const ears = await openEars(rec, { finalizeWaitMs: 200 });
       feed(ears, 1);
-      fluxPeer().send(turn('EndOfTurn', 'Dzień dobry'));
+      fluxPeer().send(turnAt('EndOfTurn', 'Dzień dobry', 0.96));
+      await waitUntil(() => words.finalizes === 1);
+      // The window ends at 200 ms with Flux text; the Finalize is answered at 300 ms.
+      await sleep(300);
+      await waitUntil(() => rec.calls.length === 1);
+      words.say(0, 0.96, 'Dzień dobry', true);
+      await settle();
+      expect(words.closed).toBe(false);
+      expect(rec.calls).toEqual(['ended:Dzień dobry']);
+
+      feed(ears, 0.5);
+      fluxPeer().send(turn('StartOfTurn', ''));
+      await waitUntil(() => rec.calls.length === 2);
+      fluxPeer().send(turnAt('EndOfTurn', 'jak dalej', 1.5));
+      await waitUntil(() => words.finalizes === 2);
+      words.say(1.1, 1.5, 'jak dalej', true);
+      await waitUntil(() => rec.calls.length === 3);
+      expect(rec.calls).toEqual(['ended:Dzień dobry', 'started', 'ended:jak dalej']);
+      expect(words.closed).toBe(false);
+    });
+
+    it('two overlapping Finalizes, with a result after the first: Nova-3 stays available for both turns', async () => {
+      const rec = recorder();
+      const ears = await openEars(rec, { finalizeWaitMs: 300 });
+      feed(ears, 1);
+      fluxPeer().send(turnAt('EndOfTurn', 'Dzień dobry', 0.96));
+      await waitUntil(() => words.finalizes === 1);
+      await sleep(100);
+      // An interim result after the first Finalize; it does not reach the first turn end.
+      words.say(0, 0.5, 'Dzień');
+      feed(ears, 0.5);
+      // The second Finalize goes out before the first window ends.
+      fluxPeer().send(turnAt('EndOfTurn', 'Dzień dobry jak', 1.4));
+      await waitUntil(() => words.finalizes === 2);
       await waitUntil(() => rec.calls.length === 1, 1000);
       expect(rec.calls).toEqual(['ended:Dzień dobry']);
-      expect(words.finalizes).toBe(1);
-      expect(words.closed).toBe(true);
-      expect(vi.mocked(console.error)).toHaveBeenCalledWith(expect.stringContaining('no result came after the Finalize'));
+      expect(words.closed).toBe(false);
 
+      words.say(0, 1.4, 'Dzień dobry jak', true);
+      await waitUntil(() => rec.calls.length === 2, 1000);
+      expect(rec.calls).toEqual(['ended:Dzień dobry', 'ended:jak']);
+      expect(words.closed).toBe(false);
+    });
+
+    it('takes Nova-3 as unavailable after a long silence with audio sent, so later turns take Flux text at once', async () => {
+      const rec = recorder();
+      const ears = await openEars(rec, { finalizeWaitMs: 100, novaSilenceMs: 300 });
+      feed(ears, 1);
+      fluxPeer().send(turnAt('EndOfTurn', 'Dzień dobry', 0.96));
+      await waitUntil(() => rec.calls.length === 1, 1000);
+      expect(rec.calls).toEqual(['ended:Dzień dobry']);
+      expect(words.closed).toBe(false);
+
+      await hearUntil(ears, () => words.closed);
+      expect(vi.mocked(console.error)).toHaveBeenCalledWith(
+        expect.stringContaining('no result came after the Finalize'),
+      );
       feed(ears, 0.5);
       fluxPeer().send(turn('StartOfTurn', ''));
       fluxPeer().send(turn('EndOfTurn', 'Ok'));
       await waitUntil(() => rec.calls.length === 3, 1000);
       expect(rec.calls).toEqual(['ended:Dzień dobry', 'started', 'ended:Ok']);
       expect(words.finalizes).toBe(1);
+    });
+
+    it('does not take Nova-3 as unavailable for a silence with no audio sent', async () => {
+      const rec = recorder();
+      const ears = await openEars(rec, { finalizeWaitMs: 100, novaSilenceMs: 200 });
+      feed(ears, 1);
+      fluxPeer().send(turnAt('EndOfTurn', 'Dzień dobry', 0.96));
+      await waitUntil(() => words.finalizes === 1);
+      await sleep(400);
+      // Audio resumes after the silence: a pause in the audio does not count toward it.
+      ears.hear(new Uint8Array(160));
+      await settle();
+      expect(words.closed).toBe(false);
+      expect(vi.mocked(console.error)).not.toHaveBeenCalled();
     });
 
     it('logs the reason Nova-3 failed, and the turns go on with Flux text', async () => {

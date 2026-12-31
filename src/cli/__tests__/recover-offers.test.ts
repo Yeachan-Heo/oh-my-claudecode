@@ -699,7 +699,7 @@ describe('omc recover offers', () => {
     sessionRow(f, 'abc');
     const target = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
     writeReservation(f, target, Date.now());
-    expect(dismissOffers(f.globalRoot, [{ ...target, omcRoot: f.omcRoot }], GONE, Date.now())).toEqual({ held: [], changed: [] });
+    expect(dismissOffers(f.globalRoot, [{ ...target, omcRoot: f.omcRoot }], GONE, Date.now())).toEqual({ held: [], started: [], changed: [] });
     expect(savedOffers(f)).toMatchObject([{ session_id: 'abc', state: 'dismissed' }]);
   });
 
@@ -708,7 +708,7 @@ describe('omc recover offers', () => {
     sessionRow(f, 'abc');
     const target = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
     writeReservation(f, target, Date.now() - 11 * 60_000);
-    expect(dismissOffers(f.globalRoot, [{ ...target, omcRoot: f.omcRoot }], OWNER_ALIVE, Date.now())).toEqual({ held: [], changed: [] });
+    expect(dismissOffers(f.globalRoot, [{ ...target, omcRoot: f.omcRoot }], OWNER_ALIVE, Date.now())).toEqual({ held: [], started: [], changed: [] });
     expect(savedOffers(f)).toMatchObject([{ session_id: 'abc', state: 'dismissed' }]);
   });
 

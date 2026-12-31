@@ -4,7 +4,7 @@
 // hooks start no extra work. The per-turn state lives in <stateDir>/sessions/<session>/auto-checkpoint.json:
 //   turn        number of the turn (the count of prompts in the session)
 //   prompt      the first 80 characters of the prompt, masked
-//   snapshots   "<turn>:<agent>" keys that already have a checkpoint
+//   snapshots   "<turn>:<agent>:<repository root>" keys that already have a checkpoint
 //   startDirty  path -> hash of the files that were dirty when the turn began (for the turn commit)
 //   saved       the user's dirty tracked files were saved apart in this turn
 //   notified    the commit failure notice was already shown in this session
@@ -27,7 +27,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { maskSecrets } from './jev-mask.mjs';
 import { commitTurnChanges, dirtySnapshot, repoRoot, saveDirtyTracked } from './auto-commit.mjs';
 import { TOOLPRUNE_MCP_PREFIX } from './toolprune.mjs';
-import { autoCheckpointsOn, gitRoot, workPointsOn } from './auto-checkpoint-switch.mjs';
+import { autoCheckpointsOn, gitRoot, unsafeCheckpointRoot, workPointsOn } from './auto-checkpoint-switch.mjs';
 import { startCheckpointWarmup } from './checkpoint-warmup-launch.mjs';
 import { bashOnlyReads } from './effect-guard.mjs';
 import { preserveMaxBytesFromEnv } from './preserve-worktree.mjs';
@@ -219,8 +219,8 @@ export async function onPreTool({ sessionId, toolName, agentId, command, input, 
   if (!SESSION_ID.test(sessionId) || typeof toolName !== 'string' || !WRITE_TOOLS.has(bareToolName(toolName))) return undefined;
   // A Bash call that only reads writes nothing: it takes no point, and its turn takes its first point at a later write.
   if (bareToolName(toolName) === 'Bash' && bashOnlyReads(command)) return undefined;
-  // The point is taken where the tool writes: a tool of the OMC server runs in the project directory, whatever the shell's cwd is.
-  const directory = turnDirectory(toolName, input, cwd);
+  // The points are taken where the call writes: see turnDirectories.
+  const directories = turnDirectories(toolName, input, cwd);
   const path = statePath(stateDir, sessionId);
   return withStateLock(path, async () => {
     const state = readState(path);
@@ -241,50 +241,67 @@ export async function onPreTool({ sessionId, toolName, agentId, command, input, 
       writeState(path, state);
     }
 
-    if (!autoCheckpointsOn(directory)) return;
+    const targets = directories.filter((directory) => autoCheckpointsOn(directory));
+    if (targets.length === 0) return undefined;
     const agent = agentLabel(agentId);
-    const key = `${state.turn}:${agent}`;
-    const snapshots = Array.isArray(state.snapshots) ? state.snapshots : [];
-    if (snapshots.includes(key)) return;
-    // The key is recorded before the snapshot: a failed or slow snapshot is not retried by every later tool call.
-    state.snapshots = [...snapshots, key];
-    writeState(path, state);
-
-    // Every agent's first write of a turn is recorded. An unchanged tree writes no point: the turn's alias names the session's
-    // newest point, so --turn still finds the state the turn started from.
     const checkpoint = await loadCheckpoints();
-    // The session is part of the label: turn numbers count per session.
-    const label = `auto t${state.turn} ${sessionId}/${agent}: ${state.prompt}`;
+    // The directories share the time limit, as in saveWork: a second one gets no attempt once the first took all of it, and no key is
+    // recorded for it, so the next call of the turn takes its point.
     const deadline = Date.now() + timeoutMs;
-    try {
-      // A clean or process filter runs inside the snapshot (git add), before the user approves anything: no automatic point while one
-      // is configured, and the user hears about it once per session.
-      if (checkpoint.snapshotFilters(directory, { shadowFallback: true, timeoutMs: deadline - Date.now() }).length > 0) {
-        if (state.filterNotified === true) return undefined;
-        state.filterNotified = true;
-        writeState(path, state);
-        return AUTO_CHECKPOINT_FILTER_NOTICE;
-      }
-      checkpoint.recordTurnPoint(directory, sessionId, state.turn, label, { shadowFallback: true, timeoutMs: deadline - Date.now() });
-      if (warmupOn()) {
-        // A turn with its point ends the streak of timed-out turns; the timeout notice comes back at the next timeout.
-        const ends = state.snapshotTimeoutTurns > 0 || state.snapshotNotified === true;
-        state.pointedTurn = state.turn;
-        if (ends) {
-          state.snapshotTimeoutTurns = 0;
-          state.snapshotNotified = false;
-        }
-        writeState(path, state);
-      }
-      checkpoint.pruneCheckpoints(directory, { prefix: 'auto ', ...checkpoint.autoCheckpointLimits(), shadowFallback: true });
-    } catch (error) {
-      const message = String(error?.message ?? error);
-      // Any other failure is shown: the hook is fail-open, so a throw here would reach the user as nothing.
-      if (!SNAPSHOT_TIMED_OUT.test(message)) return `${AUTO_CHECKPOINT_FAILED_NOTICE} ${message.split('\n')[0].slice(0, 300)}`;
-      return timedOutSnapshot(path, state, checkpoint, directory, startWarmup);
+    const notices = [];
+    for (const [index, directory] of targets.entries()) {
+      if (index > 0 && deadline - Date.now() <= 0) break;
+      const notice = await turnPointIn(directory, { sessionId, agent, path, state, checkpoint, deadline, startWarmup });
+      if (notice !== undefined && !notices.includes(notice)) notices.push(notice);
     }
-    return undefined;
+    return notices.length > 0 ? notices.join('\n') : undefined;
   });
+}
+
+/**
+ * The turn point of one directory of a call, once per turn, agent and repository: the key holds the root of the repository, so a worktree
+ * of the project takes its own point. Returns the notice for a failure, a timeout or a filter, if any.
+ */
+async function turnPointIn(directory, { sessionId, agent, path, state, checkpoint, deadline, startWarmup }) {
+  const key = `${state.turn}:${agent}:${rootKey(directory)}`;
+  const snapshots = Array.isArray(state.snapshots) ? state.snapshots : [];
+  if (snapshots.includes(key)) return undefined;
+  // The key is recorded before the snapshot: a failed or slow snapshot is not retried by every later tool call.
+  state.snapshots = [...snapshots, key];
+  writeState(path, state);
+
+  // Every agent's first write of a turn is recorded. An unchanged tree writes no point: the turn's alias names the session's
+  // newest point, so --turn still finds the state the turn started from.
+  // The session is part of the label: turn numbers count per session.
+  const label = `auto t${state.turn} ${sessionId}/${agent}: ${state.prompt}`;
+  try {
+    // A clean or process filter runs inside the snapshot (git add), before the user approves anything: no automatic point while one
+    // is configured, and the user hears about it once per session.
+    if (checkpoint.snapshotFilters(directory, { shadowFallback: true, timeoutMs: deadline - Date.now() }).length > 0) {
+      if (state.filterNotified === true) return undefined;
+      state.filterNotified = true;
+      writeState(path, state);
+      return AUTO_CHECKPOINT_FILTER_NOTICE;
+    }
+    checkpoint.recordTurnPoint(directory, sessionId, state.turn, label, { shadowFallback: true, timeoutMs: deadline - Date.now() });
+    if (warmupOn()) {
+      // A turn with its point ends the streak of timed-out turns; the timeout notice comes back at the next timeout.
+      const ends = state.snapshotTimeoutTurns > 0 || state.snapshotNotified === true;
+      state.pointedTurn = state.turn;
+      if (ends) {
+        state.snapshotTimeoutTurns = 0;
+        state.snapshotNotified = false;
+      }
+      writeState(path, state);
+    }
+    checkpoint.pruneCheckpoints(directory, { prefix: 'auto ', ...checkpoint.autoCheckpointLimits(), shadowFallback: true });
+  } catch (error) {
+    const message = String(error?.message ?? error);
+    // Any other failure is shown: the hook is fail-open, so a throw here would reach the user as nothing.
+    if (!SNAPSHOT_TIMED_OUT.test(message)) return `${AUTO_CHECKPOINT_FAILED_NOTICE} ${message.split('\n')[0].slice(0, 300)}`;
+    return timedOutSnapshot(path, state, checkpoint, directory, startWarmup);
+  }
+  return undefined;
 }
 
 /**
@@ -352,11 +369,29 @@ function programDirectory(tool, input, cwd) {
   return canEnter(directory) ? directory : project;
 }
 
-/** The directory a write tool's turn point is taken in: a tool of the OMC server writes where the server runs, a shell and a file tool where the session is. */
-function turnDirectory(toolName, input, cwd) {
+/**
+ * The directories a write call takes its turn points in. A shell or file tool writes in `cwd` alone. A tool of the OMC server writes in the
+ * directory it runs in (programDirectory), and the session's `cwd` may be another repository that it changes too, so both get a point, once
+ * per repository. The session's comes first: the turn's alias names the first point of a repository, and a worktree shares that name with
+ * its project. A `cwd` outside git that is an unsafe root (the home directory, or one above it) gets no point of its own.
+ */
+function turnDirectories(toolName, input, cwd) {
   const tool = bareToolName(toolName);
-  if (SHELL_TOOLS.has(tool) || FILE_TOOLS.has(tool)) return cwd;
-  return programDirectory(tool, input, cwd);
+  if (SHELL_TOOLS.has(tool) || FILE_TOOLS.has(tool)) return [cwd];
+  const target = programDirectory(tool, input, cwd);
+  if (sameDirectory(gitRoot(cwd) ?? cwd, gitRoot(target) ?? target)) return [target];
+  if (gitRoot(cwd) === null && unsafeCheckpointRoot(cwd)) return [target];
+  return [cwd, target];
+}
+
+/** The repository a turn point belongs to, for its state key: its root by real path, or the directory itself outside git. */
+function rootKey(directory) {
+  const root = gitRoot(directory) ?? directory;
+  try {
+    return realpathSync(root);
+  } catch {
+    return root;
+  }
 }
 
 /** Whether two directories are the same one by real path. A path that cannot be resolved is compared as text. */

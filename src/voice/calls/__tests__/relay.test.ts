@@ -1233,6 +1233,7 @@ describe('fast call relay', () => {
       ],
       unanswered: null,
       opening: false,
+      timing: { totalMs: expect.any(Number), firstSentMs: expect.any(Number) },
     });
     expect(phone.live.close()).toEqual({ lines: [], unanswered: null, opening: false });
     expect(current.agents[0].closed).toBe(true);

@@ -6,9 +6,10 @@
  * A word belongs to the turn its middle falls in. A likely end or a turn end is reported at once when final results cover
  * its time. Otherwise a Finalize is sent and the event waits for final results that cover it, for at most
  * `finalizeWaitMs`. At that limit the words are read when any Nova-3 result reaches the event time; when none does, the
- * event takes Flux's text. Nova-3 that sends no result within that wait after a Finalize is unavailable from then on, like
- * one that failed: its socket closes and every turn takes Flux's text. Nothing is reported after close(). A Flux failure
- * reports the waiting turn events first; a Nova-3 failure leaves the turns to Flux's text.
+ * event takes Flux's text, and that alone does not make Nova-3 unavailable. Nova-3 is unavailable from then on, like one
+ * that failed, when it sends no result for `novaSilenceMs` after a Finalize while audio is sent: its socket closes and
+ * every turn takes Flux's text. Any result clears that silence. Nothing is reported after close(). A Flux failure reports
+ * the waiting turn events first; a Nova-3 failure leaves the turns to Flux's text.
  */
 import { novaWords, type NovaResult, type NovaWord, type OpenWords, type Words } from './nova-words.js';
 import type { Ears, EarsEvents, OpenEars } from './stream-ports.js';
@@ -24,6 +25,8 @@ const COVER_TOLERANCE_S = 0.2;
 const DEFAULT_IDLE_TIMEOUT_MS = 5000;
 /** Longest wait for final results that cover a likely end or a turn end. */
 const DEFAULT_FINALIZE_WAIT_MS = 300;
+/** Time without any result from Nova-3 after a Finalize, while audio is sent, after which Nova-3 is unavailable. */
+const DEFAULT_NOVA_SILENCE_MS = 3000;
 
 export interface FluxOptions {
   /** Address without the path. Tests point this at a local server. */
@@ -32,6 +35,8 @@ export interface FluxOptions {
   idleTimeoutMs?: number;
   /** Longest wait for final results that cover a likely end or a turn end. Tests pass a shorter value. */
   finalizeWaitMs?: number;
+  /** Time without any result from Nova-3 after a Finalize, while audio is sent, after which it is unavailable. Tests pass less. */
+  novaSilenceMs?: number;
   /** Source of Nova-3 words. Defaults to Nova-3 on `baseUrl`; tests and live checks may pass another. */
   openWords?: OpenWords;
   /** Every parsed message from Flux, for live checks. */
@@ -66,6 +71,7 @@ export function fluxEars(apiKey: string, options: FluxOptions = {}): OpenEars {
   const baseUrl = options.baseUrl ?? DEFAULT_BASE_URL;
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
   const finalizeWaitMs = options.finalizeWaitMs ?? DEFAULT_FINALIZE_WAIT_MS;
+  const novaSilenceMs = options.novaSilenceMs ?? DEFAULT_NOVA_SILENCE_MS;
   const openWords = options.openWords ?? novaWords(apiKey, { baseUrl });
   // The key never goes into a reason or an error message.
   const redact = (text: string): string => (apiKey === '' ? text : text.split(apiKey).join('[key]'));
@@ -93,9 +99,8 @@ export function fluxEars(apiKey: string, options: FluxOptions = {}): OpenEars {
     // Audio time up to which a Finalize was sent, in seconds.
     let finalizedTo = -1;
     let novaAlive = true;
-    // Results Nova-3 has sent, and how many it had sent when the last Finalize went out.
-    let novaResults = 0;
-    let resultsAtFinalize = 0;
+    // When the oldest Finalize Nova-3 has not answered was sent, in milliseconds. Undefined when none is unanswered.
+    let novaSilentSince: number | undefined;
     // Turn events not yet reported, in the order Flux sent them.
     let steps: Step[] = [];
     // Steps waiting for final results that cover them, in order.
@@ -180,16 +185,6 @@ export function fluxEars(apiKey: string, options: FluxOptions = {}): OpenEars {
       settleAll();
     };
 
-    /**
-     * The wait for final results ran out. The step takes the words known; then Nova-3 is unavailable when it sent no result
-     * since the last Finalize.
-     */
-    const waitLimit = (step: Step): void => {
-      const silent = novaResults === resultsAtFinalize;
-      settleThrough(step);
-      if (silent) novaLost('no result came after the Finalize, within the wait');
-    };
-
     const turnEvent = (kind: 'likely' | 'ended', flux: string, upTo: number): void => {
       const step: Step = { kind, flux, upTo, done: false, report: noop };
       steps.push(step);
@@ -200,11 +195,11 @@ export function fluxEars(apiKey: string, options: FluxOptions = {}): OpenEars {
       // One Finalize covers all audio sent before it; another is sent only for audio it does not reach.
       if (finalizedTo < upTo - COVER_TOLERANCE_S) {
         finalizedTo = upTo;
-        resultsAtFinalize = novaResults;
+        if (novaSilentSince === undefined) novaSilentSince = Date.now();
         nova.finalize();
       }
       waiting.push(step);
-      step.timer = setTimeout(() => waitLimit(step), finalizeWaitMs);
+      step.timer = setTimeout(() => settleThrough(step), finalizeWaitMs);
     };
 
     /** A start or a resume withdraws the likely ends still waiting: their text is never reported. */
@@ -229,7 +224,7 @@ export function fluxEars(apiKey: string, options: FluxOptions = {}): OpenEars {
 
     const onResult = (result: NovaResult): void => {
       if (over || !novaAlive) return;
-      novaResults += 1;
+      novaSilentSince = undefined;
       heardEnd = Math.max(heardEnd, result.end);
       const from = ms(result.start);
       const to = ms(result.end);
@@ -322,10 +317,18 @@ export function fluxEars(apiKey: string, options: FluxOptions = {}): OpenEars {
         const now = Date.now();
         // A pause in the call's audio is not silence from Flux: after one as long as the limit, the count starts again.
         if (silentSince === undefined || (lastHearAt !== undefined && now - lastHearAt >= idleTimeoutMs)) silentSince = now;
+        // A pause in the call's audio is not silence from Nova-3 either: the count starts again after one this long.
+        if (novaSilentSince !== undefined && lastHearAt !== undefined && now - lastHearAt >= novaSilenceMs) {
+          novaSilentSince = now;
+        }
         lastHearAt = now;
         if (now - silentSince >= idleTimeoutMs) {
           fail(`Deepgram sent nothing for ${idleTimeoutMs} ms while audio was sent`);
           return;
+        }
+        if (novaAlive && novaSilentSince !== undefined && now - novaSilentSince >= novaSilenceMs) {
+          novaLost(`no result came after the Finalize, for ${novaSilenceMs} ms while audio was sent`);
+          if (over) return;
         }
         tail = Buffer.concat([tail, mulaw]);
         while (tail.length >= FRAME_BYTES) {

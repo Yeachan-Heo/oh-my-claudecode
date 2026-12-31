@@ -661,8 +661,10 @@ function extraCommand(name, args) {
 
 // The shell texts that unwrapCommand collects for flock and runuser (also): the first finding, else null.
 const writeAlso = (texts, depth) => { for (const t of texts) { const f = shellOf(t, depth); if (f) return f; } return null; };
-// The text a shell runs with -c: a cluster -xyz or +xyz holds letters, and a c anywhere in it marks that the next operand is the text. o and O take
-// the next word as their value only when they end the cluster (-eo pipefail); a value glued to them (zsh -oerrexit, bash -login) stays in the word.
+// The single-dash long options of a shell: each is one word that takes no value and names no letters of a cluster (-login, -norc).
+const SHELL_LONG_OPTIONS = new Set(['-login', '-noediting', '-noprofile', '-norc', '-posix', '-restricted', '-verbose', '-version']);
+// The text a shell runs with -c: a cluster -xyz or +xyz holds letters, and a c anywhere in it marks that the next operand is the text. Each o or O in
+// a cluster takes the next word as its value, unless that word starts with - or +: -euox pipefail -c, -oc pipefail, zsh -oerrexit -c (the -c after it).
 // -- or the first operand ends the options. Undefined when no text is given.
 export function shellCommandText(args) {
   let command = false;
@@ -671,10 +673,14 @@ export function shellCommandText(args) {
     const a = args[i];
     if (a === '--') { i++; break; }
     if (a === '--rcfile' || a === '--init-file') { i += 2; continue; }
-    if (a.startsWith('--')) { i++; continue; }
+    if (a.startsWith('--') || SHELL_LONG_OPTIONS.has(a)) { i++; continue; }
     if (!/^[-+][A-Za-z]+$/.test(a)) break;
-    if (a.includes('c')) command = true;
-    i += /[oO]$/.test(a) ? 2 : 1;
+    let step = 1;
+    for (const letter of a.slice(1)) {
+      if (letter === 'c') command = true;
+      if ((letter === 'o' || letter === 'O') && i + step < args.length && !/^[-+]/.test(args[i + step])) step++;
+    }
+    i += step;
   }
   return command && i < args.length ? args[i] : undefined;
 }

@@ -1279,7 +1279,7 @@ export async function deliverRoutedMessages(
   rateLimiter: Pick<RateLimiter, "canProceed" | "nextFreeAt">,
 ): Promise<void> {
   if (!routing) return;
-  const { batcher } = routing;
+  const { batcher, activation } = routing;
   // A batch that goes back to the batcher, or whose rows the rate limit defers, holds the later batches of its conversation
   // in this pass: they wait until the deferral is due, in order, so a newer message does not overtake the older one.
   // An urgent command (/stop, /approve, /deny) is not held.
@@ -1291,7 +1291,13 @@ export async function deliverRoutedMessages(
     const conversation = batchKey(batch.match, first.senderId);
     const waitUntil = deferred.get(conversation);
     if (waitUntil !== undefined && !isUrgentCommand(batch.text)) {
-      batcher.requeue(batch, waitUntil);
+      // A batch with queue rows waits in the queue, due when the deferred rows of its conversation are due: the queue
+      // delivers due rows in id order. Only a batch without rows goes back to the batcher.
+      if (batch.messages.some((message) => message.row !== undefined)) {
+        await retryRouted(config, batch, "waits behind deferred", waitUntil);
+      } else {
+        batcher.requeue(batch, waitUntil);
+      }
       continue;
     }
 
@@ -1314,9 +1320,14 @@ export async function deliverRoutedMessages(
     // sending to the wrong pane.
     let paneId: string | null;
     let refusal: string | null = null;
+    // The messages the activation takes as injections. A batch with none is context only.
+    const injected = batch.messages.filter(
+      (message) => batch.decided !== undefined || activation.injects(batch.match, message),
+    );
     try {
       const task = selectedTaskOf(first);
-      refusal = task ? refuseDeadTask(task, taskKey(first), sessionCommandDeps()) : null;
+      // A refusal closes a dead task, so it is asked only for a batch that injects into that task.
+      refusal = task && injected.length > 0 ? refuseDeadTask(task, taskKey(first), sessionCommandDeps()) : null;
       paneId = task?.paneId ?? batch.match.paneId;
     } catch (error) {
       state.errors++;
@@ -1335,19 +1346,19 @@ export async function deliverRoutedMessages(
     // A put-back injection is typed as it was decided and is not considered again. Any other batch is considered now:
     // consider() decides first, so a batch that injects nothing takes no token; each injection takes one token below.
     // The budget counts the text without the separator a sender may type, as the pane receives it.
+    const encode = (text: string): string => sanitizeReplyText(composeInboundText(text, []), label, injectionConfig);
+    // A refused batch keeps its context: only its injecting messages end with the refusal. The rest is considered as
+    // context, so the next mention still carries it.
+    const toConsider = refusal === null ? batch.messages : batch.messages.filter((message) => !injected.includes(message));
     const { injections, released }: Consideration = batch.decided
       ? { injections: [batch.decided], released: [] }
-      : routing.activation.consider(batch.match, batch.messages, (text) =>
-          sanitizeReplyText(composeInboundText(text, []), label, injectionConfig),
-        );
+      : activation.consider(batch.match, toConsider, encode);
     await settleRouted(released, "dropped");
-    // A batch that injects nothing is context only, and gets no refusal: the refusal is for a text that would have been typed.
-    if (refusal !== null && injections.length > 0) {
+    if (refusal !== null) {
       await sendChatCommandReply(config, first, refusal);
-      await settleRouted(
-        injections.flatMap((injection) => injection.messages),
-        "dropped",
-      );
+      // A put-back batch injects its own messages, which are `injected` already: each message ends once.
+      const ended = new Set([...injected, ...injections.flatMap((injection) => injection.messages)]);
+      await settleRouted([...ended], "dropped");
       continue;
     }
     // The injections from one on go back together, in order, each as it was decided.

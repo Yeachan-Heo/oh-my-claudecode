@@ -132,10 +132,10 @@ function freshBudget() {
 // such a line reads every trap action with a here-document whole (actionCommands). A word of the line that only looks like a definition gives the same reading: it may only add assignments.
 // Any white space that \s matched before: the Unicode White_Space set, plus U+001C to U+001F and the byte order mark U+FEFF, which it does not.
 const WHITE = '\\p{White_Space}\\u001c-\\u001f\\ufeff';
-const FUNCTION_DEFINITION = new RegExp(`function[${WHITE}]|[^${WHITE};&|(){}][${WHITE}]*\([${WHITE}]*\)`, 'u');
+const FUNCTION_DEFINITION = new RegExp(`function[${WHITE}]|[^${WHITE};&|(){}][${WHITE}]*\\([${WHITE}]*\\)`, 'u');
 // A definition of echo or printf as a shell function (echo() { ...; } or function echo). Such a function runs its arguments in its own way, so the
 // words of echo and printf are not only words to print (namesWrittenBy, closesScope).
-const PRINTER_DEFINITION = /(?:^|[\s;&|(){}])(?:function\s+)?(?:echo|printf)\s*\(\s*\)|\bfunction\s+(?:echo|printf)\b/;
+const PRINTER_DEFINITION = /(?:^|[\s;&|(){}'"])(?:function\s+)?(?:echo|printf)\s*\(\s*\)|\bfunction\s+(?:echo|printf)\b/;
 // The budget of the reading of one command line: it records whether the line defines a function (functions) and whether it defines echo or printf as one
 // (printers), and the readings inside it inherit that.
 function commandBudget(command) {

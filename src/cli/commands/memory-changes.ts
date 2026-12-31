@@ -343,6 +343,19 @@ function stampModified(text: string, now: string): string {
   return unmaskModified(text, masked.line.replace(/\*(\r?)$/, `${now}$1`));
 }
 
+// The rows of `later` that touch `name`, with each undo removed together with the row it takes back when the two are next
+// to each other among those rows, nested pairs included. Such a pair leaves the text of `name` as it was, so it blocks
+// nothing. An undo that does not take back the newest kept row stays in the list, with the row it names.
+function withoutCancelled(later: MemoryChangeRow[], name: string): MemoryChangeRow[] {
+  const kept: MemoryChangeRow[] = [];
+  for (const row of later) {
+    if (!row.files.some((change) => change.name === name)) continue;
+    if (row.undoes !== undefined && kept.at(-1)?.id === row.undoes) kept.pop();
+    else kept.push(row);
+  }
+  return kept;
+}
+
 // Computes the new text of every file of the change without writing anything. `later` holds the rows made after the
 // change, oldest first.
 function planUndo(
@@ -370,10 +383,15 @@ function planUndo(
         message: `change ${terminalText(row.id)} cannot be undone: ${terminalText(file.name)} is larger than 256 KiB, and no changes of a file that size are kept. Nothing was changed.`,
       };
     }
-    const laterFiles = later.flatMap((other) => other.files.filter((change) => change.name === file.name));
-    const blockers = later.filter((other) => other.files.some((change) => change.name === file.name));
+    const remaining = withoutCancelled(later, file.name);
+    const laterFiles = remaining.flatMap((other) => other.files.filter((change) => change.name === file.name));
+    // A change that is already taken back no longer holds its lines, so the advice does not name it.
+    const blockers = remaining.filter((other) => other.undoes === undefined && !isUndone(later, other.id));
     const step = undoFile(file, current, laterFiles);
-    if (!step.ok) return { message: conflictMessage(row.id, file.name, step.reason, blockers[blockers.length - 1]?.id) };
+    if (!step.ok) {
+      const blocker = step.reason === 'later' ? blockers[blockers.length - 1]?.id : undefined;
+      return { message: conflictMessage(row.id, file.name, step.reason, blocker) };
+    }
     if (tooLarge(step.after)) {
       return {
         message: `change ${terminalText(row.id)} cannot be undone: the undone text of ${terminalText(file.name)} would be larger than 256 KiB. Nothing was changed.`,

@@ -417,31 +417,60 @@ describe("whatsapp reconnect (fake timers)", () => {
     await run;
   });
 
-  it("stops, with the reason logged, when a reconnect that did not stay open is replaced again", async () => {
+  it("keeps the listener running through three sends within a minute, with a longer pause each time, and logs one WARN about another client", async () => {
     const fake = fakeBaileys();
     const logs: string[] = [];
+    const received: InboundMessage[] = [];
+    const controller = new AbortController();
     const run = runWhatsAppInbound({
-      settings: { authDir: join(dir, "wa-replaced-twice"), homeChannel: undefined },
-      onMessage: noop,
-      signal: new AbortController().signal,
+      settings: { authDir: join(dir, "wa-three-sends"), homeChannel: undefined },
+      onMessage: (message) => {
+        received.push(message);
+      },
+      signal: controller.signal,
       log: (message) => logs.push(message),
       loadModule: async () => fake.module,
     });
     await settle();
+    fake.sockets[0].emit("connection.update", { connection: "open" });
+    await vi.advanceTimersByTimeAsync(60_000);
+    // First send: the stable listener is replaced and reconnects after one second.
     fake.sockets[0].emit("connection.update", closeWith(440));
     await settle();
     await vi.advanceTimersByTimeAsync(1000);
     await settle();
     expect(fake.sockets).toHaveLength(2);
+    // Second send, 19 s later, replaces the reconnected listener; the pause is two seconds.
+    await vi.advanceTimersByTimeAsync(19_000);
     fake.sockets[1].emit("connection.update", closeWith(440));
-    await run;
-    await vi.advanceTimersByTimeAsync(120_000);
     await settle();
-    expect(fake.sockets).toHaveLength(2);
-    expect(fake.sockets[1].ended).toBe(1);
-    expect(logs.filter((line) => line.startsWith("ERROR:"))).toEqual([
-      "ERROR: WhatsApp replaced the connection again right after a reconnect (status 440); another client uses this session. Not reconnecting. Stop that client, then restart the reply listener",
+    await vi.advanceTimersByTimeAsync(2000);
+    await settle();
+    expect(fake.sockets).toHaveLength(3);
+    // Third send, 18 s later, replaces it again; the pause is four seconds.
+    await vi.advanceTimersByTimeAsync(18_000);
+    fake.sockets[2].emit("connection.update", closeWith(440));
+    await settle();
+    await vi.advanceTimersByTimeAsync(4000);
+    await settle();
+    expect(fake.sockets).toHaveLength(4);
+    expect(fake.sockets[3].ended).toBe(0);
+    // The fourth listener still delivers inbound text.
+    fake.sockets[3].emit("messages.upsert", {
+      type: "notify",
+      messages: [{ key: { remoteJid: "15550001@s.whatsapp.net", fromMe: false, id: "after" }, message: { conversation: "still here" } }],
+    });
+    expect(received.map((message) => message.messageId)).toEqual(["after"]);
+    expect(logs.filter((line) => line.includes("reconnecting in")).map((line) => line.slice(line.indexOf("reconnecting in")))).toEqual([
+      "reconnecting in 1 s",
+      "reconnecting in 2 s",
+      "reconnecting in 4 s",
     ]);
+    expect(logs.filter((line) => line.startsWith("WARN: WhatsApp replaced"))).toHaveLength(1);
+    expect(logs.filter((line) => line.startsWith("ERROR:"))).toEqual([]);
+    controller.abort();
+    await run;
+    expect(fake.sockets[3].ended).toBe(1);
   });
 
   it("opens the next socket at once only for the first restart request of a series", async () => {

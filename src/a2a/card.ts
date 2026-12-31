@@ -32,7 +32,7 @@ export class A2aRefusal extends Error {
  * credential was never sent, so the refused request is the last one the agent answered.
  */
 export class A2aLoginError extends Error {
-  readonly code: 'login_error' = 'login_error';
+  readonly code = 'login_error' as const;
 
   constructor(agentName: string, cause: unknown) {
     super(

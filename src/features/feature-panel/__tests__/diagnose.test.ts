@@ -20,7 +20,7 @@ vi.mock('../../../platform/process-utils.js', async (importOriginal) => ({
   killProcessTreeSync: vi.fn(() => true),
 }));
 
-const SAVED_KEYS = ['CLAUDE_CONFIG_DIR', 'OMC_CLAUDE_CONFIG_DIR', 'HOME'] as const;
+const SAVED_KEYS = ['CLAUDE_CONFIG_DIR', 'OMC_CLAUDE_CONFIG_DIR', 'HOME', 'APPDATA', 'XDG_CONFIG_HOME'] as const;
 
 let root: string;
 let project: string;
@@ -40,6 +40,9 @@ beforeEach(() => {
   for (const key of SAVED_KEYS) saved.set(key, process.env[key]);
   process.env.CLAUDE_CONFIG_DIR = configDir;
   process.env.HOME = root;
+  // The user config file is read and written under the temporary root, never under the real config directory.
+  process.env.APPDATA = join(root, 'appdata');
+  delete process.env.XDG_CONFIG_HOME;
   delete process.env.OMC_CLAUDE_CONFIG_DIR;
 });
 
@@ -1483,7 +1486,7 @@ describe('diagnosis of settings and config files', () => {
         const diagnosis = diagnoseFeatureWith(depsWith({ env: { PATH: bin }, registry: registryOf([slow]) }), 'ctrl-c', ctxWith());
         const deadline = Date.now() + 5_000;
         while (!existsSync(sleepPid) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
-        process.emit('SIGINT');
+        process.emit('SIGINT', 'SIGINT');
         await diagnosis;
 
         expect(selfSignals).toEqual(['SIGINT']);

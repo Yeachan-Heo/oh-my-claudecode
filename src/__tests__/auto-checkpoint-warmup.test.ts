@@ -1,10 +1,10 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { listCheckpoints } from '../features/checkpoint/index.js';
+import { checkpointIdForTurn, listCheckpoints } from '../features/checkpoint/index.js';
 // @ts-expect-error Hook helper is a JS module loaded directly by the tests; it has no declaration file.
 import { AUTO_CHECKPOINT_STREAK_NOTICE, AUTO_CHECKPOINT_TIMEOUT_NOTICE, onPreTool, onTurn, saveWork } from '../../scripts/lib/auto-checkpoint.mjs';
 // @ts-expect-error Launcher is a JS module loaded directly by the tests; it has no declaration file.
@@ -52,6 +52,11 @@ function gitRepo(): string {
 /** A PreToolUse call of the Write tool, the first write of the agent in the current turn. */
 function writeCall(cwd: string, stateDir: string, extra: Record<string, unknown>): Promise<string | undefined> {
   return onPreTool({ sessionId: 's1', toolName: 'Write', agentId: 'ag1', cwd, stateDir, ...extra });
+}
+
+/** The automatic points of turn 1 that the repository of cwd lists; a linked worktree lists the points of its project too. */
+function turnOnePoints(cwd: string) {
+  return listCheckpoints(cwd).filter((entry) => entry.label.startsWith('auto t1 '));
 }
 
 describe('without OMC_CHECKPOINT_WARMUP=1', () => {
@@ -116,7 +121,7 @@ describe('without OMC_CHECKPOINT_WARMUP=1', () => {
 describe('turn point and work point of a call', () => {
   beforeEach(() => setWarmupSwitch(undefined));
 
-  it('takes the turn point of a tool of the OMC server in the project directory, not in the session directory', async () => {
+  it('takes the turn point of a tool of the OMC server in the project and in the session directory, and a write after it takes none more', async () => {
     vi.stubEnv('OMC_AUTO_COMMIT', '');
     const project = gitRepo();
     const session = gitRepo();
@@ -124,10 +129,56 @@ describe('turn point and work point of a call', () => {
     const stateDir = tempDir('omc-warm-state-');
     await onTurn({ sessionId: 's1', prompt: 'rename', cwd: session, stateDir });
 
-    await onPreTool({ sessionId: 's1', toolName: 'ast_grep_replace', cwd: session, stateDir });
+    await onPreTool({ sessionId: 's1', toolName: 'python_repl', agentId: 'ag1', cwd: session, stateDir });
+    await onPreTool({ sessionId: 's1', toolName: 'Write', agentId: 'ag1', cwd: session, stateDir });
 
-    expect(listCheckpoints(project).some((entry) => entry.label.startsWith('auto t1 '))).toBe(true);
-    expect(listCheckpoints(session)).toHaveLength(0);
+    expect(turnOnePoints(project)).toHaveLength(1);
+    expect(turnOnePoints(session)).toHaveLength(1);
+  });
+
+  it('takes one turn point for the project and a session directory in the same repository', async () => {
+    vi.stubEnv('OMC_AUTO_COMMIT', '');
+    const project = gitRepo();
+    const sub = join(project, 'sub');
+    mkdirSync(sub);
+    vi.stubEnv('CLAUDE_PROJECT_DIR', project);
+    const stateDir = tempDir('omc-warm-state-');
+    await onTurn({ sessionId: 's1', prompt: 'rename', cwd: sub, stateDir });
+
+    await onPreTool({ sessionId: 's1', toolName: 'python_repl', agentId: 'ag1', cwd: sub, stateDir });
+    await onPreTool({ sessionId: 's1', toolName: 'Write', agentId: 'ag1', cwd: project, stateDir });
+
+    expect(turnOnePoints(project)).toHaveLength(1);
+  });
+
+  it('gives a linked worktree of the project a turn point of its own, and the turn alias names the worktree', async () => {
+    vi.stubEnv('OMC_AUTO_COMMIT', '');
+    const project = gitRepo();
+    const worktree = join(tempDir('omc-warm-worktree-'), 'wt');
+    git(project, ['worktree', 'add', '-q', '--detach', worktree]);
+    writeFileSync(join(worktree, 'only-here.txt'), 'worktree\n');
+    vi.stubEnv('CLAUDE_PROJECT_DIR', project);
+    const stateDir = tempDir('omc-warm-state-');
+    await onTurn({ sessionId: 's1', prompt: 'rename', cwd: worktree, stateDir });
+
+    await onPreTool({ sessionId: 's1', toolName: 'python_repl', agentId: 'ag1', cwd: worktree, stateDir });
+
+    expect(git(worktree, ['show', `${checkpointIdForTurn(worktree, 1)}:only-here.txt`])).toBe('worktree');
+  });
+
+  it('gives a write in a linked worktree its point after the project took one in the same turn', async () => {
+    vi.stubEnv('OMC_AUTO_COMMIT', '');
+    const project = gitRepo();
+    const worktree = join(tempDir('omc-warm-worktree-'), 'wt');
+    git(project, ['worktree', 'add', '-q', '--detach', worktree]);
+    writeFileSync(join(worktree, 'only-here.txt'), 'worktree\n');
+    const stateDir = tempDir('omc-warm-state-');
+    await onTurn({ sessionId: 's1', prompt: 'rename', cwd: project, stateDir });
+    await writeCall(project, stateDir, {});
+
+    await writeCall(worktree, stateDir, {});
+
+    expect(turnOnePoints(worktree)).toHaveLength(2);
   });
 
   it('keeps the work point of a session directory outside git when the program runs in the project', async () => {
