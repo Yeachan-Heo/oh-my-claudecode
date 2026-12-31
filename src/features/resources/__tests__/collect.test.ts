@@ -16,8 +16,8 @@ interface Fixture {
   /** Start identity per live PID. */
   identities: Partial<Record<number, string>>;
   listing: { sessions: ListedSession[] } | { error: string };
-  first: ProcessTable;
-  second: ProcessTable;
+  first: ProcessTable | null;
+  second: ProcessTable | null;
 }
 
 function row(pid: number, ppid: number, rssKb: number): ProcessRow {
@@ -88,12 +88,19 @@ function collect(overrides: Partial<Fixture>) {
 }
 
 describe('collectResources', () => {
-  it('lists the worker with the larger tree first, with its task and worktree, and samples twice', async () => {
+  it('lists the worker with the larger tree first, with its task and worktree, and measures CPU between two samples', async () => {
     const processes = table(
       row(20, 1, 50_000),
       row(21, 20, 50_000),
       row(30, 1, 800_000),
       row(31, 30, 100_000),
+    );
+    // PID 31 uses 2 s of CPU between the samples; no other PID does.
+    const later = table(
+      row(20, 1, 50_000),
+      row(21, 20, 50_000),
+      row(30, 1, 800_000),
+      { ...row(31, 30, 100_000), cpuSeconds: 2 },
     );
     const { report, sleeps } = await collect({
       teams: [team([worker({ name: 'w1', worktree_path: '/repo/wt/w1' })])],
@@ -102,7 +109,7 @@ describe('collectResources', () => {
       identities: { 30: 'ticks:30' },
       listing: { sessions: [{ pid: 20, sessionId: 'abc', name: 'review', cwd: '/repo' }] },
       first: processes,
-      second: processes,
+      second: later,
     });
 
     expect(sleeps).toEqual([500]);
@@ -124,6 +131,8 @@ describe('collectResources', () => {
       processes: 2,
       rssKb: 100_000,
     });
+    expect(report.rows[0].cpuPercent).toBeGreaterThan(0);
+    expect(report.rows[1].cpuPercent).toBe(0);
   });
 
   it('gives a session under a worker no row of its own; its processes count for the worker', async () => {
@@ -164,5 +173,68 @@ describe('collectResources', () => {
         reason: 'process not confirmed',
       },
     ]);
+  });
+
+  it('sorts an equal memory tie by CPU', async () => {
+    const { report } = await collect({
+      listing: { sessions: [{ pid: 20 }, { pid: 40 }] },
+      first: table(row(20, 1, 50_000), row(40, 1, 50_000)),
+      second: table(row(20, 1, 50_000), { ...row(40, 1, 50_000), cpuSeconds: 2 }),
+    });
+
+    expect(report.rows.map((r) => r.pid)).toEqual([40, 20]);
+  });
+
+  it('gives no row to a parked worker without a pane', async () => {
+    const processes = table(row(50, 1, 1_000));
+    const { report } = await collect({
+      teams: [
+        team([
+          worker({
+            name: 'w1',
+            pane_id: undefined,
+            parked: {
+              pane_id: '%3',
+              reason: 'sleep',
+              interrupted: false,
+              parked_at: '2026-12-31T00:00:00.000Z',
+              conversation: null,
+            },
+          }),
+        ]),
+      ],
+      first: processes,
+      second: processes,
+    });
+
+    expect(report.rows).toEqual([]);
+  });
+
+  it('reports the process table as unavailable when it cannot be read, and samples nothing', async () => {
+    const { report, sleeps } = await collect({
+      teams: [team([worker({ name: 'w1' })])],
+      procs: { w1: { pid: 10, process_start_identity: 'ticks:10' } },
+      identities: { 10: 'ticks:10' },
+      first: null,
+    });
+
+    expect(report).toEqual({ rows: [], sessionsError: null, processTableAvailable: false });
+    expect(sleeps).toEqual([]);
+  });
+
+  it('reports why sessions cannot be listed and still lists the workers', async () => {
+    const processes = table(row(10, 1, 1_000));
+    const { report } = await collect({
+      teams: [team([worker({ name: 'w1' })])],
+      procs: { w1: { pid: 10, process_start_identity: 'ticks:10' } },
+      identities: { 10: 'ticks:10' },
+      listing: { error: 'x' },
+      first: processes,
+      second: processes,
+    });
+
+    expect(report.sessionsError).toBe('x');
+    expect(report.rows).toHaveLength(1);
+    expect(report.rows[0]).toMatchObject({ pid: 10, processes: 1, rssKb: 1_000 });
   });
 });
