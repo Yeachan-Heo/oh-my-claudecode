@@ -731,6 +731,36 @@ export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchCon
   return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, extraFlags, permission, sandbox);
 }
 
+/** The contract's argument list for a model and an effort, with no extra flags and no permission profile. Null when the contract throws. */
+function contractArgs(agentType: CliAgentType, model?: string, effort?: string): string[] | null {
+  try {
+    return getContract(agentType).buildLaunchArgs(model, effort, []);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The model and effort a launch passes to the agent's CLI, read from the contract's own arguments. A value the contract does not
+ * pass, or a contract that refuses it, gives null. The launch reports such a refusal itself.
+ */
+export function launchSelection(
+  agentType: CliAgentType,
+  model?: string,
+  effort?: string,
+): { model: string | null; effort: string | null } {
+  const bare = contractArgs(agentType);
+  const withModel = contractArgs(agentType, model);
+  const withEffort = contractArgs(agentType, undefined, effort);
+  // The model is the last argument of its list: the contract may normalize the name it was given.
+  const modelArgs = bare && withModel && withModel.length > bare.length ? withModel : null;
+  const effortPassed = bare !== null && withEffort !== null && withEffort.length > bare.length;
+  return {
+    model: modelArgs ? (modelArgs[modelArgs.length - 1] ?? null) : null,
+    effort: effortPassed ? (effort ?? null) : null,
+  };
+}
+
 export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
   validateTeamName(config.teamName);
   const contract = getContract(agentType);

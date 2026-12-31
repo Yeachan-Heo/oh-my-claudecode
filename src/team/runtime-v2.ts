@@ -153,6 +153,7 @@ import {
   localFindings,
   preflightEnabled,
   preflightInput,
+  preflightWorkers,
 } from "./start-preflight.js";
 import {
   assertWorkerBinaryAttested,
@@ -9153,7 +9154,7 @@ export async function startTeamV2(
   // Refuses a host the team cannot run on. Warnings are printed by the CLI start, not here.
   if (preflightEnabled(process.env)) {
     const input = preflightInput(plan);
-    assertNoPreflightProblems(input, localFindings(input), process.env);
+    assertNoPreflightProblems(input, localFindings(input), process.env, preflightWorkers(config, plan));
   }
   const {
     sanitizedTeamName: sanitized,

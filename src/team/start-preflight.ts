@@ -4,17 +4,18 @@
  * The checks are pure over `PreflightInput`. Host facts (env, platform, uid) come in through `PreflightHost`, so the
  * caller and the tests decide them explicitly instead of reading the account they run under.
  */
-import { getContract, getWorkerEnv, type CliAgentType } from './model-contract.js';
+import { getContract, getWorkerEnv, launchSelection, type CliAgentType } from './model-contract.js';
 import { resolveExecutionBackend } from './container-launch.js';
 import { resolveWorkerPermission } from './worker-permissions.js';
 import { cliHomeEnv } from './stage-router.js';
+import { workerRoleOf } from './track-record.js';
 import { parseEnvPassthrough, workerReceivesEnvName } from './worker-launch-ack.js';
 import { WORKER_LAUNCH_ENV_NAME_PATTERN } from './types.js';
 import { collectEvidence, type SettingsSource } from '../policy/evidence.js';
 import { readProjectRequirements } from '../../scripts/lib/project-requirements.mjs';
 import { missingBin } from '../../scripts/lib/requirement-names.mjs';
 import type { CanonicalTeamRole, CliHome } from '../shared/types.js';
-import type { TeamStartupPlan } from './runtime-v2.js';
+import type { StartTeamV2Config, TeamStartupPlan } from './runtime-v2.js';
 
 export interface PreflightFinding {
   level: 'problem' | 'warning';
@@ -44,6 +45,18 @@ export interface PreflightHost {
   uid?: number;
 }
 
+/** A worker as its launch passes it to its CLI. The start check prints one line per worker. */
+export interface PreflightWorker {
+  name: string;
+  agent_type: string;
+  role: string;
+  /** Null when the CLI's own default applies. */
+  model: string | null;
+  /** Null when the CLI's own default applies, or when CLAUDE_CODE_EFFORT_LEVEL holds a value that is not printed. */
+  effort: string | null;
+  effort_source: 'role' | 'CLAUDE_CODE_EFFORT_LEVEL' | null;
+}
+
 /** Codes an operator may list in OMC_TEAM_PREFLIGHT_SKIP. While the check is on, every other check blocks the start. */
 const SKIPPABLE_CODES: readonly string[] = [
   'claude_root_bypass',
@@ -56,6 +69,9 @@ const SKIPPABLE_CODES: readonly string[] = [
 
 /** Variables that tell Claude Code it runs inside a sandbox, where it accepts the bypass flag as root. */
 const SANDBOX_VARIABLES = ['IS_SANDBOX', 'CLAUDE_CODE_BUBBLEWRAP'] as const;
+
+/** Levels Claude Code accepts in CLAUDE_CODE_EFFORT_LEVEL. `auto` and `unset` mean that no level is sent. */
+const CLAUDE_EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 /** Settings sources a container worker gets from the host: the project file, and the local one when there is no worktree. */
 const CONTAINER_SETTINGS_LABELS = ['settings.project', 'settings.local'];
@@ -297,19 +313,80 @@ export async function runTeamStartPreflight(
   return { findings: localFindings(input, host) };
 }
 
+/**
+ * The variable's level for a Claude worker: the Claude settings first, then the leader's environment. Undefined when neither sets it.
+ * Values from the settings are read here and never printed.
+ */
+function effortLevelVariable(input: PreflightInput, worker: PreflightInputWorker, host: PreflightHost): string | undefined {
+  const fromSettings = claudeSettingsEnv(input, worker, host)?.get('CLAUDE_CODE_EFFORT_LEVEL');
+  if (fromSettings !== undefined) return fromSettings;
+  const value = (host.env ?? process.env).CLAUDE_CODE_EFFORT_LEVEL;
+  return isSet(value) ? value : undefined;
+}
+
+/** The effort a worker launches with. A variable that holds an unknown value gives null, so the value is never printed. */
+function effortOf(variable: string | undefined, roleEffort: string | null): Pick<PreflightWorker, 'effort' | 'effort_source'> {
+  if (variable === undefined) return { effort: roleEffort, effort_source: roleEffort === null ? null : 'role' };
+  if (CLAUDE_EFFORT_LEVELS.includes(variable)) return { effort: variable, effort_source: 'CLAUDE_CODE_EFFORT_LEVEL' };
+  if (variable === 'auto' || variable === 'unset') return { effort: 'auto', effort_source: 'CLAUDE_CODE_EFFORT_LEVEL' };
+  return { effort: null, effort_source: 'CLAUDE_CODE_EFFORT_LEVEL' };
+}
+
+/**
+ * The role, model and effort each worker of the plan launches with. Pass the result as the `workers` argument of formatPreflight or
+ * assertNoPreflightProblems. Callers without a plan, such as a wake-up, leave that argument out and print no worker lines.
+ */
+export function preflightWorkers(config: StartTeamV2Config, plan: TeamStartupPlan, host: PreflightHost = {}): PreflightWorker[] {
+  const input = preflightInput(plan);
+  return plan.workerNames.map((worker, index): PreflightWorker => {
+    const assignment = plan.startupAssignments.get(worker)!;
+    const selection = launchSelection(assignment.agentType, assignment.model, assignment.reasoningEffort);
+    const variable =
+      assignment.agentType === 'claude'
+        ? effortLevelVariable(input, input.workers.find((entry) => entry.name === worker)!, host)
+        : undefined;
+    return {
+      name: worker,
+      agent_type: assignment.agentType,
+      role: workerRoleOf(assignment.role, config.workerRoles?.[index], assignment.agentType),
+      model: selection.model,
+      ...effortOf(variable, selection.effort),
+    };
+  });
+}
+
+function workerLine(worker: PreflightWorker): string {
+  return `  ${worker.name}: ${worker.agent_type} ${worker.role}, model ${worker.model ?? 'default of the CLI'}, effort ${effortText(worker)}`;
+}
+
+function effortText(worker: PreflightWorker): string {
+  if (worker.effort_source !== 'CLAUDE_CODE_EFFORT_LEVEL') return worker.effort ?? 'default of the CLI';
+  if (worker.effort === null) return 'unknown value in CLAUDE_CODE_EFFORT_LEVEL';
+  if (worker.effort === 'auto') return 'API default (CLAUDE_CODE_EFFORT_LEVEL)';
+  return `${worker.effort} (CLAUDE_CODE_EFFORT_LEVEL)`;
+}
+
 function plural(count: number, word: string): string {
   return `${count} ${word}${count === 1 ? '' : 's'}`;
 }
 
-/** Problems first, then warnings. Without findings the check reads `Team check: N workers, ok`. */
-export function formatPreflight(workerCount: number, findings: PreflightFinding[], env: NodeJS.ProcessEnv): string {
-  if (findings.length === 0) return `Team check: ${plural(workerCount, 'worker')}, ok`;
+/**
+ * Header, one line per worker when `workers` is given, then problems and warnings. Without findings the header reads
+ * `Team check: N workers, ok`.
+ */
+export function formatPreflight(
+  workerCount: number,
+  findings: PreflightFinding[],
+  env: NodeJS.ProcessEnv,
+  workers: PreflightWorker[] = [],
+): string {
   const problems = findings.filter((finding) => finding.level === 'problem');
   const warnings = findings.filter((finding) => finding.level === 'warning');
   const counts = [plural(workerCount, 'worker')];
   if (problems.length > 0) counts.push(plural(problems.length, 'problem'));
   if (warnings.length > 0) counts.push(plural(warnings.length, 'warning'));
-  const lines = [`Team check: ${counts.join(', ')}`];
+  const header = findings.length === 0 ? `Team check: ${plural(workerCount, 'worker')}, ok` : `Team check: ${counts.join(', ')}`;
+  const lines = [header, ...workers.map(workerLine)];
   for (const finding of [...problems, ...warnings]) {
     lines.push(`${finding.level}: ${finding.message}`, `  fix: ${finding.fix}`);
   }
@@ -333,7 +410,8 @@ export function assertNoPreflightProblems(
   input: PreflightInput,
   findings: PreflightFinding[],
   env: NodeJS.ProcessEnv,
+  workers: PreflightWorker[] = [],
 ): void {
   if (!findings.some((finding) => finding.level === 'problem')) return;
-  throw new TeamPreflightError(formatPreflight(input.workers.length, findings, env));
+  throw new TeamPreflightError(formatPreflight(input.workers.length, findings, env, workers));
 }
