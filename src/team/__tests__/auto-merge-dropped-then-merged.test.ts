@@ -585,6 +585,53 @@ describe('dropped leader commits that a worker still has', () => {
     expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
   });
 
+  it('holds a worker that renamed a dropped file in a merge commit and edited it later', async () => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'config.js', 'const limit = 100;\n');
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'newer.txt', 'newer work\n');
+    git(config.repoRoot, 'rm', '-q', 'config.js');
+    git(config.repoRoot, 'commit', '-m', 'Remove config');
+    git(cwd, 'merge', '--no-commit', '--no-ff', config.leaderBranch);
+    writeFileSync(join(cwd, 'renamed.js'), 'const limit = 100;\n');
+    git(cwd, 'add', 'renamed.js');
+    git(cwd, 'commit', '-m', 'Merge the leader and keep the config');
+    commit(cwd, 'renamed.js', `const limit = 250;\n${Array.from({ length: 12 }, (_, i) => `own work ${i}`).join('\n')}\n`);
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(leaderFiles()).not.toContain('newer.txt');
+    expect(leaderFiles()).not.toContain('renamed.js');
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(1);
+  });
+
+  it.each([
+    ['kept an edited form of the dropped binary file', '\0\u0001\u0002\u0003', '\0\u0001\u0002\u0004', false],
+    ['kept an edited form of a dropped file without words', '=====\n', '======\n', false],
+    ['has its own text in a file of that name', '\0\u0001\u0002\u0003', 'own notes\n', true],
+  ])('when the leader drops a file together with its removal, handles a worker that %s', async (_name, dropped, mine, expected) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'asset.bin', dropped);
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'newer.txt', 'newer work\n');
+    git(config.repoRoot, 'rm', '-q', 'asset.bin');
+    git(config.repoRoot, 'commit', '-m', 'Remove the asset');
+    git(cwd, 'merge', '--no-commit', '--no-ff', config.leaderBranch);
+    writeFileSync(join(cwd, 'asset.bin'), mine);
+    git(cwd, 'add', 'asset.bin');
+    git(cwd, 'commit', '-m', 'Merge the leader');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(leaderFiles().includes('newer.txt')).toBe(expected);
+    expect(leaderFiles().includes('asset.bin')).toBe(expected);
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+  });
+
   it('holds a worker that kept the rename of a dropped commit which the leader had undone', async () => {
     const cwd = fixture.workers[0]!.worktreePath;
     commit(config.repoRoot, 'x.ts', restoredText());

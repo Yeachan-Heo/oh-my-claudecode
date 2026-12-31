@@ -455,6 +455,14 @@ function editsLineOf(mine: Place, theirs: Place, known: Set<string>): boolean {
   }));
 }
 
+/** Whether both add binary content, or both only signs such as `=====`, but not the same: it has no words to compare. */
+function editsWordless(mine: Place, theirs: Place): boolean {
+  const added = ({ text }: Place): string => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!.trim()).join('\n').trim();
+  const [own, dropped] = [added(mine), added(theirs)];
+  if (own === dropped) return false;
+  return [own, dropped].every((text) => text.includes('\0')) || [own, dropped].every((text) => text !== '' && wordsOf(text).size === 0);
+}
+
 /** Whether `tip` changes the leader's file in the place of one of these hunks, and so can have an edited form of it. */
 function editsHunksOf(
   repoRoot: string, leaderSha: string, tip: string, path: string, hunks: Place[], mine = hunksOf(repoRoot, leaderSha, tip, path),
@@ -464,18 +472,19 @@ function editsHunksOf(
   const leader = changedPaths(repoRoot, leaderSha, tip).get(path)?.from;
   const known = wordsOf(leader && /^100/.test(leader.mode) ? git(repoRoot, 'cat-file', 'blob', leader.sha).toString('utf-8') : '');
   // New work can be where the commits had only added lines, so its place alone says nothing.
-  return pairs.some(([own, theirs]) => theirs.start < theirs.end || editsLineOf(own, theirs, known));
+  return pairs.some(([own, theirs]) => theirs.start < theirs.end || editsLineOf(own, theirs, known) || editsWordless(own, theirs));
 }
 
 /**
  * Where the files of `commit` are in `tip` if its history renamed them. Each step is compared alone: a small file that was
  * renamed and then edited has nothing in common with its first version. A squash leaves only the first and last version.
+ * A merge commit can rename a file too, so it is compared with each parent.
  */
 function renamesSince(repoRoot: string, commit: string, tip: string): Map<string, string> {
   const renames = new Map<string, string>();
-  for (const args of [['log', '--reverse', '--topo-order', '--format=', `${commit}..${tip}`], ['diff-tree', '-r', commit, tip]]) {
+  for (const args of [['log', '-m', '--reverse', '--topo-order', '--format=', `${commit}..${tip}`], ['diff-tree', '-r', commit, tip]]) {
     const fields = git(
-      repoRoot, args[0]!, '-M', '-l0', '--diff-filter=R', '--name-status', '-z', ...args.slice(1), '--',
+      repoRoot, '-c', 'log.diffMerges=separate', args[0]!, '-M', '-l0', '--diff-filter=R', '--name-status', '-z', ...args.slice(1), '--',
     ).toString('utf-8').split('\0').filter(Boolean);
     const steps = new Map<string, string>();
     for (let i = 0; i + 2 < fields.length; i += 3) {
