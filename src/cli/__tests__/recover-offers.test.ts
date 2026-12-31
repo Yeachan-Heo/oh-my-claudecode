@@ -250,10 +250,10 @@ describe('omc recover offers', () => {
     // Its owner is gone before the launch: free at once.
     const second = ownerOf(reserve(now));
     expect(second).toEqual(first);
-    expect(markLaunching(f.globalRoot, target, { pid: 777, start: 'OTHER' }, now)).toBe(false);
+    expect(markLaunching(f.globalRoot, f.omcRoot, target, { pid: 777, start: 'OTHER' }, now)).toBe('held');
     expect(reserve(now).outcome).toBe('reserved');
 
-    expect(markLaunching(f.globalRoot, target, second, now)).toBe(true);
+    expect(markLaunching(f.globalRoot, f.omcRoot, target, second, now)).toBe('marked');
     expect(reserve(now + 1).outcome).toBe('held');
     expect(dismissOffers(f.globalRoot, [{ ...target, omcRoot: f.omcRoot }], GONE, now + 1).held).toEqual(['abc']);
     expect(reserve(now + 10 * 60_000).outcome).toBe('reserved');
@@ -265,7 +265,7 @@ describe('omc recover offers', () => {
     const target: OfferTarget = { sessionId: 'abc', interruption: interruptionOf(f.omcRoot, 'abc') };
     const now = Date.now();
     const mine = ownerOf(reserveOffer(f.globalRoot, f.omcRoot, target, GONE, now));
-    expect(markLaunching(f.globalRoot, target, mine, now)).toBe(true);
+    expect(markLaunching(f.globalRoot, f.omcRoot, target, mine, now)).toBe('marked');
     settleOffer(f.globalRoot, target, mine, 'tmux failed', now);
     const [saved] = (JSON.parse(readFileSync(offersPath(f.globalRoot), 'utf8')) as { offers: Array<Record<string, unknown>> }).offers;
     expect(saved).toMatchObject({ state: 'failed', owner_pid: null, reason: 'tmux failed' });
@@ -371,6 +371,26 @@ describe('omc recover offers', () => {
     expect(io.lines.filter((line) => line.startsWith('second:'))).toEqual(['second: session record changed after the scan; not resumed']);
     expect(startedSessions(f)).toEqual(['omc-recover-first']);
     expect(savedOffers(f).map((offer) => offer.session_id)).toEqual(['first']);
+  });
+
+  it.each(CHANGED_RECORDS)('a session whose record was %s after its reservation is not resumed: no tmux, exit 2, no reservation left', async (_label, record) => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    useFake(f);
+    // The reservation reads the start of this process after it has compared the record, so the record changes right after that check.
+    let changed = false;
+    const lookup: ProcessLookup = (pid) => {
+      if (pid !== process.pid) return null;
+      changed = true;
+      sessionRow(f, 'abc', record);
+      return { ppid: 1, start: 'MINE', args: 'omc' };
+    };
+    const io = captured();
+    expect(await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: lookup }, io.out)).toBe(2);
+    expect(changed).toBe(true);
+    expect(io.lines.at(-1)).toBe('abc: session record changed after the scan; not resumed');
+    expect(startedSessions(f)).toEqual([]);
+    expect(savedOffers(f)).toEqual([]);
   });
 
   it('a record with an unreadable host after a restart, cleared after the scan, is not resumed again: no tmux, exit 2', async () => {

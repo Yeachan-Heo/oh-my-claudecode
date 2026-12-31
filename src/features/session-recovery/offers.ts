@@ -217,16 +217,28 @@ function isReservationOf(offer: Offer | undefined, target: OfferTarget, owner: R
 }
 
 /**
- * Records that `owner` is about to start the session, so the reservation holds even if this process dies before `settleOffer`. False
- * when the offer is no longer that reservation: nothing is written, and the session must not be started.
+ * Records that `owner` is about to start the session, so the reservation holds even if this process dies before `settleOffer`. The
+ * session must be started only when this returns `marked`. `held` when the offer is no longer that reservation: nothing is written.
+ * `changed` when the session record in `omcRoot` no longer names the interruption (the session was started elsewhere after the
+ * reservation): the reservation is dropped.
  */
-export function markLaunching(globalRoot: string, target: OfferTarget, owner: ReservationOwner, nowMs: number): boolean {
+export function markLaunching(
+  globalRoot: string,
+  omcRoot: string,
+  target: OfferTarget,
+  owner: ReservationOwner,
+  nowMs: number,
+): 'marked' | 'held' | 'changed' {
   return locked(globalRoot, () => {
     const offers = current(globalRoot);
     const existing = offers.find((offer) => offer.session_id === target.sessionId);
-    if (!isReservationOf(existing, target, owner)) return false;
+    if (!isReservationOf(existing, target, owner)) return 'held';
+    if (interruptionOf(omcRoot, target.sessionId) !== target.interruption) {
+      save(globalRoot, offers.filter((offer) => offer !== existing), nowMs);
+      return 'changed';
+    }
     save(globalRoot, withOffer(offers, { ...existing, at: new Date(nowMs).toISOString(), launching: true }), nowMs);
-    return true;
+    return 'marked';
   });
 }
 

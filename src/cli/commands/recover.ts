@@ -395,8 +395,9 @@ function resumeOne(
   // A tmux server started here takes its environment from this process: the switches loaded from the default folder stay out of it.
   takeLoadedSwitches();
   try {
-    if (!markLaunching(globalRoot, target, owner, Date.now())) {
-      out(`${sid}: another process is resuming it; not resumed`);
+    const marked = markLaunching(globalRoot, candidate.omcRoot, target, owner, Date.now());
+    if (marked !== 'marked') {
+      out(`${sid}: ${marked === 'held' ? 'another process is resuming it' : 'session record changed after the scan'}; not resumed`);
       return 2;
     }
   } catch (error) {
