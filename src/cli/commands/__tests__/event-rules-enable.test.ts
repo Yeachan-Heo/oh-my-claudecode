@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runningDaemon, startBackground } from '../../../features/event-watch/daemon.js';
-import { ruleRunOutputFile, ruleRunsFile } from '../../../features/event-rules/run.js';
+import { ruleRunsFile } from '../../../features/event-rules/journal.js';
+import { ruleRunOutputFile } from '../../../features/event-rules/run.js';
 import { addRule, listRules, enableRule } from '../../../features/event-rules/rules.js';
 import type { GhResult, GhRunner } from '../../../features/pr-watch/gh.js';
 import { type EventRulesDeps, runEventRules } from '../event-rules.js';
@@ -15,6 +16,7 @@ let root: string;
 let file: string;
 let child: ChildProcess;
 let livePid: number;
+let ruleId: string;
 let spawnCalls: string[][];
 let ghCalls: string[][];
 let logs: string[];
@@ -40,7 +42,7 @@ beforeEach(() => {
   vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
     errors.push(args.join(' '));
   });
-  addRule(
+  ruleId = addRule(
     {
       name: 'pr-rule',
       repo: 'acme/shop',
@@ -51,7 +53,7 @@ beforeEach(() => {
       maxRunsPerDay: 10,
     },
     file,
-  );
+  ).id;
 });
 
 afterEach(() => {
@@ -154,8 +156,8 @@ describe('omc event-rules enable', () => {
   it('runs shows the reply, the cost and how to resume a finished session, and the truncated reads', async () => {
     const at = new Date().toISOString();
     const rows = [
-      { type: 'started', at, run: 'r1', ruleId: 'pr-rule-id', rule: 'pr-rule', key: 'k1', title: 'Change 12', subject: '#12', sessionId: 'sess-9', cwd: '/repo', worktree: '/tmp/wt', pid: null, start: null },
-      { type: 'done', at, run: 'r1', ok: true, costUsd: 0.12, reason: null, spawned: true },
+      { type: 'started', at, run: 'r1', ruleId, rule: 'pr-rule', key: 'k1', title: 'Change 12', subject: '#12', sessionId: 'sess-9', cwd: '/repo', worktree: '/tmp/wt', pid: null, start: null },
+      { type: 'done', at, run: 'r1', end: 'ok', costUsd: 0.12, reason: null },
       { type: 'truncated', at, repo: 'acme/shop', kind: 'pr-merged' },
     ];
     mkdirSync(dirname(ruleRunsFile()), { recursive: true });
@@ -173,7 +175,7 @@ describe('omc event-rules enable', () => {
   it('runs quotes a single quote in the directory for a POSIX shell', async () => {
     const at = new Date().toISOString();
     mkdirSync(dirname(ruleRunsFile()), { recursive: true });
-    writeFileSync(ruleRunsFile(), `${JSON.stringify({ type: 'started', at, run: 'r4', ruleId: 'pr-rule-id', rule: 'pr-rule', key: 'k4', title: 'Change 15', subject: '#15', sessionId: 'sess-12', cwd: "/it's", worktree: null, pid: null, start: null })}\n`);
+    writeFileSync(ruleRunsFile(), `${JSON.stringify({ type: 'started', at, run: 'r4', ruleId, rule: 'pr-rule', key: 'k4', title: 'Change 15', subject: '#15', sessionId: 'sess-12', cwd: "/it's", worktree: null, pid: null, start: null })}\n`);
 
     expect(await runEventRules({ action: 'runs', name: 'pr-rule' }, deps({ platform: 'linux' }))).toBe(0);
     expect(logs).toContain("  cd '/it'\\''s' && claude --resume sess-12");
@@ -182,7 +184,7 @@ describe('omc event-rules enable', () => {
   it('runs prints pushd and the resume on their own lines for Windows', async () => {
     const at = new Date().toISOString();
     mkdirSync(dirname(ruleRunsFile()), { recursive: true });
-    writeFileSync(ruleRunsFile(), `${JSON.stringify({ type: 'started', at, run: 'r5', ruleId: 'pr-rule-id', rule: 'pr-rule', key: 'k5', title: 'Change 16', subject: '#16', sessionId: 'sess-13', cwd: 'D:\\repo', worktree: null, pid: null, start: null })}\n`);
+    writeFileSync(ruleRunsFile(), `${JSON.stringify({ type: 'started', at, run: 'r5', ruleId, rule: 'pr-rule', key: 'k5', title: 'Change 16', subject: '#16', sessionId: 'sess-13', cwd: 'D:\\repo', worktree: null, pid: null, start: null })}\n`);
 
     expect(await runEventRules({ action: 'runs', name: 'pr-rule' }, deps({ platform: 'win32' }))).toBe(0);
     expect(logs).toContain('  pushd "D:\\repo"');
@@ -193,10 +195,10 @@ describe('omc event-rules enable', () => {
   it('runs shows the outcome alone when claude reported no cost', async () => {
     const at = new Date().toISOString();
     const rows = [
-      { type: 'started', at, run: 'r2', ruleId: 'pr-rule-id', rule: 'pr-rule', key: 'k2', title: 'Change 13', subject: '#13', sessionId: 'sess-10', cwd: '/repo', worktree: null, pid: null, start: null },
-      { type: 'done', at, run: 'r2', ok: true, reason: null, spawned: true },
-      { type: 'started', at, run: 'r3', ruleId: 'pr-rule-id', rule: 'pr-rule', key: 'k3', title: 'Change 14', subject: '#14', sessionId: 'sess-11', cwd: '/repo', worktree: null, pid: null, start: null },
-      { type: 'done', at, run: 'r3', ok: false, reason: 'stopped', spawned: true },
+      { type: 'started', at, run: 'r2', ruleId, rule: 'pr-rule', key: 'k2', title: 'Change 13', subject: '#13', sessionId: 'sess-10', cwd: '/repo', worktree: null, pid: null, start: null },
+      { type: 'done', at, run: 'r2', end: 'ok', reason: null },
+      { type: 'started', at, run: 'r3', ruleId, rule: 'pr-rule', key: 'k3', title: 'Change 14', subject: '#14', sessionId: 'sess-11', cwd: '/repo', worktree: null, pid: null, start: null },
+      { type: 'done', at, run: 'r3', end: 'failed', reason: 'stopped' },
     ];
     mkdirSync(dirname(ruleRunsFile()), { recursive: true });
     writeFileSync(ruleRunsFile(), rows.map((row) => `${JSON.stringify(row)}\n`).join(''));

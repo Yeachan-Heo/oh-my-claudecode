@@ -3,9 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Command } from 'commander';
 import {
-  RULE_SESSION_LIMIT_MS,
   eventWatchLogFile,
-  readRuleRuns,
   ruleSessionRunning,
   runningDaemon,
   type SpawnFn,
@@ -13,8 +11,10 @@ import {
   stopBackground,
 } from '../../features/event-watch/daemon.js';
 import { createEventsState, readRepoEvents } from '../../features/event-rules/github-events.js';
+import { RUN_OPEN_LIMIT_MS, type RuleRow, type RuleRun, type RuleState, createJournal, foldRows, runsToday } from '../../features/event-rules/journal.js';
 import { mismatch } from '../../features/event-rules/match.js';
-import { ruleRunOutputFile, ruleStatusFile, runsTodayByRule } from '../../features/event-rules/run.js';
+import { type RuleStatus, ruleStatusFile } from '../../features/event-rules/repo-status.js';
+import { ruleRunOutputFile } from '../../features/event-rules/run.js';
 import {
   addRule,
   disableRule,
@@ -24,7 +24,7 @@ import {
   removeRule,
   type NewRule,
 } from '../../features/event-rules/rules.js';
-import type { EventRule, RepoEvent, RuleEvent, RuleRow } from '../../features/event-rules/types.js';
+import type { EventRule, RepoEvent, RuleEvent } from '../../features/event-rules/types.js';
 import { githubRepoOf } from '../../features/memory-bundle/git-transport.js';
 import { type GhRunner, runGh } from '../../features/pr-watch/gh.js';
 import { terminalText } from '../../lib/terminal-text.js';
@@ -79,19 +79,15 @@ export type EventRulesRequest =
   | { action: 'runs'; name?: string }
   | { action: 'list' };
 
-/** One entry of `runs`: a run with its outcome, a run that failed to start, or a read that hit its page limit. */
+/** One line of `runs` with its time: a rule run, or an event that expired, or a read gap or truncation of a repository. */
 type RunEntry =
-  | { kind: 'run'; started: Extract<RuleRow, { type: 'started' }>; done?: Extract<RuleRow, { type: 'done' }> }
-  | { kind: 'failed'; row: Extract<RuleRow, { type: 'failed' }> }
-  | { kind: 'truncated'; row: Extract<RuleRow, { type: 'truncated' }> };
+  | { at: number; kind: 'run'; run: RuleRun }
+  | { at: number; kind: 'expired'; row: Extract<RuleRow, { type: 'expired' }> }
+  | { at: number; kind: 'gap'; row: Extract<RuleRow, { type: 'gap' }> }
+  | { at: number; kind: 'truncated'; row: Extract<RuleRow, { type: 'truncated' }> };
 
 /** `runs` shows at most this many entries, the newest last. */
 const RUNS_SHOWN = 20;
-/** What `list` shows for an enabled rule whose repository has a last read error. */
-interface RepoStatus {
-  error: string;
-  at: string;
-}
 
 export interface EventRulesDeps {
   /** The rules file. Defaults to the rules file of the global OMC state. */
@@ -449,11 +445,11 @@ function listCommand(file: string, platform: NodeJS.Platform): number {
     console.log('No event rules yet. Add one with: omc event-rules add <name> --repo <owner/repo> --on <event> --prompt <text> --new --max-usd <n>');
     return 0;
   }
-  const runsToday = runsTodayByRule(readRuleRuns(), Date.now());
+  const todayRuns = runsToday(foldRows(journalRows()), Date.now());
   const repoErrors = readRepoStatus();
   const watcher = runningDaemon();
   for (const rule of rules) {
-    console.log(listLine(rule, runsToday.get(rule.id) ?? 0));
+    console.log(listLine(rule, todayRuns.get(rule.id) ?? 0));
     if (!rule.enabled) continue;
     const error = repoErrors[rule.repo];
     if (error !== undefined) console.log(`  last read error ${localStamp(error.at)}: ${terminalText(error.error)}`);
@@ -475,15 +471,20 @@ function listLine(rule: EventRule, runsToday: number): string {
 }
 
 /** The last read error of each repository, from rule-status.json. Empty when the file is missing or unreadable. */
-function readRepoStatus(): Record<string, RepoStatus> {
+function readRepoStatus(): RuleStatus['repos'] {
   const file = ruleStatusFile();
   if (!existsSync(file)) return {};
   try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as { repos?: Record<string, RepoStatus> };
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<RuleStatus>;
     return parsed.repos ?? {};
   } catch {
     return {};
   }
+}
+
+/** The rows of the run journal. This command only reads, so a write failure of the watcher is not its to report. */
+function journalRows(): RuleRow[] {
+  return createJournal({ log: (line) => console.error(line) }).rows();
 }
 
 /** Turns a rule on, then makes sure a background watcher runs event rules. Refuses a --session rule and a PR that is merged. */
@@ -564,69 +565,91 @@ async function prMerged(repo: string, number: number, deps: EventRulesDeps): Pro
 /** `runs`: the last runs, or the runs of one rule, each with its outcome, its reply and how to resume its session. */
 function runsCommand(name: string | undefined, file: string, platform: NodeJS.Platform): number {
   const rule = name === undefined ? undefined : findRule(name, file);
-  const entries = runEntries(readRuleRuns(), rule);
+  const rows = journalRows();
+  const entries = runEntries(rows, foldRows(rows), rule);
   if (entries.length === 0) {
     console.log(rule === undefined ? 'No rule runs yet.' : `No runs of ${rule.name} yet.`);
     return 0;
   }
-  for (const entry of entries.slice(-RUNS_SHOWN)) printEntry(entry, platform);
+  const now = Date.now();
+  for (const entry of entries.slice(-RUNS_SHOWN)) printEntry(entry, now, platform);
   return 0;
 }
 
-/** The entries of the rows in file order, for every rule or only for `rule`. A truncated read belongs to its repository. */
-function runEntries(rows: RuleRow[], rule: EventRule | undefined): RunEntry[] {
-  const doneOf = new Map<string, Extract<RuleRow, { type: 'done' }>>();
-  for (const row of rows) {
-    if (row.type === 'done') doneOf.set(row.run, row);
-  }
+/**
+ * The lines of `runs` in time order, for every rule or only for `rule`. A cancelled run is left out: nothing happened to show.
+ * A rule shows its own runs and expiries; a read gap or truncation belongs to the repository of the rule.
+ */
+function runEntries(rows: readonly RuleRow[], state: RuleState, rule: EventRule | undefined): RunEntry[] {
   const entries: RunEntry[] = [];
+  for (const run of state.runs.values()) {
+    if (run.done?.end === 'cancelled') continue;
+    if (rule === undefined || run.ruleId === rule.id) entries.push({ at: run.openedAt, kind: 'run', run });
+  }
   for (const row of rows) {
-    if (row.type === 'started' && (rule === undefined || row.ruleId === rule.id)) {
-      entries.push({ kind: 'run', started: row, done: doneOf.get(row.run) });
-    } else if (row.type === 'failed' && (rule === undefined || row.ruleId === rule.id)) {
-      entries.push({ kind: 'failed', row });
+    const at = Date.parse(row.at);
+    if (row.type === 'expired' && (rule === undefined || row.ruleId === rule.id)) {
+      entries.push({ at, kind: 'expired', row });
+    } else if (row.type === 'gap' && (rule === undefined || row.repo === rule.repo)) {
+      entries.push({ at, kind: 'gap', row });
     } else if (row.type === 'truncated' && (rule === undefined || row.repo === rule.repo)) {
-      entries.push({ kind: 'truncated', row });
+      entries.push({ at, kind: 'truncated', row });
     }
   }
-  return entries;
+  return entries.sort((a, b) => a.at - b.at);
 }
 
-/** The subject of a row. A row written before the subject field has only its key, which names the event the same way. */
-function subjectText(row: { subject?: string; key: string }): string {
-  return terminalText(row.subject ?? row.key);
-}
-
-function printEntry(entry: RunEntry, platform: NodeJS.Platform): void {
+function printEntry(entry: RunEntry, now: number, platform: NodeJS.Platform): void {
   if (entry.kind === 'truncated') {
     console.log(`${localStamp(entry.row.at)}  ${terminalText(entry.row.repo)}  ${terminalText(entry.row.kind)}`);
     console.log('  More events than one read can hold; older ones were skipped.');
     return;
   }
-  if (entry.kind === 'failed') {
-    console.log(`${localStamp(entry.row.at)}  ${terminalText(entry.row.rule)}  ${subjectText(entry.row)}  failed to start: ${terminalText(entry.row.reason)}`);
+  if (entry.kind === 'gap') {
+    console.log(`${localStamp(entry.row.at)}  ${terminalText(entry.row.repo)}  events not read`);
+    console.log(`  Events between ${localStamp(entry.row.from)} and ${localStamp(entry.row.to)} were not read. Matching events of that time start no rule session.`);
     return;
   }
-  const { started, done } = entry;
-  console.log(`${localStamp(started.at)}  ${terminalText(started.rule)}  ${subjectText(started)}  ${terminalText(started.title)}`);
-  console.log(`  ${outcomeText(started.at, done)}`);
-  const reply = replyOf(started.run);
+  if (entry.kind === 'expired') {
+    console.log(`${localStamp(entry.row.at)}  ${terminalText(entry.row.rule)}  ${terminalText(entry.row.subject)}  expired after 24 h without a session`);
+    return;
+  }
+  printRun(entry.run, now, platform);
+}
+
+/** A run: its header, its outcome, its reply, and how to resume its session once claude has started. */
+function printRun(run: RuleRun, now: number, platform: NodeJS.Platform): void {
+  const { started, done } = run;
+  const head = `${localStamp(new Date(run.openedAt).toISOString())}  ${terminalText(run.rule)}  ${terminalText(run.subject)}`;
+  if (done?.end === 'not-started') {
+    console.log(`${head}  failed to start${done.reason === null ? '' : `: ${terminalText(done.reason)}`}`);
+    return;
+  }
+  console.log(started === null ? head : `${head}  ${terminalText(started.title)}`);
+  console.log(`  ${outcomeText(run, now)}`);
+  const reply = replyOf(run.run);
   if (reply !== undefined) {
     for (const line of reply.trimEnd().split(/\r?\n/)) console.log(`  ${terminalText(line.replace(/\t/g, '    '))}`);
   }
+  if (started === null) return;
   for (const line of resumeLinesOf(started.worktree ?? started.cwd, started.sessionId, platform)) {
     console.log(`  ${terminalText(line)}`);
   }
 }
 
-/** The outcome of a run. Without a `done` row it is still running, or lost with its watcher after the session limit. */
-function outcomeText(startedAt: string, done: Extract<RuleRow, { type: 'done' }> | undefined): string {
-  if (done === undefined) {
-    return Date.now() - Date.parse(startedAt) < RULE_SESSION_LIMIT_MS ? 'running' : 'unknown (the watcher stopped)';
+/**
+ * The outcome of a run. Without a `done` row it is still going; a run that no watcher has written to within the open limit is unknown.
+ */
+function outcomeText(run: RuleRun, now: number): string {
+  if (run.done === null) {
+    if (now - run.lastAt >= RUN_OPEN_LIMIT_MS) return 'unknown: no watcher has closed it';
+    if (run.phase === 'copying') return 'preparing the copy';
+    return run.phase === 'spawning' ? 'starting claude' : 'running';
   }
-  const cost = done.costUsd === undefined ? '' : `, $${done.costUsd.toFixed(2)}`;
-  if (done.ok) return `ok${cost}`;
-  return `failed${done.reason === null ? '' : `: ${terminalText(done.reason)}`}${cost}`;
+  const { end, reason, costUsd } = run.done;
+  const cost = costUsd === undefined ? '' : `, $${costUsd.toFixed(2)}`;
+  if (end === 'ok') return `ok${cost}`;
+  return `${end}${reason === null ? '' : `: ${terminalText(reason)}`}${cost}`;
 }
 
 /** The reply of a run, or undefined when it has none. */

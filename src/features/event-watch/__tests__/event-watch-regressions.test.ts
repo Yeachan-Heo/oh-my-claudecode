@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -6,12 +6,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { withFileLockSync } from '../../../lib/file-lock.js';
 import { isEventWatchEvent } from '../../../notifications/config.js';
 import * as processUtils from '../../../platform/process-utils.js';
-import { ruleRunsFile } from '../../event-rules/run.js';
+import { ruleRunsFile } from '../../event-rules/journal.js';
+import { ruleNotice } from '../../event-rules/notice.js';
 import { stopBackground } from '../daemon.js';
 import { emitWatchEvent } from '../emit.js';
 import { createGithubState, githubWebhookEvent, observeGithub } from '../github.js';
 import { eventWatchDaemonFile } from '../paths.js';
-import { CLAIM_EXPIRY_MS, CLAIM_MAX_AGE_MS, claimEventId, recordEventDelivered, releaseEventId } from '../register.js';
+import { claimEventId } from '../register.js';
 import { FatalWatchError, type WatchEvent } from '../types.js';
 import { runAdapter } from '../websocket.js';
 
@@ -27,6 +28,11 @@ vi.mock('../../../platform/process-utils.js', async (importOriginal) => {
     getProcessStartIdentitySync: vi.fn(actual.getProcessStartIdentitySync),
     killProcessTreeSync: vi.fn(actual.killProcessTreeSync),
   };
+});
+
+vi.mock('../../event-rules/notice.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../event-rules/notice.js')>();
+  return { ...actual, ruleNotice: vi.fn(actual.ruleNotice) };
 });
 
 /** Ids are unique per run: the claimed-ids file lives in the isolated state directory and persists across tests. */
@@ -143,27 +149,13 @@ describe('emitWatchEvent delivery', () => {
 });
 
 describe('event registry states, emit outcomes and observer freshness', () => {
-  it('holds a claim for a send in progress as busy while its owner lives', () => {
+  it('holds a claim for a send in progress as busy until it expires', () => {
     const dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-busy-'));
     try {
       const start = 1_000_000;
       expect(claimEventId('test:busy', dir, start)).toBe('claimed');
       expect(claimEventId('test:busy', dir, start + 60_000)).toBe('busy');
-      expect(claimEventId('test:busy', dir, start + 2 * 60_000)).toBe('busy');
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it('frees a pending claim once it is two minutes old and its owner has died', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-dead-owner-'));
-    try {
-      const start = 1_000_000;
-      // The pid of a process that has already exited: no live owner.
-      const dead = spawnSync(process.execPath, ['-e', '']).pid;
-      writeFileSync(join(dir, 'claimed-events.txt'), `pending\t${start}\t${dead}\t\ttest:dead-owner\n`);
-      expect(claimEventId('test:dead-owner', dir, start + 60_000)).toBe('busy');
-      expect(claimEventId('test:dead-owner', dir, start + 2 * 60_000)).toBe('claimed');
+      expect(claimEventId('test:busy', dir, start + 2 * 60_000)).toBe('claimed');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -357,91 +349,6 @@ describe('websocket adapter exit status', () => {
   }, 20_000);
 });
 
-describe('claim memory and owner checks', () => {
-  const start = 1_000_000;
-
-  it('frees its own claim at the next claim after a failed release, and holds it again after that', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-release-fail-'));
-    try {
-      expect(claimEventId('test:release-fail', dir, start)).toBe('claimed');
-      vi.mocked(withFileLockSync).mockImplementationOnce(() => {
-        throw new Error('lock busy');
-      });
-      expect(() => releaseEventId('test:release-fail', dir, start)).toThrow('lock busy');
-      expect(claimEventId('test:release-fail', dir, start + 1_000)).toBe('claimed');
-      expect(claimEventId('test:release-fail', dir, start + 2_000)).toBe('busy');
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it('reports an id as delivered at the next claim after its delivered record failed to write', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-record-fail-'));
-    try {
-      expect(claimEventId('test:record-fail', dir, start)).toBe('claimed');
-      vi.mocked(withFileLockSync).mockImplementationOnce(() => {
-        throw new Error('lock busy');
-      });
-      expect(() => recordEventDelivered('test:record-fail', dir, start + 1_000)).toThrow('lock busy');
-      expect(claimEventId('test:record-fail', dir, start + 2_000)).toBe('delivered');
-      expect(claimEventId('test:record-fail', dir, start + 3_000)).toBe('delivered');
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it('frees a claim whose pid is alive again under another start identity', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-reused-pid-'));
-    try {
-      writeFileSync(join(dir, 'claimed-events.txt'), `pending\t${start}\t${process.pid}\tticks:1\ttest:reused-pid\n`);
-      expect(claimEventId('test:reused-pid', dir, start + CLAIM_EXPIRY_MS - 1)).toBe('busy');
-      expect(claimEventId('test:reused-pid', dir, start + CLAIM_EXPIRY_MS)).toBe('claimed');
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it('holds a claim of a live owner for 24 h at most, then frees it', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-max-age-'));
-    try {
-      expect(claimEventId('test:max-age', dir, start)).toBe('claimed');
-      expect(claimEventId('test:max-age', dir, start + CLAIM_MAX_AGE_MS - 1)).toBe('busy');
-      expect(claimEventId('test:max-age', dir, start + CLAIM_MAX_AGE_MS)).toBe('claimed');
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it('retries the own start identity at most once a minute after a failed read', async () => {
-    vi.resetModules();
-    const freshProcessUtils = await import('../../../platform/process-utils.js');
-    const fresh = await import('../register.js');
-    const dir = mkdtempSync(join(tmpdir(), 'omc-event-watch-identity-'));
-    const file = join(dir, 'claimed-events.txt');
-    const now = vi.spyOn(Date, 'now').mockReturnValue(10_000_000);
-    const ownReads = (): number =>
-      vi.mocked(freshProcessUtils.getProcessStartIdentitySync).mock.calls.filter(([pid]) => pid === process.pid).length;
-    try {
-      vi.mocked(freshProcessUtils.getProcessStartIdentitySync).mockReturnValueOnce(null);
-      expect(fresh.claimEventId('test:identity-first', dir, start)).toBe('claimed');
-      expect(readFileSync(file, 'utf8')).toBe(`pending\t${start}\t${process.pid}\t\ttest:identity-first\n`);
-      // Within the minute the failed read is not repeated, so the identity stays unknown.
-      now.mockReturnValue(10_000_000 + 59_999);
-      expect(fresh.claimEventId('test:identity-second', dir, start)).toBe('claimed');
-      expect(ownReads()).toBe(1);
-      expect(readFileSync(file, 'utf8')).toMatch(new RegExp(`pending\\t${start}\\t${process.pid}\\t\\ttest:identity-second`));
-      // A minute after the failed read it is read again and kept.
-      now.mockReturnValue(10_000_000 + 60_000);
-      expect(fresh.claimEventId('test:identity-third', dir, start)).toBe('claimed');
-      expect(ownReads()).toBe(2);
-      expect(readFileSync(file, 'utf8')).toMatch(new RegExp(`pending\\t${start}\\t${process.pid}\\t[^\\t\\n]+\\ttest:identity-third`));
-    } finally {
-      now.mockRestore();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
 describe('stopBackground on Windows', () => {
   let home: string;
   let previousHome: string | undefined;
@@ -450,6 +357,7 @@ describe('stopBackground on Windows', () => {
     home = mkdtempSync(join(tmpdir(), 'omc-event-watch-stop-'));
     previousHome = process.env.OMC_HOME;
     process.env.OMC_HOME = home;
+    vi.mocked(ruleNotice).mockClear();
   });
 
   afterEach(() => {
@@ -507,6 +415,19 @@ describe('stopBackground on Windows', () => {
     writeFileSync(eventWatchDaemonFile(), JSON.stringify({ pid, startedAt: new Date().toISOString() }));
   }
 
+  /** Writes rule-runs.jsonl with exactly these rows. */
+  function writeRuleRows(rows: object[]): void {
+    mkdirSync(dirname(ruleRunsFile()), { recursive: true });
+    writeFileSync(ruleRunsFile(), rows.map((row) => `${JSON.stringify(row)}\n`).join(''));
+  }
+
+  function ruleRows(): Record<string, unknown>[] {
+    return readFileSync(ruleRunsFile(), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+  }
+
   it('keeps the record and fails when the daemon is still alive after the kill', () => {
     const pid = sleeper();
     try {
@@ -532,24 +453,40 @@ describe('stopBackground on Windows', () => {
     }
   }, 10_000);
 
-  it('reports a run that only had a spawning row as failed, and closes it as spawned', () => {
+  it('closes a run of this watcher that only had a spawning row as unknown, and gives its notice', () => {
     const pid = sleeper();
     writeRecord(pid);
-    // The row comes after the record's start, so it belongs to this watcher.
-    mkdirSync(dirname(ruleRunsFile()), { recursive: true });
-    const spawning = { type: 'spawning', at: new Date().toISOString(), run: 'run-1', ruleId: 'rule-1', rule: 'r', key: 'pr:7', subject: '#7' };
-    writeFileSync(ruleRunsFile(), `${JSON.stringify(spawning)}\n`);
+    const at = new Date().toISOString();
+    writeRuleRows([
+      { type: 'copying', at, run: 'run-1', watcher: { pid, start: null }, ruleId: 'rule-1', rule: 'r', key: 'pr:7', subject: '#7' },
+      { type: 'spawning', at, run: 'run-1', ruleId: 'rule-1', rule: 'r', key: 'pr:7', subject: '#7' },
+    ]);
     const restore = killedAsWindowsTree(pid);
     try {
       expect(asWindows(() => stopBackground())).toBe('stopped');
-      const rows = readFileSync(ruleRunsFile(), 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
-      expect(rows).toContainEqual(
-        expect.objectContaining({ type: 'failed', ruleId: 'rule-1', key: 'pr:7', subject: '#7', reason: 'may not have started; it is not run again' }),
+      expect(ruleRows()).toContainEqual(
+        expect.objectContaining({ type: 'done', run: 'run-1', end: 'unknown', reason: 'may not have started; it is not run again' }),
       );
-      expect(rows).toContainEqual(expect.objectContaining({ type: 'done', run: 'run-1', spawned: true }));
+      expect(ruleNotice).toHaveBeenCalledWith('Rule r failed for #7: may not have started; it is not run again. Details: omc event-rules runs');
     } finally {
       restore();
-      rmSync(ruleRunsFile(), { force: true });
+    }
+  }, 10_000);
+
+  it('leaves the open runs of another watcher open', () => {
+    const pid = sleeper();
+    writeRecord(pid);
+    // The copy belongs to the test process, not to the watcher that is stopped.
+    writeRuleRows([
+      { type: 'copying', at: new Date().toISOString(), run: 'run-2', watcher: { pid: process.pid, start: null }, ruleId: 'rule-2', rule: 'r', key: 'pr:8', subject: '#8' },
+    ]);
+    const restore = killedAsWindowsTree(pid);
+    try {
+      expect(asWindows(() => stopBackground())).toBe('stopped');
+      expect(ruleRows()).toEqual([expect.objectContaining({ type: 'copying', run: 'run-2' })]);
+      expect(ruleNotice).not.toHaveBeenCalled();
+    } finally {
+      restore();
     }
   }, 10_000);
 

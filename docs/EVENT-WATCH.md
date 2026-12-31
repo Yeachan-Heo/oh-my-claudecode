@@ -112,9 +112,11 @@ A rule runs only when it is on and a watcher runs it:
   is being made; try again once `omc event-rules runs` shows that session as finished.
 - When `disable` or `remove` leaves no rule on, a rules-only watcher is stopped. While a
   rule session runs, it stays, and the command that stops it is printed. That includes a
-  session an earlier watcher left open and this watcher took over, until its time limit
-  passes. A watcher that also runs the watchers is left alone.
-- To restart a rules-only watcher, for example after an update, run `OMC_EVENT_WATCH=1 omc
+  session an earlier watcher left open, until its time limit passes. A watcher that also runs
+  the watchers is left alone.
+- A restarted watcher needs no `enable`: the rules stay on, and the journal
+  (`rule-runs.jsonl`) holds the runs and waiting events, so the watcher carries on from them.
+  To restart a rules-only watcher, for example after an update, run `OMC_EVENT_WATCH=1 omc
   event-watch stop` and then `OMC_EVENT_WATCH=1 omc event-watch start --rules-only`. Do not
   disable and enable the rule to restart it: `disable` clears `enabledAt` and the next `enable`
   stamps a new one, so events from before that moment are not run. Enabling a rule that is
@@ -255,21 +257,30 @@ and URL.
 ### Limits of a run
 
 - At most 2 sessions run at once, counting the live runs an earlier watcher left open.
-  Due events wait in memory until a slot is free.
-- `--max-runs-per-day` counts the runs started today (local day) for each rule. Events
-  over the limit wait, and are dropped when they are 24 hours old.
+  Due events wait until a slot is free. A waiting event is written to the journal as
+  `waiting`, so a restart keeps it. If it is still waiting 24 hours after the event, it
+  expires, and a notice is sent.
+- `--max-runs-per-day` counts, for each rule, the runs opened today (local day) that are
+  running or ended `ok`, `failed`, `stopped` or `unknown`. Runs that did not start and
+  cancelled runs do not count.
 - `--max-usd` is passed to claude as its budget for the run (`--max-budget-usd`).
 - A run still going after 60 minutes is stopped and fails with `timed out after 60 min`.
 - Only events from after `enabledAt`, and no older than 24 hours, start a run.
+- When a repository's events are read again after more than 24 hours without a successful
+  read (a sleeping laptop, a long gh login failure), the time from that last read up to 24
+  hours ago is a gap. It starts from the first enabled rule of the repository, if that is
+  later. Events in the gap start no run. The watcher records a `gap` row and sends one notice:
+  `GitHub events of <repo> between <from> and <to> were not read. Matching events of that time
+  start no rule session. Details: omc event-rules runs`.
 - A CI result counts only when a second read at least 60 seconds later gives the same
   result. A commit and branch runs once per result: a change from failed to passed runs
   again.
-- When the session cannot start (the copy fails, the runs file cannot be written, or claude
-  does not spawn), the event is tried again on a later tick: the copy made for it is removed,
-  its claim is released, and the try starts a new copy and a new run. After three failed tries
-  the watcher records a `failed` row, shown as `failed to start`, and sends a notice. The event
-  is not tried again.
-- A failed or timed out run sends a notice when a notification platform is set:
+- When the session cannot start (the copy fails or claude does not spawn), the run ends as
+  `not-started` with the reason, its copy is removed, and the event goes back to the queue. A
+  later tick tries it again with a new copy and a new run. The third `not-started` run closes
+  the event: it is not tried again, and a notice is sent. A `not-started` run does not count
+  against `--max-runs-per-day`.
+- A failed, timed out or `unknown` run sends a notice when a notification platform is set:
   `Rule <name> failed for #12: <reason>. Details: omc event-rules runs`. A run stopped
   with the watcher sends none. A run of an earlier watcher that the next watcher times out
   (`timed out after 60 min`) sends one; a run of an earlier watcher that ends as `stopped`
@@ -282,22 +293,72 @@ and URL.
 - When one read cannot hold all events, the watcher records `truncated` at most once per
   24 hours for each repository and event kind. `runs` shows it as `More events than one
   read can hold; older ones were skipped.`
-- While a watcher starts a run, no other watcher takes the same event, however long the
-  copy takes. If the watcher stops or crashes during the copy, the next watcher runs the
-  event again. The watcher writes a `spawning` row right before it starts claude, and a
-  `started` row once claude has spawned. From the `spawning` row on, the event is not run
-  again after a restart, even if claude never got to start. The only exception is a run
-  closed with a `done` row that says `spawned: false`, which is what a failed start writes.
+- A `copying` row marks the event as taken: no other watcher starts it while the run is open,
+  however long the copy takes. If the watcher stops or crashes during the copy, the run ends as
+  `cancelled`, and the event is free for the next watcher. The watcher writes a `spawning` row
+  right before it starts claude, and a `started` row once claude has spawned. From the
+  `spawning` row on, the event is not run again after a restart, even if claude never got to
+  start: a run whose watcher is lost at that point ends as `unknown`, with the reason
+  `may not have started; it is not run again`.
 - `disable` does not stop a session that is running.
 - Stopping the watcher (`omc event-watch stop`) ends its sessions. On Linux and macOS:
   SIGTERM first, then SIGKILL after 5 seconds. On Windows, the watcher's process tree,
-  sessions included, is ended at once. Their runs end as failed with the reason `stopped`.
+  sessions included, is ended at once. Their runs end as `stopped`; a run that was still
+  copying ends as `cancelled`, and one whose `spawning` row was written ends as `unknown`.
 - A watcher that stops without closing its runs (a crash, a power loss, SIGKILL) leaves
-  them open. The next watcher closes them. A run whose session is still alive counts
-  against the 2 sessions until it is 60 minutes old; then the session is killed and the
-  run fails with `timed out after 60 min` and a notice is sent. A run whose session is gone fails with
-  `stopped`, and so does a run that was still copying; its copy and branch stay on disk.
-  Stopping the next watcher does not end a session it took over.
+  them open. The next watcher settles them by the table under States and ends. A run whose
+  session is still alive counts against the 2 sessions until it is 60 minutes old; then the
+  session is killed and the run fails with `timed out after 60 min` and a notice is sent. A
+  run whose session is gone ends as `stopped`. A run that was still copying ends as
+  `cancelled`; its copy and branch stay on disk.
+
+### States and ends
+
+An event is `open` while one of its runs has no end, and `closed` for good when that run
+ends `ok`, `failed`, `stopped` or `unknown`, after its third `not-started` run, or when it
+expires. Otherwise it is free. A `waiting` event is free; it stays in the journal until it
+starts or expires.
+
+A run goes through these rows: `copying` (the copy is made), `spawning` (claude is about to
+start), `started` (claude has started), and `done` with its end. From the queue or `waiting`,
+an event can expire. A `copying` run ends as `cancelled`, when its event is closed or its rule
+is turned off meanwhile, or as `not-started`, when the copy fails; both leave the event free.
+A `spawning` run ends as `not-started` when claude does not spawn, or as `unknown` when its
+watcher is lost. If the `spawning` row cannot be written, the run ends as `cancelled` and the
+try is not used.
+
+| End | Claude started | Event | Counts toward `--max-runs-per-day` | Notice |
+| --- | --- | --- | --- | --- |
+| `ok` | yes | closed | yes | no |
+| `failed` | yes | closed | yes | yes |
+| `stopped` | yes | closed | yes | no |
+| `unknown` | maybe | closed | yes | yes |
+| `not-started` | no | free; closed after the third | no | after the third |
+| `cancelled` | no | free | no | no |
+
+A run whose watcher is gone is settled by the next watcher. A watcher counts as gone when its
+process is dead. When its state cannot be read, the run waits 61 minutes after its last write
+first.
+
+| Phase | Claude | Result |
+| --- | --- | --- |
+| `copying` | - | `cancelled` |
+| `spawning` | - | `unknown`, `may not have started; it is not run again` |
+| `started` | gone | `stopped` |
+| `started`, under 60 minutes | running or unknown | nothing; the session keeps its place |
+| `started`, 60 minutes or more | running | session killed, `failed`, `timed out after 60 min` |
+| `started`, 60 minutes or more | unknown | no signal; `unknown` with the reason |
+
+### When the journal cannot be read or written
+
+- If `rule-runs.jsonl` cannot be read, the watcher starts no rule session and sends one
+  notice. The rest of the watcher keeps running.
+- If it cannot be written, the rows wait in memory, in order. While any row waits, no session
+  starts, and one notice says `Rule sessions are paused: <file> cannot be written (<reason>).`
+  When writing works again, the waiting rows are written in order and sessions start again.
+  A failed write does not use up a try.
+- If the watcher dies with rows still waiting, the last row that reached the file decides the
+  run: `spawning` ends as `unknown`, `started` as in the table above.
 
 ### Runs
 
@@ -312,17 +373,11 @@ A directory that contains $, a backtick, %, [, ], * or ? gets one line for each 
 `PowerShell: Push-Location -LiteralPath '<directory>'; claude --resume <session-id>`. cmd still
 expands %NAME% inside quotes, so a directory with a % can fail in cmd.
 
-The outcome is `running`, `ok` or `failed` with the reason, followed by the cost in
-dollars when claude reports one. A run with no end row 61 minutes after its start shows
-`unknown (the watcher stopped)`. A run is listed once its session has started, so a run
-whose copy is still being made is not shown. A run that could not start shows `failed to
-start` with the reason. Each runs line has the subject, for example `2026-12-30 13:02  pr-rule  #12  failed to start: may not have started; it is not run again`; a row written before the subject field shows its key instead. The replies of the 50 newest runs are kept in `event-watch/rule-runs/<run>.txt`. The
-`rule-runs.jsonl` file keeps the newest 400 rows of the other kinds (finished runs and
-failed starts). The `truncated` reads are always kept, and so are the `copying`,
-`spawning`, `started` and `done` rows of the current day. It is trimmed once more than 800 of the other rows are
-in it, so on a busy day it can hold more than 400 lines. Each `done` row has `spawned`: `true` when
-claude may have started (the run had a `spawning` or `started` row), and `false` when it never
-did, as with a failed start or a copy that was stopped before its `spawning` row.
+The outcome is `preparing the copy` while the copy is made, `running` while the session runs,
+and then `ok`, `failed`, `stopped` or `unknown`, with the reason, followed by the cost in
+dollars when claude reports one. A run that could not start shows `failed to start` with the
+reason. The `expired` events and the `gap` and `truncated` records of a rule are listed too;
+`cancelled` runs are not. Each runs line has the subject, for example `2026-12-30 13:02  pr-rule  #12  unknown: may not have started; it is not run again`; a row written before the subject field shows its key instead. The replies of the 50 newest runs are kept in `event-watch/rule-runs/<run>.txt`. The `rule-runs.jsonl` file keeps every row younger than 48 hours; of the older rows it keeps the newest 400.
 
 ### What `test` reads
 

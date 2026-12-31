@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ruleRunsFile } from '../../features/event-rules/run.js';
+import { ruleRunsFile } from '../../features/event-rules/journal.js';
 import { eventWatchDaemonFile, subscriptionStateFile } from '../../features/event-watch/paths.js';
 import { startSubscription } from '../../features/event-watch/websocket.js';
 import { isProcessAlive, stopBackground } from '../../features/event-watch/daemon.js';
@@ -69,7 +69,7 @@ function startedRow(run: string, at: string): object {
 
 /** A `copying` row of a rule session at `at`: the copy of its repository is in progress, no process is started yet. */
 function copyingRow(run: string, at: string): object {
-  return { type: 'copying', at, run, ruleId: 'pr-rule-id', rule: 'pr-rule', key: `k-${run}` };
+  return { type: 'copying', at, run, watcher: { pid: process.pid, start: null }, ruleId: 'pr-rule-id', rule: 'pr-rule', key: `k-${run}` };
 }
 
 /** What `omc event-watch status` prints, one entry per console line. */

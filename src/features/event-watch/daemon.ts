@@ -2,13 +2,21 @@ import { spawn } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
-import { appendBoundedJsonl } from '../../lib/bounded-jsonl.js';
 import { RUNNING_VERSION } from '../../lib/daemon-code.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { getProcessStartIdentitySync, killProcessTreeSync } from '../../platform/process-utils.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
-import { finishUnstartedRun, RUNS_KEEP, retainedRow, ruleRunsFile } from '../event-rules/run.js';
-import type { RuleRow } from '../event-rules/types.js';
+import {
+  createJournal,
+  openRuns,
+  RUN_OPEN_LIMIT_MS,
+  type RuleRow,
+  type RuleRun,
+  ruleRunsFile,
+  type RunEnd,
+  settleRun,
+} from '../event-rules/journal.js';
+import { ruleNotice } from '../event-rules/notice.js';
 import { createWatcher, type WatchDeps, type WatchOptions } from './loop.js';
 import { eventWatchDaemonFile, subscriptionStateFile } from './paths.js';
 import { FatalWatchError } from './types.js';
@@ -19,8 +27,6 @@ const FOREGROUND_POLL_MS = 1000;
 const START_LOCK_TIMEOUT_MS = 5000;
 /** How long a stopped daemon may take to exit on Windows; past it the stop is reported as failed. */
 const EXIT_WAIT_MS = 2000;
-/** A rule session with no `done` row this long after its start is taken as lost with its watcher. */
-export const RULE_SESSION_LIMIT_MS = 61 * 60_000;
 
 export interface DaemonRecord {
   pid: number;
@@ -153,78 +159,46 @@ export function startBackground(
   );
 }
 
-/** The rows of rule-runs.jsonl in file order. A line that does not parse is skipped. */
-export function readRuleRuns(file: string = ruleRunsFile()): RuleRow[] {
-  if (!existsSync(file)) return [];
-  const rows: RuleRow[] = [];
-  for (const line of readFileSync(file, 'utf8').split('\n')) {
-    if (line.trim() === '') continue;
-    try {
-      rows.push(JSON.parse(line) as RuleRow);
-    } catch {
-      // A torn or foreign line is not a run.
-    }
-  }
-  return rows;
-}
-
-/** The reason a run with only a spawning row is reported with: claude may have started, and the run is not run again. */
-const UNSTARTED_REASON = 'may not have started; it is not run again';
-
-/** The `copying`, `spawning` and `started` rows at or after `sinceMs` that have no `done` row, in file order. */
-function openRuleRuns(sinceMs: number): Extract<RuleRow, { type: 'copying' | 'spawning' | 'started' }>[] {
-  const open = new Map<string, Extract<RuleRow, { type: 'copying' | 'spawning' | 'started' }>>();
-  for (const row of readRuleRuns()) {
-    if (row.type === 'copying' || row.type === 'spawning' || row.type === 'started') {
-      if (Date.parse(row.at) >= sinceMs) open.set(row.run, row);
-    } else if (row.type === 'done') {
-      open.delete(row.run);
-    }
-  }
-  return [...open.values()];
-}
+/** Where the rule journal reports a write it cannot make: the watcher's stderr, which the event-watch log keeps. */
+const journalLog = (line: string): void => console.error(line);
 
 /**
- * True while a rule session has no `done` row and has not yet passed RULE_SESSION_LIMIT_MS. A session counts from its first
- * row (`copying`, `spawning` or `started`), so a copy in progress blocks as a running session does. A row left open by a
+ * True while a rule session is open and its last row is younger than RUN_OPEN_LIMIT_MS. A session counts from its first row
+ * (`copying`, `spawning` or `started`), so a copy in progress blocks as a running session does. A session left open by a
  * watcher that crashed counts until the limit passes, as it does for the watcher that takes it over.
  */
 export function ruleSessionRunning(): boolean {
   const now = Date.now();
-  return openRuleRuns(0).some((row) => now - Date.parse(row.at) < RULE_SESSION_LIMIT_MS);
-}
-
-/** The local day of a time, the key run.ts counts the day's starts by. */
-function localDay(ms: number): string {
-  const date = new Date(ms);
-  return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
+  return openRuns(createJournal({ log: journalLog }).read()).some((run) => now - run.lastAt < RUN_OPEN_LIMIT_MS);
 }
 
 /**
- * Writes a `done` row with reason `stopped` for each rule session of the watcher that has none. The rows are kept as run.ts
- * keeps them, so a copy in progress keeps its trace. A failed write is reported with the run it was for.
+ * Closes the rule runs of a watcher that was killed on Windows, where its own close() does not run. Each run of that watcher
+ * gets the outcome settleRun gives a dead watcher, and its row is written before its notice. Throws when the rows are not
+ * written; the next watcher then settles the runs as it finds them.
  */
-function stopOpenRuleRuns(sinceMs: number): void {
+function settleStoppedRuns(pid: number): void {
   const now = Date.now();
-  const day = localDay(now);
-  const at = new Date(now).toISOString();
-  const retain = (value: unknown): boolean => retainedRow(value as RuleRow, day);
-  let run = '';
+  const journal = createJournal({ log: journalLog });
+  const settled: { run: RuleRun; end: RunEnd; reason: string }[] = [];
   try {
-    for (const row of openRuleRuns(sinceMs)) {
-      run = row.run;
-      // claude may have started for a spawning row, and then the run is not run again: it is reported failed.
-      if (row.type === 'spawning') {
-        finishUnstartedRun(row, UNSTARTED_REASON, now);
-        continue;
-      }
-      // A started row has claude running; a copy alone has not started it.
-      const spawned = row.type === 'started';
-      appendBoundedJsonl(ruleRunsFile(), { type: 'done', at, run, ok: false, reason: 'stopped', spawned }, { keep: RUNS_KEEP, retain });
+    const rows: RuleRow[] = [];
+    for (const run of openRuns(journal.read())) {
+      if (run.watcher?.pid !== pid) continue;
+      // Both the watcher and claude are reported dead, so no settlement asks for a kill.
+      const settlement = settleRun(run, 'dead', () => 'dead', now);
+      if (settlement.kind !== 'end') continue;
+      rows.push({ type: 'done', at: new Date(now).toISOString(), run: run.run, end: settlement.end, reason: settlement.reason });
+      settled.push({ run, end: settlement.end, reason: settlement.reason });
     }
+    journal.write(rows);
+    if (!journal.flush()) throw new Error('its rows are still pending');
   } catch (error) {
-    const what = run === '' ? 'the rule runs' : `rule run ${run}`;
-    throw new Error(`could not write the stop of ${what} to ${ruleRunsFile()}: ${error instanceof Error ? error.message : String(error)}`);
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`event-watch has stopped (pid ${pid}), but could not write the stop of the rule runs to ${ruleRunsFile()}: ${detail}`);
+  }
+  for (const { run, end, reason } of settled) {
+    if (end === 'unknown') void ruleNotice(`Rule ${run.rule} failed for ${run.subject}: ${reason}. Details: omc event-rules runs`);
   }
 }
 
@@ -263,12 +237,7 @@ export function stopBackground(): 'stopped' | 'not-running' {
     throw new Error(`event-watch did not stop: pid ${record.pid} is still running; its record is kept`);
   }
   rmSync(eventWatchDaemonFile(), { force: true });
-  try {
-    stopOpenRuleRuns(Date.parse(record.startedAt));
-  } catch (error) {
-    // The daemon is gone and its record removed: only its rule rows are left open for the next watcher to close.
-    throw new Error(`event-watch has stopped (pid ${record.pid}), but ${error instanceof Error ? error.message : String(error)}`);
-  }
+  settleStoppedRuns(record.pid);
   return 'stopped';
 }
 

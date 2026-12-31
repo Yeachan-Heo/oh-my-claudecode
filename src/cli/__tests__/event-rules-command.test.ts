@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ruleRunsFile } from '../../features/event-rules/run.js';
+import { ruleRunsFile } from '../../features/event-rules/journal.js';
 import { listRules } from '../../features/event-rules/rules.js';
 import { isProcessAlive, runningDaemon, startBackground } from '../../features/event-watch/daemon.js';
 import { eventWatchDaemonFile } from '../../features/event-watch/paths.js';
@@ -392,12 +392,12 @@ describe('omc event-rules command', () => {
     const [rule] = listRules(file).rules;
     const at = new Date().toISOString();
     const rows = [
-      { type: 'started', at, run: 'a', ruleId: rule.id, rule: 'renamed', key: 'k1', title: 't', sessionId: 's1', cwd: root, worktree: null, pid: null, start: null },
-      { type: 'spawning', at, run: 'b', ruleId: rule.id, rule: 'pr-rule', key: 'k2' },
-      { type: 'done', at, run: 'b', ok: false, reason: 'cannot start claude', spawned: false },
-      { type: 'started', at, run: 'c', ruleId: 'other-id', rule: 'pr-rule', key: 'k3', title: 't', sessionId: 's3', cwd: root, worktree: null, pid: null, start: null },
+      { type: 'started', at, run: 'a', ruleId: rule.id, rule: 'renamed', key: 'k1', subject: '#1', title: 't', sessionId: 's1', cwd: root, worktree: null, pid: null, start: null },
+      { type: 'spawning', at, run: 'b', ruleId: rule.id, rule: 'pr-rule', key: 'k2', subject: '#2' },
+      { type: 'done', at, run: 'b', end: 'not-started', reason: 'cannot start claude' },
+      { type: 'started', at, run: 'c', ruleId: 'other-id', rule: 'pr-rule', key: 'k3', subject: '#3', title: 't', sessionId: 's3', cwd: root, worktree: null, pid: null, start: null },
       // Renamed in the file, not closed: it counts by its id, and a count by name would miss it.
-      { type: 'spawning', at, run: 'd', ruleId: rule.id, rule: 'renamed', key: 'k4' },
+      { type: 'spawning', at, run: 'd', ruleId: rule.id, rule: 'renamed', key: 'k4', subject: '#4' },
     ];
     mkdirSync(dirname(ruleRunsFile()), { recursive: true });
     writeFileSync(ruleRunsFile(), rows.map((row) => `${JSON.stringify(row)}\n`).join(''));
@@ -470,7 +470,7 @@ describe('omc event-rules disable and remove stop the rules-only watcher', () =>
 
   /** A started row of pr-rule. Its pid is the live child, so a stop of the session would signal only the child. */
   function startedRow(run: string, at: string): object {
-    return { type: 'started', at, run, ruleId: 'pr-rule-id', rule: 'pr-rule', key: `k-${run}`, title: 'Change 12', sessionId: 'sess-7', cwd: root, worktree: null, pid: livePid, start: null };
+    return { type: 'started', at, run, ruleId: 'pr-rule-id', rule: 'pr-rule', key: `k-${run}`, subject: '#12', title: 'Change 12', sessionId: 'sess-7', cwd: root, worktree: null, pid: livePid, start: null };
   }
 
   /** Saves pr-rule and turns it on: the enable starts the rules-only watcher on the live child. */
@@ -503,7 +503,7 @@ describe('omc event-rules disable and remove stop the rules-only watcher', () =>
   it('stops the watcher when the only session it left has its done row', async () => {
     await enabledRule();
     const at = new Date(Date.now() - 60_000).toISOString();
-    writeRuleRows([startedRow('closed', at), { type: 'done', at, run: 'closed', ok: true, reason: null, spawned: true }]);
+    writeRuleRows([startedRow('closed', at), { type: 'done', at, run: 'closed', end: 'ok', reason: null }]);
     expect(await runEventRules({ action: 'disable', name: 'pr-rule' }, deps())).toBe(0);
     expect(logs.at(-1)).toBe(`the rules-only watcher (pid ${livePid}) is stopped: no rule is on`);
     expect(runningDaemon()).toBeNull();
@@ -556,34 +556,85 @@ describe('omc event-rules runs', () => {
     return { type: 'started', at, run, ruleId, rule: 'pr-rule', key: `k-${run}`, title: 'Change 12', subject: '#12', sessionId: 'sess-9', cwd: root, worktree, pid: null, start: null };
   }
 
-  it('shows a run that may not have started, and only the runs of the rule by its id', async () => {
+  it('shows one line for each kind of row in time order, and leaves a cancelled run out', async () => {
     expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
     const [rule] = listRules(file).rules;
-    const at = new Date().toISOString();
+    const base = Date.now() - 10 * 60_000;
+    const at = (minute: number): string => new Date(base + minute * 60_000).toISOString();
+    const ev = { ruleId: rule.id, rule: 'pr-rule' };
+    const watcher = { pid: livePid, start: null };
     writeRows([
-      { type: 'failed', at, ruleId: rule.id, rule: 'renamed', key: 'k1', subject: '#12', reason: 'may not have started; it is not run again' },
-      { type: 'failed', at, ruleId: 'other-id', rule: 'pr-rule', key: 'k2', subject: '#13', reason: 'another rule' },
+      { type: 'copying', at: at(0), run: 'copy', watcher, key: 'k11', subject: '#11', ...ev },
+      { type: 'expired', at: at(1), key: 'k12', subject: '#12', ...ev },
+      { type: 'copying', at: at(2), run: 'cancelled', watcher, key: 'k13', subject: '#13', ...ev },
+      { type: 'done', at: at(3), run: 'cancelled', end: 'cancelled', reason: 'stopped' },
+      { type: 'copying', at: at(4), run: 'refused', watcher, key: 'k14', subject: '#14', ...ev },
+      { type: 'done', at: at(5), run: 'refused', end: 'not-started', reason: 'cannot start claude' },
+      { type: 'started', at: at(6), run: 'ok', key: 'k15', subject: '#15', title: 'Change 15', sessionId: 'sess-9', cwd: root, worktree: null, pid: null, start: null, ...ev },
+      { type: 'done', at: at(7), run: 'ok', end: 'ok', reason: null, costUsd: 0.12 },
+      { type: 'gap', at: at(8), repo: 'acme/shop', from: at(0), to: at(1) },
+      { type: 'gap', at: at(8), repo: 'acme/other', from: at(0), to: at(1) },
+      { type: 'truncated', at: at(9), repo: 'acme/shop', kind: 'pr-merged' },
     ]);
     logs.length = 0;
-    expect(await runEventRules({ action: 'runs', name: 'pr-rule' }, deps())).toBe(0);
-    expect(logs).toEqual([`${localStamp(at)}  renamed  #12  failed to start: may not have started; it is not run again`]);
+    expect(await runEventRules({ action: 'runs' }, deps({ platform: 'linux' }))).toBe(0);
+    const gapText = `  Events between ${localStamp(at(0))} and ${localStamp(at(1))} were not read. Matching events of that time start no rule session.`;
+    expect(logs).toEqual([
+      `${localStamp(at(0))}  pr-rule  #11`,
+      '  preparing the copy',
+      `${localStamp(at(1))}  pr-rule  #12  expired after 24 h without a session`,
+      `${localStamp(at(4))}  pr-rule  #14  failed to start: cannot start claude`,
+      `${localStamp(at(6))}  pr-rule  #15  Change 15`,
+      '  ok, $0.12',
+      `  cd '${root}' && claude --resume sess-9`,
+      `${localStamp(at(8))}  acme/shop  events not read`,
+      gapText,
+      `${localStamp(at(8))}  acme/other  events not read`,
+      gapText,
+      `${localStamp(at(9))}  acme/shop  pr-merged`,
+      '  More events than one read can hold; older ones were skipped.',
+    ]);
   });
 
-  it('shows a run and a failed start written before the subject field by their key', async () => {
+  it('shows a run left open as unknown after its limit, and a run whose claude is starting', async () => {
     expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
     const [rule] = listRules(file).rules;
+    const old = new Date(Date.now() - 2 * 60 * 60_000).toISOString();
     const at = new Date().toISOString();
+    const ev = { ruleId: rule.id, rule: 'pr-rule' };
     writeRows([
-      { type: 'started', at, run: 'old', ruleId: rule.id, rule: 'pr-rule', key: 'pr:12:merged:2026-12-30', title: 'Change 12', sessionId: 'sess-9', cwd: root, worktree: null, pid: null, start: null },
-      { type: 'failed', at, ruleId: rule.id, rule: 'pr-rule', key: 'k9', reason: 'cannot start claude' },
+      { type: 'started', at: old, run: 'stale', key: 'k20', subject: '#20', title: 'Change 20', sessionId: 'sess-8', cwd: root, worktree: null, pid: null, start: null, ...ev },
+      { type: 'spawning', at, run: 'lost', key: 'k21', subject: '#21', ...ev },
+      { type: 'done', at, run: 'lost', end: 'unknown', reason: 'may not have started; it is not run again' },
+      { type: 'spawning', at, run: 'now', key: 'k22', subject: '#22', ...ev },
     ]);
     logs.length = 0;
     expect(await runEventRules({ action: 'runs', name: 'pr-rule' }, deps({ platform: 'linux' }))).toBe(0);
     expect(logs).toEqual([
-      `${localStamp(at)}  pr-rule  pr:12:merged:2026-12-30  Change 12`,
-      '  running',
-      `  cd '${root}' && claude --resume sess-9`,
-      `${localStamp(at)}  pr-rule  k9  failed to start: cannot start claude`,
+      `${localStamp(old)}  pr-rule  #20  Change 20`,
+      '  unknown: no watcher has closed it',
+      `  cd '${root}' && claude --resume sess-8`,
+      `${localStamp(at)}  pr-rule  #21`,
+      '  unknown: may not have started; it is not run again',
+      `${localStamp(at)}  pr-rule  #22`,
+      '  starting claude',
+    ]);
+  });
+
+  it('shows a rule only its own expiries, and the reads of its own repository', async () => {
+    expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
+    const at = new Date().toISOString();
+    writeRows([
+      { type: 'expired', at, ruleId: 'other-id', rule: 'pr-rule', key: 'k1', subject: '#12' },
+      { type: 'gap', at, repo: 'acme/other', from: at, to: at },
+      { type: 'truncated', at, repo: 'acme/other', kind: 'pr-merged' },
+      { type: 'gap', at, repo: 'acme/shop', from: at, to: at },
+    ]);
+    logs.length = 0;
+    expect(await runEventRules({ action: 'runs', name: 'pr-rule' }, deps())).toBe(0);
+    expect(logs).toEqual([
+      `${localStamp(at)}  acme/shop  events not read`,
+      `  Events between ${localStamp(at)} and ${localStamp(at)} were not read. Matching events of that time start no rule session.`,
     ]);
   });
 

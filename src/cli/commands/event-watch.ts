@@ -203,7 +203,7 @@ async function stopRulesOnlyWatcher(): Promise<string | undefined> {
   const running = runningDaemon();
   if (running?.rules !== 'only') return undefined;
   if (ruleSessionRunning()) {
-    return 'A rule session is running. Try again when it ends. A run that is still copying is listed by omc event-rules runs only after its session starts.';
+    return 'A rule session is running. Try again when it ends.';
   }
   try {
     stopBackground();
