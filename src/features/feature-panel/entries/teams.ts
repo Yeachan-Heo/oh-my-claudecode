@@ -1441,6 +1441,33 @@ const settings: SettingEntry[] = [
     effects: [],
   },
   {
+    kind: 'option',
+    name: 'OMC_TEAM_PREFLIGHT',
+    feature: 'team-runtime',
+    title: 'Check a team before its workers start',
+    summary: 'Refuse a team start that would fail, such as Claude workers under the root account, before any pane opens.',
+    switch: { kind: 'env', env: 'OMC_TEAM_PREFLIGHT', on: '1', off: '0' },
+    whenUnset: { state: 'on' },
+    effects: [
+      {
+        kind: 'blocks',
+        when: 'on',
+        text: 'A team start that the check finds failing is refused before any worker opens.',
+      },
+      {
+        kind: 'removes-protection',
+        when: 'off',
+        text: 'With the check off, a start that would fail goes ahead, and the failure appears only in the worker panes.',
+      },
+    ],
+  },
+  {
+    kind: 'value',
+    name: 'OMC_TEAM_PREFLIGHT_SKIP',
+    feature: 'team-runtime',
+    readByOmc: true,
+  },
+  {
     kind: 'value',
     name: 'OMC_TEAM_DISPATCH_LOCK_TIMEOUT_MS',
     feature: 'team-runtime',

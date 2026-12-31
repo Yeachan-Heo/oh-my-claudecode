@@ -2046,6 +2046,42 @@ describe('runtime v2 startup inbox dispatch', () => {
     }
   });
 
+  it.skipIf(process.platform === 'win32')('refuses a claude team started as root before any pane exists', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-root-bypass-preflight-');
+    // The root check reads these inputs, so they are pinned here: the uid is stubbed, the backend is the host one,
+    // and the worker keeps the default bypass with no passthrough or skip list. The result then does not depend on the account or the machine.
+    const unset = [
+      'OMC_TEAM_EXECUTION_BACKEND',
+      'OMC_TEAM_WORKER_PERMISSIONS',
+      'OMC_TEAM_WORKER_ENV_PASSTHROUGH',
+      'OMC_TEAM_PREFLIGHT_SKIP',
+    ] as const;
+    const previousEnv = new Map(['OMC_TEAM_PREFLIGHT', ...unset].map((name) => [name, process.env[name]] as const));
+    const previousGetuid = Object.getOwnPropertyDescriptor(process, 'getuid');
+    try {
+      process.env.OMC_TEAM_PREFLIGHT = '1';
+      for (const name of unset) delete process.env[name];
+      Object.defineProperty(process, 'getuid', { value: () => 0, configurable: true });
+      const { startTeamV2 } = await import('../runtime-v2.js');
+      await expect(startTeamV2({
+        teamName: 'dispatch-team',
+        workerCount: 1,
+        agentTypes: ['claude'],
+        tasks: [{ subject: 'Root bypass', description: 'Refuse before any pane is split.' }],
+        cwd,
+      })).rejects.toThrow(/Claude Code refuses --dangerously-skip-permissions when it runs as root/);
+      expect(mocks.spawnWorkerInPane).not.toHaveBeenCalled();
+      expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+    } finally {
+      if (previousGetuid) Object.defineProperty(process, 'getuid', previousGetuid);
+      else Reflect.deleteProperty(process, 'getuid');
+      for (const [name, value] of previousEnv) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+
   it('writes the prompt inbox before the provider spawn callback and preserves the v2 pointer contract', async () => {
     cwd = await mkdtempFixture('omc-runtime-v2-prompt-inbox-order-');
     await useActualModelContractLaunchBuilder();

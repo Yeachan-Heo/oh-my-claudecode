@@ -109,3 +109,59 @@ describe('omc team --dry-run', () => {
     expect(readFileSync(recordPath, 'utf-8')).toBe(record);
   });
 });
+
+describe('omc team --dry-run start check', () => {
+  // The root refusal of Claude Code is a POSIX rule; the check itself does not run on win32.
+  it.skipIf(process.platform === 'win32')('reports a Claude worker on a root host as not ok and starts nothing', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-team-dry-root-'));
+    vi.stubEnv('OMC_TEAM_PREFLIGHT', '1');
+    vi.stubEnv('OMC_TEAM_WORKER_PERMISSIONS', '');
+    vi.stubEnv('OMC_TEAM_EXECUTION_BACKEND', '');
+    vi.stubEnv('IS_SANDBOX', '');
+    vi.stubEnv('CLAUDE_CODE_BUBBLEWRAP', '');
+    vi.spyOn(process, 'getuid').mockReturnValue(0);
+    vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    const logs = captureConsoleLog();
+
+    await teamCommand(['1:claude:executor', '--dry-run', '--json', '--task', 'fix sql migration']);
+
+    const preview = JSON.parse(logs.join('\n'));
+    expect(preview.status_projection.ok).toBe(false);
+    expect(preview.preflight.findings).toEqual([
+      expect.objectContaining({ level: 'problem', code: 'claude_root_bypass' }),
+    ]);
+    expect(readdirSync(process.env.OMC_STATE_DIR!)).toEqual([]);
+  });
+
+  it('reports no findings and an ok status when the check is off, even on a root host', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-team-dry-off-'));
+    vi.stubEnv('OMC_TEAM_PREFLIGHT', '0');
+    vi.stubEnv('OMC_TEAM_WORKER_PERMISSIONS', '');
+    vi.spyOn(process, 'getuid').mockReturnValue(0);
+    vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    const logs = captureConsoleLog();
+
+    await teamCommand(['1:claude:executor', '--dry-run', '--json', '--task', 'fix sql migration']);
+
+    const preview = JSON.parse(logs.join('\n'));
+    expect(preview.status_projection.ok).toBe(true);
+    expect(preview.preflight).toEqual({ findings: [], not_run: [] });
+    expect(readdirSync(process.env.OMC_STATE_DIR!)).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')('reports no findings for a Claude worker on a non-root host', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-team-dry-user-'));
+    vi.stubEnv('OMC_TEAM_PREFLIGHT', '1');
+    vi.stubEnv('OMC_TEAM_WORKER_PERMISSIONS', '');
+    vi.stubEnv('OMC_TEAM_EXECUTION_BACKEND', '');
+    vi.spyOn(process, 'getuid').mockReturnValue(1000);
+    vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    const logs = captureConsoleLog();
+
+    await teamCommand(['1:claude:executor', '--dry-run', '--json', '--task', 'fix sql migration']);
+
+    const preview = JSON.parse(logs.join('\n'));
+    expect(preview.status_projection.ok).toBe(true);
+    expect(preview.preflight).toEqual({ findings: [], not_run: [] });
+  });
+});
