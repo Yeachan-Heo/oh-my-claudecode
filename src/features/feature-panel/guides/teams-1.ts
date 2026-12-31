@@ -47,7 +47,7 @@ export const guide: GuideFile = {
       does: 'Stops two mistakes in the skill /oh-my-claudecode:team. The final check cannot begin while a task is still open, and the run cannot go on fixing without end. A fix round is one return to repair what the check found.',
       when: 'The team says it is checking the result while two of its helpers are still writing code.',
       example: 'Two tasks are in progress and Claude tries to move on to the check, called team-verify. The move is refused, and the run stays in its current step.',
-      after: 'By default, with the switch unset, a fourth fix round marks the run as failed, even if one more try would have worked. Claude can set a higher limit in max_fix_loops, but only with a fix_loop_override_reason from the user or the lead. Set to 1, OMC also checks open tasks before team-verify. Teams started with omc team are not checked. When OMC finds no task list and Claude gives no task counts, the check is skipped with a note.',
+      after: 'By default a fourth fix round marks the run as failed. Raising max_fix_loops mid-run needs a fix_loop_override_reason from the user or lead. Set to 1, OMC also checks open tasks. Teams started with omc team are not checked. With no task list or counts, that check is skipped with a note.',
       with: [
         { feature: 'guards-sentinel', why: 'Checks the claims at the end of the run; this one watches the steps before it.' },
       ],
