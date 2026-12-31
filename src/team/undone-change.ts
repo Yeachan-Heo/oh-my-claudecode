@@ -484,6 +484,9 @@ function editsHunksOf(
   return pairs.some(([own, theirs]) => theirs.start < theirs.end || editsLineOf(own, theirs, known) || editsWordless(own, theirs));
 }
 
+/** The user's configuration must not change output that is parsed: log.showSignature adds the signature check of each commit. */
+const LOG_CONFIG = ['-c', 'log.diffMerges=separate', '-c', 'log.showSignature=false'];
+
 /** More paths are not compared one by one: Git takes them as arguments, which have a limited size. */
 const MAX_COMPARED_PATHS = 500;
 
@@ -501,7 +504,7 @@ function renamesSince(repoRoot: string, commit: string, tip: string, copied?: st
   let paths: string[] = [];
   if (copied) {
     const created = git(
-      repoRoot, '-c', 'log.diffMerges=separate', 'log', '-m', '--format=', '--no-renames', '--diff-filter=A', '--name-only', '-z', `${commit}..${tip}`, '--',
+      repoRoot, ...LOG_CONFIG, 'log', '-m', '--format=', '--no-renames', '--diff-filter=A', '--name-only', '-z', `${commit}..${tip}`, '--',
     ).toString('utf-8').split('\0').filter(Boolean);
     if (created.length === 0) return renames;
     detect = ['-C', '--find-copies-harder', '--diff-filter=RC'];
@@ -511,7 +514,7 @@ function renamesSince(repoRoot: string, commit: string, tip: string, copied?: st
   }
   for (const args of [['log', '-m', '--reverse', '--topo-order', '--format=', `${commit}..${tip}`], ['diff-tree', '-r', commit, tip]]) {
     const fields = git(
-      repoRoot, '--literal-pathspecs', '-c', 'log.diffMerges=separate', args[0]!, ...detect, '-l0', '--name-status', '-z', ...args.slice(1), '--', ...paths,
+      repoRoot, '--literal-pathspecs', ...LOG_CONFIG, args[0]!, ...detect, '-l0', '--name-status', '-z', ...args.slice(1), '--', ...paths,
     ).toString('utf-8').split('\0').filter(Boolean);
     const steps = new Map<string, Set<string>>();
     for (let i = 0; i + 2 < fields.length; i += 3) {
