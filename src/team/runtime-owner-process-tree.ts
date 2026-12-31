@@ -438,14 +438,18 @@ function inspectServiceOwnerTree(
   return { status: 'unknown' };
 }
 
-/** Inspect the detached owner and its process group as one stopped / ours-running / unknown answer. */
+/**
+ * Inspect the detached owner and its process group as one stopped / ours-running / unknown answer. Without the team's
+ * paths (null, see ownerTeamTreePaths) work that left the group cannot be ruled out, so the answer is unknown.
+ */
 export function inspectServiceOwnerGroup(
   pid: number,
   processStartedAt: string,
   serviceOwnerStartedAt?: string,
-  teamPaths: readonly string[] = [],
+  teamPaths: readonly string[] | null = [],
   instanceId?: string,
 ): ServiceOwnerGroupState {
+  if (teamPaths === null) return { status: 'unknown' };
   const state = inspectServiceOwnerTree(pid, processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId);
   if (state.status === 'ours-running') {
     return { status: 'ours-running', pids: state.pids, leaderAlive: state.leaderAlive };
@@ -502,9 +506,10 @@ export async function terminateServiceOwnerProcessGroup(
   processStartedAt: string,
   serviceOwnerStartedAt?: string,
   deadlineMs = 2_000,
-  teamPaths: readonly string[] = [],
+  teamPaths: readonly string[] | null = [],
   instanceId?: string,
 ): Promise<ServiceOwnerGroupTermination> {
+  if (teamPaths === null) return 'unknown';
   if (process.platform === 'win32') {
     if (pid <= 1 || pid === process.pid) return 'identity-mismatch';
     const rootStartTicks = windowsOwnerStartTicks(serviceOwnerStartedAt, processStartedAt);
@@ -584,7 +589,7 @@ export async function terminateServiceOwnerProcessGroup(
 
 /** True only when the detached owner is gone and no work remains in its process group or, on Linux, its session. */
 export function isServiceOwnerGroupConfirmedStopped(
-  pid: number, processStartedAt: string, serviceOwnerStartedAt?: string, teamPaths: readonly string[] = [],
+  pid: number, processStartedAt: string, serviceOwnerStartedAt?: string, teamPaths: readonly string[] | null = [],
   instanceId?: string,
 ): boolean {
   return inspectServiceOwnerGroup(pid, processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId).status === 'stopped';

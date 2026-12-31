@@ -186,6 +186,36 @@ describe('pending registration bases across reflog expiry and active rebases', (
     expect(drained.unmerged).toEqual([]);
   }, 30_000);
 
+  it('holds a worker that fast-forwarded to a dropped leader commit when only its later commit is left in the reflog', async () => {
+    const teamName = `pending-expired-forward-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, worker, config } = await setup(teamName);
+    await registerAndStop(config, worker.name, base);
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-qm', 'leader work');
+    const leaderWork = fixture.getBranchSha(fixture.leaderBranch);
+    git(worker.worktreePath, 'merge', '-q', '--ff-only', fixture.leaderBranch);
+    await fixture.commitFile(worker.name, 'later.txt', 'later\n');
+    git(repoRoot, 'reset', '--hard', base);
+    // The leader's reflog looks complete again, and the worker's has only the ordinary commit.
+    git(repoRoot, 'reflog', 'expire', '--expire-unreachable=now', `refs/heads/${fixture.leaderBranch}`);
+    const log = headReflogPath(worker.worktreePath);
+    const kept = readFileSync(log, 'utf-8').split('\n').filter((line) => line.trim() && !line.includes(base));
+    expect(kept).toHaveLength(1);
+    expect(kept[0]).toContain('\tcommit: ');
+    writeFileSync(log, `${kept.join('\n')}\n`);
+
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name, base);
+    for (let poll = 0; poll < 3; poll += 1) await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(isAncestorOfLeader(leaderWork)).toBe(false);
+    expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+  }, 30_000);
+
   it('keeps the worker held when the surviving expired reflog shows a rebase after the saved tip', async () => {
     const teamName = `pending-expired-rebase-${randomUUID().slice(0, 12)}`;
     const { repoRoot, base, worker, config } = await setup(teamName);

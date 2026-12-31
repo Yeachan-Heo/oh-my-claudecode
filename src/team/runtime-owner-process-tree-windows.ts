@@ -27,7 +27,9 @@ interface RegisteredCheckout {
   branch?: string;
 }
 
-function registeredCheckouts(repoRoot: string): RegisteredCheckout[] {
+/** The worktrees Git knows for this repository; none without a repository, and null when Git could not tell. */
+function registeredCheckouts(repoRoot: string): RegisteredCheckout[] | null {
+  if (!existsSync(repoRoot)) return [];
   let output: string;
   try {
     output = execFileSync('git', ['worktree', 'list', '--porcelain'], {
@@ -35,9 +37,11 @@ function registeredCheckouts(repoRoot: string): RegisteredCheckout[] {
       encoding: 'utf-8',
       stdio: 'pipe',
       windowsHide: true,
+      env: { ...process.env, LC_ALL: 'C' },
     });
-  } catch {
-    return [];
+  } catch (error) {
+    const { status, stderr } = error as { status?: unknown; stderr?: unknown };
+    return status === 128 && /not a git repository/i.test(String(stderr ?? '')) ? [] : null;
   }
   const checkouts: RegisteredCheckout[] = [];
   for (const line of output.split('\n')) {
@@ -50,10 +54,12 @@ function registeredCheckouts(repoRoot: string): RegisteredCheckout[] {
   return checkouts.filter((checkout) => existsSync(checkout.path));
 }
 
-/** The checkout advanceLeader() selects to publish the leader branch, mirroring its worktree choice. */
-function selectedLeaderCheckout(repoRoot: string, leaderBranch: string): string | undefined {
+/** The checkout advanceLeader() selects to publish the leader branch, mirroring its worktree choice. Null when Git could not tell. */
+function selectedLeaderCheckout(repoRoot: string, leaderBranch: string): string | undefined | null {
   const branchRef = `refs/heads/${leaderBranch.replace(/^refs\/heads\//, '')}`;
-  const holders = registeredCheckouts(repoRoot).filter((checkout) => checkout.branch === branchRef);
+  const checkouts = registeredCheckouts(repoRoot);
+  if (checkouts === null) return null;
+  const holders = checkouts.filter((checkout) => checkout.branch === branchRef);
   if (holders.length === 0) return undefined;
   let ownRoot: string;
   try {
@@ -72,7 +78,10 @@ function selectedLeaderCheckout(repoRoot: string, leaderBranch: string): string 
   return holders.length === 1 ? holders[0]!.path : undefined;
 }
 
-/** Paths that identify a team's repository and worktrees in Windows process command lines. */
+/**
+ * Paths that identify a team's repository and worktrees, in Windows process command lines and for Git hooks on Linux.
+ * Null when Git could not tell where the leader is checked out: a scan without that path could miss a live hook there.
+ */
 export function ownerTeamTreePaths(
   cwd: string,
   config?: {
@@ -89,7 +98,7 @@ export function ownerTeamTreePaths(
       worktree_repo_root?: string;
     }>;
   },
-): string[] {
+): string[] | null {
   const paths = new Set<string>();
   const add = (value: string | undefined): void => {
     const trimmed = value?.trim();
@@ -112,7 +121,9 @@ export function ownerTeamTreePaths(
   const leaderBranch = config?.service_descriptor?.leader_branch?.trim();
   if (leaderBranch) {
     const repoRoot = config?.service_descriptor?.workspace_root?.trim() || config?.leader_cwd?.trim() || cwd;
-    add(selectedLeaderCheckout(repoRoot, leaderBranch));
+    const checkout = selectedLeaderCheckout(repoRoot, leaderBranch);
+    if (checkout === null) return null;
+    add(checkout);
   }
   return [...paths];
 }

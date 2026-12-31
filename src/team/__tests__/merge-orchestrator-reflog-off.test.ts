@@ -173,7 +173,10 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
   }, 30_000);
 
-  it('does not let a surviving leader creation reflog authorize restoring a worker base after an expired publication cycle', async () => {
+  it.each([
+    ['no worker reflog', false],
+    ['a worker reflog that starts after the saved tip', true],
+  ])('does not let a surviving leader creation reflog authorize restoring a worker base after an expired publication cycle, with %s', async (_name, truncated) => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
     vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
@@ -206,7 +209,17 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     expect(git(repoRoot, 'reflog', 'show', '--format=%H', leaderRef).split('\n').filter(Boolean)).toEqual([base]);
     for (const cwd of [repoRoot, worker.worktreePath]) {
       const reported = git(cwd, 'rev-parse', '--git-path', 'logs/HEAD');
-      rmSync(isAbsolute(reported) ? reported : join(cwd, reported), { force: true });
+      const log = isAbsolute(reported) ? reported : join(cwd, reported);
+      rmSync(log, { force: true });
+      if (truncated && cwd === worker.worktreePath) {
+        // Only an ordinary commit after the rebase is left.
+        writeFileSync(log, '');
+        await fixture.commitFile(worker.name, 'later.txt', 'later\n');
+        const entries = readFileSync(log, 'utf8').trim().split('\n');
+        expect(entries).toHaveLength(1);
+        expect(entries[0]).toContain('\tcommit: ');
+        expect(entries[0]).not.toContain(original);
+      }
     }
 
     const successor = await startMergeOrchestrator(config);

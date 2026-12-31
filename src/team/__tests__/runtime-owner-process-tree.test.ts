@@ -1,4 +1,5 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -59,6 +60,40 @@ describe('owner process tree path detection', () => {
     expect(teamRoot.startsWith(stateDir)).toBe(true);
     expect(paths).toContain(teamRoot);
     expect(paths).toContain(join(teamRoot, 'worktrees'));
+  });
+
+  it.skipIf(process.platform === 'win32')('does not call an owner stopped when Git cannot tell where the leader is checked out', async () => {
+    const root = tempDir('omc-owner-leader-checkout-');
+    const [repo, leader, bin] = ['repo', 'leader', 'bin'].map((name) => join(root, name)) as [string, string, string];
+    const git = (...args: string[]): string => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8', stdio: 'pipe' }).trim();
+    git('init', '-q', repo);
+    git('-C', repo, 'commit', '-q', '--allow-empty', '-m', 'base');
+    git('-C', repo, 'worktree', 'add', '-q', '-b', 'leader', leader);
+    const config = { name: 'leader-checkout', service_descriptor: { leader_branch: 'leader', workspace_root: repo } };
+    const owner = [2_147_483_647, 'linux:boot:1', undefined] as const;
+    expect(ownerTeamTreePaths(repo, config)).toContain(realpathSync(leader));
+
+    mkdirSync(bin);
+    const previousPath = process.env.PATH ?? '';
+    const failWith = (message: string, status: number): void => (
+      writeFileSync(join(bin, 'git'), `#!/bin/sh\necho '${message}' >&2\nexit ${status}\n`, { mode: 0o755 })
+    );
+    process.env.PATH = `${bin}${delimiter}${previousPath}`;
+    try {
+      for (const [message, status] of [['fatal: Input/output error', 128], ['error: cannot fork', 1]] as const) {
+        failWith(message, status);
+        const paths = ownerTeamTreePaths(repo, config);
+        expect(paths).toBeNull();
+        expect(inspectServiceOwnerGroup(...owner, paths, 'leader-checkout')).toEqual({ status: 'unknown' });
+        await expect(terminateServiceOwnerProcessGroup(...owner, 100, paths, 'leader-checkout')).resolves.toBe('unknown');
+      }
+      // Without a repository there is no checkout to miss, so cleanup is not blocked for ever.
+      failWith('fatal: not a git repository (or any of the parent directories): .git', 128);
+      expect(ownerTeamTreePaths(repo, config)).toContain(repo);
+      expect(ownerTeamTreePaths(repo, { ...config, service_descriptor: { leader_branch: 'leader', workspace_root: join(root, 'gone') } })).toContain(repo);
+    } finally {
+      process.env.PATH = previousPath;
+    }
   });
 
   it.skipIf(process.platform === 'win32')(

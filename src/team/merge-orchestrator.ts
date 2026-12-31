@@ -1911,15 +1911,6 @@ export async function startMergeOrchestrator(
     return cursor === workerSha;
   }
 
-  /** Whether the leader branch's reflog records every tip from the creation of the branch to leaderSha, without a gap. */
-  function leaderReflogIsComplete(leaderSha: string): boolean {
-    const entries = readReflog(config.repoRoot, `refs/heads/${leaderBranchName}`);
-    if (!entries || entries.length === 0) return false;
-    return /^0+$/.test(entries[0]!.oldSha)
-      && entries.every((entry, index) => index === 0 || entry.oldSha === entries[index - 1]!.newSha)
-      && entries[entries.length - 1]!.newSha === leaderSha;
-  }
-
   /**
    * Whether a rebase, merge or reset moved the worker after originalSha was its tip. Git then saves the tip from before in
    * the worktree's ORIG_HEAD, also without reflogs. Commits alone leave it unchanged. `git stash` and
@@ -1938,23 +1929,22 @@ export async function startMergeOrchestrator(
 
   /**
    * Whether a worker tip that still contains originalSha may have taken a leader version that was dropped since,
-   * without a reflog to show it. Without a worker HEAD reflog, a leader reflog that reaches the tip can still have
-   * lost unreachable publication/rewind entries to `reflog expire --expire-unreachable`, so its SHA continuity
-   * alone cannot settle the worker's movement.
+   * without a worker reflog that reaches originalSha to show it. The leader's own reflog cannot settle that: it can
+   * look complete after `reflog expire --expire-unreachable` pruned a publication and its rewind.
+   * With `truncated`, the worker's reflog has only entries after originalSha and they show no rewrite. ORIG_HEAD then
+   * tells a worker that moved from one that only committed on a saved tip which the leader has.
    */
   function mayHaveTakenNewerLeader(
-    leaderTip: string, originalSha: string, workerSha: string, leaderSha: string, worktreePath: string,
-    workerReflogAbsent: boolean,
+    leaderTip: string, originalSha: string, workerSha: string, leaderSha: string, worktreePath: string, truncated = false,
   ): boolean {
     if (workerSha === originalSha) return false;
-    if (!workerReflogAbsent && leaderReflogIsComplete(leaderSha)) return false;
     if (gitOutput(config.repoRoot, 'rev-list', '--max-count=1', '--merges', `${originalSha}..${workerSha}`) !== '') return true;
     // A linear history keeps originalSha through a rebase only if that leader version contained it.
     const originalInLeader = isAncestor(originalSha, leaderSha);
     if (isAncestor(leaderTip, workerSha)) {
       // A worker rebased onto leader work that included its saved tip after an unseen publication cycle keeps that
       // tip in its history while the leader rewound; ORIG_HEAD still names the saved tip it moved away from.
-      return originalInLeader || !isAncestor(leaderTip, originalSha)
+      return (originalInLeader && !truncated) || !isAncestor(leaderTip, originalSha)
         || (isAncestor(originalSha, workerSha) && workerMovedAfter(originalSha, worktreePath));
     }
     // An amended, replaced or rebased leader commit does not contain leaderTip and looks like the worker's own commit.
@@ -2043,14 +2033,14 @@ export async function startMergeOrchestrator(
         // unknown, also when it moved forward first and back to the saved tip afterwards.
         return isAncestor(originalSha, workerSha) && isAncestor(evidence.leaderSha, leaderSha)
           && isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)
-          && !mayHaveTakenNewerLeader(evidence.leaderSha, originalSha, workerSha, leaderSha, worktreePath, true)
+          && !mayHaveTakenNewerLeader(evidence.leaderSha, originalSha, workerSha, leaderSha, worktreePath)
           ? { base: baseSha }
           : {};
       }
       const kept = unchanged || (target !== undefined && isAncestor(originalSha, workerSha)
         && (gitObjectMissing(config.repoRoot, target)
           || ((!isAncestor(target, workerSha) || isAncestor(target, originalSha))
-            && !mayHaveTakenNewerLeader(target, originalSha, workerSha, leaderSha, worktreePath, true))));
+            && !mayHaveTakenNewerLeader(target, originalSha, workerSha, leaderSha, worktreePath))));
       if (kept && baseSha && ontoSha) {
         return isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha) && isAncestor(ontoSha, leaderSha)
           ? { base: baseSha }
@@ -2072,7 +2062,7 @@ export async function startMergeOrchestrator(
       if (!savedLeaderSha || !baseSha) return { unproven: true };
       return isAncestor(originalSha, workerSha) && isAncestor(savedLeaderSha, leaderSha)
         && isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)
-        && !mayHaveTakenNewerLeader(savedLeaderSha, originalSha, workerSha, leaderSha, worktreePath, false)
+        && !mayHaveTakenNewerLeader(savedLeaderSha, originalSha, workerSha, leaderSha, worktreePath, true)
         ? { base: baseSha }
         : { unproven: true };
     }
@@ -2277,7 +2267,7 @@ export async function startMergeOrchestrator(
     if (isAncestor(evidence.originalSha, workerSha)) {
       const plain = workerOnlyPlainCommits(evidence.originalSha, workerSha, wtPath);
       if (plain && published && readReflog(wtPath)?.length === 0
-        && mayHaveTakenNewerLeader(evidence.ontoSha, evidence.originalSha, workerSha, leaderSha, wtPath, true)) return { unproven: true };
+        && mayHaveTakenNewerLeader(evidence.ontoSha, evidence.originalSha, workerSha, leaderSha, wtPath)) return { unproven: true };
       if (plain) return { base: evidence.baseSha };
       if (plain === false) return { unproven: true };
     }
