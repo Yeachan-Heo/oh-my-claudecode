@@ -207,9 +207,15 @@ import {
   classifyPane,
   observePane,
   paneActivityText,
+  paneHasChoiceDialog,
   startupActivitySignal,
   type PaneState,
 } from "./pane-readiness.js";
+import {
+  readProviderState,
+  reconcileWithPane,
+  type ProviderStateRecord,
+} from "./provider-state.js";
 import {
   composeInitialInbox,
   ensureWorkerStateDir,
@@ -1502,6 +1508,11 @@ export interface TeamSnapshotV2 {
     liveness: WorkerPaneLiveness;
     /** Provider execution health is observed independently of pane transport. */
     providerLiveness: "alive" | "dead" | "unknown";
+    /**
+     * The provider's own state for this launch, reconciled with the pane.
+     * Absent when the worker is not alive, its provider is dead, or no current state file exists.
+     */
+    providerState?: ProviderStateRecord;
     status: WorkerStatus;
     heartbeat: WorkerHeartbeat | null;
     assignedTasks: string[];
@@ -11291,12 +11302,13 @@ export async function monitorTeamV2(
         worker,
       );
       const paneAlive = liveness === "alive";
-      const [status, heartbeat, paneCapture] = await Promise.all([
+      const [status, heartbeat, paneCapture, providerRecord] = await Promise.all([
         readWorkerStatus(sanitized, worker.name, cwd),
         readWorkerHeartbeat(sanitized, worker.name, cwd),
         paneAlive && ownership
           ? captureOwnedTeamPane(ownership)
           : Promise.resolve(""),
+        readProviderState(sanitized, worker.name, cwd, worker.launch_attempt_id),
       ]);
       return {
         worker,
@@ -11306,6 +11318,7 @@ export async function monitorTeamV2(
         status,
         heartbeat,
         paneCapture,
+        providerRecord,
       };
     }),
   );
@@ -11319,6 +11332,7 @@ export async function monitorTeamV2(
     status,
     heartbeat,
     paneCapture,
+    providerRecord,
   } of workerSignals) {
     const currentTask = status.current_task_id
       ? (taskById.get(status.current_task_id) ?? null)
@@ -11383,10 +11397,42 @@ export async function monitorTeamV2(
     );
     const paneState = classifyPane(paneSignals);
     const paneWaitsAtTrust = paneState.kind === "trust" && !paneSignals.busy;
-    const paneSuggestsIdle =
-      alive &&
-      providerLiveness !== "dead" &&
-      (paneState.kind === "idle" || paneWaitsAtTrust);
+    // The provider's own state decides over the screen for a worker that is alive and not dead.
+    const providerState =
+      alive && providerLiveness !== "dead"
+        ? reconcileWithPane(
+            providerRecord,
+            {
+              busy: paneSignals.busy,
+              idle: paneState.kind === "idle",
+              choiceOpen: paneHasChoiceDialog(
+                paneCapture,
+                w.launch_descriptor?.provider ?? w.worker_cli,
+              ),
+            },
+            Date.now(),
+          )
+        : null;
+    if (providerState) entry.providerState = providerState;
+    const paneSuggestsIdle = providerState
+      ? providerState.state === "idle" && !paneSignals.busy
+      : alive &&
+        providerLiveness !== "dead" &&
+        (paneState.kind === "idle" || paneWaitsAtTrust);
+    // A provider that waits for an answer, or whose last turn failed, gets its own recommendation.
+    const providerReasonSuffix = providerState?.reason
+      ? ` (${providerState.reason})`
+      : "";
+    if (providerState?.state === "waiting") {
+      recommendations.push(
+        `Investigate ${w.name}: ${providerState.provider} is waiting for an answer${providerReasonSuffix}; open its pane`,
+      );
+    }
+    if (providerState?.state === "failed" && expectedTaskId !== "") {
+      recommendations.push(
+        `Investigate ${w.name}: the last ${providerState.provider} turn failed${providerReasonSuffix}`,
+      );
+    }
     // cursor-agent prints its workspace trust notice and exits; there is nothing to answer.
     const paneWaitsAt = !paneWaitsAtTrust
       ? "idle at prompt"

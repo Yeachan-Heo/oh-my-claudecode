@@ -33,7 +33,14 @@ import { readFile } from 'fs/promises';
 import { validateTeamName } from '../team/team-name.js';
 import { isRuntimeV2Enabled, shutdownTeamV2 } from '../team/runtime-v2.js';
 import { withProcessIdentityFileLockSync } from '../team/process-identity-lock.js';
-import { NudgeTracker, type NudgeAuthority } from '../team/idle-nudge.js';
+import {
+  capturePane,
+  NudgeTracker,
+  nudgeHeldByProviderState,
+  readNudgeProviderState,
+  type NudgeAuthority,
+} from '../team/idle-nudge.js';
+import { readProviderState } from '../team/provider-state.js';
 import {
   convergeJobWithResultArtifact,
   isValidOmcTeamJob,
@@ -255,6 +262,12 @@ async function resolveNudgeAuthorityUnderLock(
         ? getWorkerProviderLiveness(config.name, expected.cwd, config.instance_id, worker)
         : 'unknown';
     },
+    getProviderState: async (paneId: string) => {
+      const worker = workerByPane.get(paneId);
+      return worker
+        ? readProviderState(config.name, worker.name, expected.cwd, worker.launch_attempt_id)
+        : null;
+    },
     // The live caller replaces this placeholder with the lifecycle-locked
     // final validation + transport operation.
     executeNudge: async () => false,
@@ -306,6 +319,14 @@ async function executeLockedNudge(
         if (!ownership) return false;
         // The provider can exit while this nudge waits for the lock, leaving a shell prompt in the pane.
         if ((await current.getProviderLiveness(paneId)) === 'dead') return false;
+        // A provider that starts a turn, waits for an answer or hits a usage limit while this nudge waits for the lock is left alone.
+        const providerState = await readNudgeProviderState(current, paneId);
+        if (providerState && nudgeHeldByProviderState(
+          providerState,
+          await capturePane(ownership),
+          current.getWorkerProvider?.(paneId),
+          Date.now(),
+        )) return false;
         // Config, reservation, and pane evidence above all cross async
         // boundaries. Re-read the original durable job synchronously under its
         // own lock immediately before input so terminalization, removal, or a
