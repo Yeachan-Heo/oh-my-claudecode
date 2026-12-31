@@ -134,6 +134,18 @@ describe("httpRetry wait from an HTTP-date Retry-After header", () => {
     vi.spyOn(Date, "now").mockReturnValue(NOW);
     expect(httpRetry(429, { retryAfter: "Sun, 99 Foo 1994 08:49:37 GMT" })).toStrictEqual({ delivered: "no" });
   });
+
+  it("reads the timezone-less asctime form as GMT on a host in another timezone", () => {
+    const previousTz = process.env.TZ;
+    process.env.TZ = "Asia/Seoul";
+    try {
+      vi.spyOn(Date, "now").mockReturnValue(NOW);
+      expect(httpRetry(429, { retryAfter: "Sun Nov  6 08:49:37 1994" })).toStrictEqual({ delivered: "no", afterMs: 37000 });
+    } finally {
+      if (previousTz === undefined) delete process.env.TZ;
+      else process.env.TZ = previousTz;
+    }
+  });
 });
 
 describe("httpRetry wait from the JSON body", () => {
@@ -246,16 +258,10 @@ describe("slackRetry codes", () => {
 });
 
 describe("networkRetry codes", () => {
-  // Each NETWORK_NO code, placed on the error itself and on its cause.
-  const NETWORK_NO_CODES = [
-    "ENOTFOUND",
-    "EAI_AGAIN",
-    "ECONNREFUSED",
-    "ENETUNREACH",
-    "EHOSTUNREACH",
-    "ENETDOWN",
-    "UND_ERR_CONNECT_TIMEOUT",
-  ];
+  // Network failures that only happen before a connection exists, placed on the error itself and on its cause.
+  const NETWORK_NO_CODES = ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT"];
+  // Codes that can also surface after the connection is up, so they are refused only with a connect-phase syscall.
+  const CONNECT_PHASE_CODES = ["ENETUNREACH", "EHOSTUNREACH", "ENETDOWN"];
 
   it.each(NETWORK_NO_CODES)("refuses on %s in the error itself", (code) => {
     expect(networkRetry(Object.assign(new Error("connect"), { code }))).toStrictEqual({ delivered: "no" });
@@ -265,6 +271,26 @@ describe("networkRetry codes", () => {
     expect(networkRetry(Object.assign(new TypeError("fetch failed"), { cause: { code } }))).toStrictEqual({
       delivered: "no",
     });
+  });
+
+  it.each(CONNECT_PHASE_CODES)("refuses on connect-phase %s in the error itself", (code) => {
+    expect(networkRetry(Object.assign(new Error("connect"), { code, syscall: "connect" }))).toStrictEqual({ delivered: "no" });
+  });
+
+  it.each(CONNECT_PHASE_CODES)("refuses on connect-phase %s in the cause", (code) => {
+    expect(networkRetry(Object.assign(new TypeError("fetch failed"), { cause: { code, syscall: "connect" } }))).toStrictEqual({
+      delivered: "no",
+    });
+  });
+
+  it.each(CONNECT_PHASE_CODES)("treats post-connect %s as possibly delivered", (code) => {
+    expect(networkRetry(Object.assign(new TypeError("fetch failed"), { cause: { code, syscall: "write" } }))).toStrictEqual({
+      delivered: "unknown",
+    });
+  });
+
+  it.each(CONNECT_PHASE_CODES)("treats %s without a known connection phase as possibly delivered", (code) => {
+    expect(networkRetry(Object.assign(new Error("network down"), { code }))).toStrictEqual({ delivered: "unknown" });
   });
 
   it("refuses on a connect ETIMEDOUT in the error itself", () => {
@@ -305,6 +331,11 @@ describe("networkRetry codes", () => {
   it("refuses on a cause code when the error's own code is not in the table", () => {
     const error = Object.assign(new TypeError("fetch failed"), { code: "ECONNRESET", cause: { code: "ENOTFOUND" } });
     expect(networkRetry(error)).toStrictEqual({ delivered: "no" });
+  });
+
+  it("treats a pre-connect code with a post-connect syscall as possibly delivered", () => {
+    const error = Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED", syscall: "write" } });
+    expect(networkRetry(error)).toStrictEqual({ delivered: "unknown" });
   });
 
   it("reads only one level of cause", () => {
