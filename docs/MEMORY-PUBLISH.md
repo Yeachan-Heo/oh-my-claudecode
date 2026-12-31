@@ -26,9 +26,16 @@ The token is never written to a log.
 ## What never leaves
 
 - Every published title, body, tag and source has the stored secrets, `<private>` blocks and secret shapes masked first.
-- Nothing is queued or sent for an off-record session (`OMC_OFF_RECORD=1`), the current one or one that a page names as its source.
-- An item is held back when the secret store cannot be read, when its title holds a secret, and, with `OMC_PUBLIC_BOUNDARY=1`, when
-  the public boundary rules refuse it or cannot be read.
+- Nothing is queued for an off-record session (`OMC_OFF_RECORD=1`), the current one or one that a page names as its source. Queueing and
+  `omc memory publish obsidian` also hold an item back when the secret store cannot be read, when its title holds a secret, and, with
+  `OMC_PUBLIC_BOUNDARY=1`, when the public boundary rules refuse it or cannot be read.
+- A drain refuses an item in one of two ways:
+  - Temporary: the current session is off-record, the secret store cannot be read, or the public boundary rules cannot be read or checked.
+    The sink stops for this run, its entries stay in the queue and nothing is deleted. The next drain sends them once the cause is gone.
+  - Permanent: a source of the item is off-record, its title holds a secret, or a public boundary rule matches it. The sink skips that
+    item and logs the reason. Once no sink still names the item, it leaves the queue. A skipped Notion entry whose queue file names a page
+    logs that page: `pending` means its create call was in flight, so the page under the key may exist in Notion. The drain does not
+    archive it; it stays in Notion until removed there.
 - With the security policy `disableExternalLLM` only the Obsidian vault receives entries.
 
 ## How entries move

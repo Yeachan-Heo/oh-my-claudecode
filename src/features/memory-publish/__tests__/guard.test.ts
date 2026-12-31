@@ -21,6 +21,19 @@ function entry(overrides: Partial<PublishEntry> = {}): Omit<PublishEntry, 'sinks
 
 const queued = (): PublishEntry[] => listPublishQueue(project).map(name => readPublishEntry(publishQueueDir(project), name)!);
 
+/** A sink that records what it is given; the publish itself succeeds. */
+function recordingSink(name: 'obsidian' | 'gbrain' | 'notion'): PublishSink & { sent: string[] } {
+  const sent: string[] = [];
+  return {
+    name,
+    sent,
+    async publish(item) {
+      sent.push(item.key);
+      return { kind: 'done' };
+    },
+  };
+}
+
 beforeEach(() => {
   project = mkdtempSync(join(tmpdir(), 'omc-publish-guard-'));
   home = mkdtempSync(join(tmpdir(), 'omc-publish-guard-home-'));
@@ -74,9 +87,62 @@ describe('publish guard', () => {
     });
     expect(sent.sort()).toEqual(['gbrain:kept.md', 'obsidian:kept.md']);
     expect(logs).toHaveLength(2);
-    expect(logs).toEqual(expect.arrayContaining([expect.stringContaining('obsidian skipped held.md: it must not leave this computer')]));
-    expect(logs).toEqual(expect.arrayContaining([expect.stringContaining('gbrain skipped held.md: it must not leave this computer')]));
+    expect(logs).toEqual(expect.arrayContaining([expect.stringContaining('obsidian skipped held.md: a source of the item is off-record')]));
+    expect(logs).toEqual(expect.arrayContaining([expect.stringContaining('gbrain skipped held.md: a source of the item is off-record')]));
     expect(report.skipped).toBe(2);
+    expect(listPublishQueue(project)).toEqual([]);
+  });
+
+  it('keeps a queued entry while the current session is off-record, and sends it once the switch is off', async () => {
+    vi.stubEnv('OMC_MEMORY_PUBLISH_GBRAIN', '');
+    enqueuePublish(project, [entry({ key: 'kept.md' })]);
+    vi.stubEnv('OMC_OFF_RECORD', '1');
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'session-now');
+    setOffRecord({ sessionId: 'session-now', offRecord: true });
+    const sink = recordingSink('obsidian');
+    const report = await drainPublishQueue(project, [sink], { sleep: async () => {}, log: () => {} });
+    expect(sink.sent).toEqual([]);
+    expect(report.stopped.obsidian).toBe('this session is off-record');
+    expect(report.skipped).toBe(0);
+    expect(listPublishQueue(project)).toHaveLength(1);
+
+    setOffRecord({ sessionId: 'session-now', offRecord: false });
+    await drainPublishQueue(project, [sink], { sleep: async () => {}, log: () => {} });
+    expect(sink.sent).toEqual(['kept.md']);
+    expect(listPublishQueue(project)).toEqual([]);
+  });
+
+  it('keeps a queued entry while the public boundary rules cannot be read, and sends it once they can be read', async () => {
+    vi.stubEnv('OMC_MEMORY_PUBLISH_GBRAIN', '');
+    enqueuePublish(project, [entry()]);
+    const config = join(home, '.omc-config.json');
+    vi.stubEnv('OMC_PUBLIC_BOUNDARY', '1');
+    writeFileSync(config, '{');
+    const sink = recordingSink('obsidian');
+    const report = await drainPublishQueue(project, [sink], { sleep: async () => {}, log: () => {} });
+    expect(sink.sent).toEqual([]);
+    expect(report.stopped.obsidian).toBe('the public boundary rules cannot be read or checked');
+    expect(listPublishQueue(project)).toHaveLength(1);
+
+    writeFileSync(config, '{}\n');
+    await drainPublishQueue(project, [sink], { sleep: async () => {}, log: () => {} });
+    expect(sink.sent).toEqual(['auth.md']);
+    expect(listPublishQueue(project)).toEqual([]);
+  });
+
+  it('logs the unfinished Notion page of an entry refused for good, and drops the entry', async () => {
+    enqueuePublish(project, [entry({ key: 'held.md', sources: ['session-late'] })]);
+    const [name] = listPublishQueue(project);
+    const file = join(publishQueueDir(project), name);
+    writeFileSync(file, `${JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), sinks: ['notion'], notionPage: 'page-9' })}\n`);
+    vi.stubEnv('OMC_OFF_RECORD', '1');
+    setOffRecord({ sessionId: 'session-late', offRecord: true });
+    const logs: string[] = [];
+    const sink = recordingSink('notion');
+    await drainPublishQueue(project, [sink], { sleep: async () => {}, log: line => logs.push(line) });
+    expect(sink.sent).toEqual([]);
+    expect(logs).toEqual(expect.arrayContaining([expect.stringContaining('notion skipped held.md: a source of the item is off-record')]));
+    expect(logs).toEqual(expect.arrayContaining([expect.stringContaining('notion left the page of held.md unfinished: page-9')]));
     expect(listPublishQueue(project)).toEqual([]);
   });
 

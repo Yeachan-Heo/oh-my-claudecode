@@ -238,6 +238,24 @@ describe('stored secrets in a queued entry', () => {
     enqueuePublish(project, [entry('a.md')]);
     expect(listPublishQueue(project)).toEqual([]);
   });
+
+  it('keeps a queued entry while the secret store cannot be read, and sends it once the store reads again', async () => {
+    setSecret(join(omcHome, 'secrets'), { name: 'PUBLISH_TEST_VALUE', kind: 'protected', value });
+    enqueuePublish(project, [entry('a.md')]);
+    const store = join(omcHome, 'secrets', 'store.json');
+    const readable = readFileSync(store, 'utf8');
+    writeFileSync(store, '{');
+    const sink = fakeSink('obsidian');
+    const report = await drainPublishQueue(project, [sink], { sleep: noSleep, log: () => {} });
+    expect(sink.calls).toEqual([]);
+    expect(report.stopped.obsidian).toBe('the secret store cannot be read');
+    expect(listPublishQueue(project)).toHaveLength(1);
+
+    writeFileSync(store, readable);
+    await drainPublishQueue(project, [sink], { sleep: noSleep, log: () => {} });
+    expect(sink.calls).toEqual(['a.md']);
+    expect(listPublishQueue(project)).toEqual([]);
+  });
 });
 
 describe('drainPublishQueue', () => {

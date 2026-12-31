@@ -5,7 +5,7 @@
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
-import { outwardEntry } from './guard.js';
+import { checkOutwardEntry } from './guard.js';
 import {
   listPublishQueue,
   publishQueueDir,
@@ -58,7 +58,8 @@ const defaultSleep = (ms: number): Promise<void> => new Promise(resolve => setTi
 
 /**
  * Publishes the queued entries with the given sinks. An entry leaves the queue once no sink still names it. Each attempt passes the entry
- * through outwardEntry first: an entry that may not leave is skipped with a reason, and the sink does not see it.
+ * through checkOutwardEntry first. A refusal about the entry itself skips it with a reason, and the sink does not see it. A refusal about
+ * the publisher's state (an off-record session, an unreadable store or rules file) stops the sink, and the entry stays queued.
  */
 export async function drainPublishQueue(project: string, sinks: PublishSink[], options: DrainOptions = {}): Promise<DrainReport> {
   const sleep = options.sleep ?? defaultSleep;
@@ -125,11 +126,19 @@ async function publishWithRetry(
   progress: PublishProgress,
 ): Promise<{ kind: 'done' } | { kind: 'skip' } | { kind: 'stop'; reason: string }> {
   for (let attempt = 0; ; attempt++) {
-    // Asked again on every attempt: a source switched off-record while the drain runs holds the entry from its next attempt on.
-    const outward = outwardEntry(project, entry);
-    const result: PublishResult = outward === null
-      ? { kind: 'skip', reason: 'it must not leave this computer (off-record, a secret in the title, an unreadable secret store or a public boundary finding)' }
-      : await sink.publish(outward, progress);
+    // Asked again on every attempt: a session switched off-record or a store that stops reading while the drain runs holds the sink from
+    // its next attempt on, and a source switched off-record skips the entry from then on.
+    const check = checkOutwardEntry(project, entry);
+    if ('refusal' in check) {
+      if (check.refusal.kind === 'transient') return { kind: 'stop', reason: check.refusal.reason };
+      log(`[memory-publish] ${sink.name} skipped ${entry.key}: ${check.refusal.reason}`);
+      if (sink.name === 'notion' && entry.notionPage !== undefined) {
+        // The page was not finished: 'pending' means its create call was in flight, so the page under the key may exist in Notion.
+        log(`[memory-publish] notion left the page of ${entry.key} unfinished: ${entry.notionPage}`);
+      }
+      return { kind: 'skip' };
+    }
+    const result: PublishResult = await sink.publish(check.entry, progress);
     if (result.kind === 'done') return { kind: 'done' };
     if (result.kind === 'stop') return { kind: 'stop', reason: result.reason };
     if (result.kind === 'skip') {
