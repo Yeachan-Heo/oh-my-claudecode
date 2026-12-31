@@ -242,7 +242,22 @@ async function namesIn(dir, kind) {
   return dirents.filter((dirent) => (kind === 'dir' ? dirent.isDirectory() : dirent.isFile())).map((dirent) => dirent.name);
 }
 
-// Claude Code transcripts: projects/<folder>/<session>.jsonl, and with `includeSubagents` projects/<folder>/<session>/subagents/*.jsonl.
+// A subagent transcript is agent-<id>.jsonl (the name the usage ledger and the subagent hooks use); other files beside it are not transcripts.
+const SUBAGENT_TRANSCRIPT = /^agent-[A-Za-z0-9_-]{1,128}\.jsonl$/;
+// How many folders below a `subagents` folder the walk goes. Real layouts are shallow; the cap only bounds a tree that loops.
+const SUBAGENT_DEPTH_LIMIT = 16;
+
+// The agent transcripts in a `subagents` folder and in every folder below it, down to SUBAGENT_DEPTH_LIMIT. Links are not followed:
+// namesIn lists real folders and files only, so a link into the tree cannot make the walk loop, and the cap ends any loop that remains.
+async function subagentFiles(folder, depth = 0) {
+  const files = (await namesIn(folder, 'file')).filter((name) => SUBAGENT_TRANSCRIPT.test(name)).map((name) => join(folder, name));
+  if (depth === SUBAGENT_DEPTH_LIMIT) return files;
+  for (const name of await namesIn(folder, 'dir')) files.push(...await subagentFiles(join(folder, name), depth + 1));
+  return files;
+}
+
+// Claude Code transcripts: projects/<folder>/<session>.jsonl, and with `includeSubagents` the agent transcripts under
+// projects/<folder>/<session>/subagents/, at any depth (see subagentFiles).
 async function claudeFiles(claudeDir, includeSubagents) {
   const files = [];
   const projects = join(claudeDir, 'projects');
@@ -250,10 +265,7 @@ async function claudeFiles(claudeDir, includeSubagents) {
     const projectDir = join(projects, folder);
     for (const name of await namesIn(projectDir, 'file')) if (name.endsWith('.jsonl')) files.push(join(projectDir, name));
     if (!includeSubagents) continue;
-    for (const session of await namesIn(projectDir, 'dir')) {
-      const subagents = join(projectDir, session, 'subagents');
-      for (const name of await namesIn(subagents, 'file')) if (name.endsWith('.jsonl')) files.push(join(subagents, name));
-    }
+    for (const session of await namesIn(projectDir, 'dir')) files.push(...await subagentFiles(join(projectDir, session, 'subagents')));
   }
   return files.map((file) => ({ file, source: 'claude' }));
 }
@@ -276,7 +288,8 @@ async function codexFiles(codexDir) {
  * Transcripts modified inside the window, oldest first. The window starts `days` back, or at `since` when given; it ends at `until`
  * when given (by file modification time). `claudeDir` defaults to the Claude config directory, `codexDir` to the sessions under CODEX_HOME,
  * or ~/.codex when it is unset; pass
- * null to leave a source out. Transcripts are not opened here: a caller reads the ones it needs.
+ * null to leave a source out. With `includeSubagents`, the agent transcripts under each session's subagents/ folder are listed too, at any depth.
+ * Transcripts are not opened here: a caller reads the ones it needs.
  */
 export async function listTranscripts({
   days = 31,

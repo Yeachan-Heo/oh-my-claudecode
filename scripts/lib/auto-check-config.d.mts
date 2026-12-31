@@ -12,5 +12,8 @@ export function stopBudgetMs(raw: unknown): number;
 /** How to start an argv on this platform. Windows shims are started through cmd.exe. */
 export function spawnSpecFor(argv: string[], platform?: string, comspec?: string, pathEnv?: string): SpawnSpec;
 
+/** The working tree of `dir` and the repository it belongs to: `root` is the directory with the `.git` entry (or `dir` outside git), `key` the main repository of that tree. */
+export function repoOf(dir: string): { root: string; key: string };
+
 /** Whether the user config has at least one repository entry under `autoCheck.repos`. */
 export function hasAutoCheckEntries(): boolean;
