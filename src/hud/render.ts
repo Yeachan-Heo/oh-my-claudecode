@@ -649,6 +649,7 @@ export async function render(
       claudeCodeUpdateAvailable: context.claudeCodeUpdateAvailable ?? null,
       omcUnbuiltVersion: context.omcUnbuiltVersion ?? null,
       omcVersion: context.omcVersion ?? null,
+      agentCliUpdates: context.agentCliUpdates ?? null,
     });
     if (updateHints.length > 0) renderedDetail.set("updateHint", updateHints);
   }

@@ -14,6 +14,7 @@ import { DEFAULT_MISSION_BOARD_CONFIG } from './mission-board.js';
 import type { JevLiveState } from '../hooks/jev/live-state.js';
 import type { AccountPoolView } from './accounts-pool.js';
 import type { AttentionCache } from '../features/attention/index.js';
+import type { AgentCliUpdateState } from '../features/agent-cli-updates/state.js';
 
 // Re-export for convenience
 import type { AgentKind, IncomingAgentMessage } from './agent-kind.js';
@@ -480,6 +481,9 @@ export interface HudRenderContext {
 
   /** Latest available Claude Code version (null if up to date or unknown) */
   claudeCodeUpdateAvailable?: string | null;
+
+  /** Agent CLI versions from the state file; null when OMC_AGENT_CLI_UPDATE_CHECK is off */
+  agentCliUpdates?: AgentCliUpdateState | null;
 
   /** Total tool_use blocks seen in transcript */
   toolCallCount: number;

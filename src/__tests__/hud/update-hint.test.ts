@@ -1,8 +1,14 @@
 import { describe, it, expect, vi } from 'vitest';
-import { renderUpdateHints, resolveOmcUpdateState } from '../../hud/elements/update-hint.js';
+import {
+  isAgentCliUpdateCheckEnabled,
+  renderUpdateHints,
+  resolveOmcUpdateState,
+  updatesLine,
+} from '../../hud/elements/update-hint.js';
 import { render } from '../../hud/render.js';
 import { DEFAULT_HUD_CONFIG } from '../../hud/types.js';
 import type { HudRenderContext, HudConfig } from '../../hud/types.js';
+import type { AgentCliUpdateState } from '../../features/agent-cli-updates/state.js';
 
 // Keep the OMC banner deterministic: the test checkout would otherwise be
 // detected as a local install and append an "L" suffix.
@@ -204,6 +210,71 @@ describe('OMC unbuilt version notice', () => {
     );
 
     expect(output).not.toContain('not built');
+  });
+});
+
+function agentState(overrides: Partial<AgentCliUpdateState> = {}): AgentCliUpdateState {
+  return { used: {}, agents: {}, tried: {}, ...overrides };
+}
+
+describe('updatesLine', () => {
+  it('names each agent behind its latest version, without an update command', () => {
+    expect(
+      updatesLine(
+        agentState({
+          agents: {
+            gemini: { installed: '1.2.0', latest: '1.4.0' },
+            codex: { installed: '0.177.0', latest: '0.180.0' },
+          },
+        }),
+      ),
+    ).toBe('codex 0.180.0 (installed 0.177.0), gemini 1.4.0 (installed 1.2.0)');
+  });
+
+  it('returns null when nothing is behind', () => {
+    expect(updatesLine(agentState())).toBeNull();
+    expect(
+      updatesLine(agentState({ agents: { codex: { installed: '0.180.0', latest: '0.180.0' } } })),
+    ).toBeNull();
+  });
+
+  it('skips an agent whose latest version was already tried, but not a newer one', () => {
+    const agents = { codex: { installed: '0.177.0', latest: '0.180.0' } };
+    expect(updatesLine(agentState({ agents, tried: { codex: '0.180.0' } }))).toBeNull();
+    expect(updatesLine(agentState({ agents, tried: { codex: '0.179.0' } }))).toBe(
+      'codex 0.180.0 (installed 0.177.0)',
+    );
+  });
+
+  it('skips entries that are not plain x.y.z versions', () => {
+    expect(
+      updatesLine(agentState({ agents: { antigravity: { installed: '1.0.0', latest: 'nightly-2' } } })),
+    ).toBeNull();
+  });
+});
+
+describe('agent CLI update switch', () => {
+  it('is on only when OMC_AGENT_CLI_UPDATE_CHECK is exactly 1', () => {
+    expect(isAgentCliUpdateCheckEnabled({ OMC_AGENT_CLI_UPDATE_CHECK: '1' })).toBe(true);
+    expect(isAgentCliUpdateCheckEnabled({ OMC_AGENT_CLI_UPDATE_CHECK: '0' })).toBe(false);
+    expect(isAgentCliUpdateCheckEnabled({})).toBe(false);
+  });
+
+  it('shows the agent line when state is given and nothing when it is null', async () => {
+    const agents = { codex: { installed: '0.177.0', latest: '0.180.0' } };
+    const shown = stripAnsi(
+      await render(
+        createMinimalContext({ agentCliUpdates: agentState({ agents }) }),
+        createMinimalConfig(),
+      ),
+    );
+    expect(shown).toContain('[!] codex 0.180.0 (installed 0.177.0)');
+    expect(shown).not.toContain('omc update --agents');
+
+    const off = stripAnsi(
+      await render(createMinimalContext({ agentCliUpdates: null }), createMinimalConfig()),
+    );
+    expect(off).not.toContain('installed 0.177.0');
   });
 });
 
