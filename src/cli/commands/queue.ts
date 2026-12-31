@@ -110,7 +110,9 @@ export async function queueRunCommand(argv: string[]): Promise<number> {
     }
 
     try {
-      // A signal that arrived just before the slot was granted ends the run without starting the command.
+      // Yields to the event loop first: a signal that arrived during the acquisition is delivered to the handler only then.
+      // Such a signal ends the run without starting the command.
+      await new Promise<void>((resolve) => setImmediate(resolve));
       if (state.signal !== undefined) return signalExitCode(state.signal);
       const invocation = runInvocation(argv);
       const child = spawn(invocation.file, invocation.args, {

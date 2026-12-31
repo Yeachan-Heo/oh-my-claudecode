@@ -28,6 +28,8 @@ const REPORT_MS = 15_000;
 const UNKNOWN_LIFE_MS = 30 * 60 * 1000;
 const MAX_ANCESTORS = 64;
 const DEFAULT_MAX_WAIT_MS = 600_000;
+// How long a busy or unwritable queue lock is retried before the command starts without a slot. The wait for a slot has its own budget.
+const LOCK_WAIT_MS = 3000;
 
 // A pid names a process only in the PID namespace it was read in, so a ticket from another namespace is not checked by pid.
 const PID_NAMESPACE = currentPidNamespace();
@@ -328,8 +330,9 @@ export async function acquireCheckSlot({ command, cwd = process.cwd(), onWait, s
   if (process.platform === 'win32') return bypass('unsupported platform');
   try {
     const deadline = Date.now() + maxWaitMs;
-    if (await retryWhileBusy(heldByAncestor, deadline, signal)) return bypass('held by this session');
-    const ticket = await retryWhileBusy(() => enqueueCheckTicket({ label: labelOf(command), cwd }), deadline, signal);
+    const lockDeadline = Math.min(deadline, Date.now() + LOCK_WAIT_MS);
+    if (await retryWhileBusy(heldByAncestor, lockDeadline, signal)) return bypass('held by this session');
+    const ticket = await retryWhileBusy(() => enqueueCheckTicket({ label: labelOf(command), cwd }), lockDeadline, signal);
     const outcome = await waitForCheckSlot({ ticket, maxWaitMs: deadline - Date.now(), onWait, signal });
     if (outcome === 'timeout') return bypass('wait limit reached');
     return {

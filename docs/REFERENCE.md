@@ -463,7 +463,7 @@ export OMC_MAX_SIBLING_SESSIONS=4
 `omc queue` is a shared pool of check slots for the whole computer, so several sessions that run full test suites at once take turns. Nothing uses it unless a command is wrapped:
 
 - `omc queue` prints the slots in use and the runs waiting for one.
-- `omc queue run -- <command...>` waits for a free slot, then starts the command without a shell. Arguments are passed as they are, a space included. The exit status and the signals SIGINT, SIGTERM and SIGHUP are passed to the command; a command that ends by a signal exits with 128 plus the signal number. The slot is released when the command ends, however it ends.
+- `omc queue run -- <command...>` waits for a free slot, then starts the command without a shell. Arguments are passed as they are, a space included. SIGTERM and SIGHUP sent to `omc queue run` are passed on to the command. Ctrl+C reaches the command through the terminal, so SIGINT is not passed on again. `omc queue run` exits with the command's exit status; a command that ends by a signal exits with 128 plus the signal number. The slot is released when the command ends, however it ends.
 
 ```bash
 omc queue run -- npx vitest run
@@ -471,7 +471,7 @@ omc queue run -- npx vitest run
 
 **Behavior**:
 - A run waiting for a slot prints `[OMC] Waiting for a check slot: position 2 of 3 (2 slots). See: omc queue` on stderr when it starts to wait and every 15 seconds after that.
-- A run that waits more than 10 minutes, or that finds the queue off or unusable, starts without a slot. A command that is itself started under `omc queue run` (a descendant of the process holding a slot) starts at once.
+- A run that waits more than 10 minutes, or that finds the queue off or unusable, starts without a slot. A run that cannot take the queue's lock for 3 seconds, for example because the state folder is not writable, is treated the same way. A command that is itself started under `omc queue run` (a descendant of the process holding a slot) starts at once.
 - Each waiting or holding run is recorded under the OMC state root in `check-queue/`, with the label of the command (its program name, such as `vitest`), never the whole command. A record whose process has ended is removed on the next call.
 - The queue is bypassed, and the command starts at once, when `CI` is set to a non-empty value, when `OMC_CHECK_QUEUE=0`, on Windows, or when any error prevents the queue from being used.
 

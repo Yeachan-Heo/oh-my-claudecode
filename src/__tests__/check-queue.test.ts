@@ -5,7 +5,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { acquireCheckSlot, checkQueueSlots, listCheckTickets } from '../../scripts/lib/check-queue.mjs';
 
 const GIB = 2 ** 30;
@@ -198,6 +198,7 @@ describe('acquireCheckSlot', () => {
     const controller = new AbortController();
     const first = acquireCheckSlot({ command: ['vitest'], cwd: home, signal: controller.signal, maxWaitMs: 60_000 });
     const second = acquireCheckSlot({ command: ['tsc'], cwd: home, signal: controller.signal, maxWaitMs: 60_000 });
+    await vi.waitFor(() => expect(listCheckTickets().waiting).toHaveLength(2));
     const list = listCheckTickets();
     expect(list.slots).toBe(1);
     expect(list.holding.map((t) => t.label)).toEqual(['holder']);
