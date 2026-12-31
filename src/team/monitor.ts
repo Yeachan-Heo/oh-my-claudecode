@@ -211,7 +211,8 @@ function isWorkerParked(value: unknown): boolean {
 function isLeaderProcess(value: unknown): boolean {
   return isRecord(value) && isSafeCounter(value.pid) && value.pid > 0 && isNonEmptyString(value.start_identity)
     && (value.boot_id === null || isNonEmptyString(value.boot_id))
-    && (value.pid_namespace === null || isNonEmptyString(value.pid_namespace));
+    && (value.pid_namespace === null || isNonEmptyString(value.pid_namespace))
+    && (value.machine_id === undefined || value.machine_id === null || isNonEmptyString(value.machine_id));
 }
 
 /** A takeover keeps at most this many former leader sessions. */
@@ -892,10 +893,14 @@ export async function saveTeamConfigAtRevision(
   }, options.lockBound);
 }
 
-/** Whether two recorded leader processes name the same process: all four fields equal, or both absent. */
+/**
+ * Whether two recorded leader processes name the same process: pid, start identity, boot and pid namespace equal, and the machine ids
+ * equal where both are known. A record without a machine id (or with null) is not compared on it, so an unchanged process writes nothing.
+ */
 function sameLeaderProcess(a: TeamLeaderProcess | undefined, b: TeamLeaderProcess | undefined): boolean {
   if (!a || !b) return a === b;
-  return a.pid === b.pid && a.start_identity === b.start_identity && a.boot_id === b.boot_id && a.pid_namespace === b.pid_namespace;
+  return a.pid === b.pid && a.start_identity === b.start_identity && a.boot_id === b.boot_id && a.pid_namespace === b.pid_namespace
+    && (typeof a.machine_id !== 'string' || typeof b.machine_id !== 'string' || a.machine_id === b.machine_id);
 }
 
 /**
@@ -923,7 +928,7 @@ export async function rebindTeamLeaderSession(
     if (!current) throw new Error('team config is missing or not revisioned; the leader was not moved');
     if (current.config.leader_session_id !== fromSessionId) return false;
     const proposed: TeamConfig = { ...current.config, leader_session_id: toSessionId, state_revision: current.stateRevision + 1 };
-    const leaderProcess = nextLeaderProcess(current.config.leader_process, reading, fromSessionId === toSessionId);
+    const leaderProcess = nextLeaderProcess(current.config, reading, fromSessionId === toSessionId);
     if (fromSessionId === toSessionId && sameLeaderProcess(current.config.leader_process, leaderProcess)) return false;
     if (leaderProcess) proposed.leader_process = leaderProcess;
     else delete proposed.leader_process;

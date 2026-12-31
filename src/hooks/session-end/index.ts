@@ -943,11 +943,14 @@ async function waitForTransitionMarkerChange(markerPath: string, before: string 
 
 /**
  * A resume re-records the leader process of the teams this session already leads, so a restarted session does not keep a stale pid.
- * rebindTeamLeaderSession keeps the recorded process only when the reading names the same pid.
+ * rebindTeamLeaderSession keeps the recorded process while it is alive and the reading names another pid; a dead or unknown one is replaced.
+ * The process is read only when this session leads a team.
  */
-async function refreshOwnLeaderProcesses(root: string, sessionId: string, reading: LeaderReading): Promise<void> {
+async function refreshOwnLeaderProcesses(root: string, sessionId: string, readLeader: () => LeaderReading): Promise<void> {
   const { rebindTeamLeaderSession } = await import('../../team/monitor.js');
   const { teamNames } = await scanSessionOwnedTeams(root, sessionId);
+  if (teamNames.length === 0) return;
+  const reading = readLeader();
   for (const teamName of teamNames) {
     try {
       await rebindTeamLeaderSession(teamName, root, sessionId, sessionId, reading);
@@ -960,10 +963,20 @@ async function refreshOwnLeaderProcesses(root: string, sessionId: string, readin
 export async function rebindSessionOwnedTeamsOnTransition(directory: string, sessionId: string, source: string): Promise<string[]> {
   if (source !== 'clear' && source !== 'resume') return [];
   const root = teamTransitionRoot(directory);
-  // Read once per hook: each read is bounded by PROCESS_START_PROBE_TIMEOUT_MS, and the refresh and the hand-over share it.
+  // Read once per hook, and only when a team has to be written: each read is bounded by PROCESS_START_PROBE_TIMEOUT_MS, and the hand-over
+  // and the refresh share it.
   let reading: LeaderReading | undefined;
   const readLeader = (): LeaderReading => (reading ??= readLeaderReading());
-  if (source === 'resume') await refreshOwnLeaderProcesses(root, sessionId, readLeader());
+  try {
+    return await handOverMarkedTeams(root, sessionId, source, readLeader);
+  } finally {
+    // Also after an early exit of the marker handling: a resume refreshes the teams this session leads either way.
+    if (source === 'resume') await refreshOwnLeaderProcesses(root, sessionId, readLeader);
+  }
+}
+
+/** The marker part of the SessionStart hand-over: moves the teams of the sessions the marker names to `sessionId`. */
+async function handOverMarkedTeams(root: string, sessionId: string, source: string, readLeader: () => LeaderReading): Promise<string[]> {
   const hostPid = teamTransitionHostPid();
   const markerPath = teamTransitionMarkerPath(root, hostPid);
   // The probe comes first: a probe that fails keeps the marker for a later SessionStart of this host.

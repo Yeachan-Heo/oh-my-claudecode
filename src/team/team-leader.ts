@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
-import { hostProcess, pidNamespaceNow } from '../../scripts/lib/session-recover.mjs';
+import { machineIdNow, pidNamespaceNow } from '../../scripts/lib/session-recover.mjs';
+import { resolveHostPid } from '../../scripts/lib/session-owner.mjs';
 import { hostBootNow, isTeamFromEarlierBoot } from './host-boot.js';
 import {
   currentProcessStartIdentity,
@@ -32,55 +33,46 @@ function readStartIdentity(pid: number): string | null {
   }
 }
 
+/**
+ * The machine id a leader record names: the id host-boot.ts records. On macOS that id comes from a process (ioreg), which a hook does
+ * not start, so the record keeps null there.
+ */
+function recordedMachineId(): string | null {
+  return process.platform === 'darwin' ? null : machineIdNow();
+}
+
 /** The process that runs the leader session as a team records it. Undefined when its start identity cannot be read. Never throws. */
 export function leaderProcessOf(pid: number): TeamLeaderProcess | undefined {
   try {
     const startIdentity = readStartIdentity(pid);
     if (startIdentity === null) return undefined;
-    return { pid, start_identity: startIdentity, boot_id: currentBootId(), pid_namespace: pidNamespaceNow() };
+    return {
+      pid,
+      start_identity: startIdentity,
+      boot_id: currentBootId(),
+      pid_namespace: pidNamespaceNow(),
+      machine_id: recordedMachineId(),
+    };
   } catch {
     return undefined;
   }
 }
 
-/** The pid of the claude host of this process, or undefined when no host is found or the process chain cannot be read. */
-export function currentLeaderPid(): number | undefined {
-  try {
-    return hostProcess(process.ppid)?.pid;
-  } catch {
-    return undefined;
-  }
-}
-
-/** What a hook could read of the leader process. `pid` can be known while `process` is not, when its start identity is unreadable. */
+/** What a hook could read of the leader process. `pid` is always known; `process` is absent when its start identity is unreadable. */
 export interface LeaderReading {
-  pid?: number;
+  pid: number;
   process?: TeamLeaderProcess;
 }
 
+/** The host pid of the session, as the session owner reads it (resolveHostPid), and the process that pid names as a team records it. */
 export function readLeaderReading(): LeaderReading {
-  const pid = currentLeaderPid();
-  if (pid === undefined) return {};
+  const pid = resolveHostPid();
   const leaderProcess = leaderProcessOf(pid);
   return leaderProcess ? { pid, process: leaderProcess } : { pid };
 }
 
 export function currentLeaderProcess(): TeamLeaderProcess | undefined {
   return readLeaderReading().process;
-}
-
-/**
- * The leader process a team records after a leader rebind. A readable process wins. Without one, a resume of the same session keeps the
- * recorded process only when the reading names the same pid; a hand-over to another session, or an unknown pid, clears it.
- */
-export function nextLeaderProcess(
-  current: TeamLeaderProcess | undefined,
-  reading: LeaderReading,
-  sameSession: boolean,
-): TeamLeaderProcess | undefined {
-  if (reading.process) return reading.process;
-  if (sameSession && reading.pid !== undefined && current?.pid === reading.pid) return current;
-  return undefined;
 }
 
 export type TeamLeaderState = 'alive' | 'dead' | 'unknown';
@@ -116,16 +108,28 @@ const DEFAULT_READERS: TeamLeaderReaders = {
 
 /**
  * Whether the leader process of a team is alive, judged by the rules in order; the first one that applies decides.
- * A team from an earlier boot is dead. Anything that cannot be compared is unknown, never dead.
+ * A leader record that names another machine is unknown, whatever its pid says. A team from an earlier boot is dead, unless its leader
+ * record belongs to this boot. Anything that cannot be compared is unknown, never dead.
  */
 export function describeTeamLeader(
   config: Pick<TeamConfig, 'host_boot' | 'leader_process'>,
   readers: TeamLeaderReaders = DEFAULT_READERS,
 ): TeamLeaderDescription {
   const now = readers.hostBoot();
-  if (isTeamFromEarlierBoot(config, now)) return { state: 'dead', reason: 'previous_boot' };
-
   const leader = config.leader_process;
+  if (leader && typeof leader.machine_id === 'string' && leader.machine_id !== now.machine_id) {
+    return { state: 'unknown', reason: 'foreign_host' };
+  }
+
+  // Probed at most once: the start identity decides whether a record without a boot id belongs to this boot, and whether it is alive.
+  // Only the leader record is ever passed in.
+  let sameStart: boolean | undefined;
+  const hasRecordedStart = (current: TeamLeaderProcess): boolean =>
+    (sameStart ??= readers.startIdentity(current.pid) === current.start_identity);
+  const fromThisBoot = (current: TeamLeaderProcess): boolean =>
+    current.boot_id !== null ? current.boot_id === readers.bootId() : hasRecordedStart(current);
+  if (isTeamFromEarlierBoot(config, now) && !(leader && fromThisBoot(leader))) return { state: 'dead', reason: 'previous_boot' };
+
   if (!leader) return { state: 'unknown', reason: 'no_record' };
 
   const bootId = readers.bootId();
@@ -136,8 +140,7 @@ export function describeTeamLeader(
 
   if (readers.processEnded(leader)) return { state: 'dead', reason: 'process_ended' };
 
-  const observed = readers.startIdentity(leader.pid);
-  if (observed !== null && observed === leader.start_identity) return { state: 'alive', reason: 'same_process' };
+  if (hasRecordedStart(leader)) return { state: 'alive', reason: 'same_process' };
   return { state: 'unknown', reason: 'unreadable' };
 }
 
@@ -146,4 +149,22 @@ export function observeTeamLeader(
   readers?: TeamLeaderReaders,
 ): TeamLeaderState {
   return describeTeamLeader(config, readers).state;
+}
+
+/**
+ * The leader process a team records after a leader rebind. A readable process wins, except that a resume of the same session keeps the
+ * recorded process while it is alive and the reading names another pid. Without a readable process, a resume keeps the recorded process
+ * only when the reading names the same pid; a hand-over to another session, or a dead or unknown recorded process, clears it.
+ */
+export function nextLeaderProcess(
+  config: Pick<TeamConfig, 'host_boot' | 'leader_process'>,
+  reading: LeaderReading,
+  sameSession: boolean,
+  readers: TeamLeaderReaders = DEFAULT_READERS,
+): TeamLeaderProcess | undefined {
+  const current = config.leader_process;
+  if (sameSession && current && reading.pid !== current.pid && describeTeamLeader(config, readers).state === 'alive') return current;
+  if (reading.process) return reading.process;
+  if (sameSession && current && reading.pid === current.pid) return current;
+  return undefined;
 }

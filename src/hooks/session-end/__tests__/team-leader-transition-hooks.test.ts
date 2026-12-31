@@ -32,7 +32,7 @@ function markerPath(): string {
   return path.join(dir, '.omc', 'state', 'team-leader-transition', `${process.pid}.json`);
 }
 
-function readConfig(): { leader_session_id?: string; state_revision: number } {
+function readConfig(): { leader_session_id?: string; leader_process?: { pid: number }; state_revision: number } {
   return JSON.parse(fs.readFileSync(absPath(dir, TeamPaths.config(TEAM)), 'utf8'));
 }
 
@@ -70,7 +70,7 @@ interface PluginHookRun { stdout: string; stderr: string }
 // Runs a plugin hook script the way Claude Code does: the payload on stdin, the host pid in OMC_SESSION_OWNER_PID.
 // The hook's stdout and stderr come back so an assertion on its effect can print why the hook did nothing.
 // A run that does not start or exits non-zero throws with both streams in the message.
-function runPluginHook(script: string, payload: Record<string, unknown>): PluginHookRun {
+function runPluginHook(script: string, payload: Record<string, unknown>, env: Record<string, string> = {}): PluginHookRun {
   const run = spawnSync(process.execPath, [path.join(REPO_ROOT, 'scripts', script)], {
     input: JSON.stringify(payload),
     cwd: dir,
@@ -78,6 +78,7 @@ function runPluginHook(script: string, payload: Record<string, unknown>): Plugin
       ...process.env,
       CLAUDE_PLUGIN_ROOT: REPO_ROOT,
       OMC_SESSION_OWNER_PID: String(process.pid),
+      ...env,
     },
     encoding: 'utf8',
     timeout: 60_000,
@@ -128,6 +129,20 @@ describe('team leader hand-over through the plugin hooks', () => {
     });
     expect(readConfig().leader_session_id).toBe(NEW_SESSION);
     expect(fs.existsSync(markerPath())).toBe(false);
+  });
+
+  it('scripts/session-start.mjs on /resume records OMC_SESSION_OWNER_PID as the leader pid of the teams the session leads', () => {
+    writeTeam(OLD_SESSION);
+
+    runPluginHook('session-start.mjs', {
+      session_id: OLD_SESSION,
+      transcript_path: path.join(dir, 'transcript.jsonl'),
+      cwd: dir,
+      hook_event_name: 'SessionStart',
+      source: 'resume',
+    }, { OMC_SESSION_OWNER_PID: String(process.ppid) });
+    expect(readConfig().leader_process?.pid).toBe(process.ppid);
+    expect(readConfig().state_revision).toBe(2);
   });
 });
 
