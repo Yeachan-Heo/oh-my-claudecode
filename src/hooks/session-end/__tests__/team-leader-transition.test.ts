@@ -4,6 +4,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { resolveSessionStatePaths } from '../../../lib/worktree-paths.js';
+import type { LeaderReading } from '../../../team/team-leader.js';
+import type { TeamLeaderProcess } from '../../../team/types.js';
 
 vi.mock('../callbacks.js', () => ({
   triggerStopCallbacks: vi.fn(async () => undefined),
@@ -54,6 +56,18 @@ vi.mock('../../../team/monitor.js', async () => {
   };
 });
 
+const leaderMocks = vi.hoisted(() => ({
+  reading: null as null | (() => LeaderReading),
+}));
+
+vi.mock('../../../team/team-leader.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../team/team-leader.js')>();
+  return {
+    ...actual,
+    readLeaderReading: () => (leaderMocks.reading ? leaderMocks.reading() : actual.readLeaderReading()),
+  };
+});
+
 vi.mock('../../../team/team-owner-epoch.js', async () => {
   const actual = await vi.importActual<typeof import('../../../team/team-owner-epoch.js')>('../../../team/team-owner-epoch.js');
   return {
@@ -77,6 +91,8 @@ const INSTANCE = '11111111-1111-4111-8111-111111111111';
 const OLD_SESSION = '22222222-2222-4222-8222-222222222221';
 const NEW_SESSION = '22222222-2222-4222-8222-222222222222';
 const SUCCESSOR_SESSION = '22222222-2222-4222-8222-222222222223';
+const LEADER_A: TeamLeaderProcess = { pid: 4101, start_identity: 'linux:900001', boot_id: 'boot-a', pid_namespace: 'pidns-a' };
+const LEADER_B: TeamLeaderProcess = { pid: 4202, start_identity: 'linux:900002', boot_id: 'boot-a', pid_namespace: 'pidns-a' };
 
 let dir: string;
 let previousOwnerPid: string | undefined;
@@ -85,11 +101,11 @@ function markerPath(): string {
   return path.join(dir, '.omc', 'state', 'team-leader-transition', `${process.pid}.json`);
 }
 
-function readConfig(): { leader_session_id?: string; state_revision: number } {
+function readConfig(): { leader_session_id?: string; leader_process?: TeamLeaderProcess; state_revision: number } {
   return JSON.parse(fs.readFileSync(absPath(dir, TeamPaths.config(TEAM)), 'utf8'));
 }
 
-function writeTeam(leaderSessionId: string): void {
+function writeTeam(leaderSessionId: string, leaderProcess?: TeamLeaderProcess): void {
   const configPath = absPath(dir, TeamPaths.config(TEAM));
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   fs.writeFileSync(configPath, JSON.stringify({
@@ -110,6 +126,7 @@ function writeTeam(leaderSessionId: string): void {
     state_revision: 1,
     instance_id: INSTANCE,
     leader_session_id: leaderSessionId,
+    ...(leaderProcess ? { leader_process: leaderProcess } : {}),
   }));
   const manifestPath = absPath(dir, TeamPaths.manifest(TEAM));
   fs.writeFileSync(manifestPath, JSON.stringify({
@@ -394,5 +411,68 @@ describe('team leader handover on /clear and /resume', () => {
 
     expect(runtimeMocks.shutdownTeamV2).not.toHaveBeenCalled();
     expect(readConfig().leader_session_id).toBe(OLD_SESSION);
+  });
+});
+
+describe('team leader process on /clear and /resume', () => {
+  afterEach(() => {
+    leaderMocks.reading = null;
+  });
+
+  it('clear records the successor leader process in the same revision as its session id', async () => {
+    writeTeam(OLD_SESSION, LEADER_A);
+    leaderMocks.reading = () => ({ pid: LEADER_B.pid, process: LEADER_B });
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
+    expect(readConfig()).toMatchObject({ leader_session_id: NEW_SESSION, leader_process: LEADER_B, state_revision: 2 });
+  });
+
+  it('a hand-over whose process cannot be read removes the old leader process', async () => {
+    writeTeam(OLD_SESSION, LEADER_A);
+    leaderMocks.reading = () => ({ pid: LEADER_A.pid });
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([TEAM]);
+    expect(readConfig().leader_session_id).toBe(NEW_SESSION);
+    expect(readConfig().leader_process).toBeUndefined();
+    expect(readConfig().state_revision).toBe(2);
+  });
+
+  it('resume of the same session with a new process replaces the recorded one', async () => {
+    writeTeam(OLD_SESSION, LEADER_A);
+    leaderMocks.reading = () => ({ pid: LEADER_B.pid, process: LEADER_B });
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, OLD_SESSION, 'resume')).resolves.toEqual([]);
+    expect(readConfig()).toMatchObject({ leader_session_id: OLD_SESSION, leader_process: LEADER_B, state_revision: 2 });
+  });
+
+  it('resume of the same session with the same process writes nothing and keeps the revision', async () => {
+    writeTeam(OLD_SESSION, LEADER_A);
+    const configPath = absPath(dir, TeamPaths.config(TEAM));
+    const before = fs.readFileSync(configPath, 'utf8');
+    leaderMocks.reading = () => ({ pid: LEADER_A.pid, process: { ...LEADER_A } });
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, OLD_SESSION, 'resume')).resolves.toEqual([]);
+    expect(fs.readFileSync(configPath, 'utf8')).toBe(before);
+    expect(readConfig().state_revision).toBe(1);
+  });
+
+  it('resume with an unreadable process of the same pid keeps the recorded one', async () => {
+    writeTeam(OLD_SESSION, LEADER_A);
+    leaderMocks.reading = () => ({ pid: LEADER_A.pid });
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, OLD_SESSION, 'resume')).resolves.toEqual([]);
+    expect(readConfig()).toMatchObject({ leader_session_id: OLD_SESSION, leader_process: LEADER_A, state_revision: 1 });
+  });
+
+  it('resume with an unreadable process of another pid removes the recorded one', async () => {
+    writeTeam(OLD_SESSION, LEADER_A);
+    leaderMocks.reading = () => ({ pid: LEADER_B.pid });
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, OLD_SESSION, 'resume')).resolves.toEqual([]);
+    expect(readConfig().leader_session_id).toBe(OLD_SESSION);
+    expect(readConfig().leader_process).toBeUndefined();
+    expect(readConfig().state_revision).toBe(2);
   });
 });
