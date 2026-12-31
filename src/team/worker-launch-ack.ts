@@ -1966,7 +1966,8 @@ export async function recordWorkerLaunchEndedByReboot(
         || !isValidProcessStartIdentity(record.process_start_identity)) return false;
       if (process.platform !== 'win32' && !isPositiveProcessId(record.process_group_id)) return false;
       const recordedBootId = recordedBootIdOf(record);
-      if (recordedBootId === undefined || currentBootId === null || recordedBootId === currentBootId) return false;
+      if (recordedBootId === undefined || currentBootId === null || !BOOT_ID.test(currentBootId)
+        || recordedBootId === currentBootId) return false;
       // A live process with the recorded identity is still the provider, whatever the boot ids say; only a dead or reused pid ended.
       const liveness = await isProcessIdentityLive(record.pid, record.process_start_identity, Date.now() + 1_000);
       if (liveness !== 'dead' && liveness !== 'mismatch') return false;

@@ -18,7 +18,7 @@ const KERN_BOOT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 // The IOPlatformUUID of this macOS machine, once a read succeeded. It does not change within a process.
 let ioPlatformMachineId: string | null = null;
 // The boot session UUID of this macOS boot, once a read succeeded. It does not change within a process.
-let darwinBootId: string | null | undefined;
+let darwinBootId: string | null = null;
 
 function readIoPlatformMachineId(): string | null {
   try {
@@ -58,8 +58,7 @@ export function readBootId(): string | null {
     }
   }
   if (process.platform === 'darwin') {
-    if (darwinBootId === undefined) darwinBootId = readDarwinBootId();
-    return darwinBootId;
+    return darwinBootId ??= readDarwinBootId();
   }
   return null;
 }

@@ -92,6 +92,17 @@ describe('hostBootNow', () => {
     expect(hostBootNow().boot_id).toBeNull();
   });
 
+  it('reads the macOS boot session id again after a failed read', async () => {
+    const id = '11111111-1111-4111-8111-111111111111';
+    const spawnSync = vi.fn()
+      .mockReturnValueOnce({ status: null, stdout: '' })
+      .mockReturnValue({ status: 0, stdout: `${id}\n` });
+    const { readBootId } = await loadHostBootWithIoreg(spawnSync);
+    setPlatform('darwin');
+    expect([readBootId(), readBootId(), readBootId()]).toEqual([null, id, id]);
+    expect(spawnSync).toHaveBeenCalledTimes(2);
+  });
+
   it('ignores a malformed macOS boot session id', async () => {
     const spawnSync = vi.fn((...args: unknown[]) => (args[0] === '/usr/sbin/sysctl'
       ? { status: 0, stdout: 'boot-earlier\n' }
