@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createPostMergeSuppressedHookDir } from '../merge-config.js';
-import { git } from './helpers/merge-fixture.js';
+import { git, useMergeFixture } from './helpers/merge-fixture.js';
+import { createCommandCwdHelpers } from './helpers/leader-command-cwd-fixture.js';
 
 const tempDirs: string[] = [];
 
@@ -49,5 +50,32 @@ describe.skipIf(process.platform === 'win32')('merge hook wrapper link targets',
     expect(wrapped.stderr).toBe('validator-ran\n');
     expect(readFileSync(rejectLog, 'utf8')).toBe('rejecting\n');
     expect(existsSync(trackedLog)).toBe(false);
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('merge hooks in a folder with a newline in its name', () => {
+  const context = useMergeFixture();
+  const { mergeWorkerData } = createCommandCwdHelpers(context);
+
+  it.each([
+    ['an absolute path, and publishes', false, 0],
+    ['an absolute path, and obeys a rejecting hook', false, 1],
+    ['a relative path to an untracked folder, and publishes', true, 0],
+    ['a relative path to an untracked folder, and obeys a rejecting hook', true, 1],
+  ])('runs a hook from %s', async (_name, relative, status) => {
+    const { repoRoot } = context.config;
+    const folder = 'my\nhooks\n';
+    const hooks = join(repoRoot, relative ? '' : '..', folder);
+    const log = join(repoRoot, '..', 'hook.log');
+    mkdirSync(hooks);
+    writeFileSync(join(hooks, 'pre-merge-commit'), `#!/bin/sh\necho ran >> '${log}'\nexit ${status}\n`, { mode: 0o755 });
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    git(repoRoot, 'config', 'core.hooksPath', relative ? folder : hooks);
+
+    const { sha } = await mergeWorkerData();
+    expect(readFileSync(log, 'utf8')).toContain('ran\n');
+    expect(context.ancestryStatus(sha)).toBe(status);
   });
 });
