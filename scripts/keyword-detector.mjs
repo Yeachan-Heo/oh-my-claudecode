@@ -2840,8 +2840,8 @@ function plainText(value) {
 }
 
 /**
- * Work refs (opt-in: OMC_WORK_REFS=1). Records the issue or PR number that the prompt names and the one of the checked-out branch
- * for this session. When another live session holds the same number, the user gets one system message per pair; nothing is blocked.
+ * Work refs (opt-in: OMC_WORK_REFS=1). Records the issue or PR number that the prompt names, the one of the checked-out branch, and the
+ * one the teleported worktree holding the directory names, for this session. When another live session holds the same number, the user gets one system message per pair; nothing is blocked.
  * An off-record session, and a prompt that is the off-record command, record nothing. The module loads only while the switch is on.
  * Any failure leaves the hook unchanged.
  */
@@ -2859,6 +2859,7 @@ async function attachWorkRefNotice(prompt, sessionId, directory) {
     const asked = [
       fromPrompt && { ...fromPrompt, source: 'prompt' },
       fromBranch && { ...fromBranch, source: 'branch' },
+      ...work.worktreeRefsOf(directory),
     ].filter(Boolean);
     if (asked.length === 0) {
       work.touchWorkSession({ sessionId, cwd: directory, pid });

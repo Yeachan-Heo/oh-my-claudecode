@@ -1,10 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
-import { captureAsk, cdCommand, sharedProjectDir } from '../../scripts/lib/wishlist.mjs';
+import { captureAsk, cdCommand, openAsks, sharedProjectDir, stampAskOwner } from '../../scripts/lib/wishlist.mjs';
 import { recordWorkRef } from '../../scripts/lib/work-refs.mjs';
 import { attentionCommand, renderAttentionText } from '../cli/commands/attention.js';
 import { collectAttention, HOST_NOTICE, type AttentionItem, type HostRead } from '../features/attention/index.js';
@@ -450,10 +450,15 @@ describe('overview text and clipping', () => {
   });
 });
 
-/** Records a question in the omc root of a directory and lists the directory in ask-projects, as the ask_later tool does. */
-function askIn(dir: string, question: string): void {
+/**
+ * Records a question in the omc root of a directory and lists the directory in ask-projects, as the ask_later tool does. With a
+ * session id, the session owns the question, as the PostToolUse of ask_later stamps it.
+ */
+function askIn(dir: string, question: string, sessionId?: string): void {
   const omcRoot = getOmcRoot(sharedProjectDir(dir), process.env);
-  expect(captureAsk(omcRoot, { question, assumption: 'wait' }).status).toBe('accepted');
+  const captured = captureAsk(omcRoot, { question, assumption: 'wait' });
+  expect(captured.status).toBe('accepted');
+  if (sessionId !== undefined) expect(stampAskOwner(omcRoot, captured.ask_id ?? '', { session_id: sessionId })).toBe(true);
   const registry = getGlobalOmcStatePath('ask-projects');
   mkdirSync(registry, { recursive: true });
   writeFileSync(join(registry, `${basename(dir)}.json`), JSON.stringify({ schema_version: 1, omc_root: omcRoot, project: sharedProjectDir(dir) }));
@@ -495,6 +500,42 @@ describe('collectOverview: questions', () => {
     expect((await collectOverview({ cwd: home, env: bare })).asks).toEqual([]);
     expect((await collectOverview({ cwd: home, env: { ...bare, OMC_WISHLIST: '0' } })).asks).toEqual([]);
     expect((await collectOverview({ cwd: home, env: { ...bare, OMC_WISHLIST: '1' } })).asks).toHaveLength(1);
+  });
+
+  it('leaves out a question of a session switched off-record with --exclude-off-record, and counts it', async () => {
+    hostRows([]);
+    const id = 'off-ask-0001';
+    askIn(repo, 'Secret question?', id);
+    askIn(other, 'Open question?');
+    expect(setOffRecord({ sessionId: id, offRecord: true }, { ...env, OMC_OFF_RECORD: '1' })).toBe(true);
+    const questionsEnv = { ...env, OMC_WISHLIST: '1' };
+
+    const shown = await collectOverview({ cwd: home, env: questionsEnv });
+    expect(asked(shown)).toHaveLength(2);
+    expect(shown.hidden_off_record).toBe(0);
+
+    const hidden = await collectOverview({ cwd: home, env: questionsEnv, excludeOffRecord: true });
+    expect(asked(hidden)).toEqual([`${sharedProjectDir(other)}|Open question?`]);
+    expect(hidden.hidden_off_record).toBe(1);
+    const text = renderOverviewText(hidden);
+    expect(text).not.toContain('Secret question?');
+    expect(text).toContain('1 off-record not shown');
+  });
+
+  it('leaves out the questions of a project whose directory is gone, and deletes none', async () => {
+    hostRows([]);
+    askIn(repo, 'Keep the old endpoint?');
+    const omcRoot = getOmcRoot(sharedProjectDir(other), process.env);
+    expect(captureAsk(omcRoot, { question: 'Lost project?', assumption: 'wait' }).status).toBe('accepted');
+    const registry = getGlobalOmcStatePath('ask-projects');
+    mkdirSync(registry, { recursive: true });
+    const entry = join(registry, 'gone.json');
+    writeFileSync(entry, JSON.stringify({ schema_version: 1, omc_root: omcRoot, project: join(root, 'gone') }));
+
+    const overview = await collectOverview({ cwd: home, env: { ...env, OMC_WISHLIST: '1' } });
+    expect(asked(overview)).toEqual([`${sharedProjectDir(repo)}|Keep the old endpoint?`]);
+    expect(existsSync(entry)).toBe(true);
+    expect(openAsks(omcRoot).map((ask) => ask.question)).toEqual(['Lost project?']);
   });
 });
 

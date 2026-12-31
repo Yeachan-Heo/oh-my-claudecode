@@ -708,13 +708,18 @@ export function askStopText(named) {
   return lines.join('\n');
 }
 
+/** A command with OMC_WISHLIST=1 set for it: `OMC_WISHLIST=1 <command>`, or `$env:OMC_WISHLIST='1'; <command>` on win32. */
+function withWishlistSwitch(command, platform) {
+  if (platform === 'win32') return `$env:OMC_WISHLIST='1'; ${command}`;
+  return `OMC_WISHLIST=1 ${command}`;
+}
+
 /**
  * The shell command that answers an open ask from its project: `cd <project> && OMC_WISHLIST=1 omc answer <ask_id> <text>`, or
  * `cd <project>; $env:OMC_WISHLIST='1'; omc answer <ask_id> <text>` on win32. `omc answer` refuses without OMC_WISHLIST=1, so it is set.
  */
 export function askAnswerCommand(project, askId, platform = process.platform) {
-  if (platform === 'win32') return cdCommand(project, `$env:OMC_WISHLIST='1'; omc answer ${askId} <text>`, platform);
-  return cdCommand(project, `OMC_WISHLIST=1 omc answer ${askId} <text>`, platform);
+  return cdCommand(project, withWishlistSwitch(`omc answer ${askId} <text>`, platform), platform);
 }
 
 const START_ASKS_MAX = 3;
@@ -739,6 +744,8 @@ export function askStartText(omcRoot, project, now = new Date()) {
   for (const ask of open.slice(0, START_ASKS_MAX)) {
     lines.push(`- ${startQuestion(ask.question)}`, `  ${askAnswerCommand(project, ask.ask_id)}`);
   }
-  if (open.length > START_ASKS_MAX) lines.push(`+${open.length - START_ASKS_MAX} more: omc attention --agents`);
+  if (open.length > START_ASKS_MAX) {
+    lines.push(`+${open.length - START_ASKS_MAX} more: ${withWishlistSwitch('omc attention --agents', process.platform)}`);
+  }
   return lines.join('\n');
 }

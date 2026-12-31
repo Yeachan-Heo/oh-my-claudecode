@@ -6,6 +6,7 @@
 import { readClaudeAgents } from '../../../scripts/lib/jev-pool.mjs';
 import { findWorkRefs, repoName, type WorkIntent, type WorkRefSource } from '../../../scripts/lib/work-refs.mjs';
 import { listPullRequestBindings, SESSION_PR_SWITCH } from '../../features/session-pr/store.js';
+import { terminalText } from '../../lib/terminal-text.js';
 import { resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 
 export interface RefsOptions {
@@ -114,7 +115,7 @@ function clock(at: string): string {
   return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
 }
 
-/** One text line of a ref: the state, then the session or folder, then the time when live, then the source. */
+/** One text line of a ref: the state, then the session or folder, then the time when live, then the source. Escaped for the terminal. */
 function lineText(line: RefLine): string {
   const label = line.intent === 'mention' ? 'only mentioned' : LABEL[line.source];
   const who = line.sessionName ?? line.sessionId ?? '-';
@@ -122,7 +123,7 @@ function lineText(line: RefLine): string {
   if (line.state === 'bound') rest = [who, `(${label})`];
   else if (line.state === 'live') rest = [who, line.cwd ?? '-', `since ${clock(line.at)}`, `(${label})`];
   else rest = [line.cwd ?? '-', `(${label})`];
-  return `  ${line.state.padEnd(10)}  ${rest.join('  ')}`;
+  return terminalText(`  ${line.state.padEnd(10)}  ${rest.join('  ')}`);
 }
 
 /** The text of the lines, grouped under a `#number  repo` header per number and repository, in first-seen order. */
@@ -134,7 +135,7 @@ function renderText(lines: RefLine[]): string[] {
   }
   const out: string[] = [];
   for (const [header, group] of groups) {
-    out.push(header);
+    out.push(terminalText(header));
     for (const line of group) out.push(lineText(line));
   }
   return out;
@@ -161,7 +162,7 @@ export function refsCommand(reference: string | undefined, options: RefsOptions 
     }
     if (lines.length === 0) {
       console.log(number === undefined
-        ? `Nobody is working on any number in ${repo ?? 'any repository'}.`
+        ? `Nobody is working on any number in ${terminalText(repo ?? 'any repository')}.`
         : `Nobody is working on #${number}.`);
       return 0;
     }

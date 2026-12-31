@@ -3198,7 +3198,7 @@ omc team wait <team-name> [--timeout <minutes>] [--silence <minutes>] [--json]  
 omc team read <team-name> <worker> [--cursor <value>] [--limit <1-200>] [--json]   # What a worker did, from its conversation or its panel; the last line gives the cursor for the next read
 omc team list [--all] [--json]      # Open teams on this computer, then the closed teams of this project (10 newest; --all for all); `omc team ls` is the same command
 omc team show <team-name|instance-id> [--json]   # Status hint of an open team, or the record of a closed team
-omc refs [number] [--all] [--json]   # Who works on an issue or pull request number: work first (live sessions, teleported worktrees, and pull requests bound by hand when OMC_SESSION_PR=1), then sessions that only mention it; without a number, every number of the repository; --all for every repository. Reads only
+omc refs [number] [--all] [--json]   # Who works on an issue or pull request number: work first (live sessions, teleported worktrees, and pull requests bound by hand when OMC_SESSION_PR=1; these come from the current project only, also with --all), then sessions that only mention it; without a number, every number of the repository; --all for every repository. Reads only
 omc moa list [--json]                # Show the mixture-of-agents presets of the provider profile (docs/PROVIDER-WORKERS.md)
 OMC_COMPUTER=1 omc computer doctor   # Check computer-use prerequisites (on Linux: that DISPLAY is set; the X server is not probed)
 tail -20 .omc/state/agent-replay-*.jsonl

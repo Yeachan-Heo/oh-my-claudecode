@@ -36,12 +36,17 @@ let root: string;
 let repo: string;
 let bin: string;
 
-/** A child-process environment without the switches and state overrides the tests set themselves. */
+/**
+ * A child-process environment without the switches and state overrides the tests set themselves. The entrypoint and the team
+ * worker mark a run that is not the one the user reads, so a test run from inside Claude Code would drop the SessionStart questions.
+ */
 function baseEnv(home: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, USERPROFILE: home, OMC_NOTIFY: '0' };
   delete env.OMC_WISHLIST;
   delete env.OMC_STATE_DIR;
   delete env.OMC_ATTENTION;
+  delete env.CLAUDE_CODE_ENTRYPOINT;
+  delete env.OMC_TEAM_WORKER;
   return env;
 }
 
@@ -335,16 +340,23 @@ describe('SessionStart open questions', () => {
     expect(systemMessage).toContain('4 questions wait');
     expect(ids.slice(0, 3).every((id) => systemMessage.includes(id))).toBe(true);
     expect(systemMessage).not.toContain(ids[3]);
-    expect(systemMessage).toContain('+1 more');
+    const listCommand = process.platform === 'win32' ? "$env:OMC_WISHLIST='1'; omc attention --agents" : 'OMC_WISHLIST=1 omc attention --agents';
+    expect(systemMessage).toContain(`+1 more: ${listCommand}`);
     expect(systemMessage).toContain('OMC_WISHLIST=1 omc answer');
     // The questions are the person's; the model context gets none of them.
     for (const question of QUESTIONS) expect(additionalContext).not.toContain(question);
   }, 30_000);
 
   it('adds nothing about questions without the switch', () => {
-    captureQuestion(join(repo, '.omc'), 'Keep the old endpoint?', new Date());
+    const id = captureQuestion(join(repo, '.omc'), 'Keep the old endpoint?', new Date());
 
-    expect(sessionStart({}).systemMessage).not.toContain('questions wait');
+    const { systemMessage, additionalContext } = sessionStart({});
+    // One question reads `question waits`, so the plural alone would pass with the questions shown: check the singular too.
+    expect(systemMessage).not.toContain('question waits');
+    expect(systemMessage).not.toContain('questions wait');
+    expect(systemMessage).not.toContain('for your answer');
+    expect(systemMessage).not.toContain(id);
+    expect(additionalContext).not.toContain('Keep the old endpoint?');
   }, 30_000);
 
   it('leaves out a question older than 14 days and keeps a fresh one', () => {

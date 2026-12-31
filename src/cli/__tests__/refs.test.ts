@@ -1,10 +1,17 @@
 import { type ChildProcess, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { recordWorkRef, recordWorktreeRef } from '../../../scripts/lib/work-refs.mjs';
+import { getGlobalOmcStatePath } from '../../../scripts/lib/global-state-root.mjs';
+import { readClaudeAgents } from '../../../scripts/lib/jev-pool.mjs';
+import { recordWorkRef, recordWorktreeRef, worktreeRefsOf } from '../../../scripts/lib/work-refs.mjs';
 import { refsCommand } from '../commands/refs.js';
+
+vi.mock('../../../scripts/lib/jev-pool.mjs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../scripts/lib/jev-pool.mjs')>();
+  return { ...actual, readClaudeAgents: vi.fn(actual.readClaudeAgents) };
+});
 
 let home: string;
 let savedOmcHome: string | undefined;
@@ -111,5 +118,58 @@ describe('omc refs', () => {
 
     expect(code).toBe(0);
     expect(out).toEqual(['Nobody is working on #999.']);
+  });
+
+  it('writes the control characters of a session name as escapes in the text output', () => {
+    const repoDir = join(home, 'shop');
+    mkdirSync(repoDir);
+    recordWorkRef({
+      sessionId: 'checkout-fix',
+      cwd: repoDir,
+      pid: livePid(),
+      ref: { number: 45, repo: 'shop', intent: 'work', source: 'prompt' },
+    });
+    vi.mocked(readClaudeAgents).mockReturnValueOnce({
+      agents: [{ sessionId: 'checkout-fix', name: 'fix\x1b[2Jnow' }],
+    } as ReturnType<typeof readClaudeAgents>);
+
+    const { code, out } = capture(() => refsCommand('45', { cwd: repoDir }));
+
+    expect(code).toBe(0);
+    expect(out[1]).toContain('fix\\x1b[2Jnow');
+    expect(out.join('\n')).not.toContain('\x1b');
+  });
+});
+
+describe('work-refs records of a teleported worktree', () => {
+  it('reads the record of the checkout root above a directory inside the worktree', () => {
+    const worktree = join(home, 'Workspace', 'shop-45');
+    mkdirSync(join(worktree, 'src', 'deep'), { recursive: true });
+    writeFileSync(join(worktree, '.git'), 'gitdir: /elsewhere\n');
+    recordWorktreeRef({ cwd: worktree, number: 45, repo: 'shop' });
+
+    expect(worktreeRefsOf(join(worktree, 'src', 'deep'))).toEqual([
+      { number: 45, repo: 'shop', intent: 'work', source: 'teleport' },
+    ]);
+  });
+
+  it('reads no record from a checkout that has none', () => {
+    const worktree = join(home, 'Workspace', 'shop-46');
+    mkdirSync(worktree, { recursive: true });
+    writeFileSync(join(worktree, '.git'), 'gitdir: /elsewhere\n');
+
+    expect(worktreeRefsOf(worktree)).toEqual([]);
+  });
+
+  it('keeps a record whose parent directory is missing, and removes one whose parent exists', () => {
+    const recordFiles = () => readdirSync(getGlobalOmcStatePath('work-refs')).filter((name) => name.endsWith('.json')).length;
+    recordWorktreeRef({ cwd: join(home, 'unmounted', 'shop-1'), number: 1, repo: 'shop' });
+    expect(recordFiles()).toBe(1);
+
+    const present = join(home, 'present');
+    mkdirSync(present);
+    // The directory is gone while its parent exists: the write that follows removes this record at once.
+    recordWorktreeRef({ cwd: join(present, 'shop-2'), number: 2, repo: 'shop' });
+    expect(recordFiles()).toBe(1);
   });
 });

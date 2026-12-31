@@ -1480,6 +1480,23 @@ ${wishes}
       }
     }
 
+    // Open questions (OMC_WISHLIST=1): the person reads them as a system message, not the model. A failure adds nothing.
+    // The conditions are those of scripts/session-start.mjs: a top-level session (no agent, no team worker, no headless run) that
+    // starts, resumes or clears, and not a lean worker start.
+    const headlessRun = ['sdk-cli', 'sdk-ts', 'sdk-py', 'session-summary'].includes(process.env.CLAUDE_CODE_ENTRYPOINT);
+    const topLevelSession = !data.agent_id && !data.agentId && !process.env.OMC_TEAM_WORKER && !headlessRun;
+    const leanWorkerStart = process.env.OMC_WORKER_LEAN_START === '1' && Boolean(process.env.OMC_TEAM_WORKER);
+    if (process.env.OMC_WISHLIST === '1' && !leanWorkerStart && topLevelSession && ['startup', 'resume', 'clear'].includes(data.source)) {
+      try {
+        const { askStartText, sharedProjectDir } = await import(pathToFileURL(join(__dirname, 'lib', 'wishlist.mjs')).href);
+        const project = sharedProjectDir(directory);
+        const askLines = askStartText(await resolveOmcStateRoot(project), project);
+        if (askLines) userMessages.push(askLines);
+      } catch {
+        // unreadable questions add nothing to the start
+      }
+    }
+
     // Opt-in (OMC_WHATS_NEW_NOTICE=1): switches that wait for a decision.
     if (process.env.OMC_WHATS_NEW_NOTICE === '1') {
       try {

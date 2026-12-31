@@ -499,11 +499,14 @@ export async function collectOverview(options: {
   const hostInfos = await Promise.all(host.rows.map((row) => hostInfoOf(row, isOff)));
   const workerFacts = await Promise.all(workers.map(({ team, worker }) => factsOf(team, worker, hostInfos)));
 
-  // The questions of this project and of every project that asked one. They are read only with OMC_WISHLIST=1.
+  // The questions of this project and of every project that asked one, of the projects whose directory is still there: the
+  // others are left out of the overview and nothing is deleted. They are read only with OMC_WISHLIST=1.
   const questionsOn = env.OMC_WISHLIST === '1';
   const askedProjects = questionsOn ? askProjects() : [];
   const askSources = questionsOn
-    ? [{ omcRoot: getOmcRoot(sharedProjectDir(cwd), env), project: sharedProjectDir(cwd) }, ...askedProjects]
+    ? [{ omcRoot: getOmcRoot(sharedProjectDir(cwd), env), project: sharedProjectDir(cwd) }, ...askedProjects].filter(
+        (source) => existsSync(source.project),
+      )
     : [];
 
   // The directories to read: this one, the host sessions', the teams' and their workers', and the projects that asked a question;
@@ -629,13 +632,21 @@ export async function collectOverview(options: {
     items.push(item);
   }
 
+  // A question asked by a session switched off-record goes with the session, and is counted with it. A question whose asking
+  // session is not on record stays.
+  const asks = openAsksOf(askSources).filter((ask) => {
+    if (!excludeOffRecord || ask.session_id === null || !isOff(ask.session_id)) return true;
+    hiddenOffRecord += 1;
+    return false;
+  });
+
   return clipOverview({
     schema_version: 1,
     generated_at: new Date(now).toISOString(),
     host: attention.host,
     rows,
     items,
-    asks: openAsksOf(askSources),
+    asks,
     unreadable_teams: teams.unreadable,
     hidden_finished: hiddenFinished,
     hidden_off_record: hiddenOffRecord,
