@@ -319,6 +319,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_TEAM_DISPATCH_LOCK_TIMEOUT_MS` | `15000` | Time to wait for the team dispatch lock in milliseconds. Values are clamped to 1000 to 120000. |
 | `OMC_TEAM_PREFLIGHT` | `0` | Set to `1` to turn on the check that runs before a team starts. With it on, a start that would fail is refused before any pane opens, such as Claude workers under the root account. |
 | `OMC_TEAM_PREFLIGHT_SKIP` | _(unset)_ | Comma-separated codes of start checks to skip. Only `claude_root_bypass` can be skipped now; a missing program cannot. |
+| `OMC_TEAM_WORKER_REPORTS` | `0` | Set to `1` to have a Claude team worker whose turn ends with a provider error (such as a rate limit or a login problem) write the error code and its class to `provider-failure.json` in the worker's directory under the team state root, and message the leader once: the same error in the same launch attempt sends no second message within 10 minutes. Only `1` turns it on. The file never holds the error details or the reply text, nothing is resumed, and the file is removed when a later turn ends normally. |
 | `OMC_TELEGRAM_NOTIFIER_BOT_TOKEN` | _(unset)_ | Telegram bot token for notifications (`OMC_TELEGRAM_BOT_TOKEN` is read too). |
 | `OMC_TELEGRAM_NOTIFIER_CHAT_ID` | _(unset)_ | Telegram chat ID for notifications. |
 | `OMC_TELEGRAM_NOTIFIER_UID` | _(unset)_ | Last fallback for the Telegram chat ID, read after the other chat ID variables. |

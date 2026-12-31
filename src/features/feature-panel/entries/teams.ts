@@ -1624,6 +1624,27 @@ const settings: SettingEntry[] = [
     ],
   },
   {
+    kind: 'option',
+    name: 'OMC_TEAM_WORKER_REPORTS',
+    feature: 'team-runtime',
+    title: 'Report provider errors of workers',
+    summary: 'When a usage limit or login problem stops a Claude worker, tell the leader and show it in omc team status.',
+    switch: { kind: 'env', env: 'OMC_TEAM_WORKER_REPORTS', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'The error code is written to provider-failure.json in the state folder of the worker, without the error details or the reply, and removed when a later turn ends normally.',
+      },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'The team leader gets one message about the error; the same error is not reported again for 10 minutes.',
+      },
+    ],
+  },
+  {
     kind: 'value',
     name: 'OMC_TEAM_WORKTREE_MODE',
     feature: 'team-runtime',
