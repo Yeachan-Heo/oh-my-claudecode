@@ -11268,18 +11268,17 @@ export async function monitorTeamV2(
       currentTaskId !== "";
     let turnsWithoutProgress = 0;
     if (tracksTurnProgress && heartbeat !== null) {
-      // Keep the turn baseline across polls so a burst followed by a quiet
-      // poll still counts as no meaningful turn progress.
-      const legacyBaseline =
-        previousSnapshot !== null &&
-        previousTurnBaseline === undefined &&
-        previousTaskId === currentTaskId;
-      const baselineTurnCount =
-        previousTurnBaseline?.task_id === currentTaskId
-          ? previousTurnBaseline.turn_count
-          : legacyBaseline
-            ? (previousSnapshot.workerTurnCountByName[w.name] ?? 0)
-            : heartbeat.turn_count;
+      // Turns are counted from the previous poll. A poll without new turns keeps
+      // the earlier baseline, so a burst followed by silence stays reported.
+      const previousTurns = previousSnapshot?.workerTurnCountByName[w.name] ?? 0;
+      let baselineTurnCount = heartbeat.turn_count;
+      if (previousTaskId === currentTaskId) {
+        baselineTurnCount =
+          heartbeat.turn_count === previousTurns &&
+          previousTurnBaseline?.task_id === currentTaskId
+            ? previousTurnBaseline.turn_count
+            : previousTurns;
+      }
       turnsWithoutProgress = Math.max(0, heartbeat.turn_count - baselineTurnCount);
       workerTurnBaselineByName[w.name] = {
         task_id: currentTaskId,

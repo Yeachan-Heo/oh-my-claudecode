@@ -399,6 +399,41 @@ describe('monitorTeamV2 pane-based stall inference', () => {
     }
   });
 
+  it('does not add up the turns of a worker that takes a few turns between polls', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-turn-pace-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    const workerDir = join(teamStateRoot(cwd, 'demo-team'), 'workers', 'worker-1');
+    await mkdir(workerDir, { recursive: true });
+    mocks.tmuxExecAsync.mockImplementation(async (args: string[]) => ({
+      stdout: args[0] === 'capture-pane' ? '> \n' : '',
+      stderr: '',
+    }));
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      // Steady work, then a burst, then steady work again: only the burst is flagged.
+      const polls: Array<[number, number]> = [[0, 0], [3, 3], [6, 3], [9, 3], [9, 3], [16, 7], [16, 7], [18, 2]];
+      for (const [index, [turnCount, expected]] of polls.entries()) {
+        vi.setSystemTime(new Date(Date.UTC(2026, 11, 31, 11, 0, index)));
+        const updatedAt = new Date().toISOString();
+        await writeFile(join(workerDir, 'status.json'), JSON.stringify({
+          state: 'working', current_task_id: '1', updated_at: updatedAt,
+        }), 'utf-8');
+        await writeFile(join(workerDir, 'heartbeat.json'), JSON.stringify({
+          pid: 1, last_turn_at: updatedAt, turn_count: turnCount, alive: true,
+        }), 'utf-8');
+        const worker = (await monitorTeamV2('demo-team', cwd))?.workers[0];
+        expect([index, worker?.turnsWithoutProgress, worker?.stallReason]).toEqual(
+          [index, expected, expected > 5 ? 'no_meaningful_turn_progress' : undefined],
+        );
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does not flag a worker when pane evidence shows active work despite missing reports', async () => {
     cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-active-'));
     isolateFixtureRoot(cwd);
