@@ -173,18 +173,20 @@ const AgeCutoffFileSchema = z.object({ schema_version: z.literal(1), cutoffs: z.
 /** The saved cutoffs file. A field this code does not know is kept on the file and on each cutoff, so a later write does not drop it. */
 type AgeCutoffFile = { schema_version: 1; cutoffs: AgeCutoff[]; [field: string]: unknown };
 
-/** The saved cutoffs file; an empty one when the file is missing or unreadable (an unreadable file is replaced on the next save). */
+/** The saved cutoffs file; an empty one only when the file does not exist. Read, parse, and validation failures throw so a run stops instead of dropping its durable cutoffs. */
 function readAgeCutoffs(globalRoot: string): AgeCutoffFile {
-  const path = ageCutoffsPath(globalRoot);
-  const empty: AgeCutoffFile = { schema_version: 1, cutoffs: [] };
-  if (!existsSync(path)) return empty;
+  let raw: string;
   try {
-    const parsed = AgeCutoffFileSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')));
-    if (parsed.success) return parsed.data;
-  } catch {
-    // Not JSON: treated as none below.
+    raw = readFileSync(ageCutoffsPath(globalRoot), 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { schema_version: 1, cutoffs: [] };
+    throw error;
   }
-  return empty;
+  const parsed = AgeCutoffFileSchema.safeParse(JSON.parse(raw));
+  if (!parsed.success) {
+    throw new Error(`invalid age-cutoffs.json: ${parsed.error.issues.map((issue) => issue.message).join('; ')}`);
+  }
+  return parsed.data;
 }
 
 function sameStart(a: unknown, b: unknown): boolean {
@@ -205,13 +207,16 @@ function writeAgeCutoffs(globalRoot: string, rows: AgeRow[]): void {
   const file = readAgeCutoffs(globalRoot);
   const cutoffs = file.cutoffs;
   for (const row of rows) {
+    // Every saved estimate whose start matches the row still governs it through sameStart() at verdict time, so all of them get a
+    // fresh retention timestamp; refreshing only an exact boot match would let retention prune a cutoff that still applies.
+    const matching = cutoffs.filter((entry) => sameStart(entry.boot_time, row.boot));
+    for (const entry of matching) {
+      entry.newest_ms = Math.max(entry.newest_ms, row.at);
+      entry.at = new Date(nowMs).toISOString();
+    }
     // Each distinct boot estimate is kept on its own: tolerance matches pairwise at verdict time, so merging into one entry would
     // hide the estimate from sessions that are not within tolerance of it.
-    const existing = cutoffs.find((entry) => entry.boot_time === row.boot);
-    if (existing) {
-      existing.newest_ms = Math.max(existing.newest_ms, row.at);
-      existing.at = new Date(nowMs).toISOString();
-    } else {
+    if (!matching.some((entry) => entry.boot_time === row.boot)) {
       cutoffs.push({ boot_time: row.boot, newest_ms: row.at, at: new Date(nowMs).toISOString() });
     }
   }
@@ -261,7 +266,7 @@ function ageVerdicts(
 /**
  * Age verdicts whose saved cutoff snapshot and cutoff save happen under the age-cutoffs lock. A concurrent `auto` that saves a cutoff
  * cannot then resume the newest session and have SessionStart rewrite its record while this run judges from an older snapshot.
- * Throws when the lock cannot be taken or the cutoffs cannot be saved: without them, a later run could resume what this one leaves out.
+ * Throws when the lock cannot be taken, the saved cutoffs cannot be read, or they cannot be saved: without them, a later run could resume what this one leaves out.
  */
 function ageVerdictsLocked(
   globalRoot: string,
@@ -494,7 +499,7 @@ export async function recoverAutoCommand(
     verdicts = ageVerdictsLocked(globalRoot, candidates, bootTime);
   } catch (error) {
     // A resumed session leaves the scan, and only the saved cutoff then keeps the older ones of its start out of a later run.
-    out(`age cutoffs not saved: ${errorMessage(error)}; nothing resumed`);
+    out(`age cutoffs not available: ${errorMessage(error)}; nothing resumed`);
     return 1;
   }
   const sids: string[] = [];
