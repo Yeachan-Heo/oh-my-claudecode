@@ -14,8 +14,8 @@ import { loadConfig } from '../../config/loader.js';
 import { parseRemoteUrl, getProvider } from '../../providers/index.js';
 import type { ProviderName, GitProvider } from '../../providers/types.js';
 import { validateWorktreeRemovalTarget } from '../../lib/worktree-cleanup-safety.js';
-import { githubReviewRemote, resolveBaseCommit, resolveForkSource } from '../../lib/fork-source.js';
-import type { ForkBase, ForkSource, ForkSourceResult } from '../../lib/fork-source.js';
+import { githubReviewRemote, resolveBaseCommit, resolveForkSource } from './fork-source.js';
+import type { ForkBase, ForkSource, ForkSourceResult } from './fork-source.js';
 import {
   preserveDirtyWorktree,
   preserveMaxBytesFromEnv,

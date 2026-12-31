@@ -5,7 +5,7 @@
  */
 
 import { execFileSync } from 'child_process';
-import { parseRemoteUrl } from '../providers/index.js';
+import { parseRemoteUrl } from '../../providers/index.js';
 
 export interface ForkSource {
   /** The source repository as `owner/repo`. */
