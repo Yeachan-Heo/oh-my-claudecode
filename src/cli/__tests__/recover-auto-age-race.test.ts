@@ -1,10 +1,10 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ProcessLookup } from '../../features/session-recovery/scan.js';
 
 /** Runs once, just before the state path of this mode is looked up for this session. */
-const race = vi.hoisted(() => ({ mode: '', sessionId: '', resume: null as (() => void) | null }));
+const race = vi.hoisted(() => ({ mode: '', sessionId: '', resume: null as ((path: string) => void) | null }));
 
 vi.mock('../../lib/worktree-paths.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../lib/worktree-paths.js')>();
@@ -14,7 +14,7 @@ vi.mock('../../lib/worktree-paths.js', async (importOriginal) => {
       if (race.resume && args[0] === race.mode && args[1] === race.sessionId) {
         const resume = race.resume;
         race.resume = null;
-        resume();
+        resume(actual.resolveSessionStatePaths(...args).sessionScoped);
       }
       return actual.resolveSessionStatePaths(...args);
     },
@@ -66,6 +66,23 @@ describe('omc recover auto while another window resumes the newest session', () 
       expect(race.resume).toBeNull();
       expect(auto.lines).toContainEqual(expect.stringContaining('early: skipped, stopped before the restart'));
     }
+    expect(startedSessions(f)).toEqual([]);
+  });
+
+  it.each([
+    ['cannot be read', (path: string) => {
+      rmSync(path);
+      mkdirSync(path);
+    }],
+    ['is not JSON', (path: string) => writeFileSync(path, '{')],
+    ['is not a record', (path: string) => writeFileSync(path, '[]')],
+  ])('resumes nothing when the record of the newest session %s any more', async (_name, damage) => {
+    const f = lateResumesAt('recover');
+    race.resume = damage;
+    const auto = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: alive }, auto.out)).toBe(1);
+    expect(race.resume).toBeNull();
+    expect(auto.lines).toContainEqual(expect.stringMatching(/^age cutoffs not available: .*; nothing resumed$/));
     expect(startedSessions(f)).toEqual([]);
   });
 

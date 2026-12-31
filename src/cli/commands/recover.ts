@@ -23,12 +23,11 @@ import { type ProcessLookup, type RecoverCandidate, type SessionScan, scanSessio
 import {
   type DismissResult,
   dismissOffers,
-  interruptionOf,
   type OfferTarget,
   offerOfInterruption,
   offersUnreadableMessage,
   readOffers,
-  readSessionRecoverRecord,
+  readSessionRecoverRecordStrict,
   markLaunching,
   type ReservationOwner,
   reserveOffer,
@@ -256,11 +255,12 @@ function ageVerdicts(
     if (candidate.reason !== 'boot-changed') return [];
     // Another window may have started the session since the scan: its record no longer names this interruption, so its new
     // activity is not part of the cohort.
-    const record = readSessionRecoverRecord(candidate.omcRoot, candidate.sessionId);
+    // A record that cannot be read now is not a changed one: without its activity, older sessions of its start would be resumed.
+    const record = readSessionRecoverRecordStrict(candidate.omcRoot, candidate.sessionId);
     if (interruptionOfRecord(record) !== candidate.interruption) return [];
     const at = lastActivityMs(candidate);
     // A resume before the activity was read can have changed it.
-    if (interruptionOf(candidate.omcRoot, candidate.sessionId) !== candidate.interruption) return [];
+    if (interruptionOfRecord(readSessionRecoverRecordStrict(candidate.omcRoot, candidate.sessionId)) !== candidate.interruption) return [];
     const recordedBoot = record?.bootTime;
     const boot = typeof recordedBoot === 'number' ? recordedBoot : null;
     return at === undefined ? [] : [{ candidate, at, boot }];
@@ -284,7 +284,7 @@ function ageVerdicts(
 /**
  * Age verdicts whose saved cutoff snapshot and cutoff save happen under the age-cutoffs lock. A concurrent `auto` that saves a cutoff
  * cannot then resume the newest session and have SessionStart rewrite its record while this run judges from an older snapshot.
- * Throws when the lock cannot be taken, the saved cutoffs cannot be read, or they cannot be saved: without them, a later run could resume what this one leaves out.
+ * Throws when the lock cannot be taken, a session record or the saved cutoffs cannot be read, or they cannot be saved: without them, a later run could resume what this one leaves out.
  */
 function ageVerdictsLocked(
   globalRoot: string,

@@ -61,11 +61,33 @@ export function readSessionRecoverRecord(omcRoot: string, sessionId: string): Re
     return null;
   }
   try {
-    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
-    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? (parsed as RecoverRecord) : null;
+    return parseRecoverRecord(readFileSync(path, 'utf8'));
   } catch {
     return null;
   }
+}
+
+function parseRecoverRecord(text: string): RecoverRecord | null {
+  const parsed: unknown = JSON.parse(text);
+  return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? (parsed as RecoverRecord) : null;
+}
+
+/**
+ * The same for a decision that must not take an unreadable record for a missing one: only a file that does not exist gives null.
+ * Any other failure to read or parse it throws.
+ */
+export function readSessionRecoverRecordStrict(omcRoot: string, sessionId: string): RecoverRecord | null {
+  const path = resolveSessionStatePaths('recover', sessionId, undefined, { omcRoot, fileName: 'recover.json' }).sessionScoped;
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  const record = parseRecoverRecord(text);
+  if (!record) throw new Error(`${path} is not a session record`);
+  return record;
 }
 
 /** The interruption the session record of this session names now (see interruptionOfRecord). */
