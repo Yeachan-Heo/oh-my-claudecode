@@ -14,7 +14,7 @@ import { sendControl } from '../../acp/control.js';
 import { runAcpTurn } from '../../acp/turn.js';
 import { probeAdapter, reapOrphans } from '../../acp/doctor.js';
 import { loginReport } from '../../acp/credentials.js';
-import { isPidAlive, listSessions, resolveSessionTarget, saveSession, touch } from '../../acp/registry.js';
+import { isPidAlive, isTurnOwnerAlive, listSessions, resolveSessionTarget, saveSession, touch } from '../../acp/registry.js';
 import { AcpError } from '../../acp/jsonrpc.js';
 
 /** Exit code of a turn that was cancelled (SIGINT convention). */
@@ -170,7 +170,9 @@ export function acpCommand(): Command {
       assertAcpEnabled();
       const record = resolveSessionTarget(options.cwd, target);
       // A one-shot run takes no cancel: a record closed here would hide a run that still works, also from `doctor --reap`.
-      if (record.mode === 'run' && record.status === 'running' && record.ownerPid !== undefined && isPidAlive(record.ownerPid)) {
+      // A run record that `spawn --resume` continues has a control endpoint and takes the cancel as a session does.
+      const takesCancel = record.mode === 'session' || record.controlEndpoint !== undefined;
+      if (!takesCancel && record.status === 'running' && isTurnOwnerAlive(options.cwd, record)) {
         console.error(
           `${record.id} is not closed: its run is still going (pid ${record.ownerPid}). Ctrl-C in its terminal stops it; ` +
             'a run in the background stops when that process gets SIGTERM. ' +
@@ -181,7 +183,7 @@ export function acpCommand(): Command {
       }
       // Closed first: the turn that ends after the cancel keeps the record closed.
       saveSession(touch({ ...record, status: 'closed' }));
-      if (record.status === 'running' && record.mode === 'session') {
+      if (record.status === 'running' && takesCancel) {
         try {
           await sendControl(record.controlEndpoint, { op: 'cancel' }, record.id);
         } catch (error) {

@@ -134,6 +134,21 @@ function isClaimStale(content: string): boolean {
   return current !== null && current !== startedAt;
 }
 
+/**
+ * Whether the process that runs the turn of a record still runs. The claim of the turn tells it from another process that got the same pid;
+ * without a claim to read (a turn of an older omc) the pid alone decides.
+ */
+export function isTurnOwnerAlive(cwd: string, record: SessionRecord): boolean {
+  if (record.ownerPid === undefined || !isPidAlive(record.ownerPid)) return false;
+  let claim: string;
+  try {
+    claim = readFileSync(join(acpDir(cwd), `${record.id}.claim`), 'utf8');
+  } catch {
+    return true;
+  }
+  return !isClaimStale(claim);
+}
+
 /** A pid that is running, or that belongs to another user (EPERM). */
 export function isPidAlive(pid: number): boolean {
   try {

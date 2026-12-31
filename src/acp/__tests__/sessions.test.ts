@@ -147,6 +147,30 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
     expect(readSession(cwd, 'acp-dead-run')?.status).toBe('closed');
   });
 
+  it('close closes a one-shot run whose pid now belongs to another process', async () => {
+    const { cwd } = projectWithAlias(['--mode', 'pong']);
+    saveSession({ id: 'acp-reused-pid', alias: 'stub', cwd, mode: 'run', status: 'running', ownerPid: process.pid, createdAt: OLD, updatedAt: OLD });
+    const claim = join(getOmcRoot(cwd), 'state', 'acp', 'acp-reused-pid.claim');
+    writeFileSync(claim, JSON.stringify({ pid: process.pid, startedAt: 'the start of another process' }));
+
+    expect(await runAcp(['close', '--cwd', cwd])).toEqual(['closed acp-reused-pid']);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it('close cancels the turn of a one-shot run that spawn --resume continues', async () => {
+    const { cwd, log } = projectWithAlias(['--mode', 'pong', '--delay-ms', '5000']);
+    const id = 'acp-crashed-run';
+    saveSession({
+      id, alias: 'stub', cwd, mode: 'run', status: 'running', agentSessionId: 'agent-s1', ownerPid: await deadPid(), createdAt: OLD, updatedAt: OLD,
+    });
+    const turn = runAcp(['spawn', '--cwd', cwd, '--task', 'again', '--resume', id]);
+    await waitForLog(log, 'prompt again');
+
+    expect(await runAcp(['close', id, '--cwd', cwd])).toEqual([`closed ${id}`]);
+    await turn;
+    expect(readSession(cwd, id)).toMatchObject({ status: 'closed', lastStopReason: 'cancelled' });
+  }, 20_000);
+
   it('close still closes a session and cancels its running turn', async () => {
     const { cwd, log } = projectWithAlias(['--mode', 'pong', '--delay-ms', '5000']);
     const turn = runAcp(['spawn', 'stub', '--cwd', cwd, '--task', 'ping', '--mode', 'session', '--label', 'demo']);
