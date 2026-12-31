@@ -76,6 +76,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'finalize-config.mjs',
   'finalize-receipts.mjs',
   'finalize-verdict.mjs',
+  'global-state-root.mjs',
   'jev-failure-series.mjs',
   'jev-failure-signature.mjs',
   'jev-mask.mjs',
@@ -104,6 +105,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'secret-store.mjs',
   'secret-substitute.mjs',
   'session-guard.mjs',
+  'session-owner.mjs',
   'shell-options.mjs',
   'shell-parse.mjs',
   'shell-wrappers.mjs',
@@ -121,6 +123,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'windows-search.mjs',
   'wishlist.mjs',
   'work-context.mjs',
+  'worker-conversation.mjs',
   'workflow-profile-runtime.mjs',
   'workflow-stage-prompts.mjs',
 ];
