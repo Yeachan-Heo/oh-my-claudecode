@@ -51,6 +51,9 @@ export interface RecoverCandidate {
   configDir: string | null;
 }
 
+/** A session that counts only for the age of others. It has no kind: telling it would read the whole transcript, and this session is never listed. */
+export type AgeSession = Omit<RecoverCandidate, 'kind'>;
+
 /** A session whose recorded host could not be read this time. It is neither listed as interrupted nor resumed. */
 export interface UnknownSession {
   sessionId: string;
@@ -66,7 +69,7 @@ export interface SessionScan {
    * Sessions with a record from before a restart that are not candidates: the host could not be read, or another live Claude process
    * has its pid now. They are never resumed, but their activity counts for the age of the other sessions of their start.
    */
-  ageOnly: RecoverCandidate[];
+  ageOnly: AgeSession[];
   /** Files that exist but could not be read or parsed, or have a field of the wrong type, each with its error. Sessions can be missing from this scan because of them. */
   unreadable: string[];
 }
@@ -289,14 +292,13 @@ function unknownOf(session: JudgedSession): UnknownSession {
   };
 }
 
-function candidateOf(session: JudgedSession, bootTime: number): RecoverCandidate {
+function ageSessionOf(session: JudgedSession, bootTime: number): AgeSession {
   const { record } = session;
   const transcriptPath = typeof record.transcript_path === 'string' ? record.transcript_path : undefined;
   const restarted = restartedSince(record, bootTime);
   return {
     sessionId: session.sessionId,
     interruption: interruptionOfRecord(record),
-    kind: classify(transcriptPath),
     reason: restarted ? 'boot-changed' : 'host-exited',
     projectRoot: session.projectRoot,
     omcRoot: session.omcRoot,
@@ -308,6 +310,11 @@ function candidateOf(session: JudgedSession, bootTime: number): RecoverCandidate
   };
 }
 
+function candidateOf(session: JudgedSession, bootTime: number): RecoverCandidate {
+  const context = ageSessionOf(session, bootTime);
+  return { ...context, kind: classify(context.transcriptPath) };
+}
+
 /**
  * Interrupted sessions (a gone host) and unknown ones (a host that cannot be read this time). A host of another machine or pid
  * namespace is not judged, so it is neither. A session that is unknown in one place and gone in another is only a candidate.
@@ -316,7 +323,7 @@ export function scanSessions(options: ScanOptions = {}): SessionScan {
   const bootTime = options.bootTime ?? bootTimeNow();
   const candidates: RecoverCandidate[] = [];
   const unknown: UnknownSession[] = [];
-  const ageOnly: RecoverCandidate[] = [];
+  const ageOnly: AgeSession[] = [];
   const reader = new ScanReader();
   for (const session of judgeSessions(reader, options)) {
     // A session is listed once, even when more than one state root holds it with a gone host.
@@ -333,7 +340,7 @@ export function scanSessions(options: ScanOptions = {}): SessionScan {
       continue;
     }
     if (foreignHost(session.record) || !hostUnknown(session.record)) continue;
-    if (restartedSince(session.record, bootTime)) ageOnly.push(candidateOf(session, bootTime));
+    if (restartedSince(session.record, bootTime)) ageOnly.push(ageSessionOf(session, bootTime));
     if (session.alive !== true && !unknown.some((u) => u.sessionId === session.sessionId)) unknown.push(unknownOf(session));
   }
   return {
