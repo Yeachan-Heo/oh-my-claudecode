@@ -197,6 +197,7 @@ import { stackCommand } from './commands/stack.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
+import { resourcesCommand, resourcesCommandEnabled } from './commands/resources.js';
 import { reviewCommand, reviewHelp } from './commands/review.js';
 import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
 import { planAttestCommand } from './commands/plan-attest.js';
@@ -373,8 +374,8 @@ async function defaultAction() {
     return;
   }
 
-  // `refine`, `gate` and `board` are registered only with their switches (OMC_REFINE=1, OMC_GRAPH_WAITS=1, OMC_BOARD=1), and then the command parser takes them before this action. Here they are unknown commands, not a prompt for Claude.
-  if (args[0] === 'refine' || args[0] === 'gate' || args[0] === 'board') {
+  // `refine`, `gate`, `board` and `resources` are registered only with their switches (OMC_REFINE=1, OMC_GRAPH_WAITS=1, OMC_BOARD=1, OMC_RESOURCES=1), and then the command parser takes them before this action. Here they are unknown commands, not a prompt for Claude.
+  if (args[0] === 'refine' || args[0] === 'gate' || args[0] === 'board' || args[0] === 'resources') {
     console.error(`error: unknown command '${args[0]}'`);
     process.exit(1);
   }
@@ -4565,6 +4566,7 @@ program.addCommand(councilCommand());
 program.addCommand(guiCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
+if (resourcesCommandEnabled()) program.addCommand(resourcesCommand());
 if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());
 program.addCommand(a2aCommand());
 program.addCommand(referencesCommand());

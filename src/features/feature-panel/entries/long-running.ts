@@ -232,6 +232,18 @@ const features: FeatureEntry[] = [
     docs: 'docs/REFERENCE.md',
   },
   {
+    id: 'resources',
+    group: 'long-running',
+    title: 'Show memory and CPU of sessions',
+    summary: 'Add omc resources: the memory and CPU of Claude sessions and team workers. Nothing is stopped.',
+    switch: { kind: 'env', env: 'OMC_RESOURCES', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [],
+    surface: 'cli',
+    needs: [{ kind: 'platform', os: ['linux', 'darwin'] }],
+    docs: 'docs/REFERENCE.md#resource-use-omc-resources',
+  },
+  {
     id: 'keep-awake',
     group: 'long-running',
     title: 'Keep the computer awake',

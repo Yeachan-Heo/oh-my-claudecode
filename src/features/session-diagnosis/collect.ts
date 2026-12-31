@@ -9,6 +9,7 @@ import { spawnSync } from 'child_process';
 import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync } from 'fs';
 import { join } from 'path';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
+import { readStat, type ProcStat } from '../../platform/proc-stat.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 
 // USER_HZ: clock ticks per second in /proc. It is 100 on every Linux architecture this runs on.
@@ -46,6 +47,10 @@ export const defaultSessionRunner: SessionRunner = (cmd, args) => {
 export interface ListedSession {
   pid: number;
   sessionId?: string;
+  /** Set only when the listing gives text for it. */
+  cwd?: string;
+  name?: string;
+  status?: string;
 }
 
 // A session id names a file under the debug directory, so only plain id characters are accepted.
@@ -53,7 +58,7 @@ const SAFE_SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 /**
  * The sessions `claude agents --json` lists. It reads the same three output shapes the Jev pool counter reads.
- * An entry without a usable pid cannot be diagnosed, so it is skipped.
+ * An entry without a usable pid cannot be diagnosed, so it is skipped. cwd, name and status are copied only when they are text.
  */
 export function listSessions(runner: SessionRunner): { sessions: ListedSession[] } | { error: string } {
   let result: SessionRunnerResult;
@@ -80,19 +85,15 @@ export function listSessions(runner: SessionRunner): { sessions: ListedSession[]
     const entry = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
     const pid = entry.pid;
     if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid < 1) continue;
+    const session: ListedSession = { pid };
     const sessionId = entry.sessionId;
-    sessions.push(typeof sessionId === 'string' && SAFE_SESSION_ID.test(sessionId) ? { pid, sessionId } : { pid });
+    if (typeof sessionId === 'string' && SAFE_SESSION_ID.test(sessionId)) session.sessionId = sessionId;
+    if (typeof entry.cwd === 'string') session.cwd = entry.cwd;
+    if (typeof entry.name === 'string') session.name = entry.name;
+    if (typeof entry.status === 'string') session.status = entry.status;
+    sessions.push(session);
   }
   return { sessions };
-}
-
-export interface ProcStat {
-  state: string;
-  ppid: number;
-  /** utime + stime, in clock ticks. */
-  ticks: number;
-  /** starttime, in clock ticks since boot. */
-  startTicks: number;
 }
 
 export interface ProcSample {
@@ -130,27 +131,6 @@ export interface CollectOptions {
   configDir?: string;
   sessionId?: string;
   sampleMs?: number;
-}
-
-/** The fields of /proc/<pid>/stat this diagnosis reads, or null when the process is gone or the line does not parse. */
-export function readStat(procRoot: string, pid: number): ProcStat | null {
-  let text: string;
-  try {
-    text = readFileSync(join(procRoot, String(pid), 'stat'), 'utf8');
-  } catch {
-    return null;
-  }
-  // The command name sits in parentheses and may hold spaces or parentheses: the last `)` ends it.
-  const close = text.lastIndexOf(')');
-  const fields = close < 0 ? [] : text.slice(close + 2).trim().split(/\s+/);
-  if (fields.length < 20) return null;
-  const stat: ProcStat = {
-    state: fields[0],
-    ppid: Number(fields[1]),
-    ticks: Number(fields[11]) + Number(fields[12]),
-    startTicks: Number(fields[19]),
-  };
-  return [stat.ppid, stat.ticks, stat.startTicks].every(Number.isFinite) ? stat : null;
 }
 
 function readRssKb(procRoot: string, pid: number): number {

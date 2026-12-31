@@ -2120,6 +2120,15 @@ export async function isWorkerLaunchProviderStarted(attempt: WorkerLaunchAttempt
   return (await readValidProviderStarted(attempt)) !== null;
 }
 
+/** The provider process a launch attempt recorded, or null when none is recorded or the record is not valid. */
+export async function readWorkerLaunchProviderProcess(
+  attempt: WorkerLaunchAttempt,
+): Promise<{ pid: number; process_start_identity: string } | null> {
+  const started = await readValidProviderStarted(attempt);
+  if (started?.pid === undefined || started.process_start_identity === undefined) return null;
+  return { pid: started.pid, process_start_identity: started.process_start_identity };
+}
+
 async function readWorkerLaunchBinaryAttestationFailureRecord(attempt: WorkerLaunchAttempt): Promise<ReturnType<typeof parseWorkerLaunchBinaryAttestationFailure>> {
   const failure = await readJson(`${attempt.startedPath}.binary-attestation-failed`);
   if (failure.kind !== 'value') return null;

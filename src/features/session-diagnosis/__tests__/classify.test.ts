@@ -696,6 +696,13 @@ describe('session stuck: session listing', () => {
     expect(listing('[{"pid":0},{"pid":-1},{"pid":1.5},{"pid":"7"},{"sessionId":"a"},{"pid":9}]')).toEqual({ sessions: [{ pid: 9 }] });
   });
 
+  it('copies cwd, name and status only when the listing gives text for them', () => {
+    expect(listing('[{"pid":5,"cwd":"/work","name":"fix","status":"busy"}]')).toEqual({
+      sessions: [{ pid: 5, cwd: '/work', name: 'fix', status: 'busy' }],
+    });
+    expect(listing('[{"pid":6,"cwd":3,"name":null,"status":{}}]')).toEqual({ sessions: [{ pid: 6 }] });
+  });
+
   it('reports a failed, unreadable or unknown listing as an error', () => {
     expect(listing('', 1)).toEqual({ error: 'exit 1' });
     expect(listing('not json')).toEqual({ error: 'not JSON' });

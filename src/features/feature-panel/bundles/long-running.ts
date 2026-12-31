@@ -356,4 +356,9 @@ export const standalone: readonly StandaloneEntry[] = [
     kind: 'ONE_COMMAND',
     reason: 'One terminal command, omc queue run: it waits for a free check slot, then runs your command.',
   },
+  {
+    feature: 'resources',
+    kind: 'ONE_COMMAND',
+    reason: 'One command that prints the memory and CPU of each session and worker; it changes nothing.',
+  },
 ];
