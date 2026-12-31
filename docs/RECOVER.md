@@ -69,6 +69,8 @@ omc recover dismiss --all
   session of that start has resumed and no longer appears in the scan. Each cutoff records the machine id that wrote it and
   applies only on that machine; a cutoff saved before machine ids were stored still applies conservatively until it expires. A session that leads an active team (its `team-state.json`
   is `active: true`) is not judged by these two limits. A session that `list` shows as dismissed or failed is not resumed by `auto`; that check is repeated under the reservation lock, so a dismissal that lands after the scan still keeps the session out.
+- `auto` resumes nothing when a file it needs exists but cannot be read or parsed: the project index, a run ledger, a mode or turn
+  state, a session record, or the time of a transcript. It names the file. A session it cannot see could be the newest of its start.
 
 ```
 [Unit]
@@ -144,7 +146,8 @@ transcript time against the boot time, so this limit stands. The JSON output lis
 
 - `0`: done.
 - `1`: `tmux` or `claude` is not on PATH, `auto` runs without `OMC_RECOVER=1`, or `offers.json` is unreadable (`resume`, `auto`
-  and `dismiss` refuse; `list` still works and shows every interrupted session). A failed tmux start is also `1`.
+  and `dismiss` refuse; `list` still works and shows every interrupted session). `auto` also exits 1 when its scan is not
+  complete. A failed tmux start is also `1`.
 - `2`: the session is not an interrupted session (this includes a session whose host still runs), is `degraded_history`,
   its saved directory no longer exists, another live process holds its reservation, or its session record changed after the
   scan (nothing is reserved or started). `dismiss` exits 2 for an id that is not an interrupted session, and also when it

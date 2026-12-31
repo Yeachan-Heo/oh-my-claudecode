@@ -99,7 +99,7 @@ describe('scanSessions: unknown hosts', () => {
     seed(f);
     expect(scanSessions({ globalRoot: f.globalRoot, bootTime: 5000, processInfo: UNREADABLE })).toEqual({
       candidates: [],
-      unknown: [{ sessionId: 'abc', projectRoot: f.project, cwd: f.project }],
+      unknown: [{ sessionId: 'abc', projectRoot: f.project, cwd: f.project }], unreadable: []
     });
   });
 
@@ -124,10 +124,10 @@ describe('scanSessions: unknown hosts', () => {
   it('a live host and a host of another machine are not unknown', () => {
     const f = fixture();
     seed(f);
-    expect(scanSessions({ globalRoot: f.globalRoot, bootTime: 5000, processInfo: LIVE })).toEqual({ candidates: [], unknown: [] });
+    expect(scanSessions({ globalRoot: f.globalRoot, bootTime: 5000, processInfo: LIVE })).toEqual({ candidates: [], unknown: [], unreadable: [] });
     const other = fixture();
     seed(other, { record: { hostPid: null, hostStart: null, hostUnreadable: true, machineId: 'another-machine' } });
-    expect(scanSessions({ globalRoot: other.globalRoot, bootTime: 5000, processInfo: GONE })).toEqual({ candidates: [], unknown: [] });
+    expect(scanSessions({ globalRoot: other.globalRoot, bootTime: 5000, processInfo: GONE })).toEqual({ candidates: [], unknown: [], unreadable: [] });
   });
   it('two index rows with one state root list a session once: a candidate after a restart, unknown on the same boot', () => {
     const f = fixture();

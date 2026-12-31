@@ -59,8 +59,12 @@ export function resumeLogPath(globalRoot = globalStateRoot()) {
 
 /** Rows of a JSONL file; a missing file and unparsable lines give no rows. */
 export function readJsonLinesFile(path) {
-  if (!existsSync(path)) return [];
-  return readFileSync(path, 'utf8')
+  return existsSync(path) ? parseJsonLines(readFileSync(path, 'utf8')) : [];
+}
+
+/** The rows of a JSONL text; unparsable lines give no rows. */
+export function parseJsonLines(text) {
+  return text
     .split('\n')
     .filter((line) => line.trim().length > 0)
     .flatMap((line) => {

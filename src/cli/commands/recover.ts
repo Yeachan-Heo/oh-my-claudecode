@@ -511,7 +511,13 @@ export async function recoverAutoCommand(
     out(offersUnreadableMessage(globalRoot));
     return 1;
   }
-  const { candidates, unknown } = scanAll(options);
+  const { candidates, unknown, unreadable } = scanAll(options);
+  // A session missing from the scan could be the newest of its start: without it, the older ones would look recent enough.
+  if (unreadable.length > 0) {
+    for (const file of unreadable) out(`could not be read: ${file}`);
+    out('the scan is not complete; nothing resumed');
+    return 1;
+  }
   // These hosts could not be read this time: nothing is resumed for them, and the operator is told why.
   for (const session of unknown) out(`${session.sessionId}: host could not be read; not resumed`);
   let verdicts: Map<string, AgeVerdict>;

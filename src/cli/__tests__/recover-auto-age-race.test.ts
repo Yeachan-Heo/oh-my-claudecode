@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ProcessLookup } from '../../features/session-recovery/scan.js';
 
@@ -22,7 +22,7 @@ vi.mock('../../lib/worktree-paths.js', async (importOriginal) => {
 });
 
 import { recoverAutoCommand } from '../commands/recover.js';
-import { captured, fixture, roots, savedEnv, sessionRow, startedSessions, useFake } from './recover-offers-fixture.js';
+import { type Fixture, captured, fixture, roots, savedEnv, sessionRow, startedSessions, useFake } from './recover-offers-fixture.js';
 
 const BOOT = 2_000_000_000;
 const alive: ProcessLookup = (pid) => (pid === 4343 ? { ppid: 1, start: 'HOST-4343', args: 'claude --resume late' } : null);
@@ -84,6 +84,41 @@ describe('omc recover auto while another window resumes the newest session', () 
     expect(race.resume).toBeNull();
     expect(auto.lines).toContainEqual(expect.stringMatching(/^age cutoffs not available: .*; nothing resumed$/));
     expect(startedSessions(f)).toEqual([]);
+  });
+
+  it.each([
+    ['session record', (f: Fixture) => join(f.omcRoot, 'state', 'sessions', 'late', 'recover.json')],
+    ['mode state', (f: Fixture) => join(f.omcRoot, 'state', 'sessions', 'late', 'ralph-state.json')],
+    ['turn state', (f: Fixture) => join(f.omcRoot, 'state', 'sessions', 'late', 'turn.json')],
+    ['ledger of another project', (f: Fixture) => {
+      const omcRoot = join(f.project, 'other', '.omc');
+      mkdirSync(join(omcRoot, 'state', 'runs'), { recursive: true });
+      appendFileSync(join(f.globalRoot, 'recover', 'projects.jsonl'), `${JSON.stringify({ projectRoot: join(f.project, 'other'), omcRoot })}\n`);
+      return join(omcRoot, 'state', 'runs', 'ledger.jsonl');
+    }],
+  ])('resumes nothing when the scan cannot read the %s, and works again when it can', async (_name, pathOf) => {
+    const f = fixture();
+    sessionRow(f, 'late', {}, BOOT - 3600);
+    sessionRow(f, 'early', {}, BOOT - 3600 - 60 * 60);
+    useFake(f);
+    const path = pathOf(f);
+    const before = existsSync(path) ? readFileSync(path, 'utf-8') : undefined;
+    rmSync(path, { force: true });
+    symlinkSync(path, path);
+    const settings = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: alive };
+    const blocked = captured();
+    expect(await recoverAutoCommand(settings, blocked.out)).toBe(1);
+    expect(blocked.lines[0]).toContain(`could not be read: ${path}: ELOOP`);
+    expect(blocked.lines.at(-1)).toBe('the scan is not complete; nothing resumed');
+    expect(startedSessions(f)).toEqual([]);
+    expect(existsSync(join(f.globalRoot, 'recover', 'age-cutoffs.json'))).toBe(false);
+
+    rmSync(path);
+    if (before !== undefined) writeFileSync(path, before);
+    const again = captured();
+    await recoverAutoCommand(settings, again.out);
+    expect(again.lines).toContainEqual(expect.stringContaining('early: skipped, stopped before the restart'));
+    expect(startedSessions(f)).toHaveLength(1);
   });
 
   it.each(['transcript', 'turn state'])('resumes nothing when the time of the %s of the newest session cannot be read', async (which) => {

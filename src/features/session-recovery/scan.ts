@@ -20,12 +20,12 @@ import {
   isSafeSessionId,
   type ProcessInfo,
   processInfo,
-  readJsonLinesFile,
-  readRecoverRecord,
-  readTurnState,
+  parseJsonLines,
   recoverIndexPath,
   type RecoverRecord,
+  recoverRecordPath,
   sessionDir,
+  turnStatePath,
 } from '../../../scripts/lib/session-recover.mjs';
 import { interruptionOfRecord } from './interruption.js';
 
@@ -61,6 +61,8 @@ export interface UnknownSession {
 export interface SessionScan {
   candidates: RecoverCandidate[];
   unknown: UnknownSession[];
+  /** Files that exist but could not be read or parsed, each with its error. Sessions can be missing from this scan because of them. */
+  unreadable: string[];
 }
 
 export interface ScanOptions {
@@ -76,15 +78,42 @@ function asObject(value: unknown): JsonObject | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as JsonObject) : undefined;
 }
 
+/** Reads the files of one scan. A missing file is normal; any other failure is noted in `unreadable` and gives undefined too. */
+class ScanReader {
+  readonly unreadable: string[] = [];
+
+  read<T>(path: string, use: (path: string) => T): T | undefined {
+    try {
+      return use(path);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') this.unreadable.push(`${path}: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    }
+  }
+
+  rows(path: string): unknown[] {
+    return this.read(path, (file) => parseJsonLines(readFileSync(file, 'utf8'))) ?? [];
+  }
+
+  object(path: string): JsonObject | undefined {
+    return this.read(path, (file) => {
+      const value = asObject(JSON.parse(readFileSync(file, 'utf8')));
+      if (!value) throw new Error('not a JSON object');
+      return value;
+    });
+  }
+}
+
 interface OpenStart {
   sessionId: string;
   run: string;
 }
 
 /** Sessions whose latest start edge has no end edge, in ledger order, per run and session. */
-function openStarts(omcRoot: string): OpenStart[] {
+function openStarts(reader: ScanReader, omcRoot: string): OpenStart[] {
   const open = new Map<string, OpenStart>();
-  for (const row of readJsonLinesFile(join(omcRoot, 'state', 'runs', 'ledger.jsonl'))) {
+  for (const row of reader.rows(join(omcRoot, 'state', 'runs', 'ledger.jsonl'))) {
     const entry = asObject(row);
     if (!entry || typeof entry.sessionId !== 'string' || !isSafeSessionId(entry.sessionId)) continue;
     if (typeof entry.run !== 'string' || !/^[a-z][a-z0-9-]*$/.test(entry.run)) continue;
@@ -96,13 +125,8 @@ function openStarts(omcRoot: string): OpenStart[] {
 }
 
 /** The mode state of the session for this run is still active. A mode switched off by a direct write leaves no end edge. */
-function modeStillActive(omcRoot: string, open: OpenStart): boolean {
-  try {
-    const state = asObject(JSON.parse(readFileSync(join(sessionDir(omcRoot, open.sessionId), `${open.run}-state.json`), 'utf8')));
-    return state?.active === true;
-  } catch {
-    return false;
-  }
+function modeStillActive(reader: ScanReader, omcRoot: string, open: OpenStart): boolean {
+  return reader.object(join(sessionDir(omcRoot, open.sessionId), `${open.run}-state.json`))?.active === true;
 }
 
 function lastTranscriptRow(path: string | undefined): JsonObject | undefined {
@@ -140,27 +164,25 @@ interface JudgedSession {
 }
 
 /** Names of the session directories of a state root; none when the root has no sessions. */
-function sessionDirNames(omcRoot: string): string[] {
-  try {
-    return readdirSync(join(omcRoot, 'state', 'sessions')).filter((name) => isSafeSessionId(name));
-  } catch {
-    return [];
-  }
+function sessionDirNames(reader: ScanReader, omcRoot: string): string[] {
+  return (reader.read(join(omcRoot, 'state', 'sessions'), (dir) => readdirSync(dir)) ?? []).filter((name) => isSafeSessionId(name));
 }
 
 /**
  * The sessions of one state root that may be interrupted: an active mode with an open start edge, or a started turn that no Stop
  * ended. A session whose last turn ended and that has no active mode has neither, so it is never listed.
  */
-function openSessions(omcRoot: string): string[] {
+function openSessions(reader: ScanReader, omcRoot: string): string[] {
   const sessions = new Set<string>();
-  for (const open of openStarts(omcRoot)) if (modeStillActive(omcRoot, open)) sessions.add(open.sessionId);
-  for (const sessionId of sessionDirNames(omcRoot)) if (readTurnState(omcRoot, sessionId) === 'started') sessions.add(sessionId);
+  for (const open of openStarts(reader, omcRoot)) if (modeStillActive(reader, omcRoot, open)) sessions.add(open.sessionId);
+  for (const sessionId of sessionDirNames(reader, omcRoot)) {
+    if (reader.object(turnStatePath(omcRoot, sessionId))?.state === 'started') sessions.add(sessionId);
+  }
   return [...sessions];
 }
 
 /** Sessions with an open start or turn and a recovery record, in index order, that are not known to be running. */
-function judgeSessions(options: ScanOptions): JudgedSession[] {
+function judgeSessions(reader: ScanReader, options: ScanOptions): JudgedSession[] {
   const globalRoot = options.globalRoot ?? globalStateRoot();
   const lookup = options.processInfo ?? processInfo;
 
@@ -169,15 +191,15 @@ function judgeSessions(options: ScanOptions): JudgedSession[] {
   const gone = new Set<string>();
   const readRoots = new Set<string>();
   const judged: JudgedSession[] = [];
-  for (const row of readJsonLinesFile(recoverIndexPath(globalRoot))) {
+  for (const row of reader.rows(recoverIndexPath(globalRoot))) {
     const project = asObject(row);
     const projectRoot = project?.projectRoot;
     const omcRoot = project?.omcRoot;
     if (typeof projectRoot !== 'string' || typeof omcRoot !== 'string' || readRoots.has(omcRoot)) continue;
     readRoots.add(omcRoot);
-    for (const sessionId of openSessions(omcRoot)) {
+    for (const sessionId of openSessions(reader, omcRoot)) {
       if (gone.has(sessionId)) continue;
-      const record = readRecoverRecord(omcRoot, sessionId);
+      const record = reader.object(recoverRecordPath(omcRoot, sessionId)) as RecoverRecord | undefined;
       if (!record) continue;
       const alive = hostAlive(record, lookup);
       if (alive === true) continue;
@@ -231,7 +253,8 @@ export function scanSessions(options: ScanOptions = {}): SessionScan {
   const bootTime = options.bootTime ?? bootTimeNow();
   const candidates: RecoverCandidate[] = [];
   const unknown: UnknownSession[] = [];
-  for (const session of judgeSessions(options)) {
+  const reader = new ScanReader();
+  for (const session of judgeSessions(reader, options)) {
     // A session is listed once, even when more than one state root holds it with a gone host.
     if (candidates.some((candidate) => candidate.sessionId === session.sessionId)) continue;
     // A host that could not be read is unknown, unless the machine restarted since: the restart ended that host too.
@@ -246,7 +269,11 @@ export function scanSessions(options: ScanOptions = {}): SessionScan {
       });
     }
   }
-  return { candidates, unknown: unknown.filter((u) => !candidates.some((c) => c.sessionId === u.sessionId)) };
+  return {
+    candidates,
+    unknown: unknown.filter((u) => !candidates.some((c) => c.sessionId === u.sessionId)),
+    unreadable: reader.unreadable,
+  };
 }
 
 export function scanRecoverableSessions(options: ScanOptions = {}): RecoverCandidate[] {
