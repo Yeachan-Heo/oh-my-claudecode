@@ -1960,13 +1960,15 @@ export async function terminateWorkerLaunchProvider(
  * judged the team's host, or for a helper with parked.cleanup_pending. Safe to repeat. A live or inconclusive process identity writes nothing:
  * the clock alone cannot tell that the provider ended. On POSIX the recorded process group must also be absent: a live child in it means cleanup
  * is not verified, and a group that cannot be checked is not absence. With `bootIdChanged` the restart is certain and ended the whole group, so a
- * group with that number now belongs to other processes and is not checked. Returns false when there is no start record, no process group in it, the
- * identity is live or inconclusive, the process group is present or unverifiable, or the proof cannot be written.
+ * group with that number now belongs to other processes and is not checked. On Windows the clock alone is not proof, so only a changed boot id counts.
+ * Returns false when there is no start record, no process group in it, the identity is live or inconclusive, the process group is present or
+ * unverifiable, the boot id did not change on Windows, or the proof cannot be written.
  */
 export async function recordWorkerLaunchEndedByReboot(
   attempt: WorkerLaunchAttempt,
   options: { bootTime?: number; bootIdChanged?: boolean } = {},
 ): Promise<boolean> {
+  if (process.platform === 'win32' && options.bootIdChanged !== true) return false;
   try {
     return await withFileLock(lockPathFor(attempt.currentPath), async () => {
       const started = await readJson(attempt.startedPath);

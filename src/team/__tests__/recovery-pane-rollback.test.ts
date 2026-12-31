@@ -1560,7 +1560,7 @@ describe('recovery pane rollback evidence', () => {
     expect(evidence).toMatchObject({ reason: 'pane_identity_leader_alias', pane_id: null, unaddressable: true });
   });
 
-  it('records a previous-boot end for a reused provider pid before recovery classifies liveness', async () => {
+  it.skipIf(process.platform === 'win32')('records a previous-boot end for a reused provider pid before recovery classifies liveness', async () => {
     cwd = mkdtempSync(join(tmpdir(), 'recovery-reboot-proof-'));
     const teamName = 'reboot-proof-team';
     const requestId = 'reboot-proof-request';
