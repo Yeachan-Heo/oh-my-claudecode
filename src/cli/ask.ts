@@ -130,8 +130,12 @@ async function resolveAgentPromptContent(role: string, promptsDir: string): Prom
 
 /** The prompt text of the arguments after a prompt flag. One of ask's own flags there would be sent as text and have no effect, so it is refused. */
 function promptTextAfter(promptFlag: string, words: readonly string[]): string {
-  const late = words.map((word) => (word.startsWith(`${ASK_AGENT_PROMPT_FLAG}=`) ? ASK_AGENT_PROMPT_FLAG : word))
+  // `--agent-prompt=<role>` is one word; a quoted prompt that only starts like it holds spaces.
+  const late = words.map((word) => (/^--agent-prompt=\S*$/.test(word) ? ASK_AGENT_PROMPT_FLAG : word))
     .find((word) => ASK_OWN_FLAGS.has(word));
+  if (late === ASK_PROMPT_STDIN_FLAG) {
+    throw askUsageError(`${late} takes the whole prompt from stdin: use it in the place of ${promptFlag}, not after it. To write ${late} in the prompt, put the whole prompt in quotes.`);
+  }
   if (late) {
     throw askUsageError(`Put ${late} before ${promptFlag}: every argument after ${promptFlag} is prompt text. To write ${late} in the prompt, put the whole prompt in quotes.`);
   }
