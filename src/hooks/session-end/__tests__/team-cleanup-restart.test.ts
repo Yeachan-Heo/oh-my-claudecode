@@ -275,7 +275,9 @@ describe('team cleanup after a restart', () => {
     await runWorker(sessionId);
 
     expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(1);
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledWith(TEAM, tmpDir, expect.objectContaining({ instanceId: INSTANCE, force: true, timeoutMs: 0 }));
     expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
+    expect(readSessionEndJob(tmpDir, sessionId)).toMatchObject({ phase: 'complete' });
   });
 
   it('restores the shutdown of both points with OMC_KEEP_TEAMS_AFTER_RESTART=0', async () => {
