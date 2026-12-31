@@ -81,6 +81,10 @@ jobs:
       - name: Build TypeScript for runtime entrypoint tests
         run: npx tsc -p tsconfig.build.json
 
+      # Without tmux the suites that need a real tmux server are skipped.
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+
       - name: Run functional tests (shard ${{ matrix.shard }}/2)
         run: npm test -- --run --shard=${{ matrix.shard }}/2
 
@@ -113,6 +117,10 @@ jobs:
 
       - name: Build TypeScript for runtime entrypoint tests
         run: npx tsc -p tsconfig.build.json
+
+      # Without tmux the suites that need a real tmux server are skipped.
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
 
       - name: Run functional tests (unsharded, Node 24)
         run: npm test -- --run
@@ -875,6 +883,10 @@ jobs:
         env:
           TARGET_SHA: ${{ github.sha }}
         run: node scripts/ci/check-release-build-freshness.mjs --commit "$TARGET_SHA"
+
+      # Without tmux the suites that need a real tmux server are skipped.
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
 
       - name: Run functional tests
         run: npm test -- --run
