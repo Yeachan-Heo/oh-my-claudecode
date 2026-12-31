@@ -93,7 +93,7 @@ function leaderRefusal(config: TeamConfig, expected: SleepTeamOptions['expectedL
   if (!leader) return 'leader_unknown';
   const recorded = config.leader_process;
   if (!recorded || recorded.pid !== leader.pid || recorded.start_identity !== leader.start_identity) return 'leader_changed';
-  // Leader records hold the non-strict start identity (team-leader.ts), so the leader is judged by describeTeamLeader, as the hooks judge it.
+  // The leader is judged by describeTeamLeader, as the hooks judge it.
   const state = describeTeamLeader(config).state;
   if (state === 'alive') return 'leader_alive';
   if (state === 'unknown') return 'leader_unknown';
