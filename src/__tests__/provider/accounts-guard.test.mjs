@@ -498,6 +498,28 @@ describe('worker session: a long text argument of an MCP tool is not read as a p
     expect(denied(mcp({ paths: `${'/repo/src/a.ts\n'.repeat(300)}/repo/.git/hooks/pre-commit` }))).toBe(true);
   });
 
+  it('lets long prose and code that name .git without a slash through', () => {
+    expect(mcp({ query: 'do not touch the .git directory, keep .gitignore unchanged '.repeat(200) })).toBeNull();
+    expect(mcp({ code: "shutil.ignore_patterns('.git')\n".repeat(400) })).toBeNull();
+    expect(mcp({ code: `ignore = [".git", ".claude"]; ${'x = 1; '.repeat(600)}` })).toBeNull();
+  });
+
+  it('refuses a .git path in a long line of words, and a protected path with a space on its own line of a long list', () => {
+    expect(denied(mcp({ paths: `${'/repo/src/a.ts '.repeat(300)}/repo/.git/hooks/pre-commit` }))).toBe(true);
+    expect(denied(mcp({ paths: `${'/repo/src/a.ts\n'.repeat(300)}/home/u/My Repo/.git/hooks/pre-commit\n/repo/src/b.ts` }))).toBe(true);
+  });
+
+  it('checks each distinct value once, so a repeated line does not count toward the limit', () => {
+    expect(mcp({ paths: Array(20000).fill('/repo/src/a.ts').join('\n') })).toBeNull();
+  });
+
+  it('refuses an argument with more distinct values to check than the limit, and names the reason', () => {
+    const paths = Array.from({ length: 10001 }, (_, i) => `/repo/src/f${i}.ts`).join('\n');
+    const r = mcp({ paths });
+    expect(denied(r)).toBe(true);
+    expect(r.hookSpecificOutput.permissionDecisionReason).toContain('more than 10000 values to check');
+  });
+
   it('still refuses a long Windows path with backslashes, read as a Windows path', () => {
     const platform = Object.getOwnPropertyDescriptor(process, 'platform');
     Object.defineProperty(process, 'platform', { value: 'win32' });

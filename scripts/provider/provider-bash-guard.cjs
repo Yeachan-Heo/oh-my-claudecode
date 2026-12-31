@@ -33,7 +33,7 @@
 // set -e, env NAME=value command; the exact lower-case spelling only, so SET -e or EXPORT FOO=1 hits the rule and has no exception), alone or chained with && or ; with a command that holds none of the words. A program word built by an expansion, a glob or a brace is refused too.
 // A word that a glob, a brace or an expansion can spell from pieces and that matches one of the two lists (k?ll, print?nv, {printenv,}) is refused wherever it stands (builtWordDenial). A member of a word that only a glob or a brace builds (`dist/*`, `1*`, `{k,k}{i,i}`) is refused wherever it stands too (wildcardMemberDenial).
 // Refuse-on-doubt rules that remain: a command over MAX_COMMAND_CHARS (16384) characters is refused before the text scan (a long word can push the scan past the 10 s limit of the hook),
-// a NUL byte in the command text is refused (a shell may drop it), and the quiet exception `env NAME=value command` needs a real command (a first word without = and without a leading -).
+// an MCP string argument with more than MCP_MAX_VALUES (10000) distinct values to check is refused (mcpPathValues), a NUL byte in the command text is refused (a shell may drop it), and the quiet exception `env NAME=value command` needs a real command (a first word without = and without a leading -).
 // ANSI C quoting is decoded the way Bash joins the word: numeric escapes (\0 to \777, \xHH, \uHHHH, \UHHHHHHHH) and the control escape \cX; a NUL ends the span for the stop words, so $'kill\c@' is read as kill.
 // A program word that a glob, a brace or an expansion spells as a stop word or an environment word (k?ll, print?nv, {printenv,}, $CMD in the program position) is refused (programDenial).
 // A literal stop word is refused in any position, so a command holding one is refused whole. Generic refusals of globs, braces, expansions, pipes, xargs, find -exec, wrappers with an expansion
@@ -2843,8 +2843,25 @@ function commandReason(command, config, powershellTool = false) {
 const mcpKeyName = (key) => String(key).toLowerCase().replace(/[_-]/g, '');
 const MCP_CONTENT_KEY = new Set(['content', 'contents', 'text', 'body', 'message', 'description', 'prompt', 'filetext', 'filecontent', 'newstring', 'oldstring', 'newtext', 'newcontent', 'replacement', 'patch', 'diff', 'commitmessage', 'title', 'summary', 'comment', 'sourcecode']);
 const MCP_COMMAND_KEY = new Set(['command', 'cmd', 'commandline', 'shellcommand', 'commands', 'argv', 'args']);
-// A text that cannot be one path is split into words the way powershellWriteReason splits its text: a space, a quote or a separator ends a word.
+// A line that cannot be one path is split into words the way powershellWriteReason splits its text: a space, a quote or a separator ends a word.
 const MCP_WORD_SPLIT = /[\s'"`;,()|&{}=<>]+/;
+// The most distinct values of one string argument that are checked as paths (see mcpPathValues). A value costs about 40 lstat calls (an estimate, not measured),
+// so 10000 values stay well under the 10 s limit of the hook. A long ordinary text (a source file of a few thousand lines, or prose) has far fewer values than that;
+// an argument with more is refused, since its values cannot all be checked in time.
+const MCP_MAX_VALUES = 10000;
+// The distinct values of a text that are checked as paths, or null when there are more than MCP_MAX_VALUES. The text is split into lines first: a line that
+// fits the path limits is one value and is checked whole, as a short argument is. A line that cannot be one path (longComponent) is split into words, and only
+// the words with a slash are values: a word without a slash is a name, not a path, so `.git` in prose or code passes. A word that cannot be a path is dropped.
+function mcpPathValues(text) {
+  const values = new Set();
+  for (const line of text.split(/\r?\n/)) {
+    if (!line) continue;
+    if (!longComponent(line)) values.add(line);
+    else for (const word of line.split(MCP_WORD_SPLIT)) if (word.includes('/') && !longComponent(word)) values.add(word);
+    if (values.size > MCP_MAX_VALUES) return null;
+  }
+  return [...values];
+}
 function mcpArgumentReason(value, config, key = '', depth = 0) {
   const name = mcpKeyName(key);
   if (typeof value === 'string') {
@@ -2854,13 +2871,12 @@ function mcpArgumentReason(value, config, key = '', depth = 0) {
       if (w) return w;
     }
     if (config.fileCredentials.some((re) => re.test(value))) return 'reading credential files (an argument of an MCP tool)';
-    // The path rules read the value with `\` as `/` on Windows (slashed). A short value is checked whole. A value that cannot be one path (longComponent)
-    // is split into words: a word that cannot be a path is dropped (its lookup fails with ENAMETOOLONG), and each other distinct word is checked, so the
-    // protected path in a long text is still refused, and long prose or code passes.
+    // The path rules read the value with `\` as `/` on Windows (slashed). The value is split into lines (mcpPathValues): a line that fits the path limits is
+    // checked whole, and a long line contributes only its words with a slash, so long prose or code that names `.git` without a slash passes.
     if (config.scope === 'worker') {
-      const text = slashed(value);
-      const candidates = longComponent(text) ? [...new Set(text.split(MCP_WORD_SPLIT))].filter((word) => word && !longComponent(word)) : [text];
-      if (candidates.some((word) => writesSupervision(word) || writesGit(word) || inExtraPaths(word, config))) {
+      const values = mcpPathValues(slashed(value));
+      if (values === null) return `an argument of an MCP tool with more than ${MCP_MAX_VALUES} values to check (lines, and words with a slash in a long line); split it into several calls`;
+      if (values.some((word) => writesSupervision(word) || writesGit(word) || inExtraPaths(word, config))) {
         return 'a protected path (the supervision configuration or a .git component) named by an argument of an MCP tool';
       }
     }
