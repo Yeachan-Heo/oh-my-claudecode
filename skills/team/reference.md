@@ -347,6 +347,8 @@ This is especially useful when the task scope is unclear and benefits from exter
 2. Lead decides: retry (reassign same task to same or different worker) or skip
 3. To reassign: update the active task-list entry with the new owner, then message the new owner through the active team surface
 
+In `omc team`, retry with `omc team retry <team-name> <task-id>` under the same task number, adding `--worker`, `--model`, `--effort` or `--override "<reason>"` when needed. Do not create a replacement task: it loses the failure count and does not unblock the tasks waiting on the original.
+
 ### Teammate Gets Stuck (No Messages)
 
 1. Lead detects via TodoWrite or the active task-list surface -- task stuck in `in_progress` for too long

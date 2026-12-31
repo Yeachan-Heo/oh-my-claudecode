@@ -1,12 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'fs/promises';
-import { readFileSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { registerCustomProviders } from '../custom-providers.js';
+import { withProcessIdentityFileLock } from '../process-identity-lock.js';
+import type { CustomProviderName } from '../providers.js';
 import { ensureRuntimeCheckpoints } from '../runtime-checkpoint.js';
 import { recoverDeadWorkerV2, type RecoverDeadWorkerV2Result } from '../runtime-v2.js';
-import { retryTeamTask } from '../task-retry.js';
+import { retryTeamTask, taskRetryLockPath } from '../task-retry.js';
+import { teamCommandErrorText } from '../team-command-errors.js';
 import { stopWorkerProvider, updateWorkerLaunch } from '../worker-restart.js';
 import type { TeamTaskV2, WorkerLaunchDescriptor } from '../types.js';
 
@@ -429,8 +433,8 @@ describe('retryTeamTask', () => {
 
     expect(await retry({ model: 'opus' })).toMatchObject({
       ok: false,
-      error: 'config_commit_failed',
-      context: { worker: WORKER, task: '2' },
+      error: 'retry_refused_after_reopen',
+      context: { worker: WORKER, task: '2', code: 'config_commit_failed' },
     });
     expect(steps).toEqual(['stop', 'config', 'recover']);
     expect(readStatus('2')).toBe('pending');
@@ -466,5 +470,182 @@ describe('retryTeamTask', () => {
       context: { worker: WORKER, task: '2', code: 'spawn_failed' },
     });
     expect(steps).toEqual(['stop', 'config', 'recover']);
+  });
+
+  it('starts the worker again when the config write throws after the stop, and reports the refusal with its code', async () => {
+    await writeFailedTask();
+    vi.mocked(updateWorkerLaunch).mockImplementationOnce(async () => {
+      steps.push('config');
+      throw new Error('process_identity_lock_timeout');
+    });
+
+    expect(await retry({ model: 'opus' })).toEqual({
+      ok: false,
+      error: 'retry_refused_after_reopen',
+      context: { team: TEAM, task: '2', command: 'retry', worker: WORKER, code: 'process_identity_lock_timeout' },
+    });
+    expect(steps).toEqual(['stop', 'config', 'recover']);
+    expect(readStatus('2')).toBe('pending');
+  });
+
+  it('reports worker_stopped_with_task when a throw after the stop is followed by a start that fails', async () => {
+    await writeFailedTask();
+    vi.mocked(stopWorkerProvider).mockImplementationOnce(async () => {
+      steps.push('stop');
+      await writeTask('5', 'in_progress', { claim: { owner: WORKER, token: 't', leased_until: AT } });
+      return { ok: true };
+    });
+    vi.mocked(ensureRuntimeCheckpoints).mockRejectedValueOnce(new Error('checkpoint_io'));
+    vi.mocked(recoverDeadWorkerV2).mockImplementationOnce(async () => {
+      steps.push('recover');
+      return notStarted('spawn_failed');
+    });
+
+    expect(await retry()).toEqual({
+      ok: false,
+      error: 'worker_stopped_with_task',
+      context: { team: TEAM, task: '2', command: 'retry', worker: WORKER, code: 'spawn_failed' },
+    });
+    expect(steps).toEqual(['stop', 'recover']);
+    expect(readStatus('2')).toBe('failed');
+  });
+
+  it('reports retry_worker_not_started when the start throws after the new launch is written and the start again fails', async () => {
+    await writeFailedTask();
+    vi.mocked(recoverDeadWorkerV2)
+      .mockImplementationOnce(async () => {
+        steps.push('recover');
+        throw new Error('runtime_owner_unavailable');
+      })
+      .mockImplementationOnce(async () => {
+        steps.push('recover');
+        return notStarted('spawn_failed');
+      });
+
+    expect(await retry({ model: 'opus' })).toEqual({
+      ok: false,
+      error: 'retry_worker_not_started',
+      context: { team: TEAM, task: '2', command: 'retry', worker: WORKER, code: 'spawn_failed' },
+    });
+    expect(steps).toEqual(['stop', 'config', 'recover', 'recover']);
+    expect(readStatus('2')).toBe('pending');
+  });
+
+  it('never answers team_mutation_busy after the stop, and its refusal text does not say that nothing was stopped', async () => {
+    await writeFailedTask();
+    vi.mocked(updateWorkerLaunch).mockImplementationOnce(async () => {
+      steps.push('config');
+      return { ok: false, error: 'team_mutation_busy' };
+    });
+
+    const result = await retry({ model: 'opus' });
+    expect(result).toMatchObject({
+      ok: false,
+      error: 'retry_refused_after_reopen',
+      context: { worker: WORKER, task: '2', code: 'team_mutation_busy' },
+    });
+    if (result.ok) throw new Error('expected a refusal');
+    expect(teamCommandErrorText(result.error, result.context)).not.toContain('Nothing was stopped');
+    expect(steps).toEqual(['stop', 'config', 'recover']);
+  });
+
+  it('registers the team custom providers before it resolves the launch of a custom provider', async () => {
+    const previousConfigHome = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = join(cwd, 'config');
+    await mkdir(join(cwd, 'config', 'claude-omc'), { recursive: true });
+    await writeFile(join(cwd, 'config', 'claude-omc', 'config.jsonc'), JSON.stringify({
+      team: { customProviders: { mycli: { binary: 'bash', launchArgs: ['-c', 'true'] } } },
+    }));
+    vi.stubEnv('OMC_TEAM_CUSTOM_PROVIDERS', '1');
+    await writeFailedTask();
+    await setConfig({
+      workers: [{
+        name: WORKER,
+        index: 1,
+        role: 'executor',
+        assigned_tasks: ['5'],
+        launch_descriptor: { schema_version: 1, provider: 'mycli' as CustomProviderName, model: null, binary: 'bash', args: ['-c', 'true'] },
+      }],
+    });
+    try {
+      expect(await retry()).toMatchObject({ ok: true, taskId: '2', worker: WORKER });
+      expect(steps).toEqual(['stop', 'config', 'recover']);
+    } finally {
+      restoreEnv('XDG_CONFIG_HOME', previousConfigHome);
+      vi.unstubAllEnvs();
+      registerCustomProviders(undefined, {});
+    }
+  });
+
+  it('gives a checkpoint and one recovery to the retried task when it was claimed between the check and the stop', async () => {
+    await writeFailedTask();
+    vi.mocked(stopWorkerProvider).mockImplementationOnce(async () => {
+      steps.push('stop');
+      await writeTask('2', 'in_progress', { claim: { owner: WORKER, token: 't', leased_until: AT } });
+      return { ok: true };
+    });
+
+    expect(await retry()).toEqual({
+      ok: false,
+      error: 'task_not_failed',
+      context: { team: TEAM, task: '2', command: 'retry', worker: WORKER, status: 'in_progress' },
+    });
+    expect(vi.mocked(ensureRuntimeCheckpoints)).toHaveBeenCalledWith(TEAM, WORKER, cwd, 'worker_stopped');
+    expect(vi.mocked(recoverDeadWorkerV2)).toHaveBeenCalledTimes(1);
+    expect(steps).toEqual(['stop', 'recover']);
+  });
+
+  it('refuses a retry while another retry of the team holds the retry lock, and stops nothing', async () => {
+    await writeFailedTask();
+
+    const result = await withProcessIdentityFileLock(taskRetryLockPath(cwd, TEAM), () => retry());
+    expect(result).toMatchObject({ ok: false, error: 'team_mutation_busy' });
+    expect(steps).toEqual([]);
+    expect(readStatus('2')).toBe('failed');
+  });
+
+  it('releases the retry lock when the retry ends, also when it refuses', async () => {
+    await writeFailedTask();
+
+    expect(await retry({ model: 'bad model' })).toMatchObject({ ok: false, error: 'invalid_model' });
+    expect(existsSync(taskRetryLockPath(cwd, TEAM))).toBe(false);
+  });
+
+  it('refuses a task without an owner when no worker is named, and names the missing worker', async () => {
+    await writeFailedTask({ owner: undefined });
+
+    expect(await retry()).toEqual({
+      ok: false,
+      error: 'worker_required',
+      context: { team: TEAM, task: '2', command: 'retry' },
+    });
+    expect(steps).toEqual([]);
+    expect(teamCommandErrorText('worker_required', { task: '2' })).toBe('Task 2 has no worker. Pass --worker <name>.');
+  });
+
+  it('answers task_not_found for a task number outside the task id pattern', async () => {
+    expect(await retryTeamTask({ teamName: TEAM, cwd, taskId: 'abc' })).toMatchObject({
+      ok: false,
+      error: 'task_not_found',
+      context: { task: 'abc' },
+    });
+    expect(steps).toEqual([]);
+  });
+
+  it('lists only the failures since the last override in a refusal for the failure limit', async () => {
+    await writeFailedTask({
+      failure_record: { count: 3, total: 4, failures: [failure('a'), failure('b'), failure('c'), failure('d')], retries: [] },
+    });
+
+    expect(await retry()).toMatchObject({
+      ok: false,
+      error: 'task_blocked_after_failures',
+      context: { task: '2', count: 3, failures: ['b', 'c', 'd'] },
+    });
+    expect(steps).toEqual([]);
+  });
+
+  it('tells the user to run recover-worker when a worker is busy with another task', () => {
+    expect(teamCommandErrorText('worker_busy', { team: TEAM, worker: WORKER, task: '5' })).toContain('recover-worker');
   });
 });

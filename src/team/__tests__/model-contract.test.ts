@@ -1575,6 +1575,27 @@ describe('withLaunchSettings', () => {
     expect(withLaunchSettings(descriptor, { model: 'gpt-5.5' }).args.slice(-4)).toEqual(['codex', 'codex', '--model', 'gpt-5.5']);
   });
 
+  it('reads the program after a network named like the program, and inserts a missing model after the program', () => {
+    const argv = buildContainerRunArgv({
+      name: 'n', runtime: 'docker', image: 'img:1', workspace: '/w/t1', stateRoot: '/w/t1/.omc/state/team/t1',
+      envNames: [], mounts: [], maskGit: false, uid: 1, gid: 1, tty: true, network: 'codex',
+      providerArgv: ['codex', '--sandbox', 'workspace-write'],
+    });
+    const descriptor: WorkerLaunchDescriptor = { schema_version: 1, provider: 'codex', model: null, binary: '/usr/bin/docker', args: argv };
+    const image = argv.indexOf('img:1');
+    const set = withLaunchSettings(descriptor, { model: 'gpt-5.5' });
+    expect(set.args.slice(0, image + 1)).toEqual(argv.slice(0, image + 1));
+    expect(set.args.slice(image + 1)).toEqual(['codex', '--sandbox', 'workspace-write', '--model', 'gpt-5.5']);
+  });
+
+  it('keeps the Codex update-check opt-out when the reasoning effort is set and then replaced on a host launch', () => {
+    const before = hostLaunch('codex').args;
+    const set = withLaunchSettings(hostLaunch('codex'), { reasoningEffort: 'low' });
+    expect(set.args).toEqual(['-c', 'model_reasoning_effort="low"', ...before]);
+    const replaced = withLaunchSettings(set, { reasoningEffort: 'high' });
+    expect(replaced.args).toEqual(['-c', 'model_reasoning_effort="high"', ...before]);
+  });
+
   it.each(['', 'gpt 5', '-x', 'gpt\n5'])('refuses the model %j as invalid_model', (model) => {
     expect(refusalOf(() => withLaunchSettings(hostLaunch('codex'), { model }))).toMatchObject({ code: 'invalid_model', value: model, provider: 'codex' });
   });

@@ -1106,7 +1106,8 @@ export class LaunchSettingsError extends Error {
 /**
  * The index in descriptor.args where the program's own arguments start. On the host that is 0. In a container the
  * arguments read `run ... -w <dir> ... <image> <program> ...`, so they start after the program name that follows the
- * workdir pair. An image named like the program puts the name twice; the second one is the program.
+ * workdir pair. A network named like the program is the value of --network, not the program. An image named like the
+ * program puts the name twice; the second one is the program.
  */
 function programArgsStart(descriptor: WorkerLaunchDescriptor): number {
   if (containerRuntimeOfBinary(descriptor.binary) === undefined) return 0;
@@ -1114,6 +1115,7 @@ function programArgsStart(descriptor: WorkerLaunchDescriptor): number {
   const binary = getContract(descriptor.provider).binary;
   const workdirAt = args.indexOf('-w');
   let at = workdirAt < 0 ? -1 : args.indexOf(binary, workdirAt + 2);
+  while (at > 0 && args[at - 1] === '--network') at = args.indexOf(binary, at + 1);
   if (at < 0) throw new Error(`Container launch of ${descriptor.provider} has no ${binary} argument`);
   if (args[at + 1] === binary) at += 1;
   return at + 1;

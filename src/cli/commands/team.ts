@@ -15,6 +15,7 @@ import {
   type TeamApiOperation,
 } from '../../team/api-interop.js';
 import { teamApiNextStep } from '../../team/api-next-step.js';
+import { TASK_ID_SAFE_PATTERN } from '../../team/contracts.js';
 import { inferDelegationPlanForTeamTask } from '../../team/delegation-evidence.js';
 import type { CliAgentType } from '../../team/model-contract.js';
 import type { PreflightFinding, PreflightWorker } from '../../team/start-preflight.js';
@@ -33,6 +34,8 @@ import { replanStateAnchor } from '../../features/replan-hints/config.js';
 import { terminalText } from '../../lib/terminal-text.js';
 import { safeRealpath } from '../../lib/safe-realpath.js';
 import type { LocalTeam } from '../../team/local-teams.js';
+import { retryTeamTask } from '../../team/task-retry.js';
+import { teamCommandErrorText } from '../../team/team-command-errors.js';
 import type { TeamClosedBy, TeamHistoryRecord } from '../../team/team-history.js';
 
 const HELP_TOKENS = new Set(['--help', '-h', 'help']);
@@ -65,6 +68,7 @@ Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decomp
        omc team read <team-name> <worker> [--cursor <value>] [--limit <1-200>] [--json]
        omc team wait <team-name> [--timeout <minutes>] [--silence <minutes>] [--json]
        omc team shutdown <team-name> [--force]
+       omc team retry <team-name> <task-id> [--worker <name>] [--model <id>] [--effort <level>] [--override "<reason>"]
        omc team list|ls [--all] [--json]
        omc team show <team-name|instance-id> [--json]
        omc team api <operation> [--input <json>] [--json]
@@ -176,6 +180,7 @@ const TEAM_API_OPERATION_REQUIRED_FIELDS: Record<TeamApiOperation, string[]> = {
   'recover-worker': ['team_name', 'worker'],
   'write-task-checkpoint': ['team_name', 'task_id', 'worker', 'claim_token', 'task_version', 'sequence', 'resume_payload'],
   'read-recovery-result': ['team_name', 'request_id'],
+  'retry-task': ['team_name', 'task_id'],
 };
 
 const TEAM_API_OPERATION_OPTIONAL_FIELDS: Partial<Record<TeamApiOperation, string[]>> = {
@@ -190,6 +195,7 @@ const TEAM_API_OPERATION_OPTIONAL_FIELDS: Partial<Record<TeamApiOperation, strin
   'append-event': ['task_id', 'message_id', 'reason'],
   'write-task-approval': ['required'],
   'recover-worker': ['request_id', 'timeout_ms'],
+  'retry-task': ['worker', 'model', 'reasoning_effort', 'override_reason'],
 };
 
 const TEAM_API_OPERATION_NOTES: Partial<Record<TeamApiOperation, string>> = {
@@ -200,6 +206,7 @@ const TEAM_API_OPERATION_NOTES: Partial<Record<TeamApiOperation, string>> = {
   'recover-worker': 'v2 live-session recovery only: it proceeds only after confirmed worker death, refuses unknown liveness, and replays idempotently by request_id. A timeout may return before the durable result is final; use read-recovery-result to look it up. In-progress tasks require a checkpoint; idle dead workers recover without one.',
   'write-task-checkpoint': 'Authenticated worker checkpoint producer. The resume_payload must be JSON and no larger than 64 KiB; repeat the same sequence and payload to replay safely.',
   'read-recovery-result': 'Looks up the durable pending, succeeded, failed, or commit_unknown recovery outcome by request_id in the canonical team workspace state.',
+  'retry-task': 'Runs a failed task again under the same task_id, on its owner or on worker. Use it instead of creating a replacement task: a replacement loses the failure count and does not unblock tasks waiting on this one. Past the failure limit it needs override_reason.',
 };
 
 function shouldPrintTeamHelpForError(error: unknown): boolean {
@@ -1433,6 +1440,66 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean)
   console.log(`Team shutdown complete: ${teamName}`);
 }
 
+const TEAM_RETRY_USAGE = 'Usage: omc team retry <team-name> <task-id> [--worker <name>] [--model <id>] [--effort <level>] [--override "<reason>"]';
+const TEAM_RETRY_VALUE_FLAGS = new Set(['--worker', '--model', '--effort', '--override']);
+
+interface TeamRetryArgs {
+  team: string;
+  task: string;
+  worker?: string;
+  model?: string;
+  effort?: string;
+  override?: string;
+}
+
+function parseTeamRetryArgs(args: string[]): TeamRetryArgs {
+  const positional: string[] = [];
+  const flags = new Map<string, string>();
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (!arg.startsWith('--')) {
+      positional.push(arg);
+      continue;
+    }
+    if (!TEAM_RETRY_VALUE_FLAGS.has(arg)) throw new Error(TEAM_RETRY_USAGE);
+    const value = args[++index];
+    if (!value || value.startsWith('--')) throw new Error(TEAM_RETRY_USAGE);
+    flags.set(arg, value);
+  }
+  const [team, task, ...extra] = positional;
+  if (team === undefined || task === undefined || extra.length > 0 || !TASK_ID_SAFE_PATTERN.test(task)) {
+    throw new Error(TEAM_RETRY_USAGE);
+  }
+  return {
+    team,
+    task,
+    worker: flags.get('--worker'),
+    model: flags.get('--model'),
+    effort: flags.get('--effort'),
+    override: flags.get('--override'),
+  };
+}
+
+async function handleTeamRetry(args: string[], cwd: string): Promise<void> {
+  const parsed = parseTeamRetryArgs(args);
+  const result = await retryTeamTask({
+    teamName: parsed.team,
+    cwd,
+    taskId: parsed.task,
+    worker: parsed.worker,
+    model: parsed.model,
+    reasoningEffort: parsed.effort,
+    overrideReason: parsed.override,
+  });
+  if (!result.ok) {
+    console.error(terminalText(teamCommandErrorText(result.error, result.context)));
+    process.exitCode = 1;
+    return;
+  }
+  const model = result.model === null ? '' : `, model ${result.model}`;
+  printSafe(`Task ${result.taskId} is running again on ${result.worker} (attempt ${result.attempt}${model}).`);
+}
+
 // ---------------------------------------------------------------------------
 // Team list and show
 // ---------------------------------------------------------------------------
@@ -1683,6 +1750,7 @@ async function handleTeamApi(args: string[], cwd: string): Promise<void> {
  *   omc team read <team-name> <worker>      -> What a worker did, from its conversation
  *   omc team wait <team-name> [options]     -> Block until the team needs attention
  *   omc team shutdown <team-name> [--force] -> Shutdown
+ *   omc team retry <team-name> <task-id> [...] -> Run a failed task again
  *   omc team api <operation> [--input] ...  -> Worker CLI API
  */
 export async function teamCommand(args: string[]): Promise<void> {
@@ -1758,6 +1826,18 @@ export async function teamCommand(args: string[]): Promise<void> {
     const force = args.includes('--force');
     try {
       await handleTeamShutdown(name, cwd, force);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  // omc team retry <team-name> <task-id> [--worker <name>] [--model <id>] [--effort <level>] [--override "<reason>"]
+  // Checked before the default start, so a malformed retry never starts a team.
+  if (subcommand === 'retry') {
+    try {
+      await handleTeamRetry(args.slice(1), cwd);
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));
       process.exitCode = 1;

@@ -410,7 +410,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_MEMORY_MODE` | _(unset)_ | Memory mode of the observer and of the autonomous memory, for example `code--pl` (`code`, `knowledge`, the `--chill` variant, and a language code as a suffix). Unset keeps the observer as it is. A project file `.omc/memory-mode.json` (`{"mode": "..."}`) wins over it. `omc memory mode` shows the active mode and `omc memory mode list` lists the modes; a broken choice is logged to `memory/modes.log` under the OMC state root. |
 | `OMC_ONBOARDING` | _(unset)_ | Set to `1` to show the first-run onboarding checklist at the start of a top-level session (startup only; not in team workers, subagents or headless runs). The checklist is `onboarding.md` in `<config>/.omc`, where `<config>` is the Claude config folder; it is removed and `onboarding.done` is written there once every item is marked. |
 | `OMC_TEAM_STRICT_MANIFEST_READ` | _(unset)_ | Set to `1` to make team config reads reject a corrupt or unreadable `manifest.json` even when `config.json` is revisioned. Unset: a revisioned config is returned and the manifest is ignored. |
-| `OMC_TEAM_TASK_FAILURE_LIMIT` | `3` | Failure limit of a team task, read at team start: a whole number from `0` to `100`, where `0` turns it off; unset or any other value uses `3`. Today OMC only records each failure of a task and the limit in the team files; refusing further attempts comes separately. |
+| `OMC_TEAM_TASK_FAILURE_LIMIT` | _(unset or invalid: no refusal)_ | Failure limit of a team task, read at team start: a whole number from `0` to `100`. Set above `0` when the team starts, `omc team api claim-task` refuses a task that has failed that many times; the leader runs it again with `omc team retry --override "<reason>"`. Unset, invalid (not a whole number from `0` to `100`), or `0`, `claim-task` is not refused. Without a valid value, `omc team retry` still stops at 3 failures. Failures are counted either way. |
 | `OMC_TEAM_TASK_LEASE_MS` | _(unset: 15 min)_ | Team task claim lease length in milliseconds (claim, renewal, recovery adoption). Non-positive or non-numeric values use 15 min; values above 4 h are capped at 4 h. See [Team Task Claim Lease Length](FEATURES.md#team-task-claim-lease-length). |
 | `OMC_TEAM_PHASE_GUARD` | _(unset, off)_ | Set to `1` to check the team phase of each team state write (`state_write`): a move into `team-verify` is refused while a task is still open (in progress, or pending with an owner), or, with no task list, while `tasks_completed` is below `tasks_total`; each move into `team-fix` adds a fix loop, and the run moves to `failed` once the count passes `max_fix_loops` (default 3). Within a run, a write cannot lower `fix_loop_count` or raise `max_fix_loops` without `fix_loop_override_reason`; a new run starts from zero. Unset changes nothing. |
 | `OMC_TEAM_PHASE_STRICT_FAILURES` | _(unset)_ | Set to `1` to use the strict failure rules in `inferPhase` (`src/team/phase-controller.ts`), applied once no task is pending, blocked or in progress: a `permanentlyFailed` task never has retries left, and the team is `failed` once nothing is pending or in progress and no explicitly failed task has retries left, even when some tasks completed. A task whose metadata has no `maxRetries` has no retries left. Unset keeps the default rules. |
@@ -1066,7 +1066,7 @@ omc team shutdown review-auth-flow --force
 omc team api claim-task --input '{"team_name":"auth-review","task_id":"1","worker":"worker-1"}' --json
 ```
 
-Supported entrypoints: direct start (`omc team [N:agent] "<task>"`), `status`, `wait`, `shutdown`, and `api`.
+Supported entrypoints: direct start (`omc team [N:agent] "<task>"`), `status`, `wait`, `shutdown`, `retry`, and `api`.
 
 Startup reserves the team name for an immutable instance. Shutdown and job cleanup
 require matching instance and worker-launch evidence; `--force` skips graceful
@@ -1079,6 +1079,19 @@ validates Claude-session ownership from config `leader_session_id` before
 delegating instance-bound shutdown.
 Tmux effects require the original socket and precise server process identity;
 reused pane IDs after a server restart do not grant ownership.
+
+#### `omc team retry`
+
+```bash
+omc team retry <team-name> <task-id> [--worker <name>] [--model <id>] [--effort <level>] [--override "<reason>"]
+```
+
+Runs a failed task again under the same task number, on its owner or on `--worker`. The worker is stopped, the task is reopened, the worker's launch is rewritten with `--model` and `--effort`, and the worker is started again. The failure count carries over. The API equivalent is `omc team api retry-task` with the same fields as `worker`, `model`, `reasoning_effort` and `override_reason`.
+
+- For `omc team`, retry a failed task with `omc team retry` under its existing number. Do not create a replacement task: it loses the failure count and does not unblock the tasks that wait on the original.
+- At the failure limit, `retry` is refused until `--override "<reason>"` gives the reason the task can work now. The limit is the value of `OMC_TEAM_TASK_FAILURE_LIMIT` at team start, or 3 when it is unset; `0` means no limit. This refusal applies even when the variable is unset.
+- `claim-task` refuses a task at the limit only when `OMC_TEAM_TASK_FAILURE_LIMIT` was set above `0` when the team started. Without it, `claim-task` claims the task as before, and the failures are still counted.
+- A worker that cannot be proven dead is not restarted: the command refuses with a message that names the worker.
 
 #### `omc team wait`
 

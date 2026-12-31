@@ -19,6 +19,10 @@ const NEXT_STEP_BY_CODE = new Map<string, string>([
   ['worker_not_found', 'Run omc team api read-config to see the worker names.'],
   ['claim_conflict', 'Read the task with omc team api read-task. Do not work on a task that another worker holds.'],
   ['blocked_dependency', 'Wait until the listed dependencies are completed, then claim the task again.'],
+  [
+    'task_blocked_after_failures',
+    'The task has failed too many times, so do not claim it again. Tell leader-fixed with omc team api send-message; the leader can let it run again with omc team retry <team> <task> --override "<reason>".',
+  ],
   ['already_terminal', 'The task is already finished. Do not change it; take the next assigned task.'],
   ['lease_expired', 'Your claim ended and cannot be renewed. Send your result to leader-fixed with omc team api send-message.'],
   [

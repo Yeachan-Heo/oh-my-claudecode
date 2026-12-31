@@ -46,7 +46,13 @@ export function teamCommandErrorText(code: string, context: TeamCommandErrorCont
         + `Give the reason it can work now: omc team retry ${context.team} ${context.task} --override "<reason>"`;
     }
     case 'worker_busy':
-      return `${context.worker} is working on task ${context.task}. Wait for it or pass --worker <name>.`;
+      return `${context.worker} is working on task ${context.task}. Wait for it or pass --worker <name>. `
+        + `If ${context.worker} is stopped, run: omc team api recover-worker --input '{"team_name":"${context.team}","worker":"${context.worker}"}' --json`;
+    case 'worker_required':
+      return `Task ${context.task} has no worker. Pass --worker <name>.`;
+    case 'retry_refused_after_reopen':
+      return `Task ${context.task} waits as pending. ${context.worker} started again on its previous launch, because ${context.code}. `
+        + 'Run the same command again.';
     case 'worker_stopped_with_task':
       return `${context.worker} is stopped and still owns task ${context.task}, but it did not start again: ${context.code}. `
         + `Run: omc team api recover-worker --input '{"team_name":"${context.team}","worker":"${context.worker}"}' --json`;
