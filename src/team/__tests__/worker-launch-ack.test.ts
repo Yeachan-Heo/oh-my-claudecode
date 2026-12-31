@@ -1371,6 +1371,66 @@ describe('worker launch acknowledgement', () => {
     await expect(readFile(`${launchAttempt.startedPath}.termination-complete`, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  it.each([
+    ['dead', 999_999_999],
+    ['reused', process.pid],
+  ])('records no previous-boot end on Windows without a changed boot id, for a %s provider', async (_name, pid) => {
+    const launchAttempt = await attempt();
+    const expected = await acceptFixtureAttempt(launchAttempt);
+    await writeFile(launchAttempt.startedPath, JSON.stringify({ ...expected,
+      kind: 'worker_launch_provider_started', pid, process_start_identity: '1',
+      written_at: new Date().toISOString() }), 'utf8');
+    // The Windows identity query cannot answer on this host, so a live pid reads as 'unknown' and the old code would refuse for that
+    // reason too. The verdict is stubbed as a changed identity, so only the Windows gate decides.
+    const identitySpy = pid === process.pid
+      ? vi.spyOn(processUtils, 'isProcessIdentityLive').mockResolvedValue('mismatch')
+      : undefined;
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    try {
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+      // No bootTime: the start was written now, so a boot-time check would refuse on the old code too and prove nothing.
+      await expect(recordWorkerLaunchEndedByReboot(launchAttempt)).resolves.toBe(false);
+    } finally {
+      if (platform) Object.defineProperty(process, 'platform', platform);
+      identitySpy?.mockRestore();
+    }
+    await expect(readFile(`${launchAttempt.startedPath}.termination-complete`, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it.runIf(process.platform !== 'win32').each([
+    ['starts after the boot time', '2024-06-01T00:00:00.000Z'],
+    ['has no start time', undefined],
+    ['has a start time that is not a date', 'not-a-date'],
+  ])('refuses the previous-boot end and the retirement when the provider start %s', async (_name, writtenAt) => {
+    const launchAttempt = await attempt();
+    const expected = await acceptFixtureAttempt(launchAttempt);
+    // Another process's identity under a group that is absent: the boot time is the only reason left to refuse.
+    const reusedIdentity = String(BigInt((await getProcessStartIdentity(process.pid))!) + 1n);
+    await writeFile(launchAttempt.startedPath, JSON.stringify({ ...expected,
+      kind: 'worker_launch_provider_started', pid: process.pid, process_start_identity: reusedIdentity,
+      process_group_id: 999_998, written_at: writtenAt }), 'utf8');
+    await expect(recordWorkerLaunchEndedByReboot(launchAttempt, { bootTime: 1_700_000_000 })).resolves.toBe(false);
+    await expect(readFile(`${launchAttempt.startedPath}.termination-complete`, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    const cleanup = vi.fn(async () => true);
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'ended_by_reboot', cleanup)).resolves.toBe(false);
+    expect(cleanup).not.toHaveBeenCalled();
+    expect(isProcessAlive(process.pid)).toBe(true);
+  });
+
+  it.runIf(process.platform !== 'win32')('accepts the same ended provider when its start predates the boot time', async () => {
+    const launchAttempt = await attempt();
+    const expected = await acceptFixtureAttempt(launchAttempt);
+    const reusedIdentity = String(BigInt((await getProcessStartIdentity(process.pid))!) + 1n);
+    await writeFile(launchAttempt.startedPath, JSON.stringify({ ...expected,
+      kind: 'worker_launch_provider_started', pid: process.pid, process_start_identity: reusedIdentity,
+      process_group_id: 999_998, written_at: new Date((1_700_000_000 - 600) * 1000).toISOString() }), 'utf8');
+    // The control for the rejections above: the same fixture is accepted once its start is before the boot time.
+    await expect(recordWorkerLaunchEndedByReboot(launchAttempt, { bootTime: 1_700_000_000 })).resolves.toBe(true);
+    const cleanup = vi.fn(async () => true);
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'ended_by_reboot', cleanup)).resolves.toBe(true);
+    expect(cleanup).toHaveBeenCalledOnce();
+  });
+
   it.runIf(process.platform !== 'win32')('rejects terminal cleanup proof bound to the wrong process group', async () => {
     const launchAttempt = await attempt();
     const expected = JSON.parse(await readFile(launchAttempt.expectedPath, 'utf8'));
