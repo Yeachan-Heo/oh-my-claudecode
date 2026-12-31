@@ -324,6 +324,32 @@ describe('omc recover offers', () => {
     expect(startedSessions(f)).toEqual(['omc-recover-late']);
   });
 
+  it('auto does not record the activity of a host-exited session of the current start: the idle session of that start resumes after the restart', async () => {
+    const f = fixture();
+    const boot = 2_000_000_000;
+    const restart = boot + 2 * 60 * 60;
+    // Idle since an hour before the boot; its host lives until the restart.
+    sessionRow(f, 'idle', { bootTime: boot, hostPid: 4343, hostStart: 'HOST-IDLE' }, boot - 3600);
+    // Its host ended in this boot (a crash): 59 minutes after the idle session's last activity.
+    sessionRow(f, 'crash', { bootTime: boot }, boot - 60);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const hostAlive: ProcessLookup = (pid) => (pid === 4343 ? { ppid: 1, start: 'HOST-IDLE', args: 'claude --resume idle' } : null);
+    const beforeRestart = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: hostAlive }, beforeRestart.out)).toBe(0);
+    expect(beforeRestart.lines).toEqual([]);
+    expect(existsSync(join(f.globalRoot, 'recover', 'age-cutoffs.json'))).toBe(false);
+
+    // The crashed session was resumed by hand and ended normally: it no longer appears in the scan.
+    const ledger = join(f.omcRoot, 'state', 'runs', 'ledger.jsonl');
+    writeFileSync(ledger, `${readFileSync(ledger, 'utf-8')}${JSON.stringify({ ts: '2026-12-16T09:00:00Z', run: 'ralph', sessionId: 'crash', event: 'end' })}\n`);
+
+    const afterRestart = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: restart, processInfo: GONE }, afterRestart.out)).toBe(0);
+    expect(afterRestart.lines.filter((line) => line.includes('skipped'))).toEqual([]);
+    expect(startedSessions(f)).toEqual(['omc-recover-idle']);
+  });
+
   it('auto groups boot times within the restart tolerance: a 1 s shift does not take a session out of the 30 minute limit', async () => {
     const f = fixture();
     const boot = 2_000_000_000;

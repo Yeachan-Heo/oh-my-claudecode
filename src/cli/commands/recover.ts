@@ -188,7 +188,10 @@ function sameStart(a: unknown, b: unknown): boolean {
     : String(a) === String(b);
 }
 
-/** Records the newest activity seen in each start, so a later `auto` run keeps its cutoff after the newest session resumed. */
+/**
+ * Records the newest activity of each start among the sessions a restart interrupted (`boot-changed`), so a later `auto` run keeps its
+ * cutoff after the newest of them resumed. A host-exited session did not end with a restart, so its activity is not recorded.
+ */
 function saveAgeCutoffs(globalRoot: string, rows: AgeRow[]): void {
   const path = ageCutoffsPath(globalRoot);
   const nowMs = Date.now();
@@ -452,9 +455,11 @@ export async function recoverAutoCommand(
   // These hosts could not be read this time: nothing is resumed for them, and the operator is told why.
   for (const session of unknown) out(`${session.sessionId}: host could not be read; not resumed`);
   const { verdicts, rows } = ageVerdicts(candidates, bootTime, readAgeCutoffs(globalRoot));
-  if (rows.length > 0) {
+  // Only the sessions a restart interrupted are recorded: a host-exited session of the current start is not resumed by auto.
+  const restartRows = rows.filter((row) => row.candidate.reason === 'boot-changed');
+  if (restartRows.length > 0) {
     try {
-      saveAgeCutoffs(globalRoot, rows);
+      saveAgeCutoffs(globalRoot, restartRows);
     } catch (error) {
       out(`age cutoffs not saved: ${errorMessage(error)}`);
     }
