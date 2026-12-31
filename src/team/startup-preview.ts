@@ -1,5 +1,12 @@
 import type { StartTeamV2Config, TeamStartupPlan } from './runtime-v2.js';
 import { workerRoleOf, type TrustLevel } from './track-record.js';
+import {
+  localFindings,
+  preflightEnabled,
+  preflightInput,
+  type PreflightFinding,
+  type PreflightHost,
+} from './start-preflight.js';
 
 /**
  * Read-only projection of the launch `startTeamV2` would perform. `launch_preview`
@@ -40,6 +47,11 @@ export interface TeamStartupPreview {
     worktree_mode: string;
     ok: boolean;
   };
+  /** Local start checks run on this host; `not_run` names checks the dry run could not perform. */
+  preflight: {
+    findings: PreflightFinding[];
+    not_run: string[];
+  };
   /** Gates that only a real start passes; the dry run reports them without running them. */
   future_gates: string[];
 }
@@ -47,7 +59,10 @@ export interface TeamStartupPreview {
 export function buildTeamStartupPreview(
   config: StartTeamV2Config,
   plan: TeamStartupPlan,
+  host: PreflightHost = {},
 ): TeamStartupPreview {
+  const findings = preflightEnabled(host.env ?? process.env) ? localFindings(preflightInput(plan), host) : [];
+  const hasProblem = findings.some((finding) => finding.level === 'problem');
   const configuredAgents = plan.workerNames.map((worker, index) => {
     const agentType = plan.startupAssignments.get(worker)!.agentType;
     const binaryError = plan.missingBinaryReasons.find(
@@ -107,8 +122,9 @@ export function buildTeamStartupPreview(
       blocked: taskAssignments.filter((task) => task.class === 'blocked').length,
       workspace_mode: plan.workspaceMode,
       worktree_mode: plan.worktreeMode,
-      ok: plan.missingBinaryReasons.length === 0,
+      ok: plan.missingBinaryReasons.length === 0 && !hasProblem,
     },
+    preflight: { findings, not_run: [] },
     future_gates: [
       'cli_binary_preflight',
       'worker_binary_attestation',

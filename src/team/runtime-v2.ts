@@ -147,6 +147,12 @@ import {
 } from "./container-launch-record.js";
 import { resolvePreflightBinaryPath } from "./cli-detection.js";
 import {
+  assertNoPreflightProblems,
+  localFindings,
+  preflightEnabled,
+  preflightInput,
+} from "./start-preflight.js";
+import {
   assertWorkerBinaryAttested,
   attestWorkerBinary,
   isWorkerBinaryAttestEnabled,
@@ -9071,6 +9077,11 @@ export async function startTeamV2(
       .map(({ agentType, reason }) => `${agentType}:${reason}`)
       .join(";");
     throw new Error(`cli_binary_preflight_failed:${missing}`);
+  }
+  // Refuses a host the team cannot run on. Warnings are printed by the CLI start, not here.
+  if (preflightEnabled(process.env)) {
+    const input = preflightInput(plan);
+    assertNoPreflightProblems(input, localFindings(input), process.env);
   }
   const {
     sanitizedTeamName: sanitized,
