@@ -1040,8 +1040,8 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   let preflightWorkerList: PreflightWorker[] = [];
   if (preflightEnabled(process.env)) {
     const input = preflightInput(plan);
-    preflightFindings = (await runTeamStartPreflight(input)).findings;
     preflightWorkerList = preflightWorkers(config, plan);
+    preflightFindings = (await runTeamStartPreflight(input, {}, { selections: preflightWorkerList, binaries: plan.resolvedBinaryPaths })).findings;
     assertNoPreflightProblems(input, preflightFindings, process.env, preflightWorkerList);
     console.error(formatPreflight(input.workers.length, preflightFindings, process.env, preflightWorkerList));
   }

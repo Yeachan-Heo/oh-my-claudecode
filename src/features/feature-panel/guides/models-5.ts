@@ -60,10 +60,10 @@ export const guide: GuideFile = {
       ],
     },
     'codex-discovery': {
-      does: 'You find out about a wrong Codex model name before a worker fails. When you run omc doctor providers or omc config --validate, OMC starts the Codex program, reads its model list and looks for the model you set.',
+      does: 'You find out about a wrong Codex model name before a worker fails. OMC reads the model list of the Codex program when you run omc doctor providers, omc config --validate or, with OMC_TEAM_PREFLIGHT=1, omc team.',
       when: 'You typed the model name by hand, and Codex workers stop right after they start.',
       example: 'omc models discover codex prints the list whenever you want, even with this switch off.',
-      after: 'Nothing is checked until you run one of those two commands. You get a warning, and the setting stays as it is. No model is called, so it costs nothing. A name on the list does not prove that your plan includes the model. You need the codex program, signed in.',
+      after: 'Nothing is checked until you run one of those commands, and the setting stays as it is. With OMC_TEAM_PREFLIGHT=1, omc team also warns at 90% of a usage limit. No model is called, so it costs nothing. A name on the list does not prove that your plan includes the model. You need the codex program, signed in.',
       with: [
         { feature: 'external-models', why: 'The Codex model you set there is the one that gets checked.' },
       ],
