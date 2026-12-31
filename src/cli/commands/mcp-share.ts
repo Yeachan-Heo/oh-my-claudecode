@@ -17,9 +17,12 @@ import type { Command } from 'commander';
 import {
   getClaudeMcpConfigPath,
   getUnifiedMcpRegistryEntry,
+  readSyncedServerDigests,
   removeUnifiedMcpRegistryEntryKeepingClaude,
   replaceClaudeMcpEntry,
+  type SyncedServerDigests,
   type UnifiedMcpRegistryEntry,
+  writeSyncedServerDigests,
 } from '../../installer/mcp-registry.js';
 import { findExecutable } from '../../lib/find-executable.js';
 import { stableStringify } from '../../lib/stable-hash.js';
@@ -60,6 +63,8 @@ interface SharedRecord {
   original: Partial<Record<SharedPlace, Record<string, unknown>>>;
   places: SharedPlace[];
   pass_env: string[];
+  /** The digests the last sync recorded for this server before share; absent when none were recorded. Unshare sets them back. */
+  synced?: SyncedServerDigests;
 }
 
 interface ShareSource {
@@ -294,7 +299,9 @@ export async function runMcpShare(name: string, options: McpShareOptions, io: Mc
     const places = SHARED_PLACES.filter((place) => source.original[place] !== undefined);
     // The registry write also rewrites the Claude copy through the sync, so the Claude copy is written here only without a registry entry.
     const primary: SharedPlace = source.original.registry !== undefined ? 'registry' : 'claude';
-    writeSharedServers({ ...servers, [name]: { original: source.original, places, pass_env: passEnv } });
+    // Read before the first write: the sync below changes the digests, and unshare must put back the ones recorded now.
+    const synced = readSyncedServerDigests(name);
+    writeSharedServers({ ...servers, [name]: { original: source.original, places, pass_env: passEnv, synced } });
     try {
       if (primary === 'registry') {
         console.log(await writeMcpServer('user', name, bridge as unknown as UnifiedMcpRegistryEntry, true));
@@ -374,10 +381,12 @@ export async function runMcpUnshare(name: string): Promise<number> {
         messages.push(problem);
       }
     }
+    // The sync that restored the registry recorded the restored values; the digests from before share go back in their place.
+    writeSyncedServerDigests(name, record.synced);
     if (remaining.length > 0) {
       const original: SharedRecord['original'] = {};
       for (const place of remaining) original[place] = record.original[place];
-      writeSharedServers({ ...servers, [name]: { original, places: remaining, pass_env: record.pass_env } });
+      writeSharedServers({ ...servers, [name]: { original, places: remaining, pass_env: record.pass_env, synced: record.synced } });
       for (const message of messages) console.error(chalk.red(message));
       return 1;
     }

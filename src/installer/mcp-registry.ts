@@ -315,7 +315,7 @@ function writeMcpFileSync(path: string, content: string, tightenExisting: boolea
 }
 
 /** SHA-256 digests of a server as the last sync left it: the registry entry, and the Claude entry the sync wrote. No secret value is stored. */
-interface SyncedServerDigests {
+export interface SyncedServerDigests {
   registry: string | null;
   claude: string | null;
 }
@@ -1500,6 +1500,38 @@ export function removeUnifiedMcpRegistryEntryKeepingClaude(name: string): Unifie
   const names = getManagedServerNamesForClaudeConfig(managedServerState, claudeConfigPath).filter((managed) => managed !== name);
   writeManagedServerState(managedServerState, claudeConfigPath, names, digests);
   return removeUnifiedMcpRegistryEntry(name);
+}
+
+/** The digests the last sync recorded for this server in the Claude config, or undefined when none were recorded. */
+export function readSyncedServerDigests(name: string): SyncedServerDigests | undefined {
+  const claudeConfigPath = getClaudeMcpConfigPath();
+  const managedServerState = readManagedServerState(
+    claudeConfigPath,
+    Object.keys(extractClaudeMcpRegistry(readJsonObject(claudeConfigPath))),
+  );
+  const digests = managedServerState.syncedByClaudeConfig.get(resolve(claudeConfigPath));
+  return digests && Object.hasOwn(digests, name) ? digests[name] : undefined;
+}
+
+/**
+ * Sets the digests the last sync is taken to have recorded for this server in the Claude config. undefined removes them, so the
+ * name counts as never synced and the next sync keeps its registry entry.
+ */
+export function writeSyncedServerDigests(name: string, digests: SyncedServerDigests | undefined): void {
+  const claudeConfigPath = getClaudeMcpConfigPath();
+  const managedServerState = readManagedServerState(
+    claudeConfigPath,
+    Object.keys(extractClaudeMcpRegistry(readJsonObject(claudeConfigPath))),
+  );
+  const current = { ...managedServerState.syncedByClaudeConfig.get(resolve(claudeConfigPath)) };
+  if (digests !== undefined) {
+    current[name] = digests;
+  } else if (Object.hasOwn(current, name)) {
+    delete current[name];
+  } else {
+    return;
+  }
+  writeManagedServerState(managedServerState, claudeConfigPath, getManagedServerNamesForClaudeConfig(managedServerState, claudeConfigPath), current);
 }
 
 /**
