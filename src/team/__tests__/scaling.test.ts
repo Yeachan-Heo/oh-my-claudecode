@@ -141,7 +141,7 @@ const tmuxSessionMocks = vi.hoisted(() => {
       leaderPaneId: string;
       provider?: 'tmux' | 'cmux';
       tmuxServerIdentity?: TmuxServerIdentity;
-    }) => ({
+    }): Promise<{ ok: boolean; reason?: string; ownership?: Record<string, unknown> }> => ({
       ok: true as const,
       ownership: {
         provider: input.provider ?? 'tmux' as const,
@@ -2596,6 +2596,124 @@ describe('scaleUp duplicate worker guard', () => {
     } finally {
       workerLaunchMocks.observeWorkerLaunchProvider.mockResolvedValue('unknown');
     }
+  });
+
+  it('a retried release of a cmux worker whose surface an earlier attempt closed takes the provider death from its launch record', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: 'surface-2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+    let closed = false;
+    tmuxSessionMocks.getWorkerLiveness.mockImplementation(async (paneId?: string) => (closed && paneId === 'surface-2' ? 'unknown' : 'alive'));
+    teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'done', updated_at: new Date().toISOString() });
+    tmuxSessionMocks.killOwnedWorkerPane.mockImplementationOnce(async () => {
+      closed = true;
+      return { outcome: 'exited', survivors: [] };
+    });
+    // The surface is closed, and then the return of the tasks fails: the release stops after the retirement.
+    teamOpsMocks.teamReturnTasksOfReleasedWorker.mockRejectedValueOnce(Object.assign(new Error('task 3 claim is held'), { taskId: '3' }));
+    workerLaunchMocks.observeWorkerLaunchProvider.mockResolvedValue('dead');
+    try {
+      const first = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+      expect(first).toEqual({ ok: false, error: 'task_release_failed:3' });
+      expect(tmuxSessionMocks.killOwnedWorkerPane).toHaveBeenCalledTimes(1);
+      expect(config.active_scale_down).toMatchObject({ phase: 'failed', failure_reason: 'task_release_failed:3' });
+
+      // The retry finds the surface no longer listed: it is refused as foreign, and nothing is closed a second time.
+      tmuxSessionMocks.adoptWorkerPaneOwnership.mockImplementationOnce(async () => ({ ok: false, reason: 'pane_foreign' }));
+      const retry = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+      expect(retry).toMatchObject({ ok: true, removedWorkers: ['worker-2'], newWorkerCount: 1 });
+      expect(tmuxSessionMocks.killOwnedWorkerPane).toHaveBeenCalledTimes(1);
+      expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1']);
+      expect(config.active_scale_down).toBeUndefined();
+    } finally {
+      workerLaunchMocks.observeWorkerLaunchProvider.mockResolvedValue('unknown');
+    }
+  });
+
+  it('a release of a cmux worker whose surface was gone before the first attempt is judged by its launch record and closes nothing', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: 'surface-2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+    tmuxSessionMocks.getWorkerLiveness.mockImplementation(async (paneId?: string) => (paneId === 'surface-2' ? 'unknown' : 'alive'));
+    teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'done', updated_at: new Date().toISOString() });
+    tmuxSessionMocks.adoptWorkerPaneOwnership.mockImplementationOnce(async () => ({ ok: false, reason: 'pane_foreign' }));
+    workerLaunchMocks.observeWorkerLaunchProvider.mockResolvedValue('dead');
+    try {
+      const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+      expect(result).toMatchObject({ ok: true, removedWorkers: ['worker-2'], newWorkerCount: 1 });
+      expect(tmuxSessionMocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+      expect(tmuxUtilsMocks.tmuxExec).not.toHaveBeenCalledWith(['kill-pane', '-t', 'surface-2'], { stdio: 'pipe' });
+      expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1']);
+      expect(config.active_scale_down).toBeUndefined();
+    } finally {
+      workerLaunchMocks.observeWorkerLaunchProvider.mockResolvedValue('unknown');
+    }
+  });
+
+  it('a release of a cmux worker refused as foreign without proof of its death fails, and closes nothing', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: 'surface-2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+    tmuxSessionMocks.getWorkerLiveness.mockImplementation(async (paneId?: string) => (paneId === 'surface-2' ? 'unknown' : 'alive'));
+    teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'done', updated_at: new Date().toISOString() });
+    tmuxSessionMocks.adoptWorkerPaneOwnership.mockImplementationOnce(async () => ({ ok: false, reason: 'pane_foreign' }));
+    workerLaunchMocks.observeWorkerLaunchProvider.mockResolvedValue('unknown');
+    try {
+      const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+      expect(result).toEqual({ ok: false, error: 'pane_cleanup_failed:worker-2:pane_liveness_unknown' });
+      expect(tmuxSessionMocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+      expect(tmuxUtilsMocks.tmuxExec).not.toHaveBeenCalledWith(['kill-pane', '-t', 'surface-2'], { stdio: 'pipe' });
+      expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
+      expect(config.active_scale_down).toMatchObject({
+        phase: 'failed',
+        failure_reason: 'pane_cleanup_failed:worker-2:pane_liveness_unknown',
+      });
+    } finally {
+      workerLaunchMocks.observeWorkerLaunchProvider.mockResolvedValue('unknown');
+    }
+  });
+
+  it('a release of a cmux worker whose pane membership cannot be read is still refused before the retirement', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: 'surface-2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+    tmuxSessionMocks.getWorkerLiveness.mockImplementation(async (paneId?: string) => (paneId === 'surface-2' ? 'unknown' : 'alive'));
+    teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'done', updated_at: new Date().toISOString() });
+    tmuxSessionMocks.adoptWorkerPaneOwnership.mockImplementationOnce(async () => ({ ok: false, reason: 'pane_membership_unavailable' }));
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+    expect(result).toEqual({ ok: false, error: 'pane_cleanup_failed:worker-2:pane_membership_unavailable' });
+    expect(tmuxSessionMocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+    expect(workerLaunchMocks.observeWorkerLaunchProvider).not.toHaveBeenCalled();
+    expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
   });
 
   it('a release resumes a failed fence that stopped on a missing pane, once the worker is provably stopped', async () => {

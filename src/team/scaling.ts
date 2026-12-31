@@ -2980,13 +2980,20 @@ export async function scaleDownOwned(
         // A dead Herdr agent does not prove its tab is closed (the agent
         // inventory lists live agents only), so its pane is adopted too. For a
         // dead agent a refused adoption is not a failure: the tab may be gone.
-        const herdrPane =
-          providerForTeamTarget(config.tmux_session, paneId) === "herdr";
+        const paneProvider = providerForTeamTarget(config.tmux_session, paneId);
+        const herdrPane = paneProvider === "herdr";
         if (initialPaneLiveness !== "dead" || herdrPane) {
           const ownershipResult = await adoptWorkerPaneOwnership(
             workerPaneOwnershipInput(config, worker.name, paneId),
           );
-          if (!ownershipResult.ok && initialPaneLiveness !== "dead") {
+          // A release of a cmux worker whose surface is no longer listed (an earlier attempt closed it, or it went away) is not refused
+          // here: a surface that is not ours is never closed, and the provider's death is taken from its launch record after the retirement.
+          const surfaceNotOwned =
+            options.release === true &&
+            paneProvider === "cmux" &&
+            !ownershipResult.ok &&
+            ownershipResult.reason === "pane_foreign";
+          if (!ownershipResult.ok && initialPaneLiveness !== "dead" && !surfaceNotOwned) {
             const reason = `pane_cleanup_failed:${worker.name}:${ownershipResult.reason}`;
             await markScaleDownFailed(reason);
             return { ok: false, error: reason };
@@ -3107,7 +3114,7 @@ export async function scaleDownOwned(
         }
         // The provider's death is proved after the retirement, as the sleep proves it: a cmux pane whose launch record does not prove it fails
         // the release with the same reason an unknown pane gave before.
-        if (options.release && paneOwnership?.provider === "cmux") {
+        if (options.release && paneProvider === "cmux") {
           if ((await observeWorkerLaunchProvider(attempt)) !== "dead") {
             const reason = `pane_cleanup_failed:${worker.name}:pane_liveness_unknown`;
             await markScaleDownFailed(reason);
