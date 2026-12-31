@@ -29,7 +29,6 @@ import {
 } from "../lib/file-lock.js";
 import {
   ChannelApiError,
-  SendNetworkError,
   defaultChannelHttp,
   discordDestination,
   slackDestination,
@@ -48,7 +47,7 @@ import {
   sendTelegram,
 } from "./dispatcher.js";
 import { registerMessage } from "./session-registry.js";
-import type { RetryHint } from "./send-failure.js";
+import { SendNetworkError, type RetryHint } from "./send-failure.js";
 import { replyMappingOf, type ReplyMapping } from "./reply-mapping.js";
 import type {
   DiscordBotNotificationConfig,
