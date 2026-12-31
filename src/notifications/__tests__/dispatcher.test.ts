@@ -99,6 +99,7 @@ import {
   sendDiscordBot,
   sendTelegram,
   sendSlack,
+  sendSlackBot,
   sendWebhook,
   dispatchNotifications,
 } from "../dispatcher.js";
@@ -904,6 +905,23 @@ describe("sendTelegram", () => {
     expect(req.destroy).toHaveBeenCalledOnce();
   });
 
+  it("keeps Telegram's retry_after from a buffered 429 body when the response is interrupted", async () => {
+    const req = await answerNextRequest(429, {}, (res) => {
+      res.emit("data", Buffer.from(JSON.stringify({ ok: false, description: "Too Many Requests", parameters: { retry_after: 12 } })));
+      res.emit("aborted");
+    });
+
+    const result = await sendTelegram({ enabled: true, botToken: "123456:ABCdef", chatId: "999" }, basePayload);
+
+    expect(result).toEqual({
+      platform: "telegram",
+      success: false,
+      error: "HTTP 429",
+      retry: { delivered: "no", afterMs: 12000 },
+    });
+    expect(req.destroy).toHaveBeenCalledOnce();
+  });
+
   it("keeps a complete answer successful when the response closes after its end", async () => {
     const req = await answerNextRequest(200, {}, (res) => {
       res.complete = true;
@@ -1352,6 +1370,33 @@ describe("sendSlack", () => {
       platform: "slack",
       success: false,
       error: "Network failure",
+    });
+  });
+});
+
+describe("sendSlackBot ambiguous 2xx replies", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each([{}, { ok: "yes" }])("marks a 200 reply with an absent or invalid ok (%j) as possibly delivered", async (body) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => body,
+      }),
+    );
+
+    const result = await sendSlackBot({ enabled: true, botToken: "xoxb-test", channelId: "C1" }, basePayload);
+
+    expect(result).toEqual({
+      platform: "slack-bot",
+      success: false,
+      error: "Slack API error",
+      retry: { delivered: "unknown" },
     });
   });
 });

@@ -22,6 +22,10 @@ const telegram = vi.hoisted(() => ({
   responseHeaders: {} as Record<string, string | string[] | undefined>,
   // How the answer ends: with its whole body, or aborted, closed, or stalled until the request timeout before the body ends.
   responseEnd: "complete" as "complete" | "aborted" | "closed" | "timeout",
+  // Whether the socket reaches secureConnect. False models a failure while DNS/connect is still in flight.
+  socketConnected: true,
+  // Emit body bytes before an aborted/closed response interrupts, as a mid-body cut-off does.
+  bodyBeforeAbort: false,
   // A request-level error or timeout in place of any answer.
   requestError: undefined as string | undefined,
   requestTimeout: false,
@@ -91,10 +95,12 @@ vi.mock("https", async () => {
           return;
         }
         if (telegram.responseEnd === "aborted") {
+          if (telegram.bodyBeforeAbort) res.emit("data", Buffer.from(telegram.responseBody));
           res.emit("aborted");
           return;
         }
         if (telegram.responseEnd === "closed") {
+          if (telegram.bodyBeforeAbort) res.emit("data", Buffer.from(telegram.responseBody));
           res.emit("close");
           return;
         }
@@ -104,6 +110,11 @@ vi.mock("https", async () => {
       };
       req.write = (chunk: Buffer | string) => {
         record.writes += 1;
+        if (record.writes === 1) {
+          const socket = Object.assign(new EventEmitter(), { connecting: true });
+          req.emit("socket", socket);
+          if (telegram.socketConnected) socket.emit("secureConnect");
+        }
         record.body = Buffer.concat([record.body, Buffer.from(chunk)]);
         // The first write is the multipart head; the second is the first file chunk.
         if (telegram.respondDuringUpload && record.writes === 2) {
@@ -145,6 +156,8 @@ beforeEach(() => {
   telegram.responseBody = JSON.stringify({ ok: true, result: { message_id: 12345 } });
   telegram.responseHeaders = {};
   telegram.responseEnd = "complete";
+  telegram.socketConnected = true;
+  telegram.bodyBeforeAbort = false;
   telegram.requestError = undefined;
   telegram.requestTimeout = false;
   telegram.respondDuringUpload = false;
@@ -466,6 +479,24 @@ describe("sendTelegramDocument", () => {
     });
   });
 
+  it("keeps Telegram's retry_after from a buffered 429 body when the response is interrupted", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.status = 429;
+    telegram.responseBody = JSON.stringify({ ok: false, description: "Too Many Requests", parameters: { retry_after: 5 } });
+    telegram.responseEnd = "aborted";
+    telegram.bodyBeforeAbort = true;
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({
+      platform: "telegram",
+      success: false,
+      error: "HTTP 429",
+      retry: { delivered: "no", afterMs: 5000 },
+    });
+  });
+
   it("keeps the Retry-After of an aborted 429 upload", async () => {
     const filePath = join(dir, "a.txt");
     writeFileSync(filePath, "x");
@@ -540,6 +571,22 @@ describe("sendTelegramDocument", () => {
     const result = await sendTelegramDocument(config, { filePath, fileName: "large.bin" });
 
     expect(result).toEqual({ platform: "telegram", success: false, error: "socket hang up", retry: { delivered: "no" } });
+  });
+
+  it("marks a small upload that fails before the connection is up as not delivered", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.socketConnected = false;
+    telegram.requestError = "getaddrinfo ENOTFOUND api.telegram.org";
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({
+      platform: "telegram",
+      success: false,
+      error: "getaddrinfo ENOTFOUND api.telegram.org",
+      retry: { delivered: "no" },
+    });
   });
 
   it("waits 60 s for the answer once the file is sent, not the 10 s limit of the upload", async () => {
@@ -625,6 +672,13 @@ describe("defaultChannelHttp Telegram call retry hint by connection state", () =
 describe("defaultChannelHttp Telegram interrupted answer hints", () => {
   const config = { botToken: TOKEN, chatId: "-1001" };
 
+  it("keeps credential text out of the destination target for a malformed token", () => {
+    const destination = telegramDestination({ botToken: "MALFORMEDSECRET", chatId: "-1001" }, defaultChannelHttp);
+
+    expect(destination.target).toBe(":-1001");
+    expect(destination.target).not.toContain("MALFORMEDSECRET");
+  });
+
   it("keeps the 429 status and Retry-After when the body stalls until the timeout", async () => {
     telegram.status = 429;
     telegram.responseHeaders = { "retry-after": "7" };
@@ -636,6 +690,21 @@ describe("defaultChannelHttp Telegram interrupted answer hints", () => {
 
     expect(caught).toBeInstanceOf(ChannelApiError);
     expect((caught as ChannelApiError).retry).toEqual({ delivered: "no", afterMs: 7000 });
+    expect(telegram.requests[0].destroyed).toBe(true);
+  });
+
+  it("keeps Telegram's retry_after from a buffered 429 body when the response is aborted", async () => {
+    telegram.status = 429;
+    telegram.responseBody = JSON.stringify({ ok: false, description: "Too Many Requests", parameters: { retry_after: 4 } });
+    telegram.responseEnd = "aborted";
+    telegram.bodyBeforeAbort = true;
+
+    const caught = await telegramDestination(config, defaultChannelHttp)
+      .sendText("hi", false)
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(caught).toBeInstanceOf(ChannelApiError);
+    expect((caught as ChannelApiError).retry).toEqual({ delivered: "no", afterMs: 4000 });
     expect(telegram.requests[0].destroyed).toBe(true);
   });
 

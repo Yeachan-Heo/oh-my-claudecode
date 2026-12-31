@@ -73,11 +73,13 @@ function telegramCall(request: HttpRequest): Promise<HttpResponse> {
     // Kept as soon as the answer arrives, so a stalled or aborted body still classifies by its status and headers.
     let responseStatus: number | undefined;
     let responseRetryAfter: string | undefined;
+    // Buffered body bytes, so an interrupted non-2xx reply keeps a retry delay Telegram sent only in its body.
+    const chunks: Buffer[] = [];
     const retry = (): RetryHint => ({ delivered: connected || responseStatus !== undefined ? 'unknown' : 'no' });
     const settle = (error: string): void => {
-      // A received non-2xx status is a known refusal: expose it with its headers, as fetchCall does.
+      // A received non-2xx status is a known refusal: expose it with its headers and buffered body, as fetchCall does.
       if (responseStatus !== undefined && (responseStatus < 200 || responseStatus >= 300)) {
-        resolve({ status: responseStatus, body: '', retryAfter: responseRetryAfter });
+        resolve({ status: responseStatus, body: Buffer.concat(chunks).toString('utf-8'), retryAfter: responseRetryAfter });
         return;
       }
       reject(new SendNetworkError(error, retry()));
@@ -86,7 +88,6 @@ function telegramCall(request: HttpRequest): Promise<HttpResponse> {
       responseStatus = res.statusCode;
       const retryAfter = res.headers?.['retry-after'];
       responseRetryAfter = typeof retryAfter === 'string' ? retryAfter : undefined;
-      const chunks: Buffer[] = [];
       res.on('data', (chunk: Buffer) => chunks.push(chunk));
       res.on('end', () => {
         resolve({ status: responseStatus ?? 0, body: Buffer.concat(chunks).toString('utf-8'), retryAfter: responseRetryAfter });
