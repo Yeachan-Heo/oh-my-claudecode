@@ -57,10 +57,50 @@ import { renderJev } from "./elements/jev.js";
 import { renderAttention } from "./elements/attention.js";
 
 /**
- * ANSI escape sequence regex (matches SGR and other CSI sequences).
+ * ANSI escape sequence regex (matches the sequences stripped by stringWidth).
  * Used to skip escape codes when measuring/truncating visible width.
  */
-const ANSI_REGEX = /\x1b\[[0-9;]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/;
+const ANSI_REGEX = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[0-~]/;
+const ANSI_STICKY = new RegExp(ANSI_REGEX.source, "y");
+
+interface VisibleUnit {
+  raw: string;
+  char: string;
+  hasAnsi: boolean;
+}
+
+/**
+ * Split a line into visible code points while attaching any preceding ANSI
+ * escape sequences, so emoji sequences can be matched across escapes.
+ */
+function scanVisibleUnits(line: string): VisibleUnit[] {
+  const units: VisibleUnit[] = [];
+  let pendingAnsi = "";
+  let i = 0;
+
+  while (i < line.length) {
+    ANSI_STICKY.lastIndex = i;
+    const ansiMatch = ANSI_STICKY.exec(line);
+    if (ansiMatch) {
+      pendingAnsi += ansiMatch[0];
+      i += ansiMatch[0].length;
+      continue;
+    }
+
+    const codePoint = line.codePointAt(i);
+    if (codePoint === undefined) break;
+    const char = String.fromCodePoint(codePoint);
+    units.push({
+      raw: pendingAnsi + char,
+      char,
+      hasAnsi: pendingAnsi.length > 0,
+    });
+    pendingAnsi = "";
+    i += char.length;
+  }
+
+  return units;
+}
 
 const PLAIN_SEPARATOR = " | ";
 const DIM_SEPARATOR = dim(PLAIN_SEPARATOR);
@@ -103,33 +143,33 @@ export function truncateLineToMaxWidth(line: string, maxWidth: number): string {
   const ellipsisWidth = 3;
   const targetWidth = Math.max(0, maxWidth - ellipsisWidth);
 
+  const units = scanVisibleUnits(line);
+  const visible = units.map((unit) => unit.char).join("");
+
   let visibleWidth = 0;
   let result = "";
   let hasAnsi = false;
-  let i = 0;
+  let unitIndex = 0;
+  let visibleIndex = 0;
 
-  while (i < line.length) {
-    // Check for ANSI escape sequence at current position
-    const remaining = line.slice(i);
-    const ansiMatch = remaining.match(ANSI_REGEX);
-
-    if (ansiMatch && ansiMatch.index === 0) {
-      // Pass through the entire ANSI sequence without counting width
-      result += ansiMatch[0];
-      hasAnsi = true;
-      i += ansiMatch[0].length;
-      continue;
-    }
-
+  while (visibleIndex < visible.length) {
     // Read the full character (handles surrogate pairs and emoji sequences)
-    const char = characterAt(line, i);
+    const char = characterAt(visible, visibleIndex);
     const charWidth = getCharWidth(char);
 
     if (visibleWidth + charWidth > targetWidth) break;
 
-    result += char;
+    let consumed = 0;
+    while (consumed < char.length && unitIndex < units.length) {
+      const unit = units[unitIndex];
+      result += unit.raw;
+      if (unit.hasAnsi) hasAnsi = true;
+      consumed += unit.char.length;
+      unitIndex += 1;
+    }
+
     visibleWidth += charWidth;
-    i += char.length;
+    visibleIndex += char.length;
   }
 
   // Append ANSI reset before ellipsis if any escape codes were seen,

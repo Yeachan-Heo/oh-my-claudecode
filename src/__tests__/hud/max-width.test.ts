@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { truncateLineToMaxWidth } from '../../hud/render.js';
-import { stringWidth } from '../../utils/string-width.js';
+import { stringWidth, stripAnsi } from '../../utils/string-width.js';
 
 describe('truncateLineToMaxWidth', () => {
   describe('basic truncation', () => {
@@ -147,6 +147,14 @@ describe('truncateLineToMaxWidth', () => {
       const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}';
       expect(truncateLineToMaxWidth(flag.repeat(4), 6)).toBe(`${flag}...`);
       expect(truncateLineToMaxWidth(`\x1b[31m${family.repeat(4)}\x1b[0m`, 7)).toBe(`\x1b[31m${family.repeat(2)}\x1b[0m...`);
+    });
+
+    it('recognizes an emoji sequence split by an ANSI escape code', () => {
+      const line = '\u2764\x1b[31m\uFE0F'.repeat(4);
+      const result = truncateLineToMaxWidth(line, 5);
+      expect(stripAnsi(result)).toBe('\u2764\uFE0F...');
+      expect(stringWidth(result)).toBe(5);
+      expect(result).toContain('\x1b[31m');
     });
   });
 
