@@ -1,8 +1,8 @@
 /**
  * Which omc code the background daemons should run. An installed package announces its root here; a running daemon
  * compares that announcement with the code it runs and may hand off to the newer code. Everything here is off unless
- * OMC_DAEMON_HANDOFF=1, so with the variable unset, 0 or any other value the behaviour is the pre-handoff one; only the
- * restart notes of unversionedDaemons also apply without the switch.
+ * OMC_DAEMON_HANDOFF=1, so with the variable unset, 0 or any other value the behaviour is the pre-handoff one. Both callers
+ * of unversionedDaemons check the switch first, so its restart notes are off too.
  *
  * Imports: atomicWriteJsonSync from the same layer; compareVersions, getGlobalOmcStatePath and getPackageDir from
  * src/utils (allowed from src/lib); isProcessAlive from src/platform (allowed). None of them loads a higher layer.
@@ -329,23 +329,18 @@ function isLiveRecord(record: Record<string, unknown> | null): boolean {
 
 /**
  * The restart note for a live background daemon, or null. A record without a version field runs code from before the
- * handoff existed; it never moves, so it is always named. A record that names a version is named only without
- * OMC_DAEMON_HANDOFF=1: with the switch on, the daemon moves itself to the installed code. A named version is spelled out
- * with the installed one, because a restart with an older `omc` on PATH leaves the process on the old version.
+ * handoff existed; it never moves, so it is always named. A record that names a version is never named: with the switch
+ * on, that daemon moves itself to the installed code.
  */
 function restartNote(record: Record<string, unknown> | null, daemon: string, restart: string): string | null {
-  if (record === null || record.version === RUNNING_VERSION || !isLiveRecord(record)) return null;
-  if (record.version === undefined) {
-    return `${daemon} still runs the code from before this update. Restart it once: ${restart}`;
-  }
-  if (handoffOn(process.env)) return null;
-  return `${daemon} still runs OMC ${String(record.version)}, but the installed version is ${RUNNING_VERSION}. Make sure \`omc\` on PATH runs ${RUNNING_VERSION}, then restart it once: ${restart}`;
+  if (record === null || record.version !== undefined || !isLiveRecord(record)) return null;
+  return `${daemon} still runs the code from before this update. Restart it once: ${restart}`;
 }
 
 /**
- * One sentence per live background daemon that needs a manual restart; empty when none does. The installed code is the one
- * this process runs (RUNNING_VERSION). daemon-code.json is not read: it is written only with OMC_DAEMON_HANDOFF=1, so it can be
- * older than the code installed now.
+ * One sentence per live background daemon whose record has no version field, so it still runs code from before the handoff
+ * and needs a manual restart; empty when none does. Both callers (the CLI update and session start) call this only with
+ * OMC_DAEMON_HANDOFF=1.
  */
 export function unversionedDaemons(): string[] {
   return [
