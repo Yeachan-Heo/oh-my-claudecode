@@ -144,6 +144,30 @@ describe('omc recover auto while another window resumes the newest session', () 
     expect(startedSessions(f)).toHaveLength(1);
   });
 
+  it('counts the activity of a session whose host cannot be checked, in this run and in a later one', async () => {
+    const f = fixture();
+    sessionRow(f, 'late', { hostPid: 4343, hostStart: 'OTHER' }, BOOT - 3600);
+    sessionRow(f, 'early', {}, BOOT - 3600 - 40 * 60);
+    sessionRow(f, 'recent', {}, BOOT - 3600 - 20 * 60);
+    useFake(f);
+    const failing: ProcessLookup = (pid) => {
+      if (pid === 4343) throw new Error('ps failed');
+      return null;
+    };
+    const first = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: failing }, first.out)).toBe(0);
+    expect(first.lines).toContain('late: host could not be read; not resumed');
+    expect(first.lines).toContainEqual(expect.stringContaining('early: skipped, stopped before the restart'));
+    expect(startedSessions(f)).toEqual(['omc-recover-recent']);
+
+    // The newest session is gone from the next scan; its saved activity still keeps the older one out.
+    rmSync(join(f.omcRoot, 'state', 'sessions', 'late', 'recover.json'));
+    const second = captured();
+    await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: () => null }, second.out);
+    expect(second.lines).toContainEqual(expect.stringContaining('early: skipped, stopped before the restart'));
+    expect(startedSessions(f)).not.toContain('omc-recover-early');
+  });
+
   it.each(['transcript', 'turn state'])('resumes nothing when the time of the %s of the newest session cannot be read', async (which) => {
     const f = lateResumesAt('turn');
     // A link to itself exists but cannot be followed (ELOOP).

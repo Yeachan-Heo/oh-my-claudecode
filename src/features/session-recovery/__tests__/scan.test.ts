@@ -99,7 +99,13 @@ describe('scanSessions: unknown hosts', () => {
     seed(f);
     expect(scanSessions({ globalRoot: f.globalRoot, bootTime: 5000, processInfo: UNREADABLE })).toEqual({
       candidates: [],
-      unknown: [{ sessionId: 'abc', projectRoot: f.project, cwd: f.project }], unreadable: []
+      unknown: [{
+        sessionId: 'abc',
+        projectRoot: f.project,
+        cwd: f.project,
+        beforeRestart: expect.objectContaining({ sessionId: 'abc', reason: 'boot-changed' }),
+      }],
+      unreadable: [],
     });
   });
 

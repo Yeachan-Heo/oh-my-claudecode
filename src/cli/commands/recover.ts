@@ -522,7 +522,9 @@ export async function recoverAutoCommand(
   for (const session of unknown) out(`${session.sessionId}: host could not be read; not resumed`);
   let verdicts: Map<string, AgeVerdict>;
   try {
-    verdicts = ageVerdictsLocked(globalRoot, candidates, bootTime);
+    // A session with an unknown host can be the newest of its start: it is not resumed, but its activity counts.
+    const hostless = unknown.flatMap((session) => session.beforeRestart ?? []);
+    verdicts = ageVerdictsLocked(globalRoot, [...candidates, ...hostless], bootTime);
   } catch (error) {
     // A resumed session leaves the scan, and only the saved cutoff then keeps the older ones of its start out of a later run.
     out(`age cutoffs not available: ${errorMessage(error)}; nothing resumed`);

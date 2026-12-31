@@ -71,6 +71,7 @@ omc recover dismiss --all
   is `active: true`) is not judged by these two limits. A session that `list` shows as dismissed or failed is not resumed by `auto`; that check is repeated under the reservation lock, so a dismissal that lands after the scan still keeps the session out.
 - `auto` resumes nothing when a file it needs exists but cannot be read or parsed: the project index, a run ledger, a mode or turn
   state, a session record, or the time of a transcript. It names the file. A session it cannot see could be the newest of its start.
+  A session from before the restart whose host cannot be checked is not resumed, but its activity counts for the 30-minute limit.
   A crash can cut off the last line of the index or a ledger: `auto` then names the line and stays off until that line is removed.
 
 ```

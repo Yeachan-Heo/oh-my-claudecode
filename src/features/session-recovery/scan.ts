@@ -54,6 +54,8 @@ export interface UnknownSession {
   sessionId: string;
   projectRoot: string;
   cwd: string;
+  /** Set when its record is from before a restart: its activity still counts for the age of the other sessions of that start. */
+  beforeRestart?: RecoverCandidate;
 }
 
 /** The interrupted sessions (resumable) and the sessions whose host state is unknown. */
@@ -275,6 +277,7 @@ export function scanSessions(options: ScanOptions = {}): SessionScan {
         sessionId: session.sessionId,
         projectRoot: session.projectRoot,
         cwd: typeof session.record.cwd === 'string' ? session.record.cwd : session.projectRoot,
+        ...(restartedSince(session.record, bootTime) ? { beforeRestart: candidateOf(session, bootTime) } : {}),
       });
     }
   }
