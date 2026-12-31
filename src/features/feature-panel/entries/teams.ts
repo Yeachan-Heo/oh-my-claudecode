@@ -1594,7 +1594,7 @@ const settings: SettingEntry[] = [
       kind: 'manual',
       env: 'OMC_TEAM_TASK_FAILURE_LIMIT',
       off: '0',
-      howTo: 'Set OMC_TEAM_TASK_FAILURE_LIMIT to a whole number from 1 to 100 in your shell before omc team starts. Unset, 0 or any other value: claim-task is never refused, and omc team retry still stops at 3 failures.',
+      howTo: 'Set OMC_TEAM_TASK_FAILURE_LIMIT to a whole number from 1 to 100 in your shell before omc team starts. 0 turns the limit off, also for omc team retry. Unset or any other value: claim-task is never refused, and omc team retry stops at 3 failures.',
     },
     whenUnset: { state: 'off' },
     effects: [

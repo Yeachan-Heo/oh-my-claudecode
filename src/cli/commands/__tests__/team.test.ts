@@ -1236,7 +1236,9 @@ describe('omc team retry', () => {
 
     await teamCommand(['retry', RETRY_TEAM, '2']);
 
-    expect(errors).toEqual(['worker-1 is working on task 5. Wait for it or pass --worker <name>.']);
+    expect(errors).toEqual([
+      `worker-1 is working on task 5. Wait for it or pass --worker <name>. If worker-1 is stopped, run: omc team api recover-worker --input '{"team_name":"retry-team","worker":"worker-1"}' --json`,
+    ]);
     expect(logs).toEqual([]);
     expect(process.exitCode).toBe(1);
   });

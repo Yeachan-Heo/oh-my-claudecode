@@ -51,8 +51,9 @@ export function teamCommandErrorText(code: string, context: TeamCommandErrorCont
     case 'worker_required':
       return `Task ${context.task} has no worker. Pass --worker <name>.`;
     case 'retry_refused_after_reopen':
-      return `Task ${context.task} waits as pending. ${context.worker} started again on its previous launch, because ${context.code}. `
-        + 'Run the same command again.';
+      return `Task ${context.task} was reopened, but ${context.worker} started again on its previous launch, because ${context.code}, `
+        + 'and may already be working on the task on that launch. A new model or effort can be given once the task is failed again. '
+        + `Status: omc team status ${context.team}.`;
     case 'worker_stopped_with_task':
       return `${context.worker} is stopped and still owns task ${context.task}, but it did not start again: ${context.code}. `
         + `Run: omc team api recover-worker --input '{"team_name":"${context.team}","worker":"${context.worker}"}' --json`;

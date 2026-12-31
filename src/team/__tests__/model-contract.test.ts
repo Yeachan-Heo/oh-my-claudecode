@@ -1585,7 +1585,7 @@ describe('withLaunchSettings', () => {
     const image = argv.indexOf('img:1');
     const set = withLaunchSettings(descriptor, { model: 'gpt-5.5' });
     expect(set.args.slice(0, image + 1)).toEqual(argv.slice(0, image + 1));
-    expect(set.args.slice(image + 1)).toEqual(['codex', '--sandbox', 'workspace-write', '--model', 'gpt-5.5']);
+    expect(set.args.slice(image + 1)).toEqual(['codex', '--model', 'gpt-5.5', '--sandbox', 'workspace-write']);
   });
 
   it('keeps the Codex update-check opt-out when the reasoning effort is set and then replaced on a host launch', () => {

@@ -68,6 +68,8 @@ function refused(
  */
 export async function retryTeamTask(input: RetryTeamTaskInput): Promise<RetryTeamTaskResult> {
   if (runsAsTeamWorker()) return refused(input.teamName, input.taskId, 'leader_only');
+  // Checked before the lock, which creates the team's directory: a misspelled team name must not leave one behind.
+  if (!(await teamReadConfig(input.teamName, input.cwd))) return refused(input.teamName, input.taskId, 'team_not_found');
   try {
     // A zero wait: a retry that finds the team's retry lock taken is refused at once.
     return await withProcessIdentityFileLock(taskRetryLockPath(input.cwd, input.teamName), () => retryUnderLock(input), 0);
@@ -145,6 +147,8 @@ async function retryUnderLock(input: RetryTeamTaskInput): Promise<RetryTeamTaskR
   // before the reopen the task is still failed, after it the task is pending, and after the launch is written the
   // worker starts on the new launch.
   let stage: 'stopped' | 'reopened' | 'launch_written' = 'stopped';
+  // The task the worker holds once it has claimed one meanwhile. Until then it is the retried task, which the worker owns.
+  let heldTaskId = taskId;
   const succeeded = (): RetryTeamTaskResult => ({
     ok: true, taskId, worker: workerName, attempt: record.total + 1, model: launch.model,
   });
@@ -162,9 +166,9 @@ async function retryUnderLock(input: RetryTeamTaskInput): Promise<RetryTeamTaskR
   /** Refuses before the reopen. The task stays as it was, and the worker is started again on its current launch first. */
   const refuseBeforeReopen = async (error: string, context: TeamCommandErrorContext = {}): Promise<RetryTeamTaskResult> => {
     const restartError = await startAgain();
-    return restartError === null
+      return restartError === null
       ? fail(error, { worker: workerName, ...context })
-      : fail('worker_stopped_with_task', { worker: workerName, task: taskId, code: restartError });
+      : fail('worker_stopped_with_task', { worker: workerName, task: heldTaskId, code: restartError });
   };
 
   /** Refuses after the reopen. The task waits as pending, and the worker is started again on its previous launch. */
@@ -172,7 +176,7 @@ async function retryUnderLock(input: RetryTeamTaskInput): Promise<RetryTeamTaskR
     const restartError = await startAgain();
     return restartError === null
       ? fail('retry_refused_after_reopen', { worker: workerName, task: taskId, code })
-      : fail('worker_stopped_with_task', { worker: workerName, task: taskId, code: restartError });
+      : fail('worker_stopped_with_task', { worker: workerName, task: heldTaskId, code: restartError });
   };
 
   try {
@@ -182,6 +186,7 @@ async function retryUnderLock(input: RetryTeamTaskInput): Promise<RetryTeamTaskR
       entry.status === 'in_progress' && entry.owner === workerName
     ));
     if (claimedMeanwhile.length > 0) {
+      heldTaskId = claimedMeanwhile[0].id;
       const checkpoints = await ensureRuntimeCheckpoints(teamName, workerName, cwd, 'worker_stopped');
       for (const checkpoint of checkpoints) {
         if (!checkpoint.ok) {

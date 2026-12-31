@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'fs/promises';
 import { existsSync, readFileSync } from 'fs';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { registerCustomProviders } from '../custom-providers.js';
@@ -504,7 +504,7 @@ describe('retryTeamTask', () => {
     expect(await retry()).toEqual({
       ok: false,
       error: 'worker_stopped_with_task',
-      context: { team: TEAM, task: '2', command: 'retry', worker: WORKER, code: 'spawn_failed' },
+      context: { team: TEAM, task: '5', command: 'retry', worker: WORKER, code: 'spawn_failed' },
     });
     expect(steps).toEqual(['stop', 'recover']);
     expect(readStatus('2')).toBe('failed');
@@ -621,6 +621,18 @@ describe('retryTeamTask', () => {
     });
     expect(steps).toEqual([]);
     expect(teamCommandErrorText('worker_required', { task: '2' })).toBe('Task 2 has no worker. Pass --worker <name>.');
+  });
+
+  it('answers team_not_found for a misspelled team before the lock, and creates no directory for it', async () => {
+    const typo = 'task-retry-tem';
+
+    expect(await retryTeamTask({ teamName: typo, cwd, taskId: '2' })).toEqual({
+      ok: false,
+      error: 'team_not_found',
+      context: { team: typo, task: '2', command: 'retry' },
+    });
+    expect(steps).toEqual([]);
+    expect(existsSync(dirname(taskRetryLockPath(cwd, typo)))).toBe(false);
   });
 
   it('answers task_not_found for a task number outside the task id pattern', async () => {

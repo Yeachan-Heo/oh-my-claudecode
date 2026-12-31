@@ -13,6 +13,9 @@ const PARSE_FAILURE_NEXT_STEP =
 const RENEW_INVALID_TRANSITION_NEXT_STEP =
   'The task is no longer in progress, so this claim cannot be renewed. Read the task with omc team api read-task and do not keep working on it under the old claim. Tell leader-fixed what you have done so far with omc team api send-message.';
 
+const RETRY_BLOCKED_AFTER_FAILURES_NEXT_STEP =
+  'The task is still past its failure limit. Run omc team api retry-task again with the same team_name and task_id, and set override_reason to the reason the task can run now.';
+
 const NEXT_STEP_BY_CODE = new Map<string, string>([
   ['team_not_found', 'Check team_name, and run the command from the project that started the team.'],
   ['task_not_found', 'Run omc team api list-tasks to see the task ids.'],
@@ -38,6 +41,7 @@ const NEXT_STEP_BY_CODE = new Map<string, string>([
 // Codes whose next step depends on the operation that returned them, keyed by `operation/code`.
 const NEXT_STEP_BY_OPERATION_CODE = new Map<string, string>([
   ['renew-task-claim/invalid_transition', RENEW_INVALID_TRANSITION_NEXT_STEP],
+  ['retry-task/task_blocked_after_failures', RETRY_BLOCKED_AFTER_FAILURES_NEXT_STEP],
 ]);
 
 interface TeamApiFailure {
