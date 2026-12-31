@@ -1298,6 +1298,31 @@ describe('worker launch acknowledgement', () => {
     expect(isProcessAlive(process.pid)).toBe(true);
   });
 
+  it.runIf(process.platform !== 'win32').each([
+    ['unreadable', null],
+    ['malformed', 'not-a-boot-id'],
+  ])('writes no previous-boot receipt and keeps retirement refused when the current boot id is %s and the saved boot id is valid', async (_name, currentBootId) => {
+    const launchAttempt = await attempt();
+    const expected = await acceptFixtureAttempt(launchAttempt);
+    const reusedIdentity = String(BigInt((await getProcessStartIdentity(process.pid))!) + 1n);
+    await writeFile(launchAttempt.startedPath, JSON.stringify({ ...expected,
+      kind: 'worker_launch_provider_started', pid: process.pid, process_start_identity: reusedIdentity,
+      process_group_id: 999_998, boot_id: EARLIER_BOOT_ID, written_at: new Date().toISOString() }), 'utf8');
+    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue(currentBootId);
+    try {
+      // A valid saved boot id alone must not prove a restart when this boot's id is unreadable or malformed.
+      await expect(recordWorkerLaunchEndedByReboot(launchAttempt)).resolves.toBe(false);
+      await expect(readFile(`${launchAttempt.startedPath}.termination-complete`, 'utf8'))
+        .rejects.toMatchObject({ code: 'ENOENT' });
+      const cleanup = vi.fn(async () => true);
+      await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'ended_by_reboot', cleanup)).resolves.toBe(false);
+      expect(cleanup).not.toHaveBeenCalled();
+      expect(isProcessAlive(process.pid)).toBe(true);
+    } finally {
+      bootSpy.mockRestore();
+    }
+  });
+
   it.runIf(process.platform !== 'win32')('records no previous-boot end for a live provider process even when its boot id changed', async () => {
     const launchAttempt = await attempt();
     const expected = await acceptFixtureAttempt(launchAttempt);
