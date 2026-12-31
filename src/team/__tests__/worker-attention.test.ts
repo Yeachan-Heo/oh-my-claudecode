@@ -246,6 +246,108 @@ describe('deriveWorkerAttention', () => {
     ]);
   });
 
+  it('dead row: an unowned pending task listed in assignedTasks counts as an open task', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-10',
+          liveness: 'dead',
+          providerLiveness: 'dead',
+          unchangedSince: minutesAgo(5),
+          assignedTasks: ['11'],
+        }),
+      ],
+      [task('11', 'pending')],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-10',
+        kind: 'dead',
+        reason: 'the worker process has exited',
+        since: minutesAgo(5),
+        task_ids: ['11'],
+        key: 'dead:worker-10:11',
+      },
+    ]);
+  });
+
+  it('silent row: an unowned pending task listed in assignedTasks counts as runnable work', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-11',
+          unchangedSince: minutesAgo(31),
+          status: { state: 'working', updated_at: minutesAgo(31) },
+          assignedTasks: ['12'],
+        }),
+      ],
+      [task('12', 'pending')],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-11',
+        kind: 'silent',
+        reason: 'no change on screen for 31m',
+        since: minutesAgo(31),
+        task_ids: ['12'],
+        key: 'silent:worker-11',
+      },
+    ]);
+  });
+
+  it('an unowned task listed in assignedTasks but owned by another worker gives no entry', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-12',
+          unchangedSince: minutesAgo(31),
+          status: { state: 'working', updated_at: minutesAgo(31) },
+          assignedTasks: ['13'],
+        }),
+      ],
+      [task('13', 'pending', { owner: 'worker-other' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('an unowned task that is not listed in assignedTasks gives no entry', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-13',
+          unchangedSince: minutesAgo(31),
+          status: { state: 'working', updated_at: minutesAgo(31) },
+          assignedTasks: [],
+        }),
+      ],
+      [task('14', 'pending')],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('an unowned listed task waits for its unfinished dependency before it counts as runnable work', () => {
+    const waiting = snapshotOf(
+      [worker({ name: 'worker-14', unchangedSince: minutesAgo(40), assignedTasks: ['16'] })],
+      [task('15', 'in_progress', { owner: 'worker-1' }), task('16', 'pending', { depends_on: ['15'] })],
+    );
+    expect(deriveWorkerAttention(waiting, { now: NOW })).toEqual([]);
+
+    const unblocked = snapshotOf(
+      [worker({ name: 'worker-14', unchangedSince: minutesAgo(40), assignedTasks: ['16'] })],
+      [task('15', 'completed', { owner: 'worker-1' }), task('16', 'pending', { depends_on: ['15'] })],
+    );
+    expect(deriveWorkerAttention(unblocked, { now: NOW })).toEqual([
+      {
+        worker: 'worker-14',
+        kind: 'silent',
+        reason: 'no change on screen for 40m',
+        since: minutesAgo(40),
+        task_ids: ['16'],
+        key: 'silent:worker-14',
+      },
+    ]);
+  });
+
   it('a first read keeps the old report time, but the grace period counts from the screen', () => {
     const snapshot = snapshotOf(
       [
