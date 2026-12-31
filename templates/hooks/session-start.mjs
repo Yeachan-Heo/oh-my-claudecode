@@ -1356,7 +1356,8 @@ async function main() {
       resolveSessionPluginOccupancy(sessionStartDeadline);
     }
     let messages = githubAccountWarning ? [githubAccountWarning] : [];
-    const userMessages = [];
+    // The account warning also reaches the user, not only the model.
+    const userMessages = githubAccountWarning ? [githubAccountWarning] : [];
     // Autonomous memory (OMC_AUTO_MEMORY=1) runs only with the plugin: scripts/auto-memory.mjs and its helpers are not in a
     // standalone install. Say so instead of letting the switch do nothing.
     if (process.env.OMC_AUTO_MEMORY === '1') {

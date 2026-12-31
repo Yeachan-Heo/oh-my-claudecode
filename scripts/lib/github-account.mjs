@@ -11,12 +11,13 @@ const GIT_CONFIG_TIMEOUT_MS = 2_000;
 // git's message for --local outside a repository. LC_ALL=C is set for the call, so the text does not depend on the locale.
 const NO_REPOSITORY = 'can only be used inside a git repository';
 const NO_ENV_FILE_WARNING = 'OMC: CLAUDE_ENV_FILE is not set, so the GitHub account of this project is not applied to gh in this session.';
-const UNREADABLE_WARNING = 'OMC: the GitHub account of this project could not be read from git config (git failed or took longer than 2 s). The session env file is left unchanged.';
+const UNREADABLE_WARNING = 'OMC: the GitHub account of this project could not be read from git config (git failed or took longer than 2 s). The session env file is left unchanged, so gh in this session may use the default account. Run: omc github-account show, then start the session again.';
 // The session-start lines this module owns. Found by their start, so a line written for another login is still ours.
 const OWN_LINE = /^(?:export (?:GH_TOKEN|GH_ENTERPRISE_TOKEN)=omc-account-unavailable$|if _omc_gh=\$\(env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh auth token )/;
 
 // null when the project has no account. { invalid: true } when a value is missing or malformed: the caller treats it as unavailable.
 // { unreadable: true } when git failed or ran past its limit: the caller keeps the session env file as it is.
+// { unreadable: true, gitMissing: true } when git cannot be started (not on PATH): the same, and the caller says nothing.
 // One git call reads both keys. Exit 1 means neither key is set; a directory outside a repository has no account either.
 // git prints keys in lower case, and the last value of a key is the one `git config --get` returns.
 export function readGithubAccount(cwd) {
@@ -25,9 +26,11 @@ export function readGithubAccount(cwd) {
     encoding: 'utf8',
     timeout: GIT_CONFIG_TIMEOUT_MS,
     env: { ...process.env, LC_ALL: 'C' },
+    windowsHide: true,
   });
   if (probe.status === 1) return null;
   if (probe.status === 128 && probe.stderr.includes(NO_REPOSITORY)) return null;
+  if (probe.error?.code === 'ENOENT') return { unreadable: true, gitMissing: true };
   if (probe.error || probe.status !== 0) return { unreadable: true };
   const values = new Map();
   for (const line of probe.stdout.split(/\r?\n/)) {
@@ -146,12 +149,12 @@ function writeAtomic(file, text) {
 // Replaces this module's earlier lines in the session env file with the lines for the project's account, and writes the file only
 // when its content changes. Returns a warning for the session, or ''. The account is read first: a project without one gets no gh call
 // and no write (unless the file holds older lines of this module, which are then removed). When the account cannot be read, the file
-// is left as it is and the warning says so. An account with no CLAUDE_ENV_FILE to write to gets a warning. Any other error is swallowed:
+// is left as it is and the warning says so, except when git is not on PATH: then nothing is said. An account with no CLAUDE_ENV_FILE to write to gets a warning. Any other error is swallowed:
 // the env file is advisory.
 export function ensureGithubAccountEnv(envFile, cwd, env, platform) {
   try {
     const account = readGithubAccount(cwd);
-    if (account?.unreadable) return UNREADABLE_WARNING;
+    if (account?.unreadable) return account.gitMissing ? '' : UNREADABLE_WARNING;
     if (!envFile) return account === null ? '' : NO_ENV_FILE_WARNING;
     const current = existsSync(envFile) ? readFileSync(envFile, 'utf8') : '';
     const lines = current === '' ? [] : current.replace(/\n$/, '').split('\n');

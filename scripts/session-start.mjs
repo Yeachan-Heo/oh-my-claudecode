@@ -2841,7 +2841,8 @@ async function main() {
     // Nor does it start a tuner run: the run sends session transcripts to a model.
     if (!offRecord) await startTunerInBackground(directory, sessionId);
     let messages = githubAccountWarning ? [githubAccountWarning] : [];
-    const userMessages = [];
+    // The account warning also reaches the user, not only the model.
+    const userMessages = githubAccountWarning ? [githubAccountWarning] : [];
     let pendingRestore = null;
     let pendingRestoreMessage = null;
 

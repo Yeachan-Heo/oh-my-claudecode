@@ -21,8 +21,11 @@ const NODE = process.execPath;
 const POSIX = process.platform !== 'win32';
 const created: string[] = [];
 
-// Variables a test must not inherit: GitHub tokens, the PowerShell switch, OMC settings, and the git and pager settings that
-// change what git or a shell waits for or prints.
+// The variables that point git at another repository or config. A test must not read or write the developer's own repository through them.
+const GIT_LOCATION_VARIABLES = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_CONFIG'];
+
+// Variables a test must not inherit: GitHub tokens, the PowerShell switch, OMC settings, the git and pager settings that
+// change what git or a shell waits for or prints, and the git location variables.
 const CLEARED_VARIABLES = [
   'GH_TOKEN',
   'GITHUB_TOKEN',
@@ -34,10 +37,25 @@ const CLEARED_VARIABLES = [
   'PAGER',
   'GIT_EDITOR',
   'GIT_SEQUENCE_EDITOR',
+  ...GIT_LOCATION_VARIABLES,
 ];
+
+// The in-process calls read git with process.env, not with testEnv(), so the git location variables are removed from it for the file.
+const savedGitLocation: Record<string, string | undefined> = {};
+
+beforeAll(() => {
+  for (const name of GIT_LOCATION_VARIABLES) {
+    savedGitLocation[name] = process.env[name];
+    delete process.env[name];
+  }
+});
 
 afterAll(() => {
   for (const dir of created) rmSync(dir, { recursive: true, force: true });
+  for (const name of GIT_LOCATION_VARIABLES) {
+    if (savedGitLocation[name] === undefined) delete process.env[name];
+    else process.env[name] = savedGitLocation[name];
+  }
 });
 
 // The environment of a test: the developer's own environment minus CLEARED_VARIABLES and OMC_ settings, plus `extra`.
@@ -111,6 +129,18 @@ function fakeBin(name: string, body: string): string {
 function withPathFirst<T>(dir: string, fn: () => T): T {
   const saved = process.env.PATH;
   process.env.PATH = `${dir}${delimiter}${saved ?? ''}`;
+  try {
+    return fn();
+  } finally {
+    if (saved === undefined) delete process.env.PATH;
+    else process.env.PATH = saved;
+  }
+}
+
+// Runs `fn` with `dir` as the whole PATH, so no git is found.
+function withPathOnly<T>(dir: string, fn: () => T): T {
+  const saved = process.env.PATH;
+  process.env.PATH = dir;
   try {
     return fn();
   } finally {
@@ -346,7 +376,23 @@ describe.skipIf(!POSIX)('ensureGithubAccountEnv with a git that fails (posix)', 
 
     const warning = withPathFirst(failing, () => ensureGithubAccountEnv(envFile, cwd, {}, 'linux'));
     expect(warning).toContain('could not be read from git config');
+    expect(warning).toContain('may use the default account');
     expect(readFileSync(envFile, 'utf-8')).toBe('export GH_TOKEN=omc-account-unavailable\n');
+  });
+
+  it('a machine without git on PATH leaves the env file as it is and says nothing', () => {
+    const cwd = repo();
+    setConfig(cwd, 'omc.githubAccount', 'work');
+    setConfig(cwd, 'omc.githubHost', 'github.com');
+    const envFile = join(tempDir('env'), 'claude-env');
+    writeFileSync(envFile, 'export GIT_PAGER=cat\n');
+    const before = statSync(envFile).mtimeMs;
+    const noGit = join(tempDir('no-git'), 'bin');
+    mkdirSync(noGit);
+
+    expect(withPathOnly(noGit, () => ensureGithubAccountEnv(envFile, cwd, {}, 'linux'))).toBe('');
+    expect(readFileSync(envFile, 'utf-8')).toBe('export GIT_PAGER=cat\n');
+    expect(statSync(envFile).mtimeMs).toBe(before);
   });
 });
 
