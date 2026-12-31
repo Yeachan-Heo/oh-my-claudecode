@@ -14,7 +14,7 @@ import { loadConfig } from '../../config/loader.js';
 import { parseRemoteUrl, getProvider } from '../../providers/index.js';
 import type { ProviderName, GitProvider, PRInfo } from '../../providers/types.js';
 import { validateWorktreeRemovalTarget } from '../../lib/worktree-cleanup-safety.js';
-import { githubReviewRemote, resolveBaseCommit, resolveForkSource } from './fork-source.js';
+import { githubRepositoryUrl, githubReviewRemote, matchingGitHubRemote, resolveBaseCommit, resolveForkSource } from './fork-source.js';
 import type { ForkBase, ForkSource, ForkSourceResult } from './fork-source.js';
 import {
   preserveDirtyWorktree,
@@ -557,9 +557,40 @@ function gitConfigValue(repoRoot: string, key: string): string | null {
   }
 }
 
+/** Every value of a multi-valued git config key, in file order. No values when the key is not set. */
+function gitConfigValues(repoRoot: string, key: string): string[] {
+  try {
+    return execFileSync('git', ['config', '--get-all', key], {
+      cwd: repoRoot,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+    }).split('\n').filter(value => value !== '');
+  } catch {
+    return []; // git config --get-all exits 1 when the key is not set
+  }
+}
+
+/** Whether git resolves `address` to a GitHub repository named `target`. insteadOf applies; nothing is fetched. */
+function namesTarget(repoRoot: string, address: string, target: string): boolean {
+  let resolved: string;
+  try {
+    resolved = execFileSync('git', ['ls-remote', '--get-url', '--', address], {
+      cwd: repoRoot,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+    });
+  } catch {
+    return false;
+  }
+  return namesGitHubRepository(withoutCredentials(resolved.trim()), target);
+}
+
 /**
- * The address of a GitHub repository. A remote that already points at it is read from its config,
- * so the result is an address and never a remote name.
+ * The address of a GitHub repository. A remote that already fetches from it gives an address read from its
+ * config, so the result is an address and never a remote name. git push uses the pushurl values when there are
+ * any, so they are tried first. Each raw address is kept as written, so insteadOf still applies to the new remote.
  */
 function githubRemoteUrl(repoRoot: string, target: string): string {
   const remotes = execFileSync('git', ['remote', '-v'], {
@@ -568,26 +599,14 @@ function githubRemoteUrl(repoRoot: string, target: string): string {
     stdio: 'pipe',
     windowsHide: true,
   });
-  const remote = githubReviewRemote(target, remotes);
-  const names = new Set(remotes.split(/\r?\n/).map(line => line.split(/\s/)[0]));
-  if (!names.has(remote)) return remote;
+  const remote = matchingGitHubRemote(target, remotes);
+  if (remote === null) return githubRepositoryUrl(target, remotes);
 
-  // git push goes to the push addresses. A pushurl that names another repository must not become the target.
-  const pushesToTarget = pushAddresses(remotes, remote).every(address => namesGitHubRepository(address, target));
-  const url = (pushesToTarget ? gitConfigValue(repoRoot, `remote.${remote}.pushurl`) : null)
-    ?? gitConfigValue(repoRoot, `remote.${remote}.url`);
-  if (url === null) throw new Error(`remote ${remote} has no URL`);
-  return url;
-}
-
-/** The push addresses of a remote: the `(push)` lines of `git remote -v`. */
-function pushAddresses(remotes: string, name: string): string[] {
-  const addresses: string[] = [];
-  for (const line of remotes.split(/\r?\n/)) {
-    const match = line.match(/^(\S+)\s+(\S+)\s+\(push\)(?:\s|$)/);
-    if (match && match[1] === name) addresses.push(match[2]);
+  for (const key of [`remote.${remote}.pushurl`, `remote.${remote}.url`]) {
+    const address = gitConfigValues(repoRoot, key).find(value => namesTarget(repoRoot, value, target));
+    if (address !== undefined) return address;
   }
-  return addresses;
+  return githubRepositoryUrl(target, remotes);
 }
 
 /** Whether an address names the GitHub repository `target`. */

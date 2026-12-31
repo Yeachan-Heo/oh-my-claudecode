@@ -71,12 +71,16 @@ describe('teleport GitHub PR worktrees', () => {
     git('remote', 'add', 'origin', 'https://github.com/fork/repo.git');
     git('remote', 'add', 'upstream', 'https://github.com/parent/repo.git');
 
-    // Redirect transport to local Git. remote get-url also expands insteadOf,
-    // so restore the GitHub URL for provider detection only.
+    // Redirect transport to local Git. remote get-url also expands insteadOf, and a raw pushurl stays a plain path,
+    // so restore the GitHub URL for provider detection only. A bare repository under root stands for GitHub:
+    // its owner and repository are the last two path segments, whatever lies above them.
     const local = pathToFileURL(root).href;
     git('config', `url.${local}/.insteadOf`, 'https://github.com/');
     const parseRemoteUrl = providers.parseRemoteUrl;
-    vi.spyOn(providers, 'parseRemoteUrl').mockImplementation(url => parseRemoteUrl(url.replace(local, 'https://github.com')));
+    vi.spyOn(providers, 'parseRemoteUrl').mockImplementation(url => {
+      const inRoot = url.startsWith(local) ? url.slice(local.length) : url.startsWith(root) ? url.slice(root.length) : null;
+      return parseRemoteUrl(inRoot === null ? url : `https://github.com/${inRoot.split('/').slice(-2).join('/')}`);
+    });
     vi.spyOn(GitHubProvider.prototype, 'viewPR').mockReturnValue({ title: 'Review', headBranch: 'topic' });
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -587,6 +591,64 @@ describe('teleport GitHub PR worktrees', () => {
 
       expect(result).toMatchObject({ success: true, pushTarget: { repository: 'alice/repo', branch: 'topic' } });
       expect(git('config', '--get', 'remote.omc-pr-42.url')).toBe('https://github.com/alice/repo.git');
+    });
+
+    it.each([
+      ['matching first', 'https://github.com/alice/repo.git', 'https://example.invalid/other.git'],
+      ['foreign first', 'https://example.invalid/other.git', 'https://github.com/alice/repo.git'],
+    ])('takes the address of the author repository from a remote with a foreign second url (%s)', async (_order, first, second) => {
+      git('remote', 'add', 'alice', first);
+      git('config', '--add', 'remote.alice.url', second);
+      publish(upstream);
+      pullRequestFrom(fromAlice);
+      stubGhPushAccess({ 'alice/repo': true });
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result).toMatchObject({ success: true, pushTarget: { repository: 'alice/repo', branch: 'topic' } });
+      expect(git('config', '--get', 'remote.omc-pr-42.url')).toBe('https://github.com/alice/repo.git');
+      expect(dryRun(result.worktreePath!)).toContain('alice/repo.git');
+      expect(dryRun(result.worktreePath!)).not.toContain('example.invalid');
+    });
+
+    it('keeps a pushurl whose path has spaces when it names the author repository', async () => {
+      // The bare repository sits under a directory with a space in its name.
+      const spaced = join(root, 'bare repos', 'alice', 'repo.git');
+      mkdirSync(join(root, 'bare repos', 'alice'), { recursive: true });
+      git('clone', '--bare', alice, spaced);
+      git('remote', 'add', 'alice', 'https://github.com/alice/repo.git');
+      git('config', 'remote.alice.pushurl', spaced);
+      publish(upstream);
+      pullRequestFrom(fromAlice);
+      stubGhPushAccess({ 'alice/repo': true });
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result).toMatchObject({ success: true, pushTarget: { repository: 'alice/repo', branch: 'topic' } });
+      expect(git('config', '--get', 'remote.omc-pr-42.url')).toBe(spaced);
+      expect(dryRun(result.worktreePath!)).toContain(spaced);
+    });
+
+    it('fetches a second pull request from the target repository through upstream, not through the first push remote', async () => {
+      publish(upstream);
+      pullRequestFrom({ repository: 'parent/repo', crossRepository: false, maintainerCanModify: false });
+      stubGhPushAccess({ 'parent/repo': true });
+      const first = await teleportCommand(prUrl, { worktreePath, json: true });
+      expect(first).toMatchObject({ success: true, pushTarget: { repository: 'parent/repo', branch: 'topic' } });
+
+      // The first push remote now names a copy of the repository that lacks the second pull request.
+      // Fetching through it would fail, so the second checkout only succeeds through upstream.
+      const copy = join(root, 'copy/parent/repo.git');
+      mkdirSync(join(root, 'copy/parent'), { recursive: true });
+      git('clone', '--bare', upstream, copy);
+      git('remote', 'set-url', 'omc-pr-42', copy);
+      const head = publish(upstream, 'refs/pull/43/head');
+
+      const second = await teleportCommand('https://github.com/parent/repo/pull/43', { worktreePath, json: true });
+
+      expect(second).toMatchObject({ success: true, branch: 'pr-43-topic', pushTarget: { repository: 'parent/repo', branch: 'topic' } });
+      expect(git('-C', second.worktreePath!, 'rev-parse', 'HEAD')).toBe(head);
+      expect(git('config', '--get', 'remote.omc-pr-43.url')).toBe('https://github.com/parent/repo.git');
     });
 
     it('keeps the git command and the address out of a warning about a failed write', async () => {
