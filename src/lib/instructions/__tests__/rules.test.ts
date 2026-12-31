@@ -79,6 +79,14 @@ describe('collectRules', () => {
     expect(textsOf(tokens.map((token) => `Never print ${token} here`))).toEqual(masked);
   });
 
+  it('masks a Slack token to its end, and a key in Markdown emphasis or after a name', () => {
+    expect(textsOf(['Not xoxb-123456-123456-abc_somemore', `Not __${OPENAI_PROJECT_KEY.value}__ or _ghp_${'a'.repeat(36)}_`, `Not api_key=${'0a'.repeat(12)}.${'b'.repeat(14)}`])).toEqual([
+      'Not xoxb-****',
+      'Not __sk-proj-[REDACTED]__ or _ghp_[REDACTED]_',
+      'Not api_key=[REDACTED]',
+    ]);
+  });
+
   it('masks a key that a token is compared with, and masks nothing more in a masked rule', () => {
     const [masked] = textsOf([`Fail if access_token===${GOOGLE_API_KEY.value} or ghs_abc_defghijklmnopq`]);
     expect(masked).toBe('Fail if access_token===AIza[REDACTED] or ghs_****');

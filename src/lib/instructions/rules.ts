@@ -17,8 +17,8 @@ export interface InstructionRule {
   text: string;
 }
 
-// The GitHub rules of redactTokens stop at the first `_` or `-` of a token: the part of it that they leave after their mask.
-const UNMASKED_TAIL = /\b(gh[pos]_|github_pat_)\*{4}[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]{10,})*/g;
+// The GitHub and Slack rules of redactTokens stop at the first `_` or `-` of a token: the part of it that they leave after their mask.
+const UNMASKED_TAIL = /(gh[pos]_|github_pat_|xox[a-z]-|xapp-)\*{4}[A-Za-z0-9_-]*[A-Za-z0-9-](?:\.[A-Za-z0-9_-]{10,})*/g;
 
 const RULE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
