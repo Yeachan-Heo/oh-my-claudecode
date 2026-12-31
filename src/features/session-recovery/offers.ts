@@ -4,7 +4,6 @@
  * host start, boot time and unreadable-host flag of the session record: a later interruption (a new record) is a new offer.
  */
 
-import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
@@ -12,6 +11,7 @@ import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { withFileLockSync } from '../../lib/file-lock.js';
 import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { isSafeSessionId, type RecoverRecord } from '../../../scripts/lib/session-recover.mjs';
+import { interruptionOfRecord } from './interruption.js';
 import type { ProcessLookup } from './scan.js';
 
 export type OfferState = 'dismissed' | 'reserved' | 'failed';
@@ -45,15 +45,6 @@ export function offersPath(globalRoot: string): string {
 
 export function offersUnreadableMessage(globalRoot: string): string {
   return `${offersPath(globalRoot)} is unreadable; fix or remove it`;
-}
-
-/**
- * The interruption a session record names: sha256 of its host pid, host start, boot time and `hostUnreadable` (true or false; a record
- * without the field is false). The flag is part of it: clearing an unreadable host leaves the other three fields as they were.
- */
-export function interruptionOfRecord(record: RecoverRecord | null): string {
-  const fields = [record?.hostPid, record?.hostStart, record?.bootTime, record?.hostUnreadable === true].map(String).join('|');
-  return createHash('sha256').update(fields).digest('hex');
 }
 
 /**

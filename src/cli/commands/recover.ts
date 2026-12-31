@@ -23,7 +23,6 @@ import {
   type DismissResult,
   dismissOffers,
   interruptionOf,
-  interruptionOfRecord,
   type OfferTarget,
   offerOfInterruption,
   offersUnreadableMessage,
@@ -35,6 +34,7 @@ import {
   type ReserveResult,
   settleOffer,
 } from '../../features/session-recovery/offers.js';
+import { interruptionOfRecord } from '../../features/session-recovery/interruption.js';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { withFileLockSync } from '../../lib/file-lock.js';
 import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';

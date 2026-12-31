@@ -27,7 +27,7 @@ import {
   type RecoverRecord,
   sessionDir,
 } from '../../../scripts/lib/session-recover.mjs';
-import { interruptionOfRecord } from './offers.js';
+import { interruptionOfRecord } from './interruption.js';
 
 export type RecoverKind = 'interrupted_turn' | 'interrupted_prompt' | 'degraded_history';
 /** boot-changed: the machine restarted after the session was last started. host-exited: its host ended in the same boot. */
