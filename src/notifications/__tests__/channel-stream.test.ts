@@ -729,17 +729,149 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     expect(sentMessages().filter((text) => text === blockText)).toHaveLength(1);
   });
 
-  it('does not send a turn that ended before the daemon first saw it, and clears its pointer', async () => {
-    const stream = new ChannelStream({
-      flags: new Set(['progress', 'blocks']),
-      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
-    });
-    recordChannelStreamRow('UserPromptSubmit', { session_id: 'old1', cwd: proj }, proj);
-    recordChannelStreamRow('PostToolUse', { session_id: 'old1', cwd: proj, tool_name: 'Bash', tool_input: { command: 'ls' } }, proj);
-    recordChannelStreamRow('Stop', { session_id: 'old1', cwd: proj, last_assistant_message: 'done' }, proj);
+  /** A stream that sends text blocks over Telegram; `startedAt` is when it started (default: now). */
+  const blocksStream = (startedAt?: number) => new ChannelStream({
+    flags: new Set(['blocks']),
+    destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
+    startedAt,
+  });
+  const blockTwo = `${'b'.repeat(299)}.`;
+  const sentPath = (sid: string) => pointerPath(sid).replace(/\.json$/, '.sent');
+
+  /** Appends an assistant text entry to a transcript, timed after the turn started, as Claude Code appends it. */
+  const appendAssistant = (path: string, uuid: string, text: string) => {
+    const timestamp = new Date(Date.now() + 60_000).toISOString();
+    appendFileSync(path, `${JSON.stringify({ type: 'assistant', uuid, timestamp, isSidechain: false, message: { role: 'assistant', content: [{ type: 'text', text }] } })}\n`);
+  };
+
+  /** A turn that has ended, written now as the hooks write it: a start, a tool call and the end row. */
+  const endedTurn = (sid: string, text: string) => {
+    recordChannelStreamRow('UserPromptSubmit', { session_id: sid, cwd: proj }, proj);
+    recordChannelStreamRow('PostToolUse', { session_id: sid, cwd: proj, tool_name: 'Bash', tool_input: { command: 'ls' } }, proj);
+    recordChannelStreamRow('Stop', { session_id: sid, cwd: proj, last_assistant_message: text }, proj);
+  };
+
+  /** Moves a turn's pointer and rows to time `at`, as if the turn had been written then. */
+  const ageTurn = (sid: string, at: Date) => {
+    const ts = at.toISOString();
+    const pointer = JSON.parse(readFileSync(pointerPath(sid), 'utf8')) as Record<string, unknown>;
+    writeFileSync(pointerPath(sid), JSON.stringify({ ...pointer, turnStartedAt: ts, updatedAt: ts }));
+    const progressPath = pointer.progressPath as string;
+    const rows = readFileSync(progressPath, 'utf8').trimEnd().split('\n').map((line) => ({ ...(JSON.parse(line) as object), ts }));
+    writeFileSync(progressPath, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+  };
+
+  it('answers a turn that ended before the daemon first saw it while its end row is under an hour old, and clears its pointer', async () => {
+    process.env.OMC_NOTIFY_OUTBOX = '1';
+    const stream = blocksStream();
+    endedTurn('old1', 'done');
     await stream.tick(0);
-    expect(calls).toHaveLength(0);
+    expect(sentMessages()).toEqual(['done']);
     expect(existsSync(pointerPath('old1'))).toBe(false);
+
+    // Only the age of the end row counts, not the age of the progress file.
+    endedTurn('old2', 'done');
+    const thirtyMinutesAgo = new Date(Date.now() - 30 * 60 * 1000);
+    utimesSync(JSON.parse(readFileSync(pointerPath('old2'), 'utf8')).progressPath as string, thirtyMinutesAgo, thirtyMinutesAgo);
+    await stream.tick(0);
+    expect(sentMessages()).toEqual(['done', 'done']);
+    expect(existsSync(pointerPath('old2'))).toBe(false);
+
+    endedTurn('old3', 'done');
+    ageTurn('old3', new Date(Date.now() - 2 * 60 * 60 * 1000));
+    await stream.tick(0);
+    expect(sentMessages()).toEqual(['done', 'done']);
+    expect(existsSync(pointerPath('old3'))).toBe(false);
+  });
+
+  it('after a restart in the gap, sends the block sent before the restart once, and the held block and the reply once', async () => {
+    process.env.OMC_NOTIFY_OUTBOX = '1';
+    const transcript = join(base, 'gap.jsonl');
+    const first = blocksStream();
+    await feed(first, 'UserPromptSubmit', 'gap1', 0, { transcript_path: transcript });
+    appendAssistant(transcript, 'gap-a', blockText);
+    await first.tick(1000);
+    appendAssistant(transcript, 'gap-b', blockTwo);
+    await first.tick(2000);
+    await first.tick(3000);
+    expect(sentMessages()).toEqual([blockText]);
+
+    // The daemon stops here: block B is held, and the turn ends while the daemon is down.
+    recordChannelStreamRow('Stop', { session_id: 'gap1', cwd: proj, last_assistant_message: 'reply' }, proj);
+    await blocksStream().tick(4000);
+    expect(sentMessages()).toEqual([blockText, blockTwo, 'reply']);
+    expect(existsSync(pointerPath('gap1'))).toBe(false);
+  });
+
+  it('after a restart in the middle of a turn, does not send again the block the first stream sent', async () => {
+    const transcript = join(base, 'mid.jsonl');
+    const first = blocksStream();
+    await feed(first, 'UserPromptSubmit', 'mid1', 0, { transcript_path: transcript });
+    appendAssistant(transcript, 'mid-a', blockText);
+    await first.tick(1000);
+    appendAssistant(transcript, 'mid-b', blockTwo);
+    await first.tick(2000);
+    await first.tick(3000);
+    expect(sentMessages()).toEqual([blockText]);
+
+    const second = blocksStream();
+    await second.tick(3500);
+    recordChannelStreamRow('Stop', { session_id: 'mid1', cwd: proj, last_assistant_message: 'reply' }, proj);
+    await second.tick(4000);
+    expect(sentMessages()).toEqual([blockText, blockTwo, 'reply']);
+  });
+
+  it('sends the blocks of a second turn of the same session, and records its start time in the .sent file', async () => {
+    const transcript = join(base, 'second.jsonl');
+    const stream = blocksStream();
+    await feed(stream, 'UserPromptSubmit', 'two', 0, { transcript_path: transcript });
+    const firstStart = JSON.parse(readFileSync(pointerPath('two'), 'utf8')).turnStartedAt as string;
+    await feed(stream, 'Stop', 'two', 1000, { last_assistant_message: 'first' });
+    expect(sentMessages()).toEqual(['first']);
+
+    // A later millisecond, so the second turn's start time differs from the first's.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await feed(stream, 'UserPromptSubmit', 'two', 2000, { transcript_path: transcript });
+    const secondStart = JSON.parse(readFileSync(pointerPath('two'), 'utf8')).turnStartedAt as string;
+    expect(secondStart).not.toBe(firstStart);
+
+    appendAssistant(transcript, 'two-a', blockText);
+    await stream.tick(3000);
+    appendAssistant(transcript, 'two-b', blockTwo);
+    await stream.tick(4000);
+    await stream.tick(5000);
+    expect(sentMessages()).toEqual(['first', blockText]);
+    expect(JSON.parse(readFileSync(sentPath('two'), 'utf8'))).toEqual({ turnStartedAt: secondStart, blockIds: ['two-a'] });
+
+    await feed(stream, 'Stop', 'two', 6000, { last_assistant_message: 'second' });
+    expect(sentMessages()).toEqual(['first', blockText, blockTwo, 'second']);
+  });
+
+  it('sends nothing for a turn whose .sent file records its final text as sent', async () => {
+    process.env.OMC_NOTIFY_OUTBOX = '1';
+    endedTurn('fin', 'done');
+    const turnStartedAt = JSON.parse(readFileSync(pointerPath('fin'), 'utf8')).turnStartedAt as string;
+    writeFileSync(sentPath('fin'), JSON.stringify({ turnStartedAt, blockIds: [], final: true }));
+    await blocksStream().tick(0);
+    expect(calls).toHaveLength(0);
+    expect(existsSync(pointerPath('fin'))).toBe(false);
+  });
+
+  it('sends nothing for a turn whose error row is older than the stream, and clears its pointer', async () => {
+    process.env.OMC_NOTIFY_OUTBOX = '1';
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 'err0', cwd: proj }, proj);
+    recordChannelStreamRow('StopFailure', { session_id: 'err0', cwd: proj, error: 'rate_limit' }, proj);
+    await blocksStream(Date.now() + 60_000).tick(0);
+    expect(calls).toHaveLength(0);
+    expect(existsSync(pointerPath('err0'))).toBe(false);
+  });
+
+  it('does not answer a turn that ended before the daemon first saw it while the chat queue switch is off', async () => {
+    delete process.env.OMC_NOTIFY_OUTBOX;
+    endedTurn('gate', 'done');
+    await blocksStream().tick(0);
+    expect(calls).toHaveLength(0);
+    expect(existsSync(pointerPath('gate'))).toBe(false);
   });
 
   it('writes nothing and sends nothing without the switch', async () => {
