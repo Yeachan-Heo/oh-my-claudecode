@@ -256,6 +256,21 @@ describe('omc team api standard input', () => {
     ]);
   }, MULTI_RUN_TEST_TIMEOUT_MS);
 
+  it('refuses repeated or mixed --input sources before reading standard input, with invalid_input and no mailbox', async () => {
+    const inline = JSON.stringify({ ...SENDER, body: 'inline body' });
+    const fromStdin = JSON.stringify({ ...SENDER, body: 'stdin body' });
+    // Each case supplies valid payloads for both sources, so an accepted call would store a message.
+    await expectRefusals([
+      { name: '--input - then --input json', args: ['send-message', '--input', '-', '--input', inline, '--json'], stdin: fromStdin, message: '--input can be given only once' },
+      { name: '--input json then --input -', args: ['send-message', '--input', inline, '--input', '-', '--json'], stdin: fromStdin, message: '--input can be given only once' },
+      { name: '--input json twice', args: ['send-message', '--input', inline, '--input', JSON.stringify({ ...SENDER, body: 'second body' }), '--json'], message: '--input can be given only once' },
+      { name: '--input= json then --input -', args: ['send-message', `--input=${inline}`, '--input', '-', '--json'], stdin: fromStdin, message: '--input can be given only once' },
+      { name: '--input - then --input= json', args: ['send-message', '--input', '-', `--input=${inline}`, '--json'], stdin: fromStdin, message: '--input can be given only once' },
+      // If the refusal happened after reading standard input, the terminal would be reported instead.
+      { name: '--input - then --input json on a terminal', args: ['send-message', '--input', '-', '--input', inline, '--json'], stdin: fromStdin, stdinIsTerminal: true, message: '--input can be given only once' },
+    ]);
+  }, MULTI_RUN_TEST_TIMEOUT_MS);
+
   it('refuses standard input that is a terminal, for --input - and for --text-stdin, with invalid_input and no mailbox', async () => {
     // Each case's standard input holds the body, so a run that ignored the refusal would store a message.
     const terminalMessage = 'standard input is a terminal; pass the text through a here-document';

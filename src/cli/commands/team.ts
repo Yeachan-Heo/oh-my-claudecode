@@ -778,7 +778,8 @@ function parseTeamApiArgs(args: string[]): {
   }
   let input: Record<string, unknown> = {};
   let json = false;
-  // A call reads standard input at most once: `--input -` takes the whole JSON object, `--text-stdin` one field's text.
+  // A call takes its input once: `--input -` takes the whole JSON object, `--text-stdin` one field's text.
+  let inputGiven = false;
   let stdinSource: { kind: 'json' } | { kind: 'text'; field: string } | undefined;
   for (let i = 1; i < args.length; i += 1) {
     const token = args[i];
@@ -791,14 +792,20 @@ function parseTeamApiArgs(args: string[]): {
       if (!next) throw new Error('Missing value after --input');
       if (next === '-') {
         if (stdinSource) throw new Error('standard input can be used only once');
+        if (inputGiven) throw new Error('--input can be given only once');
+        inputGiven = true;
         stdinSource = { kind: 'json' };
       } else {
+        if (inputGiven) throw new Error('--input can be given only once');
+        inputGiven = true;
         input = parseTeamApiInputJson(next);
       }
       i += 1;
       continue;
     }
     if (token.startsWith('--input=')) {
+      if (inputGiven) throw new Error('--input can be given only once');
+      inputGiven = true;
       input = parseTeamApiInputJson(token.slice('--input='.length));
       continue;
     }
