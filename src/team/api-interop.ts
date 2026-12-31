@@ -68,6 +68,8 @@ import {
 import { listDispatchRequests, markDispatchRequestDelivered, markDispatchRequestNotified } from './dispatch-queue.js';
 import { generateLeaderMailboxTriggerMessage, generateMailboxTriggerMessage } from './worker-bootstrap.js';
 import { shutdownTeamV2, recoverDeadWorkerV2, readRecoverDeadWorkerV2Outcome } from './runtime-v2.js';
+import { retryTeamTask } from './task-retry.js';
+import { teamCommandErrorText } from './team-command-errors.js';
 import { readWorkerConversation, type WorkerConversation } from './worker-conversation.js';
 import { isSafeRecoveryRequestId } from './recovery-request-store.js';
 import { inspectTeamWorktreeCleanupSafety, workerWorktreeChanged } from './git-worktree.js';
@@ -82,6 +84,7 @@ const WRITE_TASK_CHECKPOINT_REQUEST_FIELDS = new Set([
   'team_name', 'task_id', 'worker', 'claim_token', 'task_version', 'sequence', 'resume_payload',
 ]);
 const READ_RECOVERY_RESULT_REQUEST_FIELDS = new Set(['team_name', 'request_id']);
+const RETRY_TASK_REQUEST_FIELDS = new Set(['team_name', 'task_id', 'worker', 'model', 'reasoning_effort', 'override_reason']);
 const PR_RESULT_LINE = /^PR: https:\/\/\S+/m;
 
 // Whether a task may have changed files: its owner's worktree changed since this task's baseline (the worktree HEAD when the task was
@@ -178,6 +181,7 @@ export const TEAM_API_OPERATIONS = [
   'recover-worker',
   'write-task-checkpoint',
   'read-recovery-result',
+  'retry-task',
 ] as const;
 
 export type TeamApiOperation = typeof TEAM_API_OPERATIONS[number];
@@ -872,6 +876,43 @@ export async function executeTeamApiOperation(
         return outcome && outcome.team_name === teamName
           ? { ok: true, operation, data: { outcome } }
           : { ok: false, operation, error: { code: 'recovery_result_not_found', message: 'recovery_result_not_found' } };
+      }
+      case 'retry-task': {
+        const unsupported = unsupportedFields(args, RETRY_TASK_REQUEST_FIELDS);
+        if (unsupported.length > 0) {
+          return { ok: false, operation, error: { code: 'invalid_input', message: `retry-task received unsupported fields: ${unsupported.join(', ')}` } };
+        }
+        const teamName = requiredString(args, 'team_name');
+        const taskId = requiredString(args, 'task_id');
+        const optional: { worker?: string; model?: string; reasoning_effort?: string; override_reason?: string } = {};
+        for (const field of ['worker', 'model', 'reasoning_effort', 'override_reason'] as const) {
+          if (args[field] === undefined) continue;
+          const value = requiredString(args, field);
+          if (value === null) {
+            return { ok: false, operation, error: { code: 'invalid_input', message: `${field} must be a non-empty string when provided` } };
+          }
+          optional[field] = value;
+        }
+        if (!teamName || !taskId) {
+          return { ok: false, operation, error: { code: 'invalid_input', message: 'team_name and task_id are required' } };
+        }
+        const result = await retryTeamTask({
+          teamName,
+          cwd,
+          taskId,
+          worker: optional.worker,
+          model: optional.model,
+          reasoningEffort: optional.reasoning_effort,
+          overrideReason: optional.override_reason,
+        });
+        if (!result.ok) {
+          return { ok: false, operation, error: { code: result.error, message: teamCommandErrorText(result.error, result.context) } };
+        }
+        return {
+          ok: true,
+          operation,
+          data: { task_id: result.taskId, worker: result.worker, attempt: result.attempt, model: result.model },
+        };
       }
       case 'send-message': {
         const teamName = String(args.team_name || '').trim();

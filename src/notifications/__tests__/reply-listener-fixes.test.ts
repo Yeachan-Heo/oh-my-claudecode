@@ -7,6 +7,7 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach, afterAll } from "vitest";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { EventEmitter } from "node:events";
 import { parseReplyRoutes, type InboundMessage } from "../inbound-router.js";
 import { pairingPaths } from "../platforms/pairing.js";
 import { registerMessage } from "../session-registry.js";
@@ -662,7 +663,8 @@ describe("starting the listener again resets the cursors unless OMC_REPLY_CARRY_
 
   beforeEach(() => {
     writeFileSync(STATE_FILE, JSON.stringify(PREVIOUS_STATE));
-    mocks.spawn.mockReturnValue({ pid: 999999, unref: () => {} });
+    // A real ChildProcess is an EventEmitter: launchListener subscribes to its 'error' event.
+    mocks.spawn.mockReturnValue(Object.assign(new EventEmitter(), { pid: 999999, unref: () => {} }));
   });
 
   afterEach(() => {

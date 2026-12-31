@@ -1400,6 +1400,30 @@ function unreadablePushDenial(repo, remote, sources) {
   return fetched !== null && fetched.trim() === '' ? UNFETCHED_REMOTE_DENIAL : UNREADABLE_DENIAL;
 }
 
+// The option of `git log -p` that shows what a merge adds by hand: --diff-merges=remerge (git 2.36 or newer). An older git,
+// or one whose version cannot be read, gets -m: the diff of the merge against each of its parents.
+function mergeDiffOption(repo) {
+  const match = /git version (\d+)\.(\d+)/.exec(git(repo, ['--version']) ?? '');
+  if (match === null) return '-m';
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major > 2 || (major === 2 && minor >= 36) ? '--diff-merges=remerge' : '-m';
+}
+
+// The added lines of the revisions of a push, as git log -p shows them. A merge of three or more parents is read by -m, the diff
+// against each parent: remerge shows nothing for a line that an octopus merge adds by hand. The other revisions are read by
+// mergeDiffOption, so a two-parent merge sends only what it adds by hand. When git cannot list the merges of the range, the whole
+// range is read by -m. Null when git fails.
+function pushedDiff(repo, range) {
+  const flags = ['log', '-p', '--unified=0', '--no-color', '--no-ext-diff', '--format='];
+  const octopus = git(repo, ['rev-list', '--min-parents=3', ...range], PUSH_GIT_MAX_BUFFER);
+  if (octopus === null) return git(repo, [...flags, '-m', ...range], PUSH_GIT_MAX_BUFFER);
+  if (octopus.trim() === '') return git(repo, [...flags, mergeDiffOption(repo), ...range], PUSH_GIT_MAX_BUFFER);
+  const merges = git(repo, [...flags, '-m', '--min-parents=3', ...range], PUSH_GIT_MAX_BUFFER);
+  const others = git(repo, [...flags, mergeDiffOption(repo), '--max-parents=2', ...range], PUSH_GIT_MAX_BUFFER);
+  return merges === null || others === null ? null : merges + others;
+}
+
 // The texts of a push: the added lines of each commit that the remote does not have, and the commit messages. The commits
 // are the revisions of the refspecs (see pushSources), without the remote-tracking refs that are public already (see `left`
 // below). The remote is the one named, the remote
@@ -1446,7 +1470,7 @@ function pushTexts(argv, cwd, settings, afterChange, afterBranch, assigned) {
     }
   }
   const range = [...sources, '--not', ...[...left].map((name) => `--remotes=${name}`), '--'];
-  const diff = git(repo, ['log', '-p', '-m', '--unified=0', '--no-color', '--no-ext-diff', '--format=', ...range], PUSH_GIT_MAX_BUFFER);
+  const diff = pushedDiff(repo, range);
   const messages = git(repo, ['log', '--format=%B', ...range], PUSH_GIT_MAX_BUFFER);
   // A range that git cannot read is refused: a source that names no commit yet (a ref the command makes, a pattern) is not known.
   if (diff === null || messages === null) return [{ refused: unreadablePushDenial(repo, owner?.name ?? null, sources) }];

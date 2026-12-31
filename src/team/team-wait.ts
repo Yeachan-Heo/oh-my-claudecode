@@ -24,7 +24,7 @@ import {
   type WorkerAttentionKind,
 } from './worker-attention.js';
 import type { TeamSnapshotV2 } from './runtime-v2.js';
-import type { TeamConfig } from './types.js';
+import type { TeamConfig, TeamSleepState } from './types.js';
 
 /** Pause between monitor rounds while nothing needs attention. */
 export const TEAM_WAIT_POLL_MS = 5_000;
@@ -41,6 +41,8 @@ const OPEN_TASK_STATUSES: ReadonlySet<string> = new Set(['pending', 'blocked', '
 export const TEAM_WAIT_REASONS = [
   'superseded',
   'team_closed',
+  'team_asleep',
+  'sleep_interrupted',
   'all_tasks_finished',
   'worker_dead',
   'worker_provider_error',
@@ -249,6 +251,23 @@ function recoveringWorker(config: TeamConfig, now: number): string | null {
   return now - Date.parse(recovery.updated_at) < RECOVERY_QUIET_MS ? recovery.worker_name : null;
 }
 
+/**
+ * A stop or a wake whose owner is alive is still taking workers out or bringing them back, so its dead workers and its
+ * idle workers do not end the wait. A dead owner is not in progress: sleepInterrupted ends the wait instead.
+ */
+function sleepInProgress(config: TeamConfig): boolean {
+  const sleep = config.sleep;
+  return sleep !== undefined && (sleep.phase === 'stopping' || sleep.phase === 'waking') && !isProcessIdentityDead(sleep.owner);
+}
+
+/**
+ * A stop or a wake whose owner is dead stopped partway: nothing carries it on, so the wait ends and the sleep or the wake is run again.
+ */
+function sleepInterrupted(config: TeamConfig): boolean {
+  const sleep = config.sleep;
+  return sleep !== undefined && (sleep.phase === 'stopping' || sleep.phase === 'waking') && isProcessIdentityDead(sleep.owner);
+}
+
 /** A free worker is not working on anything now: it is dead, or its pane says so, or its screen has been still. */
 function isFreeWorker(
   worker: SnapshotWorker,
@@ -281,13 +300,20 @@ function openTaskIds(tasks: SnapshotTasks): string[] {
 }
 
 /** The sentence `omc team wait` prints as `next`; the commands are rendered for the caller's install. */
-function nextStep(reason: TeamWaitReason, team: string): string {
+function nextStep(reason: TeamWaitReason, team: string, sleepPhase?: TeamSleepState['phase']): string {
   const waitAgain = (): string => `${formatOmcCliInvocation(`team wait ${team}`)} again in the background`;
   switch (reason) {
     case 'superseded':
       return 'A newer wait is running for this team. Nothing to do here.';
     case 'team_closed':
       return 'The team is closed or closing. Nothing to wait for.';
+    case 'team_asleep':
+      return `The team is asleep. Run ${formatOmcCliInvocation(`team wake ${team}`)}.`;
+    case 'sleep_interrupted':
+      if (sleepPhase === 'waking') {
+        return `The wake of the team stopped before it finished. Run ${formatOmcCliInvocation(`team wake ${team}`)} to finish it.`;
+      }
+      return `The sleep of the team stopped before it finished. Run ${formatOmcCliInvocation(`team sleep ${team}`)} again, or ${formatOmcCliInvocation(`team wake ${team}`)} to bring the team back.`;
     case 'all_tasks_finished':
       return `Review the results and any failed tasks, then run: ${formatOmcCliInvocation(`team shutdown ${team}`)}`;
     case 'worker_dead':
@@ -341,7 +367,13 @@ export async function waitForTeam(
   const waiter = ownWaiter(token);
   const startedAt = now();
 
-  const done = (reason: TeamWaitReason, at: number, tasks: TeamWaitTasks | null, workers: TeamWaitWorker[]): TeamWaitResult => ({
+  const done = (
+    reason: TeamWaitReason,
+    at: number,
+    tasks: TeamWaitTasks | null,
+    workers: TeamWaitWorker[],
+    sleepPhase?: TeamSleepState['phase'],
+  ): TeamWaitResult => ({
     ok: true,
     team,
     instance_id: instanceId,
@@ -350,7 +382,7 @@ export async function waitForTeam(
     waited_ms: at - startedAt,
     tasks,
     workers,
-    next: nextStep(reason, team),
+    next: nextStep(reason, team, sleepPhase),
   });
 
   // Writes only when the content changes from the last write of this wait. Returns true when
@@ -425,8 +457,9 @@ export async function waitForTeam(
     const cfg = config;
 
     const recovering = recoveringWorker(cfg, at);
+    const sleeping = sleepInProgress(cfg);
     const attention = deriveWorkerAttention(snap, { now: at, silenceMs: options.silenceMs }).filter(
-      (entry) => !(entry.kind === 'dead' && entry.worker === recovering),
+      (entry) => !(entry.kind === 'dead' && (entry.worker === recovering || sleeping)),
     );
     const attentionByWorker = new Map(attention.map((entry) => [entry.worker, entry] as const));
     const deadKeys = new Set(attention.filter((entry) => entry.kind === 'dead').map((entry) => entry.key));
@@ -435,7 +468,7 @@ export async function waitForTeam(
 
     const tasks = countTasks(snap.tasks);
     const tasksOpen = !snap.allTasksTerminal;
-    const allDead = tasksOpen && recovering === null && snap.workers.length > 0
+    const allDead = tasksOpen && recovering === null && !sleeping && snap.workers.length > 0
       && snap.workers.every((worker) => isWorkerDead(worker));
     const allDeadConfirmed = allDead && previousAllDead;
     previousAllDead = allDead;
@@ -443,7 +476,7 @@ export async function waitForTeam(
 
     // Workers with no configured entry count as idle at once; the rest after STALL_GRACE_MS.
     const noWorkers = cfg.workers.length === 0;
-    const idleCondition = tasksOpen && recovering === null && (noWorkers || snap.workers.every(
+    const idleCondition = tasksOpen && recovering === null && !sleeping && (noWorkers || snap.workers.every(
       (worker) => isFreeWorker(worker, snap.tasks, attentionByWorker.get(worker.name), at),
     ));
     if (!idleCondition) idleSince = null;
@@ -471,9 +504,11 @@ export async function waitForTeam(
         if (isNew(key)) reported[key] = new Date(at).toISOString();
       }
       await release();
-      return done(reason, at, tasks, workers);
+      return done(reason, at, tasks, workers, cfg.sleep?.phase);
     };
 
+    if (cfg.sleep?.phase === 'asleep' || cfg.sleep?.phase === 'partial') return finish('team_asleep');
+    if (sleepInterrupted(cfg)) return finish('sleep_interrupted');
     if (snap.allTasksTerminal) return finish('all_tasks_finished');
     if (allDeadConfirmed) return finish('worker_dead');
     for (const reason of ATTENTION_REASON_ORDER) {

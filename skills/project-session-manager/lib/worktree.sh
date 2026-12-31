@@ -327,8 +327,415 @@ psm_relative_filter() {
     return 1
 }
 
+# Lowercase copy of a string. GitHub names are ASCII, so tr is enough.
+# Usage: psm_lower <text>
+psm_lower() {
+    printf '%s\n' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+# Prints owner/repo of a github.com address (https, git@ or ssh://git@), and returns 1 for any other address.
+# Usage: psm_github_repo_of <address>
+psm_github_repo_of() {
+    local address="$1" rest
+    local github_re='^(https?://([^/@]+@)?github\.com/|git@github\.com:|ssh://git@github\.com(:[0-9]+)?/)(.+)$'
+    local repo_re='^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$'
+    [[ "$address" =~ $github_re ]] || return 1
+    rest="${BASH_REMATCH[4]%/}"
+    rest="${rest%.git}"
+    [[ "$rest" =~ $repo_re ]] || return 1
+    printf '%s/%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+}
+
+# Prints the address of remote <name> that is on GitHub: its url as configured when that names GitHub, else the url git
+# resolves with url.<base>.insteadOf when that names GitHub. Returns 1 when neither does, or when there is no such remote.
+# Usage: psm_remote_github_url <local_repo> <name>
+psm_remote_github_url() {
+    local local_repo="$1" name="$2" raw="" resolved=""
+    raw=$(git -C "$local_repo" config --get "remote.${name}.url" 2>/dev/null) || raw=""
+    if [[ -n "$raw" ]] && psm_github_repo_of "$raw" >/dev/null; then
+        printf '%s\n' "$raw"
+        return 0
+    fi
+    resolved=$(git -C "$local_repo" remote get-url -- "$name" 2>/dev/null) || return 1
+    psm_github_repo_of "$resolved" >/dev/null || return 1
+    printf '%s\n' "$resolved"
+}
+
+# Prints the owner/repo that remote <name> fetches from, see psm_remote_github_url. Returns 1 when it is not on GitHub.
+# Usage: psm_remote_github_repo <local_repo> <name>
+psm_remote_github_repo() {
+    local url=""
+    url=$(psm_remote_github_url "$1" "$2") || return 1
+    psm_github_repo_of "$url"
+}
+
+# Prints the name of the first remote that fetches from GitHub repository <owner/repo>, and returns 1 when none does.
+# Remotes that teleport gives to a pull request's push target (omc-pr-<n>) are skipped.
+# Usage: psm_matching_github_remote <local_repo> <owner/repo>
+psm_matching_github_remote() {
+    local local_repo="$1" target="$2" name="" github="" wanted=""
+    wanted="$(psm_lower "$target")"
+    while IFS= read -r name; do
+        [[ "$name" =~ ^omc-pr-[0-9]+$ ]] && continue
+        if github=$(psm_remote_github_repo "$local_repo" "$name") && [[ "$(psm_lower "$github")" == "$wanted" ]]; then
+            printf '%s\n' "$name"
+            return 0
+        fi
+    done < <(git -C "$local_repo" remote 2>/dev/null)
+    return 1
+}
+
+# Prints the GitHub address of <owner/repo>. It uses origin's transport: SSH when origin is an SSH address on github.com.
+# The address git resolves for origin (insteadOf applied) decides; the configured one is read only when that does not name GitHub.
+# Usage: psm_github_address <local_repo> <owner/repo>
+psm_github_address() {
+    local local_repo="$1" target="$2" prefix="https://github.com/" url=""
+    local ssh_re='^(git@github\.com:|ssh://git@github\.com(:[0-9]+)?/)'
+    url=$(git -C "$local_repo" remote get-url -- origin 2>/dev/null) || url=""
+    if ! psm_github_repo_of "$url" >/dev/null; then
+        url=$(git -C "$local_repo" config --get remote.origin.url 2>/dev/null) || url=""
+    fi
+    if [[ "$url" =~ $ssh_re ]]; then
+        prefix="${BASH_REMATCH[1]}"
+    fi
+    printf '%s%s.git\n' "$prefix" "$target"
+}
+
+# Prints a remote name, or an address, that fetches GitHub repository <owner/repo>. Only for fetching.
+# A remote that already fetches from it gives its name. Without one, origin is used when origin is not on GitHub, and
+# otherwise the GitHub address of the repository.
+# Usage: psm_remote_for_repo <local_repo> <owner/repo>
+psm_remote_for_repo() {
+    local local_repo="$1" target="$2" name=""
+    if [[ ! "$target" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+        echo origin
+        return 0
+    fi
+    if name=$(psm_matching_github_remote "$local_repo" "$target"); then
+        printf '%s\n' "$name"
+        return 0
+    fi
+    if ! psm_remote_github_repo "$local_repo" origin >/dev/null; then
+        echo origin
+        return 0
+    fi
+    psm_github_address "$local_repo" "$target"
+}
+
+# Whether <address> names GitHub repository <owner/repo>, as written or as git resolves it with insteadOf. Nothing is fetched.
+# Usage: psm_address_names_target <local_repo> <address> <owner/repo>
+psm_address_names_target() {
+    local local_repo="$1" address="$2" target="$3" resolved="" github=""
+    if github=$(psm_github_repo_of "$address") && [[ "$(psm_lower "$github")" == "$(psm_lower "$target")" ]]; then
+        return 0
+    fi
+    resolved=$(git -C "$local_repo" ls-remote --get-url -- "$address" 2>/dev/null) || return 1
+    github=$(psm_github_repo_of "$resolved") || return 1
+    [[ "$(psm_lower "$github")" == "$(psm_lower "$target")" ]]
+}
+
+# The address without the user name and password of an http(s) or ssh URL. Credentials stay with the credential helper.
+# Usage: psm_without_credentials <address>
+psm_without_credentials() {
+    local address="$1"
+    if [[ "$address" =~ ^(https?://)[^/]*@(.*)$ ]]; then
+        printf '%s%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    elif [[ "$address" =~ ^(ssh://[^/:@]+):[^/@]*@(.*)$ ]]; then
+        printf '%s@%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    else
+        printf '%s\n' "$address"
+    fi
+}
+
+# Prints the address that a push to <owner/repo> goes to. It is always an address, never a remote name. A remote that
+# already fetches from the repository gives its pushurl when it has one, else its url, and the address must name the
+# repository. git pushes to the pushurl only, so a pushurl that does not name it is not bypassed: nothing is printed and
+# the function returns 1. Without such a remote, the GitHub address of the repository is printed.
+# Usage: psm_push_url_for_repo <local_repo> <owner/repo>
+psm_push_url_for_repo() {
+    local local_repo="$1" target="$2" name="" key="url" address=""
+    if name=$(psm_matching_github_remote "$local_repo" "$target"); then
+        if git -C "$local_repo" config --get-all "remote.${name}.pushurl" >/dev/null 2>&1; then
+            key=pushurl
+        fi
+        while IFS= read -r address; do
+            if psm_address_names_target "$local_repo" "$address" "$target"; then
+                printf '%s\n' "$address"
+                return 0
+            fi
+        done < <(git -C "$local_repo" config --get-all "remote.${name}.${key}" 2>/dev/null)
+        if [[ "$key" == pushurl ]]; then
+            echo "Remote ${name} has a pushurl that does not point to ${target}." >&2
+            return 1
+        fi
+    fi
+    psm_github_address "$local_repo" "$target"
+}
+
+# Prints true or false for the account's push permission on <owner/repo>, or unknown when gh cannot say.
+# Usage: psm_repo_push_access <owner/repo>
+psm_repo_push_access() {
+    local repository="$1" answer=""
+    answer=$(gh api "repos/${repository}" --jq '.permissions.push' 2>/dev/null) || {
+        echo unknown
+        return 0
+    }
+    if [[ "$answer" == true ]]; then
+        echo true
+    else
+        echo false
+    fi
+}
+
+# Points `git push` in a pull request's review worktree at the repository that takes its fixes. Pushes nothing.
+# The data comes from pr_json, the output of gh pr view --json. Refusals and successes are reported on stderr. A refusal
+# sets no push target, and the function always returns 0, so the review goes on.
+# Usage: psm_set_pr_push_target <local_repo> <pr_number> <local_branch> <pr_json>
+psm_set_pr_push_target() {
+    local local_repo="$1" pr_number="$2" local_branch="$3" pr_json="$4"
+    local repo_re='^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+    local cross="" maintainer="false" head_owner="" head_name="" head_branch="" url="" target=""
+    local repository="" access="" remote="" address="" existing="" previous_push="" previous_branch=""
+
+    # Without isCrossRepository as a boolean there is no head to push to: nothing is set and nothing is reported.
+    cross=$(jq -r 'if (.isCrossRepository | type) == "boolean" then (.isCrossRepository | tostring) else "" end' <<< "$pr_json" 2>/dev/null) || cross=""
+    if [[ "$cross" != true && "$cross" != false ]]; then
+        return 0
+    fi
+    maintainer=$(jq -r 'if (.maintainerCanModify | type) == "boolean" then (.maintainerCanModify | tostring) else "false" end' <<< "$pr_json" 2>/dev/null) || maintainer="false"
+    head_owner=$(jq -r '.headRepositoryOwner.login // empty' <<< "$pr_json" 2>/dev/null) || head_owner=""
+    head_name=$(jq -r '.headRepository.name // empty' <<< "$pr_json" 2>/dev/null) || head_name=""
+    head_branch=$(jq -r '.headRefName // empty' <<< "$pr_json" 2>/dev/null) || head_branch=""
+    url=$(jq -r '.url // empty' <<< "$pr_json" 2>/dev/null) || url=""
+    if [[ "$url" =~ ^https://github\.com/([^/]+)/([^/]+)/pull/[0-9]+ ]]; then
+        target="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+    fi
+
+    # Without a crossRepository the pull request's branch lives in the target repository.
+    if [[ "$cross" == true ]]; then
+        if [[ -z "$head_owner" || -z "$head_name" ]]; then
+            echo "You cannot push to this pull request: its source repository is gone." >&2
+            return 0
+        fi
+        repository="${head_owner}/${head_name}"
+    else
+        repository="$target"
+    fi
+
+    # Names are checked before any of them reaches gh, git config or a command.
+    if [[ ! "$pr_number" =~ ^[1-9][0-9]*$ ]] || [[ ! "$repository" =~ $repo_re ]] || [[ ! "$target" =~ $repo_re ]] || ! psm_branch_name_ok "$head_branch"; then
+        echo "Could not set the push target for PR #${pr_number}. No push target was set." >&2
+        return 0
+    fi
+
+    access=$(psm_repo_push_access "$repository")
+    if [[ "$access" == unknown ]]; then
+        echo "Could not check push access to ${repository}. No push target was set." >&2
+        return 0
+    fi
+    if [[ "$access" != true ]]; then
+        if [[ "$cross" == true && "$maintainer" != true ]]; then
+            echo "You cannot push to this pull request: the author did not allow edits by maintainers." >&2
+            return 0
+        fi
+        if [[ "$cross" == true ]]; then
+            access=$(psm_repo_push_access "$target")
+            if [[ "$access" == unknown ]]; then
+                echo "Could not check push access to ${target}. No push target was set." >&2
+                return 0
+            fi
+        fi
+        if [[ "$access" != true ]]; then
+            echo "You cannot push to this pull request: your GitHub account has no write access to ${target}." >&2
+            return 0
+        fi
+    fi
+
+    remote="omc-pr-${pr_number}"
+    address=$(psm_push_url_for_repo "$local_repo" "$repository") || address=""
+    address=$(psm_without_credentials "$address")
+    if [[ -z "$address" ]]; then
+        echo "Could not set the push target for PR #${pr_number}. No push target was set." >&2
+        return 0
+    fi
+    # A remote of this name that points elsewhere is the user's, so it stays as it is.
+    if existing=$(git -C "$local_repo" config --get "remote.${remote}.url" 2>/dev/null); then
+        if [[ "$existing" != "$address" ]]; then
+            echo "Remote ${remote} already points to another address. It was not changed, and no push target was set." >&2
+            return 0
+        fi
+    fi
+    # The push refspec names the local branch it sends from. Another branch that still exists keeps its target.
+    if previous_push=$(git -C "$local_repo" config --get "remote.${remote}.push" 2>/dev/null); then
+        previous_branch="${previous_push%%:*}"
+        previous_branch="${previous_branch#+}"
+        previous_branch="${previous_branch#refs/heads/}"
+        if [[ "$previous_branch" != "$local_branch" ]] && git -C "$local_repo" show-ref --verify --quiet "refs/heads/${previous_branch}"; then
+            echo "Remote ${remote} already pushes from branch ${previous_branch}, which still exists. It was not changed, and no push target was set." >&2
+            return 0
+        fi
+    fi
+
+    if ! { git -C "$local_repo" config "remote.${remote}.url" "$address" \
+        && git -C "$local_repo" config "remote.${remote}.push" "refs/heads/${local_branch}:refs/heads/${head_branch}" \
+        && git -C "$local_repo" config "branch.${local_branch}.pushRemote" "$remote"; } >/dev/null 2>&1; then
+        echo "Could not set the push target for PR #${pr_number}. No push target was set." >&2
+        return 0
+    fi
+    echo "git push from this worktree goes to ${repository}, branch ${head_branch}. Nothing was pushed." >&2
+    return 0
+}
+
+# Whether <name> may be a branch of a remote: a git branch name that is not an option and has no `|`, the field separator.
+# Usage: psm_branch_name_ok <name>
+psm_branch_name_ok() {
+    local name="$1"
+    [[ -n "$name" && "$name" != -* && "$name" != *"|"* ]] || return 1
+    git check-ref-format "refs/heads/${name}" >/dev/null 2>&1
+}
+
+# Prints the branch that a `git ls-remote --symref <remote> HEAD` listing names. Returns 1 when HEAD names no branch.
+# Usage: psm_symref_branch <listing>
+psm_symref_branch() {
+    local listing="$1" line
+    while IFS= read -r line; do
+        case "$line" in
+            "ref: refs/heads/"*$'\t'HEAD)
+                line="${line#ref: refs/heads/}"
+                printf '%s\n' "${line%$'\t'HEAD}"
+                return 0
+                ;;
+        esac
+    done <<< "$listing"
+    return 1
+}
+
+# Chooses the repository and commit that a new branch starts from. Prints remote|base|sha: remote is a remote name or an
+# address, base the branch name in it, sha the commit fetched from it. The order is that of teleport: `omc.baseRemote`
+# (origin pins it), an `upstream` remote on GitHub, then the fork parent from gh, then origin. origin/<branch> and an origin
+# that is not on GitHub use origin without a question to gh. Without a base, the default branch of the chosen repository is
+# used: the branch origin's HEAD names, main when it names none, and an error when origin cannot be read; for another
+# remote, an error. Notes go to stderr. A
+# failure prints error|... and returns 1.
+# Usage: psm_base_source <local_repo> [base]
+psm_base_source() {
+    local local_repo="$1"
+    local base="${2:-}"
+    local remote="" target="" origin_repo="" base_remote="" upstream_repo="" fetch_hint=""
+    local fork_view="" is_fork="" parent="" symref="" refs="" line="" sha="" count=""
+    local repo_re='^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+    local sha_re='^[0-9a-f]{40}([0-9a-f]{24})?$'
+    (
+        cd "$local_repo" || {
+            echo "error|Could not open the repository"
+            exit 1
+        }
+
+        if [[ "$base" == origin/* ]]; then
+            base="${base#origin/}"
+            remote=origin
+        fi
+        if [[ -n "$base" ]] && ! psm_branch_name_ok "$base"; then
+            echo "error|Invalid base branch name"
+            exit 1
+        fi
+
+        if [[ -z "$remote" ]]; then
+            origin_repo=$(psm_remote_github_repo "$local_repo" origin) || origin_repo=""
+            base_remote=$(git config --get omc.baseRemote 2>/dev/null) || base_remote=""
+            upstream_repo=$(psm_remote_github_repo "$local_repo" upstream) || upstream_repo=""
+            if [[ "$base_remote" == origin || -z "$origin_repo" ]]; then
+                remote=origin
+            elif [[ -n "$upstream_repo" && "$(psm_lower "$upstream_repo")" != "$(psm_lower "$origin_repo")" ]]; then
+                remote=upstream
+                target="$upstream_repo"
+            else
+                fork_view=$(gh repo view "$origin_repo" --json isFork,parent 2>/dev/null) || fork_view=""
+                is_fork=$(jq -r 'if (.isFork | type) == "boolean" then (.isFork | tostring) else "" end' <<< "$fork_view" 2>/dev/null) || is_fork=""
+                if [[ "$is_fork" == true ]]; then
+                    parent=$(jq -r '(.parent.owner.login // "") + "/" + (.parent.name // "")' <<< "$fork_view" 2>/dev/null) || parent=""
+                fi
+                if [[ "$is_fork" == false ]]; then
+                    remote=origin
+                elif [[ "$parent" =~ $repo_re ]]; then
+                    target="$parent"
+                    remote=$(psm_remote_for_repo "$local_repo" "$target")
+                else
+                    echo "Could not check whether ${origin_repo} is a fork (gh failed). Starting from origin." >&2
+                    remote=origin
+                fi
+            fi
+        fi
+
+        if [[ "$remote" == origin ]]; then
+            if [[ -z "$base" ]]; then
+                # origin's HEAD names no branch (none, detached, or a missing one): main, as before. A failed read is an error.
+                symref=$(git ls-remote --symref -- origin HEAD 2>/dev/null) || {
+                    echo "error|Could not read from origin"
+                    exit 1
+                }
+                base=$(psm_symref_branch "$symref") || base=main
+            fi
+            if ! psm_branch_name_ok "$base"; then
+                echo "error|Invalid base branch name"
+                exit 1
+            fi
+            git fetch origin "$base" >/dev/null 2>&1 || {
+                echo "error|Could not fetch ${base} from origin"
+                exit 1
+            }
+            sha=$(git rev-parse --verify --quiet "origin/${base}^{commit}" 2>/dev/null) || {
+                echo "error|Could not fetch ${base} from origin"
+                exit 1
+            }
+            printf 'origin|%s|%s\n' "$base" "$sha"
+            exit 0
+        fi
+
+        if [[ -z "$base" ]]; then
+            symref=$(git ls-remote --symref -- "$remote" HEAD 2>/dev/null) || symref=""
+            base=$(psm_symref_branch "$symref") || {
+                echo "error|Could not read the default branch of ${remote}. To start from origin, run git config omc.baseRemote origin."
+                exit 1
+            }
+        fi
+        if ! psm_branch_name_ok "$base"; then
+            echo "error|Invalid base branch name"
+            exit 1
+        fi
+
+        # Same as the pull request path: the exact commit of the branch is fetched, so the remote's refspecs stay untouched.
+        fetch_hint="To start from origin, set default_base to origin/${base} in projects.json, or run git config omc.baseRemote origin."
+        refs=$(git ls-remote --refs -- "$remote" "refs/heads/${base}" 2>/dev/null) || refs=""
+        while IFS= read -r line; do
+            case "$line" in
+                *$'\t'"refs/heads/${base}") sha="${line%%$'\t'*}" ;;
+            esac
+        done <<< "$refs"
+        if [[ ! "$sha" =~ $sha_re ]] || ! git fetch --no-tags --no-write-fetch-head --refmap= -- "$remote" "$sha" >/dev/null 2>&1; then
+            echo "error|Could not fetch ${base} from ${remote}. ${fetch_hint}"
+            exit 1
+        fi
+        if [[ "$(git rev-parse --verify --quiet "${sha}^{commit}" 2>/dev/null)" != "$sha" ]]; then
+            echo "error|Could not fetch ${base} from ${remote}. ${fetch_hint}"
+            exit 1
+        fi
+
+        if [[ -n "$target" ]]; then
+            echo "Fork detected: starting from ${target} ${base} (${sha:0:7})." >&2
+            if git rev-parse --verify --quiet "refs/remotes/origin/${base}" >/dev/null 2>&1; then
+                count=$(git rev-list --count "${sha}..refs/remotes/origin/${base}" 2>/dev/null) || count=0
+                if [[ "$count" -gt 0 ]]; then
+                    echo "origin/${base} has ${count} commits that ${target} does not. To start from it, set default_base to origin/${base} in projects.json, or run git config omc.baseRemote origin to keep it for this project." >&2
+                fi
+            fi
+        fi
+        printf '%s|%s|%s\n' "$remote" "$base" "$sha"
+    )
+}
+
 # Create a worktree for PR review
-# Usage: psm_create_pr_worktree <local_repo> <alias> <pr_number> <pr_branch> [assessed_sha] [skip_deps 0|1]
+# Usage: psm_create_pr_worktree <local_repo> <alias> <pr_number> <pr_branch> [assessed_sha] [skip_deps 0|1] [repo]
 # skip_deps 1 leaves the source node_modules out of the worktree (PR code must not reach host dependencies).
 # The review worktree never gets a hook from the PR tree, see psm_disable_worktree_hooks.
 psm_create_pr_worktree() {
@@ -339,6 +746,8 @@ psm_create_pr_worktree() {
     # The head SHA the precheck assessed; empty when the precheck did not run. The fetched head must be that commit.
     local assessed_sha="${5:-}"
     local skip_deps="${6:-0}"
+    # The repository the pull request was opened in. Empty keeps the fetch on origin.
+    local repo="${7:-}"
 
     local worktree_root
     worktree_root=$(psm_get_worktree_root) || return 1
@@ -368,8 +777,12 @@ psm_create_pr_worktree() {
         return 1
     fi
 
-    # Fetch the PR branch
-    git fetch origin "pull/${pr_number}/head:psm-pr-${pr_number}-review" >/dev/null 2>&1 || {
+    # Fetch the PR branch. A pull request from a fork lives in the repository it was opened in, see psm_remote_for_repo.
+    local pr_remote=origin
+    if [[ -n "$repo" ]]; then
+        pr_remote="$(psm_remote_for_repo "$local_repo" "$repo")"
+    fi
+    git fetch "$pr_remote" "pull/${pr_number}/head:psm-pr-${pr_number}-review" >/dev/null 2>&1 || {
         echo "error|Failed to fetch PR #${pr_number}"
         return 1
     }
@@ -387,7 +800,7 @@ psm_create_pr_worktree() {
     # Create worktree. The add runs with core.hooksPath=/dev/null, and the worktree then gets its own
     # core.hooksPath=/dev/null before any other command runs in it.
     git -c core.hooksPath=/dev/null worktree add "$worktree_path" "psm-pr-${pr_number}-review" >/dev/null 2>&1 || {
-        echo "error|Failed to create worktree"
+        echo "error|git could not add the worktree at ${worktree_path}"
         return 1
     }
     if ! psm_disable_worktree_hooks "$local_repo" "$worktree_path"; then
@@ -413,14 +826,14 @@ psm_create_pr_worktree() {
     return 0
 }
 
-# Create a worktree for issue fix
+# Create a worktree for issue fix. An empty base_branch starts from the default branch of the source, see psm_base_source.
 # Usage: psm_create_issue_worktree <local_repo> <alias> <issue_number> <slug> <base_branch>
 psm_create_issue_worktree() {
     local local_repo="$1"
     local alias="$2"
     local issue_number="$3"
     local slug="$4"
-    local base_branch="${5:-main}"
+    local base_branch="${5:-}"
 
     local worktree_root
     worktree_root=$(psm_get_worktree_root) || return 1
@@ -442,21 +855,27 @@ psm_create_issue_worktree() {
         return 1
     }
 
-    # Fetch latest from origin
-    git fetch origin "$base_branch" >/dev/null 2>&1 || {
-        echo "error|Failed to fetch $base_branch"
+    # The commit to start from, and the base it came from: remote|base|sha. Its notes go to stderr.
+    local source_line source_rc=0 source_base source_sha
+    source_line=$(psm_base_source "$local_repo" "$base_branch") || source_rc=$?
+    if [[ "$source_rc" -ne 0 ]]; then
+        printf '%s\n' "$source_line"
         return 1
-    }
+    fi
+    IFS='|' read -r _ source_base source_sha <<< "$source_line"
 
-    # Create and checkout new branch
-    git branch "$branch_name" "origin/$base_branch" >/dev/null 2>&1 || {
-        # Branch might already exist
-        true
-    }
+    # Create the branch at that commit. An existing branch is used as it is, as before.
+    if git branch --no-track "$branch_name" "$source_sha" >/dev/null 2>&1; then
+        git config "branch.${branch_name}.psmBase" "$source_base" || {
+            git branch -D "$branch_name" >/dev/null 2>&1 || true
+            echo "error|Could not record the base of ${branch_name}"
+            return 1
+        }
+    fi
 
     # Create worktree
     git worktree add "$worktree_path" "$branch_name" >/dev/null 2>&1 || {
-        echo "error|Failed to create worktree"
+        echo "error|git could not add the worktree at ${worktree_path}"
         return 1
     }
 
@@ -464,13 +883,13 @@ psm_create_issue_worktree() {
     return 0
 }
 
-# Create a worktree for feature development
+# Create a worktree for feature development. An empty base_branch starts from the default branch of the source, see psm_base_source.
 # Usage: psm_create_feature_worktree <local_repo> <alias> <feature_name> <base_branch>
 psm_create_feature_worktree() {
     local local_repo="$1"
     local alias="$2"
     local feature_name="$3"
-    local base_branch="${4:-main}"
+    local base_branch="${4:-}"
 
     local worktree_root
     worktree_root=$(psm_get_worktree_root) || return 1
@@ -493,18 +912,27 @@ psm_create_feature_worktree() {
         return 1
     }
 
-    # Fetch latest
-    git fetch origin "$base_branch" >/dev/null 2>&1 || {
-        echo "error|Failed to fetch $base_branch"
+    # The commit to start from, and the base it came from: remote|base|sha. Its notes go to stderr.
+    local source_line source_rc=0 source_base source_sha
+    source_line=$(psm_base_source "$local_repo" "$base_branch") || source_rc=$?
+    if [[ "$source_rc" -ne 0 ]]; then
+        printf '%s\n' "$source_line"
         return 1
-    }
+    fi
+    IFS='|' read -r _ source_base source_sha <<< "$source_line"
 
-    # Create branch
-    git branch "$branch_name" "origin/$base_branch" >/dev/null 2>&1 || true
+    # Create the branch at that commit. An existing branch is used as it is, as before.
+    if git branch --no-track "$branch_name" "$source_sha" >/dev/null 2>&1; then
+        git config "branch.${branch_name}.psmBase" "$source_base" || {
+            git branch -D "$branch_name" >/dev/null 2>&1 || true
+            echo "error|Could not record the base of ${branch_name}"
+            return 1
+        }
+    fi
 
     # Create worktree
     git worktree add "$worktree_path" "$branch_name" >/dev/null 2>&1 || {
-        echo "error|Failed to create worktree"
+        echo "error|git could not add the worktree at ${worktree_path}"
         return 1
     }
 

@@ -47,7 +47,7 @@ describe('session turn claim without hard links', () => {
     });
   }
 
-  it.each(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL'])(
+  it.each(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL', 'EISDIR'])(
     'holds a free session with its owner in the claim when links fail with %s, and leaves no file behind when released',
     (code) => {
       linksFailWith(code);

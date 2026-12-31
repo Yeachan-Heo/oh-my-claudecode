@@ -261,6 +261,64 @@ describe('mem-search: indexing and the three layers', () => {
   });
 });
 
+/** Runs `fn` with OMC_PRIVATE_TAGS set to 1, or unset, and restores it afterwards. */
+function withPrivateTags(on: boolean, fn: () => void): void {
+  const saved = process.env.OMC_PRIVATE_TAGS;
+  if (on) process.env.OMC_PRIVATE_TAGS = '1';
+  else delete process.env.OMC_PRIVATE_TAGS;
+  try {
+    fn();
+  } finally {
+    if (saved === undefined) delete process.env.OMC_PRIVATE_TAGS;
+    else process.env.OMC_PRIVATE_TAGS = saved;
+  }
+}
+
+describe('mem-search: private blocks', () => {
+  /** One transcript line that holds a private block; the row's cwd is the project root, which exists only inside a test. */
+  const privateRow = (): string => line('sess-p', '2026-12-05T08:00:00.000Z', 'user', 'Plan: <private>PRIVWORD the rollout plan</private> then ship VISIBLEWORD') + '\n';
+
+  it('keeps a private block out of the index and of the row read back, with OMC_PRIVATE_TAGS=1', () => {
+    writeFileSync(join(transcriptDir, 'p-session.jsonl'), privateRow());
+    const store = openMemStore(projectRoot)!;
+    withPrivateTags(true, () => {
+      indexMemSources(store, projectRoot);
+      expect(searchMem(store, projectRoot, { query: 'PRIVWORD' })).toEqual([]);
+      const [hit] = searchMem(store, projectRoot, { query: 'VISIBLEWORD' });
+      expect(getMem(store, projectRoot, hit.id)?.text).not.toContain('PRIVWORD');
+      expect(getMem(store, projectRoot, hit.id)?.text).toContain('then ship VISIBLEWORD');
+    });
+    closeStore(store);
+    expect(storedFileBytes().includes(Buffer.from('PRIVWORD'))).toBe(false);
+  });
+
+  it('removes the private block that an earlier pass indexed once OMC_PRIVATE_TAGS is switched on', () => {
+    writeFileSync(join(transcriptDir, 'p-session.jsonl'), privateRow());
+    const store = openMemStore(projectRoot)!;
+    withPrivateTags(false, () => indexMemSources(store, projectRoot));
+    expect(searchMem(store, projectRoot, { query: 'PRIVWORD' })).toHaveLength(1);
+
+    let added = 0;
+    withPrivateTags(true, () => {
+      added = indexMemSources(store, projectRoot);
+    });
+    expect(added).toBe(1);
+    expect(searchMem(store, projectRoot, { query: 'PRIVWORD' })).toEqual([]);
+    expect(searchMem(store, projectRoot, { query: 'VISIBLEWORD' })).toHaveLength(1);
+    closeStore(store);
+  });
+
+  it('keeps the private block when OMC_PRIVATE_TAGS is not set', () => {
+    writeFileSync(join(transcriptDir, 'p-session.jsonl'), privateRow());
+    const store = openMemStore(projectRoot)!;
+    withPrivateTags(false, () => {
+      indexMemSources(store, projectRoot);
+      expect(searchMem(store, projectRoot, { query: 'PRIVWORD' })).toHaveLength(1);
+    });
+    closeStore(store);
+  });
+});
+
 describe('mem tools through the server bound to a directory', () => {
   it('takes no project or kind argument: the index is the project of the session', () => {
     const searchTool = createMemTools().find((tool) => tool.name === 'mem_search')!;

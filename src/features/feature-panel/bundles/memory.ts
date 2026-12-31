@@ -92,6 +92,9 @@ export const bundles: readonly BundleEntry[] = [
           {
             feature: 'memory-history',
           },
+          {
+            feature: 'project-move',
+          },
         ],
       },
     ],

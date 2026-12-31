@@ -279,6 +279,14 @@ export class InboundBatcher {
     return this.seen.size;
   }
 
+  /**
+   * Routed messages not delivered yet: waiting for their debounce, due now, or put back after a failed delivery. A
+   * listener holding any of them is not idle, so a handoff does not drop them.
+   */
+  get waiting(): number {
+    return this.pending.size + this.immediate.length + this.held.size;
+  }
+
   /** Adds a routed message. Returns false when the message id was seen within the dedup window. */
   push(message: InboundMessage, match: RouteMatch): boolean {
     if (!this.accept(message)) return false;

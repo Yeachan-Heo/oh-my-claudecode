@@ -109,6 +109,22 @@ describe('teleport GitHub PR worktrees', () => {
     expect(git('-C', result.worktreePath!, 'branch', '--show-current')).toBe('topic');
   });
 
+  it.each(['existing', 'checked out'])(
+    'keeps a local topic branch (%s) and names the pull request branch pr-42-topic', async branch => {
+      const target = publish(upstream);
+      if (branch === 'existing') git('branch', 'topic');
+      else git('switch', '-c', 'topic');
+      const topic = git('rev-parse', 'refs/heads/topic');
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result).toMatchObject({ success: true, branch: 'pr-42-topic' });
+      expect(git('rev-parse', 'refs/heads/topic')).toBe(topic);
+      expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(target);
+      expect(git('-C', result.worktreePath!, 'branch', '--show-current')).toBe('pr-42-topic');
+    },
+  );
+
   it('uses a matching SSH fetch remote even with an HTTPS origin', async () => {
     const target = publish(upstream);
     git('remote', 'rename', 'upstream', 'source');
@@ -596,10 +612,31 @@ describe('teleport GitHub PR worktrees', () => {
 
       const result = await teleportCommand(prUrl, { worktreePath, json: true });
 
-      expect(result).toMatchObject({ success: true, pushTarget: { repository: 'alice/repo', branch: 'topic' } });
-      expect(git('config', '--get', 'remote.omc-pr-42.url')).toBe('https://github.com/alice/repo.git');
-      expect(dryRun(result.worktreePath!)).toContain('alice/repo.git');
-      expect(dryRun(result.worktreePath!)).not.toContain('mallory');
+      expect(result).toMatchObject({
+        success: true,
+        pushTarget: null,
+        warnings: ['Remote alice has a pushurl that does not point to alice/repo. No push target was set.'],
+      });
+      expect(hasPushRemote('topic')).toBe(false);
+      expect(() => git('config', '--get', 'remote.omc-pr-42.url')).toThrow();
+    });
+
+    it('sets no push target when a pushurl is not a repository address, even though the url names the author repository', async () => {
+      publish(upstream);
+      pullRequestFrom(fromAlice);
+      stubGhPushAccess({ 'alice/repo': true });
+      git('remote', 'add', 'alice', 'https://github.com/alice/repo.git');
+      git('config', 'remote.alice.pushurl', 'no_push');
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result).toMatchObject({
+        success: true,
+        pushTarget: null,
+        warnings: ['Remote alice has a pushurl that does not point to alice/repo. No push target was set.'],
+      });
+      expect(hasPushRemote('topic')).toBe(false);
+      expect(() => git('config', '--get', 'remote.omc-pr-42.url')).toThrow();
     });
 
     it('does not copy credentials from the author address into the push remote', async () => {

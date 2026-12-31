@@ -131,6 +131,11 @@ export function readChannelMemory(dir: string): string {
 /** The tail of the queued turns of each chat directory. Settled tails are removed, so the map holds only busy chats. */
 const chatQueues = new Map<string, Promise<void>>();
 
+/** Chats with a queued or running turn. A handoff of the reply listener waits until it is zero. */
+export function busyChatCount(): number {
+  return chatQueues.size;
+}
+
 /**
  * Runs `task` once every task queued before it for the same chat directory has settled. Turns of a chat and its
  * scheduled runs share this queue, so one chat runs one `claude` at a time and a session is never resumed while its

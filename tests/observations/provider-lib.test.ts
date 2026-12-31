@@ -46,7 +46,8 @@ describe('provider/lib modules loaded by the observation code', () => {
     try {
       const lib = join(root, 'scripts', 'lib');
       mkdirSync(lib, { recursive: true });
-      for (const file of ['observation-store.mjs', 'private-tags.mjs', 'provider-lib.mjs']) {
+      // The copies are the import closure of observation-store.mjs; jev-mask.mjs is a scripts/lib helper without imports.
+      for (const file of ['observation-store.mjs', 'jev-mask.mjs', 'private-tags.mjs', 'provider-lib.mjs']) {
         copyFileSync(join(LIB, file), join(lib, file));
       }
       const store = await import(pathToFileURL(join(lib, 'observation-store.mjs')).href);

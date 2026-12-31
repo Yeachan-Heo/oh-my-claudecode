@@ -58,8 +58,8 @@ interface ClaimOwner {
   startedAt: string | null;
 }
 
-/** Errno codes of a file system without hard links (exFAT, network shares): the claim is created with flag wx there instead. */
-const NO_HARD_LINK_CODES = ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL'];
+/** Errno codes of a file system without hard links (exFAT, network shares; libuv reports FAT and exFAT as EISDIR): the claim is created with flag wx there instead. */
+const NO_HARD_LINK_CODES = ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL', 'EISDIR'];
 
 /** A claim that is still empty after this pause has no live writer: a writer on a file system without hard links writes it at once. */
 const EMPTY_CLAIM_PAUSE_MS = 100;
