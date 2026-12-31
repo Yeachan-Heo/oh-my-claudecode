@@ -357,6 +357,76 @@ describe('a worker-started rebase that finishes between two owners', () => {
     active = undefined;
   }, 30_000);
 
+  it('without reflogs, does not restore withdrawn leader work when a substitute differs only in indentation', async () => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `indent-substitute-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName, keepLeaderBranchCheckedOut: true });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    const { leaderBranch } = fixture;
+    const worker = fixture.workers[0]!;
+    const wt = worker.worktreePath;
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    git(repoRoot, 'config', 'core.logAllRefUpdates', 'false');
+    for (const cwd of [repoRoot, wt]) {
+      const log = git(cwd, 'rev-parse', '--git-path', 'logs/HEAD');
+      rmSync(isAbsolute(log) ? log : join(cwd, log), { force: true });
+    }
+    writeFileSync(join(repoRoot, 'script.py'), 'def f():\n    return 0\n');
+    git(repoRoot, 'add', 'script.py');
+    git(repoRoot, 'commit', '-q', '-m', 'base script');
+    const base = fixture.getBranchSha(leaderBranch);
+    git(wt, 'reset', '-q', '--hard', base);
+    const config = {
+      teamName, instanceId: randomUUID(), repoRoot, leaderBranch, cwd: repoRoot,
+      pollIntervalMs: 60_000, drainTimeoutMs: 5_000,
+    };
+    const owner = await startMergeOrchestrator(config);
+    active = owner;
+    await owner.registerWorker(worker.name, base);
+    writeFileSync(join(wt, 'script.py'), 'def f():\n        return 1\n');
+    git(wt, 'add', 'script.py');
+    git(wt, 'commit', '-q', '-m', 'worker change');
+    const original = fixture.getBranchSha(worker.branch);
+    writeFileSync(join(repoRoot, 'script.py'), 'def f():\n\treturn 0\n');
+    git(repoRoot, 'add', 'script.py');
+    git(repoRoot, 'commit', '-q', '-m', 'leader work');
+    expect(() => git(wt, 'rebase', leaderBranch)).toThrow();
+    await owner.pollOnce();
+    expect(git(wt, 'status')).toContain('rebase in progress');
+    await owner.drainAndStop({ handOff: true });
+    active = undefined;
+    const target = fixture.getBranchSha(leaderBranch);
+
+    // The later leader commit has the same stable patch id as the omitted worker commit, but different indentation.
+    writeFileSync(join(repoRoot, 'script.py'), 'def f():\n        return 1\n');
+    git(repoRoot, 'add', 'script.py');
+    git(repoRoot, 'commit', '-q', '-C', original);
+    const substitute = fixture.getBranchSha(leaderBranch);
+    git(wt, 'rebase', '--abort');
+    git(wt, 'rebase', leaderBranch);
+    expect(fixture.getBranchSha(worker.branch)).toBe(substitute);
+    expect(git(wt, 'rev-parse', 'ORIG_HEAD')).toBe(original);
+    git(repoRoot, 'reset', '-q', '--hard', target);
+    const leaderLog = git(repoRoot, 'rev-parse', '--git-path', `logs/refs/heads/${fixture.leaderBranch}`);
+    rmSync(isAbsolute(leaderLog) ? leaderLog : join(repoRoot, leaderLog), { force: true });
+    const workerLog = git(wt, 'rev-parse', '--git-path', 'logs/HEAD');
+    rmSync(isAbsolute(workerLog) ? workerLog : join(wt, workerLog), { force: true });
+    expect(git(repoRoot, 'reflog', 'show', fixture.leaderBranch)).toBe('');
+
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name);
+    for (let poll = 0; poll < 5; poll += 1) await successor.pollOnce();
+    expect(fixture.getBranchSha(leaderBranch)).toBe(target);
+    expect(git(repoRoot, 'branch', '--contains', substitute, '--format=%(refname:short)')
+      .split('\n')).not.toContain(leaderBranch);
+    expect((await successor.drainAndStop()).unmerged).toHaveLength(1);
+    active = undefined;
+  }, 30_000);
+
   /** An owner sees the worker rebase a temporary branch or a detached HEAD, not its own branch, and stops unless it is kept. */
   async function stopOwnerDuringOtherRebase(reflogs: 'on' | 'off', head: 'branch' | 'detached', keepOwner: boolean) {
     vi.stubEnv('OMC_RUNTIME_V2', '1');

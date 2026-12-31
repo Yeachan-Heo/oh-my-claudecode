@@ -182,18 +182,20 @@ export function classifyFencedOwnerHook(
     // A vanished cwd of a live process or a transient read error such as EIO is not proof of anything.
     return { status: 'inconclusive' };
   }
-  if (!context.teamRoots.some((root) => pathIsWithinRoot(cwd.value, root))) return { status: 'skip' };
+  const insideTeam = context.teamRoots.some((root) => pathIsWithinRoot(cwd.value, root));
   const environment = readLinuxHookEnvironment(pid);
   if (environment.kind !== 'ok') {
     if (environment.kind === 'gone') return { status: 'exited' };
     const owner = linuxProcEntryOwner(pid);
     if (owner === 'gone') return { status: 'exited' };
     if (owner === 'other') return { status: 'skip' };
-    // Inside a team path, an unreadable environment of this user may carry the marker: retry, never skip,
-    // even for a terminal process that could be a Git hook with GIT_PREFIX and its own controlling PTY.
+    // An unreadable environment of this user may carry the marker: retry, never skip, even for a terminal
+    // process that could be a Git hook with GIT_PREFIX and its own controlling PTY. A hook can also leave its
+    // team path, so an outside cwd does not rule this out.
     return { status: 'inconclusive' };
   }
-  if (!environment.value.split('\0').includes(context.marker)) {
+  const environmentEntries = environment.value.split('\0');
+  if (!environmentEntries.includes(context.marker)) {
     if (environment.value === '') {
       const recheck = recheckHookProcess(pid, stat.startTicks);
       if (recheck === 'exited') return { status: 'exited' };
@@ -206,12 +208,15 @@ export function classifyFencedOwnerHook(
     }
     return { status: 'skip' };
   }
+  // Git sets GIT_PREFIX, even if empty, for every hook; the owner does not set it for what it starts itself.
+  const startedByGit = environmentEntries.some((entry) => entry.startsWith('GIT_PREFIX='));
+  // A Git hook can call setsid() and chdir() outside the team paths while keeping the marker and GIT_PREFIX.
+  // Check that evidence before skipping an outside cwd as unrelated.
+  if (!insideTeam && !startedByGit) return { status: 'skip' };
   const owner = linuxProcEntryOwner(pid);
   if (owner === 'gone') return { status: 'exited' };
   if (owner === 'unknown') return { status: 'inconclusive' };
   if (owner === 'other') return { status: 'skip' };
-  // Git sets GIT_PREFIX, even if empty, for every hook; the owner does not set it for what it starts itself.
-  const startedByGit = environment.value.split('\0').some((entry) => entry.startsWith('GIT_PREFIX='));
   const terminal = hookTerminalMembership(pid);
   // A foreground Git hook can acquire its own controlling terminal after leaving the owner session while still
   // able to update refs: keep it inconclusive instead of skipping it like a daemon behind a terminal.

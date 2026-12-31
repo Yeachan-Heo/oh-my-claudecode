@@ -514,11 +514,11 @@ function commitsWithPatch(patches: PatchSet, patchId: string): string[] {
 
 // Context lines change when a rebase passes an edited neighbouring line. Context 0 keeps the id stable and is only
 // used to find such copies. Context 3 decides everything that can release a worker.
-function computePatchSet(cwd: string, include: string, exclude: string, contextLines: 0 | 3): PatchSet {
-  return readPatchSet(cwd, [`--unified=${contextLines}`, include, `^${exclude}`]);
+function computePatchSet(cwd: string, include: string, exclude: string, contextLines: 0 | 3, verbatim = false): PatchSet {
+  return readPatchSet(cwd, [`--unified=${contextLines}`, include, `^${exclude}`], verbatim);
 }
 
-function readPatchSet(cwd: string, args: string[]): PatchSet {
+function readPatchSet(cwd: string, args: string[], verbatim = false): PatchSet {
   const diff = execFileSync('git', ['log', ...PATCH_LOG_OPTIONS, ...args], {
     cwd,
     encoding: 'utf-8',
@@ -529,7 +529,7 @@ function readPatchSet(cwd: string, args: string[]): PatchSet {
   const byCommit = new Map<string, string>();
   const ids = new Set<string>();
   if (!diff.trim()) return { byCommit, ids };
-  const patchIds = execFileSync('git', ['patch-id', '--stable'], {
+  const patchIds = execFileSync('git', ['patch-id', verbatim ? '--verbatim' : '--stable'], {
     cwd,
     input: diff,
     encoding: 'utf-8',
@@ -1406,11 +1406,11 @@ export async function startMergeOrchestrator(
 
   // Patch ids are keyed by the two tips they relate, so an unchanged pair costs no Git work.
   const patchSets = new Map<string, PatchSet>();
-  function patchSetNotIn(include: string, exclude: string, contextLines: 0 | 3 = 3): PatchSet {
-    const key = `${include}:${exclude}:${contextLines}`;
+  function patchSetNotIn(include: string, exclude: string, contextLines: 0 | 3 = 3, verbatim = false): PatchSet {
+    const key = `${include}:${exclude}:${contextLines}:${verbatim ? 'verbatim' : 'stable'}`;
     const cached = patchSets.get(key);
     if (cached) return cached;
-    const computed = computePatchSet(config.repoRoot, include, exclude, contextLines);
+    const computed = computePatchSet(config.repoRoot, include, exclude, contextLines, verbatim);
     if (patchSets.size >= 128) {
       const oldest = patchSets.keys().next().value;
       if (oldest !== undefined) patchSets.delete(oldest);
@@ -1973,9 +1973,10 @@ export async function startMergeOrchestrator(
     }
     if (before !== originalSha) return false;
     // A rebase copy keeps the author, the author date and the subject, but `git commit -C` can copy those too, so
-    // every original commit must have exactly one copy with the same stable patch id at the same position, in order,
-    // and no commit after them may copy an original again. A conflict-resolved copy changes the patch and stays
-    // unproven without a reflog.
+    // every original commit must have exactly one copy with the same whitespace-sensitive patch id at the same
+    // position, in order, and no commit after them may copy an original again. Stable patch ids ignore indentation
+    // differences, so they cannot prove a copy here. A conflict-resolved copy changes the patch and stays unproven
+    // without a reflog.
     const range = (tip: string): string[] => gitOutput(
       config.repoRoot, 'rev-list', '--reverse', '--topo-order', `${target}..${tip}`,
     ).split('\n').filter(Boolean);
@@ -1987,10 +1988,10 @@ export async function startMergeOrchestrator(
     if (originalCommits.length === 0) return false;
     const workerCommits = range(workerSha);
     if (workerCommits.length < originalCommits.length) return false;
-    const originalPatches = patchSetNotIn(originalSha, target);
+    const originalPatches = patchSetNotIn(originalSha, target, 3, true);
     const originalIds = originalCommits.map((sha) => originalPatches.byCommit.get(sha));
     if (originalIds.some((id) => !id)) return false;
-    const workerPatches = patchSetNotIn(workerSha, target);
+    const workerPatches = patchSetNotIn(workerSha, target, 3, true);
     if (originalIds.some((id, index) => workerPatches.byCommit.get(workerCommits[index]!) !== id)) return false;
     const originalIdSet = new Set(originalIds);
     return !workerCommits.slice(originalCommits.length)
