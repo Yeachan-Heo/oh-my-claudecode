@@ -197,7 +197,7 @@ export const guide: GuideFile = {
     OMC_TEAM_STRICT_MANIFEST_READ: 'For people who look for the cause of damaged team files. OMC keeps two files about each team. With this on, commands for the team stop with an error when manifest.json is damaged. Off, OMC goes on if config.json is sound.',
     OMC_TEAM_TASK_FAILURE_LIMIT: 'For people who want a record of failed team tasks. OMC writes each failure and this limit into the team files; 0 turns the limit off. Refusing a task at the limit comes later, so for now the number changes nothing a worker does.',
     OMC_TEAM_WORKER_PERMISSIONS: 'guarded gives Claude and Codex workers fixed limits and refuses the rest without asking; team.workerAllow in your config allows Claude more. probe uses your own permission rules, if you have any. Other programs keep full rights.',
-    OMC_TEAM_WORKER_REPORTS: 'Off by default. Set it to 1 to learn that a usage limit or login problem stopped a Claude worker. The leader gets one message; omc team status and omc team wait show the error. Nothing is restarted. Needs OMC installed as a plugin.',
+    OMC_TEAM_WORKER_REPORTS: 'Off by default. Set it to 1 to learn that a usage limit or login problem stopped a Claude worker; the leader gets one message. A Claude worker that ends its turn on an open task without reporting is reminded once. Needs OMC as a plugin.',
     OMC_TEAM_CONTAINER_MASK_GIT: 'For work you do not trust. Workers in containers cannot change git\'s folder or the hooks in it, scripts git runs here. Hooks kept in the project (.husky) stay writable. They cannot commit, so do not use it with pull requests or auto-merge.',
   },
 };

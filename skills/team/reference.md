@@ -347,6 +347,8 @@ This is especially useful when the task scope is unclear and benefits from exter
 2. Lead decides: retry (reassign same task to same or different worker) or skip
 3. To reassign: update the active task-list entry with the new owner, then message the new owner through the active team surface
 
+When a worker reports that its claim expired, check its work first. To put the task back in the queue, stop that worker's CLI and run `omc team api recover-worker`; this needs a checkpoint from the worker. Without one, finish the task yourself and close the team with `omc team shutdown <team-name> --force`.
+
 ### Teammate Gets Stuck (No Messages)
 
 1. Lead detects via TodoWrite or the active task-list surface -- task stuck in `in_progress` for too long

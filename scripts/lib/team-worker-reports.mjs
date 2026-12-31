@@ -15,15 +15,24 @@
  *   OMC_TEAM_STATE_ROOT          absolute team state root; the worker directory
  *                                is <root>/workers/<worker> and must exist.
  *   OMC_WORKER_LAUNCH_ATTEMPT_ID the worker's launch attempt (optional).
+ *
+ * Stop reports (workerStopReport) read the same environment. A worker that
+ * ends its turn with a claimed task still in progress, and no report to the
+ * leader since that claim, is blocked once per claim with the commands that
+ * report it. The record of that block is <worker dir>/stop-report.json.
  */
 
-import { readFileSync, rmSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 
 export const PROVIDER_FAILURE_FILE = 'provider-failure.json';
 /** A repeat of the same error and launch attempt within this window sends no second message. */
 export const NOTIFY_WINDOW_MS = 10 * 60 * 1000;
+
+const STOP_REPORT_FILE = 'stop-report.json';
+const LEADER_MAILBOX = 'leader-fixed';
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const ERROR_CODE = /^[a-z_]{1,64}$/;
@@ -117,4 +126,152 @@ export function clearProviderFailure(env = process.env) {
   } catch {
     // best effort: a file that cannot be removed is reported again on the next failure
   }
+}
+
+/** The parsed JSON of a file, or null when it is missing, unreadable or not JSON. */
+function readJson(path) {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/** The team's task records (tasks/*.json); an unreadable tasks directory has none. */
+function readTasks(root) {
+  let names;
+  try {
+    names = readdirSync(join(root, 'tasks'));
+  } catch {
+    return [];
+  }
+  const tasks = [];
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    const task = readJson(join(root, 'tasks', name));
+    if (task && typeof task === 'object') tasks.push(task);
+  }
+  return tasks;
+}
+
+function messagesOf(box) {
+  return Array.isArray(box?.messages) ? box.messages : [];
+}
+
+/** The latest of the given timestamps in ms; 0 when none parses. */
+function latestMs(values) {
+  let latest = 0;
+  for (const value of values) {
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms) && ms > latest) latest = ms;
+  }
+  return latest;
+}
+
+// The reading of waitsOnBackgroundWork in scripts/persistent-mode.mjs. That script runs on import, and keep-awake.mjs is not one
+// of the standalone hook libraries, so the rule is repeated here.
+function nonEmptyWait(value) {
+  if (Array.isArray(value)) return value.length > 0;
+  if (value && typeof value === 'object') return Object.keys(value).length > 0;
+  return typeof value === 'number' && value > 0;
+}
+
+function waitsOnBackground(data) {
+  return nonEmptyWait(data?.background_tasks) || nonEmptyWait(data?.session_crons);
+}
+
+/** The task number of an id such as "7" or "task-7"; ids without a number sort last. */
+function taskNumber(id) {
+  const match = /(\d+)$/.exec(String(id));
+  return match ? Number(match[1]) : Number.MAX_SAFE_INTEGER;
+}
+
+function apiCommand(command, input) {
+  return `omc team api ${command} --input '${JSON.stringify(input)}' --json`;
+}
+
+/** The Stop block text while the claim's lease still runs: finish, fail, ask, or continue. */
+function activeClaimReport(ctx, task, config) {
+  const id = String(task.id);
+  const token = task.claim.token;
+  const pr = config.pr_flow_base_branch ? '\nPR: <url>' : '';
+  const result = `Summary: <what changed>\nVerification: <checks run>\nSubagent skip reason: worker protocol forbids nested subagents${pr}`;
+  return [
+    `[TEAM WORKER REPORT] Task ${id} is still in progress and you have not reported to the leader. Do one of these now:`,
+    `- Finished: ${apiCommand('transition-task-status', { team_name: ctx.team, task_id: id, from: 'in_progress', to: 'completed', claim_token: token, result })}`,
+    `- Failed: ${apiCommand('transition-task-status', { team_name: ctx.team, task_id: id, from: 'in_progress', to: 'failed', claim_token: token, error: '<reason>' })}`,
+    `- Blocked or waiting: ${apiCommand('send-message', { team_name: ctx.team, from_worker: ctx.worker, to_worker: LEADER_MAILBOX, body: '<what you need>' })}`,
+    '- Not finished: continue the task.',
+    'If omc is not on PATH, use the command prefix from your worker instructions.',
+  ].join('\n');
+}
+
+/** The Stop block text once the lease has run out or its time is not a date: the task can no longer change status. */
+function expiredClaimReport(ctx, task) {
+  const id = String(task.id);
+  const body = `Task ${id}: <finished, failed or blocked>. Changes: <what changed>. Checks: <checks run>. My claim expired, so the task still shows in_progress.`;
+  return [
+    `[TEAM WORKER REPORT] Task ${id} is still in progress and its claim has expired, so you can no longer change its status. Do one of these now:`,
+    `- Finished, failed or blocked: ${apiCommand('send-message', { team_name: ctx.team, from_worker: ctx.worker, to_worker: LEADER_MAILBOX, body })}`,
+    '- Not finished: continue the task, then send that message.',
+    'If omc is not on PATH, use the command prefix from your worker instructions.',
+  ].join('\n');
+}
+
+/**
+ * The Stop block text for a team worker that ends its turn with a claimed task still in progress and nothing reported to the leader
+ * since that claim; null releases the Stop. Releases when: there is no worker context (the switch is not exactly 1 included),
+ * the Stop is a re-entry or comes from an agent, background work is listed, config.json is unreadable, the team is shutting down or
+ * stopped, a shutdown request exists, no task is claimed, the worker is blocked on that task, the worker reported after its last
+ * completion and the last message to it, or this claim was already blocked (its key is in stop-report.json).
+ *
+ * A block writes the key first; if that write fails, the Stop is released. Reads only the team's own files.
+ */
+export function workerStopReport(data, env = process.env) {
+  const ctx = teamWorkerContext(env);
+  if (!ctx) return null;
+  if (data?.stop_hook_active === true || data?.agent_id) return null;
+  if (waitsOnBackground(data)) return null;
+
+  const config = readJson(join(ctx.root, 'config.json'));
+  if (!config || typeof config !== 'object') return null;
+  if (config.lifecycle_state === 'shutting_down' || config.lifecycle_state === 'stopped') return null;
+  if (existsSync(join(ctx.workerDir, 'shutdown-request.json'))) return null;
+
+  const tasks = readTasks(ctx.root);
+  const claimed = tasks
+    .filter((task) => task.owner === ctx.worker && task.status === 'in_progress'
+      && typeof task.claim?.token === 'string' && task.claim.token.trim() !== '')
+    .sort((a, b) => taskNumber(a.id) - taskNumber(b.id));
+  const task = claimed[0];
+  if (!task) return null;
+
+  const status = readJson(join(ctx.workerDir, 'status.json'));
+  const currentTask = String(status?.current_task_id ?? '').trim();
+  if (status?.state === 'blocked' && (currentTask === '' || currentTask === String(task.id))) return null;
+
+  // The later of the last message to the worker and the last completion of its tasks: a report after both is already sent.
+  const sinceMs = latestMs([
+    ...messagesOf(readJson(join(ctx.root, 'mailbox', `${ctx.worker}.json`))).map((message) => message?.created_at),
+    ...tasks.filter((other) => other.owner === ctx.worker).map((other) => other.completed_at),
+  ]);
+  const reported = messagesOf(readJson(join(ctx.root, 'mailbox', `${LEADER_MAILBOX}.json`))).some((message) => message?.from_worker === ctx.worker
+    && !String(message.body ?? '').startsWith('ACK')
+    && Date.parse(message.created_at) > sinceMs);
+  if (reported) return null;
+
+  const digest = createHash('sha256').update(task.claim.token).digest('hex').slice(0, 16);
+  const key = `${String(task.id)}:${digest}`;
+  const reportPath = join(ctx.workerDir, STOP_REPORT_FILE);
+  if (readJson(reportPath)?.key === key) return null;
+  try {
+    atomicWriteFileSync(reportPath, JSON.stringify({ key, at: new Date().toISOString() }));
+  } catch {
+    return null;
+  }
+
+  const leasedUntilMs = Date.parse(task.claim.leased_until);
+  return Number.isFinite(leasedUntilMs) && leasedUntilMs > Date.now()
+    ? activeClaimReport(ctx, task, config)
+    : expiredClaimReport(ctx, task);
 }
