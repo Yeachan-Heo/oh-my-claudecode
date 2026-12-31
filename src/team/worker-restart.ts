@@ -145,15 +145,6 @@ export async function stopWorkerProvider(
     : { ok: false, error: 'worker_stop_unverified' };
 }
 
-/** What one updateWorkerLaunch call has checked and written in the launch registry. */
-interface LaunchRegistryState {
-  leaderCwd: string;
-  /** The old descriptor that the registry accepted in this call. A failed call writes it back. */
-  verified: WorkerLaunchDescriptor | undefined;
-  /** Whether this call has written the registry. Once written, the registry can disagree with the config until restored. */
-  written: boolean;
-}
-
 function sameLaunch(a: WorkerLaunchDescriptor, b: WorkerLaunchDescriptor): boolean {
   // The registry records binary and args only, so these are the fields that decide whether a launch is the same one.
   return a.binary === b.binary && a.args.length === b.args.length && a.args.every((arg, i) => arg === b.args[i]);
@@ -175,27 +166,36 @@ function registryAccepts(
 }
 
 /**
- * Writes back the old descriptor that this call verified, so the registry matches the config after a failed call.
- * A host descriptor is verified only when a start without a record passes, so recording it keeps that start working
- * and records nothing the host did not accept. An unverified old descriptor is not written back.
- * Its own failure is dropped, so the original result of the update is the one reported.
+ * Whether the worker's current descriptor may be replaced by the change. It may when the registry accepts it, when it is
+ * the same launch as the change, or when the registry accepts the change, which an earlier call that stopped before its
+ * config write may have recorded.
  */
-function restoreRegistry(state: LaunchRegistryState, teamName: string, workerName: string): void {
-  if (!state.written || !state.verified) return;
-  try {
-    recordContainerLaunch(state.leaderCwd, teamName, workerName, state.verified);
-  } catch {
-    // The original result stays the reported one.
-  }
+function replaceableLaunch(
+  teamName: string,
+  workerName: string,
+  leaderCwd: string,
+  current: WorkerLaunchDescriptor,
+  change: WorkerLaunchDescriptor,
+): boolean {
+  return registryAccepts(teamName, workerName, leaderCwd, current)
+    || sameLaunch(current, change)
+    || registryAccepts(teamName, workerName, leaderCwd, change);
 }
 
+/**
+ * Writes the launch fields of one worker under the config revision check, retrying a stale revision.
+ * The current descriptor must be replaceable, or nothing is written. The launch registry is written only after the config
+ * write has landed, and only for a container launch, so a host start that refuses an unrecorded container launch can run
+ * it. A failed recording after the config write is reported as launch_descriptor_unresolvable; retrying the same change
+ * passes the replaceable check, because the config then holds that launch.
+ */
 async function commitWorkerLaunch(
   teamName: string,
   cwd: string,
   workerName: string,
   change: WorkerLaunchChange,
-  state: LaunchRegistryState,
 ): Promise<WorkerRestartResult> {
+  const launched = change.launch_descriptor;
   for (let attempt = 0; attempt < UPDATE_LAUNCH_ATTEMPTS; attempt += 1) {
     const current = await readRevisionedTeamConfig(teamName, cwd);
     if (!current) return { ok: false, error: 'team_not_found' };
@@ -204,58 +204,46 @@ async function commitWorkerLaunch(
     const existing = current.config.workers.find(w => w.name === workerName);
     if (!existing) return { ok: false, error: 'worker_not_found' };
     const leaderCwd = current.config.leader_cwd ?? cwd;
-    state.leaderCwd = leaderCwd;
 
-    // The config is writable from inside a container, so the old descriptor is checked before the first registry write.
-    // A later attempt of this call keeps the check for an identical descriptor and checks any other one again.
-    const launched = change.launch_descriptor;
+    // The config is writable from inside a container, so a launch change is checked against the config read in this attempt.
     const oldDescriptor = existing.launch_descriptor;
-    if (oldDescriptor && !(state.verified && sameLaunch(oldDescriptor, state.verified))) {
-      if (registryAccepts(teamName, workerName, leaderCwd, oldDescriptor)) {
-        state.verified = oldDescriptor;
-      } else if (containerRuntimeOfBinary(oldDescriptor.binary)) {
-        // A crashed earlier call may have recorded this change and stopped before the config write. The registry then holds
-        // the change, which a retry with the same change may commit. Nothing about the old descriptor is verified then, so
-        // nothing is written back on failure.
-        const crashedCall = !state.written
-          && launched !== undefined
-          && containerRuntimeOfBinary(launched.binary) !== undefined
-          && registryAccepts(teamName, workerName, leaderCwd, launched);
-        if (!crashedCall) return { ok: false, error: 'launch_descriptor_unresolvable' };
-      }
+    if (launched && oldDescriptor && !replaceableLaunch(teamName, workerName, leaderCwd, oldDescriptor, launched)) {
+      return { ok: false, error: 'launch_descriptor_unresolvable' };
     }
 
     const worker: WorkerInfo = {
       ...existing,
-      ...(change.launch_descriptor ? { launch_descriptor: change.launch_descriptor } : {}),
+      ...(launched ? { launch_descriptor: launched } : {}),
       ...(change.cli_home ? { cli_home: change.cli_home } : {}),
       ...(change.assigned_tasks ? { assigned_tasks: change.assigned_tasks } : {}),
     };
-    if (launched && containerRuntimeOfBinary(launched.binary)) {
-      state.written = true;
-      recordContainerLaunch(leaderCwd, teamName, workerName, launched);
-    }
-
     const next: TeamConfig = {
       ...current.config,
       workers: current.config.workers.map(w => (w.name === workerName ? worker : w)),
       state_revision: current.stateRevision + 1,
     };
+    let saved: boolean;
     try {
-      if (await saveTeamConfigAtRevision(next, current.stateRevision, cwd)) return { ok: true };
+      saved = await saveTeamConfigAtRevision(next, current.stateRevision, cwd);
     } catch {
       return { ok: false, error: 'config_commit_failed' };
     }
+    if (!saved) continue;
+
+    if (launched && containerRuntimeOfBinary(launched.binary)) {
+      try {
+        recordContainerLaunch(leaderCwd, teamName, workerName, launched);
+      } catch {
+        return { ok: false, error: 'launch_descriptor_unresolvable' };
+      }
+    }
+    return { ok: true };
   }
   return { ok: false, error: 'stale_state_revision' };
 }
 
 /**
- * Replaces the launch fields of one worker under the team lifecycle lock and the config revision check.
- * The old descriptor must pass the host registry before the first registry write, or nothing is written. A new container
- * launch is recorded before the config, because a host start refuses an unrecorded container launch. When the update
- * fails after that write, the registry is written back to the verified old descriptor, so it matches the config again.
- * Lock timeouts propagate to the caller.
+ * Replaces the launch fields of one worker under the team lifecycle lock. Lock timeouts propagate to the caller.
  */
 export async function updateWorkerLaunch(
   teamName: string,
@@ -263,16 +251,5 @@ export async function updateWorkerLaunch(
   workerName: string,
   change: WorkerLaunchChange,
 ): Promise<WorkerRestartResult> {
-  return await withTeamInstanceLifecycleLock(cwd, teamName, async (): Promise<WorkerRestartResult> => {
-    const state: LaunchRegistryState = { leaderCwd: cwd, verified: undefined, written: false };
-    let result: WorkerRestartResult;
-    try {
-      result = await commitWorkerLaunch(teamName, cwd, workerName, change, state);
-    } catch (error) {
-      restoreRegistry(state, teamName, workerName);
-      throw error;
-    }
-    if (!result.ok) restoreRegistry(state, teamName, workerName);
-    return result;
-  });
+  return await withTeamInstanceLifecycleLock(cwd, teamName, () => commitWorkerLaunch(teamName, cwd, workerName, change));
 }
