@@ -6,6 +6,8 @@ import { recordChannelStreamRow } from '../../../scripts/lib/progress-draft.mjs'
 import { setOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
 import { ChannelStream, createDaemonChannelStream, typingIntervalMs } from '../channel-stream.js';
 import { ChannelApiError, defaultChannelHttp, discordDestination, slackDestination, telegramDestination, type HttpClient, type HttpRequest, type HttpResponse } from '../channel-transports.js';
+import { chatQueueStatus, enqueueChat } from '../chat-outbox.js';
+import { chunkBlock } from '../progress-draft.js';
 import { SendNetworkError } from '../send-failure.js';
 
 const SAVED: Record<string, string | undefined> = {};
@@ -13,7 +15,7 @@ const SAVED: Record<string, string | undefined> = {};
 const DRAFT_SILENCE_MS = 20 * 1000;
 /** A progress file silent this long belongs to a dead session. */
 const TYPING_SILENCE_MS = 10 * 60 * 1000;
-const KEYS = ['OMC_CHANNEL_STREAM', 'OMC_HOME', 'OMC_STATE_DIR', 'TMUX_PANE', 'OMC_OFF_RECORD', 'OMC_JEV_LOG_DIR'];
+const KEYS = ['OMC_CHANNEL_STREAM', 'OMC_HOME', 'OMC_STATE_DIR', 'TMUX_PANE', 'OMC_OFF_RECORD', 'OMC_JEV_LOG_DIR', 'OMC_NOTIFY_OUTBOX'];
 
 let base: string;
 let proj: string;
@@ -836,6 +838,163 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     await feed(stream, 'UserPromptSubmit', 'lg', 0);
     await feed(stream, 'Stop', 'lg', 1000, { last_assistant_message: 'final answer' });
     expect(logs.some((line) => /^channel block telegram: .+; 12 characters not sent$/.test(line))).toBe(true);
+  });
+
+  // Three Telegram parts: three paragraphs of about 3000 characters, which chunkBlock cuts at the paragraph breaks.
+  const threeParts = ['one', 'two', 'three'].map((word) => `${word} ${'x'.repeat(3000)}`).join('\n\n');
+
+  /** Telegram answers the first sendMessage, and each later one with `refuse`, which answers or throws. */
+  const laterSendsRefused = (refuse: () => Promise<HttpResponse>) => {
+    let sends = 0;
+    return async (request: HttpRequest): Promise<HttpResponse> => {
+      if (new URL(request.url).pathname.split('/').pop() !== 'sendMessage') return fakeHttp(request);
+      sends += 1;
+      if (sends === 1) return fakeHttp(request);
+      calls.push({ method: 'sendMessage', path: request.url, body: JSON.parse(request.body ?? '{}') as Record<string, unknown> });
+      return refuse();
+    };
+  };
+
+  /** A turn whose final text is `text`, read from the transcript as a long text is, then its end row. */
+  async function stopWithBlock(stream: ChannelStream, sid: string, text: string) {
+    const transcript = join(base, `${sid}.jsonl`);
+    await feed(stream, 'UserPromptSubmit', sid, 0, { transcript_path: transcript });
+    writeTranscript(transcript, [{ uuid: `${sid}-a1`, text }]);
+    await feed(stream, 'Stop', sid, 1000, { last_assistant_message: text });
+  }
+
+  it('queues the parts from the one the chat refused on, and sends no more of the block directly', async () => {
+    const queued: string[][] = [];
+    const tooMany = async (): Promise<HttpResponse> => ({ status: 429, body: JSON.stringify({ ok: false, description: 'Too Many Requests: retry after 30' }) });
+    const stream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, laterSendsRefused(tooMany))],
+      queueReply: (_destination, parts) => {
+        queued.push(parts);
+        return true;
+      },
+    });
+    await stopWithBlock(stream, 'q429', threeParts);
+    const chunks = chunkBlock(threeParts, 4096);
+    expect(chunks).toHaveLength(3);
+    expect(count('sendMessage')).toBe(2);
+    expect(queued).toEqual([chunks.slice(1)]);
+  });
+
+  it('queues only the part after one the chat left unknown, and logs that it is not repeated', async () => {
+    const queued: string[][] = [];
+    const logs: string[] = [];
+    const serverError = async (): Promise<HttpResponse> => ({ status: 500, body: JSON.stringify({ ok: false, description: 'Internal Server Error' }) });
+    const stream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, laterSendsRefused(serverError))],
+      queueReply: (_destination, parts) => {
+        queued.push(parts);
+        return true;
+      },
+      log: (message) => logs.push(message),
+    });
+    await stopWithBlock(stream, 'q500', threeParts);
+    const chunks = chunkBlock(threeParts, 4096);
+    expect(queued).toEqual([chunks.slice(2)]);
+    expect(logs).toEqual(['channel block telegram: telegram sendMessage: Internal Server Error; 1 part not repeated, outcome unknown; 1 part queued for retry']);
+  });
+
+  it('queues only the part after a Discord request that timed out, since its outcome is unknown', async () => {
+    let posts = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      posts += 1;
+      if (posts === 1) return { status: 200, headers: new Headers(), text: async () => JSON.stringify({ id: '555' }) };
+      throw new DOMException('timed out', 'TimeoutError');
+    }));
+    const queued: Array<[string, string[]]> = [];
+    const stream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [discordDestination({ botToken: 'B', channelId: '1' }, defaultChannelHttp)],
+      queueReply: (destination, parts) => {
+        queued.push([destination.platform, parts]);
+        return true;
+      },
+    });
+    await stopWithBlock(stream, 'qdc', threeParts);
+    const chunks = chunkBlock(threeParts, 2000);
+    expect(chunks.length).toBeGreaterThanOrEqual(3);
+    expect(posts).toBe(2);
+    expect(queued).toEqual([['discord-bot', chunks.slice(2)]]);
+  });
+
+  it('sends no block directly while the chat queue holds a reply to the same chat, even one in flight', async () => {
+    process.env.OMC_NOTIFY_OUTBOX = '1';
+    // An earlier reply whose request had no answer: it is in flight, and the queue will not send it again.
+    expect(enqueueChat({
+      purpose: 'reply',
+      platform: 'telegram',
+      target: '123:42',
+      event: 'channel-block',
+      ownerSessionId: 'older',
+      sessionIds: ['older'],
+      parts: ['older part'],
+      failed: { delivered: 'unknown' },
+    })).toBe(true);
+    const queued: string[][] = [];
+    const stream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
+      queueReply: (_destination, parts) => {
+        queued.push(parts);
+        return true;
+      },
+    });
+    await feed(stream, 'UserPromptSubmit', 'backlog', 0);
+    await feed(stream, 'Stop', 'backlog', 1000, { last_assistant_message: 'final answer' });
+    expect(count('sendMessage')).toBe(0);
+    expect(queued).toEqual([['final answer']]);
+  });
+
+  it('keeps the log line of the characters not sent when the queue does not take the parts', async () => {
+    const logs: string[] = [];
+    const attempts: string[][] = [];
+    const tooMany = async (): Promise<HttpResponse> => ({ status: 429, body: JSON.stringify({ ok: false, description: 'Too Many Requests: retry after 30' }) });
+    const stream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, laterSendsRefused(tooMany))],
+      queueReply: (_destination, parts) => {
+        attempts.push(parts);
+        return false;
+      },
+      log: (message) => logs.push(message),
+    });
+    await stopWithBlock(stream, 'qno', threeParts);
+    const chunks = chunkBlock(threeParts, 4096);
+    expect(attempts).toEqual([chunks.slice(1)]);
+    expect(logs).toEqual([`channel block telegram: telegram sendMessage: Too Many Requests: retry after 30; ${chunks.slice(1).join('').length} characters not sent`]);
+  });
+
+  it('queues a refused block in the chat outbox only while the outbox switch is on', async () => {
+    const discordRefusedSecond = () => {
+      let posts = 0;
+      vi.stubGlobal('fetch', vi.fn(async () => {
+        posts += 1;
+        if (posts === 1) return { status: 200, headers: new Headers(), text: async () => JSON.stringify({ id: '555' }) };
+        return { status: 429, headers: new Headers(), text: async () => JSON.stringify({ retry_after: 30 }) };
+      }));
+    };
+
+    discordRefusedSecond();
+    process.env.OMC_NOTIFY_OUTBOX = '1';
+    const queuedStream = createDaemonChannelStream({ discordBotToken: 'B', discordChannelId: '1' }, { OMC_CHANNEL_STREAM: 'blocks', OMC_NOTIFY_OUTBOX: '1' });
+    if (!queuedStream) throw new Error('the channel stream has no destination');
+    await stopWithBlock(queuedStream, 'qon', threeParts);
+    expect(chatQueueStatus().queued).toBe(1);
+
+    vi.unstubAllGlobals();
+    discordRefusedSecond();
+    delete process.env.OMC_NOTIFY_OUTBOX;
+    const directStream = createDaemonChannelStream({ discordBotToken: 'B', discordChannelId: '1' }, { OMC_CHANNEL_STREAM: 'blocks' });
+    if (!directStream) throw new Error('the channel stream has no destination');
+    await stopWithBlock(directStream, 'qoff', threeParts);
+    // Still the entry of the first run: with the switch off the refused block is not queued.
+    expect(chatQueueStatus().queued).toBe(1);
   });
 });
 
