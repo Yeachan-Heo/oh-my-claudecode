@@ -78,6 +78,10 @@ describe('dropped leader lines that the worker changed in several steps', () => 
       before: list('  "safe",'), dropped: list('  "safe",', '  "fast",'), kept: list('  "safe",', '  other.mode(1),'),
       edits: [{ 'x.ts': list('  "safe",', '  slowMode(),') }, { 'x.ts': list('  "safe",', '  other.mode(1),') }],
     }],
+    ['replaced a call with a tagged template', {
+      before: plain, dropped: text('first();', 'enableFast();', 'last();'), kept: text('first();', 'enableSlow`slow`;', 'last();'),
+      edits: [{ 'x.ts': text('first();', 'enableSlow`slow`;', 'last();') }],
+    }],
   ] as Array<[string, Parameters<typeof run>[0]]>)('holds a worker that %s', async (_name, steps) => {
     expect(await run(steps)).toBe('held');
   });
@@ -98,7 +102,51 @@ describe('dropped leader lines that the worker changed in several steps', () => 
       before: list('  "safe",'), dropped: list('  "safe",', '  "fast",'), kept: list('  "safe",'),
       edits: [{ 'own.txt': 'own\n' }], later: [{ 'x.ts': list('  "safe",', '  slowMode(),') }],
     }],
+    ['a tagged template', {
+      before: plain, dropped: text('first();', 'enableFast();', 'last();'), kept: plain,
+      edits: [{ 'own.txt': 'own\n' }], later: [{ 'x.ts': text('first();', 'enableSlow`slow`;', 'last();') }],
+    }],
   ] as Array<[string, Parameters<typeof run>[0]]>)('releases a worker that took the removal and then wrote %s', async (_name, steps) => {
     expect(await run(steps)).toBe('merged');
+  });
+
+  it.each(['Use the `slow` mode.', 'the end`;'])('releases a worker that replaced a call with the text %s', async (line) => {
+    const kept = text('first();', line, 'last();');
+    expect(await run({ before: plain, dropped: text('first();', 'enableFast();', 'last();'), edits: [{ 'x.ts': kept }], kept })).toBe('merged');
+  });
+
+  it.each([
+    ['holds a worker that emptied', 'y.ts', true],
+    ['holds a worker that renamed and emptied', 'z.ts', true],
+    ['releases a worker that took the removal and then made an empty file in place of', 'y.ts', false],
+  ])('%s a file that the leader added and removed', async (_name, name, keeps) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const base = fixture.getBranchSha(config.leaderBranch);
+    git(cwd, 'reset', '--hard', base);
+    const handle = await start(base);
+    commit(config.repoRoot, 'y.ts', text(...far));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    git(config.repoRoot, 'rm', '-q', 'y.ts');
+    git(config.repoRoot, 'commit', '-m', 'Remove the file');
+    if (keeps) {
+      if (name !== 'y.ts') {
+        git(cwd, 'mv', 'y.ts', name);
+        git(cwd, 'commit', '-m', 'Rename the file');
+      }
+      commit(cwd, name, '');
+    }
+    try {
+      git(cwd, 'merge', '--no-commit', '--no-ff', config.leaderBranch);
+    } catch {
+      // A conflict: the worker resolves it below.
+    }
+    if (keeps) writeFileSync(join(cwd, name), '');
+    git(cwd, 'add', '-A', '.');
+    git(cwd, 'commit', '--allow-empty', '-m', 'Merge the leader');
+    if (!keeps) commit(cwd, name, '');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+    expect(leaderFiles().includes(name)).toBe(!keeps);
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(keeps ? 1 : 0);
   });
 });

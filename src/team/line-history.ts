@@ -111,6 +111,12 @@ const METHOD = /^(?:\p{L}+\s+)*[\p{L}_$#][\p{L}\p{N}_$]*\s*\([^()]*\)[^()=|&?]*\
 const CONTROL = /^(?:else\s+)?(?:if|for|while|switch|catch|foreach|with)\s*\(|^for\s+await\s*\(/u;
 /** A name with its opening bracket. In a text a space is between them, so that counts only for the first word. */
 const CALLED = /(?:^([\p{L}_$][\p{L}\p{N}_$.]*)\s+|([\p{L}_$][\p{L}\p{N}_$]*)(?:\?\.|!)?(?:<[^()]*>)?)\(/gu;
+/** A name right before a backtick, except one that ends a text of several lines, such as `end` and a semicolon. */
+const TAGGED = /([\p{L}_$][\p{L}\p{N}_$]*)(?:<[^()]*>)?`(?![;,)\]}]+\s*$)/gu;
+
+/** Whether a line calls a function with a template. Behind an odd number of backticks, the next one ends a text, such as in a Markdown line. */
+const hasTaggedTemplate = (code: string): boolean => Array.from(code.matchAll(TAGGED))
+  .some(({ index, 1: name }) => !KEYWORDS.has(name!) && code.slice(0, index).split('`').length % 2 === 1);
 
 /**
  * Whether a line calls something, in whatever form: `await enableFast();`, `ready && enableFast(); // now`, or `return enableFast(` of a call
@@ -119,7 +125,7 @@ const CALLED = /(?:^([\p{L}_$][\p{L}\p{N}_$.]*)\s+|([\p{L}_$][\p{L}\p{N}_$]*)(?:
 const hasCall = (line: string): boolean => {
   const code = assignedIn(line.replace(COMMENT, ''));
   if (isNaming(code) || (METHOD.test(code) && !CONTROL.test(code))) return false;
-  return Array.from(code.matchAll(CALLED)).some(([, first, name]) => !KEYWORDS.has(first ?? name!) && !/^(?:foreach|with)$/.test(first ?? name!));
+  return hasTaggedTemplate(code) || Array.from(code.matchAll(CALLED)).some(([, first, name]) => !KEYWORDS.has(first ?? name!) && !/^(?:foreach|with)$/.test(first ?? name!));
 };
 
 /** A line with its words left out: lines such as `<Fast />` and `<Slow />` have the same form. */

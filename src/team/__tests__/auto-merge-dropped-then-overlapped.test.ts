@@ -111,4 +111,39 @@ describe('a dropped line in the place of another leader line', () => {
     expect(leaderFiles()).not.toContain('removed.txt');
     expect((await handle.drainAndStop()).unmerged).toHaveLength(1);
   });
+
+  it.each([
+    ['holds a worker that has edited lines of two dropped histories and takes out the first one', ['a.txt'], false],
+    ['holds a worker that has edited lines of two dropped histories and takes out the second one', ['b.txt'], false],
+    ['releases a worker that takes out the edited lines of both dropped histories', ['a.txt', 'b.txt'], true],
+  ])('%s after the reflogs expired', async (_name, takenOut, released) => {
+    const { repoRoot, leaderBranch } = config;
+    const cwd = fixture.workers[0]!.worktreePath;
+    for (const file of ['a.txt', 'b.txt']) commit(repoRoot, file, body());
+    git(cwd, 'reset', '--hard', leaderBranch);
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start(base);
+    for (const [file, heading] of [['a.txt', '# Fast mode'], ['b.txt', '# Quick start']] as const) {
+      commit(repoRoot, file, body(heading));
+      git(cwd, 'merge', '--no-edit', leaderBranch);
+      commit(cwd, file, body(`${heading} of the worker`));
+      commit(repoRoot, file, body());
+      try {
+        git(cwd, 'merge', '--no-commit', '--no-ff', leaderBranch);
+      } catch {
+        // A conflict: the worker keeps its edited heading.
+      }
+      writeFileSync(join(cwd, file), body(`${heading} of the worker`));
+      git(cwd, 'add', '-A', '.');
+      git(cwd, 'commit', '--allow-empty', '-m', 'Merge the leader');
+      git(repoRoot, 'reset', '--hard', base);
+    }
+    await poll(handle);
+    git(repoRoot, 'reflog', 'expire', '--expire=all', '--all');
+    for (const file of takenOut) commit(cwd, file, body());
+    commit(cwd, 'newer.txt', 'newer work\n');
+    await poll(handle);
+    expect(leaderFiles().includes('newer.txt')).toBe(released);
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(released ? 0 : 1);
+  });
 });
