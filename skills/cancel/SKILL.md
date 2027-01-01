@@ -38,7 +38,7 @@ concrete id is still read, cancelled, and cleared independently.
 
 Automatically detects and cancels active modes:
 
-- **Autopilot**: Stops the workflow while preserving progress for resume.
+- **Autopilot**: Stops the workflow and keeps its state, spec and plan (see Preserved State for what resumes).
 - **Autoresearch**: Stops the research run; its `.omc/autoresearch/` mission and evaluation artifacts are kept. A cron job that reruns the mission (see `skills/autoresearch/SKILL.md`, Cron_Integration) is not removed by cancel: remove that job separately in the scheduler that holds it.
 - **Ralph**: Stops the persistence loop.
 - **Legacy Ultrawork / UltraQA**: Removes stale upgraded-installation state only;
@@ -356,8 +356,13 @@ use `--all` to enumerate other sessions and perform the global pass.
 | Team | Handoffs and uncaptured runtime roots preserved; selected state cleared only after its flow |
 | Plan Consensus / Self-Improve | Mode-specific resume/artifact records preserved as documented by the mode |
 
-Autopilot can resume with `/oh-my-claudecode:autopilot`; Ultragoal's durable
-plan and ledger can resume through `/ultragoal`. Ralph and retired state do not
+An Autopilot run with `--workflow` resumes when the same workflow name is given again
+in the same session (`/autopilot --workflow <name> <the same task text>`; another
+text resumes the old task too). Start other work in a new session, and
+in another worktree when this run is to resume later: a new run overwrites its spec and plan. Any other
+Autopilot run starts anew with `/oh-my-claudecode:autopilot <the same task text>` and takes its position from
+the spec and plan files.
+Ultragoal's durable plan and ledger can resume through `/ultragoal`. Ralph and retired state do not
 provide a resume path. Team handoffs remain available for a later scoped
 resume, while shared Swarm and legacy records require explicit authorization.
 
