@@ -401,6 +401,7 @@ export const STANDALONE_HOOK_LIB_FILES = [
   'stalled-waiters.mjs',
   'state-root.mjs',
   'stdin.mjs',
+  'stop-reasons.mjs',
   'team-api-text-command.mjs',
   'team-mail-start.mjs',
   'team-mail.mjs',

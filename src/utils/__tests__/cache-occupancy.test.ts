@@ -1509,7 +1509,7 @@ describe('cache occupancy registry', () => {
         import { join } from 'node:path';
         const helper = await import(process.argv[1]);
         const configDir = process.argv[2];
-        const lstart = new Date(process.argv[3]).getTime();
+        const lstart = Date.parse(process.argv[3] + ' UTC');
         const registryDir = join(configDir, '.omc', 'cache-occupancy');
         mkdirSync(registryDir, { recursive: true });
         // The records are of this machine: a record without the place of its owner is foreign and never probed.
@@ -1539,7 +1539,7 @@ describe('cache occupancy registry', () => {
         '--input-type=module', '-e', script, pathToFileURL(helperPath).href, join(dir, 'config'), LSTART,
       ], {
         encoding: 'utf8',
-        env: { ...process.env, PATH: probeDirectory, PS_LOG: psLog },
+        env: { ...process.env, TZ: 'Europe/Berlin', PATH: probeDirectory, PS_LOG: psLog },
         timeout: 30000,
       });
       const calls = existsSync(psLog) ? readFileSync(psLog, 'utf8').trim().split('\n').filter(Boolean) : [];
@@ -1579,6 +1579,29 @@ describe('cache occupancy registry', () => {
       expect(result.records).toBe(3);
     });
 
+    it('publishes the darwin start identity read as UTC in any zone', async () => {
+      const root = join(dir, 'plugins', '3.0.0');
+      mkdirSync(root, { recursive: true });
+      const fakeBin = join(dir, 'fake-bin');
+      mkdirSync(fakeBin, { recursive: true });
+      // The fake ps answers only for the environment the reader asks for (UTC in the C locale); a localized or zoned lstart would not match.
+      const ps = join(fakeBin, 'ps');
+      writeFileSync(ps, `#!/bin/sh\n[ "$TZ" = UTC ] && [ "$LC_ALL" = C ] || exit 3\nprintf '%s\\n' '${LSTART}'\n`);
+      chmodSync(ps, 0o755);
+      vi.stubEnv('TZ', 'Europe/Berlin');
+      vi.stubEnv('PATH', `${fakeBin}:${process.env.PATH}`);
+      const originalPlatform = process.platform;
+      try {
+        Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+        expect(await publishCacheOccupancy(root, dir)).toBe(true);
+      } finally {
+        Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+      }
+      const registry = join(dir, '.omc', 'cache-occupancy');
+      const record = JSON.parse(readFileSync(join(registry, readdirSync(registry)[0]), 'utf8')) as { processStartIdentity: string };
+      expect(record.processStartIdentity).toBe(String(Date.parse(`${LSTART} UTC`)));
+    });
+
     it('bounds a hanging darwin ps for script and template helpers', () => {
       const probeDirectory = join(dir, 'fake-bin');
       mkdirSync(probeDirectory);
@@ -1594,7 +1617,7 @@ describe('cache occupancy registry', () => {
         const configDir = process.argv[2];
         const pluginRoot = process.argv[3];
         const pid = process.pid;
-        const processStartIdentity = String(new Date(process.argv[4]).getTime());
+        const processStartIdentity = String(Date.parse(process.argv[4] + ' UTC'));
         const registryDir = join(configDir, '.omc', 'cache-occupancy');
         mkdirSync(registryDir, { recursive: true });
         const name = createHash('sha256').update([pluginRoot, pid, processStartIdentity].join('\\0')).digest('hex');

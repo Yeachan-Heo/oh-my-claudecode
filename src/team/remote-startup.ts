@@ -17,7 +17,11 @@ import {
 /** The history read from the pane, in lines, as the local startup reads its pane. */
 const SCREEN_HISTORY_LINES = 80;
 
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+/** Waits between two Enter presses. The timer is unref'd: the pause alone does not keep the process alive after the agent has ended. */
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms).unref();
+  });
 
 /** Runs tmux on the socket of the remote workers, with UTF-8 output, without blocking the event loop. Failures are rejected. */
 function tmuxAsync(args: readonly string[]): Promise<string> {

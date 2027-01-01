@@ -307,8 +307,10 @@ describe.runIf(NODE_22_OR_NEWER)('the tab guard of a native Chrome session', () 
       session.call(2, 'list_pages', {});
       await session.answer(2);
       session.setPages([USER, { targetId: 'P2', url: 'https://popup.test/' }]);
+      const listsBefore = session.serverCalls().filter((call) => call.name === 'list_pages').length;
       session.call(3, 'click', { pageId: 2, uid: '1_1' });
       const answer = await session.answer(3);
+      expect(session.serverCalls().filter((call) => call.name === 'list_pages').length).toBeGreaterThan(listsBefore);
       expect(answer.result.isError).toBe(true);
       expect(textOf(answer)).toContain('Page 2 was not opened by this session');
       await session.sync();

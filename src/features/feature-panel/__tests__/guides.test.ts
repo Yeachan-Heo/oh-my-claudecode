@@ -234,6 +234,13 @@ describe('guides: the texts say something of their own', () => {
   });
 });
 
+describe('guides: the team and browser wording', () => {
+  it('says that a team led live elsewhere is left out, and what the browser effects reply lists', () => {
+    expect(guides.features['team-mail-reminders']?.after).toContain('A team led live elsewhere is left out');
+    expect(optionByName.get('OMC_BROWSER_EFFECTS')?.summary).toBe("Replies to actions on the session's pages can list navigation, new pages, downloads, errors. Native Chrome.");
+  });
+});
+
 describe('guides: names and imports', () => {
   it('names only OMC_ variables that the registry or the code reads', async () => {
     const inputs = await readInputs(REPO_ROOT);

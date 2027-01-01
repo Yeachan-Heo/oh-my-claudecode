@@ -8,10 +8,11 @@ import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { RemoteError } from '../../../scripts/lib/remote-runs.mjs';
 import { syncRemoteWorker } from '../remote-bridge.js';
 import { fetchRemoteBranch, type RemoteBranchErrorCode } from '../remote-branch.js';
 import { finalizeRemoteWorker, parkRemoteWorker, remoteSpecPath, writeRemoteSpec } from '../remote-launch.js';
-import { writeRemoteLink, type RemoteLinkRecord } from '../remote-link.js';
+import { readRemoteLink, writeRemoteLink, type RemoteLinkRecord } from '../remote-link.js';
 import { remoteWorkerId, type RemoteLaunchSpec } from '../remote-protocol.js';
 import { transfer, type TransferReply } from '../remote-transfer.js';
 import { absPath, TeamPaths } from '../state-paths.js';
@@ -133,7 +134,7 @@ function syncFails(error: Error): void {
   });
 }
 
-function writeLink(fetchedHead: string | null): Promise<void> {
+function writeLink(fetchedHead: string | null, extra: Partial<RemoteLinkRecord> = {}): Promise<void> {
   const record: RemoteLinkRecord = {
     host: 'build',
     state: 'ended',
@@ -141,6 +142,7 @@ function writeLink(fetchedHead: string | null): Promise<void> {
     launch_attempt_id: 'attempt-1',
     fetched_head: fetchedHead,
     last_error: null,
+    ...extra,
   };
   return writeRemoteLink(TEAM, WORKER, cwd, record);
 }
@@ -183,6 +185,62 @@ describe('finalizeRemoteWorker', () => {
       }),
       NEW_HEAD,
     );
+  });
+
+  it('warns once with the reason of a verdict that is both refused and dropped', async () => {
+    hostReplies({ states: [state(1, OLD_HEAD), state(1, OLD_HEAD)] });
+    await writeLink(null, {
+      rejected_verdicts: [{ path: 'out/verdict.json', sha256: 'd'.repeat(64), reason: 'the merge failed' }],
+      dropped_verdicts: [{ path: 'out/verdict.json', sha256: 'e'.repeat(64), reason: 'the merge failed' }],
+    });
+
+    expect(await finalizeRemoteWorker(worker, context())).toEqual({
+      outcome: 'removed',
+      warnings: [`The verdict of ${WORKER} was not stored: the merge failed`],
+    });
+  });
+
+  it('warns with the reason of a verdict the host drained without sending its bytes', async () => {
+    const reason = 'workers/worker-1/verdict-1-attempt-1.json was dropped: the host drained without sending its bytes';
+    hostReplies({ states: [state(1, OLD_HEAD), state(1, OLD_HEAD)] });
+    await writeLink(null, {
+      dropped_verdicts: [{ path: 'workers/worker-1/verdict-1-attempt-1.json', sha256: 'e'.repeat(64), reason }],
+    });
+
+    expect(await finalizeRemoteWorker(worker, context())).toEqual({
+      outcome: 'removed',
+      warnings: [`The verdict of ${WORKER} was not stored: ${reason}`],
+    });
+  });
+
+  it('gives no verdict warning for a live worker that the leader closed', async () => {
+    hostReplies({ states: [state(1, OLD_HEAD), state(1, OLD_HEAD)] });
+    await writeLink(OLD_HEAD, { last_error: 'terminated' });
+
+    expect(await finalizeRemoteWorker(worker, context())).toEqual({ outcome: 'removed', warnings: [] });
+  });
+
+  it('warns with the refused verdict of a failed merge, even when the commit warning has the same text', async () => {
+    hostReplies({ states: [state(1, NEW_HEAD), state(1, NEW_HEAD)] });
+    fetchAnswers({ code: 'remote_merge_failed', message: 'the merge failed' });
+    await writeLink(OLD_HEAD, {
+      rejected_verdicts: [{ path: 'out/verdict.json', sha256: 'd'.repeat(64), reason: 'the merge failed' }],
+    });
+
+    expect(await finalizeRemoteWorker(worker, context())).toEqual({
+      outcome: 'removed',
+      warnings: [
+        `The commits of ${WORKER} are kept in refs/omc/remote/${WORKER_ID}: the merge failed`,
+        `The verdict of ${WORKER} was not stored: the merge failed`,
+      ],
+    });
+  });
+
+  it('gives no verdict warning for the start error of a worker that never ran', async () => {
+    hostReplies({ states: [state(0, OLD_HEAD)] });
+    await writeLink(null, { last_error: 'the host did not answer' });
+
+    expect(await finalizeRemoteWorker(worker, context())).toEqual({ outcome: 'removed', warnings: [] });
   });
 
   it('does not remove the copy when the head cannot be fetched', async () => {
@@ -284,14 +342,50 @@ describe('finalizeRemoteWorker', () => {
     },
   );
 
-  it('warns when the host does not know the worker under the current grant and the leader has a link', async () => {
+  it('throws when the host does not know the worker and the leader has a link, with the code, the host, the previous grant and the copy directory', async () => {
     hostReplies({ keep: stopped({ missing: true }) });
     await writeLink(OLD_HEAD);
 
-    const result = await finalizeRemoteWorker(worker, context());
-    expect(result.outcome).toBe('missing');
-    expect(result.warnings).toEqual([expect.stringContaining('previous grant')]);
+    const error = await finalizeRemoteWorker(worker, context()).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(RemoteError);
+    expect(error).toMatchObject({ code: 'worker_unknown_to_host' });
+    expect((error as Error).message).toMatch(
+      /^worker_remote_cleanup_failed: build has no copy of worker-1 under the current grant.*previous grant, in remote-workers\/.* on build\. Nothing was removed there\.$/,
+    );
+    expect((error as Error).message).toContain(`remote-workers/${WORKER_ID}`);
     expect(steps).toEqual(['keep']);
+  });
+
+  it('keeps the code of a host refusal on the error, and uses the cleanup code for an error without one', async () => {
+    hostReplies({ keep: { event: 'error', code: 'worker_stop_unverified' } });
+    const refused = await finalizeRemoteWorker(worker, context()).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+    expect(refused).toMatchObject({ code: 'worker_stop_unverified' });
+    expect((refused as Error).message).toMatch(/^worker_remote_cleanup_failed: /);
+
+    vi.mocked(transfer).mockRejectedValueOnce(new Error('the connection was lost'));
+    const lost = await finalizeRemoteWorker(worker, context()).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+    expect(lost).toMatchObject({ code: 'worker_remote_cleanup_failed' });
+    expect((lost as Error).message).toBe('worker_remote_cleanup_failed: the connection was lost');
+  });
+
+  it('removes the link record with the copy, so a second cleanup does not warn', async () => {
+    hostReplies({ states: [state(1, NEW_HEAD), state(1, NEW_HEAD)] });
+    await writeLink(OLD_HEAD);
+
+    expect(await finalizeRemoteWorker(worker, context())).toEqual({ outcome: 'removed', warnings: [] });
+    expect(await readRemoteLink(TEAM, WORKER, cwd)).toBeNull();
+
+    hostReplies({ keep: stopped({ missing: true }) });
+    expect(await finalizeRemoteWorker(worker, context())).toEqual({ outcome: 'missing', warnings: [] });
   });
 
   it('finishes cleanly when the host does not know the worker and the leader has no link', async () => {

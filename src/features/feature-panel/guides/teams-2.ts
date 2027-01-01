@@ -199,7 +199,7 @@ export const guide: GuideFile = {
       does: 'When Claude starts after a stop, a /clear or a /resume, it sees one line that names the teams with work waiting: unread reports, open questions and finished results. It names the commands that read them. A worker question the leader has not answered holds Claude\'s Stop once.',
       when: 'A session stopped in the middle of a team run, and the new session would otherwise assign the same work again.',
       example: 'After a crash, the next session starts with a line that names team alpha, where a worker left a report that nobody read.',
-      after: 'Reports and questions stay until the lead marks them handled. A finished result shows once. A team with a live leader is left out; one whose leader ended or was an earlier session here shows at once; an unknown one after 30 minutes. A question holds one Stop. OMC_TEAM_MAIL_REMINDERS=0 turns off the line and held Stop.',
+      after: 'Reports and questions stay until the lead marks them handled. A finished result shows once. A team led live elsewhere is left out; one whose leader ended or was an earlier session here shows at once; an unknown one after 30 minutes. A question holds one Stop. OMC_TEAM_MAIL_REMINDERS=0 turns off the line and held Stop.',
       with: [],
     },
     'herdr-bridge': {

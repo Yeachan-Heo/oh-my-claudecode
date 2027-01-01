@@ -452,7 +452,7 @@ Parse `{{ARGUMENTS}}` to determine:
      cd "$local_path" || return 1
      # PSM's own files must not make the new worktree dirty: kill and cleanup keep a dirty worktree.
      psm_exclude_psm_files "$local_path" || return 1
-     # An existing branch is used as it is, so its base is neither looked up nor recorded.
+     # An existing branch is used as it is: its base is neither looked up nor recorded, and the metadata takes the base it has.
      local source_base=""
      if ! git show-ref --verify --quiet "refs/heads/$branch_name"; then
        # The commit to start from and the base it came from: remote|base|sha. Its notes go to stderr.
@@ -471,6 +471,8 @@ Parse `{{ARGUMENTS}}` to determine:
          echo "error|Could not record the base of ${branch_name}"
          return 1
        }
+     else
+       source_base=$(psm_existing_branch_base "$local_path" "$branch_name" "${base:-}")
      fi
      git worktree add "$worktree_path" "$branch_name" || return 1
      # The issue title and URL are stored as data in the metadata; the prompt in step 4 never repeats them.
@@ -593,13 +595,14 @@ Parse `{{ARGUMENTS}}` to determine:
    exit "$rc"
    ```
 
-3. **Register the session, create the tmux session and launch Claude** (one block, run under `bash`). It reads `project_alias`, `project` and `local_path` from step 1 and `feature_name` from the command; it computes `branch_name` itself and reads nothing else from step 2. The name is validated again before use, and the block stops when the worktree from step 2 is missing. Before it creates the tmux session, the block adds the session to `~/.psm/sessions.json`. Set `no_claude` to `true` when the command has `--no-claude` and to `false` otherwise; with `true` the block stops after creating the tmux session and prints `skipped|--no-claude`, sending no prompt. A non-zero code from `psm_launch_claude` means the session exists but the prompt was not sent: report its warning lines and the attach command. Any other non-zero code stops here.
+3. **Register the session, create the tmux session and launch Claude** (one block, run under `bash`). It reads `project_alias`, `project`, `local_path` and `base` from step 1 and `feature_name` from the command. The base is the one recorded for the branch, else `base`, else `main`. The block computes `branch_name` itself and reads nothing else from step 2. The name is validated again before use, and the block stops when the worktree from step 2 is missing. Before it creates the tmux session, the block adds the session to `~/.psm/sessions.json`. Set `no_claude` to `true` when the command has `--no-claude` and to `false` otherwise; with `true` the block stops after creating the tmux session and prints `skipped|--no-claude`, sending no prompt. A non-zero code from `psm_launch_claude` means the session exists but the prompt was not sent: report its warning lines and the attach command. Any other non-zero code stops here.
    <!-- psm-feature-send -->
    ```bash
    PSM_SKILL_DIR="<skill directory>"  # the directory that holds this SKILL.md
    source "$PSM_SKILL_DIR/lib/config.sh"
    source "$PSM_SKILL_DIR/lib/session.sh"
    source "$PSM_SKILL_DIR/lib/tmux.sh"
+   source "$PSM_SKILL_DIR/lib/worktree.sh"
 
    psm_send_feature_prompt() {
      if [[ ! "$feature_name" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ || "$feature_name" == *..* ]]; then
@@ -616,7 +619,7 @@ Parse `{{ARGUMENTS}}` to determine:
        return 1
      fi
      psm_add_session "${project_alias}:feat-$feature_name" feature "$project_alias" "feat-$feature_name" \
-       "$branch_name" "$(git -C "$local_path" config --get "branch.$branch_name.psmBase" || echo main)" "psm_${project_alias}_feat-$feature_name" "$worktree_path" "$local_path" "{}" github "" \
+       "$branch_name" "$(psm_existing_branch_base "$local_path" "$branch_name" "${base:-}")" "psm_${project_alias}_feat-$feature_name" "$worktree_path" "$local_path" "{}" github "" \
        || { echo "error|could not register the session in $PSM_SESSIONS"; return 1; }
      tmux new-session -d -s "psm_${project_alias}_feat-$feature_name" -c "$worktree_path" || return 1
      if [[ "${no_claude:-false}" == "true" ]]; then
@@ -860,6 +863,8 @@ Required:
 Optional (per provider):
 - `gh` - GitHub CLI (for GitHub workflows)
 - `jira` - Jira CLI (for Jira workflows)
+
+Remote reads (`git ls-remote` and `git fetch` when a worktree starts from a remote base) do not ask for a password: git runs with `GIT_TERMINAL_PROMPT=0`, so a read that needs a username or password fails at once with git's reason. An HTTPS remote therefore needs a credential helper configured beforehand (for example `gh auth setup-git`), and an SSH remote needs a key that works without a passphrase prompt.
 
 ## Security
 

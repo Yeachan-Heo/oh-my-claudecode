@@ -249,6 +249,17 @@ describe.skipIf(!POSIX)('omc mcp share, unshare and shared', () => {
     expect((readJson(sharedPath()).servers as Record<string, unknown>).acme).toBeUndefined();
   });
 
+  it('unshare restores a registry server whose entry a sync wrote without an empty headers object or dormant: false', async () => {
+    writeJson(registryPath(), { acme: { command: 'acme', args: ['serve'], headers: {}, dormant: false } });
+    expect(await share('acme')).toBe(0);
+
+    expect(await runMcpUnshare('acme')).toBe(0);
+
+    expect(errors.join('\n')).not.toContain('changed outside omc');
+    expect(readJson(registryPath()).acme).toMatchObject({ command: 'acme', args: ['serve'] });
+    expect((readJson(sharedPath()).servers as Record<string, unknown>).acme).toBeUndefined();
+  });
+
   it('unshare puts back the Claude entry of a server that a later sync moved into the registry', async () => {
     writeJson(claudePath(), { mcpServers: { linear: LINEAR } });
     expect(await share('linear')).toBe(0);
@@ -333,6 +344,17 @@ describe.skipIf(!POSIX)('omc mcp share, unshare and shared', () => {
     expect(errors.join('\n')).toContain('The entry was changed outside omc; it was left as it is.');
     expect(claudeServers().linear).toEqual({ ...LINEAR_BRIDGE, timeout: 300 });
     expect((readJson(sharedPath()).servers as Record<string, Record<string, unknown>>).linear).toBeDefined();
+  });
+
+  it('unshare leaves a bridge entry whose field outside the registry was edited outside omc', async () => {
+    writeJson(claudePath(), { mcpServers: { linear: { ...LINEAR, oauth: { clientId: 'client-a' } } } });
+    expect(await share('linear')).toBe(0);
+    writeJson(claudePath(), { mcpServers: { linear: { ...LINEAR_BRIDGE, oauth: { clientId: 'client-b' } } } });
+
+    expect(await runMcpUnshare('linear')).toBe(1);
+
+    expect(errors.join('\n')).toContain('The entry was changed outside omc; it was left as it is.');
+    expect(claudeServers().linear).toEqual({ ...LINEAR_BRIDGE, oauth: { clientId: 'client-b' } });
   });
 
   it('unshare does not signal a process whose start time differs from its pid record', async () => {

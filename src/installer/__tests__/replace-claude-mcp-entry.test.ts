@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs';
+import { existsSync, linkSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
@@ -71,6 +71,19 @@ describe('replaceClaudeMcpEntry', () => {
 
     expect(replaceClaudeMcpEntry('linear', reordered, bridgeEntry)).toBe('written');
     expect(readConfig()).toEqual({ mcpServers: { linear: bridgeEntry } });
+  });
+
+  it('throws and writes nothing when the config has another hard link, so the replace does not split it', () => {
+    writeJsonConfig({ ...settings, mcpServers: { linear: linearEntry, other: otherEntry } });
+    const otherLink = join(root, 'other-link.json');
+    linkSync(configPath, otherLink);
+    const before = readFileSync(configPath, 'utf-8');
+
+    expect(() => replaceClaudeMcpEntry('linear', linearEntry, bridgeEntry)).toThrow(/hard links/);
+
+    expect(readFileSync(configPath, 'utf-8')).toBe(before);
+    expect(readFileSync(otherLink, 'utf-8')).toBe(before);
+    expectNoWrite();
   });
 
   it('returns changed without writing when the entry changed since it was read', () => {

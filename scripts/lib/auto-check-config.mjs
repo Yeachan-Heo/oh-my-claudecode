@@ -13,7 +13,7 @@
  * The presets name the linter for a language; an explicit `lint` entry for the same extension wins over the preset.
  */
 
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getClaudeConfigDir } from './config-dir.mjs';
@@ -103,11 +103,11 @@ export function gitRootOf(dir) {
 /**
  * The working tree of the directory `dir` and the repository it belongs to: `root` is the directory with the `.git` entry (or `dir`
  * outside git), `key` is the main repository of that tree, the name its settings are saved under. A git worktree has the key of its
- * main repository.
+ * main repository. `unresolved` is true when the `.git` entry names a link that cannot be read: the main repository is then unknown.
  */
 export function repoOf(dir) {
   const root = gitRootOf(realDir(dir)) ?? realDir(dir);
-  return { root, key: mainRootOf(root) };
+  return { root, ...mainRootOf(root) };
 }
 
 /**
@@ -120,28 +120,57 @@ export function repoOfFile(file, sessionCwd) {
   const session = realDir(sessionCwd);
   const inside = relative(session, join(dir, basename(resolve(file))));
   if (inside === '' || inside.startsWith('..') || isAbsolute(inside)) return null;
-  return { root: session, key: session };
+  return { root: session, key: session, unresolved: false };
 }
 
 // A git worktree has a `.git` file with `gitdir: <path>`. It counts as a worktree of its main repository only when git links the two
 // ways: the gitdir lies directly in `<main>/.git/worktrees/`, its `commondir` names `<main>/.git`, and its `gitdir` file names this
 // `.git` file back. A `.git` file that another directory wrote is not such a link: that directory is a repository of its own.
-// Read here without running git. A submodule's gitdir has no commondir: it is a repository of its own.
+// Read here without running git. A submodule's gitdir has no commondir: it is a repository of its own. A gitdir that names a link which
+// cannot be read gives `unresolved`: the main repository is unknown, so the caller holds the checkout back.
+// Returns { key, unresolved }.
 function mainRootOf(root) {
+  const own = { key: root, unresolved: false };
+  const unknown = { key: root, unresolved: true };
+  const dotGit = join(root, '.git');
+  let text;
   try {
-    const dotGit = join(root, '.git');
     // lstat: a symbolic link named .git is not a worktree link, whatever it points to.
-    if (!lstatSync(dotGit).isFile()) return root;
-    const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, 'utf-8'))?.[1];
-    if (!gitdir) return root;
-    const admin = realpathSync(resolve(root, gitdir));
-    const mainGit = realpathSync(resolve(admin, readFileSync(join(admin, 'commondir'), 'utf-8').trim()));
-    if (basename(mainGit) !== '.git' || dirname(admin) !== join(mainGit, 'worktrees')) return root;
-    const back = realpathSync(resolve(admin, readFileSync(join(admin, 'gitdir'), 'utf-8').trim()));
-    return back === realpathSync(dotGit) ? dirname(mainGit) : root;
-  } catch {
-    return root;
+    if (!lstatSync(dotGit).isFile()) return own;
+    text = readFileSync(dotGit, 'utf-8');
+  } catch (error) {
+    // ENOTDIR: the path lies below a file, so it has no .git entry and is a repository of its own.
+    return ['ENOENT', 'ENOTDIR'].includes(error?.code) ? own : unknown;
   }
+  const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(text)?.[1];
+  if (!gitdir) return own;
+  let admin;
+  try {
+    admin = realpathSync(resolve(root, gitdir));
+  } catch {
+    return unknown;
+  }
+  let commondir;
+  try {
+    commondir = readFileSync(join(admin, 'commondir'), 'utf-8');
+  } catch (error) {
+    return error?.code === 'ENOENT' ? own : unknown;
+  }
+  try {
+    const mainGit = realpathSync(resolve(admin, commondir.trim()));
+    if (basename(mainGit) !== '.git' || dirname(admin) !== join(mainGit, 'worktrees')) return own;
+    const back = realpathSync(resolve(admin, readFileSync(join(admin, 'gitdir'), 'utf-8').trim()));
+    return sameFile(back, dotGit) ? { key: dirname(mainGit), unresolved: false } : own;
+  } catch {
+    return unknown;
+  }
+}
+
+// Whether two paths name one file: the volume and the file number decide. Where either is unknown (0, as some volumes report) the real paths decide.
+function sameFile(one, other) {
+  const [a, b] = [statSync(one, { bigint: true }), statSync(other, { bigint: true })];
+  if (a.dev !== 0n && b.dev !== 0n && a.ino !== 0n && b.ino !== 0n) return a.dev === b.dev && a.ino === b.ino;
+  return realpathSync.native(one) === realpathSync.native(other);
 }
 
 /**

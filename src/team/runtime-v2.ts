@@ -122,7 +122,7 @@ import {
   isValidTmuxServerIdentity,
 } from "./types.js";
 import type { TeamPhase } from "./phase-controller.js";
-import { validateTeamName } from "./team-name.js";
+import { sanitizeTeamName, validateTeamName } from "./team-name.js";
 import { TASK_ID_SAFE_PATTERN, WORKER_NAME_SAFE_PATTERN } from "./contracts.js";
 import { externalWorkerPushGuardEnv, removeTeamStateTree } from "./external-push-guard.js";
 import { accountPassthrough, accountToken, readGithubAccount } from "../../scripts/lib/github-account.mjs";
@@ -284,6 +284,7 @@ import type {
 } from "../shared/types.js";
 import { CANONICAL_TEAM_ROLES } from "../shared/types.js";
 import { loadConfig, registerTeamCustomProviders } from "../config/loader.js";
+import { BUILTIN_TIER_MODEL_DEFAULTS } from "../config/models.js";
 import {
   buildResolvedRoutingSnapshot,
   getRoleRoutingSpec,
@@ -291,6 +292,7 @@ import {
 } from "./stage-router.js";
 import { routeTaskToRole } from "./role-router.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";
+import { normalizeToCcAlias } from "../features/delegation-enforcer.js";
 import {
   CONTRACT_ROLES,
   cliWorkerOutputFilePath,
@@ -470,8 +472,10 @@ import {
   remotePanelConfigEnv,
   remoteSpecPath,
   writeRemoteSpec,
+  type RemoteFinalizeResult,
 } from "./remote-launch.js";
 import { fetchRemoteBranch } from "./remote-branch.js";
+import { keptCopyNotice } from "./remote-protocol.js";
 import { HOST_JSON_MAX_BYTES } from "./remote-sync-wire.js";
 import { transfer, type TransferReply } from "./remote-transfer.js";
 import {
@@ -1853,18 +1857,6 @@ export function resolveTaskAssignment(
   };
 }
 
-function sanitizeTeamName(name: string): string {
-  const sanitized = name
-    .toLowerCase()
-    .replace(/[^a-z0-9-]/g, "")
-    .slice(0, 30);
-  if (!sanitized)
-    throw new Error(
-      `Invalid team name: "${name}" produces empty slug after sanitization`,
-    );
-  return sanitized;
-}
-
 // ---------------------------------------------------------------------------
 // Helper: retain the original pane ownership binding
 // ---------------------------------------------------------------------------
@@ -2295,6 +2287,7 @@ export function buildV2TaskInstruction(
   agentType: CliAgentType,
   cliOutputContract?: string,
   prFlowBaseBranch?: string,
+  transport?: WorkerTransport,
 ): string {
   const claimTaskCommand = formatOmcCliInvocation(
     `team api claim-task --input '${JSON.stringify({ team_name: teamName, task_id: taskId, worker: workerName })}' --json`,
@@ -2372,7 +2365,7 @@ export function buildV2TaskInstruction(
     `3. Do the work described below.`,
     ...lifecycleInstructions,
     ``,
-    renderWorkerMessageProtocol({ teamName, workerName, agentType }),
+    renderWorkerMessageProtocol({ teamName, workerName, agentType, transport }),
     ``,
     `## Task Assignment`,
     `Task ID: ${taskId}`,
@@ -3181,7 +3174,9 @@ export async function waitForRemoteStart(
   for (;;) {
     const link = await readRemoteLink(teamName, workerName, cwd);
     if (link !== null && link.launch_attempt_id === launchAttemptId) {
-      if (link.started === true) return { outcome: "started" };
+      // An ended link keeps `started` as the record of its run. The bridge writes `run_exit` when the run ended after the agent started, so
+      // such a run is a start; any other end is a failed start.
+      if (link.started === true && (link.state !== "ended" || link.run_exit !== undefined)) return { outcome: "started" };
       if (link.state === "ended") return { outcome: "ended", reason: link.last_error };
       if (!connected && link.state === "connected") {
         connected = true;
@@ -3193,6 +3188,14 @@ export async function waitForRemoteStart(
   }
 }
 
+/** Writes what a remote copy's finish reports: its warnings, and where unsaved work was kept on the host. */
+function reportRemoteFinalize(worker: WorkerInfo, finalized: RemoteFinalizeResult): void {
+  for (const warning of finalized.warnings)
+    process.stderr.write(`[team/runtime-v2] ${warning}\n`);
+  if (finalized.outcome === "kept")
+    process.stderr.write(keptCopyNotice(worker.remote?.host, finalized.path, finalized.reason));
+}
+
 /** The startup reason of a remote start that did not report the agent started. */
 export function remoteStartFailureReason(outcome: Exclude<RemoteStartOutcome, { outcome: "started" }>): string {
   if (outcome.outcome === "timeout") return "startup_ack_timeout";
@@ -3201,7 +3204,8 @@ export function remoteStartFailureReason(outcome: Exclude<RemoteStartOutcome, { 
 
 /**
  * The startup reason of a remote worker whose startup evidence did not arrive. A link that ended with the host's reason names it, and a
- * reconnecting link is an ack timeout; otherwise the fallback decides.
+ * reconnecting link is an ack timeout; otherwise the fallback decides. A link that shows the agent started is not read this way: its end
+ * or reconnect does not say why the start failed, so the fallback decides.
  */
 export async function remoteEvidenceFailureReason(
   teamName: string,
@@ -3211,7 +3215,7 @@ export async function remoteEvidenceFailureReason(
   fallback: () => Promise<string>,
 ): Promise<string> {
   const link = await readRemoteLink(teamName, workerName, cwd);
-  if (link !== null && link.launch_attempt_id === launchAttemptId) {
+  if (link !== null && link.launch_attempt_id === launchAttemptId && link.started !== true) {
     if (link.state === "ended" && link.last_error !== null) return `worker_startup_not_ready:${link.last_error}`;
     if (link.state === "reconnecting") return "startup_ack_timeout";
   }
@@ -3402,6 +3406,7 @@ async function spawnV2Worker(
     opts.agentType,
     cliOutputContract,
     prFlowPublishBase(opts.role, opts.prFlowBaseBranch),
+    opts.launchDescriptor.transport,
   );
   const startupBaseline = await captureWorkerStartupBaseline(
     opts.teamName,
@@ -3806,10 +3811,13 @@ async function spawnV2Worker(
     // The panel of a remote worker may have started its agent on the host: the agent stops and its copy is finished before the failure is
     // reported. A failed finish throws, so the start is rolled back and the copy and the team state stay.
     if (opts.workerRecord.remote !== undefined) {
-      await finalizeRemoteWorker(opts.workerRecord, {
-        teamName: opts.teamName,
-        cwd: opts.cwd,
-      });
+      reportRemoteFinalize(
+        opts.workerRecord,
+        await finalizeRemoteWorker(opts.workerRecord, {
+          teamName: opts.teamName,
+          cwd: opts.cwd,
+        }),
+      );
     }
     return {
       paneId,
@@ -3880,9 +3888,13 @@ type RecoveryConversationDecision =
       transcript_path: null;
     };
 
-function validateRecoveryConversation(
+/**
+ * Validates a stored decision. A resumed decision has no transcript only on a remote worker, whose transcript is on its host.
+ */
+export function validateRecoveryConversation(
   value: unknown,
   recoveryId: string,
+  remote: boolean,
 ): RecoveryConversationDecision {
   const record = value as Partial<RecoveryConversationDecision> | null;
   const valid =
@@ -3891,7 +3903,8 @@ function validateRecoveryConversation(
     (record.conversation === "resumed"
       ? record.reason === null &&
         typeof record.session_id === "string" &&
-        (typeof record.transcript_path === "string" || record.transcript_path === null)
+        (typeof record.transcript_path === "string" ||
+          (remote && record.transcript_path === null))
       : record.conversation === "fresh" &&
         typeof record.reason === "string" &&
         (record.session_id === null || typeof record.session_id === "string") &&
@@ -3976,23 +3989,29 @@ async function readOrCreateRecoveryConversation(
   descriptor: WorkerLaunchDescriptor,
   leaderCwd: string,
 ): Promise<RecoveryConversationDecision> {
+  const remote = worker.remote !== undefined;
   const existing = await readRecoveryConversation(
     input.cwd,
     input.teamName,
     recoveryId,
+    remote,
   );
   if (existing) return existing;
   const path = absPath(
     input.cwd,
     TeamPaths.recoveryConversation(input.teamName, recoveryId),
   );
-  const decision = await decideRecoveryConversation(
-    input.teamName,
-    workerName,
+  const decision = validateRecoveryConversation(
+    await decideRecoveryConversation(
+      input.teamName,
+      workerName,
+      recoveryId,
+      worker,
+      descriptor,
+      leaderCwd,
+    ),
     recoveryId,
-    worker,
-    descriptor,
-    leaderCwd,
+    remote,
   );
   await mkdir(join(path, ".."), { recursive: true });
   const candidate = `${path}.candidate.${process.pid}.${randomUUID()}`;
@@ -4011,6 +4030,7 @@ async function readOrCreateRecoveryConversation(
     return validateRecoveryConversation(
       JSON.parse(await readFile(path, "utf8")),
       recoveryId,
+      remote,
     );
   } finally {
     await unlink(candidate).catch(() => undefined);
@@ -5296,6 +5316,7 @@ async function readRecoveryConversation(
   cwd: string,
   teamName: string,
   recoveryId: string,
+  remote: boolean,
 ): Promise<RecoveryConversationDecision | null> {
   try {
     return validateRecoveryConversation(
@@ -5306,6 +5327,7 @@ async function readRecoveryConversation(
         ),
       ),
       recoveryId,
+      remote,
     );
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
@@ -5366,10 +5388,15 @@ async function withConversationOutcome(
   if (input.resumeConversation !== true) return result;
   let decision: RecoveryConversationDecision | null;
   try {
+    const current = await deps.readRevisionedConfig(input.teamName, input.cwd);
+    const worker = current?.config.workers.find(
+      (candidate) => candidate.name === input.workerName,
+    );
     decision = await readRecoveryConversation(
       input.cwd,
       input.teamName,
       recoveryId,
+      worker?.remote !== undefined,
     );
   } catch {
     return result;
@@ -5611,7 +5638,10 @@ async function finalizeBoundRecoveryOwnerTerminal(
   };
 }
 
-/** The longest recover-worker client wait, counted from the persisted intent. */
+/**
+ * The owner's deadline for starting a recover-worker attempt, counted from the persisted intent: no attempt starts after it, and an
+ * attempt that started before it runs to its end. A remote recovery's client waits longer: see REMOTE_RECOVERY_TIMEOUT_MS in runtime-owner-client.ts.
+ */
 const RECOVERY_OWNER_RETRY_DEADLINE_MS = 300_000;
 
 function recoveryTimeoutError(
@@ -5693,6 +5723,31 @@ async function publishPendingRecoveryTimeout(
 }
 
 /**
+ * Whether the persisted intent of the recovery was past its deadline when the attempt started. An intent that cannot be read,
+ * or belongs to another request, is not past it.
+ */
+async function isRecoveryPastDeadline(
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+  attemptStartedAt: number,
+): Promise<boolean> {
+  let admittedAt: number;
+  try {
+    const intent = parseRecoveryIntent(
+      await readFile(
+        absPath(input.cwd, TeamPaths.recoveryIntent(input.teamName, recoveryId)),
+        "utf8",
+      ),
+    );
+    if (intent.request_id !== input.requestId) return false;
+    admittedAt = Date.parse(intent.created_at);
+  } catch {
+    return false;
+  }
+  return attemptStartedAt >= admittedAt + RECOVERY_OWNER_RETRY_DEADLINE_MS;
+}
+
+/**
  * Past the deadline, the fenced owner fails a recovery that has nothing to
  * hand over instead of running another attempt. Returns null to keep today's
  * retry: before the deadline, without the fence, or once a task reservation,
@@ -5703,21 +5758,9 @@ async function finalizeRecoveryPastDeadline(
   recoveryId: string,
   fence: OwnerFence,
   instance: TeamInstanceBinding,
+  attemptStartedAt: number,
 ): Promise<RecoverDeadWorkerV2Result | null> {
-  let admittedAt: number;
-  try {
-    const intent = parseRecoveryIntent(
-      await readFile(
-        absPath(input.cwd, TeamPaths.recoveryIntent(input.teamName, recoveryId)),
-        "utf8",
-      ),
-    );
-    if (intent.request_id !== input.requestId) return null;
-    admittedAt = Date.parse(intent.created_at);
-  } catch {
-    return null;
-  }
-  if (Date.now() < admittedAt + RECOVERY_OWNER_RETRY_DEADLINE_MS) return null;
+  if (!(await isRecoveryPastDeadline(input, recoveryId, attemptStartedAt))) return null;
   const expired = recoveryTimeoutError(input, recoveryId);
   return withTeamInstanceLifecycleLock(
     instance.cwd,
@@ -6954,9 +6997,12 @@ function remoteHostOf(cwd: string, remote: NonNullable<WorkerInfo["remote"]>): S
 
 /**
  * The state a remote worker's host reports. Every answer that is not a state (no reply, a refused request, a changed peer) leaves
- * the liveness of the worker unknown.
+ * the liveness of the worker unknown. So does a host that does not know the worker while the leader still holds its link: the link
+ * is written before the agent starts, so the agent may still run under the previous grant.
  */
 async function readRemoteWorkerHostState(
+  teamName: string,
+  workerName: string,
   cwd: string,
   remote: NonNullable<WorkerInfo["remote"]>,
 ): Promise<{ ok: true; state: RemoteWorkerHostState } | { ok: false; message: string }> {
@@ -6975,10 +7021,16 @@ async function readRemoteWorkerHostState(
       message: `${remote.host} did not answer for the worker: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
-  const { event, code, alive, drained, run, head, launch_attempt_id: launchAttemptId } = reply;
+  const { event, code, alive, drained, missing, run, head, launch_attempt_id: launchAttemptId } = reply;
   if (event !== "state" || typeof alive !== "boolean" || typeof drained !== "boolean") {
     const reason = event === "error" && typeof code === "string" ? code : event;
     return { ok: false, message: `${remote.host} did not report the state of the worker: ${reason}` };
+  }
+  if (missing === true && (await readRemoteLink(teamName, workerName, cwd)) !== null) {
+    return {
+      ok: false,
+      message: `${remote.host} does not know ${workerName} under the current grant. Its agent may still run under the previous one.`,
+    };
   }
   return {
     ok: true,
@@ -7011,7 +7063,7 @@ async function drainDeadRemoteWorker(
       await syncRemoteWorker(specPath, { cwd: leaderCwd, untilDrained: true, timeoutMs: REMOTE_SYNC_TIMEOUT_MS });
     }
     // The head is read after the sync, so a commit the agent made before it died is the one fetched.
-    const after = await readRemoteWorkerHostState(leaderCwd, remote);
+    const after = await readRemoteWorkerHostState(input.teamName, worker.name, leaderCwd, remote);
     if (!after.ok) return after.message;
     if (after.state.head === "") return null;
     const host = remoteHostOf(leaderCwd, remote);
@@ -7118,7 +7170,7 @@ async function chooseRemoteRecoveryMode(
   const path = absPath(input.cwd, TeamPaths.recoveryRemoteMode(input.teamName, recoveryId));
   const saved = await readRemoteRecoveryChoice(path);
   if (saved !== null) return { ok: true, choice: saved };
-  const probed = await readRemoteWorkerHostState(leaderCwd, remote);
+  const probed = await readRemoteWorkerHostState(input.teamName, worker.name, leaderCwd, remote);
   if (!probed.ok) return { ok: false, message: probed.message };
   const { state } = probed;
   // Read before the new panel is configured: a retry after the configuration was written finds the new attempt there.
@@ -7149,6 +7201,7 @@ async function chooseRemoteRecoveryMode(
 async function runRecoverDeadWorkerV2OwnerAttempt(
   input: RecoverDeadWorkerOwnerInput,
 ): Promise<RecoverDeadWorkerV2Result> {
+  const attemptStartedAt = Date.now();
   const reservation = readRecoveryRequestReservation(
     input.cwd,
     input.requestId,
@@ -7214,7 +7267,15 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
     const remoteWorker = beforeOwner.config.workers.find(
       (candidate) => candidate.name === input.workerName,
     );
-    if (remoteWorker?.remote !== undefined) {
+    // The host is asked before any team state changes only while no recovery holds the team, the team is not shutting down, and the
+    // deadline has not passed. Otherwise the way is chosen after the team's own checks, so a refusal by another recovery never reaches the host.
+    if (
+      remoteWorker?.remote !== undefined &&
+      !beforeOwner.config.active_recovery &&
+      beforeOwner.config.lifecycle_state !== "shutting_down" &&
+      beforeOwner.config.lifecycle_state !== "stopped" &&
+      !(await isRecoveryPastDeadline(input, recoveryId, attemptStartedAt))
+    ) {
       // The host decides the way before any team state changes, so an unconfirmed host leaves the team as it was.
       const decision = await chooseRemoteRecoveryMode(
         input,
@@ -7289,6 +7350,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       recoveryId,
       owner.fence,
       instance,
+      attemptStartedAt,
     );
     if (expired) return expired;
     if (
@@ -7416,6 +7478,21 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           recoveryError(input, recoveryId, "team_session_dead"),
         );
       }
+    }
+
+    // The host is asked here when the way was not chosen above, for an own recovery that already holds the team. A refusal returns
+    // without finalizing, so a retry asks the host again.
+    if (worker.remote !== undefined && remoteChoice === undefined) {
+      const decision = await chooseRemoteRecoveryMode(
+        input,
+        recoveryId,
+        owner.config.leader_cwd ?? input.cwd,
+        worker,
+        worker.remote,
+      );
+      if (!decision.ok)
+        return recoveryError(input, recoveryId, "worker_liveness_unknown", decision.message);
+      remoteChoice = decision.choice;
     }
 
     const refusalSettlementPending = await hasRecoveryRefusalSettlement(
@@ -8591,6 +8668,9 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               input.cwd,
               input.teamName,
               sagaInput.recoveryId,
+              owner.config.workers.some(
+                (worker) => worker.name === sagaInput.workerName && worker.remote !== undefined,
+              ),
             );
           } catch {
             readable = false;
@@ -9181,6 +9261,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             pending.agentType,
             contract,
             prFlowPublishBase(recoveryRole, teamConfig?.pr_flow_base_branch),
+            pending.transport,
           );
         }
         const startupBaseline = primaryTaskId
@@ -9247,6 +9328,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           teamName: input.teamName,
           workerName: sagaInput.workerName,
           agentType: pending.agentType,
+          transport: pending.transport,
         });
         const instruction =
           continuations.length > 0
@@ -9377,14 +9459,23 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               await ensureFence();
               // A reattached worker's open claims and provider records follow it to this panel's launch attempt before the panel
               // may run. Running it again after an interrupted attempt changes nothing that was already moved.
-              if (reattached)
-                await teamRebindRemoteClaims(
-                  input.teamName,
-                  sagaInput.workerName,
-                  startupAttemptId,
-                  input.cwd,
-                  pending.remoteChoice?.previous_attempt_id ?? undefined,
-                );
+              if (reattached) {
+                try {
+                  await teamRebindRemoteClaims(
+                    input.teamName,
+                    sagaInput.workerName,
+                    startupAttemptId,
+                    input.cwd,
+                    pending.remoteChoice?.previous_attempt_id ?? undefined,
+                  );
+                } catch (error) {
+                  // The rebinding's reason is printed, so a refused claim is not lost behind the generic activation failure.
+                  process.stderr.write(
+                    `[team/runtime-v2] ${error instanceof Error ? error.message : String(error)}\n`,
+                  );
+                  throw error;
+                }
+              }
               await writeFile(
                 pending.gate.runPath,
                 JSON.stringify(record),
@@ -9541,7 +9632,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         if (paneLiveness !== "alive")
           await failStartup("worker_activation_failed", paneLiveness === "dead");
         if (reattached) {
-          // The reattached agent is already running: its panel reporting it started under this attempt is the whole start.
+          // A reattach waits for the start the panel reports under this attempt. The agent is already running, so no evidence is read.
           const started = await waitForRemoteStart(
             input.teamName,
             sagaInput.workerName,
@@ -9587,7 +9678,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                     startupEvidenceFailureReason(
                       startupContext,
                       settlement.paneBusy,
-                      pending.agentType,
+                      pending.promptMode ? pending.agentType : undefined,
                     ),
                 ),
               };
@@ -10011,10 +10102,13 @@ export async function rollbackStartedNativeWorktreeStartup(args: {
       try {
         if (container.worker === undefined)
           throw new Error("remote worker record is missing");
-        await finalizeRemoteWorker(container.worker, {
-          teamName: args.teamName,
-          cwd: args.cwd,
-        });
+        reportRemoteFinalize(
+          container.worker,
+          await finalizeRemoteWorker(container.worker, {
+            teamName: args.teamName,
+            cwd: args.cwd,
+          }),
+        );
       } catch (error) {
         remoteCopyErrors.push(
           new Error(
@@ -10458,6 +10552,28 @@ function resolveRemoteWorkerHosts(
   });
 }
 
+/**
+ * The model a remote worker's host gets: only the one the user wrote for the worker's role in team.roleRouting, for the provider that
+ * role runs. A Claude tier name goes as its family alias (opus, sonnet, haiku), which the host resolves with its own setup. Another
+ * provider answers a tier name with its own default, which the user did not write, so it gets no model.
+ */
+function remoteWorkerModelOf(input: {
+  roleRouting: Record<string, TeamRoleAssignmentSpec | undefined> | undefined;
+  role: CanonicalTeamRole | null | undefined;
+  agentType: CliAgentType;
+  model: string;
+}): string | undefined {
+  const spec = input.role ? getRoleRoutingSpec(input.roleRouting, input.role) : undefined;
+  const written = spec?.model?.trim();
+  if (!written || (spec?.provider ?? "claude") !== input.agentType) return undefined;
+  if (input.agentType === "claude" && (written === "HIGH" || written === "MEDIUM" || written === "LOW")) {
+    return normalizeToCcAlias(BUILTIN_TIER_MODEL_DEFAULTS[written]);
+  }
+  // A non-Claude provider keeps a written model id as it is, and answers a tier name with its own default.
+  if (input.agentType !== "claude" && input.model !== written) return undefined;
+  return input.model || undefined;
+}
+
 /** The remote workers of a plan with the host each one runs on. Empty when every worker is local. Reads the user registry only. */
 function remoteWorkerTargetsOf(plan: TeamStartupPlan): RemoteWorkerTarget[] {
   const targets: RemoteWorkerTarget[] = [];
@@ -10788,9 +10904,20 @@ export function resolveTeamStartupPlan(
     }
     const assignment: StartupAssignment = {
       agentType: resolvedAssignment.agentType,
+      // A remote worker's agent runs on its host, which gets only the model the user wrote for its role in team.roleRouting, so the leader's
+      // model id never reaches it. A Claude tier arrives as its alias.
       model:
-        resolvedAssignment.model ||
-        resolveDefaultModel(resolvedAssignment.agentType),
+        remoteHosts?.[i] !== undefined
+          ? remoteWorkerModelOf({
+              roleRouting: pluginCfg.team?.roleRouting as
+                | Record<string, TeamRoleAssignmentSpec | undefined>
+                | undefined,
+              role: resolvedAssignment.role,
+              agentType: resolvedAssignment.agentType,
+              model: resolvedAssignment.model,
+            })
+          : resolvedAssignment.model ||
+            resolveDefaultModel(resolvedAssignment.agentType),
       reasoningEffort: resolvedAssignment.reasoningEffort,
       ...(resolvedAssignment.role ? { role: resolvedAssignment.role } : {}),
       ...(resolvedAssignment.cliHome ? { cliHome: resolvedAssignment.cliHome } : {}),
@@ -11034,6 +11161,7 @@ export async function startTeamV2(
         readGuard: boolean;
         cliHome?: CliHome;
         descriptor: WorkerLaunchDescriptor;
+        transport?: WorkerTransport;
         verdictAssignmentId?: string;
         remote?: NonNullable<WorkerInfo["remote"]>;
       }
@@ -11247,6 +11375,7 @@ export async function startTeamV2(
           readGuard: readGuardDecision(assignment.agentType, assignment.permissionRole, process.env),
           ...(assignment.cliHome ? { cliHome: assignment.cliHome } : {}),
           descriptor,
+          ...(transport ? { transport } : {}),
           ...(verdictAssignmentId ? { verdictAssignmentId } : {}),
         });
       }
@@ -11273,6 +11402,7 @@ export async function startTeamV2(
           teamName: sanitized,
           workerName: wName,
           agentType: prepared.agentType,
+          ...(prepared.transport ? { transport: prepared.transport } : {}),
           tasks: config.tasks.map((t, idx) => ({
             id: String(idx + 1),
             subject: t.subject,
@@ -14847,16 +14977,13 @@ async function shutdownTeamState(
     )
       continue;
     try {
-      const finalized = await finalizeRemoteWorker(worker, {
-        teamName: sanitized,
-        cwd: containerCwd,
-      });
-      for (const warning of finalized.warnings)
-        process.stderr.write(`[team/runtime-v2] ${warning}\n`);
-      if (finalized.outcome === "kept")
-        process.stderr.write(
-          `Unsaved work was kept on ${worker.remote?.host}: ${finalized.path}\n`,
-        );
+      reportRemoteFinalize(
+        worker,
+        await finalizeRemoteWorker(worker, {
+          teamName: sanitized,
+          cwd: containerCwd,
+        }),
+      );
     } catch (err) {
       remoteFailures.push({
         worker,

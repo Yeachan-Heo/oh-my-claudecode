@@ -21,7 +21,8 @@ let globalRootCache;
 // kept, so a later call with more budget may ask.
 export function npmGlobalRoot(timeoutMs = NPM_ROOT_MAX_MS, capMs = NPM_ROOT_MAX_MS) {
   if (globalRootCache !== undefined) return globalRootCache;
-  const budget = Math.min(timeoutMs, capMs);
+  // Whole milliseconds: execSync rejects a fractional timeout, and the catch below would then keep '' for the process.
+  const budget = Math.max(1, Math.floor(Math.min(timeoutMs, capMs)));
   if (!(budget >= NPM_ROOT_MIN_MS)) return null;
   try {
     globalRootCache = execSync('npm root -g', { encoding: 'utf8', timeout: budget, windowsHide: true }).trim();

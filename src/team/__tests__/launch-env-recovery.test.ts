@@ -358,6 +358,18 @@ describe('launch environment recorded on a worker, across recovery, start and sc
     expect(scaledWorker).not.toHaveProperty('launch_env_missing_names');
   });
 
+  // Start stores a team under its 30-character slug, so a scale-up given the same 33-character name must reach that team.
+  it('scales up a team started under a name longer than 30 characters', async () => {
+    const longTeam = `${TEAM}-long-scale-up`;
+    expect(longTeam).toHaveLength(33);
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    const { scaleUp } = await import('../scaling.js');
+    await startTeamV2({ teamName: longTeam, workerCount: 1, agentTypes: ['codex'], tasks: TASKS, cwd, pluginConfig: {} });
+
+    const result = await scaleUp(longTeam, 1, 'codex', TASKS, cwd, SCALE_ENV);
+    expect(result).toMatchObject({ ok: true, newWorkerCount: 2 });
+  });
+
   // A record written before launch_env existed recovers with the environment of this process, as it did before the field.
   it('recovers a record written before launch_env existed with the environment of this process only', async () => {
     vi.stubEnv('ANTHROPIC_MODEL', 'current-model');

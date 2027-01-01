@@ -106,6 +106,23 @@ vi.mock('../../../team/team-owner-epoch.js', async () => {
   };
 });
 
+const hostMocks = vi.hoisted(() => ({
+  pid: null as null | number,
+}));
+
+vi.mock('../../../../scripts/lib/session-owner.mjs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../../scripts/lib/session-owner.mjs')>();
+  return {
+    ...actual,
+    // Without an override the host is OMC_SESSION_OWNER_PID, so the markers do not depend on the ancestors of the test runner.
+    resolveHostPid: (...args: Parameters<typeof actual.resolveHostPid>) => {
+      if (hostMocks.pid !== null) return hostMocks.pid;
+      const configured = Number(process.env.OMC_SESSION_OWNER_PID);
+      return configured > 1 ? configured : actual.resolveHostPid(...args);
+    },
+  };
+});
+
 const TEAM = 'handover-team';
 const INSTANCE = '11111111-1111-4111-8111-111111111111';
 const OLD_SESSION = '22222222-2222-4222-8222-222222222221';
@@ -792,6 +809,22 @@ describe('team leader process: pid source, liveness and hand-over order', () => 
       expect(readLeaderReading().pid).toBe(process.ppid);
     } finally {
       process.env.OMC_SESSION_OWNER_PID = String(process.pid);
+    }
+  });
+
+  it.skipIf(currentStrictProcessStartIdentity(process.ppid) === null)('the marker names the host pid of resolveHostPid, the same pid readLeaderReading reports', () => {
+    const hostPid = process.ppid;
+    expect(hostPid).not.toBe(Number(process.env.OMC_SESSION_OWNER_PID));
+    leaderMocks.reading = null;
+    hostMocks.pid = hostPid;
+    try {
+      recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+
+      const marker = JSON.parse(fs.readFileSync(teamTransitionMarkerPath(dir, hostPid), 'utf8')) as { host_pid: number };
+      expect(marker.host_pid).toBe(hostPid);
+      expect(readLeaderReading().pid).toBe(hostPid);
+    } finally {
+      hostMocks.pid = null;
     }
   });
 

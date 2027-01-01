@@ -3,10 +3,12 @@ import * as path from 'path';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
 import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
+import { resolveHostPid } from '../../../scripts/lib/session-owner.mjs';
 
 // The SessionEnd hook calls recordTeamLeaderTransition as its first action after reading stdin. It reaches this module through
-// foreground-bootstrap.js, so that module's graph loads before the call. This module adds no dependencies beyond the worktree
-// and process-identity helpers.
+// foreground-bootstrap.js, so that module's graph loads before the call. Besides the worktree and process-identity helpers, this
+// module uses resolveHostPid from the session owner library. resolveHostPid keeps its ancestor search once it succeeds, so the
+// SessionEnd budget does not pay for a second process-chain read.
 
 // An end older than this does not act.
 export const TEAM_TRANSITION_MAX_AGE_MS = 30 * 60_000;
@@ -26,10 +28,11 @@ export interface TeamLeaderTransitionMarker {
   host_started_at: string;
 }
 
-// OMC_SESSION_OWNER_PID names the host (run.cjs and the standalone forwarder set it); the parent process is the fallback.
+// The host pid is the one resolveHostPid names, the same pid that readLeaderReading records for the team leader, so the marker and
+// the leader record agree. resolveHostPid takes the claude host among the ancestors of this process when it finds one, then
+// OMC_SESSION_OWNER_PID (run.cjs and the standalone forwarder set it), then the parent process.
 export function teamTransitionHostPid(): number {
-  const configured = Number(process.env.OMC_SESSION_OWNER_PID);
-  return Number.isSafeInteger(configured) && configured > 1 ? configured : process.ppid;
+  return resolveHostPid();
 }
 
 /**

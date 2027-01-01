@@ -313,6 +313,21 @@ describe.runIf(NODE_22_OR_NEWER)('the effects of an action in a native Chrome se
     }
   });
 
+  it('leaves out an effect whose address the answer has as a whole word followed by a full stop', async () => {
+    const effects = recordingEffects(['Now at https://a.test/']);
+    const session = await startSession({ pages: [USER], effects });
+    try {
+      session.call(1, 'new_page', { url: 'https://a.test/' });
+      await session.answer(1);
+      session.call(2, 'click', { pageId: 2, text: 'Successfully navigated to https://a.test/.' });
+
+      const answer = await session.answer(2);
+      expect(answer.result.content[0].text).toBe('Successfully navigated to https://a.test/.');
+    } finally {
+      await session.close();
+    }
+  });
+
   it('adds the effects of an action that failed, to the message of its error', async () => {
     const effects = recordingEffects(['Console error: boom']);
     const session = await startSession({ pages: [USER], effects });

@@ -44,7 +44,8 @@ interface WorkerProbeRequest {
 
 export interface WorkerProbeResult {
   event: 'worker_probe';
-  protocol: 1;
+  /** The worker protocol of this answer. A leader refuses a host that answers another one. */
+  protocol: 2;
   omc_version: string;
   host_id: string;
   base: string | null;
@@ -227,7 +228,7 @@ export async function workerProbe(request: unknown, deps: WorkerProbeDeps = real
   const base = baseOf(workspace, commits);
   return {
     event: 'worker_probe',
-    protocol: 1,
+    protocol: 2,
     omc_version: getRuntimePackageVersion(),
     host_id: hostIdOf(),
     base,

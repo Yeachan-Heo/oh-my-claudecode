@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -130,6 +130,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'stalled-waiters.mjs',
   'state-root.mjs',
   'stdin.mjs',
+  'stop-reasons.mjs',
   'team-api-text-command.mjs',
   'team-mail-start.mjs',
   'team-mail.mjs',
@@ -146,6 +147,36 @@ const STANDALONE_HOOK_LIB_FILES = [
   'workflow-profile-runtime.mjs',
   'workflow-stage-prompts.mjs',
 ];
+
+// The environment of a standalone hook run: no plugin, no skip switch, and no dispatcher or opt-in switch left from the caller.
+function standaloneHookEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const name of ['CLAUDE_PLUGIN_ROOT', 'DISABLE_OMC', 'OMC_HANDOFF', 'OMC_HOME', 'OMC_PLAN_TURN_GUARD', 'OMC_SKIP_HOOKS', 'OMC_STOP_DISPATCH_CHILD', 'OMC_STOP_PRIMARY']) {
+    delete env[name];
+  }
+  return { ...env, CLAUDE_CONFIG_DIR: testClaudeDir, HOME: testHomeDir, USERPROFILE: testHomeDir, OMC_NOTIFY: '0', OMC_HOOK_BACKGROUND_CHILD: '1', ...extra };
+}
+
+function makeModifiedGitRepo(): string {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-standalone-simplifier-repo-')));
+  const identity = { GIT_AUTHOR_NAME: 'OMC Test', GIT_AUTHOR_EMAIL: 'omc-test@example.com', GIT_COMMITTER_NAME: 'OMC Test', GIT_COMMITTER_EMAIL: 'omc-test@example.com' };
+  execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' });
+  writeFileSync(join(dir, 'app.ts'), 'export const value = 1;\n');
+  execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, env: { ...process.env, ...identity }, stdio: 'ignore' });
+  writeFileSync(join(dir, 'app.ts'), 'export const value = 2;\n');
+  return dir;
+}
+
+function runStandaloneSimplifier(projectDir: string, omcHome: string, input: Record<string, unknown>): Record<string, unknown> {
+  const run = spawnSync(process.execPath, [join(testClaudeDir, 'hooks', 'code-simplifier.mjs')], {
+    input: JSON.stringify({ hook_event_name: 'Stop', session_id: 'standalone-simplifier', cwd: projectDir, ...input }),
+    encoding: 'utf-8',
+    env: standaloneHookEnv({ OMC_HOME: omcHome }),
+    timeout: 15000,
+  });
+  return JSON.parse(run.stdout.trim()) as Record<string, unknown>;
+}
 
 describe('install() standalone hook reconciliation', () => {
   beforeEach(() => {
@@ -749,6 +780,41 @@ describe('install() standalone hook reconciliation', () => {
       }
     } finally {
       rmSync(projectDir, { recursive: true, force: true });
+    }
+  });
+
+  it('blocks a Stop with a modified file and no stop reason in the standalone code-simplifier hook', async () => {
+    const projectDir = makeModifiedGitRepo();
+    const omcHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-standalone-simplifier-home-')));
+    try {
+      writeFileSync(join(omcHome, 'config.json'), JSON.stringify({ codeSimplifier: { enabled: true } }));
+      const { install } = await loadInstaller();
+      expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
+
+      expect(runStandaloneSimplifier(projectDir, omcHome, {})).toMatchObject({ decision: 'block' });
+    } finally {
+      rmSync(projectDir, { recursive: true, force: true });
+      rmSync(omcHome, { recursive: true, force: true });
+    }
+  });
+
+  const releasedStops: Array<[string, Record<string, unknown>]> = [
+    ['a user-requested stop', { user_requested: true }],
+    ['a context-limit stop', { stop_reason: 'context_limit' }],
+    ['an authentication error', { stop_reason: 'authentication_error' }],
+  ];
+  it.each(releasedStops)('releases %s in the standalone code-simplifier hook', async (_label, reason) => {
+    const projectDir = makeModifiedGitRepo();
+    const omcHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-standalone-simplifier-home-')));
+    try {
+      writeFileSync(join(omcHome, 'config.json'), JSON.stringify({ codeSimplifier: { enabled: true } }));
+      const { install } = await loadInstaller();
+      expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
+
+      expect(runStandaloneSimplifier(projectDir, omcHome, reason)).toEqual({ continue: true });
+    } finally {
+      rmSync(projectDir, { recursive: true, force: true });
+      rmSync(omcHome, { recursive: true, force: true });
     }
   });
 

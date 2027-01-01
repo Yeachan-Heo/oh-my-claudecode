@@ -3,7 +3,7 @@
 // The endpoint is a loopback HTTP server in this process; the pipeline runs as a child process (async, so the server answers).
 import { execFile } from 'node:child_process';
 import http from 'node:http';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { URL, fileURLToPath } from 'node:url';
@@ -23,34 +23,53 @@ fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ argv: process.argv.slic
 process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: 'claude extract', total_cost_usd: 0 }) + '\\n');
 `;
 
+// Preloaded into the pipeline of the remote tests: a request to example.test (a remote address, so the profile needs remoteOk) goes to the
+// endpoint stand-in on the port in MEMORY_TEST_REMOTE_PORT. Without the variable the request is left as it is.
+const REMOTE_TO_LOCAL = [
+  "'use strict';",
+  'const send = globalThis.fetch;',
+  'globalThis.fetch = (input, init) => {',
+  "  const url = new URL(String(input?.url ?? input));",
+  "  if (url.hostname === 'example.test' && process.env.MEMORY_TEST_REMOTE_PORT) {",
+  "    url.protocol = 'http:';",
+  "    url.host = 'localhost:' + process.env.MEMORY_TEST_REMOTE_PORT;",
+  '  }',
+  '  return send(url.href, init);',
+  '};',
+].join('\n') + '\n';
+
 const boxes = [];
 afterAll(() => {
   for (const root of boxes) rmSync(root, { recursive: true, force: true });
 });
 
 function sandbox() {
-  const root = mkdtempSync(join(tmpdir(), 'auto-memory-endpoint-'));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'auto-memory-endpoint-')));
   boxes.push(root);
   const bin = join(root, 'claude-fake.cjs');
   writeFileSync(bin, FAKE_CLAUDE);
   chmodSync(bin, 0o755);
   const project = join(root, 'project');
   mkdirSync(project, { recursive: true });
-  return { root, home: join(root, 'home'), cfg: join(root, 'claude'), project, bin, log: join(root, 'claude-calls.jsonl') };
+  const preload = join(root, 'remote-to-local.cjs');
+  writeFileSync(preload, REMOTE_TO_LOCAL);
+  return { root, home: join(root, 'home'), cfg: join(root, 'claude'), project, bin, log: join(root, 'claude-calls.jsonl'), preload };
 }
 
 function transcriptDir(box) {
   return join(box.cfg, 'projects', realpathSync(box.project).replace(/[^A-Za-z0-9]/g, '-'));
 }
 
-function writeSession(box, sid, idleMs, text = 'Done: the build uses tabs.') {
+// The transcript of a session that ran in `cwd`; null writes a transcript that names no cwd.
+function writeSession(box, sid, idleMs, text = 'Done: the build uses tabs.', cwd = realpathSync(box.project)) {
   const dir = transcriptDir(box);
   mkdirSync(dir, { recursive: true });
   const file = join(dir, `${sid}.jsonl`);
   const stamp = new Date().toISOString();
+  const named = cwd === null ? {} : { cwd };
   writeFileSync(file, [
-    JSON.stringify({ type: 'user', timestamp: stamp, message: { role: 'user', content: 'Fix the build.' } }),
-    JSON.stringify({ type: 'assistant', timestamp: stamp, message: { role: 'assistant', content: [{ type: 'text', text }] } }),
+    JSON.stringify({ type: 'user', timestamp: stamp, ...named, message: { role: 'user', content: 'Fix the build.' } }),
+    JSON.stringify({ type: 'assistant', timestamp: stamp, ...named, message: { role: 'assistant', content: [{ type: 'text', text }] } }),
   ].join('\n') + '\n');
   const at = new Date(Date.now() - idleMs);
   utimesSync(file, at, at);
@@ -113,6 +132,7 @@ function runAsync(box, args, extraEnv = {}) {
   const env = {
     ...process.env,
     HOME: box.home,
+    USERPROFILE: box.home,
     CLAUDE_CONFIG_DIR: box.cfg,
     OMC_AUTO_MEMORY: '1',
     OMC_CLAUDE_CHILD_BIN: box.bin,
@@ -122,6 +142,7 @@ function runAsync(box, args, extraEnv = {}) {
     OMC_ENDPOINT_KEY_1: 'k1-secret',
     CLAUDE_PLUGIN_ROOT: '',
     OMC_STATE_DIR: '',
+    NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require "${box.preload.replace(/\\/g, '/')}"`.trim(),
     ...extraEnv,
   };
   return new Promise((resolve) => {
@@ -132,6 +153,27 @@ function runAsync(box, args, extraEnv = {}) {
 }
 
 const rebuild = (box, extra = [], env = {}) => runAsync(box, ['--rebuild', '--project', box.project, ...extra], env);
+
+// The environment of a local endpoint (loopback: it needs no remoteOk and leaves no machine).
+const localEnv = (box, srv, extra = {}) => ({
+  OMC_BACKGROUND_BACKEND: 'endpoint',
+  OMC_ENDPOINT_PROFILES_FILE: profilesFile(box, { baseUrl: `http://localhost:${srv.port}/v1`, model: 'm1', keySlots: [1] }),
+  ...extra,
+});
+
+// The environment of a remote endpoint: example.test, answered by the stand-in of `srv` through the preload (see REMOTE_TO_LOCAL).
+const remoteEnv = (box, srv, extra = {}) => ({
+  OMC_BACKGROUND_BACKEND: 'endpoint',
+  OMC_ENDPOINT_PROFILES_FILE: profilesFile(box, { baseUrl: 'https://example.test/v1', model: 'm1', keySlots: [1], remoteOk: true }),
+  MEMORY_TEST_REMOTE_PORT: String(srv.port),
+  ...extra,
+});
+
+// Puts the security switch in a directory: a session that ran there is not sent to a remote address.
+function sealDir(dir) {
+  mkdirSync(join(dir, '.claude'), { recursive: true });
+  writeFileSync(join(dir, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+}
 const extractRequests = (srv) => srv.hits.filter((hit) => hit.raw.includes(EXTRACTION_LINE));
 
 describe('auto memory with the endpoint backend', () => {
@@ -491,6 +533,158 @@ describe('auto memory with the endpoint backend', () => {
     }
   }, 120000);
 
+  it('a summary written before the directory of a session got the switch is rebuilt without that session, with no new extract', async () => {
+    const box = sandbox();
+    const sealed = join(box.project, 'sealed');
+    mkdirSync(sealed, { recursive: true });
+    writeSession(box, 'old-a', 20 * HOUR, 'Done: the plain build.');
+    writeSession(box, 'old-b', 21 * HOUR, 'Done: the sealed build.', realpathSync(sealed));
+    const srv = await endpoint();
+    try {
+      const env = remoteEnv(box, srv);
+      expect((await rebuild(box, [], env)).status).toBe(0);
+      expect(readFileSync(join(storeOf(box), 'MEMORY.md'), 'utf8')).toContain('old-b');
+      sealDir(sealed);
+      const before = srv.hits.length;
+      expect((await rebuild(box, [], env)).status).toBe(0);
+      const sent = srv.hits.slice(before);
+      expect(sent.some((hit) => hit.raw.includes(SUMMARY_LINE))).toBe(true);
+      expect(sent.some((hit) => hit.raw.includes('old-b'))).toBe(false);
+      const index = readFileSync(join(storeOf(box), 'MEMORY.md'), 'utf8');
+      expect(index).toContain('old-a');
+      expect(index).not.toContain('old-b');
+      expect(readFileSync(join(storeOf(box), 'memory_summary.md'), 'utf8')).toContain('Summary of the sessions.');
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('with no extract left to send nothing goes out, and the summary, the index and the extracts stay on disk', async () => {
+    const box = sandbox();
+    const sealed = join(box.project, 'sealed');
+    mkdirSync(sealed, { recursive: true });
+    writeSession(box, 'only-b', 20 * HOUR, 'Done: the sealed build.', realpathSync(sealed));
+    const srv = await endpoint();
+    try {
+      const env = remoteEnv(box, srv);
+      expect((await rebuild(box, [], env)).status).toBe(0);
+      sealDir(sealed);
+      const before = srv.hits.length;
+      expect((await rebuild(box, [], env)).status).toBe(0);
+      expect(srv.hits.slice(before)).toHaveLength(0);
+      expect(existsSync(join(storeOf(box), 'raw', 'only-b.md'))).toBe(true);
+      expect(readFileSync(join(storeOf(box), 'memory_summary.md'), 'utf8')).toContain('Summary of the sessions.');
+      expect(readFileSync(join(storeOf(box), 'MEMORY.md'), 'utf8')).toContain('only-b');
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('a local endpoint keeps the sessions of a directory with the security switch', async () => {
+    const box = sandbox();
+    const sealed = join(box.project, 'sealed');
+    mkdirSync(sealed, { recursive: true });
+    sealDir(sealed);
+    writeSession(box, 'loc-sealed', 20 * HOUR, 'Done: local sealed build.', realpathSync(sealed));
+    const srv = await endpoint();
+    try {
+      expect((await rebuild(box, [], localEnv(box, srv))).status).toBe(0);
+      expect(readFileSync(join(storeOf(box), 'raw', 'loc-sealed.md'), 'utf8')).toContain('Single extract.');
+      expect(srv.hits.length).toBeGreaterThan(0);
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('a local endpoint still gets its requests under the global security switch', async () => {
+    const box = sandbox();
+    writeSession(box, 'loc-a', 20 * HOUR, 'Done: local build.');
+    const srv = await endpoint();
+    try {
+      expect((await rebuild(box, [], localEnv(box, srv, { OMC_SECURITY: 'strict' }))).status).toBe(0);
+      expect(readFileSync(join(storeOf(box), 'raw', 'loc-a.md'), 'utf8')).toContain('Single extract.');
+      expect(readFileSync(join(storeOf(box), 'memory_summary.md'), 'utf8')).toContain('Summary of the sessions.');
+      expect(srv.hits.length).toBeGreaterThan(0);
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('a session whose directory is gone is not sent to a remote endpoint, and its extract leaves the summary', async () => {
+    const box = sandbox();
+    const wt = join(box.project, 'wt');
+    mkdirSync(wt, { recursive: true });
+    writeSession(box, 'wt-old', 20 * HOUR, 'Done: the worktree build.', realpathSync(wt));
+    const srv = await endpoint();
+    try {
+      expect((await rebuild(box, [], localEnv(box, srv))).status).toBe(0);
+      expect(existsSync(join(storeOf(box), 'raw', 'wt-old.md'))).toBe(true);
+      rmSync(wt, { recursive: true, force: true });
+      writeSession(box, 'fresh', 20 * HOUR, 'Done: the fresh build.');
+      const before = srv.hits.length;
+      expect((await rebuild(box, [], remoteEnv(box, srv))).status).toBe(0);
+      const sent = srv.hits.slice(before);
+      expect(sent.some((hit) => hit.raw.includes('wt-old'))).toBe(false);
+      expect(sent.some((hit) => hit.raw.includes(SUMMARY_LINE))).toBe(true);
+      expect(readFileSync(join(storeOf(box), 'MEMORY.md'), 'utf8')).not.toContain('wt-old');
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('a session in a directory with the security switch is not sent to a remote endpoint while it is in the idle window, and the other sessions are extracted', async () => {
+    const box = sandbox();
+    const sealed = join(box.project, 'sealed');
+    mkdirSync(sealed, { recursive: true });
+    sealDir(sealed);
+    writeSession(box, 'wnd-sealed', 21 * HOUR, 'Done: SEALED-MARK build.', realpathSync(sealed));
+    writeSession(box, 'fresh', 20 * HOUR);
+    const srv = await endpoint();
+    try {
+      expect((await rebuild(box, [], remoteEnv(box, srv))).status).toBe(0);
+      expect(existsSync(join(storeOf(box), 'raw', 'fresh.md'))).toBe(true);
+      expect(existsSync(join(storeOf(box), 'raw', 'wnd-sealed.md'))).toBe(false);
+      expect(srv.hits.some((hit) => hit.raw.includes('SEALED-MARK'))).toBe(false);
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('a session whose transcript names no cwd is not sent to a remote endpoint', async () => {
+    const box = sandbox();
+    writeSession(box, 'nameless', 20 * HOUR, 'Done: the nameless build.', null);
+    const srv = await endpoint();
+    try {
+      expect((await rebuild(box, [], remoteEnv(box, srv))).status).toBe(0);
+      expect(srv.hits).toHaveLength(0);
+      expect(existsSync(join(storeOf(box), 'raw', 'nameless.md'))).toBe(false);
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('a remote endpoint gets no extract whose transcript is gone and whose registry entry names no cwd', async () => {
+    const box = sandbox();
+    writeSession(box, 'gone-old', 20 * HOUR);
+    const srv = await endpoint();
+    try {
+      expect((await rebuild(box, [], remoteEnv(box, srv))).status).toBe(0);
+      expect(existsSync(join(storeOf(box), 'raw', 'gone-old.md'))).toBe(true);
+      const jobsFile = join(storeOf(box), 'jobs.json');
+      const jobs = JSON.parse(readFileSync(jobsFile, 'utf8'));
+      delete jobs['gone-old'].cwd;
+      writeFileSync(jobsFile, JSON.stringify(jobs));
+      rmSync(join(transcriptDir(box), 'gone-old.jsonl'));
+      rmSync(join(storeOf(box), 'memory_summary.md'));
+      const before = srv.hits.length;
+      expect((await rebuild(box, [], remoteEnv(box, srv))).status).toBe(0);
+      expect(srv.hits.slice(before)).toHaveLength(0);
+      expect(existsSync(join(storeOf(box), 'memory_summary.md'))).toBe(false);
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
   it('gaps lists one line per session in the phase 1 window that has no extract', async () => {
     const box = sandbox();
     writeSession(box, 'gap-a', 20 * HOUR);
@@ -518,6 +712,191 @@ describe('auto memory with the endpoint backend', () => {
       expect(srv.hits).toHaveLength(0);
       const calls = readFileSync(box.log, 'utf8').trim().split('\n');
       expect(calls.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+});
+
+describe('auto memory with the endpoint backend: every directory of a session, the summary limit and the gaps', () => {
+  // A session that ran in `cwd` and then, after a `cd`, in `moved`: the records after the change name `moved`.
+  function writeMovedSession(box, sid, idleMs, text, cwd, moved) {
+    const dir = transcriptDir(box);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, `${sid}.jsonl`);
+    const stamp = new Date().toISOString();
+    writeFileSync(file, [
+      JSON.stringify({ type: 'user', timestamp: stamp, cwd, message: { role: 'user', content: 'Fix the build.' } }),
+      JSON.stringify({ type: 'assistant', timestamp: stamp, cwd, message: { role: 'assistant', content: [{ type: 'text', text: 'Done: the build uses tabs.' }] } }),
+      JSON.stringify({ type: 'user', timestamp: stamp, cwd: moved, message: { role: 'user', content: 'Now the other checkout.' } }),
+      JSON.stringify({ type: 'assistant', timestamp: stamp, cwd: moved, message: { role: 'assistant', content: [{ type: 'text', text }] } }),
+    ].join('\n') + '\n');
+    const at = new Date(Date.now() - idleMs);
+    utimesSync(file, at, at);
+    return file;
+  }
+
+  it('a session that moved into a directory with the security switch is not sent to a remote endpoint, though its first directory is open', async () => {
+    const box = sandbox();
+    const sealed = join(box.project, 'sealed');
+    mkdirSync(sealed, { recursive: true });
+    sealDir(sealed);
+    writeMovedSession(box, 'moved', 20 * HOUR, 'Done: MOVED-MARK build.', realpathSync(box.project), realpathSync(sealed));
+    writeSession(box, 'plain', 21 * HOUR, 'Done: plain build.');
+    const srv = await endpoint();
+    try {
+      expect((await rebuild(box, [], remoteEnv(box, srv))).status).toBe(0);
+      expect(srv.hits.some((hit) => hit.raw.includes('MOVED-MARK'))).toBe(false);
+      expect(existsSync(join(storeOf(box), 'raw', 'moved.md'))).toBe(false);
+      expect(existsSync(join(storeOf(box), 'raw', 'plain.md'))).toBe(true);
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('a local endpoint still reads a session that moved into a directory with the security switch', async () => {
+    const box = sandbox();
+    const sealed = join(box.project, 'sealed');
+    mkdirSync(sealed, { recursive: true });
+    sealDir(sealed);
+    writeMovedSession(box, 'moved-loc', 20 * HOUR, 'Done: MOVED-MARK local build.', realpathSync(box.project), realpathSync(sealed));
+    const srv = await endpoint();
+    try {
+      expect((await rebuild(box, [], localEnv(box, srv))).status).toBe(0);
+      expect(srv.hits.some((hit) => hit.raw.includes('MOVED-MARK'))).toBe(true);
+      expect(readFileSync(join(storeOf(box), 'raw', 'moved-loc.md'), 'utf8')).toContain('Single extract.');
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('an extract of a session that moved into a directory with the security switch later is not summarized for a remote endpoint', async () => {
+    const box = sandbox();
+    const sealed = join(box.project, 'sealed');
+    mkdirSync(sealed, { recursive: true });
+    writeMovedSession(box, 'moved-old', 20 * HOUR, 'Done: moved build.', realpathSync(box.project), realpathSync(sealed));
+    const srv = await endpoint();
+    try {
+      const env = remoteEnv(box, srv);
+      expect((await rebuild(box, [], env)).status).toBe(0);
+      expect(existsSync(join(storeOf(box), 'raw', 'moved-old.md'))).toBe(true);
+      sealDir(sealed);
+      rmSync(join(storeOf(box), 'memory_summary.md'));
+      const before = srv.hits.length;
+      expect((await rebuild(box, [], env)).status).toBe(0);
+      const sent = srv.hits.slice(before);
+      expect(sent.some((hit) => hit.raw.includes(SUMMARY_LINE))).toBe(false);
+      expect(sent.some((hit) => hit.raw.includes('moved-old'))).toBe(false);
+      expect(existsSync(join(storeOf(box), 'memory_summary.md'))).toBe(false);
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('the summary reads the newest permitted extracts: extracts of blocked sessions do not take their places in the limit of 40', async () => {
+    const box = sandbox();
+    const sealed = join(box.project, 'sealed');
+    mkdirSync(sealed, { recursive: true });
+    sealDir(sealed);
+    const store = storeOf(box);
+    mkdirSync(join(store, 'raw'), { recursive: true });
+    const jobs = {};
+    const now = Date.now();
+    for (let index = 0; index < 40; index += 1) {
+      const sid = `blocked-${String(index).padStart(2, '0')}`;
+      const file = join(store, 'raw', `${sid}.md`);
+      writeFileSync(file, `Extract of ${sid}.\n`);
+      const at = new Date(now - (index + 1) * 60 * 1000);
+      utimesSync(file, at, at);
+      jobs[sid] = { mtimeMs: 1, state: 'done', at: 1, cwd: realpathSync(sealed) };
+    }
+    const older = join(store, 'raw', 'older-ok.md');
+    writeFileSync(older, 'Extract of older-ok.\n');
+    const old = new Date(now - 5 * 24 * HOUR);
+    utimesSync(older, old, old);
+    jobs['older-ok'] = { mtimeMs: 1, state: 'done', at: 1, cwd: realpathSync(box.project) };
+    writeFileSync(join(store, 'jobs.json'), JSON.stringify(jobs));
+    const srv = await endpoint();
+    try {
+      expect((await rebuild(box, [], remoteEnv(box, srv))).status).toBe(0);
+      const summary = srv.hits.find((hit) => hit.raw.includes(SUMMARY_LINE));
+      expect(summary).toBeDefined();
+      const prompt = JSON.parse(summary.raw).messages.find((message) => message.role === 'user').content;
+      expect(prompt).toContain('<extract name="older-ok">');
+      expect(prompt).not.toContain('blocked-');
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('gaps lists only the sessions the next rebuild reads: none in a directory with the security switch for a remote endpoint', async () => {
+    const box = sandbox();
+    const sealed = join(box.project, 'sealed');
+    mkdirSync(sealed, { recursive: true });
+    sealDir(sealed);
+    writeSession(box, 'gap-sealed', 21 * HOUR, 'Done: gap sealed.', realpathSync(sealed));
+    writeSession(box, 'gap-plain', 20 * HOUR);
+    const srv = await endpoint();
+    try {
+      const remote = await runAsync(box, ['gaps', '--project', box.project], remoteEnv(box, srv));
+      expect(remote.status).toBe(0);
+      expect(remote.stdout.trim().split('\n')).toEqual(['gap-plain']);
+      const local = await runAsync(box, ['gaps', '--project', box.project], localEnv(box, srv));
+      expect(local.stdout.trim().split('\n').sort()).toEqual(['gap-plain', 'gap-sealed']);
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('gaps does not list a session over the transcript size limit for a remote endpoint, as the rebuild does not read it', async () => {
+    const box = sandbox();
+    const big = writeSession(box, 'gap-big', 21 * HOUR, 'Done: gap big.');
+    // Sparse growth past the limit; truncate changes the mtime, so the idle time is set again.
+    truncateSync(big, 64 * 1024 * 1024 + 1);
+    const at = new Date(Date.now() - 21 * HOUR);
+    utimesSync(big, at, at);
+    writeSession(box, 'gap-small', 20 * HOUR);
+    const srv = await endpoint();
+    try {
+      const remote = await runAsync(box, ['gaps', '--project', box.project], remoteEnv(box, srv));
+      expect(remote.status).toBe(0);
+      expect(remote.stdout.trim().split('\n')).toEqual(['gap-small']);
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('a failed call after a session moved into a directory, then that directory gets the switch: the summary leaves the session out', async () => {
+    const box = sandbox();
+    const sealed = join(box.project, 'sealed');
+    mkdirSync(sealed, { recursive: true });
+    const state = { fail: false };
+    writeMovedSession(box, 'moved-fail', 20 * HOUR, 'Done: MOVED-FAIL build.', realpathSync(box.project), realpathSync(sealed));
+    writeSession(box, 'plain-ok', 21 * HOUR, 'Done: plain build.');
+    // A 5xx holds no key, so the next rebuild sends at once; a 429 would hold the only key for its Retry-After.
+    const srv = await endpoint({ rejectIf: (raw) => (state.fail && raw.includes('MOVED-FAIL') ? 500 : undefined) });
+    try {
+      const env = remoteEnv(box, srv);
+      // Both sessions are extracted while the moved-to directory is open; the registry keeps the directories the session ran in.
+      expect((await rebuild(box, [], env)).status).toBe(0);
+      expect(existsSync(join(storeOf(box), 'raw', 'moved-fail.md'))).toBe(true);
+      // The transcript changes and the next call fails: the record of the session is replaced by a pending one.
+      writeMovedSession(box, 'moved-fail', 19 * HOUR, 'Done: MOVED-FAIL build.', realpathSync(box.project), realpathSync(sealed));
+      state.fail = true;
+      expect((await rebuild(box, [], env)).status).toBe(0);
+      const pending = JSON.parse(readFileSync(join(storeOf(box), 'jobs.json'), 'utf8'))['moved-fail'];
+      expect(pending).toMatchObject({ state: 'pending' });
+      expect(pending.cwds).toHaveLength(2);
+      // The moved-to directory gets the security switch. The summary is rebuilt and must not read the extract of the session.
+      sealDir(sealed);
+      state.fail = false;
+      rmSync(join(storeOf(box), 'memory_summary.md'));
+      const before = srv.hits.length;
+      expect((await rebuild(box, [], env)).status).toBe(0);
+      const summary = srv.hits.slice(before).find((hit) => hit.raw.includes(SUMMARY_LINE));
+      expect(summary).toBeDefined();
+      expect(summary.raw).toContain('plain-ok');
+      expect(summary.raw).not.toContain('moved-fail');
     } finally {
       await srv.close();
     }

@@ -299,13 +299,15 @@ interface RepoInfo {
 /**
  * The OMC roots a team's copies of `main` may sit under: the repository's own root, the root of its workspace marker, and
  * the home directory's root. A team started from a directory that is neither in git nor under a workspace marker keeps its
- * state under the home directory's root.
+ * state under the home directory's root. When home is the filesystem root it is no candidate: it has no safe state root.
+ * Its notices are not reported, since the report has no use for them.
  */
 function omcRootCandidates(main: string): string[] {
   const roots = [getOmcRoot(main)];
   const workspace = findWorkspaceRoot(main);
   if (workspace !== null) roots.push(getOmcRoot(workspace));
-  roots.push(getOmcRoot(homedir()));
+  const home = resolve(homedir());
+  if (dirname(home) !== home) roots.push(getOmcRoot(home, process.env, () => undefined));
   return [...new Set(roots)];
 }
 

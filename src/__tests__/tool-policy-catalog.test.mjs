@@ -573,6 +573,37 @@ describe('tool policy hook: review fixes', () => {
     expect(decisionOf(callTool('Bash', { command: 'eval "rm -rf src"' }))).toBe('deny');
   });
 
+  it('reads the -c text of a shell after a single-dash long option such as -rcfile or -norc', () => {
+    writeUser({ enabledPolicies: ['block-rm-rf'] });
+    expect(decisionOf(callTool('Bash', { command: "zsh -rcfile 'rm -rf x'" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "bash -x -rcfile 'rm -rf x'" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "bash -norc -c 'rm -rf x'" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "bash -restricted -c 'rm -rf x'" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "bash -rcfile rc.sh -c 'rm -rf x'" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "bash --rcfile rc.sh -c 'rm -rf x'" }))).toBe('deny');
+  });
+
+  it('reads the standard input of a bash whose single-dash long option takes no script', () => {
+    writeUser({ enabledPolicies: ['block-rm-rf'] });
+    expect(decisionOf(callTool('Bash', { command: "bash -norc <<'EOF'\nrm -rf src\nEOF" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "bash -rcfile rc.sh <<'EOF'\nrm -rf src\nEOF" }))).toBe('deny');
+  });
+
+  it('reads both readings of an expansion before -rcfile: the -c text it may make, and the standard input', () => {
+    writeUser({ enabledPolicies: ['block-rm-rf'] });
+    expect(decisionOf(callTool('Bash', { command: "bash $X -rcfile 'rm -rf x'" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "bash $X -rcfile plik <<'EOF'\nrm -rf src\nEOF" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "bash $X -rcfile plik <<'EOF'\nls -la\nEOF" }))).toBe('allow');
+    expect(decisionOf(callTool('Bash', { command: "bash $X -c 'rm -rf x'" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "bash $X -c 'ls -la'" }))).toBe('allow');
+  });
+
+  it('allows a shell whose text holds no denied command after a single-dash long option', () => {
+    writeUser({ enabledPolicies: ['block-rm-rf'] });
+    expect(decisionOf(callTool('Bash', { command: "bash -rcfile rc.sh -c 'ls -la'" }))).toBe('allow');
+    expect(decisionOf(callTool('Bash', { command: "zsh -rcfile 'ls -la'" }))).toBe('allow');
+  });
+
   it('checks each SQL statement alone, so a WHERE in another statement does not excuse a DELETE', () => {
     writeUser({ enabledPolicies: ['block-sql-destructive'] });
     expect(decisionOf(callTool('Bash', { command: 'psql -c "DELETE FROM users; SELECT * FROM t WHERE id=1"' }))).toBe('deny');
@@ -603,6 +634,13 @@ describe('tool policy hook: review fixes', () => {
     expect(decisionOf(callTool('Bash', { command: `bash "$DIR/import.sh" <<'EOF'\nIt's done\nEOF` }))).toBe('allow');
     // A named script runs the file, not the standard input: the here-document is not read.
     expect(decisionOf(callTool('Bash', { command: "bash -euo pipefail skrypt.sh <<'EOF'\nsudo ls\nEOF" }))).toBe('allow');
+  });
+
+  it('reads the arguments after a script path or a script name as arguments, not as the -c text', () => {
+    writeUser({ enabledPolicies: ['block-rm-rf'] });
+    expect(decisionOf(callTool('Bash', { command: `bash "$DIR/notify.sh" "It's done"` }))).toBe('allow');
+    writeUser({ enabledPolicies: ['block-var-exec'] });
+    expect(decisionOf(callTool('Bash', { command: 'bash ./deploy.sh "$ENV" "$REGION"' }))).toBe('allow');
   });
 
   it('reads a download in a here-document fed to a shell inside a substitution, and in a deeply nested one', () => {

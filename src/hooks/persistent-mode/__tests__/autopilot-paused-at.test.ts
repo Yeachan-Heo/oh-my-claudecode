@@ -66,7 +66,7 @@ async function writeAutopilotRun(tempDir: string, sessionId: string, pausedAt: s
 }
 
 /** Writes an active Ralph loop in the session. */
-function writeActiveRalph(tempDir: string, sessionId: string): void {
+function writeActiveRalph(tempDir: string, sessionId: string, startedAt: string = new Date().toISOString()): void {
   const now = new Date().toISOString();
   const stateDir = join(tempDir, '.omc', 'state', 'sessions', sessionId);
   mkdirSync(stateDir, { recursive: true });
@@ -76,7 +76,7 @@ function writeActiveRalph(tempDir: string, sessionId: string): void {
       active: true,
       iteration: 1,
       max_iterations: 10,
-      started_at: now,
+      started_at: startedAt,
       last_checked_at: now,
       prompt: 'Build the parser',
       session_id: sessionId,
@@ -136,7 +136,8 @@ describe('autopilot paused_at in the Stop hook', () => {
     try {
       await writeAutopilotRun(tempDir, sessionId, new Date().toISOString());
       writeChainLedger(tempDir, sessionId);
-      writeActiveRalph(tempDir, sessionId);
+      // The loop started a minute before the pause, so it is the loop the pause releases (no clock race with paused_at).
+      writeActiveRalph(tempDir, sessionId, new Date(Date.now() - 60_000).toISOString());
 
       const result = await checkPersistentModes(sessionId, tempDir);
 

@@ -550,15 +550,51 @@ describe('omc phone remove', () => {
     expect(existsSync(phonePaths().root)).toBe(false);
   });
 
-  it('an unfinished install whose Python environment is gone deletes its files and names the trunks to delete by hand', async () => {
+  it('an unfinished install whose Python environment is gone deletes its files after a yes and names the trunks to delete by hand', async () => {
     installPhone();
     writePhoneConfig({ trunkId: undefined });
     writeRuntimeFile(readPhoneConfig());
     rmSync(versionDir(), { recursive: true, force: true });
-    io = new FakeIo([], () => ok(''));
+    io = new FakeIo(['yes'], () => ok(''));
     expect(await run('remove')).toBe(1);
+    expect(io.asked).toContain('Delete the phone files anyway? (yes/no)');
     expect(allText()).toContain('omc-phone-twilio');
+    expect(allText()).not.toContain('omc phone setup');
     expect(allText()).not.toContain('The settings are kept');
+    expect(existsSync(phonePaths().root)).toBe(false);
+  });
+
+  it.each(['no', ''])(
+    'an unfinished install whose trunks cannot be removed keeps its files when the answer is %j',
+    async (answer) => {
+      installPhone();
+      writePhoneConfig({ trunkId: undefined });
+      writeRuntimeFile(readPhoneConfig());
+      io = new FakeIo([answer], (args) =>
+        args[1]?.includes('twilio_trunk.remove') ? { code: 1, stdout: '', stderr: 'LiveKit refused' } : ok(''),
+      );
+      expect(await run('remove')).toBe(1);
+      expect(io.asked).toContain('Delete the phone files anyway? (yes/no)');
+      expect(allText()).toContain('Removing the trunks failed');
+      expect(allText()).toContain('The settings are kept');
+      expect(allText()).not.toContain('The phone files are deleted');
+      expect(existsSync(phonePaths().secretsFile)).toBe(true);
+      expect(existsSync(phonePaths().runtimeFile)).toBe(true);
+      expect(readFileSync(callsConfigPath(), 'utf8')).toContain('accountId');
+    },
+  );
+
+  it('an unfinished install whose trunks cannot be removed deletes its files after a yes, and exits 1', async () => {
+    installPhone();
+    writePhoneConfig({ trunkId: undefined });
+    writeRuntimeFile(readPhoneConfig());
+    io = new FakeIo(['yes'], (args) =>
+      args[1]?.includes('twilio_trunk.remove') ? { code: 1, stdout: '', stderr: 'LiveKit refused' } : ok(''),
+    );
+    expect(await run('remove')).toBe(1);
+    expect(io.asked).toContain('Delete the phone files anyway? (yes/no)');
+    expect(allText()).toContain('omc-phone-twilio');
+    expect(allText()).toContain('The phone files are deleted');
     expect(existsSync(phonePaths().root)).toBe(false);
   });
 

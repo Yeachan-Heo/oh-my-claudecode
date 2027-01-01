@@ -5,7 +5,7 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { readRevisionedTeamConfig } from '../monitor.js';
-import { parkRemoteWorker } from '../remote-launch.js';
+import { parkRemoteWorker, type RemoteFinalizeResult } from '../remote-launch.js';
 import { recoverDeadWorkerV2 } from '../runtime-v2.js';
 import { retryTeamTask } from '../task-retry.js';
 import { teamCommandErrorText } from '../team-command-errors.js';
@@ -26,10 +26,11 @@ import type {
   WorkerLaunchDescriptor,
 } from '../types.js';
 
-// The remote launch module is replaced by a stand-in with the signatures of its contract.
-vi.mock('../remote-launch.js', () => ({
+// Only the host calls of the remote launch module are replaced; its other exports (for example isRemoteLaunch) stay real.
+vi.mock('../remote-launch.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../remote-launch.js')>(),
   parkRemoteWorker: vi.fn(),
-  finalizeRemoteWorker: vi.fn(),
+  finalizeRemoteWorker: vi.fn(async (): Promise<RemoteFinalizeResult> => ({ outcome: 'removed', warnings: [] })),
 }));
 // The team config is read from memory, because a remote worker's `remote` field is set in the config this test builds.
 vi.mock('../monitor.js', async (importOriginal) => ({
@@ -282,7 +283,7 @@ describe('retryTeamTask on a remote worker', () => {
 
     expect(await retry()).toEqual({
       ok: false,
-      error: 'worker_stop_unverified',
+      error: 'worker_remote_stop_unverified:host_error',
       context: { team: TEAM, task: '2', command: 'retry', worker: WORKER },
     });
     expect(steps).toEqual(['park']);
@@ -313,7 +314,7 @@ describe('retryTeamTask on a remote worker', () => {
 
     expect(await retry()).toEqual({
       ok: false,
-      error: 'worker_stop_unverified',
+      error: 'worker_remote_stop_unverified:worker_missing',
       context: { team: TEAM, task: '2', command: 'retry', worker: WORKER },
     });
     expect(steps).toEqual(['park']);
@@ -343,6 +344,12 @@ describe('retryTeamTask on a remote worker', () => {
     expect(await retry()).toMatchObject({ ok: true });
     expect(parkRemoteWorker).not.toHaveBeenCalled();
     expect(steps).toEqual(['kill', 'config', 'start']);
+  });
+
+  it('tells the user that the host did not confirm a remote stop, and that nothing was started again', () => {
+    expect(teamCommandErrorText('worker_remote_stop_unverified:worker_missing', { worker: WORKER })).toBe(
+      'worker-1 did not stop on its host, so nothing was started again. Check the connection to the host and the grant, then run the same command again.',
+    );
   });
 
   it('names the worker and the new team in the refusal of a model or effort change', () => {

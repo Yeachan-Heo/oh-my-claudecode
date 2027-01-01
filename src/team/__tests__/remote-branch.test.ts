@@ -10,7 +10,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SshHost } from '../../lib/ssh-hosts.js';
-import { fetchRemoteBranch, type RemoteBranchSpec } from '../remote-branch.js';
+import { continuesHead, fetchRemoteBranch, type RemoteBranchSpec } from '../remote-branch.js';
 import { transfer, type TransferOptions, type TransferReply } from '../remote-transfer.js';
 
 vi.mock('../remote-transfer.js', () => ({ transfer: vi.fn() }));
@@ -46,6 +46,12 @@ function git(cwd: string, ...args: string[]): string {
       GIT_COMMITTER_EMAIL: 'test@example.com',
     },
   }).trim();
+}
+
+/** Turns off the background housekeeping git starts after a commit, fetch or merge, which could write into the repository after the test. */
+function quietRepo(repo: string): void {
+  git(repo, 'config', 'gc.auto', '0');
+  git(repo, 'config', 'maintenance.auto', 'false');
 }
 
 function commitFile(repo: string, name: string, text: string, message: string): string {
@@ -89,10 +95,12 @@ function specOf(
   return { host: HOST, workerId: WORKER_ID, repo: leader, worktree, branch: BRANCH, fetchedHead, saveFetchedHead };
 }
 
-const BRANCH_SWITCHED_MESSAGE = `The host's worker branch does not hold the worker's commits. On the host, run git switch omc-remote/${WORKER_ID}, then run the same command again.`;
+const BRANCH_SWITCHED_MESSAGE = `The host's worker branch does not hold the worker's commits. On the host, run git switch omc-remote/${WORKER_ID}.`;
 
-function rewrittenMessage(sent: string): string {
-  return `Commit ${sent} was already sent to the leader and is no longer in your branch. Run git reset --soft ${sent}, commit the result, then run the same command again.`;
+const NOT_ON_BRANCH_MESSAGE = `The leader's copy of the worker does not have omc-team/team-a/worker-1 checked out, so the branch was not moved. Check out omc-team/team-a/worker-1 in that copy. Or, on omc-team/team-a/worker-1, run git merge --ff-only refs/omc/remote/team-a-worker-1-0123456789abcdef to move it by hand.`;
+
+function rewrittenMessage(commit: string): string {
+  return `Commit ${commit} is on ${BRANCH} but not in the history of the host's worker branch, so the branch was not moved. If the host checked out another branch, run git switch omc-remote/${WORKER_ID} on the host. If the host holds ${commit} and its history was rewritten, run git reset --soft ${commit} on the host, then commit the result. If ${commit} was committed in the leader's copy of the worker, keep it with git branch ${BRANCH}-leader ${commit}, then run git reset --keep ${LEADER_REF} on ${BRANCH} in that copy, because that ref holds the host's commits.`;
 }
 
 beforeEach(() => {
@@ -107,13 +115,16 @@ beforeEach(() => {
   origin = join(root, 'origin');
   mkdirSync(origin);
   git(origin, 'init', '-q', '-b', 'main');
+  quietRepo(origin);
   base = commitFile(origin, 'base.txt', 'base\n', 'base');
   leader = join(root, 'leader');
   git(root, 'clone', '-q', origin, leader);
+  quietRepo(leader);
   worktree = join(root, 'worktree');
   git(leader, 'worktree', 'add', '-q', '-b', BRANCH, worktree, base);
   hostRepo = join(root, 'host');
   git(root, 'clone', '-q', origin, hostRepo);
+  quietRepo(hostRepo);
   git(hostRepo, 'checkout', '-q', '-b', `omc-remote/${WORKER_ID}`);
 
   transferMock.mockReset();
@@ -128,6 +139,20 @@ afterEach(() => {
   }
   savedEnv.clear();
   rmSync(root, { recursive: true, force: true });
+});
+
+describe('continuesHead', () => {
+  it('is true for the same commit and its descendants, and false for an older commit or one on another line', async () => {
+    const older = commitFile(leader, 'a.txt', 'a\n', 'older');
+    const newer = commitFile(leader, 'b.txt', 'b\n', 'newer');
+    git(leader, 'checkout', '-q', '-b', 'sibling', older);
+    const sibling = commitFile(leader, 'c.txt', 'c\n', 'sibling');
+
+    expect(await continuesHead(leader, older, older)).toBe(true);
+    expect(await continuesHead(leader, older, newer)).toBe(true);
+    expect(await continuesHead(leader, newer, older)).toBe(false);
+    expect(await continuesHead(leader, newer, sibling)).toBe(false);
+  });
 });
 
 describe('fetchRemoteBranch', () => {
@@ -155,13 +180,46 @@ describe('fetchRemoteBranch', () => {
     expect(git(worktree, 'rev-parse', 'HEAD')).toBe(second);
   });
 
-  it('takes a commit the leader already has without asking the host', async () => {
+  it('takes the head the leader already holds for the worker without asking the host', async () => {
     const head = hostCommit('one\n');
     await fetchRemoteBranch(specOf(null), head);
     transferMock.mockClear();
 
     expect(await fetchRemoteBranch(specOf(head), head)).toEqual({ fetched_head: head });
     expect(transferMock).not.toHaveBeenCalled();
+  });
+
+  it('asks the host for a commit the leader has on another branch, and does not move the worker branch to it', async () => {
+    const other = commitFile(leader, 'other.txt', 'other\n', 'work on another branch');
+    transferMock.mockResolvedValueOnce({ event: 'file', missing: true, head: base });
+    const save = vi.fn(async (_head: string): Promise<void> => {});
+
+    expect(await fetchRemoteBranch(specOf(null, save), other)).toEqual({
+      fetched_head: null,
+      error: { code: 'remote_branch_switched', message: BRANCH_SWITCHED_MESSAGE },
+    });
+    expect(transferMock).toHaveBeenCalledTimes(1);
+    expect(save).not.toHaveBeenCalled();
+    expect(git(leader, 'rev-parse', BRANCH)).toBe(base);
+    expect(git(worktree, 'rev-parse', 'HEAD')).toBe(base);
+  });
+
+  it('takes the head the host reported when the host committed again before the bundle, and keeps the leader ref at that head', async () => {
+    const reported = hostCommit('one\n');
+    transferMock.mockImplementationOnce(async (host, request, options) => {
+      hostCommit('two\n');
+      const reply = await serveBundle(host, request, options);
+      if (reply.event !== 'file') throw new Error('the test host sends a bundle');
+      return { ...reply, head: reported };
+    });
+    const save = vi.fn(async (_head: string): Promise<void> => {});
+
+    expect(await fetchRemoteBranch(specOf(null, save), reported)).toEqual({ fetched_head: reported });
+
+    expect(git(leader, 'rev-parse', LEADER_REF)).toBe(reported);
+    expect(git(leader, 'rev-parse', BRANCH)).toBe(reported);
+    expect(git(worktree, 'rev-parse', 'HEAD')).toBe(reported);
+    expect(save).toHaveBeenCalledWith(reported);
   });
 
   it('refuses a bundle whose head is not the head the host reported, and does not save it', async () => {
@@ -202,6 +260,20 @@ describe('fetchRemoteBranch', () => {
     });
     expect(save).not.toHaveBeenCalled();
     expect(git(leader, 'rev-parse', BRANCH)).toBe(base);
+  });
+
+  it('takes the base as the head of a worker with no commit of its own, and sets the leader ref to it, when the host reports it missing', async () => {
+    // The host's branch is at the base and holds nothing after it, so the bundle is missing; the base is in the leader, and no ref is set yet.
+    transferMock.mockResolvedValueOnce({ event: 'file', missing: true, head: base });
+    const save = vi.fn(async (_head: string): Promise<void> => {});
+
+    expect(await fetchRemoteBranch(specOf(null, save), base)).toEqual({ fetched_head: base });
+
+    expect(transferMock).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledWith(base);
+    expect(git(leader, 'rev-parse', LEADER_REF)).toBe(base);
+    expect(git(leader, 'rev-parse', BRANCH)).toBe(base);
+    expect(git(worktree, 'rev-parse', 'HEAD')).toBe(base);
   });
 
   it('refuses a head that is not a commit id, and a worker id that is not a remote worker id, before it asks the host', async () => {
@@ -260,6 +332,44 @@ describe('fetchRemoteBranch', () => {
     expect(git(leader, 'rev-parse', BRANCH)).toBe(sent);
   });
 
+  it('reports a commit the leader made on the worker branch, and does not say the host sent it', async () => {
+    const own = commitFile(worktree, 'leader.txt', 'leader\n', 'leader work');
+    const head = hostCommit('one\n');
+    const save = vi.fn(async (_head: string): Promise<void> => {});
+    expect(() => git(hostRepo, 'cat-file', '-e', own)).toThrow();
+
+    const result = await fetchRemoteBranch(specOf(null, save), head);
+
+    expect(result.fetched_head).toBe(head);
+    expect(result.error?.code).toBe('remote_history_rewritten');
+    expect(result.error?.message).not.toContain('already sent');
+    expect(result.error?.message).toBe(rewrittenMessage(own));
+    expect(save).toHaveBeenCalledWith(head);
+    expect(git(leader, 'rev-parse', BRANCH)).toBe(own);
+    expect(git(worktree, 'rev-parse', 'HEAD')).toBe(own);
+  });
+
+  it('keeps a leader commit on the branch the message names, and the next fetch moves the worker branch', async () => {
+    const own = commitFile(worktree, 'leader.txt', 'leader\n', 'leader work');
+    const head = hostCommit('one\n');
+    const result = await fetchRemoteBranch(specOf(null), head);
+    const keep = `git branch ${BRANCH}-leader ${own}`;
+    const reset = `git reset --keep ${LEADER_REF}`;
+
+    expect(result).toEqual({ fetched_head: head, error: { code: 'remote_history_rewritten', message: rewrittenMessage(own) } });
+    expect(result.error?.message).toContain(keep);
+    expect(result.error?.message).toContain(reset);
+    for (const command of [keep, reset]) git(worktree, ...command.split(' ').slice(1));
+    expect(git(leader, 'rev-parse', `${BRANCH}-leader`)).toBe(own);
+    expect(git(worktree, 'rev-parse', 'HEAD')).toBe(head);
+
+    const next = hostCommit('two\n');
+    expect(await fetchRemoteBranch(specOf(head), next)).toEqual({ fetched_head: next });
+    expect(git(leader, 'rev-parse', BRANCH)).toBe(next);
+    expect(git(worktree, 'rev-parse', 'HEAD')).toBe(next);
+    expect(git(leader, 'rev-parse', `${BRANCH}-leader`)).toBe(own);
+  });
+
   it('fast-forwards the worker branch once the host commits on top of the sent commit, as the message advises', async () => {
     const sent = hostCommit('one\n');
     await fetchRemoteBranch(specOf(null), sent);
@@ -282,8 +392,42 @@ describe('fetchRemoteBranch', () => {
 
     expect(result.fetched_head).toBe(head);
     expect(result.error?.code).toBe('remote_merge_failed');
+    expect(result.error?.message).toMatch(/^The branch was not moved \([\s\S]+\)\. /);
+    expect(result.error?.message).toContain(`In the leader's copy of the worker, fix what stops git merge --ff-only ${LEADER_REF} on ${BRANCH}.`);
     expect(save).toHaveBeenCalledWith(head);
     expect(git(leader, 'rev-parse', BRANCH)).toBe(base);
+  });
+
+  it('does not move another branch that the leader copy has checked out, and reports the worker branch to check out', async () => {
+    const head = hostCommit('one\n');
+    git(worktree, 'checkout', '-q', '-b', 'other');
+    const save = vi.fn(async (_head: string): Promise<void> => {});
+
+    expect(await fetchRemoteBranch(specOf(null, save), head)).toEqual({
+      fetched_head: head,
+      error: { code: 'remote_merge_failed', message: NOT_ON_BRANCH_MESSAGE },
+    });
+    expect(save).toHaveBeenCalledWith(head);
+    expect(git(leader, 'rev-parse', LEADER_REF)).toBe(head);
+    expect(git(leader, 'rev-parse', BRANCH)).toBe(base);
+    expect(git(worktree, 'symbolic-ref', '-q', 'HEAD')).toBe('refs/heads/other');
+    expect(git(worktree, 'rev-parse', 'HEAD')).toBe(base);
+    expect(git(worktree, 'rev-parse', 'other')).toBe(base);
+  });
+
+  it('does not move a detached leader copy, and reports the worker branch to check out', async () => {
+    const head = hostCommit('one\n');
+    git(worktree, 'checkout', '-q', '--detach');
+    const save = vi.fn(async (_head: string): Promise<void> => {});
+
+    expect(await fetchRemoteBranch(specOf(null, save), head)).toEqual({
+      fetched_head: head,
+      error: { code: 'remote_merge_failed', message: NOT_ON_BRANCH_MESSAGE },
+    });
+    expect(save).toHaveBeenCalledWith(head);
+    expect(git(leader, 'rev-parse', LEADER_REF)).toBe(head);
+    expect(git(leader, 'rev-parse', BRANCH)).toBe(base);
+    expect(git(worktree, 'rev-parse', 'HEAD')).toBe(base);
   });
 
   describe.skipIf(process.platform === 'win32')('hooks', () => {

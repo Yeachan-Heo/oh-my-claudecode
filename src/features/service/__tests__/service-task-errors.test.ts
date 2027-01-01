@@ -190,6 +190,22 @@ describe('omc service status when a task query fails', () => {
     expect(rows.find((row) => row.name === 'recover')).toMatchObject({ state: 'not installed' });
   });
 
+  it('keeps the query error as the reason when session recording is off', async () => {
+    fake.registered.add('recover');
+    fake.failing.add('recover');
+
+    const code = await serviceCommand(['status', '--json']);
+
+    expect(code).toBe(0);
+    const rows = JSON.parse(printed(logSpy)) as { name: string; state: string; reason: string | null }[];
+    const recover = rows.find((row) => row.name === 'recover');
+    expect(recover).toMatchObject({
+      state: 'unknown',
+      reason: expect.stringContaining('cannot query \\OMC\\recover: spawnSync schtasks ETIMEDOUT'),
+    });
+    expect(recover?.reason).toContain('session recording is off');
+  });
+
   it('reports the failed query from serviceStatus, not as a missing service', () => {
     fake.registered.add('wait');
     fake.failing.add('wait');
