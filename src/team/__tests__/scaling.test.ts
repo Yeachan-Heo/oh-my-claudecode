@@ -15,6 +15,7 @@ import { getOmcRoot } from '../../lib/worktree-paths.js';
 import type { TmuxServerIdentity } from '../types.js';
 import type { PluginConfig } from '../../shared/types.js';
 import type { PaneProcessTree, PaneTreeTermination } from '../tmux-session.js';
+import type { ReturnReleasedWorkerResult } from '../state/tasks.js';
 import { removeWithPushGuards } from './push-guard-cleanup.js';
 
 const tmuxUtilsMocks = vi.hoisted(() => ({
@@ -37,6 +38,7 @@ const teamOpsMocks = vi.hoisted(() => ({
   teamWriteWorkerIdentity: vi.fn(),
   teamReadWorkerStatus: vi.fn(),
   teamAppendEvent: vi.fn(),
+  teamReturnTasksOfReleasedWorker: vi.fn(async (_teamName: string, workerName: string): Promise<ReturnReleasedWorkerResult> => ({ ok: true, taskIds: [`${workerName}-task`] })),
   writeAtomic: vi.fn(),
 }));
 
@@ -234,6 +236,7 @@ vi.mock('../team-ops.js', () => ({
   teamWriteWorkerIdentity: teamOpsMocks.teamWriteWorkerIdentity,
   teamReadWorkerStatus: teamOpsMocks.teamReadWorkerStatus,
   teamAppendEvent: teamOpsMocks.teamAppendEvent,
+  teamReturnTasksOfReleasedWorker: teamOpsMocks.teamReturnTasksOfReleasedWorker,
   writeAtomic: teamOpsMocks.writeAtomic,
 }));
 
@@ -2802,6 +2805,7 @@ describe('scaleUp duplicate worker guard', () => {
         { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
 
       expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+      expect(result).not.toHaveProperty('releaseArchives');
       expect(tmuxSessionMocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ provider: 'herdr', paneId: 'w1:p2' }));
     } finally {
       if (previousLiveness) tmuxSessionMocks.getWorkerLiveness.mockImplementation(previousLiveness);
@@ -2810,6 +2814,94 @@ describe('scaleUp duplicate worker guard', () => {
       if (previousLaunch) workerLaunchMocks.loadWorkerLaunchAttempt.mockImplementation(previousLaunch);
       else workerLaunchMocks.loadWorkerLaunchAttempt.mockReset();
     }
+  });
+
+  it('resumes an effects-phase scale down of a dead owner when it is released, for the same workers', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+      active_scale_down: {
+        operation_id: 'effects-dead-owner', phase: 'effects', instance_id: TEAM_INSTANCE_ID, pid: 999_999,
+        process_started_at: 'dead-process',
+        workers: [{ name: 'worker-2', pane_id: '%2', launch_attempt_id: 'attempt-2', provider: 'claude',
+          launch_descriptor: { ...FIXTURE_LAUNCH_DESCRIPTOR, args: [...FIXTURE_LAUNCH_DESCRIPTOR.args] } }],
+        state_revision: 4,
+        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      },
+    });
+    processIdentityMocks.isProcessIdentityDead.mockReturnValue(true);
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], force: true, release: true },
+      {} as NodeJS.ProcessEnv);
+
+    expect(result).toMatchObject({ ok: true, removedWorkers: ['worker-2'], newWorkerCount: 1, returnedTaskIds: ['worker-2-task'] });
+    expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1']);
+    // the resume reclaims the fence of the dead owner
+    expect(monitorMocks.saveTeamConfigAtRevision.mock.calls.some((call) => (call[4] as { reclaim?: unknown } | undefined)?.reclaim !== undefined)).toBe(true);
+  });
+
+  it('returns the path of the release archive it wrote for the released worker', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+      active_scale_down: {
+        operation_id: 'effects-dead-owner', phase: 'effects', instance_id: TEAM_INSTANCE_ID, pid: 999_999,
+        process_started_at: 'dead-process',
+        workers: [{ name: 'worker-2', pane_id: '%2', launch_attempt_id: 'attempt-2', provider: 'claude',
+          launch_descriptor: { ...FIXTURE_LAUNCH_DESCRIPTOR, args: [...FIXTURE_LAUNCH_DESCRIPTOR.args] } }],
+        state_revision: 4,
+        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      },
+    });
+    processIdentityMocks.isProcessIdentityDead.mockReturnValue(true);
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], force: true, release: true },
+      {} as NodeJS.ProcessEnv);
+
+    expect(result).toMatchObject({
+      ok: true,
+      releaseArchives: [{ worker: 'worker-2', path: expect.stringMatching(/\/releases\/worker-2-[^/]+\.json$/) }],
+    });
+    expect(teamOpsMocks.writeAtomic).toHaveBeenCalledWith(
+      expect.stringMatching(/\/releases\/worker-2-[^/]+\.json$/),
+      expect.any(String),
+    );
+  });
+
+  it('refuses a release while another worker\'s failed scale down is unfinished, and changes nothing', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2' },
+      ],
+      active_scale_down: {
+        operation_id: 'failed-dead-owner', phase: 'failed', instance_id: TEAM_INSTANCE_ID, pid: 999_999,
+        process_started_at: 'dead-process', workers: [{ name: 'worker-2', pane_id: '%2' }],
+        state_revision: 4, failure_reason: 'pane_cleanup_failed',
+        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      },
+    });
+    processIdentityMocks.isProcessIdentityDead.mockReturnValue(true);
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-1'], force: true, release: true },
+      {} as NodeJS.ProcessEnv);
+
+    expect(result).toEqual({ ok: false, error: 'release_unfinished:worker-2' });
+    expect(monitorMocks.saveTeamConfigAtRevision).not.toHaveBeenCalled();
+    expect(gitWorktreeMocks.removeWorkerWorktree).not.toHaveBeenCalled();
+    expect(config.active_scale_down).toMatchObject({ operation_id: 'failed-dead-owner', phase: 'failed' });
   });
 
   describe('retired worker record of a scale down', () => {

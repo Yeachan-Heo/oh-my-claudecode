@@ -16,6 +16,8 @@ export interface TeamCommandErrorContext {
   count?: number;
   /** Error code of a step that a command could not finish. */
   code?: string;
+  /** Free text of a step that a command could not finish, shown after the text of its code. */
+  detail?: string;
 }
 
 function oneLine(text: string): string {
@@ -76,6 +78,14 @@ export function teamCommandErrorText(code: string, context: TeamCommandErrorCont
     case 'retry_worker_not_started':
       return `Task ${context.task} is assigned to ${context.worker}, but the worker did not start: ${context.code}. `
         + 'Run the same command again.';
+    case 'release_unfinished':
+      return `Release of ${context.worker} is unfinished. Run: omc team release ${context.team} ${context.worker}`;
+    case 'task_release_failed':
+      return `Task ${context.task} could not go back to the queue, so ${context.worker} was not released. `
+        + `Run the same command again: omc team release ${context.team} ${context.worker}`;
+    case 'release_archive_failed':
+      return `The release record of ${context.worker} could not be written: ${oneLine(context.detail ?? '')}. `
+        + `Fix the cause, then run: omc team release ${context.team} ${context.worker}`;
     default:
       return code;
   }

@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, beforeEach, vi, type MockInstance } from 'vitest';
-import { existsSync } from 'fs';
+import { existsSync, realpathSync } from 'fs';
 import { mkdtemp, rm, mkdir, writeFile } from 'fs/promises';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
@@ -10,6 +10,9 @@ import { teamCommand, parseTeamArgs, buildTeamLaunchTasks, resolveAvailableTeamN
 import { executeTeamApiOperation } from '../../../team/api-interop.js';
 import { retryTeamTask } from '../../../team/task-retry.js';
 import { teamCommandErrorText } from '../../../team/team-command-errors.js';
+import { readTeamConfig } from '../../../team/monitor.js';
+import { scaleDown } from '../../../team/scaling.js';
+import { getWorkerProviderLiveness } from '../../../team/worker-provider-liveness.js';
 
 const autoMergeMocks = vi.hoisted(() => ({
   startTeamV2: vi.fn(),
@@ -42,6 +45,22 @@ vi.mock('../../../team/team-takeover.js', async (importOriginal) => {
     takeoverTeam: vi.fn(actual.takeoverTeam),
     isFormerLeaderSession: vi.fn(actual.isFormerLeaderSession),
   };
+});
+
+// The release calls are spies that keep the real implementation unless a test sets a result for them.
+vi.mock('../../../team/monitor.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../team/monitor.js')>();
+  return { ...actual, readTeamConfig: vi.fn(actual.readTeamConfig) };
+});
+
+vi.mock('../../../team/scaling.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../team/scaling.js')>();
+  return { ...actual, scaleDown: vi.fn(actual.scaleDown) };
+});
+
+vi.mock('../../../team/worker-provider-liveness.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../team/worker-provider-liveness.js')>();
+  return { ...actual, getWorkerProviderLiveness: vi.fn(actual.getWorkerProviderLiveness) };
 });
 
 /** Helper: capture console.log output during a callback */
@@ -1516,5 +1535,179 @@ describe('omc team retry', () => {
     await teamCommand(['api', 'retry-task', '--help']);
     expect(logs[0]).toContain('Usage: omc team api retry-task');
     expect(logs[0]).toContain('override_reason');
+  });
+});
+
+describe('omc team release', () => {
+  const RELEASE_TEAM = 'release-team';
+  const RELEASE_USAGE = 'Usage: omc team release <team-name> <worker> [--force]';
+  let wd: string;
+  let previousCwd: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousOmcWorker: string | undefined;
+  let previousOmxWorker: string | undefined;
+  let logSpy: MockInstance<typeof console.log>;
+  let errorSpy: MockInstance<typeof console.error>;
+  let logs: string[];
+  let errors: string[];
+
+  beforeEach(async () => {
+    wd = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-team-release-')));
+    previousCwd = process.cwd();
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousOmcWorker = process.env.OMC_TEAM_WORKER;
+    previousOmxWorker = process.env.OMX_TEAM_WORKER;
+    delete process.env.OMC_TEAM_WORKER;
+    delete process.env.OMX_TEAM_WORKER;
+    process.env.HOME = wd;
+    process.env.USERPROFILE = wd;
+    process.chdir(wd);
+    logs = [];
+    errors = [];
+    logSpy = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { logs.push(args.map(String).join(' ')); });
+    errorSpy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')); });
+    autoMergeMocks.startTeamV2.mockClear();
+    process.exitCode = undefined;
+  });
+
+  afterEach(async () => {
+    process.chdir(previousCwd);
+    logSpy.mockRestore();
+    errorSpy.mockRestore();
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousOmcWorker === undefined) delete process.env.OMC_TEAM_WORKER;
+    else process.env.OMC_TEAM_WORKER = previousOmcWorker;
+    if (previousOmxWorker === undefined) delete process.env.OMX_TEAM_WORKER;
+    else process.env.OMX_TEAM_WORKER = previousOmxWorker;
+    process.exitCode = undefined;
+    vi.mocked(readTeamConfig).mockReset();
+    vi.mocked(scaleDown).mockReset();
+    vi.mocked(getWorkerProviderLiveness).mockReset();
+    await rm(wd, { recursive: true, force: true }).catch(() => {});
+  });
+
+  it.each<[string, string[]]>([
+    ['no team and no worker', ['release']],
+    ['no worker', ['release', RELEASE_TEAM]],
+    ['an extra positional argument', ['release', RELEASE_TEAM, 'worker-1', 'extra']],
+    ['an unknown flag', ['release', RELEASE_TEAM, 'worker-1', '--all']],
+  ])('prints usage, exits 1 and starts no team for %s', async (_label, args) => {
+    await teamCommand(args);
+
+    expect(errors).toEqual([RELEASE_USAGE]);
+    expect(process.exitCode).toBe(1);
+    expect(autoMergeMocks.startTeamV2).not.toHaveBeenCalled();
+  });
+
+  it('refuses a worker process with leader_only and exits 1', async () => {
+    process.env.OMC_TEAM_WORKER = `${RELEASE_TEAM}/worker-1`;
+
+    await teamCommand(['release', RELEASE_TEAM, 'worker-2']);
+
+    expect(errors).toEqual(['A team worker cannot run this command. Ask the leader.']);
+    expect(process.exitCode).toBe(1);
+    expect(autoMergeMocks.startTeamV2).not.toHaveBeenCalled();
+  });
+
+  it('prints the no-state text and exits 1 when the team does not exist', async () => {
+    await teamCommand(['release', RELEASE_TEAM, 'worker-1']);
+
+    expect(errors).toEqual([`No team state found for ${RELEASE_TEAM}.`]);
+    expect(process.exitCode).toBe(1);
+    expect(autoMergeMocks.startTeamV2).not.toHaveBeenCalled();
+  });
+
+  describe('a release that succeeds', () => {
+    const WORKER_1 = 'worker-1';
+    const WORKER_2 = 'worker-2';
+    type TeamConfigOf = Awaited<ReturnType<typeof readTeamConfig>>;
+    const teamWith = (...names: string[]): TeamConfigOf =>
+      ({ workers: names.map((name) => ({ name })) }) as unknown as TeamConfigOf;
+    let ARCHIVE: string;
+
+    beforeEach(() => {
+      ARCHIVE = join(wd, '.omc', 'state', 'team', RELEASE_TEAM, 'releases', 'release-operation.json');
+      // Worker-1 is the only live worker; the released worker is never alive.
+      vi.mocked(getWorkerProviderLiveness).mockImplementation(async (_team, _cwd, _instance, worker) =>
+        worker.name === WORKER_1 ? 'alive' : 'dead');
+    });
+
+    it('gives the tasks of the released worker to a live worker and prints the record', async () => {
+      // The first read is the config before the release; the second, for the hand-off, is the config after it.
+      vi.mocked(readTeamConfig)
+        .mockResolvedValueOnce(teamWith(WORKER_1, WORKER_2))
+        .mockResolvedValueOnce(teamWith(WORKER_1));
+      vi.mocked(scaleDown).mockResolvedValueOnce({
+        ok: true,
+        removedWorkers: [WORKER_2],
+        newWorkerCount: 1,
+        returnedTaskIds: ['3'],
+        releaseArchives: [{ worker: WORKER_2, path: ARCHIVE }],
+      });
+
+      await teamCommand(['release', RELEASE_TEAM, WORKER_2]);
+
+      expect(scaleDown).toHaveBeenCalledWith(RELEASE_TEAM, expect.any(String), { workerNames: [WORKER_2], force: false, release: true });
+      expect(logs).toEqual([
+        'Released worker-2. The other workers keep running.',
+        'Task 3 has no worker now. Give it to worker-1 with:',
+        `  omc team api send-message --input '${JSON.stringify({ team_name: RELEASE_TEAM, from_worker: 'leader-fixed', to_worker: WORKER_1, body: 'Claim task 3 and do it.' })}' --json`,
+        `Record: ${ARCHIVE}`,
+      ]);
+      expect(errors).toEqual([]);
+      expect(process.exitCode).toBeUndefined();
+    });
+
+    it('keeps the worktree with unsaved work of the released worker and prints where it is', async () => {
+      const KEPT = join(wd, '.omc', 'state', 'team', RELEASE_TEAM, 'worktrees', WORKER_2);
+      vi.mocked(readTeamConfig).mockResolvedValueOnce(teamWith(WORKER_1, WORKER_2));
+      vi.mocked(scaleDown).mockResolvedValueOnce({
+        ok: true,
+        removedWorkers: [WORKER_2],
+        newWorkerCount: 1,
+        keptWorktrees: [{ worker: WORKER_2, path: KEPT, branch: 'omc-team/release-team/worker-2', reason: 'worktree_dirty' }],
+        returnedTaskIds: [],
+        releaseArchives: [{ worker: WORKER_2, path: ARCHIVE }],
+      });
+
+      await teamCommand(['release', RELEASE_TEAM, WORKER_2, '--force']);
+
+      expect(scaleDown).toHaveBeenCalledWith(RELEASE_TEAM, expect.any(String), { workerNames: [WORKER_2], force: true, release: true });
+      expect(logs).toEqual([
+        'Released worker-2. The other workers keep running.',
+        `Kept its worktree with unsaved work: ${KEPT} (worktree_dirty)`,
+        `Record: ${ARCHIVE}`,
+      ]);
+      expect(errors).toEqual([]);
+      expect(process.exitCode).toBeUndefined();
+    });
+
+    it('releases the last worker, names the shutdown step, and says no worker can take its task', async () => {
+      vi.mocked(readTeamConfig)
+        .mockResolvedValueOnce(teamWith(WORKER_1))
+        .mockResolvedValueOnce(teamWith());
+      vi.mocked(scaleDown).mockResolvedValueOnce({
+        ok: true,
+        removedWorkers: [WORKER_1],
+        newWorkerCount: 0,
+        returnedTaskIds: ['1'],
+        releaseArchives: [{ worker: WORKER_1, path: ARCHIVE }],
+      });
+
+      await teamCommand(['release', RELEASE_TEAM, WORKER_1]);
+
+      expect(logs).toEqual([
+        'Released worker-1. The team has no workers left; stop it with: omc team shutdown release-team.',
+        'Task 1 has no worker now, and no running worker can take it.',
+        `Record: ${ARCHIVE}`,
+      ]);
+      expect(errors).toEqual([]);
+      expect(process.exitCode).toBeUndefined();
+    });
   });
 });

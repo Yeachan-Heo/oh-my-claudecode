@@ -86,8 +86,10 @@ import {
   releaseTaskClaim as releaseTaskClaimImpl,
   renewTaskClaim as renewTaskClaimImpl,
   reopenFailedTask as reopenFailedTaskImpl,
+  returnTasksOfReleasedWorker as returnTasksOfReleasedWorkerImpl,
   type ReopenFailedTaskInput,
   type ReopenFailedTaskResult,
+  type ReturnReleasedWorkerResult,
   extendClaimForQuestion as extendClaimForQuestionImpl,
   listTasks as listTasksImpl,
   createTaskRecord,
@@ -1062,6 +1064,24 @@ export async function teamReopenFailedTask(
     withTaskClaimLock,
     normalizeTask,
     isTerminalTaskStatus: isTerminalTeamTaskStatus,
+    taskFilePath: (tn: string, tid: string, c: string) => canonicalTaskFilePath(tn, tid, c),
+    writeAtomic,
+  });
+}
+
+/** Returns the tasks a released worker still owns to the queue; see returnTasksOfReleasedWorker. */
+export async function teamReturnTasksOfReleasedWorker(
+  teamName: string,
+  workerName: string,
+  cwd: string,
+): Promise<ReturnReleasedWorkerResult> {
+  return returnTasksOfReleasedWorkerImpl(workerName, {
+    teamName,
+    cwd,
+    readTask: teamReadTask,
+    listTaskIds: async () => (await teamListTasks(teamName, cwd)).map((task) => task.id),
+    withTaskClaimLock,
+    normalizeTask,
     taskFilePath: (tn: string, tid: string, c: string) => canonicalTaskFilePath(tn, tid, c),
     writeAtomic,
   });

@@ -1879,7 +1879,7 @@ const internal: GroupFile['internal'] = [
   },
   {
     name: 'OMC_TEAM_SCALING_ENABLED',
-    reason: 'Gate of scaleUp and scaleDown in src/team/scaling.ts; src/team/index.ts exports both for programs, and no command or hook calls them.',
+    reason: 'Gates scaleUp in src/team/scaling.ts only. scaleDown, which omc team release calls, is not gated. A release keeps a worktree with unsaved work on disk and reports it, and gives the tasks of the removed workers back to the queue.',
   },
   {
     name: 'OMC_FLEET_GH_TOKEN',

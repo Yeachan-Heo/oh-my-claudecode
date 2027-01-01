@@ -217,6 +217,24 @@ describe('auto-merge service lifecycle', () => {
     expect(mergeMocks.drainAndStop).not.toHaveBeenCalled();
   });
 
+  it('reconciles again when the worker list changes after a sync and unregisters the removed worker once', async () => {
+    const dir = workdir('worker-list-change');
+    const twoWorkers = lifecycleConfig('worker-list-change', dir);
+    const oneWorker = lifecycleConfig('worker-list-change', dir, { workers: [twoWorkers.workers[0]!], worker_count: 1 });
+    let current = twoWorkers;
+    monitorMocks.readRevisionedTeamConfig.mockImplementation(async () => ({ config: current, stateRevision: 1 }));
+    let polls = 0;
+    await expect(runAutoMergeServiceLoop(inputFor('worker-list-change', dir), {
+      pollIntervalMs: 1000,
+      sleep: async () => {
+        polls += 1;
+        if (polls === 1) current = oneWorker;
+        if (polls === 2) throw new Error('polled');
+      },
+    })).rejects.toThrow('polled');
+    expect(mergeMocks.unregisterWorker.mock.calls.map(([worker]) => worker)).toEqual(['worker-2']);
+  });
+
   it('a shutdown in progress does not end the service until it asks for the drain', async () => {
     const dir = workdir('shutting');
     await reconcileCommittedTeamServices(lifecycleConfig('shutting', dir), dir);
