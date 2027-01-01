@@ -82,6 +82,8 @@ describe('dropped leader work in the history of a worker', () => {
       list('if (isReady()) void enableSlow();'), []],
     ['a call that it replaced with one under a braced condition', list(), list('enableFast();'), [list('if (ready) { enableSlow(); }')],
       list('if (ready) { enableSlow(); }'), []],
+    ['a call that it replaced with one under a braced loop', list(), list('enableFast();'), [list('foreach ($modes as $mode) { enableSlow(); }')],
+      list('foreach ($modes as $mode) { enableSlow(); }'), []],
     ['a call that it replaced with one whose result it keeps', list(), list('enableFast();'), [list('const handle = enableSlow();')],
       list('const handle = enableSlow();'), []],
     ['a separator that it replaced with another one', list(), list('========'), [list('--------')], list('--------'), []],
