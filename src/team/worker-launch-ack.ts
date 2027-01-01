@@ -1941,11 +1941,20 @@ export async function terminateWorkerLaunchProvider(
     || Number(record.pid) <= 0
     || !isValidProcessStartIdentity(record.process_start_identity)) return false;
   if (terminalCleanupVerified) return true;
+  // A reaped terminal written by the launch wrapper before it finishes checking its process group is provisional. Wait for the wrapper to
+  // publish the cleanup proof instead of failing the shutdown while the process group is still being verified.
+  const waitForCleanupProof = async (): Promise<boolean> => {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (await readWorkerLaunchCleanupProof(attempt, record)) return true;
+      if (Date.now() >= deadline) return false;
+      await sleep(20);
+    }
+  };
   if (process.platform !== 'win32') {
     const terminalState = await readWorkerLaunchTerminalState(attempt, record);
-    if (terminalState === 'reaped' || terminalState === 'invalid') {
-      return await readWorkerLaunchCleanupProof(attempt, record);
-    }
+    if (terminalState === 'invalid') return await readWorkerLaunchCleanupProof(attempt, record);
+    if (terminalState === 'reaped') return await waitForCleanupProof();
   }
   if (process.platform !== 'win32' && (!Number.isSafeInteger(record.process_group_id) || Number(record.process_group_id) <= 0)) return false;
   const terminationRequestPath = `${attempt.startedPath}.termination-request`;
@@ -2010,17 +2019,15 @@ export async function terminateWorkerLaunchProvider(
   // pre-signal window, but cannot make a cross-process file read and signal
   // atomic; a terminal can still arrive after this observation.
   const terminalState = await readWorkerLaunchTerminalState(attempt, record);
-  if (terminalState === 'reaped' || terminalState === 'invalid') {
-    return await readWorkerLaunchCleanupProof(attempt, record);
-  }
+  if (terminalState === 'invalid') return await readWorkerLaunchCleanupProof(attempt, record);
+  if (terminalState === 'reaped') return await waitForCleanupProof();
   const deadlineAt = new Date(Date.now() + timeoutMs).toISOString();
   const result = await terminateOwnedProcessGroup({
     pid: record.pid!, expectedStartIdentity: record.process_start_identity,
     processGroupId: record.process_group_id!, deadlineAt, force: true,
   });
-  if (result === 'already-dead' || result === 'identity-mismatch') {
-    return await readWorkerLaunchCleanupProof(attempt, record);
-  }
+  if (result === 'already-dead') return await waitForCleanupProof();
+  if (result === 'identity-mismatch') return await readWorkerLaunchCleanupProof(attempt, record);
   if (result !== 'terminated') return false;
   const deadline = Date.parse(deadlineAt);
   while (Date.now() < deadline) {
