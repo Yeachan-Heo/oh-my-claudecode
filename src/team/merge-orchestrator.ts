@@ -794,19 +794,20 @@ function trialMergeTree(
   }
 }
 
-/** The strategies and strategy options of the merge options that the branch checked out at `cwd` has. */
+/** The merge strategies, in the order that Git tries them, and strategy options for the branch checked out at `cwd`. */
 function leaderMergeStrategy(cwd: string): { names: string[]; options: string[] } {
   const strategy = { names: [] as string[], options: [] as string[] };
   const branch = gitOutput(cwd, 'branch', '--show-current');
-  const words = branch ? splitGitCommandLine(gitConfigValue(cwd, `branch.${branch}.mergeOptions`)) : undefined;
-  if (!words) return strategy;
-  const parsed = parseMergeOptions(words, (name, negated, value) => {
+  const words = splitGitCommandLine(branch ? gitConfigValue(cwd, `branch.${branch}.mergeOptions`) : '');
+  const parsed = words && parseMergeOptions(words, (name, negated, value) => {
     const list = name === 's' || name === 'strategy' ? 'names' : name === 'X' || name === 'strategy-option' ? 'options' : undefined;
     if (!list) return;
     if (negated) strategy[list] = [];
     else if (value) strategy[list].push(value.text);
   });
-  return parsed ? strategy : { names: [], options: [] };
+  if (!parsed) return { names: [], options: [] };
+  if (strategy.names.length === 0) strategy.names = gitConfigValue(cwd, 'pull.twohead').split(/\s+/).filter(Boolean);
+  return strategy;
 }
 
 /**
@@ -888,10 +889,11 @@ function versionedHooksFolderChanged(
 ): boolean {
   if (!incomingTree) return false;
   const strategy = leaderMergeStrategy(cwd);
-  // This strategy keeps all files of the leader, and always succeeds when it is tried first. A trial merge cannot run
-  // another strategy than the default.
-  if (strategy.names[0] === 'ours') return false;
-  const isDefault = strategy.names.every(name => name === 'ort' || name === 'recursive');
+  // This strategy keeps all files of the leader and always succeeds, so Git tries no other one after it.
+  const ours = strategy.names.indexOf('ours');
+  if (ours === 0) return false;
+  // A trial merge cannot run another strategy than the default. A later `ours` needs a conflict, which goes to the worker instead.
+  const isDefault = strategy.names.slice(0, ours > 0 ? ours : undefined).every(name => name === 'ort' || name === 'recursive');
   const differs = (left: string, right: string): boolean => {
     const paths = symlinksEnabled ? [relativePath, ...trackedLinksBelow(cwd, left, relativePath)] : [relativePath];
     return paths.some((path) => {
@@ -1298,7 +1300,7 @@ function readMergeConfig(cwd: string, mergerRoot: string, incomingTree?: string)
     settings = parseGitConfigSettings(gitOutputRaw(cwd, 'config', '--null', '--get-regexp',
       '^(core\\.(hookspath|attributesfile|autocrlf|eol|safecrlf|symlinks)|commit\\.gpgsign|gpg\\..*|' +
       'filter\\..+\\.(clean|smudge|process|required)|' +
-      'user\\.(signingkey|useconfigonly)|(user|author|committer)\\.(name|email)|' +
+      'user\\.(signingkey|useconfigonly)|(user|author|committer)\\.(name|email)|pull\\.twohead|' +
       'merge\\.(verifysignatures|default|renormalize|renames|renamelimit|directoryrenames|.+\\.(driver|recursive)))$'));
   } catch (err) {
     if ((err as { status?: number }).status === 1) return []; // No matching keys.
@@ -2485,8 +2487,10 @@ function fastForwardLeaderWorktree(
     const lock = resolveGitReportedPath(leaderWt, gitOutput(leaderWt, 'rev-parse', '--git-path', `refs/heads/${leaderBranch}.lock`));
     if (existsSync(lock)) return { status: 'blocked', worktreePath: leaderWt, detail: `Leader ref is locked: ${lock}` };
     // The merge commit exists already. The leader's merge options would apply a second time: --squash would only stage it, and
-    // -s ours would add another merge.
-    const { args, env } = configSettingsOverrides([{ key: `branch.${leaderBranch}.mergeOptions`, value: '' }]);
+    // -s ours, also as the default of pull.twohead, would add another merge.
+    const { args, env } = configSettingsOverrides([
+      { key: `branch.${leaderBranch}.mergeOptions`, value: '' }, { key: 'pull.twohead', value: 'recursive' },
+    ]);
     const mergeEnv: NodeJS.ProcessEnv = { ...process.env, ...env };
     if (suppressHooks) {
       suppressedHooks = createPostMergeSuppressedHookDir();

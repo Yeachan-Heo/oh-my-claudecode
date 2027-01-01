@@ -11,9 +11,9 @@ describe('dropped leader work in the history of a worker', () => {
 
   /**
    * The leader makes `path` from `before` (no file if undefined) into `dropped`, undoes that, and is reset to where it began. The worker
-   * has the change, commits each of `edits`, merges the undo and resolves it to `kept`, and commits each of `later`.
+   * has the change, commits each of `edits`, merges the undo and resolves it to `kept`, and commits each of `later` (undefined deletes the file).
    */
-  async function run(path: string, before: string | undefined, dropped: string, edits: string[], kept: string | undefined, later: string[]) {
+  async function run(path: string, before: string | undefined, dropped: string, edits: string[], kept: string | undefined, later: Array<string | undefined>, squash = false) {
     const cwd = fixture.workers[0]!.worktreePath;
     if (before !== undefined) commit(config.repoRoot, path, before);
     else commit(config.repoRoot, 'other.txt', 'other\n');
@@ -39,7 +39,17 @@ describe('dropped leader work in the history of a worker', () => {
       git(cwd, 'add', '-A', '.');
     }
     git(cwd, 'commit', '-m', 'Merge the leader');
-    for (const text of later) commit(cwd, path, text);
+    for (const text of later) {
+      if (text !== undefined) commit(cwd, path, text);
+      else {
+        git(cwd, 'rm', '-q', path);
+        git(cwd, 'commit', '-m', 'Delete the file');
+      }
+    }
+    if (squash) {
+      git(cwd, 'reset', '--soft', config.leaderBranch);
+      git(cwd, 'commit', '--allow-empty', '-m', 'Squash the work');
+    }
     commit(cwd, 'newer.txt', 'newer work\n');
     git(config.repoRoot, 'reset', '--hard', base);
     await poll(handle);
@@ -49,6 +59,13 @@ describe('dropped leader work in the history of a worker', () => {
   }
 
   it.each([
+    ['a heading with another word', list(), list('# Fast mode'), [list('# Slow mode')], list('# Slow mode'), []],
+    ['a heading that it wrote anew in its place', list(), list('# Fast'), [list('# Slow')], list('# Slow'), []],
+    ['a line that it moved and then edited', list('one line of text', 'two lines of text'), list('one line of text', 'leader work here', 'two lines of text'),
+      [list('leader work here', 'one line of text', 'two lines of text'), list('one line of text', 'worker work here', 'two lines of text')],
+      list('one line of text', 'worker work here', 'two lines of text'), []],
+    ['a line that it gave another name', list(), list('const limit = readLimit(100);'), [list('const maximum = readLimit(250);')],
+      list('const maximum = readLimit(250);'), []],
     ['a setting that it edited twice', list(), list('mode: fast'), [list('mode: medium'), list('mode: slow')], list('mode: slow'), []],
     ['a setting that it turned into a comment and set again', list(), list('mode: fast'), [list('# mode: fast'), list('mode: slow')], list('mode: slow'), []],
     ['a setting that it edited while it added one above', list(), list('mode: fast'), [list('size: big', 'mode: slow')], list('size: big', 'mode: slow'), []],
@@ -63,6 +80,10 @@ describe('dropped leader work in the history of a worker', () => {
       list('  "a",', '  "slow"'), [list('  "a",', '  "slow",', '  "mine"')]],
     ['an entry below own new lines', list(), list('- fast'), [list('- own one', '- own two', '- fast'), list('- own one', '- own two', '- slow')],
       list('- own one', '- own two', '- slow'), []],
+    ['an entry that it edited and moved while it replaced another one', list('- keep'), list('- fast', '- keep'),
+      [list('- own', '- slow'), list('- slow')], list('- slow'), []],
+    ['a heading that it edited and moved while it replaced another one', list('# Keep'), list('# Fast', '# Keep'),
+      [list('# Own', '# Slow'), list('# Slow')], list('# Slow'), []],
     ['an entry that it edited while it added one below', list(), list('- fast'), [list('- slow', '- own')], list('- slow', '- own'), []],
     ['an entry that it edited while it added one above', list(), list('- fast'), [list('- own', '- slow')], list('- own', '- slow'), []],
     ['an entry that it edited while it added a comment', list(), list('- fast'), [list('# why', '- slow')], list('# why', '- slow'), []],
@@ -85,7 +106,15 @@ describe('dropped leader work in the history of a worker', () => {
   it.each([
     ['edited an equal entry elsewhere, and wrote its own entry after the undo', list('- keep', '- fast'), list('- fast', '- keep', '- fast'),
       [], list('- keep', '- fast'), [list('- keep', '- slow'), list('- slow', '- keep', '- slow')]],
+    ['replaced a line with its own one that uses the name', list('one', 'two', 'three', 'const limit = 5;'),
+      list('const limit = 100;', 'one', 'two', 'three', 'const limit = 5;'), [list('const size = limit;', 'one', 'two', 'three', 'const limit = 5;')],
+      list('const size = limit;', 'one', 'two', 'three', 'const limit = 5;'), []],
+    ['set the same name to another number after the undo', list(), list('timeout: 100'), [], list(), [list('timeout: 250')]],
+    ['wrote a similar line itself after the undo', list(), list('const limit = 100;'), [], list(), [list('const limit = 250; // mine')]],
+    ['wrote a similar heading itself after the undo', list(), list('# Fast mode'), [], list(), [list('# Slow mode')]],
     ['set the same name itself after the undo', list(), list('mode: fast'), [], list(), [list('mode: slow')]],
+    ['deleted the file after the undo and made it again with the same name set', list(), list('mode: fast'), [], list(),
+      [undefined, list('mode: slow')]],
     ['wrote its own JSON entry after the undo', list(), list('  "fast",'), [], list(), [list('  "slow",')]],
     ['replaced the entry with a comment, and wrote two of its own later', list(), list('- fast'), [list('# note')], list('# note'),
       [list('# note', '- slow', '- own')]],
@@ -93,9 +122,22 @@ describe('dropped leader work in the history of a worker', () => {
     ['wrote two entries of its own after the undo', list(), list('- fast'), [], list(), [list('- slow', '- own')]],
     ['wrote its own final boolean after the undo', list(), list('  true'), [], list(), [list('  false')]],
     ['made its own file after the undo of an empty one', undefined, '', ['own text\n'], undefined, ['own text\n']],
-  ] as Array<[string, string | undefined, string, string[], string | undefined, string[]]>)(
+  ] as Array<[string, string | undefined, string, string[], string | undefined, Array<string | undefined>]>)(
     'merges a worker that %s', async (_name, ...args) => {
       expect(await run('data.txt', ...args)).toBe('merged');
+    },
+  );
+
+  it.each([
+    ['holds a worker that edited a setting', 'mode: fast', ['mode: slow'], 'mode: slow', [], 'held'],
+    ['holds a worker that edited an entry', '- fast', ['- slow'], '- slow', [], 'held'],
+    ['holds a worker that edited a heading', '# Fast mode', ['# Slow mode'], '# Slow mode', [], 'held'],
+    ['merges a worker that set the name itself after the undo', 'mode: fast', [], undefined, ['mode: slow'], 'merged'],
+    ['merges a worker that set a number itself after the undo', 'timeout: 100', [], undefined, ['timeout: 250'], 'merged'],
+  ] as Array<[string, string, string[], string | undefined, string[], string]>)(
+    'after a squash, %s', async (_name, dropped, edits, kept, later, expected) => {
+      const text = (line?: string): string => (line === undefined ? list() : list(line));
+      expect(await run('data.txt', list(), list(dropped), edits.map(text), text(kept), later.map(text), true)).toBe(expected);
     },
   );
 
@@ -125,5 +167,37 @@ describe('dropped leader work in the history of a worker', () => {
     await poll(handle);
     expect(leaderFiles().includes('renamed.txt')).toBe(!inherited);
     expect((await handle.drainAndStop()).unmerged).toHaveLength(inherited ? 1 : 0);
+  });
+
+  it.each([
+    ['holds a worker that still has it in a renamed file', true, '', ['edited', 'second']],
+    ['holds a worker that still has it, with spaces, in a renamed file', true, '  ', ['first', 'edited']],
+    ['merges a worker that took it out and renamed the file', false, '', ['edited', 'second']],
+  ])('after the leader dropped a blank line of a YAML text, %s', async (_name, keeps, blankLine, edited) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const text = (blank: boolean, [first, second]: string[] = ['first', 'second']): string => [
+      'text: |', `  ${first}`, ...(blank ? [blankLine] : []), `  ${second}`, ...Array.from({ length: 12 }, (_, i) => `key${i}: ${i}`), '',
+    ].join('\n');
+    commit(config.repoRoot, 'x.yaml', text(false));
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'x.yaml', text(true));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(config.repoRoot, 'x.yaml', text(false));
+    git(cwd, 'mv', 'x.yaml', 'renamed.yaml');
+    commit(cwd, 'renamed.yaml', text(keeps, edited));
+    try {
+      git(cwd, 'merge', '--no-commit', '--no-ff', config.leaderBranch);
+    } catch {
+      // A conflict: the worker resolves it below.
+    }
+    writeFileSync(join(cwd, 'renamed.yaml'), text(keeps, edited));
+    git(cwd, 'add', '-A', '.');
+    git(cwd, 'commit', '-m', 'Merge the leader');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+    expect(leaderFiles().includes('renamed.yaml')).toBe(!keeps);
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(keeps ? 1 : 0);
   });
 });

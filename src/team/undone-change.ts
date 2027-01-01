@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { blobHunksOf, hasEditedEntryOf, hasEditedSettingOf, linesSince, parseHunks, setsTheSame, type Place } from './line-history.js';
+import { blobHunksOf, hasEditedLineOf, KEYWORDS, linesSince, parseHunks, setsTheSame, type Place } from './line-history.js';
 
 const MAX_BUFFER = 256 * 1024 * 1024;
 
@@ -400,31 +400,24 @@ function isCommonLine(repoRoot: string, line: string, dropped: Set<string>, hunk
     && hasLine(repoRoot, leaderSha, line);
 }
 
-/** The diff header that addedByFile() gives `path` between two commits, or undefined when they do not differ. */
-function diffHeaderOf(repoRoot: string, from: string, to: string, path: string): string | undefined {
-  return addedByFile(repoRoot, from, to, 0, [path], true).keys().next().value;
-}
-
 /**
  * The lines, without surrounding space, that `tip` has from this commit of its history: it never wrote them itself. By the
- * header line of the file, because the same line in another file, such as a blank one, can be the worker's own. Each target
- * names the file in `tip` and the header that diff uses for it, so a renamed or copied file is blamed under its new name.
+ * header line of the file, because the same line in another file, such as a blank one, can be the worker's own.
  */
-function inheritedLines(
-  repoRoot: string, commit: string, tip: string, targets: ReadonlyArray<{ name: string; header: string }>,
-): Map<string, Set<string>> {
+function inheritedLines(repoRoot: string, commit: string, tip: string): Map<string, Set<string>> {
   const files = new Map<string, Set<string>>();
-  for (const { name, header } of targets) {
+  for (const [path, { to }] of changedPaths(repoRoot, `${commit}^`, commit)) {
+    if (!to.mode.startsWith('100') || !hasFile(repoRoot, tip, path)) continue;
     const lines = new Set<string>();
+    for (const file of addedByFile(repoRoot, `${commit}^`, commit, 0, [path]).keys()) files.set(file, lines);
     let mine = false;
     for (const line of git(
-      repoRoot, 'blame', '--line-porcelain', '--no-textconv', '--ignore-revs-file=', `${commit}^..${tip}`, '--', name,
+      repoRoot, 'blame', '--line-porcelain', '--no-textconv', '--ignore-revs-file=', `${commit}^..${tip}`, '--', path,
     ).toString('utf-8').split('\n')) {
       if (line.startsWith('\t')) {
         if (mine) lines.add(line.trim());
       } else if (/^[0-9a-f]{40,64} \d+ \d+/.test(line)) mine = line.startsWith(`${commit} `);
     }
-    files.set(header, lines);
   }
   return files;
 }
@@ -441,69 +434,20 @@ export function keepsLinesOf(repoRoot: string, commit: string, base: string, lea
   const [added, notInLeader, own] = [[base, tip], [leaderSha, tip], [`${commit}^`, commit]]
     .map(([from, to]) => addedByFile(repoRoot, from!, to!, 0, [], true)) as [LinesByFile, LinesByFile, LinesByFile];
   const word = (line: string): boolean => /[\p{L}\p{N}]/u.test(line);
-  const changed = Array.from(changedPaths(repoRoot, `${commit}^`, commit))
-    .filter(([, { to }]) => to.mode.startsWith('100')).map(([path]) => path);
-  const renames = changed.length > 0 ? renamesSince(repoRoot, commit, tip, changed) : new Map<string, Set<string>>();
-  const sourceHeaders = new Map<string, string | undefined>();
-  const sourceHeaderOf = (path: string): string | undefined => {
-    if (!sourceHeaders.has(path)) sourceHeaders.set(path, diffHeaderOf(repoRoot, `${commit}^`, commit, path));
-    return sourceHeaders.get(path);
-  };
-  const targets: Array<{ name: string; header: string }> = [];
-  for (const path of changed) {
-    const source = sourceHeaderOf(path);
-    if (source === undefined) continue;
-    const names = new Set<string>();
-    if (hasFile(repoRoot, tip, path)) names.add(path);
-    for (const name of renames.get(path) ?? []) if (hasFile(repoRoot, tip, name)) names.add(name);
-    for (const name of names) {
-      const header = name === path ? source : diffHeaderOf(repoRoot, base, tip, name);
-      if (header !== undefined) targets.push({ name, header });
-    }
-  }
   let inherited: Map<string, Set<string>> | undefined;
   // Where the commit also added lines that the leader has nowhere, the worker's new code can match a common one by chance.
   // A blank line has no text that could match: blame alone tells whether the worker has it from the commit.
   const isFromCommit = (file: string, line: string): boolean => (
-    (inherited ??= inheritedLines(repoRoot, commit, tip, targets)).get(file)?.has(line) === true
+    (inherited ??= inheritedLines(repoRoot, commit, tip)).get(file)?.has(line) === true
   );
   const isInherited = (file: string, line: string, others: string[]): boolean => (
     (line === '' || others.every((other) => other === '' || hasLine(repoRoot, leaderSha, other))) && isFromCommit(file, line)
   );
-  const keeps = (file: string, source: string, line: string): boolean => {
-    const lines = own.get(source)?.flat() ?? [];
+  return keptLines(repoRoot, `${commit}^`, commit, tip, true).some(([file, line]) => {
+    const lines = own.get(file)?.flat() ?? [];
     if (line !== '' && !word(line) && lines.some(word) && !isFromCommit(file, line)) return false;
     return [added, notInLeader].every((byFile) => byFile.get(file)?.flat().includes(line))
       && ((line !== '' && !isCommonLine(repoRoot, line, new Set(lines), notInLeader.get(file)!, leaderSha)) || isInherited(file, line, lines));
-  };
-  if (keptLines(repoRoot, `${commit}^`, commit, tip, true).some(([file, line]) => keeps(file, file, line))) return true;
-  if (targets.length === 0) return false;
-  const lacked = lackedLines(repoRoot, commit, `${commit}^`, true);
-  const sourceLines = new Map<string, Map<number, Set<string>>>();
-  const linesOfSource = (source: string): Map<number, Set<string>> => {
-    let lines = sourceLines.get(source);
-    if (!lines) {
-      lines = new Map();
-      for (const [place, line] of lacked) {
-        const at = place.lastIndexOf('\0');
-        if (place.slice(0, at) === source) lines.set(Number(place.slice(at + 1)), new Set([line]));
-      }
-      sourceLines.set(source, lines);
-    }
-    return lines;
-  };
-  return changed.some((path) => {
-    const source = sourceHeaderOf(path);
-    if (source === undefined) return false;
-    return Array.from(renames.get(path) ?? []).filter((name) => name !== path && hasFile(repoRoot, tip, name)).some((name) => {
-      const target = diffHeaderOf(repoRoot, base, tip, name);
-      if (target === undefined) return false;
-      const kept = linesSince(repoRoot, commit, path, linesOfSource(source), tip, name);
-      if (!kept) return false;
-      const texts = new Set<string>();
-      for (const values of kept.values()) for (const text of values) texts.add(text);
-      return Array.from(texts).some((line) => keeps(target, source, line));
-    });
   });
 }
 
@@ -550,12 +494,6 @@ const withoutValues = (line: string): string => line.replace(
   ),
 );
 
-const KEYWORDS = new Set((
-  'as async await break case class const continue default delete do else enum export extends false final fn for from func function '
-  + 'if import in instanceof interface let mut new null of private protected public readonly return static switch this throw true try '
-  + 'type typeof undefined val var void while yield'
-).split(' '));
-
 /** The names in a line, in order, without its comments, numbers and quoted texts: `limit` for `const limit = 100; // max`. */
 const namesOf = (line: string): string[] => Array.from(new Set(line
   .replace(/"[^"]*"|'[^']*'|`[^`]*`/g, ' ').replace(/\/\*.*?\*\/|\/\/.*$|\s#\s.*$/g, ' ')
@@ -568,15 +506,15 @@ function namesTheSame(line: string, own: string): boolean {
 }
 
 /**
- * Whether `mine` has an edited form of a line that `theirs` adds. Lines that share a word and differ only in a value are one,
+ * The lines that `theirs` adds and `mine` has in an edited form. Lines that share a word and differ only in a value are one,
  * such as `timeout: 100` and `timeout: 250`. So is one that still names the same things, the first one first,
  * such as `const limit = 250; // max`. Otherwise more than half of the words must be the same, and one of them must not be
  * in the leader's file, which can have common words such as `const` too. Equal lines are not edited.
  */
-function editsLineOf(mine: Place, theirs: Place, known: Set<string>): boolean {
+function editedLinesOf(mine: Place, theirs: Place, known: Set<string>): string[] {
   const added = ({ text }: Place): string[] => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!.trim());
   const lines = added(mine);
-  return added(theirs).filter((line) => !lines.includes(line)).some((line) => lines.some((own) => {
+  return added(theirs).filter((line) => !lines.includes(line)).filter((line) => lines.some((own) => {
     const [words, ownWords] = [wordsOf(line), wordsOf(own)];
     const shared = Array.from(words).filter((word) => ownWords.has(word));
     return namesTheSame(line, own) || (shared.length > 0 && withoutValues(line) === withoutValues(own))
@@ -606,8 +544,8 @@ function editsSpaces(mine: Place, theirs: Place): boolean {
 
 /**
  * Whether `tip` changes the leader's file in the place of one of these hunks, and so can have an edited form of it. With `since`, a
- * dropped commit that had the file as `path` and is in the history of `tip`, which has it as `name`, a list entry that the history put in
- * place of a dropped one counts too, whatever its text is, and a setting of the same name counts only if the history edited the dropped one.
+ * dropped commit that had the file as `path` and is in the history of `tip`, which has it as `name`, the history decides what is an edited
+ * form of a dropped line: similar text can be the worker's own, and an edited line can have nothing in common with the first one.
  */
 function editsHunksOf(
   repoRoot: string, leaderSha: string, tip: string, path: string, hunks: Place[], mine = hunksOf(repoRoot, leaderSha, tip, path),
@@ -619,10 +557,10 @@ function editsHunksOf(
   const known = wordsOf(leader && /^100/.test(leader.mode) ? git(repoRoot, 'cat-file', 'blob', leader.sha).toString('utf-8') : '');
   // New work can be where the commits had only added lines, so its place alone says nothing.
   return pairs.some(([own, theirs]) => theirs.start < theirs.end
-    || editsLineOf(own, theirs, known) || editsWordless(own, theirs) || editsSpaces(own, theirs)
-    || (since === undefined && setsTheSame(own, theirs)))
-    || (since !== undefined && (hasEditedEntryOf(repoRoot, since.commit, since.path, tip, since.name, pairs)
-      || hasEditedSettingOf(repoRoot, since.commit, since.path, tip, since.name, pairs)));
+    || editsWordless(own, theirs) || editsSpaces(own, theirs)
+    || (since === undefined && (editedLinesOf(own, theirs, known).length > 0 || setsTheSame(own, theirs))))
+    || (since !== undefined && hasEditedLineOf(repoRoot, since.commit, since.path, tip, since.name, pairs,
+      (own, theirs) => editedLinesOf(own, theirs, known)));
 }
 
 /** The user's configuration must not change output that is parsed: log.showSignature adds the signature check of each commit. */
@@ -756,7 +694,7 @@ function addsEditedCopy(repoRoot: string, formerTip: string, base: string, tip: 
   if (pairs.length === 0) return false;
   const { mode, sha } = changedPaths(repoRoot, base, tip).get(path)!.from;
   const known = wordsOf(/^100/.test(mode) ? git(repoRoot, 'cat-file', 'blob', sha).toString('utf-8') : '');
-  return pairs.some(([mine, theirs]) => editsLineOf(mine, theirs, known) || setsTheSame(mine, theirs));
+  return pairs.some(([mine, theirs]) => editedLinesOf(mine, theirs, known).length > 0 || setsTheSame(mine, theirs));
 }
 
 /**

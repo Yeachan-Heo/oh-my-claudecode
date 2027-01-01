@@ -701,7 +701,7 @@ describe('commit watcher + auto-merge', () => {
       expect(mocks.calls).toContainEqual(expect.objectContaining({
         cwd: repoRoot,
         args: [
-          '-c', `branch.${cfg.leaderBranch}.mergeOptions=`,
+          '-c', `branch.${cfg.leaderBranch}.mergeOptions=`, '-c', 'pull.twohead=recursive',
           'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', 'merged-sha-B',
         ],
       }));

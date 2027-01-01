@@ -361,13 +361,16 @@ describe('auto-merge leader hooksPath', () => {
 
   it.skipIf(process.platform === 'win32').each([
     ['runs the leader hook with its untracked helper when the merge strategy keeps all leader files', '-s ours', true],
+    ['does so when that strategy is the first of several', '-s ours -s ort', true],
+    ['does so once when that strategy is the default one', 'pull.twohead', true],
     ['does so when an earlier strategy in its list is ours', '-s ours -s ort', true],
     ['blocks when the default strategy takes a worker hook that needs an untracked helper', '-s ort', false],
+    ['blocks when the default strategy does so before another one is tried', '-s ort -s ours', false],
   ])('%s', async (_name, options, merges) => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];
     const hook = '.husky/pre-merge-commit';
-    const log = join(repoRoot, '..', `strategy-hook-${merges}.log`);
+    const log = join(repoRoot, '..', 'strategy-hook.log');
     const hookText = (author: string): string => `#!/bin/sh\n. "$(dirname "$0")/_/husky.sh"\necho ${author} >> ${JSON.stringify(log)}\n`;
     const base = commitTrackedHooks(repoRoot, { [hook]: { content: hookText('leader'), mode: 0o755 } });
     git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
@@ -378,7 +381,8 @@ describe('auto-merge leader hooksPath', () => {
     writeFileSync(join(repoRoot, '.husky', '_', '.gitignore'), '*\n');
     writeFileSync(join(repoRoot, '.husky', '_', 'husky.sh'), ':\n');
     git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', `${repoRoot.replace(/\\/g, '/')}/.husky`);
-    git(repoRoot, 'config', '--file', leaderPolicy(), `branch.${leaderBranch}.mergeOptions`, options);
+    const [key, value] = options === 'pull.twohead' ? [options, 'ours'] : [`branch.${leaderBranch}.mergeOptions`, options];
+    git(repoRoot, 'config', '--file', leaderPolicy(), key!, value!);
     const handle = await start();
     await handle.registerWorker(worker.name, base);
 

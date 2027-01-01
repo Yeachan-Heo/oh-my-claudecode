@@ -280,23 +280,6 @@ describe('remerge', () => {
     expect(keepsLinesOf(repo, dropped, base, leader, tip)).toBe(false);
   });
 
-  it('follows a renamed file when checking inherited blank additions', () => {
-    const yaml = (line?: string, edit = false): string => {
-      const lines = ['  line1', ...(line !== undefined ? [line] : []), '  line2', '  line3'];
-      if (edit) lines.splice(lines.indexOf('  line2'), 1, '  line2 edited');
-      return ['key: |', ...lines].join('\n') + '\n';
-    };
-    base = commit({ 'config.yaml': yaml() });
-    const dropped = commit({ 'config.yaml': yaml('  ') });
-    git('checkout', '-q', '-b', 'worker', dropped);
-    git('mv', 'config.yaml', 'renamed.yaml');
-    git('commit', '-q', '-m', 'rename');
-    const tip = commit({ 'renamed.yaml': yaml('  ', true) });
-    git('checkout', '-q', 'lead');
-    commit({ 'config.yaml': yaml() });
-    git('reset', '-q', '--hard', base);
-    expect(keepsLinesOf(repo, dropped, base, base, tip)).toBe(true);
-  });
 
   it.each([
     ['restores', '1'.repeat(40), false],
