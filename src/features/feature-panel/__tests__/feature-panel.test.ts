@@ -1,10 +1,11 @@
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isAdapterActivated, platformAdapter, platformSwitchName } from '../../../notifications/platforms/registry.js';
+import { getUserConfigPath } from '../../../utils/paths.js';
 import { ADAPTERS } from '../adapters/index.js';
-import { FEATURE_REGISTRY, buildRegistry, loadedBySettings, variableOf } from '../registry.js';
+import { FEATURE_REGISTRY, REGISTRY, buildRegistry, loadedBySettings, variableOf } from '../registry.js';
 import { applyChangesWith, keepersOf, loadPanelWith, type PanelDeps } from '../panel.js';
 import type { FeatureEntry, FeatureView, GroupFile, SettingEntry, Source, ViewState } from '../types.js';
 
@@ -115,6 +116,22 @@ describe('feature registry', () => {
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item },
     });
     expect(buildRegistry(sampleFiles([list('t-a', 'a'), list('t-b', 'b')])).features).toHaveLength(2);
+  });
+});
+
+describe('autopilot descriptions match what the skill and the hooks do', () => {
+  it('names the user config file in the config directory of each platform, as the skill does', () => {
+    const entry = FEATURE_REGISTRY.find((feature) => feature.id === 'autopilot-settings');
+    expect(JSON.stringify(entry?.switch)).toContain('$XDG_CONFIG_HOME');
+    expect(JSON.stringify(entry?.switch)).toContain('%APPDATA% on Windows');
+  });
+
+  it('says that a named --workflow run ignores the pause keys', () => {
+    for (const name of ['omc-jsonc:autopilot.pauseAfterExpansion', 'omc-jsonc:autopilot.pauseAfterPlanning']) {
+      const option = REGISTRY.settings.find((setting) => setting.name === name);
+      expect(option, name).toBeDefined();
+      expect(JSON.stringify(option), name).toContain('A named --workflow run');
+    }
   });
 });
 
@@ -379,6 +396,15 @@ describe('a manual switch whose value the code reads', () => {
     ['OMC_MAX_BACKGROUND_TASKS', '4', 'on'],
     ['OMC_MAX_BACKGROUND_TASKS', '', 'depends'],
     ['OMC_MAX_BACKGROUND_TASKS', '51', 'custom'],
+    ['OMC_TEAM_TASK_FAILURE_LIMIT', '3', 'on'],
+    ['OMC_TEAM_TASK_FAILURE_LIMIT', '0', 'off'],
+    ['OMC_TEAM_TASK_FAILURE_LIMIT', ' 0 ', 'off'],
+    ['OMC_TEAM_TASK_FAILURE_LIMIT', '1', 'on'],
+    ['OMC_TEAM_TASK_FAILURE_LIMIT', '100', 'on'],
+    ['OMC_TEAM_TASK_FAILURE_LIMIT', '101', 'off'],
+    ['OMC_TEAM_TASK_FAILURE_LIMIT', 'x', 'off'],
+    ['OMC_TEAM_TASK_FAILURE_LIMIT', '', 'off'],
+    ['OMC_TEAM_TASK_FAILURE_LIMIT', ' ', 'off'],
     ['OMC_BASH_INTERCEPT', 'cat,sed', 'on'],
     ['OMC_BASH_INTERCEPT', 'unknown', 'custom'],
     ['OMC_VIDEO_PROVIDER', ' letta ', 'on'],
@@ -541,6 +567,126 @@ describe('a project directory that is the home directory', () => {
       (candidate) => candidate.id === 'home-switch',
     );
     expect(view).toMatchObject({ state: 'on', source: 'settings' });
+  });
+});
+
+describe('a config key that the project .claude/omc.jsonc sets', () => {
+  const configSwitch: FeatureEntry = {
+    ...sampleFeature('project-config', undefined),
+    switch: { kind: 'config', file: 'omc-jsonc', path: 'autopilot.skipValidation', on: true, off: false },
+  };
+  const registry = buildRegistry(sampleFiles([configSwitch]));
+
+  let home: string;
+  let project: string;
+  let saved: Record<string, string | undefined>;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'omc-project-config-panel-'));
+    project = join(home, 'project');
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    // The user config is read from under this root, never from the developer's own config.
+    saved = { XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, APPDATA: process.env.APPDATA };
+    process.env.XDG_CONFIG_HOME = join(home, 'xdg');
+    process.env.APPDATA = join(home, 'appdata');
+  });
+
+  afterEach(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+  });
+
+  it('shows the value and the source of the project file, with a note that the switch does not change it', () => {
+    writeFileSync(join(project, '.claude', 'omc.jsonc'), JSON.stringify({ autopilot: { skipValidation: true } }));
+    const view = loadPanelWith({ registry, env: {}, cwd: project, home, adapters: ADAPTERS }).features.find(
+      (candidate) => candidate.id === 'project-config',
+    );
+    expect(view).toMatchObject({
+      state: 'on',
+      source: 'project',
+      note: 'This switch saves only the user config; this project uses the value in .claude/omc.jsonc, so change it there.',
+    });
+  });
+
+  it('is held by the project file, so a bundle leaves the user file alone for it', () => {
+    writeFileSync(join(project, '.claude', 'omc.jsonc'), JSON.stringify({ autopilot: { skipValidation: true } }));
+    const view = loadPanelWith({ registry, env: {}, cwd: project, home, adapters: ADAPTERS }).features.find(
+      (candidate) => candidate.id === 'project-config',
+    );
+    expect(view?.held).toBe('.claude/omc.jsonc sets it; change it there.');
+  });
+});
+
+describe('a security flag that the project .claude/omc.jsonc sets', () => {
+  const securitySwitch: FeatureEntry = {
+    ...sampleFeature('project-security', undefined),
+    switch: { kind: 'config', file: 'omc-jsonc', path: 'security.disableRemoteMcp', on: true, off: false },
+  };
+  const registry = buildRegistry(sampleFiles([securitySwitch]));
+
+  let home: string;
+  let project: string;
+  let saved: Record<string, string | undefined>;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'omc-project-security-panel-'));
+    project = join(home, 'project');
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    // The user config is read from under this root, never from the developer's own config.
+    saved = { XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, APPDATA: process.env.APPDATA };
+    process.env.XDG_CONFIG_HOME = join(home, 'xdg');
+    process.env.APPDATA = join(home, 'appdata');
+  });
+
+  afterEach(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+  });
+
+  const writeUserConfig = (disableRemoteMcp: boolean): void => {
+    mkdirSync(dirname(getUserConfigPath()), { recursive: true });
+    writeFileSync(getUserConfigPath(), JSON.stringify({ security: { disableRemoteMcp } }));
+  };
+
+  const viewOf = (): FeatureView | undefined =>
+    loadPanelWith({ registry, env: {}, cwd: project, home, adapters: ADAPTERS }).features.find(
+      (candidate) => candidate.id === 'project-security',
+    );
+
+  it('takes a project false as not set: the user file decides, and no note is shown', () => {
+    writeUserConfig(true);
+    writeFileSync(join(project, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableRemoteMcp: false } }));
+    expect(viewOf()).toMatchObject({ state: 'on', source: 'other-file' });
+    expect(viewOf()?.note).toBeUndefined();
+    expect(viewOf()?.held).toBeUndefined();
+  });
+
+  it('counts a project true: its value shows with the project source and the note, and the switch is held', () => {
+    writeUserConfig(false);
+    writeFileSync(join(project, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableRemoteMcp: true } }));
+    expect(viewOf()).toMatchObject({
+      state: 'on',
+      source: 'project',
+      note: 'This switch saves only the user config; this project uses the value in .claude/omc.jsonc, so change it there.',
+      held: '.claude/omc.jsonc sets it; change it there.',
+    });
+  });
+
+  it('adds the unreadable-project note when the project file cannot be read, and shows the user value', () => {
+    writeUserConfig(true);
+    // The missing closing brace makes the project file invalid JSONC.
+    writeFileSync(join(project, '.claude', 'omc.jsonc'), '{ "security": { "disableRemoteMcp": true }');
+    expect(viewOf()).toMatchObject({
+      state: 'on',
+      source: 'other-file',
+      note: '.claude/omc.jsonc cannot be read, so OMC skips it and the user or default value is shown; fix that file.',
+    });
   });
 });
 

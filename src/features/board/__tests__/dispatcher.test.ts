@@ -191,10 +191,20 @@ const beat = path.join(process.cwd(), 'beat');
 require('node:child_process').spawn('sh', ['-c', 'while true; do date +%s%N > beat; sleep 0.05; done'], { stdio: 'ignore' });
 while (!fs.existsSync(beat)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
 const file = path.join(process.env.FAKE_TASKS_DIR, 'task-1.json');
-const task = JSON.parse(fs.readFileSync(file, 'utf8'));
-task.claim.token = 'stolen';
-fs.writeFileSync(file, JSON.stringify(task));
-setInterval(() => {}, 1000);
+// The dispatcher renews the lease under the claim lock, which this session does not take. A renewal that read the file
+// before the steal renames its own copy over it, so the steal is repeated until a renewal reads it and kills the session.
+const steal = () => {
+  const task = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (task.claim.token === 'stolen') return;
+  task.claim.token = 'stolen';
+  // Written beside the task and renamed over it, so a kill mid-write never leaves a cut-off task file.
+  // The temp name does not match the board's task pattern, so the board never reads it as a task.
+  const tmp = file + '.' + process.pid + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(task));
+  fs.renameSync(tmp, file);
+};
+steal();
+setInterval(steal, 5);
 `);
     const board = openBoard(dir);
     await board.addTask({ subject: 'lost lease', description: '' });
@@ -471,6 +481,43 @@ setInterval(() => {}, 1000);
     expect(task?.metadata?.failed_attempts).toBeUndefined();
   }, 60_000);
 
+  it('a terminal Ctrl+C that also reaches the verify command ends the run and frees the task', async () => {
+    writeFakeClaude('');
+    // A terminal sends SIGINT to the whole foreground group: the run and the verify command both get it, and the command dies of it.
+    writeFileSync(join(dir, 'group-signal-check'), '#!/bin/sh\nkill -INT "$OMC_TEST_RUN_PID"\nkill -INT $$\n');
+    chmodSync(join(dir, 'group-signal-check'), 0o755);
+    vi.stubEnv('PATH', `${dir}${delimiter}${process.env.PATH ?? ''}`);
+    vi.stubEnv('OMC_TEST_RUN_PID', String(process.pid));
+    const board = openBoard(dir);
+    await board.addTask({ subject: 'checked', description: '', verify: 'group-signal-check' });
+
+    expect(await runWith()).toBe(128 + osConstants.signals.SIGINT);
+
+    expect(warned.join('\n')).toContain('stopped by SIGINT; task 1 released');
+    const task = await board.getTask('1');
+    expect(task?.status).toBe('pending');
+    expect(task?.error).toBeUndefined();
+    expect(task?.metadata?.failed_attempts).toBeUndefined();
+  }, 60_000);
+
+  it('a stop signal that arrives just after a failed verify command ends the run before the attempt counts', async () => {
+    writeFakeClaude('');
+    // On a busy machine the run can see the signal only after the command has ended.
+    writeFileSync(join(dir, 'late-signal-check'), '#!/bin/sh\n(sleep 0.1; kill -INT "$OMC_TEST_RUN_PID") </dev/null >/dev/null 2>&1 &\nexit 1\n');
+    chmodSync(join(dir, 'late-signal-check'), 0o755);
+    vi.stubEnv('PATH', `${dir}${delimiter}${process.env.PATH ?? ''}`);
+    vi.stubEnv('OMC_TEST_RUN_PID', String(process.pid));
+    const board = openBoard(dir);
+    await board.addTask({ subject: 'checked', description: '', verify: 'late-signal-check' });
+
+    expect(await runWith()).toBe(128 + osConstants.signals.SIGINT);
+
+    expect(warned.join('\n')).toContain('stopped by SIGINT; task 1 released');
+    const task = await board.getTask('1');
+    expect(task?.status).toBe('pending');
+    expect(task?.metadata?.failed_attempts).toBeUndefined();
+  }, 60_000);
+
   it('a task subject with terminal codes is printed without them', async () => {
     writeFakeClaude('');
     await openBoard(dir).addTask({ subject: 'evil\u001b[2Jsubject', description: '' });
@@ -510,10 +557,20 @@ const pidWritten = setInterval(() => {
     writeFakeClaude(String.raw`
 out = '';
 const file = path.join(process.env.FAKE_TASKS_DIR, 'task-1.json');
-const task = JSON.parse(fs.readFileSync(file, 'utf8'));
-task.claim.token = 'stolen';
-fs.writeFileSync(file, JSON.stringify(task));
-setInterval(() => {}, 1000);
+// The dispatcher renews the lease under the claim lock, which this session does not take. A renewal that read the file
+// before the steal renames its own copy over it, so the steal is repeated until a renewal reads it and kills the session.
+const steal = () => {
+  const task = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (task.claim.token === 'stolen') return;
+  task.claim.token = 'stolen';
+  // Written beside the task and renamed over it, so a kill mid-write never leaves a cut-off task file.
+  // The temp name does not match the board's task pattern, so the board never reads it as a task.
+  const tmp = file + '.' + process.pid + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(task));
+  fs.renameSync(tmp, file);
+};
+steal();
+setInterval(steal, 5);
 `);
     await openBoard(dir).addTask({ subject: 'lost lease', description: '' });
 

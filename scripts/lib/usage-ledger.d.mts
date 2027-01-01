@@ -74,7 +74,17 @@ export interface UsageSummary {
   unattributed: number;
 }
 
+/** A subagent transcript under a subagents folder: `agent` is its file name without `.jsonl`, `cursor` its path below the folder without `.jsonl`. */
+export interface SubagentTranscript {
+  agent: string;
+  path: string;
+  cursor: string;
+}
+
 export const BUCKETS: readonly ['input', 'output', 'cacheCreation', 'cacheRead'];
+
+/** Name of the folder that holds a session's subagent transcripts. */
+export const SUBAGENT_FOLDER: string;
 
 /** Directory of the usage ledgers under the OMC state root. */
 export function usageDir(stateRoot: string): string;
@@ -88,9 +98,16 @@ export function scanTranscript(options: {
   key: string;
   transcriptPath?: string | null;
   agent?: string;
+  cursorKey?: string;
 }): { appended: number; offset: number } | null;
 
-/** Scans the main transcript and the subagent transcripts next to it. null when the main transcript is missing or unreadable, or the ledger cannot be written. */
+/** Folder of the subagent transcripts of a session: `<session>/subagents/`, next to `<session>.jsonl`. */
+export function subagentFolderOf(transcriptPath: string): string;
+
+/** The subagent transcripts under a folder, at any depth. Symbolic links are neither followed nor listed. [] when the folder is missing; throws when a folder cannot be read, unless `onUnreadable` is given: then an unreadable subfolder is passed to it with its error and skipped. */
+export function walkSubagents(folder: string, prefix?: string, onUnreadable?: ((folder: string, error: unknown) => void) | null): SubagentTranscript[];
+
+/** Scans the main transcript and the subagent transcripts under its subagents folder, at any depth. null when the main transcript is missing or unreadable, or the ledger cannot be written. */
 export function scanSessionUsage(options: {
   stateRoot: string;
   key: string;

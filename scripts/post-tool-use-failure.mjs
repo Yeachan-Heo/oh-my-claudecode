@@ -5,12 +5,13 @@
 // Writes last-tool-error-state.json (session-scoped) or last-tool-error.json (legacy)
 // with tool name, input preview, error, and retry count
 
-import { existsSync, readFileSync, mkdirSync } from 'fs';
+import { existsSync, readFileSync, readdirSync, mkdirSync } from 'fs';
 import { join, sep, resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';
 import { clearDeckEntry } from './lib/deck-events.mjs';
 import { isBackgroundCall } from './lib/background-call.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
+import { getGlobalOmcStatePath } from './lib/global-state-root.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { recordTddFields, tddFieldsOfBash, tddFieldsOfTaskOutput, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME, readTddRules, tddFieldsOfBashWrite } from './lib/tdd-guard.mjs';
 // Repeated-failure series (counting, steering texts and the state): see lib/failure-series-state.mjs.
@@ -22,7 +23,7 @@ import { computerFailureNote } from './computer-observe.mjs';
 import { documentReadNote } from './lib/document-read-hint.mjs';
 import { reportStuckHint } from './lib/report-stuck-hint.mjs';
 import { loadSecretLiterals, maskedCallData, withheldCallData } from './lib/secret-literals.mjs';
-import { unwrapSecretProxy } from './lib/secret-substitute.mjs';
+import { commandAsWritten } from './lib/secret-substitute.mjs';
 
 // ============================================================================
 // Session ID resolution (mirrors src/lib/session-id.ts — inlined for .mjs)
@@ -345,6 +346,27 @@ async function releaseBackgroundLimitReservation(payload) {
   } catch { /* fail-open */ }
 }
 
+// Whether the check-queue directory holds a tool ticket file. Read before the queue module is loaded.
+function hasToolTicketFile() {
+  try {
+    return readdirSync(getGlobalOmcStatePath('check-queue')).some((name) => name.startsWith('tool-'));
+  } catch {
+    return false;
+  }
+}
+
+// The check-queue slot of a failed Bash or Monitor call ends with the call (scripts/lib/check-queue.mjs). The queue module loads only when a
+// tool ticket file exists. Fail-open.
+async function releaseCheckQueueTicket(payload) {
+  const toolName = payload.tool_name || payload.toolName || '';
+  if (!/^(bash|monitor)$/i.test(toolName) || typeof payload.session_id !== 'string' || typeof payload.tool_use_id !== 'string') return;
+  if (!hasToolTicketFile()) return;
+  try {
+    const lib = await import('./lib/check-queue.mjs');
+    lib.releaseToolTicket({ sessionId: payload.session_id, toolUseId: payload.tool_use_id });
+  } catch { /* fail-open */ }
+}
+
 async function main() {
   // Skip guard: honor DISABLE_OMC and OMC_SKIP_HOOKS (see issues #838, #3253).
   // Token `post-tool-use-failure` is preferred; `post-tool-use` is accepted for
@@ -373,6 +395,7 @@ async function main() {
     const data = secretWithheld ? withheldCallData(parsed, secretWithheld) : parsed;
     const maskedData = maskedCallData(data, secretLiterals);
     await releaseBackgroundLimitReservation(parsed);
+    await releaseCheckQueueTicket(parsed);
 
     // A failed tool answers its own Stream Deck entry too; the failure output never reaches PostToolUse.
     clearDeckEntry(data?.session_id || data?.sessionId, { toolUseId: data?.tool_use_id || null, toolName: data?.tool_name || null, toolInput: data?.tool_input || null });
@@ -384,6 +407,19 @@ async function main() {
         await clearPendingAskForHook(data);
       } catch {
         // Recovery is advisory.
+      }
+    }
+
+    // Open questions (OMC_NOTIFY_OUTBOX=1): a failed answer to an AskUserQuestion closes its note on the phone. Not part of the recovery switch.
+    if (process.env.OMC_NOTIFY_OUTBOX === '1') {
+      try {
+        const sessionId = data?.session_id || data?.sessionId;
+        if ((data?.tool_name || data?.toolName) === 'AskUserQuestion' && typeof sessionId === 'string' && sessionId) {
+          const { settleAskFromHook } = await import(new URL('./lib/settle-ask.mjs', import.meta.url));
+          settleAskFromHook(sessionId, 'closed');
+        }
+      } catch {
+        // Advisory: a phone note never blocks the hook.
       }
     }
 
@@ -445,8 +481,8 @@ async function main() {
     // its mapping until its TaskOutput result is recorded. A user interrupt is neither.
     if (!isInterrupt && (toolName === 'Bash' || toolName === 'TaskOutput') && tddStateOn(process.env)) {
       try {
-        // Under `omc secret proxy ... -- bash -c '<command>'` (the secrets group runs a command with a marker through it) the writes and the test are the inner command's, as in post-tool-verifier.mjs.
-        const command = unwrapSecretProxy(typeof toolInput?.command === 'string' ? toolInput.command : '');
+        // A command with secret markers runs under `omc secret proxy` or after its secret reads: commandAsWritten takes both off, so the writes and the test are the command the model wrote, as in post-tool-verifier.mjs.
+        const command = commandAsWritten(typeof toolInput?.command === 'string' ? toolInput.command : '');
         const edit = toolName === 'Bash' ? tddFieldsOfBashWrite(command, directory, readTddRules(await resolveTddRulesRoot(directory)).rules) : [];
         const fields = toolName === 'Bash' && isBashTestExecutionFailure(realError, command) ? tddFieldsOfBash(command, { failed: true, output: realError }) : [];
         if (edit.length > 0 || fields.length > 0) {

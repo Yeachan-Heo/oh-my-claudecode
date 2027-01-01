@@ -6,6 +6,8 @@
  * session lifecycle events (start, stop, end, ask-user-question).
  */
 
+import type { RetryHint } from "./send-failure.js";
+
 /** Verbosity levels for notification filtering (ordered most to least verbose) */
 export type VerbosityLevel = "verbose" | "agent" | "session" | "minimal";
 
@@ -15,6 +17,7 @@ export type NotificationEvent =
   | "session-end"
   | "session-idle"
   | "session-stop"
+  | "turn-failed"
   | "ask-user-question"
   | "agent-call"
   | "approval-request"
@@ -223,6 +226,8 @@ export interface NotificationConfig {
     "session-start"?: EventNotificationConfig;
     /** Sent only when explicitly enabled: the session continues after a Stop hook. */
     "session-stop"?: EventNotificationConfig;
+    /** Sent only when explicitly enabled: the turn ends in a failure (StopFailure hook). */
+    "turn-failed"?: EventNotificationConfig;
     "session-end"?: EventNotificationConfig;
     "session-idle"?: EventNotificationConfig;
     "ask-user-question"?: EventNotificationConfig;
@@ -296,6 +301,12 @@ export interface NotificationPayload {
     /** Activation id of the pending approval */
     activationId: string;
   };
+  /**
+   * Subject of an open question, with the chat queue on: the chat messages sent for it are recorded under it, and an answer
+   * edits them. Set by the caller; notify() takes ask:<sessionId> for ask-user-question and approval:<runId>:<activationId>
+   * for an approval when the caller names none.
+   */
+  subject?: string;
   /** Question text (for ask-user-question events) */
   question?: string;
   /** Structured AskUserQuestion prompts/options preserved from tool input */
@@ -337,6 +348,12 @@ export interface NotificationResult {
   messageId?: string; // NEW: platform message ID for reply correlation
   /** Chat thread the message started, where the platform has one: a reply in that thread replies to the message. */
   threadId?: string;
+  /** Set on a failed send that may be repeated: whether the message went out, and the unsent parts of a split message. */
+  retry?: RetryHint;
+  /** Set when the chat queue took the message for a later try: it is accepted for delivery, not yet delivered. */
+  queued?: boolean;
+  /** Text the last sent part went out with, without the parse-mode escapes of the task label: the whole text, or the last part of a split message. Set on success only. */
+  lastText?: string;
 }
 
 /** Result of dispatching notifications for an event */

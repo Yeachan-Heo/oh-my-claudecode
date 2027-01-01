@@ -4,7 +4,7 @@
  */
 
 import { execFileSync, spawnSync } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, relative } from 'path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -101,7 +101,7 @@ function bash(command: string, extraEnv?: Record<string, string | undefined>) {
 }
 
 beforeAll(() => {
-  tmp = mkdtempSync(join(tmpdir(), 'public-boundary-'));
+  tmp = realpathSync.native(mkdtempSync(join(tmpdir(), 'public-boundary-')));
   homeDir = join(tmp, 'home');
   configDir = join(tmp, 'claude');
   stateDir = join(tmp, 'state');
@@ -399,7 +399,10 @@ describe('public boundary guard: git push', () => {
     ['env --chdir=<dir>', 'Bash', 'env --chdir=@NAMED@ git push origin main', 'local_path'],
     ['env --chdir <dir>', 'Bash', 'env --chdir @NAMED@ git push origin main', 'local_path'],
     ['env -C<dir>', 'Bash', 'env -C@NAMED@ git push origin main', 'local_path'],
+    ['env -iC <dir>, the directory option after a switch', 'Bash', 'env -iC @NAMED@ git push origin main', 'local_path'],
+    ['env -iC<dir>, the directory option attached after a switch', 'Bash', 'env -iC@NAMED@ git push origin main', 'local_path'],
     ['sudo -D<dir>', 'Bash', 'sudo -D@NAMED@ git push origin main', 'local_path'],
+    ['sudo -nD<dir>, the directory option after a switch', 'Bash', 'sudo -nD@NAMED@ git push origin main', 'local_path'],
     ['sudo --chdir=<dir>', 'Bash', 'sudo --chdir=@NAMED@ git push origin main', 'local_path'],
     ['sudo --chdir <dir>', 'Bash', 'sudo --chdir @NAMED@ git push origin main', 'local_path'],
     ['env --chdir=<dir> with a gh write', 'Bash', 'env --chdir=@NAMED@ gh issue create --body-file notes.md', 'local_path'],
@@ -740,6 +743,35 @@ describe('public boundary guard: gh flags, unreadable text, shell forms and push
     commitNotes('clean\n/home/ala/x\n');
     expect(reasonOf(bash('git push origin --branches'))).toContain('local_path');
     expect(reasonOf(bash('git push origin --all'))).toContain('local_path');
+  });
+
+  it('reads the branches of a matching refspec, : or +:, as those of --branches', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    expect(reasonOf(bash('git push origin :'))).toContain('local_path');
+    expect(reasonOf(bash('git push origin +:'))).toContain('local_path');
+  });
+
+  it('reads a matching refspec only for the branches the named remote has, so a local branch the remote lacks is not sent', () => {
+    git(['checkout', '-q', '-b', 'solo']);
+    commitNotes('clean\n/home/ala/x\n');
+    git(['checkout', '-q', branch]);
+    try {
+      expect(reasonOf(bash('git push origin :'))).toBeNull();
+      expect(reasonOf(bash('git push origin +:'))).toBeNull();
+      expect(reasonOf(bash('git push origin --branches'))).toContain('local_path');
+    } finally {
+      git(['branch', '-D', 'solo']);
+    }
+  });
+
+  it('reads the command behind a wrapper option that takes no value (sudo -n) and behind one that does (nice -n, sudo -nu, time -o, exec -a)', () => {
+    commitNotes('clean\n/home/ala/x\n');
+    expect(reasonOf(bash(`sudo -n git push origin ${branch}`))).toContain('local_path');
+    expect(reasonOf(bash(`sudo -nu nobody git push origin ${branch}`))).toContain('local_path');
+    expect(reasonOf(bash(`nice -n 10 git push origin ${branch}`))).toContain('local_path');
+    expect(reasonOf(bash(`time -o /dev/null git push origin ${branch}`))).toContain('local_path');
+    expect(reasonOf(bash(`exec -a x git push origin ${branch}`))).toContain('local_path');
+    expect(reasonOf(bash('sudo -n gh issue create --title t --body "/home/ala/x"'))).toContain('local_path');
   });
 
   it('maps a push to a URL onto the remote with that push URL, and leaves out the refs of a public remote', () => {

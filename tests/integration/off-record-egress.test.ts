@@ -13,6 +13,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { offRecordMarkedSync, offRecordMarkerPath, setOffRecord } from "../../scripts/lib/off-record-gate.mjs";
+import { LETTA_AUTH_MESSAGE } from "../../scripts/lib/letta-client.mjs";
+import { generateMusicTool } from "../../src/tools/media/music.js";
 
 const PROJECT_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const SESSION = "s1";
@@ -249,6 +251,40 @@ describe("off-record egress", () => {
     expect(stub.requests).toEqual(["/v1/systemone"]);
     expect(await notifySession(SESSION)).not.toBeNull();
     expect(notified).toEqual([NOTIFY_URL]);
+  });
+
+  it.each(["gitlab_write", "generate_music"])("the PreToolUse hook refuses %s in an off-record session and lets it pass in an on-record one", async (tool) => {
+    const input = { tool_name: `mcp__plugin_oh-my-claudecode_t__${tool}`, tool_input: {}, cwd, session_id: SESSION };
+    setOffRecord({ sessionId: SESSION, offRecord: true }, env);
+    const off = await runScript("pre-tool-enforcer.mjs", input, env, cwd);
+    expect(off.exitCode, off.stderr).toBe(0);
+    const refused = JSON.parse(off.stdout.trim());
+    expect(refused.hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(refused.hookSpecificOutput.permissionDecisionReason).toContain(tool);
+
+    const on = await runScript("pre-tool-enforcer.mjs", { ...input, session_id: "s2" }, env, cwd);
+    expect(on.exitCode, on.stderr).toBe(0);
+    expect(on.stdout).not.toContain('"permissionDecision":"deny"');
+  });
+
+  it("generate_music refuses an off-record session before any request, and an on-record one reaches the Letta settings", async () => {
+    setOffRecord({ sessionId: SESSION, offRecord: true }, env);
+    vi.stubEnv("LETTA_BASE_URL", "");
+    vi.stubEnv("LETTA_API_KEY", "");
+    try {
+      vi.stubEnv("CLAUDE_CODE_SESSION_ID", SESSION);
+      const off = await generateMusicTool.handler({ prompt: "a song", output_path: "song.mp3" });
+      expect(off.isError).toBe(true);
+      expect(off.content[0]?.text).toBe("generate_music is refused: this session is off-record.");
+
+      vi.stubEnv("CLAUDE_CODE_SESSION_ID", "s2");
+      const on = await generateMusicTool.handler({ prompt: "a song", output_path: "song.mp3" });
+      expect(on.isError).toBe(true);
+      expect(on.content[0]?.text).toBe(LETTA_AUTH_MESSAGE);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(notified).toHaveLength(0);
   });
 });
 

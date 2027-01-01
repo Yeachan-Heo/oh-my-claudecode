@@ -8,8 +8,10 @@ import type { Writable } from 'node:stream';
 
 import { captureOwnedProcessGroup, getProcessStartIdentitySync, isProcessAlive, isProcessIdentityLive, terminateOwnedProcessGroup } from '../platform/process-utils.js';
 import type { CliAgentType } from './model-contract.js';
+import { paneTreeCaptureRequired } from './pane-tree-switch.js';
 import { isProviderName } from './providers.js';
 import { isValidTeamInstanceId, type TeamInstanceId } from './types.js';
+import { isBootId, readBootId } from './host-boot.js';
 import { absPath, TeamPaths } from './state-paths.js';
 import { atomicWriteJson } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLock } from '../lib/file-lock.js';
@@ -17,12 +19,19 @@ import { parseWorkerLaunchBinaryAttestationFailure } from './runtime-record-sche
 import { isHerdrPaneId } from './pane-id.js';
 import { assertWorkerBinaryAttested, isWorkerBinaryAttestation, isWorkerBinaryAttestEnabled, type WorkerBinaryAttestation } from './binary-attestation.js';
 import { gzipSync } from 'node:zlib';
+import { accountSpawnEnv } from '../../scripts/lib/github-account.mjs';
+import { workerAlertSpawnEnv } from '../../scripts/lib/worker-alert-env.cjs';
+import { containerRuntimeOfBinary, resolveExecutionBackend } from './container-launch.js';
+import { getDefaultClaudeConfigDir } from '../utils/config-dir.js';
+import { userSettingsEnv } from '../utils/user-settings-env.js';
 
 const WORKER_LAUNCH_SCHEMA_VERSION = 1 as const;
 
 const DEFAULT_ACK_TIMEOUT_MS = 8_000;
 const DEFAULT_POLL_INTERVAL_MS = 25;
 const DEFAULT_DECISION_TIMEOUT_MS = 15_000;
+/** Bounds the GitHub account token call of a worker launch, well inside the start window of DEFAULT_ACK_TIMEOUT_MS. */
+const GITHUB_ACCOUNT_TOKEN_TIMEOUT_MS = 3_000;
 
 const WORKER_LAUNCH_TRANSPORT_OWNER_KIND = 'worker_launch_transport_owner' as const;
 const WORKER_LAUNCH_TRANSPORT_CLEANUP_KIND = 'worker_launch_transport_cleanup_complete' as const;
@@ -256,6 +265,8 @@ interface WorkerLaunchProviderStarted extends WorkerLaunchIdentity {
   authority_digest?: string;
   supervisor_completion_path?: string;
   process_group_id?: number;
+  /** Boot id of the host the provider started in; absent where the platform has none. */
+  boot_id?: string;
 }
 
 /** Completion evidence emitted by the launch-owned POSIX supervisor wrapper. */
@@ -350,7 +361,15 @@ export interface MaterializedWorkerLaunchTransport {
   authorityDigest: string;
 }
 
-type JsonReadResult = { kind: 'absent' } | { kind: 'malformed' } | { kind: 'value'; value: unknown };
+/** A record that exists but cannot be read now (an I/O error, a descriptor limit) is not malformed: it may be readable on the next read. */
+type JsonReadResult =
+  | { kind: 'absent' }
+  | { kind: 'malformed' }
+  | { kind: 'unreadable' }
+  | { kind: 'value'; value: unknown };
+
+/** Thrown by loadWorkerLaunchAttempt when its record is unreadable and the caller asked for the refusal. */
+export const WORKER_LAUNCH_RECORD_UNREADABLE = 'worker_launch_record_unreadable' as const;
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -392,10 +411,36 @@ function isValidProviderEnvironment(value: unknown, platform: NodeJS.Platform = 
   try { normalizeProviderEnvironment(value as Record<string, string>, platform); return true; } catch { return false; }
 }
 
-function parseEnvPassthrough(value: string | undefined): string[] {
+export function parseEnvPassthrough(value: string | undefined): string[] {
   if (!value || value.trim().length === 0) return [];
   // Split by comma and trim each key
   return value.split(',').map(k => k.trim()).filter(k => k.length > 0);
+}
+
+/** The account identity keys a worker keeps. claude finds its macOS keychain login through USER; without it the worker starts logged out. */
+function identityEnvKeys(platform: NodeJS.Platform): readonly string[] {
+  return platform === 'win32' ? ['USERPROFILE'] : ['HOME', 'USER'];
+}
+
+/**
+ * Whether a worker started on this host receives the variable `name`, whatever its value in the leader: it is a baseline key,
+ * an identity key, a key of the worker's provider environment, or named in OMC_TEAM_WORKER_ENV_PASSTHROUGH. Compared without
+ * case on Windows, as buildProviderEnvironment does.
+ */
+export function workerReceivesEnvName(
+  name: string,
+  providerEnv: Readonly<Record<string, string>>,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const received = [
+    ...SAFE_BASELINE_ENV_KEYS,
+    ...identityEnvKeys(platform),
+    ...Object.keys(providerEnv),
+    ...parseEnvPassthrough(env.OMC_TEAM_WORKER_ENV_PASSTHROUGH),
+  ];
+  if (platform === 'win32') return received.some(key => key.toUpperCase() === name.toUpperCase());
+  return received.includes(name);
 }
 
 export function buildProviderEnvironment(
@@ -406,9 +451,7 @@ export function buildProviderEnvironment(
 ): Record<string, string> {
   const normalized = normalizeProviderEnvironment(providerEnv, platform);
   const baseline: Record<string, string> = {};
-  // claude finds its macOS keychain login through USER; without it the worker starts logged out.
-  const identityKeys = platform === 'win32' ? ['USERPROFILE'] : ['HOME', 'USER'];
-  for (const key of [...SAFE_BASELINE_ENV_KEYS, ...identityKeys]) {
+  for (const key of [...SAFE_BASELINE_ENV_KEYS, ...identityEnvKeys(platform)]) {
     const value = sourceEnv[key];
     if (typeof value === 'string' && value.length > 0) baseline[key] = value;
   }
@@ -587,10 +630,15 @@ export async function readProviderCompletionExitCode(
 }
 
 async function readJson(path: string): Promise<JsonReadResult> {
+  let text: string;
   try {
-    return { kind: 'value', value: JSON.parse(await readFile(path, 'utf8')) as unknown };
+    text = await readFile(path, 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'absent' };
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'absent' } : { kind: 'unreadable' };
+  }
+  try {
+    return { kind: 'value', value: JSON.parse(text) as unknown };
+  } catch {
     return { kind: 'malformed' };
   }
 }
@@ -669,7 +717,7 @@ export async function persistWorkerLaunchFencedCapture(attempt: WorkerLaunchAtte
 export async function addToWorkerLaunchFencedCapture(attempt: WorkerLaunchAttempt, items: unknown[]): Promise<boolean> {
   const earlier = await readJson(`${attempt.decisionPath}.retired.fenced-capture`);
   let held: unknown[] = [];
-  if (earlier.kind === 'malformed') return false;
+  if (earlier.kind === 'malformed' || earlier.kind === 'unreadable') return false;
   if (earlier.kind === 'value') {
     const record = earlier.value as { kind?: unknown; capture?: unknown };
     if (!identityMatches(earlier.value, attempt) || record.kind !== 'worker_launch_fenced_capture' || !Array.isArray(record.capture)) return false;
@@ -783,19 +831,27 @@ export async function prepareWorkerLaunchAttempt(input: {
   return attempt;
 }
 
-export async function loadWorkerLaunchAttempt(input: {
-  cwd: string;
-  teamName: string;
-  workerName: string;
-  instanceId: string;
-  paneId: string;
-  provider: CliAgentType;
-  attemptId: string;
-  runtimeCliPath: string;
-}): Promise<WorkerLaunchAttempt | null> {
+/**
+ * The launch attempt a record names. A missing or malformed record is null. An unreadable one is null too, unless `throwIfUnreadable` is set:
+ * then it throws WORKER_LAUNCH_RECORD_UNREADABLE, so a caller that must not treat the attempt as absent can refuse.
+ */
+export async function loadWorkerLaunchAttempt(
+  input: {
+    cwd: string;
+    teamName: string;
+    workerName: string;
+    instanceId: string;
+    paneId: string;
+    provider: CliAgentType;
+    attemptId: string;
+    runtimeCliPath: string;
+  },
+  options: { throwIfUnreadable?: boolean } = {},
+): Promise<WorkerLaunchAttempt | null> {
   if (!isValidTeamInstanceId(input.instanceId)) return null;
   const expectedPath = absPath(input.cwd, TeamPaths.workerLaunchExpected(input.teamName, input.workerName, input.attemptId));
   const expected = await readJson(expectedPath);
+  if (expected.kind === 'unreadable' && options.throwIfUnreadable) throw new Error(WORKER_LAUNCH_RECORD_UNREADABLE);
   if (expected.kind !== 'value' || !isValidIdentity(expected.value)) return null;
   const identity = expected.value;
   if (identity.attempt_id !== input.attemptId || identity.team_name !== input.teamName
@@ -825,39 +881,68 @@ export function isValidCurrentWorkerLaunchRecord(
     && (record.context === undefined || isValidLaunchContext(record.context));
 }
 
-export async function loadCurrentWorkerLaunchAttempt(input: {
+interface CurrentWorkerLaunchInput {
   cwd: string;
   teamName: string;
   workerName: string;
   instanceId: string;
   provider: CliAgentType;
-}): Promise<WorkerLaunchAttempt | null> {
+}
+
+/** Reads the attempt the shared pointer names, under the pointer lock, without requiring an acceptance or a provider record. */
+async function readPendingWorkerLaunchAttemptUnlocked(
+  input: CurrentWorkerLaunchInput,
+  currentPath: string,
+): Promise<WorkerLaunchAttempt | 'absent' | 'invalid'> {
+  const current = await readJson(currentPath);
+  if (current.kind === 'absent') return 'absent';
+  if (current.kind !== 'value' || !isValidCurrentWorkerLaunchRecord(current.value)) return 'invalid';
+  const record = current.value;
+  if (record.team_name !== input.teamName || record.instance_id !== input.instanceId || record.worker_name !== input.workerName
+    || record.provider !== input.provider) return 'invalid';
+  const attempt = await loadWorkerLaunchAttempt({
+    cwd: input.cwd,
+    teamName: input.teamName,
+    workerName: input.workerName,
+    instanceId: input.instanceId,
+    paneId: record.pane_id,
+    provider: input.provider,
+    attemptId: record.attempt_id,
+    runtimeCliPath: record.runtime_cli_path,
+  });
+  if (!attempt || !await isCurrentLaunchIdentity(currentPath, attempt)) return 'invalid';
+  return {
+    ...attempt,
+    ...(record.context ? { context: record.context } : {}),
+  };
+}
+
+/**
+ * The pending attempt of a worker's shared pointer: any start the pointer names, accepted or not, with or without a provider record.
+ * 'absent' when there is no pointer; 'invalid' for a malformed, foreign, or unreadable pointer. Use it to end an earlier start.
+ */
+export async function loadPendingWorkerLaunchAttempt(
+  input: CurrentWorkerLaunchInput,
+): Promise<WorkerLaunchAttempt | 'absent' | 'invalid'> {
+  if (!isValidTeamInstanceId(input.instanceId)) return 'invalid';
+  const currentPath = absPath(input.cwd, TeamPaths.workerLaunchCurrent(input.teamName, input.workerName));
+  try {
+    return await withFileLock(lockPathFor(currentPath), () => readPendingWorkerLaunchAttemptUnlocked(input, currentPath));
+  } catch {
+    return 'invalid';
+  }
+}
+
+export async function loadCurrentWorkerLaunchAttempt(input: CurrentWorkerLaunchInput): Promise<WorkerLaunchAttempt | null> {
   if (!isValidTeamInstanceId(input.instanceId)) return null;
   const currentPath = absPath(input.cwd, TeamPaths.workerLaunchCurrent(input.teamName, input.workerName));
   try {
     return await withFileLock(lockPathFor(currentPath), async () => {
-      const current = await readJson(currentPath);
-      if (current.kind !== 'value' || !isValidCurrentWorkerLaunchRecord(current.value)) return null;
-      const record = current.value;
-      if (record.team_name !== input.teamName || record.instance_id !== input.instanceId || record.worker_name !== input.workerName
-        || record.provider !== input.provider) return null;
-      const attempt = await loadWorkerLaunchAttempt({
-        cwd: input.cwd,
-        teamName: input.teamName,
-        workerName: input.workerName,
-        instanceId: input.instanceId,
-        paneId: record.pane_id,
-        provider: input.provider,
-        attemptId: record.attempt_id,
-        runtimeCliPath: record.runtime_cli_path,
-      });
-      if (!attempt || !await isWorkerLaunchAttemptAccepted(attempt)
-        || !await isWorkerLaunchProviderStarted(attempt)
-        || !await isCurrentLaunchIdentity(currentPath, attempt)) return null;
-      return {
-        ...attempt,
-        ...(record.context ? { context: record.context } : {}),
-      };
+      const attempt = await readPendingWorkerLaunchAttemptUnlocked(input, currentPath);
+      if (attempt === 'absent' || attempt === 'invalid') return null;
+      if (!await isWorkerLaunchAttemptAccepted(attempt)
+        || !await isWorkerLaunchProviderStarted(attempt)) return null;
+      return attempt;
     });
   } catch {
     return null;
@@ -1018,7 +1103,7 @@ export async function materializeWorkerLaunchTransport(input: {
         throw new Error('worker_launch_attempt_inactive');
       }
       const existingOwner = await readJson(attempt.transportOwnerPath);
-      if (existingOwner.kind === 'malformed'
+      if (existingOwner.kind === 'malformed' || existingOwner.kind === 'unreadable'
         || (existingOwner.kind === 'value' && !transportOwnerMatches(existingOwner.value, attempt, spec.authority_digest))) {
 
         throw new Error('worker_launch_transport_owner_conflict');
@@ -1070,7 +1155,8 @@ async function cleanupWorkerLaunchTransportUnlocked(
 ): Promise<boolean> {
   const owner = await readJson(attempt.transportOwnerPath);
   const proof = await readJson(attempt.transportCleanupCompletePath);
-  if (owner.kind === 'malformed' || proof.kind === 'malformed') return false;
+  if (owner.kind === 'malformed' || owner.kind === 'unreadable'
+    || proof.kind === 'malformed' || proof.kind === 'unreadable') return false;
   if (owner.kind === 'value' && !transportOwnerMatches(owner.value, attempt)) return false;
   if (proof.kind === 'value' && !cleanupProofMatches(proof.value, attempt)) return false;
   const hasTransportFiles = existsSync(attempt.bootstrapDescriptorPath) || existsSync(attempt.wrapperPath);
@@ -1206,7 +1292,8 @@ async function acceptObservedAcknowledgement(
   attempt: WorkerLaunchAttempt,
   read: JsonReadResult,
 ): Promise<WorkerLaunchAcceptance | null> {
-  if (read.kind === 'absent') return null;
+  // An unreadable acknowledgement is not yet one: the wait goes on, and a final read that still fails times out.
+  if (read.kind === 'absent' || read.kind === 'unreadable') return null;
   if (read.kind === 'malformed') return { ok: false, reason: 'ack_malformed' };
   const invalid = acknowledgementResult(read.value, attempt);
   if (invalid) return invalid;
@@ -1290,7 +1377,7 @@ export async function retireWorkerLaunchAttempt(
       const existing = await readJson(retiredPath);
       if (existing.kind === 'value') {
         if (!identityMatches(existing.value as Partial<WorkerLaunchIdentity>, attempt)) return false;
-      } else if (existing.kind === 'malformed') {
+      } else if (existing.kind === 'malformed' || existing.kind === 'unreadable') {
         return false;
       } else {
         await writeExclusiveAtomic(retiredPath, {
@@ -1322,8 +1409,9 @@ export async function retireWorkerLaunchAttempt(
  * a caller persisted earlier (persistWorkerLaunchFencedCapture, before it asked the worker to exit) or a run before this one left is passed
  * back to the hook as its argument: the provider may be gone by then, so a read taken now can miss the descendants that left its process
  * group, and it may still be live (the termination failed), so the hook reads again and returns what is to replace the file, the old
- * identities included. A capture that cannot be written stops the retirement before the provider is terminated. The file goes once
- * `cleanup` has succeeded.
+ * identities included. A capture that cannot be written stops the retirement before the provider is terminated when
+ * paneTreeCaptureRequired() (OMC_TEAM_KILL_PANE_TREE=1); otherwise a warning is written and the termination goes on with the trees in memory.
+ * The file goes once `cleanup` has succeeded.
  */
 export async function retireAndCleanupCurrentWorkerLaunchAttempt(
   attempt: WorkerLaunchAttempt,
@@ -1361,7 +1449,7 @@ export async function retireAndCleanupCurrentWorkerLaunchAttempt(
       const existing = await readJson(retiredPath);
       if (existing.kind === 'value') {
         if (!identityMatches(existing.value as Partial<WorkerLaunchIdentity>, attempt)) return false;
-      } else if (existing.kind === 'malformed') {
+      } else if (existing.kind === 'malformed' || existing.kind === 'unreadable') {
         return false;
       } else {
         await writeExclusiveAtomic(retiredPath, {
@@ -1378,7 +1466,9 @@ export async function retireAndCleanupCurrentWorkerLaunchAttempt(
         let capture: unknown;
         try { capture = await beforeProviderTermination(persisted); } catch { /* a failed read does not hold up the termination */ }
         if (capture !== undefined && capture !== null && !await persistWorkerLaunchFencedCapture(attempt, capture)) {
-          return false; // a capture that could be lost is not taken into the termination of the provider
+          // a capture that could be lost is not taken into the termination of the provider when the switch requires it
+          if (paneTreeCaptureRequired()) return false;
+          console.warn(`[OMC] The process list of ${attempt.worker_name} could not be saved; closing continues.`);
         }
       }
       if (!await terminateWorkerLaunchProvider(attempt)) return false;
@@ -1697,11 +1787,11 @@ export async function observeWorkerLaunchProvider(
     if (!isValidWorkerLaunchAcknowledgement(acknowledgement, attempt)) return 'unknown';
 
     const current = await readJson(attempt.currentPath);
-    if (current.kind === 'malformed'
+    if (current.kind === 'malformed' || current.kind === 'unreadable'
       || (current.kind === 'value' && !identityMatches(current.value, attempt))) return 'unknown';
 
     const decision = await readJson(attempt.decisionPath);
-    if (decision.kind === 'malformed'
+    if (decision.kind === 'malformed' || decision.kind === 'unreadable'
       || (decision.kind === 'value'
         && (!identityMatches(decision.value, attempt)
           || (decision.value as Partial<WorkerLaunchDecision>).kind !== 'worker_launch_decision'))) {
@@ -1930,6 +2020,76 @@ export async function terminateWorkerLaunchProvider(
   return false;
 }
 
+/** The boot id the provider start was recorded in; a value no boot id source can have written counts as absent, so it proves no restart. */
+function recordedBootIdOf(record: Partial<WorkerLaunchProviderStarted>): string | undefined {
+  return isBootId(record.boot_id) ? record.boot_id : undefined;
+}
+
+/**
+ * Records that the provider of this attempt ended with an earlier boot of the machine: its termination proof is written without any signal,
+ * because the process of the record is gone or its pid may belong to another process now. Call it only after isTeamFromEarlierBoot has
+ * judged the team's host, or for a helper with parked.cleanup_pending. Safe to repeat.
+ * Only a valid boot id stored with the provider start and a different valid boot id of this boot prove the restart: a clock reading is
+ * not boot evidence (it can be corrected, and a detached descendant outlives a recorded process group that appears absent). Equal ids,
+ * a missing or malformed id on either side, ids of different kinds (a kernel UUID and a Windows counter), and a platform without boot ids
+ * write nothing. The identity decides the rest: a live or inconclusive identity writes nothing, only a dead or reused pid ended.
+ * Returns false when there is no start record or no process group in it, the boot ids do not prove a restart, the identity is live or
+ * inconclusive, or the proof cannot be written.
+ */
+export async function recordWorkerLaunchEndedByReboot(
+  attempt: WorkerLaunchAttempt,
+): Promise<boolean> {
+  const currentBootId = readBootId();
+  try {
+    return await withFileLock(lockPathFor(attempt.currentPath), async () => {
+      const started = await readJson(attempt.startedPath);
+      if (started.kind !== 'value' || !started.value || typeof started.value !== 'object' || Array.isArray(started.value)) return false;
+      const record = started.value as Partial<WorkerLaunchProviderStarted>;
+      if (!identityMatches(record, attempt)
+        || record.kind !== 'worker_launch_provider_started'
+        || !isPositiveProcessId(record.pid)
+        || !isValidProcessStartIdentity(record.process_start_identity)) return false;
+      if (process.platform !== 'win32' && !isPositiveProcessId(record.process_group_id)) return false;
+      const recordedBootId = recordedBootIdOf(record);
+      if (recordedBootId === undefined || currentBootId === null || !isBootId(currentBootId)
+        || recordedBootId === currentBootId
+        || recordedBootId.startsWith('winboot:') !== currentBootId.startsWith('winboot:')) return false;
+      // A live process with the recorded identity is still the provider, whatever the boot ids say; only a dead or reused pid ended.
+      const liveness = await isProcessIdentityLive(record.pid, record.process_start_identity, Date.now() + 1_000);
+      if (liveness !== 'dead' && liveness !== 'mismatch') return false;
+      return await publishWorkerLaunchTerminationComplete(
+        `${attempt.startedPath}.termination-complete`,
+        attempt,
+        record,
+        'previous_boot',
+      );
+    }, { timeoutMs: 10_000, retryDelayMs: 10 });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Ends the pending start of a worker that an earlier boot of the machine left behind. Callers judge the boot first (isTeamFromEarlierBoot, or
+ * parked.cleanup_pending). A start with a provider record is ended only after recordWorkerLaunchEndedByReboot proves the provider dead, so no
+ * pid is signalled here. A malformed provider record refuses. Safe to repeat.
+ * Returns false when a provider record has no proof of an earlier boot; nothing is written in that case.
+ */
+export async function endWorkerLaunchOfEarlierBoot(attempt: WorkerLaunchAttempt): Promise<boolean> {
+  const started = await readJson(attempt.startedPath);
+  if (started.kind === 'malformed' || started.kind === 'unreadable') return false;
+  const accepted = await isWorkerLaunchAttemptAccepted(attempt);
+  if (started.kind === 'value') {
+    if (!await recordWorkerLaunchEndedByReboot(attempt)) return false;
+    if (accepted) return retireAndCleanupCurrentWorkerLaunchAttempt(attempt, 'previous_boot', async () => true);
+  }
+  if (!accepted) {
+    return await revokeWorkerLaunchAttempt(attempt, 'previous_boot')
+      && await retireWorkerLaunchAttempt(attempt, 'previous_boot');
+  }
+  return retireWorkerLaunchAttempt(attempt, 'previous_boot');
+}
+
 function isProcessGroupAbsent(processGroupId: unknown): boolean {
   if (process.platform === 'win32' || !Number.isSafeInteger(processGroupId) || Number(processGroupId) <= 0) return false;
   try {
@@ -1952,6 +2112,7 @@ async function publishWorkerLaunchTerminationComplete(
   terminationCompletePath: string,
   attempt: WorkerLaunchAttempt,
   record: Partial<WorkerLaunchProviderStarted>,
+  reason?: string,
 ): Promise<boolean> {
   const existingComplete = await readJson(terminationCompletePath);
   if (existingComplete.kind === 'absent') {
@@ -1960,6 +2121,7 @@ async function publishWorkerLaunchTerminationComplete(
         ...identityOf(attempt), kind: 'worker_launch_termination_complete', cleanup_verified: true,
         pid: record.pid, process_start_identity: record.process_start_identity,
         ...(process.platform !== 'win32' ? { process_group_id: record.process_group_id } : {}),
+        ...(reason !== undefined ? { reason } : {}),
         written_at: new Date().toISOString(),
       });
       return true;
@@ -2039,6 +2201,15 @@ export async function awaitWorkerLaunchProviderStarted(
 
 export async function isWorkerLaunchProviderStarted(attempt: WorkerLaunchAttempt): Promise<boolean> {
   return (await readValidProviderStarted(attempt)) !== null;
+}
+
+/** The provider process a launch attempt recorded, or null when none is recorded or the record is not valid. */
+export async function readWorkerLaunchProviderProcess(
+  attempt: WorkerLaunchAttempt,
+): Promise<{ pid: number; process_start_identity: string } | null> {
+  const started = await readValidProviderStarted(attempt);
+  if (started?.pid === undefined || started.pid === null || started.process_start_identity === undefined) return null;
+  return { pid: started.pid, process_start_identity: started.process_start_identity };
 }
 
 async function readWorkerLaunchBinaryAttestationFailureRecord(attempt: WorkerLaunchAttempt): Promise<ReturnType<typeof parseWorkerLaunchBinaryAttestationFailure>> {
@@ -2134,6 +2305,11 @@ async function waitForBootstrapDecision(spec: WorkerLaunchBootstrapSpec): Promis
   return 'timeout';
 }
 
+/** The string values of a settings env block; the alert reader takes strings only. */
+function stringEnv(env: Record<string, unknown>): Record<string, string> {
+  return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
+}
+
 function buildBootstrapProviderEnvironment(
   spec: WorkerLaunchBootstrapSpec,
   sourceEnv: NodeJS.ProcessEnv,
@@ -2148,11 +2324,19 @@ function buildBootstrapProviderEnvironment(
   };
 }
 
+/**
+ * `extraEnv` joins the provider environment only in the supervisor's payload, after the authority digest is computed from
+ * `spec.provider_env`. It carries values that must not reach the spec, such as a GitHub account token or the alert's chat tokens.
+ */
 export function buildWindowsSupervisorInvocation(
   spec: WorkerLaunchBootstrapSpec,
   sourceEnv: NodeJS.ProcessEnv = process.env,
+  extraEnv: Readonly<Record<string, string>> = {},
 ): MaterializedProviderSpawnInvocation {
-  const env = Object.fromEntries(Object.entries(buildBootstrapProviderEnvironment(spec, sourceEnv, 'win32')).sort(([a], [b]) => a.localeCompare(b)));
+  const env = Object.fromEntries(Object.entries({
+    ...buildBootstrapProviderEnvironment(spec, sourceEnv, 'win32'),
+    ...extraEnv,
+  }).sort(([a], [b]) => a.localeCompare(b)));
   const canonical_json = canonicalAuthorityJson({
     identity: spec as WorkerLaunchIdentity,
     providerArgv: spec.provider_argv,
@@ -2311,6 +2495,7 @@ async function awaitExternalTerminationCompletion(
       && (completed.value as Record<string, unknown>).authority_digest === spec.authority_digest
       && (completed.value as Record<string, unknown>).containment_nonce === spec.containment_nonce) return true;
     if (completed.kind === 'malformed') return false;
+    // An absent or unreadable completion record is waited for until the deadline: a read that fails now may succeed on the next poll.
     await sleep(10);
   }
   return false;
@@ -2403,6 +2588,7 @@ async function publishProviderStarted(
   supervisorCompletionPath?: string,
   processGroupId?: number,
 ): Promise<boolean> {
+  const bootId = readBootId();
   const record: WorkerLaunchProviderStarted = {
     schema_version: spec.schema_version,
     attempt_id: spec.attempt_id,
@@ -2421,6 +2607,7 @@ async function publishProviderStarted(
     written_at: new Date().toISOString(),
     authority_digest: spec.authority_digest,
     ...(processGroupId !== undefined ? { process_group_id: processGroupId } : {}),
+    ...(bootId !== null ? { boot_id: bootId } : {}),
   };
   try {
     await writeExclusiveAtomic(spec.started_path, record);
@@ -2446,6 +2633,30 @@ export function workerSupervisorCommand(
   return { command, args, detached: platform !== 'win32' };
 }
 
+/**
+ * The provider a launch ends up running. A recovery launch runs the activation gate, whose spec names the real provider and its
+ * environment (see tmux-session and runtime-v2); that provider is the one the account token and the container check apply to.
+ */
+function launchedProvider(spec: WorkerLaunchBootstrapSpec): { argv: readonly string[]; env: Record<string, string> } {
+  const raw = spec.provider_env.OMC_RECOVERY_GATE_SPEC;
+  if (typeof raw !== 'string') return { argv: spec.provider_argv, env: {} };
+  const gate = JSON.parse(raw) as { providerArgv: string[]; env?: Record<string, string> };
+  return { argv: gate.providerArgv, env: gate.env ?? {} };
+}
+
+/**
+ * Whether this launch runs its provider inside a container: the provider binary is a container runtime, or the execution backend is not
+ * host. An unreadable backend counts as a container, so no account token is fetched for it.
+ */
+function launchRunsInContainer(providerArgv: readonly string[], env: NodeJS.ProcessEnv): boolean {
+  if (containerRuntimeOfBinary(providerArgv[0]) !== undefined) return true;
+  try {
+    return resolveExecutionBackend(env) !== 'host';
+  } catch {
+    return true;
+  }
+}
+
 export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLaunchBootstrapResult> {
   if (!isValidBootstrapSpec(value)) return { outcome: 'invalid_spec' };
   const spec = value;
@@ -2460,7 +2671,23 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
   // process group already captured and proven by this bootstrap. The marker
   // is injected after authority validation and is stripped by the gate before
   // the actual provider receives its environment.
-  const providerEnv = buildBootstrapProviderEnvironment(spec, process.env, process.platform);
+  const baseProviderEnv = buildBootstrapProviderEnvironment(spec, process.env, process.platform);
+  // The project's GitHub account token and the worker's chat tokens go only to a host provider process: never into
+  // spec.provider_env, which is written to the launch files and sets the authority digest. Both are empty for a container launch.
+  // The provider's own environment (a recovery gate's env holds the keyring addresses gh needs, and the lead's alert switches)
+  // is what gh reads the token with and what the alert env is built from.
+  const provider = launchedProvider(spec);
+  const launchEnv = { ...baseProviderEnv, ...provider.env };
+  const inContainer = launchRunsInContainer(provider.argv, process.env);
+  const accountEnv: Record<string, string> = inContainer
+    ? {}
+    : await accountSpawnEnv(spec.cwd, launchEnv, GITHUB_ACCOUNT_TOKEN_TIMEOUT_MS);
+  // The settings.json env is read only when the lead has an alert switch; the worker's Claude reads the same file.
+  const alertEnv: Record<string, string> = inContainer
+    ? {}
+    : workerAlertSpawnEnv(launchEnv, process.env, () => stringEnv(userSettingsEnv(launchEnv.CLAUDE_CONFIG_DIR || getDefaultClaudeConfigDir()).env));
+  const hostOnlyEnv: Record<string, string> = { ...accountEnv, ...alertEnv };
+  const providerEnv = { ...baseProviderEnv, ...hostOnlyEnv };
   const publishBinaryAttestationFailure = async (
     message: string,
     options: { providerSpawned?: boolean; cleanupVerified?: boolean } = {},
@@ -2492,7 +2719,7 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
         return { outcome: 'superseded' as const };
       }
       const invocation = process.platform === 'win32'
-        ? buildWindowsSupervisorInvocation(spec)
+        ? buildWindowsSupervisorInvocation(spec, process.env, hostOnlyEnv)
         : await materializeProviderSpawnInvocation(buildProviderSpawnInvocation(spec.provider_argv, process.platform, providerEnv), {
           superviseProcessTree: true,
           completionIdentity: spec,

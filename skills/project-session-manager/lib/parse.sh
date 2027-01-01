@@ -17,7 +17,7 @@ psm_parse_ref() {
     local repo=""
     local number=""
     local local_path=""
-    local base="main"
+    local base=""
 
     # GitHub PR URL
     if [[ "$ref" =~ ^https://github\.com/([^/]+)/([^/]+)/pull/([0-9]+) ]]; then
@@ -111,6 +111,9 @@ psm_parse_ref() {
                 repo="${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}"
                 local_path=$(git rev-parse --show-toplevel)
                 alias=$(psm_find_alias_for_repo "$repo")
+                if [[ -n "$alias" ]]; then
+                    IFS='|' read -r _ _ base <<< "$(psm_get_project "$alias")"
+                fi
             fi
         fi
         echo "ref|${alias:-}|${repo:-}|$number|${local_path:-}|$base|github|${repo:+${repo}#${number}}"

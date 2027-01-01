@@ -139,6 +139,13 @@ const post = (tool_name: string, tool_input: Record<string, unknown>, tool_respo
 const readResponse = (file: string) => ({ type: 'text', file: { filePath: file, content: 'export const a = 1;\n', numLines: 1, startLine: 1, totalLines: 1 } });
 const stop = (message: string, extra: Record<string, unknown> = {}) =>
   ({ hook_event_name: 'Stop', stop_hook_active: false, last_assistant_message: message, ...extra });
+// The direct run exits 0 with no output and changes no file in the sandbox.
+const noEffect = (direct: Outcome) => {
+  expect(direct.status).toBe(0);
+  expect(direct.stdout).toBe('');
+  expect(direct.stderr).toBe('');
+  expect(direct.changes).toEqual([]);
+};
 
 // One payload per hook command, relative to the sandbox project via `$PROJ`.
 const SCENARIOS: Scenario[] = [
@@ -216,6 +223,10 @@ const SCENARIOS: Scenario[] = [
   { id: 'il-session-start', script: 'instructions-loaded-journal.mjs', payload: { hook_event_name: 'InstructionsLoaded', file_path: '$PROJ/src/a.ts', load_reason: 'session_start' } },
   { id: 'grep-context-bash', script: 'post-tool-grep-context.mjs', env: { OMC_GREP_CONTEXT: '1' }, payload: post('Bash', { command: 'grep -rn export src' }, { stdout: 'src/a.ts:1:export const a = 1;', stderr: '', interrupted: false, isImage: false }) },
   { id: 'ptf-bash', script: 'post-tool-use-failure.mjs', payload: { hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_use_id: 'toolu_x1', error: 'Command failed with exit code 1', is_interrupt: false } },
+  // With OMC_CHECK_QUEUE set to 0 run.cjs ends the queue hook before its script starts, and direct execution writes nothing.
+  { id: 'cq-pre-off', script: 'check-queue-hook.mjs', env: { OMC_CHECK_QUEUE: '0' }, payload: pre('Bash', { command: 'npm test' }), check: noEffect },
+  // A finished batch without any tool ticket: the release hook returns at once, with no output and no file.
+  { id: 'cq-batch-off', script: 'check-queue-release.mjs', payload: { hook_event_name: 'PostToolBatch', tool_calls: [{ tool_name: 'Bash', tool_use_id: 'toolu_x1', tool_input: { command: 'npm test' } }] }, check: noEffect },
   { id: 'pending-ask-interrupt', script: 'pending-ask.mjs', payload: { hook_event_name: 'Interrupt', session_id: 's1', source: 'user', reason: 'stop' } },
   { id: 'sa-start', script: 'subagent-tracker.mjs', args: ['start'], payload: { hook_event_name: 'SubagentStart', agent_id: 'agent-abc123', agent_type: 'oh-my-claudecode:executor' } },
   { id: 'sa-stop', script: 'subagent-tracker.mjs', args: ['stop'], payload: { hook_event_name: 'SubagentStop', agent_id: 'agent-abc123', agent_type: 'oh-my-claudecode:executor', last_assistant_message: 'Done.', stop_hook_active: false } },
@@ -234,8 +245,13 @@ const SCENARIOS: Scenario[] = [
   { id: 'mc-stop', script: 'memory-capture.mjs', env: { OMC_MEMORY_CAPTURE: '1' }, payload: stop('Done.') },
   { id: 'se-exit', script: 'session-end.mjs', payload: { hook_event_name: 'SessionEnd', reason: 'prompt_input_exit' } },
   { id: 'cs-stopfailure', script: 'channel-stream-hook.mjs', payload: { hook_event_name: 'StopFailure', session_id: 'sess-cs', error: 'rate_limit' } },
+  // channel-stream-hook.mjs is also registered under Interrupt, with the same run.cjs gate, so the interrupt payload goes through it too.
+  { id: 'cs-interrupt', script: 'channel-stream-hook.mjs', payload: { hook_event_name: 'Interrupt', session_id: 'sess-cs', source: 'user', reason: 'stop' } },
   // With OMC_JEV_STOP_FAILURE unset run.cjs ends the record before its script starts, and direct execution writes nothing.
   { id: 'sfr-stopfailure', script: 'stop-failure-record.mjs', payload: { hook_event_name: 'StopFailure', session_id: 'sess-sfr', error: 'rate_limit' } },
+  // Without a chat switch and an events.turn-failed entry in the sandbox config the alert is not sent: run.cjs ends before the script
+  // starts, and the direct run, which checks the same gate itself, exits 0 with no output and writes no file.
+  { id: 'tf-stopfailure', script: 'turn-failed-notify.mjs', payload: { hook_event_name: 'StopFailure', session_id: 'sess-tf', error: 'rate_limit' }, check: noEffect },
   // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) each account notice hook ends with no output.
   { id: 'an-stop', script: 'accounts-notice.mjs', args: ['stop'], payload: stop('Done.') },
   { id: 'an-prompt', script: 'accounts-notice.mjs', args: ['prompt'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' } },

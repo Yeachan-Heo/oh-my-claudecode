@@ -2,7 +2,7 @@
  * Reads, sets and removes one key in the three user config files of the feature panel (`ConfigFile`). A write runs under
  * the file's lock and first compares the value the caller saw (`expected`): a mismatch is refused and nothing is written.
  * The file is replaced atomically and keeps its mode, owner, symlink, BOM, line endings, comments and every key this module
- * does not touch. Only user files are resolved here; a project file is never written.
+ * does not touch. Only user files are written here; the project file is only read (`readProjectConfigKey`), never written.
  */
 
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, constants as fsConstants } from 'fs';
@@ -55,6 +55,20 @@ export function readConfigKey(file: ConfigFile, keyPath: string): ConfigRead {
   try {
     const keys = splitKeyPath(keyPath);
     const target = userFileWriteTarget(configFilePath(file));
+    const loaded = readTarget(target);
+    if (loaded === null) return { ok: true, present: false };
+    const doc = parseDocument(target, loaded.raw);
+    return { ok: true, ...valueAt(doc.root, keys) };
+  } catch (error) {
+    return { ok: false, problem: reason(error) };
+  }
+}
+
+/** Reads one key of the project file `.claude/omc.jsonc` under `projectDir`, the file the loader merges over the user config. A missing file has no keys. */
+export function readProjectConfigKey(projectDir: string, keyPath: string): ConfigRead {
+  try {
+    const keys = splitKeyPath(keyPath);
+    const target = join(projectDir, '.claude', 'omc.jsonc');
     const loaded = readTarget(target);
     if (loaded === null) return { ok: true, present: false };
     const doc = parseDocument(target, loaded.raw);

@@ -31,7 +31,7 @@ import { ADAPTER_INBOUND_KIND } from "../platforms/durable-inbound.js";
 import { platformSwitchName } from "../platforms/registry.js";
 
 // One fake Telegram endpoint: getUpdates returns up to 100 queued updates per call, as Telegram does, getMe returns @omc_bot (id 999), sendMessage is accepted.
-const telegram = vi.hoisted(() => ({ updates: [] as unknown[], meFails: false }));
+const telegram = vi.hoisted(() => ({ updates: [] as unknown[], meFails: false, sent: [] as string[] }));
 const sandbox = vi.hoisted(() => ({ root: `${process.env.TMPDIR ?? "/tmp"}/omc-reply-routes-${process.pid}` }));
 
 vi.mock("https", async () => {
@@ -43,7 +43,10 @@ vi.mock("https", async () => {
         destroy(): void;
         end(): void;
       };
-      req.write = () => true;
+      req.write = (chunk: unknown) => {
+        telegram.sent.push(String(chunk));
+        return true;
+      };
       req.destroy = () => {};
       req.end = () => {
         setImmediate(() => {
@@ -76,7 +79,7 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
   const sendToPane = vi.fn((_paneId: string, _text: string, _pressEnter?: boolean) => true);
   return {
     ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
-    providerRunningInPane: vi.fn(() => true),
+    providerRunningInPaneAsync: vi.fn(async (): Promise<boolean | null> => true),
     capturePaneContent: vi.fn(() => "Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n"),
     sendToPane,
     // Routed replies send through the outcome primitive, which reports through sendToPane: the sends stay counted there.
@@ -1218,5 +1221,196 @@ describe("rooms in the reply listener", () => {
 
     expect(sendToPane).not.toHaveBeenCalled();
     expect(roomEvents("-200")).toEqual([]);
+  });
+});
+
+describe("routed messages without a queue row that the rate limit or a failed injection holds", () => {
+  // Chats 7201 to 7205 and message ids 7701 to 7714 belong to these cases only, so no other case's batch reaches their panes.
+  const routeConfig = (chat: string, pane: string): ReplyListenerDaemonConfig => ({
+    ...daemonConfig(),
+    routes: parseReplyRoutes([{ platform: "telegram", chat, target: { pane }, allowFrom: ["42"], activation: "always" }]),
+  });
+  /** A mention route with two senders: 43 gives context, 42 mentions the bot. */
+  const twoSenderConfig = (chat: string, pane: string): ReplyListenerDaemonConfig => ({
+    ...daemonConfig(),
+    authorizedTelegramUserIds: ["42", "43"],
+    routes: parseReplyRoutes([{ platform: "telegram", chat, target: { pane }, allowFrom: ["42", "43"], activation: "mention" }]),
+  });
+  /** A message that names the bot by its @username. */
+  const mentionOf = (updateId: number, messageId: number, text: string, fromId: number, chat: string) =>
+    withFields(update(updateId, messageId, text, fromId, Number(chat)), { entities: [{ type: "mention", offset: 0, length: 8 }] });
+  /** A rate limiter that refuses the first injection and admits the ones after it; a refused injection waits one minute. */
+  const refusesFirst = () =>
+    ({
+      canProceed: vi.fn().mockReturnValueOnce(false).mockReturnValue(true),
+      nextFreeAt: () => Date.now() + 60_000,
+    }) as unknown as Parameters<typeof pollTelegram>[2];
+  /** The texts typed into one pane, in order. */
+  const sentTo = (pane: string): string[] =>
+    vi.mocked(sendToPane).mock.calls.filter(([target]) => target === pane).map(([, text]) => String(text));
+  /** The Telegram replies to one chat that say the message was not delivered. */
+  const refusalsTo = (chat: string): string[] =>
+    telegram.sent.filter((body) => body.includes(`"chat_id":"${chat}"`) && body.includes("not delivered"));
+
+  let now = 1_000_000;
+  let clock: { mockRestore(): void };
+  beforeEach(() => {
+    now = 1_000_000;
+    telegram.sent.length = 0;
+    clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  });
+  afterEach(() => {
+    clock.mockRestore();
+  });
+
+  it("delivers a message that the rate limit held once its wait has passed, and types it once", async () => {
+    const config = routeConfig("7201", "%7201");
+    const state = daemonState();
+    const limiter = refusesFirst();
+    telegram.updates.push(update(7701, 7701, "run the suite", 42, 7201));
+
+    await pollTelegram(config, state, limiter);
+    await deliverRoutedMessages(config, state, limiter);
+    expect(sentTo("%7201")).toEqual([]);
+
+    // The message waits one minute, the length of the rate limit window.
+    now += 60_000;
+    await deliverRoutedMessages(config, state, limiter);
+    expect(sentTo("%7201")).toEqual(["[reply:telegram] run the suite"]);
+
+    now += 600_000;
+    await deliverRoutedMessages(config, state, limiter);
+    expect(sentTo("%7201")).toEqual(["[reply:telegram] run the suite"]);
+    expect(refusalsTo("7201")).toEqual([]);
+  });
+
+  it("holds a later message of the conversation behind the one the rate limit held, so they keep their order", async () => {
+    const config = routeConfig("7202", "%7202");
+    const state = daemonState();
+    const limiter = refusesFirst();
+    telegram.updates.push(update(7702, 7702, "first", 42, 7202));
+
+    await pollTelegram(config, state, limiter);
+    await deliverRoutedMessages(config, state, limiter);
+
+    telegram.updates.push(update(7703, 7703, "second", 42, 7202));
+    await pollTelegram(config, state, limiter);
+    await deliverRoutedMessages(config, state, limiter);
+    expect(sentTo("%7202")).toEqual([]);
+
+    now += 60_000;
+    await deliverRoutedMessages(config, state, limiter);
+    expect(sentTo("%7202")).toEqual(["[reply:telegram] first"]);
+
+    await deliverRoutedMessages(config, state, limiter);
+    expect(sentTo("%7202")).toEqual(["[reply:telegram] first", "[reply:telegram] second"]);
+  });
+
+  it("retries a message whose injection failed, then tells its sender once that it was not delivered", async () => {
+    const config = routeConfig("7203", "%7203");
+    const state = daemonState();
+    // The pane refuses the text on three attempts, the last of which is the final one.
+    vi.mocked(sendToPane).mockReturnValueOnce(false).mockReturnValueOnce(false).mockReturnValueOnce(false);
+    telegram.updates.push(update(7704, 7704, "deploy", 42, 7203));
+
+    await pollTelegram(config, state, rateLimiter);
+    await deliverRoutedMessages(config, state, rateLimiter);
+    now += 60_000;
+    await deliverRoutedMessages(config, state, rateLimiter);
+    expect(refusalsTo("7203")).toEqual([]);
+    now += 60_000;
+    await deliverRoutedMessages(config, state, rateLimiter);
+
+    expect(sentTo("%7203")).toEqual(["[reply:telegram] deploy", "[reply:telegram] deploy", "[reply:telegram] deploy"]);
+    expect(refusalsTo("7203")).toHaveLength(1);
+
+    now += 3_600_000;
+    await deliverRoutedMessages(config, state, rateLimiter);
+    expect(sentTo("%7203")).toHaveLength(3);
+    expect(refusalsTo("7203")).toHaveLength(1);
+  });
+
+  it("holds a mention the rate limit refused with the context of another sender; a later mention of its sender waits, the other sender goes on", async () => {
+    const config = twoSenderConfig("7204", "%7204");
+    const state = daemonState();
+    const limiter = refusesFirst();
+
+    telegram.updates.push(update(7705, 7705, "context a", 43, 7204));
+    await pollTelegram(config, state, limiter);
+    await deliverRoutedMessages(config, state, limiter);
+    expect(sentTo("%7204")).toEqual([]);
+
+    telegram.updates.push(mentionOf(7706, 7706, "@omc_bot run the suite", 42, "7204"));
+    await pollTelegram(config, state, limiter);
+    await deliverRoutedMessages(config, state, limiter);
+    expect(sentTo("%7204")).toEqual([]);
+
+    telegram.updates.push(mentionOf(7707, 7707, "@omc_bot second", 42, "7204"), mentionOf(7708, 7708, "@omc_bot status", 43, "7204"));
+    await pollTelegram(config, state, limiter);
+    await deliverRoutedMessages(config, state, limiter);
+    expect(sentTo("%7204")).toEqual([expect.stringContaining("status")]);
+
+    // The held mention goes once its wait has passed: its context comes before it, once, and no later message joins it.
+    now += 60_000;
+    await deliverRoutedMessages(config, state, limiter);
+    const typed = sentTo("%7204");
+    expect(typed).toHaveLength(2);
+    expect(typed[1]).toContain("context a");
+    expect(typed[1]).toContain("run the suite");
+    expect(typed[1]).not.toContain("second");
+    expect(typed[1].indexOf("context a")).toBeLessThan(typed[1].indexOf("run the suite"));
+
+    // The later mention of the same sender goes after it, and the context is typed only once in all.
+    await deliverRoutedMessages(config, state, limiter);
+    expect(sentTo("%7204")).toHaveLength(3);
+    expect(sentTo("%7204")[2]).toContain("second");
+    expect(sentTo("%7204").filter((text) => text.includes("context a"))).toHaveLength(1);
+  });
+
+  it("holds a mention whose injection failed with the context of another sender, and refuses it to its sender after the third attempt", async () => {
+    const config = twoSenderConfig("7205", "%7205");
+    const state = daemonState();
+    // The pane refuses the text of the mention; the text of the other sender goes through.
+    vi.mocked(sendToPane).mockImplementation((_pane: string, text: string) => !String(text).includes("run the suite"));
+    try {
+      /** The attempts to type the mention, in order. */
+      const attempts = (): string[] => sentTo("%7205").filter((text) => text.includes("run the suite"));
+
+      telegram.updates.push(update(7709, 7709, "context b", 43, 7205));
+      await pollTelegram(config, state, rateLimiter);
+      await deliverRoutedMessages(config, state, rateLimiter);
+
+      telegram.updates.push(mentionOf(7710, 7710, "@omc_bot run the suite", 42, "7205"));
+      await pollTelegram(config, state, rateLimiter);
+      await deliverRoutedMessages(config, state, rateLimiter);
+      expect(attempts()).toHaveLength(1);
+
+      telegram.updates.push(mentionOf(7711, 7711, "@omc_bot second", 42, "7205"), mentionOf(7712, 7712, "@omc_bot status", 43, "7205"));
+      await pollTelegram(config, state, rateLimiter);
+      await deliverRoutedMessages(config, state, rateLimiter);
+      expect(sentTo("%7205").filter((text) => text.includes("second"))).toEqual([]);
+      expect(sentTo("%7205").filter((text) => text.includes("status"))).toHaveLength(1);
+
+      now += 60_000;
+      await deliverRoutedMessages(config, state, rateLimiter);
+      expect(attempts()).toHaveLength(2);
+      expect(refusalsTo("7205")).toEqual([]);
+
+      // The third attempt is the last: its failure refuses the mention, once, as a reply to that mention.
+      now += 60_000;
+      await deliverRoutedMessages(config, state, rateLimiter);
+      expect(attempts()).toHaveLength(3);
+      expect(refusalsTo("7205")).toHaveLength(1);
+      expect(refusalsTo("7205")[0]).toContain('"reply_to_message_id":7710');
+
+      // Every attempt types the same text, with the context once.
+      expect(attempts().every((text) => text.split("context b").length === 2)).toBe(true);
+
+      // The later mention of the refused sender goes after the refusal.
+      await deliverRoutedMessages(config, state, rateLimiter);
+      expect(sentTo("%7205").filter((text) => text.includes("second"))).toHaveLength(1);
+    } finally {
+      vi.mocked(sendToPane).mockImplementation(() => true);
+    }
   });
 });

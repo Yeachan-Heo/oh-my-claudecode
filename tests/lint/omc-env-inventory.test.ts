@@ -14,7 +14,9 @@
  *
  * Limit: a name built at run time (for example `OMC_${x}`) is not found by
  * the scan. Such a read needs a literal name in the inventory's source to be
- * covered.
+ * covered. The memory switches read their variables through memorySwitch in
+ * scripts/lib/memory-switch.cjs, not as literals in src/, so their names come
+ * from that file's SWITCH_VARIABLES list.
  *
  * Rollback boundary: delete this file and tests/fixtures/omc-env-inventory.json
  * — no runtime change.
@@ -24,6 +26,7 @@ import { readFileSync, readdirSync } from "fs";
 import { join } from "path";
 import ts from "typescript";
 import { describe, it, expect } from "vitest";
+import { SWITCH_VARIABLES } from "../../scripts/lib/memory-switch.cjs";
 
 const REPO_ROOT = join(import.meta.dirname, "../..");
 const SRC_DIR = join(REPO_ROOT, "src");
@@ -160,7 +163,9 @@ function namesReadByProduction(): Set<string> {
   const program = ts.createProgram(candidates, {
     allowJs: true, noLib: true, noResolve: true, types: [],
   });
-  return environmentReads(program);
+  const names = environmentReads(program);
+  for (const name of SWITCH_VARIABLES) names.add(name);
+  return names;
 }
 
 describe("OMC_* environment variable inventory", () => {

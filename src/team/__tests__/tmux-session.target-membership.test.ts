@@ -1,4 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 // These tests inject the native probe on POSIX only; unsupported platforms
 // leave the historical server proof absent and skip only strict tmux positives.
@@ -34,12 +37,12 @@ vi.mock('../../cli/tmux-utils.js', async importOriginal => ({
 }));
 
 const tmuxDetectorMocks = vi.hoisted(() => ({
-  providerRunningInPane: vi.fn((): boolean | null => true),
+  providerRunningInPaneAsync: vi.fn(async (): Promise<boolean | null> => true),
 }));
 
 vi.mock('../../features/rate-limit-wait/tmux-detector.js', async importOriginal => ({
   ...await importOriginal<typeof import('../../features/rate-limit-wait/tmux-detector.js')>(),
-  providerRunningInPane: tmuxDetectorMocks.providerRunningInPane,
+  providerRunningInPaneAsync: tmuxDetectorMocks.providerRunningInPaneAsync,
 }));
 
 const cmuxMocks = vi.hoisted(() => ({
@@ -54,8 +57,24 @@ vi.mock('../cmux.js', async importOriginal => ({
 beforeEach(() => {
   tmuxUtilsMocks.tmuxExecAsync.mockReset();
   tmuxUtilsMocks.tmuxCmdAsync.mockReset();
-  tmuxDetectorMocks.providerRunningInPane.mockReset().mockReturnValue(true);
+  tmuxDetectorMocks.providerRunningInPaneAsync.mockReset().mockResolvedValue(true);
   cmuxMocks.cmuxCaptureSurface.mockReset().mockResolvedValue('');
+});
+
+// Guarded sends write the pane input lock and record under OMC_HOME.
+let omcHome = '';
+let savedOmcHome: string | undefined;
+
+beforeEach(async () => {
+  omcHome = await mkdtemp(join(tmpdir(), 'omc-target-membership-'));
+  savedOmcHome = process.env.OMC_HOME;
+  process.env.OMC_HOME = omcHome;
+});
+
+afterEach(async () => {
+  if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = savedOmcHome;
+  await rm(omcHome, { recursive: true, force: true });
 });
 
 import {
@@ -550,10 +569,9 @@ describe('direct mailbox effect adapter', () => {
       .filter(command => command.includes('if-shell'));
 
     expect(result).toEqual({
-      kind: 'attempted_unconfirmed',
+      kind: 'not_submitted',
       transport: 'tmux_send_keys',
-      reason: 'notification_delivery_uncertain',
-      cause: 'returned_false',
+      reason: 'notification_not_submitted',
     });
     expect(tmuxUtilsMocks.tmuxExecAsync).toHaveBeenCalledTimes(3);
     expect(guardedCommands).toHaveLength(1);
@@ -581,10 +599,9 @@ describe('direct mailbox effect adapter', () => {
       .filter(command => command.includes('if-shell'));
 
     expect(result).toEqual({
-      kind: 'attempted_unconfirmed',
+      kind: 'not_submitted',
       transport: 'tmux_send_keys',
-      reason: 'notification_delivery_uncertain',
-      cause: 'returned_false',
+      reason: 'notification_not_submitted',
     });
     expect(guardedCommands).toHaveLength(1);
     expect(guardedCommands[0]).toContain('mailbox trigger');
@@ -607,10 +624,9 @@ describe('direct mailbox effect adapter', () => {
       .filter(command => command.includes('if-shell'));
 
     expect(result).toEqual({
-      kind: 'attempted_unconfirmed',
+      kind: 'not_submitted',
       transport: 'tmux_send_keys',
-      reason: 'notification_delivery_uncertain',
-      cause: 'returned_false',
+      reason: 'notification_not_submitted',
     });
     expect(guardedCommands).toHaveLength(1);
     expect(guardedCommands[0]).toContain('mailbox trigger');
@@ -665,7 +681,7 @@ describe('direct mailbox input guard', () => {
     tmuxUtilsMocks.tmuxExecAsync
       .mockResolvedValueOnce({ stdout: '%9\n', stderr: '' })
       .mockResolvedValueOnce({ stdout: 'user@host:~$ \n', stderr: '' });
-    tmuxDetectorMocks.providerRunningInPane.mockReturnValue(false);
+    tmuxDetectorMocks.providerRunningInPaneAsync.mockResolvedValue(false);
     const dependencies = effectDependencies();
 
     const result = await invokeDirectMailboxEffect(leaderTarget(), 'mailbox trigger', dependencies);
@@ -679,7 +695,7 @@ describe('direct mailbox input guard', () => {
       .mockResolvedValueOnce({ stdout: '%9\n', stderr: '' })
       .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' })
       .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' });
-    tmuxDetectorMocks.providerRunningInPane.mockReturnValue(null);
+    tmuxDetectorMocks.providerRunningInPaneAsync.mockResolvedValue(null);
     const dependencies = effectDependencies();
 
     const result = await invokeDirectMailboxEffect(leaderTarget(), 'mailbox trigger', dependencies);
@@ -697,7 +713,7 @@ describe('direct mailbox input guard', () => {
       .mockResolvedValueOnce({ stdout: '%9\n', stderr: '' })
       .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' })
       .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' });
-    tmuxDetectorMocks.providerRunningInPane.mockReturnValue(false);
+    tmuxDetectorMocks.providerRunningInPaneAsync.mockResolvedValue(false);
     const dependencies = {
       ...effectDependencies(),
       serverIdentityDependencies: {
@@ -722,7 +738,7 @@ describe('direct mailbox input guard', () => {
       .mockResolvedValueOnce({ stdout: '%9\n', stderr: '' })
       .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' })
       .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' });
-    tmuxDetectorMocks.providerRunningInPane.mockReturnValueOnce(true).mockReturnValueOnce(false);
+    tmuxDetectorMocks.providerRunningInPaneAsync.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
     const dependencies = effectDependencies();
 
     const result = await invokeDirectMailboxEffect(workerTarget(), 'mailbox trigger', dependencies);
@@ -813,10 +829,9 @@ describe('direct mailbox input guard', () => {
     const sent = sentKeyCommands();
 
     expect(result).toEqual({
-      kind: 'attempted_unconfirmed',
+      kind: 'not_submitted',
       transport: 'tmux_send_keys',
-      reason: 'notification_delivery_uncertain',
-      cause: 'returned_false',
+      reason: 'notification_not_submitted',
     });
     expect(sent).toHaveLength(1);
     expect(sent[0]).toContain('1. Yes, please');

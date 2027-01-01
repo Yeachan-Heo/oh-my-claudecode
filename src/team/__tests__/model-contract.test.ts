@@ -1,7 +1,7 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { spawnSync } from 'child_process';
-import { realpathSync } from 'fs';
-import { homedir } from 'os';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'fs';
+import { homedir, tmpdir } from 'os';
 import { join, sep } from 'path';
 import { teamStateRoot } from '../state-paths.js';
 import {
@@ -24,9 +24,17 @@ import {
   _testInternals,
   buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor,
+  withLaunchSettings,
+  LaunchSettingsError,
+  recordableLaunchEnv,
+  buildAcpWorkerLaunchDescriptor,
 } from '../model-contract.js';
+import { buildContainerRunArgv } from '../container-launch.js';
 import { cliHomeEnv } from '../stage-router.js';
-import type { CliAgentType } from '../model-contract.js';
+import { BUILTIN_EXTERNAL_MODEL_DEFAULTS } from '../../config/models.js';
+import type { CliAgentType, WorkerLaunchConfig } from '../model-contract.js';
+import type { BuiltinAgentType } from '../providers.js';
+import type { WorkerLaunchDescriptor } from '../types.js';
 
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
@@ -408,6 +416,21 @@ describe('model-contract', () => {
       expect(args).not.toContain('--full-auto');
       expect(args).toContain('--dangerously-bypass-approvals-and-sandbox');
     });
+    it('codex passes the update-check opt-out after the permission flag and before --model', () => {
+      expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp', model: 'gpt-5.5' })).toEqual([
+        '--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false', '--model', 'gpt-5.5',
+      ]);
+    });
+    it('codex passes the update-check opt-out without a model', () => {
+      expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp' })).toEqual([
+        '--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false',
+      ]);
+    });
+    it('codex keeps extraFlags last, after the update-check opt-out and --model', () => {
+      expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp', model: 'gpt-5.5', extraFlags: ['--foo'] })).toEqual([
+        '--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false', '--model', 'gpt-5.5', '--foo',
+      ]);
+    });
     it('gemini includes --approval-mode yolo', () => {
       const args = buildLaunchArgs('gemini', { teamName: 't', workerName: 'w', cwd: '/tmp' });
       expect(args).toContain('--approval-mode');
@@ -585,7 +608,7 @@ describe('model-contract', () => {
     const base = { teamName: 't', workerName: 'w', cwd: '/tmp' };
 
     it('codex keeps the bypass when no restriction is requested', () => {
-      expect(buildLaunchArgs('codex', base)).toEqual(['--dangerously-bypass-approvals-and-sandbox']);
+      expect(buildLaunchArgs('codex', base)).toEqual(['--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false']);
     });
 
     it('codex runs under the sandbox OMC_SANDBOX_MODE names and grants the team state root outside the cwd', () => {
@@ -593,11 +616,11 @@ describe('model-contract', () => {
       const stateRoot = teamStateRoot('/tmp', 't');
       expect(stateRoot.startsWith('/tmp/')).toBe(false);
       expect(buildLaunchArgs('codex', { ...base, sandboxMode: 'workspace-write' }))
-        .toEqual(['--sandbox', 'workspace-write', '--ask-for-approval', 'never', '--add-dir', stateRoot]);
+        .toEqual(['--sandbox', 'workspace-write', '--ask-for-approval', 'never', '-c', 'check_for_update_on_startup=false', '--add-dir', stateRoot]);
     });
 
     it('a read-only role leaves the codex launch arguments unchanged', () => {
-      expect(buildLaunchArgs('codex', { ...base, role: 'code-reviewer' })).toEqual(['--dangerously-bypass-approvals-and-sandbox']);
+      expect(buildLaunchArgs('codex', { ...base, role: 'code-reviewer' })).toEqual(['--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false']);
     });
 
     it('refuses OMC_SANDBOX_MODE=read-only because a team worker must write its verdict', () => {
@@ -629,7 +652,7 @@ describe('model-contract', () => {
     });
 
     it('treats a blank OMC_SANDBOX_MODE as no restriction', () => {
-      expect(buildLaunchArgs('codex', { ...base, sandboxMode: '  ' })).toEqual(['--dangerously-bypass-approvals-and-sandbox']);
+      expect(buildLaunchArgs('codex', { ...base, sandboxMode: '  ' })).toEqual(['--dangerously-bypass-approvals-and-sandbox', '-c', 'check_for_update_on_startup=false']);
     });
   });
 
@@ -737,6 +760,36 @@ describe('model-contract', () => {
 
     it('leaves OMC_WORKER_LEAN_START absent from a Claude worker when the lead does not set it', () => {
       expect(getWorkerEnv('my-team', 'worker-1', 'claude', {})).not.toHaveProperty('OMC_WORKER_LEAN_START');
+    });
+
+    it('gives a Claude worker the lead alert settings in OMC_WORKER_ALERT_LEAD, and no token', () => {
+      const lead = {
+        OMC_TELEGRAM: '1',
+        OMC_TELEGRAM_BOT_TOKEN: 'telegram-token',
+        OMC_TELEGRAM_CHAT_ID: '42',
+        OMC_CHANNEL_STREAM: 'blocks',
+      };
+      const workerEnv = getWorkerEnv('my-team', 'worker-1', 'claude', lead);
+      expect(JSON.parse(workerEnv.OMC_WORKER_ALERT_LEAD as string)).toMatchObject({ OMC_TELEGRAM: '1' });
+      expect(workerEnv).not.toHaveProperty('OMC_WORKER_ALERT_ENV');
+      expect(JSON.stringify(workerEnv)).not.toContain('telegram-token');
+    });
+
+    it('gives a Codex worker neither alert variable, even when the lead has a chat switch on', () => {
+      const workerEnv = getWorkerEnv('my-team', 'worker-1', 'codex', { OMC_TELEGRAM: '1', OMC_TELEGRAM_CHAT_ID: '42' });
+      expect(workerEnv).not.toHaveProperty('OMC_WORKER_ALERT_LEAD');
+      expect(workerEnv).not.toHaveProperty('OMC_WORKER_ALERT_ENV');
+    });
+
+    it('gives no alert variable when the lead has no chat switch on, or turns notifications off', () => {
+      const leads = [{}, { OMC_TELEGRAM: '0', OMC_TELEGRAM_CHAT_ID: '42' }, { OMC_TELEGRAM: '1', OMC_NOTIFY: '0' }];
+      for (const lead of leads) {
+        for (const agentType of ['claude', 'codex'] as const) {
+          const workerEnv = getWorkerEnv('my-team', 'worker-1', agentType, lead);
+          expect(workerEnv).not.toHaveProperty('OMC_WORKER_ALERT_LEAD');
+          expect(workerEnv).not.toHaveProperty('OMC_WORKER_ALERT_ENV');
+        }
+      }
     });
 
     it('without the account pool marker, a Claude worker gets none of the gateway keys, even when the lead carries them (a corporate proxy header stays with the lead)', () => {
@@ -853,6 +906,8 @@ describe('model-contract', () => {
       expect(argv).toEqual([
         'codex',
         '--dangerously-bypass-approvals-and-sandbox',
+        '-c',
+        'check_for_update_on_startup=false',
       ]);
       expect(argv).not.toContain('exec');
       expect(mockSpawnSync).toHaveBeenCalledWith('which', ['codex'], { timeout: 5000, encoding: 'utf8' });
@@ -1388,5 +1443,352 @@ describe('worker environment: saving work before a program call', () => {
     for (const env of [{}, { [name]: '' }, { [name]: '1' }]) {
       expect(getWorkerEnv('save-team', 'worker-1', 'claude', env)).not.toHaveProperty(name);
     }
+  });
+});
+
+describe('worker environment: git and ssh do not wait for a person', () => {
+  const NO_PROMPT_NAMES = ['GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE', 'GIT_ASKPASS', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE'];
+
+  it('gives the worker the prompt defaults when OMC_GIT_NO_PROMPTS is 1', () => {
+    const env = getWorkerEnv('no-prompt-team', 'worker-1', 'codex', { OMC_GIT_NO_PROMPTS: '1' });
+    expect(env.GIT_TERMINAL_PROMPT).toBe('0');
+    expect(env.SSH_ASKPASS_REQUIRE).toBe('force');
+  });
+
+  it('copies the leader values of the five names, empty ones too, when OMC_GIT_NO_PROMPTS is 1', () => {
+    const leader = {
+      OMC_GIT_NO_PROMPTS: '1',
+      GIT_TERMINAL_PROMPT: '0',
+      GCM_INTERACTIVE: 'never',
+      GIT_ASKPASS: '',
+      SSH_ASKPASS: '',
+      SSH_ASKPASS_REQUIRE: 'force',
+    };
+    const env = getWorkerEnv('no-prompt-team', 'worker-1', 'codex', leader);
+    expect(env).toMatchObject({
+      GIT_TERMINAL_PROMPT: '0',
+      GCM_INTERACTIVE: 'never',
+      GIT_ASKPASS: '',
+      SSH_ASKPASS: '',
+      SSH_ASKPASS_REQUIRE: 'force',
+    });
+  });
+
+  it('keeps the leader GCM_INTERACTIVE value when it is not the default', () => {
+    const env = getWorkerEnv('no-prompt-team', 'worker-1', 'codex', { OMC_GIT_NO_PROMPTS: '1', GCM_INTERACTIVE: 'auto' });
+    expect(env.GCM_INTERACTIVE).toBe('auto');
+  });
+
+  it.each(['0', 'true'])('gives the worker none of the five names when OMC_GIT_NO_PROMPTS is %j', (flag) => {
+    const leader = { OMC_GIT_NO_PROMPTS: flag, GIT_TERMINAL_PROMPT: '1', GCM_INTERACTIVE: 'auto', GIT_ASKPASS: '/bin/ask', SSH_ASKPASS: '/x', SSH_ASKPASS_REQUIRE: 'prefer' };
+    const env = getWorkerEnv('no-prompt-team', 'worker-1', 'codex', leader);
+    for (const name of NO_PROMPT_NAMES) {
+      expect(env).not.toHaveProperty(name);
+    }
+  });
+
+  it('gives the worker none of the five names when the flag is absent', () => {
+    const env = getWorkerEnv('no-prompt-team', 'worker-1', 'codex', {});
+    for (const name of NO_PROMPT_NAMES) {
+      expect(env).not.toHaveProperty(name);
+    }
+  });
+});
+
+describe('launch record: a recovered worker keeps its config directory and prompt switch', () => {
+  it('records OMC_CLAUDE_CONFIG_DIR for a Claude worker and gives the recovered worker its CLAUDE_CONFIG_DIR', () => {
+    const { stored } = recordableLaunchEnv('claude', { OMC_CLAUDE_CONFIG_DIR: '/home/tester/.claude-work' });
+    expect(stored.OMC_CLAUDE_CONFIG_DIR).toBe('/home/tester/.claude-work');
+    expect(getWorkerEnv('recover-team', 'worker-1', 'claude', stored).CLAUDE_CONFIG_DIR).toBe('/home/tester/.claude-work');
+  });
+
+  it('does not record OMC_CLAUDE_CONFIG_DIR for a Codex worker', () => {
+    const { stored } = recordableLaunchEnv('codex', { OMC_CLAUDE_CONFIG_DIR: '/home/tester/.claude-work' });
+    expect(stored).not.toHaveProperty('OMC_CLAUDE_CONFIG_DIR');
+  });
+
+  it('records OMC_GIT_NO_PROMPTS only at 1, and a recovered worker without the flag gets the prompt defaults', () => {
+    expect(recordableLaunchEnv('codex', { OMC_GIT_NO_PROMPTS: '1' }).stored).toEqual({ OMC_GIT_NO_PROMPTS: '1' });
+    expect(recordableLaunchEnv('codex', { OMC_GIT_NO_PROMPTS: '0' }).stored).not.toHaveProperty('OMC_GIT_NO_PROMPTS');
+    const { stored } = recordableLaunchEnv('codex', { OMC_GIT_NO_PROMPTS: '1' });
+    const recovered = getWorkerEnv('recover-team', 'worker-1', 'codex', stored);
+    expect(recovered.GIT_TERMINAL_PROMPT).toBe('0');
+    expect(recovered.SSH_ASKPASS_REQUIRE).toBe('force');
+  });
+});
+
+describe('withLaunchSettings', () => {
+  // Per built-in program: whether it takes a model from OMC, and the effort option the launch carries for effort 'high'.
+  const EXPECTED: Record<BuiltinAgentType, { model: boolean; effort: [string, string] | null }> = {
+    claude: { model: true, effort: ['--effort', 'high'] },
+    codex: { model: true, effort: ['-c', 'model_reasoning_effort="high"'] },
+    gemini: { model: true, effort: null },
+    grok: { model: true, effort: ['--reasoning-effort', 'high'] },
+    cursor: { model: true, effort: null },
+    antigravity: { model: true, effort: ['--effort', 'high'] },
+    opencode: { model: true, effort: null },
+    blackbox: { model: false, effort: null },
+    openhands: { model: false, effort: null },
+  };
+
+  const hasPair = (args: readonly string[], pair: readonly string[]): boolean =>
+    args.some((arg, i) => arg === pair[0] && args[i + 1] === pair[1]);
+
+  function refusalOf(run: () => unknown): LaunchSettingsError {
+    try {
+      run();
+    } catch (error) {
+      if (error instanceof LaunchSettingsError) return error;
+      throw error;
+    }
+    throw new Error('expected a LaunchSettingsError');
+  }
+
+  function hostLaunch(provider: BuiltinAgentType, config: { model?: string } = {}, appended: string[] = []): WorkerLaunchDescriptor {
+    return buildValidatedWorkerLaunchDescriptor(provider, {
+      teamName: 'team', workerName: 'worker-1', cwd: '/tmp', resolvedBinaryPath: `/usr/local/bin/${getContract(provider).binary}`, ...config,
+    }, appended, {});
+  }
+
+  it.each(Object.keys(_testInternals.contracts()) as BuiltinAgentType[])('sets the model and effort of %s as its contract passes them', (provider) => {
+    const expected = EXPECTED[provider];
+    const base = hostLaunch(provider);
+    if (expected.model) {
+      const set = withLaunchSettings(base, { model: 'model-x' });
+      expect(hasPair(set.args, ['--model', 'model-x'])).toBe(true);
+      expect(set.model).toBe('model-x');
+    } else {
+      expect(refusalOf(() => withLaunchSettings(base, { model: 'model-x' }))).toMatchObject({ code: 'model_unsupported', value: 'model-x', provider });
+    }
+    if (expected.effort) {
+      expect(hasPair(withLaunchSettings(base, { reasoningEffort: 'high' }).args, expected.effort)).toBe(true);
+    } else {
+      expect(refusalOf(() => withLaunchSettings(base, { reasoningEffort: 'high' }))).toMatchObject({ code: 'effort_unsupported', value: 'high', provider });
+    }
+  });
+
+  it('keeps the Codex sandbox and --add-dir when the model is set, and when it is replaced', () => {
+    const base = buildValidatedWorkerLaunchDescriptor('codex', {
+      teamName: 'sandbox-team', workerName: 'worker-1', cwd: '/w/clone', leaderCwd: '/w/leader',
+      resolvedBinaryPath: '/usr/local/bin/codex', sandboxMode: 'workspace-write',
+    }, [], {});
+    const stateRoot = teamStateRoot('/w/leader', 'sandbox-team');
+    expect(hasPair(base.args, ['--sandbox', 'workspace-write'])).toBe(true);
+    expect(hasPair(base.args, ['--add-dir', stateRoot])).toBe(true);
+
+    const set = withLaunchSettings(base, { model: 'gpt-5.5' });
+    expect(hasPair(set.args, ['--model', 'gpt-5.5'])).toBe(true);
+    expect(hasPair(set.args, ['--sandbox', 'workspace-write'])).toBe(true);
+    expect(hasPair(set.args, ['--add-dir', stateRoot])).toBe(true);
+    expect(set.args).toHaveLength(base.args.length + 2);
+
+    const replaced = withLaunchSettings(set, { model: 'gpt-5.6' });
+    expect(hasPair(replaced.args, ['--model', 'gpt-5.6'])).toBe(true);
+    expect(replaced.args.filter(arg => arg === '--model')).toHaveLength(1);
+    expect(hasPair(replaced.args, ['--sandbox', 'workspace-write'])).toBe(true);
+    expect(hasPair(replaced.args, ['--add-dir', stateRoot])).toBe(true);
+    expect(replaced.args).toHaveLength(set.args.length);
+  });
+
+  it('inserts a missing model before the prompt flag and leaves the text after it alone', () => {
+    const set = withLaunchSettings(hostLaunch('gemini', {}, ['-p', '--model keep']), { model: 'gemini-3' });
+    expect(set.args).toEqual(['--model', 'gemini-3', '--approval-mode', 'yolo', '-p', '--model keep']);
+  });
+
+  it('replaces an existing model before the prompt flag and leaves the text after it alone', () => {
+    const base = hostLaunch('gemini', { model: 'gemini-2.5-pro' }, ['-p', '--model keep']);
+    const set = withLaunchSettings(base, { model: 'gemini-3' });
+    expect(set.args).toEqual(['--approval-mode', 'yolo', '--model', 'gemini-3', '-p', '--model keep']);
+  });
+
+  it('inserts a missing grok effort before the prompt flag', () => {
+    const set = withLaunchSettings(hostLaunch('grok', {}, ['-p', 'Read inbox']), { reasoningEffort: 'high' });
+    expect(set.args).toEqual(['--reasoning-effort', 'high', '--always-approve', '-p', 'Read inbox']);
+  });
+
+  it('changes only the program in a container run and keeps the run arguments up to the image', () => {
+    const argv = buildContainerRunArgv({
+      name: 'n', runtime: 'docker', image: 'img:1', workspace: '/w/t1', stateRoot: '/w/t1/.omc/state/team/t1',
+      envNames: [], mounts: [], maskGit: false, uid: 1, gid: 1, tty: true,
+      providerArgv: ['codex', '--sandbox', 'workspace-write', '--model', 'old', '-c', 'model_reasoning_effort="low"'],
+    });
+    const descriptor: WorkerLaunchDescriptor = { schema_version: 1, provider: 'codex', model: 'old', binary: '/usr/bin/docker', args: argv };
+    const image = argv.indexOf('img:1');
+    const set = withLaunchSettings(descriptor, { model: 'gpt-5.5', reasoningEffort: 'high' });
+    expect(set.binary).toBe('/usr/bin/docker');
+    expect(set.args.slice(0, image + 1)).toEqual(argv.slice(0, image + 1));
+    expect(set.args.slice(image + 1)).toEqual(['codex', '--sandbox', 'workspace-write', '--model', 'gpt-5.5', '-c', 'model_reasoning_effort="high"']);
+  });
+
+  it('reads the program after an image named like the program', () => {
+    const argv = buildContainerRunArgv({
+      name: 'n', runtime: 'docker', image: 'codex', workspace: '/w/t1', stateRoot: '/w/t1/.omc/state/team/t1',
+      envNames: [], mounts: [], maskGit: false, uid: 1, gid: 1, tty: true,
+      providerArgv: ['codex', '--model', 'old'],
+    });
+    const descriptor: WorkerLaunchDescriptor = { schema_version: 1, provider: 'codex', model: 'old', binary: '/usr/bin/docker', args: argv };
+    expect(withLaunchSettings(descriptor, { model: 'gpt-5.5' }).args.slice(-4)).toEqual(['codex', 'codex', '--model', 'gpt-5.5']);
+  });
+
+  it('reads the program after a network named like the program, and inserts a missing model after the program', () => {
+    const argv = buildContainerRunArgv({
+      name: 'n', runtime: 'docker', image: 'img:1', workspace: '/w/t1', stateRoot: '/w/t1/.omc/state/team/t1',
+      envNames: [], mounts: [], maskGit: false, uid: 1, gid: 1, tty: true, network: 'codex',
+      providerArgv: ['codex', '--sandbox', 'workspace-write'],
+    });
+    const descriptor: WorkerLaunchDescriptor = { schema_version: 1, provider: 'codex', model: null, binary: '/usr/bin/docker', args: argv };
+    const image = argv.indexOf('img:1');
+    const set = withLaunchSettings(descriptor, { model: 'gpt-5.5' });
+    expect(set.args.slice(0, image + 1)).toEqual(argv.slice(0, image + 1));
+    expect(set.args.slice(image + 1)).toEqual(['codex', '--model', 'gpt-5.5', '--sandbox', 'workspace-write']);
+  });
+
+  it('keeps the Codex update-check opt-out when the reasoning effort is set and then replaced on a host launch', () => {
+    const before = hostLaunch('codex').args;
+    const set = withLaunchSettings(hostLaunch('codex'), { reasoningEffort: 'low' });
+    expect(set.args).toEqual(['-c', 'model_reasoning_effort="low"', ...before]);
+    const replaced = withLaunchSettings(set, { reasoningEffort: 'high' });
+    expect(replaced.args).toEqual(['-c', 'model_reasoning_effort="high"', ...before]);
+  });
+
+  it.each(['', 'gpt 5', '-x', 'gpt\n5'])('refuses the model %j as invalid_model', (model) => {
+    expect(refusalOf(() => withLaunchSettings(hostLaunch('codex'), { model }))).toMatchObject({ code: 'invalid_model', value: model, provider: 'codex' });
+  });
+
+  it('refuses an effort the program does not take and names the allowed ones', () => {
+    expect(refusalOf(() => withLaunchSettings(hostLaunch('claude'), { reasoningEffort: 'bogus' })))
+      .toMatchObject({ code: 'invalid_effort', value: 'bogus', provider: 'claude', allowed: 'low, medium, high, xhigh, max' });
+  });
+});
+
+describe('worker environment: team worker reports', () => {
+  it('gives the worker OMC_TEAM_WORKER_REPORTS=1 of the leader', () => {
+    expect(getWorkerEnv('report-team', 'worker-1', 'claude', { OMC_TEAM_WORKER_REPORTS: '1' }).OMC_TEAM_WORKER_REPORTS).toBe('1');
+  });
+
+  it('leaves it unset in the worker for no value, 0 and any other value of the leader', () => {
+    for (const env of [{}, { OMC_TEAM_WORKER_REPORTS: '' }, { OMC_TEAM_WORKER_REPORTS: '0' }, { OMC_TEAM_WORKER_REPORTS: 'true' }]) {
+      expect(getWorkerEnv('report-team', 'worker-1', 'claude', env)).not.toHaveProperty('OMC_TEAM_WORKER_REPORTS');
+    }
+  });
+});
+
+describe('worker environment: check queue', () => {
+  const AGENT_TYPES = ['claude', 'codex'] as const;
+
+  it.each(AGENT_TYPES)('gives the %s worker the leader check queue switch and slot count', (agentType) => {
+    const env = getWorkerEnv('queue-team', 'worker-1', agentType, { OMC_CHECK_QUEUE: '1', OMC_CHECK_QUEUE_SLOTS: '2' });
+    expect(env.OMC_CHECK_QUEUE).toBe('1');
+    expect(env.OMC_CHECK_QUEUE_SLOTS).toBe('2');
+  });
+
+  it.each(AGENT_TYPES)('leaves both out of the %s worker when the leader sets neither', (agentType) => {
+    const env = getWorkerEnv('queue-team', 'worker-1', agentType, {});
+    expect(env).not.toHaveProperty('OMC_CHECK_QUEUE');
+    expect(env).not.toHaveProperty('OMC_CHECK_QUEUE_SLOTS');
+  });
+});
+
+describe('ACP worker launch: reasoning effort', () => {
+  const ENV_NAMES = ['HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_RUNTIME_CLI_PATH'] as const;
+  const saved: Record<string, string | undefined> = {};
+  let root: string;
+
+  beforeEach(async () => {
+    for (const name of ENV_NAMES) saved[name] = process.env[name];
+    // The module mock above replaces realpathSync with a plain function, so the native one comes from the real module.
+    const actualFs = await vi.importActual<typeof import('fs')>('fs');
+    root = actualFs.realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-acp-effort-')));
+    mkdirSync(join(root, 'omc-home'));
+    process.env.HOME = root;
+    process.env.USERPROFILE = root;
+    process.env.OMC_HOME = join(root, 'omc-home');
+    process.env.OMC_RUNTIME_CLI_PATH = '/opt/omc/bridge/runtime-cli.cjs';
+  });
+
+  afterEach(() => {
+    for (const name of ENV_NAMES) {
+      const value = saved[name];
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const workerConfig = (extra: Partial<WorkerLaunchConfig>): WorkerLaunchConfig => ({
+    teamName: 'effort-team',
+    workerName: 'worker-1',
+    cwd: root,
+    ...extra,
+  });
+
+  const hostArgsOf = (args: readonly string[]): string[] => args.slice(0, args.indexOf('--'));
+
+  function refusalOf(run: () => unknown): LaunchSettingsError {
+    try {
+      run();
+    } catch (error) {
+      if (error instanceof LaunchSettingsError) return error;
+      throw error;
+    }
+    throw new Error('expected a LaunchSettingsError');
+  }
+
+  it('passes the effort on the model name the host selects for the session', () => {
+    const descriptor = buildAcpWorkerLaunchDescriptor('codex', workerConfig({ model: 'gpt-5.5', reasoningEffort: 'high' }), {});
+    expect(hostArgsOf(descriptor.args).slice(-2)).toEqual(['--model', 'gpt-5.5[high]']);
+    expect(descriptor.model).toBe('gpt-5.5');
+  });
+
+  it('keeps the plain model name when no effort is set', () => {
+    const descriptor = buildAcpWorkerLaunchDescriptor('codex', workerConfig({ model: 'gpt-5.5' }), {});
+    expect(hostArgsOf(descriptor.args).slice(-2)).toEqual(['--model', 'gpt-5.5']);
+  });
+
+  it('refuses an effort the Codex program does not take and names the allowed ones', () => {
+    expect(refusalOf(() => buildAcpWorkerLaunchDescriptor('codex', workerConfig({ model: 'gpt-5.5', reasoningEffort: 'bogus' }), {}))).toMatchObject({
+      code: 'invalid_effort',
+      value: 'bogus',
+      provider: 'codex',
+      allowed: 'low, medium, high, xhigh, max, ultra',
+    });
+  });
+
+  it.each([undefined, BUILTIN_EXTERNAL_MODEL_DEFAULTS.codexModel])('starts without the effort when no model carries it (model %j)', (model) => {
+    const descriptor = buildAcpWorkerLaunchDescriptor('codex', workerConfig({ model, reasoningEffort: 'high' }), {});
+    expect(hostArgsOf(descriptor.args)).not.toContain('--model');
+    expect(descriptor.args.join(' ')).not.toMatch(/high|\[/);
+    expect(descriptor.model).toBeNull();
+  });
+
+  it('refuses an invalid effort even when no model is set', () => {
+    expect(refusalOf(() => buildAcpWorkerLaunchDescriptor('codex', workerConfig({ reasoningEffort: 'bogus' }), {}))).toMatchObject({
+      code: 'invalid_effort',
+      value: 'bogus',
+      provider: 'codex',
+    });
+  });
+
+  it('names only the model in a retry that sets one on a launch that skipped the effort', () => {
+    const launch = buildAcpWorkerLaunchDescriptor('codex', workerConfig({ reasoningEffort: 'high' }), {});
+    const retried = withLaunchSettings(launch, { model: 'gpt-5.6' });
+    expect(hostArgsOf(retried.args).slice(-2)).toEqual(['--model', 'gpt-5.6']);
+    expect(retried.model).toBe('gpt-5.6');
+  });
+
+  it('keeps the effort on the host model name when a retry changes only the model', () => {
+    const launch = buildAcpWorkerLaunchDescriptor('codex', workerConfig({ model: 'gpt-5.5', reasoningEffort: 'high' }), {});
+    const retried = withLaunchSettings(launch, { model: 'gpt-5.6' });
+    expect(hostArgsOf(retried.args).slice(-2)).toEqual(['--model', 'gpt-5.6[high]']);
+    expect(retried.model).toBe('gpt-5.6');
+  });
+
+  it('ignores the effort for Gemini, as its native launch does', () => {
+    const descriptor = buildAcpWorkerLaunchDescriptor(
+      'gemini',
+      workerConfig({ model: 'm1', reasoningEffort: 'high', resolvedBinaryPath: '/opt/gemini/bin/gemini' }),
+      {},
+    );
+    expect(descriptor.args.join(' ')).not.toMatch(/high|\[/);
   });
 });

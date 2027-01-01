@@ -23,6 +23,7 @@ import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
 import { memoryGuardEnabled } from '../lib/memory-guard/config.js';
 import { memoryRootOf } from '../hooks/project-memory/root.js';
 import { wikiIdOf } from '../lib/memory-guard/items.js';
+import { memoryEgress } from '../lib/external-policy.js';
 import { queryWiki } from '../hooks/wiki/query.js';
 import {
   findMemoryDoc,
@@ -226,7 +227,7 @@ export const wikiIngestTool: ToolDefinition<{
         category: args.category,
         aliases: args.aliases,
         sources: args.sources,
-      }, undefined, wikiIdOf(resolvePageFilename(root, args.title)));
+      }, undefined, wikiIdOf(resolvePageFilename(root, args.title)), args.workingDirectory);
       const result = ingestKnowledge(root, {
         title: args.title,
         content: maskForStorage(args.content),
@@ -387,6 +388,7 @@ export const wikiQueryTool: ToolDefinition<{
           category: args.category as WikiCategory | undefined,
           limit: args.limit ?? 20,
           mode: args.mode,
+          egress: memoryEgress(args.workingDirectory || process.cwd(), root),
         })
         : null;
       const indexed = search?.matches ?? null;
@@ -576,6 +578,16 @@ export const wikiAddTool: ToolDefinition<{
           isError: true,
         };
       }
+      // The tags and aliases go into the page as they are, so each is read by the same rule as the title.
+      if ([...(args.tags ?? []), ...(args.aliases ?? [])].some(titleHoldsCredential)) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: 'Error adding wiki page: a tag or an alias holds a credential, so the page was not written.',
+          }],
+          isError: true,
+        };
+      }
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) {
         return {
@@ -608,7 +620,7 @@ export const wikiAddTool: ToolDefinition<{
         tags: args.tags || [],
         category: args.category || 'reference',
         aliases: args.aliases,
-      });
+      }, undefined, undefined, args.workingDirectory);
       // Delegate to ingest for consistent page creation
       const result = ingestKnowledge(root, {
         title: args.title,
@@ -1166,19 +1178,26 @@ function lifecycleInput(args: WikiLifecycleArgs): WikiLifecycleInput {
     if (args.expectedRevision === undefined) throw new Error(`${args.action} needs expectedRevision`);
     return args.expectedRevision;
   };
-  const base = { requestId: args.requestId, reason: args.reason };
+  // The reason is kept in the receipt and the log, so it is masked as the text of a page is.
+  const base = { requestId: args.requestId, reason: maskForStorage(args.reason) };
   switch (args.action) {
-    case 'correct':
+    case 'correct': {
+      // The title and the tags are names, read by the same rule as wiki_add and wiki_ingest: refused, not masked.
+      const title = need(args.title, 'title');
+      if (titleHoldsCredential(title) || (args.tags ?? []).some(titleHoldsCredential)) {
+        throw new Error('correct: the title or a tag holds a credential, so the page was not written.');
+      }
       return {
         ...base,
         action: 'correct',
         page: need(args.page, 'page'),
-        title: need(args.title, 'title'),
-        content: need(args.content, 'content'),
+        title,
+        content: maskForStorage(need(args.content, 'content')),
         tags: args.tags,
         category: args.category as WikiCategory | undefined,
         expectedRevision: expected(),
       };
+    }
     case 'withdraw':
       return { ...base, action: 'withdraw', page: need(args.page, 'page'), expectedRevision: expected() };
     case 'supersede':

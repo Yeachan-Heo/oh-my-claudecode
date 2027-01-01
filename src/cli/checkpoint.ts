@@ -44,7 +44,7 @@ function turnOf(label: string): string {
 /** Names the untracked files a rollback left in place: the checkpoint leaves them out, so the rollback never removes them. */
 function printKept(kept: readonly string[]): void {
   if (kept.length === 0) return;
-  console.log('Left in place (the checkpoint leaves them out for their size, so the rollback does not remove them). In a git repository, one that was staged or committed is no longer in the index; run git add to track it again:');
+  console.log('Left in place (the checkpoint leaves them out for their size or because they look like credentials, so the rollback does not remove them). In a git repository, one that was staged or committed is no longer in the index; run git add to track it again:');
   for (const path of kept) console.log(`  ${path}`);
 }
 
@@ -77,7 +77,9 @@ export function checkpointCommand(): Command {
     .option('--label <text>', 'Human-readable label', 'manual')
     .action((options: { label: string }) => {
       try {
-        const id = createCheckpoint(process.cwd(), options.label);
+        // Same time limit as the background warm-up of a timed-out automatic snapshot, which this command is suggested for. Outside git it
+        // writes to the shadow repository that list and rollback read, so the same switch applies.
+        const id = createCheckpoint(process.cwd(), options.label, { gitTimeoutMs: 5 * 60_000, shadowFallback: shadowFallback() });
         console.log(
           `Checkpoint ${chalk.bold(id)} created${options.label ? ` (${options.label})` : ''}.`,
         );

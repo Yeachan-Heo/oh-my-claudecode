@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "version": 1,
+  "shared": {
+    "idlePromptLine": {
+      "source": "^\\s*(?:[│┃║▌▐▏▕╎┆┊]\\s*)?[›>❯]\\s*",
+      "flags": "u"
+    },
+    "busyLines": [
+      {
+        "source": "esc to interrupt",
+        "flags": "i"
+      },
+      {
+        "source": "\\bbackground terminal running\\b",
+        "flags": "i"
+      },
+      {
+        "source": "^[·✻✢✳✶✽✺✹✸✷*]\\s+[A-Za-z][A-Za-z0-9''-]*(?:\\s+[A-Za-z][A-Za-z0-9''-]*){0,3}(?:…|\\.{3})(?:\\s*\\(.*\\))?$",
+        "flags": "u"
+      }
+    ],
+    "startupBannerLines": [
+      {
+        "source": "bypass\\s+permissions\\s+on",
+        "flags": "i"
+      },
+      {
+        "source": "shift\\+tab\\s+to\\s+cycle",
+        "flags": "i"
+      },
+      {
+        "source": "^⏵⏵\\s+",
+        "flags": ""
+      }
+    ],
+    "loadingLines": [
+      {
+        "source": "\\b(loading|initializing|starting up)\\b",
+        "flags": "i"
+      },
+      {
+        "source": "\\bconnecting\\s+to\\b",
+        "flags": "i"
+      }
+    ],
+    "startupStatusLines": [
+      {
+        "source": "^(?:[│┃║▌▐▏▕╎┆┊]\\s*)?[\\u2800-\\u28FF·✻✢✳✶✽✺✹✸✷]\\s*(?:model:\\s*)?(?:loading|initializing|starting up|connecting\\s+to)\\b",
+        "flags": "iu"
+      },
+      {
+        "source": "^(?:[│┃║▌▐▏▕╎┆┊]\\s*)?(?:model:\\s*)?(?:loading|initializing|starting up|connecting\\s+to)\\b.{0,40}?\\s*(?:[│┃║▌▐▏▕╎┆┊]\\s*)?$",
+        "flags": "iu"
+      },
+      {
+        "source": "^(?:[│┃║▌▐▏▕╎┆┊]\\s*)?(?:[\\u2800-\\u28FF]\\s*)?(?:Resuming session\\.\\.\\.(?: \\(|\\s*(?:[│┃║▌▐▏▕╎┆┊]\\s*)?$)|Connecting to MCP servers\\.\\.\\. \\(\\d+\\/\\d+\\)(?: - Waiting for: .+)?\\s*(?:[│┃║▌▐▏▕╎┆┊]\\s*)?$)",
+        "flags": "u"
+      }
+    ]
+  },
+  "providers": {
+    "claude": {
+      "verifiedVersion": "2.1.325"
+    },
+    "codex": {
+      "verifiedVersion": "0.167.0"
+    },
+    "cursor": {
+      "idlePromptLine": {
+        "source": "^\\s*(?:[│┃║▌▐▏▕╎┆┊]\\s*)?[›>❯→]\\s*",
+        "flags": "u"
+      },
+      "busyLines": [
+        {
+          "source": "ctrl\\+c\\s+to\\s+stop",
+          "flags": "i"
+        },
+        {
+          "source": "esc to interrupt",
+          "flags": "i"
+        },
+        {
+          "source": "\\bbackground terminal running\\b",
+          "flags": "i"
+        },
+        {
+          "source": "^[·✻✢✳✶✽✺✹✸✷*]\\s+[A-Za-z][A-Za-z0-9''-]*(?:\\s+[A-Za-z][A-Za-z0-9''-]*){0,3}(?:…|\\.{3})(?:\\s*\\(.*\\))?$",
+          "flags": "u"
+        }
+      ]
+    }
+  }
+}

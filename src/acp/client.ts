@@ -77,12 +77,13 @@ function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
 }
 
 /**
- * The directory the adapter process starts in. npx runs a built-in adapter from its working directory and reads that directory's
- * node_modules/.bin and .npmrc, so a built-in adapter starts in the home directory. A project command starts in the project. The
- * session directory goes over the protocol either way; with no project directory (doctor) the caller's default applies.
+ * The directory the adapter process starts in. npx runs an adapter from its working directory and reads that directory's
+ * node_modules/.bin and .npmrc, so only a project command starts in the project, the one origin the repo's files can supply. A
+ * built-in or user-config adapter starts in the home directory. The session directory goes over the protocol either way; with no
+ * project directory (doctor) the caller's default applies.
  */
 export function adapterStartDir(spec: AcpAgentSpec, projectCwd: string | undefined, home: string): string | undefined {
-  return spec.origin === 'default' ? home : projectCwd;
+  return spec.origin === 'project' ? projectCwd : home;
 }
 
 /**
@@ -264,10 +265,17 @@ export interface OpenOptions {
   env?: NodeJS.ProcessEnv;
   /** Provider credentials of this adapter only (see credentials.ts); added after the base allowlist. */
   credentials?: Record<string, string>;
+  /**
+   * The adapter gets the helper's own environment unchanged, and no store credentials. Only for a built-in or user spec: a 'project' spec
+   * is refused with ACP_CONFIG_INVALID.
+   */
+  inheritEnv?: true;
   onUpdate(params: unknown): void;
   permission: PermissionContext;
   /** Limit for the spawn and the initialize handshake: the turn's timeout, so a silent adapter cannot block the start. */
   timeoutMs?: number;
+  /** Cancels a start still in progress: the adapter is stopped and open rejects. Has no effect once open has resolved. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -302,8 +310,11 @@ interface InitializeResult {
 }
 
 export class AcpConnection {
-  /** The config options of the latest session result, read only when the agent has no session/set_model. */
+  /** The config options of the latest session result; setModel selects the model through the model option when one is offered. */
   private configOptions: SessionResult['configOptions'];
+
+  /** Resolves when the adapter process exits, whatever the reason. */
+  readonly exited: Promise<void>;
 
   private constructor(
     private readonly child: ChildProcess,
@@ -312,12 +323,17 @@ export class AcpConnection {
     readonly protocolVersion: number,
     readonly loadSession: boolean,
     private readonly stderrOf: () => string,
-  ) {}
+  ) {
+    this.exited = new Promise((resolve) => child.once('exit', () => resolve()));
+  }
 
   static async open(options: OpenOptions): Promise<AcpConnection> {
     const env = options.env ?? process.env;
     // Read before the spawn: an invalid limit (ACP_CONFIG_INVALID) must not leave an adapter running.
     const limit = maxMessageBytes(env);
+    if (options.inheritEnv && options.spec.origin === 'project') {
+      throw new AcpError('ACP_CONFIG_INVALID', `"${options.spec.command}" comes from the project config and cannot inherit the helper environment`);
+    }
     const startDir = adapterStartDir(options.spec, options.cwd, env.HOME ?? homedir());
     // A missing program is reported here: on Windows the start through cmd.exe reports it only on stderr, not as an 'error' event.
     const program = process.platform === 'win32' ? unquoteForCmd(options.spec.command) : options.spec.command;
@@ -336,7 +352,7 @@ export class AcpConnection {
     }
     const child = spawn(invocation.command, invocation.args, {
       cwd: startDir,
-      env: { ...adapterEnv(options.spec.envAllow, env), ...(options.credentials ?? {}) },
+      env: options.inheritEnv ? { ...env } : { ...adapterEnv(options.spec.envAllow, env), ...(options.credentials ?? {}) },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       // Windows starts a .cmd shim such as npx through cmd.exe; resolveAdapterInvocation quotes every value for it. Any other
@@ -366,6 +382,13 @@ export class AcpConnection {
     // exception that ends the host process. The listener fails the peer; the spawn outcome below is awaited before initialize is sent.
     const failure = (error: Error) => new AcpError('ACP_ADAPTER_FAILED', `cannot start the adapter "${options.spec.command}": ${error.message}`);
     child.on('error', (error) => peer.fail(failure(error)));
+    // Settles the start when the signal aborts; the catch below stops the adapter. Handled here so a late abort is not unhandled.
+    const cancelled = new Promise<never>((_, reject) => {
+      const onAbort = (): void => reject(new AcpError('ACP_ADAPTER_FAILED', 'the adapter start was cancelled'));
+      if (options.signal?.aborted) onAbort();
+      else options.signal?.addEventListener('abort', onAbort, { once: true });
+    });
+    void cancelled.catch(() => undefined);
     let stderrTail = '';
     child.stderr?.setEncoding('utf8');
     child.stderr?.on('data', (chunk: string) => {
@@ -374,18 +397,24 @@ export class AcpConnection {
     try {
       // Waits for the outcome of the spawn: stdout can end before 'error' is emitted, and that must not be the reported reason.
       await withDeadline(
-        new Promise<void>((resolve, reject) => {
-          child.once('spawn', () => resolve());
-          child.once('error', (error) => reject(failure(error)));
-        }),
+        Promise.race([
+          new Promise<void>((resolve, reject) => {
+            child.once('spawn', () => resolve());
+            child.once('error', (error) => reject(failure(error)));
+          }),
+          cancelled,
+        ]),
         options.timeoutMs,
         'the adapter to start',
       );
       const init = (await withDeadline(
-        peer.request('initialize', {
-          protocolVersion: PROTOCOL_VERSION,
-          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        }),
+        Promise.race([
+          peer.request('initialize', {
+            protocolVersion: PROTOCOL_VERSION,
+            clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+          }),
+          cancelled,
+        ]),
         options.timeoutMs,
         'initialize',
       )) as InitializeResult;
@@ -453,16 +482,28 @@ export class AcpConnection {
   }
 
   /**
-   * session/set_model. An agent without that method (OpenCode 2) gets the model as its model config option, when the session offered one.
-   * A model the agent rejects is an error; it is not retried with the other method.
+   * Selects the model. When the session offered a model config option, the plain model name goes through
+   * session/set_config_option. session/set_model is used when there is no such option, or when the agent answers
+   * METHOD_NOT_FOUND to the first method tried. A name ending in `]` (model[effort]) is a name only session/set_model
+   * accepts, so it goes there first. A model the agent rejects is an error; it is not retried with the other method.
    */
   async setModel(sessionId: string, modelId: string): Promise<void> {
     try {
-      await this.peer.request('session/set_model', { sessionId, modelId }).catch((error: unknown) => {
-        const configId = this.configOptions?.find((option) => option.category === 'model' || option.id === 'model')?.id;
-        if (!(error instanceof AcpError) || error.rpcCode !== METHOD_NOT_FOUND || configId === undefined) throw error;
-        return this.peer.request('session/set_config_option', { sessionId, configId, value: modelId });
-      });
+      const configId = this.configOptions?.find((option) => option.category === 'model' || option.id === 'model')?.id;
+      if (configId === undefined) {
+        await this.peer.request('session/set_model', { sessionId, modelId });
+      } else {
+        const viaOption = (): Promise<unknown> =>
+          this.peer.request('session/set_config_option', { sessionId, configId, value: modelId });
+        const viaModel = (): Promise<unknown> => this.peer.request('session/set_model', { sessionId, modelId });
+        const effortFirst = modelId.endsWith(']');
+        const first = effortFirst ? viaModel : viaOption;
+        const second = effortFirst ? viaOption : viaModel;
+        await first().catch((error: unknown) => {
+          if (!(error instanceof AcpError) || error.rpcCode !== METHOD_NOT_FOUND) throw error;
+          return second();
+        });
+      }
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       throw new AcpError('ACP_MODEL_UNSUPPORTED', `Model option "${modelId}" is not supported by this agent: ${reason}`);

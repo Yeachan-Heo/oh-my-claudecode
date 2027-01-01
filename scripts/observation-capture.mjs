@@ -33,7 +33,7 @@ async function main() {
     }
     if (remoteOn) {
       const bridge = loadRecallBridge();
-      if (bridge) await bridge.captureRemoteEvent({ payload, root: directory, env: process.env });
+      if (bridge) await bridge.captureRemoteEvent({ payload, root: directory, cwd: directory, env: process.env });
     }
   } catch (error) {
     // A capture that fails leaves the tool call untouched: the hook exits 0 and writes to stderr only.

@@ -1,10 +1,10 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, fchmodSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join, normalize, resolve } from 'path';
 import { createHash } from 'crypto';
 import { isDeepStrictEqual } from 'util';
 
-import { atomicWriteJsonSync } from '../lib/atomic-write.js';
+import { atomicWriteFileSync, atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import {
   CODEX_MCP_SERVER_NAME_PATTERN,
@@ -315,7 +315,7 @@ function writeMcpFileSync(path: string, content: string, tightenExisting: boolea
 }
 
 /** SHA-256 digests of a server as the last sync left it: the registry entry, and the Claude entry the sync wrote. No secret value is stored. */
-interface SyncedServerDigests {
+export interface SyncedServerDigests {
   registry: string | null;
   claude: string | null;
 }
@@ -1485,6 +1485,56 @@ export function removeUnifiedMcpRegistryEntry(name: string): UnifiedMcpRegistryS
 }
 
 /**
+ * Removes one entry from the unified MCP registry and syncs the Codex config, but leaves the Claude MCP config entry of the same
+ * name where it is. The name leaves the managed set first, so the sync does not remove it from the Claude config. The caller
+ * restores that entry.
+ */
+export function removeUnifiedMcpRegistryEntryKeepingClaude(name: string): UnifiedMcpRegistrySyncResult {
+  const claudeConfigPath = getClaudeMcpConfigPath();
+  const managedServerState = readManagedServerState(
+    claudeConfigPath,
+    Object.keys(extractClaudeMcpRegistry(readJsonObject(claudeConfigPath))),
+  );
+  const digests = { ...managedServerState.syncedByClaudeConfig.get(resolve(claudeConfigPath)) };
+  delete digests[name];
+  const names = getManagedServerNamesForClaudeConfig(managedServerState, claudeConfigPath).filter((managed) => managed !== name);
+  writeManagedServerState(managedServerState, claudeConfigPath, names, digests);
+  return removeUnifiedMcpRegistryEntry(name);
+}
+
+/** The digests the last sync recorded for this server in the Claude config, or undefined when none were recorded. */
+export function readSyncedServerDigests(name: string): SyncedServerDigests | undefined {
+  const claudeConfigPath = getClaudeMcpConfigPath();
+  const managedServerState = readManagedServerState(
+    claudeConfigPath,
+    Object.keys(extractClaudeMcpRegistry(readJsonObject(claudeConfigPath))),
+  );
+  const digests = managedServerState.syncedByClaudeConfig.get(resolve(claudeConfigPath));
+  return digests && Object.hasOwn(digests, name) ? digests[name] : undefined;
+}
+
+/**
+ * Sets the digests the last sync is taken to have recorded for this server in the Claude config. undefined removes them, so the
+ * name counts as never synced and the next sync keeps its registry entry.
+ */
+export function writeSyncedServerDigests(name: string, digests: SyncedServerDigests | undefined): void {
+  const claudeConfigPath = getClaudeMcpConfigPath();
+  const managedServerState = readManagedServerState(
+    claudeConfigPath,
+    Object.keys(extractClaudeMcpRegistry(readJsonObject(claudeConfigPath))),
+  );
+  const current = { ...managedServerState.syncedByClaudeConfig.get(resolve(claudeConfigPath)) };
+  if (digests !== undefined) {
+    current[name] = digests;
+  } else if (Object.hasOwn(current, name)) {
+    delete current[name];
+  } else {
+    return;
+  }
+  writeManagedServerState(managedServerState, claudeConfigPath, getManagedServerNamesForClaudeConfig(managedServerState, claudeConfigPath), current);
+}
+
+/**
  * Whether the registry holds this name, read the way the add and remove functions read it and without writing: the
  * registry file as written (a corrupt file throws), or the Claude config the registry would be bootstrapped from.
  */
@@ -1502,6 +1552,46 @@ export function hasUnifiedMcpRegistryEntry(name: string): boolean {
 export function claudeMcpConfigHasServer(name: string): boolean {
   const servers = readJsonObject(getClaudeMcpConfigPath()).mcpServers;
   return servers !== null && typeof servers === 'object' && !Array.isArray(servers) && Object.hasOwn(servers, name);
+}
+
+/**
+ * Replaces the Claude MCP entry `name` with `next`, but only while the file still holds `expected` for it, compared deeply.
+ * Other servers and settings are written back as parsed. An entry that changed since it was read, or a file without it,
+ * gives 'changed' and nothing is written. A file that is not a JSON object throws, so a write never replaces it.
+ * The write is atomic and goes to the file a symlink points to, so the link stays and the file keeps its mode.
+ */
+export function replaceClaudeMcpEntry(name: string, expected: unknown, next: unknown): 'written' | 'changed' {
+  const claudeConfigPath = getClaudeMcpConfigPath();
+  if (!existsSync(claudeConfigPath)) return 'changed';
+  const target = realpathSync(claudeConfigPath);
+  const raw = readFileSync(target, 'utf-8');
+  if (raw.trim() === '') return 'changed';
+  let config: unknown;
+  try {
+    config = JSON.parse(raw);
+  } catch {
+    // The parser message quotes part of the file, which can hold a secret, so only the path is reported.
+    throw new Error(`Claude config ${claudeConfigPath} is not valid JSON; fix or remove it. Nothing was written.`);
+  }
+  if (!isRecord(config)) {
+    throw new Error(`Claude config ${claudeConfigPath} must hold a JSON object; fix or remove it. Nothing was written.`);
+  }
+  const servers = config.mcpServers;
+  if (!isRecord(servers) || !Object.hasOwn(servers, name)) return 'changed';
+  if (!isDeepStrictEqual(servers[name], expected)) return 'changed';
+  servers[name] = next;
+  const mode = statSync(target).mode & 0o777;
+  atomicWriteFileSync(target, JSON.stringify(config, null, 2), {
+    beforeRename: ({ fd }) => {
+      // The temporary file is private (0600); give it the mode the owner chose. A chmod the file system refuses is not fatal.
+      try {
+        fchmodSync(fd, mode);
+      } catch {
+        // Keep going: the file is still written.
+      }
+    },
+  });
+  return 'written';
 }
 
 /**

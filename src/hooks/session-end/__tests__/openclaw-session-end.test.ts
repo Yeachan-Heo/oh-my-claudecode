@@ -13,6 +13,7 @@ vi.mock('../callbacks.js', async () => {
 
 vi.mock("../../../notifications/index.js", () => ({
   notify: vi.fn(async () => undefined),
+  teamWorkerQuiet: () => false,
 }));
 
 vi.mock("../../../features/auto-update.js", () => ({

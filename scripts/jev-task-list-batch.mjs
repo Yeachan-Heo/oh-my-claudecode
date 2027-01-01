@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* global process, console */
-// Optional PostToolBatch hook for the task-list tools. NOT registered in hooks/hooks.json: the PostToolBatch event is not used by any
-// hook in this repository, so its support by the host is unverified. Register it only after checking that the host sends it.
+// Optional PostToolBatch hook for the task-list tools. NOT registered in hooks/hooks.json. PostToolBatch is registered there only for
+// scripts/check-queue-release.mjs; registering this hook as well is a separate decision, since it writes one row per batch.
 // Opt-in: does nothing unless OMC_TASK_LIST=1.
 // One process per batch of tool calls. Writes one row to <task-list log dir>/batches.jsonl per batch (session_id, agent, agent_type,
 // number and names of the tool calls, ms = time of the whole hook process), main thread and subagents. It never prints context and blocks nothing.

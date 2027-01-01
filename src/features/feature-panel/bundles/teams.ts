@@ -33,6 +33,15 @@ export const bundles: readonly BundleEntry[] = [
         without: 'No record shows which program and role finished its tasks.',
       },
       {
+        feature: 'team-history',
+        without: 'Closed teams leave no record for omc team list and show.',
+      },
+      {
+        feature: 'team-mail-reminders',
+        without: 'Reports left by a stopped session stay unread, and nobody tells Claude about them.',
+        onBecause: 'It holds one stop per question.',
+      },
+      {
         feature: 'file-locks',
         without: 'Claude gets no warning when another agent is editing the same file.',
       },
@@ -60,6 +69,11 @@ export const bundles: readonly BundleEntry[] = [
         feature: 'team-custom-providers',
         without: 'Only the AI programs that OMC already knows can be workers.',
         startsOff: 'It runs a program that you must first describe in your config file.',
+      },
+      {
+        feature: 'team-provider-hooks',
+        without: 'Cursor worker state and Codex permission questions are read from the screen, not reported exactly.',
+        startsOff: 'Set by hand: run omc team hooks install codex (or cursor) and answer y.',
       },
     ],
     uses: [],
@@ -311,5 +325,10 @@ export const standalone: readonly StandaloneEntry[] = [
     feature: 'mission-board-serve',
     kind: 'ONE_COMMAND',
     reason: 'Shows one web page that you start with a command. It needs no other switch.',
+  },
+  {
+    feature: 'agent-cli-updates',
+    kind: 'OWN_CONSENT',
+    reason: 'Sends version lookups to npm, PyPI and the program makers, so it needs your separate consent.',
   },
 ];

@@ -46,16 +46,25 @@ import { teleportCommand, teleportRemoveCommand } from '../teleport.js';
 describe('teleportCommand', () => {
   const getProviderMock = vi.mocked(getProvider, { partial: true });
 
+  /** The answers of git and gh that every test starts from. */
+  function execFileAnswer(command: string, args: string[]) {
+    if (command === 'git' && args.join(' ') === 'rev-parse --show-toplevel') return '/repo';
+    if (command === 'git' && args.join(' ') === 'remote get-url origin') return 'git@github.com:owner/repo.git';
+    if (command === 'git' && args[0] === 'ls-remote') return `${'a'.repeat(40)}\t${args.at(-1)}\n`;
+    // Like git, a local branch that does not exist makes `rev-parse --verify --quiet refs/heads/<name>` fail.
+    if (command === 'git' && args[0] === 'rev-parse' && args.includes('--quiet') && args.at(-1)?.startsWith('refs/heads/')) {
+      throw new Error(`Command failed: git ${args.join(' ')}`);
+    }
+    if (command === 'git' && args.includes('--verify')) return 'a'.repeat(40);
+    // A plain GitHub repository, not a fork: the fork source search finds nothing.
+    if (command === 'gh') return '{"isFork":false,"parent":null}';
+    return Buffer.from('');
+  }
+
   beforeEach(() => {
     vi.resetAllMocks();
 
-    (execFileSync as ReturnType<typeof vi.fn>).mockImplementation((command: string, args: string[]) => {
-      if (command === 'git' && args.join(' ') === 'rev-parse --show-toplevel') return '/repo';
-      if (command === 'git' && args.join(' ') === 'remote get-url origin') return 'git@github.com:owner/repo.git';
-      if (command === 'git' && args[0] === 'ls-remote') return `${'a'.repeat(40)}\t${args.at(-1)}\n`;
-      if (command === 'git' && args.includes('--verify')) return 'a'.repeat(40);
-      return Buffer.from('');
-    });
+    (execFileSync as ReturnType<typeof vi.fn>).mockImplementation(execFileAnswer);
 
     (existsSync as ReturnType<typeof vi.fn>).mockImplementation((target: unknown) => {
       if (typeof target !== 'string') return false;
@@ -99,7 +108,29 @@ describe('teleportCommand', () => {
     expect(execFileSync).toHaveBeenCalledWith(
       'git',
       ['fetch', 'origin', 'main; touch /tmp/pwned'],
-      { cwd: '/repo', stdio: 'pipe', windowsHide: true },
+      { cwd: '/repo', stdio: 'pipe', windowsHide: true, env: expect.objectContaining({ GIT_TERMINAL_PROMPT: '0' }) },
+    );
+  });
+
+  it('fetches the fork source without waiting for a credentials prompt', async () => {
+    (execFileSync as ReturnType<typeof vi.fn>).mockImplementation((command: string, args: string[]) => {
+      if (command === 'gh') return '{"isFork":true,"parent":{"name":"repo","owner":{"login":"upstream"}}}';
+      return execFileAnswer(command, args);
+    });
+
+    await teleportCommand('#1', { base: 'dev', worktreePath: '/root' });
+
+    const noPrompt = expect.objectContaining({ GIT_TERMINAL_PROMPT: '0' });
+    const source = 'https://github.com/upstream/repo.git';
+    expect(execFileSync).toHaveBeenCalledWith(
+      'git',
+      ['ls-remote', '--refs', '--', source, 'refs/heads/dev'],
+      expect.objectContaining({ env: noPrompt }),
+    );
+    expect(execFileSync).toHaveBeenCalledWith(
+      'git',
+      ['fetch', '--no-tags', '--no-write-fetch-head', '--refmap=', '--', source, 'a'.repeat(40)],
+      expect.objectContaining({ env: noPrompt }),
     );
   });
 
@@ -215,8 +246,13 @@ describe('teleportCommand', () => {
       (execFileSync as ReturnType<typeof vi.fn>).mockImplementation((command: string, args: string[]) => {
         if (command === 'git' && args.join(' ') === 'rev-parse --show-toplevel') return '/repo';
         if (command === 'git' && args.join(' ') === 'remote get-url origin') return 'git@github.com:owner/repo.git';
+        if (command === 'gh') return '{"isFork":false,"parent":null}';
         if (command === 'npm' || command === 'pnpm' || command === 'yarn') {
           throw new Error(`Command failed: ${command} ${args.join(' ')}`);
+        }
+        // Like git, a local branch that does not exist makes `rev-parse --verify --quiet refs/heads/<name>` fail.
+        if (command === 'git' && args[0] === 'rev-parse' && args.includes('--quiet')) {
+          throw new Error(`Command failed: git ${args.join(' ')}`);
         }
         return Buffer.from('');
       });

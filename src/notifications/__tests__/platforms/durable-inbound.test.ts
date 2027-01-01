@@ -1,11 +1,31 @@
 import { createHmac } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { rmSync } from "node:fs";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import type { InboundMessage } from "../../inbound-router.js";
 import { openIngressQueue, type IngressQueue } from "../../ingress-queue.js";
 import { durableInbound, isAdapterInboundPayload } from "../../platforms/durable-inbound.js";
 import { nextcloudTalkRoute } from "../../platforms/nextcloud-talk.js";
+import { registerPlatform, type InboundHandler } from "../../platforms/registry.js";
 import { startWebhookChannel, type WebhookChannel } from "../../platforms/webhook-channel.js";
+import {
+  RateLimiter,
+  startAdapterInbound,
+  type ReplyListenerDaemonConfig,
+  type ReplyListenerState,
+} from "../../reply-listener.js";
+
+// The state paths are fixed when reply-listener.ts is loaded, so the state directory must be set before that.
+const stateHome = await vi.hoisted(async () => {
+  const { mkdtempSync, realpathSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "omc-durable-inbound-")));
+  process.env.OMC_HOME = dir;
+  return dir;
+});
 
 const secret = "nc-secret-0123456789abcdef";
+const DURABLE_FAKE_ID = "durablefake";
 const open: WebhookChannel[] = [];
 let queue: IngressQueue | undefined;
 
@@ -13,6 +33,11 @@ afterEach(async () => {
   await Promise.all(open.splice(0).map((channel) => channel.close()));
   queue?.close();
   queue = undefined;
+});
+
+afterAll(() => {
+  rmSync(stateHome, { recursive: true, force: true });
+  delete process.env.OMC_HOME;
 });
 
 function signedRequest(messageId: string, text: string): { body: string; headers: Record<string, string> } {
@@ -71,6 +96,52 @@ describe("durable inbound for webhook channels", () => {
       }),
     );
     expect(await send(port, "92", "lost?")).toBe(500);
+  });
+
+  it("a durable adapter's store that throws fails at the adapter's call, so the webhook answers 500 and the platform retries", async () => {
+    const adapterHandlers: InboundHandler[] = [];
+    registerPlatform({
+      id: DURABLE_FAKE_ID,
+      durableInbound: true,
+      send: () => Promise.reject(new Error("the durable fake adapter does not send")),
+      startInbound: async (onMessage) => {
+        adapterHandlers.push(onMessage);
+      },
+    });
+    process.env.OMC_DURABLEFAKE = "1";
+    try {
+      const store = () => {
+        throw new Error("disk full");
+      };
+      const handle = vi.fn();
+      startAdapterInbound(
+        {} as ReplyListenerDaemonConfig,
+        {} as ReplyListenerState,
+        new RateLimiter(100),
+        new AbortController().signal,
+        () => undefined,
+        handle,
+        store,
+      );
+      const [onMessage] = adapterHandlers;
+      if (onMessage === undefined) throw new Error("the durable fake adapter did not start its inbound loop");
+
+      const message: InboundMessage = {
+        platform: "nextcloud-talk",
+        chat: "roomtok",
+        senderId: "users/alice",
+        sender: "Alice",
+        messageId: "93",
+        text: "lost?",
+      };
+      expect(() => onMessage(message)).toThrow("disk full");
+
+      const port = await serveInto(onMessage);
+      expect(await send(port, "93", "lost?")).toBe(500);
+      expect(handle).not.toHaveBeenCalled();
+    } finally {
+      delete process.env.OMC_DURABLEFAKE;
+    }
   });
 
   it("does not read a plain injection row as an inbound message", () => {

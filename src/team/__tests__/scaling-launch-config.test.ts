@@ -5,6 +5,7 @@ import { join, resolve } from 'path';
 import { tmpdir } from 'os';
 import type { CliAgentType } from '../model-contract.js';
 import type { TeamConfig, TmuxServerIdentity } from '../types.js';
+import type { PaneProcessTree, PaneTreeTermination } from '../tmux-session.js';
 import { removeWithPushGuards } from './push-guard-cleanup.js';
 import { absPath, teamStateRoot, TeamPaths } from '../state-paths.js';
 import {
@@ -52,6 +53,7 @@ const teamOpsMocks = vi.hoisted(() => ({
   teamReadWorkerStatus: vi.fn(),
   teamAppendEvent: vi.fn(),
   writeAtomic: vi.fn(),
+  teamReturnTasksOfReleasedWorker: vi.fn(async (_teamName: string, _workerName: string, _cwd: string): Promise<string[]> => []),
 }));
 
 const monitorMocks = vi.hoisted(() => ({
@@ -126,8 +128,12 @@ const tmuxSessionMocks = vi.hoisted(() => {
       provider: cfg.provider,
       attempt: { attempt_id: `attempt-${ownership.paneId}`, instance_id: cfg.instanceId, currentPath: '/tmp/current', decisionPath: '/tmp/decision', startedPath: '/tmp/started' },
     })),
-    killOwnedWorkerPane: vi.fn(),
+    killOwnedWorkerPane: vi.fn(async (): Promise<PaneTreeTermination | null> => null),
     waitForPaneReady: vi.fn(),
+    capturePaneProcessTree: vi.fn(async (): Promise<PaneProcessTree | null> => null),
+    terminatePaneProcessTree: vi.fn(async (): Promise<PaneTreeTermination> => ({ outcome: 'exited', survivors: [] })),
+    warnPaneTreeSurvivors: vi.fn(),
+    verifyTeamTargetOwnership: vi.fn(async (): Promise<{ kind: 'owned' }> => ({ kind: 'owned' })),
   };
 });
 
@@ -168,6 +174,8 @@ vi.mock('../model-contract.js', async (importOriginal) => ({
   withPrFlowEnv: (await importOriginal<typeof import('../model-contract.js')>()).withPrFlowEnv,
   hostLaunchBinary: (await importOriginal<typeof import('../model-contract.js')>()).hostLaunchBinary,
   readGuardDecision: (await importOriginal<typeof import('../model-contract.js')>()).readGuardDecision,
+  recordableLaunchEnv: (await importOriginal<typeof import('../model-contract.js')>()).recordableLaunchEnv,
+  isPromptModeAgent: (await importOriginal<typeof import('../model-contract.js')>()).isPromptModeAgent,
   buildValidatedWorkerLaunchDescriptor: (await importOriginal<typeof import('../model-contract.js')>()).buildValidatedWorkerLaunchDescriptor,
   resolveDefaultWorkerModel: modelContractMocks.resolveDefaultWorkerModel,
   validateWorkerLaunchDescriptor: modelContractMocks.validateWorkerLaunchDescriptor,
@@ -181,6 +189,7 @@ vi.mock('../team-ops.js', () => ({
   teamReadWorkerStatus: teamOpsMocks.teamReadWorkerStatus,
   teamAppendEvent: teamOpsMocks.teamAppendEvent,
   writeAtomic: teamOpsMocks.writeAtomic,
+  teamReturnTasksOfReleasedWorker: teamOpsMocks.teamReturnTasksOfReleasedWorker,
 }));
 
 vi.mock('../monitor.js', () => ({
@@ -213,6 +222,10 @@ vi.mock('../tmux-session.js', () => ({
   spawnOwnedWorkerInPane: tmuxSessionMocks.spawnOwnedWorkerInPane,
   killOwnedWorkerPane: tmuxSessionMocks.killOwnedWorkerPane,
   waitForPaneReady: tmuxSessionMocks.waitForPaneReady,
+  capturePaneProcessTree: tmuxSessionMocks.capturePaneProcessTree,
+  terminatePaneProcessTree: tmuxSessionMocks.terminatePaneProcessTree,
+  warnPaneTreeSurvivors: tmuxSessionMocks.warnPaneTreeSurvivors,
+  verifyTeamTargetOwnership: tmuxSessionMocks.verifyTeamTargetOwnership,
 }));
 
 vi.mock('../git-worktree.js', () => ({
@@ -1272,6 +1285,100 @@ describe('scaleUp launch config', () => {
     expect(result).toMatchObject({ ok: false, error: expect.stringContaining('worktree_dirty') });
     expect(gitWorktreeMocks.prepareWorkerWorktreeForRemoval).toHaveBeenCalledWith('demo-team', 'worker-1', resolve(cwd), join(resolve(cwd), 'reuse'));
     expect(monitorMocks.saveTeamConfig).not.toHaveBeenCalled();
+  });
+
+  it('a release keeps a worktree with unsaved work, reports it, and drops the worker', async () => {
+    const config = {
+      name: 'demo-team',
+      instance_id: TEAM_INSTANCE_ID,
+      tmux_server_identity: tmuxSessionMocks.tmuxServerIdentity,
+      task: 'demo',
+      agent_type: 'codex',
+      worker_launch_mode: 'interactive',
+      worker_count: 2,
+      max_workers: 20,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], pane_id: '%1', worktree_path: join(resolve(cwd), 'reuse'), worktree_branch: 'worker-1', worktree_created: false, ...launchMetadata },
+        { name: 'worker-2', index: 2, role: 'executor', assigned_tasks: [], pane_id: '%2' },
+      ],
+      created_at: new Date().toISOString(),
+      tmux_session: 'demo-session:0',
+      next_task_id: 2,
+      next_worker_index: 3,
+      leader_pane_id: '%0',
+      hud_pane_id: null,
+      resize_hook_name: null,
+      resize_hook_target: null,
+      team_state_root: teamStateRoot(cwd, 'demo-team'),
+    };
+    teamOpsMocks.teamReadConfig.mockResolvedValue(config);
+    teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'idle', updated_at: new Date().toISOString() });
+    tmuxSessionMocks.getWorkerLiveness.mockResolvedValue('dead');
+    gitWorktreeMocks.prepareWorkerWorktreeForRemoval.mockImplementationOnce(() => {
+      throw new Error('worktree_dirty: preserving dirty worker worktree');
+    });
+
+    const result = await scaleDown(
+      'demo-team',
+      cwd,
+      { workerNames: ['worker-1'], drainTimeoutMs: 0, release: true },
+    );
+
+    expect(result).toMatchObject({
+      ok: true,
+      removedWorkers: ['worker-1'],
+      newWorkerCount: 1,
+      returnedTaskIds: [],
+      keptWorktrees: [{ worker: 'worker-1', path: join(resolve(cwd), 'reuse'), branch: 'worker-1', reason: 'worktree_dirty' }],
+      releaseRecordPath: expect.stringContaining('releases/worker-1-'),
+    });
+    expect(teamOpsMocks.teamReturnTasksOfReleasedWorker).toHaveBeenCalledWith('demo-team', 'worker-1', resolve(cwd));
+    expect(gitWorktreeMocks.removeWorkerWorktree).not.toHaveBeenCalled();
+    expect(monitorMocks.currentConfig?.workers.map(worker => worker.name)).toEqual(['worker-2']);
+  });
+
+  it('a release stops at a worktree refusal it does not keep, before tasks are returned or the config drops the worker', async () => {
+    teamOpsMocks.teamReturnTasksOfReleasedWorker.mockClear();
+    const config = {
+      name: 'demo-team',
+      instance_id: TEAM_INSTANCE_ID,
+      tmux_server_identity: tmuxSessionMocks.tmuxServerIdentity,
+      task: 'demo',
+      agent_type: 'codex',
+      worker_launch_mode: 'interactive',
+      worker_count: 2,
+      max_workers: 20,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], pane_id: '%1', worktree_path: join(resolve(cwd), 'reuse'), worktree_created: false, ...launchMetadata },
+        { name: 'worker-2', index: 2, role: 'executor', assigned_tasks: [], pane_id: '%2' },
+      ],
+      created_at: new Date().toISOString(),
+      tmux_session: 'demo-session:0',
+      next_task_id: 2,
+      next_worker_index: 3,
+      leader_pane_id: '%0',
+      hud_pane_id: null,
+      resize_hook_name: null,
+      resize_hook_target: null,
+      team_state_root: teamStateRoot(cwd, 'demo-team'),
+    };
+    teamOpsMocks.teamReadConfig.mockResolvedValue(config);
+    teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'idle', updated_at: new Date().toISOString() });
+    tmuxSessionMocks.getWorkerLiveness.mockResolvedValue('dead');
+    gitWorktreeMocks.prepareWorkerWorktreeForRemoval.mockImplementationOnce(() => {
+      throw new Error('worktree_path_mismatch: existing path is not a registered git worktree');
+    });
+
+    const result = await scaleDown(
+      'demo-team',
+      cwd,
+      { workerNames: ['worker-1'], drainTimeoutMs: 0, release: true },
+    );
+
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('Failed to remove worktree for worker-1') });
+    expect(teamOpsMocks.teamReturnTasksOfReleasedWorker).not.toHaveBeenCalled();
+    expect(monitorMocks.currentConfig?.workers.map(worker => worker.name)).toEqual(['worker-1', 'worker-2']);
+    expect(monitorMocks.currentConfig?.active_scale_down).toMatchObject({ phase: 'failed' });
   });
 
   it('preserves worktree and config when target pane remains alive after kill request', async () => {

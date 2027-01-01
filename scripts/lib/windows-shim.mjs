@@ -2,8 +2,9 @@
 // The one starter for command files on Windows. npm writes a .cmd shim beside every package bin, and gems and other installers
 // write .cmd or .bat files. spawn cannot start those without a shell, so commandInvocation picks how each one runs: a shim that
 // names a package bin script runs through node (a JavaScript file, or a file without an extension whose first line is a node
-// shebang, as oxfmt and biome ship), and any other .cmd or .bat runs through cmd.exe with every argument quoted. A program of
-// any other kind runs as it is.
+// shebang, as oxfmt and biome ship), a shim whose line passes only %* to a native .exe other than node.exe runs that .exe as it is
+// (a package bin written as an .exe, as the claude package ships), and any other .cmd or .bat runs through cmd.exe with every argument quoted.
+// A program of any other kind runs as it is.
 import { Buffer } from 'node:buffer';
 import { closeSync, existsSync, readSync } from 'node:fs';
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
@@ -16,6 +17,11 @@ const JAVASCRIPT_FILE = /\.(?:c|m)?js$/i;
 const NODE_SHEBANG = /^#!\s*(?:\S*\/)?(?:env\s+(?:-S\s+)?)?node\s*$/;
 // npm's shim names its script relative to its own directory: "%~dp0\..\prettier\bin\prettier.cjs" or "%dp0%\node_modules\...".
 const SHIM_TARGET = /"%(?:~dp0|dp0%)\\([^"]+)"/gi;
+const EXECUTABLE_FILE = /\.exe$/i;
+// What may follow the .exe on its shim line: only %*. Fixed arguments before it would be lost when the .exe runs directly, so such a line keeps cmd.exe.
+const ARGUMENTS_ONLY = /^\s*%\*\s*$/;
+// npm's shim runs node.exe beside it before the bin, so that target is not the bin of the package.
+const NODE_EXE = /(^|[\\/])node\.exe$/i;
 // cmd.exe reads these even inside double quotes: a percent sign expands a variable, a bang does when delayed expansion is on
 // (a registry setting), and a double quote ends the argument. A Windows file name cannot hold a double quote, so a path with one
 // is refused as well. A line break or a NUL is refused too, since it ends the command line. The message names the character only,
@@ -94,6 +100,24 @@ export function binScriptOf(shim) {
   return null;
 }
 
+// The native .exe a .cmd shim starts, other than node.exe: the first existing one its line names with only %* after it, or null when none.
+function binExecutableOf(shim) {
+  let text;
+  try {
+    text = readRegularFile(shim);
+  } catch {
+    return null;
+  }
+  for (const line of text.split(/\r?\n/)) {
+    for (const match of line.matchAll(SHIM_TARGET)) {
+      const file = resolve(dirname(shim), ...match[1].split('\\'));
+      const rest = line.slice(match.index + match[0].length);
+      if (EXECUTABLE_FILE.test(file) && !NODE_EXE.test(file) && ARGUMENTS_ONLY.test(rest) && existsSync(file)) return file;
+    }
+  }
+  return null;
+}
+
 // One argument for cmd.exe. Inside double quotes cmd.exe reads & | < > ( ) ^ and spaces as text, so the argument is only quoted.
 // The program that receives the line reads a backslash right before the closing quote as an escaped quote, so that run is doubled.
 function quoteForCmd(arg) {
@@ -104,12 +128,15 @@ function quoteForCmd(arg) {
 
 /**
  * How spawn starts a program with its arguments on this platform: `{ file, args, windowsVerbatimArguments }`, to pass to spawn as
- * they are. Throws, before anything starts, when a .cmd or .bat path or argument holds a character cmd.exe would read.
+ * they are. A shim whose line passes only %* to a native .exe starts that .exe with the arguments unchanged. Throws, before anything starts, when a
+ * .cmd or .bat path or argument holds a character cmd.exe would read, which only the cmd.exe route reads.
  */
 export function commandInvocation(program, args, { platform = process.platform, comspec = process.env.ComSpec || 'cmd.exe' } = {}) {
   if (platform !== 'win32' || !COMMAND_FILE.test(program)) return { file: program, args, windowsVerbatimArguments: false };
   const script = binScriptOf(program);
   if (script !== null) return { file: process.execPath, args: [script, ...args], windowsVerbatimArguments: false };
+  const executable = binExecutableOf(program);
+  if (executable !== null) return { file: executable, args, windowsVerbatimArguments: false };
   const line = [program, ...args].map(quoteForCmd).join(' ');
   return { file: comspec, args: ['/d', '/s', '/c', `"${line}"`], windowsVerbatimArguments: true };
 }

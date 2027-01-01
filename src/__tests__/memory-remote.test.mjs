@@ -7,7 +7,9 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { flushRemoteSpool, loadRemoteIngestConfig } from '../lib/memory-provider/remote-ingest.ts';
+import { memoryEgress } from '../lib/external-policy.ts';
+import { flushRemoteSpool, loadRemoteIngestConfig, refusedKeyNameNotice } from '../lib/memory-provider/remote-ingest.ts';
+import { advisoryMarkClaimed, claimAdvisoryMark } from '../../scripts/lib/advisory-marks.mjs';
 
 const PACKAGE_ROOT = process.cwd();
 const NODE = process.execPath;
@@ -20,10 +22,38 @@ let bridge;
 
 // A git repository of its own: the state root of a project is its .omc, so each test directory has a state root of its own.
 function tempDir(prefix) {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
   execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
   tempDirs.push(dir);
   return dir;
+}
+
+// A repository with one commit, so that it can have linked worktrees.
+function mainWithCommit(prefix) {
+  const dir = tempDir(prefix);
+  execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+  return dir;
+}
+
+// A linked worktree of a repository from mainWithCommit, in a directory of its own, named by its real path.
+function linkedWorktreeOf(main) {
+  const parent = realpathSync.native(mkdtempSync(join(tmpdir(), 'remote-wt-')));
+  tempDirs.push(parent);
+  const dir = join(parent, 'checkout');
+  execFileSync('git', ['worktree', 'add', '-q', '--detach', dir], { cwd: main, stdio: 'ignore' });
+  return realpathSync(dir);
+}
+
+// Runs `run` with OMC_MEMORY=1 in the process environment: the queue location (remoteSpoolPath) reads it from there.
+async function withOmcMemory(run) {
+  const saved = process.env.OMC_MEMORY;
+  process.env.OMC_MEMORY = '1';
+  try {
+    return await run();
+  } finally {
+    if (saved === undefined) delete process.env.OMC_MEMORY;
+    else process.env.OMC_MEMORY = saved;
+  }
 }
 
 // A local HTTP server standing in for the claude-mem service. `respond` decides each answer from the request.
@@ -54,13 +84,13 @@ function startServer(respond, port = 0) {
   });
 }
 
-function writeClaudeMemConfig(cwd, baseUrl) {
+function writeClaudeMemConfig(cwd, baseUrl, timeoutMs = 1500) {
   // Outside the project: a file inside it is refused.
   const file = join(tempDir('cmem-config-'), 'external-memory.json');
   writeFileSync(file, JSON.stringify({
     provider: { type: 'claude-mem', baseUrl, tokenEnv: 'OMC_TEST_CMEM_TOKEN' },
     scope: { userId: 'test-user' },
-    autoRecall: { repositoryRoot: cwd, timeoutMs: 1500 },
+    autoRecall: { repositoryRoot: cwd, timeoutMs },
   }));
   return file;
 }
@@ -69,8 +99,8 @@ function ingestEnv(url) {
   return {
     OMC_MEMORY_REMOTE_INGEST: '1',
     OMC_MEMORY_REMOTE_URL: url,
-    OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_TEST_REMOTE_KEY',
-    OMC_TEST_REMOTE_KEY: 'test-remote-key',
+    OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_MEMORY_TEST_REMOTE_KEY',
+    OMC_MEMORY_TEST_REMOTE_KEY: 'test-remote-key',
   };
 }
 
@@ -81,13 +111,17 @@ function runChild(script, cwd, input, env, timeoutMs) {
     const child = spawn(NODE, [script], { cwd, env });
     let stdout = '';
     let stderr = '';
-    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    let stdoutAt = 0;
+    child.stdout.on('data', (chunk) => {
+      if (stdoutAt === 0) stdoutAt = Date.now();
+      stdout += chunk;
+    });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     child.stdin.on('error', () => {});
     const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
     child.on('close', (status) => {
       clearTimeout(timer);
-      resolve({ status, stdout, stderr });
+      resolve({ status, stdout, stderr, stdoutAt, closedAt: Date.now() });
     });
     child.stdin.end(input);
   });
@@ -100,6 +134,17 @@ function runObservation(payload, env) {
     JSON.stringify({ hook_event_name: 'PostToolUse', ...payload }),
     { ...process.env, OMC_OBSERVATIONS: '', ...env },
     20_000,
+  );
+}
+
+// A SessionStart hook run for one session and source.
+function runSessionStart(cwd, sessionId, source, env) {
+  return runChild(
+    SESSION_START_SCRIPT,
+    cwd,
+    JSON.stringify({ hook_event_name: 'SessionStart', session_id: sessionId, cwd, source }),
+    { ...process.env, ...env },
+    60_000,
   );
 }
 
@@ -135,6 +180,12 @@ function spoolLines(cwd) {
 // The hash by which the spool state names a line.
 function lineSha(line) {
   return createHash('sha256').update(line).digest('hex');
+}
+
+// The systemMessage of the SessionStart output, or null when it printed nothing.
+function systemMessageOf(stdout) {
+  const text = stdout.trim();
+  return text === '' ? null : JSON.parse(text).systemMessage;
 }
 
 // The untrusted envelope line that SessionStart adds to additionalContext.
@@ -230,6 +281,30 @@ describe('claude-mem as an external memory dialect (OMC_MEMORY_EXTERNAL_CONFIG)'
     });
     // 'ż' takes two bytes, so 6 KB holds exactly 3 072 of them.
     expect(JSON.parse(text).untrusted_external_context.context).toBe('ż'.repeat(3072));
+  });
+
+  it('a silent service and a large timeoutMs do not hold the hook after the output is written', async () => {
+    // The answer comes after the 5 s timeoutMs (the schema maximum), so only the budget of the start can end the request.
+    const server = await startServer(() => ({ status: 200, body: JSON.stringify({ context: 'X' }), delayMs: 20_000 }));
+    const cwd = tempDir('cmem-silent-');
+    const env = {
+      OMC_MEMORY_EXTERNAL_CONFIG: writeClaudeMemConfig(cwd, server.url, 5000),
+      OMC_TEST_CMEM_TOKEN: 'cmem-token',
+      OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9',
+    };
+    const result = await runChild(
+      SESSION_START_SCRIPT,
+      cwd,
+      JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'cmem-silent', cwd, source: 'startup' }),
+      { ...process.env, ...env },
+      60_000,
+    );
+    expect(result.status).toBe(0);
+    expect(result.stdoutAt, `hook stderr: ${result.stderr.slice(-1500)}`).toBeGreaterThan(0);
+    expect(server.requests.filter(request => request.url.startsWith('/api/hooks/context'))).toHaveLength(1);
+    // Without the budget on the request, the hook stays alive until the 5 s timeoutMs from its start: about 2 s after the 3 s start budget
+    // writes its output. With the budget, the gap is only the process exit; 1 s leaves room for a slow CI machine and still separates the two.
+    expect(result.closedAt - result.stdoutAt).toBeLessThan(1000);
   });
 });
 
@@ -722,6 +797,29 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     expect(rows[500]).toMatchObject({ event: 'remote_dropped', reason: 'spool_full', count: 1 });
   });
 
+  it('a trim of a full spool drops the envelopes of a refused checkout before the oldest allowed one', async () => {
+    const cwd = tempDir('remote-trim-stopped-');
+    const refused = tempDir('remote-trim-stopped-checkout-');
+    disableExternalLLMFor(refused);
+    const spool = bridge.remoteSpoolPath(cwd);
+    mkdirSync(dirname(spool), { recursive: true });
+    const allowed = Array.from({ length: 499 }, (_, i) => preEnvelope(cwd, `allowed-${i}`));
+    // The refused envelope is the newest one in the spool, so the oldest-first trim would take the first allowed envelope.
+    const stopped = JSON.stringify({ ...JSON.parse(preEnvelope(refused, 'stopped-0')), origin: refused });
+    writeFileSync(spool, `${[...allowed, stopped].join('\n')}\n`);
+    await bridge.captureRemoteEvent({
+      payload: bashPayload(cwd, 'ingest-trim-stopped', 'tu-trim-new', 'echo new'),
+      root: cwd,
+      env: ingestEnv('https://ingest.example.com'),
+      fetchImpl: async () => { throw new TypeError('fetch failed'); },
+    });
+    // The send failed, so nothing left the spool: the trim took the refused envelope and kept every allowed one.
+    expect(spoolLines(cwd).map(line => JSON.parse(line).payload.tool_use_id)).toEqual([
+      ...Array.from({ length: 499 }, (_, i) => `allowed-${i}`),
+      'tu-trim-new',
+    ]);
+  });
+
   it('writes nothing and sends nothing for an off-record session', async () => {
     const { setOffRecord } = await import('../../scripts/lib/off-record-gate.mjs');
     const server = await startServer(() => ({ status: 202, body: '{"accepted":1}' }));
@@ -739,8 +837,8 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     const cwd = tempDir('remote-none-');
     const hook = await runObservation(bashPayload(cwd, 'ingest-7', 'tu-none', 'echo none'), {
       OMC_MEMORY_REMOTE_URL: server.url,
-      OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_TEST_REMOTE_KEY',
-      OMC_TEST_REMOTE_KEY: 'test-remote-key',
+      OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_MEMORY_TEST_REMOTE_KEY',
+      OMC_MEMORY_TEST_REMOTE_KEY: 'test-remote-key',
     });
     expect(hook.status).toBe(0);
     expect(hook.stdout.trim()).toBe('');
@@ -782,6 +880,103 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     expect(inboxFiles(cwd)).toEqual([]);
   });
 
+  it('reads the key only from an OMC_MEMORY_ variable name: any other name gives no configuration, so nothing is sent', () => {
+    const base = ingestEnv('https://ingest.example.com');
+    expect(loadRemoteIngestConfig(base)).not.toBeNull();
+    expect(loadRemoteIngestConfig({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_TEST_REMOTE_KEY', OMC_TEST_REMOTE_KEY: 'test-remote-key' })).toBeNull();
+    expect(loadRemoteIngestConfig({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_TELEGRAM_BOT_TOKEN', OMC_TELEGRAM_BOT_TOKEN: 'test-remote-key' })).toBeNull();
+    expect(loadRemoteIngestConfig({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'TEST_REMOTE_KEY', TEST_REMOTE_KEY: 'test-remote-key' })).toBeNull();
+    expect(loadRemoteIngestConfig({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'GITHUB_TOKEN', GITHUB_TOKEN: 'test-remote-key' })).toBeNull();
+  });
+
+  it('names a refused key variable in the notice, never its value; nothing for an accepted name or the switch off', () => {
+    const base = ingestEnv('https://ingest.example.com');
+    expect(refusedKeyNameNotice(base)).toBeNull();
+    expect(refusedKeyNameNotice({ ...base, OMC_MEMORY_REMOTE_INGEST: '', OMC_MEMORY_REMOTE_KEY_ENV: 'GITHUB_TOKEN' })).toBeNull();
+    const refused = refusedKeyNameNotice({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'GITHUB_TOKEN', GITHUB_TOKEN: 'test-remote-key' });
+    expect(refused).toContain('"GITHUB_TOKEN"');
+    expect(refused).not.toContain('test-remote-key');
+    // A key pasted into the name setting names no variable, so it stays out of the notice.
+    const pasted = refusedKeyNameNotice({ ...base, OMC_MEMORY_REMOTE_KEY_ENV: 'pasted-test-value' });
+    expect(pasted).toContain('does not name a variable');
+    expect(pasted).not.toContain('pasted-test-value');
+  });
+
+  // The notice comes from the SessionStart hook: a PostToolUse hook runs asynchronously, so its systemMessage does not reach the user.
+  it('shows the refused key name once per session at SessionStart, never its value, and again after a compact', async () => {
+    const cwd = tempDir('remote-name-');
+    const env = {
+      ...ingestEnv('https://ingest.example.com'),
+      OMC_MEMORY_REMOTE_KEY_ENV: 'OMC_TEST_REMOTE_KEY',
+      OMC_TEST_REMOTE_KEY: 'test-remote-key',
+      CLAUDE_CONFIG_DIR: tempDir('remote-name-config-'),
+    };
+    const capture = await runObservation(bashPayload(cwd, 'name-1', 'tu-name-1', 'echo one'), env);
+    expect(capture.status).toBe(0);
+    expect(capture.stdout.trim()).toBe('');
+    const first = await runSessionStart(cwd, 'name-1', 'startup', env);
+    expect(first.status).toBe(0);
+    expect(first.stdout.trim().split('\n')).toHaveLength(1);
+    expect(systemMessageOf(first.stdout)).toContain('OMC_MEMORY_REMOTE_KEY_ENV names "OMC_TEST_REMOTE_KEY"');
+    expect(first.stdout + first.stderr).not.toContain('test-remote-key');
+    const again = await runSessionStart(cwd, 'name-1', 'resume', env);
+    expect(systemMessageOf(again.stdout) ?? '').not.toContain('OMC_MEMORY_REMOTE_KEY_ENV');
+    const compacted = await runSessionStart(cwd, 'name-1', 'compact', env);
+    expect(systemMessageOf(compacted.stdout)).toContain('"OMC_TEST_REMOTE_KEY"');
+    const otherSession = await runSessionStart(cwd, 'name-2', 'startup', env);
+    expect(systemMessageOf(otherSession.stdout)).toContain('"OMC_TEST_REMOTE_KEY"');
+    expect(spoolLines(cwd)).toEqual([]);
+  });
+
+  it('reports a claimed remote-key-name mark without creating one', () => {
+    const configDir = tempDir('remote-mark-check-config-');
+    expect(advisoryMarkClaimed(configDir, 'mark-check', '', 'remote-key-name')).toBe(false);
+    expect(existsSync(join(configDir, '.session-advisories'))).toBe(false);
+    expect(claimAdvisoryMark(configDir, 'mark-check', '', 'remote-key-name')).toBe(true);
+    expect(advisoryMarkClaimed(configDir, 'mark-check', '', 'remote-key-name')).toBe(true);
+    expect(advisoryMarkClaimed(configDir, '', '', 'remote-key-name')).toBe(false);
+  });
+
+  it('names no variable at SessionStart for a value pasted into the name setting', async () => {
+    const cwd = tempDir('remote-pasted-');
+    const env = {
+      ...ingestEnv('https://ingest.example.com'),
+      OMC_MEMORY_REMOTE_KEY_ENV: 'pasted-test-value',
+      CLAUDE_CONFIG_DIR: tempDir('remote-pasted-config-'),
+    };
+    const hook = await runSessionStart(cwd, 'pasted-1', 'startup', env);
+    expect(hook.status).toBe(0);
+    expect(systemMessageOf(hook.stdout)).toContain('OMC_MEMORY_REMOTE_KEY_ENV does not name a variable');
+    expect(hook.stdout + hook.stderr).not.toContain('pasted-test-value');
+  });
+
+  it('shows no notice at SessionStart for a key name in the OMC_MEMORY_ form, and none while the switch is off', async () => {
+    const server = await startServer(() => ({ status: 202, body: '{"accepted":1}' }));
+    const cwd = tempDir('remote-name-ok-');
+    const accepted = await runSessionStart(cwd, 'name-ok', 'startup', {
+      ...ingestEnv(server.url),
+      CLAUDE_CONFIG_DIR: tempDir('remote-name-ok-config-'),
+    });
+    expect(accepted.status).toBe(0);
+    expect(systemMessageOf(accepted.stdout) ?? '').not.toContain('OMC_MEMORY_REMOTE_KEY_ENV');
+    const capture = await runObservation(bashPayload(cwd, 'name-ok', 'tu-name-ok', 'echo ok'), {
+      ...ingestEnv(server.url),
+      CLAUDE_CONFIG_DIR: tempDir('remote-name-ok-capture-'),
+    });
+    expect(capture.status).toBe(0);
+    expect(server.requests.length).toBe(1);
+
+    const off = await runSessionStart(cwd, 'name-off', 'startup', {
+      OMC_MEMORY_REMOTE_INGEST: '',
+      OMC_MEMORY_REMOTE_KEY_ENV: 'GITHUB_TOKEN',
+      GITHUB_TOKEN: 'test-remote-key',
+      OMC_MEMORY_REMOTE_URL: 'https://ingest.example.com',
+      CLAUDE_CONFIG_DIR: tempDir('remote-name-off-config-'),
+    });
+    expect(off.status).toBe(0);
+    expect(systemMessageOf(off.stdout) ?? '').not.toContain('OMC_MEMORY_REMOTE_KEY_ENV');
+  });
+
   it('a flush with disableExternalLLM sends nothing to a remote address and leaves the spool as it was', async () => {
     const cwd = tempDir('remote-disabled-flush-');
     disableExternalLLMFor(cwd);
@@ -797,8 +992,247 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
       sent.push(url);
       return new Response('{"accepted":1}', { status: 202 });
     };
-    await flushRemoteSpool(cwd, config, Date.now(), fetchImpl, Date.now() + 2000, env);
+    const egress = memoryEgress(cwd, cwd, { env, fetchImpl });
+    await flushRemoteSpool(cwd, config, Date.now(), egress, Date.now() + 2000, env);
     expect(sent).toEqual([]);
     expect(readFileSync(spool, 'utf-8')).toBe(before);
+  });
+
+  it('adopts the legacy queue of a checkout once, and moves nothing while the legacy spool lock is busy', async () => {
+    // A linked worktree: its own .omc is the legacy queue, while the project memory of the main worktree is another one.
+    const cwd = linkedWorktreeOf(mainWithCommit('remote-legacy-adopt-'));
+    const env = { ...ingestEnv('https://ingest.example.com'), OMC_MEMORY: '1' };
+    const config = loadRemoteIngestConfig(env);
+    // The legacy queue is the one of the checkout without OMC_MEMORY; the queue of the project is the one with it.
+    const legacy = dirname(bridge.remoteSpoolPath(cwd, {}));
+    const legacySpool = join(legacy, 'spool.jsonl');
+    const legacyInbox = join(legacy, 'inbox');
+    mkdirSync(legacyInbox, { recursive: true });
+    writeFileSync(legacySpool, `${preEnvelope(cwd, 'legacy-spool')}\n`);
+    writeFileSync(join(legacyInbox, '000-legacy.jsonl'), `${preEnvelope(cwd, 'legacy-inbox')}\n`);
+    const legacyBefore = readFileSync(legacySpool, 'utf-8');
+    const queue = dirname(bridge.remoteSpoolPath(cwd, env));
+    const sent = [];
+    const fetchImpl = async (_url, init) => {
+      sent.push(...JSON.parse(init.body).batch);
+      return new Response('{"accepted":2}', { status: 202 });
+    };
+    await withOmcMemory(async () => {
+      // A fresh lock of another holder on the legacy spool. The deadline has passed, so the adoption gives up at once and the send
+      // does not start: the legacy entries stay where they are.
+      writeFileSync(`${legacySpool}.lock`, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+      await flushRemoteSpool(cwd, config, Date.now(), memoryEgress(cwd, cwd, { env, fetchImpl }), Date.now(), env);
+      expect(sent).toEqual([]);
+      expect(readFileSync(legacySpool, 'utf-8')).toBe(legacyBefore);
+      expect(readdirSync(legacyInbox)).toEqual(['000-legacy.jsonl']);
+      expect(existsSync(join(queue, 'spool.jsonl'))).toBe(false);
+
+      rmSync(`${legacySpool}.lock`, { force: true });
+      await flushRemoteSpool(cwd, config, Date.now(), memoryEgress(cwd, cwd, { env, fetchImpl }), Date.now() + 2000, env);
+      // Both legacy entries are adopted, sent once, in their order, and the legacy files are gone.
+      expect(sent.map(envelope => envelope.payload.tool_use_id)).toEqual(['legacy-spool', 'legacy-inbox']);
+      expect(existsSync(legacySpool)).toBe(false);
+      expect(readdirSync(legacyInbox)).toEqual([]);
+      expect(spoolLines(cwd)).toEqual([]);
+
+      await flushRemoteSpool(cwd, config, Date.now(), memoryEgress(cwd, cwd, { env, fetchImpl }), Date.now() + 2000, env);
+      expect(sent).toHaveLength(2);
+    });
+  });
+
+  it('a linked worktree queues nothing and sends nothing while the switch is in its main worktree, and sends once it is lifted', async () => {
+    const main = mainWithCommit('remote-wt-main-');
+    const checkout = linkedWorktreeOf(main);
+    disableExternalLLMFor(main);
+    const env = { ...ingestEnv('https://ingest.example.com'), OMC_MEMORY: '1' };
+    const sent = [];
+    const fetchImpl = async (_url, init) => {
+      sent.push(...JSON.parse(init.body).batch);
+      return new Response('{"accepted":1}', { status: 202 });
+    };
+    const capture = (id) => bridge.captureRemoteEvent({
+      payload: bashPayload(checkout, 'ingest-wt', id, `echo ${id}`), root: checkout, cwd: checkout, env, fetchImpl,
+    });
+    // OMC_MEMORY is set in the process environment too, as withOmcMemory does, so every reader sees the same switch.
+    const saved = process.env.OMC_MEMORY;
+    process.env.OMC_MEMORY = '1';
+    try {
+      await capture('tu-wt-off');
+      expect(sent).toEqual([]);
+      expect(existsSync(bridge.remoteSpoolPath(checkout))).toBe(false);
+      expect(existsSync(bridge.remoteSpoolPath(main))).toBe(false);
+      expect(inboxFiles(checkout)).toEqual([]);
+
+      rmSync(join(main, '.claude'), { recursive: true, force: true });
+      await capture('tu-wt-on');
+      expect(sent.map(envelope => envelope.payload.tool_use_id)).toEqual(['tu-wt-on']);
+      // Under OMC_MEMORY=1 the events of a linked worktree name the project of its main worktree, which the reader uses.
+      expect(sent[0].project).toBe(basename(main));
+      expect(spoolLines(checkout)).toEqual([]);
+    } finally {
+      if (saved === undefined) delete process.env.OMC_MEMORY;
+      else process.env.OMC_MEMORY = saved;
+    }
+  });
+
+  it('names a linked worktree by its own checkout when OMC_MEMORY is not set', async () => {
+    const checkout = linkedWorktreeOf(mainWithCommit('remote-wt-dev-'));
+    const sent = [];
+    await bridge.captureRemoteEvent({
+      payload: bashPayload(checkout, 'ingest-wt-dev', 'tu-wt-dev', 'echo dev'),
+      root: checkout,
+      env: ingestEnv('https://ingest.example.com'),
+      fetchImpl: async (_url, init) => {
+        sent.push(...JSON.parse(init.body).batch);
+        return new Response('{"accepted":1}', { status: 202 });
+      },
+    });
+    expect(sent.map(envelope => envelope.project)).toEqual([basename(checkout)]);
+  });
+
+  it('an entry queued in a linked worktree outlives the removal of the worktree and leaves from the main worktree', async () => {
+    const main = mainWithCommit('remote-wt-removed-');
+    const checkout = linkedWorktreeOf(main);
+    const env = { ...ingestEnv('https://ingest.example.com'), OMC_MEMORY: '1' };
+    await withOmcMemory(async () => {
+      // The service is down for the worktree, so its entry stays in the queue, which is the one of the main worktree.
+      await bridge.captureRemoteEvent({
+        payload: bashPayload(checkout, 'ingest-rm', 'tu-rm', 'echo rm'),
+        root: checkout,
+        cwd: checkout,
+        env,
+        fetchImpl: async () => { throw new Error('connection refused'); },
+      });
+      expect(spoolLines(main).map(line => JSON.parse(line).payload.tool_use_id)).toEqual(['tu-rm']);
+      execFileSync('git', ['worktree', 'remove', '--force', checkout], { cwd: main, stdio: 'ignore' });
+      expect(existsSync(checkout)).toBe(false);
+
+      const sent = [];
+      await bridge.captureRemoteEvent({
+        payload: bashPayload(main, 'ingest-rm', 'tu-main', 'echo main'),
+        root: main,
+        cwd: main,
+        env,
+        fetchImpl: async (_url, init) => {
+          sent.push(...JSON.parse(init.body).batch);
+          return new Response('{"accepted":2}', { status: 202 });
+        },
+      });
+      expect(sent.map(envelope => envelope.payload.tool_use_id)).toEqual(['tu-rm', 'tu-main']);
+      // The origin is local: it never reaches the service.
+      expect(sent.every(envelope => !('origin' in envelope))).toBe(true);
+      expect(spoolLines(main)).toEqual([]);
+    });
+  });
+
+  it('a switch set in a linked worktree holds that worktree\'s entry, and the entries of the main worktree still go out', async () => {
+    const main = mainWithCommit('remote-wt-switch-');
+    const checkout = linkedWorktreeOf(main);
+    const env = { ...ingestEnv('https://ingest.example.com'), OMC_MEMORY: '1' };
+    const sent = [];
+    const accept = async (_url, init) => {
+      sent.push(...JSON.parse(init.body).batch);
+      return new Response('{"accepted":1}', { status: 202 });
+    };
+    await withOmcMemory(async () => {
+      await bridge.captureRemoteEvent({
+        payload: bashPayload(checkout, 'ingest-sw', 'tu-sw-held', 'echo held'),
+        root: checkout,
+        cwd: checkout,
+        env,
+        fetchImpl: async () => { throw new Error('connection refused'); },
+      });
+      // The switch is written in the worktree after its entry was queued.
+      disableExternalLLMFor(checkout);
+      await bridge.captureRemoteEvent({ payload: bashPayload(main, 'ingest-sw', 'tu-sw-main', 'echo main'), root: main, cwd: main, env, fetchImpl: accept });
+      // The entry of the main worktree goes out; the entry of the checkout waits in the queue, with its origin.
+      expect(sent.map(envelope => envelope.payload.tool_use_id)).toEqual(['tu-sw-main']);
+      const queued = spoolLines(main);
+      expect(queued.map(line => JSON.parse(line).payload.tool_use_id)).toEqual(['tu-sw-held']);
+      expect(JSON.parse(queued[0]).origin).toBe(checkout);
+
+      rmSync(join(checkout, '.claude'), { recursive: true, force: true });
+      await bridge.captureRemoteEvent({ payload: bashPayload(main, 'ingest-sw', 'tu-sw-later', 'echo later'), root: main, cwd: main, env, fetchImpl: accept });
+      expect(sent.map(envelope => envelope.payload.tool_use_id)).toEqual(['tu-sw-main', 'tu-sw-held', 'tu-sw-later']);
+      expect(spoolLines(main)).toEqual([]);
+    });
+  });
+
+  it('a switch set in a linked worktree holds its entries behind the main worktree entries, and keeps the order of both groups', async () => {
+    const main = mainWithCommit('remote-wt-order-');
+    const checkout = linkedWorktreeOf(main);
+    const env = { ...ingestEnv('https://ingest.example.com'), OMC_MEMORY: '1' };
+    const queue = (cwd, id) => bridge.captureRemoteEvent({
+      payload: bashPayload(cwd, 'ingest-order', id, `echo ${id}`),
+      root: cwd,
+      cwd,
+      env,
+      fetchImpl: async () => { throw new Error('connection refused'); },
+    });
+    await withOmcMemory(async () => {
+      // Queued while the service is down: checkout, main, checkout, main.
+      await queue(checkout, 'tu-b1');
+      await queue(main, 'tu-a');
+      await queue(checkout, 'tu-b2');
+      await queue(main, 'tu-c');
+      disableExternalLLMFor(checkout);
+      const sent = [];
+      await bridge.captureRemoteEvent({
+        payload: bashPayload(main, 'ingest-order', 'tu-d', 'echo tu-d'),
+        root: main,
+        cwd: main,
+        env,
+        fetchImpl: async (_url, init) => {
+          sent.push(...JSON.parse(init.body).batch);
+          return new Response('{"accepted":3}', { status: 202 });
+        },
+      });
+      expect(sent.map(envelope => envelope.payload.tool_use_id)).toEqual(['tu-a', 'tu-c', 'tu-d']);
+      const held = spoolLines(main);
+      expect(held.map(line => JSON.parse(line).payload.tool_use_id)).toEqual(['tu-b1', 'tu-b2']);
+      expect(held.every(line => JSON.parse(line).origin === checkout)).toBe(true);
+    });
+  });
+
+  it('a session whose switch is in its root A sends nothing and queues nothing, though its working directory is in B', async () => {
+    const a = mainWithCommit('remote-session-a-');
+    const b = mainWithCommit('remote-session-b-');
+    disableExternalLLMFor(a);
+    const env = ingestEnv('https://ingest.example.com');
+    const sent = [];
+    const accept = async (_url, init) => {
+      sent.push(...JSON.parse(init.body).batch);
+      return new Response('{"accepted":1}', { status: 202 });
+    };
+    const capture = (id) => bridge.captureRemoteEvent({
+      payload: bashPayload(b, 'ingest-session', id, `echo ${id}`), root: a, cwd: b, env, fetchImpl: accept,
+    });
+    await capture('tu-off');
+    expect(sent).toEqual([]);
+    expect(existsSync(bridge.remoteSpoolPath(a))).toBe(false);
+    expect(existsSync(bridge.remoteSpoolPath(b))).toBe(false);
+
+    rmSync(join(a, '.claude'), { recursive: true, force: true });
+    await capture('tu-on');
+    expect(sent.map(envelope => envelope.payload.tool_use_id)).toEqual(['tu-on']);
+    expect(spoolLines(a)).toEqual([]);
+  });
+
+  it('a remote ingest server at a loopback address gets nothing under the switch, and the entry queued before it stays', async () => {
+    const cwd = tempDir('remote-loopback-off-');
+    const server = await startServer(() => ({ status: 202, body: '{"accepted":1}' }));
+    const env = ingestEnv(server.url);
+    await bridge.captureRemoteEvent({
+      payload: bashPayload(cwd, 'ingest-loop', 'tu-held', 'echo held'),
+      root: cwd,
+      env,
+      fetchImpl: async () => { throw new Error('connection refused'); },
+    });
+    expect(spoolLines(cwd)).toHaveLength(1);
+
+    disableExternalLLMFor(cwd);
+    await bridge.captureRemoteEvent({ payload: bashPayload(cwd, 'ingest-loop', 'tu-off', 'echo off'), root: cwd, env });
+    expect(server.requests).toHaveLength(0);
+    expect(spoolLines(cwd)).toHaveLength(1);
   });
 });

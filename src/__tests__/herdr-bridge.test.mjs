@@ -156,9 +156,24 @@ function runOutcomeProcess(payload, env, onReady) {
   });
 }
 
+// A peer closes its end mid-request (a report cut off by its hook timeout, or a child that exits first), so the server side can fail
+// with ECONNRESET or EPIPE. Those two are expected; any other socket error is rethrown, so it still fails the test.
+const PEER_CLOSE_CODES = new Set(['ECONNRESET', 'EPIPE']);
+
+// Registers an accepted connection: its errors are handled, and it leaves `connections` once closed, so a test can destroy the rest.
+function trackConnection(socket, connections) {
+  connections.add(socket);
+  socket.on('error', (error) => {
+    if (!PEER_CLOSE_CODES.has(error.code)) throw error;
+  });
+  socket.on('close', () => connections.delete(socket));
+}
+
 function listenSocket(onRequest) {
   const path = join(dir, 'herdr.sock');
+  const connections = new Set();
   const server = createServer((socket) => {
+    trackConnection(socket, connections);
     let buffer = '';
     socket.on('data', (chunk) => {
       buffer += chunk.toString('utf8');
@@ -173,7 +188,13 @@ function listenSocket(onRequest) {
       }
     });
   });
-  return new Promise((resolve) => server.listen(path, () => resolve({ server, path })));
+  return new Promise((resolve) => server.listen(path, () => resolve({
+    path,
+    close: () => {
+      for (const socket of connections) socket.destroy();
+      return new Promise((done) => server.close(done));
+    },
+  })));
 }
 
 // Variables a developer pane sets for its own Herdr and OMC: a test must not route its reports to the real socket or change the owner.
@@ -358,7 +379,7 @@ describe('herdr lifecycle bridge: CLI transport', () => {
 
   it('keeps a developer pane socket out of the concurrent report processes', async () => {
     const requests = [];
-    const { server, path } = await listenSocket((request) => requests.push(request));
+    const { path, close } = await listenSocket((request) => requests.push(request));
     const stateDir = join(dir, 'state-dir');
     const previous = { socket: process.env.HERDR_SOCKET_PATH, state: process.env.OMC_STATE_DIR };
     process.env.HERDR_SOCKET_PATH = path;
@@ -379,7 +400,7 @@ describe('herdr lifecycle bridge: CLI transport', () => {
       else process.env.HERDR_SOCKET_PATH = previous.socket;
       if (previous.state === undefined) delete process.env.OMC_STATE_DIR;
       else process.env.OMC_STATE_DIR = previous.state;
-      await new Promise((resolve) => server.close(resolve));
+      await close();
     }
     expect(requests).toHaveLength(0);
     expect(readSeqs()).toHaveLength(3);
@@ -500,13 +521,13 @@ withStateFileLockSync(process.argv[1], () => { console.log('held'); Atomics.wait
 describe('herdr lifecycle bridge: socket transport', () => {
   it('uses the socket and not the binary when the socket accepts the request', async () => {
     const requests = [];
-    const { server, path } = await listenSocket((request) => requests.push(request));
+    const { path, close } = await listenSocket((request) => requests.push(request));
     try {
       const env = { ...PANE_ENV, HERDR_SOCKET_PATH: path, HERDR_BIN_PATH: bin };
       const outcome = await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir }, env, { stateRoot });
       expect(outcome.ok).toBe(true);
     } finally {
-      await new Promise((resolve) => server.close(resolve));
+      await close();
     }
     expect(requests).toHaveLength(1);
     expect(requests[0].method).toBe('pane.report_agent');
@@ -531,12 +552,12 @@ describe('herdr lifecycle bridge: socket transport', () => {
 
   it('sends a Notification message bounded and redacted on the socket transport', async () => {
     const requests = [];
-    const { server, path } = await listenSocket((request) => requests.push(request));
+    const { path, close } = await listenSocket((request) => requests.push(request));
     const message = `open /home/u/p/secret.txt key sk-abcdefghijklmnop1234 ${'x'.repeat(300)}`;
     try {
       await reportHerdrLifecycle('Notification', { cwd: dir, notification_type: 'permission_prompt', message }, { ...PANE_ENV, HERDR_SOCKET_PATH: path }, { stateRoot });
     } finally {
-      await new Promise((resolve) => server.close(resolve));
+      await close();
     }
     const sent = requests[0].params.message;
     expect(sent).toContain('[path]');
@@ -547,12 +568,17 @@ describe('herdr lifecycle bridge: socket transport', () => {
 
   it('opens no connection outside a Herdr pane', async () => {
     let connections = 0;
-    const server = createServer(() => { connections += 1; });
+    const sockets = new Set();
+    const server = createServer((socket) => {
+      connections += 1;
+      trackConnection(socket, sockets);
+    });
     const path = join(dir, 'idle.sock');
     await new Promise((resolve) => server.listen(path, resolve));
     try {
       await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir }, { HERDR_SOCKET_PATH: path, HERDR_PANE_ID: '%3', HERDR_ENV: '1' }, { stateRoot });
     } finally {
+      for (const socket of sockets) socket.destroy();
       await new Promise((resolve) => server.close(resolve));
     }
     expect(connections).toBe(0);
@@ -569,7 +595,7 @@ describe('herdr lifecycle bridge: hook budget', () => {
     writeFileSync(join(plugin, 'package.json'), '{"type":"module"}\n');
     writeFileSync(join(plugin, 'dist', 'lib', 'worktree-paths.js'), `export function getOmcRoot() {\n  const end = Date.now() + 400;\n  while (Date.now() < end) { /* busy */ }\n  return ${JSON.stringify(stateRoot)};\n}\n`);
     const requests = [];
-    const { server, path } = await listenSocket((request) => requests.push(request));
+    const { path, close } = await listenSocket((request) => requests.push(request));
     const previous = { ...process.env };
     Object.assign(process.env, { ...PANE_ENV, HERDR_SOCKET_PATH: path, HERDR_BIN_PATH: bin, CLAUDE_PLUGIN_ROOT: plugin });
     let outcome;
@@ -580,7 +606,7 @@ describe('herdr lifecycle bridge: hook budget', () => {
         if (previous[key] === undefined) delete process.env[key];
         else process.env[key] = previous[key];
       }
-      await new Promise((resolve) => server.close(resolve));
+      await close();
     }
     expect(outcome?.ok).toBe(true);
     expect(requests.map((request) => request.method)).toEqual(['pane.report_agent']);
@@ -1163,7 +1189,9 @@ describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on
     }));
     // The socket answers after 180 ms: the 30 ms safety timer fires first, and the Stop work completes in between.
     const path = join(dir, 'slow.sock');
+    const sockets = new Set();
     const server = createServer((socket) => {
+      trackConnection(socket, sockets);
       let buffer = '';
       socket.on('data', (chunk) => {
         buffer += chunk.toString('utf8');
@@ -1198,6 +1226,7 @@ describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on
       expect(lines).toHaveLength(1);
       expect(JSON.parse(lines[0])).toEqual({ continue: true, suppressOutput: true });
     } finally {
+      for (const socket of sockets) socket.destroy();
       await new Promise((resolve) => server.close(resolve));
     }
   }, HOOK_TEST_TIMEOUT_MS);
@@ -1227,8 +1256,7 @@ describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on
     const path = join(dir, 'silent.sock');
     const sockets = new Set();
     const server = createServer((socket) => {
-      sockets.add(socket);
-      socket.on('close', () => sockets.delete(socket));
+      trackConnection(socket, sockets);
     });
     await new Promise((resolve) => server.listen(path, resolve));
     const started = Date.now();

@@ -19,7 +19,9 @@ import { createRequire } from 'module';
 import { join, resolve, sep } from 'path';
 import type * as Yaml from 'yaml';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { enqueuePublish } from '../../features/memory-publish/queue.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { escapeYamlString, splitFlowSequenceItems, stripLeadingUtf8Bom, unescapeYamlString, unquoteYamlScalar } from '../../utils/frontmatter.js';
@@ -28,6 +30,7 @@ import {
   type WikiPageFrontmatter,
   type WikiLifecycle,
   type WikiLogEntry,
+  type WikiOrigin,
   type WikiRelation,
   WIKI_SCHEMA_VERSION,
 } from './types.js';
@@ -83,30 +86,43 @@ export function isSameFile(first: string, second: string): boolean {
 // Path helpers
 // ============================================================================
 
+/**
+ * The .omc directory that holds the wiki of root. With OMC_MEMORY=1 it is the memory location, which refuses a home
+ * directory and a filesystem root by throwing; otherwise it is getOmcRoot.
+ */
+function wikiOmcRoot(root: string): string {
+  if (!memorySwitch('memory', process.env)) return getOmcRoot(root);
+  const location = resolveMemoryLocation(root, process.env);
+  if (!location.ok) throw new Error(`Memory location refused: ${location.reason}`);
+  return location.omcRoot;
+}
+
 /** Get the wiki directory path. */
 export function getWikiDir(root: string): string {
-  return join(getOmcRoot(root), WIKI_DIR);
+  return join(wikiOmcRoot(root), WIKI_DIR);
+}
+
+/** Make sure <omcRoot>/.gitignore ignores the wiki/ directory. Existing lines are kept; a second call adds nothing. */
+export function ensureWikiGitignore(omcRoot: string): void {
+  const gitignorePath = join(omcRoot, '.gitignore');
+  if (!existsSync(gitignorePath)) {
+    atomicWriteFileSync(gitignorePath, 'wiki/\n');
+    return;
+  }
+  const content = readFileSync(gitignorePath, 'utf-8');
+  if (!content.includes('wiki/')) {
+    atomicWriteFileSync(gitignorePath, content.trimEnd() + '\nwiki/\n');
+  }
 }
 
 /** Ensure wiki directory exists and is git-ignored. */
 export function ensureWikiDir(root: string): string {
-  const wikiDir = getWikiDir(root);
+  const omcRoot = wikiOmcRoot(root);
+  const wikiDir = join(omcRoot, WIKI_DIR);
   if (!existsSync(wikiDir)) {
     mkdirSync(wikiDir, { recursive: true });
   }
-
-  // Ensure .omc/.gitignore includes wiki/
-  const omcRoot = getOmcRoot(root);
-  const gitignorePath = join(omcRoot, '.gitignore');
-  if (existsSync(gitignorePath)) {
-    const content = readFileSync(gitignorePath, 'utf-8');
-    if (!content.includes('wiki/')) {
-      atomicWriteFileSync(gitignorePath, content.trimEnd() + '\nwiki/\n');
-    }
-  } else {
-    atomicWriteFileSync(gitignorePath, 'wiki/\n');
-  }
-
+  ensureWikiGitignore(omcRoot);
   return wikiDir;
 }
 
@@ -164,12 +180,25 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
   try {
     const fm = parseSimpleYaml(knownFrontmatterLines(yamlBlock));
     const blockLists = readBlockLists(yamlBlock);
-    const listValue = (key: string, value: string | undefined): string[] => blockLists.get(key) ?? parseYamlArray(value);
+    const unreadable = (key: string): boolean => blockLists.get(key) === null;
+    const listValue = (key: string, value: string | undefined): string[] => {
+      if (unreadable(key)) return unreadableList();
+      return blockLists.get(key) ?? parseYamlArray(value);
+    };
     const relations = parseRelations(fm.relations);
     const aliases = listValue('aliases', fm.aliases);
     const mergedFrom = listValue('merged_from', fm.merged_from);
     const supersedes = listValue('supersedes', fm.supersedes);
     const conflictWith = listValue('conflict_with', fm.conflict_with);
+    const aboutLine = singleLineValue(yamlBlock, 'about');
+    const aboutClaimed = blockLists.has('about') || /^\[.*\]$/.test(aboutLine ?? '');
+    // A scalar `about` is not read as a list: its raw lines are kept, as for an unreadable list.
+    const aboutRaw = !aboutClaimed && fm.about !== undefined;
+    const about = aboutClaimed ? listValue('about', fm.about) : aboutRaw ? unreadableList() : [];
+    // evidence, origin and about are claimed only in the forms the serializer writes; other spellings stay raw lines.
+    const evidenceLine = singleLineValue(yamlBlock, 'evidence');
+    const evidence = fm.evidence && evidenceLine !== undefined && !/^[|>[{]/.test(evidenceLine) ? fm.evidence : undefined;
+    const origin = singleLineValue(yamlBlock, 'origin') === undefined ? undefined : ORIGIN_VALUES.find(value => value === fm.origin);
     const revision = Number(fm.revision);
     const lifecycle = LIFECYCLE_VALUES.find(value => value === fm.lifecycle);
     const claimed = new Set(KNOWN_FRONTMATTER_KEYS);
@@ -180,9 +209,13 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
     for (const key of ['superseded_by', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason'] as const) {
       if (!fm[key]) claimed.delete(key);
     }
-    // A supersedes or merged_from key that yields no items keeps its raw lines, so the next write keeps them.
-    if (supersedes.length === 0) claimed.delete('supersedes');
-    if (mergedFrom.length === 0) claimed.delete('merged_from');
+    // A block list this version cannot read keeps its raw lines, so the next write keeps them.
+    for (const key of BLOCK_LIST_KEYS) {
+      if (unreadable(key)) claimed.delete(key);
+    }
+    if (!aboutClaimed) claimed.delete('about');
+    if (origin === undefined) claimed.delete('origin');
+    if (evidence === undefined) claimed.delete('evidence');
     const extra = unknownFrontmatterLines(yamlBlock, claimed);
     const frontmatter: WikiPageFrontmatter = {
       title: String(fm.title || ''),
@@ -195,21 +228,24 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       category: (fm.category || 'reference') as WikiPageFrontmatter['category'],
       confidence: (fm.confidence || 'medium') as WikiPageFrontmatter['confidence'],
       schemaVersion: Number(fm.schemaVersion) || WIKI_SCHEMA_VERSION,
-      ...(aliases.length > 0 ? { aliases } : {}),
+      ...(aliases.length > 0 || unreadable('aliases') ? { aliases } : {}),
       ...(relations && relations.length > 0 ? { relations } : {}),
-      ...(mergedFrom.length > 0 ? { merged_from: mergedFrom } : {}),
+      ...(mergedFrom.length > 0 || unreadable('merged_from') ? { merged_from: mergedFrom } : {}),
       ...(Number.isInteger(revision) && revision > 0 ? { revision } : {}),
       ...(lifecycle ? { lifecycle } : {}),
       ...(fm.superseded_by ? { superseded_by: fm.superseded_by } : {}),
-      ...(supersedes.length > 0 ? { supersedes } : {}),
+      ...(supersedes.length > 0 || unreadable('supersedes') ? { supersedes } : {}),
       ...(fm.valid_from ? { valid_from: fm.valid_from } : {}),
       ...(fm.valid_until ? { valid_until: fm.valid_until } : {}),
       ...(fm.lifecycle_at ? { lifecycle_at: fm.lifecycle_at } : {}),
       ...(fm.lifecycle_reason ? { lifecycle_reason: fm.lifecycle_reason } : {}),
       ...(isYamlTrue(fm.conflicted) ? { conflicted: true } : {}),
-      ...(conflictWith.length > 0 ? { conflict_with: conflictWith } : {}),
+      ...(conflictWith.length > 0 || unreadable('conflict_with') ? { conflict_with: conflictWith } : {}),
       ...(isYamlTrue(fm.recall) ? { recall: true } : {}),
       ...(fm.recall_summary ? { recall_summary: fm.recall_summary } : {}),
+      ...(origin ? { origin } : {}),
+      ...(evidence ? { evidence } : {}),
+      ...(about.length > 0 || unreadable('about') || aboutRaw ? { about } : {}),
       ...(extra.length > 0 ? { extra } : {}),
     };
     return { frontmatter, content };
@@ -223,10 +259,11 @@ const KNOWN_FRONTMATTER_KEYS = new Set([
   'title', 'tags', 'created', 'updated', 'sources', 'links', 'category', 'confidence', 'schemaVersion',
   'aliases', 'relations', 'merged_from',
   'revision', 'lifecycle', 'superseded_by', 'supersedes', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason',
-  'conflicted', 'conflict_with', 'recall', 'recall_summary',
+  'conflicted', 'conflict_with', 'recall', 'recall_summary', 'origin', 'evidence', 'about',
 ]);
 
 const LIFECYCLE_VALUES: readonly WikiLifecycle[] = ['active', 'superseded', 'withdrawn'];
+const ORIGIN_VALUES: readonly WikiOrigin[] = ['owner', 'agent', 'imported', 'team'];
 
 /**
  * Parse the relations line: one JSON array, which is also valid YAML flow style.
@@ -248,23 +285,38 @@ function isWikiRelation(value: unknown): value is WikiRelation {
   return ['rel', 'to', 'source', 'evidence'].every(key => typeof record[key] === 'string');
 }
 
+/** The top-level key a frontmatter line names, or undefined for a nested or unnamed line. */
+function topLevelKey(line: string): string | undefined {
+  return /^([A-Za-z_][\w-]*)\s*:/.exec(line)?.[1];
+}
+
 /**
- * The lines parseSimpleYaml reads as known keys. Nested lines under an unknown key are kept as raw text in `extra`,
- * and nested lines under `relations` are never read as keys either, so a nested `title:` cannot override the real one.
+ * The lines parseSimpleYaml reads: the top-level lines of known keys. Nested lines are never read as keys, so a nested
+ * `title:` under `about` or `evidence` cannot override the real title. Lists are read from the whole block by readBlockLists.
  */
 function knownFrontmatterLines(yamlBlock: string): string {
-  const lines: string[] = [];
-  let owner: string | undefined;
-  for (const line of yamlBlock.split('\n')) {
-    const key = /^([A-Za-z_][\w-]*)\s*:/.exec(line)?.[1];
-    if (key !== undefined) {
-      owner = key;
-      if (KNOWN_FRONTMATTER_KEYS.has(key)) lines.push(line);
-    } else if (owner === undefined || (KNOWN_FRONTMATTER_KEYS.has(owner) && owner !== 'relations')) {
-      lines.push(line);
-    }
+  return yamlBlock.split('\n')
+    .filter(line => {
+      const key = topLevelKey(line);
+      return key !== undefined && KNOWN_FRONTMATTER_KEYS.has(key);
+    })
+    .join('\n');
+}
+
+/**
+ * The raw value written on the last top-level line of `key`, when nothing indented sits below that line. Undefined when
+ * the key is absent or has nested lines (a block scalar, a block list, a nested map).
+ */
+function singleLineValue(yamlBlock: string, key: string): string | undefined {
+  const lines = yamlBlock.split('\n');
+  const index = lines.map(topLevelKey).lastIndexOf(key);
+  if (index === -1) return undefined;
+  for (let next = index + 1; next < lines.length; next++) {
+    if (lines[next].trim() === '') continue;
+    if (/^\s/.test(lines[next])) return undefined;
+    break;
   }
-  return lines.join('\n');
+  return lines[index].slice(lines[index].indexOf(':') + 1).trim();
 }
 
 /**
@@ -280,6 +332,10 @@ function unknownFrontmatterLines(yamlBlock: string, claimed: Set<string>): strin
     if (key !== undefined) {
       inUnknownKey = !claimed.has(key);
       blanks = [];
+    } else if (BLOCK_LIST_BOUNDARY.test(line)) {
+      // A line at the first column that names no known key is a raw line of its own.
+      inUnknownKey = true;
+      blanks = [];
     }
     if (!inUnknownKey) continue;
     if (line.trim() === '') {
@@ -294,54 +350,72 @@ function unknownFrontmatterLines(yamlBlock: string, claimed: Set<string>): strin
 
 /** Keys whose list may be written as "- item" lines under the key, not only as one flow line. */
 const BLOCK_LIST_KEYS = new Set([
-  'tags', 'sources', 'links', 'aliases', 'supersedes', 'merged_from', 'conflict_with',
+  'tags', 'sources', 'links', 'aliases', 'supersedes', 'merged_from', 'conflict_with', 'about',
 ]);
 
-/** A list item line: indentation, a dash, a space, then text. */
-const BLOCK_LIST_ITEM_LINE = /^[ \t]*-[ \t]+\S/;
+/** A line that ends a block list: text at the first column that is neither a dash item nor a comment. */
+const BLOCK_LIST_BOUNDARY = /^[^\s#-]/;
 
 /**
- * Lists written under their key. A key with an empty value is read with the lines below it, up to the next key in the
- * first column (indented or not). When a key occurs twice, the last occurrence decides, as in parseSimpleYaml.
+ * The empty list a field gets in memory when its raw lines are not a list this version reads: an unreadable block list,
+ * or a scalar `about`. Its raw lines stay in `extra`, and a write keeps them only while the field still holds this same
+ * list: a caller that sets or clears the field replaces it.
  */
-function readBlockLists(yamlBlock: string): Map<string, string[]> {
+const unreadableLists = new WeakSet<string[]>();
+
+function unreadableList(): string[] {
+  const list: string[] = [];
+  unreadableLists.add(list);
+  return list;
+}
+
+function standsIn(list: string[] | undefined): boolean {
+  return list !== undefined && list.length === 0 && unreadableLists.has(list);
+}
+
+/**
+ * Lists written under their key. A key with an empty value is read with the lines below it, up to the next line that
+ * ends the block (BLOCK_LIST_BOUNDARY). When a key occurs twice, the last occurrence decides, as in parseSimpleYaml.
+ * A null entry is a block the yaml package cannot read as a list of strings; its raw lines are kept.
+ */
+function readBlockLists(yamlBlock: string): Map<string, string[] | null> {
   const lines = yamlBlock.split('\n');
-  const lists = new Map<string, string[]>();
+  const lists = new Map<string, string[] | null>();
   for (let start = 0; start < lines.length; start++) {
     const key = /^([A-Za-z_][\w-]*)\s*:/.exec(lines[start])?.[1];
     if (key === undefined || !BLOCK_LIST_KEYS.has(key)) continue;
     const value = lines[start].slice(lines[start].indexOf(':') + 1).trim();
     // A comment after the key (`tags: # note`) is not a value: the key is read as empty, and the list below it counts.
-    const items = value === '' || value.startsWith('#') ? readBlockListItems(lines, start, key) : null;
-    if (items) lists.set(key, items);
-    else lists.delete(key);
+    if (value !== '' && !value.startsWith('#')) {
+      lists.delete(key);
+      continue;
+    }
+    lists.set(key, readBlockListItems(lines, start, key));
   }
   return lists;
 }
 
 /**
- * Items of the list under `key`, read from the key line and the lines below it. Returns null unless every non-blank line
- * below the key is a plain list item (no ` #` comment), the YAML parses, and the value is a non-empty list of strings.
+ * Items of the list under `key`, read by the yaml package from the key line and the lines below it up to the line that ends
+ * the block. Comments and quoted ` #` are YAML's own. Returns null when the block is not a list of strings, when it does not
+ * parse, or when the yaml package cannot be loaded; an empty key is an empty list.
  * The failsafe schema keeps every scalar as written, so `007`, `1.10` and `true` stay as text.
- * The yaml package is loaded here, not at import time: a plugin copy without node_modules must still load this module,
- * and then the key is read as before.
+ * The yaml package is loaded here, not at import time: a plugin copy without node_modules must still load this module.
  */
 function readBlockListItems(lines: string[], start: number, key: string): string[] | null {
   let end = start + 1;
-  while (end < lines.length && !/^[A-Za-z_][\w-]*\s*:/.test(lines[end])) end++;
-  const itemLines = lines.slice(start + 1, end);
-  if (itemLines.some(line => line.trim() !== '' && (!BLOCK_LIST_ITEM_LINE.test(line) || line.includes(' #')))) return null;
+  while (end < lines.length && !BLOCK_LIST_BOUNDARY.test(lines[end])) end++;
   let doc: unknown;
   try {
     const yaml = createRequire(import.meta.url)('yaml') as typeof Yaml;
-    doc = yaml.parse([lines[start], ...itemLines].join('\n'), { schema: 'failsafe' });
+    doc = yaml.parse(lines.slice(start, end).join('\n'), { schema: 'failsafe' });
   } catch {
     return null;
   }
   const value = typeof doc === 'object' && doc !== null ? (doc as Record<string, unknown>)[key] : undefined;
+  if (value === undefined || value === null) return [];
   if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) return null;
-  const texts = (value as string[]).filter(Boolean);
-  return texts.length > 0 ? texts : null;
+  return (value as string[]).filter(Boolean);
 }
 
 /** Simple YAML parser for frontmatter (key: value pairs, no nesting). */
@@ -386,6 +460,12 @@ function parseYamlArray(value: string | undefined): string[] {
  */
 export function serializePage(page: WikiPage): string {
   const fm = page.frontmatter;
+  const lists: Array<[string, string[] | undefined]> = [
+    ['tags', fm.tags], ['sources', fm.sources], ['links', fm.links], ['aliases', fm.aliases], ['supersedes', fm.supersedes],
+    ['merged_from', fm.merged_from], ['conflict_with', fm.conflict_with], ['about', fm.about],
+  ];
+  // A list this version could not read, or a scalar `about`, is written as its raw lines, not as its empty default.
+  const standIns = new Set(lists.filter(([, list]) => standsIn(list)).map(([key]) => key));
   const known = [
     `title: "${escapeYamlString(fm.title)}"`,
     `tags: [${fm.tags.map(t => `"${escapeYamlString(t)}"`).join(', ')}]`,
@@ -408,15 +488,21 @@ export function serializePage(page: WikiPage): string {
     ...(fm.conflict_with?.length ? [`conflict_with: [${fm.conflict_with.map(c => `"${escapeYamlString(c)}"`).join(', ')}]`] : []),
     ...(fm.recall ? ['recall: true'] : []),
     ...(fm.recall_summary ? [`recall_summary: "${escapeYamlString(fm.recall_summary)}"`] : []),
+    ...(fm.origin ? [`origin: ${fm.origin}`] : []),
+    ...(fm.evidence ? [`evidence: "${escapeYamlString(fm.evidence)}"`] : []),
+    ...(fm.about?.length ? [`about: [${fm.about.map(a => `"${escapeYamlString(a)}"`).join(', ')}]`] : []),
     ...(fm.aliases?.length ? [`aliases: [${fm.aliases.map(a => `"${escapeYamlString(a)}"`).join(', ')}]`] : []),
     ...(fm.relations?.length ? [`relations: ${JSON.stringify(fm.relations)}`] : []),
     ...(fm.merged_from?.length ? [`merged_from: [${fm.merged_from.map(m => `"${escapeYamlString(m)}"`).join(', ')}]`] : []),
-  ];
-  // A raw line of a key written above from the frontmatter is dropped, so no key is written twice.
-  const written = new Set(known.map(line => line.split(':')[0]));
+  ].filter(line => !standIns.has(line.split(':')[0]));
+  // A raw line of a key written above from the frontmatter is dropped, so no key is written twice. A list the write sets or
+  // clears, other than a stand-in, drops its raw lines too, so a cleared field does not come back.
+  const written = new Set([...known.map(line => line.split(':')[0]), ...lists.map(([key]) => key).filter(key => !standIns.has(key))]);
   let dropping = false;
   const kept = (fm.extra ?? []).filter(line => {
-    if (!/^\s/.test(line)) dropping = written.has(line.split(':')[0]);
+    const key = /^([A-Za-z_][\w-]*)\s*:/.exec(line)?.[1];
+    if (key !== undefined) dropping = written.has(key);
+    else if (BLOCK_LIST_BOUNDARY.test(line)) dropping = false;
     return !dropping;
   });
   const yaml = [...known, ...kept].join('\n');
@@ -451,7 +537,10 @@ function safeWikiPath(wikiDir: string, filename: string): string | null {
 
 /** Read a single wiki page by filename. Returns null if not found or unparseable. */
 export function readPage(root: string, filename: string): WikiPage | null {
-  const wikiDir = getWikiDir(root);
+  return readPageInDir(getWikiDir(root), filename);
+}
+
+function readPageInDir(wikiDir: string, filename: string): WikiPage | null {
   if (isSchemaFile(wikiDir, filename)) return null;
   const filePath = safeWikiPath(wikiDir, filename);
   if (!filePath) return null;
@@ -615,10 +704,9 @@ export function updateIndexUnsafe(root: string): void {
   atomicWriteFileSync(join(wikiDir, INDEX_FILE), renderIndex(active, new Date().toISOString()));
 }
 
-/** True for a page that is served by default: not superseded and not withdrawn. */
+/** True for a page that is served by default: not superseded and not withdrawn, whatever the history switch says. */
 export function isActivePage(page: WikiPage): boolean {
-  // Without the history switch a page is always served; lifecycle values only count with it on.
-  return !historyEnabled() || hasActiveLifecycle(page);
+  return hasActiveLifecycle(page);
 }
 
 /** False for a superseded or withdrawn page, whatever the history switch says. */
@@ -814,7 +902,12 @@ function findPageFilename(title: string, getPage: PageLookup): string {
  * hash ("page-569e44af.md"). Such a page keeps its name as long as it has this title.
  */
 export function resolvePageFilename(root: string, title: string): string {
-  return findPageFilename(title, filename => readPage(root, filename));
+  return resolvePageFilenameInDir(getWikiDir(root), title);
+}
+
+/** The same as resolvePageFilename, for the wiki directory itself (the folder that holds index.md). */
+export function resolvePageFilenameInDir(wikiDir: string, title: string): string {
+  return findPageFilename(title, filename => readPageInDir(wikiDir, filename));
 }
 
 /**

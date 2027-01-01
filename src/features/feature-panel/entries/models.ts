@@ -122,7 +122,7 @@ const features: FeatureEntry[] = [
     summary: 'When you run an OMC check, compare your Codex model with the list from the Codex program.',
     switch: flag('OMC_CODEX_DISCOVERY'),
     whenUnset: OFF,
-    effects: [runs('on', 'Provider checks and omc config --validate start codex app-server, read its model list and stop it.')],
+    effects: [runs('on', 'Provider checks and omc config --validate start codex app-server, read its model list and stop it. With OMC_TEAM_PREFLIGHT=1, omc team does the same for its Codex workers and reads the usage limits.')],
     surface: 'cli',
     needs: [{ kind: 'program', anyOf: ['codex'] }],
     docs: 'docs/REFERENCE.md#environment-variables',
@@ -552,7 +552,8 @@ const settings: SettingEntry[] = [
   val('OMC_JEV_EXCERPT_CHARS', JEV_FEATURE),
   val('OMC_JEV_MAX_REQUESTS', JEV_FEATURE),
   val('OMC_JEV_MAX_RPM', JEV_FEATURE),
-  val('OMC_JEV_LOG_DIR', JEV_FEATURE),
+  // Read by the omc commands too: the off-record markers are kept in this directory (feature off-record), so a command sees them.
+  { kind: 'value', name: 'OMC_JEV_LOG_DIR', feature: 'off-record', readByOmc: true },
   val('OMC_JEV_LOG_MAX_MB', JEV_FEATURE),
   val('OMC_JEV_BREAKER_DIR', JEV_FEATURE),
   val('OMC_JEV_SESSION_STARTER', JEV_FEATURE),

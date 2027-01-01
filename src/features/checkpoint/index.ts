@@ -14,6 +14,7 @@
  *   refs/omc/ changes at snapshot time). Outside a repository, automatic
  *   checkpoints fall back to a shadow git directory under the OMC state root.
  * - Rollback removes only the files the pre-rollback point holds and the checkpoint lacks, so ignored files and untracked secrets stay.
+ *   A secret file that an automatic point left out stays too, whether it is untracked, tracked or changed now.
  *   It requires --force when the working tree is dirty, because it discards uncommitted work.
  *   Every rollback first records a `pre-rollback` point, so it can be undone.
  * - The `.omc/` state directory is never part of an automatic checkpoint and never removed
@@ -22,7 +23,7 @@
 
 import { createHash } from "crypto";
 import { spawnSync, type SpawnSyncOptionsWithBufferEncoding } from "child_process";
-import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, type Stats, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "fs";
+import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, type Stats, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "fs";
 import { homedir, hostname, tmpdir } from "os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { getGlobalOmcStateRoot } from "../../utils/paths.js";
@@ -75,7 +76,7 @@ export class CheckpointError extends Error {
 export type NestedRepositoryMode = "skip" | "record";
 
 export interface CheckpointOptions {
-  /** Snapshot outside a git repository into a shadow repository under the OMC state root (automatic checkpoints only). */
+  /** Snapshot outside a git repository into a shadow repository under the OMC state root. */
   readonly shadowFallback?: boolean;
   /** Soft limit for the whole snapshot, in milliseconds. */
   readonly timeoutMs?: number;
@@ -142,6 +143,8 @@ interface Repo {
   readonly shadow: boolean;
   /** Epoch milliseconds after which git calls fail (the soft limit of an automatic checkpoint). */
   readonly deadline?: number;
+  /** The persisted index files of this context, as git names them: read once per context. */
+  readonly indexFiles?: Map<SnapshotIndexName, string>;
 }
 
 interface GitOptions {
@@ -396,13 +399,14 @@ function shadowRepo(cwd: string, deadline?: number): Repo {
     env: { ...process.env, GIT_DIR: gitDir, GIT_WORK_TREE: worktree },
     shadow: true,
     deadline,
+    indexFiles: new Map(),
   };
 }
 
 /** The git context of a directory: its repository, or the shadow repository when the caller allows one. */
 function resolveRepo(cwd: string, shadowFallback: boolean, deadline?: number): Repo {
   try {
-    return { ...plainRepo(repoToplevel(cwd, deadline)), deadline };
+    return { ...plainRepo(repoToplevel(cwd, deadline)), deadline, indexFiles: new Map() };
   } catch (error) {
     // Only a directory outside git gets the shadow repository; any other git failure stays an error.
     const outsideGit = error instanceof CheckpointError && /not (a|inside a) git repository/.test(error.message);
@@ -411,11 +415,26 @@ function resolveRepo(cwd: string, shadowFallback: boolean, deadline?: number): R
   }
 }
 
-/** The index file of the snapshots of a repository: one per repository, in its git directory, kept between snapshots. */
-function snapshotIndexFile(repo: Repo): string {
+/**
+ * The persisted snapshot indexes. The default one holds every file a snapshot takes. The work points' one leaves out the untracked files
+ * over their size limit, so a limited work point never removes from the index a file the default one keeps.
+ */
+type SnapshotIndexName = "omc-checkpoint-index" | "omc-checkpoint-index-work";
+
+/** The index of a snapshot: the work points' one when a size limit leaves files out, the default one otherwise. */
+function indexNameFor(limited: boolean): SnapshotIndexName {
+  return limited ? "omc-checkpoint-index-work" : "omc-checkpoint-index";
+}
+
+/** The index file of the snapshots of a repository: one per repository and name, in its git directory, kept between snapshots. */
+function snapshotIndexFile(repo: Repo, name: SnapshotIndexName = "omc-checkpoint-index"): string {
+  const known = repo.indexFiles?.get(name);
+  if (known !== undefined) return known;
   const env = { ...repo.env };
   delete env.GIT_INDEX_FILE;
-  return resolve(repo.cwd, git({ ...repo, env }, ["rev-parse", "--git-path", "omc-checkpoint-index"]));
+  const file = resolve(repo.cwd, git({ ...repo, env }, ["rev-parse", "--git-path", name]));
+  repo.indexFiles?.set(name, file);
+  return file;
 }
 
 interface IndexRecord {
@@ -514,6 +533,11 @@ function snapshotTreeOn(
     return listing;
   };
   syncSnapshotIndex(repo, indexEnv, scope, untrackedListing);
+  // The index a snapshot starts from may hold OMC state entries (a sandbox snapshot keeps them). The scope never lists them, so they are dropped here.
+  if (!includeOmcState) {
+    const omcEntries = gitBytes(repo, ["ls-files", "-z", "--", ":(glob)**/.omc/**"], { env: indexEnv });
+    if (omcEntries.length > 0) gitBytes(repo, ["update-index", "--force-remove", "-z", "--stdin"], { env: indexEnv, input: omcEntries });
+  }
   // A sparse checkout's cone refuses a path outside it, and the sandbox's own files sit outside the cone whenever `.omc/` is not part
   // of it. Staging with `--sparse` allows them, and the exclusions are applied while staging so an excluded path is never visited at
   // all: a sandbox worktree with no commit checked out would otherwise fail the add. The files the checkout leaves out are then put
@@ -559,7 +583,9 @@ function snapshotTree(
   excludeSecrets = false,
   oversized?: OversizedLimit,
 ): string {
-  return withPrivateIndex(repo, (indexEnv) => snapshotTreeOn(repo, indexEnv, exclude, nested, includeOmcState, excludeSecrets, oversized));
+  return withPrivateIndex(repo, indexNameFor(oversized !== undefined), (indexEnv) =>
+    snapshotTreeOn(repo, indexEnv, exclude, nested, includeOmcState, excludeSecrets, oversized),
+  );
 }
 
 /** Untracked files over `maxBytes` that a snapshot leaves out; `omitted` receives their paths. */
@@ -568,8 +594,8 @@ interface OversizedLimit {
   readonly omitted: string[];
 }
 
-/** Name of a private index copy or its lock: `omc-checkpoint-index.<pid>.<base36 time>.<random>.tmp`, with `.lock` when git holds it. */
-const INDEX_COPY_NAME = /^omc-checkpoint-index\.\d+\.([0-9a-z]+)\.[0-9a-z]+\.tmp(?:\.lock)?$/;
+/** Name of a private index copy or its lock: `omc-checkpoint-index[-work].<pid>.<base36 time>.<random>.tmp`, with `.lock` when git holds it. */
+const INDEX_COPY_NAME = /^omc-checkpoint-index(?:-work)?\.\d+\.([0-9a-z]+)\.[0-9a-z]+\.tmp(?:\.lock)?$/;
 /** A copy older than this was left by a killed snapshot; a live snapshot finishes in seconds (its timeout is 8 s). */
 const STALE_INDEX_COPY_MS = 10 * 60 * 1000;
 
@@ -590,23 +616,37 @@ function removeStaleIndexCopies(persisted: string): void {
 }
 
 /**
+ * The persisted index a private copy starts from: its own when it exists. A work point's index that does not exist yet starts from the
+ * default one, which holds the same files without the size limit, so the first limited snapshot does not hash the whole repository.
+ * A turn point's index never starts from the work points' one.
+ */
+function seedIndexFile(repo: Repo, name: SnapshotIndexName): string | undefined {
+  const own = snapshotIndexFile(repo, name);
+  if (existsSync(own)) return own;
+  if (name === "omc-checkpoint-index") return undefined;
+  const fallback = snapshotIndexFile(repo, "omc-checkpoint-index");
+  return existsSync(fallback) ? fallback : undefined;
+}
+
+/**
  * Runs one snapshot on a private copy of the persisted snapshot index. The copy replaces the persisted index only when the snapshot
  * succeeds. A snapshot that fails or is killed removes its copy and the copy's lock, so no lock outlives it and two sessions never
  * write one index file. A persisted index with unmerged entries (a merge or rebase in progress) or with assume-unchanged entries is
- * not reused: the snapshot starts from the real index.
+ * not reused: the snapshot starts from the real index. The copy starts from the seed (see seedIndexFile); the seed is never written.
  */
-function withPrivateIndex<T>(repo: Repo, run: (indexEnv: NodeJS.ProcessEnv) => T): T {
-  const persisted = snapshotIndexFile(repo);
+function withPrivateIndex<T>(repo: Repo, name: SnapshotIndexName, run: (indexEnv: NodeJS.ProcessEnv) => T): T {
+  const persisted = snapshotIndexFile(repo, name);
   removeStaleIndexCopies(persisted);
   const copy = `${persisted}.${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2)}.tmp`;
   const indexEnv = { ...repo.env, GIT_INDEX_FILE: copy };
   try {
-    if (existsSync(persisted)) {
+    const seed = seedIndexFile(repo, name);
+    if (seed !== undefined) {
       // Git decides which entries are racily clean from the index file's mtime. copyFileSync stamps the copy with now, which
-      // would hide a same-size edit made in the same second as the snapshot; keep the persisted time, rounded down so the copy
+      // would hide a same-size edit made in the same second as the snapshot; keep the seed's time, rounded down so the copy
       // is never later than the original, before git reads it.
-      const { atimeMs, mtimeMs } = statSync(persisted);
-      copyFileSync(persisted, copy);
+      const { atimeMs, mtimeMs } = statSync(seed);
+      copyFileSync(seed, copy);
       utimesSync(copy, Math.floor(atimeMs / 1000), Math.floor(mtimeMs / 1000));
       if (!reusableIndex(repo, indexEnv)) rmSync(copy, { force: true });
     }
@@ -941,9 +981,17 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
   });
 }
 
-/** Ref namespace of turn aliases: `refs/omc/turns/<session>/<turn>` names the checkpoint that holds the turn's first write. */
+/**
+ * Ref namespace of turn aliases: `refs/omc/turns/<worktree>/<session>/<turn>` names the checkpoint that holds the turn's first write
+ * in that worktree. Refs are shared by every worktree of a repository, so the worktree keeps each one's aliases apart.
+ */
 const TURN_PREFIX = "refs/omc/turns/";
-const TURN_REF = /^refs\/omc\/turns\/([A-Za-z0-9_-]{1,128})\/(\d+)$/;
+const TURN_REF = /^refs\/omc\/turns\/([0-9a-f]{32})\/([A-Za-z0-9_-]{1,128})\/(\d+)$/;
+
+/** The worktree segment of turn aliases: a digest of the worktree's real path, since a ref name cannot hold the path. */
+function turnWorktree(repo: Repo): string {
+  return createHash("sha256").update(realPath(repo.cwd)).digest("hex").slice(0, 32);
+}
 
 function refExists(repo: Repo, ref: string): boolean {
   try {
@@ -1020,6 +1068,8 @@ function automaticTree(cwd: string, label: string, options: WorkPointOptions) {
   // The automatic point leaves untracked secrets out (see snapshotSecretPath), and with a size limit the files over it too.
   const oversized = options.maxFileBytes === undefined ? undefined : { maxBytes: options.maxFileBytes, omitted: [] as string[] };
   const tree = snapshotTree(repo, exclude, "skip", false, true, oversized);
+  // A snapshot that completes ends the warm-up attempts of its index: the next warm-up of that index counts from zero.
+  rmSync(warmupFiles(repo, indexNameFor(options.maxFileBytes !== undefined)).attempts, { force: true });
   return { repo, exclude, tree, omitted: oversized?.omitted ?? [] };
 }
 
@@ -1063,10 +1113,134 @@ function pruneWorkEntries(repo: Repo, saved?: string): number {
   return pruneEntries(repo, points, { keep: WORK_POINTS_KEPT, maxAgeMs: autoCheckpointLimits().maxAgeMs });
 }
 
+/** Budget of a background warm-up of a snapshot index, and the age from which its lock counts as left by a dead warm-up. */
+const WARMUP_BUDGET_MS = 5 * 60_000;
+const WARMUP_LOCK_STALE_MS = 6 * 60_000;
+/** Warm-ups of one index that leave no point before they stop: a repository the snapshot cannot finish gets no more processes. */
+const WARMUP_MAX_ATTEMPTS = 2;
+/** Attempts older than this no longer count. */
+const WARMUP_RETRY_MS = 24 * 60 * 60_000;
+
+export type WarmupState = "free" | "busy" | "given-up";
+export type WarmupResult = "done" | "busy" | "given-up" | "skipped";
+
+/** The lock directory and the attempt file that sit beside a persisted index. */
+function warmupFiles(repo: Repo, name: SnapshotIndexName): { lock: string; attempts: string } {
+  const base = snapshotIndexFile(repo, name);
+  return { lock: `${base}.warmup.lock`, attempts: `${base}.warmup.json` };
+}
+
+interface WarmupAttempts {
+  readonly attempts: number;
+  readonly lastAt: number;
+}
+
+/** The attempts in a warm-up file. A missing or unreadable file counts as none. */
+function readWarmupAttempts(file: string): WarmupAttempts {
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as Partial<WarmupAttempts>;
+    return { attempts: Number(parsed.attempts) || 0, lastAt: Number(parsed.lastAt) || 0 };
+  } catch {
+    return { attempts: 0, lastAt: 0 };
+  }
+}
+
+/** The attempts that still count now. */
+function recentAttempts(state: WarmupAttempts, now: number): number {
+  return now - state.lastAt < WARMUP_RETRY_MS ? state.attempts : 0;
+}
+
+/** Whether a warm-up holds the lock: a lock younger than WARMUP_LOCK_STALE_MS. */
+function warmupLockHeld(lock: string): boolean {
+  const stats = statSync(lock, { throwIfNoEntry: false });
+  return stats !== undefined && Date.now() - stats.mtimeMs < WARMUP_LOCK_STALE_MS;
+}
+
+/**
+ * Takes the warm-up lock, taking over a stale one. Returns false while a live warm-up holds it. The stale lock is renamed away rather than
+ * removed by its path: a rename moves the very directory that was found stale, so a lock another warm-up took in between is not deleted.
+ * A live lock that was moved this way is put back.
+ */
+function takeWarmupLock(lock: string): boolean {
+  for (let round = 0; round < 2; round += 1) {
+    try {
+      mkdirSync(lock);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    if (warmupLockHeld(lock)) return false;
+    const taken = `${lock}.${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2)}.stale`;
+    try {
+      renameSync(lock, taken);
+    } catch (error) {
+      // Gone already: another process took the stale lock over, so the next round tries to make a lock again.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      continue;
+    }
+    if (warmupLockHeld(taken)) {
+      try {
+        renameSync(taken, lock);
+      } catch {
+        // Another warm-up made a lock meanwhile: that one stays, and the moved directory is dropped.
+        rmSync(taken, { recursive: true, force: true });
+      }
+      return false;
+    }
+    rmSync(taken, { recursive: true, force: true });
+  }
+  return false;
+}
+
+/**
+ * Whether a background warm-up of `cwd` may start: `busy` while one holds the lock, `given-up` when the directory has no repository to
+ * warm or its attempts have used up the limit, and `free` otherwise.
+ */
+export function snapshotWarmupState(cwd: string, options: WorkPointOptions = {}): WarmupState {
+  let files: { lock: string; attempts: string };
+  try {
+    const repo = resolveRepo(cwd, options.shadowFallback === true, Date.now() + 2000);
+    files = warmupFiles(repo, indexNameFor(options.maxFileBytes !== undefined));
+  } catch {
+    return "given-up";
+  }
+  if (warmupLockHeld(files.lock)) return "busy";
+  return recentAttempts(readWarmupAttempts(files.attempts), Date.now()) >= WARMUP_MAX_ATTEMPTS ? "given-up" : "free";
+}
+
+/**
+ * Takes the snapshot of the working tree on the persisted index, with no commit and no ref, so the next snapshot of that index hashes only
+ * the files that changed since. It runs in the background (scripts/checkpoint-warmup.mjs), where a snapshot too slow for its turn can
+ * finish. Returns `busy` while another warm-up holds the lock, `given-up` once the attempts have used up the limit, and `skipped` where
+ * no snapshot is taken: a directory no checkpoint takes, or a repository with a clean or process filter.
+ */
+export function warmSnapshotIndex(cwd: string, options: WorkPointOptions = {}): WarmupResult {
+  const timeoutMs = options.timeoutMs ?? WARMUP_BUDGET_MS;
+  return withCheckpointGitTimeout(timeoutMs, (): WarmupResult => {
+    const repo = resolveRepo(cwd, options.shadowFallback === true, Date.now() + timeoutMs);
+    if (unsafeCheckpointRoot(repo.cwd) || filtersIn(repo).length > 0) return "skipped";
+    const { lock, attempts } = warmupFiles(repo, indexNameFor(options.maxFileBytes !== undefined));
+    if (!takeWarmupLock(lock)) return "busy";
+    try {
+      const now = Date.now();
+      const used = recentAttempts(readWarmupAttempts(attempts), now);
+      if (used >= WARMUP_MAX_ATTEMPTS) return "given-up";
+      // Counted before the work, so a warm-up that is killed or fails still used its attempt.
+      writeFileSync(attempts, JSON.stringify({ attempts: used + 1, lastAt: now }));
+      const oversized = options.maxFileBytes === undefined ? undefined : { maxBytes: options.maxFileBytes, omitted: [] as string[] };
+      snapshotTree(repo, [], "skip", false, true, oversized);
+      return "done";
+    } finally {
+      rmSync(lock, { recursive: true, force: true });
+    }
+  });
+}
+
 /**
  * Record the first write of a turn of a session. A tree equal to the newest checkpoint of the same session writes no new
- * point: the turn's alias names that point, which holds the state the turn started from. Otherwise the point is written
- * under the label. The alias is set by the first call of the turn only. Returns the checkpoint id the turn points to.
+ * point, provided the next pruning keeps that point (see survivesPruning): the turn's alias names that point, which holds the
+ * state the turn started from. Otherwise the point is written under the label. The alias is set by the first call of the turn
+ * only. Returns the checkpoint id the turn points to.
  */
 export function recordTurnPoint(
   cwd: string,
@@ -1079,14 +1253,28 @@ export function recordTurnPoint(
     throw new CheckpointError(`invalid session "${session}" or turn ${turn}`);
   }
   const { repo, exclude, tree } = automaticTree(cwd, label, options);
-  const sessionPoints = listRefs(repo).filter((entry) => AUTO_TURN_LABEL.exec(entry.label)?.[2] === session);
+  const listed = listRefs(repo);
+  const sessionPoints = listed.filter((entry) => AUTO_TURN_LABEL.exec(entry.label)?.[2] === session);
   const newest = sessionPoints[sessionPoints.length - 1];
-  const point = newest?.tree === tree
+  const point = newest !== undefined && newest.tree === tree && survivesPruning(listed, newest)
     ? newest.sha
     : snapshotCommit(repo, label, { exclude, tree });
-  const alias = `${TURN_PREFIX}${session}/${turn}`;
+  const alias = `${TURN_PREFIX}${turnWorktree(repo)}/${session}/${turn}`;
   if (!refExists(repo, alias)) git(repo, ["update-ref", alias, point]);
   return point.slice(0, 12);
+}
+
+/**
+ * Whether the next pruning keeps an automatic point: it lies in the newer half of the kept auto points and is younger than half the
+ * age limit, the bounds recordWorkPoint reuses by. A point outside them can be removed right after a turn names it, and the turn's
+ * alias would then point to nothing.
+ */
+function survivesPruning(listed: readonly RefEntry[], entry: RefEntry): boolean {
+  const { keep, maxAgeMs } = autoCheckpointLimits();
+  // The prefix pruneCheckpoints is called with by the automatic point hook.
+  const auto = listed.filter((candidate) => candidate.label.startsWith("auto "));
+  const newerHalf = auto.slice(Math.max(0, auto.length - Math.floor(keep / 2)));
+  return newerHalf.some((candidate) => candidate.ref === entry.ref) && Date.parse(entry.createdAt) > Date.now() - maxAgeMs / 2;
 }
 
 export interface CheckpointEntry {
@@ -1108,9 +1296,9 @@ export function listCheckpoints(cwd: string, options: { shadowFallback?: boolean
 const AUTO_TURN_LABEL = /^auto t(\d+) ([A-Za-z0-9_-]{1,128})\//;
 
 /**
- * Id of the first automatic checkpoint of a turn. Turn numbers count within one session, so the turn is looked up in one
- * session: the given one, or the only session that has that turn. When several sessions have it, the call refuses and
- * lists them.
+ * Id of the first automatic checkpoint of a turn in this worktree. A turn that has its point only in another worktree is refused.
+ * Turn numbers count within one session, so the turn is looked up in one session: the given one, or the only session that has
+ * that turn. When several sessions have it, the call refuses and lists them.
  */
 export function checkpointIdForTurn(
   cwd: string,
@@ -1118,14 +1306,15 @@ export function checkpointIdForTurn(
   options: { shadowFallback?: boolean; session?: string } = {},
 ): string {
   const repo = resolveRepo(cwd, options.shadowFallback === true);
+  const worktree = turnWorktree(repo);
   const turnRefs = git(repo, ["for-each-ref", "--format=%(refname)%09%(objectname)%09%(creatordate:unix)%09%(creatordate:iso-strict)%09%(subject)", TURN_PREFIX]);
   const found: { session: string; date: number; entry: CheckpointEntry }[] = [];
   for (const line of turnRefs.split("\n")) {
     const [ref, sha, unix, createdAt, subject = ""] = line.split("\t");
     const match = TURN_REF.exec(ref ?? "");
-    if (!match || Number(match[2]) !== turn) continue;
+    if (!match || match[1] !== worktree || Number(match[3]) !== turn) continue;
     found.push({
-      session: match[1],
+      session: match[2],
       date: Number(unix),
       entry: { id: sha.slice(0, 12), createdAt, label: subject.replace(/^omc checkpoint: /, "") },
     });
@@ -1135,10 +1324,10 @@ export function checkpointIdForTurn(
   const firstOfSession = new Map(found.map((item): [string, CheckpointEntry] => [item.session, item.entry]));
   if (options.session !== undefined) {
     const entry = firstOfSession.get(options.session);
-    if (!entry) throw new CheckpointError(`no automatic checkpoint for turn ${turn} in session ${options.session}`);
+    if (!entry) throw new CheckpointError(`no automatic checkpoint for turn ${turn} in session ${options.session} of this worktree`);
     return entry.id;
   }
-  if (firstOfSession.size === 0) throw new CheckpointError(`no automatic checkpoint for turn ${turn}`);
+  if (firstOfSession.size === 0) throw new CheckpointError(`no automatic checkpoint for turn ${turn} in this worktree`);
   if (firstOfSession.size > 1) {
     const list = [...firstOfSession].map(([session, entry]) => `  ${session}  ${entry.id}  ${entry.createdAt}`).join("\n");
     throw new CheckpointError(
@@ -1173,7 +1362,11 @@ export function isWorktreeDirty(cwd: string, options: { shadowFallback?: boolean
  */
 export function snapshotFilters(cwd: string, options: AutomaticPointOptions = {}): string[] {
   const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
-  const repo = resolveRepo(cwd, options.shadowFallback === true, deadline);
+  return filtersIn(resolveRepo(cwd, options.shadowFallback === true, deadline));
+}
+
+/** The clean and process filters that `repo` configures itself, see snapshotFilters. */
+function filtersIn(repo: Repo): string[] {
   // --includes follows include.path. With --show-scope each value is preceded by its scope, both NUL-terminated.
   const fields = nulRecords(
     gitBytes(repo, ["config", "--includes", "--show-scope", "-z", "--name-only", "--get-regexp", "^filter\\..+\\.(clean|process)$"], { noMatchStatus: 1 }),
@@ -1190,6 +1383,16 @@ export function snapshotFilters(cwd: string, options: AutomaticPointOptions = {}
 interface ResolvedCheckpoint {
   readonly sha: string;
   readonly work: boolean;
+  /** Whether the point was taken without the untracked secrets (see leavesSecretsOut). */
+  readonly secretsLeftOut: boolean;
+}
+
+/**
+ * Whether a point was taken without the untracked secret files (see snapshotSecretPath): a work point, an automatic turn point, or a
+ * pre-rollback point. A manual point holds them. Labels are the ones the automatic hooks and the rollback write (see AUTO_TURN_LABEL).
+ */
+function leavesSecretsOut(entry: RefEntry): boolean {
+  return entry.ref.startsWith(WORK_PREFIX) || AUTO_TURN_LABEL.test(entry.label) || entry.label.startsWith("pre-rollback ");
 }
 
 /** Resolve a checkpoint id (a sha prefix) to its commit, see ResolvedCheckpoint. */
@@ -1215,7 +1418,7 @@ function resolveCheckpoint(repo: Repo, checkpointId: string): ResolvedCheckpoint
   if (objectType !== "commit") {
     throw new CheckpointError(`checkpoint "${checkpointId}" is not a valid snapshot`);
   }
-  return { sha: found.sha, work: found.ref.startsWith(WORK_PREFIX) };
+  return { sha: found.sha, work: found.ref.startsWith(WORK_PREFIX), secretsLeftOut: leavesSecretsOut(found) };
 }
 
 /**
@@ -1241,6 +1444,27 @@ export interface CheckpointChange {
 }
 
 /**
+ * Whether an untracked secret that the point holds differs on disk now. A link is compared by its target, a file by its content, each
+ * hashed without `-w`, so the new content never reaches the object store. A file hashed with its path applies the same clean filters as a
+ * snapshot does.
+ */
+function secretChanged(repo: Repo, sha: string, path: string): boolean {
+  const record = nulRecords(gitBytes(repo, ["ls-tree", "-z", sha, "--", path]))[0];
+  if (record === undefined) return true;
+  const [mode, , blob] = record.subarray(0, record.indexOf(0x09)).toString("latin1").split(" ");
+  const abs = join(repo.cwd, path);
+  const stats = lstatSync(abs, { throwIfNoEntry: false });
+  if (stats === undefined) return true;
+  if (stats.isSymbolicLink()) {
+    if (mode !== "120000") return true;
+    const target = readlinkSync(abs, { encoding: "buffer" });
+    return gitBytes(repo, ["hash-object", "--no-filters", "--stdin"], { input: target }).toString("utf8").trim() !== blob;
+  }
+  if (!stats.isFile() || mode === "120000") return true;
+  return gitBytesGroupKilled(repo, ["hash-object", `--path=${path}`, "--", path]).toString("utf8").trim() !== blob;
+}
+
+/**
  * Paths that differ between a checkpoint and the current worktree, untracked non-ignored files included. Untracked secrets are left
  * out, as in an automatic point, so a diff never writes their content into the object store.
  */
@@ -1257,6 +1481,12 @@ export function diffCheckpoint(cwd: string, checkpointId: string, options: { sha
   const changes: CheckpointChange[] = [];
   for (let index = 0; index + 1 < fields.length; index += 2) {
     const path = fields[index + 1];
+    // The tree above leaves an untracked secret out, so the point's copy of one still on disk is not a deletion: it is a change when its
+    // content differs from the point's.
+    if (fields[index] === "D" && snapshotSecretPath(path) && lstatSync(join(repo.cwd, path), { throwIfNoEntry: false }) !== undefined) {
+      if (secretChanged(repo, point.sha, path)) changes.push({ status: "M", path });
+      continue;
+    }
     const status = fields[index] === "A" && leftOut.has(path) ? "O" : fields[index];
     changes.push({ status, path });
   }
@@ -1325,7 +1555,7 @@ interface RestorePlan {
  * Plans a restore of the checkpoint's files in scope over the worktree; `snapshot` holds the files of the pre-rollback point. The plan
  * refuses, naming every offending path, what the restore would overwrite, write through or remove without the pre-rollback point
  * holding it. A file or link where the checkpoint has a directory, and a directory where it has a file, go first when the pre-rollback
- * point holds them, so either way round the restore goes through. Untracked files the checkpoint leaves out (`leftOut`) are never removed:
+ * point holds them, so either way round the restore goes through. Files the checkpoint leaves out (`leftOut`) are never removed:
  * they are listed as kept, and one in the way of the restore refuses it. Nothing is changed here: a refused rollback writes no point.
  */
 function planRestore(
@@ -1347,7 +1577,7 @@ function planRestore(
     if (!inScope(file)) continue;
     const ancestor = firstNonDirectoryAncestor(worktree, file);
     if (ancestor !== undefined) {
-      if (leftOut.has(ancestor)) refused.push(`"${file}" lies under "${ancestor}", which the checkpoint leaves out for its size`);
+      if (leftOut.has(ancestor)) refused.push(`"${file}" lies under "${ancestor}", which the checkpoint leaves out`);
       else if (snapshot.has(ancestor)) remove.add(ancestor);
       else refused.push(`"${file}" lies under "${ancestor}", which is neither a directory nor in the pre-rollback point`);
       continue;
@@ -1410,7 +1640,7 @@ function collectDirectoryInTheWay(
   for (const entry of readdirSync(join(worktree, dir), { withFileTypes: true })) {
     const path = `${dir}/${entry.name}`;
     if (entry.isDirectory()) collectDirectoryInTheWay(worktree, path, snapshot, leftOut, remove, dirs, refused);
-    else if (leftOut.has(path)) refused.push(`"${path}" is in the way of "${dir}" and the checkpoint leaves it out for its size`);
+    else if (leftOut.has(path)) refused.push(`"${path}" is in the way of "${dir}" and the checkpoint leaves it out`);
     else if (snapshot.has(path)) remove.add(path);
     else refused.push(`"${path}" is in the way of "${dir}" and is not in the pre-rollback point (ignored, nested or secret)`);
   }
@@ -1456,16 +1686,15 @@ function indexFlagsOf(repo: Repo, names: ReadonlySet<string>): IndexFlags {
  * Sets intent-to-add entries for files that git cannot reach, for example under a directory without search permission. `git add -N`
  * needs a file only for its name and mode, so it runs in a temporary work tree that holds an empty file for each record, or a link for
  * each symbolic link. Each mode has its own try: a failure puts that mode's records back without the flag, and the other modes still run.
- * Returns false when some records could not be put back at all.
  */
 function addUnreachable(
   repo: Repo,
   records: readonly Buffer[],
   nameOf: (record: Buffer) => string,
   put: (records: readonly Buffer[]) => void,
-): boolean {
+): IndexRestore {
   const workTree = mkdtempSync(join(tmpdir(), "omc-git-"));
-  let complete = true;
+  const restored: IndexRestore = { entries: true, flags: true };
   try {
     const gitDir = git(repo, ["rev-parse", "--absolute-git-dir"], { detached: false });
     // git runs in the temporary work tree, so a relative GIT_INDEX_FILE is resolved against the repository here.
@@ -1489,26 +1718,34 @@ function addUnreachable(
           env,
         });
       } catch {
+        // The records go back without the flag: a failed add leaves them out of the intent-to-add state.
+        restored.flags = false;
         try {
           put(modeRecords);
         } catch {
-          complete = false;
+          restored.entries = false;
         }
       }
     }
   } finally {
     rmSync(workTree, { recursive: true, force: true });
   }
-  return complete;
+  return restored;
+}
+
+/** What restoreIndexEntries could not put back: the entries, and their intent-to-add or skip-worktree flags. `false` names the lost part. */
+interface IndexRestore {
+  entries: boolean;
+  flags: boolean;
 }
 
 /**
  * Puts the dropped `ls-files --stage` records back in the index with their flags. An intent-to-add entry whose file is gone (ENOENT,
  * ENOTDIR, or in `removed`, the files this rollback deleted) stays out: it would come back as a staged empty file. Each step has its own
- * try, so a failure of one does not skip the others. Returns false when an entry, or its flags, could not be put back.
+ * try, so a failure of one does not skip the others.
  */
-function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: IndexFlags, removed: ReadonlySet<string>): boolean {
-  let complete = true;
+function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: IndexFlags, removed: ReadonlySet<string>): IndexRestore {
+  const restored: IndexRestore = { entries: true, flags: true };
   const put = (records: readonly Buffer[]): void => {
     if (records.length === 0) return;
     gitBytes(repo, ["update-index", "-z", "--index-info"], {
@@ -1521,7 +1758,7 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
     put(dropped.filter((record) => !flags.intentToAdd.has(nameOf(record))));
   } catch {
     // The intent-to-add entries below can still go back.
-    complete = false;
+    restored.entries = false;
   }
   // `git add -N` takes the mode from the file, so the executable bit of the record is given to it. Git refuses that option for a link.
   const intentToAdd = new Map<string, Buffer[]>();
@@ -1543,9 +1780,13 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
     intentToAdd.set(chmod, [...(intentToAdd.get(chmod) ?? []), record]);
   }
   try {
-    if (unreachable.length > 0 && !addUnreachable(repo, unreachable, nameOf, put)) complete = false;
+    if (unreachable.length > 0) {
+      const outcome = addUnreachable(repo, unreachable, nameOf, put);
+      restored.entries = restored.entries && outcome.entries;
+      restored.flags = restored.flags && outcome.flags;
+    }
   } catch {
-    complete = false;
+    restored.entries = false;
   }
   for (const [chmod, records] of intentToAdd) {
     try {
@@ -1553,11 +1794,12 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
       const options = ["-N", "-f", ...(isSparseCheckout(repo) ? ["--sparse"] : []), ...(chmod ? [chmod] : [])];
       gitBytes(repo, ["add", ...options, "--", ...records.map((record) => `:(literal)${nameOf(record)}`)], { detached: false });
     } catch {
-      // An entry without the flag is better than none.
+      // An entry without the flag is better than none: it goes back as a plain entry, and the flag is lost.
+      restored.flags = false;
       try {
         put(records);
       } catch {
-        complete = false;
+        restored.entries = false;
       }
     }
   }
@@ -1569,9 +1811,9 @@ function restoreIndexEntries(repo: Repo, dropped: readonly Buffer[], flags: Inde
       });
     }
   } catch {
-    complete = false;
+    restored.flags = false;
   }
-  return complete;
+  return restored;
 }
 
 /**
@@ -1626,9 +1868,11 @@ function applyRestore(repo: Repo, plan: RestorePlan, restore: () => void): void 
     // Deleted files are not restored: the pre-rollback point holds them. Only the index entries go back, with their flags.
     // The pre-rollback point holds the worktree's files, not the index, so the message names the files only.
     if (dropped.length > 0) {
-      const complete = restoreIndexEntries(repo, dropped, flags, removed);
-      if (!complete && error instanceof Error) {
-        error.message += " Some staged entries could not be put back in the index; check git status. The files as they were are in the pre-rollback checkpoint.";
+      const restored = restoreIndexEntries(repo, dropped, flags, removed);
+      if (error instanceof Error && (!restored.entries || !restored.flags)) {
+        if (!restored.entries) error.message += " Some staged entries could not be put back in the index; check git status.";
+        if (!restored.flags) error.message += " Some intent-to-add or skip-worktree flags were not put back; check git status.";
+        error.message += " The pre-rollback checkpoint holds the files as they were, except the ones it left out for their size or as secrets.";
       }
     }
     throw error;
@@ -1668,8 +1912,8 @@ export interface RollbackOptions {
  *
  * A `pre-rollback <id>` checkpoint of the current state is written first, so the rollback itself can be undone.
  * A full rollback removes the files the pre-rollback point holds and the checkpoint lacks, and nothing else (ignored files, nested repositories and untracked secrets stay)
- * and refuses when the worktree is dirty unless force is set. An untracked file the checkpoint leaves out for its size is never removed
- * and is returned in `kept`. A full rollback also refuses, before anything is written, when a
+ * and refuses when the worktree is dirty unless force is set. A file the checkpoint leaves out, an untracked one for its size or a secret
+ * an automatic point left out, is never removed and is returned in `kept`. A full rollback also refuses, before anything is written, when a
  * checkpoint path lies in or over a nested repository, which the pre-rollback point does not hold. A path rollback restores
  * only the listed paths; it refuses a listed path the checkpoint leaves out.
  */
@@ -1704,13 +1948,16 @@ export function rollbackToCheckpoint(
   // secrets out, so only files it holds are ever removed. The `.omc` state is never restored or removed.
   const preTree = snapshotTree(repo, [], "skip", false, true);
   const { checkpoint, snapshot, undecodable } = restoreListings(repo, full, preTree);
-  const leftOut = leftOutOf(repo, point);
+  // An automatic point leaves the untracked secrets out, so a secret file it lacks may have existed before it. Whether it is untracked,
+  // tracked or changed now, the rollback keeps it: it is listed as kept and the restore leaves it alone. A manual point holds its secrets.
+  const secretsKept = point.secretsLeftOut ? [...snapshot].filter((file) => snapshotSecretPath(file) && !checkpoint.has(file)) : [];
+  const leftOut = new Set([...leftOutOf(repo, point), ...secretsKept]);
   const inScope = (file: string): boolean =>
     !file.split("/").includes(".omc") && (targets === undefined || targets.some((target) => within(target.spec, file)));
   for (const target of targets ?? []) {
     if (leftOut.has(target.spec) && !checkpoint.has(target.spec)) {
       throw new CheckpointError(
-        `path "${target.path}" is not in the checkpoint: the point left it out for its size, so a rollback does not touch it; nothing was changed`,
+        `path "${target.path}" is not in the checkpoint: the point left it out (for its size, or as a secret), so a rollback does not touch it; nothing was changed`,
       );
     }
     if (![...checkpoint.keys(), ...snapshot].some((file) => within(target.spec, file) && !file.split("/").includes(".omc"))) {
@@ -1746,16 +1993,17 @@ export interface RollbackResult {
 }
 
 /**
- * Drop the turn aliases whose checkpoint is gone, then collect the objects that only the removed points held. A shadow
- * repository holds nothing but checkpoints, so its garbage is ours to collect. Objects younger than an hour are kept:
- * another process may have written them and not yet pointed a ref at them (the window between `git add` and `update-ref`).
- * A user's repository is left to its own gc: its objects are not ours to prune.
+ * Drop the turn aliases whose checkpoint is gone, then collect the objects that only the removed points held. Every worktree's
+ * aliases are checked: the checkpoints they name are shared by all of them. An alias of an older layout, with no worktree segment,
+ * names no turn this version reads, so it is dropped too. A shadow repository holds nothing but checkpoints, so its garbage is ours
+ * to collect. Objects younger than an hour are kept: another process may have written them and not yet pointed a ref at them (the
+ * window between `git add` and `update-ref`). A user's repository is left to its own gc: its objects are not ours to prune.
  */
 function dropDanglingAliases(repo: Repo): void {
   const live = new Set(listRefs(repo).map((entry) => entry.sha));
   for (const line of git(repo, ["for-each-ref", "--format=%(refname)%09%(objectname)", TURN_PREFIX]).split("\n")) {
     const [ref, sha] = line.split("\t");
-    if (ref && !live.has(sha)) git(repo, ["update-ref", "-d", ref]);
+    if (ref && (!TURN_REF.test(ref) || !live.has(sha))) git(repo, ["update-ref", "-d", ref]);
   }
   if (repo.shadow) collectShadowGarbage(repo);
 }

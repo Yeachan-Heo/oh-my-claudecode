@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path';
 import { addWorkingMemoryEntry } from '../hooks/notepad/index.js';
 import { saveProjectMemory } from '../hooks/project-memory/storage.js';
 import { add, closeStore, openStore } from '../../scripts/lib/fts-store.mjs';
+import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 import { OUTPUT_INDEX_NAME } from '../../scripts/lib/tool-output-compress.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { writeEntry } from '../lib/shared-memory.js';
@@ -23,7 +24,8 @@ import { clearWorktreeCache, getOmcRoot } from '../lib/worktree-paths.js';
 import { wikiAddTool } from '../tools/wiki-tools.js';
 
 const REPLY_MAX_BYTES = 3000;
-const SWITCHES = ['OMC_RECALL_SEARCH', 'OMC_DISABLE_TOOLS', 'OMC_MEMORY_INDEX', 'CLAUDE_CONFIG_DIR'] as const;
+const SWITCHES = ['OMC_RECALL_SEARCH', 'OMC_DISABLE_TOOLS', 'OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_OFF_RECORD', 'OMC_JEV_LOG_DIR', 'CLAUDE_CONFIG_DIR'] as const;
+const FAKE_TOKEN = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';
 const ON = { OMC_RECALL_SEARCH: '1' };
 const QUERY = 'blue green deploy';
 
@@ -162,6 +164,44 @@ describe('recall_search: scopes over the real stores', () => {
 
     expect(replyText(reply)).toContain('scope=wiki ');
     expect(existsSync(memoryIndexPath(root))).toBe(false);
+  });
+});
+
+describe('recall_search: session history', () => {
+  function writeSession(sessionId: string, text: string): void {
+    writeTranscript(join(claudeDir, 'projects', encodeProjectPath(root), `${sessionId}.jsonl`), [{
+      sessionId,
+      cwd: root,
+      type: 'assistant',
+      timestamp: '2026-12-10T10:00:00.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text }] },
+    }]);
+  }
+
+  it('leaves out a session that was switched off-record', async () => {
+    const jevDir = join(tempRoot, 'jev');
+    process.env.OMC_OFF_RECORD = '1';
+    process.env.OMC_JEV_LOG_DIR = jevDir;
+    writeSession('session-open', 'We picked the blue green deploy for the API.');
+    writeSession('session-off', 'Off-record: the blue green deploy budget is secret.');
+    expect(setOffRecord({ sessionId: 'session-off', offRecord: true }, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: jevDir })).toBe(true);
+
+    const { recallSearch } = await recall();
+    const result = await recallSearch({ query: QUERY, scopes: ['sessions'], workingDirectory: root });
+    const texts = result.hits.map((hit) => hit.text).join('\n');
+
+    expect(texts).toContain('blue green deploy for the API');
+    expect(texts).not.toContain('budget is secret');
+  });
+
+  it('masks a credential in a session before it reaches the reply', async () => {
+    writeSession('session-token', `The blue green deploy uses the token ${FAKE_TOKEN} for the API.`);
+
+    const reply = await (await recallHandler())({ query: QUERY, scopes: ['sessions'], workingDirectory: root }) as Reply;
+    const text = replyText(reply);
+
+    expect(text).toContain('scope=sessions ');
+    expect(text).not.toContain(FAKE_TOKEN);
   });
 });
 
@@ -323,6 +363,78 @@ describe('recall_search: word filter', () => {
     });
 
     expect(result.hits).toEqual([]);
+  });
+});
+
+describe('recall_search: foreign repository workingDirectory', () => {
+  let foreign = '';
+
+  beforeEach(async () => {
+    foreign = realpathSync(mkdtempSync(join(tempRoot, 'foreign-')));
+    execFileSync('git', ['init', '-q'], { cwd: foreign });
+    addWorkingMemoryEntry(foreign, 'deploy uses blue green in the other project');
+    await saveProjectMemory(foreign, {
+      version: '1.0.0',
+      projectRoot: foreign,
+      lastScanned: '2026-12-10T10:00:00.000Z',
+      notes: 'deploy uses blue green in the other project',
+    } as unknown as Parameters<typeof saveProjectMemory>[1]);
+    mkdirSync(join(foreign, '.omc', 'wiki'), { recursive: true });
+    writeFileSync(
+      join(foreign, '.omc', 'wiki', 'deploy.md'),
+      '---\ntitle: deploy\ncategory: reference\nconfidence: high\ntags: [deploy]\nupdated: 2026-12-10\n---\n\nDeploy with blue green rollout in the other project.\n',
+      'utf-8',
+    );
+  });
+
+  it('refuses the notepad, project memory and wiki of the foreign repository under OMC_MEMORY=1, with the reason and no index', async () => {
+    process.env.OMC_MEMORY = '1';
+    process.env.OMC_MEMORY_INDEX = '1';
+    const { recallSearch } = await recall();
+    const scopes = ['notepad', 'project-memory', 'wiki'] as const;
+
+    const result = await recallSearch({ query: QUERY, scopes: [...scopes], workingDirectory: foreign });
+
+    expect(result.hits).toEqual([]);
+    expect(result.scopeErrors).toEqual(scopes);
+    for (const scope of scopes) expect(result.refusals[scope], scope).toContain('belongs to a different repository');
+    expect(existsSync(memoryIndexPath(foreign))).toBe(false);
+  });
+
+  it('replies with the refusals and no text of the foreign repository under OMC_MEMORY=1', async () => {
+    process.env.OMC_MEMORY = '1';
+    process.env.OMC_MEMORY_INDEX = '1';
+
+    const reply = await (await recallHandler())({ query: QUERY, scopes: ['notepad', 'project-memory', 'wiki'], workingDirectory: foreign }) as Reply;
+    const text = replyText(reply);
+
+    expect(reply.isError).toBeUndefined();
+    expect(text).toContain('Memory location refused for notepad:');
+    expect(text).toContain('Memory location refused for project-memory:');
+    expect(text).toContain('Memory location refused for wiki:');
+    expect(text).not.toContain('other project');
+    expect(text).not.toContain('scope=');
+    expect(existsSync(memoryIndexPath(foreign))).toBe(false);
+  });
+
+  it('reads none of the foreign notepad, project memory or wiki without OMC_MEMORY=1', async () => {
+    const { recallSearch } = await recall();
+    const result = await recallSearch({ query: QUERY, scopes: ['notepad', 'project-memory', 'wiki'], workingDirectory: foreign });
+
+    expect(result.hits).toEqual([]);
+    expect(result.refusals).toEqual({});
+    expect(existsSync(memoryIndexPath(foreign))).toBe(false);
+  });
+
+  it('still answers the notepad of the session repository under OMC_MEMORY=1', async () => {
+    process.env.OMC_MEMORY = '1';
+    addWorkingMemoryEntry(root, 'deploy uses blue green here');
+    const { recallSearch } = await recall();
+
+    const result = await recallSearch({ query: QUERY, scopes: ['notepad'], workingDirectory: root });
+
+    expect(result.hits.map((hit) => hit.scope)).toEqual(['notepad']);
+    expect(result.refusals).toEqual({});
   });
 });
 

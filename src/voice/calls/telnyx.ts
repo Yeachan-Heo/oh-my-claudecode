@@ -106,7 +106,8 @@ export interface TelnyxWebhookDeps {
 /**
  * The Call Control webhook. `call.answered` starts the opening turn and answers Telnyx at once; the finished line is spoken
  * over the call control API when the turn ends. An answer for a call that already ended hangs up its leg. `call.hangup` marks
- * the call completed. Other events are accepted and ignored. A wrong or stale signature is refused with 403, before the body is read.
+ * the call completed, or failed with the provider's hangup cause when it ended before the answer (busy, no answer, rejected).
+ * Other events are accepted and ignored. A wrong or stale signature is refused with 403, before the body is read.
  */
 export async function handleTelnyxWebhook(
   deps: TelnyxWebhookDeps,
@@ -142,7 +143,11 @@ export async function handleTelnyxWebhook(
     // billed, until it is hung up.
     void deps.manager.hangUpEndedLeg(callId, event.callControlId).catch(() => undefined);
   } else if (event.eventType === 'call.hangup') {
-    deps.manager.setState(callId, 'completed', { hungUp: true });
+    if (record.state === 'initiated' || record.state === 'ringing') {
+      deps.manager.setState(callId, 'failed', { failure: `provider: ${event.hangupCause}`, hungUp: true });
+    } else {
+      deps.manager.setState(callId, 'completed', { hungUp: true });
+    }
   }
   return { status: 200 };
 }
@@ -160,13 +165,17 @@ async function speakTurn(deps: TelnyxWebhookDeps, callId: string): Promise<void>
   }
 }
 
-function parseEvent(rawBody: string): { eventType: string; callControlId: string } | undefined {
+function parseEvent(rawBody: string): { eventType: string; callControlId: string; hangupCause: string } | undefined {
   try {
-    const parsed = JSON.parse(rawBody) as { data?: { event_type?: unknown; payload?: { call_control_id?: unknown } } };
+    const parsed = JSON.parse(rawBody) as {
+      data?: { event_type?: unknown; payload?: { call_control_id?: unknown; hangup_cause?: unknown } };
+    };
     const eventType = parsed.data?.event_type;
     const callControlId = parsed.data?.payload?.call_control_id;
     if (typeof eventType !== 'string' || typeof callControlId !== 'string') return undefined;
-    return { eventType, callControlId };
+    // A hangup event without a cause names no reason: the failure says so rather than inventing one.
+    const hangupCause = parsed.data?.payload?.hangup_cause;
+    return { eventType, callControlId, hangupCause: typeof hangupCause === 'string' ? hangupCause : 'unknown' };
   } catch {
     return undefined;
   }

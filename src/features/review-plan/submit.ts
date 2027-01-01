@@ -20,6 +20,7 @@ import { z } from 'zod';
 import { readStoredReview, reviewVerdict, type ReviewVerdict, type StoredReview } from '../../tools/review-findings-tools.js';
 import { partitionFindings } from '../review-rounds/floor.js';
 import { readRoundsState, reviewFingerprint } from '../review-rounds/index.js';
+import type { RoundRecord } from '../review-rounds/state.js';
 import { roundsEnabled } from '../review-rounds/switch.js';
 
 const SHA_PATTERN = /^[0-9a-f]{40,64}$/;
@@ -401,11 +402,47 @@ function dismissSuperseded(ctx: DismissalContext): DismissalPass {
  */
 function publishedVerdict(review: StoredReview, pr: number, cwd: string): ReviewVerdict {
   if (!roundsEnabled()) return review.verdict;
-  const fingerprint = reviewFingerprint(review);
-  const round = readRoundsState(pr, cwd).rounds.find((record) => record.fingerprint === fingerprint);
+  const round = recordedRound(review, pr, cwd);
   if (round === undefined) return review.verdict;
   const published = reviewVerdict(partitionFindings(review.findings, round.floor).publish, review.profile);
   return moreCautious(round.verdict, published);
+}
+
+/** The round recorded for this review, matched by fingerprint. Undefined when none is recorded. */
+function recordedRound(review: StoredReview, pr: number, cwd: string): RoundRecord | undefined {
+  const fingerprint = reviewFingerprint(review);
+  return readRoundsState(pr, cwd).rounds.find((record) => record.fingerprint === fingerprint);
+}
+
+const WORD_CHARACTER = /[\p{L}\p{N}_]/u;
+
+/** Whether the fragment occurs in the text as whole words: no letter, digit or underscore on either side of it. */
+function namesWhole(text: string, fragment: string): boolean {
+  for (let at = text.indexOf(fragment); at !== -1; at = text.indexOf(fragment, at + 1)) {
+    if (!WORD_CHARACTER.test(text.charAt(at - 1)) && !WORD_CHARACTER.test(text.charAt(at + fragment.length))) return true;
+  }
+  return false;
+}
+
+/**
+ * Refuses a report that names a finding which the recorded round defers. The report is free Markdown, so the check looks for the
+ * summary or the short summary of each deferred finding as written, as whole words. A text that the round also publishes is not a
+ * leak. Only the count is reported, never the text.
+ */
+function refuseDeferredInReport(round: RoundRecord | undefined, report: string): void {
+  if (round === undefined) return;
+  const published = new Set(round.publish.flatMap((finding) => [finding.summary.trim(), finding.shortSummary.trim()]));
+  const named = round.deferred.filter((finding) =>
+    [finding.summary, finding.shortSummary].some((text) => {
+      const trimmed = text.trim();
+      return trimmed !== '' && !published.has(trimmed) && namesWhole(report, trimmed);
+    }),
+  );
+  if (named.length > 0) {
+    throw new SubmitError(
+      `the report names ${named.length} finding(s) that this review round defers: remove them from the report and save it again`,
+    );
+  }
 }
 
 function moreCautious(first: ReviewVerdict, second: ReviewVerdict): ReviewVerdict {
@@ -417,7 +454,8 @@ function moreCautious(first: ReviewVerdict, second: ReviewVerdict): ReviewVerdic
 /**
  * Publishes the saved review and, when the event is COMMENT and the plan proves coverage, dismisses the superseded
  * reviews. Refused unless OMC_ENABLE_REVIEW_SUBMIT=1, and nothing is called before that check. Refused as well when the
- * plan is not for the pull request head, or when the review does not name that head, before anything is posted.
+ * plan is not for the pull request head, when the review does not name that head, or when the report names a finding that
+ * the recorded round defers, before anything is posted.
  */
 export function submitReview(options: SubmitOptions): SubmitResult {
   if (process.env.OMC_ENABLE_REVIEW_SUBMIT !== '1') {
@@ -449,6 +487,8 @@ export function submitReview(options: SubmitOptions): SubmitResult {
         : `the review is for ${saved.headSha}, but the pull request head is ${headSha}: repeat the review on the head`,
     );
   }
+
+  refuseDeferredInReport(roundsEnabled() ? recordedRound(saved, options.pr, options.cwd ?? process.cwd()) : undefined, report);
 
   const login = readLogin(gh, warn);
   // Without the account the reviews cannot be told apart from others, so none is read, reused or dismissed.

@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { instructionsPlanCommand, instructionsProposeCommand } from '../../../cli/commands/instructions.js';
-import { addDeclined, decisionsPath, readInstructionsDecisions, updateRemoved } from '../decisions.js';
+import { listPrs } from '../github.js';
+import { addDeclined, decisionsPath, readInstructionsDecisions, updateRemoved, writeInstructionsDecisions } from '../decisions.js';
 import { INSTRUCTIONS_END, INSTRUCTIONS_START } from '../file.js';
 import {
   captureLogger,
@@ -235,6 +236,42 @@ describe.skipIf(process.platform === 'win32')('omc instructions decisions from t
     } finally {
       rmSync(parent, { recursive: true, force: true });
     }
+  });
+
+  it('keeps one decisions file for the main worktree and a linked worktree', () => {
+    const linked = join(sandbox.base, 'linked');
+    git(sandbox.root, ['worktree', 'add', '-q', '--detach', linked]);
+
+    expect(decisionsPath(linked)).toBe(decisionsPath(sandbox.root));
+    writeInstructionsDecisions(linked, { declined: [PNPM_ID], removed: [] });
+    expect(readInstructionsDecisions(sandbox.root).declined).toEqual([PNPM_ID]);
+    writeInstructionsDecisions(sandbox.root, { declined: [PNPM_ID, TESTS_ID], removed: [] });
+    expect(readInstructionsDecisions(linked).declined).toEqual([PNPM_ID, TESTS_ID]);
+  });
+
+  it('keeps the decisions of two repositories in separate files', () => {
+    const other = join(sandbox.base, 'other');
+    mkdirSync(other, { recursive: true });
+    git(other, ['init', '--quiet', '-b', 'main']);
+
+    expect(decisionsPath(other)).not.toBe(decisionsPath(sandbox.root));
+    writeInstructionsDecisions(sandbox.root, { declined: [PNPM_ID], removed: [] });
+    expect(readInstructionsDecisions(other)).toEqual({ declined: [], removed: [] });
+  });
+
+  it('stores the decisions of a directory outside git', () => {
+    const plain = join(sandbox.base, 'plain');
+    mkdirSync(plain, { recursive: true });
+
+    writeInstructionsDecisions(plain, { declined: [TESTS_ID], removed: [PNPM_ID] });
+
+    expect(readInstructionsDecisions(plain)).toEqual({ declined: [TESTS_ID], removed: [PNPM_ID] });
+  });
+
+  it('asks gh for up to 1000 PRs of the instruction branch', () => {
+    expect(listPrs(sandbox.root, 'open')).toEqual([]);
+
+    expect(sandbox.ghCalls().some((call) => call.startsWith('pr list ') && call.includes('--limit 1000'))).toBe(true);
   });
 
   it('exits 1 and proposes nothing when the decisions file is not valid JSON', async () => {

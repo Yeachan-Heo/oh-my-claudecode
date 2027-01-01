@@ -8,7 +8,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHmac, randomBytes } from 'node:crypto';
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
@@ -78,8 +78,18 @@ function settingsPaths(): { settingsPath: string; targetPath: string } {
   return { settingsPath, targetPath: userFileWriteTarget(settingsPath) };
 }
 
+/** Whether a path is a regular file. A FIFO or a directory is not read: reading a FIFO waits for a writer that may never come. */
+export function isRegularFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /** The env object of the settings.json at `targetPath`. A broken file gives a fixed sentence, never its text. */
 function readEnvObject(targetPath: string): Record<string, unknown> {
+  if (!isRegularFile(targetPath)) throw new Error(`settings.json is not a regular file: ${targetPath}`);
   const text = readFileSync(targetPath, 'utf8').replace(/^\uFEFF/, '');
   let settings: unknown;
   try {

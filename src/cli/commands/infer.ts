@@ -34,6 +34,8 @@ import {
 } from '../../../scripts/lib/media-jobs.mjs';
 import { ADAPTERS, PROVIDER_NAMES, readMediaConfig } from '../../../scripts/lib/media-providers.mjs';
 import { PROVIDER_BINARIES, buildProviderArgs, buildProviderEnv } from '../../../scripts/lib/provider-args.mjs';
+import { processRegistryEnabled, registerOwned, unregisterOwned, type OwnedRegistration } from '../../../scripts/lib/owned-processes.mjs';
+import { hostProcess } from '../../../scripts/lib/session-recover.mjs';
 
 /** A prompt is at most 1 MiB of UTF-8. */
 const PROMPT_LIMIT_BYTES = 1024 * 1024;
@@ -42,6 +44,8 @@ const MEDIA_WAIT_MS = 1_800_000;
 const MEDIA_POLL_MS = 500;
 const OUTPUT_LIMIT_BYTES = 10 * 1024 * 1024;
 const ERROR_EXCERPT_CHARS = 300;
+// UTF-8 uses at most 3 bytes per UTF-16 unit, so this window always holds ERROR_EXCERPT_CHARS characters of text.
+const ERROR_EXCERPT_BYTES = 4 * ERROR_EXCERPT_CHARS;
 const MAX_DURATION_SECONDS = 7200;
 const MAX_RESOLUTION_CHARS = 32;
 const MAX_ASPECT_RATIO_CHARS = 16;
@@ -113,8 +117,23 @@ function promptTooLarge(): InferError {
   return new InferError('prompt_too_large', 'the prompt is over 1 MiB (1048576 bytes of UTF-8)');
 }
 
+// Terminal escape sequences and control characters: a provider's error text must not move the cursor or repaint the terminal.
+// eslint-disable-next-line no-control-regex
+const ESCAPE_SEQUENCE = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[@-Z\\-_]/g;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/g;
+
+/**
+ * The end of an error text, cleaned and on one line: the reason comes last, after a provider's long settings header. The escape
+ * sequences are removed before the cut, so a cut never leaves half of one in the text.
+ */
 function excerpt(text: string): string {
-  return text.trim().slice(0, ERROR_EXCERPT_CHARS);
+  const clean = text.replace(ESCAPE_SEQUENCE, '').replace(CONTROL_CHARACTER, ' ').replace(/\s+/g, ' ').trim();
+  return clean.slice(-ERROR_EXCERPT_CHARS);
+}
+
+function errorTail(bytes: Buffer): string {
+  return excerpt(bytes.subarray(Math.max(0, bytes.length - ERROR_EXCERPT_BYTES)).toString('utf8'));
 }
 
 function textOf(output: Output): string {
@@ -312,6 +331,29 @@ function modelArgs(target: ModelTarget): string[] {
   return args;
 }
 
+/**
+ * Records this call in the process registry as a child of the Claude session that started it, so the registry shows it as orphan once
+ * that session ends first. Nothing is searched while the registry is off, and nothing on Windows: finding the session there reads the
+ * process table through PowerShell. Null when no session is above the call, or when the search fails.
+ */
+function registerModelCall(timeoutMs: number): OwnedRegistration | null {
+  if (process.platform === 'win32' || !processRegistryEnabled(process.env)) return null;
+  let host: ReturnType<typeof hostProcess>;
+  try {
+    host = hostProcess(process.ppid);
+  } catch {
+    return null;
+  }
+  if (host === null) return null;
+  return registerOwned({
+    pid: process.pid,
+    kind: 'infer',
+    group: false,
+    deadlineAt: new Date(Date.now() + timeoutMs).toISOString(),
+    parent: { pid: host.pid },
+  });
+}
+
 /** Starts the provider CLI, sends the prompt and resolves with its stdout. A SIGINT or a timeout kills it. */
 function callProvider(
   target: ModelTarget,
@@ -323,6 +365,7 @@ function callProvider(
   return new Promise((resolveCall, rejectCall) => {
     // Claude runs in an empty directory, so the CLAUDE.md files of the caller's project are not read. It is removed when the call ends.
     const cwd = target.provider === 'claude' ? mkdtempSync(join(tmpdir(), 'omc-infer-')) : undefined;
+    const registration = registerModelCall(timeoutMs);
     const child = spawn(binary, modelArgs(target), {
       cwd,
       env: target.provider === 'claude' ? { ...buildProviderEnv('claude'), DISABLE_OMC: '1' } : buildProviderEnv(target.provider),
@@ -339,6 +382,7 @@ function callProvider(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      unregisterOwned(registration);
       action();
       if (cwd !== undefined) {
         // The directory is empty: when it cannot be removed yet, only an empty temporary directory is left behind.
@@ -380,10 +424,10 @@ function callProvider(
       stdoutChunks.push(chunk);
     });
     child.stderr.on('data', (chunk: Buffer) => {
-      if (stderrBytes < ERROR_EXCERPT_CHARS) {
-        stderrChunks.push(chunk);
-        stderrBytes += chunk.length;
-      }
+      stderrChunks.push(chunk);
+      stderrBytes += chunk.length;
+      // Only the last bytes reach the error text: drop the oldest chunks while the rest still fills the window.
+      while (stderrBytes - stderrChunks[0].length >= ERROR_EXCERPT_BYTES) stderrBytes -= stderrChunks.shift()!.length;
     });
     child.stdin.on('error', () => undefined);
     child.on('error', (error: NodeJS.ErrnoException) =>
@@ -402,7 +446,7 @@ function callProvider(
           : rejectCall(
               new InferError(
                 'provider_failed',
-                `${binary} exited with code ${code}: ${excerpt(Buffer.concat(stderrChunks).toString('utf8'))}`,
+                `${binary} exited with code ${code}: ${errorTail(Buffer.concat(stderrChunks)) || errorTail(Buffer.concat(stdoutChunks))}`,
               ),
             ),
       ),

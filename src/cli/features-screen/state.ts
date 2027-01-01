@@ -32,6 +32,7 @@ import type {
   Source,
   SwitchView,
 } from '../../features/feature-panel/types.js';
+import { effectsOfChange, modeOfChange } from '../../features/feature-panel/types.js';
 import {
   boardOf,
   bundleRowsOf,
@@ -260,7 +261,8 @@ export function modeText(mode: Mode): string {
 
 export function changeText(change: Pick<PendingChange, 'control' | 'to' | 'mode'>): string {
   if (change.to === 'reset') return `default (${change.control.view.whenUnset.state})`;
-  return change.to === 'on' && change.mode !== undefined ? `on, ${change.mode}` : change.to;
+  const mode = modeOfChange(change.control.view, change.to, change.mode);
+  return change.to === 'on' && mode !== undefined ? `on, ${mode}` : change.to;
 }
 
 // ---- features, switches and changes
@@ -337,18 +339,6 @@ export function featuresIn(model: PanelModel, scope: Scope): FeatureView[] {
   }
 }
 
-/** The most serious kinds first: this is the order in which effects are listed. */
-export const EFFECT_ORDER: readonly EffectKind[] = [
-  'costs-money',
-  'sends-data',
-  'removes-protection',
-  'blocks',
-  'git-or-github',
-  'writes-files',
-  'runs-program',
-  'less-context',
-];
-
 /** The short label of an effect kind, for the lists and the notes. */
 export const EFFECT_TEXT: Record<EffectKind, string> = {
   'costs-money': 'costs money',
@@ -361,11 +351,7 @@ export const EFFECT_TEXT: Record<EffectKind, string> = {
   'less-context': 'shortens text',
 };
 
-export function effectsWhen(view: SwitchView, when: 'on' | 'off'): Effect[] {
-  return view.effects
-    .filter((effect) => effect.when === when)
-    .sort((a, b) => EFFECT_ORDER.indexOf(a.kind) - EFFECT_ORDER.indexOf(b.kind));
-}
+export { effectsWhen } from '../../features/feature-panel/types.js';
 
 /** The states a change can lead to. Going back to a default that depends on something can lead to both. */
 function endStates(change: Pick<PendingChange, 'control' | 'to'>): Array<'on' | 'off'> {
@@ -374,14 +360,9 @@ function endStates(change: Pick<PendingChange, 'control' | 'to'>): Array<'on' | 
   return state === 'depends' ? ['on', 'off'] : [state];
 }
 
-/**
- * The effects of a change. An effect of one mode is left out only when the change names another mode: a plain `on` does not say
- * which mode it gives, so it keeps them all.
- */
+/** The effects of a change: those of the state it leads to, see `effectsOfChange`. */
 export function effectsOf(change: PendingChange): Effect[] {
-  return endStates(change)
-    .flatMap((when) => effectsWhen(change.control.view, when))
-    .filter((effect) => effect.mode === undefined || change.mode === undefined || effect.mode === change.mode);
+  return effectsOfChange(change.control.view, change.to, change.mode);
 }
 
 /** The state of a switch after the save, as far as the screen can tell: its waiting change, or else the state it has now. */
@@ -488,8 +469,7 @@ export function withPending(model: PanelModel, pending: ReadonlyMap<string, Pend
   if (pending.size === 0) return model;
   const applied = (view: SwitchView, change: PendingChange): SwitchView => {
     const to = change.to === 'reset' ? change.control.view.whenUnset.state : change.to;
-    const mode = to === 'on' ? change.mode ?? view.mode : undefined;
-    return { ...view, state: to, mode, ...(change.to === 'reset' ? { source: 'default' as const } : {}) };
+    return { ...view, state: to, mode: modeOfChange(view, to, change.mode), ...(change.to === 'reset' ? { source: 'default' as const } : {}) };
   };
   // A need that a switch meets is met once that switch is on after the save, also when it only waits: the gap goes, in the lists and the bundles alike.
   const met = new Set<string>();
@@ -815,8 +795,14 @@ function choose(
   const agreed = force || state.pending.get(control.key)?.force === true;
   if (holdsUnknown(control) && !agreed) return askReplace(state, control, to, mode, queue, declined);
   // Picking the state the switch already has is no change, so nothing waits for it. Agreeing to replace a stored unknown value always changes the file.
+  // A state from the shell, the project or the default is not written in settings.json yet: picking it writes the variable, as the command `omc features enable` does.
   const unknownStored = control.view.storedCustom === true;
-  const sameAsNow = to === control.view.state && mode === control.view.mode && !unknownStored;
+  const unwritten = control.view.source === 'shell' || control.view.source === 'project' || control.view.source === 'default';
+  const sameAsNow =
+    to === control.view.state &&
+    modeOfChange(control.view, to, mode) === modeOfChange(control.view, control.view.state, control.view.mode) &&
+    !unknownStored &&
+    !unwritten;
   const changed = sameAsNow ? forget(state, control) : put(state, control, to, mode, agreed);
   return to === 'on' ? propose(changed, queue, declined) : changed;
 }
@@ -868,6 +854,8 @@ function blockedReason(state: ScreenState, control: Control): string | undefined
   const held = heldByHand(control.view);
   if (held !== undefined) return held;
   if (control.view.canToggle) return undefined;
+  // A value the panel does not know and cannot switch names its own instruction, such as the file that holds it.
+  if (control.view.state === 'custom' && control.view.howTo !== undefined) return control.view.howTo;
   if (control.view.howTo === undefined) return control.view.note ?? 'This one cannot be switched from here.';
   return state.view.name === 'details' ? 'Set this one by hand; "By hand" says how.' : 'Set this one by hand; Enter shows how.';
 }
@@ -903,8 +891,13 @@ function chooser(state: ScreenState, control: Control): ScreenState {
     ...(mode === undefined ? {} : { mode }),
     force: false,
   });
+  // The mode a plain `On` leaves on, when its on value is one of the modes: that mode's entry is the `On` entry, not a standard one.
+  const onMode = modeOfChange(view, 'on', undefined);
+  const standard: Array<{ label: string; to: Change['to'] }> = [];
+  if (modes.length === 0) standard.push({ label: 'On', to: 'on' });
+  else if (onMode === undefined) standard.push({ label: 'On, standard mode', to: 'on' });
   const choices: Array<{ label: string; to: Change['to']; mode?: string }> = [
-    { label: modes.length > 0 ? 'On, standard mode' : 'On', to: 'on' },
+    ...standard,
     ...modes.map((mode) => ({ label: `On, ${modeText(mode)}`, to: 'on' as const, mode: mode.value })),
     { label: 'Off', to: 'off' },
   ];
@@ -912,21 +905,28 @@ function chooser(state: ScreenState, control: Control): ScreenState {
   if (view.canReset && view.source !== 'default' && view.source !== 'registration') {
     choices.push({ label: `Back to the default: ${view.whenUnset.state}`, to: 'reset' });
   }
-  const isNow = (choice: { to: Change['to']; mode?: string }): boolean => choice.to === view.state && choice.mode === view.mode;
-  const selected = choices.findIndex((choice) =>
-    waiting === undefined ? isNow(choice) : choice.to === waiting.to && choice.mode === waiting.mode,
-  );
+  // Compared by the mode each entry leaves on: a plain `On`, or a default that is on, is the entry of its on mode.
+  const modeNow = modeOfChange(view, view.state, view.mode);
+  const isNow = (choice: { to: Change['to']; mode?: string }): boolean =>
+    choice.to === view.state && modeOfChange(view, choice.to, choice.mode) === modeNow;
+  // A state that comes from the default has no variable in settings.json, so the mark says so.
+  const nowMark = view.source === 'default' ? '(now, not set)' : '(now)';
+  const held = waiting === undefined ? view.state : waiting.to;
+  const heldMode = waiting === undefined ? modeNow : modeOfChange(view, waiting.to, waiting.mode);
+  const atHeld = choices.findIndex((choice) => choice.to === held && modeOfChange(view, choice.to, choice.mode) === heldMode);
+  // Nothing matches a state that depends on something: the cursor goes to the entry of the on value, the mode that a plain `On` writes.
+  const atOn = choices.findIndex((choice) => choice.to === 'on' && modeOfChange(view, 'on', choice.mode) === onMode);
   return openMenu(state, {
     title: control.title,
     text: [`Now: ${stateWord(view)}. Nothing is saved until you confirm it.`],
     options: [
       ...choices.map((choice) => ({
-        label: isNow(choice) ? `${choice.label} (now)` : choice.label,
+        label: isNow(choice) ? `${choice.label} ${nowMark}` : choice.label,
         action: pick(choice.to, choice.mode),
       })),
       { label: 'Leave it as it is', action: { kind: 'forget', control } },
     ],
-    cursor: Math.max(0, selected),
+    cursor: Math.max(0, atHeld >= 0 ? atHeld : atOn),
   });
 }
 

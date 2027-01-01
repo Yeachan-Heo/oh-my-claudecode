@@ -1,14 +1,19 @@
 /**
  * Sub-step b: memory snapshots (retention, verification, restore, status and the session-start launch).
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryBackupListCommand, memoryBackupRunCommand, memoryBackupStatusCommand, memoryRestoreCommand } from '../../../cli/commands/memory-backup.js';
-import { parseBackup } from '../../backup/format.js';
+import { encodeBackup, parseBackup } from '../../backup/format.js';
+import { listMemoryBackups, memoryBackupStatus, restoreMemoryBackup, runMemoryBackup, runMemoryBackupIfDue, snapshotName } from '../backup.js';
+import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { writePage } from '../../../hooks/wiki/storage.js';
-import { getOmcRoot } from '../../../lib/worktree-paths.js';
+import { getOmcRoot, getProjectIdentifier } from '../../../lib/worktree-paths.js';
 import { startMemoryBackupInBackground } from '../../../../scripts/lib/memory-session-launch.mjs';
+import { memoryOmcRoot } from '../../../../scripts/lib/memory-root.mjs';
 import { eventsDbPath, openEventsFile } from '../../../../scripts/lib/observation-store.mjs';
 import { sessionStartLaunchArgs } from './session-start-launch.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
@@ -44,6 +49,15 @@ vi.mock('../../../../scripts/lib/observation-store.mjs', async (original) => {
       if (engine.missing) throw new Error('better-sqlite3 cannot be loaded');
       return actual.vacuumEventsInto(file, target);
     },
+  };
+});
+
+const gitCommon = vi.hoisted(() => ({ down: false }));
+vi.mock('../../../../scripts/lib/memory-project.mjs', async (original) => {
+  const actual = await original<typeof import('../../../../scripts/lib/memory-project.mjs')>();
+  return {
+    ...actual,
+    gitCommonDirOf: (directory: string) => (gitCommon.down ? null : actual.gitCommonDirOf(directory)),
   };
 });
 
@@ -160,7 +174,7 @@ describe('omc memory backup', () => {
     const spawn = (...args: unknown[]) => { spawned.push(args); return { on: () => {}, unref: () => {} }; };
     const sessionEnv = { OMC_MEMORY_BACKUP: '1' };
 
-    expect(startMemoryBackupInBackground({ projectRoot: project, omcRoot, env: sessionEnv, now: T0, spawn })).toBe(true);
+    expect(startMemoryBackupInBackground({ projectRoot: project, memoryOmc: omcRoot, env: sessionEnv, now: T0, spawn })).toBe(true);
     expect(spawned).toHaveLength(1);
     const [command, argv, options] = spawned[0] as [string, string[], { env: NodeJS.ProcessEnv }];
     expect(command).toBe(process.execPath);
@@ -172,7 +186,7 @@ describe('omc memory backup', () => {
     const freshRoot = getOmcRoot(fresh);
     await memoryBackupRunCommand({ project: fresh, env, now: new Date(T0 - HOUR) });
     spawned.length = 0;
-    expect(startMemoryBackupInBackground({ projectRoot: fresh, omcRoot: freshRoot, env: sessionEnv, now: T0, spawn })).toBe(false);
+    expect(startMemoryBackupInBackground({ projectRoot: fresh, memoryOmc: freshRoot, env: sessionEnv, now: T0, spawn })).toBe(false);
     expect(spawned).toHaveLength(0);
   });
 
@@ -306,5 +320,482 @@ describe('omc memory backup', () => {
     const argv = await sessionStartLaunchArgs({ cwd: sub, session_id: 'backup-hook' }, { OMC_MEMORY_BACKUP: '1' });
     expect(argv).toEqual(['memory', 'backup', 'run', '--if-due', '--project', sub]);
     expect(existsSync(join(sub, '.omc'))).toBe(false);
+  });
+});
+
+describe('omc memory backup of the notepad under OMC_MEMORY=1', () => {
+  let base: string;
+  let home: string;
+
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-backup-notepad-')));
+    home = join(base, 'home');
+    mkdirSync(home);
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_STATE_DIR', '');
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  const filesOf = (path: string) => parseBackup(readFileSync(path, 'utf8')).files;
+
+  it('keeps the notepad of a folder outside git from <project>/.omc/notepad.md', () => {
+    const project = join(base, 'project');
+    writeText(join(project, '.omc', 'notepad.md'), 'notes v1\n');
+
+    const snap = runMemoryBackup({ projectRoot: project, now: new Date(T0) });
+
+    expect(filesOf(snap.path).find((file) => file.path === 'notepad.md')?.data.toString('utf8')).toBe('notes v1\n');
+  });
+
+  it('refuses a home directory with its reason, and writes no snapshot there', () => {
+    writeText(join(home, '.omc', 'notepad.md'), 'home notes\n');
+    writeText(join(home, '.omc', 'skills', 'review.md'), 'skill v1\n');
+
+    expect(() => runMemoryBackup({ projectRoot: home, now: new Date(T0) })).toThrow('Memory location refused: ');
+    expect(readdirSync(join(home, '.omc')).sort()).toEqual(['notepad.md', 'skills']);
+  });
+
+  it('keeps a folder of a home directory that is a repository in its own .omc', () => {
+    execFileSync('git', ['init', '-q', home]);
+    const notes = join(home, 'notatki');
+    writeText(join(notes, '.omc', 'notepad.md'), 'notes v1\n');
+
+    const snap = runMemoryBackup({ projectRoot: notes, now: new Date(T0) });
+
+    expect(snap.path.startsWith(join(notes, '.omc', 'backups'))).toBe(true);
+    expect(existsSync(join(home, '.omc'))).toBe(false);
+    expect(filesOf(snap.path).find((file) => file.path === 'notepad.md')?.data.toString('utf8')).toBe('notes v1\n');
+  });
+
+  it('starts no background snapshot at session start in a refused home directory', async () => {
+    writeText(join(home, '.omc', 'notepad.md'), 'home notes\n');
+    const spawned: unknown[][] = [];
+    const spawn = (...args: unknown[]) => { spawned.push(args); return { on: () => {}, unref: () => {} }; };
+    const memoryOmc = await memoryOmcRoot(home);
+
+    expect(memoryOmc).toBeNull();
+    expect(startMemoryBackupInBackground({ projectRoot: home, memoryOmc, env: { OMC_MEMORY_BACKUP: '1' }, now: T0, spawn })).toBe(false);
+    expect(spawned).toHaveLength(0);
+  });
+});
+
+/** A repository with one commit, and a linked worktree of it, both under `base`. */
+function linkedWorktreeOf(base: string): { main: string; linked: string } {
+  const main = join(base, 'main');
+  const linked = join(base, 'linked');
+  execFileSync('git', ['init', '-q', main]);
+  execFileSync('git', ['-C', main, '-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'init']);
+  execFileSync('git', ['-C', main, 'worktree', 'add', '-q', '-b', 'linked', linked]);
+  return { main, linked };
+}
+
+describe('omc memory backup of a linked worktree under OMC_MEMORY=1', () => {
+  let base: string;
+
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-backup-linked-')));
+    mkdirSync(join(base, 'home'));
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_STATE_DIR', '');
+    vi.stubEnv('HOME', join(base, 'home'));
+    vi.stubEnv('USERPROFILE', join(base, 'home'));
+  });
+
+  afterEach(() => {
+    gitCommon.down = false;
+    vi.unstubAllEnvs();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  const filesOf = (path: string) => parseBackup(readFileSync(path, 'utf8')).files;
+
+  it('takes the project memory of the main worktree into a snapshot taken from a linked worktree', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    await writeProjectMemory(main, [note('main note')]);
+
+    const snap = runMemoryBackup({ projectRoot: linked, now: new Date(T0) });
+
+    expect(filesOf(snap.path).find((file) => file.path === 'project-memory.json')?.data.toString('utf8')).toContain('main note');
+    expect(existsSync(join(linked, '.omc', 'project-memory.json'))).toBe(false);
+  });
+
+  it('restores the project memory of the main worktree from a snapshot taken in the linked worktree', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    await writeProjectMemory(main, [note('main note')]);
+    const snap = runMemoryBackup({ projectRoot: linked, now: new Date(T0) });
+    await writeProjectMemory(main, [note('changed note')]);
+
+    await restoreMemoryBackup({ projectRoot: linked, name: snap.name, now: new Date(T0 + HOUR) });
+
+    expect((await loadProjectMemory(main))?.customNotes.map((entry) => entry.content)).toEqual(['main note']);
+    expect(existsSync(join(linked, '.omc', 'project-memory.json'))).toBe(false);
+  });
+
+  it('keeps a snapshot taken in a linked worktree in the main worktree, and restores it after the linked worktree is removed', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    writePage(linked, wikiPage('linked.md', 'linked v1\n'));
+    const snap = runMemoryBackup({ projectRoot: linked, now: new Date(T0) });
+
+    expect(existsSync(join(getOmcRoot(main), 'backups', 'memory', `${snap.name}.ndjson`))).toBe(true);
+    expect(existsSync(join(getOmcRoot(linked), 'backups'))).toBe(false);
+
+    execFileSync('git', ['-C', main, 'worktree', 'remove', '--force', linked]);
+    writePage(main, wikiPage('linked.md', 'linked v2\n'));
+    await restoreMemoryBackup({ projectRoot: main, name: snap.name, now: new Date(T0 + HOUR) });
+
+    expect(readFileSync(join(getOmcRoot(main), 'wiki', 'linked.md'), 'utf8')).toContain('linked v1');
+  });
+
+  it('restores only the shared memory from a snapshot of the linked worktree, and keeps the main worktree events database and skills', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    writePage(linked, wikiPage('shared.md', 'shared v1\n'));
+    writeText(join(linked, '.omc', 'skills', 'linked.md'), 'linked skill\n');
+    writeText(eventsDbPath(getOmcRoot(linked)), 'linked events\n');
+    const snap = runMemoryBackup({ projectRoot: linked, now: new Date(T0) });
+
+    writePage(main, wikiPage('shared.md', 'shared v2\n'));
+    writeText(join(main, '.omc', 'skills', 'main.md'), 'main skill v2\n');
+    writeText(join(main, '.omc', 'skills', 'main-only.md'), 'main only\n');
+    writeText(eventsDbPath(getOmcRoot(main)), 'main events\n');
+
+    const result = await restoreMemoryBackup({ projectRoot: main, name: snap.name, now: new Date(T0 + HOUR) });
+
+    expect(result).toMatchObject({ scope: 'shared', skipped: 2 });
+    expect(readFileSync(join(getOmcRoot(main), 'wiki', 'shared.md'), 'utf8')).toContain('shared v1');
+    expect(readFileSync(eventsDbPath(getOmcRoot(main)), 'utf8')).toBe('main events\n');
+    expect(readFileSync(join(main, '.omc', 'skills', 'main.md'), 'utf8')).toBe('main skill v2\n');
+    expect(readFileSync(join(main, '.omc', 'skills', 'main-only.md'), 'utf8')).toBe('main only\n');
+    expect(existsSync(join(main, '.omc', 'skills', 'linked.md'))).toBe(false);
+  });
+
+  it('takes a snapshot without a checkout field for the main worktree, so a linked worktree keeps its own skills', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    const dir = join(getOmcRoot(main), 'backups', 'memory');
+    mkdirSync(dir, { recursive: true });
+    const legacy = encodeBackup(
+      { createdAt: new Date(T0).toISOString(), omcVersion: '0.0.0', projectId: getProjectIdentifier(main) },
+      [{ path: 'skills/legacy.md', mode: 0o600, data: Buffer.from('legacy skill\n') }],
+    );
+    writeFileSync(join(dir, `${snapshotName(new Date(T0))}.ndjson`), legacy.text);
+    writeText(join(linked, '.omc', 'skills', 'linked-only.md'), 'linked only\n');
+
+    const result = await restoreMemoryBackup({ projectRoot: linked, name: snapshotName(new Date(T0)), now: new Date(T0 + HOUR) });
+
+    expect(result).toMatchObject({ scope: 'shared', skipped: 1 });
+    expect(existsSync(join(linked, '.omc', 'skills', 'legacy.md'))).toBe(false);
+    expect(readFileSync(join(linked, '.omc', 'skills', 'linked-only.md'), 'utf8')).toBe('linked only\n');
+  });
+
+  it('refuses the session-start backup of a linked worktree moved by mv, since its checkout has no identity under OMC_MEMORY=1', async () => {
+    const { linked } = linkedWorktreeOf(base);
+    renameSync(linked, join(base, 'moved'));
+    const moved = realpathSync.native(join(base, 'moved'));
+    const spawned: unknown[][] = [];
+    const spawn = (...args: unknown[]) => { spawned.push(args); return { on: () => {}, unref: () => {} }; };
+    const env = { OMC_MEMORY_BACKUP: '1', OMC_MEMORY: '1' };
+
+    expect(await memoryOmcRoot(moved)).toBeNull();
+    // The .omc is given, so only the checkout identity refuses the start here.
+    expect(startMemoryBackupInBackground({ projectRoot: moved, memoryOmc: getOmcRoot(moved), env, now: T0, spawn })).toBe(false);
+    expect(spawned).toHaveLength(0);
+  });
+
+  it('keeps the only snapshot of the main worktree when the linked worktree takes more snapshots than the retention keeps', () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    const mainSnap = runMemoryBackup({ projectRoot: main, now: new Date(T0 - HOUR) });
+    const linkedSnaps = Array.from({ length: 8 }, (_, i) => runMemoryBackup({ projectRoot: linked, now: new Date(T0 + i * HOUR) }));
+
+    const names = readdirSync(join(getOmcRoot(main), 'backups', 'memory')).map((file) => file.replace(/\.ndjson$/, ''));
+    expect(names).toHaveLength(8);
+    expect(names).toContain(mainSnap.name);
+    expect(names).not.toContain(linkedSnaps[0].name);
+    expect(names).toContain(linkedSnaps[7].name);
+  });
+
+  it('reads the newest snapshot of its own checkout at session start, where a linked worktree writes its snapshots', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    runMemoryBackup({ projectRoot: main, now: new Date(T0) });
+    const spawned: unknown[][] = [];
+    const spawn = (...args: unknown[]) => { spawned.push(args); return { on: () => {}, unref: () => {} }; };
+    const env = { OMC_MEMORY_BACKUP: '1' };
+    const memoryOmc = await memoryOmcRoot(linked);
+
+    expect(memoryOmc).toBe(getOmcRoot(main));
+    // The main worktree's snapshot is fresh, but the linked worktree has none of its own yet.
+    expect(startMemoryBackupInBackground({ projectRoot: linked, memoryOmc, env, now: T0 + HOUR, spawn })).toBe(true);
+    expect(spawned).toHaveLength(1);
+    runMemoryBackup({ projectRoot: linked, now: new Date(T0 + HOUR) });
+    spawned.length = 0;
+    expect(startMemoryBackupInBackground({ projectRoot: linked, memoryOmc, env, now: T0 + 2 * HOUR, spawn })).toBe(false);
+    expect(spawned).toHaveLength(0);
+  });
+
+  it('gives each checkout its own snapshot interval, so a fresh main snapshot does not hold back the linked worktree', () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    const env = { OMC_MEMORY_BACKUP: '1' };
+    const mainSnap = runMemoryBackup({ projectRoot: main, now: new Date(T0) });
+
+    expect(runMemoryBackupIfDue({ projectRoot: main, now: new Date(T0 + HOUR) })).toBeNull();
+    const linkedSnap = runMemoryBackupIfDue({ projectRoot: linked, now: new Date(T0 + HOUR) });
+    expect(linkedSnap).not.toBeNull();
+    expect(memoryBackupStatus(main, env, new Date(T0 + HOUR)).newest).toBe(mainSnap.name);
+    expect(memoryBackupStatus(linked, env, new Date(T0 + HOUR)).newest).toBe(linkedSnap?.name);
+  });
+
+  it('lists the checkout each snapshot was taken in', () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    const mainSnap = runMemoryBackup({ projectRoot: main, now: new Date(T0) });
+    const linkedSnap = runMemoryBackup({ projectRoot: linked, now: new Date(T0 + HOUR) });
+
+    expect(listMemoryBackups(main).map(({ name, checkout }) => [name, checkout])).toEqual([
+      [linkedSnap.name, 'worktrees/linked'],
+      [mainSnap.name, '.'],
+    ]);
+  });
+
+  it('keeps only the newest snapshot of a linked worktree that was removed, and the main worktree its snapshot', () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    const linkedSnaps = Array.from({ length: 3 }, (_, i) => runMemoryBackup({ projectRoot: linked, now: new Date(T0 + i * HOUR) }));
+    execFileSync('git', ['-C', main, 'worktree', 'remove', '--force', linked]);
+    const mainSnap = runMemoryBackup({ projectRoot: main, now: new Date(T0 + 5 * HOUR) });
+
+    const names = readdirSync(join(getOmcRoot(main), 'backups', 'memory')).map((file) => file.replace(/\.ndjson$/, ''));
+    expect(names.sort()).toEqual([linkedSnaps[2].name, mainSnap.name].sort());
+  });
+
+  it('keeps the retained snapshots of a live linked worktree when git cannot say where the checkouts are', () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    vi.stubEnv('OMC_MEMORY_BACKUP_RETAIN', '5');
+    const linkedSnaps = Array.from({ length: 5 }, (_, i) => runMemoryBackup({ projectRoot: linked, now: new Date(T0 + i * HOUR) }));
+    gitCommon.down = true;
+    const newest = runMemoryBackup({ projectRoot: linked, now: new Date(T0 + 5 * HOUR) });
+
+    const names = readdirSync(join(getOmcRoot(main), 'backups', 'memory')).map((file) => file.replace(/\.ndjson$/, ''));
+    expect(names.sort()).toEqual([...linkedSnaps.slice(1), newest].map((snap) => snap.name).sort());
+  });
+
+  it('restores the events database and skills of a snapshot from a removed linked worktree with wholeSet', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    writeText(join(linked, '.omc', 'skills', 'linked.md'), 'linked skill\n');
+    writeText(eventsDbPath(getOmcRoot(linked)), 'linked events\n');
+    const snap = runMemoryBackup({ projectRoot: linked, now: new Date(T0) });
+    execFileSync('git', ['-C', main, 'worktree', 'remove', '--force', linked]);
+    writeText(eventsDbPath(getOmcRoot(main)), 'main events\n');
+
+    const result = await restoreMemoryBackup({ projectRoot: main, name: snap.name, now: new Date(T0 + HOUR), wholeSet: true });
+
+    expect(result).toMatchObject({ scope: 'all', skipped: 0 });
+    expect(readFileSync(join(main, '.omc', 'skills', 'linked.md'), 'utf8')).toBe('linked skill\n');
+    expect(readFileSync(eventsDbPath(getOmcRoot(main)), 'utf8')).toBe('linked events\n');
+  });
+});
+
+/** A snapshot from before the checkout field existed, in the folder of `root`'s own memory. */
+function writeLegacySnapshot(root: string, name: string, files: Array<[string, string]>): void {
+  const dir = join(getOmcRoot(root), 'backups', 'memory');
+  mkdirSync(dir, { recursive: true });
+  const legacy = encodeBackup(
+    { createdAt: new Date(T0).toISOString(), omcVersion: '0.0.0', projectId: getProjectIdentifier(root) },
+    files.map(([path, text]) => ({ path, mode: 0o600, data: Buffer.from(text) })),
+  );
+  writeFileSync(join(dir, `${name}.ndjson`), legacy.text);
+}
+
+describe('omc memory backup of a linked worktree without OMC_MEMORY', () => {
+  let base: string;
+
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-backup-dev-')));
+    mkdirSync(join(base, 'home'));
+    vi.stubEnv('OMC_MEMORY', '');
+    vi.stubEnv('OMC_STATE_DIR', '');
+    vi.stubEnv('HOME', join(base, 'home'));
+    vi.stubEnv('USERPROFILE', join(base, 'home'));
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('starts the session-start backup of a linked worktree moved by mv as the `.` checkout', () => {
+    const { linked } = linkedWorktreeOf(base);
+    renameSync(linked, join(base, 'moved'));
+    const moved = realpathSync.native(join(base, 'moved'));
+    const spawned: unknown[][] = [];
+    const spawn = (...args: unknown[]) => { spawned.push(args); return { on: () => {}, unref: () => {} }; };
+    const env = { OMC_MEMORY_BACKUP: '1' };
+
+    expect(startMemoryBackupInBackground({ projectRoot: moved, memoryOmc: getOmcRoot(moved), env, now: T0, spawn })).toBe(true);
+    expect(spawned).toHaveLength(1);
+  });
+
+  it('restores the skills and the events database of a snapshot without a checkout field taken in the linked worktree', async () => {
+    const { linked } = linkedWorktreeOf(base);
+    const name = snapshotName(new Date(T0));
+    writeLegacySnapshot(linked, name, [['skills/legacy.md', 'legacy skill\n'], ['observations/events.db', 'legacy events\n']]);
+    writeText(join(linked, '.omc', 'skills', 'linked-only.md'), 'linked only\n');
+    writeText(eventsDbPath(getOmcRoot(linked)), 'linked events\n');
+
+    const result = await restoreMemoryBackup({ projectRoot: linked, name, now: new Date(T0 + HOUR) });
+
+    expect(result).toMatchObject({ scope: 'all', skipped: 0 });
+    expect(readFileSync(join(linked, '.omc', 'skills', 'legacy.md'), 'utf8')).toBe('legacy skill\n');
+    expect(existsSync(join(linked, '.omc', 'skills', 'linked-only.md'))).toBe(false);
+    expect(readFileSync(eventsDbPath(getOmcRoot(linked)), 'utf8')).toBe('legacy events\n');
+  });
+
+  it('shows a snapshot without a checkout field as the newest of the linked worktree, and waits for the interval before the next', () => {
+    const { linked } = linkedWorktreeOf(base);
+    const name = snapshotName(new Date(T0));
+    writeLegacySnapshot(linked, name, [['skills/legacy.md', 'legacy skill\n']]);
+    const env = { OMC_MEMORY_BACKUP: '1' };
+
+    expect(memoryBackupStatus(linked, env, new Date(T0 + HOUR))).toMatchObject({ newest: name, stale: false });
+    expect(runMemoryBackupIfDue({ projectRoot: linked, env, now: new Date(T0 + HOUR) })).toBeNull();
+    expect(runMemoryBackupIfDue({ projectRoot: linked, env, now: new Date(T0 + 25 * HOUR) })).not.toBeNull();
+  });
+
+  it('refuses a snapshot, a restore and a status when git cannot read the checkout, and writes and removes nothing', async () => {
+    const project = join(base, 'project');
+    execFileSync('git', ['init', '-q', project]);
+    writeText(join(project, '.omc', 'notepad.md'), 'notes v1\n');
+    const before = runMemoryBackup({ projectRoot: project, now: new Date(T0) });
+    // Counted once while git can still name the checkout: once `.git` is broken, getOmcRoot falls back to the home directory.
+    const snapshotDirectory = join(getOmcRoot(project), 'backups', 'memory');
+    const snapshots = () => readdirSync(snapshotDirectory).sort();
+    const listed = snapshots();
+    // The checkout still has a `.git` entry, but it names a git directory that does not exist, so git cannot say where the checkout is.
+    rmSync(join(project, '.git'), { recursive: true, force: true });
+    writeFileSync(join(project, '.git'), `gitdir: ${join(base, 'missing')}\n`);
+    const env = { OMC_MEMORY_BACKUP: '1' };
+
+    expect(() => runMemoryBackup({ projectRoot: project, now: new Date(T0 + HOUR) })).toThrow('git cannot read its repository');
+    expect(() => runMemoryBackupIfDue({ projectRoot: project, env, now: new Date(T0 + 48 * HOUR) })).toThrow('git cannot read its repository');
+    expect(() => memoryBackupStatus(project, env, new Date(T0 + HOUR))).toThrow('git cannot read its repository');
+    await expect(restoreMemoryBackup({ projectRoot: project, name: before.name, now: new Date(T0 + HOUR) })).rejects.toThrow('git cannot read its repository');
+    expect(snapshots()).toEqual(listed);
+  });
+});
+
+describe('omc memory backup of the repositories of a workspace without OMC_MEMORY', () => {
+  let base: string;
+  let repoA: string;
+  let repoB: string;
+
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(homedir(), 'omc-backup-workspace-dev-')));
+    mkdirSync(join(base, 'home'));
+    vi.stubEnv('OMC_MEMORY', '');
+    vi.stubEnv('OMC_STATE_DIR', '');
+    vi.stubEnv('HOME', join(base, 'home'));
+    vi.stubEnv('USERPROFILE', join(base, 'home'));
+    const ws = join(base, 'ws');
+    repoA = join(ws, 'repo-a');
+    repoB = join(ws, 'repo-b');
+    mkdirSync(ws);
+    writeFileSync(join(ws, '.omc-workspace'), '{}\n');
+    execFileSync('git', ['init', '-q', repoA]);
+    execFileSync('git', ['init', '-q', repoB]);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('keeps the snapshots of another repository of the workspace when this repository takes more snapshots than the retention keeps', () => {
+    const seeded = [T0 - 2 * HOUR, T0 - HOUR].map((at) => writeCheckoutSnapshot(repoA, 'repo-b:.', new Date(at)));
+    for (let i = 0; i < 8; i++) runMemoryBackup({ projectRoot: repoA, now: new Date(T0 + i * HOUR) });
+
+    expect(listMemoryBackups(repoA).filter((snap) => snap.checkout === 'repo-b:.').map((snap) => snap.name)).toEqual([seeded[1], seeded[0]]);
+  });
+});
+
+/** A snapshot of `checkout` taken at `at`, in the snapshot folder of `root`, written as a snapshot of that checkout is. */
+function writeCheckoutSnapshot(root: string, checkout: string, at: Date): string {
+  const dir = join(getOmcRoot(root), 'backups', 'memory');
+  mkdirSync(dir, { recursive: true });
+  const name = snapshotName(at);
+  const snapshot = encodeBackup(
+    { createdAt: at.toISOString(), omcVersion: '0.0.0', projectId: getProjectIdentifier(root), checkout },
+    [{ path: 'notepad.md', mode: 0o600, data: Buffer.from('notes\n') }],
+  );
+  writeFileSync(join(dir, `${name}.ndjson`), snapshot.text);
+  return name;
+}
+
+describe('omc memory backup of the repositories of a workspace under OMC_MEMORY=1', () => {
+  let base: string;
+  let ws: string;
+  let repoA: string;
+  let repoB: string;
+
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(homedir(), 'omc-backup-workspace-')));
+    mkdirSync(join(base, 'home'));
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_STATE_DIR', '');
+    vi.stubEnv('HOME', join(base, 'home'));
+    vi.stubEnv('USERPROFILE', join(base, 'home'));
+    ws = join(base, 'ws');
+    repoA = join(ws, 'repo-a');
+    repoB = join(ws, 'repo-b');
+    mkdirSync(ws);
+    writeFileSync(join(ws, '.omc-workspace'), '{}\n');
+    execFileSync('git', ['init', '-q', repoA]);
+    execFileSync('git', ['init', '-q', repoB]);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('names the checkout of each repository by its place in the workspace, so the snapshots of two repositories stay apart', () => {
+    const snapA = runMemoryBackup({ projectRoot: repoA, now: new Date(T0) });
+    const snapB = runMemoryBackup({ projectRoot: repoB, now: new Date(T0 + HOUR) });
+
+    expect(listMemoryBackups(repoA).map(({ name, checkout }) => [name, checkout])).toEqual([
+      [snapB.name, 'repo-b:.'],
+      [snapA.name, 'repo-a:.'],
+    ]);
+  });
+
+  it('gives each repository of a workspace its own snapshot interval', () => {
+    runMemoryBackup({ projectRoot: repoA, now: new Date(T0) });
+
+    expect(runMemoryBackupIfDue({ projectRoot: repoA, now: new Date(T0 + HOUR) })).toBeNull();
+    expect(runMemoryBackupIfDue({ projectRoot: repoB, now: new Date(T0 + HOUR) })).not.toBeNull();
+  });
+
+  it('keeps the only snapshot of a repository of the workspace when the other repository takes more snapshots than the retention keeps', () => {
+    const snapB = runMemoryBackup({ projectRoot: repoB, now: new Date(T0 - HOUR) });
+    const snapsA = Array.from({ length: 8 }, (_, i) => runMemoryBackup({ projectRoot: repoA, now: new Date(T0 + i * HOUR) }));
+
+    expect(listMemoryBackups(repoB).map(({ name, checkout }) => [name, checkout])).toEqual([
+      ...snapsA.slice(1).reverse().map((snap) => [snap.name, 'repo-a:.']),
+      [snapB.name, 'repo-b:.'],
+    ]);
+  });
+
+  it('restores the shared memory from another repository of the workspace, and leaves the skills of this repository as they are', async () => {
+    writeText(join(repoA, '.omc', 'skills', 'review.md'), 'skill of A v1\n');
+    writeText(join(repoB, '.omc', 'skills', 'review.md'), 'skill of B v1\n');
+    const snapA = runMemoryBackup({ projectRoot: repoA, now: new Date(T0) });
+    writeText(join(repoB, '.omc', 'skills', 'review.md'), 'skill of B v2\n');
+    writeText(join(repoB, '.omc', 'skills', 'only-b.md'), 'only B\n');
+
+    const result = await restoreMemoryBackup({ projectRoot: repoB, name: snapA.name, now: new Date(T0 + HOUR) });
+
+    expect(result).toMatchObject({ scope: 'shared', skipped: 1 });
+    expect(readFileSync(join(repoB, '.omc', 'skills', 'review.md'), 'utf8')).toBe('skill of B v2\n');
+    expect(readFileSync(join(repoB, '.omc', 'skills', 'only-b.md'), 'utf8')).toBe('only B\n');
   });
 });

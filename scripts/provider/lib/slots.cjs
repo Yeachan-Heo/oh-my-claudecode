@@ -71,8 +71,9 @@ function startIdentities(pids) {
   };
   if (platform === 'darwin') {
     try {
-      answered(spawnSync('ps', ['-p', probe.join(','), '-o', 'pid=', '-o', 'lstart='], { encoding: 'utf8', timeout: 2000, windowsHide: true, env: { ...process.env, LC_ALL: 'C' } }), (text) => {
-        const time = new Date(text).getTime();
+      // lstart carries no zone: ps runs in UTC and the text is parsed as UTC, so the value is the same in every local zone.
+      answered(spawnSync('ps', ['-p', probe.join(','), '-o', 'pid=', '-o', 'lstart='], { encoding: 'utf8', timeout: 2000, windowsHide: true, env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } }), (text) => {
+        const time = new Date(`${text} UTC`).getTime();
         return Number.isFinite(time) && time > 0 ? time : null;
       });
     } catch { /* no answer: the identities stay unknown */ }
@@ -139,7 +140,7 @@ function createLock(dir, lock, text) {
     return true;
   } catch (e) {
     if (e && e.code === 'EEXIST') return false;
-    if (!(e && ['EPERM', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(e.code))) throw e;
+    if (!(e && ['EPERM', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP', 'EISDIR'].includes(e.code))) throw e;
   } finally {
     try { unlinkSync(mine); } catch { /* gone */ }
   }

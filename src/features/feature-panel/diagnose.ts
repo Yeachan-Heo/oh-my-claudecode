@@ -16,7 +16,8 @@ import { killProcessTreeSync } from '../../platform/process-utils.js';
 import { getRuntimePackageRoot } from '../../utils/package-dir.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { NOTE as BROWSER_NOTE } from './adapters/browser.js';
-import { readConfigKey } from './config-store.js';
+import { readConfigKey, readProjectConfigKey, type ConfigRead } from './config-store.js';
+import { isRegularFile } from '../whats-new/record.js';
 import { activeLeafNeeds, checkResult, envNeedNames, missingGaps, type NeedContext } from './needs.js';
 import { defaultDeps, loadPanelWith, locationOf, type PanelDeps } from './panel.js';
 import { loadedBySettings, readsSessionLayers, settingsValueSeen, variableOf } from './registry.js';
@@ -120,11 +121,22 @@ function isObject(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** The text of a settings file without its BOM, or undefined when the file is missing, is not a regular file, or cannot be read. */
+function settingsText(path: string): string | undefined {
+  if (!isRegularFile(path)) return undefined;
+  try {
+    return readFileSync(path, 'utf8').replace(/^\uFEFF/, '');
+  } catch {
+    return undefined;
+  }
+}
+
 /** The top-level object of a settings file, or undefined when it is missing or unreadable. The readability check reports the rest. */
 function jsonObject(path: string): JsonObject | undefined {
-  if (!existsSync(path)) return undefined;
+  const text = settingsText(path);
+  if (text === undefined) return undefined;
   try {
-    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
+    const parsed: unknown = JSON.parse(text);
     return isObject(parsed) ? parsed : undefined;
   } catch {
     return undefined;
@@ -133,8 +145,10 @@ function jsonObject(path: string): JsonObject | undefined {
 
 /** Whether a file parses as JSON. A file that cannot be read does not parse either. */
 function parsesAsJson(path: string): boolean {
+  const text = settingsText(path);
+  if (text === undefined) return false;
   try {
-    JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
+    JSON.parse(text);
     return true;
   } catch {
     return false;
@@ -160,14 +174,17 @@ function shellOf(env: NodeJS.ProcessEnv, loaded: ReadonlyMap<string, string>): N
 
 /**
  * The project settings files of the directory the command runs in. In the home directory the shared file is the user's own
- * settings.json, so it is not read as a project file. The places are compared by their real paths.
+ * settings.json, so it is not a project file. The places are compared by their real paths, as the panel compares them.
  */
-function projectFiles(deps: DiagnoseDeps): Files['project'] {
+function projectPaths(deps: DiagnoseDeps): { label: string; path: string }[] {
   const user = locationOf(resolve(getClaudeConfigDir(), USER_SETTINGS));
   return [LOCAL_SETTINGS, SHARED_SETTINGS]
     .map((label) => ({ label, path: resolve(deps.cwd, label) }))
-    .filter((file) => locationOf(file.path) !== user)
-    .map((file) => ({ label: file.label, obj: jsonObject(file.path) }));
+    .filter((file) => locationOf(file.path) !== user);
+}
+
+function projectFiles(deps: DiagnoseDeps): Files['project'] {
+  return projectPaths(deps).map((file) => ({ label: file.label, obj: jsonObject(file.path) }));
 }
 
 /** The project files are read only for a feature that the session uses: omc commands read the shell and settings.json, not them. */
@@ -433,9 +450,9 @@ function disableToolsFindings(run: Run): Finding[] {
   const offItems = disabled.value.split(',').map((item) => item.trim().toLowerCase());
   const groups = new Set<string>();
   const sw = run.entry.switch;
-  if (sw.kind === 'list' && sw.env === 'OMC_ENABLE_TOOLS') groups.add(sw.item);
+  if (sw.kind === 'list' && sw.env === 'OMC_ENABLE_TOOLS') groups.add(sw.item.toLowerCase());
   for (const need of run.entry.needs) {
-    if (need.kind === 'listed' && need.env === 'OMC_ENABLE_TOOLS') groups.add(need.item);
+    if (need.kind === 'listed' && need.env === 'OMC_ENABLE_TOOLS') groups.add(need.item.toLowerCase());
   }
   const where = whereOf(disabled);
   return [...groups]
@@ -505,15 +522,25 @@ function probeVersion(path: string, deps: DiagnoseDeps): Promise<ProbeResult> {
     }
     let output = '';
     let settled = false;
+    // The probe runs in its own process group, so a Ctrl+C in the terminal does not reach it: a signal to omc kills the group first.
+    const onSignal = (signal: NodeJS.Signals): void => {
+      finish({ status: 'no-answer' });
+      // The default reaction to the signal returns only when no other listener is left to handle it.
+      if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
+    };
     const finish = (result: ProbeResult): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
       killTree(child, deps.platform);
       child.stdout?.destroy();
       child.stderr?.destroy();
       resolve(result);
     };
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
     const timer = setTimeout(() => finish({ status: 'no-answer' }), PROBE_TIMEOUT_MS);
     const collect = (chunk: Buffer): void => {
       if (output.length < PROBE_MAX_CHARS) output += chunk.toString('utf8');
@@ -625,6 +652,15 @@ function needFindings(run: Run): Finding[] {
   return out;
 }
 
+/**
+ * An omc-jsonc key as the panel and the loader read it: the project file `.claude/omc.jsonc` first, the user file when the project does not
+ * set it or cannot be read (the loader skips such a file).
+ */
+function omcJsoncRead(cwd: string, keyPath: string): ConfigRead {
+  const project = readProjectConfigKey(cwd, keyPath);
+  return project.ok && project.present ? project : readConfigKey('omc-jsonc', keyPath);
+}
+
 /** A setting that is a value the user types: a variable, or a key of a config file. A config key is read, never printed. */
 function valueFindings(run: Run, name: string): Finding[] {
   if (ENV_NAME.test(name)) {
@@ -654,7 +690,8 @@ function valueFindings(run: Run, name: string): Finding[] {
   const colon = name.indexOf(':');
   const file = name.slice(0, colon);
   if (colon > 0 && CONFIG_FILES.includes(file as ConfigFile)) {
-    const read = readConfigKey(file as ConfigFile, name.slice(colon + 1));
+    const keyPath = name.slice(colon + 1);
+    const read = file === 'omc-jsonc' ? omcJsoncRead(run.deps.cwd, keyPath) : readConfigKey(file as ConfigFile, keyPath);
     if (!read.ok) return [unknown(`${name} cannot be read.`)];
     return [ok(`${name}: ${read.present ? 'set' : 'not set'}.`)];
   }
@@ -687,28 +724,34 @@ export async function diagnoseFeatureWith(deps: DiagnoseDeps, id: string, ctx: D
   if (entry === undefined) return [problem(`unknown feature: ${id}`, 'List the features with: omc features list.')];
 
   const shell = shellOf(deps.env, ctx.loadedFromSettings);
+  // Names each file that cannot be read, so the user knows which one to fix.
+  const unreadable = (files: readonly string[]): Finding[] => [
+    problem(
+      `Cannot read ${files.join(' and ')}, so the feature cannot be diagnosed yet.`,
+      'Check that the user settings.json and the project .claude/settings.json and .claude/settings.local.json each hold a JSON object.',
+    ),
+  ];
+  // The panel reads every project settings file, and a FIFO or a directory there would block or fail that read: such a file is refused first.
+  const present = projectPaths(deps).filter((file) => existsSync(file.path));
+  const notRegular = present.filter((file) => !isRegularFile(file.path)).map((file) => file.label);
+  if (notRegular.length > 0) return unreadable(notRegular);
   const model = loadPanelWith({ ...deps, env: shell });
   // The project settings files are read by a session feature, and by a command-line feature that a session need reads.
   const readsProject =
     entry.surface !== 'cli' ||
     entry.needs.flatMap(leafNeeds).some((need) => need.kind === 'env' && need.anyOf.some((name) => readsSessionLayers(entry, name)));
-  const projectLabels = [LOCAL_SETTINGS, SHARED_SETTINGS].filter((label) => readsProject && existsSync(resolve(deps.cwd, label)));
+  const projectLabels = readsProject ? present : [];
   // A project file that is not JSON blocks the diagnosis; one that is JSON but not an object holds no settings, and is reported below.
-  if (model.problem !== undefined || projectLabels.some((label) => !parsesAsJson(resolve(deps.cwd, label)))) {
-    return [
-      problem(
-        'A settings file cannot be read, so the feature cannot be diagnosed yet.',
-        'Check that the user settings.json and the project .claude/settings.json and .claude/settings.local.json each hold a JSON object.',
-      ),
-    ];
-  }
+  const notJson = projectLabels.filter((file) => !parsesAsJson(file.path)).map((file) => file.label);
+  const unreadableFiles = [...(model.problem === undefined ? [] : ['the user settings.json']), ...notJson];
+  if (unreadableFiles.length > 0) return unreadable(unreadableFiles);
   const view = model.features.find((candidate) => candidate.id === id);
   if (view === undefined) return [unknown(`${id}: no state could be read.`)];
 
   const run: Run = { deps, entry, view, model, files: readFiles(deps, shell, entry.surface), ctx };
   const notObjects = projectLabels
-    .filter((label) => jsonObject(resolve(deps.cwd, label)) === undefined)
-    .map((label) => problem(`${label} does not contain a settings object, so it sets no values.`, `Make ${label} a JSON object, such as {}, or remove it.`));
+    .filter((file) => jsonObject(file.path) === undefined)
+    .map((file) => problem(`${file.label} does not contain a settings object, so it sets no values.`, `Make ${file.label} a JSON object, such as {}, or remove it.`));
   const findings: Finding[] = [...notObjects, ...stateFindings(run)];
   for (const name of envNamesOf(run)) findings.push(...conflictFindings(run, name));
   findings.push(...hookFindings(run));

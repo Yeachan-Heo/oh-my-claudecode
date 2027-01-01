@@ -6,8 +6,9 @@
  */
 import { randomBytes } from 'node:crypto';
 import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteJsonSync } from '../lib/atomic-write.js';
+import { EMPTY_LOCK_GRACE_MS } from '../lib/mode-state-io.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { getProcessStartIdentitySync } from '../platform/process-utils.js';
 import { AcpError } from './jsonrpc.js';
@@ -18,6 +19,8 @@ export interface SessionRecord {
   id: string;
   label?: string;
   alias: string;
+  /** Set for a record a team worker writes (`<team>/<worker>`). Without a target, resolveSessionTarget never picks such a record. */
+  team_worker?: string;
   /** Absolute project directory the run or session was started in. */
   cwd: string;
   mode: 'run' | 'session';
@@ -58,10 +61,28 @@ interface ClaimOwner {
   startedAt: string | null;
 }
 
+/** Errno codes of a file system without hard links (exFAT, network shares; libuv reports FAT and exFAT as EISDIR): the claim is created with flag wx there instead. */
+const NO_HARD_LINK_CODES = ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL', 'EISDIR'];
+
+/**
+ * Publishes the staged owner at the claim path, failing with EEXIST when the claim is held: a hard link, which makes the claim appear
+ * complete at once. On a file system without hard links the claim is created with flag wx and the owner is written into it.
+ */
+function publishClaim(staging: string, path: string, owner: ClaimOwner): void {
+  try {
+    linkSync(staging, path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === undefined || !NO_HARD_LINK_CODES.includes(code)) throw error;
+    writeFileSync(path, JSON.stringify(owner), { flag: 'wx' });
+  }
+}
+
 /**
  * Claim of a session's turn: .omc/state/acp/<id>.claim, holding the owner (JSON). The owner is written to a private file first and then
- * hard linked to the claim path, so the claim appears complete or not at all (a crash cannot leave an empty claim), and two turns of one
- * session cannot both hold it. A claim is taken over only when its owner is certainly gone (see isClaimStale).
+ * hard linked to the claim path, so the claim appears complete or not at all, and two turns of one session cannot both hold it. Where
+ * the file system has no hard links, the claim is created with flag wx, so an empty claim there is a writer that has not written yet or
+ * one that died first. A claim is taken over only when its owner is certainly gone (see isClaimStale).
  */
 export function claimSessionTurn(cwd: string, id: string): () => void {
   const path = join(acpDir(cwd), `${id}.claim`);
@@ -72,9 +93,19 @@ export function claimSessionTurn(cwd: string, id: string): () => void {
   const staging = `${path}.${process.pid}-${randomBytes(4).toString('hex')}.tmp`;
   try {
     writeFileSync(staging, JSON.stringify(owner), { flag: 'wx' });
+    // null when the claim is gone. A claim that cannot be read is held by a live owner.
+    const readClaim = (): string | null => {
+      try {
+        return readFileSync(path, 'utf8');
+      } catch (readError) {
+        // Released between the failed publish and this read: the next attempt decides. Any other failure leaves the owner live.
+        if ((readError as NodeJS.ErrnoException).code === 'ENOENT') return null;
+        throw busy();
+      }
+    };
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        linkSync(staging, path);
+        publishClaim(staging, path, owner);
         return () => {
           try {
             unlinkSync(path);
@@ -84,14 +115,14 @@ export function claimSessionTurn(cwd: string, id: string): () => void {
         };
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        let content: string;
-        try {
-          content = readFileSync(path, 'utf8');
-        } catch (readError) {
-          // Released between the failed link and this read: the next attempt decides. Any other failure leaves the owner live.
-          if ((readError as NodeJS.ErrnoException).code === 'ENOENT') continue;
-          throw busy();
+        let content = readClaim();
+        if (content === '') {
+          // A claim still empty after the grace has no live writer. On a file system without hard links a writer can take a
+          // while to write its owner.
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, EMPTY_LOCK_GRACE_MS);
+          content = readClaim();
         }
+        if (content === null) continue;
         if (!isClaimStale(content)) throw busy();
         try {
           unlinkSync(path);
@@ -113,9 +144,9 @@ export function claimSessionTurn(cwd: string, id: string): () => void {
 
 /**
  * Whether a claim names an owner that is certainly gone: its pid does not run, or it runs with another start identity (the pid was
- * handed to another process). An empty claim names no owner: a claim is linked into place only once it holds its owner, so its writer
- * died first. A bare number is the claim of v5.27.0 to v5.29.1, which held only the pid. A claim that cannot be parsed, a pid that cannot
- * be read, or an identity that cannot be read now, all leave the owner live.
+ * handed to another process). An empty claim names no owner: its writer died before it wrote the owner (claimSessionTurn reads an empty
+ * claim again after a pause first). A bare number is the claim of v5.27.0 to v5.29.1, which held only the pid. A claim that cannot be
+ * parsed, a pid that cannot be read, or an identity that cannot be read now, all leave the owner live.
  */
 function isClaimStale(content: string): boolean {
   if (content.trim() === '') return true;
@@ -176,7 +207,15 @@ export function removeControlSocket(cwd: string, record: SessionRecord): void {
 
 /** Writes the record atomically: a concurrent reader (the heartbeat, another omc acp command) never sees a truncated file. */
 export function saveSession(record: SessionRecord): void {
-  atomicWriteJsonSync(join(sessionsDir(record.cwd), `${record.id}.json`), record);
+  saveSessionIn(record.cwd, record);
+}
+
+/**
+ * Writes the record into the sessions directory of `cwd`, the project it was listed from. saveSession takes that directory from
+ * record.cwd, which a hand-edited record can name anywhere.
+ */
+export function saveSessionIn(cwd: string, record: SessionRecord): void {
+  atomicWriteJsonSync(join(sessionsDir(cwd), `${record.id}.json`), record);
 }
 
 export function readSession(cwd: string, id: string): SessionRecord | undefined {
@@ -185,23 +224,29 @@ export function readSession(cwd: string, id: string): SessionRecord | undefined 
   return JSON.parse(readFileSync(file, 'utf8')) as SessionRecord;
 }
 
-/** Every record of the project, the most recently updated first. */
+/**
+ * Every record of the project, the most recently updated first. A file whose record names another id (a hand-edited id with `../`, say)
+ * is skipped: the record is written under its id, so that id must be the file's name.
+ */
 export function listSessions(cwd: string): SessionRecord[] {
   const dir = sessionsDir(cwd);
-  const records = readdirSync(dir)
-    .filter((name) => name.endsWith('.json'))
-    .map((name) => JSON.parse(readFileSync(join(dir, name), 'utf8')) as SessionRecord);
+  const records: SessionRecord[] = [];
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith('.json')) continue;
+    const record = JSON.parse(readFileSync(join(dir, name), 'utf8')) as SessionRecord;
+    if (record.id === basename(name, '.json')) records.push(record);
+  }
   return records.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
 /**
- * The record a target names: its id or label, or, without a target, the project's most recent record.
+ * The record a target names: its id or label, or, without a target, the project's most recent record that no team worker owns.
  * Anything else is an error, never a new session.
  */
 export function resolveSessionTarget(cwd: string, target?: string): SessionRecord {
   const records = listSessions(cwd);
   const found = target === undefined
-    ? records.find((record) => record.cwd === resolve(cwd))
+    ? records.find((record) => record.cwd === resolve(cwd) && record.team_worker === undefined)
     : records.find((record) => record.id === target || record.label === target);
   if (!found) {
     const named = target === undefined ? '' : ` "${target}"`;

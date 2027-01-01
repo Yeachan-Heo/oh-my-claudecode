@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
-import { join } from 'path';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { delimiter, join } from 'path';
 import { execFileSync } from 'child_process';
 import { homedir, tmpdir } from 'os';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -12,14 +12,21 @@ const INSTANCE_ID = '11111111-1111-4111-8111-111111111111';
 // isProcessIdentityDead rejects foreign-platform tokens (e.g. linux:* on win32).
 const DEAD_OWNER_START_IDENTITY = process.platform === 'darwin' ? 'darwin:99999:0' : `${process.platform}:99999`;
 
-const mocks = vi.hoisted(() => ({ shutdownTeamV2: vi.fn(), startTeamV2: vi.fn(), monitorTeamV2: vi.fn() }));
-
-vi.mock('../../team/runtime-v2.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../team/runtime-v2.js')>()),
-  shutdownTeamV2: mocks.shutdownTeamV2,
-  startTeamV2: mocks.startTeamV2,
-  monitorTeamV2: mocks.monitorTeamV2,
+const mocks = vi.hoisted(() => ({
+  shutdownTeamV2: vi.fn(),
+  startTeamV2: vi.fn(),
+  monitorTeamV2: vi.fn(),
 }));
+
+vi.mock('../../team/runtime-v2.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../team/runtime-v2.js')>();
+  return {
+    ...actual,
+    shutdownTeamV2: mocks.shutdownTeamV2,
+    startTeamV2: mocks.startTeamV2,
+    monitorTeamV2: mocks.monitorTeamV2,
+  };
+});
 
 // The start resolves the agent binary; the test machine may not have Claude Code installed.
 vi.mock('../../team/cli-detection.js', async (importOriginal) => ({
@@ -362,5 +369,195 @@ describe('team cli', () => {
 
     expect(existsSync(reservationPath)).toBe(false);
     expect(existsSync(stateRoot)).toBe(false);
+  });
+
+  /** A parent folder with an .omc-workspace marker that is not a git repository, with one git repository per name. */
+  function makeWorkspace(repoNames: string[]): string {
+    const workspace = realpathSync.native(mkdtempSync(join(homedir(), 'omc-team-workspace-')));
+    projectDirs.push(workspace);
+    writeFileSync(join(workspace, '.omc-workspace'), '');
+    for (const name of repoNames) {
+      const repo = join(workspace, name);
+      mkdirSync(repo);
+      execFileSync('git', ['init'], { cwd: repo, stdio: 'pipe' });
+      execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'init'], {
+        cwd: repo,
+        stdio: 'pipe',
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'omc test',
+          GIT_AUTHOR_EMAIL: 'omc-test@example.invalid',
+          GIT_COMMITTER_NAME: 'omc test',
+          GIT_COMMITTER_EMAIL: 'omc-test@example.invalid',
+        },
+      });
+    }
+    return workspace;
+  }
+
+  it('parses --repos into a list of folder names and leaves the key out without it', async () => {
+    const { parseTeamArgs } = await import('../commands/team.js');
+    expect(parseTeamArgs(['--repos', 'backend, frontend', '1:claude', 'add a logging line']).repos).toEqual(['backend', 'frontend']);
+    expect(Object.keys(parseTeamArgs(['1:claude', 'add a logging line']))).not.toContain('repos');
+  });
+
+  it('refuses --repos without a value with the usage line', async () => {
+    const { parseTeamArgs } = await import('../commands/team.js');
+    const usage = 'Usage: omc team --repos <dir,dir> [N:agent-type[:role]] "<task description>"';
+    expect(() => parseTeamArgs(['1:claude', 'add a logging line', '--repos'])).toThrow(usage);
+    expect(() => parseTeamArgs(['--repos', '--json', '1:claude', 'add a logging line'])).toThrow(usage);
+  });
+
+  it('parses a host and an optional workspace on each worker spec, in worker order', async () => {
+    const { parseTeamArgs } = await import('../commands/team.js');
+    const parsed = parseTeamArgs(['1:claude,1:codex@build:/srv/app', 'add a logging line']);
+    expect(parsed.workerCount).toBe(2);
+    expect(parsed.workerSpecs).toEqual([
+      { agentType: 'claude' },
+      { agentType: 'codex', host: { name: 'build', workspace: '/srv/app' } },
+    ]);
+  });
+
+  it('gives every worker of a count the host, with the default agent type when none is named', async () => {
+    const { parseTeamArgs } = await import('../commands/team.js');
+    const parsed = parseTeamArgs(['2@build', 'add a logging line']);
+    expect(parsed.agentTypes).toEqual(['claude', 'claude']);
+    expect(parsed.workerSpecs).toEqual([
+      { agentType: 'claude', host: { name: 'build' } },
+      { agentType: 'claude', host: { name: 'build' } },
+    ]);
+    expect(parsed.workerSpecs[0]?.host).not.toHaveProperty('workspace');
+  });
+
+  it('refuses a host spec that does not parse instead of taking it as the task', async () => {
+    const { parseTeamArgs } = await import('../commands/team.js');
+    expect(() => parseTeamArgs(['1@build:', 'add a logging line'])).toThrow('Invalid worker spec "1@build:"');
+    expect(() => parseTeamArgs(['1:codex@', 'add a logging line'])).toThrow('Invalid worker spec "1:codex@"');
+    expect(() => parseTeamArgs(['1:codex@build:srv/app', 'add a logging line'])).toThrow('Invalid worker spec "1:codex@build:srv/app"');
+  });
+
+  it('keeps a task that mentions an e-mail address as task text', async () => {
+    const { parseTeamArgs } = await import('../commands/team.js');
+    const parsed = parseTeamArgs(['1@example.com reported the login bug, fix it']);
+    expect(parsed.explicitWorkerSpec).toBe(false);
+    expect(parsed.task).toBe('1@example.com reported the login bug, fix it');
+  });
+
+  it('leaves the host out of worker specs without an @host', async () => {
+    const { parseTeamArgs } = await import('../commands/team.js');
+    const parsed = parseTeamArgs(['1:claude,1:codex', 'add a logging line']);
+    expect(parsed.workerSpecs.every((spec) => !('host' in spec))).toBe(true);
+  });
+
+  it('shows a host example in the help', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    await teamCommand(['--help']);
+    const logged = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(logged).toContain('omc team 1:claude,1:codex@build "fix the login tests"');
+  });
+
+  it('gives the start the repositories named by --repos in a workspace folder', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const workspace = makeWorkspace(['backend', 'frontend']);
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_SPEND_CEILING_TOKENS', '1000000');
+    vi.stubEnv('OMC_SPEND_LAUNCH_BOUND_TOKENS', '1000');
+    mocks.startTeamV2.mockImplementation(async (options: { teamName: string }) => ({
+      teamName: options.teamName,
+      sessionName: `${options.teamName}:0`,
+      instanceId: INSTANCE_ID,
+      config: { worker_count: 1 },
+      startupFailures: [],
+    }));
+    previousCwd = process.cwd();
+
+    process.chdir(workspace);
+    await teamCommand(['--repos', 'backend,frontend', '1:claude', 'add a logging line']);
+    const options = mocks.startTeamV2.mock.calls[0]?.[0] as { repos?: string[] } | undefined;
+    expect(options?.repos).toEqual(['backend', 'frontend']);
+  });
+
+  it('starts without a repos key when --repos is not given', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const workspace = makeWorkspace([]);
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_SPEND_CEILING_TOKENS', '1000000');
+    vi.stubEnv('OMC_SPEND_LAUNCH_BOUND_TOKENS', '1000');
+    mocks.startTeamV2.mockImplementation(async (options: { teamName: string }) => ({
+      teamName: options.teamName,
+      sessionName: `${options.teamName}:0`,
+      instanceId: INSTANCE_ID,
+      config: { worker_count: 1 },
+      startupFailures: [],
+    }));
+    previousCwd = process.cwd();
+
+    process.chdir(workspace);
+    await teamCommand(['1:claude', 'add a logging line']);
+    const options = mocks.startTeamV2.mock.calls[0]?.[0] as object | undefined;
+    expect(options).toBeDefined();
+    expect(Object.keys(options ?? {})).not.toContain('repos');
+  });
+
+  it('shows a remote worker with its host and folder in the dry run, and starts nothing', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    enterProject('omc-team-cli-dry-run-host-');
+    const registry = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-team-cli-registry-')));
+    projectDirs.push(registry);
+    writeFileSync(join(registry, 'ssh-hosts.json'), JSON.stringify([{ name: 'build', host: 'build.example.com' }]));
+    // A fake ssh on PATH records any call. The dry run must leave the marker absent.
+    const fakeBin = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-team-cli-fake-ssh-')));
+    projectDirs.push(fakeBin);
+    const marker = join(fakeBin, 'ssh-called');
+    writeFileSync(join(fakeBin, 'ssh'), `#!/bin/sh\ntouch "${marker}"\n`);
+    chmodSync(join(fakeBin, 'ssh'), 0o755);
+    vi.stubEnv('OMC_HOME', registry);
+    vi.stubEnv('PATH', `${fakeBin}${delimiter}${process.env.PATH ?? ''}`);
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+
+    await teamCommand(['--dry-run', '--json', '1:claude,1:codex@build:/srv/app', 'add a logging line']);
+
+    const preview = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as { configured_agents: Array<Record<string, unknown>> };
+    expect(preview.configured_agents).toEqual([
+      expect.objectContaining({ worker: 'worker-1', agent_type: 'claude' }),
+      expect.objectContaining({ worker: 'worker-2', agent_type: 'codex', host: 'build', workspace: '/srv/app', binary_path: null }),
+    ]);
+    expect(preview.configured_agents[0]).not.toHaveProperty('host');
+    expect(mocks.startTeamV2).not.toHaveBeenCalled();
+    // The fake ssh is a shell script, so only POSIX hosts can run it.
+    if (process.platform !== 'win32') expect(existsSync(marker)).toBe(false);
+  });
+
+  it('passes the host of each remote worker to the start, by worker order', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    enterProject('omc-team-cli-start-host-');
+    const registry = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-team-cli-registry-')));
+    projectDirs.push(registry);
+    writeFileSync(join(registry, 'ssh-hosts.json'), JSON.stringify([{ name: 'build', host: 'build.example.com' }]));
+    vi.stubEnv('OMC_HOME', registry);
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_SPEND_CEILING_TOKENS', '1000000');
+    vi.stubEnv('OMC_SPEND_LAUNCH_BOUND_TOKENS', '1000');
+    mocks.startTeamV2.mockImplementation(async (options: { teamName: string }) => ({
+      teamName: options.teamName,
+      sessionName: `${options.teamName}:0`,
+      instanceId: INSTANCE_ID,
+      config: { worker_count: 2 },
+      startupFailures: [],
+    }));
+
+    await teamCommand(['1:claude,1:claude@build:/srv/app', 'add a logging line']);
+
+    const options = mocks.startTeamV2.mock.calls[0]?.[0] as { workerHosts?: unknown } | undefined;
+    expect(options?.workerHosts).toEqual([undefined, { name: 'build', workspace: '/srv/app' }]);
   });
 });

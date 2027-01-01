@@ -456,13 +456,18 @@ make_tmux_stub() {
 # feature name in $BLOCK_FEATURE_NAME, with the given HOME. pr.json and issue.json hold $CTX_TITLE,
 # $CTX_AUTHOR and $CTX_HEAD. The gh in PATH answers only "<pr|issue> view 1 --repo $REPO_SLUG --json
 # <fields>" and prints just those fields; it fails when CTX_GH_FAIL is set. A tmux in
-# $BLOCK_PATH_PREFIX is put first in PATH when that is set. Sets BLOCK_RC and BLOCK_OUT.
+# $BLOCK_PATH_PREFIX is put first in PATH when that is set. CTX_PR_EXTRA (a JSON object) is merged into pr.json. The
+# gh also answers `api repos/<repo> --jq .permissions.push`: true for the repositories listed in CTX_PUSH_REPOS (space-
+# separated). BLOCK_BASE is the alias default_base, empty when unset. Sets BLOCK_RC and BLOCK_OUT.
 run_skill_block() {
     local marker="$1" case_dir="$2" home="$3" repo="$4"
     local script="${case_dir}/skill-block.sh"
     local gh_bin="${case_dir}/gh-bin"
+    local extra_json="${CTX_PR_EXTRA-}"
+    [[ -n "$extra_json" ]] || extra_json='{}'
     jq -n --arg title "${CTX_TITLE-Fixture}" --arg author "${CTX_AUTHOR-fixture}" --arg head "${CTX_HEAD-pr}" \
-        '{number: 1, title: $title, author: {login: $author}, headRefName: $head, baseRefName: "main", url: "https://github.com/example/demo/pull/1"}' \
+        --argjson extra "$extra_json" \
+        '{number: 1, title: $title, author: {login: $author}, headRefName: $head, baseRefName: "main", url: "https://github.com/example/demo/pull/1"} + $extra' \
         > "${case_dir}/pr.json"
     jq -n --arg title "${CTX_TITLE-Fixture}" \
         '{number: 1, title: $title, body: "", labels: [], url: "https://github.com/example/demo/issues/1"}' \
@@ -474,6 +479,12 @@ run_skill_block() {
             echo 'echo "stub: gh refused" >&2'
             echo 'exit 1'
         else
+            cat <<'PERMISSION'
+if [[ "$1" == api && "$2" == repos/* && "$3" == --jq && "$4" == .permissions.push ]]; then
+    if [[ " ${PSM_TEST_PUSH_REPOS:-} " == *" ${2#repos/} "* ]]; then echo true; else echo false; fi
+    exit 0
+fi
+PERMISSION
             cat <<STUB
 if [[ "\$3" != 1 || "\$4" != --repo || "\$5" != "${REPO_SLUG}" || "\$6" != --json || -z "\$7" ]]; then
     echo "stub: unexpected gh arguments: \$*" >&2
@@ -497,11 +508,12 @@ STUB
         echo "issue_number=1"
         echo "feature_name=\"${BLOCK_FEATURE_NAME-}\""
         echo "local_path=\"${repo}\""
+        echo "base=\"${BLOCK_BASE-}\""
         echo "no_claude=\"${BLOCK_NO_CLAUDE:-false}\""
         extract_skill_block "$marker"
     } > "$script"
     BLOCK_RC=0
-    BLOCK_OUT="$(HOME="$home" PATH="${gh_bin}:${BLOCK_PATH_PREFIX:+${BLOCK_PATH_PREFIX}:}$PATH" bash "$script" 2>&1)" || BLOCK_RC=$?
+    BLOCK_OUT="$(HOME="$home" PSM_TEST_PUSH_REPOS="${CTX_PUSH_REPOS-}" PATH="${gh_bin}:${BLOCK_PATH_PREFIX:+${BLOCK_PATH_PREFIX}:}$PATH" bash "$script" 2>&1)" || BLOCK_RC=$?
 }
 
 # The review block of SKILL.md for project demo and PR 1.
@@ -1015,6 +1027,360 @@ status_err="$(cat "${home}/stderr")"
 assert_equals "psm status with broken projects.json exits 1" "1" "$status_rc"
 assert_contains "psm status with broken projects.json names defaults.worktree_root" "Cannot read defaults.worktree_root" "$status_err"
 assert_not_contains "psm status with broken projects.json prints no session" "status-session-of-empty-root" "$status_out"
+
+# ── Base and push target over GitHub addresses ────────────────────────────────
+
+# Writes a fork clone and prints its path. origin is alice/demo and upstream is example/demo, both on GitHub; each address
+# reaches a local bare repository through url.<path>.insteadOf, so no check reaches GitHub. Upstream holds main (commit
+# upstream-main), dev (commit dev) and refs/pull/7/head (commit dev). Upstream HEAD is <upstream_head>; origin holds only
+# main, with commit base.
+# Usage: make_fork_fixture <case_dir> <upstream_head_branch>
+make_fork_fixture() {
+    local case_dir="$1" upstream_head="$2"
+    local seed="${case_dir}/seed"
+    local repo="${case_dir}/local"
+    local alice="${case_dir}/github/alice/demo.git"
+    local example="${case_dir}/github/example/demo.git"
+
+    mkdir -p "${case_dir}/github/alice" "${case_dir}/github/example"
+    git init -q --bare -b main "$alice"
+    git init -q --bare -b main "$example"
+    git init -q -b main "$seed"
+    git -C "$seed" -c user.name=test -c user.email=test@example.com commit -q --allow-empty -m base
+    git -C "$seed" push -q "$alice" main
+    git -C "$seed" -c user.name=test -c user.email=test@example.com commit -q --allow-empty -m upstream-main
+    git -C "$seed" push -q "$example" main
+    git -C "$seed" checkout -q -b dev HEAD~1
+    git -C "$seed" -c user.name=test -c user.email=test@example.com commit -q --allow-empty -m dev
+    git -C "$seed" push -q "$example" dev
+    git -C "$seed" push -q "$example" HEAD:refs/pull/7/head
+    git -C "$example" symbolic-ref HEAD "refs/heads/${upstream_head}"
+
+    git clone -q "$alice" "$repo"
+    git -C "$repo" remote set-url origin https://github.com/alice/demo.git
+    git -C "$repo" config "url.${alice}.insteadOf" https://github.com/alice/demo.git
+    git -C "$repo" remote add upstream https://github.com/example/demo.git
+    git -C "$repo" config "url.${example}.insteadOf" https://github.com/example/demo.git
+    echo "$repo"
+}
+
+# Writes a gh stub that answers only `gh api repos/<owner/repo> --jq .permissions.push`: true for the repositories in
+# $PSM_TEST_PUSH_REPOS (space-separated), false for the others. Any other gh call fails.
+# Usage: make_permission_stub <bin_dir>
+make_permission_stub() {
+    local bin_dir="$1"
+    mkdir -p "$bin_dir"
+    cat > "${bin_dir}/gh" << 'STUB'
+#!/usr/bin/env bash
+if [[ "$1" == api && "$2" == repos/* && "$3" == --jq && "$4" == .permissions.push ]]; then
+    if [[ " ${PSM_TEST_PUSH_REPOS:-} " == *" ${2#repos/} "* ]]; then echo true; else echo false; fi
+    exit 0
+fi
+echo "stub: unexpected gh call: $*" >&2
+exit 1
+STUB
+    chmod +x "${bin_dir}/gh"
+}
+
+# Runs PSM library functions with HOME set to <home> and prints the stdout of the function: psm_in_home <home> <cmd> [args].
+psm_in_home() {
+    local home="$1"
+    shift
+    (
+        export HOME="$home"
+        source "${PSM_LIB_DIR}/config.sh"
+        source "${PSM_LIB_DIR}/parse.sh"
+        source "${PSM_LIB_DIR}/worktree.sh"
+        psm_init >/dev/null
+        "$@"
+    )
+}
+
+echo ""
+echo "=== fix block: a fork starts from the upstream default branch, or from the base the alias sets ==="
+
+case_dir="$(new_case "base-fork-default")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" main)"
+mkdir -p "$home"
+run_skill_block psm-fix-branch "$case_dir" "$home" "$repo"
+assert_equals "fork default: fix block succeeds" "0" "$BLOCK_RC"
+assert_equals "fork default: HEAD is the commit of upstream main, not origin main" \
+    "$(git -C "${case_dir}/github/example/demo.git" rev-parse main)" \
+    "$(git -C "${home}/.psm/worktrees/demo/issue-1" rev-parse HEAD)"
+
+case_dir="$(new_case "base-fork-dev")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" dev)"
+mkdir -p "$home"
+make_tmux_stub "${case_dir}/tmux-bin" "${case_dir}/tmux.log"
+run_skill_block psm-fix-branch "$case_dir" "$home" "$repo"
+assert_equals "fork HEAD dev: fix block succeeds" "0" "$BLOCK_RC"
+assert_equals "fork HEAD dev: HEAD is the commit of upstream dev" \
+    "$(git -C "${case_dir}/github/example/demo.git" rev-parse dev)" \
+    "$(git -C "${home}/.psm/worktrees/demo/issue-1" rev-parse HEAD)"
+assert_equals "fork HEAD dev: the metadata base is dev" "dev" "$(jq -r '.base' "${home}/.psm/worktrees/demo/issue-1/.psm-session.json")"
+assert_equals "fork HEAD dev: psmBase of the fix branch is dev" "dev" "$(git -C "$repo" config --get "branch.$(jq -r '.branch' "${home}/.psm/worktrees/demo/issue-1/.psm-session.json").psmBase")"
+BLOCK_PATH_PREFIX="${case_dir}/tmux-bin" run_skill_block psm-fix-send "$case_dir" "$home" "$repo"
+assert_equals "fork HEAD dev: fix send succeeds" "0" "$BLOCK_RC"
+assert_equals "fork HEAD dev: the session is registered with base dev" "dev" "$(jq -r '.sessions["demo:issue-1"].base' "${home}/.psm/sessions.json")"
+
+case_dir="$(new_case "base-default-base-wins")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" main)"
+mkdir -p "$home"
+BLOCK_BASE=dev run_skill_block psm-fix-branch "$case_dir" "$home" "$repo"
+assert_equals "default_base dev over upstream main: fix block succeeds" "0" "$BLOCK_RC"
+assert_equals "default_base dev over upstream main: HEAD is the commit of dev" \
+    "$(git -C "${case_dir}/github/example/demo.git" rev-parse dev)" \
+    "$(git -C "${home}/.psm/worktrees/demo/issue-1" rev-parse HEAD)"
+
+case_dir="$(new_case "base-origin-pinned")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" main)"
+git -C "$repo" config omc.baseRemote origin
+mkdir -p "$home"
+run_skill_block psm-fix-branch "$case_dir" "$home" "$repo"
+assert_equals "omc.baseRemote origin: fix block succeeds" "0" "$BLOCK_RC"
+assert_equals "omc.baseRemote origin: HEAD is the commit of origin main" \
+    "$(git -C "${case_dir}/github/alice/demo.git" rev-parse main)" \
+    "$(git -C "${home}/.psm/worktrees/demo/issue-1" rev-parse HEAD)"
+
+echo ""
+echo "=== issue worktree from a fork: upstream commit, base recorded in git config ==="
+
+case_dir="$(new_case "base-issue-direct")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" main)"
+mkdir -p "$home"
+issue_out="$(psm_in_home "$home" psm_create_issue_worktree "$repo" demo 1 slug "" 2>/dev/null)"
+assert_contains "issue worktree from a fork: created" "created|" "$issue_out"
+assert_equals "issue worktree from a fork: HEAD is the commit of upstream main" \
+    "$(git -C "${case_dir}/github/example/demo.git" rev-parse main)" \
+    "$(git -C "${home}/.psm/worktrees/demo/issue-1" rev-parse HEAD)"
+assert_equals "issue worktree from a fork: psmBase is main" "main" "$(git -C "$repo" config --get branch.fix/1-slug.psmBase)"
+
+echo ""
+echo "=== feature block: starts from dev, and psm-feature-send registers the session with dev ==="
+
+case_dir="$(new_case "base-feature-dev")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" dev)"
+mkdir -p "$home"
+make_tmux_stub "${case_dir}/tmux-bin" "${case_dir}/tmux.log"
+BLOCK_FEATURE_NAME="login" run_skill_block psm-feature-branch "$case_dir" "$home" "$repo"
+assert_equals "feature on dev: branch block succeeds" "0" "$BLOCK_RC"
+assert_equals "feature on dev: the branch is at the commit of upstream dev" \
+    "$(git -C "${case_dir}/github/example/demo.git" rev-parse dev)" \
+    "$(git -C "$repo" rev-parse feature/login)"
+assert_equals "feature on dev: psmBase is dev" "dev" "$(git -C "$repo" config --get branch.feature/login.psmBase)"
+BLOCK_FEATURE_NAME="login" BLOCK_PATH_PREFIX="${case_dir}/tmux-bin" run_skill_block psm-feature-send "$case_dir" "$home" "$repo"
+assert_equals "feature on dev: send block succeeds" "0" "$BLOCK_RC"
+assert_equals "feature on dev: sessions.json has base dev" "dev" "$(jq -r '.sessions["demo:feat-login"].base' "${home}/.psm/sessions.json")"
+
+echo ""
+echo "=== PR worktree: the repository argument selects the remote that holds the pull request ==="
+
+case_dir="$(new_case "pr-fork-upstream")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" main)"
+mkdir -p "$home"
+pr_out="$(psm_in_home "$home" psm_create_pr_worktree "$repo" demo 7 dev "" 1 example/demo 2>/dev/null)"
+assert_contains "fork PR with the repository argument: created" "created|" "$pr_out"
+assert_equals "fork PR with the repository argument: worktree is a directory" "dir" "$(kind_of "${home}/.psm/worktrees/demo/pr-7")"
+
+case_dir="$(new_case "pr-fork-six-args")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" main)"
+mkdir -p "$home"
+pr_out="$(psm_in_home "$home" psm_create_pr_worktree "$repo" demo 7 dev "" 1 2>/dev/null)"
+assert_contains "fork PR with six arguments: origin lacks the PR, so the fetch fails" "error|Failed to fetch PR #7" "$pr_out"
+assert_equals "fork PR with six arguments: no worktree is created" "missing" "$(kind_of "${home}/.psm/worktrees/demo/pr-7")"
+
+case_dir="$(new_case "pr-local-origin")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+mkdir -p "$home"
+pr_out="$(psm_in_home "$home" psm_create_pr_worktree "$repo" demo 1 pr "" 1 example/demo 2>/dev/null)"
+assert_contains "local origin with the repository argument: created, no GitHub contact" "created|" "$pr_out"
+
+case_dir="$(new_case "pr-local-origin-six-args")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+mkdir -p "$home"
+pr_out="$(psm_in_home "$home" psm_create_pr_worktree "$repo" demo 1 pr "" 1 2>/dev/null)"
+assert_contains "six arguments with a local origin: created as before" "created|" "$pr_out"
+
+echo ""
+echo "=== base: origin's HEAD names no branch starts from main; a failed read of origin is an error ==="
+
+case_dir="$(new_case "base-origin-head-detached")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" main)"
+mkdir -p "$home"
+git -C "$repo" config omc.baseRemote origin
+git -C "${case_dir}/github/alice/demo.git" update-ref --no-deref HEAD "$(git -C "${case_dir}/github/alice/demo.git" rev-parse main)"
+base_out="$(psm_in_home "$home" psm_base_source "$repo" 2>/dev/null)"
+assert_equals "origin HEAD detached: starts from main" "origin|main|$(git -C "${case_dir}/github/alice/demo.git" rev-parse main)" "$base_out"
+
+case_dir="$(new_case "base-origin-unreadable")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" main)"
+mkdir -p "$home"
+git -C "$repo" config omc.baseRemote origin
+git -C "$repo" remote set-url origin "${case_dir}/missing.git"
+base_out="$(psm_in_home "$home" psm_base_source "$repo" 2>/dev/null)"
+assert_contains "origin unreadable: the error says origin cannot be read, with git's reason, not that main is missing" "error|Could not read from origin: " "$base_out"
+
+case_dir="$(new_case "base-upstream-unreadable-hint")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" main)"
+mkdir -p "$home"
+git -C "$repo" remote set-url upstream https://github.com/example/gone.git
+git -C "$repo" config "url.${case_dir}/gone.git.insteadOf" https://github.com/example/gone.git
+base_out="$(psm_in_home "$home" psm_base_source "$repo" 2>/dev/null)"
+assert_contains "upstream default branch unreadable: the error names the remote and git's reason" "error|Could not read the default branch of upstream: " "$base_out"
+assert_contains "upstream default branch unreadable: the error says how to start from origin" "To start from origin, run git config omc.baseRemote origin." "$base_out"
+
+echo ""
+echo "=== existing branch: used as it is when origin cannot be read, for issue and feature worktrees ==="
+
+case_dir="$(new_case "existing-issue-branch-origin-unreadable")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" main)"
+mkdir -p "$home"
+git -C "$repo" branch fix/1-slug
+git -C "$repo" remote set-url origin "${case_dir}/missing.git"
+issue_out="$(psm_in_home "$home" psm_create_issue_worktree "$repo" demo 1 slug "" 2>/dev/null)"
+assert_contains "existing issue branch, origin unreadable: created without an error" "created|" "$issue_out"
+assert_equals "existing issue branch, origin unreadable: HEAD is the existing branch" "$(git -C "$repo" rev-parse fix/1-slug)" "$(git -C "${home}/.psm/worktrees/demo/issue-1" rev-parse HEAD)"
+assert_equals "existing issue branch, origin unreadable: no base is recorded" "" "$(git -C "$repo" config --get branch.fix/1-slug.psmBase)"
+
+case_dir="$(new_case "existing-feature-branch-origin-unreadable")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" main)"
+mkdir -p "$home"
+git -C "$repo" branch feature/oauth
+git -C "$repo" remote set-url origin "${case_dir}/missing.git"
+feature_out="$(psm_in_home "$home" psm_create_feature_worktree "$repo" demo oauth "" 2>/dev/null)"
+assert_contains "existing feature branch, origin unreadable: created without an error" "created|" "$feature_out"
+assert_equals "existing feature branch, origin unreadable: HEAD is the existing branch" "$(git -C "$repo" rev-parse feature/oauth)" "$(git -C "${home}/.psm/worktrees/demo/feat-oauth" rev-parse HEAD)"
+assert_equals "existing feature branch, origin unreadable: no base is recorded" "" "$(git -C "$repo" config --get branch.feature/oauth.psmBase)"
+
+echo ""
+echo "=== push address without a matching remote: origin's transport, SSH when origin is SSH ==="
+
+case_dir="$(new_case "push-url-transport")"
+home="${case_dir}/home"
+repo="${case_dir}/local"
+mkdir -p "$home"
+git init -q "$repo"
+git -C "$repo" remote add origin git@github.com:example/demo.git
+assert_equals "SSH origin: the push address of another repository stays SSH" "git@github.com:alice/demo.git" "$(psm_in_home "$home" psm_push_url_for_repo "$repo" alice/demo 2>/dev/null)"
+git -C "$repo" remote set-url origin https://github.com/example/demo.git
+assert_equals "HTTPS origin: the push address of another repository is HTTPS" "https://github.com/alice/demo.git" "$(psm_in_home "$home" psm_push_url_for_repo "$repo" alice/demo 2>/dev/null)"
+
+case_dir="$(new_case "push-url-narrow-insteadof")"
+home="${case_dir}/home"
+repo="${case_dir}/local"
+mkdir -p "$home"
+git init -q "$repo"
+git -C "$repo" remote add origin git@github.com:example/demo.git
+# Only example/ is rewritten to HTTPS, so git fetches origin over HTTPS while its configured address is SSH.
+git -C "$repo" config "url.https://github.com/example/.insteadOf" "git@github.com:example/"
+assert_equals "narrow insteadOf: the push address of another repository follows origin's resolved HTTPS, not its SSH config" "https://github.com/alice/demo.git" "$(psm_in_home "$home" psm_push_url_for_repo "$repo" alice/demo 2>/dev/null)"
+
+echo ""
+echo "=== push target: a PR from a fork whose author remote is already named alice ==="
+
+case_dir="$(new_case "push-target-named-remote")"
+repo="$(make_fork_fixture "$case_dir" main)"
+git -C "$repo" remote rename origin alice
+git -C "$repo" remote rename upstream origin
+# alice has no insteadOf route here: her remote keeps only a pushurl, the SSH address. The HTTPS origin's fallback would differ from it.
+git -C "$repo" config --unset "url.${case_dir}/github/alice/demo.git.insteadOf"
+git -C "$repo" config remote.alice.pushurl git@github.com:alice/demo.git
+git -C "$repo" config "url.${case_dir}/github/alice/demo.git.pushInsteadOf" git@github.com:alice/demo.git
+make_permission_stub "${case_dir}/perm-bin"
+git -C "$repo" checkout -q -b psm-pr-1-review
+pr_json='{"number":1,"url":"https://github.com/example/demo/pull/1","headRefName":"pr","isCrossRepository":true,"headRepository":{"name":"demo"},"headRepositoryOwner":{"login":"alice"},"maintainerCanModify":true}'
+(
+    export PATH="${case_dir}/perm-bin:${PATH}" PSM_TEST_PUSH_REPOS="alice/demo"
+    psm_set_pr_push_target "$repo" 1 psm-pr-1-review "$pr_json"
+) 2>"${case_dir}/stderr" >/dev/null
+assert_equals "named remote: the push target is the pushurl address, not the remote name" "git@github.com:alice/demo.git" "$(git -C "$repo" config --get remote.omc-pr-1.url)"
+assert_contains "named remote: the target is reported" "git push from this worktree goes to alice/demo, branch pr." "$(cat "${case_dir}/stderr")"
+dry="$(git -C "$repo" push --dry-run --porcelain 2>&1)"
+assert_contains "named remote: dry-run pushes the review branch to the PR branch" "refs/heads/psm-pr-1-review:refs/heads/pr" "$dry"
+assert_contains "named remote: dry-run goes to alice/demo" "/alice/demo.git" "$dry"
+assert_not_contains "named remote: dry-run does not go to example/demo" "/example/demo.git" "$dry"
+
+echo ""
+echo "=== push target: a pushurl that names no repository sets no target and no fallback address ==="
+
+case_dir="$(new_case "push-target-pushurl-no-push")"
+repo="$(make_fork_fixture "$case_dir" main)"
+git -C "$repo" remote rename origin alice
+git -C "$repo" remote rename upstream origin
+git -C "$repo" config remote.alice.pushurl no_push
+make_permission_stub "${case_dir}/perm-bin"
+git -C "$repo" checkout -q -b psm-pr-1-review
+pr_json='{"number":1,"url":"https://github.com/example/demo/pull/1","headRefName":"pr","isCrossRepository":true,"headRepository":{"name":"demo"},"headRepositoryOwner":{"login":"alice"},"maintainerCanModify":true}'
+(
+    export PATH="${case_dir}/perm-bin:${PATH}" PSM_TEST_PUSH_REPOS="alice/demo"
+    psm_set_pr_push_target "$repo" 1 psm-pr-1-review "$pr_json"
+) 2>"${case_dir}/stderr" >/dev/null
+assert_contains "pushurl no_push: stderr names the remote whose pushurl does not point to alice/demo" "Remote alice has a pushurl that does not point to alice/demo." "$(cat "${case_dir}/stderr")"
+assert_contains "pushurl no_push: stderr says no push target was set" "Could not set the push target for PR #1. No push target was set." "$(cat "${case_dir}/stderr")"
+assert_equals "pushurl no_push: no omc-pr-1 remote is added" "" "$(git -C "$repo" config --get remote.omc-pr-1.url || true)"
+assert_equals "pushurl no_push: no pushRemote is set" "" "$(git -C "$repo" config --get branch.psm-pr-1-review.pushRemote || true)"
+
+echo ""
+echo "=== review block: a PR from alice, author allows edits, write access to example/demo ==="
+
+case_dir="$(new_case "push-target-review-block")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+mkdir -p "${case_dir}/github/alice" "$home"
+git init -q --bare -b main "${case_dir}/github/alice/repo.git"
+git -C "$repo" config "url.${case_dir}/github/alice/repo.git.insteadOf" https://github.com/alice/repo.git
+CTX_PR_EXTRA='{"isCrossRepository":true,"headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"alice"},"maintainerCanModify":true}' \
+    CTX_PUSH_REPOS="example/demo" run_context_block "$case_dir" "$home" "$repo"
+assert_equals "review block with a PR from alice: block succeeds" "0" "$BLOCK_RC"
+assert_contains "review block with a PR from alice: the target is reported" "git push from this worktree goes to alice/repo, branch pr." "$BLOCK_OUT"
+dry="$(git -C "${home}/.psm/worktrees/demo/pr-1" push --dry-run --porcelain 2>&1)"
+assert_contains "review block with a PR from alice: dry-run pushes the review branch to the PR branch" "refs/heads/psm-pr-1-review:refs/heads/pr" "$dry"
+assert_contains "review block with a PR from alice: dry-run goes to alice/repo" "/alice/repo.git" "$dry"
+
+echo ""
+echo "=== push target: the author did not allow edits by maintainers ==="
+
+case_dir="$(new_case "push-target-no-maintainer")"
+repo="$(make_fork_fixture "$case_dir" main)"
+make_permission_stub "${case_dir}/perm-bin"
+pr_json='{"number":7,"url":"https://github.com/example/demo/pull/7","headRefName":"feat","isCrossRepository":true,"headRepository":{"name":"demo"},"headRepositoryOwner":{"login":"alice"},"maintainerCanModify":false}'
+(
+    export PATH="${case_dir}/perm-bin:${PATH}" PSM_TEST_PUSH_REPOS=""
+    psm_set_pr_push_target "$repo" 7 psm-pr-7-review "$pr_json"
+) 2>"${case_dir}/stderr" >/dev/null
+assert_contains "no maintainer edits: stderr says the author did not allow edits" "did not allow edits by maintainers" "$(cat "${case_dir}/stderr")"
+assert_equals "no maintainer edits: no pushRemote is set" "" "$(git -C "$repo" config --get branch.psm-pr-7-review.pushRemote || true)"
+assert_equals "no maintainer edits: no remote is added" "" "$(git -C "$repo" config --get remote.omc-pr-7.url || true)"
+
+echo ""
+echo "=== push target: a PR branch named with a command substitution is data, never run ==="
+
+case_dir="$(new_case "push-target-hostile-branch")"
+repo="$(make_fork_fixture "$case_dir" main)"
+make_permission_stub "${case_dir}/perm-bin"
+# git refuses a space in a ref name, so the name uses ${IFS} where a space would be.
+pr_json='{"number":1,"url":"https://github.com/example/demo/pull/1","headRefName":"$(touch${IFS}PWN)","isCrossRepository":true,"headRepository":{"name":"demo"},"headRepositoryOwner":{"login":"alice"},"maintainerCanModify":true}'
+(
+    export PATH="${case_dir}/perm-bin:${PATH}" PSM_TEST_PUSH_REPOS="alice/demo"
+    cd "$case_dir" && psm_set_pr_push_target "$repo" 1 psm-pr-1-review "$pr_json"
+) >/dev/null 2>&1
+assert_equals "hostile PR branch: no PWN file is created" "0" "$(find "$case_dir" -name PWN | wc -l | tr -d ' ')"
+assert_equals "hostile PR branch: the push refspec keeps the name as text" 'refs/heads/psm-pr-1-review:refs/heads/$(touch${IFS}PWN)' "$(git -C "$repo" config --get remote.omc-pr-1.push || true)"
 
 echo "Results: ${PASS} passed, ${FAIL} failed"
 

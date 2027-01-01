@@ -21,6 +21,7 @@ vi.mock("https", async () => {
     setImmediate(() => {
       const res = new EventEmitter() as import("node:events").EventEmitter & Record<string, unknown>;
       res.statusCode = status;
+      res.headers = {};
       res.resume = () => {};
       callback(res);
       res.emit("data", body);
@@ -74,7 +75,7 @@ vi.mock("https", async () => {
 const mockSendToPane = vi.fn((_paneId: string, _text: string, _enter: boolean) => true);
 vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
-  providerRunningInPane: vi.fn(() => true),
+  providerRunningInPaneAsync: vi.fn(async (): Promise<boolean | null> => true),
   capturePaneContent: () => "Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n",
   sendToPane: (paneId: string, text: string, enter: boolean) => mockSendToPane(paneId, text, enter),
   // The ingress queue drain sends through the outcome form.
@@ -429,7 +430,7 @@ describe("Phase reactions through the reply daemon with OMC_CHANNEL_MEDIA=1", ()
       "fetch",
       vi.fn(async (url: string, init?: { body?: string }) => {
         slackCalls.push({ url, body: String(init?.body ?? "") });
-        return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) } as unknown as Response;
+        return { ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify({ ok: true }) } as unknown as Response;
       }),
     );
     reply.followPhaseReactions(
@@ -477,6 +478,31 @@ describe("Telegram locations with OMC_CHANNEL_MEDIA=1", () => {
     await reply.pollTelegram(daemonConfig(), daemonState(), new reply.RateLimiter(60));
 
     expect(mockSendToPane.mock.calls[0][1]).toContain('"source":"pin"');
+  });
+});
+
+describe("Telegram photos of a session whose project is not a git repository", () => {
+  it("saves them under the project's .omc, not under the state directory of the home", async () => {
+    const plain = join(home, "plain");
+    mkdirSync(plain, { recursive: true });
+    registry.registerMessage({
+      platform: "telegram",
+      messageId: "78",
+      sessionId: "s2",
+      tmuxPaneId: "%43",
+      tmuxSessionName: "main",
+      event: "session-idle",
+      createdAt: new Date().toISOString(),
+      projectPath: plain,
+    } satisfies SessionMapping);
+    const update = photoUpdate(20, "p1");
+    (update.message as { reply_to_message: { message_id: number } }).reply_to_message.message_id = 78;
+    telegram.batches.push([update]);
+
+    await reply.pollTelegram(daemonConfig(), daemonState(), new reply.RateLimiter(60));
+
+    expect(readdirSync(join(plain, ".omc", "inbox", "620"))).toEqual(["p1-u.jpg"]);
+    expect(existsSync(join(home, ".omc", "inbox"))).toBe(false);
   });
 });
 

@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { currentProcessStartIdentity } from '../team-owner-epoch.js';
 
 const monitorMocks = vi.hoisted(() => ({
   readRevisionedTeamConfig: vi.fn(async (): Promise<LifecycleRead> => ({ config: { lifecycle_state: 'active' }, stateRevision: 1 })),
@@ -353,6 +354,34 @@ describe('auto-merge service lifecycle', () => {
     expect(mergeMocks.drainAndStop).not.toHaveBeenCalled();
     expect(JSON.parse(readFileSync(statusPath(dir, 'stall'), 'utf-8'))).toMatchObject({ state: 'ended' });
   });
+
+  it('unregisters a worker removed from the config once, and does not reconcile again while the list is unchanged', async () => {
+    const dir = workdir('shrink');
+    const full = lifecycleConfig('shrink', dir);
+    const shrunk = lifecycleConfig('shrink', dir, { workers: [full.workers[0]!], worker_count: 1 });
+    let current = full;
+    // The loop and each reconcile read the same mock, so the reads per poll show whether a reconcile ran.
+    monitorMocks.readRevisionedTeamConfig.mockImplementation(async () => ({ config: current, stateRevision: 1 }));
+    const readsAtPoll: number[] = [];
+    await expect(runAutoMergeServiceLoop(inputFor('shrink', dir), {
+      pollIntervalMs: 1000,
+      sleep: async () => {
+        readsAtPoll.push(monitorMocks.readRevisionedTeamConfig.mock.calls.length);
+        // worker-2 leaves the config after the first poll; the list then stays the same.
+        if (readsAtPoll.length === 1) current = shrunk;
+        if (readsAtPoll.length === 4) throw new Error('polled');
+      },
+    })).rejects.toThrow('polled');
+
+    expect(mergeMocks.startMergeOrchestrator).toHaveBeenCalledTimes(1);
+    expect(mergeMocks.registerWorker.mock.calls.map(([worker]) => worker)).toEqual(['worker-1', 'worker-2']);
+    expect(mergeMocks.unregisterWorker.mock.calls).toEqual([['worker-2']]);
+    // The poll that sees the removal reconciles: its reads include the reconcile's own read of the lifecycle.
+    expect(readsAtPoll[1]! - readsAtPoll[0]!).toBeGreaterThan(1);
+    // The polls after it, with the same list, read the state only.
+    expect(readsAtPoll[2]! - readsAtPoll[1]!).toBe(1);
+    expect(readsAtPoll[3]! - readsAtPoll[2]!).toBe(1);
+  });
 });
 
 describe('runtime-v2 committed service reconciliation', () => {
@@ -467,14 +496,30 @@ describe('runtime-v2 committed service reconciliation', () => {
 
   it('does not repair services while a durable non-committed scale-up fence is active', async () => {
     const scaling = config({ name: 'demo-scale-up-fence' });
+    // The owner is this process, so the fence is live and blocks.
     scaling.active_scale_up = {
-      operation_id: 'scale-up-1', phase: 'effects', pid: 1234,
-      process_started_at: 'linux:123', state_revision: 2,
+      operation_id: 'scale-up-1', phase: 'effects', pid: process.pid,
+      process_started_at: currentProcessStartIdentity() ?? 'unavailable', state_revision: 2,
       created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
     };
     await expect(reconcileCommittedTeamServices(scaling, '/repo')).resolves.toBe('repair_required');
     expect(mergeMocks.startMergeOrchestrator).not.toHaveBeenCalled();
     expect(cadenceMocks.installCommitCadence).not.toHaveBeenCalled();
+  });
+
+  it.each(['reserved', 'effects'] as const)('repairs services while a scale-up fence in phase %s belongs to a dead owner', async (phase) => {
+    // A pid that does not exist, with a start identity of this platform's shape: isProcessIdentityDead() reads it as a dead owner.
+    const deadStart = process.platform === 'darwin'
+      ? 'darwin:1700000000:123456'
+      : process.platform === 'win32' ? 'win32:424242' : 'linux:424242';
+    const scaling = config({ name: `demo-dead-scale-up-${phase}` });
+    scaling.active_scale_up = {
+      operation_id: `scale-up-${phase}-dead`, phase, pid: 999999,
+      process_started_at: deadStart, state_revision: 2,
+      created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+    };
+    await expect(reconcileCommittedTeamServices(scaling, '/repo')).resolves.toBe('synced');
+    expect(mergeMocks.startMergeOrchestrator).toHaveBeenCalled();
   });
 
   it('repairs services while only a committed scale-up fence remains', async () => {

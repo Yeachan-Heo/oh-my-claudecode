@@ -12,6 +12,7 @@ import { ensureWorkerWorktree, cleanupTeamWorktrees } from '../git-worktree.js';
 import { getWorkerEnv, withPrFlowEnv } from '../model-contract.js';
 import { buildV2TaskInstruction, startTeamV2 } from '../runtime-v2.js';
 import { generateWorkerOverlay } from '../worker-bootstrap.js';
+import { prFlowViolation } from '../../../scripts/lib/pr-flow-guard.mjs';
 
 const PR_FLOW = 'OMC_TEAM_PR_FLOW';
 const previousPrFlow = process.env[PR_FLOW];
@@ -48,6 +49,34 @@ describe('PR flow: worker environment from the team decision', () => {
   });
 });
 
+describe('PR flow: the text guard reads the command a trap runs', () => {
+  // The worker has its own branch checked out, so a push of that branch is allowed and any other push is refused.
+  const context = {
+    ownBranch: 'omc-team/pr-team/worker-1',
+    current: 'omc-team/pr-team/worker-1',
+    followsTags: false,
+    recurseSubmodules: false,
+  };
+
+  // The action is read after $'...' decoding: a hex escape and a trailing newline in the text stay on the refused side.
+  it.each([
+    "trap $'git push origin HEAD:main' EXIT",
+    "trap $'\\x67it push origin HEAD:main' EXIT",
+    "trap $'git push origin HEAD:main\\n' EXIT",
+  ])('refuses a push to main that %s runs', (command) => {
+    expect(prFlowViolation(command, context)).toBe('git push outside the worker branch');
+  });
+
+  it.each([
+    "trap $'echo done' EXIT",
+    "trap $'git push origin omc-team/pr-team/worker-1' EXIT",
+    'trap -p EXIT',
+    "trap '' EXIT",
+  ])('lets an ordinary trap through: %s', (command) => {
+    expect(prFlowViolation(command, context)).toBeNull();
+  });
+});
+
 describe('PR flow: task instruction', () => {
   const build = (base?: string) => buildV2TaskInstruction(
     'pr-team',
@@ -64,7 +93,7 @@ describe('PR flow: task instruction', () => {
     expect(text).toContain('git push --no-follow-tags --no-recurse-submodules -u origin HEAD');
     expect(text).toContain('gh pr create --fill --base main');
     expect(text).toContain('Never run `gh pr merge`');
-    expect(text).toContain('\\nPR: <url>');
+    expect(text).toMatch(/^PR: <url>$/m);
     expect(text).toContain('5. On completion');
     expect(text).toContain('6. On failure');
   });

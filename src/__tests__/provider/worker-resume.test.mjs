@@ -2,17 +2,17 @@
 // Claude workers of the account pool resume after the StopFailure hook reports a limit or a rejected login: the wrapper ends the child
 // (when it still runs), leases another account and starts the session again with --resume <session id>. Rows of the start go to
 // workers.jsonl (resumed_on, pool_exhausted, resume_limit). The fake `claude` runs the real hook script (scripts/accounts-notice.mjs)
-// with the environment it was given, so the worker id and the state directory are checked end to end. Keys are fixtures.
+// with the environment it was given, so the worker id and the state directory are checked end to end. The failed-turn alert is a copy of
+// scripts/turn-failed-notify.mjs that only records its input, so no chat is reached. Keys are fixtures.
 import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
 import { makeTmp, fakeKeyFile, writeProfile } from './_helpers.mjs';
 
-const WORKER_SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-worker.cjs', import.meta.url));
-const NOTICE_SCRIPT = fileURLToPath(new URL('../../../scripts/accounts-notice.mjs', import.meta.url));
+const SCRIPTS = fileURLToPath(new URL('../../../scripts', import.meta.url));
 const require = createRequire(import.meta.url);
 const ACCOUNTS = require('../../../scripts/provider/lib/accounts.cjs');
 const { loadProfile } = require('../../../scripts/provider/lib/profile.cjs');
@@ -48,7 +48,7 @@ const FAKE_CLAUDE = [
   'const argv = process.argv.slice(2);',
   "const at = (name) => { const k = argv.indexOf(name); return k < 0 ? null : argv[k + 1]; };",
   "const sessionId = at('--session-id') || at('--resume');",
-  "fs.writeFileSync(home + '/runs/' + n + '.json', JSON.stringify({ argv, token: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null, workerId: process.env.OMC_ACCOUNTS_WORKER_ID ?? null, stateDir: process.env.OMC_ACCOUNTS_STATE_DIR ?? null, gateway: ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT'].filter((name) => name in process.env) }));",
+  "fs.writeFileSync(home + '/runs/' + n + '.json', JSON.stringify({ argv, token: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null, workerId: process.env.OMC_ACCOUNTS_WORKER_ID ?? null, stateDir: process.env.OMC_ACCOUNTS_STATE_DIR ?? null, alert: process.env.OMC_WORKER_ALERT_ENV ?? null, gateway: ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT'].filter((name) => name in process.env) }));",
   "if (process.env.FAKE_ALIEN === '1') { fs.appendFileSync(process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl', JSON.stringify({ session_id: sessionId, error: 'rate_limit', worker_id: 'another-start' }) + '\\n'); process.exit(1); }",
   "const empty = Number(process.env.FAKE_EMPTY || 0);",
   'if (n === empty) {',
@@ -69,9 +69,10 @@ const FAKE_CLAUDE = [
   "  fs.renameSync(file + '.tmp', file);",
   '  process.exit(0);',
   '}',
-  "const notice = () => spawnSync(process.execPath, [process.env.FAKE_NOTICE], { input: JSON.stringify({ hook_event_name: 'StopFailure', session_id: sessionId, error: process.env.FAKE_ERROR }), env: process.env, encoding: 'utf8' });",
+  "const notice = (error) => spawnSync(process.execPath, [process.env.FAKE_NOTICE], { input: JSON.stringify({ hook_event_name: 'StopFailure', session_id: sessionId, error, error_details: process.env.FAKE_DETAILS }), env: process.env, encoding: 'utf8' });",
   'if (n <= Number(process.env.FAKE_FAIL_RUNS || 0)) {',
-  '  notice();',
+  '  notice(process.env.FAKE_ERROR);',
+  "  if (process.env.FAKE_SECOND_ERROR) notice(process.env.FAKE_SECOND_ERROR);",
   "  if (process.env.FAKE_UNBENCH && n === Number(process.env.FAKE_FAIL_RUNS)) {",
   "    // The last failing run waits until the worker has refused its resume (aborted-no-account in workers.jsonl), clears the bench of the account",
   "    // FAKE_UNBENCH in the state file and only then sends the row again.",
@@ -81,7 +82,7 @@ const FAKE_CLAUDE = [
   "      const state = JSON.parse(fs.readFileSync(process.env.FAKE_STATE_FILE, 'utf8'));",
   "      delete state.bench.accounts[process.env.FAKE_UNBENCH];",
   "      fs.writeFileSync(process.env.FAKE_STATE_FILE, JSON.stringify(state));",
-  '      notice();',
+  '      notice(process.env.FAKE_ERROR);',
   '    };',
   '    setTimeout(freeAndRetry, 50);',
   '  }',
@@ -95,12 +96,27 @@ const FAKE_CLAUDE = [
 
 const account = (id, key) => ({ id, label: `label of ${id}`, type: 'oauth-token', key });
 const tokenOf = (id) => `oauth-fixture-${id}-TOKEN-0123456789`;
+// The chat token of the lead's alert settings: only the alert hook may receive it, never a pool child.
+const ALERT_TOKEN = 'telegram-fixture-TOKEN-0123456789';
+const ALERT_ENV = JSON.stringify({ OMC_TELEGRAM: '1', OMC_TELEGRAM_BOT_TOKEN: ALERT_TOKEN });
+
+// The alert script of the copy of scripts/: it records the payload and the alert settings it was handed, and sends nothing.
+const ALERT_STUB = [
+  "import { appendFileSync, readFileSync } from 'node:fs';",
+  "const payload = JSON.parse(readFileSync(0, 'utf8'));",
+  "appendFileSync(process.env.FAKE_ALERT_FILE, JSON.stringify({ payload, workerId: process.env.OMC_ACCOUNTS_WORKER_ID ?? null, alertEnv: process.env.OMC_WORKER_ALERT_ENV ?? null }) + '\\n');",
+  '',
+].join('\n');
 
 describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude pool worker after a failure row', () => {
   const tmp = makeTmp('provider-worker-resume-');
   const fake = join(tmp.dir, 'fake-claude');
   writeFileSync(fake, FAKE_CLAUDE, { mode: 0o755 });
   chmodSync(fake, 0o755);
+  // The copy runs the real hook and provider scripts, except the alert script, which only records its input.
+  const scripts = join(tmp.dir, 'scripts');
+  cpSync(SCRIPTS, scripts, { recursive: true });
+  writeFileSync(join(scripts, 'turn-failed-notify.mjs'), ALERT_STUB);
   let counter = 0;
 
   // A fresh profile with process transport (or gateway), keys outside the directories the tests read.
@@ -118,16 +134,21 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
       const dir = join(home, 'runs');
       return existsSync(dir) ? readdirSync(dir).map((_, i) => JSON.parse(readFileSync(join(dir, `${i + 1}.json`), 'utf8'))) : [];
     };
+    const alertFile = join(dir, 'alerts.jsonl');
+    const alerts = () => (existsSync(alertFile) ? readFileSync(alertFile, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
     const run = (extraEnv = {}) => {
       rmSync(join(home, 'runs'), { recursive: true, force: true });
-      return spawnSync(process.execPath, [WORKER_SCRIPT, '--model', 'opus'], {
+      rmSync(alertFile, { force: true });
+      return spawnSync(process.execPath, [join(scripts, 'provider', 'provider-worker.cjs'), '--model', 'opus'], {
         encoding: 'utf8',
         cwd: join(dir, 'work'),
         timeout: 60_000,
         env: {
           ...env,
           OMC_PROVIDER_CLAUDE_BIN: fake,
-          FAKE_NOTICE: NOTICE_SCRIPT,
+          FAKE_NOTICE: join(scripts, 'accounts-notice.mjs'),
+          FAKE_ALERT_FILE: alertFile,
+          OMC_WORKER_ALERT_ENV: ALERT_ENV,
           OMC_TEAM_WORKER: 'team-a/executor-1',
           OMC_TEAM_NAME: 'team-a',
           OMC_TEAM_ROLE: 'critic',
@@ -135,7 +156,7 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
         },
       });
     };
-    return { dir, home, env, state, rowsOf, runs, run };
+    return { dir, home, env, state, rowsOf, runs, run, alerts };
   };
   const keyFile = (value) => fakeKeyFile(join(tmp.dir, `keys-${++counter}`), value);
   const pool = (ids) => ids.map((id) => account(id, { file: keyFile(tokenOf(id)) }));
@@ -365,5 +386,57 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
     expect(r.status, r.stderr).toBe(1);
     expect(f.runs()).toHaveLength(1);
     expect(f.rowsOf('workers.jsonl').some((row) => row.result === 'resumed_on')).toBe(false);
+  }, 60_000);
+
+  it('alerts nothing when a limit resumes on another account, and the resumed child gets no alert settings', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    const r = f.run({ FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'rate_limit' });
+    expect(r.status, r.stderr).toBe(0);
+    expect(f.alerts()).toEqual([]);
+    expect(f.runs().map((run) => run.alert)).toEqual([null, null]);
+    expect(JSON.stringify(f.runs())).not.toContain(ALERT_TOKEN);
+  }, 60_000);
+
+  it('alerts once when a limit leaves no free account, with the reset time the message names', () => {
+    const f = fixture(pool(['a']), 'process');
+    const r = f.run({ FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'rate_limit', FAKE_DETAILS: "You've hit your session limit · resets 3:45pm" });
+    expect(r.status, r.stderr).toBe(1);
+    const alerts = f.alerts();
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].payload).toMatchObject({ hook_event_name: 'StopFailure', error: 'rate_limit', reset: '3:45pm', stream_deferred: true });
+    expect(alerts[0].alertEnv).toBe(ALERT_ENV);
+    expect(alerts[0].workerId).toBeNull();
+    expect(JSON.stringify(f.runs())).not.toContain(ALERT_TOKEN);
+  }, 60_000);
+
+  it('alerts once for a server_error in the process transport, which is not resumed', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    const r = f.run({ FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'server_error' });
+    expect(r.status, r.stderr).toBe(1);
+    expect(f.runs()).toHaveLength(1);
+    expect(f.alerts().map((alert) => alert.payload.error)).toEqual(['server_error']);
+  }, 60_000);
+
+  it('alerts once for a server_error in the gateway transport', () => {
+    const f = fixture(pool(['a', 'b']), 'gateway');
+    const r = f.run({ ...LEAD_GATEWAY, OMC_ACCOUNTS_STATE_DIR: f.state, FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'server_error' });
+    expect(r.status, r.stderr).toBe(1);
+    expect(f.alerts().map((alert) => alert.payload.error)).toEqual(['server_error']);
+  }, 60_000);
+
+  it('alerts once for an authentication_failed in the gateway transport', () => {
+    const f = fixture(pool(['a', 'b']), 'gateway');
+    const r = f.run({ ...LEAD_GATEWAY, OMC_ACCOUNTS_STATE_DIR: f.state, FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'authentication_failed' });
+    expect(r.status, r.stderr).toBe(1);
+    expect(f.alerts().map((alert) => alert.payload.error)).toEqual(['authentication_failed']);
+  }, 60_000);
+
+  it('alerts for a limit and then a server_error of the same child: two alerts in the gateway transport', () => {
+    const f = fixture(pool(['a', 'b']), 'gateway');
+    const r = f.run({ ...LEAD_GATEWAY, OMC_ACCOUNTS_STATE_DIR: f.state, FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'rate_limit', FAKE_SECOND_ERROR: 'server_error' });
+    expect(r.status, r.stderr).toBe(1);
+    expect(f.runs()).toHaveLength(1);
+    expect(f.rowsOf('workers.jsonl').some((row) => row.result === 'pool_exhausted')).toBe(true);
+    expect(f.alerts().map((alert) => alert.payload.error)).toEqual(['rate_limit', 'server_error']);
   }, 60_000);
 });

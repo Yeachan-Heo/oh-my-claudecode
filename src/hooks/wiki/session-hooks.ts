@@ -6,12 +6,17 @@
  * PreCompact: inject wiki summary for compaction survival
  */
 
-import { existsSync, readFileSync } from 'fs';
+import { createHash } from 'crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'fs';
+import { dirname, join, resolve } from 'path';
 
-import { getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
-import { resolveAnchoredProjectMemoryRoot } from '../project-memory/root.js';
+import { getGitTopLevel, getOmcRoot, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
+import { memoryStateRoot } from '../../lib/memory-location.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
+import { resolveSessionMemoryRoot } from '../project-memory/root.js';
 import {
   getWikiDir,
+  isPageFilename,
   readIndex,
   readPage,
   readAllPages,
@@ -35,15 +40,23 @@ import { capLabelIndex } from '../memory-recall/format.js';
  */
 export function onSessionStart(data: { cwd?: string }): { additionalContext?: string } {
   try {
-    const root = resolveAnchoredProjectMemoryRoot(data.cwd || process.cwd());
+    const session = resolveSessionMemoryRoot(data.cwd || process.cwd());
+    if (!session.ok) return {};
+    const root = session.root;
     const wikiDir = getWikiDir(root);
 
     // Open conflicts cover project memory notes and directives too, so the notice does not depend on the wiki pages.
-    const conflicts = memoryGuardEnabled() ? openConflicts(root).length : 0;
+    // The memory root is the session root: openConflicts would otherwise re-anchor it, and under OMC_MEMORY=1 that is another directory.
+    const conflicts = memoryGuardEnabled() ? openConflicts(root, root).length : 0;
     const conflictNotice = conflicts > 0 ? [`[Memory: ${conflicts} conflict${conflicts === 1 ? '' : 's'} waiting for review]`] : [];
+    const notices = [
+      ...conflictNotice,
+      ...sharedLegacyNotice(root, session.sharedLegacy),
+      ...worktreeLegacyNotice(root, data.cwd || process.cwd()),
+    ];
     if (!existsSync(wikiDir)) {
-      // No wiki yet, nothing to inject, but the conflict notice still applies.
-      return conflictNotice.length > 0 ? { additionalContext: conflictNotice.join('\n') } : {};
+      // No wiki yet, nothing to inject, but the notices still apply.
+      return notices.length > 0 ? { additionalContext: notices.join('\n') } : {};
     }
 
     // Lazy index rebuild
@@ -62,12 +75,12 @@ export function onSessionStart(data: { cwd?: string }): { additionalContext?: st
     // Build context summary
     const index = readIndex(root);
     if (!index || pages.length === 0) {
-      return conflictNotice.length > 0 ? { additionalContext: conflictNotice.join('\n') } : {};
+      return notices.length > 0 ? { additionalContext: notices.join('\n') } : {};
     }
 
     const summary = [
       `[LLM Wiki: ${pages.length} pages at .omc/wiki/]`,
-      ...conflictNotice,
+      ...notices,
       '',
       'Use wiki_query to search, wiki_list to browse, wiki_read to view pages.',
       '',
@@ -86,7 +99,9 @@ export function onSessionStart(data: { cwd?: string }): { additionalContext?: st
  */
 export function onPreCompact(data: { cwd?: string }): { additionalContext?: string } {
   try {
-    const root = resolveAnchoredProjectMemoryRoot(data.cwd || process.cwd());
+    const session = resolveSessionMemoryRoot(data.cwd || process.cwd());
+    if (!session.ok) return {};
+    const root = session.root;
     const pages = listPages(root);
 
     if (pages.length === 0) return {};
@@ -106,13 +121,95 @@ export function onPreCompact(data: { cwd?: string }): { additionalContext?: stri
   }
 }
 
+/** The wiki directory name in a .omc directory, as storage.ts writes it. */
+const LEGACY_WIKI_DIR = 'wiki';
+/** The notepad and the project memory file in a .omc directory, as their writers name them. */
+const LEGACY_NOTEPAD_FILE = 'notepad.md';
+const LEGACY_PROJECT_MEMORY_FILE = 'project-memory.json';
+/** Markers of the legacy notices already shown, one per project and source directory. */
+const LEGACY_NOTICE_DIR = 'legacy-wiki-notices';
+
+/**
+ * Returns `text` once for `key`: a marker in `source` records it, so a later session start stays silent. Nothing is moved or
+ * copied. A marker that cannot be written leaves the session start unchanged.
+ */
+function noticeOnce(source: string, key: string, text: string): string[] {
+  try {
+    const marker = join(source, LEGACY_NOTICE_DIR, createHash('sha256').update(key).digest('hex').slice(0, 16));
+    if (existsSync(marker)) return [];
+    mkdirSync(dirname(marker), { recursive: true });
+    writeFileSync(marker, key);
+    return [text];
+  } catch {
+    return [];
+  }
+}
+
+/** Whether a wiki directory holds at least one page. A directory that cannot be read holds none. */
+function holdsPages(wikiDir: string): boolean {
+  try {
+    return existsSync(wikiDir) && readdirSync(wikiDir).some(isPageFilename);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * One line for a project outside git whose wiki pages from before OMC_MEMORY are still in the shared ~/.omc/wiki. The notice
+ * is shown once per project. Nothing is moved or copied.
+ */
+function sharedLegacyNotice(root: string, sharedLegacy: string | null): string[] {
+  if (sharedLegacy === null) return [];
+  const gitRoot = getGitTopLevel(root);
+  if (gitRoot !== null && resolve(gitRoot) === resolve(root)) return [];
+  const legacyWiki = join(sharedLegacy, LEGACY_WIKI_DIR);
+  if (!holdsPages(legacyWiki)) return [];
+  return noticeOnce(
+    sharedLegacy,
+    root,
+    `[Wiki: pages from before OMC_MEMORY are in ${legacyWiki}; this project does not read them. Nothing was moved.]`,
+  );
+}
+
+/**
+ * One line for a checkout whose .omc still holds wiki pages, a notepad or project memory from before OMC_MEMORY=1: the .omc that
+ * the checkout used without the switch (getOmcRoot, which a submodule of a linked worktree climbs out of) is not the .omc the
+ * session reads. The session reads the memory of its repository, so the line names those files and nothing is moved. The
+ * notice is shown once per .omc and memory root.
+ */
+function worktreeLegacyNotice(root: string, cwd: string): string[] {
+  if (!memorySwitch('memory', process.env)) return [];
+  const checkout = getGitTopLevel(cwd);
+  if (checkout === null) return [];
+  const omcDir = getOmcRoot(checkout);
+  if (canonicalDir(omcDir) === canonicalDir(memoryStateRoot(cwd))) return [];
+  const held = holdsPages(join(omcDir, LEGACY_WIKI_DIR))
+    || existsSync(join(omcDir, LEGACY_NOTEPAD_FILE))
+    || existsSync(join(omcDir, LEGACY_PROJECT_MEMORY_FILE));
+  if (!held) return [];
+  return noticeOnce(
+    omcDir,
+    root,
+    `[Memory: ${omcDir} holds wiki pages, a notepad or project memory from before OMC_MEMORY; this session reads the memory of ${root}. Nothing was moved.]`,
+  );
+}
+
+function canonicalDir(dir: string): string {
+  try {
+    return realpathSync.native(dir);
+  } catch {
+    return resolve(dir);
+  }
+}
+
 /**
  * Feed project-memory auto-detected facts into wiki environment.md.
  * Only updates if project-memory is newer than existing environment.md.
  */
 function feedProjectMemory(root: string): void {
   try {
-    const pmPath = getWorktreeProjectMemoryPath(resolveAnchoredProjectMemoryRoot(root));
+    // root is the session memory root (resolveSessionMemoryRoot), the same root project_memory_* writes to.
+    const pmPath = getWorktreeProjectMemoryPath(root);
     if (!existsSync(pmPath)) return;
 
     const pm = JSON.parse(readFileSync(pmPath, 'utf-8'));

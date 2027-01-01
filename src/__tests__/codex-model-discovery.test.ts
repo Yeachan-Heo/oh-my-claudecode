@@ -7,7 +7,9 @@ import { clearResolvedPathCache } from '../team/model-contract.js';
 
 // Fake `codex app-server`: one JSON object per line on stdin and stdout. It refuses every method before `initialize`.
 // STUB_MODE: list (two pages), unauthorized (model/list fails), logged-out (account is null), silent (never answers),
-// custom-provider (account is null and requiresOpenaiAuth is false, so no OpenAI login is needed).
+// custom-provider (account is null and requiresOpenaiAuth is false, so no OpenAI login is needed),
+// rate-limits (primary window at 96%), rate-limits-individual (only individualLimit, 4% remaining), rate-limits-error
+// (the question is refused), rate-limits-silent (last page answers after 1500 ms, the rate limit question never does).
 const STUB = `#!${process.execPath}
 const fs = require('node:fs');
 const log = (line) => fs.appendFileSync(process.env.STUB_LOG, line + '\\n');
@@ -46,10 +48,25 @@ function handle(message) {
   }
   if (message.method === 'model/list') {
     if (mode === 'unauthorized') return fail(message.id, 'unauthorized: sign in required');
-    const result = message.params && message.params.cursor
+    const lastPage = Boolean(message.params && message.params.cursor);
+    const result = lastPage
       ? { data: [{ id: 'gpt-5.3-codex', model: 'gpt-5.3-codex' }], nextCursor: null }
       : { data: [{ id: 'gpt-5.5', model: 'gpt-5.5' }], nextCursor: 'page-2' };
-    send({ id: message.id, result });
+    const reply = () => send({ id: message.id, result });
+    if (lastPage && mode === 'rate-limits-silent') setTimeout(reply, 1500);
+    else reply();
+    return;
+  }
+  if (message.method === 'account/rateLimits/read') {
+    // Codex 0.153 and older take no params: an object there is refused, so the question must omit them.
+    if (message.params !== undefined) return fail(message.id, 'Invalid request: invalid type: map, expected unit');
+    if (mode === 'rate-limits-error') return fail(message.id, 'rate limits unavailable');
+    if (mode === 'rate-limits-silent') return;
+    const windows = {
+      'rate-limits': { primary: { usedPercent: 96, windowDurationMins: 300, resetsAt: 1798725900 }, secondary: null },
+      'rate-limits-individual': { primary: null, secondary: null, individualLimit: { remainingPercent: 4 } },
+    };
+    send({ id: message.id, result: { rateLimits: windows[mode] ?? { primary: null, secondary: null } } });
     return;
   }
   fail(message.id, 'unknown method ' + message.method);
@@ -120,6 +137,61 @@ describe.skipIf(isWindows)('codex model discovery', () => {
     const result = await discoverCodexModels();
 
     expect(result).toEqual({ models: [{ id: 'gpt-5.5' }, { id: 'gpt-5.3-codex' }], entitlement: 'unverified' });
+  });
+
+  it('reads the primary usage window when rateLimits is requested', async () => {
+    process.env.STUB_MODE = 'rate-limits';
+
+    const result = await discoverCodexModels({ rateLimits: true });
+
+    expect(result.rateLimits).toEqual([{ minutes: 300, usedPercent: 96, resetsAt: 1798725900 }]);
+    expect(result.models).toEqual([{ id: 'gpt-5.5' }, { id: 'gpt-5.3-codex' }]);
+  });
+
+  it('reads individualLimit as one window when codex reports no primary or secondary window', async () => {
+    process.env.STUB_MODE = 'rate-limits-individual';
+
+    const result = await discoverCodexModels({ rateLimits: true });
+
+    expect(result.rateLimits).toEqual([{ minutes: null, usedPercent: 96, resetsAt: null }]);
+  });
+
+  it('keeps the model list and sets no reason when the rate limit question is refused', async () => {
+    process.env.STUB_MODE = 'rate-limits-error';
+
+    const result = await discoverCodexModels({ rateLimits: true });
+
+    expect(result).toStrictEqual({ models: [{ id: 'gpt-5.5' }, { id: 'gpt-5.3-codex' }], entitlement: 'unverified' });
+  });
+
+  it('keeps the model list and sets no reason when the rate limit question gets no answer', async () => {
+    process.env.STUB_MODE = 'rate-limits-silent';
+
+    const started = Date.now();
+    const result = await discoverCodexModels({ rateLimits: true, timeoutMs: 3000 });
+    const elapsed = Date.now() - started;
+
+    expect(result).toStrictEqual({ models: [{ id: 'gpt-5.5' }, { id: 'gpt-5.3-codex' }], entitlement: 'unverified' });
+    expect(elapsed).toBeLessThan(4000);
+  });
+
+  it('does not ask for usage windows unless rateLimits is requested', async () => {
+    process.env.STUB_MODE = 'rate-limits';
+
+    const result = await discoverCodexModels();
+
+    expect(result).toStrictEqual({ models: [{ id: 'gpt-5.5' }, { id: 'gpt-5.3-codex' }], entitlement: 'unverified' });
+    const sent = readFileSync(log, 'utf8');
+    expect(sent).not.toContain('account/rateLimits/read');
+    expect(sent.match(/^method model\/list$/gm)).toHaveLength(2);
+  });
+
+  it('passes env to the app-server process', async () => {
+    process.env.STUB_MODE = 'list';
+
+    const result = await discoverCodexModels({ env: { ...process.env, STUB_MODE: 'unauthorized' } });
+
+    expect(result).toMatchObject({ models: [], reason: 'unauthorized' });
   });
 
   it('stops at the timeout, reports reason timeout, and leaves no app-server process behind', async () => {

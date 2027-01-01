@@ -1,7 +1,7 @@
 /**
  * Imports gbrain pages into the project wiki (`omc memory import --from gbrain`). The listing comes from `gbrain list`, each page from
  * `gbrain get --json`. A preview only counts; `--apply` writes pages, oldest update first, up to a limit. The state file
- * `<omcRoot>/state/memory-import/gbrain.json` records every page taken in, by source, slug and update time, so a repeat run takes the
+ * `<memory .omc>/state/memory-import/gbrain.json` records every page taken in, by source, slug and update time, so a repeat run takes the
  * next pages and a changed page is taken again. Pages under the publish prefix are never read: they are this project's own exports.
  *
  * A written page carries the sources tag `import:gbrain:<digest>` of its gbrain page. A later run replaces that page when gbrain changed
@@ -14,7 +14,6 @@ import { existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
 import {
   appendLogUnsafe,
   extractWikiLinkNames,
@@ -28,7 +27,8 @@ import {
 import { WIKI_SCHEMA_VERSION, type WikiPage, type WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { type GbrainCommandResult, type GbrainCommandRunner, runGbrainCommand } from '../memory-publish/gbrain.js';
 import { GBRAIN_IMPORT_SOURCE_PREFIX } from '../memory-publish/queue.js';
-import { normalizedDigest } from './imported.js';
+import { memoryOmcRootOf } from './collect.js';
+import { importText, normalizedDigest } from './imported.js';
 
 /** Pages taken per run when `--limit` is not given. */
 export const GBRAIN_IMPORT_DEFAULT_LIMIT = 50;
@@ -161,7 +161,7 @@ function sourceTagOf(page: ListedPage): string {
 }
 
 function stateFile(projectRoot: string): string {
-  return join(getOmcRoot(projectRoot), 'state', 'memory-import', 'gbrain.json');
+  return join(memoryOmcRootOf(projectRoot), 'state', 'memory-import', 'gbrain.json');
 }
 
 /**
@@ -210,13 +210,14 @@ async function fetchPage(options: GbrainImportOptions, run: GbrainCommandRunner,
     return { error: 'gbrain get did not print JSON' };
   }
   if (!isRecord(json)) return { error: 'gbrain get did not print a page' };
+  // Private blocks go before the page is cut to GBRAIN_IMPORT_MAX_CHARS (see pageText): a block is removed whole, so a cut never leaves part of one.
   return {
     page: {
-      title: typeof json.title === 'string' ? json.title : '',
+      title: importText(typeof json.title === 'string' ? json.title : ''),
       type: typeof json.type === 'string' ? json.type : page.type,
-      tags: Array.isArray(json.tags) ? json.tags.filter((tag): tag is string => typeof tag === 'string') : [],
-      compiledTruth: typeof json.compiled_truth === 'string' ? json.compiled_truth : '',
-      timeline: typeof json.timeline === 'string' ? json.timeline : '',
+      tags: Array.isArray(json.tags) ? json.tags.filter((tag): tag is string => typeof tag === 'string').map((tag) => importText(tag)) : [],
+      compiledTruth: importText(typeof json.compiled_truth === 'string' ? json.compiled_truth : ''),
+      timeline: importText(typeof json.timeline === 'string' ? json.timeline : ''),
     },
   };
 }
@@ -231,12 +232,14 @@ function pageText(page: FetchedPage, slug: string): string {
 
 /** The start of the text ingest adds to a page after it was written: mergePage (src/hooks/wiki/ingest.ts) appends each update after it. */
 const APPENDED_SEPARATOR = '\n\n---\n\n## Update (';
+/** What gbrain text holds in place of APPENDED_SEPARATOR: it still renders as a rule, but a later run cannot take it for the ingest's separator. */
+const GBRAIN_SEPARATOR_REPLACEMENT = '\n\n- - -\n\n## Update (';
 
 /**
  * The content of an imported page. A replaced page keeps the `## Update` blocks added after the import: only the gbrain part is replaced.
  */
 function contentOf(title: string, body: string, previous: string | undefined): string {
-  const head = `\n# ${title}\n\n${body}\n`;
+  const head = `\n# ${title}\n\n${body}\n`.replaceAll(APPENDED_SEPARATOR, GBRAIN_SEPARATOR_REPLACEMENT);
   if (previous === undefined) return head;
   const at = previous.indexOf(APPENDED_SEPARATOR);
   if (at === -1) return head;
@@ -342,7 +345,8 @@ export async function importGbrainPages(options: GbrainImportOptions): Promise<G
     if (fetched.page.compiledTruth.trim() === '' && fetched.page.timeline.trim() === '') {
       report.skippedEmpty += 1;
     } else {
-      const title = fetched.page.title || page.title || page.slug;
+      // The listing's title is gbrain text as well: it passes importText too, and a title that is only a private block falls back to the slug.
+      const title = fetched.page.title || importText(page.title) || page.slug;
       const body = pageText(fetched.page, page.slug);
       // Before the write: a text on the blacklist refuses the import, as it does for the other import sources.
       try {

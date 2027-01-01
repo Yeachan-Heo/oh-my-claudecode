@@ -89,11 +89,12 @@ export function processStartIdentity(pid, timeoutMs = 3000) {
   if (process.platform === 'darwin') {
     if (timeoutMs <= 0) return null;
     try {
+      // lstart carries no zone: read it in UTC and parse it as UTC, so the epoch does not shift in the repeated hour of a DST fall-back.
       const result = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], {
-        encoding: 'utf8', timeout: Math.max(1, Math.min(2000, Math.floor(timeoutMs))), env: { ...process.env, LC_ALL: 'C' },
+        encoding: 'utf8', timeout: Math.max(1, Math.min(2000, Math.floor(timeoutMs))), env: { ...process.env, ...PS_START_ENV },
       });
       if (result.status === 0 && result.stdout) {
-        const time = new Date(result.stdout.trim()).getTime();
+        const time = new Date(`${result.stdout.trim()} UTC`).getTime();
         if (!Number.isNaN(time)) return String(time);
       }
     } catch {}
@@ -342,10 +343,10 @@ function reclaimDeadOwner(path, observed, identity) {
   return 'changed';
 }
 
-// Some file systems (DrvFs, exFAT, some network shares) refuse hard links. There the owner
+// Some file systems (DrvFs, exFAT, some network shares) refuse hard links; libuv reports FAT and exFAT as EISDIR. There the owner
 // file is published by an exclusive open of the final path. EEXIST from that open is the same
 // "held" answer linkSync gives, so callers keep their existing contention handling.
-const NO_HARDLINK_CODES = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL']);
+const NO_HARDLINK_CODES = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL', 'EISDIR']);
 
 export function publishOwnerFile(tempPath, path, content) {
   try {
@@ -364,6 +365,34 @@ export function publishOwnerFile(tempPath, path, content) {
     try { unlinkSync(path); } catch {}
     throw error;
   }
+}
+
+// An empty lock artifact younger than this is still being written by its publisher.
+const EMPTY_LOCK_GRACE_MS = 5000;
+
+/** True for an empty lock artifact created moments ago: its publisher has not written the owner record yet, so it is not abandoned. */
+function isFreshEmptyLockArtifact(path, testHooks) {
+  try {
+    const stats = statSync(path);
+    return stats.isFile() && stats.size === 0 && wallClockNowMs(testHooks) - stats.mtimeMs < EMPTY_LOCK_GRACE_MS;
+  } catch {
+    return false;
+  }
+}
+
+/** True when the lock file no longer exists: it was removed after its owner record was read, so the lock is free now. */
+function lockArtifactGone(path) {
+  try {
+    statSync(path);
+    return false;
+  } catch (error) {
+    return error?.code === 'ENOENT';
+  }
+}
+
+/** Refusal text for a lock file with no valid owner record that is not a fresh empty publication. */
+function invalidLockRefusal(path) {
+  return `lock file ${path} has no valid owner record and is not a fresh empty publication. Remove this file by hand to unblock the state write.`;
 }
 
 function publishOwner(path, owner) {
@@ -572,8 +601,21 @@ function acquireFileLock(lockPath, attempts, processProbeDeadline, operationDead
       if (!identity) continue;
       const existing = readOwner(lockPath);
       if (existing === 'absent') continue;
+      if (!existing && isFreshEmptyLockArtifact(lockPath, testHooks)) {
+        // Its publisher has not written the owner record yet: the lock is held, not abandoned.
+        recordFailure('contention');
+        if (attempt + 1 < attempts) {
+          const remainingMs = remainingOperationTimeoutMs(operationDeadline);
+          if (remainingMs <= 0) return null;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(10, Math.floor(remainingMs)));
+          continue;
+        }
+        return null;
+      }
+      if (!existing && lockArtifactGone(lockPath)) continue;
       if (!existing) {
-        recordFailure('unverifiable');
+        // No owner record and not fresh: never reclaimed automatically, a second owner could appear in the gap.
+        recordFailure('unverifiable', invalidLockRefusal(lockPath));
         console.error(`[omc-lock] state_mutation_lock_unverifiable: ${lockPath}`);
         return null;
       }
@@ -785,10 +827,22 @@ function acquireStateFileLockAtPathWithDeadline(lockPath, attempts, requireExclu
 
     const artifact = readOwner(lockPath);
     if (artifact !== 'absent') {
+      if (!artifact && isFreshEmptyLockArtifact(lockPath, testHooks)) {
+        db.exec('ROLLBACK');
+        db.close();
+        recordFailure('contention');
+        return attempts > 1 ? retryAcquisition() : null;
+      }
+      if (!artifact && lockArtifactGone(lockPath)) {
+        // Removed after it was read: the lock is free, so the next attempt takes it.
+        db.exec('ROLLBACK');
+        db.close();
+        return retryAcquisition();
+      }
       if (!artifact) {
         db.exec('ROLLBACK');
         db.close();
-        recordFailure('unverifiable');
+        recordFailure('unverifiable', invalidLockRefusal(lockPath));
         console.error(`[omc-lock] state_mutation_lock_unverifiable: ${lockPath}`);
         return null;
       }

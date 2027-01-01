@@ -14,6 +14,7 @@ import {
   openSync,
   closeSync,
   unlinkSync,
+  renameSync,
   writeSync,
   readFileSync,
   readdirSync,
@@ -22,6 +23,7 @@ import {
   constants as fsConstants,
 } from "fs";
 import { spawnSync } from "child_process";
+import { randomUUID } from "crypto";
 import * as path from "path";
 import { readRegularFile } from "../../scripts/lib/regular-file.mjs";
 import { ensureDirSync } from "./atomic-write.js";
@@ -326,21 +328,49 @@ function unlinkStaleLock(lockPath: string): void {
 }
 
 /**
- * Remove a lock file judged stale only while its content is still the judged payload. A different payload means a live lock
- * took the path after the judgement, so it is kept and the caller treats the lock as held. A file already gone counts as removed.
- * The read and the unlink are separate calls: another process can replace the file between them. Closing that window would need
- * an atomic rename, which this lock does not use.
+ * Remove a lock file judged stale only while its content is still the judged payload. The judged file is first renamed aside, so
+ * the content that is checked is the content that leaves the lock path. A different payload means a live lock took the path after
+ * the judgement: it is written back and the caller treats the lock as held. A file already gone counts as removed.
  */
 function unlinkIfUnchanged(lockPath: string, judgedPayload: string): boolean {
-  let current: string;
+  const quarantinePath = `${lockPath}.reclaim.${process.pid}.${randomUUID()}`;
   try {
-    current = readRegularFile(lockPath);
+    renameSync(lockPath, quarantinePath);
   } catch (err: unknown) {
-    return err !== null && typeof err === "object" && "code" in err && (err as { code: string }).code === "ENOENT";
+    const code = err && typeof err === "object" && "code" in err ? (err as { code: string }).code : undefined;
+    if (code === "ENOENT") return true;
+    if (code === "EROFS" || ((code === "EACCES" || code === "EPERM") && process.platform !== "win32")) throw err;
+    // Windows refuses to rename a file another process holds open: the lock is still held.
+    return false;
   }
-  if (current !== judgedPayload) return false;
-  unlinkStaleLock(lockPath);
-  return true;
+  let moved: string | null = null;
+  try {
+    moved = readRegularFile(quarantinePath);
+  } catch {
+    // Unreadable content is not the judged payload.
+  }
+  if (moved === judgedPayload) {
+    try { unlinkSync(quarantinePath); } catch { /* left behind; the lock path is free */ }
+    return true;
+  }
+  // A live lock took the path after the judgement: write its content back with an exclusive create, which needs no hard link.
+  // If the path was taken again meanwhile, the create fails and the moved file stays aside.
+  try {
+    const bytes = readFileSync(quarantinePath);
+    const fd = openSync(lockPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
+    try {
+      writeSync(fd, bytes);
+    } catch (writeErr) {
+      try { closeSync(fd); } catch { /* already closed */ }
+      try { unlinkSync(lockPath); } catch { /* best effort */ }
+      throw writeErr;
+    }
+    try { closeSync(fd); } catch { /* data is already written */ }
+  } catch {
+    return false;
+  }
+  try { unlinkSync(quarantinePath); } catch { /* the restored lock is at the path */ }
+  return false;
 }
 
 /**

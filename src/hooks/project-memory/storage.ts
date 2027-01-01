@@ -5,11 +5,12 @@
 
 import fs from 'fs/promises';
 import path from 'path';
-import type { ProjectMemory } from './types.js';
+import type { BuildInfo, CodeConventions, FrameworkDetection, LanguageDetection, ProjectMemory, ProjectStructure, TechStack } from './types.js';
 import { CACHE_EXPIRY_MS } from './constants.js';
 import { atomicWriteJson } from '../../lib/atomic-write.js';
 import { existsSync, realpathSync } from 'fs';
 import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
+import { legacyProjectMemoryPath } from '../../lib/memory-location.js';
 import { lockPathFor, withFileLock, type FileLockOptions } from '../../lib/file-lock.js';
 import { enqueuePublish, projectNoteEntry, projectNoteKey, publishEnabled, type PublishEntry } from '../../features/memory-publish/queue.js';
 
@@ -21,29 +22,98 @@ export function getMemoryPath(projectRoot: string): string {
 }
 
 /**
- * Normalize persisted project memory into the current runtime shape.
- * Older/minimal project-memory.json files may not contain list fields that
- * read-only context and compaction paths iterate over.
+ * Normalize persisted project memory into the current runtime shape. A memory that holds only some fields (for example a
+ * partial project_memory_write) gets the default of every missing field, so the readers that iterate over them do not fail.
+ * A language or a framework written as a plain name is taken as that name.
  */
 export function normalizeProjectMemory(memory: ProjectMemory): ProjectMemory {
+  const techStack = sectionOf<TechStack>(memory.techStack, { languages: [], frameworks: [], packageManager: null, runtime: null });
+  const structure = sectionOf<ProjectStructure>(memory.structure, { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null });
   return {
     ...memory,
+    techStack: {
+      ...techStack,
+      languages: entriesOf(techStack.languages).map(languageOf).filter(isPresent),
+      frameworks: entriesOf(techStack.frameworks).map(frameworkOf).filter(isPresent),
+    },
+    build: sectionOf<BuildInfo>(memory.build, { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} }),
+    conventions: sectionOf<CodeConventions>(memory.conventions, { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null }),
+    structure: {
+      ...structure,
+      workspaces: stringsOf(structure.workspaces),
+      mainDirectories: stringsOf(structure.mainDirectories),
+    },
     customNotes: Array.isArray(memory.customNotes) ? memory.customNotes : [],
     userDirectives: Array.isArray(memory.userDirectives) ? memory.userDirectives : [],
     hotPaths: Array.isArray(memory.hotPaths) ? memory.hotPaths : [],
   };
 }
 
+/** The entries of a list field: an array as it is, none for a missing value, and a single value as a list of one. */
+function entriesOf(value: unknown): unknown[] {
+  if (value === undefined || value === null) return [];
+  return Array.isArray(value) ? value : [value];
+}
+
+function stringsOf(value: unknown): string[] {
+  return entriesOf(value).filter((entry): entry is string => typeof entry === 'string');
+}
+
 /**
- * The file loadProjectMemory reads for a project: the per-directory file, or, outside git and without a
- * workspace marker while that file is missing, the legacy shared file under the state root.
- * Directories outside git used to share one <anchor>/.omc/project-memory.json; the shared file stays on disk.
+ * A section of the memory with the defaults for the fields it lacks. Every field it holds is kept, whatever its type. A section that
+ * is not an object is replaced by the defaults, so its text is never read as a list of characters.
+ */
+function sectionOf<T extends object>(value: unknown, defaults: T): T {
+  return { ...structuredClone(defaults), ...(isRecord(value) ? value : {}) } as T;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isPresent<T>(value: T | null): value is T {
+  return value !== null;
+}
+
+/** A language is a name, or an object with a name; any other entry is dropped. */
+function languageOf(value: unknown): LanguageDetection | null {
+  if (typeof value === 'string') return { name: value, version: null, confidence: 'medium', markers: [] };
+  if (!isRecord(value) || typeof value.name !== 'string') return null;
+  const confidence = value.confidence;
+  return {
+    ...value,
+    name: value.name,
+    version: typeof value.version === 'string' ? value.version : null,
+    confidence: confidence === 'high' || confidence === 'low' ? confidence : 'medium',
+    markers: stringsOf(value.markers),
+  };
+}
+
+const FRAMEWORK_CATEGORIES: readonly FrameworkDetection['category'][] = ['frontend', 'backend', 'fullstack', 'testing', 'build'];
+
+/**
+ * A framework is a name, or an object with a name. A name alone has no category, so it takes the last category of the
+ * priority order in formatter.ts and ranks after the categorized frameworks.
+ */
+function frameworkOf(value: unknown): FrameworkDetection | null {
+  if (typeof value === 'string') return { name: value, version: null, category: 'build' };
+  if (!isRecord(value) || typeof value.name !== 'string') return null;
+  const category = FRAMEWORK_CATEGORIES.find(known => known === value.category) ?? 'build';
+  return { ...value, name: value.name, version: typeof value.version === 'string' ? value.version : null, category };
+}
+
+/**
+ * The file loadProjectMemory reads for a project: the per-directory file. While it is missing, outside git and without a
+ * workspace marker, the file a folder outside git had before (legacyProjectMemoryPath), then the legacy shared file under the
+ * state root. Legacy files stay on disk; a save writes the per-directory file, so the folder moves on its first write.
  */
 export function readableMemoryPath(projectRoot: string): string {
   const own = getMemoryPath(projectRoot);
   if (existsSync(own) || getGitTopLevel(projectRoot) || findWorkspaceRoot(projectRoot)) return own;
-  const legacy = path.join(getOmcRoot(projectRoot), 'project-memory.json');
-  return existsSync(legacy) ? legacy : own;
+  const folder = legacyProjectMemoryPath(projectRoot);
+  if (folder !== null) return folder;
+  const shared = path.join(getOmcRoot(projectRoot), 'project-memory.json');
+  return existsSync(shared) ? shared : own;
 }
 
 /**

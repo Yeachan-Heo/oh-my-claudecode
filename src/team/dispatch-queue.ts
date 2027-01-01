@@ -559,6 +559,40 @@ export async function patchPendingDispatchReason(
   }
 }
 
+/**
+ * Moves a pending mailbox request to another pane. Only `pane_id` changes, and
+ * only while the request still matches what the caller read: same status,
+ * kind, last_reason, updated_at and pane_id. Returns false in every other case.
+ */
+export async function retargetPendingMailboxRequest(
+  teamName: string,
+  expected: Pick<TeamDispatchRequest, 'request_id' | 'last_reason' | 'updated_at' | 'pane_id'>,
+  paneId: string,
+  cwd: string,
+): Promise<boolean> {
+  if (!isStrictText(paneId)) return false;
+  if (!existsSync(absPath(cwd, TeamPaths.root(teamName)))) return false;
+
+  try {
+    return await withDispatchLock(teamName, cwd, async () => {
+      const { read, store } = await readStrictDispatchRequestWithIndex(teamName, expected.request_id, cwd);
+      if (read.kind !== 'valid' || !store) return false;
+
+      const current = read.request;
+      if (current.kind !== 'mailbox' || current.status !== 'pending') return false;
+      if (current.last_reason !== expected.last_reason || current.updated_at !== expected.updated_at) return false;
+      if (current.pane_id !== expected.pane_id || current.pane_id === paneId) return false;
+
+      const nextRows = store.rawRows.map((row) => ({ ...row }));
+      nextRows[read.rowIndex] = { ...nextRows[read.rowIndex], pane_id: paneId };
+      atomicWriteJson(absPath(cwd, TeamPaths.dispatchRequests(teamName)), nextRows);
+      return true;
+    });
+  } catch {
+    return false;
+  }
+}
+
 // ── Dedup ──────────────────────────────────────────────────────────────────
 
 function equivalentPendingDispatch(existing: TeamDispatchRequest, input: TeamDispatchRequestInput): boolean {

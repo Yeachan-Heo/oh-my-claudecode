@@ -27,7 +27,7 @@ import {
   watchRootsFromEnv,
   writeBundleDir,
 } from '../../features/memory-bundle/index.js';
-import { resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
+import { resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import { GBRAIN_IMPORT_DEFAULT_LIMIT, importGbrainPages } from '../../features/memory-bundle/gbrain-import.js';
 import { normalizeGbrainBin, normalizeGbrainPrefix } from '../../features/memory-publish/gbrain.js';
 
@@ -35,9 +35,12 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** The project of a command: the root of the working tree that holds the directory, so a command run from a subdirectory finds the same state. */
+/**
+ * The project of a command: the root of the working tree that holds the directory, so a command run from a subdirectory finds the same state.
+ * A directory outside git is the project itself; it never falls back to the repository of the process cwd.
+ */
 function projectRootOf(project: string | undefined): string {
-  return resolveToWorktreeRoot(resolve(project ?? process.cwd()));
+  return resolveSessionStateAnchor(resolve(project ?? process.cwd()));
 }
 
 /** Reads a bundle given as a directory or as the one-file JSON form. Throws when there is nothing there. An unreadable entry of a folder is reported to `unreadable` when it is given, and left out. */

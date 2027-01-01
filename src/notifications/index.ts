@@ -110,6 +110,7 @@ export async function whatsNewNotice(): Promise<string> {
 }
 
 import type {
+  NotificationConfig,
   NotificationEvent,
   NotificationPlatform,
   NotificationPayload,
@@ -117,6 +118,7 @@ import type {
   DispatchResult,
   TelegramNotificationConfig,
 } from "./types.js";
+import type { ChatPlatformConfig } from "./chat-delivery.js";
 import type { SessionMapping } from "./session-registry.js";
 import {
   getNotificationConfig,
@@ -150,6 +152,9 @@ import {
 } from "../lib/presence.js";
 import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
 import { isAdapterActivated, platformAdapter, platformAdapters } from "./platforms/registry.js";
+import { replyMappingOf } from "./reply-mapping.js";
+import { deliverySessionIds, outboxEnabled } from "./outbox.js";
+import type { OpenMessage } from "./open-alerts.js";
 
 import { replyMessageIds } from "./dispatcher.js";
 
@@ -177,25 +182,10 @@ async function registerReplyMessage(
   messageId: string,
   threadId?: string,
 ): Promise<void> {
+  const mapping = replyMappingOf(payload);
+  if (mapping === undefined) return;
   const { registerMessage } = await import("./session-registry.js");
-  registerMessage({
-    platform,
-    messageId,
-    threadId,
-    sessionId: payload.sessionId,
-    tmuxPaneId: payload.tmuxPaneId ?? "",
-    tmuxSessionName: payload.tmuxSession || "",
-    event: payload.event,
-    createdAt: new Date().toISOString(),
-    projectPath: payload.projectPath,
-    ...(payload.approval ? { approvalRef: payload.approval } : {}),
-    ...(payload.event === "ask-user-question" && payload.askUserQuestionPrompts?.[0]
-      ? {
-          askUserQuestionOptionCount: payload.askUserQuestionPrompts[0].options.length,
-          askUserQuestionAllowOther: payload.askUserQuestionPrompts[0].allowOther !== false,
-        }
-      : {}),
-  });
+  registerMessage({ ...mapping, platform, messageId, threadId, createdAt: new Date().toISOString() });
 }
 
 /** Whether a voice note is due: the last incoming voice message reached this session within the reply window. */
@@ -264,6 +254,83 @@ function cutReply(text: string, length: number): string {
 }
 
 /**
+ * The chat platforms the chat queue sends to. Kept here, not imported from chat-outbox.ts, which loads only when the queue is on.
+ * It must list the same platforms as PLATFORMS in chat-outbox.ts.
+ */
+const CHAT_QUEUE_PLATFORMS: ReadonlySet<string> = new Set(["telegram", "discord", "discord-bot", "slack", "slack-bot"]);
+
+/** The chat platforms the channel stream writes text blocks to. */
+const STREAM_CHAT_PLATFORMS = ["telegram", "discord-bot", "slack-bot"] as const;
+
+/**
+ * The chats a failed turn's alert leaves out, because the channel stream already writes that turn's text to them. Three
+ * things must hold: the failed session streams (without its own OMC_CHANNEL_STREAM flag its hook writes nothing for the
+ * stream), the running daemon writes to the chat, and the chat is the platform's configured target. An unreadable daemon
+ * state leaves every chat in. Loaded only for turn-failed.
+ */
+async function streamCoveredPlatforms(
+  config: NotificationConfig,
+  platforms: ReadonlySet<NotificationPlatform>,
+): Promise<NotificationPlatform[]> {
+  const { parseChannelStreamFlags } = await import("./channel-stream.js");
+  if (parseChannelStreamFlags(process.env.OMC_CHANNEL_STREAM).size === 0) return [];
+  let targets: Set<string>;
+  try {
+    const { activeStreamBlockTargets } = await import("./reply-listener.js");
+    targets = new Set(activeStreamBlockTargets());
+  } catch {
+    return [];
+  }
+  if (targets.size === 0) return [];
+  const { chatTarget } = await import("./chat-delivery.js");
+  const covered: NotificationPlatform[] = [];
+  for (const platform of STREAM_CHAT_PLATFORMS) {
+    if (!platforms.has(platform)) continue;
+    const block = getEffectivePlatformConfig<ChatPlatformConfig>(platform, config, "turn-failed");
+    const target = block === undefined ? undefined : chatTarget(platform, block);
+    if (target !== undefined && targets.has(`${platform}|${target}`)) covered.push(platform);
+  }
+  return covered;
+}
+
+/**
+ * Whether a result was accepted for delivery and its message is repeated by the chat queue without a new call: a chat
+ * message the queue took, whose key was not refused and whose chat holds no entry refused with its key. A webhook or relay
+ * message is queued too, but its queue waits for the next notification or `omc relay flush`; a refused key, or a chat held
+ * by one, waits for a new key. Neither counts.
+ */
+export function willRetryByItself(result: NotificationResult): boolean {
+  return result.queued === true && CHAT_QUEUE_PLATFORMS.has(result.platform) && result.retry?.refusedKey !== true;
+}
+
+/**
+ * The subject an open question is recorded under when the caller names none: an ask-user-question's session, or an approval's gate.
+ */
+function defaultAlertSubject(event: NotificationEvent, payload: NotificationPayload): string | undefined {
+  if (event === "ask-user-question") return `ask:${payload.sessionId}`;
+  if (payload.approval !== undefined) return `approval:${payload.approval.runId}:${payload.approval.activationId}`;
+  return undefined;
+}
+
+// Lifecycle events a team worker stays quiet on when its leader sets OMC_TEAM_WORKER_NOTIFY=0. Questions and approval requests are never in this set.
+const TEAM_WORKER_QUIET_EVENTS: ReadonlySet<NotificationEvent> = new Set([
+  "session-start",
+  "session-idle",
+  "session-stop",
+  "session-end",
+]);
+
+/**
+ * Whether this process is a team worker that must not send the event. Only an explicit OMC_TEAM_WORKER_NOTIFY=0 silences it;
+ * without the switch a worker sends as before.
+ */
+export function teamWorkerQuiet(event: NotificationEvent): boolean {
+  if (process.env.OMC_TEAM_WORKER_NOTIFY !== "0") return false;
+  if (!process.env.OMC_TEAM_WORKER && !process.env.OMX_TEAM_WORKER) return false;
+  return TEAM_WORKER_QUIET_EVENTS.has(event);
+}
+
+/**
  * High-level notification function.
  *
  * Reads config, checks if the event is enabled, formats the message,
@@ -282,10 +349,16 @@ export async function notify(
     platforms?: NotificationPlatform[];
     /** Presence reading the caller already took; notify() uses it instead of reading the source again. */
     presence?: PresenceReading;
+    /** Set by a caller whose turn text reaches the chats later: a turn-failed alert then keeps every chat, even one the stream writes to. */
+    streamDeferred?: true;
   },
 ): Promise<DispatchResult | null> {
   // OMC_NOTIFY=0 suppresses all CCNotifier events (set by `omc --notify false`)
   if (process.env.OMC_NOTIFY === '0') {
+    return null;
+  }
+
+  if (teamWorkerQuiet(event)) {
     return null;
   }
 
@@ -329,8 +402,8 @@ export async function notify(
     if (!config || !isEventEnabled(config, event)) {
       return null;
     }
-    // agent-stuck and session-stop are sent only when their entry is explicitly enabled in the profile selected above (a missing entry is not enough).
-    if ((event === "agent-stuck" || event === "session-stop") && config.events?.[event]?.enabled !== true) {
+    // agent-stuck, session-stop and turn-failed are sent only when their entry is explicitly enabled in the profile selected above (a missing entry is not enough).
+    if ((event === "agent-stuck" || event === "session-stop" || event === "turn-failed") && config.events?.[event]?.enabled !== true) {
       return null;
     }
 
@@ -411,6 +484,7 @@ export async function notify(
       approval: data.approval,
       compactTrigger: data.compactTrigger,
       cronOutput: data.cronOutput,
+      subject: data.subject,
     };
 
     // Capture tmux tail for events that benefit from it
@@ -496,9 +570,62 @@ export async function notify(
         ? enabledPlatforms
         : enabledPlatforms.filter((platform) => data.platforms!.includes(platform)),
     );
-    const result = await dispatchNotifications(
+    if (event === "turn-failed" && data.streamDeferred !== true) {
+      for (const platform of await streamCoveredPlatforms(config, activePlatforms)) activePlatforms.delete(platform);
+    }
+    // With the chat queue on (OMC_NOTIFY_OUTBOX=1), a session-end message for a chat goes to the queue at once: the hook
+    // does not wait for the network, and the queue's worker sends it. A platform the queue did not take is sent directly.
+    const chatQueue = outboxEnabled() ? await import("./chat-outbox.js") : undefined;
+    // With the chat queue on, a question is recorded under its subject before it is sent, so an answer can edit its chat
+    // messages (open-alerts.ts). A record that cannot be written does not stop the notification: it goes out unrecorded.
+    const openAlerts = chatQueue !== undefined ? await import("./open-alerts.js") : undefined;
+    const alertSubject = payload.subject ?? defaultAlertSubject(event, payload);
+    let alert: { subject: string; id: string } | undefined;
+    // Messages of the questions this notification closes: the one it replaces, and its own when it is settled while sent. They
+    // are noted after the reply register holds this notification's messages (below).
+    const closedAfterReply: OpenMessage[] = [];
+    if (openAlerts !== undefined && alertSubject !== undefined) {
+      try {
+        const opened = openAlerts.openAlert(alertSubject, deliverySessionIds(payload.sessionId));
+        alert = { subject: alertSubject, id: opened.id };
+        closedAfterReply.push(...opened.previous);
+      } catch {
+        // Not recorded: the notification is sent all the same.
+      }
+    }
+    const queuedNow = chatQueue !== undefined && event === "session-end"
+      ? chatQueue.queueChatNow(config, event, payload, platformMessages, activePlatforms, alert)
+      : [];
+    for (const queued of queuedNow) activePlatforms.delete(queued.platform);
+    // The worker starts before the direct sends: a slow webhook must not end the session before the queue's process starts.
+    if (chatQueue !== undefined && queuedNow.length > 0) chatQueue.ensureChatWorker();
+    const dispatched = await dispatchNotifications(
       config, event, payload, platformMessages, activePlatforms,
     );
+    const result: DispatchResult = {
+      ...dispatched,
+      results: [...dispatched.results, ...queuedNow],
+      anySuccess: dispatched.anySuccess || queuedNow.length > 0,
+    };
+    if (chatQueue !== undefined) {
+      // A failed chat send that may be repeated is queued. The worker is started again here, also when nothing failed, so
+      // entries left by an earlier run go out. A queued message counts as accepted, so no other path sends it again.
+      chatQueue.queueFailedChats(config, event, payload, platformMessages, result.results, alert);
+      if (result.results.some((r) => r.queued)) result.anySuccess = true;
+      chatQueue.ensureChatWorker();
+    }
+    if (chatQueue !== undefined && openAlerts !== undefined && alert !== undefined) {
+      // The chat messages sent now are recorded under the question. A question settled while they were on their way is noted
+      // closed with the messages it replaced.
+      const messages = chatQueue.openMessagesOf(config, event, payload, platformMessages, result.results);
+      let stillOpen = true;
+      try {
+        stillOpen = openAlerts.addAlertMessages(alert.subject, alert.id, messages);
+      } catch {
+        // Not recorded: the messages stay as they were sent.
+      }
+      if (!stillOpen) closedAfterReply.push(...messages);
+    }
 
     if (ledgerRecord !== null && result.anySuccess) {
       // The notification is delivered; a record that cannot be written does not undo that.
@@ -508,17 +635,16 @@ export async function notify(
     // NEW: Register message IDs for reply correlation. A cron output and an event-watch event take no reply, so
     // they never register a pane: a chat reply to them would otherwise be typed into that shell.
     // A series that failed after some parts went out still registers those parts, so a reply to them reaches the session.
-    if (
-      result.results.some((r) => replyMessageIds(r).length > 0) &&
-      payload.event !== "cron-output" &&
-      !isEventWatchEvent(payload.event) &&
-      (payload.tmuxPaneId || payload.event === "approval-request")
-    ) {
+    if (replyMappingOf(payload) !== undefined && result.results.some((r) => replyMessageIds(r).length > 0)) {
       try {
         await registerDispatchReplies(payload, result.results);
       } catch {
         // Non-fatal: reply correlation is best-effort
       }
+    }
+    if (openAlerts !== undefined && closedAfterReply.length > 0) {
+      // After the reply register: a reply to the new question finds its session before the closed notes are edited.
+      await openAlerts.noteSettled(closedAfterReply, "closed");
     }
 
     // Voice note after the text message: only for a session-idle reply with the switch on. It goes to the chat and bot of

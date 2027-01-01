@@ -4,12 +4,12 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 import { embedTexts } from '../features/semantic-index/embedder.js';
+import { memoryEgress } from '../lib/external-policy.js';
 import { recallMemories } from '../lib/hindsight-client.js';
 import { publishArtifact } from '../tools/artifact/core.js';
 import { telegramTools } from '../tools/telegram-tools.js';
 
 const SESSION = 'session-off-record-tools';
-const hindsight = { baseUrl: 'https://hindsight.example', apiKey: undefined, bank: 'bank', timeoutMs: 1_000 };
 
 describe('sends of model tools in an off-record session', () => {
   let dir: string;
@@ -39,6 +39,7 @@ describe('sends of model tools in an off-record session', () => {
   });
 
   it('sends nothing to Hindsight, and sends again once the session is on record', async () => {
+    const hindsight = { baseUrl: 'https://hindsight.example', apiKey: undefined, bank: 'bank', timeoutMs: 1_000, egress: memoryEgress(dir, dir) };
     await expect(recallMemories(hindsight, 'query')).rejects.toThrow('off-record');
     expect(fetchMock).not.toHaveBeenCalled();
 

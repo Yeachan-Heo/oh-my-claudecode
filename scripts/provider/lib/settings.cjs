@@ -105,8 +105,37 @@ function shimBody(name, target) {
   ].join('\n');
 }
 
+// The Windows counterpart of shimBody: cmd.exe runs it for `name` on the PATH, and it starts the same node with the same target and every argument.
+// Paths are double-quoted; a % in a path is doubled, because cmd expands %name% inside a batch file. Lines end in CRLF, as cmd reads them.
+// The file is written as UTF-8, so chcp 65001 comes before any non-ASCII text: cmd reads the file in the console code page otherwise.
+// The marker line sits within the first 200 bytes, where resolveClaudeBinary looks for it.
+function shimCmdBody(name, target) {
+  const quoted = (value) => `"${String(value).replace(/%/g, '%%')}"`;
+  return [
+    '@echo off',
+    'chcp 65001 >nul',
+    `rem Generated provider shim "${name}". Do not edit; rewritten on every start.`,
+    `if not exist ${quoted(target)} (echo provider shim ${name}: target missing; start aborted 1>&2 & exit /b 3)`,
+    `${quoted(process.execPath)} ${quoted(target)} %*`,
+    'exit /b %ERRORLEVEL%',
+    '',
+  ].join('\r\n');
+}
+
+// Writes one shim file unless it already holds `body`. It goes through a temporary file and a rename, so a shim is never read half-written.
+function writeShimFile(file, body) {
+  let current = null;
+  try { current = readFileSync(file, 'utf8'); } catch { /* not written yet */ }
+  if (current === body) return;
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, body, { mode: 0o755 });
+  chmodSync(tmp, 0o755);
+  renameSync(tmp, file);
+}
+
 // Writes the shims (claude, profile.shimNames, extra) and returns their directory.
 // Each shim execs the target script with node after checking that the target exists (exit 3 otherwise).
+// On Windows every shim also gets a <name>.cmd beside it: a bare name on the PATH resolves to the .cmd, which runs the same target.
 function installShims(profile, env = process.env, { target, extra = {}, kind = 'session' } = {}) {
   const dir = shimDir(profile, env, kind);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -114,17 +143,12 @@ function installShims(profile, env = process.env, { target, extra = {}, kind = '
   const shims = new Map([['claude', realTarget]]);
   for (const name of profile.shimNames) shims.set(name, realTarget);
   for (const [name, source] of Object.entries(extra)) shims.set(name, realpathSync(source));
+  const windows = process.platform === 'win32'; // read on each call: a test fakes the platform
   for (const [name, dest] of shims) {
     if (!SHIM_NAME_RE.test(name)) throw new ProfileError('bad_field', `shim name ${JSON.stringify(name)} must use letters, digits, dot, dash or underscore`);
     const file = join(dir, name);
-    const body = shimBody(name, dest);
-    let current = null;
-    try { current = readFileSync(file, 'utf8'); } catch { /* not written yet */ }
-    if (current === body) continue;
-    const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, body, { mode: 0o755 });
-    chmodSync(tmp, 0o755);
-    renameSync(tmp, file);
+    writeShimFile(file, shimBody(name, dest));
+    if (windows) writeShimFile(`${file}.cmd`, shimCmdBody(name, dest));
   }
   return dir;
 }
@@ -1004,9 +1028,13 @@ function guardEnv(profile, extra = [], dirs = [], { accountSession = false } = {
 
 // The program and arguments that spawn starts for a claude or omc command, without a shell (so nothing is quoted). On Windows a bare name is
 // looked up on the PATH of `env` (.exe first, then .cmd, as resolveClaudeBinary does). An npm .cmd shim names its package script in its text
-// ("%~dp0\..\pkg\bin\x.js"): node starts that script with the arguments. An .exe and every program off Windows start as they are. A .cmd shim that names an existing .exe other than node.exe starts that .exe with the arguments. A .cmd that
+// ("%~dp0\..\pkg\bin\x.js"): node starts that script with the arguments. A .cmd written by installShims starts the node and target it names the same way. An .exe and every program off Windows start as they are. A .cmd shim whose line passes only %* to an existing .exe other than node.exe starts that .exe with the arguments. A .cmd that
 // names neither a script nor such an .exe would need cmd.exe, so it is refused, and so is a shim that cannot be read; both errors name the file.
 const SHIM_SCRIPT = /"%(?:~dp0|dp0%)\\([^"]+)"/gi;
+// What may follow a native .exe on its shim line: only %*. Fixed arguments before it would be lost when the .exe runs directly.
+const ARGUMENTS_ONLY = /^\s*%\*\s*$/;
+// The line of a .cmd written by installShims (shimCmdBody): the node and the target, both quoted, then the arguments; a % is doubled in the file.
+const OWN_SHIM_LINE = /^"([^"]+)" "([^"]+)" %\*\r?$/m;
 const JAVASCRIPT_SCRIPT = /\.(?:c|m)?js$/i;
 const NATIVE_PROGRAM = /\.exe$/i;
 const NODE_EXE = /(^|[\\/])node\.exe$/i;
@@ -1021,10 +1049,19 @@ function starterCommand(program, args, { platform = process.platform, env = proc
   if (!/\.cmd$/i.test(file)) return { file, args };
   let text;
   try { text = readFileSync(file, 'utf8'); } catch (e) { throw new Error(`cannot read the command shim ${file}: ${e.code || e.message}`); }
-  for (const match of text.matchAll(SHIM_SCRIPT)) {
-    const target = resolve(dirname(file), ...match[1].split('\\'));
-    if (JAVASCRIPT_SCRIPT.test(target) && existsSync(target)) return { file: process.execPath, args: [target, ...args] };
-    if (NATIVE_PROGRAM.test(target) && !NODE_EXE.test(target) && existsSync(target)) return { file: target, args }; // the native bin of a package, not the node.exe that the shim itself names
+  const own = text.match(OWN_SHIM_LINE);
+  if (own) {
+    const target = own[2].replace(/%%/g, '%');
+    if (JAVASCRIPT_SCRIPT.test(target) && existsSync(target)) return { file: own[1].replace(/%%/g, '%'), args: [target, ...args] };
+  }
+  for (const line of text.split(/\r?\n/)) {
+    for (const match of line.matchAll(SHIM_SCRIPT)) {
+      const target = resolve(dirname(file), ...match[1].split('\\'));
+      if (JAVASCRIPT_SCRIPT.test(target) && existsSync(target)) return { file: process.execPath, args: [target, ...args] };
+      // the native bin of a package, not the node.exe that the shim itself names; its line must pass only %*
+      const rest = line.slice(match.index + match[0].length);
+      if (NATIVE_PROGRAM.test(target) && !NODE_EXE.test(target) && ARGUMENTS_ONLY.test(rest) && existsSync(target)) return { file: target, args };
+    }
   }
   throw new Error(`${file} names no JavaScript script or executable; it cannot start without cmd.exe`);
 }

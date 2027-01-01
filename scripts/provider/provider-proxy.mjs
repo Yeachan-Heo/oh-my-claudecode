@@ -1474,7 +1474,10 @@ function startServer(opts, auth, clientToken, onReady) {
     }
     const ctx = { upstream: target.upstream, opts, path: `${target.upstream.basePath}${route ? route.path : '/v1/messages'}`, method: 'POST' };
     const payload = withExtraBody('POST', '/v1/messages', route ? route.body : Buffer.from(JSON.stringify(body)), target.extraBody);
-    const headers = { ...buildUpstreamHeaders(req.headers, target.upstream.url.host, target.key, payload.length, 'POST'), ...target.extraHeaders };
+    // A Kiro reference is an AWS JSON call whose answer is read as raw bytes, so it asks for an uncompressed answer (as the main request path does for a translated request).
+    // A keyless reference sends no credential, so it gets no service headers (they carry the bearer token).
+    const kiroHeaders = route !== null && route.wireApi === 'kiro' && target.key !== null ? { ...kiroWire.serviceHeaders('GenerateAssistantResponse', target.key, { attempt: 1, maxAttempts: 1 }), 'accept-encoding': 'identity' } : {};
+    const headers = { ...buildUpstreamHeaders(req.headers, target.upstream.url.host, target.key, payload.length, 'POST'), ...target.extraHeaders, ...kiroHeaders };
     const result = await attemptOnce(ctx, headers, payload, signal);
     if (!result.res) return { model: slot.model, text: null, reason: result.failure ?? 'aborted' };
     const res = result.res;
@@ -1486,8 +1489,13 @@ function startServer(opts, auth, clientToken, onReady) {
     if (res.statusCode !== 200) return { model: slot.model, text: null, reason: `status ${res.statusCode}` };
     let text = '';
     try {
-      const json = JSON.parse(decodeBody(Buffer.concat(read.chunks), res.headers['content-encoding'], opts.maxBufferedBodyBytes) ?? '');
-      text = moa.textOf((route ? wire.toAnthropicResponse(route.wireApi, json, slot.model, route.ids) : json).content);
+      if (route !== null && route.wireApi === 'kiro') {
+        // A Kiro answer is a binary AWS event stream: its text is read by kiroWire.aggregate, as on the main path.
+        text = moa.textOf(kiroWire.aggregate(Buffer.concat(read.chunks), slot.model, route.ids, (value) => redactText(value, secretsOf())).content);
+      } else {
+        const json = JSON.parse(decodeBody(Buffer.concat(read.chunks), res.headers['content-encoding'], opts.maxBufferedBodyBytes) ?? '');
+        text = moa.textOf((route ? wire.toAnthropicResponse(route.wireApi, json, slot.model, route.ids) : json).content);
+      }
     } catch { /* an unreadable answer is left out below */ }
     return text === '' ? { model: slot.model, text: null, reason: 'no text answer' } : { model: slot.model, text };
   }

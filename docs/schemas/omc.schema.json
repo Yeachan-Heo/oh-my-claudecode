@@ -383,6 +383,10 @@
         "shutdownTimeoutMs": { "type": "number" },
         "costMode": { "enum": ["normal", "downgrade"] },
         "worktreeMode": { "enum": ["disabled", "off", "detached", "branch", "named"] },
+        "linkNodeModules": {
+          "type": "boolean",
+          "description": "Link the leader's node_modules packages into new worker worktrees. Host execution only. Default: false."
+        },
         "multiplexer": {
           "enum": ["tmux", "herdr"],
           "description": "Multiplexer backend for worker panes. Default: tmux."

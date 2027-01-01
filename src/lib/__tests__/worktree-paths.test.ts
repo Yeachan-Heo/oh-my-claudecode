@@ -10,7 +10,6 @@ import {
   resolveOmcPath,
   resolveStatePath,
   ensureOmcDir,
-  getWorktreeNotepadPath,
   getWorktreeProjectMemoryPath,
   getOmcRoot,
   getProjectOmcDir,
@@ -24,6 +23,7 @@ import {
   ForeignWorkingDirectoryError,
   getWorktreeRoot,
   getProjectIdentifier,
+  projectOmcRoot,
   clearDualDirWarnings,
   findWorkspaceRoot,
   readWorkspaceMarkerConfig,
@@ -174,11 +174,6 @@ describe('worktree-paths', () => {
   });
 
   describe('helper functions', () => {
-    it('getWorktreeNotepadPath returns correct path', () => {
-      const result = getWorktreeNotepadPath(TEST_DIR);
-      expect(result).toBe(join(TEST_DIR, '.omc', 'notepad.md'));
-    });
-
     it('getWorktreeProjectMemoryPath returns correct path', () => {
       const result = getWorktreeProjectMemoryPath(TEST_DIR);
       expect(dirname(result)).toBe(join(TEST_DIR, '.omc', 'project-memory'));
@@ -709,12 +704,6 @@ describe('worktree-paths', () => {
       expect(result).toBe(join(stateDir, projectId, 'state', 'ralph-state.json'));
     });
 
-    it('getWorktreeNotepadPath should resolve under centralized dir', () => {
-      const result = getWorktreeNotepadPath(TEST_DIR);
-      const projectId = 'non-git';
-      expect(result).toBe(join(stateDir, projectId, 'notepad.md'));
-    });
-
     it('getWorktreeProjectMemoryPath should resolve under centralized dir', () => {
       const result = getWorktreeProjectMemoryPath(TEST_DIR);
       const projectId = 'non-git';
@@ -981,6 +970,9 @@ describe('worktree-paths', () => {
       expect(written).toContain('workspace-retrofit warning');
       expect(written).toContain(join(siblingA, '.omc'));
       expect(written).toContain(join(siblingB, '.omc'));
+      expect(written).toContain(`Shared state will go to: ${join(anchorDir, '.omc')}`);
+      expect(written).toContain(`copy its state files by hand to ${join(anchorDir, '.omc')}/state/`);
+      expect(written).toContain('OMC_MIGRATE_LEGACY_STATE=1 does not copy them');
     });
 
     it('does not warn when no sibling has .omc/state', () => {
@@ -1063,6 +1055,35 @@ describe('worktree-paths', () => {
   // ==========================================================================
   // resolveSessionStatePaths — RUNTIME behavior
   // ==========================================================================
+
+  describe('projectOmcRoot', () => {
+    let dir: string;
+
+    beforeEach(() => {
+      dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'worktree-paths-project-')));
+    });
+
+    afterEach(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    it('roots a deleted non-git project under OMC_STATE_DIR instead of its own folder', () => {
+      const project = join(dir, 'deleted-project');
+      const stateDir = join(dir, 'state');
+      const root = projectOmcRoot(project, { ...process.env, OMC_STATE_DIR: stateDir });
+      expect(dirname(root)).toBe(stateDir);
+      expect(root.startsWith(project)).toBe(false);
+    });
+
+    it('gives two non-git directories different roots under OMC_STATE_DIR', () => {
+      const env = { ...process.env, OMC_STATE_DIR: join(dir, 'state') };
+      const first = join(dir, 'first');
+      const second = join(dir, 'second');
+      mkdirSync(first);
+      mkdirSync(second);
+      expect(projectOmcRoot(first, env)).not.toBe(projectOmcRoot(second, env));
+    });
+  });
 
   describe('resolveSessionStatePaths', () => {
     let workDir: string;

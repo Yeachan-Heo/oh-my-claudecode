@@ -149,6 +149,8 @@ class FastSession implements LiveCall {
   private unrecorded: Reply | undefined = undefined;
   /** Callee words that have no reply yet. */
   private owed: string | null = null;
+  /** Set by an owner line. When that line's speech ends, the owed words are answered. Cleared by a new turn and by an interrupt. */
+  private ownerLinePending = false;
   /** True while the greeting is still open: not spoken, and no later turn has started. */
   private greetingOpen = false;
   /** Owner lines said since the last agent turn started. */
@@ -228,12 +230,20 @@ class FastSession implements LiveCall {
     this.openingOwed = false;
     this.silentPeriods = 0;
     this.ownerLines.push(text);
+    this.ownerLinePending = true;
     this.offAfterText = false;
     this.speechSeenAfterText = false;
     this.send({ type: 'text', token: text, last: true, interruptible: false });
     this.extendSpeech(text.length);
-    this.manager.recordTurn(this.callId, [{ who: 'owner', text }]);
+    let unrecorded: string | undefined;
+    try {
+      this.manager.recordTurn(this.callId, [{ who: 'owner', text }]);
+    } catch (error) {
+      unrecorded = reason(error);
+    }
     this.refresh();
+    // The line has been said: only its record failed, so the caller must not say it again.
+    if (unrecorded !== undefined) throw new Error(`the line was said but is not recorded: ${unrecorded}`);
   }
 
   /** Stops the call here. The rest is what the manager writes to the record: lines not yet recorded and the callee words without a reply. */
@@ -249,6 +259,9 @@ class FastSession implements LiveCall {
       unanswered: this.owed,
       opening: this.greetingOpen || this.openingOwed,
     };
+    if (unrecorded !== undefined && !unrecorded.opening) rest.timing = timingOf(unrecorded, false);
+    // The last cut reply was heard in no word: the next turn says it again.
+    if (this.cutHeard === '') rest.unheard = true;
     this.unrecorded = undefined;
     this.agent?.close();
     this.connection?.close(1000);
@@ -338,13 +351,15 @@ class FastSession implements LiveCall {
     if (current !== undefined) this.stop(current, false);
     this.stopSpeech();
     this.speaking = false;
+    this.ownerLinePending = false;
     const cut = this.unrecorded;
     if (cut !== undefined) {
-      this.unrecorded = undefined;
       this.cutHeard = heard;
       // An interrupted reply is timed to the interruption, even when the agent had already reported its total.
       cut.totalMs = Date.now() - cut.startedAt;
+      // The reply stays unrecorded until its lines are written: a failed write leaves them for the close to save.
       this.recordReply(cut, true);
+      this.unrecorded = undefined;
       this.manager.trimLastLine(this.callId, cut.sent, heard);
     }
     this.refresh();
@@ -372,9 +387,25 @@ class FastSession implements LiveCall {
       this.stopSpeech();
       // A farewell keeps its lines unrecorded through the grace time, so an interrupt that follows can cut them.
       if (this.turn === undefined && !this.hangupPending) this.flushUnrecorded();
+      this.answerOwedAfterLine();
       this.endAfterFarewell();
     }
     this.refresh();
+  }
+
+  /**
+   * Answers the callee words that a reply gave back when an owner line cut it. Once that line has finished nothing else starts
+   * their turn, so the end of the line does. The owed words are taken here, so a second end of speech answers nothing.
+   */
+  private answerOwedAfterLine(): void {
+    if (!this.ownerLinePending) return;
+    this.ownerLinePending = false;
+    const agent = this.agent;
+    if (agent === undefined || this.owed === null || this.turn !== undefined) return;
+    if (this.closed || this.ending || this.failure !== undefined) return;
+    const heard = this.owed;
+    this.owed = null;
+    this.startTurn(agent, heard, false);
   }
 
   private onConnectionClosed(): void {
@@ -386,7 +417,13 @@ class FastSession implements LiveCall {
   }
 
   private startTurn(agent: FastAgent, heard: string | null, first: boolean): void {
+    this.ownerLinePending = false;
     this.flushUnrecorded();
+    // A failed write has failed the call: no turn starts, and its callee words wait for the close, which saves them as unanswered.
+    if (this.failure !== undefined) {
+      this.owed = joinWords(this.owed, heard);
+      return;
+    }
     const record = this.manager.get(this.callId);
     const opening = first || this.openingOwed;
     this.openingOwed = false;
@@ -506,8 +543,14 @@ class FastSession implements LiveCall {
   private flushUnrecorded(): void {
     const reply = this.unrecorded;
     if (reply === undefined) return;
+    // The lines stay unrecorded until the write succeeds: a failed write fails the call, and the close saves them.
+    try {
+      this.recordReply(reply, false);
+    } catch (error) {
+      this.fail(reason(error));
+      return;
+    }
     this.unrecorded = undefined;
-    this.recordReply(reply, false);
   }
 
   /**
@@ -552,15 +595,7 @@ class FastSession implements LiveCall {
 
   /** The greeting is recorded without timing: the time spent dialling before the callee answers is not a turn. */
   private recordReply(reply: Reply, interrupted: boolean): void {
-    if (reply.opening) {
-      this.manager.recordTurn(this.callId, replyLines(reply));
-      return;
-    }
-    const timing: TurnTiming = { totalMs: reply.totalMs ?? Date.now() - reply.startedAt };
-    if (reply.result !== undefined) timing.firstTextMs = reply.result.firstTextMs;
-    if (reply.firstSentAt !== undefined) timing.firstSentMs = reply.firstSentAt - reply.startedAt;
-    if (interrupted) timing.interrupted = true;
-    this.manager.recordTurn(this.callId, replyLines(reply), timing);
+    this.manager.recordTurn(this.callId, replyLines(reply), reply.opening ? undefined : timingOf(reply, interrupted));
   }
 
   /**
@@ -644,6 +679,7 @@ class FastSession implements LiveCall {
       // the close, because the callee may still cut in until then.
       this.speaking = false;
       if (this.hangupPending) this.scheduleHangup(this.limits.hangupMarginMs);
+      this.answerOwedAfterLine();
       this.refresh();
     }, this.speechDeadline - now);
   }
@@ -670,6 +706,15 @@ class FastSession implements LiveCall {
   private send(message: Record<string, unknown>): void {
     this.connection?.send(JSON.stringify(message));
   }
+}
+
+/** The timing of a reply that is a turn of its own. The greeting has none: the time spent dialling before the callee answers is not a turn. */
+function timingOf(reply: Reply, interrupted: boolean): TurnTiming {
+  const timing: TurnTiming = { totalMs: reply.totalMs ?? Date.now() - reply.startedAt };
+  if (reply.result !== undefined) timing.firstTextMs = reply.result.firstTextMs;
+  if (reply.firstSentAt !== undefined) timing.firstSentMs = reply.firstSentAt - reply.startedAt;
+  if (interrupted) timing.interrupted = true;
+  return timing;
 }
 
 function replyLines(reply: Reply): SpokenLine[] {

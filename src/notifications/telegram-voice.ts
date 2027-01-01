@@ -82,16 +82,21 @@ export function runFfmpeg(args: string[], env: NodeJS.ProcessEnv = process.env):
 
 /**
  * GET on api.telegram.org over IPv4, the response body capped at `maxBytes`. Rejects when the response is cut off after
- * its headers (no 'end' follows that), and when the whole request passes TELEGRAM_TOTAL_TIMEOUT_MS. `timeoutMs` is the
- * socket idle timeout.
+ * its headers (no 'end' follows that), when the whole request passes TELEGRAM_TOTAL_TIMEOUT_MS, and when `signal` aborts:
+ * an aborted signal sends no request, and an abort during the request destroys it. `timeoutMs` is the socket idle timeout.
  */
-function telegramGet(path: string, maxBytes: number, timeoutMs: number): Promise<Buffer> {
+function telegramGet(path: string, maxBytes: number, timeoutMs: number, signal?: AbortSignal): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error("Telegram request was aborted"));
+      return;
+    }
     let settled = false;
     const finish = (error: Error | null, body?: Buffer) => {
       if (settled) return;
       settled = true;
       clearTimeout(total);
+      signal?.removeEventListener("abort", onAbort);
       if (error) reject(error);
       else resolve(body ?? Buffer.alloc(0));
     };
@@ -123,6 +128,11 @@ function telegramGet(path: string, maxBytes: number, timeoutMs: number): Promise
       req.destroy();
       finish(new Error(`Telegram request passed the time limit of ${TELEGRAM_TOTAL_TIMEOUT_MS} ms`));
     }, TELEGRAM_TOTAL_TIMEOUT_MS);
+    const onAbort = () => {
+      req.destroy();
+      finish(new Error("Telegram request was aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     req.on("error", (error) => finish(error));
     req.on("timeout", () => {
       req.destroy();
@@ -135,7 +145,7 @@ function telegramGet(path: string, maxBytes: number, timeoutMs: number): Promise
 /**
  * Downloads an incoming file to `destPath` with owner-only permissions. The Bot API path with the token is built
  * here and never appears in an error message. `maxBytes` is the largest file taken (the Bot API serves files up to 20 MB).
- * `timeoutMs` is the socket idle timeout of each request.
+ * `timeoutMs` is the socket idle timeout of each request. `signal` covers both requests: once it aborts, no file is written.
  */
 export async function downloadTelegramFile(
   botToken: string,
@@ -143,16 +153,19 @@ export async function downloadTelegramFile(
   destPath: string,
   maxBytes: number = VOICE_MAX_BYTES,
   timeoutMs: number = HTTP_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<void> {
-  const info = JSON.parse(
-    (await telegramGet(`/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`, 64 * 1024, timeoutMs)).toString("utf8"),
-  ) as { ok?: boolean; result?: { file_path?: unknown; file_size?: unknown } };
+  const infoPath = `/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`;
+  const info = JSON.parse((await telegramGet(infoPath, 64 * 1024, timeoutMs, signal)).toString("utf8")) as {
+    ok?: boolean;
+    result?: { file_path?: unknown; file_size?: unknown };
+  };
   const filePath = info.result?.file_path;
   if (!info.ok || typeof filePath !== "string") throw new Error("Telegram getFile returned no file path");
   if (typeof info.result?.file_size === "number" && info.result.file_size > maxBytes) {
     throw new AttachmentTooLargeError();
   }
-  const body = await telegramGet(`/file/bot${botToken}/${filePath}`, maxBytes, timeoutMs);
+  const body = await telegramGet(`/file/bot${botToken}/${filePath}`, maxBytes, timeoutMs, signal);
   writeFileSync(destPath, body, { mode: 0o600 });
 }
 

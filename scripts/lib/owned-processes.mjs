@@ -1,8 +1,10 @@
 // Registry of the child processes OMC starts. With OMC_PROCESS_REGISTRY=1, registerOwned writes one 0600 record per process under
-// the global state dir; listOwned reads the records whatever the switch says. A record keeps the pid and its start identity, the pid
-// and start identity of the process that registered it, the PID namespace it was written in, the kind, the group flag and the time.
+// the global state dir; listOwned reads the records whatever the switch says. A record keeps the pid and its start identity, the strict
+// start identity (with the boot id on Linux and the microsecond start on macOS), the same for the process that registered it, the boot id,
+// the PID namespace it was written in, the kind, the group flag, the optional deadline and the time.
 // It keeps no command line, prompt or environment. Nothing here ends a process: listOwned reads and classifies, and the group probe sends signal 0 only.
 import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, readdirSync, readlinkSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
@@ -28,6 +30,53 @@ function currentPidNamespace() {
   }
 }
 
+// Recording is on only with OMC_PROCESS_REGISTRY=1, on every platform.
+export function processRegistryEnabled(env = process.env) {
+  return env.OMC_PROCESS_REGISTRY === '1';
+}
+
+const BOOT_ID_PATH = '/proc/sys/kernel/random/boot_id';
+
+// The boot id of this Linux kernel, or null where there is none or it is unreadable. A start tick is only unique within one boot.
+function readBootId() {
+  if (process.platform !== 'linux') return null;
+  try {
+    const bootId = readFileSync(BOOT_ID_PATH, 'utf8').trim();
+    return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(bootId) ? bootId : null;
+  } catch {
+    return null;
+  }
+}
+
+// The start identity that stays unique across reboots and PID reuse: Linux "linux:<boot_id>:<ticks>", macOS "darwin:<seconds>:<microseconds>"
+// read from kern.proc.pid (a zero microsecond part is indistinguishable from a second-resolution reading, so it reads as null). Windows and
+// other platforms have none here, so null. Null also when the identity cannot be read in time.
+export function strictStartIdentity(pid) {
+  if (!isPid(pid)) return null;
+  if (process.platform === 'linux') {
+    const ticks = processStartIdentity(pid);
+    const bootId = readBootId();
+    return typeof ticks === 'string' && /^[1-9]\d*$/.test(ticks) && bootId !== null ? `linux:${bootId}:${ticks}` : null;
+  }
+  if (process.platform === 'darwin') {
+    let result;
+    try {
+      result = spawnSync('/usr/sbin/sysctl', ['-b', `kern.proc.pid.${pid}`], {
+        timeout: 1000, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
+      });
+    } catch {
+      return null;
+    }
+    if (result.status !== 0 || !Buffer.isBuffer(result.stdout) || result.stdout.length < 16) return null;
+    // kinfo_proc begins with extern_proc, whose p_starttime is a timeval: seconds at bytes 0-7, microseconds at bytes 8-15, little-endian.
+    const seconds = result.stdout.readBigUInt64LE(0);
+    const microseconds = result.stdout.readBigUInt64LE(8);
+    if (seconds === 0n || microseconds === 0n || microseconds >= 1_000_000n) return null;
+    return `darwin:${seconds}:${microseconds}`;
+  }
+  return null;
+}
+
 // The start identity of this process does not change, so a readable one is kept.
 let ownStartCache = null;
 
@@ -49,6 +98,7 @@ function isTextOrNull(value) {
 }
 
 // The record's shape. Its createdAt is checked by hasDate, not here: sweepGone still judges a record of another namespace by its file time.
+// The fields added after version 1 was first written are absent from older records: they read as null, and the record stays visible.
 function readRecord(path) {
   let value;
   try {
@@ -59,6 +109,8 @@ function readRecord(path) {
   if (
     value?.version !== RECORD_VERSION || !isPid(value.pid) || value.pid === 1 || !isPid(value.parentPid) ||
     !isTextOrNull(value.processStart) || !isTextOrNull(value.parentStart) || !isTextOrNull(value.pidNamespace ?? null) ||
+    !isTextOrNull(value.strictStart ?? null) || !isTextOrNull(value.parentStrictStart ?? null) ||
+    !isTextOrNull(value.bootId ?? null) || !isTextOrNull(value.deadlineAt ?? null) ||
     typeof value.kind !== 'string' || typeof value.group !== 'boolean'
   ) return null;
   return value;
@@ -81,6 +133,24 @@ function pidExists(pid) {
     return true;
   } catch (error) {
     return error?.code === 'EPERM';
+  }
+}
+
+// Whether a process no longer runs: it is gone, or on Linux a dead (X) process or a zombie (Z) with no thread left. A zombie whose leader
+// thread ended while another thread still runs (num_threads above 1) has not ended. The registry, the browser launcher and
+// `omc doctor processes` use this one definition.
+export function processEnded(pid) {
+  if (!pidExists(pid)) return true;
+  if (process.platform !== 'linux') return false;
+  try {
+    // The command name may contain ') '; the fields follow the last ')'. State is index 0, num_threads (field 20) is index 17.
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    if (fields[0] === 'X') return true;
+    return fields[0] === 'Z' && !(Number(fields[17]) > 1);
+  } catch {
+    // An unreadable stat is not proof of an end: the pid has ended only if it no longer answers signal 0.
+    return !pidExists(pid);
   }
 }
 
@@ -131,47 +201,89 @@ function procGroupHasLiveMember(pid) {
 }
 
 // running: the process and the one that registered it are alive. orphan: the process lives on, its registering process is gone,
-// or a group leader has ended while another member of its group lives on. gone: the pid no longer holds that process (it ended, or
-// another process has the pid). unknown: an identity cannot be read now or was not recorded, or the record was written in another PID
-// namespace (or before the namespace field), so neither is confirmed here.
+// or its group leader has ended while another member of its group lives on. gone: the pid no longer holds that process: it ended,
+// another process has the pid (the start time, boot id or strict start identity differs), or a group leader ended and no member of its
+// group is left. unknown: an identity cannot be read now or was not recorded, or the record was written in another PID namespace
+// (or before the namespace field), so neither is confirmed here.
 // Limit: a group record reads as orphan on the group of its pid, not on its own group. When another group leader took that pid, ended,
 // and its group still has members, the record may read as orphan although its own group has none.
 function classify(record) {
   if (foreignNamespace(record)) return 'unknown';
   const current = processStartIdentity(record.pid);
-  if (current === 'absent') return record.group && groupAlive(record.pid) ? 'orphan' : 'gone';
+  if (current === 'absent') return endedState(record);
   if (current === null || record.processStart === null) return 'unknown';
   if (current !== record.processStart) return 'gone';
+  // A record written before the boot id was added has none: it reads as null, as a Windows record does. The same pid and start tick under another boot is another process.
+  const recordedBoot = record.bootId ?? null;
+  if (recordedBoot !== null) {
+    const bootId = readBootId();
+    if (bootId === null) return 'unknown';
+    if (bootId !== recordedBoot) return 'gone';
+  }
+  // The start time above has one-second resolution on macOS (ps lstart), so a pid reused within the same second passes it; the strict identity has microseconds.
+  const strictStart = record.strictStart ?? null;
+  if (strictStart !== null) {
+    const strict = strictStartIdentity(record.pid);
+    if (strict === null) return 'unknown';
+    if (strict !== strictStart) return 'gone';
+  }
+  // A group leader that has ended (a zombie with no thread left) no longer runs: its group decides whether anything is left.
+  if (record.group && processEnded(record.pid)) return endedState(record);
   const parent = processStartIdentity(record.parentPid);
   if (parent === 'absent') return 'orphan';
   if (parent === null || record.parentStart === null) return 'unknown';
   return parent === record.parentStart ? 'running' : 'orphan';
 }
 
+// A record whose leader has ended: its process group may still have members, which makes it an orphan; otherwise nothing is left.
+function endedState(record) {
+  return record.group && groupAlive(record.pid) ? 'orphan' : 'gone';
+}
+
 function registryDir() {
   return getGlobalOmcStatePath(REGISTRY_DIR);
 }
 
+// The identity of the registering process: the one given as parent, or this process. Null when it cannot be read.
+function registeringIdentity(parent) {
+  const pid = parent ? parent.pid : process.pid;
+  if (!isPid(pid)) return null;
+  const start = parent ? processStartIdentity(pid) : ownProcessStart();
+  if (typeof start !== 'string' || start === 'absent') return null;
+  return { pid, start, strict: strictStartIdentity(pid) };
+}
+
+function validDeadline(value) {
+  return value === null || (typeof value === 'string' && Number.isFinite(Date.parse(value)));
+}
+
 /**
  * Records a child that was just spawned. Returns the registration to pass to unregisterOwned, or null when the switch is off, the
- * pid is not known, the process has already ended, or the record cannot be written. Never throws: a registry failure must not fail the caller.
+ * pid is not known, the process has already ended, the registering process (parent, or this process) cannot be read, the deadline
+ * is not an ISO date string, or the record cannot be written. Never throws: a registry failure must not fail the caller.
  * Before writing, it removes the records written in this PID namespace whose pid no longer exists, and the records of other namespaces
  * older than 30 days (see sweepGone). No start identity of a saved record is read.
  */
-export function registerOwned({ pid, kind, group }) {
-  if (process.env.OMC_PROCESS_REGISTRY !== '1' || !isPid(pid)) return null;
+export function registerOwned({ pid, kind, group, deadlineAt = null, parent = null }) {
+  if (!processRegistryEnabled(process.env) || !isPid(pid) || !validDeadline(deadlineAt)) return null;
   try {
     const processStart = processStartIdentity(pid);
     if (processStart === 'absent') return null;
+    const registering = registeringIdentity(parent);
+    if (registering === null) return null;
     const record = {
       version: RECORD_VERSION,
       pid,
       processStart,
-      parentPid: process.pid,
-      parentStart: ownProcessStart(),
+      strictStart: strictStartIdentity(pid),
+      parentPid: registering.pid,
+      parentStart: registering.start,
+      parentStrictStart: registering.strict,
+      bootId: readBootId(),
       pidNamespace: PID_NAMESPACE,
       kind: String(kind),
       group: group === true,
+      deadlineAt,
       createdAt: new Date().toISOString(),
     };
     sweepGone();
@@ -274,6 +386,9 @@ export function listOwned() {
       kind: record.kind,
       group: record.group,
       createdAt: record.createdAt,
+      strictStart: record.strictStart ?? null,
+      parentStrictStart: record.parentStrictStart ?? null,
+      deadlineAt: record.deadlineAt ?? null,
       state: classify(record),
     });
   }

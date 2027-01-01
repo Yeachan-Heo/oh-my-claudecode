@@ -147,6 +147,32 @@ Resolved routing is immutable per team. It selects each worker's initial startup
 
 An empty `team.roleRouting` preserves pre-patch behavior: every worker is Claude, model tiers follow `routing.tierModels`, and `/team 3:executor ...` still spawns three Claude Sonnet executors.
 
+## Leader mailbox
+
+The leader reads the reports and questions that workers send it, marks each report it has handled, and answers each open question. Read the mailbox in Phase 7, and whenever `omc team status` reports unread mail:
+
+```bash
+omc team api mailbox-list --input '{"team_name":"<team>","worker":"leader-fixed","include_delivered":false}' --json
+```
+
+The result lists the unread reports and the open questions. A question that the leader has read is still listed until the leader answers it. `data.next` names the command for each kind that is listed.
+
+Mark a report the leader has handled, by its `message_id`:
+
+```bash
+omc team api mailbox-mark-delivered --input '{"team_name":"<team>","worker":"leader-fixed","message_id":"<message_id>"}' --json
+```
+
+Answer a question in the text form. Reading or marking a question does not close it; the answer does:
+
+```bash
+omc team api send-message --input '{"team_name":"<team>","from_worker":"leader-fixed","to_worker":"<worker>"}' --text-stdin body --json <<'OMC_TEXT'
+<answer>
+OMC_TEXT
+```
+
+If you will not decide, answer that too: tell the worker to go on without it.
+
 ## Architecture
 
 ```
@@ -298,7 +324,9 @@ Tasks are tagged with an execution mode during decomposition:
 ### Explicit CLI worker syntax
 
 - `/team N:codex "<task>"`, `N:gemini`, and `N:antigravity` start the CLI workers with `omc team N:<agent> "<task>"`, for example `omc team 2:codex "review architecture"`.
+- `@host` after an agent (`2:codex@build`, or `2:codex@build:/srv/app` for the repo path) runs those workers over SSH on a host from the user ssh registry; `omc team` reads it. Setup and limits: `docs/TOOLS.md`, section `Remote team workers`.
 - How CLI workers run in tmux panes and their startup evidence timeouts are in [reference.md](reference.md).
+- After the start command, wait with `omc team wait <team-name>` in the background and end your turn; see [CLI workers](SKILL.md#cli-workers-omc-team).
 
 ### When to Route Where
 
@@ -345,6 +373,10 @@ This is especially useful when the task scope is unclear and benefits from exter
 1. Teammate reports the failure to the lead through the active team/conversation surface
 2. Lead decides: retry (reassign same task to same or different worker) or skip
 3. To reassign: update the active task-list entry with the new owner, then message the new owner through the active team surface
+
+In `omc team`, retry with `omc team retry <team-name> <task-id>` under the same task number, adding `--worker`, `--model`, `--effort` or `--override "<reason>"` when needed. Do not create a replacement task: it loses the failure count and does not unblock the tasks waiting on the original.
+
+When a worker reports that its claim expired, check its work first. To put the task back in the queue, stop that worker's CLI and run `omc team api recover-worker`; this needs a checkpoint from the worker. Without one, finish the task yourself and close the team with `omc team shutdown <team-name> --force`.
 
 ### Teammate Gets Stuck (No Messages)
 
@@ -433,4 +465,4 @@ state_write(mode="ralph", session_id="<current_session_id>", active=true, iterat
 
 11. **CLI worker lifetime follows the provider** -- See [reference.md](reference.md) (How CLI Workers Operate). Tmux CLI workers do not use Claude Code's native task-list or team messaging surfaces.
 
-12. **Phase guard for `state_write` (opt-in)** -- With `OMC_TEAM_PHASE_GUARD=1`, a `state_write` of `team` into `team-verify` is refused while a task is `in_progress`, or `pending` with an owner. Tasks are read from `[$CLAUDE_CONFIG_DIR|~/.claude]/tasks/session-<first 8 chars of session_id>/`, then from `[$CLAUDE_CONFIG_DIR|~/.claude]/tasks/<session_id>/`. Internal tasks (`metadata._internal`) are skipped. If no task list is found, pass `tasks_total` and `tasks_completed` in the same write; a write with fewer completed than total is refused, and a write with neither gets a notice that the check did not run. Each entry into `team-fix` adds one to `fix_loop_count`; past `max_fix_loops` (default 3, minimum 1) the state becomes `failed` with `active: false`. Without the variable, behaviour is unchanged.
+12. **Phase guard for `state_write` (opt-in)** -- With `OMC_TEAM_PHASE_GUARD=1`, a `state_write` of `team` into `team-verify` is refused while a task is `in_progress`, or `pending` with an owner. Tasks are read from `[$CLAUDE_CONFIG_DIR|~/.claude]/tasks/session-<first 8 chars of session_id>/`, then from `[$CLAUDE_CONFIG_DIR|~/.claude]/tasks/<session_id>/`. Internal tasks (`metadata._internal`) are skipped. If no task list is found, pass `tasks_total` and `tasks_completed` in the same write; a write with fewer completed than total is refused, and a write with neither gets a notice that the check did not run. With the variable set, each entry into `team-fix` adds one to `fix_loop_count`; past `max_fix_loops` (default 3, minimum 1) the state becomes `failed` with `active: false`, and the lead reports what failed in each loop and waits for the decision of the user or the lead; with linked Ralph, step 6 of the Execution Flow applies instead, within `max_iterations`. Within a run `fix_loop_count` never decreases. A write without `fix_loop_override_reason` cannot raise `max_fix_loops` above the current value, and the lower of the current and written values stands. The reason must be a non-empty string recorded from the user's or the lead's decision; with it, the written `max_fix_loops` is used as given. Within a run, that reason is the only way to raise the limit; a new run takes its own `max_fix_loops` as written. Without the variable, behaviour is unchanged.

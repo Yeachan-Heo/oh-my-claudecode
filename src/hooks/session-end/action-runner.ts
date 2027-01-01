@@ -6,7 +6,7 @@ import { fileURLToPath } from 'url';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import type { SessionEndActionName, SessionEndActionState, SessionEndJobV1 } from './cleanup-manifest.js';
 import { getProcessStartIdentitySync, terminateOwnedProcessTree } from '../../platform/process-utils.js';
-import { markSessionEndActionRunner, OPENCLAW_ENVIRONMENT_KEYS, readSessionEndJob } from './cleanup-manifest.js';
+import { markSessionEndActionRunner, OPENCLAW_ENVIRONMENT_KEYS, readSessionEndJob, TEAM_WORKER_ENVIRONMENT_KEYS } from './cleanup-manifest.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { chatAdapterEnvironment, chatAdapterSwitches } from '../../notifications/platforms/registry.js';
 import { presenceEnvironmentKeys } from '../../lib/presence.js';
@@ -28,21 +28,34 @@ function openClawEnvironment(payload: Record<string, unknown>): NodeJS.ProcessEn
   return Object.fromEntries(OPENCLAW_ENVIRONMENT_KEYS.flatMap((key) => typeof values[key] === 'string' ? [[key, values[key]]] : []));
 }
 
+/**
+ * The team worker identity and notify switch that the ended session recorded in its job. A job without them is a session that is not a worker,
+ * whatever the environment of the process that runs it.
+ */
+function teamWorkerEnvironment(payload: Record<string, unknown>): NodeJS.ProcessEnv {
+  const recorded = payload.teamWorkerEnvironment;
+  if (!recorded || typeof recorded !== 'object') return {};
+  const values = recorded as Record<string, unknown>;
+  return Object.fromEntries(TEAM_WORKER_ENVIRONMENT_KEYS.flatMap((key) => typeof values[key] === 'string' ? [[key, values[key]]] : []));
+}
+
 export function runnerEnvironment(context: ActionRunContext): NodeJS.ProcessEnv {
   // APPDATA/LOCALAPPDATA are required for gh keyring-free auth lookup on Windows
   // (hosts.yml lives in %AppData%\GitHub CLI); spawn-next runners issue gh
   // tracker commands, so without them every tracker update fails auth.
   // OMC_STATE_TMP_ROOTS_SENSITIVE moves the state root of every action, so it must reach the runner as it reaches the worker.
   const baseKeys = ['PATH', 'HOME', 'USERPROFILE', ...(process.platform === 'win32' ? ['APPDATA', 'LOCALAPPDATA'] : []), 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'COMSPEC', 'LANG', 'LC_ALL', 'NODE_ENV', 'CLAUDE_CONFIG_DIR', 'OMC_STATE_DIR', 'OMC_STATE_TMP_ROOTS_SENSITIVE', 'OMC_HOOK_CONFIG', 'OMC_CONFIG_PATH', 'OMC_HOME', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'OMC_HOOK_BRIDGE', 'OMC_NOTIFY', 'OMC_NOTIFY_PROFILE', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE'];
+  // The team worker identity and switch come from the job (teamWorkerEnvironment), never from the environment of this process.
   const notificationKeys = ['OMC_SECRETS_HELPER', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'OMC_SECRETS_OP', 'OMC_TELEGRAM', 'OMC_DISCORD', 'OMC_SLACK', 'OMC_WEBHOOK', 'OMC_DISCORD_MENTION', 'OMC_DISCORD_NOTIFIER_BOT_TOKEN', 'OMC_DISCORD_NOTIFIER_CHANNEL', 'OMC_DISCORD_WEBHOOK_URL', 'OMC_TELEGRAM_BOT_TOKEN', 'OMC_TELEGRAM_NOTIFIER_BOT_TOKEN', 'OMC_TELEGRAM_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_UID', 'OMC_SLACK_WEBHOOK_URL', 'OMC_SLACK_MENTION', 'OMC_SLACK_BOT_TOKEN', 'OMC_SLACK_APP_TOKEN', 'OMC_SLACK_BOT_CHANNEL', 'OMC_FEISHU', 'OMC_FEISHU_APP_ID', 'OMC_FEISHU_APP_SECRET', 'OMC_FEISHU_CHAT_ID', 'OMC_FEISHU_AUTHORIZED_OPEN_IDS', 'OMC_FEISHU_DOMAIN'];
-  // OMC_TEMP_CLEANUP and OMC_ATTENTION are read by the foreground cleanup only (session-end/index.ts), so no other action gets them.
+  // OMC_TEMP_CLEANUP, OMC_ATTENTION and the agent-result switch and retention are read by the foreground cleanup only (session-end/index.ts), so no other action gets them.
   const notifies = context.actionName === 'callback' || context.actionName === 'notification';
   // Presence inputs reach a notification only when a presence switch is set (see presenceEnvironmentKeys).
   const presenceKeys: string[] = notifies ? presenceEnvironmentKeys(process.env) : [];
   const keys = [
     ...baseKeys,
     ...(notifies ? [...notificationKeys, ...presenceKeys, ...deliveryEnvironmentKeys(process.env)] : []),
-    ...(context.actionName === 'foreground-cleanup' ? ['OMC_TEMP_CLEANUP', 'OMC_ATTENTION'] : []),
+    ...(context.actionName === 'foreground-cleanup' ? ['OMC_TEMP_CLEANUP', 'OMC_ATTENTION', 'OMC_AGENT_RESULT', 'OMC_AGENT_RESULT_RETENTION_DAYS'] : []),
+    ...(context.actionName === 'team-cleanup' ? ['OMC_KEEP_TEAMS_AFTER_RESTART', 'OMC_TEAM_KILL_PANE_TREE'] : []),
   ];
   // ANTHROPIC_* carries model provider auth/routing (API key, base URL, token);
   // the spawn-next runner launches claude chain links as its children, and
@@ -59,7 +72,7 @@ export function runnerEnvironment(context: ActionRunContext): NodeJS.ProcessEnv 
   // The notification action delivers to chat adapters, so it gets their switches and settings, as the worker passes them. The callback action
   // only gets the switches: it decides which platforms notify() already covers from the same configuration, so it must see the same switches.
   const adapters = context.actionName === 'notification' ? chatAdapterEnvironment() : context.actionName === 'callback' ? chatAdapterSwitches() : {};
-  if (context.actionName !== 'openclaw') return { ...exact, ...adapters };
+  if (context.actionName !== 'openclaw') return { ...exact, ...adapters, ...(notifies ? teamWorkerEnvironment(context.action.payload) : {}) };
   return { ...exact, ...openClawEnvironment(context.action.payload) };
 }
 
@@ -141,6 +154,15 @@ export async function runSessionEndAction(context: ActionRunContext, _execute: (
   }
 }
 
+/**
+ * Whether a later end refreshed or took over the claim of this runner: its owner, runner or attempt no longer match, or the claim was refreshed.
+ * Such a runner exits at once; the manifest runs the action again for the end that refreshed it.
+ */
+export function runnerSuperseded(job: SessionEndJobV1, input: { jobId: string; actionName: SessionEndActionName; attempt: number; ownerNonce: string; runnerNonce: string }): boolean {
+  const action = job.actions[input.actionName];
+  return job.jobId !== input.jobId || job.owner?.nonce !== input.ownerNonce || action.status !== 'claimed' || action.refreshed === true || action.attempts !== input.attempt || action.runner?.runnerNonce !== input.runnerNonce;
+}
+
 async function runActionRunnerEntrypoint(): Promise<void> {
   const runnerIndex = process.argv.indexOf(RUNNER_ARG);
   if (runnerIndex < 0) return;
@@ -149,8 +171,9 @@ async function runActionRunnerEntrypoint(): Promise<void> {
     while (Date.now() < input.deadlineAt) {
       let armed = false;
       try {
-        const arm = JSON.parse(fs.readFileSync(path.join(input.runPath, 'arm.json'), 'utf8')) as { runnerNonce?: string; ownerNonce?: string };
         const job = readSessionEndJob(input.directory, input.sessionId);
+        if (job && runnerSuperseded(job, input)) { process.exitCode = 3; return; }
+        const arm = JSON.parse(fs.readFileSync(path.join(input.runPath, 'arm.json'), 'utf8')) as { runnerNonce?: string; ownerNonce?: string };
         const action = job?.actions[input.actionName];
         armed = job?.jobId === input.jobId && job.owner?.nonce === input.ownerNonce && action?.status === 'claimed' && action.attempts === input.attempt && action.claimantNonce === input.ownerNonce && action.runner?.runnerNonce === input.runnerNonce && action.runner.phase === 'armed' && arm.runnerNonce === input.runnerNonce && arm.ownerNonce === input.ownerNonce;
       } catch { /* publication is not complete yet */ }

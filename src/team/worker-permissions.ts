@@ -10,6 +10,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { join, resolve } from 'path';
+import { absoluteDirRule } from '../lib/absolute-dir-rule.js';
 import { loadConfig } from '../config/loader.js';
 import { listAgentNames, parseDisallowedTools } from '../agents/utils.js';
 import { collectEvidence, settingValues, type EvidenceOptions } from '../policy/evidence.js';
@@ -116,12 +117,19 @@ export function readOnlyAgentRoles(): ReadonlySet<string> {
 }
 
 /**
+ * Whether a role is a read role, whatever the provider: its explicit name is one of readOnlyAgentRoles().
+ */
+export function isReadOnlyRole(role: string | undefined): boolean {
+  return role !== undefined && readOnlyAgentRoles().has(role);
+}
+
+/**
  * Whether a team worker runs as a read role: a Claude worker whose explicit role is one of readOnlyAgentRoles(). Such a worker
  * cannot run mkdir or touch (the read guard refuses them), so the leader creates its protocol files before the launch and the
  * worker changes them with Edit (writeWorkerOverlay in worker-bootstrap.ts). Other providers have no Edit tool and keep the old overlay.
  */
 export function isReadOnlyTeamWorker(agentType: string, role: string | undefined): boolean {
-  return agentType === 'claude' && role !== undefined && readOnlyAgentRoles().has(role);
+  return agentType === 'claude' && isReadOnlyRole(role);
 }
 
 /**
@@ -211,7 +219,7 @@ function readOnlyClaudeProfile(request: WorkerPermissionRequest, prefix: string,
   const allowed = ['Read', 'Grep', 'Glob', `Bash(${prefix} team api:*)`];
   // The worker writes its protocol files (ready marker, status, heartbeat, shutdown ack) in its own directory only.
   if (request.stateRoot && request.workerName) {
-    allowed.push(`Edit(/${resolve(request.stateRoot, 'workers', request.workerName)}/**)`);
+    allowed.push(absoluteDirRule('Edit', resolve(request.stateRoot, 'workers', request.workerName)));
   }
   const restrict = restrictedSurfaceEnabled(env, true) ? claudeRestrictArgs(claudeMcpConfigArg(request)) : [];
   return {

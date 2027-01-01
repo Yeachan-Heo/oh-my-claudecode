@@ -2,7 +2,7 @@ import { childEnv } from '../../utils/windows-search.js';
 import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
-import { claimSessionEndAction, claimSessionEndDiscoveryTickets, claimSessionEndJob, failClosedExhaustedForegroundCleanup, failClosedMissingCoreProducer, finishSessionEndAction, markSessionEndActionRunner, readSessionEndJob, reapStaleSessionEndOwner, recordSessionEndWorkerExit, recoverPreparedCoreProducer, releaseSessionEndDiscoveryTicket, releaseSessionEndJob, renewSessionEndLease, type SessionEndActionName, updateSessionEndActionPayload, type SessionEndActionAuthority, recordSessionEndPresence, sessionStartedAfterJob } from './cleanup-manifest.js';
+import { claimSessionEndAction, claimSessionEndDiscoveryTickets, claimSessionEndJob, failClosedExhaustedForegroundCleanup, failClosedMissingCoreProducer, finishSessionEndAction, markSessionEndActionRunner, readSessionEndJob, reapStaleSessionEndOwner, recordSessionEndWorkerExit, recoverPreparedCoreProducer, releaseSessionEndDiscoveryTicket, releaseSessionEndJob, renewSessionEndLease, type SessionEndActionName, updateSessionEndActionPayload, type SessionEndActionAuthority, recordSessionEndPresence, sessionStartedAfterJob, isJobFromEarlierBoot, keepTeamsAfterRestart, expireResumedEndAction, END_SCOPED_ACTIONS } from './cleanup-manifest.js';
 import { runSessionEndAction } from './action-runner.js';
 import { chatAdapterEnvironment } from '../../notifications/platforms/registry.js';
 import { presenceEnvironmentKeys, readSessionEndPresence, sessionEndPresenceNeeded } from '../../lib/presence.js';
@@ -19,13 +19,14 @@ const RELEASE_RETRY_BUDGET_MS = 6_000;
 const RELEASE_LOCK_WAIT_MS = 5_000;
 export interface SessionEndWorkerPayload { directory: string; sessionId: string; }
 
-/** Durable OpenClaw routing is supplied from the manifest to the action runner, never from worker ambient state. */
+/** Durable OpenClaw routing and team worker switches are supplied from the manifest to the action runner, never from worker ambient state. */
 export function workerEnvironment(): NodeJS.ProcessEnv {
   // APPDATA/LOCALAPPDATA are required for gh keyring-free auth lookup on Windows
   // (hosts.yml lives in %AppData%\GitHub CLI); without them every
   // worker-spawned session sees gh as unauthenticated.
-  // OMC_TEMP_CLEANUP and OMC_ATTENTION are read by the foreground cleanup (session-end/index.ts); action-runner.ts passes them on to that action only.
-  const keys = ['PATH', 'HOME', 'USERPROFILE', ...(process.platform === 'win32' ? ['APPDATA', 'LOCALAPPDATA'] : []), 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'COMSPEC', 'LANG', 'LC_ALL', 'NODE_ENV', 'CLAUDE_CONFIG_DIR', 'OMC_STATE_DIR', 'OMC_STATE_TMP_ROOTS_SENSITIVE', 'OMC_HOOK_CONFIG', 'OMC_CONFIG_PATH', 'OMC_HOME', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'OMC_TEMP_CLEANUP', 'OMC_ATTENTION', 'OMC_SECRETS_HELPER', 'OMC_SECRETS_OP', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'OMC_NOTIFY', 'OMC_NOTIFY_PROFILE', 'OMC_TELEGRAM', 'OMC_DISCORD', 'OMC_SLACK', 'OMC_WEBHOOK', 'OMC_DISCORD_MENTION', 'OMC_DISCORD_NOTIFIER_BOT_TOKEN', 'OMC_DISCORD_NOTIFIER_CHANNEL', 'OMC_DISCORD_WEBHOOK_URL', 'OMC_TELEGRAM_BOT_TOKEN', 'OMC_TELEGRAM_NOTIFIER_BOT_TOKEN', 'OMC_TELEGRAM_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_UID', 'OMC_SLACK_WEBHOOK_URL', 'OMC_SLACK_MENTION', 'OMC_SLACK_BOT_TOKEN', 'OMC_SLACK_APP_TOKEN', 'OMC_SLACK_BOT_CHANNEL', 'OMC_FEISHU', 'OMC_FEISHU_APP_ID', 'OMC_FEISHU_APP_SECRET', 'OMC_FEISHU_CHAT_ID', 'OMC_FEISHU_AUTHORIZED_OPEN_IDS', 'OMC_FEISHU_DOMAIN', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'OMC_HOOK_BRIDGE', ...(process.env.NODE_ENV === 'test' ? ['OMC_SESSION_END_TEST_PRODUCER_GRACE_MS'] : []), ...presenceEnvironmentKeys(process.env), ...deliveryEnvironmentKeys(process.env)];
+  // OMC_TEMP_CLEANUP, OMC_ATTENTION and the agent-result switch and retention are read by the foreground cleanup (session-end/index.ts); action-runner.ts passes them on to that action only.
+  // OMC_KEEP_TEAMS_AFTER_RESTART and OMC_TEAM_KILL_PANE_TREE are read by team-cleanup and cleanupSessionOwnedTeams; action-runner.ts passes them on to team-cleanup only.
+  const keys = ['PATH', 'HOME', 'USERPROFILE', ...(process.platform === 'win32' ? ['APPDATA', 'LOCALAPPDATA'] : []), 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'COMSPEC', 'LANG', 'LC_ALL', 'NODE_ENV', 'CLAUDE_CONFIG_DIR', 'OMC_STATE_DIR', 'OMC_STATE_TMP_ROOTS_SENSITIVE', 'OMC_HOOK_CONFIG', 'OMC_CONFIG_PATH', 'OMC_HOME', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'OMC_TEMP_CLEANUP', 'OMC_ATTENTION', 'OMC_AGENT_RESULT', 'OMC_AGENT_RESULT_RETENTION_DAYS', 'OMC_KEEP_TEAMS_AFTER_RESTART', 'OMC_TEAM_KILL_PANE_TREE', 'OMC_SECRETS_HELPER', 'OMC_SECRETS_OP', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'OMC_NOTIFY', 'OMC_NOTIFY_PROFILE', 'OMC_TELEGRAM', 'OMC_DISCORD', 'OMC_SLACK', 'OMC_WEBHOOK', 'OMC_DISCORD_MENTION', 'OMC_DISCORD_NOTIFIER_BOT_TOKEN', 'OMC_DISCORD_NOTIFIER_CHANNEL', 'OMC_DISCORD_WEBHOOK_URL', 'OMC_TELEGRAM_BOT_TOKEN', 'OMC_TELEGRAM_NOTIFIER_BOT_TOKEN', 'OMC_TELEGRAM_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_UID', 'OMC_SLACK_WEBHOOK_URL', 'OMC_SLACK_MENTION', 'OMC_SLACK_BOT_TOKEN', 'OMC_SLACK_APP_TOKEN', 'OMC_SLACK_BOT_CHANNEL', 'OMC_FEISHU', 'OMC_FEISHU_APP_ID', 'OMC_FEISHU_APP_SECRET', 'OMC_FEISHU_CHAT_ID', 'OMC_FEISHU_AUTHORIZED_OPEN_IDS', 'OMC_FEISHU_DOMAIN', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'OMC_HOOK_BRIDGE', ...(process.env.NODE_ENV === 'test' ? ['OMC_SESSION_END_TEST_PRODUCER_GRACE_MS'] : []), ...presenceEnvironmentKeys(process.env), ...deliveryEnvironmentKeys(process.env)];
   // ANTHROPIC_* carries model provider auth/routing (API key, base URL, token);
   // without it worker-spawned sessions exit "Not logged in" immediately.
   const authPassthrough = Object.entries(process.env).filter(([key]) => key.startsWith('ANTHROPIC_'));
@@ -43,7 +44,7 @@ export function spawnSessionEndWorker(payload: SessionEndWorkerPayload): boolean
  * A session that started again after its job was created or last refreshed is live: its state, teams, Python bridge, replies and session summary belong to it
  * now, so the cleanups and the summary of that job must not touch them. Read right before each destructive call, since a resume can land during a run.
  */
-function sessionResumedAfterJob(directory: string, sessionId: string): boolean {
+export function sessionResumedAfterJob(directory: string, sessionId: string): boolean {
   const job = readSessionEndJob(directory, sessionId);
   return job !== null && sessionStartedAfterJob(directory, sessionId, job);
 }
@@ -78,7 +79,12 @@ export async function executeSessionEndAction(name: SessionEndActionName, payloa
   if (typeof routing?.notificationProfile === 'string') process.env.OMC_NOTIFY_PROFILE = routing.notificationProfile;
   // A manifest sealed by an older version may still carry a capture payload; no page is written for it.
   if (name === 'wiki-capture') return;
-  if (name === 'team-cleanup') { if (sessionResumedAfterJob(payload.directory, payload.sessionId)) return; const names = current?.actions['team-cleanup'].payload.initialTeamNames; const reason = current?.actions['team-cleanup'].payload.reason; const result = await legacy.cleanupSessionOwnedTeams(payload.directory, payload.sessionId, Array.isArray(names) ? names.filter((name): name is string => typeof name === 'string') : [], typeof reason === 'string' ? reason : undefined); if (result.failed.length > 0) throw new Error(`team-cleanup-incomplete:${result.failed.map(item => item.teamName).join(',')}`); return; }
+  // Read right before the call: a resume that landed after the claim leaves the live session's chain link and notifications unsent.
+  if (END_SCOPED_ACTIONS.includes(name) && sessionResumedAfterJob(payload.directory, payload.sessionId)) return;
+  if (name === 'team-cleanup') { if (current && keepTeamsAfterRestart() && isJobFromEarlierBoot(current)) { recordSessionEndWorkerExit(payload.directory, { sessionId: payload.sessionId, pid: process.pid, outcome: 'team-cleanup-skipped', reason: 'computer-restarted', advice: 'omc team shutdown <team>' }); return; } const names = current?.actions['team-cleanup'].payload.initialTeamNames; const reason = current?.actions['team-cleanup'].payload.reason;
+    // Read right before the destructive call: a resume that landed while the job was read leaves the live session's teams alone.
+    if (sessionResumedAfterJob(payload.directory, payload.sessionId)) return;
+    const result = await legacy.cleanupSessionOwnedTeams(payload.directory, payload.sessionId, Array.isArray(names) ? names.filter((name): name is string => typeof name === 'string') : [], typeof reason === 'string' ? reason : undefined); if (result.failed.length > 0) throw new Error(`team-cleanup-incomplete:${result.failed.map(item => item.teamName).join(',')}`); return; }
   if (name === 'python-cleanup') { if (sessionResumedAfterJob(payload.directory, payload.sessionId)) return; return legacy.cleanupSessionPython(payload.directory, payload.sessionId).then(() => undefined); }
   if (name === 'reply-cleanup') { if (sessionResumedAfterJob(payload.directory, payload.sessionId)) return; return legacy.cleanupSessionReplies(payload.sessionId); }
   if (name === 'callback') return legacy.runSessionEndCallbacks(payload.directory, payload.sessionId, current?.actions.callback.idempotencyKey, true);
@@ -209,6 +215,11 @@ export async function processSessionEndWorker(payload: SessionEndWorkerPayload):
       if (!before || before.owner?.nonce !== nonce) { exitReason = before ? 'ownership-lost' : 'manifest-unreadable'; break; }
       if (!producerReady && (name !== 'foreground-cleanup' || !graceExpired || before.producers.core.state !== 'prepared')) continue;
       if (name === 'wiki-capture' && before.producers.wiki.state === 'absent') continue;
+      // A session that started again is live: the chain link and notifications of the ended session do not run. The next end of this job runs them.
+      if (END_SCOPED_ACTIONS.includes(name) && sessionResumedAfterJob(payload.directory, payload.sessionId)) {
+        if (!expireResumedEndAction(payload.directory, payload.sessionId, nonce, name)) { exitReason = `resume-skip-failed-${name}`; break; }
+        continue;
+      }
       // One presence reading per job, taken before the action budget starts; both notification actions read it from the manifest.
       // An off-record session reads none: both notification actions return at once (endsOffRecord in index.ts). The job flag is
       // checked too, since the worker environment may not carry OMC_OFF_RECORD.

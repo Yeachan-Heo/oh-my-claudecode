@@ -751,6 +751,7 @@ describe('session-start template retired-state handling', () => {
       OMC_STATE_DIR: '',
       OMC_HOOK_BACKGROUND_CHILD: '0',
       OMC_TEST_TOOL_FAILURE_STABILIZATION_MS: '5000',
+      OMC_TEST_TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS: '1000',
       OMC_TEST_TOOL_FAILURE_INITIAL_SCAN_READY_PATH: initialScanReadyPath,
       OMC_TEST_TOOL_FAILURE_INITIAL_SCAN_RELEASE_PATH: initialScanReleasePath,
     });
@@ -940,6 +941,7 @@ describe('session-start template retired-state handling', () => {
       OMC_STATE_DIR: '',
       OMC_HOOK_BACKGROUND_CHILD: '0',
       OMC_TEST_TOOL_FAILURE_STABILIZATION_MS: '500',
+      OMC_TEST_TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS: '1000',
     });
 
     try {
@@ -979,6 +981,7 @@ describe('session-start template retired-state handling', () => {
         CLAUDE_PLUGIN_ROOT: currentPluginRoot,
         OMC_HOOK_BACKGROUND_CHILD: '1',
         OMC_TEST_TOOL_FAILURE_STABILIZATION_MS: '500',
+        OMC_TEST_TOOL_FAILURE_PLUGIN_ROOT_RESCAN_MS: '1000',
       },
     });
     const workerExit = new Promise<number | null>((resolve, reject) => {
@@ -1134,6 +1137,51 @@ ${'- preserve this startup guidance\n'.repeat(400)}
 
     const context = output.hookSpecificOutput?.additionalContext || '';
     expect(output.continue).toBe(true);
+    expect(context.length).toBeLessThanOrEqual(6000);
+  });
+
+  it('keeps the full team mail ahead of a large root AGENTS.md in the aggregate budget', () => {
+    const teamDir = join(fakeProject, '.omc', 'state', 'team', 'alpha-team');
+    mkdirSync(join(teamDir, 'mailbox'), { recursive: true });
+    writeFileSync(join(teamDir, 'config.json'), JSON.stringify({ workers: [{ name: 'worker-1' }] }));
+    writeFileSync(
+      join(teamDir, 'mailbox', 'leader-fixed.json'),
+      JSON.stringify({
+        messages: [{
+          message_id: 'm-report-1',
+          from_worker: 'worker-1',
+          to_worker: 'leader-fixed',
+          body: 'Finished the parser.',
+          created_at: new Date().toISOString(),
+        }],
+      }),
+    );
+    writeFileSync(
+      join(fakeProject, 'AGENTS.md'),
+      `# oh-my-claudecode - Intelligent Multi-Agent Orchestration
+
+<guidance_schema_contract>schema</guidance_schema_contract>
+
+<operating_principles>
+${'- keep this startup guidance\n'.repeat(200)}</operating_principles>`,
+    );
+
+    const output = runSessionStart({
+      hook_event_name: 'SessionStart',
+      session_id: 'session-team-mail',
+      cwd: fakeProject,
+      source: 'startup',
+    }, {
+      OMC_TEAM_MAIL_REMINDERS: '1',
+      OMC_STATE_DIR: '',
+      CLAUDE_PLUGIN_ROOT: '',
+    });
+
+    const context = output.hookSpecificOutput?.additionalContext || '';
+    expect(output.continue).toBe(true);
+    expect(context).toContain('[TEAM MAIL] Team work is waiting in this project: alpha-team (1 unread report');
+    expect(context).toContain('Before assigning this work again, read it:');
+    expect(context).toContain('[ROOT AGENTS.md LOADED]');
     expect(context.length).toBeLessThanOrEqual(6000);
   });
 

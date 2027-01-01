@@ -57,7 +57,14 @@ const group: GroupFile = {
       effects: [{ kind: 'sends-data', when: 'on', text: 'Notifications are posted to the Slack channel or webhook you configured.' }],
       surface: 'both',
       needs: [
-        { kind: 'env', anyOf: ['OMC_SLACK_WEBHOOK_URL', 'OMC_SLACK_BOT_TOKEN'] },
+        {
+          kind: 'any',
+          of: [
+            { kind: 'env', anyOf: ['OMC_SLACK_WEBHOOK_URL', 'OMC_SLACK_BOT_TOKEN'] },
+            { kind: 'config', file: 'omc-config', path: 'notifications.slack.webhookUrl' },
+            { kind: 'config', file: 'omc-config', path: 'notifications.slack-bot' },
+          ],
+        },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
       ],
       docs: 'docs/EVENT-WATCH.md',
@@ -114,8 +121,8 @@ const group: GroupFile = {
         { kind: 'feature', anyOf: ['channel'] },
         { kind: 'command', run: 'omc channel launch --sources email' },
         { kind: 'env', anyOf: ['OMC_EMAIL_ADDRESS'] },
-        { kind: 'env', anyOf: ['OMC_CHANNEL_MESSAGE_TOOL'] },
-        { kind: 'env', anyOf: ['OMC_EMAIL_AUTHSERV_ID', 'OMC_EMAIL_TRUST_FROM'] },
+        { kind: 'env', anyOf: ['OMC_CHANNEL_MESSAGE_TOOL'], values: { OMC_CHANNEL_MESSAGE_TOOL: '1' } },
+        { kind: 'env', anyOf: ['OMC_EMAIL_AUTHSERV_ID', 'OMC_EMAIL_TRUST_FROM'], values: { OMC_EMAIL_TRUST_FROM: '1' } },
         { kind: 'env', anyOf: ['OMC_CHANNEL_ALLOWED_SENDERS'] },
         { kind: 'program', anyOf: ['himalaya'] },
       ],
@@ -136,6 +143,24 @@ const group: GroupFile = {
       surface: 'session',
       needs: [],
       docs: 'README.md',
+    },
+    {
+      id: 'phone',
+      group: 'messages',
+      title: 'Phone calls to a Claude session',
+      summary: 'Call your own phone and talk with a Claude Code session on your computer while it works.',
+      // cli/commands/phone.ts refuses setup, start, call and supervise unless phone/config.ts phoneEnabled: OMC_PHONE === "1"
+      switch: { kind: 'env', env: 'OMC_PHONE', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        { kind: 'costs-money', when: 'on', text: 'Twilio bills each call; OpenAI, Fish Audio and LiveKit bill the speech recognition, the voice and the room.' },
+        { kind: 'sends-data', when: 'on', text: 'The call audio goes to LiveKit and OpenAI, and each answer of the session goes to Fish Audio to be spoken.' },
+        { kind: 'runs-program', when: 'on', text: 'A voice process runs in the background from omc phone start until omc phone stop.' },
+        { kind: 'writes-files', when: 'on', text: 'Settings and keys are kept in the phone folder under the OMC state directory; the words of calls stay in the session transcript.' },
+      ],
+      surface: 'cli',
+      needs: [{ kind: 'command', run: 'omc phone setup' }],
+      docs: 'docs/PHONE.md',
     },
     {
       id: 'channel',
@@ -291,18 +316,18 @@ const group: GroupFile = {
     {
       id: 'notify-outbox',
       group: 'messages',
-      title: 'Retry failed webhook sends',
-      summary: 'Save webhook and relay messages that could not be delivered, and send them again later.',
+      title: 'Retry failed notifications',
+      summary: 'Save chat, webhook and relay messages that could not be delivered, and send them again later.',
       // notifications/outbox.ts outboxEnabled: OMC_NOTIFY_OUTBOX === "1"
       switch: { kind: 'env', env: 'OMC_NOTIFY_OUTBOX', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'writes-files', when: 'on', text: 'Failed webhook deliveries are written as files in the notification outbox.' },
-        { kind: 'runs-program', when: 'on', text: 'Starts a detached background process that sends the queued deliveries.' },
+        { kind: 'writes-files', when: 'on', text: 'Failed chat, webhook and relay messages are written as files in the notification outbox.' },
+        { kind: 'runs-program', when: 'on', text: 'Starts a detached background process that sends the queued messages.' },
       ],
       surface: 'session',
-      needs: [{ kind: 'feature', anyOf: ['webhook', 'relay'] }],
-      docs: 'docs/HOOKS.md',
+      needs: [{ kind: 'feature', anyOf: ['webhook', 'relay', 'telegram', 'discord', 'slack'] }],
+      docs: 'docs/NOTIFICATIONS.md',
     },
     {
       id: 'reply-enabled',

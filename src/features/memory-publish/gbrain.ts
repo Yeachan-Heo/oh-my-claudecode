@@ -7,6 +7,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { basename } from 'node:path';
+import type { MemoryEgress } from '../../../scripts/lib/memory-egress.mjs';
 import type { PublishResult, PublishSink } from './drain.js';
 import { projectSegment, type PublishEntry } from './queue.js';
 
@@ -21,6 +22,8 @@ const MAX_OUTPUT_BYTES = 1_000_000;
 const SLUG_SEGMENT = /^[\p{L}\p{N}_][\p{L}\p{N}._-]*$/u;
 /** Answers that mean the page or the request is already in the brain: the write counts as done. */
 const ALREADY_PRESENT = new Set(['revision_required', 'idempotency_conflict']);
+/** The reason an entry is held while disableExternalLLM applies: no `gbrain` process is started for it. */
+const HELD_UNDER_SWITCH = 'security.disableExternalLLM is set: no gbrain command is started';
 /** Start errors that will not change by waiting: the sink stops. */
 const NOT_STARTED = new Set(['ENOENT', 'ENOTDIR', 'EACCES']);
 /** Refusals of the page content itself: the entry is skipped and the sink goes on. Any other failure stops the sink. */
@@ -229,14 +232,24 @@ export function runGbrainCommand(bin: string, args: string[], stdin: string, tim
   });
 }
 
+export interface GbrainSinkOptions {
+  bin: string;
+  prefix: string;
+  sourceId: string;
+  /** The egress of the entry about to be written: under disableExternalLLM no command starts and the entry is held. */
+  egressFor: (entry: PublishEntry) => MemoryEgress;
+  run?: GbrainCommandRunner;
+}
+
 /** The queue sink. The project page is written once per run before the first observation of the project. */
-export function createGbrainSink(options: { bin: string; prefix: string; sourceId: string; run?: GbrainCommandRunner }): PublishSink {
+export function createGbrainSink(options: GbrainSinkOptions): PublishSink {
   const run = options.run ?? runGbrainCommand;
   const readyProjects = new Set<string>();
   let omitExtendedFlags = false;
 
-  async function put(page: GbrainPage): Promise<PublishResult> {
+  async function put(egress: MemoryEgress, page: GbrainPage): Promise<PublishResult> {
     if (!isPageSlug(page.slug)) return { kind: 'skip', reason: `invalid gbrain slug: ${page.slug}` };
+    if (egress.disabled()) return { kind: 'hold', reason: HELD_UNDER_SWITCH };
     let outcome = classifyPut(await run(options.bin, putArgs(page, !omitExtendedFlags), page.markdown), !omitExtendedFlags);
     if (outcome.kind === 'strip-flags') {
       // An older gbrain rejects the documented flags; later writes leave them out.
@@ -249,20 +262,21 @@ export function createGbrainSink(options: { bin: string; prefix: string; sourceI
   return {
     name: 'gbrain',
     async publish(entry: PublishEntry): Promise<PublishResult> {
+      const egress = options.egressFor(entry);
       const project = projectPage(entry.project, options.prefix);
       if (!readyProjects.has(project.slug)) {
-        const result = await put(project);
-        if (result.kind === 'stop' || result.kind === 'retry') return result;
+        const result = await put(egress, project);
+        if (result.kind === 'stop' || result.kind === 'retry' || result.kind === 'hold') return result;
         // A refused project page does not hold back the observation page that links to it.
         if (result.kind === 'done') readyProjects.add(project.slug);
       }
-      return put(observationPage(entry, options.prefix, options.sourceId));
+      return put(egress, observationPage(entry, options.prefix, options.sourceId));
     },
   };
 }
 
 /** The gbrain sink from the environment: `OMC_GBRAIN_BIN` (default `gbrain`), `OMC_GBRAIN_SLUG_PREFIX` (default `omc`). */
-export function gbrainSinkFromEnv(env: NodeJS.ProcessEnv, sourceId: string): PublishSink {
+export function gbrainSinkFromEnv(env: NodeJS.ProcessEnv, sourceId: string, egressFor: GbrainSinkOptions['egressFor']): PublishSink {
   const bin = normalizeGbrainBin(env.OMC_GBRAIN_BIN ?? DEFAULT_BIN);
   const prefix = normalizeGbrainPrefix(env.OMC_GBRAIN_SLUG_PREFIX ?? DEFAULT_PREFIX);
   if (bin === null || prefix === null) {
@@ -273,5 +287,5 @@ export function gbrainSinkFromEnv(env: NodeJS.ProcessEnv, sourceId: string): Pub
       },
     };
   }
-  return createGbrainSink({ bin, prefix, sourceId });
+  return createGbrainSink({ bin, prefix, sourceId, egressFor });
 }

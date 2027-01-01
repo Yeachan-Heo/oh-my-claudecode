@@ -40,6 +40,9 @@ import {
 } from '../../hooks/ralph/feedback-baseline.js';
 import { cachedResultFor, isRememberable, readVerifyCache, verifyCachePath, writeVerifyCache, type VerifyCache } from '../../hooks/ralph/verify-cache.js';
 import { currentTreeBinding, TREE_BINDING_BUDGET_MS } from '../../lib/tree-binding.js';
+import { forgetPass, passKey, readPass, readRunPoint, reuseEnabled, writePass, type RunPoint } from '../../features/change-check/pass-store.js';
+import { gitText, treeId } from '../../features/change-check/tree-id.js';
+import { judgeRelated, relatedTestCommand } from '../../features/change-check/plan.js';
 import { findPrdPath, getPrdGoverningCriteriaRevision, getPrdStatus, readPrd, readPrdFromPath } from '../../hooks/ralph/prd.js';
 import { closeoutPath, deactivateRalphStateForCloseout, isCloseoutSatisfied, isDeslopStatus, readCloseout, writeCloseout } from '../../hooks/ralph/closeout.js';
 import { executePlanActions, loadMapRecords, parseMapRef, planFromMap, renderActionOutcomes, renderMapPlan } from '../../factory/map-ingest.js';
@@ -132,7 +135,7 @@ export function prepareRalphSkill(directory: string): SkillMaterialization | nul
 
 // The hard budget gate is a PreToolUse hook. A headless session loads hooks from user-level settings only
 // when they are opted in, so a hard budget without that opt-in would not run: refuse to start instead.
-function hardBudgetRefusal(): string | null {
+export function hardBudgetRefusal(): string | null {
   if (process.env.OMC_BUDGET_ENFORCE !== 'hard' || process.env[AFK_INCLUDE_USER_SETTINGS_ENV] === '1') return null;
   return `OMC_BUDGET_ENFORCE=hard needs the budget hooks in the headless session, which load only with ${AFK_INCLUDE_USER_SETTINGS_ENV}=1 (user-level settings are then loaded).`;
 }
@@ -210,6 +213,7 @@ Examples:
     ralphLoopCommand(cmd, {
       workerArgv: (task, sessionId) => ralphAfkArgv(task, [], sessionId),
       prepareSkill: prepareRalphSkill,
+      hardBudgetRefusal,
       gateCommands: (directory, approve) => loopGateCommands(directory, { approve }),
       // loopGateCommands rejects an invalid timeout before the first session, so the fallback is never taken.
       verify: (sessionId, directory, commands) => ralphVerify({ session: sessionId, trustedCommands: commands, timeoutMs: resolveFeedbackTimeoutMs() ?? undefined }, directory),
@@ -541,6 +545,91 @@ export function resolveFeedbackCommands(directory: string, sessionId?: string): 
   }
 }
 
+/** The package scripts whose passes are shared with `omc check`, which runs them as `npm run <script>`. */
+const SHARED_PACKAGE_CHECKS = ['typecheck', 'lint', 'test', 'test:run'] as const;
+type PackageCheckScript = (typeof SHARED_PACKAGE_CHECKS)[number];
+
+/**
+ * The package script that `command` runs when it is a shared package check (`npm run <script>` or `npm test`) and the script exists
+ * in `directory`'s package.json. Null for any other command, `build` included: its outputs are never reused.
+ */
+function packageCheckOf(command: string, directory: string): PackageCheckScript | null {
+  const script = command === 'npm test' ? 'test' : SHARED_PACKAGE_CHECKS.find((name) => command === `npm run ${name}`);
+  if (script === undefined) return null;
+  try {
+    const pkg = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8')) as { scripts?: Record<string, unknown> };
+    return typeof pkg.scripts?.[script] === 'string' ? script : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the session's PRD has a story that is not complete yet. No session, no PRD or no story: nothing is open. */
+function hasUnfinishedStories(directory: string, sessionId: string): boolean {
+  const prdPath = sessionId ? findPrdPath(directory, sessionId) : null;
+  if (!prdPath) return false;
+  const { prd, error } = readPrdFromPath(prdPath);
+  if (error || !prd || prd.userStories.length === 0) return false;
+  return !getPrdStatus(prd).allComplete;
+}
+
+/**
+ * The pass key of a shared package check run in `directory`, named by the repository at `root` (see change-check/pass-store.ts).
+ * `argv` is the command as it runs: the full script, or the related run of it. `point` is the run point the key names; `startPoint` is
+ * the run point the run started from, for a pass that the run wrote. Null when no key can be made, `root` included.
+ */
+function sharedPassKey(
+  root: string | null,
+  directory: string,
+  argv: readonly string[],
+  tree: string | null,
+  earlier: readonly string[],
+  point: RunPoint | null,
+  startPoint: RunPoint | null = null,
+): string | null {
+  if (root === null) return null;
+  return passKey({ root, treeId: tree, argv, cwd: directory, earlier, point, startPoint });
+}
+
+/** Whether the baseline's run of a command passed: exit 0 with no failure signature. Only a command that passed then runs its related tests. */
+function baselinePassed(entry: CommandBaseline | undefined): boolean {
+  return entry?.exitCode === 0 && entry.signatures.length === 0;
+}
+
+/**
+ * Whether a related run settles its command. Only a run whose related tests passed does: a failure, a run that found no test, or a run
+ * that could not run leaves the decision to the full command. A timeout settles it, because the time limit stays the limit of the related run.
+ */
+function relatedRunSettles(result: CommandBaseline, output: string): boolean {
+  if (result.timedOut) return true;
+  if (result.unrunnable || result.exitCode === undefined) return false;
+  return judgeRelated(result.exitCode, output) === 'passed';
+}
+
+/** The related-tests command of a shared package check. A git error that makes it throw means no related form, so the full command runs. */
+function relatedCommandOf(directory: string, script: string, head: string | undefined): string | null {
+  try {
+    return relatedTestCommand(directory, script, head);
+  } catch {
+    return null;
+  }
+}
+
+/** The run point of `directory` in the repository at `root`. Null when there is no root, so no key can be made. */
+function sharedRunPoint(root: string | null, directory: string): RunPoint | null {
+  return root === null ? null : readRunPoint(root, directory);
+}
+
+/** The top of the git repository that holds `directory`. Null when git cannot say, which turns the shared passes off. */
+function repositoryRoot(directory: string): string | null {
+  try {
+    const top = gitText(directory, ['rev-parse', '--show-toplevel']).trim();
+    return top === '' ? null : top;
+  } catch {
+    return null;
+  }
+}
+
 interface FeedbackApprovalRecord {
   directory: string;
   code: string;
@@ -565,11 +654,14 @@ function commandText(value: string): string {
   ));
 }
 
-/** Approval state lives in the user config dir, never in the repository it is meant to protect. */
+/**
+ * Approval state lives in the user config dir, never in the repository it is meant to protect. The path is expanded to
+ * absolute, so a refusal that names it says where the store really is.
+ */
 function feedbackApprovalPath(directory: string): string {
   const root = resolve(directory);
   const key = createHash('sha256').update(root).digest('hex');
-  return join(getOmcConfigDir(), 'ralph-feedback-approvals', `${key}.json`);
+  return join(resolve(getOmcConfigDir()), 'ralph-feedback-approvals', `${key}.json`);
 }
 
 /** Short approval code binding the exact ordered command list to the resolved directory. */
@@ -792,11 +884,14 @@ export function loopGateCommands(directory: string, options: { approve?: boolean
   return { commands, prd: prd ?? null };
 }
 
-/** Run one feedback command on the current tree and fingerprint its failures. */
+/**
+ * Run one feedback command on the current tree and fingerprint its failures. `onOutput` receives the combined output of the run before
+ * the result is judged, so a caller can tell what the run covered.
+ */
 export function runFeedbackCommand(
   command: string,
   directory: string,
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; onOutput?: (text: string) => void } = {},
 ): CommandBaseline {
   try {
     const result = spawnSync(command, {
@@ -808,6 +903,7 @@ export function runFeedbackCommand(
       maxBuffer: 32 * 1024 * 1024,
     });
     const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
+    options.onOutput?.(output);
     const errorCode = result.error && 'code' in result.error && typeof result.error.code === 'string'
       ? result.error.code
       : undefined;
@@ -1034,23 +1130,101 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     const reuse = !strictGate && process.env.OMC_RALPH_VERIFY_REUSE === '1' && Boolean(path) && !options.writeBaseline && !options.fresh && !closeout.required;
     const cachePath = path ? verifyCachePath(path) : '';
     const remembered: VerifyCache = reuse ? readVerifyCache(cachePath) : {};
+    // The cache file is shared by the packages of one repository, so an entry names the directory its command ran in.
+    const rememberedKey = (command: string): string => `${directory}\n${command}`;
     const reusedCommands: string[] = [];
+    const sharedCommands: string[] = [];
     const current: Record<string, CommandBaseline> = {};
+    // The repository root is read once. The own cache binds to the whole tree of that repository, so an uncommitted change in a sibling
+    // package makes an entry miss. Outside git the binding is empty, so nothing is reused, as before.
+    const repoRoot = !strictGate && process.env.OMC_RALPH_VERIFY_REUSE === '1' ? repositoryRoot(directory) : null;
+    const treeRoot = repoRoot ?? directory;
+    // Shared passes of the package checks are read and written only with the same switch, and never by the loop's gate.
+    // The root names the shared passes, with the directory; a package never takes another package's pass.
+    const sharedRoot = reuseEnabled() ? repoRoot : null;
+    const shareMemory = sharedRoot !== null;
+    // A read needs an open story: a complete PRD, --fresh and --write-baseline run every command. Their passes are still written.
+    const sharedReuse = shareMemory && !options.writeBaseline && !options.fresh && hasUnfinishedStories(directory, sessionId);
+    // Related tests stand in for a full package check only while stories remain, and only with the shared memory they sit beside.
+    const relatedMode = sharedReuse && process.env.OMC_RALPH_VERIFY_RELATED === '1';
+    // The commands that ran only their related tests, in order. The head the baseline records is read before the first command runs.
+    const relatedCommands: string[] = [];
+    const baselineHead = options.writeBaseline ? currentTreeBinding(directory, TREE_BINDING_BUDGET_MS).head : null;
+    // Non-package commands that exited 0 earlier in this run, in order: a build may change ignored files that a check reads.
+    const earlier: string[] = [];
+    // Once a command that is not a package check fails, or its result comes from the own cache, the rest of the run writes no shared pass. A failed package check still forgets the passes it would have reused.
+    let sharedOpen = shareMemory;
     for (const command of commands) {
-      const before = reuse ? currentTreeBinding(directory, TREE_BINDING_BUDGET_MS) : null;
-      const cached = before ? cachedResultFor(remembered, command, before) : null;
+      const script = packageCheckOf(command, directory);
+      const before = reuse ? currentTreeBinding(treeRoot, TREE_BINDING_BUDGET_MS) : null;
+      const cached = before ? cachedResultFor(remembered, rememberedKey(command), before) : null;
       if (cached) {
         current[command] = cached;
         reusedCommands.push(command);
+        if (script === null) sharedOpen = false;
         continue;
       }
-      const result = runFeedbackCommand(command, directory, { timeoutMs: options.timeoutMs });
+      const tree = script !== null && sharedOpen ? treeId(directory) : null;
+      const startPoint = tree === null ? null : sharedRunPoint(sharedRoot, directory);
+      // The related run replaces the full command only for a shared package check that the baseline passed.
+      const related = relatedMode && script !== null && baselinePassed(gateBaseline?.commands[command])
+        ? relatedCommandOf(directory, script, gateBaseline?.head)
+        : null;
+      const relatedArgv = related === null ? null : related.split(' ');
+      const fullArgv = script === null ? null : ['npm', 'run', script];
+      // The full command's pass is read first, then the related one's, as omc check reads them.
+      const reusedArgv = sharedReuse && tree !== null
+        ? [fullArgv, relatedArgv].find((argv): argv is string[] => argv !== null && readPass(sharedPassKey(sharedRoot, directory, argv, tree, earlier, startPoint)) !== null)
+        : undefined;
+      if (reusedArgv !== undefined) {
+        current[command] = { signatures: [], exitCode: 0 };
+        reusedCommands.push(command);
+        sharedCommands.push(command);
+        // A reused pass of the related tests is reported as related, as the run that wrote it was.
+        if (reusedArgv === relatedArgv) relatedCommands.push(command);
+        continue;
+      }
+      const startedAt = Date.now();
+      let output = '';
+      let result = runFeedbackCommand(related ?? command, directory, { timeoutMs: options.timeoutMs, onOutput: (text) => { output = text; } });
+      const settled = related !== null && relatedRunSettles(result, output);
+      if (related !== null && !settled) result = runFeedbackCommand(command, directory, { timeoutMs: options.timeoutMs });
+      const durationMs = Date.now() - startedAt;
+      // What ran, for the pass memory: the related command when it settled the command, else the full script.
+      const ranArgv = settled ? relatedArgv : fullArgv;
+      if (settled) relatedCommands.push(command);
       current[command] = result;
-      // Remember only a result whose tree is unchanged by the run itself: a command that edits the tree describes neither state.
-      if (before && isRememberable(result)) {
-        const after = currentTreeBinding(directory, TREE_BINDING_BUDGET_MS);
+      // Remember only a full run whose tree is unchanged by the run itself: a command that edits the tree describes neither state.
+      if (before && !settled && isRememberable(result)) {
+        const after = currentTreeBinding(treeRoot, TREE_BINDING_BUDGET_MS);
         if (after.head !== null && after.dirtyHash !== null && after.head === before.head && after.dirtyHash === before.dirtyHash) {
-          remembered[command] = { head: after.head, dirtyHash: after.dirtyHash, result, ts: now.toISOString() };
+          remembered[rememberedKey(command)] = { head: after.head, dirtyHash: after.dirtyHash, result, ts: now.toISOString() };
+        }
+      }
+      if (script === null) {
+        if (result.exitCode === 0) earlier.push(command);
+        else sharedOpen = false;
+      } else if (shareMemory && ranArgv !== null) {
+        if (result.exitCode === 0) {
+          // The pass is written only when the run left the tree and the state it reads as they were.
+          const endPoint = tree !== null && treeId(directory) === tree ? sharedRunPoint(sharedRoot, directory) : null;
+          if (startPoint !== null && endPoint !== null && endPoint.state === startPoint.state) {
+            writePass(sharedPassKey(sharedRoot, directory, ranArgv, tree, earlier, endPoint, startPoint), durationMs);
+          }
+        } else {
+          // A failed run removes the passes of the state it started from and of the state it left, both with the earlier commands
+          // and without them: omc check reads the pass of a run that had none.
+          const endTree = treeId(directory);
+          const endPoint = endTree === null ? null : sharedRunPoint(sharedRoot, directory);
+          for (const names of [earlier, []]) {
+            for (const key of [
+              sharedPassKey(sharedRoot, directory, ranArgv, tree, names, startPoint),
+              sharedPassKey(sharedRoot, directory, ranArgv, endTree, names, endPoint),
+              sharedPassKey(sharedRoot, directory, ranArgv, endTree, names, endPoint, startPoint),
+            ]) {
+              forgetPass(key);
+            }
+          }
         }
       }
     }
@@ -1078,7 +1252,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
       return 1;
     }
     if (options.writeBaseline) {
-      const result = path ? recordBaseline(path, current, now) : { written: false, added: 0, removed: 0 };
+      const result = path ? recordBaseline(path, current, now, baselineHead ?? undefined) : { written: false, added: 0, removed: 0 };
       const { written, previousPath } = result;
       const transitionNote = result.becameUnrunnable?.length
         ? `, ${result.becameUnrunnable.length} command${result.becameUnrunnable.length === 1 ? '' : 's'} became unrunnable (${result.becameUnrunnable.map(commandText).join(', ')})`
@@ -1114,12 +1288,18 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     // When no feedback commands exist, still emit JSON with closeout judgment.
     if (options.json) {
       const noCommandsNote = commands.length === 0 ? 'no feedback commands: declare feedbackCommands in the PRD or add package.json build/lint/test scripts' : null;
-      console.log(JSON.stringify({ sessionId: sessionId || null, baselinePresent: Boolean(gateBaseline), commands: commands.map(commandText), newFailures: diff.newSignatures, resolvedFailures: diff.resolvedSignatures, unrunnableCommands: unrunnableCommands.map(commandText), timedOutCommands: timedOutCommands.map(commandText), reusedCommands: reusedCommands.map(commandText), closeout, closeoutError: closeoutNote, ...(noCommandsNote ? { note: noCommandsNote } : {}) }));
+      console.log(JSON.stringify({ sessionId: sessionId || null, baselinePresent: Boolean(gateBaseline), commands: commands.map(commandText), newFailures: diff.newSignatures, resolvedFailures: diff.resolvedSignatures, unrunnableCommands: unrunnableCommands.map(commandText), timedOutCommands: timedOutCommands.map(commandText), reusedCommands: reusedCommands.map(commandText), relatedCommands: relatedCommands.map(commandText), closeout, closeoutError: closeoutNote, ...(noCommandsNote ? { note: noCommandsNote } : {}) }));
       const failed = diff.newSignatures.length > 0 || timedOutCommands.length > 0 || closeoutBlocked;
       if (!failed) deactivateAfterSuccessfulVerification();
       return failed ? 1 : 0;
     }
-    for (const command of reusedCommands) console.log(`ralph verify: reused the remembered result of "${commandText(command)}" from ${cachePath} (same HEAD and tree)`);
+    for (const command of reusedCommands) {
+      if (sharedCommands.includes(command)) console.log(`ralph verify: reused a pass of "${commandText(command)}" (same files)`);
+      else console.log(`ralph verify: reused the remembered result of "${commandText(command)}" from ${cachePath} (same HEAD and tree)`);
+    }
+    for (const command of relatedCommands) {
+      console.log(`ralph verify: ran only the tests related to the change for "${commandText(command)}"; the full suite runs once every story is complete`);
+    }
     // Report no commands case only when not outputting JSON (JSON case is above).
     if (commands.length === 0) {
       const message = 'no feedback commands: declare feedbackCommands in the PRD or add package.json build/lint/test scripts';

@@ -32,7 +32,7 @@ function markerPath(): string {
   return path.join(dir, '.omc', 'state', 'team-leader-transition', `${process.pid}.json`);
 }
 
-function readConfig(): { leader_session_id?: string; state_revision: number } {
+function readConfig(): { leader_session_id?: string; leader_process?: { pid: number }; state_revision: number } {
   return JSON.parse(fs.readFileSync(absPath(dir, TeamPaths.config(TEAM)), 'utf8'));
 }
 
@@ -70,7 +70,7 @@ interface PluginHookRun { stdout: string; stderr: string }
 // Runs a plugin hook script the way Claude Code does: the payload on stdin, the host pid in OMC_SESSION_OWNER_PID.
 // The hook's stdout and stderr come back so an assertion on its effect can print why the hook did nothing.
 // A run that does not start or exits non-zero throws with both streams in the message.
-function runPluginHook(script: string, payload: Record<string, unknown>): PluginHookRun {
+function runPluginHook(script: string, payload: Record<string, unknown>, env: Record<string, string> = {}): PluginHookRun {
   const run = spawnSync(process.execPath, [path.join(REPO_ROOT, 'scripts', script)], {
     input: JSON.stringify(payload),
     cwd: dir,
@@ -78,6 +78,7 @@ function runPluginHook(script: string, payload: Record<string, unknown>): Plugin
       ...process.env,
       CLAUDE_PLUGIN_ROOT: REPO_ROOT,
       OMC_SESSION_OWNER_PID: String(process.pid),
+      ...env,
     },
     encoding: 'utf8',
     timeout: 60_000,
@@ -89,7 +90,7 @@ function runPluginHook(script: string, payload: Record<string, unknown>): Plugin
 }
 
 beforeEach(() => {
-  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-team-leader-hooks-'));
+  dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'omc-team-leader-hooks-'));
   execFileSync('git', ['init', '-q'], { cwd: dir });
   previousOwnerPid = process.env.OMC_SESSION_OWNER_PID;
   process.env.OMC_SESSION_OWNER_PID = String(process.pid);
@@ -129,17 +130,31 @@ describe('team leader hand-over through the plugin hooks', () => {
     expect(readConfig().leader_session_id).toBe(NEW_SESSION);
     expect(fs.existsSync(markerPath())).toBe(false);
   });
+
+  it('scripts/session-start.mjs on /resume records OMC_SESSION_OWNER_PID as the leader pid of the teams the session leads', () => {
+    writeTeam(OLD_SESSION);
+
+    runPluginHook('session-start.mjs', {
+      session_id: OLD_SESSION,
+      transcript_path: path.join(dir, 'transcript.jsonl'),
+      cwd: dir,
+      hook_event_name: 'SessionStart',
+      source: 'resume',
+    }, { OMC_SESSION_OWNER_PID: String(process.ppid) });
+    expect(readConfig().leader_process?.pid).toBe(process.ppid);
+    expect(readConfig().state_revision).toBe(2);
+  });
 });
 
 // The hand-over runs from SessionStart before the workspace check, so a /clear or /resume outside git reaches it too. Each
 // SessionStart script runs from a copy in a temporary root with a stub dist/hooks/session-end/index.js. The stub records its
-// arguments, or throws, so the test shows what the script passes to the hand-over, with no build.
+// arguments and whether it got the abandon check, or throws, so the test shows what the script passes to the hand-over, with no build.
 const SESSION_START_SCRIPTS = ['scripts', 'template'] as const;
 const OUTSIDE_GIT_SESSION = '55555555-5555-4555-8555-555555555551';
 // The limit the SessionStart hook runs under (SESSION_START_HOOK_TIMEOUT_MS in scripts/session-start.mjs).
 const SESSION_START_LIMIT_MS = 5_000;
 
-interface HandOverCall { directory: string; sessionId: string; source: string }
+interface HandOverCall { directory: string; sessionId: string; source: string; isAbandonedType: string; abandonedAfterLimit: boolean | null }
 
 interface SessionStartOutsideGit {
   status: number | null;
@@ -156,9 +171,10 @@ function runSessionStartOutsideGit(
   stubThrows: boolean,
   stubHangs = false,
 ): SessionStartOutsideGit {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-handover-root-'));
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-handover-home-'));
-  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-handover-project-'));
+  const tmp = fs.realpathSync.native(os.tmpdir());
+  const root = fs.mkdtempSync(path.join(tmp, 'omc-handover-root-'));
+  const home = fs.mkdtempSync(path.join(tmp, 'omc-handover-home-'));
+  const project = fs.mkdtempSync(path.join(tmp, 'omc-handover-project-'));
   const callPath = path.join(root, 'handover-call.json');
   try {
     const hookPath = variant === 'scripts'
@@ -174,14 +190,24 @@ function runSessionStartOutsideGit(
     fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ type: 'module' }));
     fs.mkdirSync(path.join(root, 'dist', 'hooks', 'session-end'), { recursive: true });
     // A hand-over that is still running holds a timer, so the hook has to exit by itself once the hand-over limit passes.
+    // The call is written at process exit, so abandonedAfterLimit is what the check returns once the hook is over, after its limit.
     const stubBody = stubHangs
       ? '  setInterval(() => {}, 1_000);\n  await new Promise(() => {});'
       : stubThrows
         ? "  throw new Error('stub hand-over failed');"
-        : `  writeFileSync(${JSON.stringify(callPath)}, JSON.stringify({ directory, sessionId, source }));`;
+        : '';
     fs.writeFileSync(
       path.join(root, 'dist', 'hooks', 'session-end', 'index.js'),
-      `import { writeFileSync } from 'node:fs';\nexport async function rebindSessionOwnedTeamsOnTransition(directory, sessionId, source) {\n${stubBody}\n}\n`,
+      `import { writeFileSync } from 'node:fs';
+export async function rebindSessionOwnedTeamsOnTransition(directory, sessionId, source, isAbandoned) {
+  const call = { directory, sessionId, source, isAbandonedType: typeof isAbandoned };
+  process.on('exit', () => {
+    const abandonedAfterLimit = typeof isAbandoned === 'function' ? isAbandoned() : null;
+    writeFileSync(${JSON.stringify(callPath)}, JSON.stringify({ ...call, abandonedAfterLimit }));
+  });
+${stubBody}
+}
+`,
     );
 
     const started = Date.now();
@@ -218,10 +244,16 @@ function runSessionStartOutsideGit(
 }
 
 describe.each(SESSION_START_SCRIPTS)('session start hands a /clear or /resume over outside git (%s)', (variant) => {
-  it.each(['clear', 'resume'])('passes the directory, the session id and the source to the hand-over on %s', (source) => {
+  it.each(['clear', 'resume'])('passes the directory, the session id, the source and the abandon check to the hand-over on %s', (source) => {
     const result = runSessionStartOutsideGit(variant, source, false);
     expect(result.status, result.stderr).toBe(0);
-    expect(result.call).toEqual({ directory: result.project, sessionId: OUTSIDE_GIT_SESSION, source });
+    expect(result.call).toEqual({
+      directory: result.project,
+      sessionId: OUTSIDE_GIT_SESSION,
+      source,
+      isAbandonedType: 'function',
+      abandonedAfterLimit: false,
+    });
   }, 120_000);
 
   it('makes no hand-over call on startup', () => {
@@ -235,6 +267,7 @@ describe.each(SESSION_START_SCRIPTS)('session start hands a /clear or /resume ov
     expect(result.status, result.stderr).toBe(0);
     expect(result.elapsedMs).toBeLessThan(SESSION_START_LIMIT_MS);
     expect(result.stderr).toContain('[OMC] session-start: team leader hand-over not run: not finished in 2000 ms');
+    expect(result.call).toMatchObject({ isAbandonedType: 'function', abandonedAfterLimit: true });
     expect(JSON.parse(result.stdout.trim()).continue).toBe(true);
   }, 120_000);
 

@@ -17,19 +17,21 @@ import {
   wikiReadIndexTool,
   wikiToolsFor,
 } from '../../../tools/wiki-tools.js';
-import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
+import { notepadWriteWorkingTool } from '../../../tools/notepad-tools.js';
+import { clearWorktreeCache, folderProjectMemoryPath } from '../../../lib/worktree-paths.js';
 import { ingestKnowledge } from '../ingest.js';
 import { readPage, resolvePageFilename, serializePage, writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
-import { collectMemoryDocs, memoryIndexPath, memoryVectorState, searchMemoryWiki } from '../memory-index.js';
-import { readableMemoryPath, saveProjectMemory } from '../../project-memory/storage.js';
+import { collectMemoryDocs, foldText, memoryIndexPath, memoryVectorState, refreshIndex, searchMemoryWiki, tokensOf } from '../memory-index.js';
+import { loadProjectMemory, readableMemoryPath, saveProjectMemory } from '../../project-memory/storage.js';
+import { memoryEgress } from '../../../lib/external-policy.js';
 import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 
 const ENV_KEYS = [
   'OMC_MEMORY_INDEX', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE', 'OMC_STATE_DIR',
   'OMC_MEMORY_MMR', 'OMC_MEMORY_WEIGHT_STATED', 'OMC_MEMORY_WEIGHT_UNKNOWN',
   'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV', 'OMC_MEMORY_SCOPE', 'OMC_HOME', 'OMC_WIKI_HISTORY',
-  'OMC_OFF_RECORD', 'OMC_JEV_LOG_DIR', 'CLAUDE_CODE_SESSION_ID',
+  'OMC_OFF_RECORD', 'OMC_JEV_LOG_DIR', 'CLAUDE_CODE_SESSION_ID', 'OMC_MEMORY',
 ] as const;
 
 /** 1-based first and last line of the entry holding the marker: from the `    {` above it to the `    }` or `    },` below it. */
@@ -89,6 +91,17 @@ describe('memory index: FTS5 store, folding and switch', () => {
 
     expect(result.isError).toBeUndefined();
     expect(titles(result.content[0].text)[0]).toBe('Zażółć gęślą jaźń');
+  });
+
+  it('folds the hamza and madda of Arabic letters in the index and in the query alike', async () => {
+    process.env.OMC_MEMORY_INDEX = '1';
+    expect(foldText('أحمد')).toBe('احمد');
+    expect(tokensOf('إلى')).toEqual(tokensOf('الى'));
+    await add('أحمد', 'Kontakt do gościa.');
+
+    const result = await query('احمد');
+
+    expect(titles(result.content[0].text)).toEqual(['أحمد']);
   });
 
   it('ranks a title match above a page that has the word only in its content', async () => {
@@ -778,6 +791,22 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     expect(titles(result.content[0].text)[0]).toBe('Release plan');
   });
 
+  it('localOnly makes no request to the vector service, while building the index or answering the query', async () => {
+    await addPages();
+    const before = attempts;
+
+    const local = await searchMemoryWiki(root, 'canary', { limit: 5, localOnly: true, egress: memoryEgress(root, root) });
+
+    // 'canary' shares no word with a page: only a vector would find it, and none is asked for.
+    expect(local?.matches).toEqual([]);
+    expect(attempts).toBe(before);
+
+    const vector = await searchMemoryWiki(root, 'canary', { limit: 5, egress: memoryEgress(root, root) });
+
+    expect(vector?.matches[0]?.doc.title).toBe('Release plan');
+    expect(attempts).toBeGreaterThan(before);
+  });
+
   it('fills the vectors of an index built before OMC_EMBED_URL was set', async () => {
     delete process.env.OMC_EMBED_URL;
     delete process.env.OMC_EMBED_MODEL;
@@ -895,7 +924,7 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     expect(first.content[0].text).toContain('vector_paused: true');
     expect(second.content[0].text).toContain('vector_paused: true');
     expect(requests).toBe(sent);
-    expect(memoryVectorState(root).state).toBe('paused');
+    expect(memoryVectorState(root, memoryEgress(root, root)).state).toBe('paused');
   });
 
   it('uses keyword search only, with a warning, when OMC_EMBED_URL is not https or loopback', async () => {
@@ -925,7 +954,7 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     expect(titles(keyword.content[0].text)).toEqual(['Release plan']);
     expect(vector.content[0].text).toContain('No wiki pages match "canary".');
     expect(vector.content[0].text).not.toContain('vector_paused');
-    expect(memoryVectorState(root).state).toBe('off');
+    expect(memoryVectorState(root, memoryEgress(root, root)).state).toBe('off');
 
     // Control: once the session is on record again, the same endpoint is called and the vector finds the page.
     setOffRecord({ sessionId: session, offRecord: false });
@@ -1077,15 +1106,202 @@ describe('memory index: the history switch decides which pages are active', () =
   const titles = (text: string) => [...text.matchAll(/^### \d+\. (.*?) \(/gm)].map(m => m[1]);
   const search = (text: string) => wikiQueryIndexTool.handler({ query: text, workingDirectory: root });
 
-  it('follows the switch in both directions: a withdrawn page is served, hidden, then served again', async () => {
-    // The index is built with the switch off, so the withdrawn page is served; it must not stay served once the switch is on.
-    expect(titles((await search('refund')).content[0].text)).toEqual(['Refund rate']);
+  it('never serves a withdrawn page, with the history switch on or off', async () => {
+    // A withdrawn page is not active whatever the history switch says (isActivePage), so the index never holds it.
+    expect(titles((await search('refund')).content[0].text)).toEqual([]);
 
     process.env.OMC_WIKI_HISTORY = '1';
-    expect((await search('refund')).content[0].text).toContain('No wiki pages match "refund".');
+    expect(titles((await search('refund')).content[0].text)).toEqual([]);
 
     delete process.env.OMC_WIKI_HISTORY;
-    expect(titles((await search('refund')).content[0].text)).toEqual(['Refund rate']);
+    expect(titles((await search('refund')).content[0].text)).toEqual([]);
+  });
+});
+
+describe('memory index: readOnly, now, refreshIndex and the memory location', () => {
+  const DAY = 86_400_000;
+  const ENV_AND_HOME = [...ENV_KEYS, 'HOME', 'USERPROFILE'] as const;
+  let root: string;
+  let home: string;
+  let originalCwd: string;
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    for (const key of ENV_AND_HOME) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    home = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-loc-home-')));
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-loc-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    for (const key of ENV_AND_HOME) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const add = (title: string, content: string, workingDirectory = root) => wikiAddTool.handler({ title, content, workingDirectory });
+  const EMPTY = { matches: [], vectorPaused: false, searched: 0 };
+
+  it('readOnly answers empty and creates no index when there is none', async () => {
+    process.env.OMC_MEMORY_INDEX = '1';
+    await add('Deploy', 'Blue green deploy.');
+
+    const result = await searchMemoryWiki(root, 'deploy', { limit: 5, readOnly: true });
+
+    expect(result).toEqual(EMPTY);
+    expect(existsSync(memoryIndexPath(root))).toBe(false);
+  });
+
+  it('readOnly searches the index on disk as it is: a later page is not in it, and the file keeps its bytes', async () => {
+    process.env.OMC_MEMORY_INDEX = '1';
+    await add('Deploy', 'Blue green deploy.');
+    expect((await searchMemoryWiki(root, 'deploy', { limit: 5 }))?.matches).toHaveLength(1);
+    const bytes = readFileSync(memoryIndexPath(root));
+    await add('Rollback', 'Deploy rollback plan.');
+
+    const stale = await searchMemoryWiki(root, 'rollback', { limit: 5, readOnly: true });
+
+    expect(stale?.matches).toEqual([]);
+    expect(readFileSync(memoryIndexPath(root)).equals(bytes)).toBe(true);
+    expect((await searchMemoryWiki(root, 'rollback', { limit: 5 }))?.matches).toHaveLength(1);
+  });
+
+  it('refreshIndex builds the index of a root', async () => {
+    process.env.OMC_MEMORY_INDEX = '1';
+    await add('Deploy', 'Blue green deploy.');
+
+    await refreshIndex(root);
+
+    expect(existsSync(memoryIndexPath(root))).toBe(true);
+  });
+
+  it('reads freshness at now: a page one half-life old scores half of the same page updated now', async () => {
+    process.env.OMC_MEMORY_INDEX = '1';
+    const updated = Date.parse('2026-01-01T00:00:00.000Z');
+    writePage(root, {
+      filename: 'deploy.md',
+      frontmatter: {
+        title: 'Deploy', tags: [], created: new Date(updated).toISOString(), updated: new Date(updated).toISOString(),
+        sources: [], links: [], category: 'reference', confidence: 'medium', schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content: '\nBlue green deploy.\n',
+    });
+    const scoreAt = async (now: number) => (await searchMemoryWiki(root, 'deploy', { limit: 5, now }))?.matches[0]?.score;
+
+    const fresh = await scoreAt(updated);
+    const aged = await scoreAt(updated + 90 * DAY);
+
+    expect(fresh).toBeGreaterThan(0);
+    expect(aged).toBeCloseTo((fresh ?? 0) / 2, 10);
+  });
+
+  it('with OMC_MEMORY=1 a folder that is no repository keeps its memory in its own .omc and sees no notes of the shared ~/.omc', async () => {
+    const plain = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-loc-plain-')));
+    process.env.OMC_MEMORY = '1';
+    const sharedNote = {
+      version: '1.0.0', lastScanned: Date.now(), projectRoot: plain,
+      techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: [{ timestamp: 1, source: 'learned', category: 'runtime', content: 'Shared library note.' }],
+      directoryMap: {}, hotPaths: [], userDirectives: [],
+    };
+    try {
+      // The session runs in the folder, as the notepad test does: a folder outside the trusted repository is refused otherwise.
+      process.chdir(plain);
+      clearWorktreeCache();
+      const added = await add('Local deploy', 'Blue green deploy of this folder.', plain);
+      expect(added.isError === true ? added.content : undefined).toBeUndefined();
+      mkdirSync(join(home, '.omc'), { recursive: true });
+      writeFileSync(join(home, '.omc', 'project-memory.json'), JSON.stringify(sharedNote));
+
+      // Control: without OMC_MEMORY the folder falls back to the shared file, as before this change.
+      delete process.env.OMC_MEMORY;
+      process.env.OMC_MEMORY_INDEX = '1';
+      const shared = await searchMemoryWiki(plain, 'shared', { limit: 5, kinds: ['note'] });
+      expect(shared?.matches.map(match => match.doc.content)).toEqual(['Shared library note.']);
+
+      delete process.env.OMC_MEMORY_INDEX;
+      process.env.OMC_MEMORY = '1';
+      expect(memoryIndexPath(plain)).toBe(join(plain, '.omc', 'state', 'index', 'memory.db'));
+      const notes = await searchMemoryWiki(plain, 'shared', { limit: 5, kinds: ['note'] });
+      const pages = await searchMemoryWiki(plain, 'deploy', { limit: 5 });
+
+      expect(notes?.matches).toEqual([]);
+      expect(pages?.matches.map(match => match.doc.title)).toEqual(['Local deploy']);
+    } finally {
+      process.chdir(root);
+      clearWorktreeCache();
+      rmSync(plain, { recursive: true, force: true });
+    }
+  });
+
+  it('with OMC_MEMORY=1 a note the notepad tool writes in a folder that is no repository is found by the index', async () => {
+    const plain = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-loc-note-')));
+    process.env.OMC_MEMORY = '1';
+    // The session runs in the folder, as the notepad tool expects: its working directory is the folder itself.
+    process.chdir(plain);
+    clearWorktreeCache();
+    try {
+      const written = await notepadWriteWorkingTool.handler({ content: 'Blue green deploy notes.', workingDirectory: plain });
+      expect(written.content[0].text).toContain('Successfully added entry to Working Memory');
+
+      const notes = await searchMemoryWiki(plain, 'deploy', { limit: 5, kinds: ['notepad'] });
+      expect(notes?.matches.map(match => match.doc.path)).toEqual([join(plain, '.omc', 'notepad.md')]);
+    } finally {
+      process.chdir(root);
+      clearWorktreeCache();
+      rmSync(plain, { recursive: true, force: true });
+    }
+  });
+
+  it('with OMC_MEMORY=1 a folder that is no repository finds the project memory it kept before OMC_MEMORY, as reading it does', async () => {
+    const plain = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-loc-legacy-')));
+    process.env.OMC_MEMORY = '1';
+    try {
+      // Only the file the folder had before OMC_MEMORY exists: no own memory file and no shared ~/.omc file.
+      const legacy = folderProjectMemoryPath(plain);
+      mkdirSync(dirname(legacy), { recursive: true });
+      writeFileSync(legacy, JSON.stringify({
+        version: '1.0.0', lastScanned: Date.now(), projectRoot: plain,
+        techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+        build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+        conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+        structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+        customNotes: [{ timestamp: 1, source: 'learned', category: 'runtime', content: 'Legacy folder note.' }],
+        directoryMap: {}, hotPaths: [], userDirectives: [],
+      }));
+      expect(readableMemoryPath(plain)).toBe(legacy);
+
+      const read = (await loadProjectMemory(plain))?.customNotes.map(note => note.content);
+      const found = (await searchMemoryWiki(plain, 'legacy', { limit: 5, kinds: ['note'] }))?.matches.map(match => match.doc.content);
+
+      expect(read).toEqual(['Legacy folder note.']);
+      expect(found).toEqual(['Legacy folder note.']);
+    } finally {
+      rmSync(plain, { recursive: true, force: true });
+    }
+  });
+
+  it('with OMC_MEMORY=1 a search in the home directory answers empty and does not throw', async () => {
+    process.env.OMC_MEMORY = '1';
+
+    await expect(searchMemoryWiki(home, 'deploy', { limit: 5 })).resolves.toEqual(EMPTY);
   });
 });
 

@@ -146,6 +146,20 @@ describe('stop dispatcher (OMC_STOP_PRIMARY)', () => {
     });
   }, 30_000);
 
+  it('carries the instruction of a deferred block that has no reason, in hookSpecificOutput.additionalContext', () => {
+    emitStub('context-guard-stop', { decision: 'block', reason: 'A' });
+    emitStub('persistent-mode', { decision: 'block', hookSpecificOutput: { hookEventName: 'Stop', additionalContext: 'U' } });
+
+    const { output } = runDispatch(dispatcherEnv(true));
+
+    expect(output).toEqual({ decision: 'block', reason: 'A\nU\nDeferred: persistent-mode' });
+    expect(decisionRows().at(-1)).toMatchObject({
+      outcome: 'block',
+      winner: 'context-guard-stop',
+      deferred: ['persistent-mode'],
+    });
+  }, 30_000);
+
   it('passes a single block through and names the held one-time source as deferred', () => {
     enableCodeSimplifier();
     emitStub('persistent-mode', { decision: 'block', reason: 'P' });
@@ -389,6 +403,29 @@ describe('combineStopOutputs', () => {
         result('persistent-mode', 'block', { decision: 'block', reason: 'P' }),
       ]),
     ).toEqual({ decision: 'block', reason: 'W\nP\nDeferred: persistent-mode' });
+  });
+
+  it('carries the instruction of a deferred block without a reason, and prefers the reason when both are set', () => {
+    const instruction = { hookEventName: 'Stop', additionalContext: 'U' };
+    expect(
+      combineStopOutputs([
+        result('context-guard-stop', 'block', { decision: 'block', reason: 'X' }),
+        result('persistent-mode', 'block', { decision: 'block', hookSpecificOutput: instruction }),
+      ]),
+    ).toEqual({ decision: 'block', reason: 'X\nU\nDeferred: persistent-mode' });
+    expect(
+      combineStopOutputs([
+        result('context-guard-stop', 'block', { decision: 'block', reason: 'X' }),
+        result('persistent-mode', 'block', { decision: 'block', reason: 'P', hookSpecificOutput: instruction }),
+      ]),
+    ).toEqual({ decision: 'block', reason: 'X\nP\nDeferred: persistent-mode' });
+    // A budget stop still leaves persistent-mode out, instruction included.
+    expect(
+      combineStopOutputs([
+        result('budget-guard', 'block', { decision: 'block', reason: 'B' }),
+        result('persistent-mode', 'block', { decision: 'block', hookSpecificOutput: instruction }),
+      ]),
+    ).toEqual({ decision: 'block', reason: 'B\nDeferred: persistent-mode' });
   });
 
   it('gives a single block with the joined system messages of all sources', () => {

@@ -1,7 +1,7 @@
 ---
 name: team
 description: N coordinated agents on shared task list using Claude Code implicit agent teams
-argument-hint: "[N:agent-type] [ralph] <task description>"
+argument-hint: "[N:agent-type[@host]] [ralph] <task description>"
 aliases: []
 level: 4
 ---
@@ -24,6 +24,7 @@ The `swarm` compatibility alias was removed in #1131.
 
 - **N** - Number of teammate agents (1 to `team.ops.maxAgents`, default 20). Optional; when omitted, N is auto-sized to min(decomposition estimate, `team.ops.maxAgents`).
 - **agent-type** - OMC agent to spawn for the `team-exec` stage (e.g., executor, debugger, designer, codex, gemini, antigravity). Optional; defaults to stage-aware routing. Use `codex` to spawn Codex CLI workers, `gemini` for Gemini CLI workers (enterprise/API-key tier), or `antigravity` for Antigravity CLI (`agy`) workers (Google's successor to the Gemini CLI; requires respective CLIs installed). See Stage Agent Routing below.
+- **@host[:/abs/repo]** - Optional, after the agent type. Use it only when the user names that machine, which must be in the user ssh registry (`omc ssh add`). Such workers are never native: pass the spec to `omc team` and follow CLI workers below. Setup: docs/TOOLS.md, section Remote team workers.
 - **task** - High-level task to decompose and distribute among teammates
 - **ralph** - Optional modifier. When present, wraps the team pipeline in Ralph's persistence loop (retry on failure, architect verification before completion). See Team + Ralph Composition below.
 
@@ -41,6 +42,8 @@ The `swarm` compatibility alias was removed in #1131.
 /team 2:gemini "redesign the UI components"
 # With Antigravity CLI workers (requires: install per https://antigravity.google)
 /team 2:antigravity "redesign the UI components"
+# Codex worker on host build; the claude worker runs here
+/team 1:claude,1:codex@build "fix the login tests"
 # Mixed: Codex for backend analysis, Gemini/Antigravity for frontend (delegate per-task with /oh-my-claudecode:ask)
 ```
 
@@ -53,6 +56,8 @@ The architecture diagram of the team runtime is in `reference.md`, section `Arch
 Team is the OMC authority for parallel, staged execution. Use the deterministic conflict policies `refuse`, `adopt_existing`, and `artifact_only` rather than non-deterministic warning handling. If a task mentions Claude Code `/goal`, Ralph, or artifact-only Ultragoal, keep Team as the primary loop authority unless the leader explicitly hands off. Use `/goal` only as a documented native Claude Code handoff target or as visible evidence from the lead session; do not claim the `/goal` evaluator independently runs commands, reads files, or replaces `team-verify` / `team-fix`. Artifact-only Ultragoal references should be treated as durable goal ledger/checkpoint/evidence artifacts, not as worker execution by themselves.
 
 ## Staged Pipeline (Canonical Team Runtime)
+
+If `OMC_PUSH_CHECK=1` is set, this run must end with a push or pull request, and no push check result is in context, run `omc doctor push --pr` once before the work and tell the user about a failure; otherwise run nothing and say nothing about it.
 
 Team execution follows a staged pipeline:
 
@@ -156,6 +161,7 @@ The following initialization phases apply only to a new run with no active, scop
 - Extract **N** (agent count), validate 1 to `team.ops.maxAgents` (default 20); the auto-sized N in Phase 2 is capped there too
 - Extract **agent-type**, validate it maps to a known OMC subagent
 - Extract **task** description
+- Pass an `@host` spec to `omc team` unchanged; if omc refuses the host, report it and start no local replacement.
 
 ### Phase 2: Analyze & Decompose
 
@@ -236,20 +242,7 @@ Create task list entries for each subtask using TodoWrite or the active task-lis
 }
 ```
 
-**Response stores a task file (e.g. `1.json`):**
-
-```json
-{
-  "id": "1",
-  "subject": "Fix type errors in src/auth/",
-  "description": "Fix all TypeScript errors in src/auth/login.ts...",
-  "activeForm": "Fixing auth type errors",
-  "owner": "",
-  "status": "pending",
-  "blocks": [],
-  "blockedBy": []
-}
-```
+The stored task file (e.g. `1.json`) also carries `id`, `owner`, `status`, `blocks` and `blockedBy`.
 
 For tasks with dependencies, update the active task-list entries after creation:
 
@@ -283,15 +276,6 @@ Spawn N teammates directly using the Agent/Task tool with distinct `name` values
 }
 ```
 
-**Response:**
-
-```json
-{
-  "agent_id": "worker-1",
-  "name": "worker-1"
-}
-```
-
 **Side effects:**
 
 - Teammate is spawned into the session's implicit Claude Code team
@@ -319,6 +303,12 @@ The lead orchestrator monitors progress through two channels:
 - **Unblock a teammate:** Send a message with guidance or missing context through the active team surface
 - **Reassign work:** If a teammate finishes early, update the task-list entry to assign pending work to them and notify through the active team surface
 - **Handle failures:** If a teammate reports failure, reassign the task or spawn a replacement
+
+#### CLI workers (`omc team`)
+
+The polling above is for native teammates. After `omc team` starts CLI workers, run `omc team wait <team-name>` with Bash `run_in_background: true`, then end your turn. Claude Code wakes you when the command exits. Read `reason` and `next`, act on them, and start the wait again while tasks remain open, also after reason `timeout` (without `--timeout` the wait ends by itself after 90 minutes). Accept reasons you do not know and follow `next`. Do not poll `omc team status`.
+
+In an unattended session, pass `--timeout 25` and a Bash `timeout` of 1800000, because Claude Code limits background commands there.
 
 #### Task Watchdog Policy
 
@@ -359,19 +349,13 @@ When all real tasks (non-internal) are completed or failed:
 
 1. **Verify results** -- Check that all real tasks (non-internal) are marked `completed` in TodoWrite or the active task-list surface. For a verification or measurement result, drop any result that omits the exact SHAs or method its brief names and respawn that worker once through the active team surface. After a second miss, record an explicit non-pass gap; a completion summary is not a pass.
 2. **Sentinel readiness** -- Only when the raw config sets `guards.sentinel.enabled` to `true` (read the files as Step 7.7 of `skills/ralph/SKILL.md` describes). First write `.omc/state/factcheck/claims.json` from this run's facts, in the format of Step 7.7 of `skills/ralph/SKILL.md`, then run `omc factcheck --claims .omc/state/factcheck/claims.json` from the project root, then run `omc factcheck readiness`. A gate that did not run stays `false`. A FAIL verdict or a not-ready result is a blocker: report it with the command output and the missing evidence, then continue with shutdown and cleanup. Do not loop back to team-fix for it and do not announce success.
-3. **Shutdown teammates** -- Send `shutdown_request` to each active teammate through the active team surface:
-   ```json
-   {
-     "type": "shutdown_request",
-     "recipient": "worker-1",
-     "content": "All work complete, shutting down team"
-   }
-   ```
-4. **Await responses** -- Each teammate responds with `shutdown_response(approve: true)` and terminates
-5. **Clean up** -- After the graceful shutdown pass, follow the Team flow in
+3. **Leader mailbox** -- For omc team workers, run omc team status and read and mark every unread report first.
+4. **Shutdown teammates** -- Send each active teammate the `shutdown_request` from Shutdown Protocol, Step 2, through the active team surface.
+5. **Await responses** -- Each teammate responds with `shutdown_response(approve: true)` and terminates
+6. **Clean up** -- After the graceful shutdown pass, follow the Team flow in
    `skills/cancel/SKILL.md` for the selected session and any linked Ralph;
    native Claude Code 2.1.178+ has no `TeamDelete`.
-6. **Report summary** -- Present results to the user
+7. **Report summary** -- Present results to the user
 
 ## Agent Preamble
 
@@ -542,11 +526,6 @@ Team cancellation is defined only by the flow in
 graceful and forced waits, session-scoped protected clears, Team-first linked
 Ralph handling, all-session authorization, and unresolved-session gate.
 Handoffs survive cancellation; uncaptured Team roots remain protected.
-
-### Linked Mode Cancellation (Team + Ralph)
-
-The linked-Ralph dependency is covered by that same canonical flow; do not
-restate a second session-operation recipe here.
 
 ## Configuration
 

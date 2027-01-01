@@ -449,11 +449,14 @@ async function answer(
     save();
   }
   const segments = splitReply(run.stdout);
+  // Every segment is attempted: an unknown one does not cut off the rest, which would otherwise never be posted. A segment
+  // whose outcome is unknown is never sent again, because its comment may have landed.
+  let firstUnknown: { error?: string } | undefined;
   for (const [index, segment] of segments.entries()) {
-    // Stops at the first segment whose outcome is unknown: the rest would follow a comment that may not have landed.
     const delivery = postOnce(options, claims, `${request.key}:reply:${index}`, request, segment);
-    if (delivery.outcome === "unknown") return { ...base, outcome: "send_unknown", error: delivery.error };
+    if (delivery.outcome === "unknown") firstUnknown ??= delivery;
   }
+  if (firstUnknown) return { ...base, outcome: "send_unknown", error: firstUnknown.error };
   return { ...base, outcome: "answered", segments: segments.length };
 }
 

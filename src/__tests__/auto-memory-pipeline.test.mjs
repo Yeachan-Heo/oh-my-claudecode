@@ -1,12 +1,13 @@
+/* global process */
 // Autonomous project memory pipeline (scripts/auto-memory.mjs) with a fake claude binary (OMC_CLAUDE_CHILD_BIN): the real
 // claude is never started. The fake records its arguments and environment and answers with the text given in the environment.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
-import process from 'node:process';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { URL, fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { afterAll, describe, expect, it } from 'vitest';
 import { condense } from '../../scripts/auto-memory.mjs';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
@@ -121,7 +122,7 @@ const boxes = [];
 
 // A sandbox: HOME, the Claude config directory, a fake binary, a project without git, and the call log.
 function sandbox() {
-  const root = mkdtempSync(join(tmpdir(), 'auto-memory-pipeline-'));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'auto-memory-pipeline-')));
   boxes.push(root);
   const bin = join(root, 'claude-fake.cjs');
   writeFileSync(bin, FAKE);
@@ -146,8 +147,8 @@ function writeSession(box, project, sid, { idleMs, firstUser = 'Fix the build.' 
   const file = join(dir, `${sid}.jsonl`);
   const stamp = new Date().toISOString();
   writeFileSync(file, [
-    JSON.stringify({ type: 'user', timestamp: stamp, message: { role: 'user', content: firstUser } }),
-    JSON.stringify({ type: 'assistant', timestamp: stamp, message: { role: 'assistant', content: [{ type: 'text', text: 'Done: the build uses tabs.' }] } }),
+    JSON.stringify({ type: 'user', timestamp: stamp, cwd: realpathSync(project), message: { role: 'user', content: firstUser } }),
+    JSON.stringify({ type: 'assistant', timestamp: stamp, cwd: realpathSync(project), message: { role: 'assistant', content: [{ type: 'text', text: 'Done: the build uses tabs.' }] } }),
   ].join('\n') + '\n');
   const at = new Date(Date.now() - idleMs);
   utimesSync(file, at, at);
@@ -164,6 +165,7 @@ function run(box, args, extraEnv = {}) {
   const env = {
     ...process.env,
     HOME: box.home,
+    USERPROFILE: box.home,
     CLAUDE_CONFIG_DIR: box.cfg,
     OMC_AUTO_MEMORY: '1',
     OMC_CLAUDE_CHILD_BIN: box.bin,
@@ -181,6 +183,81 @@ const rebuild = (box, project, extra = [], env = {}) => run(box, ['--rebuild', '
 function calls(box) {
   if (!existsSync(box.log)) return [];
   return readFileSync(box.log, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+}
+
+const SESSION_START = fileURLToPath(new URL('../../scripts/session-start.mjs', import.meta.url));
+
+// Records the command and arguments of every process the session start launches, then launches it as it would. It is loaded in the
+// start with NODE_OPTIONS=--require, so a rebuild that the start would have launched is visible even when it refuses to run.
+const SPAWN_SPY = `'use strict';
+const { appendFileSync } = require('node:fs');
+const childProcess = require('node:child_process');
+const spawn = childProcess.spawn;
+childProcess.spawn = function spawnRecorded(command, args) {
+  if (process.env.SPAWN_LOG) appendFileSync(process.env.SPAWN_LOG, JSON.stringify([command, ...(Array.isArray(args) ? args : [])]) + '\\n');
+  return spawn.apply(this, arguments);
+};
+require('node:module').syncBuiltinESMExports();
+`;
+
+// A sandbox for a session start: the plugin root with the dist stubs the start loads, and the spawn spy.
+function sessionBox() {
+  const box = sandbox();
+  const plugin = join(box.root, 'plugin');
+  const hooks = join(plugin, 'dist', 'hooks');
+  mkdirSync(join(hooks, 'project-memory'), { recursive: true });
+  mkdirSync(join(hooks, 'rules-injector'), { recursive: true });
+  writeFileSync(join(plugin, 'package.json'), JSON.stringify({ type: 'module' }));
+  writeFileSync(join(hooks, 'project-memory', 'storage.js'), "export async function loadProjectMemory() { return { customNotes: [{ category: 'note', content: 'kept' }] }; }\n");
+  writeFileSync(join(hooks, 'project-memory', 'detector.js'), 'export async function detectProjectEnvironment() { return null; }\n');
+  writeFileSync(join(hooks, 'project-memory', 'formatter.js'), "export function formatContextSummary() { return 'PROJECT-SUMMARY'; }\nexport function formatContextSummaryWithFrame() { return 'FRAME-TEXT\\n\\nPROJECT-SUMMARY'; }\n");
+  writeFileSync(join(hooks, 'rules-injector', 'finder.js'), 'export function findProjectRoot(directory) { return directory; }\n');
+  const spy = join(box.root, 'spawn-spy.cjs');
+  writeFileSync(spy, SPAWN_SPY);
+  return { ...box, plugin, spy, spawns: join(box.root, 'spawns.jsonl') };
+}
+
+// One SessionStart of a main session in `cwd`, with the switch on under OMC_MEMORY=1: the memory location decides the store.
+function sessionStart(box, cwd, extraEnv = {}) {
+  return spawnSync(process.execPath, [SESSION_START], {
+    input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'sess-memory', cwd }),
+    cwd,
+    encoding: 'utf8',
+    timeout: 60000,
+    env: {
+      ...process.env,
+      HOME: box.home,
+      USERPROFILE: box.home,
+      CLAUDE_CONFIG_DIR: box.cfg,
+      CLAUDE_PLUGIN_ROOT: box.plugin,
+      OMC_STATE_DIR: '',
+      OMC_NOTIFY: '0',
+      OMC_HOOK_BACKGROUND_CHILD: '',
+      OMC_AUTO_MEMORY: '1',
+      OMC_MEMORY: '1',
+      OMC_CLAUDE_CHILD_BIN: box.bin,
+      FAKE_LOG: box.log,
+      NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require "${box.spy.replace(/\\/g, '/')}"`.trim(),
+      SPAWN_LOG: box.spawns,
+      ...extraEnv,
+    },
+  });
+}
+
+// The rebuilds that the session starts launched so far.
+function rebuildSpawns(box) {
+  if (!existsSync(box.spawns)) return [];
+  return readFileSync(box.spawns, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line))
+    .filter((argv) => argv.some((arg) => String(arg).endsWith('auto-memory.mjs')));
+}
+
+async function waitFor(condition, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (condition()) return true;
+    await delay(100);
+  }
+  return condition();
 }
 
 describe('auto memory pipeline: switch and selection', () => {
@@ -612,5 +689,281 @@ describe('auto memory daily run and consent', () => {
     const on = rebuild(box, box.project, [], { OMC_AUTO_MEMORY: '' });
     expect(on.status).toBe(0);
     expect(calls(box).length).toBeGreaterThan(0);
+  }, 120000);
+});
+
+describe('auto memory under OMC_MEMORY=1: the store follows the memory location', () => {
+  const memory = { OMC_MEMORY: '1' };
+  // The store of a project under omcRoot: <omcRoot>/auto-memory/<basename>-<sha256(realpath) first 16 hex characters>.
+  const storeIn = (omcRoot, project) => {
+    const hash = createHash('sha256').update(realpathSync(project)).digest('hex').slice(0, 16);
+    return join(omcRoot, 'auto-memory', `${basename(project)}-${hash}`);
+  };
+  const git = (cwd, args) => {
+    const result = spawnSync('git', args, { cwd, encoding: 'utf8' });
+    if (result.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${result.stderr}`);
+  };
+
+  it('keeps the store in <folder>/.omc for a folder that is no repository, not in the home state root', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const built = rebuild(box, box.project, [], memory);
+    expect(built.status).toBe(0);
+    expect(JSON.parse(built.stdout.trim()).extracted).toBe(1);
+    expect(existsSync(join(storeIn(join(box.project, '.omc'), box.project), 'raw', 'old.md'))).toBe(true);
+    expect(existsSync(storeOf(box, box.project))).toBe(false);
+    expect(run(box, ['view', '--project', box.project], memory).stdout).toContain('Summary line.');
+  }, 120000);
+
+  it('shares the store of a repository with its linked worktree: a rebuild in the worktree is viewed from the main checkout', () => {
+    const box = sandbox();
+    const repo = join(box.root, 'repo');
+    const worktree = join(box.root, 'linked');
+    mkdirSync(repo, { recursive: true });
+    git(repo, ['init', '-q']);
+    git(repo, ['-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    git(repo, ['worktree', 'add', '-q', '-b', 'linked', worktree]);
+    writeSession(box, worktree, 'old', { idleMs: 20 * HOUR });
+    const built = rebuild(box, worktree, [], memory);
+    expect(built.status).toBe(0);
+    expect(JSON.parse(built.stdout.trim()).extracted).toBe(1);
+    expect(run(box, ['view', '--project', repo], memory).stdout).toContain('Summary line.');
+    expect(run(box, ['view', '--project', worktree], memory).stdout).toContain('Summary line.');
+  }, 120000);
+
+  it('reads the sessions of every checkout of a repository, each from the directory it ran in, and names each session once', () => {
+    const box = sandbox();
+    const repo = join(box.root, 'repo');
+    const worktree = join(box.root, 'linked');
+    const sub = join(repo, 'sub');
+    mkdirSync(repo, { recursive: true });
+    git(repo, ['init', '-q']);
+    git(repo, ['-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    git(repo, ['worktree', 'add', '-q', '-b', 'linked', worktree]);
+    mkdirSync(sub);
+    writeSession(box, repo, 'main-old', { idleMs: 20 * HOUR });
+    writeSession(box, worktree, 'linked-old', { idleMs: 20 * HOUR });
+    writeSession(box, sub, 'sub-old', { idleMs: 20 * HOUR });
+    expect(run(box, ['gaps', '--project', repo], memory).stdout.split('\n').filter(Boolean).sort()).toEqual(['linked-old', 'main-old', 'sub-old']);
+    const built = rebuild(box, sub, [], memory);
+    expect(built.status).toBe(0);
+    expect(JSON.parse(built.stdout.trim()).extracted).toBe(3);
+    expect(run(box, ['gaps', '--project', repo], memory).stdout.trim()).toBe('');
+  }, 120000);
+
+  it('a bare repository reads the sessions of its worktrees; its own entry in the listing is no checkout', () => {
+    const box = sandbox();
+    const repo = join(box.root, 'repo');
+    const bare = join(box.root, 'bare.git');
+    const worktree = join(box.root, 'linked');
+    mkdirSync(repo, { recursive: true });
+    git(repo, ['init', '-q']);
+    git(repo, ['-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    git(box.root, ['clone', '-q', '--bare', repo, bare]);
+    git(bare, ['worktree', 'add', '-q', '-b', 'linked', worktree]);
+    writeSession(box, worktree, 'linked-old', { idleMs: 20 * HOUR });
+    const built = rebuild(box, bare, [], memory);
+    expect(built.status).toBe(0);
+    expect(JSON.parse(built.stdout.trim()).extracted).toBe(1);
+    expect(run(box, ['gaps', '--project', bare], memory).stdout.trim()).toBe('');
+  }, 120000);
+
+  it('under OMC_MEMORY=1 a promoted draft goes into the worktree the command runs in, not into the main checkout', () => {
+    const box = sandbox();
+    const repo = join(box.root, 'repo');
+    const worktree = join(box.root, 'linked');
+    mkdirSync(repo, { recursive: true });
+    git(repo, ['init', '-q']);
+    git(repo, ['-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    git(repo, ['worktree', 'add', '-q', '-b', 'linked', worktree]);
+    writeSession(box, worktree, 'old', { idleMs: 20 * HOUR });
+    const summary = 'Build notes.\nSKILLS:\n## release-checklist\nRun the tests before tagging.\n';
+    expect(rebuild(box, worktree, [], { ...memory, FAKE_SUMMARY: summary }).status).toBe(0);
+    expect(run(box, ['skills', 'list', '--project', worktree], memory).stdout).toContain('release-checklist');
+    const promoted = run(box, ['skills', 'promote', 'release-checklist', '--project', worktree], memory);
+    expect(promoted.status, promoted.stderr).toBe(0);
+    expect(existsSync(join(worktree, '.omc', 'skills', 'release-checklist.md'))).toBe(true);
+    expect(existsSync(join(repo, '.omc', 'skills', 'release-checklist.md'))).toBe(false);
+  }, 120000);
+
+  it('the security switch in the main checkout refuses a remote endpoint for a rebuild that runs in a linked worktree', () => {
+    const box = sandbox();
+    const repo = join(box.root, 'repo');
+    const worktree = join(box.root, 'linked');
+    mkdirSync(repo, { recursive: true });
+    git(repo, ['init', '-q']);
+    git(repo, ['-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    git(repo, ['worktree', 'add', '-q', '-b', 'linked', worktree]);
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    writeFileSync(join(repo, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+    const endpoints = join(box.root, 'endpoints.jsonc');
+    writeFileSync(endpoints, JSON.stringify({ primary: 'main', profiles: { main: { baseUrl: 'https://example.test/v1', model: 'm1', keySlots: [1], remoteOk: true } } }));
+    writeSession(box, worktree, 'old', { idleMs: 20 * HOUR });
+    const result = rebuild(box, worktree, [], { ...memory, OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: endpoints, OMC_ENDPOINT_KEY_1: 'k1' });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('security.disableExternalLLM');
+    expect(calls(box)).toHaveLength(0);
+    expect(existsSync(join(repo, '.omc', 'auto-memory'))).toBe(false);
+  }, 120000);
+
+  it('a lean worker start outside a workspace leaves the memory block out; the same start without the lean mode shows it', () => {
+    const box = sessionBox();
+    const store = storeIn(join(box.project, '.omc'), box.project);
+    mkdirSync(store, { recursive: true });
+    writeFileSync(join(store, 'memory_summary.md'), 'Remembered decision.\n');
+    const plain = sessionStart(box, box.project);
+    expect(plain.status, plain.stderr).toBe(0);
+    expect(plain.stdout).toContain('[AUTO MEMORY]');
+    const lean = sessionStart(box, box.project, { OMC_TEAM_WORKER: '1', OMC_WORKER_LEAN_START: '1' });
+    expect(lean.status, lean.stderr).toBe(0);
+    expect(lean.stdout).not.toContain('[AUTO MEMORY]');
+  }, 120000);
+
+  it('reads a session started in a deep subdirectory, and leaves out a neighbour with a similar name and a nested repository with its own memory', () => {
+    const box = sandbox();
+    const repo = join(box.root, 'repo');
+    const deep = join(repo, 'a', 'b');
+    const neighbour = join(box.root, 'repo-2');
+    const nested = join(repo, 'vendor', 'lib');
+    mkdirSync(deep, { recursive: true });
+    mkdirSync(neighbour, { recursive: true });
+    mkdirSync(nested, { recursive: true });
+    git(repo, ['init', '-q']);
+    git(repo, ['-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    git(nested, ['init', '-q']);
+    writeSession(box, deep, 'deep-old', { idleMs: 20 * HOUR });
+    writeSession(box, neighbour, 'neighbour-old', { idleMs: 20 * HOUR });
+    writeSession(box, nested, 'nested-old', { idleMs: 20 * HOUR });
+    expect(run(box, ['gaps', '--project', repo], memory).stdout.split('\n').filter(Boolean)).toEqual(['deep-old']);
+    const built = rebuild(box, repo, [], memory);
+    expect(built.status).toBe(0);
+    expect(JSON.parse(built.stdout.trim()).extracted).toBe(1);
+    expect(run(box, ['gaps', '--project', repo], memory).stdout.trim()).toBe('');
+  }, 120000);
+
+  it('a transcript directory shared by two projects whose paths encode to one name yields only the sessions of this project', () => {
+    const box = sandbox();
+    const own = join(box.root, 'a-b');
+    const other = join(box.root, 'a', 'b');
+    mkdirSync(own, { recursive: true });
+    mkdirSync(other, { recursive: true });
+    writeSession(box, other, 'aaa-other', { idleMs: 20 * HOUR });
+    writeSession(box, own, 'zzz-own', { idleMs: 20 * HOUR });
+    expect(run(box, ['gaps', '--project', own], memory).stdout.split('\n').filter(Boolean)).toEqual(['zzz-own']);
+    const built = rebuild(box, own, [], memory);
+    expect(built.status).toBe(0);
+    expect(JSON.parse(built.stdout.trim()).extracted).toBe(1);
+    expect(existsSync(join(storeIn(join(own, '.omc'), own), 'raw', 'aaa-other.md'))).toBe(false);
+  }, 120000);
+
+  it('a session file without any cwd is left out, and the sessions after it in the same directory are still read', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'zzz-own', { idleMs: 20 * HOUR });
+    const bare = join(transcriptDir(box, box.project), 'aaa-nocwd.jsonl');
+    writeFileSync(bare, JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), message: { role: 'user', content: 'Fix the build.' } }) + '\n');
+    const at = new Date(Date.now() - 20 * HOUR);
+    utimesSync(bare, at, at);
+    expect(run(box, ['gaps', '--project', box.project], memory).stdout.split('\n').filter(Boolean)).toEqual(['zzz-own']);
+    const built = rebuild(box, box.project, [], memory);
+    expect(built.status).toBe(0);
+    expect(JSON.parse(built.stdout.trim()).extracted).toBe(1);
+  }, 120000);
+
+  it('without OMC_MEMORY the shared transcript directory is read whole, as before: every session in it is listed, with or without a cwd', () => {
+    const box = sandbox();
+    const own = join(box.root, 'a-b');
+    const other = join(box.root, 'a', 'b');
+    mkdirSync(own, { recursive: true });
+    mkdirSync(other, { recursive: true });
+    writeSession(box, other, 'aaa-other', { idleMs: 20 * HOUR });
+    writeSession(box, own, 'zzz-own', { idleMs: 20 * HOUR });
+    const bare = join(transcriptDir(box, own), 'mmm-nocwd.jsonl');
+    writeFileSync(bare, JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), message: { role: 'user', content: 'Fix the build.' } }) + '\n');
+    const at = new Date(Date.now() - 20 * HOUR);
+    utimesSync(bare, at, at);
+    const off = { OMC_MEMORY: '' };
+    expect(run(box, ['gaps', '--project', own], off).stdout.split('\n').filter(Boolean).sort()).toEqual(['aaa-other', 'mmm-nocwd', 'zzz-own']);
+    const built = rebuild(box, own, [], off);
+    expect(built.status).toBe(0);
+    expect(JSON.parse(built.stdout.trim()).extracted).toBe(3);
+  }, 120000);
+
+  it('the security switch in the directory of a subdirectory session refuses a remote endpoint for the rebuild', () => {
+    const box = sandbox();
+    const repo = join(box.root, 'repo');
+    const deep = join(repo, 'a', 'b');
+    mkdirSync(deep, { recursive: true });
+    git(repo, ['init', '-q']);
+    git(repo, ['-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    mkdirSync(join(deep, '.claude'), { recursive: true });
+    writeFileSync(join(deep, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+    const endpoints = join(box.root, 'endpoints.jsonc');
+    writeFileSync(endpoints, JSON.stringify({ primary: 'main', profiles: { main: { baseUrl: 'https://example.test/v1', model: 'm1', keySlots: [1], remoteOk: true } } }));
+    writeSession(box, deep, 'deep-old', { idleMs: 20 * HOUR });
+    const result = rebuild(box, repo, [], { ...memory, OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: endpoints, OMC_ENDPOINT_KEY_1: 'k1' });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('security.disableExternalLLM');
+    expect(calls(box)).toHaveLength(0);
+  }, 120000);
+
+  it('names an earlier store of a folder without reading or removing it: view and clear print its path', () => {
+    const box = sandbox();
+    const earlier = storeOf(box, box.project);
+    mkdirSync(earlier, { recursive: true });
+    writeFileSync(join(earlier, 'memory_summary.md'), 'Earlier summary.\n');
+    const viewed = run(box, ['view', '--project', box.project], memory);
+    expect(viewed.status).toBe(0);
+    expect(viewed.stdout).toContain(earlier);
+    expect(viewed.stdout).not.toContain('Earlier summary.');
+    const cleared = run(box, ['clear', '--project', box.project], memory);
+    expect(cleared.status).toBe(0);
+    expect(cleared.stdout).toContain(earlier);
+    expect(readFileSync(join(earlier, 'memory_summary.md'), 'utf8')).toBe('Earlier summary.\n');
+  });
+
+  it('refuses a home directory: nothing is read, written or started, and the command says why', () => {
+    const box = sandbox();
+    mkdirSync(box.home, { recursive: true });
+    writeSession(box, box.home, 'old', { idleMs: 20 * HOUR });
+    const rebuilt = rebuild(box, box.home, [], memory);
+    expect(rebuilt.status).toBe(2);
+    expect(rebuilt.stderr).toContain('did not run');
+    expect(calls(box)).toHaveLength(0);
+    expect(existsSync(join(box.home, '.omc'))).toBe(false);
+    const viewed = run(box, ['view', '--project', box.home], memory);
+    expect(viewed.status).toBe(2);
+    expect(viewed.stderr).toContain('did not run');
+  });
+
+  it('a session start in a refused home directory launches no rebuild, while the same start in a folder launches one', async () => {
+    const box = sessionBox();
+    mkdirSync(box.home, { recursive: true });
+    writeSession(box, box.home, 'old', { idleMs: 20 * HOUR });
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const atHome = sessionStart(box, box.home);
+    expect(atHome.status, atHome.stderr).toBe(0);
+    expect(rebuildSpawns(box)).toHaveLength(0);
+    expect(existsSync(join(box.home, '.omc', 'auto-memory'))).toBe(false);
+    expect(calls(box)).toHaveLength(0);
+
+    const inFolder = sessionStart(box, box.project);
+    expect(inFolder.status, inFolder.stderr).toBe(0);
+    expect(rebuildSpawns(box)).toHaveLength(1);
+    expect(await waitFor(() => existsSync(join(storeIn(join(box.project, '.omc'), box.project), 'memory_summary.md')), 60000)).toBe(true);
+  }, 120000);
+
+  it('two session starts on one day make one refresh in the memory store', async () => {
+    const box = sessionBox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const store = storeIn(join(box.project, '.omc'), box.project);
+    expect(sessionStart(box, box.project).status).toBe(0);
+    expect(await waitFor(() => existsSync(join(store, 'memory_summary.md')), 60000)).toBe(true);
+    // The day mark sits in the store the rebuild wrote, so the second start on the same day launches no rebuild.
+    expect(sessionStart(box, box.project).status).toBe(0);
+    await delay(1500);
+    expect(rebuildSpawns(box)).toHaveLength(1);
+    const phases = calls(box).map((call) => call.phase);
+    expect(phases.filter((phase) => phase === 'extract')).toHaveLength(1);
+    expect(phases.filter((phase) => phase === 'summary')).toHaveLength(1);
   }, 120000);
 });

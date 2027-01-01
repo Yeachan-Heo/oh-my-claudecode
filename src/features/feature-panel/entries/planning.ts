@@ -117,9 +117,10 @@ const file: GroupFile = {
       id: 'wishlist',
       group: 'planning',
       title: 'Keep questions and ideas for you',
-      summary: 'Let Claude leave questions and ideas in a project list that you read later, and keep working.',
+      summary: 'Let Claude leave questions and ideas for you, keep working, and list the open questions when a session starts.',
       switch: { kind: 'env', env: 'OMC_WISHLIST', on: '1', off: '0' },
       whenUnset: { state: 'off' },
+      whatsNew: { since: '5.31.0', decision: 'required' },
       effects: [
         {
           kind: 'writes-files',
@@ -668,7 +669,7 @@ const file: GroupFile = {
         onAlso: ['native'],
         modes: [
           { value: '1', label: 'ask for the plan, with OMC_TASK_LIST=1' },
-          { value: 'native', label: 'task_list with OMC_TASK_LIST=1, else the host task tool; newer models then need CLAUDE_CODE_ENABLE_TODO_TOOLS=1' },
+          { value: 'native', label: 'the host task tool (TaskCreate, or TodoWrite with CLAUDE_CODE_ENABLE_TASKS=0; newer models then need CLAUDE_CODE_ENABLE_TODO_TOOLS=1); with OMC_TASK_LIST=1, task_list' },
         ],
       },
       whenUnset: { state: 'off' },

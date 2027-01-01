@@ -1,9 +1,10 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getConfigPaths } from '../../../config/loader.js';
 import { killProcessTreeSync } from '../../../platform/process-utils.js';
 import { getRuntimePackageRoot } from '../../../utils/package-dir.js';
 import { planBundle } from '../bundle-plan.js';
@@ -11,6 +12,7 @@ import { catalog as repoCatalog } from '../catalog.js';
 import { diagnoseDeps, diagnoseFeature, diagnoseFeatureWith, type DiagnoseDeps } from '../diagnose.js';
 import { defaultDeps, loadPanelWith } from '../panel.js';
 import { FEATURE_REGISTRY, REGISTRY } from '../registry.js';
+import { readUserSettingsEnv } from '../../whats-new/record.js';
 import type { FeatureEntry, Finding, Registry, SettingEntry } from '../types.js';
 
 vi.mock('../../../platform/process-utils.js', async (importOriginal) => ({
@@ -18,7 +20,7 @@ vi.mock('../../../platform/process-utils.js', async (importOriginal) => ({
   killProcessTreeSync: vi.fn(() => true),
 }));
 
-const SAVED_KEYS = ['CLAUDE_CONFIG_DIR', 'OMC_CLAUDE_CONFIG_DIR', 'HOME'] as const;
+const SAVED_KEYS = ['CLAUDE_CONFIG_DIR', 'OMC_CLAUDE_CONFIG_DIR', 'HOME', 'APPDATA', 'XDG_CONFIG_HOME'] as const;
 
 let root: string;
 let project: string;
@@ -38,6 +40,9 @@ beforeEach(() => {
   for (const key of SAVED_KEYS) saved.set(key, process.env[key]);
   process.env.CLAUDE_CONFIG_DIR = configDir;
   process.env.HOME = root;
+  // The user config file is read and written under the temporary root, never under the real config directory.
+  process.env.APPDATA = join(root, 'appdata');
+  delete process.env.XDG_CONFIG_HOME;
   delete process.env.OMC_CLAUDE_CONFIG_DIR;
 });
 
@@ -117,6 +122,14 @@ function isAlive(pid: number): boolean {
     // No /proc outside Linux. On Linux the process was reaped after the check above.
     return process.platform !== 'linux';
   }
+}
+
+/**
+ * Writes `{}` to a FIFO again and again. A reader that opens the FIFO gets the text; without a reader the writer waits in open, and the
+ * test kills it. So a read of the FIFO ends in the old code too, and a failing test does not hang.
+ */
+function feedFifo(fifo: string): ChildProcess {
+  return spawn('sh', ['-c', `while :; do printf '{}' > "${fifo}"; done`], { stdio: 'ignore' });
 }
 
 describe('diagnoseFeature', () => {
@@ -664,6 +677,16 @@ describe('diagnoseFeatureWith', () => {
         nextStep: 'Remove git from OMC_DISABLE_TOOLS in the shell.',
       }),
     ]);
+  });
+
+  it('matches a tool group that OMC_DISABLE_TOOLS names in another case', async () => {
+    const needing = feature({ id: 'needs-cased', needs: [{ kind: 'listed', env: 'OMC_ENABLE_TOOLS', item: 'Git' }] });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', OMC_ENABLE_TOOLS: 'Git', OMC_DISABLE_TOOLS: 'GIT' }, registry: registryOf([needing]) }),
+      'needs-cased',
+      ctxWith(),
+    );
+    expect(problems(findings)).toEqual([expect.objectContaining({ message: 'git is turned off by OMC_DISABLE_TOOLS in the shell.' })]);
   });
 
   it('checks the browser profile that OMC_BROWSER_PROFILE names, not the default one', async () => {
@@ -1375,6 +1398,179 @@ describe('diagnoseFeatureWith', () => {
       }
     }
   }, 120_000);
+});
+
+describe('diagnosis of settings and config files', () => {
+  it('takes an empty project value over the user value, as the loader merges it', async () => {
+    writeJson(getConfigPaths().user, { companyContext: { name: 'Acme' } });
+    writeJson(join(project, '.claude', 'omc.jsonc'), { companyContext: { name: '' } });
+    const needy = feature({ id: 'company', needs: [{ kind: 'config', file: 'omc-jsonc', path: 'companyContext.name' }] });
+    const findings = await diagnoseFeatureWith(depsWith({ env: { PATH: '' }, registry: registryOf([needy]) }), 'company', ctxWith());
+    expect(problems(findings)).toEqual([expect.objectContaining({ message: 'Set companyContext.name in the config file.' })]);
+  });
+
+  it('reads .claude/omc.jsonc of the directory the command runs in, not of the git top-level', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    writeJson(join(root, '.claude', 'omc.jsonc'), { companyContext: { name: '' } });
+    writeJson(join(project, '.claude', 'omc.jsonc'), { companyContext: { name: 'Acme' } });
+    const needy = feature({ id: 'company-sub', needs: [{ kind: 'config', file: 'omc-jsonc', path: 'companyContext.name' }] });
+    const findings = await diagnoseFeatureWith(depsWith({ env: { PATH: '' }, registry: registryOf([needy]) }), 'company-sub', ctxWith());
+    expect(problems(findings)).toEqual([]);
+  });
+
+  it('gives a doctor value of omc-jsonc the project file first, as the panel does', async () => {
+    writeJson(join(project, '.claude', 'omc.jsonc'), { companyContext: { name: 'Acme' } });
+    const valued = feature({ id: 'valued' });
+    const setting: SettingEntry = { kind: 'value', name: 'omc-jsonc:companyContext.name', feature: 'valued' };
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '' }, registry: registryOf([valued], [setting]) }),
+      'valued',
+      ctxWith(),
+    );
+    expect(findings).toContainEqual({ status: 'ok', message: 'omc-jsonc:companyContext.name: set.' });
+  });
+
+  it('does not judge the home settings file as a project file, even when it is not an object', async () => {
+    const home = join(root, 'home');
+    process.env.CLAUDE_CONFIG_DIR = join(home, '.claude');
+    writeJson(join(home, '.claude', 'settings.json'), []);
+    const findings = await diagnoseFeatureWith(
+      depsWith({ cwd: home, registry: registryOf([feature({ id: 'home-list' })]) }),
+      'home-list',
+      ctxWith(),
+    );
+    expect(JSON.stringify(findings)).not.toContain('does not contain a settings object');
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a project settings file that is a FIFO, without waiting for a writer', async () => {
+    const fifo = join(project, '.claude', 'settings.json');
+    mkdirSync(dirname(fifo), { recursive: true });
+    execFileSync('mkfifo', [fifo]);
+    // A writer opens the FIFO after a short wait. A read of the FIFO would wait for it and then succeed; the diagnosis must refuse it.
+    const writer = spawn('sh', ['-c', `sleep 0.5; printf '{}' > "${fifo}"`], { stdio: 'ignore' });
+    try {
+      const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([feature({ id: 'fifo' })]) }), 'fifo', ctxWith());
+      expect(findings).toEqual([
+        expect.objectContaining({
+          status: 'problem',
+          message: 'Cannot read .claude/settings.json, so the feature cannot be diagnosed yet.',
+        }),
+      ]);
+    } finally {
+      writer.kill();
+    }
+  });
+
+  it('names the project settings file that is not JSON, and diagnoses nothing else', async () => {
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    writeFileSync(join(project, '.claude', 'settings.json'), '{"env": {');
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([feature({ id: 'broken-json' })]) }), 'broken-json', ctxWith());
+    expect(findings).toEqual([
+      expect.objectContaining({
+        status: 'problem',
+        message: 'Cannot read .claude/settings.json, so the feature cannot be diagnosed yet.',
+      }),
+    ]);
+  });
+
+  it.skipIf(process.platform === 'win32' || process.listenerCount('SIGINT') > 0)(
+    'kills the version probe and its children when omc gets Ctrl+C',
+    async () => {
+      const shellPid = join(root, 'shell.pid');
+      const sleepPid = join(root, 'sleep.pid');
+      const program = join(bin, 'omc-test-ctrlc');
+      writeFileSync(program, `#!/bin/sh\necho $$ > "${shellPid}"\n/bin/sleep 30 &\necho $! > "${sleepPid}"\nwait\n`);
+      chmodSync(program, 0o755);
+      const slow = feature({
+        id: 'ctrl-c',
+        switch: { kind: 'manual', howTo: 'Set it by hand.' },
+        needs: [{ kind: 'program', anyOf: ['omc-test-ctrlc'], minVersion: '1.0.0' }],
+      });
+      // The signal is delivered to this process only: the test records it instead of ending the test runner.
+      const realKill = process.kill.bind(process);
+      const selfSignals: string[] = [];
+      const killSpy = vi.spyOn(process, 'kill').mockImplementation((pid: number, signal?: string | number) => {
+        if (pid !== process.pid) return realKill(pid, signal);
+        selfSignals.push(String(signal));
+        return true;
+      });
+      try {
+        const diagnosis = diagnoseFeatureWith(depsWith({ env: { PATH: bin }, registry: registryOf([slow]) }), 'ctrl-c', ctxWith());
+        const deadline = Date.now() + 5_000;
+        while (!existsSync(sleepPid) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+        process.emit('SIGINT', 'SIGINT');
+        await diagnosis;
+
+        expect(selfSignals).toEqual(['SIGINT']);
+        const pids = [shellPid, sleepPid].map((file) => Number(readFileSync(file, 'utf8').trim()));
+        const gone = Date.now() + 2_000;
+        while (pids.some(isAlive) && Date.now() < gone) await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(pids.map(isAlive)).toEqual([false, false]);
+      } finally {
+        killSpy.mockRestore();
+        for (const file of [shellPid, sleepPid]) {
+          if (!existsSync(file)) continue;
+          try {
+            realKill(Number(readFileSync(file, 'utf8').trim()), 'SIGKILL');
+          } catch {
+            // Already gone.
+          }
+        }
+      }
+    },
+    20_000,
+  );
+
+  it('takes a config value of 0 as no value, so the need is still reported', async () => {
+    writeJson(join(project, '.claude', 'omc.jsonc'), { companyContext: { name: 0 } });
+    const needy = feature({ id: 'company-zero', needs: [{ kind: 'config', file: 'omc-jsonc', path: 'companyContext.name' }] });
+    const findings = await diagnoseFeatureWith(depsWith({ env: { PATH: '' }, registry: registryOf([needy]) }), 'company-zero', ctxWith());
+    expect(problems(findings)).toEqual([expect.objectContaining({ message: 'Set companyContext.name in the config file.' })]);
+  });
+
+  it.skipIf(process.platform === 'win32')('does not read a FIFO that is the user settings file', () => {
+    const fifo = join(configDir, 'settings.json');
+    execFileSync('mkfifo', [fifo]);
+    const writer = feedFifo(fifo);
+    try {
+      expect(() => readUserSettingsEnv('OMC_TEST_FIFO')).toThrow('settings.json is not a regular file');
+    } finally {
+      writer.kill();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the panel loading when the user settings file is a FIFO, and names the problem', () => {
+    const fifo = join(configDir, 'settings.json');
+    execFileSync('mkfifo', [fifo]);
+    const writer = feedFifo(fifo);
+    try {
+      const model = loadPanelWith(depsWith({ registry: registryOf([feature({ id: 'user-fifo' })]) }));
+      expect(model.problem).toContain('settings.json is not a regular file');
+    } finally {
+      writer.kill();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('names a project settings file that is a FIFO as unreadable, without reading it', () => {
+    const fifo = join(project, '.claude', 'settings.json');
+    mkdirSync(dirname(fifo), { recursive: true });
+    execFileSync('mkfifo', [fifo]);
+    const writer = feedFifo(fifo);
+    try {
+      const model = loadPanelWith(depsWith({ registry: registryOf([feature({ id: 'project-fifo' })]) }));
+      expect(model.projectProblemFile).toBe('.claude/settings.json');
+    } finally {
+      writer.kill();
+    }
+  });
+
+  it('turns a list item off when OMC_DISABLE_TOOLS names it in another case', () => {
+    const listed = feature({ id: 'list-cased', switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'Git' } });
+    const view = loadPanelWith(depsWith({ env: { PATH: '', OMC_DISABLE_TOOLS: 'GIT' }, registry: registryOf([listed]) })).features.find(
+      (candidate) => candidate.id === 'list-cased',
+    );
+    expect(view).toMatchObject({ state: 'off', note: 'Turned off by OMC_DISABLE_TOOLS.' });
+  });
 });
 
 describe('the session-coordinator plan', () => {

@@ -40,12 +40,18 @@ describe('ACP switch unset (default off)', () => {
     expect(existsSync(log)).toBe(false);
   });
 
-  it('omc acp sessions and doctor --reap reject with ACP_DISABLED', async () => {
+  it('omc acp sessions rejects with ACP_DISABLED', async () => {
     const { cwd } = projectWithAlias(['--mode', 'pong']);
     delete process.env.OMC_ACP;
 
     await expect(runAcp(['sessions', '--cwd', cwd])).rejects.toMatchObject({ code: 'ACP_DISABLED' });
-    await expect(runAcp(['doctor', '--cwd', cwd, '--reap'])).rejects.toMatchObject({ code: 'ACP_DISABLED' });
+  });
+
+  it('omc acp doctor --reap runs without OMC_ACP and reports no orphan', async () => {
+    const { cwd } = projectWithAlias(['--mode', 'pong']);
+    delete process.env.OMC_ACP;
+
+    await expect(runAcp(['doctor', '--cwd', cwd, '--reap'])).resolves.toEqual(['reaped: none']);
   });
 
   it('doctor <alias> (the --version probe), status, steer, cancel and close reject with ACP_DISABLED and start no adapter', async () => {

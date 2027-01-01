@@ -239,7 +239,7 @@ describe("killOwnedWorkerPane herdr arm", () => {
     herdrMocks.herdrClosePane.mockResolvedValueOnce(undefined);
     await expect(
       killOwnedWorkerPane(herdrOwnership()),
-    ).resolves.toBeUndefined();
+    ).resolves.toBeNull();
     expect(herdrMocks.herdrClosePane).toHaveBeenCalledWith("w2:p5");
   });
 

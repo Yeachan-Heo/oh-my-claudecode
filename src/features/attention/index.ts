@@ -16,8 +16,8 @@ import {
   type MissionBoardState,
 } from '../../hud/mission-board.js';
 import { getGlobalOmcStateRoot } from '../../utils/paths.js';
-import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
-import { openAsks, openWishes, sharedProjectDir, type AskRecord, type WishRecord } from '../../../scripts/lib/wishlist.mjs';
+import { getGitTopLevel, getOmcRoot, getWorktreeRoot, resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
+import { cdCommand, openAsks, openWishes, sharedProjectDir, type AskRecord, type WishRecord } from '../../../scripts/lib/wishlist.mjs';
 import { globalStateRoot } from '../../../scripts/lib/session-recover.mjs';
 import { type RecoverCandidate, scanRecoverableSessions } from '../session-recovery/scan.js';
 import {
@@ -81,10 +81,28 @@ export interface CollectAttentionOptions {
   env?: NodeJS.ProcessEnv;
   /** Whether a notification panel is known for a session; a reply then goes into that panel. */
   hasPanel?: (sessionId: string) => boolean;
+  /** A host read already taken; collectAttention then does not ask the host again. */
+  hostRead?: HostRead;
+  /**
+   * Directories whose ultragoal and mission items are read, one read per omc root. Without it only `cwd` is read. An
+   * ultragoal item of a directory whose omc root differs from the one of `cwd` gets a `cd` command as its action.
+   */
+  directories?: string[];
+  /**
+   * Whether a mission file of the legacy location is copied into its session before it is read (OMC_MIGRATE_LEGACY_STATE=1).
+   * Readers that write nothing pass false. Defaults to true.
+   */
+  migrateLegacyMissions?: boolean;
 }
 
 /** The host read gets this long; a host that takes longer is reported as `timeout`. */
 export const HOST_READ_TIMEOUT_MS = 2000;
+/** One sentence for a host that gave no session list: the other sources are still listed. */
+export const HOST_NOTICE: Record<Exclude<AttentionHostStatus, 'ok'>, string> = {
+  unavailable:
+    'claude agents gave no session list (missing, failed, or in an unknown format): sessions are not listed, OMC items are.',
+  timeout: `claude agents did not answer within ${HOST_READ_TIMEOUT_MS / 1000} s: sessions are not listed, OMC items are.`,
+};
 const HOST_MAX_BUFFER = 8 * 1024 * 1024;
 /** The HUD starts at most one refresh of a directory's cache in this window. */
 const ATTENTION_REFRESH_MS = 10_000;
@@ -103,7 +121,7 @@ const WAITING_FOR = new Map<string, { kind: AttentionKind; severity: AttentionSe
 const BLOCKED: { kind: AttentionKind; severity: AttentionSeverity } = { kind: 'blocked', severity: 'medium' };
 
 /** The fields of one row of `claude agents --json`. Each is read with a type check, since the host's output is not typed. */
-interface HostRow {
+export interface HostRow {
   sessionId?: unknown;
   id?: unknown;
   name?: unknown;
@@ -113,9 +131,10 @@ interface HostRow {
   waitingFor?: unknown;
   cwd?: unknown;
   startedAt?: unknown;
+  pid?: unknown;
 }
 
-interface HostRead {
+export interface HostRead {
   host: AttentionHostStatus;
   rows: HostRow[];
 }
@@ -152,7 +171,7 @@ export function hostInvocation(platform: NodeJS.Platform = process.platform): Cl
  * Runs `claude agents --json --all` once. A command that runs past the limit is killed and reported as `timeout`; a
  * missing command, a non-zero exit or an unknown output is `unavailable`.
  */
-function readHost(env: NodeJS.ProcessEnv): Promise<HostRead> {
+export function readHost(env: NodeJS.ProcessEnv): Promise<HostRead> {
   const invocation = hostInvocation();
   return new Promise((resolveRead) => {
     execFile(
@@ -209,7 +228,7 @@ const ANSWER_IN_TERMINAL = 'answer in the session terminal';
 const REPLYABLE_WAITS = new Set(['input needed', 'worker request']);
 
 /** The session id of a host row: the full id, else the short one. */
-function rowSessionId(row: HostRow): string | null {
+export function rowSessionId(row: HostRow): string | null {
   return text(row.sessionId) ?? text(row.id);
 }
 
@@ -311,11 +330,17 @@ async function ultragoalItems(cwd: string, location: string): Promise<AttentionI
  * only if the host lists its session: a session that has ended drops out of the queue. While the host does not answer,
  * the blocked missions stay listed, with a note that the liveness of their session was not checked.
  */
-function missionItems(cwd: string, location: string, host: HostRead, hasPanel: (sessionId: string) => boolean): AttentionItem[] {
+function missionItems(
+  cwd: string,
+  location: string,
+  host: HostRead,
+  hasPanel: (sessionId: string) => boolean,
+  migrateLegacy: boolean,
+): AttentionItem[] {
   const owners = new Map<string, string>();
   const states: MissionBoardState[] = [];
   for (const sessionId of listMissionBoardSessionIds(cwd)) {
-    const state = readMissionBoardState(cwd, sessionId);
+    const state = readMissionBoardState(cwd, sessionId, { migrateLegacy });
     if (!state) continue;
     states.push(state);
     for (const mission of state.missions) owners.set(mission.id, sessionId);
@@ -365,12 +390,20 @@ function interruptedSummary(candidate: RecoverCandidate): string {
 
 /**
  * Sessions a restart or a crash interrupted: the recovery scan lists them only with proof that they stopped (a started turn
- * and a claude host that is gone). Recovery records exist only while OMC_RECOVER=1. A scan that fails adds no items.
+ * and a claude host that is gone). An interruption the operator dismissed is left out, as in
+ * `omc recover list`. Recovery records exist only while OMC_RECOVER=1. A scan that fails adds no items.
  */
-function recoverItems(env: NodeJS.ProcessEnv): AttentionItem[] {
+async function recoverItems(env: NodeJS.ProcessEnv): Promise<AttentionItem[]> {
   let candidates: RecoverCandidate[];
   try {
-    candidates = scanRecoverableSessions({ globalRoot: globalStateRoot(env) });
+    const globalRoot = globalStateRoot(env);
+    candidates = scanRecoverableSessions({ globalRoot });
+    if (candidates.length > 0) {
+      // Loaded only when needed: the offers module loads zod, and the status line loads this file.
+      const { isDismissed, readOffers } = await import('../session-recovery/offers.js');
+      const offers = readOffers(globalRoot);
+      candidates = candidates.filter((candidate) => !isDismissed(offers, candidate));
+    }
   } catch {
     return [];
   }
@@ -386,6 +419,71 @@ function recoverItems(env: NodeJS.ProcessEnv): AttentionItem[] {
     recommended_action: 'omc recover',
     operator_question: null,
   }));
+}
+
+/** A directory whose ultragoal and mission items are read. */
+interface ReadDirectory {
+  dir: string;
+  location: string;
+  /** Whether the directory has the omc root of `cwd`, so its ultragoal items need no `cd`. */
+  sameRootAsCwd: boolean;
+}
+
+function omcRootOf(directory: string, env: NodeJS.ProcessEnv): string {
+  return getOmcRoot(resolveSessionStateAnchor(directory, env), env, () => undefined);
+}
+
+/** The directories to read: `cwd` alone, else each given directory once per omc root (the first one of a root is kept). */
+function readDirectories(cwd: string, directories: string[] | undefined, env: NodeJS.ProcessEnv): ReadDirectory[] {
+  if (directories === undefined) return [{ dir: cwd, location: locationOf(cwd), sameRootAsCwd: true }];
+  const ownRoot = omcRootOf(cwd, env);
+  const roots = new Set<string>();
+  const found: ReadDirectory[] = [];
+  for (const directory of directories) {
+    const dir = resolve(directory);
+    const root = omcRootOf(dir, env);
+    if (roots.has(root)) continue;
+    roots.add(root);
+    found.push({ dir, location: locationOf(dir), sameRootAsCwd: root === ownRoot });
+  }
+  return found;
+}
+
+/** Ultragoal items of each directory. With `directories` given, a directory that fails adds nothing and the others still count. */
+async function ultragoalItemsOf(read: ReadDirectory[], guarded: boolean): Promise<AttentionItem[]> {
+  const items: AttentionItem[] = [];
+  for (const { dir, location, sameRootAsCwd } of read) {
+    let found: AttentionItem[];
+    try {
+      found = await ultragoalItems(dir, location);
+    } catch (error) {
+      if (!guarded) throw error;
+      continue;
+    }
+    for (const item of found) {
+      items.push(sameRootAsCwd ? item : { ...item, recommended_action: cdCommand(dir, 'omc ultragoal status') });
+    }
+  }
+  return items;
+}
+
+/** Mission items of each directory; the same guard as ultragoalItemsOf. */
+function missionItemsOf(
+  read: ReadDirectory[],
+  host: HostRead,
+  hasPanel: (sessionId: string) => boolean,
+  guarded: boolean,
+  migrateLegacy: boolean,
+): AttentionItem[] {
+  const items: AttentionItem[] = [];
+  for (const { dir, location } of read) {
+    try {
+      items.push(...missionItems(dir, location, host, hasPanel, migrateLegacy));
+    } catch (error) {
+      if (!guarded) throw error;
+    }
+  }
+  return items;
 }
 
 function compareTimes(a: string | null, b: string | null): number {
@@ -412,8 +510,10 @@ export async function collectAttention(options: CollectAttentionOptions): Promis
   const env = options.env ?? process.env;
   const hasPanel = options.hasPanel ?? (() => false);
   const here = locationOf(cwd);
+  const read = readDirectories(cwd, options.directories, env);
+  const guarded = options.directories !== undefined;
 
-  const [host, ultragoal] = await Promise.all([readHost(env), ultragoalItems(cwd, here)]);
+  const [host, ultragoal] = await Promise.all([options.hostRead ?? readHost(env), ultragoalItemsOf(read, guarded)]);
 
   const locations = new Map<string, string>();
   const hostItems: AttentionItem[] = [];
@@ -428,7 +528,8 @@ export async function collectAttention(options: CollectAttentionOptions): Promis
     if (entry) hostItems.push(entry);
   }
 
-  const items = [...hostItems, ...ultragoal, ...missionItems(cwd, here, host, hasPanel), ...recoverItems(env)]
+  const missions = missionItemsOf(read, host, hasPanel, guarded, options.migrateLegacyMissions !== false);
+  const items = [...hostItems, ...ultragoal, ...missions, ...(await recoverItems(env))]
     .filter((entry) => options.all === true || entry.location === here)
     .sort(compareItems);
   let wishes: AttentionWish[] = [];

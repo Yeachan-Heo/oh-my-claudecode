@@ -33,6 +33,7 @@ export const EXPECTED_BINS = Object.freeze({
   omc: 'bin/oh-my-claudecode.js',
   'omc-acp': 'bin/omc-acp.js',
   'omc-cli': 'bridge/cli.cjs',
+  'omc-mcp-shared': 'bridge/mcp-shared.cjs',
 });
 const REQUIRED_ENTRYPOINTS = Object.freeze([
   'bin/oh-my-claudecode.js',
@@ -40,6 +41,7 @@ const REQUIRED_ENTRYPOINTS = Object.freeze([
   'bridge/cli.cjs',
   'bridge/claude-md-coordinator.cjs',
   'bridge/mcp-server.cjs',
+  'bridge/mcp-shared.cjs',
   'bridge/runtime-cli.cjs',
 ]);
 

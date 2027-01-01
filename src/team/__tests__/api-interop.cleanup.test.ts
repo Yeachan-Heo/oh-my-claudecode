@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -16,7 +17,7 @@ vi.mock('../runtime-v2.js', async (importOriginal) => {
   };
 });
 
-import { executeTeamApiOperation } from '../api-interop.js';
+import { executeTeamApiOperation, type TeamApiOperation } from '../api-interop.js';
 
 function isolateFixtureRoot(root: string): () => void {
   const previousHome = process.env.HOME;
@@ -112,7 +113,7 @@ describe('team api cleanup', () => {
     const result = await executeTeamApiOperation('cleanup', { team_name: teamName }, cwd);
 
     expect(result).toEqual({ ok: true, operation: 'cleanup', data: { team_name: teamName } });
-    expect(shutdownTeamV2Mock).toHaveBeenCalledWith(teamName, cwd, { instanceId: INSTANCE_A });
+    expect(shutdownTeamV2Mock).toHaveBeenCalledWith(teamName, cwd, { instanceId: INSTANCE_A, closedBy: 'api' });
   });
 
   it('surfaces shutdown gate failures instead of deleting team state directly', async () => {
@@ -164,7 +165,7 @@ describe('team api cleanup', () => {
     expect(result.error.code).toBe('operation_failed');
     expect(result.error.message).toContain('shutdown_gate_blocked');
     await expect(readFile(join(teamRoot, 'config.json'), 'utf-8')).resolves.toContain(teamName);
-    expect(shutdownTeamV2Mock).toHaveBeenCalledWith(teamName, cwd, { instanceId: INSTANCE_A });
+    expect(shutdownTeamV2Mock).toHaveBeenCalledWith(teamName, cwd, { instanceId: INSTANCE_A, closedBy: 'api' });
   });
 
   it('preserves state when provider cleanup cannot be verified', async () => {
@@ -203,7 +204,7 @@ describe('team api cleanup', () => {
     expect(result.error.code).toBe('operation_failed');
     expect(result.error.message).toContain('team_shutdown_preserved:provider_cleanup_unverified');
     await expect(readFile(join(teamRoot, 'orphan.txt'), 'utf-8')).resolves.toBe('stale');
-    expect(shutdownTeamV2Mock).toHaveBeenCalledWith(teamName, cwd, { instanceId: INSTANCE_A });
+    expect(shutdownTeamV2Mock).toHaveBeenCalledWith(teamName, cwd, { instanceId: INSTANCE_A, closedBy: 'api' });
   });
 
   it('preserves legacy cleanup state without invoking the retired shutdown path', async () => {
@@ -225,6 +226,36 @@ describe('team api cleanup', () => {
     if (result.ok) throw new Error('expected legacy cleanup to preserve state');
     expect(result.error.code).toBe('operation_failed');
     expect(result.error.message).toContain('team_shutdown_preserved:config_cleanup_unsupported');
+    await expect(readFile(join(teamRoot, 'orphan.txt'), 'utf-8')).resolves.toBe('stale');
+    expect(shutdownTeamV2Mock).not.toHaveBeenCalled();
+  });
+
+  it('reports a legacy config as unsupported cleanup, not as an invalid state, when a leader session id is set', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-api-cleanup-legacy-session-'));
+    restoreFixtureEnv = isolateFixtureRoot(cwd);
+    const teamName = 'cleanup-legacy-session';
+    const teamRoot = teamStatePath(cwd, teamName);
+    await writeJson(join(teamRoot, 'config.json'), {
+      name: teamName,
+      agentTypes: ['codex'],
+      tmuxSession: `${teamName}:0`,
+      workers: [],
+    });
+    await writeFile(join(teamRoot, 'orphan.txt'), 'stale', 'utf-8');
+    const previousSessionId = process.env.CLAUDE_SESSION_ID;
+    process.env.CLAUDE_SESSION_ID = '22222222-2222-4222-8222-222222222229';
+    try {
+      const result = await executeTeamApiOperation('cleanup', { team_name: teamName }, cwd);
+
+      expect(result.ok).toBe(false);
+      if (result.ok) throw new Error('expected legacy cleanup to preserve state');
+      expect(result.error.code).toBe('operation_failed');
+      expect(result.error.message).toContain('team_shutdown_preserved:config_cleanup_unsupported');
+      expect(result.error.message).not.toContain('invalid_persisted_state');
+    } finally {
+      if (previousSessionId === undefined) delete process.env.CLAUDE_SESSION_ID;
+      else process.env.CLAUDE_SESSION_ID = previousSessionId;
+    }
     await expect(readFile(join(teamRoot, 'orphan.txt'), 'utf-8')).resolves.toBe('stale');
     expect(shutdownTeamV2Mock).not.toHaveBeenCalled();
   });
@@ -308,6 +339,7 @@ describe('team api cleanup', () => {
       instanceId: INSTANCE_A,
       force: true,
       timeoutMs: 0,
+      closedBy: 'api',
     });
   });
 
@@ -413,5 +445,107 @@ describe('team api cleanup', () => {
     }]);
 
     await expectCleanupBlockedAndStatePreserved(cwd, teamName, metadataPath);
+  });
+});
+
+describe('team api leader writes after a takeover', () => {
+  const INSTANCE_B = '22222222-2222-4222-8222-222222222222';
+  const TEAM = 'leader-gate';
+  const OLD_SESSION = 'old-leader-session';
+  const NEW_SESSION = 'new-leader-session';
+  const OTHER_SESSION = 'other-session';
+  const GATED: Array<[TeamApiOperation, Record<string, unknown>]> = [
+    ['cleanup', { team_name: TEAM }],
+    ['orphan-cleanup', { team_name: TEAM, acknowledge_lost_worktree_recovery: true }],
+    ['write-shutdown-request', { team_name: TEAM, worker: 'worker-1', requested_by: 'leader' }],
+    ['write-task-approval', { team_name: TEAM, task_id: '1', status: 'approved', reviewer: 'leader', decision_reason: 'checked' }],
+    ['mailbox-mark-delivered', { team_name: TEAM, worker: 'leader-fixed', message_id: 'msg-1' }],
+    ['mailbox-mark-notified', { team_name: TEAM, worker: 'leader-fixed', message_id: 'msg-1' }],
+  ];
+  let cwd = '';
+  let restoreFixtureEnv: (() => void) | undefined;
+  let previousSessionId: string | undefined;
+
+  beforeEach(() => {
+    previousSessionId = process.env.CLAUDE_SESSION_ID;
+    shutdownTeamV2Mock.mockClear();
+  });
+
+  afterEach(async () => {
+    if (previousSessionId === undefined) delete process.env.CLAUDE_SESSION_ID;
+    else process.env.CLAUDE_SESSION_ID = previousSessionId;
+    restoreFixtureEnv?.();
+    restoreFixtureEnv = undefined;
+    if (cwd) {
+      await rm(cwd, { recursive: true, force: true });
+      cwd = '';
+    }
+  });
+
+  /** A v2 team led by NEW_SESSION, which replaced OLD_SESSION; the calling session is `sessionId`. */
+  async function callAs(sessionId: string, operation: TeamApiOperation, input: Record<string, unknown>) {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-api-leader-gate-'));
+    restoreFixtureEnv = isolateFixtureRoot(cwd);
+    await writeJson(teamStatePath(cwd, TEAM, 'config.json'), {
+      name: TEAM,
+      instance_id: INSTANCE_B,
+      task: 'test',
+      agent_type: 'claude',
+      worker_launch_mode: 'interactive',
+      governance: {
+        delegation_only: false,
+        plan_approval_required: false,
+        nested_teams_allowed: false,
+        one_team_per_leader_session: true,
+        cleanup_requires_all_workers_inactive: true,
+      },
+      worker_count: 0,
+      max_workers: 20,
+      workers: [],
+      created_at: new Date().toISOString(),
+      tmux_session: 'leader-gate:0',
+      next_task_id: 2,
+      leader_pane_id: null,
+      hud_pane_id: null,
+      resize_hook_name: null,
+      resize_hook_target: null,
+      leader_session_id: NEW_SESSION,
+      former_leaders: [{ session_id: OLD_SESSION, replaced_at: new Date().toISOString() }],
+    });
+    process.env.CLAUDE_SESSION_ID = sessionId;
+    return executeTeamApiOperation(operation, input, cwd);
+  }
+
+  it.each(GATED)('refuses %s from the replaced leader and changes nothing', async (operation, input) => {
+    const result = await callAs(OLD_SESSION, operation, input);
+
+    expect(result).toMatchObject({ ok: false, operation, error: { code: 'leader_moved' } });
+    expect(shutdownTeamV2Mock).not.toHaveBeenCalled();
+    expect(existsSync(teamStatePath(cwd, TEAM, 'workers', 'worker-1', 'shutdown-request.json'))).toBe(false);
+    await expect(executeTeamApiOperation('read-task-approval', { team_name: TEAM, task_id: '1' }, cwd))
+      .resolves.toEqual({ ok: true, operation: 'read-task-approval', data: { approval: null } });
+  });
+
+  it('lets the current leader run cleanup and write a shutdown request', async () => {
+    await expect(callAs(NEW_SESSION, 'cleanup', { team_name: TEAM }))
+      .resolves.toEqual({ ok: true, operation: 'cleanup', data: { team_name: TEAM } });
+    expect(shutdownTeamV2Mock).toHaveBeenCalledWith(TEAM, cwd, { instanceId: INSTANCE_B, closedBy: 'api' });
+
+    await expect(executeTeamApiOperation('write-shutdown-request', { team_name: TEAM, worker: 'worker-1', requested_by: 'leader' }, cwd))
+      .resolves.toEqual({ ok: true, operation: 'write-shutdown-request', data: { worker: 'worker-1' } });
+    expect(existsSync(teamStatePath(cwd, TEAM, 'workers', 'worker-1', 'shutdown-request.json'))).toBe(true);
+  });
+
+  it('does not refuse a session that never led the team', async () => {
+    await expect(callAs(OTHER_SESSION, 'write-shutdown-request', { team_name: TEAM, worker: 'worker-1', requested_by: 'leader' }))
+      .resolves.toEqual({ ok: true, operation: 'write-shutdown-request', data: { worker: 'worker-1' } });
+  });
+
+  it.each([
+    ['mailbox-mark-delivered', 'updated'],
+    ['mailbox-mark-notified', 'notified'],
+  ] as const)('does not refuse the replaced session when it runs %s for a regular worker', async (operation, flag) => {
+    await expect(callAs(OLD_SESSION, operation, { team_name: TEAM, worker: 'worker-1', message_id: 'msg-1' }))
+      .resolves.toEqual({ ok: true, operation, data: { worker: 'worker-1', message_id: 'msg-1', [flag]: false } });
   });
 });

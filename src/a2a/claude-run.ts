@@ -6,15 +6,34 @@
  * The message goes on stdin.
  */
 
-import { spawn } from 'node:child_process';
 import { providerLib } from '../../scripts/lib/provider-lib.mjs';
+import { runClaudeOnce } from '../lib/claude-once.js';
 
-let claudeChild: { childEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv } | null = null;
+interface ClaudeChild {
+  childEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
+  childBinary(env: NodeJS.ProcessEnv): string;
+}
+
+interface Settings {
+  starterCommand(program: string, args: string[], options: { env: NodeJS.ProcessEnv }): { file: string; args: string[] };
+}
+
+let claudeChild: ClaudeChild | null = null;
+let settings: Settings | null = null;
 
 // Loaded on first use: a bundle running alone has no scripts/provider/lib beside it.
+function claudeChildLib(): ClaudeChild {
+  claudeChild ??= providerLib('claude-child.cjs') as ClaudeChild;
+  return claudeChild;
+}
+
 function childEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  claudeChild ??= providerLib('claude-child.cjs') as { childEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv };
-  return claudeChild.childEnv(env);
+  return claudeChildLib().childEnv(env);
+}
+
+function starterCommand(program: string, args: string[], env: NodeJS.ProcessEnv): { file: string; args: string[] } {
+  settings ??= providerLib('settings.cjs') as Settings;
+  return settings.starterCommand(program, args, { env });
 }
 
 /** Arguments every A2A run shares; the caller adds its tools, permission mode and session flags. */
@@ -45,34 +64,18 @@ export interface ClaudeRun {
  * Runs `claude` once and resolves with its exit code, stdout and stderr. It rejects on a start error, and after the time limit when the
  * child has been killed with SIGKILL. A child that exits before it reads its stdin is not an error here: the exit code decides.
  */
-export function runClaude(run: ClaudeRun): Promise<{ code: number | null; stdout: string; stderr: string }> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let timer: NodeJS.Timeout | undefined;
-    const settle = (action: () => void): void => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      action();
-    };
-    const child = spawn('claude', run.args, { env: runEnv(run.env), cwd: run.cwd, stdio: ['pipe', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      settle(() => reject(new Error('the claude run timed out')));
-    }, run.timeoutMs);
-    child.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
-    });
-    child.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
-    });
-    child.stdin.on('error', () => {
-      // EPIPE when the child exits before it reads the input: the exit code decides the outcome.
-    });
-    child.on('error', (error) => settle(() => reject(error)));
-    child.on('close', (code) => settle(() => resolve({ code, stdout, stderr })));
-    child.stdin.end(run.input);
+export async function runClaude(run: ClaudeRun): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const env = runEnv(run.env);
+  // Windows: claude installed by npm is only claude.cmd, which spawn cannot start; starterCommand runs its script with node.
+  const invocation = starterCommand(claudeChildLib().childBinary(run.env), run.args, env);
+  const result = await runClaudeOnce({
+    file: invocation.file,
+    args: invocation.args,
+    env,
+    cwd: run.cwd,
+    input: run.input,
+    timeoutMs: run.timeoutMs,
   });
+  if (result.timedOut) throw new Error('the claude run timed out');
+  return { code: result.code, stdout: result.stdout, stderr: result.stderr };
 }

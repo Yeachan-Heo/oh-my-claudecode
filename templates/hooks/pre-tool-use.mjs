@@ -18,6 +18,7 @@ import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
 import { skillStateDenialForName } from './lib/skill-state-gates.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { MASKED_WRITE_TOOLS, maskedLineWriteRefusal } from './lib/tool-output-redact.mjs';
+import { teamApiCommandHead } from './lib/team-api-text-command.mjs';
 
 hardenWindowsExeSearch();
 
@@ -574,6 +575,9 @@ function workerRunsTmux(command) {
 }
 const WORKER_BLOCKED_TEAM_CLI_PATTERN = /\bom[cx]\s+team\b(?!\s+api\b)/i;
 const WORKER_BLOCKED_SKILL_PATTERN = /\$(team|autopilot|ralph)\b/i;
+// The verbs of `omc team api` that a worker is told to call. The text of a text or JSON stdin form is data only for these verbs; the same list is in
+// src/hooks/bridge.ts and scripts/provider/provider-bash-guard.cjs.
+const WORKER_TEAM_API_VERBS = new Set(['claim-task', 'transition-task-status', 'mailbox-list', 'mailbox-mark-delivered', 'read-task', 'release-task-claim', 'renew-task-claim', 'send-message', 'write-task-checkpoint']);
 
 function teamWorkerIdentity() {
   return (process.env.OMC_TEAM_WORKER || process.env.OMX_TEAM_WORKER || '').trim();
@@ -584,7 +588,21 @@ function isShellCommandCall(toolName, toolInput) {
   return toolName === 'Bash' || toolName === 'bash' || (toolName === 'Monitor' && typeof toolInput?.command === 'string');
 }
 
+// The command line a worker guard reads. The text between the OMC_TEXT markers of a team API text form is data, so only its command line
+// is checked, and only for a verb of WORKER_TEAM_API_VERBS. The text of any other team API call is read in full.
+function workerChannelHead(command) {
+  const head = teamApiCommandHead(command);
+  if (head === command) return command;
+  const words = head.split(' ');
+  return WORKER_TEAM_API_VERBS.has(words[words.indexOf('api') + 1] ?? '') ? head : command;
+}
+
 function workerCommandViolation(command) {
+  // The shell drops a NUL byte, so the command that runs is not the text the guard reads (`t\0mux` runs tmux).
+  if (command.includes('\0')) {
+    return 'Team worker cannot run a command with a NUL byte: the shell drops it, so the command that runs is not the one the guard reads.';
+  }
+  command = workerChannelHead(command);
   if (!command) return null;
   if (workerRunsTmux(command)) {
     return 'Team worker cannot run tmux pane/session orchestration commands.';

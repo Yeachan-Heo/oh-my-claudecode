@@ -51,6 +51,29 @@ const features: FeatureEntry[] = [
     docs: 'docs/REFERENCE.md',
   },
   {
+    id: 'checkpoint-warmup',
+    group: 'sessions',
+    title: 'Finish restore points in background',
+    summary: 'When a restore point runs past 8 seconds, index its files in the background for the next turn.',
+    switch: { kind: 'env', env: 'OMC_CHECKPOINT_WARMUP', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'runs-program',
+        when: 'on',
+        text: 'A turn whose snapshot runs past 8 seconds starts a background process that indexes the files for up to 5 minutes.',
+      },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'The background process writes its file index into the git directory, and a small attempt record beside it.',
+      },
+    ],
+    surface: 'session',
+    needs: [{ kind: 'feature', anyOf: ['auto-checkpoint'] }],
+    docs: 'docs/REFERENCE.md',
+  },
+  {
     id: 'recover',
     group: 'sessions',
     title: 'Reopen long runs after a restart',

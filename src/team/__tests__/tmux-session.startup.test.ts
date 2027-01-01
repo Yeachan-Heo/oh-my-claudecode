@@ -299,7 +299,11 @@ import {
   paneHasTrustPrompt,
   paneLooksReady,
   waitForStartupPaneReady,
+  waitForStartupScreen,
+  typeStartupCommand,
+  resubmitStartupCommand,
   type StartupPaneContext,
+  type StartupScreen,
   type WorkerPaneOwnership,
 } from '../tmux-session.js';
 import { observePane } from '../pane-readiness.js';
@@ -314,17 +318,21 @@ let fixtureEnvCaptured = false;
 let originalHome: string | undefined;
 let originalUserProfile: string | undefined;
 let originalStateDir: string | undefined;
+let originalOmcHome: string | undefined;
 
 function isolateFixtureRoot(root: string): void {
   if (!fixtureEnvCaptured) {
     originalHome = process.env.HOME;
     originalUserProfile = process.env.USERPROFILE;
     originalStateDir = process.env.OMC_STATE_DIR;
+    originalOmcHome = process.env.OMC_HOME;
     fixtureEnvCaptured = true;
   }
   process.env.HOME = root;
   process.env.USERPROFILE = root;
   delete process.env.OMC_STATE_DIR;
+  // Pane input locks and records live under OMC_HOME; a developer's real one must not receive them.
+  process.env.OMC_HOME = join(root, 'omc-home');
 }
 
 async function createFixture(prefix: string): Promise<string> {
@@ -341,10 +349,13 @@ function restoreFixtureEnv(): void {
   else process.env.USERPROFILE = originalUserProfile;
   if (originalStateDir === undefined) delete process.env.OMC_STATE_DIR;
   else process.env.OMC_STATE_DIR = originalStateDir;
+  if (originalOmcHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = originalOmcHome;
   fixtureEnvCaptured = false;
   originalHome = undefined;
   originalUserProfile = undefined;
   originalStateDir = undefined;
+  originalOmcHome = undefined;
 }
 
 beforeEach(() => {
@@ -2246,5 +2257,165 @@ describe('startup readiness wait set by OMC_TEAM_READY_TIMEOUT_MS', () => {
       .resolves.toEqual({ ok: false, reason: 'readiness_timeout' });
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain('timed out after 50ms; OMC_TEAM_READY_TIMEOUT_MS unset (effective 50ms;');
+  });
+});
+
+describe('Claude resume offer in the startup wait', () => {
+  const OFFER = 'Resume this conversation?\n❯ 1. Resume\n  2. Start a new conversation\n';
+  const IDLE = '❯ \n';
+  const sentKeys = () => tmuxState.args
+    .filter(args => args[0] === 'send-keys' && !args.includes('-l'))
+    .map(args => String(args.at(-1)));
+  const enters = () => sentKeys().filter(key => key === 'Enter').length;
+
+  strictTmuxIt('answers a focused Resume with one Enter and ends once the offer is gone', async () => {
+    const context = await acceptedContext('claude');
+    tmuxState.captureAt = () => (enters() > 0 ? IDLE : OFFER);
+
+    await expect(waitForStartupPaneReady(context, { timeoutMs: 3_000, pollIntervalMs: 1, attemptAlreadyFenced: true, resumeChoice: true }))
+      .resolves.toEqual({ ok: true });
+    expect(sentKeys()).toEqual(['Enter']);
+  });
+
+  strictTmuxIt.each([
+    ['Start a new conversation', '  1. Resume\n❯ 2. Start a new conversation\n'],
+    ['Resume from summary', '  1. Resume\n❯ 2. Resume from summary\n'],
+    ["Don't ask again", "  1. Resume\n  2. Start a new conversation\n❯ 3. Don't ask again\n"],
+    ['Resume label wrapped under it', '❯ 1. Resume\nfrom summary\n  2. Start a new conversation\n'],
+  ])('sends no key when %s is focused', async (_label, offer) => {
+    const context = await acceptedContext('claude');
+    tmuxState.captures = [`Resume this conversation?\n${offer}`];
+
+    await expect(waitForStartupPaneReady(context, { timeoutMs: 3_000, pollIntervalMs: 1, attemptAlreadyFenced: true, resumeChoice: true }))
+      .resolves.toEqual({ ok: false, reason: 'claude_resume_choice_pending' });
+    expect(sentKeys()).toEqual([]);
+  });
+
+  strictTmuxIt('reads the screen for 5 s after its Enter, then reports the offer still drawn, with no second Enter', async () => {
+    const context = await acceptedContext('claude');
+    tmuxState.captureAt = () => OFFER;
+    const startedAt = Date.now();
+
+    await expect(waitForStartupPaneReady(context, { timeoutMs: 50, pollIntervalMs: 50, attemptAlreadyFenced: true, resumeChoice: true }))
+      .resolves.toEqual({ ok: false, reason: 'claude_resume_choice_pending' });
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(5_000);
+    expect(sentKeys()).toEqual(['Enter']);
+  });
+
+  strictTmuxIt('gives an Enter sent at the deadline the whole 5 s grace', async () => {
+    const context = await acceptedContext('claude');
+    let enteredAt: number | null = null;
+    tmuxState.captureAt = () => {
+      if (enters() === 0) return OFFER;
+      if (enteredAt === null) enteredAt = Date.now();
+      return Date.now() - enteredAt < 1_000 ? OFFER : IDLE;
+    };
+
+    await expect(waitForStartupPaneReady(context, { timeoutMs: 100, pollIntervalMs: 10, attemptAlreadyFenced: true, resumeChoice: true }))
+      .resolves.toEqual({ ok: true });
+    expect(sentKeys()).toEqual(['Enter']);
+  });
+
+  strictTmuxIt('reports an offer drawn again after its Enter without a second Enter', async () => {
+    const context = await acceptedContext('claude');
+    let readsAfterEnter = 0;
+    tmuxState.captureAt = () => {
+      if (enters() === 0) return OFFER;
+      readsAfterEnter += 1;
+      return readsAfterEnter === 1 ? 'Resuming session...\n' : OFFER;
+    };
+
+    await expect(waitForStartupPaneReady(context, { timeoutMs: 3_000, pollIntervalMs: 1, attemptAlreadyFenced: true, resumeChoice: true }))
+      .resolves.toEqual({ ok: false, reason: 'claude_resume_choice_pending' });
+    expect(sentKeys()).toEqual(['Enter']);
+  });
+
+  strictTmuxIt('sends no key to a reply that quotes the offer above an empty input line', async () => {
+    const context = await acceptedContext('claude');
+    tmuxState.captures = ['⏺ The dialog said "Resume this conversation?" and I went on.\n────\n❯ \n────\n'];
+
+    await expect(waitForStartupPaneReady(context, { timeoutMs: 3_000, pollIntervalMs: 1, attemptAlreadyFenced: true, resumeChoice: true }))
+      .resolves.toEqual({ ok: true });
+    expect(sentKeys()).toEqual([]);
+  });
+
+  strictTmuxIt('sends no key to the offer when the caller does not resume a conversation', async () => {
+    const context = await acceptedContext('claude');
+    tmuxState.captures = [OFFER];
+
+    // Without resumeChoice the offer is not read, so its focused "❯ 1." line reads as the idle prompt.
+    await expect(waitForStartupPaneReady(context, { timeoutMs: 3_000, pollIntervalMs: 1, attemptAlreadyFenced: true }))
+      .resolves.toEqual({ ok: true });
+    expect(sentKeys()).toEqual([]);
+  });
+});
+
+describe('startup screen seam', () => {
+  const command = 'Read inbox.md, execute now.';
+  const corpus = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pane-frames');
+  const readFrame = (file: string) => readFileSync(join(corpus, file), 'utf8');
+
+  // Answers each read with the next capture (the last one repeats) and records every action taken on the screen.
+  function fakeClaudeScreen(captures: string[]): { screen: StartupScreen; actions: string[] } {
+    const actions: string[] = [];
+    let reads = 0;
+    const screen: StartupScreen = {
+      provider: 'claude',
+      label: 'pane=fake attempt=fake',
+      read: async () => {
+        const captured = captures[Math.min(reads, captures.length - 1)]!;
+        reads += 1;
+        return { ok: true, captured };
+      },
+      type: async text => {
+        actions.push(`type:${text}`);
+      },
+      key: async key => {
+        actions.push(`key:${key}`);
+      },
+    };
+    return { screen, actions };
+  }
+
+  it('types the command once and presses Enter twice on a ready screen', async () => {
+    const { screen, actions } = fakeClaudeScreen(['❯ ']);
+
+    await expect(typeStartupCommand(screen, command))
+      .resolves.toEqual({ ok: true, kind: 'attempted_unconfirmed' });
+    expect(actions).toEqual([`type:${command}`, 'key:Enter', 'key:Enter']);
+  });
+
+  it('stops at the Claude folder trust dialog without sending any key', async () => {
+    const { screen, actions } = fakeClaudeScreen([readFrame('claude/2.1.325/trust.txt')]);
+
+    await expect(typeStartupCommand(screen, command))
+      .resolves.toEqual({ ok: false, reason: 'claude_directory_consent_required' });
+    expect(actions).toEqual([]);
+  });
+
+  it('returns the read reason and never types into a screen that is not readable', async () => {
+    const screen: StartupScreen = {
+      provider: 'claude',
+      label: 'pane=fake attempt=fake',
+      read: async () => ({ ok: false, reason: 'copy_mode' }),
+      type: async () => {
+        throw new Error('text typed into a screen in copy mode');
+      },
+      key: async () => {
+        throw new Error('key sent to a screen in copy mode');
+      },
+    };
+
+    await expect(waitForStartupScreen(screen, { timeoutMs: 50, pollIntervalMs: 1 }))
+      .resolves.toEqual({ ok: false, reason: 'copy_mode' });
+    await expect(typeStartupCommand(screen, command))
+      .resolves.toEqual({ ok: false, reason: 'copy_mode' });
+  });
+
+  it('presses Enter once on the typed command still unsent, and never types', async () => {
+    const { screen, actions } = fakeClaudeScreen([`❯ ${command}\n`]);
+
+    await expect(resubmitStartupCommand(screen, command)).resolves.toBe('resubmitted');
+    expect(actions).toEqual(['key:Enter']);
   });
 });

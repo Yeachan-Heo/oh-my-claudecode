@@ -59,6 +59,16 @@ export function claimAdvisoryMark(configDir, sessionId, agentId, key) {
   return createMarkFile(markPathOf(configDir, sessionId, agentId, key), { agent: agentId || null, key });
 }
 
+/** True when the advisory `key` is already claimed for the session. Only checks: creates nothing, and false when the session id is empty or the mark cannot be read. */
+export function advisoryMarkClaimed(configDir, sessionId, agentId, key) {
+  if (typeof sessionId !== 'string' || sessionId === '') return false;
+  try {
+    return existsSync(markPathOf(configDir, sessionId, agentId, key));
+  } catch {
+    return false;
+  }
+}
+
 /** Sets a session flag such as 'delegated'. True when this call set it. */
 export function setSessionFlag(configDir, sessionId, name) {
   return createMarkFile(flagPathOf(configDir, sessionId, name), { flag: name });

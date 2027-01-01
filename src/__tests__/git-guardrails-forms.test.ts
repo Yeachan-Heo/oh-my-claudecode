@@ -1,8 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { renderTeamApiJsonStdin, renderTeamApiText } from '../../scripts/lib/team-api-text-command.mjs';
+// @ts-expect-error the script module has no type declarations
+import { checkoutChanges } from '../../scripts/git-guardrails.mjs';
 
 const REPO_ROOT = resolve(__dirname, '..', '..');
 const GUARD = resolve(REPO_ROOT, 'scripts', 'git-guardrails.mjs');
@@ -50,6 +53,8 @@ describe('git guardrails: destructive forms missing from the block list', () => 
     ['switch -f', 'git switch -f main'],
     ['switch --discard-changes', 'git switch --discard-changes main'],
     ['checkout --pathspec-from-file', 'git checkout --pathspec-from-file=paths.txt'],
+    ['clean -fd', 'git clean -fd'],
+    ['trap push that hides a reset', "trap 'git push' EXIT; git reset --hard>/dev/null"],
     ['stash drop', 'git stash drop'],
     ['stash clear', 'git stash clear'],
     ['worktree remove --force', 'git worktree remove --force ../wt'],
@@ -105,5 +110,68 @@ describe('git guardrails: destructive forms missing from the block list', () => 
     const r = runGuard(command);
     expect(Date.now() - started).toBeLessThan(2000);
     expect(r.status, r.stderr).toBe(2);
+  });
+});
+
+describe('git guardrails: branch changes of a checkout another session may share', () => {
+  // The changes the shared checkout guard reads: a branch that is created, or moved to, and a worktree that is removed.
+  const changesOf = (command: string) => checkoutChanges(command, repo).map((change: { kind: string; ref: string | null }) => [change.kind, change.ref]);
+
+  it.each<[string, string | null]>([
+    ['git checkout -qb nowa origin/main', null],
+    ['git checkout -bnowa', null],
+    ['git switch -cnowa', null],
+    ['git switch -qC nowa', null],
+    ['git switch --create=nowa', null],
+    ['git stash branch nowa', null],
+    ['git rebase origin/main feature', 'feature'],
+    ['git rebase --onto main origin/x feature', 'feature'],
+    ['git symbolic-ref HEAD refs/heads/dev', 'dev'],
+  ])('reads %s as a switch to %s', (command, ref) => {
+    expect(changesOf(command)).toEqual([['switch', ref]]);
+  });
+
+  // Commands that move no branch, or move one by a name the guard already read, keep their reading.
+  it.each<[string, Array<[string, string | null]>]>([
+    ['git checkout -q main', [['switch', 'main']]],
+    ['git switch main', [['switch', 'main']]],
+    ['git rebase --onto main feature', []],
+    ['git rebase --continue', []],
+    ['git symbolic-ref HEAD', []],
+    ['git symbolic-ref refs/heads/dev HEAD', []],
+  ])('keeps the reading of %s', (command, changes) => {
+    expect(changesOf(command)).toEqual(changes);
+  });
+
+  it('names the work tree that git worktree remove names by the end of its path', () => {
+    const linked = join(root, 'linked-feature');
+    spawnSync('git', ['-C', repo, 'worktree', 'add', '-q', linked, 'renamed'], { stdio: 'pipe' });
+    const paths = checkoutChanges('git worktree remove linked-feature', repo).map((change: { path: string }) => change.path);
+    expect(paths).toEqual([realpathSync.native(linked)]);
+  });
+});
+
+describe('git guardrails: report text of a rendered team API command', () => {
+  const report = "The bug needs this:\ngit reset --hard\nthen it's gone";
+  const forms = ['omc', 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs'].flatMap((prefix): Array<[string, string]> => [
+    [`${prefix}, text form`, renderTeamApiText({ prefix, operation: 'send-message', input: { team_name: 't' }, field: 'body', text: report })],
+    [`${prefix}, text form with --json`, renderTeamApiText({ prefix, operation: 'send-message', input: { team_name: 't' }, field: 'body', text: report, jsonOutput: true })],
+    [`${prefix}, JSON form`, renderTeamApiJsonStdin({ prefix, operation: 'send-message', json: { team_name: 't', body: 'run `git reset --hard` or $(git clean -fd)' } })],
+  ]);
+
+  it.each(forms)('lets the report through: %s', (_name, command) => {
+    expect(runGuard(command)).toEqual({ status: 0, stderr: '' });
+  });
+
+  it.each(forms)('still refuses a command after the report: %s', (_name, command) => {
+    expect(runGuard(`${command}\ngit reset --hard`).status).toBe(2);
+  });
+
+  it.each([
+    ['an unquoted marker, whose text the shell expands', (command: string) => command.replace("<<'OMC_TEXT'", '<<OMC_TEXT').replace('git reset --hard', '$(git reset --hard)')],
+    ['a pipe into a shell', (command: string) => command.replace("<<'OMC_TEXT'", "<<'OMC_TEXT' | sh")],
+    ['a marker line inside the text', (command: string) => command.replace('git reset --hard', 'OMC_TEXT\ngit reset --hard')],
+  ])('still refuses %s', (_name, change) => {
+    expect(runGuard(change(forms[0]![1])).status).toBe(2);
   });
 });

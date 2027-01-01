@@ -1,8 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "fs";
+import { EventEmitter } from "events";
 import { tmpdir } from "os";
 import { join } from "path";
 import type { TelegramNotificationConfig } from "../types.js";
+import { ChannelApiError, defaultChannelHttp, telegramDestination, type HttpRequest } from "../channel-transports.js";
+import { SendNetworkError } from "../send-failure.js";
 
 // One fake Telegram endpoint: every https.request is recorded with its options, the bytes written to it and what happened to it.
 const telegram = vi.hoisted(() => ({
@@ -13,11 +16,20 @@ const telegram = vi.hoisted(() => ({
     responseTimeoutMs?: number;
     writes: number;
     endCalls: number;
+    socketConnecting?: boolean;
+    secureConnectEvents: number;
   }>,
   status: 200,
   responseBody: JSON.stringify({ ok: true, result: { message_id: 12345 } }),
-  // How the answer ends: with its whole body, or aborted or closed before the body ends.
-  responseEnd: "complete" as "complete" | "aborted" | "closed",
+  responseHeaders: {} as Record<string, string | string[] | undefined>,
+  // How the answer ends: with its whole body, or aborted, closed, or stalled until the request timeout before the body ends.
+  responseEnd: "complete" as "complete" | "aborted" | "closed" | "timeout",
+  // Whether the socket reaches secureConnect. False models a failure while DNS/connect is still in flight.
+  socketConnected: true,
+  // Model a keep-alive socket that is already connected when the request takes it.
+  reusedSocket: false,
+  // Emit body bytes before an aborted/closed response interrupts, as a mid-body cut-off does.
+  bodyBeforeAbort: false,
   // A request-level error or timeout in place of any answer.
   requestError: undefined as string | undefined,
   requestTimeout: false,
@@ -56,6 +68,8 @@ vi.mock("https", async () => {
         responseTimeoutMs: undefined as number | undefined,
         writes: 0,
         endCalls: 0,
+        socketConnecting: undefined as boolean | undefined,
+        secureConnectEvents: 0,
       };
       telegram.requests.push(record);
       const req = new EventEmitter() as import("events").EventEmitter & {
@@ -78,14 +92,21 @@ vi.mock("https", async () => {
         }
         const res = new EventEmitter() as import("events").EventEmitter & Record<string, unknown>;
         res.statusCode = telegram.status;
+        res.headers = telegram.responseHeaders;
         res.complete = false;
         callback(res);
         req.emit("response", res);
+        if (telegram.responseEnd === "timeout") {
+          req.emit("timeout");
+          return;
+        }
         if (telegram.responseEnd === "aborted") {
+          if (telegram.bodyBeforeAbort) res.emit("data", Buffer.from(telegram.responseBody));
           res.emit("aborted");
           return;
         }
         if (telegram.responseEnd === "closed") {
+          if (telegram.bodyBeforeAbort) res.emit("data", Buffer.from(telegram.responseBody));
           res.emit("close");
           return;
         }
@@ -95,6 +116,15 @@ vi.mock("https", async () => {
       };
       req.write = (chunk: Buffer | string) => {
         record.writes += 1;
+        if (record.writes === 1) {
+          const socket = Object.assign(new EventEmitter(), { connecting: !telegram.reusedSocket });
+          record.socketConnecting = socket.connecting;
+          req.emit("socket", socket);
+          if (!telegram.reusedSocket && telegram.socketConnected) {
+            record.secureConnectEvents += 1;
+            socket.emit("secureConnect");
+          }
+        }
         record.body = Buffer.concat([record.body, Buffer.from(chunk)]);
         // The first write is the multipart head; the second is the first file chunk.
         if (telegram.respondDuringUpload && record.writes === 2) {
@@ -134,7 +164,11 @@ beforeEach(() => {
   telegram.requests.length = 0;
   telegram.status = 200;
   telegram.responseBody = JSON.stringify({ ok: true, result: { message_id: 12345 } });
+  telegram.responseHeaders = {};
   telegram.responseEnd = "complete";
+  telegram.socketConnected = true;
+  telegram.reusedSocket = false;
+  telegram.bodyBeforeAbort = false;
   telegram.requestError = undefined;
   telegram.requestTimeout = false;
   telegram.respondDuringUpload = false;
@@ -298,7 +332,46 @@ describe("sendTelegramDocument", () => {
 
     const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
 
-    expect(result).toEqual({ platform: "telegram", success: false, error: "HTTP 401: Unauthorized" });
+    expect(result).toEqual({
+      platform: "telegram",
+      success: false,
+      error: "HTTP 401: Unauthorized",
+      retry: { delivered: "no", refusedKey: true },
+    });
+  });
+
+  it("carries the Retry-After header on a failed 429 upload", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.status = 429;
+    telegram.responseBody = "Too Many Requests";
+    telegram.responseHeaders = { "retry-after": "7" };
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({
+      platform: "telegram",
+      success: false,
+      error: "HTTP 429",
+      retry: { delivered: "no", afterMs: 7000 },
+    });
+  });
+
+  it("prefers Telegram's retry_after in a 429 body over the Retry-After header on upload", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.status = 429;
+    telegram.responseBody = JSON.stringify({ ok: false, description: "Too Many Requests", parameters: { retry_after: 3 } });
+    telegram.responseHeaders = { "retry-after": "7" };
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({
+      platform: "telegram",
+      success: false,
+      error: "HTTP 429: Too Many Requests",
+      retry: { delivered: "no", afterMs: 3000 },
+    });
   });
 
   it("cancels the file read and the request when Telegram answers before the upload ends", async () => {
@@ -374,6 +447,7 @@ describe("sendTelegramDocument", () => {
       platform: "telegram",
       success: false,
       error: "connect ECONNREFUSED api.telegram.org/bot****/sendDocument",
+      retry: { delivered: "unknown" },
     });
   });
 
@@ -384,7 +458,7 @@ describe("sendTelegramDocument", () => {
 
     const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
 
-    expect(result).toEqual({ platform: "telegram", success: false, error: "Request timeout" });
+    expect(result).toEqual({ platform: "telegram", success: false, error: "Request timeout", retry: { delivered: "unknown" } });
     expect(telegram.requests[0].destroyed).toBe(true);
   });
 
@@ -395,8 +469,98 @@ describe("sendTelegramDocument", () => {
 
     const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
 
-    expect(result).toEqual({ platform: "telegram", success: false, error: "Response aborted" });
+    expect(result).toEqual({ platform: "telegram", success: false, error: "Response aborted", retry: { delivered: "unknown" } });
     expect(telegram.requests[0].destroyed).toBe(true);
+  });
+
+  it("keeps the 429 status and Retry-After when the response body stalls until the timeout", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.status = 429;
+    telegram.responseHeaders = { "retry-after": "7" };
+    telegram.responseEnd = "timeout";
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({
+      platform: "telegram",
+      success: false,
+      error: "HTTP 429",
+      retry: { delivered: "no", afterMs: 7000 },
+    });
+  });
+
+  it("keeps Telegram's retry_after from a buffered 429 body when the response is interrupted", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.status = 429;
+    telegram.responseBody = JSON.stringify({ ok: false, description: "Too Many Requests", parameters: { retry_after: 5 } });
+    telegram.responseEnd = "aborted";
+    telegram.bodyBeforeAbort = true;
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({
+      platform: "telegram",
+      success: false,
+      error: "HTTP 429",
+      retry: { delivered: "no", afterMs: 5000 },
+    });
+  });
+
+  it("keeps the Retry-After of an aborted 429 upload", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.status = 429;
+    telegram.responseHeaders = { "retry-after": "7" };
+    telegram.responseEnd = "aborted";
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({
+      platform: "telegram",
+      success: false,
+      error: "HTTP 429",
+      retry: { delivered: "no", afterMs: 7000 },
+    });
+  });
+
+  it("marks an aborted 401 upload as a refused key", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.status = 401;
+    telegram.responseEnd = "aborted";
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({
+      platform: "telegram",
+      success: false,
+      error: "HTTP 401",
+      retry: { delivered: "no", refusedKey: true },
+    });
+  });
+
+  it("gives an aborted 400 upload no retry hint", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.status = 400;
+    telegram.responseEnd = "aborted";
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({ platform: "telegram", success: false, error: "HTTP 400" });
+  });
+
+  it("keeps the transport retry on an aborted 200 upload", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.status = 200;
+    telegram.responseEnd = "aborted";
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({ platform: "telegram", success: false, error: "Response aborted", retry: { delivered: "unknown" } });
   });
 
   it("resolves when the response closes before its body ends", async () => {
@@ -406,7 +570,61 @@ describe("sendTelegramDocument", () => {
 
     const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
 
-    expect(result).toEqual({ platform: "telegram", success: false, error: "Response aborted" });
+    expect(result).toEqual({ platform: "telegram", success: false, error: "Response aborted", retry: { delivered: "unknown" } });
+  });
+
+  it("marks a transport failure before the upload completes as not delivered", async () => {
+    const filePath = join(dir, "large.bin");
+    writeFileSync(filePath, Buffer.alloc(64 * 1024, 0x61));
+    telegram.respondDuringUpload = true;
+    telegram.requestError = "socket hang up";
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "large.bin" });
+
+    expect(result).toEqual({ platform: "telegram", success: false, error: "socket hang up", retry: { delivered: "no" } });
+  });
+
+  it("marks a small upload that fails before the connection is up as not delivered", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.socketConnected = false;
+    telegram.requestError = "getaddrinfo ENOTFOUND api.telegram.org";
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({
+      platform: "telegram",
+      success: false,
+      error: "getaddrinfo ENOTFOUND api.telegram.org",
+      retry: { delivered: "no" },
+    });
+  });
+
+  it("marks a request error after sending on a reused socket as possibly delivered", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.reusedSocket = true;
+    telegram.requestError = "socket hang up";
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({ platform: "telegram", success: false, error: "socket hang up", retry: { delivered: "unknown" } });
+    expect(telegram.requests[0].socketConnecting).toBe(false);
+    expect(telegram.requests[0].secureConnectEvents).toBe(0);
+  });
+
+  it("marks a request timeout after sending on a reused socket as possibly delivered", async () => {
+    const filePath = join(dir, "a.txt");
+    writeFileSync(filePath, "x");
+    telegram.reusedSocket = true;
+    telegram.requestTimeout = true;
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "a.txt" });
+
+    expect(result).toEqual({ platform: "telegram", success: false, error: "Request timeout", retry: { delivered: "unknown" } });
+    expect(telegram.requests[0].destroyed).toBe(true);
+    expect(telegram.requests[0].socketConnecting).toBe(false);
+    expect(telegram.requests[0].secureConnectEvents).toBe(0);
   });
 
   it("waits 60 s for the answer once the file is sent, not the 10 s limit of the upload", async () => {
@@ -429,5 +647,141 @@ describe("sendTelegramDocument", () => {
 
     expect(telegram.requests[0].options.createConnection).toBeUndefined();
     expect(typeof telegram.requests[1].options.createConnection).toBe("function");
+  });
+});
+
+// defaultChannelHttp sends a Telegram call through telegramCall. These cases mirror the sendTelegram ones in dispatcher.test.ts.
+describe("defaultChannelHttp Telegram call retry hint by connection state", () => {
+  const call: HttpRequest = {
+    method: "POST",
+    url: `https://api.telegram.org/bot${TOKEN}/sendMessage`,
+    headers: {},
+    body: JSON.stringify({ chat_id: "-1001", text: "hi" }),
+  };
+
+  beforeEach(() => {
+    vi.stubEnv("HTTPS_PROXY", "");
+    vi.stubEnv("https_proxy", "");
+    vi.stubEnv("HTTP_PROXY", "");
+    vi.stubEnv("http_proxy", "");
+    vi.stubEnv("NO_PROXY", "");
+    vi.stubEnv("no_proxy", "");
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  // The https request reports its socket, then fails. A reused socket is already connected, so the message may have left.
+  it.each([
+    ["error", "before secureConnect", "no"],
+    ["timeout", "before secureConnect", "no"],
+    ["error", "after secureConnect", "unknown"],
+    ["timeout", "after secureConnect", "unknown"],
+    ["error", "on a reused socket", "unknown"],
+    ["timeout", "on a reused socket", "unknown"],
+  ] as const)("%s %s gives retry.delivered %s", async (kind, moment, delivered) => {
+    const { request } = await import("https");
+    vi.mocked(request).mockImplementationOnce(() => {
+      const req = new EventEmitter();
+      Object.assign(req, {
+        write: vi.fn(),
+        destroy: vi.fn(),
+        end: vi.fn(() => {
+          const socket = Object.assign(new EventEmitter(), { connecting: moment !== "on a reused socket" });
+          req.emit("socket", socket);
+          if (moment === "after secureConnect") socket.emit("secureConnect");
+          if (kind === "error") req.emit("error", new Error("socket hang up"));
+          else req.emit("timeout");
+        }),
+      });
+      return req as any;
+    });
+
+    const caught = await defaultChannelHttp(call).then(() => undefined, (error: unknown) => error);
+
+    expect(caught).toBeInstanceOf(SendNetworkError);
+    expect((caught as SendNetworkError).message).toBe(kind === "error" ? "socket hang up" : "Request timeout");
+    expect((caught as SendNetworkError).retry).toEqual({ delivered });
+  });
+});
+
+describe("defaultChannelHttp Telegram interrupted answer hints", () => {
+  const config = { botToken: TOKEN, chatId: "-1001" };
+
+  it("keeps credential text out of the destination target for a malformed token", () => {
+    const destination = telegramDestination({ botToken: "MALFORMEDSECRET", chatId: "-1001" }, defaultChannelHttp);
+
+    expect(destination.target).toBe(":-1001");
+    expect(destination.target).not.toContain("MALFORMEDSECRET");
+  });
+
+  it("keeps the 429 status and Retry-After when the body stalls until the timeout", async () => {
+    telegram.status = 429;
+    telegram.responseHeaders = { "retry-after": "7" };
+    telegram.responseEnd = "timeout";
+
+    const caught = await telegramDestination(config, defaultChannelHttp)
+      .sendText("hi", false)
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(caught).toBeInstanceOf(ChannelApiError);
+    expect((caught as ChannelApiError).retry).toEqual({ delivered: "no", afterMs: 7000 });
+    expect(telegram.requests[0].destroyed).toBe(true);
+  });
+
+  it("keeps Telegram's retry_after from a buffered 429 body when the response is aborted", async () => {
+    telegram.status = 429;
+    telegram.responseBody = JSON.stringify({ ok: false, description: "Too Many Requests", parameters: { retry_after: 4 } });
+    telegram.responseEnd = "aborted";
+    telegram.bodyBeforeAbort = true;
+
+    const caught = await telegramDestination(config, defaultChannelHttp)
+      .sendText("hi", false)
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(caught).toBeInstanceOf(ChannelApiError);
+    expect((caught as ChannelApiError).retry).toEqual({ delivered: "no", afterMs: 4000 });
+    expect(telegram.requests[0].destroyed).toBe(true);
+  });
+
+  it("keeps refusedKey when a 401 answer is aborted before its body ends", async () => {
+    telegram.status = 401;
+    telegram.responseEnd = "aborted";
+
+    const caught = await telegramDestination(config, defaultChannelHttp)
+      .sendText("hi", false)
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(caught).toBeInstanceOf(ChannelApiError);
+    expect((caught as ChannelApiError).retry).toEqual({ delivered: "no", refusedKey: true });
+    expect(telegram.requests[0].destroyed).toBe(true);
+  });
+
+  it("gives a permanent 400 refusal no retry hint when its body stalls", async () => {
+    telegram.status = 400;
+    telegram.responseEnd = "timeout";
+
+    const caught = await telegramDestination(config, defaultChannelHttp)
+      .sendText("hi", false)
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(caught).toBeInstanceOf(ChannelApiError);
+    expect((caught as ChannelApiError).retry).toBeUndefined();
+  });
+
+  it("treats a stalled 2xx answer as possibly delivered", async () => {
+    telegram.responseEnd = "timeout";
+
+    const caught = await defaultChannelHttp({
+      method: "POST",
+      url: `https://api.telegram.org/bot${TOKEN}/sendMessage`,
+      headers: {},
+      body: JSON.stringify({ chat_id: "-1001", text: "hi" }),
+    }).then(() => undefined, (error: unknown) => error);
+
+    expect(caught).toBeInstanceOf(SendNetworkError);
+    expect((caught as SendNetworkError).retry).toEqual({ delivered: "unknown" });
   });
 });

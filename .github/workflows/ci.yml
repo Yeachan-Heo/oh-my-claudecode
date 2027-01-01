@@ -40,6 +40,9 @@ jobs:
         run: npm ci
 
       - name: Type check
+        # The type check needs more than 4 GB of heap: the default limit on the runner aborts it (heap out of memory, exit 134).
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
         run: npx tsc --noEmit
 
       - name: Lint
@@ -55,14 +58,14 @@ jobs:
         run: npm run test:contracts
 
   test-shard:
-    name: Test (shard ${{ matrix.shard }}/2)
+    name: Test (shard ${{ matrix.shard }}/3)
     if: github.event_name != 'push' || github.ref_type != 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -81,15 +84,37 @@ jobs:
       - name: Build TypeScript for runtime entrypoint tests
         run: npx tsc -p tsconfig.build.json
 
-      - name: Run functional tests (shard ${{ matrix.shard }}/2)
-        run: npm test -- --run --shard=${{ matrix.shard }}/2
+      # The agent tests start bridge/cli.cjs, which the tsc step does not build.
+      - name: Build the CLI bundle for agent tests
+        run: node scripts/build-cli.mjs
+
+      # The remote team tests start bridge/runtime-cli.cjs, which neither the tsc step nor the CLI bundle builds.
+      - name: Build the runtime CLI bundle for remote team tests
+        run: node scripts/build-runtime-cli.mjs
+
+      # Without tmux the suites that need a real tmux server are skipped.
+      - name: Install tmux
+        timeout-minutes: 5
+        run: |
+          command -v tmux || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
+
+      - name: Run functional tests (shard ${{ matrix.shard }}/3)
+        run: npm test -- --run --shard=${{ matrix.shard }}/3
+
+      # Runs once, in shard 1, so the tmux smoke test is not run by every shard.
+      - name: Run omc team wait tmux smoke test
+        if: matrix.shard == 1
+        env:
+          OMC_TEAM_TMUX_SMOKE: '1'
+        run: npx vitest run src/team/__tests__/team-tmux-smoke.test.ts -t "wakes omc team wait"
 
       # Runs once, in shard 1: the benchmark is serialized and must not share the runner pool with another shard.
       - name: Run subagent-lock performance test
         if: matrix.shard == 1
         run: npm exec vitest -- run tests/perf/subagent-lock.bench.ts --fileParallelism=false --maxWorkers=1
 
-  # The release job runs the full suite unsharded on Node 24, while test-shard runs it in two shards on Node 20. Run the
+  # The release job runs the full suite unsharded on Node 24, while test-shard runs it in three shards on Node 20. Run the
   # release command on pull requests to main so a release PR sees the Node 24-only failures before a tag is pushed.
   test-main-node24:
     name: Test (main PR, Node 24)
@@ -113,6 +138,21 @@ jobs:
 
       - name: Build TypeScript for runtime entrypoint tests
         run: npx tsc -p tsconfig.build.json
+
+      # The agent tests start bridge/cli.cjs, which the tsc step does not build.
+      - name: Build the CLI bundle for agent tests
+        run: node scripts/build-cli.mjs
+
+      # The remote team tests start bridge/runtime-cli.cjs, which neither the tsc step nor the CLI bundle builds.
+      - name: Build the runtime CLI bundle for remote team tests
+        run: node scripts/build-runtime-cli.mjs
+
+      # Without tmux the suites that need a real tmux server are skipped.
+      - name: Install tmux
+        timeout-minutes: 5
+        run: |
+          command -v tmux || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
 
       - name: Run functional tests (unsharded, Node 24)
         run: npm test -- --run
@@ -182,7 +222,7 @@ jobs:
           echo "CHROME_PATH=/usr/bin/google-chrome" >> "$GITHUB_ENV"
 
       - name: Run browser launcher suites
-        run: npx vitest run tests/scripts/browser-mcp.test.ts tests/scripts/firefox-hub-client.test.ts tests/scripts/firefox-hub-bundle.test.ts
+        run: npx vitest run tests/scripts/browser-mcp.test.ts tests/scripts/browser-relay-tab-guard.test.ts src/__tests__/browser-effects.test.mjs src/__tests__/browser-relay-effects.test.mjs tests/scripts/firefox-hub-client.test.ts tests/scripts/firefox-hub-bundle.test.ts
 
   test-windows:
     name: Test (Windows path suite)
@@ -446,6 +486,37 @@ jobs:
         if: runner.os != 'Windows'
         run: npx vitest run src/lib/__tests__/atomic-write.test.ts
 
+  phone-python:
+    name: Phone Python tests (Python 3.13)
+    if: github.event_name != 'push' || github.ref_type != 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: 'pip'
+          cache-dependency-path: scripts/phone/requirements.lock
+
+      - name: Install phone packages
+        run: python -m pip install -r scripts/phone/requirements.lock
+
+      # unittest reports a skipped test as a passing run. The model and voice tests skip when a package of the lock file
+      # is missing, so any skipped test fails this step.
+      - name: Run phone tests
+        run: |
+          set -o pipefail
+          python -m unittest discover tests/phone 2>&1 | tee phone-tests.log
+          if grep -q 'skipped=' phone-tests.log; then
+            echo 'A phone test was skipped. A package of scripts/phone/requirements.lock is probably missing.' >&2
+            exit 1
+          fi
+
   build:
     name: Build
     if: github.event_name != 'push' || github.ref_type != 'tag'
@@ -473,6 +544,10 @@ jobs:
 
       - name: Generate Firefox hub bundle
         run: node scripts/build-firefox-hub.mjs
+
+      # The shipping gate requires bridge/mcp-shared.cjs (the omc-mcp-shared bin); it is gitignored, so a clean checkout builds it here.
+      - name: Generate shared MCP server bundle
+        run: node scripts/build-mcp-shared.mjs
 
       - name: Verify committed plugin shipping surface
         run: npm run plugin:shipping:verify
@@ -866,6 +941,9 @@ jobs:
       - name: Generate Firefox hub bundle
         run: node scripts/build-firefox-hub.mjs
 
+      - name: Generate shared MCP server bundle
+        run: node scripts/build-mcp-shared.mjs
+
       - name: Verify plugin shipping surface
         run: npm run plugin:shipping:verify
 
@@ -875,6 +953,13 @@ jobs:
         env:
           TARGET_SHA: ${{ github.sha }}
         run: node scripts/ci/check-release-build-freshness.mjs --commit "$TARGET_SHA"
+
+      # Without tmux the suites that need a real tmux server are skipped.
+      - name: Install tmux
+        timeout-minutes: 5
+        run: |
+          command -v tmux || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
 
       - name: Run functional tests
         run: npm test -- --run

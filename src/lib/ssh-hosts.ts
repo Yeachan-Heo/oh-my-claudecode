@@ -10,7 +10,6 @@
 import { closeSync, fstatSync, lstatSync, readSync, realpathSync, type Stats, statSync, unwatchFile, watchFile } from 'fs';
 import { isIPv6 } from 'net';
 import { basename, dirname, isAbsolute, join, resolve } from 'path';
-import { z } from 'zod';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { getGlobalOmcConfigRoot } from '../utils/paths.js';
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
@@ -35,48 +34,47 @@ const PORT_MESSAGE = 'port must be an integer from 1 to 65535';
 const KEY_MESSAGE = 'key must be an absolute path to an existing file';
 const ROOT_MESSAGE = 'root must be an absolute path of at most 4096 characters, without a NUL character';
 
-export const sshHostScopeSchema = z.enum(['user', 'project']);
-export type SshHostScope = z.infer<typeof sshHostScopeSchema>;
+export type SshHostScope = 'user' | 'project';
+
+export function isSshHostScope(value: unknown): value is SshHostScope {
+  return value === 'user' || value === 'project';
+}
 
 const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const ADDRESS_PATTERN = /^[A-Za-z0-9._:\[\]-]{1,253}$/;
-function addressSchema(message: string) {
-  return z
-    .string({ required_error: message, invalid_type_error: message })
-    .regex(ADDRESS_PATTERN, message)
-    .refine((value) => !value.startsWith('-'), message);
+const ENTRY_MESSAGE = 'the entry is not an object';
+const KEY_CHARACTERS_MESSAGE = 'key path must not contain "$" or "%"';
+
+function isAddress(value: unknown): value is string {
+  return typeof value === 'string' && ADDRESS_PATTERN.test(value) && !value.startsWith('-');
 }
 
-const sshHostEntrySchema = z.object(
-  {
-    name: z
-      .string({ required_error: NAME_MESSAGE, invalid_type_error: NAME_MESSAGE })
-      .regex(NAME_PATTERN, NAME_MESSAGE),
-    host: addressSchema(ADDRESS_MESSAGE),
-    user: addressSchema(USER_MESSAGE).optional(),
-    port: z
-      .number({ required_error: PORT_MESSAGE, invalid_type_error: PORT_MESSAGE })
-      .int(PORT_MESSAGE)
-      .min(1, PORT_MESSAGE)
-      .max(65535, PORT_MESSAGE)
-      .optional(),
-    key: z
-      .string({ required_error: KEY_MESSAGE, invalid_type_error: KEY_MESSAGE })
-      .refine((value) => isAbsolute(value) && isKeyFile(value), KEY_MESSAGE)
-      .refine((value) => !/[$%]/.test(value), 'key path must not contain "$" or "%"')
-      .optional(),
-    // Absolute remote directory the file tools work in. The path is canonical: the add command resolves it on the host.
-    root: z
-      .string({ required_error: ROOT_MESSAGE, invalid_type_error: ROOT_MESSAGE })
-      .max(4096, ROOT_MESSAGE)
-      .refine((value) => value.startsWith('/') && !value.includes('\0'), ROOT_MESSAGE)
-      .optional(),
-  },
-  { required_error: 'the entry is not an object', invalid_type_error: 'the entry is not an object' },
-);
+function isPort(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 65535;
+}
+
+function isRootPath(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 4096 && value.startsWith('/') && !value.includes('\0');
+}
+
+/** A registry entry is a plain object: not an array, and not a Date, Map, Set or promise. */
+function isEntryObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  if (value instanceof Date || value instanceof Map || value instanceof Set) return false;
+  const thenable = value as { then?: unknown; catch?: unknown };
+  return !(typeof thenable.then === 'function' && typeof thenable.catch === 'function');
+}
 
 /** A registry entry as written in a registry file. */
-export type SshHostEntry = z.infer<typeof sshHostEntrySchema>;
+export interface SshHostEntry {
+  name: string;
+  host: string;
+  user?: string;
+  port?: number;
+  key?: string;
+  // Absolute remote directory the file tools work in. The path is canonical: the add command resolves it on the host.
+  root?: string;
+}
 
 /** A valid entry together with the registry file it came from. */
 export interface SshHost extends SshHostEntry {
@@ -95,11 +93,30 @@ function isKeyFile(value: string): boolean {
 
 /** Checks one raw registry entry. A valid entry comes back with only the known fields. */
 export function validateSshHostEntry(value: unknown): SshEntryCheck {
-  const result = sshHostEntrySchema.safeParse(value);
-  if (!result.success) {
-    return { ok: false, reason: result.error.issues[0]?.message ?? 'the entry is not valid' };
+  if (!isEntryObject(value)) return { ok: false, reason: ENTRY_MESSAGE };
+  const { name, host } = value;
+  if (typeof name !== 'string' || !NAME_PATTERN.test(name)) return { ok: false, reason: NAME_MESSAGE };
+  if (!isAddress(host)) return { ok: false, reason: ADDRESS_MESSAGE };
+  const entry: SshHostEntry = { name, host };
+  if (value.user !== undefined) {
+    if (!isAddress(value.user)) return { ok: false, reason: USER_MESSAGE };
+    entry.user = value.user;
   }
-  return { ok: true, entry: result.data };
+  if (value.port !== undefined) {
+    if (!isPort(value.port)) return { ok: false, reason: PORT_MESSAGE };
+    entry.port = value.port;
+  }
+  if (value.key !== undefined) {
+    const key = value.key;
+    if (typeof key !== 'string' || !isAbsolute(key) || !isKeyFile(key)) return { ok: false, reason: KEY_MESSAGE };
+    if (/[$%]/.test(key)) return { ok: false, reason: KEY_CHARACTERS_MESSAGE };
+    entry.key = key;
+  }
+  if (value.root !== undefined) {
+    if (!isRootPath(value.root)) return { ok: false, reason: ROOT_MESSAGE };
+    entry.root = value.root;
+  }
+  return { ok: true, entry };
 }
 
 /** Bracketed IPv6 literals are accepted in the registry, but ssh and ssh-keyscan expect the bare address. */

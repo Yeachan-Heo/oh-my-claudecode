@@ -142,7 +142,7 @@ describe('guarded profile in buildLaunchArgs', () => {
     withEnv(GUARDED_ENV, () => {
       expect(
         buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'executor', stateRoot: '/s' }),
-      ).toEqual(['-s', 'workspace-write', '-a', 'never', '--add-dir', '/s']);
+      ).toEqual(['-s', 'workspace-write', '-a', 'never', '--add-dir', '/s', '-c', 'check_for_update_on_startup=false']);
     });
   });
 
@@ -153,6 +153,8 @@ describe('guarded profile in buildLaunchArgs', () => {
         'workspace-write',
         '-a',
         'never',
+        '-c',
+        'check_for_update_on_startup=false',
       ]);
     });
   });
@@ -206,7 +208,7 @@ describe('guarded profile in buildLaunchArgs', () => {
         stateRoot: '/s',
         extraFlags: ['-s', 'danger-full-access', '--sandbox=danger-full-access', '--full-auto', '-a', 'on-request'],
       });
-      expect(args).toEqual(['-s', 'workspace-write', '-a', 'never', '--add-dir', '/s']);
+      expect(args).toEqual(['-s', 'workspace-write', '-a', 'never', '--add-dir', '/s', '-c', 'check_for_update_on_startup=false']);
     });
   });
 
@@ -316,6 +318,7 @@ describe('read profile for roles without Write and Edit', () => {
         ).toEqual([
           '-s', 'workspace-write', '-a', 'never', '--add-dir', '/s',
           '-c', 'web_search="disabled"', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false',
+          '-c', 'check_for_update_on_startup=false',
         ]);
       });
     } finally {
@@ -332,6 +335,7 @@ describe('read profile for roles without Write and Edit', () => {
           '-s', 'workspace-write', '-a', 'never',
           '-c', 'mcp_servers.github.enabled=false',
           '-c', 'web_search="disabled"', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false',
+          '-c', 'check_for_update_on_startup=false',
         ]);
       });
     } finally {
@@ -347,6 +351,7 @@ describe('read profile for roles without Write and Edit', () => {
         expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: codexHome, cliHome: accountCliHome(codexHome), role: 'critic' })).toEqual([
           '-s', 'workspace-write', '-a', 'never',
           '-c', 'web_search="disabled"', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false',
+          '-c', 'check_for_update_on_startup=false',
         ]);
       });
     } finally {
@@ -364,7 +369,7 @@ describe('read profile for roles without Write and Edit', () => {
       withEnv({ ...GUARDED_ENV, CODEX_HOME: leaderHome }, () => {
         const cliHome = { account: 'codex-2', variable: 'CODEX_HOME' as const, dir: accountHome };
         expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: accountHome, role: 'critic', cliHome })).toEqual([
-          '-s', 'workspace-write', '-a', 'never', '-c', 'mcp_servers.account.enabled=false', ...restrict,
+          '-s', 'workspace-write', '-a', 'never', '-c', 'mcp_servers.account.enabled=false', ...restrict, '-c', 'check_for_update_on_startup=false',
         ]);
       });
     } finally {
@@ -385,6 +390,7 @@ describe('read profile for roles without Write and Edit', () => {
           '-s', 'workspace-write', '-a', 'never',
           '-c', 'mcp_servers.default.enabled=false',
           '-c', 'web_search="disabled"', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false',
+          '-c', 'check_for_update_on_startup=false',
         ]);
       });
     } finally {
@@ -437,6 +443,7 @@ describe('read profile for roles without Write and Edit', () => {
         expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: leaderHome, role: 'critic', stateRoot })).toEqual([
           '-s', 'workspace-write', '-a', 'never', '--add-dir', stateRoot,
           '-c', 'web_search="disabled"', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false',
+          '-c', 'check_for_update_on_startup=false',
         ]);
       });
       expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain(
@@ -453,7 +460,7 @@ describe('read profile for roles without Write and Edit', () => {
     withEnv({ ...GUARDED_ENV, OMC_RESTRICTED_SURFACE: '0' }, () => {
       expect(
         buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'architect', stateRoot: '/s' }),
-      ).toEqual(['-s', 'workspace-write', '-a', 'never', '--add-dir', '/s']);
+      ).toEqual(['-s', 'workspace-write', '-a', 'never', '--add-dir', '/s', '-c', 'check_for_update_on_startup=false']);
       expect(
         buildLaunchArgs('claude', { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'architect', stateRoot: '/s' }),
       ).not.toContain('--strict-mcp-config');
@@ -981,7 +988,7 @@ describe('appended prompt after a claude profile', () => {
         { teamName: 'team-a', workerName: 'w', cwd: '/tmp', role: 'executor', stateRoot: '/s', resolvedBinaryPath: '/usr/bin/codex' },
         ['PROMPT'],
       );
-      expect(args).toEqual(['-s', 'workspace-write', '-a', 'never', '--add-dir', '/s', 'PROMPT']);
+      expect(args).toEqual(['-s', 'workspace-write', '-a', 'never', '--add-dir', '/s', '-c', 'check_for_update_on_startup=false', 'PROMPT']);
     });
   });
 

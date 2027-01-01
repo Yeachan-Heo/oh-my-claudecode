@@ -16,7 +16,7 @@ const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform');
 const originalPath = process.env.PATH;
 const originalLcAll = process.env.LC_ALL;
 
-const root = realpathSync(mkdtempSync(join(tmpdir(), 'quota-process-table-')));
+const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'quota-process-table-')));
 const stubDir = join(root, 'bin');
 const envLog = join(root, 'ps-lc-all.txt');
 const ROWS = [
@@ -85,16 +85,17 @@ describe('quota guard process table (ps)', () => {
 
   it('stopMatching logs an unreadable table to quota-guard.log and stops nothing', () => {
     stubPs('exit 0');
-    const dir = realpathSync(mkdtempSync(join(root, 'state-')));
+    const dir = realpathSync.native(mkdtempSync(join(root, 'state-')));
     const stopped = guard.stopMatching('provider-quota-guard-no-such-marker', dir, {});
     expect(stopped).toBe(0);
     expect(readFileSync(join(dir, 'quota-guard.log'), 'utf8')).toMatch(/process table unreadable \(ps process table unreadable\)/);
   });
 });
 
-// stopMatching off Linux (the module is loaded as darwin) with an injected process table: the table is read before SIGTERM and again before SIGKILL.
-// SIGTERM goes through the injected sender, SIGKILL through process.kill, which is replaced for the call so that no real signal is sent.
-describe('quota guard stopMatching, SIGKILL stage with the table read again', () => {
+// stopMatching off Linux (the module is loaded as darwin) with an injected process table: the table is read before SIGTERM, again
+// before SIGTERM is sent (the signal table), and again before the SIGKILL stage. SIGKILL goes through process.kill, which is replaced
+// for the call so that no real signal is sent; SIGTERM goes through the injected sender, or through the replaced process.kill.
+describe('quota guard stopMatching, signals with the table read again', () => {
   const MARKER = 'quota-stop-marker-s5980';
   const row = (pid, ppid, cmd) => ({ ppid, start: `start-of-${pid}`, cmd });
   // Five processes: 2001 carries the marker, 2002 and 2003 are its children, 2004 a child of 2002, 2005 a child of 2003.
@@ -107,7 +108,7 @@ describe('quota guard stopMatching, SIGKILL stage with the table read again', ()
     [2005, row(2005, 2003, 'grandchild-b')],
   ];
   const FIVE = [2001, 2002, 2003, 2004, 2005];
-  // The table read after SIGTERM when pid 2002 was taken by an unrelated process (new start time, parent 1) and 2003 got a new child 2006.
+  // The table read when pid 2002 was taken by an unrelated process (new start time, parent 1) and 2003 got a new child 2006.
   const reusedTable = () => {
     const table = new Map(TREE);
     table.set(2002, { ppid: 1, start: 'start-of-2002-reused', cmd: 'unrelated process' });
@@ -115,50 +116,66 @@ describe('quota guard stopMatching, SIGKILL stage with the table read again', ()
     return table;
   };
 
-  function stopWith(readTable) {
-    const dir = realpathSync(mkdtempSync(join(root, 'kill-')));
+  // realSigterm: SIGTERM goes through the guard's own sender (process.kill), not the injected one.
+  function stopWith(readTable, { realSigterm = false } = {}) {
+    const dir = realpathSync.native(mkdtempSync(join(root, 'kill-')));
     const termed = [];
     const killed = [];
     const realKill = process.kill;
     process.kill = (pid, signal) => {
       if (signal === 'SIGKILL') { killed.push(pid); return true; }
+      if (signal === 'SIGTERM') { termed.push(pid); return true; }
       return realKill.call(process, pid, signal);
     };
     let n;
     try {
-      n = guard.stopMatching(MARKER, dir, { OMC_PROVIDER_STOP_KILL_MS: '0' }, {
-        processTable: readTable,
-        sendSigterm: (targets) => { for (const t of targets) termed.push(t.pid); return targets.length; },
-      });
+      const inject = { processTable: readTable };
+      if (!realSigterm) inject.sendSigterm = (targets) => { for (const t of targets) termed.push(t.pid); return targets.length; };
+      n = guard.stopMatching(MARKER, dir, { OMC_PROVIDER_STOP_KILL_MS: '0' }, inject);
     } finally {
       process.kill = realKill;
     }
-    return { n, dir, termed: [...new Set(termed)].sort(), killed: killed.sort() };
+    return { n, dir, termed: [...new Set(termed)].sort((a, b) => a - b), killed: killed.sort((a, b) => a - b) };
   }
 
-  it('the read after SIGTERM fails once: the retry reads a table and SIGKILL goes to the five of it', () => {
+  it('a failed table read before SIGTERM sends no signal and is logged', () => {
     let reads = 0;
     const readTable = () => {
       reads += 1;
-      if (reads === 2) throw new Error('table unreadable on the first retry');
+      if (reads === 2) throw new Error('table unreadable before the signal');
       return new Map(TREE);
     };
     const r = stopWith(readTable);
-    expect(reads, 'before SIGTERM, then one failed read and its retry').toBe(3);
+    expect(reads, 'the table of the match, then the failed read before SIGTERM; no read follows').toBe(2);
+    expect(r.n, 'returned count: no target signalled').toBe(0);
+    expect(r.termed, 'no SIGTERM without a table to check the start times against').toEqual([]);
+    expect(r.killed, 'no SIGKILL: no signal was sent').toEqual([]);
+    expect(readFileSync(join(r.dir, 'quota-guard.log'), 'utf8')).toMatch(/process table unreadable before a signal \(table unreadable before the signal\); the matched target was not signalled/);
+  });
+
+  it('the read before the SIGKILL stage fails once: the retry reads a table and SIGKILL goes to the five of it', () => {
+    let reads = 0;
+    const readTable = () => {
+      reads += 1;
+      if (reads === 3) throw new Error('table unreadable on the first retry');
+      return new Map(TREE);
+    };
+    const r = stopWith(readTable);
+    expect(reads, 'match, signal table, one failed read and its retry').toBe(4);
     expect(r.n, 'returned count: the target').toBe(1);
     expect(r.termed, 'SIGTERM to the tree and the target').toEqual(FIVE);
     expect(r.killed, 'SIGKILL to the same five, by the retried table').toEqual(FIVE);
   });
 
-  it('both reads after SIGTERM fail: no SIGKILL is sent and the round logs it', () => {
+  it('both reads before the SIGKILL stage fail: no SIGKILL is sent and the round logs it', () => {
     let reads = 0;
     const readTable = () => {
       reads += 1;
-      if (reads === 1) return new Map(TREE);
-      throw new Error('table unreadable');
+      if (reads >= 3) throw new Error('table unreadable');
+      return new Map(TREE);
     };
     const r = stopWith(readTable);
-    expect(reads, 'the retry is made once: before SIGTERM, then two failed reads').toBe(3);
+    expect(reads, 'match, signal table, then two failed reads').toBe(4);
     expect(r.termed, 'SIGTERM still goes to the tree and the target').toEqual(FIVE);
     expect(r.killed, 'no SIGKILL without a fresh table').toEqual([]);
     expect(readFileSync(join(r.dir, 'quota-guard.log'), 'utf8')).toMatch(/no fresh process table before SIGKILL \(two reads failed\): no SIGKILL sent/);
@@ -171,16 +188,28 @@ describe('quota guard stopMatching, SIGKILL stage with the table read again', ()
       return reads === 1 ? new Map(TREE) : reusedTable();
     };
     const r = stopWith(readTable);
-    expect(reads, 'before SIGTERM and before SIGKILL').toBe(2);
+    expect(reads, 'match, signal table, before SIGKILL').toBe(3);
     expect(r.killed, '2002 (new start time) is not killed; 2006 (new child) is').toEqual([2001, 2003, 2004, 2005, 2006]);
     expect(r.killed).not.toContain(2002);
   });
 
-  it('control: with a second table read that works, the same five get SIGKILL', () => {
+  it('with the real SIGTERM sender, a pid whose start differs in the signal table gets no SIGTERM', () => {
+    let reads = 0;
+    const readTable = () => {
+      reads += 1;
+      return reads === 1 ? new Map(TREE) : reusedTable();
+    };
+    const r = stopWith(readTable, { realSigterm: true });
+    expect(r.termed, '2002 (new start time in the table read before the signals) is not signalled').toEqual([2001, 2003, 2004, 2005]);
+    expect(r.killed).not.toContain(2002);
+  });
+
+  it('control: with reads that work, the same five get SIGTERM and SIGKILL', () => {
     let reads = 0;
     const readTable = () => { reads += 1; return new Map(TREE); };
     const r = stopWith(readTable);
-    expect(reads).toBe(2);
+    expect(reads).toBe(3);
+    expect(r.termed).toEqual(FIVE);
     expect(r.killed).toEqual(FIVE);
   });
 });

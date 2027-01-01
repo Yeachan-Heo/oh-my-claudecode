@@ -6,8 +6,8 @@
  * tree of the remote is checked before anything is unpacked, and a skill or a directive of a device is imported only after the user approves
  * it (`approved.json`). A device that is new, or a skill or directive that is new or changed, is held until then.
  *
- * The sync repository lives in `<omc root>/state/memory-sync/git`, apart from the project's own repository. Git runs with the inherited
- * `GIT_*` variables dropped, so the project's index and branches are never read or written by it.
+ * The sync repository lives in `<memory .omc>/state/memory-sync/git` (memoryOmcRootOf), apart from the project's own repository. Git runs with
+ * the inherited `GIT_*` variables dropped, so the project's index and branches are never read or written by it.
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
@@ -16,7 +16,8 @@ import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { withFileLock } from '../../lib/file-lock.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { type BundleElement, CONCEPT_DIRS, elementsOf, readBundleDir, versionOf, writeBundleDir } from './bundle.js';
-import { deviceIdOf, syncMemory } from './sync.js';
+import { memoryOmcRootOf } from './collect.js';
+import { checkoutFoldersOf, deviceIdOf, syncMemory } from './sync.js';
 
 export interface MemoryGitSyncOptions {
   projectRoot: string;
@@ -133,8 +134,9 @@ function emptyReport(): MemoryGitSyncReport {
   return { code: 0, messages: [], held: [], approved: [], rejected: [], files: [], pushed: false };
 }
 
+/** The sync state of the memory location: a linked worktree shares the state of its main worktree. The device id stays per worktree. */
 function memoryDirOf(projectRoot: string): string {
-  return join(getOmcRoot(projectRoot), 'state', 'memory-sync');
+  return join(memoryOmcRootOf(projectRoot), 'state', 'memory-sync');
 }
 
 function lstatOrNull(path: string) {
@@ -186,9 +188,12 @@ function projectAddressesOf(projectRoot: string): string[] {
     .map((line) => line.slice(line.indexOf(' ') + 1));
 }
 
-/** Whether an address is a URL (`scheme://` or `user@host:path`) rather than a local path. */
+/**
+ * Whether an address is a URL (`scheme://`, `user@host:path`, or `host:path` of an SSH alias) rather than a local path. A one-letter host is
+ * a drive letter, so `C:\repo` stays a local path.
+ */
 function isUrlAddress(address: string): boolean {
-  return /^[a-z][a-z0-9+.-]*:\/\//i.test(address) || /^[^/\s]+@[^/\s]+:/.test(address);
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(address) || /^[^/\s]+@[^/\s]+:/.test(address) || /^[^/\\\s:]{2,}:/.test(address);
 }
 
 /** An address as it compares with another: a local path made absolute from the project, without a trailing slash or `.git`. */
@@ -199,7 +204,7 @@ function comparable(address: string, projectRoot: string): string {
 }
 
 /** The owner and repository of a GitHub address, or undefined for any other address. */
-function githubRepoOf(address: string): { owner: string; repo: string } | undefined {
+export function githubRepoOf(address: string): { owner: string; repo: string } | undefined {
   const match = /^(?:(?:https?|ssh|git):\/\/)?(?:[^@/\s]+@)?github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(address.trim());
   if (!match || !GIT_NAME.test(match[1]) || !GIT_NAME.test(match[2])) return undefined;
   return { owner: match[1], repo: match[2] };
@@ -355,11 +360,15 @@ function approvalKeyOf(element: BundleElement): string {
   return element.kind === 'skill' ? `skill:${String(element.meta.location)}` : `directive:${element.id}`;
 }
 
-/** The version of each skill and directive of a bundle, by approval key. Throws when a concept cannot be read. */
-function gatedVersionsOf(files: Map<string, string>): Record<string, string> {
+/**
+ * The version of each skill and directive of a bundle, by approval key. A checkout of this memory on this machine has no directive to approve: its
+ * directives are the memory's own and are not taken from its folder (see syncMemory). Throws when a concept cannot be read.
+ */
+function gatedVersionsOf(files: Map<string, string>, checkoutFolder: boolean): Record<string, string> {
   const versions: Record<string, string> = {};
   for (const element of elementsOf(files)) {
-    if (GATED_KINDS.has(element.kind)) versions[approvalKeyOf(element)] = versionOf(element);
+    if (!GATED_KINDS.has(element.kind) || (checkoutFolder && element.kind === 'directive')) continue;
+    versions[approvalKeyOf(element)] = versionOf(element);
   }
   return versions;
 }
@@ -430,13 +439,16 @@ function heldLinesOf(item: Incoming, approvals: Approvals): string[] {
   return lines;
 }
 
-/** The device folders of the checkout, except this device's own, read and described. A folder that cannot be read is rejected. */
-function readIncoming(repo: string, own: string, report: MemoryGitSyncReport): Incoming[] {
+/**
+ * The device folders of the checkout, except this device's own, read and described. A folder that cannot be read is rejected. `checkouts` holds the
+ * folders of the other checkouts of this memory on this machine (see checkoutFoldersOf).
+ */
+function readIncoming(repo: string, own: string, checkouts: ReadonlySet<string>, report: MemoryGitSyncReport): Incoming[] {
   const incoming: Incoming[] = [];
   for (const device of readdirSync(repo).filter((name) => DEVICE_ID.test(name) && name !== own).sort()) {
     try {
       const files = readBundleDir(join(repo, device));
-      incoming.push({ device, files, versions: gatedVersionsOf(files) });
+      incoming.push({ device, files, versions: gatedVersionsOf(files, checkouts.has(device)) });
     } catch (error) {
       report.rejected.push({ device, reason: `unreadable: ${(error as Error).message}` });
     }
@@ -518,7 +530,7 @@ async function attempt(ctx: RunContext): Promise<'done' | 'moved' | 'error'> {
   const own = deviceIdOf(ctx.projectRoot).id;
   const approvals = readApprovals(ctx.memoryDir);
   const toImport: Incoming[] = [];
-  for (const item of readIncoming(repo, own, report)) {
+  for (const item of readIncoming(repo, own, checkoutFoldersOf(ctx.projectRoot), report)) {
     const lines = heldLinesOf(item, approvals);
     if (lines.length === 0) {
       toImport.push(item);
@@ -606,8 +618,8 @@ async function runLocked(options: MemoryGitSyncOptions, memoryDir: string): Prom
  * or tree, 3 approval needed (`yes` is missing for a held device or the first push, or a consent flag is missing for the address).
  */
 export async function syncMemoryGit(options: MemoryGitSyncOptions): Promise<MemoryGitSyncReport> {
-  const memoryDir = memoryDirOf(options.projectRoot);
   try {
+    const memoryDir = memoryDirOf(options.projectRoot);
     mkdirSync(memoryDir, { recursive: true });
     return await withFileLock(join(memoryDir, 'git.lock'), () => runLocked(options, memoryDir), { timeoutMs: LOCK_TIMEOUT_MS });
   } catch (error) {
@@ -628,7 +640,7 @@ export function memorySyncStatus(projectRoot: string): MemorySyncStatus {
   let uncommitted = false;
   if (initialised) {
     const scratch = emptyReport();
-    for (const item of readIncoming(repo, ownDeviceOf(projectRoot) ?? '', scratch)) {
+    for (const item of readIncoming(repo, ownDeviceOf(projectRoot) ?? '', checkoutFoldersOf(projectRoot), scratch)) {
       devices.push(item.device);
       held.push(...heldLinesOf(item, approvals));
     }

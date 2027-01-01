@@ -5,7 +5,6 @@ import { join, relative } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   adaptersForProgram,
-  findExecutable,
   loadAdapterConfig,
   resolveAdapter,
   resolveAdapterForProgram,
@@ -13,6 +12,7 @@ import {
   type AdapterConfig,
   type AdapterSpec,
 } from '../adapters.js';
+import { findExecutable } from '../../../lib/find-executable.js';
 import { WORKSPACE_MARKER } from '../../../lib/worktree-paths.js';
 
 let work: string;

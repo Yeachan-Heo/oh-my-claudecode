@@ -351,7 +351,8 @@ function listArchiveProjects(root: string): string[] {
   }
 }
 
-// Archived transcripts (`<archive>/<project>/<id>.jsonl.gz`). Without `projectRoots`, every archived project is included.
+// Archived transcripts (`<archive>/<project>/<id>.jsonl.gz`) and the subagent transcripts under them (`<archive>/<project>/<id>/subagents/`).
+// Without `projectRoots`, every archived project is included.
 function buildArchiveTargets(projectRoots?: string[]): SessionTarget[] {
   const root = archiveRoot();
   const projects = projectRoots
@@ -359,7 +360,7 @@ function buildArchiveTargets(projectRoots?: string[]): SessionTarget[] {
     : listArchiveProjects(root);
   const targets: SessionTarget[] = [];
   for (const project of new Set(projects)) {
-    for (const filePath of listConfinedJsonFiles(join(root, project), false, /\.jsonl\.gz$/)) {
+    for (const filePath of listConfinedJsonFiles(join(root, project), true, /\.jsonl\.gz$/)) {
       targets.push({ filePath, sourceType: 'session-archive' });
     }
   }

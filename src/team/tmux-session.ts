@@ -17,6 +17,7 @@ import { CLI_HOME_VARIABLE_BY_PROVIDER } from "../shared/types.js";
 import { loadConfig } from "../config/loader.js";
 import { sanitizeName, validateTeamName } from "./team-name.js";
 import { readWindowsProcessRecords } from "../platform/windows-process-table.js";
+import { hasProcessEnded } from "../platform/process-utils.js";
 import {
   captureHerdrWorkerPane,
   ensureHerdrServer,
@@ -76,12 +77,26 @@ import {
   paneHasTrustPrompt,
   paneLooksReady,
   claudeDialogFocus,
+  claudeResumeChoiceFocus,
   detectClaudeStartupDialog,
   paneShowsChoiceDialog,
   startupActivitySignal,
   type ClaudeStartupDialogKind,
   type PaneTrustPromptKind,
 } from "./pane-readiness.js";
+import {
+  inputFieldHolds,
+  inputFieldIsExactly,
+  readPaneInputField,
+  type PaneInputField,
+} from "./pane-input-field.js";
+import {
+  PANE_INPUT_BUSY,
+  readPaneInputRecord,
+  withPaneInputLock,
+  writePaneInputRecord,
+  type PaneInputRecord,
+} from "./pane-input-lock.js";
 
 export { sanitizeName };
 
@@ -113,7 +128,13 @@ import { resolveRuntimeCliPath } from "./runtime-owner-client.js";
 import { isCorePane, isHerdrPaneId as _isHerdrPaneId } from "./pane-id.js";
 import { coreCommand, createCoreWorkspace } from "./herdr-core.js";
 import { readFencedPaneTree } from "./pane-tree-read.js";
+import { paneTreeKillEnabled } from "./pane-tree-switch.js";
 import { readProviderExitError } from "./provider-exit-errors.js";
+import { mailRetryEnabled } from "./mailbox-reasons.js";
+import {
+  alertBlockedLeader,
+  type LeaderBlockReason,
+} from "./leader-wait-alert.js";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const execFileAsync = promisify(execFile);
@@ -1435,11 +1456,55 @@ export type DirectMailboxEffectResult =
       reason: "worker_pane_notified" | "leader_pane_notified";
     }
   | {
+      kind: "not_submitted";
+      transport: "tmux_send_keys";
+      reason: "notification_not_submitted";
+    }
+  | {
       kind: "attempted_unconfirmed";
       transport: "tmux_send_keys";
       reason: "notification_delivery_uncertain";
       cause: "returned_false" | "threw";
     };
+
+export interface DirectMailboxEffectOptions {
+  /**
+   * `submit_only` sends Enter for text OMC typed earlier into this pane. A pane with no record of that text gets the text typed again.
+   */
+  mode?: "type_and_submit" | "submit_only";
+  /** A repeated attempt waits for the pane input lock briefly, not for the full wait. */
+  retry?: boolean;
+}
+
+/** Maps a guarded input result to a mailbox effect. `held` is `not_submitted`: the text stayed in the field. */
+function directMailboxEffectFromGuarded(
+  result: GuardedInputResult,
+  leader: boolean,
+): DirectMailboxEffectResult {
+  switch (result.kind) {
+    case "submitted":
+      return {
+        kind: "confirmed",
+        transport: "tmux_send_keys",
+        reason: leader ? "leader_pane_notified" : "worker_pane_notified",
+      };
+    case "not_attempted":
+      return { kind: "not_attempted", reason: result.reason };
+    case "held":
+      return {
+        kind: "not_submitted",
+        transport: "tmux_send_keys",
+        reason: "notification_not_submitted",
+      };
+    case "uncertain":
+      return {
+        kind: "attempted_unconfirmed",
+        transport: "tmux_send_keys",
+        reason: "notification_delivery_uncertain",
+        cause: result.cause,
+      };
+  }
+}
 
 export interface DirectMailboxEffectDependencies {
   sendWorker: typeof sendToWorker;
@@ -1461,6 +1526,7 @@ export async function invokeDirectMailboxEffect(
   target: MailboxNotificationTarget,
   message: string,
   dependencies: DirectMailboxEffectDependencies = defaultDirectMailboxEffectDependencies,
+  options: DirectMailboxEffectOptions = {},
 ): Promise<DirectMailboxEffectResult> {
   if (!target.paneId || !message)
     return { kind: "not_attempted", reason: "mailbox_target_missing" };
@@ -1503,66 +1569,25 @@ export async function invokeDirectMailboxEffect(
         reason: "mailbox_membership_unresolvable",
       };
     }
-    const inputBlockReason = await paneInputBlockReason(
-      target.paneId,
-      tmuxServerIdentity,
-      dependencies.serverIdentityDependencies,
-    );
-    if (inputBlockReason)
-      return { kind: "not_attempted", reason: inputBlockReason };
     const text =
       target.recipientRole === "leader"
         ? `[OMC_TMUX_INJECT] ${message}`.slice(0, 200)
         : message;
     try {
-      const literal = await runGuardedNativeTmuxCommand(
-        tmuxServerIdentity,
-        tmuxCommandString(["send-keys", "-t", target.paneId, "-l", "--", text]),
-      );
-      if (literal.outcome !== "executed") {
-        return literal.outcome === "not_executed"
-          ? { kind: "not_attempted", reason: "mailbox_membership_unresolvable" }
-          : {
-              kind: "attempted_unconfirmed",
-              transport: "tmux_send_keys",
-              reason: "notification_delivery_uncertain",
-              cause: "returned_false",
-            };
-      }
-      const postInputBlockReason = await paneInputBlockReason(
-        target.paneId,
-        tmuxServerIdentity,
-        dependencies.serverIdentityDependencies,
+      const result = await typeAndSubmitGuarded({
+        ...options,
+        paneId: target.paneId,
         text,
+        identity: tmuxServerIdentity,
+        lockWaitMs: options.retry ? PANE_LOCK_SHORT_WAIT_MS : PANE_LOCK_WAIT_MS,
+        serverIdentityDependencies: dependencies.serverIdentityDependencies,
+        protectDraft:
+          target.recipientRole === "leader" && leaderDraftGuardEnabled(),
+      });
+      return directMailboxEffectFromGuarded(
+        result,
+        target.recipientRole === "leader",
       );
-      if (postInputBlockReason) {
-        return {
-          kind: "attempted_unconfirmed",
-          transport: "tmux_send_keys",
-          reason: "notification_delivery_uncertain",
-          cause: "returned_false",
-        };
-      }
-      const enter = await runGuardedNativeTmuxCommand(
-        tmuxServerIdentity,
-        tmuxCommandString(["send-keys", "-t", target.paneId, "Enter"]),
-      );
-      if (enter.outcome !== "executed") {
-        return {
-          kind: "attempted_unconfirmed",
-          transport: "tmux_send_keys",
-          reason: "notification_delivery_uncertain",
-          cause: enter.outcome === "unknown" ? "threw" : "returned_false",
-        };
-      }
-      return {
-        kind: "confirmed",
-        transport: "tmux_send_keys",
-        reason:
-          target.recipientRole === "leader"
-            ? "leader_pane_notified"
-            : "worker_pane_notified",
-      };
     } catch {
       return {
         kind: "attempted_unconfirmed",
@@ -1572,11 +1597,23 @@ export async function invokeDirectMailboxEffect(
       };
     }
   }
-  // A choice dialog open on the pane takes the typed text as its answer.
+  // cmux and Herdr have no input-field read, so submit_only cannot check the text is there: it sends nothing.
+  if (options.mode === "submit_only")
+    return {
+      kind: "not_submitted",
+      transport: "tmux_send_keys",
+      reason: "notification_not_submitted",
+    };
+  // A choice dialog open on the pane takes the typed text as its answer. A recognized Claude field is not one.
   const dialog = await capturePaneObservation(target.paneId, {
     operation: "mailbox-dialog-check",
   });
-  if (dialog.ok && paneShowsChoiceDialog(dialog.captured))
+  const dialogField = dialog.ok ? readPaneInputField(dialog.captured) : undefined;
+  const inClaudeField =
+    dialogField !== undefined &&
+    dialogField.kind !== "unknown" &&
+    dialogField.agent === "claude";
+  if (dialog.ok && !inClaudeField && paneShowsChoiceDialog(dialog.captured))
     return { kind: "not_attempted", reason: "choice_dialog_open" };
   try {
     const notified =
@@ -4133,12 +4170,17 @@ export async function spawnOwnedWorkerInPane(
       attempt,
       "launch_failed",
       async () => {
+        const results: PaneTreeTermination[] = [];
         try {
-          for (const tree of fencedTrees) await terminatePaneProcessTree(tree);
-          await killOwnedWorkerPane(ownership);
+          for (const tree of fencedTrees)
+            results.push(await terminatePaneProcessTree(tree));
+          const killed = await killOwnedWorkerPane(ownership);
+          if (killed) results.push(killed);
           return (await getOwnedWorkerLiveness(ownership)) === "dead";
         } catch {
           return false;
+        } finally {
+          warnPaneTreeSurvivors(config.workerName, results);
         }
       },
       async (persisted) => {
@@ -4267,25 +4309,44 @@ export async function captureOwnedTeamPane(
   ownership: WorkerPaneOwnership,
   options: { joinWrappedLines?: boolean } = {},
 ): Promise<string> {
+  return (await readOwnedTeamPane(ownership, options)) ?? "";
+}
+
+/**
+ * The text of an owned pane, or null when it cannot be read: its ownership is not proven for the original tmux incarnation,
+ * or the capture failed. An empty pane reads as "".
+ */
+export async function readOwnedTeamPane(
+  ownership: WorkerPaneOwnership,
+  options: { joinWrappedLines?: boolean } = {},
+): Promise<string | null> {
   if (ownership.provider === "cmux")
     return isCmuxSurfaceTarget(ownership.paneId)
-      ? captureTeamPane(ownership.paneId, options)
-      : "";
+      ? readTeamPane(ownership.paneId, options)
+      : null;
   // herdr ownership carries no tmux server identity and captures by pane id, as getOwnedWorkerLiveness
   // reads it. A pane id that is not a herdr id would reach the unguarded tmux capture of another pane.
   if (ownership.provider === "herdr")
     return isHerdrPaneId(ownership.paneId)
-      ? captureTeamPane(ownership.paneId, options)
-      : "";
+      ? readTeamPane(ownership.paneId, options)
+      : null;
   if (
     !isValidTmuxServerIdentity(ownership.tmuxServerIdentity) ||
     !TMUX_MAILBOX_PANE_ID.test(ownership.paneId)
   )
-    return "";
-  return captureTeamPane(ownership.paneId, {
+    return null;
+  return readTeamPane(ownership.paneId, {
     ...options,
     tmuxServerIdentity: ownership.tmuxServerIdentity,
   });
+}
+
+async function readTeamPane(
+  paneId: string,
+  options: { joinWrappedLines?: boolean; tmuxServerIdentity?: TmuxServerIdentity } = {},
+): Promise<string | null> {
+  const observation = await capturePaneObservation(paneId, options);
+  return observation.ok ? observation.captured : null;
 }
 
 export async function sendTeamPaneKey(
@@ -4354,24 +4415,380 @@ export async function sendTeamPaneKey(
     throw new Error("tmux_server_guard_failed");
 }
 
-async function guardedSendLiteralAndEnter(
+// Timings of guarded input. A pane read is one tmux call with a 2 s timeout.
+const INPUT_RENDER_POLL_MS = 100;
+const INPUT_RENDER_WAIT_MS = 1_000;
+const INPUT_SUBMIT_POLL_MS = 150;
+const INPUT_SUBMIT_WAIT_MS = 1_500;
+const INPUT_SUBMIT_ATTEMPTS = 2;
+const PANE_LOCK_WAIT_MS = 5_000;
+const PANE_LOCK_SHORT_WAIT_MS = 1_000;
+const PASTED_TEXT_MARKER = "[Pasted text";
+/** A leader send that finds a draft runs again this many times, each after the pane lock is released. */
+const DRAFT_RETRY_LIMIT = 4;
+const DRAFT_RETRY_WAIT_MS = 1_000;
+/** A leader message that has waited this long gets one notice, once per wait. */
+const LEADER_ALERT_AFTER_MS = 600_000;
+
+/** SHA-256 of the text with all whitespace removed: the form in which a pane input field is compared. */
+function paneInputHash(text: string): string {
+  return createHash("sha256")
+    .update(text.replace(/\s+/gu, ""))
+    .digest("hex");
+}
+
+/** The agent's input field on the visible screen. A failed read, or one with stderr, is `unknown`. */
+async function readInputField(
   paneId: string,
+  identity: TmuxServerIdentity,
+): Promise<PaneInputField> {
+  try {
+    // tmuxCmdAsync keeps reads out of the tmuxExecAsync calls that tests count.
+    const result = await tmuxCmdAsync(
+      tmuxArgsForIdentity(identity, ["capture-pane", "-e", "-p", "-t", paneId]),
+      { timeout: 2_000, stripTmux: true },
+    );
+    if (result.stderr.trim()) return { kind: "unknown" };
+    return readPaneInputField(result.stdout);
+  } catch {
+    return { kind: "unknown" };
+  }
+}
+
+/** Records the hash of the text OMC typed and has not seen leave the field. `undefined` clears it. */
+function setTypedHash(
+  identity: TmuxServerIdentity,
+  paneId: string,
+  typedSha256: string | undefined,
+): void {
+  const previous = readPaneInputRecord(identity, paneId);
+  if (previous?.typed_sha256 === typedSha256) return;
+  const next: PaneInputRecord = { schema_version: 1, server_pid: identity.server_pid };
+  if (previous?.wait) next.wait = previous.wait;
+  if (typedSha256 !== undefined) next.typed_sha256 = typedSha256;
+  writePaneInputRecord(identity, paneId, next);
+}
+
+/**
+ * Whether the leader draft guard is on. It holds a leader message only while mail retry sends it later;
+ * OMC_TEAM_LEADER_DRAFT_GUARD=0 turns it off.
+ */
+function leaderDraftGuardEnabled(): boolean {
+  return mailRetryEnabled() && process.env.OMC_TEAM_LEADER_DRAFT_GUARD !== "0";
+}
+
+/** The hash of the field when it is styled and holds `typed` with more text added by a person. */
+function humanAdditionHash(field: PaneInputField, typed: string): string | undefined {
+  if (field.kind !== "text" || !field.styled) return undefined;
+  if (!inputFieldHolds(field, typed) || inputFieldIsExactly(field, typed)) return undefined;
+  return paneInputHash(field.text);
+}
+
+/**
+ * The hash of the field when it is styled text that is neither `text` nor the text OMC typed last: someone's
+ * unsent draft. A placeholder reads as empty, so it is not one.
+ */
+function draftHash(
+  field: PaneInputField,
   text: string,
-  tmuxServerIdentity: TmuxServerIdentity,
-): Promise<boolean> {
-  if (await paneInputBlockReason(paneId, tmuxServerIdentity)) return false;
+  typedSha256: string | undefined,
+): string | undefined {
+  if (field.kind !== "text" || !field.styled || inputFieldIsExactly(field, text)) return undefined;
+  const hash = paneInputHash(field.text);
+  return hash === typedSha256 ? undefined : hash;
+}
+
+/** Replaces the `wait` of the pane record and keeps its typed hash. Neither left: the record is removed. */
+function setPaneWait(
+  identity: TmuxServerIdentity,
+  paneId: string,
+  wait: PaneInputRecord["wait"],
+): void {
+  const previous = readPaneInputRecord(identity, paneId);
+  if (previous?.wait === undefined && wait === undefined) return;
+  const next: PaneInputRecord = { schema_version: 1, server_pid: identity.server_pid };
+  if (previous?.typed_sha256 !== undefined) next.typed_sha256 = previous.typed_sha256;
+  if (wait !== undefined) next.wait = wait;
+  writePaneInputRecord(identity, paneId, next);
+}
+
+/**
+ * Records under the pane input lock why a leader message waits. The same reason and draft keep the start of the wait
+ * and its notice; anything else starts a new wait. Returns the reason when the wait is old enough for its one notice,
+ * which the caller sends after the lock is released.
+ */
+function setLeaderWait(
+  identity: TmuxServerIdentity,
+  paneId: string,
+  reason: LeaderBlockReason,
+  draftSha256: string | undefined,
+): LeaderBlockReason | undefined {
+  const previous = readPaneInputRecord(identity, paneId)?.wait;
+  const kept =
+    previous?.reason === reason && previous.draft_sha256 === draftSha256 ? previous : undefined;
+  const nowIso = new Date().toISOString();
+  const wait: NonNullable<PaneInputRecord["wait"]> = {
+    reason,
+    since: kept?.since ?? nowIso,
+  };
+  if (draftSha256 !== undefined) wait.draft_sha256 = draftSha256;
+  if (kept?.alerted_at !== undefined) wait.alerted_at = kept.alerted_at;
+  if (kept?.stash_tried_at !== undefined) wait.stash_tried_at = kept.stash_tried_at;
+  const notify =
+    wait.alerted_at === undefined && Date.now() - Date.parse(wait.since) >= LEADER_ALERT_AFTER_MS;
+  if (notify) wait.alerted_at = nowIso;
+  setPaneWait(identity, paneId, wait);
+  return notify ? reason : undefined;
+}
+
+/** The wait a refused or held leader send leaves in the record. Other outcomes leave the record as it is. */
+function recordLeaderWait(
+  identity: TmuxServerIdentity,
+  paneId: string,
+  result: GuardedInputResult,
+): LeaderBlockReason | undefined {
+  if (result.kind === "not_attempted" && result.reason === "pane_in_copy_mode")
+    return setLeaderWait(identity, paneId, "pane_in_copy_mode", undefined);
+  if (result.kind === "not_attempted" && result.reason === "leader_draft_pending" && result.draftSha256 !== undefined)
+    return setLeaderWait(identity, paneId, "leader_draft_pending", result.draftSha256);
+  if (result.kind === "held" && result.draftSha256 !== undefined)
+    return setLeaderWait(identity, paneId, "leader_draft_pending", result.draftSha256);
+  return undefined;
+}
+
+/**
+ * Whether `typed` is still waiting in the field after Enter: our text is in it, a paste placeholder is,
+ * or it is unchanged from `before`. Enter has not taken it yet.
+ */
+function inputTextWaits(
+  field: PaneInputField,
+  before: PaneInputField,
+  typed: string,
+): boolean {
+  if (field.kind !== "text") return false;
+  return (
+    inputFieldHolds(field, typed) ||
+    field.text.includes(PASTED_TEXT_MARKER) ||
+    (before.kind === "text" && inputFieldIsExactly(field, before.text))
+  );
+}
+
+/**
+ * Whether the pane shows that an earlier Enter sent `typed`: the provider is working on a turn, or the text is in the history
+ * above the field. `unknown` when the pane cannot be read, so nothing is known.
+ */
+async function submittedEvidence(
+  paneId: string,
+  identity: TmuxServerIdentity,
+  serverIdentityDependencies: TmuxServerIdentityDependencies | undefined,
+  typed: string,
+): Promise<"sent" | "none" | "unknown"> {
+  const observation = await capturePaneObservation(paneId, {
+    operation: "submitted-evidence",
+    tmuxServerIdentity: identity,
+    serverIdentityDependencies,
+  });
+  if (!observation.ok) return "unknown";
+  if (
+    paneHasActiveTask(observation.captured) ||
+    paneTailContainsLiteralLine(observation.captured, typed)
+  )
+    return "sent";
+  return "none";
+}
+
+/**
+ * Presses Enter for the text `typed` on the input line, at most INPUT_SUBMIT_ATTEMPTS times. Each round checks
+ * the pane first. The text counts as submitted when it leaves the field.
+ */
+async function submitTypedText(
+  paneId: string,
+  identity: TmuxServerIdentity,
+  serverIdentityDependencies: TmuxServerIdentityDependencies | undefined,
+  typed: string,
+  protectDraft: boolean,
+): Promise<GuardedInputResult> {
+  for (let round = 1; round <= INPUT_SUBMIT_ATTEMPTS; round++) {
+    // The typed text is on the input line now: a numbered line that echoes it is not a choice dialog.
+    const blockReason = await paneInputBlockReason(
+      paneId,
+      identity,
+      serverIdentityDependencies,
+      typed,
+    );
+    if (blockReason === "agent_not_running")
+      return { kind: "uncertain", cause: "returned_false" };
+    if (blockReason) return { kind: "held" };
+    const before = await readInputField(paneId, identity);
+    // A person added text to ours in the field: Enter would send their text too.
+    const addition = protectDraft ? humanAdditionHash(before, typed) : undefined;
+    if (addition !== undefined) return { kind: "held", draftSha256: addition };
+    const enter = await runGuardedNativeTmuxCommand(
+      identity,
+      tmuxCommandString(["send-keys", "-t", paneId, "Enter"]),
+    );
+    if (enter.outcome === "unknown") return { kind: "uncertain", cause: "threw" };
+    if (enter.outcome === "not_executed") return { kind: "held" };
+    if (before.kind === "unknown") return { kind: "submitted" };
+    let last: PaneInputField = before;
+    let sawWaiting = false;
+    for (let waited = 0; waited < INPUT_SUBMIT_WAIT_MS; waited += INPUT_SUBMIT_POLL_MS) {
+      await sleep(INPUT_SUBMIT_POLL_MS);
+      last = await readInputField(paneId, identity);
+      if (last.kind === "unknown") return { kind: "submitted" };
+      if (inputTextWaits(last, before, typed)) sawWaiting = true;
+    }
+    // Still waiting after this round: the next round presses Enter once more; after the last round, held.
+    if (inputTextWaits(last, before, typed)) continue;
+    if (before.kind === "text" || sawWaiting) return { kind: "submitted" };
+    return { kind: "uncertain", cause: "returned_false" };
+  }
+  return { kind: "held" };
+}
+
+/** Outcome of one guarded input. `held` leaves the text in the field, where the next attempt finds it. */
+type GuardedInputResult =
+  | { kind: "submitted" }
+  | {
+      kind: "not_attempted";
+      reason: PaneInputBlockReason | "pane_input_busy" | "leader_draft_pending";
+      /** With `leader_draft_pending`: the hash of the draft in the field. */
+      draftSha256?: string;
+    }
+  | {
+      kind: "held";
+      /** When a person added text to ours: the hash of the whole field. */
+      draftSha256?: string;
+    }
+  | { kind: "uncertain"; cause: "returned_false" | "threw" };
+
+type TypeAndSubmitRequest = DirectMailboxEffectOptions & {
+  paneId: string;
+  text: string;
+  identity: TmuxServerIdentity;
+  lockWaitMs: number;
+  serverIdentityDependencies?: TmuxServerIdentityDependencies;
+  /** Leader panel: hold the text while a draft or a person's added text is in the field. */
+  protectDraft?: boolean;
+};
+
+/** The steps of one guarded input. They run while the pane's input lock is held. */
+async function typeAndSubmitSteps(
+  request: TypeAndSubmitRequest,
+): Promise<GuardedInputResult> {
+  const { paneId, text, identity, serverIdentityDependencies } = request;
+  const protectDraft = request.protectDraft === true;
+  const blockReason = await paneInputBlockReason(
+    paneId,
+    identity,
+    serverIdentityDependencies,
+  );
+  if (blockReason) return { kind: "not_attempted", reason: blockReason };
+  let field = await readInputField(paneId, identity);
+  const recordHash = readPaneInputRecord(identity, paneId)?.typed_sha256;
+  const typedHash = paneInputHash(text);
+  if (inputFieldIsExactly(field, text)) {
+    if (protectDraft) setPaneWait(identity, paneId, undefined);
+    return submitTypedText(paneId, identity, serverIdentityDependencies, text, protectDraft);
+  }
+  if (request.mode === "submit_only") {
+    // Our text with more in the field, or a paste placeholder, belongs to someone else: Enter would send it too.
+    if (
+      field.kind === "text" &&
+      (field.text.includes(PASTED_TEXT_MARKER) || inputFieldHolds(field, text))
+    ) {
+      const addition = protectDraft ? humanAdditionHash(field, text) : undefined;
+      return addition === undefined ? { kind: "held" } : { kind: "held", draftSha256: addition };
+    }
+    // Our text left the field after an earlier send. It is typed again only when the pane shows no sign that Enter sent it
+    // and the field is empty: an unreadable field, or someone else's text in it, could take the typed text too.
+    if (recordHash === typedHash) {
+      const evidence = await submittedEvidence(paneId, identity, serverIdentityDependencies, text);
+      if (evidence === "sent") return { kind: "submitted" };
+      if (evidence === "unknown" || field.kind !== "empty") return { kind: "held" };
+    }
+  }
+  // Residue: an earlier OMC text still sits in the field. Enter clears it before our text is typed.
+  if (
+    field.kind === "text" &&
+    recordHash !== undefined &&
+    paneInputHash(field.text) === recordHash
+  ) {
+    const residue = await submitTypedText(
+      paneId,
+      identity,
+      serverIdentityDependencies,
+      field.text,
+      protectDraft,
+    );
+    if (residue.kind !== "submitted")
+      return { kind: "not_attempted", reason: "pane_input_busy" };
+    field = await readInputField(paneId, identity);
+  }
+  // Someone's unsent draft: nothing is typed, so the text stays out of the field until it is gone.
+  const draft = protectDraft ? draftHash(field, text, recordHash) : undefined;
+  if (draft !== undefined)
+    return { kind: "not_attempted", reason: "leader_draft_pending", draftSha256: draft };
+  if (protectDraft && field.kind !== "unknown") setPaneWait(identity, paneId, undefined);
+  setTypedHash(identity, paneId, typedHash);
   const literal = await runGuardedNativeTmuxCommand(
-    tmuxServerIdentity,
+    identity,
     tmuxCommandString(["send-keys", "-t", paneId, "-l", "--", text]),
   );
-  if (literal.outcome !== "executed") return false;
-  // The typed text is on the input line now: a numbered line that echoes it is not a choice dialog.
-  if (await paneInputBlockReason(paneId, tmuxServerIdentity, undefined, text)) return false;
-  const enter = await runGuardedNativeTmuxCommand(
-    tmuxServerIdentity,
-    tmuxCommandString(["send-keys", "-t", paneId, "Enter"]),
-  );
-  return enter.outcome === "executed";
+  if (literal.outcome === "not_executed") {
+    setTypedHash(identity, paneId, undefined);
+    return { kind: "not_attempted", reason: "mailbox_membership_unresolvable" };
+  }
+  if (literal.outcome === "unknown")
+    return { kind: "uncertain", cause: "returned_false" };
+  for (
+    let waited = 0;
+    waited < INPUT_RENDER_WAIT_MS;
+    waited += INPUT_RENDER_POLL_MS
+  ) {
+    await sleep(INPUT_RENDER_POLL_MS);
+    field = await readInputField(paneId, identity);
+    if (field.kind === "unknown" || inputFieldHolds(field, text)) break;
+  }
+  return submitTypedText(paneId, identity, serverIdentityDependencies, text, protectDraft);
+}
+
+/**
+ * Types `text` into the pane's input field and submits it, under the pane's input lock. A leader send that finds a
+ * draft, without `retry`, runs again after the lock is released, up to DRAFT_RETRY_LIMIT times.
+ */
+async function typeAndSubmitGuarded(
+  request: TypeAndSubmitRequest,
+): Promise<GuardedInputResult> {
+  const retriesDraft = request.protectDraft === true && request.retry !== true;
+  for (let run = 0; ; run += 1) {
+    const outcome = await withPaneInputLock(
+      request.identity.socket_path,
+      request.paneId,
+      request.lockWaitMs,
+      async () => {
+        const result = await typeAndSubmitSteps(request);
+        // A submitted text leaves no hash for the next text to take for residue.
+        if (result.kind === "submitted")
+          setTypedHash(request.identity, request.paneId, undefined);
+        if (request.protectDraft !== true) return { result, notify: undefined };
+        if (result.kind === "submitted")
+          setPaneWait(request.identity, request.paneId, undefined);
+        return {
+          result,
+          notify: recordLeaderWait(request.identity, request.paneId, result),
+        };
+      },
+    );
+    if (outcome === PANE_INPUT_BUSY)
+      return { kind: "not_attempted", reason: "pane_input_busy" };
+    if (outcome.notify !== undefined) await alertBlockedLeader(outcome.notify);
+    const drafted =
+      outcome.result.kind === "not_attempted" &&
+      outcome.result.reason === "leader_draft_pending";
+    if (!retriesDraft || !drafted || run >= DRAFT_RETRY_LIMIT) return outcome.result;
+    await sleep(DRAFT_RETRY_WAIT_MS);
+  }
 }
 
 export type PaneInputBlockReason =
@@ -4379,6 +4796,7 @@ export type PaneInputBlockReason =
   | "codex_workspace_untrusted"
   | "cursor_workspace_untrusted"
   | "trust_prompt_pending"
+  | "shell_mode_open"
   | "choice_dialog_open"
   | "pane_in_copy_mode"
   | "agent_not_running";
@@ -4403,7 +4821,16 @@ async function paneInputBlockReason(
   if (trustPrompt === "cursor_workspace_trust")
     return "cursor_workspace_untrusted";
   if (trustPrompt) return "trust_prompt_pending";
-  if (paneShowsChoiceDialog(observation.captured, undefined, typedText))
+  const field = readPaneInputField(observation.captured);
+  // Bash mode in a recognized Claude field: typed text would run as a shell command.
+  if (field.kind !== "unknown" && field.agent === "claude" && field.shell)
+    return "shell_mode_open";
+  // A recognized Claude field shows "1. fix tests" as typed text, not as a choice dialog.
+  const inClaudeField = field.kind !== "unknown" && field.agent === "claude";
+  if (
+    !inClaudeField &&
+    paneShowsChoiceDialog(observation.captured, undefined, typedText)
+  )
     return "choice_dialog_open";
   if (
     (await paneCopyModeObservation(
@@ -4427,11 +4854,11 @@ async function paneShowsShell(
   if (process.platform === "win32") return false;
   try {
     // Lazy import: tmux-detector imports this module, so a static import would form a cycle.
-    const { providerRunningInPane } = await import(
+    const { providerRunningInPaneAsync } = await import(
       "../features/rate-limit-wait/tmux-detector.js"
     );
     return (
-      providerRunningInPane(paneId, tmuxServerIdentity.socket_path) === false
+      (await providerRunningInPaneAsync(paneId, tmuxServerIdentity.socket_path)) === false
     );
   } catch {
     return false;
@@ -4442,9 +4869,24 @@ async function paneShowsShell(
 export interface PaneProcessTreeDependencies {
   readProcessRecords?: () => Promise<Map<number, { ppid: number }>>;
   processIdentity?: (pid: number) => string | null;
-  killProcess?: (pid: number, signal: NodeJS.Signals | 0) => void;
+  hasEnded?: (pid: number) => boolean;
+  killProcess?: (pid: number, signal: NodeJS.Signals) => void;
   sleep?: (ms: number) => Promise<void>;
 }
+
+/**
+ * What terminating a pane's process tree proved. `exited`: every descendant was shown to have ended.
+ * `unverifiable`: at least one descendant was not shown to have ended, or there was no tree to read.
+ */
+export interface PaneTreeTermination {
+  outcome: "exited" | "unverifiable";
+  /** The descendants not shown to have ended, in the breadth-first order of the capture. */
+  survivors: number[];
+}
+
+const PANE_TREE_CHECK_MS = 50;
+const PANE_TREE_TERM_CHECKS = 40;
+const PANE_TREE_KILL_CHECKS = 20;
 
 /** The descendants of a pane's root process with the start identity each had when the process table was read. */
 export interface PaneProcessTree {
@@ -4474,7 +4916,7 @@ export async function capturePaneProcessTree(
   paneId: string,
   dependencies: PaneProcessTreeDependencies = {},
 ): Promise<PaneProcessTree | null> {
-  if (process.env.OMC_TEAM_KILL_PANE_TREE !== "1") return null;
+  if (!paneTreeKillEnabled()) return null;
   try {
     // The pane's root process as tmux reports it now: its PID, or null when the pane is dead or cannot be read.
     const readPaneRoot = async (): Promise<number | null> => {
@@ -4573,76 +5015,108 @@ export async function capturePaneProcessTree(
 /**
  * Second half: terminates the descendants captured by `capturePaneProcessTree`.
  * A PID is signalled only when its process start identity was readable when the
- * tree was captured and is the same now, so a PID that was reused in between,
- * or that exited, is never hit, and a PID whose identity cannot be read is
- * skipped. The descendants that pass get SIGTERM, deepest first; the ones still
- * alive with an unchanged identity after 2 seconds get SIGKILL. The pane's root
- * process and this process are never signalled. A PID reused in the remaining
- * windows is still possible: each identity check and the signal that follows
- * are not atomic (no pidfd). Errors are swallowed so that the pane kill still
- * runs.
+ * tree was captured and is the same now, so a PID that was reused in between is
+ * never hit, and a PID whose identity cannot be read is not signalled. The
+ * descendants that pass get SIGTERM, deepest first. Then the PIDs that have not
+ * ended are checked every 50 ms, up to 40 times; the ones still alive with an
+ * unchanged identity get SIGKILL, and are checked every 50 ms, up to 20 times.
+ * The pane's root process and this process are never signalled. A PID reused in
+ * the remaining windows is still possible: each identity check and the signal
+ * that follows are not atomic (no pidfd). Errors are swallowed so that the pane
+ * kill still runs.
+ *
+ * A PID has ended when `hasEnded` says so, or when its identity now differs from
+ * the captured one. A PID whose identity cannot be read has not been shown to
+ * end, so it is a survivor. Without a tree the outcome is unverifiable with no
+ * survivors.
  */
 export async function terminatePaneProcessTree(
   tree: PaneProcessTree | null,
   dependencies: PaneProcessTreeDependencies = {},
-): Promise<void> {
-  if (!tree) return;
+): Promise<PaneTreeTermination> {
+  if (!tree) return { outcome: "unverifiable", survivors: [] };
+  const candidates = tree.pids.filter(
+    (pid) => pid > 1 && pid !== process.pid && pid !== tree.panePid,
+  );
   try {
     const readIdentity =
       dependencies.processIdentity ?? currentStrictProcessStartIdentity;
     const killProcess =
       dependencies.killProcess ?? ((pid, signal) => process.kill(pid, signal));
+    const hasEnded = dependencies.hasEnded ?? hasProcessEnded;
     const sleep =
       dependencies.sleep ??
       ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-    const ownPid = process.pid;
-    const sameIncarnation = (pid: number): boolean => {
+    const stateOf = (pid: number): "ended" | "live" | "unknown" => {
+      if (hasEnded(pid)) return "ended";
       const recorded = tree.startIdentities.get(pid);
-      if (!recorded) return false;
+      if (!recorded) return "unknown";
+      let now: string | null;
       try {
-        return readIdentity(pid) === recorded;
+        now = readIdentity(pid);
       } catch {
-        return false;
+        return "unknown";
+      }
+      if (now === null) return "unknown";
+      return now === recorded ? "live" : "ended";
+    };
+    // Each check comes after a wait; the wait ends early once none of the PIDs is left.
+    const waitForEnd = async (pids: number[], checks: number): Promise<void> => {
+      let remaining = pids;
+      for (let check = 0; check < checks && remaining.length > 0; check++) {
+        await sleep(PANE_TREE_CHECK_MS);
+        remaining = remaining.filter((pid) => stateOf(pid) !== "ended");
       }
     };
-    const signalled: number[] = [];
-    for (const pid of [...tree.pids].reverse()) {
-      if (
-        pid > 1 &&
-        pid !== ownPid &&
-        pid !== tree.panePid &&
-        sameIncarnation(pid)
-      ) {
-        try {
-          killProcess(pid, "SIGTERM");
-          signalled.push(pid);
-        } catch {
-          /* already exited */
-        }
-      }
-    }
-    if (signalled.length === 0) return;
-    await sleep(2000);
-    const isAlive = (pid: number): boolean => {
+    // The identity of a PID is read and its signal sent before the next PID is looked at, so each signal rests on a check made just before it.
+    const signalIfLive = (pid: number, signal: "SIGTERM" | "SIGKILL"): boolean => {
+      if (stateOf(pid) !== "live") return false;
       try {
-        killProcess(pid, 0);
-        return true;
-      } catch (error) {
-        return (error as NodeJS.ErrnoException)?.code === "EPERM";
+        killProcess(pid, signal);
+      } catch {
+        /* already exited, or still alive: the checks below decide */
       }
+      return true;
     };
-    for (const pid of signalled) {
-      if (isAlive(pid) && sameIncarnation(pid)) {
-        try {
-          killProcess(pid, "SIGKILL");
-        } catch {
-          /* already exited */
-        }
-      }
+    const termSent: number[] = [];
+    for (const pid of [...candidates].reverse()) {
+      if (signalIfLive(pid, "SIGTERM")) termSent.push(pid);
     }
+    await waitForEnd(termSent, PANE_TREE_TERM_CHECKS);
+    const killed: number[] = [];
+    for (const pid of termSent) {
+      if (signalIfLive(pid, "SIGKILL")) killed.push(pid);
+    }
+    await waitForEnd(killed, PANE_TREE_KILL_CHECKS);
+    const survivors = candidates.filter((pid) => stateOf(pid) !== "ended");
+    return {
+      outcome: survivors.length === 0 ? "exited" : "unverifiable",
+      survivors,
+    };
   } catch {
-    /* terminating the tree must not block the pane kill */
+    /* terminating the tree must not block the pane kill; nothing is known to have ended */
+    return { outcome: "unverifiable", survivors: candidates };
   }
+}
+
+/**
+ * Writes one line naming the descendants that may still run after the signals were sent, also when the pane was not closed. The survivors
+ * of all results are merged; repeated PIDs and those that have ended since are dropped. Nothing is written when none remain.
+ */
+export function warnPaneTreeSurvivors(
+  workerName: string,
+  results: PaneTreeTermination[],
+): void {
+  const pids = [...new Set(results.flatMap((result) => result.survivors))].filter(
+    (pid) => !hasProcessEnded(pid),
+  );
+  if (pids.length === 0) return;
+  const list = pids.join(",");
+  const check =
+    process.platform === "win32" ? `Get-Process -Id ${list}` : `ps -p ${list}`;
+  console.warn(
+    `[OMC] ${workerName}: these processes started in its pane may still be running: ${list}. Check them with: ${check}`,
+  );
 }
 
 function readProcessRecords(): Promise<Map<number, { ppid: number }>> {
@@ -4664,9 +5138,13 @@ function readProcessRecords(): Promise<Map<number, { ppid: number }>> {
   );
 }
 
+/**
+ * Closes a worker's pane. A tmux pane's descendants are terminated first, and that result is returned. Returns null for herdr and cmux,
+ * which have no pane process tree here.
+ */
 export async function killOwnedWorkerPane(
   ownership: WorkerPaneOwnership,
-): Promise<void> {
+): Promise<PaneTreeTermination | null> {
   if (ownership.paneId === ownership.leaderPaneId) {
     throw new Error("owned_pane_leader_excluded");
   }
@@ -4680,7 +5158,7 @@ export async function killOwnedWorkerPane(
     const serverState = await observeTmuxServerIdentity(
       ownership.tmuxServerIdentity,
     );
-    if (serverState === "dead") return;
+    if (serverState === "dead") return { outcome: "unverifiable", survivors: [] };
     if (serverState !== "matching") {
       throw new Error("owned_pane_tmux_server_identity_unknown");
     }
@@ -4706,11 +5184,11 @@ export async function killOwnedWorkerPane(
     // used by spawnOwnedWorkerInPane's failure handler and v2 startup
     // rollback, so herdrClosePane must run before any tmux-only fallback.
     await herdrClosePane(ownership.paneId);
-    return;
+    return null;
   }
   if (ownership.provider === "cmux") {
     await cmuxCloseSurface(ownership.paneId);
-    return;
+    return null;
   }
   const tree = await capturePaneProcessTree(
     ownership.tmuxServerIdentity!,
@@ -4723,14 +5201,17 @@ export async function killOwnedWorkerPane(
     (await verifyTeamTargetOwnership(membershipTarget)).kind !== "owned"
   )
     throw new Error("owned_pane_membership_unverified");
-  await terminatePaneProcessTree(tree);
+  const termination = await terminatePaneProcessTree(tree);
   const result = await runGuardedNativeTmuxCommand(
     ownership.tmuxServerIdentity!,
     tmuxCommandString(["kill-pane", "-t", ownership.paneId]),
   );
   if (result.outcome !== "executed") {
+    // The tree is already terminated and the pane is still there: its survivors are reported here, since the caller gets no result.
+    warnPaneTreeSurvivors(`pane ${ownership.paneId}`, [termination]);
     throw new Error("owned_pane_tmux_server_guard_failed");
   }
+  return termination;
 }
 
 export interface WaitForPaneReadyOptions {
@@ -4739,6 +5220,11 @@ export interface WaitForPaneReadyOptions {
   attemptAlreadyFenced?: boolean;
   provider?: CliAgentType;
   tmuxServerIdentity?: TmuxServerIdentity;
+}
+
+export interface WaitForStartupPaneReadyOptions extends WaitForPaneReadyOptions {
+  // Set only when the caller resumes a conversation: Claude's "Resume this conversation?" offer is answered only then.
+  resumeChoice?: boolean;
 }
 
 export async function waitForPaneReady(
@@ -4783,6 +5269,16 @@ export async function waitForPaneReady(
 
 function paneTailContainsLiteralLine(captured: string, text: string): boolean {
   return normalizeTmuxCapture(captured).includes(normalizeTmuxCapture(text));
+}
+
+/**
+ * Whether `message` still sits in the agent's input field. Where the field cannot be read, the pane tail decides.
+ */
+function messageStillUnsent(captured: string, message: string): boolean {
+  const field = readPaneInputField(captured);
+  if (field.kind === "unknown")
+    return paneTailContainsLiteralLine(captured, message);
+  return inputFieldHolds(field, message);
 }
 
 /**
@@ -4860,6 +5356,7 @@ export type StartupPaneReadyResult =
         | "claude_bypass_permissions_consent_required"
         | "claude_directory_consent_required"
         | "claude_onboarding_required"
+        | "claude_resume_choice_pending"
         | "pane_busy"
         | "provider_exited"
         | "readiness_timeout";
@@ -4922,17 +5419,111 @@ export async function startupProviderExited(
 
 // A Down sent 530ms after the trust dialog drew took effect (recording E0).
 const CLAUDE_TRUST_DOWN_RESEND_MS = 1_000;
+// How long the wait reads the screen after Enter answered "Resume this conversation?".
+const CLAUDE_RESUME_CHOICE_GRACE_MS = 5_000;
+
+/** Startup commands longer than this are refused before the screen is touched. */
+const STARTUP_COMMAND_MAX_LENGTH = 200;
+
+export type StartupScreenBlockReason =
+  | "attempt_inactive"
+  | "provider_exited"
+  | "copy_mode_unknown"
+  | "copy_mode"
+  | "capture_failed";
+
+export type StartupScreenRead =
+  | { ok: true; captured: string }
+  | { ok: false; reason: StartupScreenBlockReason };
+
+/**
+ * The screen a startup command is read from and typed into. `read` answers
+ * with the screen text, or with the reason the screen must not be used.
+ * `operation` only labels the capture for diagnostics.
+ */
+export interface StartupScreen {
+  provider: CliAgentType;
+  label: string;
+  read(operation: string): Promise<StartupScreenRead>;
+  type(text: string): Promise<void>;
+  key(key: "Enter" | "Down"): Promise<void>;
+}
+
+export interface StartupScreenWaitOptions {
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+  resumeChoice?: boolean;
+}
+
+function startupOwnershipMismatch(context: StartupPaneContext): boolean {
+  return (
+    context.ownership.paneId !== context.attempt.pane_id ||
+    context.provider !== context.attempt.provider
+  );
+}
+
+/**
+ * The startup screen of a local worker pane. It keeps the attempt fence and
+ * the copy-mode and capture checks that local startup has always made.
+ */
+function localStartupScreen(
+  context: StartupPaneContext,
+  attemptAlreadyFenced: boolean,
+): StartupScreen {
+  const { ownership } = context;
+  return {
+    provider: context.provider,
+    label: `pane=${safePaneDiagnosticToken(ownership.paneId)} attempt=${context.attempt.attempt_id.slice(0, 12)}`,
+    async read(operation) {
+      if (!(await startupContextIsActive(context, attemptAlreadyFenced)))
+        return { ok: false, reason: "attempt_inactive" };
+      if (await startupProviderExited(context))
+        return { ok: false, reason: "provider_exited" };
+      const copyMode = await paneCopyModeObservation(
+        ownership.paneId,
+        ownership.tmuxServerIdentity,
+      );
+      if (copyMode === null) return { ok: false, reason: "copy_mode_unknown" };
+      if (copyMode) return { ok: false, reason: "copy_mode" };
+      const observation = await capturePaneObservation(ownership.paneId, {
+        operation,
+        ...(ownership.provider === "tmux"
+          ? { tmuxServerIdentity: ownership.tmuxServerIdentity }
+          : {}),
+      });
+      if (!observation.ok) return { ok: false, reason: "capture_failed" };
+      return { ok: true, captured: observation.captured };
+    },
+    async type(text) {
+      await sendLiteralPaneText(ownership.paneId, text, ownership.tmuxServerIdentity);
+    },
+    async key(key) {
+      await sendTeamPaneKey(ownership.paneId, key, ownership.tmuxServerIdentity);
+    },
+  };
+}
 
 export async function waitForStartupPaneReady(
   context: StartupPaneContext,
-  opts: WaitForPaneReadyOptions = {},
+  opts: WaitForStartupPaneReadyOptions = {},
 ): Promise<StartupPaneReadyResult> {
-  if (
-    context.ownership.paneId !== context.attempt.pane_id ||
-    context.provider !== context.attempt.provider
-  ) {
+  if (startupOwnershipMismatch(context)) {
     return { ok: false, reason: "ownership_mismatch" };
   }
+  return waitForStartupScreen(
+    localStartupScreen(context, opts.attemptAlreadyFenced ?? false),
+    opts,
+  );
+}
+
+/**
+ * Waits until the startup screen is ready for the startup command, answering
+ * the startup dialogs that may come first. Nothing is typed here.
+ */
+export async function waitForStartupScreen(
+  screen: StartupScreen,
+  opts: StartupScreenWaitOptions = {},
+): Promise<StartupPaneReadyResult> {
   const timeoutMs =
     Number.isFinite(opts.timeoutMs) && (opts.timeoutMs ?? 0) > 0
       ? Number(opts.timeoutMs)
@@ -4947,30 +5538,41 @@ export async function waitForStartupPaneReady(
   // Set right after Enter answers Claude's trust dialog: the pane is read once
   // more even when that Enter went out at the last poll before the deadline.
   let readAfterTrustAnswer = false;
+  // Enter answers "Resume this conversation?" at most once. While the grace
+  // after it is open, the wait keeps reading past the deadline.
+  let resumeEnterAt: number | null = null;
+  let resumeGraceOpen = false;
 
-  while (Date.now() < deadline || readAfterTrustAnswer) {
+  while (Date.now() < deadline || readAfterTrustAnswer || resumeGraceOpen) {
     readAfterTrustAnswer = false;
-    if (!(await startupContextIsActive(context, opts.attemptAlreadyFenced)))
-      return { ok: false, reason: "attempt_inactive" };
-    if (await startupProviderExited(context))
-      return { ok: false, reason: "provider_exited" };
-    const copyMode = await paneCopyModeObservation(
-      context.ownership.paneId,
-      context.ownership.tmuxServerIdentity,
-    );
-    if (copyMode === null) return { ok: false, reason: "copy_mode_unknown" };
-    if (copyMode) return { ok: false, reason: "copy_mode" };
-    const observation = await capturePaneObservation(context.ownership.paneId, {
-      operation: "startup-readiness",
-      ...(context.ownership.provider === "tmux"
-        ? { tmuxServerIdentity: context.ownership.tmuxServerIdentity }
-        : {}),
-    });
-    if (!observation.ok) return { ok: false, reason: "capture_failed" };
-    const captured = observation.captured;
+    const read = await screen.read("startup-readiness");
+    if (!read.ok) return { ok: false, reason: read.reason };
+    const captured = read.captured;
     const selector =
-      (context.provider === "claude" ? detectClaudeStartupDialog(captured) : null) ??
-      detectPaneTrustPromptKind(captured, context.provider);
+      (screen.provider === "claude"
+        ? detectClaudeStartupDialog(captured, { resumeChoice: opts.resumeChoice })
+        : null) ??
+      detectPaneTrustPromptKind(captured, screen.provider);
+    if (selector === "claude_resume_choice") {
+      // The same conversation is what the user asked for, so "Resume" gets one
+      // Enter. Any other option gets no key. A window still drawn when the
+      // grace after that Enter ends is reported, not waited out.
+      const focus = claudeResumeChoiceFocus(captured);
+      if (
+        focus !== "resume" ||
+        (resumeEnterAt !== null &&
+          (!resumeGraceOpen || Date.now() - resumeEnterAt >= CLAUDE_RESUME_CHOICE_GRACE_MS))
+      )
+        return { ok: false, reason: "claude_resume_choice_pending" };
+      if (resumeEnterAt === null) {
+        await screen.key("Enter");
+        resumeEnterAt = Date.now();
+        resumeGraceOpen = true;
+      }
+      await sleep(pollIntervalMs);
+      continue;
+    }
+    resumeGraceOpen = false;
     if (selector) {
       // This Codex dialog persists workspace trust and can enable folder
       // settings. Never type a task or grant that trust on the user's behalf.
@@ -5007,10 +5609,10 @@ export async function waitForStartupPaneReady(
       const claudeDialog = selector === "claude_fullscreen_renderer";
       const providerSupportsSelector =
         selector === "codex_hooks"
-          ? context.provider === "codex"
+          ? screen.provider === "codex"
           : claudeDialog
-            ? context.provider === "claude"
-            : context.provider === "codex" || context.provider === "claude";
+            ? screen.provider === "claude"
+            : screen.provider === "codex" || screen.provider === "claude";
       if (!providerSupportsSelector)
         return { ok: false, reason: "selector_unsupported" };
       if (handledSelectors.has(selector))
@@ -5030,81 +5632,54 @@ export async function waitForStartupPaneReady(
             focus === "first" &&
             Date.now() - claudeTrustDownSentAt >= CLAUDE_TRUST_DOWN_RESEND_MS
           ) {
-            await sendTeamPaneKey(
-              context.ownership.paneId,
-              "Down",
-              context.ownership.tmuxServerIdentity,
-            );
+            await screen.key("Down");
             claudeTrustDownSentAt = Date.now();
           }
           await sleep(pollIntervalMs);
           continue;
         }
       } else {
-        await sendLiteralPaneText(
-          context.ownership.paneId,
-          selector === "directory" ? "1" : "3",
-          context.ownership.tmuxServerIdentity,
-        );
+        await screen.type(selector === "directory" ? "1" : "3");
       }
-      await sendTeamPaneKey(
-        context.ownership.paneId,
-        "Enter",
-        context.ownership.tmuxServerIdentity,
-      );
+      await screen.key("Enter");
       handledSelectors.add(selector);
       readAfterTrustAnswer = claudeDialog;
       await sleep(pollIntervalMs);
       continue;
     }
-    if (paneHasActiveTask(captured, context.provider))
+    if (paneHasActiveTask(captured, screen.provider))
       return { ok: false, reason: "pane_busy" };
-    if (paneLooksReady(captured, context.provider)) return { ok: true };
+    if (paneLooksReady(captured, screen.provider)) return { ok: true };
     await sleep(pollIntervalMs);
   }
   console.warn(
-    `[tmux-session] waitForStartupPaneReady: pane ${safePaneDiagnosticToken(context.ownership.paneId)} ` +
+    `[tmux-session] waitForStartupScreen: ${screen.label} ` +
       `timed out after ${timeoutMs}ms; ${describeStartupReadyTimeout(process.env, timeoutMs)}`,
   );
   return { ok: false, reason: "readiness_timeout" };
 }
 
-async function startupPaneSubmitBlockReason(
-  context: StartupPaneContext,
-  attemptAlreadyFenced: boolean,
-): Promise<
+type StartupSubmitBlockReason =
   | Extract<StartupPaneReadyResult, { ok: false }>["reason"]
-  | "claude_startup_dialog_pending"
-  | undefined
-> {
-  if (!(await startupContextIsActive(context, attemptAlreadyFenced)))
-    return "attempt_inactive";
-  if (await startupProviderExited(context)) return "provider_exited";
-  const copyMode = await paneCopyModeObservation(
-    context.ownership.paneId,
-    context.ownership.tmuxServerIdentity,
-  );
-  if (copyMode === null) return "copy_mode_unknown";
-  if (copyMode) return "copy_mode";
-  const observation = await capturePaneObservation(context.ownership.paneId, {
-    operation: "startup-submit",
-    ...(context.ownership.provider === "tmux"
-      ? { tmuxServerIdentity: context.ownership.tmuxServerIdentity }
-      : {}),
-  });
-  if (!observation.ok || !observation.captured.trim()) return "capture_failed";
+  | "claude_startup_dialog_pending";
+
+async function screenBlockReason(
+  screen: StartupScreen,
+  resumeChoice?: boolean,
+): Promise<StartupSubmitBlockReason | undefined> {
+  const read = await screen.read("startup-submit");
+  if (!read.ok) return read.reason;
+  if (!read.captured.trim()) return "capture_failed";
+  // Enter answers a resume offer that is still on screen, so the offer is read here as it is in the startup wait.
   const startupDialog =
-    context.provider === "claude"
-      ? detectClaudeStartupDialog(observation.captured)
+    screen.provider === "claude"
+      ? detectClaudeStartupDialog(read.captured, { resumeChoice })
       : null;
   if (startupDialog === "claude_bypass_permissions")
     return "claude_bypass_permissions_consent_required";
   if (startupDialog === "claude_onboarding") return "claude_onboarding_required";
   if (startupDialog) return "claude_startup_dialog_pending";
-  const selector = detectPaneTrustPromptKind(
-    observation.captured,
-    context.provider,
-  );
+  const selector = detectPaneTrustPromptKind(read.captured, screen.provider);
   if (selector === "codex_directory") return "codex_workspace_untrusted";
   if (selector === "codex_resume_picker") return "codex_resume_picker_active";
   if (selector === "cursor_workspace_trust")
@@ -5117,64 +5692,75 @@ async function startupPaneSubmitBlockReason(
 export async function deliverStartupInbox(
   context: StartupPaneContext,
   message: string,
-  options: { attemptAlreadyFenced?: boolean } = {},
+  options: {
+    attemptAlreadyFenced?: boolean;
+    resumeChoice?: boolean;
+    /** Wait for the pane's first prompt this long; default is the startup wait of OMC_TEAM_READY_TIMEOUT_MS. */
+    readyTimeoutMs?: number;
+  } = {},
 ): Promise<
   { ok: true; kind: "attempted_unconfirmed" } | { ok: false; reason: string }
 > {
-  if (message.length > 200) return { ok: false, reason: "message_too_long" };
-  const ready = await waitForStartupPaneReady(context, {
-    timeoutMs: resolveStartupReadyTimeoutMs(process.env),
-    attemptAlreadyFenced: options.attemptAlreadyFenced,
+  if (message.length > STARTUP_COMMAND_MAX_LENGTH)
+    return { ok: false, reason: "message_too_long" };
+  if (startupOwnershipMismatch(context))
+    return { ok: false, reason: "ownership_mismatch" };
+  return typeStartupCommand(
+    localStartupScreen(context, options.attemptAlreadyFenced ?? false),
+    message,
+    { resumeChoice: options.resumeChoice, readyTimeoutMs: options.readyTimeoutMs },
+  );
+}
+
+/**
+ * Types the startup command into a ready screen and submits it with Enter. The
+ * command is typed once; Enter is sent at most twice.
+ */
+export async function typeStartupCommand(
+  screen: StartupScreen,
+  message: string,
+  options: { resumeChoice?: boolean; readyTimeoutMs?: number } = {},
+): Promise<
+  { ok: true; kind: "attempted_unconfirmed" } | { ok: false; reason: string }
+> {
+  if (message.length > STARTUP_COMMAND_MAX_LENGTH)
+    return { ok: false, reason: "message_too_long" };
+  const readyTimeoutMs = options.readyTimeoutMs ?? resolveStartupReadyTimeoutMs(process.env);
+  const ready = await waitForStartupScreen(screen, {
+    timeoutMs: readyTimeoutMs,
+    resumeChoice: options.resumeChoice,
   });
   if (!ready.ok) return { ok: false, reason: ready.reason };
   try {
-    let preInputBlockReason = await startupPaneSubmitBlockReason(
-      context,
-      options.attemptAlreadyFenced ?? false,
-    );
+    let preInputBlockReason = await screenBlockReason(screen, options.resumeChoice);
     // A first-run dialog can draw after the wait saw the input prompt. Nothing
     // is typed yet, so the wait handles it like any startup dialog, once.
     if (preInputBlockReason === "claude_startup_dialog_pending") {
-      const answered = await waitForStartupPaneReady(context, {
-        timeoutMs: resolveStartupReadyTimeoutMs(process.env),
-        attemptAlreadyFenced: options.attemptAlreadyFenced,
+      const answered = await waitForStartupScreen(screen, {
+        timeoutMs: readyTimeoutMs,
+        resumeChoice: options.resumeChoice,
       });
       if (!answered.ok) return { ok: false, reason: answered.reason };
-      preInputBlockReason = await startupPaneSubmitBlockReason(
-        context,
-        options.attemptAlreadyFenced ?? false,
-      );
+      preInputBlockReason = await screenBlockReason(screen, options.resumeChoice);
     }
     if (preInputBlockReason === "claude_startup_dialog_pending")
       return { ok: false, reason: "selector_persistent" };
     if (preInputBlockReason) return { ok: false, reason: preInputBlockReason };
-    await sendLiteralPaneText(
-      context.ownership.paneId,
-      message,
-      context.ownership.tmuxServerIdentity,
-    );
+    await screen.type(message);
     await sleep(100);
     for (let submitIndex = 0; submitIndex < 2; submitIndex++) {
-      const submitBlockReason = await startupPaneSubmitBlockReason(
-        context,
-        options.attemptAlreadyFenced ?? false,
-      );
+      const submitBlockReason = await screenBlockReason(screen, options.resumeChoice);
       // The trigger is typed: Enter would now answer the dialog, not submit it.
       if (submitBlockReason === "claude_startup_dialog_pending")
         return { ok: false, reason: "selector_persistent" };
       if (submitBlockReason) return { ok: false, reason: submitBlockReason };
-      await sendTeamPaneKey(
-        context.ownership.paneId,
-        "Enter",
-        context.ownership.tmuxServerIdentity,
-      );
+      await screen.key("Enter");
       if (submitIndex === 0) await sleep(120);
     }
     return { ok: true, kind: "attempted_unconfirmed" };
   } catch (error) {
     logWorkerSpawnDiagnostic(
-      `startup inbox attempt failed pane=${safePaneDiagnosticToken(context.ownership.paneId)} ` +
-        `attempt=${context.attempt.attempt_id.slice(0, 12)} error=${JSON.stringify(redactBoundedDiagnostic(error))}`,
+      `startup inbox attempt failed ${screen.label} error=${JSON.stringify(redactBoundedDiagnostic(error))}`,
     );
     return { ok: false, reason: "startup_send_failed" };
   }
@@ -5254,39 +5840,38 @@ export async function probeStartupPaneActivity(
 export async function retryStartupInboxSubmit(
   context: StartupPaneContext,
   message: string,
-  options: { attemptAlreadyFenced?: boolean } = {},
+  options: { attemptAlreadyFenced?: boolean; resumeChoice?: boolean } = {},
 ): Promise<StartupInboxResubmitOutcome> {
-  if (!(await startupContextIsActive(context, options.attemptAlreadyFenced)))
-    return "unavailable";
-  if (await startupProviderExited(context)) return "unavailable";
-  const copyMode = await paneCopyModeObservation(
-    context.ownership.paneId,
-    context.ownership.tmuxServerIdentity,
+  return resubmitStartupCommand(
+    localStartupScreen(context, options.attemptAlreadyFenced ?? false),
+    message,
+    { resumeChoice: options.resumeChoice },
   );
-  if (copyMode !== false) return "unavailable";
-  const observation = await capturePaneObservation(context.ownership.paneId, {
-    operation: "startup-submit-retry",
-    ...(context.ownership.provider === "tmux"
-      ? { tmuxServerIdentity: context.ownership.tmuxServerIdentity }
-      : {}),
-  });
+}
+
+/**
+ * Presses Enter again when the typed startup command still sits unsent on the
+ * screen. Never types text.
+ */
+export async function resubmitStartupCommand(
+  screen: StartupScreen,
+  message: string,
+  options: { resumeChoice?: boolean } = {},
+): Promise<StartupInboxResubmitOutcome> {
+  const read = await screen.read("startup-submit-retry");
+  if (!read.ok) return "unavailable";
   if (
-    !observation.ok ||
-    (context.provider === "claude" &&
-      detectClaudeStartupDialog(observation.captured)) ||
-    detectPaneTrustPromptKind(observation.captured, context.provider)
+    (screen.provider === "claude" &&
+      detectClaudeStartupDialog(read.captured, { resumeChoice: options.resumeChoice })) ||
+    detectPaneTrustPromptKind(read.captured, screen.provider)
   )
     return "unavailable";
-  if (paneHasActiveTask(observation.captured, context.provider))
+  if (paneHasActiveTask(read.captured, screen.provider))
     return "pane_busy";
-  if (!paneTailContainsLiteralLine(observation.captured, message))
+  if (!paneTailContainsLiteralLine(read.captured, message))
     return "unavailable";
   try {
-    await sendTeamPaneKey(
-      context.ownership.paneId,
-      "Enter",
-      context.ownership.tmuxServerIdentity,
-    );
+    await screen.key("Enter");
     return "resubmitted";
   } catch {
     return "unavailable";
@@ -5338,7 +5923,13 @@ export async function sendToWorker(
   )
     return false;
   if (tmuxServerIdentity) {
-    return guardedSendLiteralAndEnter(paneId, message, tmuxServerIdentity);
+    const result = await typeAndSubmitGuarded({
+      paneId,
+      text: message,
+      identity: tmuxServerIdentity,
+      lockWaitMs: PANE_LOCK_SHORT_WAIT_MS,
+    });
+    return result.kind === "submitted";
   }
   try {
     const sendKey = async (key: string) => {
@@ -5451,7 +6042,7 @@ export async function sendToWorker(
         paneHasTrustPrompt(checkObservation.captured)
       )
         return false;
-      if (!paneTailContainsLiteralLine(checkObservation.captured, message))
+      if (!messageStillUnsent(checkObservation.captured, message))
         return true;
 
       await sleep(140);
@@ -5523,7 +6114,7 @@ export async function sendToWorker(
           paneHasTrustPrompt(retryObservation.captured)
         )
           return false;
-        if (!paneTailContainsLiteralLine(retryObservation.captured, message))
+        if (!messageStillUnsent(retryObservation.captured, message))
           return true;
       }
     }
@@ -5551,10 +6142,7 @@ export async function sendToWorker(
     ) {
       return false;
     }
-    return !paneTailContainsLiteralLine(
-      finalCheckObservation.captured,
-      message,
-    );
+    return !messageStillUnsent(finalCheckObservation.captured, message);
   } catch {
     return false;
   }
@@ -5578,11 +6166,14 @@ export async function injectToLeaderPane(
   // Allow both to pass through to their respective injection handlers below.
   if (!isCmuxSurfaceTarget(leaderPaneId) && !isHerdrPaneId(leaderPaneId) && !tmuxServerIdentity) return false;
   if (tmuxServerIdentity) {
-    return guardedSendLiteralAndEnter(
-      leaderPaneId,
-      prefixed,
-      tmuxServerIdentity,
-    );
+    const result = await typeAndSubmitGuarded({
+      paneId: leaderPaneId,
+      text: prefixed,
+      identity: tmuxServerIdentity,
+      lockWaitMs: PANE_LOCK_WAIT_MS,
+      protectDraft: leaderDraftGuardEnabled(),
+    });
+    return result.kind === "submitted";
   }
 
   // A leader running a task (e.g. omc_run_team_wait shows "esc to interrupt")
@@ -6082,9 +6673,17 @@ export async function observeTeamSessionTargetPresence(args: {
         window.index === target.windowIndex,
     );
     if (matches.length > 1) return { kind: "unknown" };
-    return matches.length === 0
-      ? { kind: "absent" }
-      : { kind: "present_unowned" };
+    // Renumbering or moving a window changes its index while the leader pane lives on, so an empty index proves
+    // nothing: the recorded leader pane decides.
+    if (matches.length === 0) {
+      const leader = await getTmuxPaneLivenessFromInventory(
+        args.leaderPaneId,
+        args.tmuxServerIdentity,
+      );
+      if (leader === "unknown") return { kind: "unknown" };
+      return leader === "alive" ? { kind: "present_unowned" } : { kind: "absent" };
+    }
+    return { kind: "present_unowned" };
   }
 
   const sessionTarget = normalizeDetachedSessionTarget(args.sessionName);

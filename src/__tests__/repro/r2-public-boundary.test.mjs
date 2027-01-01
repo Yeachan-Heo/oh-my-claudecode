@@ -3,7 +3,7 @@
 // send) and P01123 (a body file that the same command overwrites) on scripts/lib/public-boundary.mjs. Each red test has a
 // control next to it: the same send without the construct is refused today, so a red result comes from the construct.
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -21,26 +21,33 @@ const GIT_ENV = {
 
 let base;
 let savedHome;
+let savedUserProfile;
 let repo;
 
-function git(args) {
-  return execFileSync('git', args, { cwd: repo, env: { ...process.env, ...GIT_ENV, HOME: base }, stdio: 'pipe' });
+function gitIn(dir, args) {
+  return execFileSync('git', args, { cwd: dir, env: { ...process.env, ...GIT_ENV, HOME: base }, stdio: 'pipe' });
 }
 
-function denial(toolName, command) {
+function git(args) {
+  return gitIn(repo, args);
+}
+
+function denial(toolName, command, dir = repo) {
   return publicBoundaryDenial({
     toolName,
     toolInput: { command },
-    cwd: repo,
+    cwd: dir,
     configPath: join(base, 'no-config.json'),
     env: { OMC_PUBLIC_BOUNDARY: '1' },
   });
 }
 
 beforeAll(() => {
-  base = mkdtempSync(join(tmpdir(), 'r2-public-boundary-'));
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'r2-public-boundary-')));
   savedHome = process.env.HOME;
+  savedUserProfile = process.env.USERPROFILE;
   process.env.HOME = base;
+  process.env.USERPROFILE = base;
   repo = join(base, 'repo');
   mkdirSync(repo);
   execFileSync('git', ['init', '-q', '--bare', join(base, 'remote.git')], { stdio: 'pipe' });
@@ -54,6 +61,8 @@ beforeAll(() => {
 afterAll(() => {
   if (savedHome === undefined) delete process.env.HOME;
   else process.env.HOME = savedHome;
+  if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = savedUserProfile;
   rmSync(base, { recursive: true, force: true });
 });
 
@@ -93,5 +102,96 @@ describe('a body file that the same command overwrites', () => {
     writeFileSync(join(repo, 'body.md'), 'czysta tresc\n');
     const command = `cat > body.md <<'EOF'\nzgloszenie ${TOKEN}\nEOF\ngh pr create --title x --body-file body.md`;
     expect(denial('Bash', command)).not.toBeNull();
+  });
+});
+
+describe('a push that carries a merge', () => {
+  // A repository whose main holds a local path and is pushed to its own remote, so that path is already public.
+  function mergeRepo(name) {
+    const dir = join(base, name);
+    mkdirSync(dir);
+    gitIn(base, ['init', '-q', '--bare', join(base, `${name}.git`)]);
+    gitIn(dir, ['init', '-q', '-b', 'main']);
+    gitIn(dir, ['remote', 'add', 'origin', join(base, `${name}.git`)]);
+    writeFileSync(join(dir, 'config.txt'), 'valor=a\n');
+    gitIn(dir, ['add', 'config.txt']);
+    gitIn(dir, ['commit', '-q', '-m', 'init']);
+    return dir;
+  }
+
+  it('a merge of main whose path line is already on the remote is not sent again', () => {
+    const dir = mergeRepo('clean');
+    writeFileSync(join(dir, 'skrypt.txt'), 'uruchom /home/jan/projekt/skrypt.sh\n');
+    gitIn(dir, ['add', 'skrypt.txt']);
+    gitIn(dir, ['commit', '-q', '-m', 'add script']);
+    gitIn(dir, ['push', '-q', 'origin', 'main']);
+    gitIn(dir, ['checkout', '-q', '-b', 'feature', 'HEAD~1']);
+    writeFileSync(join(dir, 'praca.txt'), 'praca\n');
+    gitIn(dir, ['add', 'praca.txt']);
+    gitIn(dir, ['commit', '-q', '-m', 'feature work']);
+    gitIn(dir, ['merge', '-q', '--no-edit', 'main']);
+
+    expect(denial('Bash', 'git push origin feature', dir)).toBeNull();
+  });
+
+  it('a path line written by hand in the resolution of a conflict is read', () => {
+    const dir = mergeRepo('conflict');
+    gitIn(dir, ['checkout', '-q', '-b', 'feature']);
+    writeFileSync(join(dir, 'config.txt'), 'valor=b\n');
+    gitIn(dir, ['commit', '-q', '-am', 'feature value']);
+    gitIn(dir, ['checkout', '-q', 'main']);
+    writeFileSync(join(dir, 'config.txt'), 'valor=c\n');
+    gitIn(dir, ['commit', '-q', '-am', 'main value']);
+    gitIn(dir, ['push', '-q', 'origin', 'main']);
+    gitIn(dir, ['checkout', '-q', 'feature']);
+    expect(() => gitIn(dir, ['merge', '-q', '--no-edit', 'main'])).toThrow();
+    writeFileSync(join(dir, 'config.txt'), 'valor=c\nuruchom /home/jan/projekt/skrypt.sh\n');
+    gitIn(dir, ['add', 'config.txt']);
+    gitIn(dir, ['commit', '-q', '--no-edit']);
+
+    expect(denial('Bash', 'git push origin feature', dir)).not.toBeNull();
+  });
+
+  it('a three-parent merge that takes a path line from a parent that already holds it is not sent again', () => {
+    const dir = mergeRepo('octopus-clean');
+    gitIn(dir, ['checkout', '-q', '-b', 'uno', 'main']);
+    writeFileSync(join(dir, 'uno.txt'), 'uno\n');
+    gitIn(dir, ['add', 'uno.txt']);
+    gitIn(dir, ['commit', '-q', '-m', 'uno']);
+    gitIn(dir, ['push', '-q', 'origin', 'uno']);
+    gitIn(dir, ['checkout', '-q', '-b', 'dos', 'main']);
+    writeFileSync(join(dir, 'skrypt.txt'), 'uruchom /home/jan/projekt/skrypt.sh\n');
+    gitIn(dir, ['add', 'skrypt.txt']);
+    gitIn(dir, ['commit', '-q', '-m', 'dos']);
+    gitIn(dir, ['push', '-q', 'origin', 'dos']);
+    gitIn(dir, ['checkout', '-q', '-b', 'feature', 'main']);
+    writeFileSync(join(dir, 'praca.txt'), 'praca\n');
+    gitIn(dir, ['add', 'praca.txt']);
+    gitIn(dir, ['commit', '-q', '-m', 'feature work']);
+    // Only dos holds the path line, and dos is already on the remote; the merge writes no line by hand, so it adds nothing new.
+    gitIn(dir, ['merge', '-q', '--no-edit', 'uno', 'dos']);
+
+    expect(denial('Bash', 'git push origin feature', dir)).toBeNull();
+  });
+
+  it('a three-parent merge that writes a path line by hand is read', () => {
+    const dir = mergeRepo('octopus');
+    for (const name of ['uno', 'dos']) {
+      gitIn(dir, ['checkout', '-q', '-b', name, 'main']);
+      writeFileSync(join(dir, `${name}.txt`), `${name}\n`);
+      gitIn(dir, ['add', `${name}.txt`]);
+      gitIn(dir, ['commit', '-q', '-m', name]);
+    }
+    gitIn(dir, ['checkout', '-q', '-b', 'feature', 'main']);
+    writeFileSync(join(dir, 'praca.txt'), 'praca\n');
+    gitIn(dir, ['add', 'praca.txt']);
+    gitIn(dir, ['commit', '-q', '-m', 'feature work']);
+    gitIn(dir, ['merge', '-q', '--no-edit', 'uno', 'dos']);
+    // The line is written into the octopus merge itself, so the merge commit keeps its three parents.
+    writeFileSync(join(dir, 'skrypt.txt'), 'uruchom /home/jan/projekt/skrypt.sh\n');
+    gitIn(dir, ['add', 'skrypt.txt']);
+    gitIn(dir, ['commit', '-q', '--amend', '--no-edit']);
+
+    expect(denial('Bash', 'git push origin feature', dir)).not.toBeNull();
   });
 });

@@ -2,12 +2,13 @@
 // Shared background model call (scripts/lib/background-model.mjs): the claude child by default, the endpoint profile with
 // OMC_BACKGROUND_BACKEND=endpoint. The endpoint is a loopback HTTP server; the claude binary is a fake on OMC_CLAUDE_CHILD_BIN.
 import http from 'node:http';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { backgroundBatchSize, backgroundRefusal, completeInBackground, recordFirstUse } from '../../scripts/lib/background-model.mjs';
+import { createMemoryEgress } from '../../scripts/lib/memory-egress.mjs';
 
 const boxes = [];
 afterAll(() => {
@@ -22,12 +23,33 @@ process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: '
 `;
 
 function box() {
-  const root = mkdtempSync(join(tmpdir(), 'background-model-'));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'background-model-')));
   boxes.push(root);
   const bin = join(root, 'claude-fake.cjs');
   writeFileSync(bin, FAKE_CLAUDE);
   chmodSync(bin, 0o755);
-  return { root, bin, log: join(root, 'claude-calls.jsonl'), hold: join(root, 'state', 'endpoint-hold.json') };
+  const b = { root, bin, log: join(root, 'claude-calls.jsonl'), hold: join(root, 'state', 'endpoint-hold.json'), project: join(root, 'project'), worktree: join(root, 'worktree'), xdg: join(root, 'xdg'), appdata: join(root, 'appdata') };
+  b.egress = egressOf(b);
+  return b;
+}
+
+// The egress object of a box: the project directory is its working directory, `extraDirs` are the other directories the switch may stand
+// in. The user configuration is read from the box's own config directory: APPDATA on Windows, XDG_CONFIG_HOME elsewhere.
+function egressOf(b, { cwd = b.project, extraDirs = [], env = { XDG_CONFIG_HOME: b.xdg, APPDATA: b.appdata } } = {}) {
+  return createMemoryEgress({ cwd, gitTop: null, anchor: cwd, root: cwd, memoryRoot: null, locationUnknown: false, extraDirs, env });
+}
+
+// Turns the switch on in a directory's project config (.claude/omc.jsonc).
+function disableIn(dir) {
+  mkdirSync(join(dir, '.claude'), { recursive: true });
+  writeFileSync(join(dir, '.claude', 'omc.jsonc'), '{"security":{"disableExternalLLM":true}}');
+}
+
+// Turns the switch on in the user configuration of the box, in the directory externalLlmDisabled reads on this platform.
+function disableUser(b) {
+  const configDir = join(process.platform === 'win32' ? b.appdata : b.xdg, 'claude-omc');
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(join(configDir, 'config.jsonc'), '{"security":{"disableExternalLLM":true}}');
 }
 
 function server() {
@@ -40,6 +62,17 @@ function server() {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ choices: [{ message: { content: 'endpoint says hi' } }] }));
     });
+  });
+  return new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve({ port: srv.address().port, hits, close: () => new Promise((done) => srv.close(done)) })));
+}
+
+// A loopback endpoint that answers every request with a redirect to `target`, and records the requests.
+function redirecting(target) {
+  const hits = [];
+  const srv = http.createServer((req, res) => {
+    hits.push(req.url);
+    res.writeHead(302, { location: target });
+    res.end();
   });
   return new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve({ port: srv.address().port, hits, close: () => new Promise((done) => srv.close(done)) })));
 }
@@ -75,7 +108,7 @@ describe('background model: backend choice', () => {
 
   it('an unknown backend is fatal', async () => {
     const b = box();
-    await expect(completeInBackground({ purpose: 'test', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'carrier-pigeon' }), holdFile: b.hold })).rejects.toMatchObject({ kind: 'fatal' });
+    await expect(completeInBackground({ purpose: 'test', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'carrier-pigeon' }), holdFile: b.hold, egress: b.egress })).rejects.toMatchObject({ kind: 'fatal' });
   });
 });
 
@@ -85,8 +118,8 @@ describe('background model: refusal and first use', () => {
     const file = join(b.root, 'endpoints.jsonc');
     writeFileSync(file, JSON.stringify({ primary: 'main', profiles: { main: { baseUrl: 'http://localhost:9/v1', model: 'm1' } } }));
     const base = { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file };
-    expect(backgroundRefusal({ ...base, OMC_ENDPOINT_KEY_1: 'k1', OMC_ENDPOINT_KEY_2: 'k2' })).toEqual(expect.any(String));
-    expect(backgroundRefusal({ ...base, OMC_ENDPOINT_KEY_1: 'k1' })).toBeUndefined();
+    expect(backgroundRefusal({ ...base, OMC_ENDPOINT_KEY_1: 'k1', OMC_ENDPOINT_KEY_2: 'k2' }, b.egress)).toEqual(expect.any(String));
+    expect(backgroundRefusal({ ...base, OMC_ENDPOINT_KEY_1: 'k1' }, b.egress)).toBeUndefined();
   });
 
   it('records the first use of a remote profile once in the state directory; a local profile is not recorded', () => {
@@ -107,7 +140,7 @@ describe('background model: endpoint backend', () => {
     vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ choices: [{ message: { content: 'remote says hi' } }] }), { status: 200, headers: { 'content-type': 'application/json' } }));
     try {
       const file = profilesFile(b.root, { baseUrl: 'https://api.example.test/v1', model: 'm', keySlots: [1], remoteOk: true });
-      const answer = await completeInBackground({ purpose: 'observer', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file }), holdFile: b.hold });
+      const answer = await completeInBackground({ purpose: 'observer', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file }), holdFile: b.hold, egress: b.egress });
       expect(answer.text).toBe('remote says hi');
       const seen = JSON.parse(readFileSync(join(b.root, 'state', 'endpoint-first-use.json'), 'utf8'));
       expect(seen.main).toMatchObject({ baseUrl: 'https://api.example.test/v1', purpose: 'observer' });
@@ -121,7 +154,7 @@ describe('background model: endpoint backend', () => {
     const srv = await server();
     try {
       const file = profilesFile(b.root, { baseUrl: `http://127.0.0.1:${srv.port}/v1`, model: 'm', keySlots: [1] });
-      const answer = await completeInBackground({ purpose: 'observer', messages: messages('key sk-ant-abc123def456'), env: env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file }), holdFile: b.hold });
+      const answer = await completeInBackground({ purpose: 'observer', messages: messages('key sk-ant-abc123def456'), env: env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file }), holdFile: b.hold, egress: b.egress });
       expect(answer.text).toBe('endpoint says hi');
       expect(srv.hits).toHaveLength(1);
       expect(srv.hits[0]).not.toContain('abc123def456');
@@ -136,7 +169,7 @@ describe('background model: endpoint backend', () => {
     const srv = await server();
     try {
       const file = profilesFile(b.root, { baseUrl: 'https://example.test/v1', model: 'm', keySlots: [1] });
-      await expect(completeInBackground({ purpose: 'test', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file }), holdFile: b.hold })).rejects.toMatchObject({ kind: 'refused' });
+      await expect(completeInBackground({ purpose: 'test', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file }), holdFile: b.hold, egress: b.egress })).rejects.toMatchObject({ kind: 'refused' });
       expect(srv.hits).toHaveLength(0);
     } finally {
       await srv.close();
@@ -165,7 +198,7 @@ describe('background model: endpoint backend', () => {
           remote: { baseUrl: 'https://example.test/v1', model: 'm2', keySlots: [2], remoteOk: true },
         },
       }));
-      const answer = await completeInBackground({ purpose: 'test', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file, OMC_SECURITY: 'strict' }), holdFile: b.hold });
+      const answer = await completeInBackground({ purpose: 'test', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file, OMC_SECURITY: 'strict' }), holdFile: b.hold, egress: egressOf(b, { env: { XDG_CONFIG_HOME: b.xdg, OMC_SECURITY: 'strict' } }) });
       expect(answer.text).toBe('endpoint says hi');
       expect(remoteCalls).toHaveLength(0);
       expect(existsSync(join(b.root, 'state', 'endpoint-first-use.json'))).toBe(false);
@@ -188,7 +221,7 @@ describe('background model: endpoint backend', () => {
           remote: { baseUrl: 'https://example.test/v1', model: 'm2', keySlots: [2], remoteOk: true },
         },
       }));
-      await completeInBackground({ purpose: 'test', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file }), holdFile: b.hold });
+      await completeInBackground({ purpose: 'test', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file }), holdFile: b.hold, egress: b.egress });
       const first = JSON.parse(readFileSync(join(b.root, 'state', 'endpoint-first-use.json'), 'utf8'));
       expect(first.remote).toMatchObject({ baseUrl: 'https://example.test/v1', purpose: 'test' });
       expect(first.main).toBeUndefined();
@@ -197,10 +230,92 @@ describe('background model: endpoint backend', () => {
     }
   });
 
+  it('the endpoint backend without an egress object is refused before any request, whatever the profile is', async () => {
+    const b = box();
+    const srv = await server();
+    try {
+      const file = profilesFile(b.root, { baseUrl: `http://127.0.0.1:${srv.port}/v1`, model: 'm', keySlots: [1] });
+      const endpoint = env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file });
+      expect(backgroundRefusal(endpoint)).toContain('egress is required');
+      await expect(completeInBackground({ purpose: 'test', messages: messages(), env: endpoint, holdFile: b.hold })).rejects.toMatchObject({ kind: 'fatal' });
+      expect(srv.hits).toHaveLength(0);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('a switch written between two requests stops the second, and the remote profile is asked once', async () => {
+    const b = box();
+    const fetchStub = vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: 'remote says hi' } }] }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchStub);
+    try {
+      const file = profilesFile(b.root, { baseUrl: 'https://api.example.test/v1', model: 'm', keySlots: [1], remoteOk: true });
+      const endpoint = env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file });
+      expect((await completeInBackground({ purpose: 'test', messages: messages(), env: endpoint, holdFile: b.hold, egress: b.egress })).text).toBe('remote says hi');
+      disableUser(b);
+      await expect(completeInBackground({ purpose: 'test', messages: messages(), env: endpoint, holdFile: b.hold, egress: b.egress })).rejects.toMatchObject({ kind: 'refused' });
+      expect(fetchStub).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('a switch in another checkout of the project stops the send, though the working directory holds none', async () => {
+    const b = box();
+    disableIn(b.worktree);
+    const fetchStub = vi.fn(async () => new Response('{}', { status: 500 }));
+    vi.stubGlobal('fetch', fetchStub);
+    try {
+      const file = profilesFile(b.root, { baseUrl: 'https://api.example.test/v1', model: 'm', keySlots: [1], remoteOk: true });
+      const endpoint = env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file });
+      const egress = egressOf(b, { extraDirs: [b.worktree] });
+      expect(backgroundRefusal(endpoint, egress)).toContain('security.disableExternalLLM');
+      await expect(completeInBackground({ purpose: 'test', messages: messages(), env: endpoint, holdFile: b.hold, egress })).rejects.toMatchObject({ kind: 'refused' });
+      expect(fetchStub).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('under the switch a local address is sent with redirect refused, and a redirect to a remote address is not followed', async () => {
+    const b = box();
+    disableUser(b);
+    const redirects = [];
+    vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+      redirects.push(init.redirect);
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'local says hi' } }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }));
+    try {
+      const file = profilesFile(b.root, { baseUrl: 'http://localhost:9/v1', model: 'm', keySlots: [1] });
+      const answer = await completeInBackground({ purpose: 'test', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file }), holdFile: b.hold, egress: b.egress });
+      expect(answer.text).toBe('local says hi');
+      expect(redirects).toEqual(['error']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('under the switch a real loopback server that redirects to another loopback address gets no follow-up request', async () => {
+    const b = box();
+    disableUser(b);
+    const target = await server();
+    const srv = await redirecting(`http://127.0.0.1:${target.port}/v1/chat/completions`);
+    try {
+      const file = profilesFile(b.root, { baseUrl: `http://127.0.0.1:${srv.port}/v1`, model: 'm', keySlots: [1] });
+      const error = await completeInBackground({ purpose: 'test', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file }), holdFile: b.hold, egress: b.egress }).catch((caught) => caught);
+      expect(error).toMatchObject({ kind: 'retriable' });
+      expect(srv.hits).toHaveLength(1);
+      expect(target.hits).toHaveLength(0);
+    } finally {
+      await srv.close();
+      await target.close();
+    }
+  });
+
   it('the batch size of the endpoint backend is the primary profile batchSize; the claude backend has 1', () => {
     const b = box();
     const file = profilesFile(b.root, { baseUrl: 'http://127.0.0.1:9/v1', model: 'm', batchSize: 4 });
-    expect(backgroundBatchSize(env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file }))).toBe(4);
+    expect(backgroundBatchSize(env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file }), b.egress)).toBe(4);
     expect(backgroundBatchSize(env(b, { OMC_ENDPOINT_PROFILES_FILE: file }))).toBe(1);
   });
 });

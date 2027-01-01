@@ -23,7 +23,7 @@ const { createHash } = require('node:crypto');
 const { lstatSync, readFileSync, realpathSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
 const nodePath = require('node:path');
-const { maskCredentialShapes, maskCredentialShapesExceptBearer } = require('./redact.cjs');
+const { maskCredentialShapes, maskCredentialShapesExceptBearer, maskWithInstallationJwts } = require('./redact.cjs');
 const { basename, join, posix: posixPath, relative, win32: win32Path } = nodePath;
 const { guardConfig } = require('../provider-bash-guard.cjs');
 const { pathWithin } = require('./pathform.cjs');
@@ -621,6 +621,22 @@ function buildInput({ env, question, planSection, context, token }) {
 // file is skipped), and the advice of the advisor is redacted before stdout and before the journal write
 // (provider-advisor.cjs). No network, no key.
 const SECRET_PATTERNS = [
+  // GitHub tokens: an installation token `ghs_<app id>_<JWT>` or `ghs_<JWT>`, else 36 letters and digits or more after `ghp_` and its kin, so a placeholder
+  // such as `ghp_xxxxxxxxxx` is no hit. What stands before a token is not checked: it can be an escape (`\n`, `%2F`, `\u003d`) that ends in a letter.
+  /github_pat_(?=[A-Za-z0-9_]{0,60}[A-Za-z0-9]{20})[A-Za-z0-9_]{40,}/g, // fine-grained GitHub tokens; 20 letters and digits in a row: `test_github_pat_...` can be a name
+  // The limit on the JWT header keeps the time linear. A part of the JWT ends where the next such token starts. maskSecrets masks the credential
+  // shapes first, and they take the header only: `ghs_[REDACTED].<payload>.<signature>` is such a token too.
+  /ghs_(?:\[REDACTED\]|(?:\d+_)?eyJ[A-Za-z0-9_-]{10,500})(?:\.(?:(?!ghs_(?:\[REDACTED\]|(?:\d+_)?eyJ))[A-Za-z0-9_-]){10,}){2}/g,
+  /gh[pousr]_[A-Za-z0-9]{36,}(?:_[A-Za-z0-9]{36,})*/g,
+  // The minimums are those of usual keys, so a placeholder such as `glpat-xxxxxxxxxx` is no hit. Slack states
+  // that the secret of a user token from before August 2016 can have 6 or 10 characters, so the shortest of those pass. A newer GitLab token has
+  // parts after dots.
+  /glpat-[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)*/g,
+  /xox[abceprs]-[A-Za-z0-9_-]{20,}/g,
+  // A lower-case path such as `tests/xoxd-test/fixtures/event.json` is no hit: the first 20 characters of a cookie hold a capital, a digit or a `%`.
+  /xoxd-(?=\S{0,19}[A-Z0-9%])(?:[A-Za-z0-9%+/=_-]|\\+(?:\/|u00(?:2[bBfF]|3[dD]))){20,}/g, // `xoxd-` is a cookie, often percent-encoded; JSON can write its `/` as `\/` or `\u002f`, and JSON in JSON doubles the backslash
+  /xapp-\d-[A-Za-z0-9-]{20,}/g,
+  /AIza[A-Za-z0-9_-]{35,}/g,
   /-----BEGIN [A-Za-z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Za-z ]*PRIVATE KEY-----/g, // PEM keys
   /sk-[A-Za-z0-9_\-]{20,}/g, // keys of the form sk-...
   /AKIA[0-9A-Z]{16}/g, // AWS access key id
@@ -629,16 +645,53 @@ const SECRET_PATTERNS = [
   /Bearer [A-Za-z0-9._\-]{20,}/g, // tokens of the Authorization header
   /(?:^|[+\- \t])([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Za-z0-9_]*)\s*=\s*(["']?)(\S{12,})\2\s*$/gm, // lines and diff rows NAME=long value
 ];
+// What is attached to a secret without a gap can be the rest of another one whose start the first match took, and so can the value behind a
+// `Bearer` at its end. It matches the empty text when there is neither.
+const ATTACHED = /(?:[A-Za-z0-9_-]{16,})?(?:(?<=Bearer)\s+[A-Za-z0-9._\-]{20,})*/y;
+// The [start, end] of every match, sorted. The text is searched a second time with `+` for the first matches: it can give the key behind it
+// the word boundary that its pattern asks for, and a `NAME=value` the separator before its name.
+function secretMatches(text) {
+  const search = (s) => SECRET_PATTERNS.flatMap((pattern) => [...s.matchAll(pattern)].map((m) => [m.index, m.index + m[0].length]));
+  const byStart = (a, b) => a[0] - b[0];
+  const found = search(text).sort(byStart);
+  if (found.length === 0) return found;
+  let filled = '';
+  for (const [start, end] of found) {
+    if (start > filled.length) filled += text.slice(filled.length, start);
+    if (end > filled.length) filled += '+'.repeat(end - filled.length);
+  }
+  return found.concat(search(filled + text.slice(filled.length))).sort(byStart);
+}
+// The places of the secrets in a text, in order and without overlap. Matches that overlap count as one secret, since a part of a long key
+// can look like another key.
+function secretSpans(text, matches) {
+  const spans = [];
+  for (const [start, end] of matches) {
+    const last = spans[spans.length - 1];
+    if (last && end <= last[1]) continue;
+    ATTACHED.lastIndex = end;
+    const to = end + ATTACHED.exec(text)[0].length;
+    if (last && start < last[1]) last[1] = to;
+    else spans.push([start, to]);
+  }
+  return spans;
+}
 function secretsInText(text) {
   const s = String(text ?? '');
-  const hits = [];
-  for (const pattern of SECRET_PATTERNS) hits.push(...String(s).match(pattern) || []);
-  return [...new Set(hits)].slice(0, 50); // unique, at most 50 hits (diagnostic text)
+  // Unique. The longest come first: a caller that replaces them one by one must not cut a long one by a short one.
+  // A key inside a longer hit is listed too: the same key can stand elsewhere in a place where its pattern does not find it.
+  const matches = secretMatches(s);
+  return [...new Set([...secretSpans(s, matches), ...matches].map(([start, end]) => s.slice(start, end)))].sort((a, b) => b.length - a.length);
 }
 function redactPatterns(text) {
-  let s = String(text ?? '');
-  for (const pattern of SECRET_PATTERNS) s = s.replace(new RegExp(pattern.source, pattern.flags), '[REDACTED]');
-  return s;
+  const s = String(text ?? '');
+  let out = '';
+  let from = 0;
+  for (const [start, end] of secretSpans(s, secretMatches(s))) {
+    out += `${s.slice(from, start)}[REDACTED]`;
+    from = end;
+  }
+  return out + s.slice(from);
 }
 // Inline credentials of the package text, read after the credential shapes of redact.cjs. A literal after password, passwd, secret or an API key
 // name is masked (`password = "..."`), and so is a token-like value with a digit after an API key name (`apiKey: abcd1234efgh5678`). A code line
@@ -668,9 +721,11 @@ function isCredentialValue(value) {
 // The masking of the webchat package and of its write check: the credential shapes of redact.cjs, the inline credentials above, then the
 // patterns of the secret scan.
 function maskSecrets(text) {
-  let s = maskCredentialShapes(String(text ?? ''));
-  for (const [pattern, replacement] of PACKAGE_INLINE_PATTERNS) s = s.replace(pattern, replacement);
-  return redactPatterns(s);
+  return maskWithInstallationJwts(text, (original) => {
+    let s = maskCredentialShapes(original);
+    for (const [pattern, replacement] of PACKAGE_INLINE_PATTERNS) s = s.replace(pattern, replacement);
+    return redactPatterns(s);
+  });
 }
 
 // File masks (maskFileSecrets) are separate from maskSecrets: maskSecrets also serves text that is not a file, and its rules match ordinary words
@@ -721,7 +776,10 @@ function maskConfigLine(line) {
 // value looks like a credential. Any other file (a configuration file, a file with an unknown name or without an extension) masks the whole value of a
 // line whose key names a secret, whatever the value looks like.
 function maskFileSecrets(text, file) {
-  let s = maskKeyBlocks(String(text ?? ''));
+  return maskWithInstallationJwts(text, (original) => maskFileText(original, file));
+}
+function maskFileText(text, file) {
+  let s = maskKeyBlocks(text);
   s = maskCredentialShapesExceptBearer(s);
   s = s.replace(FILE_AUTH_HEADER_PATTERN, '$1[REDACTED]');
   if (CODE_FILE.test(basename(file))) {

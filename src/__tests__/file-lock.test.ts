@@ -6,11 +6,11 @@ vi.mock('child_process', async (importOriginal) => {
 });
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();
-  return { ...actual, openSync: vi.fn(actual.openSync), unlinkSync: vi.fn(actual.unlinkSync) };
+  return { ...actual, openSync: vi.fn(actual.openSync), unlinkSync: vi.fn(actual.unlinkSync), renameSync: vi.fn(actual.renameSync), linkSync: vi.fn(actual.linkSync) };
 });
 import { execFileSync, spawn } from 'child_process';
 import * as childProcess from 'child_process';
-import { mkdirSync, rmSync, existsSync, readFileSync, readlinkSync, statSync, writeFileSync, utimesSync } from 'fs';
+import { mkdirSync, rmSync, existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync, utimesSync } from 'fs';
 import * as fsModule from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -34,7 +34,7 @@ describe('file-lock', () => {
 
   beforeEach(() => {
     testDir = join(
-      tmpdir(),
+      realpathSync.native(tmpdir()),
       `file-lock-test-${Date.now()}-${Math.random().toString(36).slice(2)}`,
     );
     mkdirSync(testDir, { recursive: true });
@@ -138,16 +138,41 @@ describe('file-lock', () => {
       }
     });
 
+    it('should keep a dead-owner lock replaced after its payload was judged when hard links are unavailable', () => {
+      const lockPath = join(testDir, 'test.lock');
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() - 60_000 }));
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, oldTime, oldTime);
+      const freshPayload = JSON.stringify({ pid: process.pid, timestamp: Date.now() });
+      const spy = vi.spyOn(platform, 'isProcessAlive').mockImplementation(() => {
+        writeFileSync(lockPath, freshPayload);
+        return false;
+      });
+      const linkMock = fsModule.linkSync as unknown as ReturnType<typeof vi.fn>;
+      const actualLink = linkMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      linkMock.mockImplementation(() => {
+        throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+      });
+      try {
+        expect(acquireFileLockSync(lockPath, { staleLockMs: 1000 })).toBeNull();
+        expect(readFileSync(lockPath, 'utf-8')).toBe(freshPayload);
+        expect(readdirSync(testDir)).toEqual(['test.lock']);
+      } finally {
+        spy.mockRestore();
+        linkMock.mockImplementation(actualLink);
+      }
+    });
+
     it.skipIf(process.platform === 'win32')('should throw when a dead-owner lock cannot be removed because the directory is read-only', () => {
       const lockPath = join(testDir, 'test.lock');
       writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() - 60_000 }));
       const oldTime = new Date(Date.now() - 60_000);
       utimesSync(lockPath, oldTime, oldTime);
-      const unlinkMock = fsModule.unlinkSync as unknown as ReturnType<typeof vi.fn>;
-      const actualUnlink = unlinkMock.getMockImplementation() as (...args: unknown[]) => unknown;
-      unlinkMock.mockImplementation((...args: unknown[]) => {
+      const renameMock = fsModule.renameSync as unknown as ReturnType<typeof vi.fn>;
+      const actualRename = renameMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      renameMock.mockImplementation((...args: unknown[]) => {
         if (args[0] === lockPath) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
-        return actualUnlink(...args);
+        return actualRename(...args);
       });
       try {
         let thrown: unknown = null;
@@ -158,7 +183,7 @@ describe('file-lock', () => {
         }
         expect((thrown as NodeJS.ErrnoException | null)?.code).toBe('EACCES');
       } finally {
-        unlinkMock.mockImplementation(actualUnlink);
+        renameMock.mockImplementation(actualRename);
       }
     });
 
@@ -167,17 +192,17 @@ describe('file-lock', () => {
       writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() - 60_000 }));
       const oldTime = new Date(Date.now() - 60_000);
       utimesSync(lockPath, oldTime, oldTime);
-      const unlinkMock = fsModule.unlinkSync as unknown as ReturnType<typeof vi.fn>;
-      const actualUnlink = unlinkMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      const renameMock = fsModule.renameSync as unknown as ReturnType<typeof vi.fn>;
+      const actualRename = renameMock.getMockImplementation() as (...args: unknown[]) => unknown;
       let injected = false;
-      // Another process removes the lock first; the removal then reports ENOENT.
-      unlinkMock.mockImplementation((...args: unknown[]) => {
+      // Another process removes the lock first; the rename then reports ENOENT.
+      renameMock.mockImplementation((...args: unknown[]) => {
         if (!injected && args[0] === lockPath) {
           injected = true;
-          actualUnlink(...args);
+          actualRename(...args);
           throw Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
         }
-        return actualUnlink(...args);
+        return actualRename(...args);
       });
       try {
         const handle = acquireFileLockSync(lockPath, { staleLockMs: 1000 });
@@ -185,7 +210,7 @@ describe('file-lock', () => {
         expect(handle).not.toBeNull();
         releaseFileLockSync(handle!);
       } finally {
-        unlinkMock.mockImplementation(actualUnlink);
+        renameMock.mockImplementation(actualRename);
       }
     });
 

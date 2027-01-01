@@ -141,7 +141,9 @@ const PROTOCOL_SOURCE_IDLE_MS = 80;
 // These hooks run synchronous git probes that a Worker cannot interrupt, so they are deliberately
 // absent and stay on the killable child path: budget-guard.mjs, workflow-drift-guard.mjs,
 // code-simplifier.mjs, persistent-mode.mjs, session-start.mjs, subagent-tracker.mjs and
-// post-tool-use-failure.mjs.
+// post-tool-use-failure.mjs. budget-gate.mjs is included: its state-root resolution reaches the
+// same bounded synchronous git probe (5 s) as git-guardrails.mjs and pre-tool-enforcer.mjs,
+// which already run as Workers.
 const TRUSTED_WORKER_HOOKS = new Map([
   ['keyword-detector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 8000 }],
   // The media step of skill-injector (OMC_MEDIA_UNDERSTANDING=1) can run for its whole media deadline, so the cap is lifted
@@ -149,6 +151,7 @@ const TRUSTED_WORKER_HOOKS = new Map([
   ['skill-injector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 12000, timeoutCapLiftedBy: 'OMC_MEDIA_UNDERSTANDING' }],
   ['git-guardrails.mjs', { event: 'PreToolUse' }],
   ['pre-tool-enforcer.mjs', { event: 'PreToolUse' }],
+  ['budget-gate.mjs', { event: 'PreToolUse' }],
   ['post-tool-verifier.mjs', { event: 'PostToolUse' }],
   ['project-memory-posttool.mjs', { event: 'PostToolUse' }],
   ['post-tool-rules-injector.mjs', { event: 'PostToolUse' }],
@@ -319,10 +322,12 @@ function captureProcessStartIdentity(pid) {
   }
   if (process.platform === 'darwin') {
     try {
+      // lstart carries no zone and is read in the local zone; run ps in UTC and parse the text as UTC, so the identity does not
+      // change across DST transitions (a time in the repeated hour of a fall-back reads the same text twice).
       const { status, stdout } = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='],
-        { env: { ...process.env, LC_ALL: 'C' }, timeout: 2000, windowsHide: true });
+        { env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' }, timeout: 2000, windowsHide: true });
       if (status !== 0) return null;
-      const time = new Date(stdout.trim()).getTime();
+      const time = new Date(`${stdout.trim()} UTC`).getTime();
       return isNaN(time) ? null : `mac:${time}`;
     } catch {
       return null;
@@ -1008,14 +1013,16 @@ import(targetUrl).then(
 `;
 
 /**
- * git-guardrails.mjs is a no-op when explicitly disabled; skip starting its
- * worker entirely. A team worker under the PR flow (OMC_TEAM_PR_FLOW=1 with
- * OMC_TEAM_WORKER set) has its own enforcement, which git-guardrails.mjs applies
- * whatever OMC_GIT_GUARDRAILS says, so the worker starts then. Returns 0 to exit,
- * or null to run the worker.
+ * git-guardrails.mjs is a no-op when explicitly disabled (OMC_GIT_GUARDRAILS=0); skip
+ * starting its worker entirely. Two cases still start it: a team worker under the PR flow
+ * (OMC_TEAM_PR_FLOW=1 with OMC_TEAM_WORKER set), whose enforcement applies whatever
+ * OMC_GIT_GUARDRAILS says, and the shared checkout guard (OMC_SHARED_CHECKOUT_GUARD=1),
+ * which is independent of OMC_GIT_GUARDRAILS and refuses branch changes on its own.
+ * Returns 0 to exit, or null to run the worker.
  */
 function gitGuardrailsPreCheck() {
   if (process.env.OMC_TEAM_PR_FLOW === '1' && process.env.OMC_TEAM_WORKER) return null;
+  if (process.env.OMC_SHARED_CHECKOUT_GUARD === '1') return null;
   if (process.env.OMC_GIT_GUARDRAILS === '0') return 0;
   return null;
 }
@@ -1099,11 +1106,11 @@ function disableOmcPreCheck(targetPath, env = process.env) {
 }
 
 // post-tool-grep-context.mjs is off unless OMC_GREP_CONTEXT=1. Returns 0 to exit without starting it, or null to run it.
-// The Stop hook pr-watch-wake.mjs is registered for every Stop, and it reads OMC_PR_WATCH only after its own process starts.
-// With the switch off (anything but exactly 1) no child process is started for it.
+// The Stop hook pr-watch-wake.mjs is registered for every Stop, and it reads OMC_PR_WATCH and OMC_EVENT_WATCH only after its own
+// process starts. With both switches off (anything but exactly 1) no child process is started for it.
 function prWatchWakePreCheck(targetPath, env = process.env) {
   if (basename(targetPath) !== 'pr-watch-wake.mjs') return null;
-  return env.OMC_PR_WATCH === '1' ? null : 0;
+  return env.OMC_PR_WATCH === '1' || env.OMC_EVENT_WATCH === '1' ? null : 0;
 }
 
 // The hook is registered for every Bash and Grep call, so with the switch off no child process is started for it.
@@ -1113,30 +1120,78 @@ function grepContextPreCheck(targetPath, env = process.env) {
 }
 
 // channel-stream-hook.mjs does nothing unless OMC_CHANNEL_STREAM is set (the same test the script makes). Returns 0 to exit
-// without starting it, or null to run it. It is registered for StopFailure, so with the switch off only
-// run.cjs itself starts, not the script.
+// without starting it, or null to run it. It is registered for StopFailure and Interrupt, so with the switch off only
+// run.cjs itself starts, not the script. The check reads the script path only, so it applies to both events alike.
 function channelStreamPreCheck(targetPath, env = process.env) {
   if (basename(targetPath) !== 'channel-stream-hook.mjs') return null;
   return env.OMC_CHANNEL_STREAM ? null : 0;
 }
 
-// stop-failure-record.mjs does nothing unless OMC_JEV_STOP_FAILURE is 1 (the same test the script makes). Returns 0 to exit
-// without starting it, or null to run it. It is registered for StopFailure, so with the switch off only run.cjs itself starts.
+// stop-failure-record.mjs runs when OMC_JEV_STOP_FAILURE is 1 (the same test the script makes), or when a team worker reports its
+// provider error: OMC_TEAM_WORKER is set and OMC_TEAM_WORKER_REPORTS is exactly 1 (scripts/lib/team-worker-reports.mjs). Returns 0 to
+// exit without starting it, or null to run it. It is registered for StopFailure, so with both off only run.cjs itself starts.
 function stopFailureRecordPreCheck(targetPath, env = process.env) {
   if (basename(targetPath) !== 'stop-failure-record.mjs') return null;
-  return String(env.OMC_JEV_STOP_FAILURE ?? '').trim() === '1' ? null : 0;
+  if (String(env.OMC_JEV_STOP_FAILURE ?? '').trim() === '1') return null;
+  if (String(env.OMC_TEAM_WORKER ?? '') !== '' && env.OMC_TEAM_WORKER_REPORTS === '1') return null;
+  return 0;
+}
+
+// Whether notify() would send turn-failed for these variables: the sections and the hook-file rule of sessionStopSwitchedOn
+// (scripts/persistent-mode.mjs), with events['turn-failed'] in place of session-stop. A missing or unreadable file counts as off.
+function turnFailedEntryOn(env) {
+  const { homedir } = require('os');
+  const { readFileSync } = require('fs');
+  const readJson = (file) => {
+    try {
+      return JSON.parse(readFileSync(file, 'utf8'));
+    } catch {
+      return undefined;
+    }
+  };
+  const configDir = String(env.CLAUDE_CONFIG_DIR ?? '').trim() || String(env.OMC_CLAUDE_CONFIG_DIR ?? '').trim() || join(homedir(), '.claude');
+  const config = readJson(join(configDir, '.omc-config.json'));
+  const profiles = config?.notificationProfiles;
+  const profileName = String(env.OMC_NOTIFY_PROFILE ?? '').trim();
+  let candidates;
+  if (profileName) {
+    candidates = [profiles?.[profileName] || config?.notifications];
+  } else {
+    candidates = [config?.notifications];
+    const active = String(env.OMC_PRESENCE_PROFILE_ACTIVE ?? '').trim();
+    const away = String(env.OMC_PRESENCE_PROFILE_AWAY ?? '').trim();
+    if (active && away) candidates.push(profiles?.[active], profiles?.[away]);
+  }
+  const enabled = candidates.filter((section) => section?.enabled === true);
+  if (enabled.length === 0) return false;
+  const hook = readJson(env.OMC_HOOK_CONFIG || join(configDir, 'omc_config.hook.json'));
+  const hookValue = hook?.enabled ? hook?.events?.['turn-failed']?.enabled : undefined;
+  return enabled.some((section) => (typeof hookValue === 'boolean' ? hookValue : section.events?.['turn-failed']?.enabled) === true);
+}
+
+// turn-failed-notify.mjs (StopFailure) sends the alert only when OMC_NOTIFY is not 0, the session is not an account worker, a chat
+// switch is 1 and events.turn-failed is enabled. The switch is read from the environment with OMC_WORKER_ALERT_ENV applied
+// (scripts/lib/worker-alert-env.cjs: a team worker's chat settings). Returns 0 to exit without starting it, or null to run it.
+// Without a switch, or without the entry, only run.cjs itself starts. turn-failed-notify.mjs calls this function too (through
+// require), so a direct run is gated the same way.
+function turnFailedPreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'turn-failed-notify.mjs') return null;
+  const { CHAT_SWITCHES, withWorkerAlertEnv } = require('./lib/worker-alert-env.cjs');
+  const alertEnv = withWorkerAlertEnv(env);
+  if (alertEnv.OMC_NOTIFY === '0') return 0;
+  if (String(alertEnv.OMC_ACCOUNTS_WORKER_ID ?? '').trim() !== '') return 0;
+  if (!CHAT_SWITCHES.some((name) => alertEnv[name] === '1')) return 0;
+  return turnFailedEntryOn(alertEnv) ? null : 0;
 }
 
 // The memory hooks are registered on every prompt, compaction and stop. With their switch off they exit here, before
-// node starts the script: memory-recall.mjs runs for OMC_MEMORY_RECALL=on or shadow, memory-capture.mjs for OMC_MEMORY_CAPTURE=1,
-// memory-utility-posttool.mjs (after tool calls) for OMC_MEMORY_UTILITY=1.
+// node starts the script: memory-recall.mjs runs unless memorySwitch('recall') is off, memory-capture.mjs when
+// memorySwitch('capture') is on, memory-utility-posttool.mjs (after tool calls) for OMC_MEMORY_UTILITY=1.
+// The switch module is loaded here, not at startup, so the other hooks do not depend on it.
 function memoryHookPreCheck(targetPath, env = process.env) {
   const name = basename(targetPath);
-  if (name === 'memory-recall.mjs') {
-    const value = String(env.OMC_MEMORY_RECALL ?? '').trim().toLowerCase();
-    return value === 'on' || value === 'shadow' ? null : 0;
-  }
-  if (name === 'memory-capture.mjs') return env.OMC_MEMORY_CAPTURE === '1' ? null : 0;
+  if (name === 'memory-recall.mjs') return require('./lib/memory-switch.cjs').memorySwitch('recall', env) === 'off' ? 0 : null;
+  if (name === 'memory-capture.mjs') return require('./lib/memory-switch.cjs').memorySwitch('capture', env) ? null : 0;
   if (name === 'memory-utility-posttool.mjs') return env.OMC_MEMORY_UTILITY === '1' ? null : 0;
   return null;
 }
@@ -1150,6 +1205,43 @@ function observationsPreCheck(targetPath, env = process.env) {
   if (!OBSERVATION_HOOKS.has(name)) return null;
   if (name === 'observation-capture.mjs' && String(env.OMC_MEMORY_REMOTE_INGEST ?? '').trim() === '1') return null;
   return String(env.OMC_OBSERVATIONS ?? '').trim() === '1' ? null : 0;
+}
+
+// check-queue-hook.mjs waits for a check-queue slot only with OMC_CHECK_QUEUE=1, outside CI, off Windows and not under a command that holds
+// a slot (the same tests the script makes).
+// Returns 0 to exit without starting it, or null to run it.
+function checkQueuePreCheck(targetPath, env = process.env, platform = process.platform) {
+  if (basename(targetPath) !== 'check-queue-hook.mjs') return null;
+  const enabled = env.OMC_CHECK_QUEUE === '1' && env.OMC_CHECK_QUEUE_HELD !== '1' && (env.CI ?? '') === '' && platform !== 'win32';
+  return enabled ? null : 0;
+}
+
+// The home directory as userHomeDir in scripts/lib/global-state-root.mjs reads it: USERPROFILE, then HOME, on Windows; HOME elsewhere.
+function userHomeDir(env) {
+  const { homedir } = require('os');
+  if (process.platform === 'win32') return env.USERPROFILE || env.HOME || homedir();
+  return env.HOME || homedir();
+}
+
+// The check-queue directory: getGlobalOmcStateRoot() in scripts/lib/global-state-root.mjs, computed here so run.cjs loads no ESM module.
+function checkQueueDir(env = process.env) {
+  const { homedir } = require('os');
+  const explicitRoot = String(env.OMC_HOME ?? '').trim();
+  if (explicitRoot) return join(explicitRoot, 'state', 'check-queue');
+  if (process.platform === 'win32' || process.platform === 'darwin') return join(userHomeDir(env), '.omc', 'state', 'check-queue');
+  return join(env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'omc', 'check-queue');
+}
+
+// check-queue-release.mjs frees tool tickets only when the queue holds a tool ticket file (tool-*.json). Without one it exits here.
+// Returns 0 to exit without starting it, or null to run it.
+function checkQueueReleasePreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'check-queue-release.mjs') return null;
+  const { readdirSync } = require('fs');
+  try {
+    return readdirSync(checkQueueDir(env)).some((name) => name.startsWith('tool-')) ? null : 0;
+  } catch {
+    return 0;
+  }
 }
 
 async function runWorker(targetPath, manifestHook, timeoutMs) {
@@ -1440,7 +1532,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || stopFailureRecordPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || memoryHookPreCheck(target) === 0 || observationsPreCheck(target) === 0 || prWatchWakePreCheck(target) === 0 || budgetGuardPreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || stopFailureRecordPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || memoryHookPreCheck(target) === 0 || observationsPreCheck(target) === 0 || prWatchWakePreCheck(target) === 0 || budgetGuardPreCheck(target) === 0 || checkQueuePreCheck(target) === 0 || checkQueueReleasePreCheck(target) === 0 || turnFailedPreCheck(target) === 0) {
     process.exitCode = 0;
   } else if (codeSimplifierPreCheck(target) === 0) {
     process.stdout.write(CONTINUE_LINE);
@@ -1529,6 +1621,9 @@ module.exports = {
   prWatchWakePreCheck,
   budgetGuardPreCheck,
   codeSimplifierPreCheck,
+  checkQueuePreCheck,
+  checkQueueReleasePreCheck,
+  turnFailedPreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,

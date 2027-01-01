@@ -9,8 +9,8 @@
 import type { Database } from 'better-sqlite3';
 import { execFileSync } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
-import { isAbsolute, join, relative, sep } from 'path';
-import { relativePath } from './graph.js';
+import { join } from 'path';
+import { indexPath } from './graph.js';
 import { isTestPath } from './test-paths.js';
 import {
   defsInFile,
@@ -288,8 +288,7 @@ function readCoverage(root: string): Map<string, Map<number, number>> {
   let current: Map<number, number> | null = null;
   for (const raw of readFileSync(reportPath, 'utf-8').split('\n')) {
     if (raw.startsWith('SF:')) {
-      const source = raw.slice(3);
-      const file = isAbsolute(source) ? relative(root, source).split(sep).join('/') : source;
+      const file = indexPath(root, raw.slice(3));
       current = new Map<number, number>();
       coverage.set(file, current);
     } else if (raw.startsWith('DA:') && current !== null) {
@@ -317,7 +316,7 @@ export function testGate(root: string, db: Database, files?: string[]): GraphAns
   const listing =
     files === undefined
       ? changedFiles(root)
-      : { files: files.map((file) => relativePath(isAbsolute(file) ? relative(root, file) : file)), incomplete: null };
+      : { files: files.map((file) => indexPath(root, file)), incomplete: null };
   const changed = listing.files;
   const tests = new Set<string>();
   const evidence: Evidence[] = [];
@@ -333,8 +332,11 @@ export function testGate(root: string, db: Database, files?: string[]): GraphAns
 
   for (const file of changed) {
     if (isTestPath(file)) {
-      tests.add(file);
-      add({ kind: 'changed_test', test: file });
+      // A deleted test stays in `changed` only: no file to run, so it is neither a test nor evidence.
+      if (existsSync(join(root, file))) {
+        tests.add(file);
+        add({ kind: 'changed_test', test: file });
+      }
       continue;
     }
     // Each name of this file is looked up once: many definitions of one name would otherwise repeat the same queries.

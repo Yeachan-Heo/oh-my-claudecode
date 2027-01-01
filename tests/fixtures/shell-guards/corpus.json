@@ -8114,7 +8114,7 @@
     {
       "id": "TR04",
       "source": "repo-tests",
-      "origin": "src/__tests__/provider/bash-guard.test.mjs:127 (11f)",
+      "origin": "src/__tests__/provider/bash-guard.test.mjs:128 (11f)",
       "shell": "bash",
       "command": "echo $ANTHROPIC_AUTH_TOKEN",
       "expectedSubcommands": [
@@ -8157,7 +8157,7 @@
     {
       "id": "TR05",
       "source": "repo-tests",
-      "origin": "src/__tests__/provider/bash-guard.test.mjs:60 (10b)",
+      "origin": "src/__tests__/provider/bash-guard.test.mjs:61 (10b)",
       "shell": "bash",
       "command": "printenv",
       "expectedSubcommands": [
@@ -8197,7 +8197,7 @@
     {
       "id": "TR06",
       "source": "repo-tests",
-      "origin": "src/__tests__/provider/bash-guard.test.mjs:127 (11f)",
+      "origin": "src/__tests__/provider/bash-guard.test.mjs:128 (11f)",
       "shell": "bash",
       "command": "git stash",
       "expectedSubcommands": [
@@ -8240,7 +8240,7 @@
     {
       "id": "TR07",
       "source": "repo-tests",
-      "origin": "src/__tests__/provider/bash-guard.test.mjs:60 (10b)",
+      "origin": "src/__tests__/provider/bash-guard.test.mjs:61 (10b)",
       "shell": "bash",
       "command": "cat /home/user/.claude/.credentials.json",
       "expectedSubcommands": [
@@ -8283,7 +8283,7 @@
     {
       "id": "TR08",
       "source": "repo-tests",
-      "origin": "src/__tests__/provider/bash-guard.test.mjs:52 (10)",
+      "origin": "src/__tests__/provider/bash-guard.test.mjs:53 (10)",
       "shell": "bash",
       "command": "claude -p x",
       "expectedSubcommands": [

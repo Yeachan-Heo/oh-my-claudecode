@@ -1,0 +1,135 @@
+[
+  {
+    "file": "claude/2.1.358/empty.txt",
+    "provider": "claude",
+    "version": "2.1.358",
+    "state": "empty",
+    "cols": 120,
+    "rows": 40,
+    "launch_args": [],
+    "source": "recorded",
+    "origin": "recorded: claude last frame, idle field",
+    "note": "Idle REPL with no real account (stand-in endpoint on a closed local port, API key stub). Claude shows no hint in an empty field here. The machine's working directory is replaced with neutral text of the same width; no name, e-mail, organization or machine path remains."
+  },
+  {
+    "file": "claude/2.1.358/queued.txt",
+    "provider": "claude",
+    "version": "2.1.358",
+    "state": "queued",
+    "cols": 120,
+    "rows": 40,
+    "launch_args": [],
+    "source": "recorded",
+    "origin": "recorded: claude, second message sent during a retried turn",
+    "note": "The first turn was retried against a closed local port (ECONNREFUSED), so the turn stayed busy and the second message was queued. The gray 'Press up to edit queued messages' hint is the program's own. The tmux 'focus-events off' line is Claude's notice for the recording tmux server, which has no config. The working directory is replaced with neutral text of the same width."
+  },
+  {
+    "file": "claude/2.1.358/two-lines.txt",
+    "provider": "claude",
+    "version": "2.1.358",
+    "state": "two-lines",
+    "cols": 120,
+    "rows": 40,
+    "launch_args": [],
+    "source": "recorded",
+    "origin": "recorded: claude, first, Ctrl+J, second",
+    "note": "Two-line draft typed with Ctrl+J, not submitted. The working directory is replaced with neutral text of the same width."
+  },
+  {
+    "file": "claude/2.1.358/typed.txt",
+    "provider": "claude",
+    "version": "2.1.358",
+    "state": "typed",
+    "cols": 120,
+    "rows": 40,
+    "launch_args": [],
+    "source": "recorded",
+    "origin": "recorded: claude, \"my draft\" typed, no Enter",
+    "note": "Draft typed, not submitted. The working directory is replaced with neutral text of the same width."
+  },
+  {
+    "file": "codex/0.178.0/empty.txt",
+    "provider": "codex",
+    "version": "0.178.0",
+    "state": "empty",
+    "cols": 120,
+    "rows": 40,
+    "launch_args": [
+      "--sandbox",
+      "read-only",
+      "--ask-for-approval",
+      "never"
+    ],
+    "source": "recorded",
+    "origin": "recorded: codex, one typed space, placeholder gone",
+    "note": "Codex shows its placeholder only while the composer is truly empty, and a typed space hides it, so this frame is the composer holding one space with no hint. The working directory is replaced with neutral text of the same width."
+  },
+  {
+    "file": "codex/0.178.0/placeholder.txt",
+    "provider": "codex",
+    "version": "0.178.0",
+    "state": "placeholder",
+    "cols": 120,
+    "rows": 40,
+    "launch_args": [
+      "--sandbox",
+      "read-only",
+      "--ask-for-approval",
+      "never"
+    ],
+    "source": "recorded",
+    "origin": "recorded: codex idle composer",
+    "note": "Idle composer showing the program's faint placeholder. The working directory is replaced with neutral text of the same width."
+  },
+  {
+    "file": "codex/0.178.0/queued.txt",
+    "provider": "codex",
+    "version": "0.178.0",
+    "state": "queued",
+    "cols": 120,
+    "rows": 40,
+    "launch_args": [
+      "--sandbox",
+      "read-only",
+      "--ask-for-approval",
+      "never"
+    ],
+    "source": "recorded",
+    "origin": "recorded: codex, second message sent during a retried turn",
+    "note": "The first turn was retried against a closed local port (Reconnecting...). Both sent messages are shown in the conversation above the empty composer; the screen shows no queue. The working directory is replaced with neutral text of the same width."
+  },
+  {
+    "file": "codex/0.178.0/two-lines.txt",
+    "provider": "codex",
+    "version": "0.178.0",
+    "state": "two-lines",
+    "cols": 120,
+    "rows": 40,
+    "launch_args": [
+      "--sandbox",
+      "read-only",
+      "--ask-for-approval",
+      "never"
+    ],
+    "source": "recorded",
+    "origin": "recorded: codex, first, Ctrl+J, second",
+    "note": "Two-line draft typed with Ctrl+J, not submitted. The working directory is replaced with neutral text of the same width."
+  },
+  {
+    "file": "codex/0.178.0/typed.txt",
+    "provider": "codex",
+    "version": "0.178.0",
+    "state": "typed",
+    "cols": 120,
+    "rows": 40,
+    "launch_args": [
+      "--sandbox",
+      "read-only",
+      "--ask-for-approval",
+      "never"
+    ],
+    "source": "recorded",
+    "origin": "recorded: codex, \"my draft\" typed, no Enter",
+    "note": "Draft typed, not submitted. The working directory is replaced with neutral text of the same width."
+  }
+]

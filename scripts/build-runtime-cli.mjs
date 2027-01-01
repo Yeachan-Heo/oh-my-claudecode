@@ -29,6 +29,8 @@ const buildConfig = {
     'child_process', 'assert', 'module', 'net', 'tls',
     'dns', 'readline', 'tty', 'worker_threads',
     '@ast-grep/napi', 'better-sqlite3',
+    // Meeting libraries are not part of the default install: resolved from node_modules when a meeting feature starts.
+    '@discordjs/rest', '@discordjs/voice', '@discordjs/ws', 'opusscript',
     // jsonc-parser has dynamic requires that don't bundle well; we use a custom parser
     'jsonc-parser',
   ],

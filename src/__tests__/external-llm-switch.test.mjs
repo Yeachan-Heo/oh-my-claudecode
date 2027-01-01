@@ -12,6 +12,7 @@ import process from 'node:process';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { backgroundRefusal, completeInBackground } from '../../scripts/lib/background-model.mjs';
 import { externalLlmDisabled } from '../../scripts/lib/external-llm.mjs';
+import { createMemoryEgress } from '../../scripts/lib/memory-egress.mjs';
 
 const AUTO_MEMORY = fileURLToPath(new URL('../../scripts/auto-memory.mjs', import.meta.url));
 const JEV_SERVER = fileURLToPath(new URL('../../scripts/jev-local-server.mjs', import.meta.url));
@@ -58,6 +59,11 @@ function projectConfig(dir, text) {
 function profilesFile(box, profile) {
   writeFileSync(box.profiles, JSON.stringify({ primary: 'main', profiles: { main: profile } }));
   return box.profiles;
+}
+
+// The egress object of a sandbox: its directories are `cwd` (the project by default) and `extraDirs`; the user config is the sandbox's.
+function egressOf(box, { cwd = box.project, extraDirs = [] } = {}) {
+  return createMemoryEgress({ cwd, gitTop: null, anchor: cwd, root: cwd, memoryRoot: null, locationUnknown: false, extraDirs, env: { XDG_CONFIG_HOME: box.xdg } });
 }
 
 const DISABLED = '{\n  // no external models\n  "security": { "disableExternalLLM": true, },\n}\n';
@@ -130,23 +136,23 @@ describe('the endpoint pool of the background model', () => {
     vi.stubGlobal('fetch', fetchStub);
     profilesFile(box, { baseUrl: 'https://api.example.test/v1', model: 'm', keySlots: [1], remoteOk: true });
     const env = endpointEnv(box);
-    const error = await completeInBackground({ purpose: 'test', messages, env, holdFile: box.hold }).catch((caught) => caught);
+    const error = await completeInBackground({ purpose: 'test', messages, env, holdFile: box.hold, egress: egressOf(box) }).catch((caught) => caught);
     expect(error).toMatchObject({ kind: 'refused' });
     expect(error.message).toContain('security.disableExternalLLM');
     expect(fetchStub).not.toHaveBeenCalled();
-    expect(backgroundRefusal(env)).toContain('security.disableExternalLLM');
+    expect(backgroundRefusal(env, egressOf(box))).toContain('security.disableExternalLLM');
   });
 
-  it('reads the switch of projectDir when the working directory does not hold it, and refuses the remote profile', async () => {
+  it('reads the switch of the egress directory when the working directory does not hold it, and refuses the remote profile', async () => {
     const box = sandbox();
     projectConfig(box.project, '{"security":{"disableExternalLLM":true}}');
     const fetchStub = vi.fn(async () => okResponse('remote says hi'));
     vi.stubGlobal('fetch', fetchStub);
     profilesFile(box, { baseUrl: 'https://api.example.test/v1', model: 'm', keySlots: [1], remoteOk: true });
     const env = endpointEnv(box);
-    expect(backgroundRefusal(env)).toBeUndefined();
-    expect(backgroundRefusal(env, box.project)).toContain('security.disableExternalLLM');
-    const error = await completeInBackground({ purpose: 'test', messages, env, holdFile: box.hold, projectDir: box.project }).catch((caught) => caught);
+    expect(backgroundRefusal(env, egressOf(box, { cwd: box.empty }))).toBeUndefined();
+    expect(backgroundRefusal(env, egressOf(box))).toContain('security.disableExternalLLM');
+    const error = await completeInBackground({ purpose: 'test', messages, env, holdFile: box.hold, egress: egressOf(box) }).catch((caught) => caught);
     expect(error).toMatchObject({ kind: 'refused' });
     expect(fetchStub).not.toHaveBeenCalled();
   });
@@ -158,13 +164,26 @@ describe('the endpoint pool of the background model', () => {
     try {
       profilesFile(box, { baseUrl: `http://127.0.0.1:${srv.port}/v1`, model: 'm', keySlots: [1] });
       const env = endpointEnv(box);
-      const answer = await completeInBackground({ purpose: 'test', messages, env, holdFile: box.hold });
+      const answer = await completeInBackground({ purpose: 'test', messages, env, holdFile: box.hold, egress: egressOf(box) });
       expect(answer.text).toBe('endpoint says hi');
       expect(srv.hits).toHaveLength(1);
-      expect(backgroundRefusal(env)).toBeUndefined();
+      expect(backgroundRefusal(env, egressOf(box))).toBeUndefined();
     } finally {
       await srv.close();
     }
+  });
+
+  it('without an egress object the endpoint pool is refused, so no switch is read and no request leaves', async () => {
+    const box = sandbox();
+    userConfig(box, DISABLED);
+    const fetchStub = vi.fn(async () => okResponse('remote says hi'));
+    vi.stubGlobal('fetch', fetchStub);
+    profilesFile(box, { baseUrl: 'https://api.example.test/v1', model: 'm', keySlots: [1], remoteOk: true });
+    const env = endpointEnv(box);
+    expect(backgroundRefusal(env)).toContain('egress is required');
+    const error = await completeInBackground({ purpose: 'test', messages, env, holdFile: box.hold }).catch((caught) => caught);
+    expect(error).toMatchObject({ kind: 'fatal' });
+    expect(fetchStub).not.toHaveBeenCalled();
   });
 
   it('without the switch a remote profile with remoteOk is called as before', async () => {
@@ -172,7 +191,7 @@ describe('the endpoint pool of the background model', () => {
     const fetchStub = vi.fn(async () => okResponse('remote says hi'));
     vi.stubGlobal('fetch', fetchStub);
     profilesFile(box, { baseUrl: 'https://api.example.test/v1', model: 'm', keySlots: [1], remoteOk: true });
-    const answer = await completeInBackground({ purpose: 'test', messages, env: endpointEnv(box), holdFile: box.hold });
+    const answer = await completeInBackground({ purpose: 'test', messages, env: endpointEnv(box), holdFile: box.hold, egress: egressOf(box) });
     expect(answer.text).toBe('remote says hi');
     expect(fetchStub).toHaveBeenCalledTimes(1);
   });

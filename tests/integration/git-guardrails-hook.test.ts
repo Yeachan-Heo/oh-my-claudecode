@@ -1614,6 +1614,13 @@ describe('git-guardrails hook', () => {
     expect(result.code).toBe(0);
     expect(result.stderr).toBe('');
   });
+  it('blocks a push behind a long tail of -c clusters', async () => {
+    const command = `bash ${Array(130000).fill('-cc').join(' ')} 'git push origin main'`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git push"');
+  });
+
 
   it('bounds the script text accumulated by a long option scan', async () => {
     const huge = `bash ${Array(15).fill(`-${'c'.repeat(8500)}`).join(' ')} 'echo ok'`;
@@ -3115,6 +3122,25 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(result.code).toBe(0);
     expect(JSON.stringify(manifestOf(repo))).toContain('unsaved.txt');
     expect(JSON.stringify(manifestOf(repo))).toContain('ignored.log');
+  });
+
+  it('copies the work tree that git worktree remove --force names by the end of its path', async () => {
+    const root = freshGitDir();
+    const main = join(root, 'main');
+    mkdirSync(main);
+    gitInit(main);
+    writeFileSync(join(main, 'tracked.txt'), 'one\n');
+    git(main, ['add', 'tracked.txt']);
+    git(main, ['commit', '-q', '-m', 'init']);
+    git(main, ['worktree', 'add', '-q', '-b', 'feature', '../wt/feature']);
+    writeFileSync(join(root, 'wt', 'feature', 'unsaved.txt'), 'only in the worktree\n');
+
+    const result = await runHook('git worktree remove --force feature', { OMC_GIT_GUARDRAILS: '0', ...preserve }, main);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(main)).toHaveLength(1);
+    const [name] = snapshots(main);
+    expect(existsSync(join(main, '.git', 'omc-preserve', name, 'untracked', 'unsaved.txt'))).toBe(true);
   });
 
   it('skips the ignored dependency directories of a removed worktree, copies its other ignored files and nested repositories', async () => {

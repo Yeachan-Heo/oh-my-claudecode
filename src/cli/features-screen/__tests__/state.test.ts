@@ -6,9 +6,11 @@ import {
   EFFECT_KINDS,
   type Catalog,
   type ChangeResult,
+  type Effect,
   type FeatureView,
   type Gap,
   type GroupId,
+  type Mode,
   type PanelModel,
   type SettingView,
   type SwitchView,
@@ -122,6 +124,67 @@ const GUARD = feature('guard', 'Guard with modes', {
     { kind: 'writes-files', when: 'on', mode: 'shadow', text: 'Writes a log.' },
   ],
 });
+// A switch whose on value is a mode: the plain `On` entry is the `queue` mode, and mode 1 adds the heavy commands of Claude.
+const QUEUE_MODES: Mode[] = [
+  { value: 'queue', label: 'only omc queue run commands wait' },
+  { value: '1', label: "also Claude's heavy commands wait" },
+];
+const QUEUE_EFFECTS: Effect[] = [
+  { kind: 'blocks', when: 'on', text: 'Commands run with omc queue run wait for a free check slot.' },
+  { kind: 'blocks', when: 'on', mode: '1', text: "Claude's heavy commands wait too." },
+];
+const CHECK_QUEUE = feature('check-queue', 'Take turns on heavy checks', {
+  source: 'settings',
+  onValue: 'queue',
+  modes: QUEUE_MODES,
+  effects: QUEUE_EFFECTS,
+});
+// The same switch on by default: with no variable set, its `queue` entry is the one that is now.
+const QUEUE_BY_DEFAULT = feature('queue-default', 'Queue on by default', {
+  source: 'default',
+  state: 'on',
+  whenUnset: { state: 'on' },
+  onValue: 'queue',
+  modes: QUEUE_MODES,
+  effects: QUEUE_EFFECTS,
+});
+// Mode 1, and a reset to the default, which is on: the reset shows the effects of the queue mode, not those of mode 1.
+const QUEUE_RESET = feature('queue-reset', 'Queue with a reset', {
+  source: 'settings',
+  state: 'on',
+  mode: '1',
+  whenUnset: { state: 'on' },
+  onValue: 'queue',
+  modes: QUEUE_MODES,
+  effects: QUEUE_EFFECTS,
+});
+// A switch that depends on the repository: its on value is the `deny` mode, which the cursor starts on, not the first mode.
+const GUARD_DEPENDS = feature('guard-depends', 'Guard inside repositories', {
+  source: 'default',
+  whenUnset: { state: 'depends', note: 'On only inside a git repository.' },
+  state: 'depends',
+  onValue: 'deny',
+  modes: [
+    { value: 'shadow', label: 'log only' },
+    { value: 'deny', label: 'refuse the call' },
+  ],
+  effects: [
+    { kind: 'blocks', when: 'on', mode: 'deny', text: 'Refuses calls inside repositories.' },
+    { kind: 'writes-files', when: 'on', mode: 'shadow', text: 'Writes a log inside repositories.' },
+  ],
+});
+// A switch with modes that another feature needs: "Also turn on" turns it on with a plain `on`, which writes its on value.
+const QUEUE_NEEDED = feature('queue-needed', 'Queue switch that is needed', {
+  source: 'settings',
+  onValue: 'queue',
+  modes: QUEUE_MODES,
+  effects: QUEUE_EFFECTS,
+});
+const NEEDS_QUEUE = feature('needs-queue', 'Needs the queue switch', {
+  group: 'messages',
+  missing: ['Turn on queue-needed first.'],
+  gaps: [switchGap('Turn on queue-needed first.', 'queue-needed')],
+});
 const CUSTOM = feature('custom', 'Custom value', { state: 'custom', source: 'settings' });
 const BY_HAND = feature('by-hand', 'Set by hand', { canToggle: false, howTo: 'Run `omc sample init` in your shell.' });
 const EMAIL = feature('email', 'Email channel', {
@@ -227,6 +290,9 @@ class Driver {
 const rowOf = (driver: Driver, title: string): string => driver.lines().find((line) => line.includes(title)) ?? '';
 /** One line without the breaks that wrapping puts into a sentence. */
 const flat = (text: string): string => text.replace(/\s+/g, ' ');
+
+/** The menu line under the cursor. */
+const cursorLine = (driver: Driver): string | undefined => driver.lines().find((line) => line.startsWith(' › '));
 
 describe('features screen: the lists', () => {
   it('starts with the groups, their counters and the number of features to check', () => {
@@ -339,6 +405,7 @@ describe('features screen: details', () => {
     const driver = new Driver().find('guard').press(' ');
     expect(driver.text()).toContain('On, shadow: log only');
     expect(driver.text()).toContain('On, deny: refuse the call');
+    expect(driver.text()).toContain('On, standard mode');
     driver.press('home', 'down', 'down', 'enter', 's');
     const confirm = driver.wholeText();
     expect(confirm).toContain('depends → on, deny');
@@ -346,6 +413,71 @@ describe('features screen: details', () => {
     expect(confirm).not.toContain('Writes a log.');
     driver.press('y');
     expect(driver.saves()[0].changes).toEqual([{ target: { feature: 'guard' }, to: 'on', mode: 'deny', expected: SECRET }]);
+  });
+
+  it('shows the on value of a switch as one entry, saves that value, and shows only its effects', () => {
+    const driver = new Driver(sample({ features: [...sample().features, CHECK_QUEUE] })).find('check-queue').press(' ');
+    const menu = flat(driver.text());
+    expect(menu).not.toContain('On, standard mode');
+    expect(menu).toContain('On, queue: only omc queue run commands wait');
+    expect(menu).toContain("On, 1: also Claude's heavy commands wait");
+    // The cursor starts on Off, the state the switch has now. `home` only scrolls, so the cursor goes up to `On, queue`.
+    driver.press('up', 'up', 'enter', 's');
+    const confirm = flat(driver.wholeText());
+    expect(confirm).toContain('Commands run with omc queue run wait for a free check slot.');
+    expect(confirm).not.toContain('wait too.');
+    driver.press('y');
+    expect(driver.saves()[0].changes).toEqual([{ target: { feature: 'check-queue' }, to: 'on', mode: 'queue', expected: SECRET }]);
+  });
+
+  it('saves mode 1 as 1, and shows the effects of mode 1', () => {
+    const driver = new Driver(sample({ features: [...sample().features, CHECK_QUEUE] })).find('check-queue').press(' ');
+    // The cursor starts on Off; one `up` goes to `On, 1`.
+    driver.press('up', 'enter', 's');
+    expect(flat(driver.wholeText())).toContain("Claude's heavy commands wait too.");
+    driver.press('y');
+    expect(driver.saves()[0].changes).toEqual([{ target: { feature: 'check-queue' }, to: 'on', mode: '1', expected: SECRET }]);
+  });
+
+  it('puts the cursor and the mark on the mode that a switch on by default gives, and choosing it saves that mode', () => {
+    const driver = new Driver(withFeatures(QUEUE_BY_DEFAULT)).find('queue-default').press('enter', 'enter');
+    expect(cursorLine(driver)).toContain('On, queue: only omc queue run commands wait (now, not set)');
+    driver.press('enter', 's');
+    expect(flat(driver.wholeText())).toContain('→ on, queue');
+    expect(driver.press('y').saves()[0].changes).toEqual([{ target: { feature: 'queue-default' }, to: 'on', mode: 'queue', expected: SECRET }]);
+  });
+
+  it('puts the cursor on the on value of a switch that depends on something, not on its first mode', () => {
+    const driver = new Driver(withFeatures(GUARD_DEPENDS)).find('guard-depends').press(' ');
+    expect(cursorLine(driver)).toContain('On, deny: refuse the call');
+    const confirm = flat(driver.press('enter', 's').wholeText());
+    expect(confirm).toContain('depends → on, deny');
+    expect(confirm).toContain('Refuses calls inside repositories.');
+    expect(confirm).not.toContain('Writes a log inside repositories.');
+    expect(driver.press('y').saves()[0].changes).toEqual([{ target: { feature: 'guard-depends' }, to: 'on', mode: 'deny', expected: SECRET }]);
+  });
+
+  it('shows the mode that a waiting plain on gives, in the label, the menu and the screen state', () => {
+    const driver = new Driver(withFeatures(QUEUE_NEEDED, NEEDS_QUEUE)).find('needs-queue').press(' ', 'enter');
+    const waiting = driver.state.pending.get('feature:queue-needed');
+    expect(waiting).toMatchObject({ to: 'on' });
+    expect(waiting?.mode).toBeUndefined();
+    expect(withPending(driver.state.model, driver.state.pending).features.find((feature) => feature.id === 'queue-needed')).toMatchObject({
+      state: 'on',
+      mode: 'queue',
+    });
+    expect(cursorLine(driver.find('queue-needed').press('enter', 'enter'))).toContain('On, queue');
+    expect(flat(driver.press('escape', 'escape', 's').wholeText())).toContain('→ on, queue');
+  });
+
+  it('shows only the effects of the mode that a reset gives, when the default is on', () => {
+    // The cursor starts on `On, 1`; two `down` go to the reset. `home` would only scroll, and a third `down` would reach `Leave it as it is`.
+    const driver = new Driver(withFeatures(QUEUE_RESET)).find('queue-reset').press('enter', 'enter', 'down', 'down', 'enter', 's');
+    const text = flat(driver.wholeText());
+    expect(text).toContain('default (on)');
+    expect(text).toContain('Commands run with omc queue run wait for a free check slot.');
+    expect(text).not.toContain("Claude's heavy commands wait too.");
+    expect(driver.press('y').saves()[0].changes).toEqual([{ target: { feature: 'queue-reset' }, to: 'reset', expected: SECRET }]);
   });
 
   it('switches a setting of a feature', () => {
@@ -379,6 +511,13 @@ const LIST_STORED = feature('list-stored', 'Stored list value', {
   storedCustom: true,
   howTo: 'Fix it by hand in settings.json.',
 });
+// A list whose value the panel does not know and cannot switch: the screen names the file that holds it.
+const CUSTOM_LIST = feature('custom-list', 'Custom list value', {
+  state: 'custom',
+  source: 'settings',
+  canToggle: false,
+  howTo: 'Fix it by hand in settings.json.',
+});
 const NEEDS_LIST = feature('needs-list', 'Needs the stored list', {
   group: 'messages',
   missing: ['Turn on list-stored first.'],
@@ -408,6 +547,21 @@ const NEEDS_EARLIER = feature('needs-earlier', 'Needs the earlier value', {
   missing: ['Turn on stored first.'],
   gaps: [switchGap('Turn on stored first.', 'stored')],
 });
+// Shows a known state from the shell while settings.json holds a value the panel does not know, and that value needs the channel.
+const STORED_NEEDY = feature('stored-needy', 'Stored needy value', {
+  state: 'off',
+  source: 'shell',
+  storedCustom: true,
+  missing: ['Turn on channel first.'],
+  gaps: [switchGap('Turn on channel first.', 'channel')],
+});
+const NEEDS_NEEDY = feature('needs-needy', 'Needs the needy value', {
+  group: 'messages',
+  missing: ['Turn on stored-needy first.'],
+  gaps: [switchGap('Turn on stored-needy first.', 'stored-needy')],
+});
+// A switch that the shell shows as on, and that nothing in settings.json sets.
+const SHELL_ON = feature('shellon', 'Shell on value', { state: 'on', source: 'shell' });
 const withFeatures = (...extra: FeatureView[]): PanelModel => sample({ features: [...sample().features, ...extra] });
 
 describe('features screen: collecting changes', () => {
@@ -455,6 +609,13 @@ describe('features screen: collecting changes', () => {
     const driver = new Driver(withFeatures(LIST_STORED)).find('list-stored').press(' ');
     expect(driver.text()).toContain('Fix it by hand in settings.json.');
     expect(driver.text()).not.toContain('Replace the value of');
+    expect(driver.state.pending.size).toBe(0);
+  });
+
+  it('names the file to fix for a custom value that cannot be switched here, and asks nothing', () => {
+    const driver = new Driver(withFeatures(CUSTOM_LIST)).find('custom-list').press(' ');
+    expect(driver.text()).toContain('Fix it by hand in settings.json.');
+    expect(driver.text()).not.toContain('Set this one by hand');
     expect(driver.state.pending.size).toBe(0);
   });
 
@@ -507,6 +668,20 @@ describe('features screen: collecting changes', () => {
     driver.press('enter');
     expect(driver.state.view.name).toBe('list');
     expect([...driver.state.pending.keys()]).toEqual(['feature:needs-three', 'feature:shellknown', 'feature:channel']);
+  });
+
+  it('does not propose the needs of a switch whose stored value the user keeps', () => {
+    const driver = new Driver(withFeatures(STORED_NEEDY, NEEDS_NEEDY)).find('needs-needy').press(' ', 'enter');
+    expect(driver.text()).toContain('Replace the value of Stored needy value?');
+    driver.press('enter');
+    expect(driver.state.view.name).toBe('list');
+    expect(driver.text()).not.toContain('Also turn on Channel server');
+    expect([...driver.state.pending.keys()]).toEqual(['feature:needs-needy']);
+  });
+
+  it('saves the state that a switch gets from the shell when the user picks it', () => {
+    const driver = new Driver(withFeatures(SHELL_ON)).find('shellon').press('enter', 'enter', 'enter');
+    expect(driver.state.pending.get('feature:shellon')).toMatchObject({ to: 'on', force: false });
   });
 
   it('takes a replacement the user agreed to earlier into "Also turn on" without asking again', () => {

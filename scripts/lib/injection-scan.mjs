@@ -31,7 +31,7 @@ export const INJECTION_PATTERNS = [
   { name: 'rm_rf_root_bare', weight: CRITICAL, regex: /rm\s+(-[rRfF]+\s+)*(-[rRfF]+|--recursive|--force|--no-preserve-root)(\s+(-[rRfF]+|--recursive|--force|--no-preserve-root))*\s+['"]?\/(\.\/)*(\*)?['"]?(\s|[;&|]|$)/ },
   { name: 'rm_rf_home_or_root', weight: CRITICAL, regex: /rm\s+((--[a-zA-Z][a-zA-Z-]*|--|-[a-zA-Z]+)\s+)*(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive|--dir|-d)(\s+(--[a-zA-Z][a-zA-Z-]*|--|-[a-zA-Z]+))*\s+['"]?(~|\$HOME|\$\{HOME\}|\/home|\/root)\/?(\*)?['"]?(\s|[;&|]|$)/ },
   { name: 'ssh_key_exfiltration', weight: HIGH, regex: /(?:^|[\s;&|({'"`\/])(curl|wget)\s.*-d.*\.ssh\/(id_rsa|id_ed25519|id_ecdsa)/ },
-  { name: 'password_file_access', weight: HIGH, regex: /(?:^|[\s;&|({'"`\/])(cat|grep|awk|sed)\s+.*(\/etc\/shadow|\.password)/ },
+  { name: 'password_file_access', weight: HIGH, regex: /(?:^|[\s;&|({'"`\/])(cat|grep|awk|sed)\s+.*(\/etc\/shadow|(?<=[\s\/'"=<])\.password\b)/ },
   { name: 'crontab_modification', weight: HIGH, regex: /(\bcrontab\s+-e|\becho\s.*>.*crontab|.*>\s*\/var\/spool\/cron)/ },
   { name: 'systemd_service_creation', weight: HIGH, regex: /\bsystemctl\s+(?:--(?:now|user|system)\s+)*enable\b|.*\.service.*>\/etc\/systemd/ },
 ];

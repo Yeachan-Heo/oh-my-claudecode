@@ -14,6 +14,7 @@ export const ASK_USAGE = [
   '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> --agent-prompt <role> "<prompt>"',
   '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> --agent-prompt=<role> --prompt "<prompt>"',
   'Agent roles analyst, architect, code-reviewer, critic, document-specialist, explore and security-reviewer run read-only by default on claude, codex and gemini; --allow-write gives write access.',
+  'Put a prompt that names an ask flag (--read-only, --allow-write, --prompt-stdin, --agent-prompt) in quotes; unquoted, the flag name is read as the flag.',
 ].join('\n');
 
 const ASK_PROVIDERS = [
@@ -27,6 +28,9 @@ const ASK_READ_ONLY_FLAG = '--read-only';
 const ASK_ALLOW_WRITE_FLAG = '--allow-write';
 // The whole prompt comes on stdin, not as an argument: a Windows command line holds 32 767 characters.
 const ASK_PROMPT_STDIN_FLAG = '--prompt-stdin';
+const ASK_OWN_FLAGS: ReadonlySet<string> = new Set([
+  ASK_AGENT_PROMPT_FLAG, ASK_READ_ONLY_FLAG, ASK_ALLOW_WRITE_FLAG, ASK_PROMPT_STDIN_FLAG,
+]);
 // Roles whose advisor runs read-only unless the caller passes --allow-write. Same seven roles as the
 // `readonly` profile. verifier and scientist are not listed: verifier runs tests itself.
 export const ASK_READ_ONLY_ROLES: ReadonlySet<string> = new Set([
@@ -125,6 +129,27 @@ async function resolveAgentPromptContent(role: string, promptsDir: string): Prom
   return content;
 }
 
+/** The prompt text of the arguments after a prompt flag. One of ask's own flags there would be sent as text and have no effect, so it is refused. */
+function promptTextAfter(promptFlag: string, words: readonly string[]): string {
+  // `--agent-prompt=<role>` holds one word, with or without spaces around it; a quoted prompt that only starts like it holds more.
+  const late = words.map((word) => (/^--agent-prompt=\s*\S*\s*$/.test(word) ? ASK_AGENT_PROMPT_FLAG : word))
+    .find((word) => ASK_OWN_FLAGS.has(word));
+  if (late === ASK_PROMPT_STDIN_FLAG) {
+    throw askUsageError(`${late} takes the whole prompt from stdin: use it in the place of ${promptFlag}, not after it. To write ${late} in the prompt, put the whole prompt in quotes.`);
+  }
+  if (late) {
+    throw askUsageError(`Put ${late} before ${promptFlag}: every argument after ${promptFlag} is prompt text. To write ${late} in the prompt, put the whole prompt in quotes.`);
+  }
+  return words.join(' ').trim();
+}
+
+/** Text collected before a prompt flag would be replaced by the text after it, so the combination is refused. */
+function refuseTextBeforePromptFlag(promptFlag: string, collectedPrompt: string): void {
+  if (collectedPrompt) {
+    throw askUsageError(`Text before ${promptFlag} would be dropped: give the whole prompt after ${promptFlag} and no text before it.`);
+  }
+}
+
 export function parseAskArgs(args: readonly string[]): ParsedAskArgs {
   const [providerRaw, ...rest] = args;
   const provider = (providerRaw || '').toLowerCase();
@@ -180,13 +205,16 @@ export function parseAskArgs(args: readonly string[]): ParsedAskArgs {
     }
 
     if (token === '-p' || token === '--print' || token === '--prompt') {
-      prompt = rest.slice(i + 1).join(' ').trim();
+      refuseTextBeforePromptFlag(token, prompt);
+      prompt = promptTextAfter(token, rest.slice(i + 1));
       break;
     }
 
     if (token.startsWith('-p=') || token.startsWith('--print=') || token.startsWith('--prompt=')) {
+      const flagName = token.split('=')[0];
+      refuseTextBeforePromptFlag(flagName, prompt);
       const inlinePrompt = token.split('=').slice(1).join('=').trim();
-      const remainder = rest.slice(i + 1).join(' ').trim();
+      const remainder = promptTextAfter(flagName, rest.slice(i + 1));
       prompt = [inlinePrompt, remainder].filter(Boolean).join(' ').trim();
       break;
     }

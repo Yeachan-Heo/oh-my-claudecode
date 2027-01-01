@@ -10,6 +10,7 @@ import { writePage } from '../storage.js';
 import { collectMemoryDocs, findMemoryDoc, memoryIndexPath, memoryIndexProbe, memoryVectorState, searchMemoryWiki } from '../memory-index.js';
 import { openFtsDatabase } from '../../../lib/fts-store.js';
 import { loadProjectMemory, readableMemoryPath, saveProjectMemory } from '../../project-memory/storage.js';
+import { memoryEgress } from '../../../lib/external-policy.js';
 
 const probeHooks = vi.hoisted(() => ({ beforeOpen: null as null | ((path: string) => void) }));
 
@@ -212,7 +213,7 @@ describe('memory index: review findings on edge inputs', () => {
     process.env.OMC_EMBED_MODEL = 'model-one';
     openFtsDatabase(memoryIndexPath(root), 'DELETE').close();
 
-    expect(memoryVectorState(root).state).toBe('empty');
+    expect(memoryVectorState(root, memoryEgress(root, root)).state).toBe('empty');
   });
 
   it('does not print the password of a credentialed OMC_EMBED_URL in a warning', async () => {
@@ -222,7 +223,7 @@ describe('memory index: review findings on edge inputs', () => {
     process.env.OMC_EMBED_MODEL = 'model-one';
     writeProjectPage('deploy-steps.md', 'Deploy steps', 'Local deploy steps for this repository.');
 
-    const result = await searchMemoryWiki(root, 'deploy', { limit: 5 });
+    const result = await searchMemoryWiki(root, 'deploy', { limit: 5, egress: memoryEgress(root, root) });
     const printed = warn.mock.calls.map(call => String(call[0])).join('\n');
 
     expect(result?.matches).toHaveLength(1);

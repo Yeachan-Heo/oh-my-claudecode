@@ -1,10 +1,10 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { isHostPluginDir, recoverAutoCommand, recoverListCommand, recoverResumeCommand } from '../commands/recover.js';
+import { isHostPluginDir, launchResumed, recoverAutoCommand, recoverListCommand, recoverResumeCommand } from '../commands/recover.js';
 import { hostnameNow, machineIdNow } from '../../../scripts/lib/session-recover.mjs';
-import type { ProcessLookup } from '../../features/session-recovery/scan.js';
+import type { ProcessLookup, RecoverCandidate } from '../../features/session-recovery/scan.js';
 
 const roots: string[] = [];
 const savedEnv = { PATH: process.env.PATH, OMC_FAKE_LOG: process.env.OMC_FAKE_LOG, OMC_RECOVER: process.env.OMC_RECOVER };
@@ -90,6 +90,16 @@ const TMUX_ENV_PROBE = [
   '',
 ].join('\n');
 
+// Fake tmux that records the environment it is started with, for the new-session call only: a "--" line, then the variables.
+const TMUX_ENV_DUMP = [
+  '#!/bin/sh',
+  'for a in "$@"; do',
+  '  if [ "$a" = new-session ]; then { echo "--"; env; } >> "$OMC_FAKE_LOG.env"; fi',
+  'done',
+  'exit 0',
+  '',
+].join('\n');
+
 function fixture(): Fixture {
   const base = mkdtempSync(join(tmpdir(), 'omc-recover-cli-'));
   roots.push(base);
@@ -156,6 +166,16 @@ function calls(f: Fixture, name = 'tmux', sub = 'new-session'): string[][] {
     .filter((argv) => argv[0] === name && argv.includes(sub));
 }
 
+/**
+ * A new launch of the session writes a new host into its record. That changes the interruption, so the reservation of the earlier
+ * resume no longer holds it.
+ */
+function relaunch(f: Fixture, sid: string, hostPid: number): void {
+  const path = join(f.omcRoot, 'state', 'sessions', sid, 'recover.json');
+  const record = JSON.parse(readFileSync(path, 'utf-8')) as Record<string, unknown>;
+  writeFileSync(path, JSON.stringify({ ...record, hostPid, hostStart: `HOST-${hostPid}` }));
+}
+
 /** A plain session (no OMC mode): a recover record with the host gone, and the state of its turn. */
 function plainSession(f: Fixture, sid: string, turn: 'started' | 'ended'): void {
   const dir = join(f.omcRoot, 'state', 'sessions', sid);
@@ -196,7 +216,104 @@ function useFake(f: Fixture): void {
   process.env.OMC_FAKE_LOG = f.log;
 }
 
+/** Sets each variable, deleting one given as undefined. The returned function puts the values back as they were. */
+function setEnv(vars: Record<string, string | undefined>): () => void {
+  const before = Object.fromEntries(Object.keys(vars).map((name) => [name, process.env[name]]));
+  const put = (values: Record<string, string | undefined>): void => {
+    for (const [name, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+  put(vars);
+  return () => put(before);
+}
+
+/** The environment of each new-session call that the fake tmux recorded, one object per call. */
+function tmuxEnvBlocks(f: Fixture): Array<Record<string, string>> {
+  return readFileSync(`${f.log}.env`, 'utf-8')
+    .split('--\n')
+    .filter((block) => block !== '')
+    .map((block) => {
+      const env: Record<string, string> = {};
+      for (const line of block.split('\n')) {
+        const at = line.indexOf('=');
+        if (at > 0) env[line.slice(0, at)] = line.slice(at + 1);
+      }
+      return env;
+    });
+}
+
 const BOOT = 5000;
+
+// Fake tmux that answers the new-session call with a pane id, as `-P -F '#{pane_id}'` makes it print.
+const PANE_FAKE = [
+  '#!/bin/sh',
+  '{ printf "%s" "$(basename "$0")"; for a in "$@"; do printf "\\t%s" "$a"; done; printf "\\n"; } >> "$OMC_FAKE_LOG"',
+  'for a in "$@"; do if [ "$a" = -P ]; then printf "%s\\n" "%42"; fi; done',
+  'exit 0',
+  '',
+].join('\n');
+
+describe('launchResumed', () => {
+  const candidate = (f: Fixture): RecoverCandidate => ({
+    sessionId: 'abc',
+    interruption: 'test-interruption',
+    bootTime: BOOT,
+    kind: 'interrupted_turn',
+    reason: 'boot-changed',
+    projectRoot: f.project,
+    omcRoot: f.omcRoot,
+    cwd: f.project,
+    permissionMode: 'default',
+    pluginRoot: null,
+    configDir: null,
+  });
+
+  it('returns the id of the new pane and passes the extra variables to the resumed session', () => {
+    const f = fixture();
+    writeFileSync(join(f.bin, 'tmux'), PANE_FAKE);
+    useFake(f);
+    const paneId = launchResumed(candidate(f), 'check the mode', { OMC_TEST_EXTRA: 'from-leader' }, false);
+    expect(paneId).toBe('%42');
+    const [argv] = calls(f);
+    expect(argv[argv.indexOf('-P') + 1]).toBe('-F');
+    expect(argv[argv.indexOf('-F') + 1]).toBe('#{pane_id}');
+    const command = argv[argv.length - 1];
+    expect(command).toContain('OMC_TEST_EXTRA=from-leader');
+    expect(command).toContain("'check the mode'");
+  });
+
+  it('the recover marker of the resumed session wins over an extra variable of the same name', () => {
+    const f = fixture();
+    writeFileSync(join(f.bin, 'tmux'), PANE_FAKE);
+    useFake(f);
+    launchResumed(candidate(f), 'check the mode', { OMC_RECOVER: '0' }, false);
+    const command = calls(f)[0][calls(f)[0].length - 1];
+    expect(command).toContain('OMC_RECOVER=1');
+    expect(command).not.toContain('OMC_RECOVER=0');
+  });
+
+  it('the service markers of this process stay out of the tmux server, and come back after the launch', () => {
+    const f = fixture();
+    writeFileSync(join(f.bin, 'tmux'), TMUX_ENV_DUMP);
+    useFake(f);
+    // Set after this module loaded, so settings.json did not load them: the markers must be kept out of tmux anyway.
+    const restore = setEnv({ OMC_SERVICE: '1', OMC_SERVICE_NAME: 'recover', OMC_SERVICE_LAUNCHER: '/launch/service.mjs' });
+    try {
+      launchResumed(candidate(f), 'check the mode', {}, false);
+      const [seen] = tmuxEnvBlocks(f);
+      expect(seen.OMC_SERVICE).toBeUndefined();
+      expect(seen.OMC_SERVICE_NAME).toBeUndefined();
+      expect(seen.OMC_SERVICE_LAUNCHER).toBeUndefined();
+      expect(process.env.OMC_SERVICE).toBe('1');
+      expect(process.env.OMC_SERVICE_NAME).toBe('recover');
+      expect(process.env.OMC_SERVICE_LAUNCHER).toBe('/launch/service.mjs');
+    } finally {
+      restore();
+    }
+  });
+});
 
 describe('omc recover', () => {
   it('lists the killed ralph session and the plain session killed mid-turn, not a plain session whose turn ended', async () => {
@@ -344,6 +461,7 @@ describe('omc recover', () => {
     useFake(f);
     const codes: number[] = [];
     for (let i = 0; i < 4; i += 1) {
+      if (i > 0) relaunch(f, 'abc', 4242 + i);
       codes.push(await recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, captured().out));
     }
     expect(codes).toEqual([0, 0, 0, 3]);
@@ -429,6 +547,74 @@ describe('omc recover', () => {
     }
   });
 
+  it('under a service, the tmux server gets no token, switch or service marker of settings.json, and keeps the shell variables', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const configDir = join(f.project, 'claude-config');
+    const stateDir = join(f.project, 'service-state');
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(
+      join(configDir, 'settings.json'),
+      JSON.stringify({ env: { OMC_HEADROOM: '1', OMC_STATE_DIR: stateDir, OMC_INVENTED_SERVICE_TOKEN: 'token-from-settings' } }),
+    );
+    writeFileSync(join(f.bin, 'tmux'), TMUX_ENV_DUMP);
+    useFake(f);
+    // The service launcher has put the settings.json values into the environment of this process.
+    const restore = setEnv({
+      CLAUDE_CONFIG_DIR: configDir,
+      OMC_SERVICE: '1',
+      OMC_SERVICE_NAME: 'recover',
+      OMC_HEADROOM: '1',
+      OMC_STATE_DIR: stateDir,
+      OMC_INVENTED_SERVICE_TOKEN: 'token-from-settings',
+      OMC_INVENTED_SHELL_VAR: 'from-shell',
+    });
+    try {
+      // The switches are read when settings-env.ts loads, so both modules are loaded again after the environment is set.
+      vi.resetModules();
+      const recover = await import('../commands/recover.js');
+      const settings = await import('../settings-env.js');
+      expect(settings.loadedFromSettings.get('OMC_INVENTED_SERVICE_TOKEN')).toBe('token-from-settings');
+      expect(await recover.recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, captured().out)).toBe(0);
+      const [seen] = tmuxEnvBlocks(f);
+      expect(seen.OMC_HEADROOM).toBeUndefined();
+      expect(seen.OMC_STATE_DIR).toBeUndefined();
+      expect(seen.OMC_INVENTED_SERVICE_TOKEN).toBeUndefined();
+      expect(seen.OMC_SERVICE).toBeUndefined();
+      expect(seen.OMC_SERVICE_NAME).toBeUndefined();
+      expect(seen.OMC_INVENTED_SHELL_VAR).toBe('from-shell');
+    } finally {
+      restore();
+    }
+  });
+
+  it('under a service, after a resume this process has its settings.json values again, so the next resume keeps them from tmux', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    sessionRow(f, 'def');
+    const configDir = join(f.project, 'claude-config');
+    const stateDir = join(f.project, 'service-state');
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, 'settings.json'), JSON.stringify({ env: { OMC_STATE_DIR: stateDir } }));
+    writeFileSync(join(f.bin, 'tmux'), TMUX_ENV_DUMP);
+    useFake(f);
+    const restore = setEnv({ CLAUDE_CONFIG_DIR: configDir, OMC_SERVICE: '1', OMC_STATE_DIR: stateDir });
+    try {
+      vi.resetModules();
+      const recover = await import('../commands/recover.js');
+      const options = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE };
+      expect(await recover.recoverResumeCommand(['abc'], options, captured().out)).toBe(0);
+      expect(process.env.OMC_STATE_DIR).toBe(stateDir);
+      expect(await recover.recoverResumeCommand(['def'], options, captured().out)).toBe(0);
+      expect(process.env.OMC_STATE_DIR).toBe(stateDir);
+      const blocks = tmuxEnvBlocks(f);
+      expect(blocks).toHaveLength(2);
+      for (const seen of blocks) expect(seen.OMC_STATE_DIR).toBeUndefined();
+    } finally {
+      restore();
+    }
+  });
+
   it('auto needs OMC_RECOVER=1 and resumes only the boot-changed sessions', async () => {
     const f = fixture();
     sessionRow(f, 'abc');
@@ -439,6 +625,19 @@ describe('omc recover', () => {
     process.env.OMC_RECOVER = '1';
     const code = await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, captured().out);
     expect(code).toBe(0);
+    expect(calls(f)).toHaveLength(1);
+  });
+
+  it('auto takes the last activity of a plain session from its turn state: a fresh turn keeps an old transcript inside the 24 h limit', async () => {
+    const f = fixture();
+    const boot = Math.floor(Date.now() / 1000);
+    plainSession(f, 'mid', 'started');
+    utimesSync(join(f.project, 'mid.jsonl'), boot - 25 * 3600, boot - 25 * 3600);
+    useFake(f);
+    process.env.OMC_RECOVER = '1';
+    const io = captured();
+    expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: boot, processInfo: GONE }, io.out)).toBe(0);
+    expect(io.lines).toEqual([`mid: resumed in tmux session omc-recover-mid (cwd ${f.project})`]);
     expect(calls(f)).toHaveLength(1);
   });
 

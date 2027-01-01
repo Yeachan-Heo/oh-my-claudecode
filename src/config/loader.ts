@@ -526,7 +526,7 @@ const KNOWN_AGENT_NAME_SET = new Set<string>(KNOWN_AGENT_NAMES);
 const TEAM_ROLE_TIERS = new Set(["HIGH", "MEDIUM", "LOW"]);
 // Only providers whose CLI has a verified effort flag (see model-contract.ts buildLaunchArgs).
 // Grok lists its CLI-wide levels; each grok model accepts a subset and grok rejects the rest at launch.
-const REASONING_EFFORT_BY_PROVIDER: Record<string, Set<string>> = {
+export const REASONING_EFFORT_BY_PROVIDER: Record<string, Set<string>> = {
   claude: new Set(["low", "medium", "high", "xhigh", "max"]),
   codex: new Set(["low", "medium", "high", "xhigh", "max", "ultra"]),
   antigravity: new Set(["low", "medium", "high", "max"]),
@@ -625,6 +625,9 @@ export function validateTeamConfig(config: PluginConfig): void {
           `[OMC] team.ops.worktreeMode: invalid value "${String(ops.worktreeMode)}". Allowed: ${[...allowed].join(", ")}`,
         );
       }
+    }
+    if (ops.linkNodeModules !== undefined && typeof ops.linkNodeModules !== "boolean") {
+      throw new Error("[OMC] team.ops.linkNodeModules: must be true or false");
     }
     if (ops.multiplexer !== undefined) {
       const allowed = new Set(["tmux", "herdr", "herdr-core"]);
@@ -1025,8 +1028,9 @@ function rejectProjectTeamAccounts(projectConfig: PluginConfig): void {
 
 /**
  * Under a guarded or probe worker permission switch the project file cannot choose a worker's provider. A provider
- * without a profile keeps the bypass, so `team.roleRouting`, `team.ops.defaultAgentType` and the `roleRouting` of a
- * project model profile are read from the user config only: the project copies are dropped with a warning.
+ * without a profile keeps the bypass, so `team.roleRouting`, `team.ops.defaultAgentType`, the `roleRouting` of a
+ * project model profile and `autopilot.team.agentTypes` are read from the user config only: the project copies are
+ * dropped with a warning.
  */
 function ignoreProjectWorkerProviders(projectConfig: PluginConfig): void {
   const permissions = process.env.OMC_TEAM_WORKER_PERMISSIONS?.trim().toLowerCase();
@@ -1054,6 +1058,12 @@ function ignoreProjectWorkerProviders(projectConfig: PluginConfig): void {
         delete profileTeam.roleRouting;
       }
     }
+  }
+  const autopilot = record.autopilot as Record<string, unknown> | undefined;
+  const autopilotTeam = autopilot && typeof autopilot === "object" ? (autopilot.team as Record<string, unknown> | undefined) : undefined;
+  if (autopilotTeam && typeof autopilotTeam === "object" && autopilotTeam.agentTypes !== undefined) {
+    console.warn(`[OMC] project autopilot.team.agentTypes ignored: OMC_TEAM_WORKER_PERMISSIONS=${permissions}; define it in the user config`);
+    delete autopilotTeam.agentTypes;
   }
 }
 

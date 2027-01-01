@@ -395,6 +395,8 @@ function isValidRecoveryResult(value: unknown): value is RecoverDeadWorkerV2Resu
     || typeof result.teamName !== 'string' || typeof result.workerName !== 'string'
     || typeof result.updatedAt !== 'string' || !Number.isFinite(Date.parse(result.updatedAt as string))
     || typeof result.committed !== 'boolean') return false;
+  if ((result.conversation !== undefined && result.conversation !== 'resumed' && result.conversation !== 'fresh')
+    || (result.conversation_reason !== undefined && typeof result.conversation_reason !== 'string')) return false;
   if (result.outcome === 'recovered' || result.outcome === 'already_running') {
     if (result.committed !== true || (typeof result.oldPaneId !== 'string' && result.oldPaneId !== null)
       || typeof result.newPaneId !== 'string' || !result.newPaneId.trim()

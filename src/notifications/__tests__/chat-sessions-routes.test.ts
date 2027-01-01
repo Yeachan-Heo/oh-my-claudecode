@@ -71,7 +71,7 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
       sendToPane(paneId, text, pressEnter) ? "delivered" : "not_attempted",
     ),
     // The gate of c00277cc04 sends only to a pane whose provider runs; the sandbox has no process table.
-    providerRunningInPane: vi.fn(() => true),
+    providerRunningInPaneAsync: vi.fn(async (_paneId: string, _socket?: string): Promise<boolean | null> => true),
     listTmuxPanesStrict: vi.fn(() => tmux.panes),
   };
 });
@@ -335,5 +335,65 @@ describe("named chat tasks in a routed chat", () => {
     const record = readChatTasks(STORE).records[0];
     expect(activeTasks(record)).toHaveLength(0);
     expect(record.selected).toBeUndefined();
+  });
+});
+
+describe("a dead task in a mention chat", () => {
+  const MENTION_ROUTES = parseReplyRoutes([
+    { platform: "telegram", chat: "126", target: { pane: "%7" }, allowFrom: ["42", "43"], activation: "mention" },
+  ]);
+  const mentionConfig = (): ReplyListenerDaemonConfig => ({ ...daemonConfig(), routes: MENTION_ROUTES });
+
+  // A message that names the bot: a Telegram mention entity of @omc_bot, which the fake getMe reports as the bot.
+  function mentionUpdate(updateId: number, messageId: number, text: string, fromId: number) {
+    const base = update(updateId, messageId, text, fromId);
+    return { ...base, message: { ...base.message, entities: [{ type: "mention", offset: 0, length: "@omc_bot".length }] } };
+  }
+
+  async function deliverPoll(): Promise<void> {
+    const state = daemonState();
+    await pollTelegram(mentionConfig(), state, rateLimiter);
+    await deliverRoutedMessages(mentionConfig(), state, rateLimiter);
+  }
+
+  it("a plain message before a mention takes no refusal and closes nothing, the mention gets the refusal", async () => {
+    telegram.updates.push(update(701, 701, "/session new a", 42));
+    await deliverPoll();
+    tmux.panes.length = 0;
+
+    telegram.updates.push(update(702, 702, "hello", 42));
+    await deliverPoll();
+
+    expect(sendToPane).not.toHaveBeenCalled();
+    expect(telegram.written.join("")).not.toContain("has ended");
+    expect(activeTasks(readChatTasks(STORE).records[0])).toHaveLength(1);
+
+    telegram.updates.push(mentionUpdate(703, 703, "@omc_bot status", 42));
+    await deliverPoll();
+
+    expect(sendToPane).not.toHaveBeenCalled();
+    expect(telegram.written.join("")).toContain("has ended");
+    expect(activeTasks(readChatTasks(STORE).records[0])).toHaveLength(0);
+  });
+
+  it("keeps the context of another sender for the next mention after a refusal", async () => {
+    telegram.updates.push(update(711, 711, "/session new a", 42));
+    await deliverPoll();
+    tmux.panes.length = 0;
+
+    telegram.updates.push(update(712, 712, "context text", 43));
+    await deliverPoll();
+    telegram.updates.push(mentionUpdate(713, 713, "@omc_bot status", 42));
+    await deliverPoll();
+    expect(sendToPane).not.toHaveBeenCalled();
+
+    telegram.updates.push(update(714, 714, "/session new b", 42));
+    await deliverPoll();
+    telegram.updates.push(mentionUpdate(715, 715, "@omc_bot again", 42));
+    await deliverPoll();
+
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+    expect(sendToPane).toHaveBeenCalledWith("%42", expect.stringContaining("context text"), true);
+    expect(sendToPane).toHaveBeenCalledWith("%42", expect.stringContaining("@omc_bot again"), true);
   });
 });

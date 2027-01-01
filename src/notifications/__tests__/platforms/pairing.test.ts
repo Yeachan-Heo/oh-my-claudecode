@@ -1,13 +1,19 @@
-import { mkdtempSync, readFileSync, rmSync, statSync, existsSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   PAIRING_MAX_PENDING,
   approvePairing,
+  formatSender,
   issuePairingCode,
+  lastUsedOf,
+  listPairings,
+  parseSender,
   PAIRING_CODE_LENGTH,
+  recordSenderUse,
   requestPairing,
+  revokePairing,
   type PairingPaths,
 } from "../../platforms/pairing.js";
 import { senderAllowed } from "../../platforms/inbound.js";
@@ -49,7 +55,10 @@ describe("pairing", () => {
 
     expect(senderAllowed("fake-chat", "alice", {}, paths.allowFile)).toBe(true);
     expect(statSync(paths.allowFile).mode & 0o777).toBe(0o600);
-    expect(JSON.parse(readFileSync(paths.allowFile, "utf-8"))).toEqual({ senders: ["alice"] });
+    expect(JSON.parse(readFileSync(paths.allowFile, "utf-8"))).toEqual({
+      senders: ["alice"],
+      granted: { alice: expect.any(String) },
+    });
     expect(JSON.parse(readFileSync(paths.pendingFile, "utf-8")).codes).toEqual({});
   });
 
@@ -161,7 +170,11 @@ describe("pairing", () => {
     writeFileSync(paths.allowFile, JSON.stringify({ senders: ["alice"], note: "keep" }));
 
     expect(approvePairing("fake-chat", code, paths, T0).ok).toBe(true);
-    expect(JSON.parse(readFileSync(paths.allowFile, "utf-8"))).toEqual({ senders: ["alice", "gina"], note: "keep" });
+    expect(JSON.parse(readFileSync(paths.allowFile, "utf-8"))).toEqual({
+      senders: ["alice", "gina"],
+      granted: { gina: expect.any(String) },
+      note: "keep",
+    });
   });
 
   it("cuts a long sender id in the owner's message and stores the id unchanged", async () => {
@@ -189,5 +202,134 @@ describe("pairing", () => {
 
     const pending = JSON.parse(readFileSync(paths.pendingFile, "utf-8")) as { codes: Record<string, unknown> };
     expect(Object.keys(pending.codes)).toHaveLength(PAIRING_MAX_PENDING);
+  });
+
+  /** Env whose OMC_HOME points at the test directory; the notify files live in its state/notify folder. */
+  function notifyEnv(): { env: NodeJS.ProcessEnv; notify: string } {
+    const notify = join(dir, "state", "notify");
+    mkdirSync(notify, { recursive: true });
+    return { env: { OMC_HOME: dir }, notify };
+  }
+
+  it("shows a plain sender id as it is and quotes any other id, escaping non-ASCII", () => {
+    expect(formatSender("tenant-1:aad-1")).toBe("tenant-1:aad-1");
+    expect(formatSender("ab cd")).toBe('"ab cd"');
+    expect(formatSender("zo\u00eb")).toBe('"zo\\u00eb"');
+  });
+
+  it("reads back every sender id that formatSender wrote, and takes unquoted text literally", () => {
+    for (const id of ["tenant-1:aad-1", "ab cd", "zo\u00eb", 'say "hi"', "", "line\nbreak", '"quoted']) {
+      expect(parseSender(formatSender(id))).toBe(id);
+    }
+    expect(parseSender('"alice"')).toBe("alice");
+    expect(parseSender("alice")).toBe("alice");
+    expect(parseSender('"bad')).toBe('"bad');
+  });
+
+  it("lists an allow file written before grant dates with no grant date and no last use", () => {
+    const { env, notify } = notifyEnv();
+    writeFileSync(join(notify, "allow-fake-chat.json"), JSON.stringify({ senders: ["alice"] }));
+
+    expect(listPairings(env)).toEqual({
+      entries: [{ platform: "fake-chat", sender: "alice", granted: null, lastUsed: null }],
+      unreadable: [],
+    });
+  });
+
+  it("lists the grant date and the last use of each sender", () => {
+    const { env, notify } = notifyEnv();
+    writeFileSync(
+      join(notify, "allow-fake-chat.json"),
+      JSON.stringify({ senders: ["alice", "bob"], granted: { alice: "2026-12-01T10:00:00.000Z" } }),
+    );
+    writeFileSync(join(notify, "seen-fake-chat.json"), JSON.stringify({ alice: "2026-12-31T05:00:00.000Z" }));
+
+    expect(listPairings(env).entries).toEqual([
+      { platform: "fake-chat", sender: "alice", granted: "2026-12-01T10:00:00.000Z", lastUsed: "2026-12-31T05:00:00.000Z" },
+      { platform: "fake-chat", sender: "bob", granted: null, lastUsed: null },
+    ]);
+    expect(lastUsedOf("fake-chat", "alice", env)).toBe("2026-12-31T05:00:00.000Z");
+    expect(lastUsedOf("fake-chat", "bob", env)).toBeNull();
+  });
+
+  it("reports an allow file that does not parse and still lists the other platforms", () => {
+    const { env, notify } = notifyEnv();
+    const broken = join(notify, "allow-fake-chat.json");
+    writeFileSync(broken, '{"senders": ["amy",]}');
+    writeFileSync(join(notify, "allow-other-chat.json"), JSON.stringify({ senders: ["zed"] }));
+
+    expect(listPairings(env)).toEqual({
+      entries: [{ platform: "other-chat", sender: "zed", granted: null, lastUsed: null }],
+      unreadable: [broken],
+    });
+  });
+
+  it("revokes a sender with its grant date and last-use mark, and keeps the other entries", () => {
+    const { env, notify } = notifyEnv();
+    const allow = join(notify, "allow-fake-chat.json");
+    const seen = join(notify, "seen-fake-chat.json");
+    writeFileSync(
+      allow,
+      JSON.stringify({
+        senders: ["alice", "bob"],
+        granted: { alice: "2026-12-01T10:00:00.000Z", bob: "2026-12-02T10:00:00.000Z" },
+        note: "keep",
+      }),
+    );
+    writeFileSync(seen, JSON.stringify({ alice: "2026-12-31T05:00:00.000Z", bob: "2026-12-31T05:00:00.000Z" }));
+
+    expect(revokePairing("fake-chat", "alice", env)).toBe("revoked");
+    expect(JSON.parse(readFileSync(allow, "utf-8"))).toEqual({
+      senders: ["bob"],
+      granted: { bob: "2026-12-02T10:00:00.000Z" },
+      note: "keep",
+    });
+    expect(JSON.parse(readFileSync(seen, "utf-8"))).toEqual({ bob: "2026-12-31T05:00:00.000Z" });
+    expect(revokePairing("fake-chat", "alice", env)).toBe("not-found");
+  });
+
+  it("matches an IRC nick without regard to case and drops the grant key with the last sender", () => {
+    const { env, notify } = notifyEnv();
+    const allow = join(notify, "allow-irc.json");
+    writeFileSync(allow, JSON.stringify({ senders: ["Alice"], granted: { Alice: "2026-12-01T10:00:00.000Z" } }));
+
+    expect(revokePairing("irc", "ALICE", env)).toBe("revoked");
+    expect(JSON.parse(readFileSync(allow, "utf-8"))).toEqual({ senders: [] });
+  });
+
+  it("removes the sender and leaves an unreadable seen file as it is", () => {
+    const { env, notify } = notifyEnv();
+    const allow = join(notify, "allow-fake-chat.json");
+    const seen = join(notify, "seen-fake-chat.json");
+    writeFileSync(allow, JSON.stringify({ senders: ["alice"] }));
+    writeFileSync(seen, "{not json");
+
+    expect(revokePairing("fake-chat", "alice", env)).toBe("revoked-seen-unreadable");
+    expect(JSON.parse(readFileSync(allow, "utf-8"))).toEqual({ senders: [] });
+    expect(readFileSync(seen, "utf-8")).toBe("{not json");
+  });
+
+  it("records a sender's use at most once per hour", () => {
+    const { env, notify } = notifyEnv();
+    const seen = join(notify, "seen-fake-chat.json");
+
+    recordSenderUse("fake-chat", "alice", T0, env);
+    expect(lastUsedOf("fake-chat", "alice", env)).toBe(new Date(T0).toISOString());
+
+    recordSenderUse("fake-chat", "alice", T0 + HOUR_MS - 1, env);
+    expect(lastUsedOf("fake-chat", "alice", env)).toBe(new Date(T0).toISOString());
+
+    recordSenderUse("fake-chat", "alice", T0 + HOUR_MS, env);
+    expect(lastUsedOf("fake-chat", "alice", env)).toBe(new Date(T0 + HOUR_MS).toISOString());
+    expect(existsSync(seen)).toBe(true);
+  });
+
+  it("throws, and writes nothing, when the seen file does not parse", () => {
+    const { env, notify } = notifyEnv();
+    const seen = join(notify, "seen-fake-chat.json");
+    writeFileSync(seen, "{not json");
+
+    expect(() => recordSenderUse("fake-chat", "bob", T0, env)).toThrow();
+    expect(readFileSync(seen, "utf-8")).toBe("{not json");
   });
 });

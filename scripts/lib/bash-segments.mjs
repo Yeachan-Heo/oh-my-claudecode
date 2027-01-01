@@ -94,6 +94,7 @@ function buildSegments(tokens, src, heredocStdin, newlineSeparates) {
     if (t.type === 'redir') {
       if (HEREDOC_OPERATORS.has(t.value)) {
         if (!heredocStdin) return refused('here-document');
+        if (!t.target) return refused('here-document without a delimiter');
         heredocPending = true;
         const delimiter = decodedWordValue(t.target, src);
         if (delimiter === null) return refused(UNDECODED_ANSI_C);

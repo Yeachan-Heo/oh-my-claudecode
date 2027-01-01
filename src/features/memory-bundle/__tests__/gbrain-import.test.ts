@@ -240,6 +240,43 @@ describe('importGbrainPages', () => {
     expect(aside).toHaveLength(1);
   });
 
+  it('removes a private block before the page is cut, so a cut inside the block leaves none of it', async () => {
+    vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+    // The block runs past the cut at GBRAIN_IMPORT_MAX_CHARS; the text after it is short enough to stay whole once the block is gone.
+    pageFile('people-ana', `${'x'.repeat(100)}<private>${'SECRET '.repeat(3000)}</private> visible tail`);
+    const report = await importGbrainPages({ ...base(), apply: true, limit: 1 });
+    expect(report.wikiPagesWritten).toBe(1);
+    expect(wikiText()).toContain('visible tail');
+    expect(wikiText()).not.toContain('SECRET');
+    expect(wikiText()).not.toContain('[truncated]');
+  });
+
+  it('keeps the private blocks of a gbrain page when OMC_PRIVATE_TAGS is off', async () => {
+    vi.stubEnv('OMC_PRIVATE_TAGS', '0');
+    pageFile('people-ana', 'Visible <private>kept note</private> end.');
+    await importGbrainPages({ ...base(), apply: true, limit: 1 });
+    expect(wikiText()).toContain('Visible <private>kept note</private> end.');
+  });
+
+  it('does not take back a private part when the gbrain text holds the update separator', async () => {
+    vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+    pageFile('people-ana', 'Public intro.\n\n---\n\n## Update (2026-12-01)\n\nSecret plan.');
+    await importGbrainPages({ ...base(), apply: true, limit: 1 });
+    expect(wikiText()).toContain('Secret plan.');
+    pageFile('people-ana', 'Public intro.\n\n---\n\n## Update (2026-12-01)\n\n<private>Secret plan.</private>');
+    listing([
+      { slug: 'people-ana', updated: '2026-12-09T10:00:00.000Z' },
+      { slug: 'deals-acme', updated: '2026-12-02T10:00:00.000Z' },
+      { slug: 'omc/obs/source/1', updated: '2026-12-03T10:00:00.000Z' },
+    ]);
+    const again = await importGbrainPages({ ...base(), apply: true, limit: 1 });
+    expect(again.wikiPagesWritten).toBe(1);
+    const ana = readPage(project, resolvePageFilename(project, 'people-ana'));
+    expect(ana?.content).toContain('Public intro.');
+    expect(ana?.content).not.toContain('Secret plan.');
+    expect(wikiText()).not.toContain('Secret plan.');
+  });
+
   it('leaves an unreadable state file alone in a preview', async () => {
     mkdirSync(join(project, '.omc', 'state', 'memory-import'), { recursive: true });
     writeFileSync(stateFile(), '{not json');

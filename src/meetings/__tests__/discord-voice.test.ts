@@ -107,6 +107,13 @@ vi.mock('opusscript', () => {
 const transcribeWav = vi.hoisted(() => vi.fn(async (_path: string, _options: { lang: string }) => ({ text: 'hola' })));
 vi.mock('../../voice/stt.js', () => ({ transcribe: transcribeWav }));
 
+/** The disableExternalLLM flag the production speech path reads; the rest of the security config is the real one. */
+const security = vi.hoisted(() => ({ disableExternalLLM: false }));
+vi.mock('../../lib/security-config.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/security-config.js')>();
+  return { ...actual, getSecurityConfig: () => ({ ...actual.getSecurityConfig(), disableExternalLLM: security.disableExternalLLM }) };
+});
+
 const BOT = 'bot-1';
 const APP = 'app-1';
 const GUILD = 'g1';
@@ -251,6 +258,8 @@ const saved = {
   OMC_MEETINGS: process.env.OMC_MEETINGS,
   OMC_DISCORD_VOICE: process.env.OMC_DISCORD_VOICE,
   OMC_VOICE_LANG: process.env.OMC_VOICE_LANG,
+  OMC_VOICE_STT_CMD: process.env.OMC_VOICE_STT_CMD,
+  OMC_VOICE_STT_URL: process.env.OMC_VOICE_STT_URL,
 };
 
 function restoreEnv(name: keyof typeof saved): void {
@@ -265,6 +274,10 @@ beforeEach(() => {
   process.env.OMC_MEETINGS = '1';
   process.env.OMC_DISCORD_VOICE = '1';
   delete process.env.OMC_VOICE_LANG;
+  delete process.env.OMC_VOICE_STT_CMD;
+  delete process.env.OMC_VOICE_STT_URL;
+  security.disableExternalLLM = false;
+  transcribeWav.mockClear();
 });
 
 afterEach(() => {
@@ -272,6 +285,8 @@ afterEach(() => {
   restoreEnv('OMC_MEETINGS');
   restoreEnv('OMC_DISCORD_VOICE');
   restoreEnv('OMC_VOICE_LANG');
+  restoreEnv('OMC_VOICE_STT_CMD');
+  restoreEnv('OMC_VOICE_STT_URL');
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -1090,6 +1105,36 @@ describe('Discord voice channel production adapters', () => {
   it('passes the meeting language to the speech-to-text', async () => {
     expect(await productionDeps().transcribe('/tmp/utterance.wav', 'pl')).toBe('hola');
     expect(transcribeWav).toHaveBeenCalledWith('/tmp/utterance.wav', { lang: 'pl' });
+  });
+
+  it('refuses a remote speech endpoint while disableExternalLLM is set, and never calls the recognizer', async () => {
+    security.disableExternalLLM = true;
+    process.env.OMC_VOICE_STT_URL = 'https://stt.example.com/transcribe';
+    await expect(productionDeps().transcribe('/tmp/utterance.wav', 'pl')).rejects.toThrow(
+      'disableExternalLLM is set, so the recording is not sent to OMC_VOICE_STT_URL',
+    );
+    expect(transcribeWav).not.toHaveBeenCalled();
+  });
+
+  it('sends to a loopback speech endpoint while disableExternalLLM is set', async () => {
+    security.disableExternalLLM = true;
+    process.env.OMC_VOICE_STT_URL = 'http://127.0.0.1:8080/transcribe';
+    expect(await productionDeps().transcribe('/tmp/utterance.wav', 'pl')).toBe('hola');
+    expect(transcribeWav).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs the local speech command while disableExternalLLM is set, even with a remote URL configured', async () => {
+    security.disableExternalLLM = true;
+    process.env.OMC_VOICE_STT_CMD = 'whisper {audio_path}';
+    process.env.OMC_VOICE_STT_URL = 'https://stt.example.com/transcribe';
+    expect(await productionDeps().transcribe('/tmp/utterance.wav', 'pl')).toBe('hola');
+    expect(transcribeWav).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends to a remote speech endpoint when disableExternalLLM is not set', async () => {
+    process.env.OMC_VOICE_STT_URL = 'https://stt.example.com/transcribe';
+    expect(await productionDeps().transcribe('/tmp/utterance.wav', 'pl')).toBe('hola');
+    expect(transcribeWav).toHaveBeenCalledTimes(1);
   });
 });
 

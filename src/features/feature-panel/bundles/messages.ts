@@ -142,8 +142,8 @@ export const bundles: readonly BundleEntry[] = [
       },
       {
         feature: 'notify-outbox',
-        without: 'A webhook delivery that fails is lost instead of sent again later.',
-        startsOff: 'It helps only with Webhook notifications (webhook) or Relay connector (relay).',
+        without: 'A failed Telegram, Discord, Slack, webhook or relay message is lost instead of sent again later.',
+        startsOff: 'It helps only with failed messages to Telegram, Discord, Slack, webhook or relay.',
       },
       {
         feature: 'presence-gate',
@@ -414,6 +414,11 @@ export const bundles: readonly BundleEntry[] = [
 ];
 
 export const standalone: readonly StandaloneEntry[] = [
+  {
+    feature: 'phone',
+    kind: 'OWN_SERVICE',
+    reason: 'Runs its own voice process and calls through Twilio, LiveKit, OpenAI and Fish Audio, not through a chat app.',
+  },
   {
     feature: 'openclaw',
     kind: 'OWN_SERVICE',

@@ -1,167 +1,227 @@
-// Stalled waiters for the team loop (OMC_BG_JOBS_GATE=1): teammates whose directed messages to the leader are still
-// undelivered, so the leader must answer them before the turn ends. Read from the mailbox files the team runtime
-// writes (.omc/state/team/<team>/mailbox/<worker>.json or .jsonl), without importing the runtime. The delivered rules are
-// those of src/team/mailbox-outstanding.ts: `delivered_at`, `deliveredAt` or `delivered` set means delivered; `to_worker` or
-// `to`, `from_worker` or `from`; a mailbox is `{messages: []}` or a bare array.
+// Worker questions the team leader has not answered, for the leader's Stop (persistent-mode). The questions are read from the
+// mailbox files the team runtime writes (.omc/state/team/<team>/mailbox/leader-fixed.json or .jsonl) through team-mail.mjs, without
+// importing the runtime. A question holds one Stop: the ids of the questions shown are kept per session, so the next Stop passes
+// unless a new question appears.
 import { spawnSync } from "child_process";
 import { existsSync, readdirSync, readFileSync } from "fs";
 import { join } from "path";
+import { atomicWriteFileSync } from "./atomic-write.mjs";
+import { renderTeamApiText } from "./team-api-text-command.mjs";
+import { LEADER_WORKER, MESSAGE_ID, TEAM_NAME, omcPrefix, openLeaderQuestions, readJson, teamLeaderSession } from "./team-mail.mjs";
 
-const LEADER_WORKER = "leader-fixed";
 const REQUEST_MAX_CHARS = 120;
-const TEAM_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const MESSAGE_ID = /^[A-Za-z0-9._:-]{1,200}$/;
-const MESSAGE_PLACEHOLDER = "<message_id>";
+const ANSWER_PLACEHOLDER = "<answer>";
+const GATE_FILE = "team-question-gate.json";
+// The session allowlist of persistent-mode, so the session id is safe as a directory name.
+const SESSION_ID_ALLOWLIST = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
+// The start identity the team runtime records for a wait (processStartIdentityForPlatform in src/team/team-owner-epoch.ts).
+const START_IDENTITY = /^(linux|win32):[1-9]\d*$|^darwin:[1-9]\d*:\d+$/;
+const START_PROBE_TIMEOUT_MS = 1000;
 
-function readJson(path) {
-  try {
-    return JSON.parse(readFileSync(path, "utf8"));
-  } catch {
-    return null;
-  }
-}
-
-/**
- * The messages of a worker's mailbox: its `<worker>.json` (the JSON shape, or a bare array) and its legacy `<worker>.jsonl` (one JSON
- * message per line). Both files are read, as mailbox-outstanding.ts counts them.
- */
-function readMailboxMessages(jsonPath) {
-  const messages = [];
-  if (existsSync(jsonPath)) {
-    const parsed = readJson(jsonPath);
-    if (Array.isArray(parsed)) messages.push(...parsed);
-    else if (Array.isArray(parsed?.messages)) messages.push(...parsed.messages);
-  }
-  const legacy = `${jsonPath.slice(0, -".json".length)}.jsonl`;
-  if (existsSync(legacy)) {
-    const byMessageId = new Map();
-    const withoutId = [];
-    for (const line of readFileSync(legacy, "utf8").split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const parsed = JSON.parse(trimmed);
-        const id = parsed && typeof parsed === "object" ? field(parsed, "message_id", "id") : "";
-        if (id) byMessageId.set(id, parsed);
-        else withoutId.push(parsed);
-      } catch {
-        // a malformed legacy row is skipped, as in mailbox-outstanding.ts
-      }
-    }
-    messages.push(...byMessageId.values(), ...withoutId);
-  }
-  return messages;
-}
-
-/** The first of the alias fields that is a non-empty string, trimmed ("" when none is set). */
-function field(message, ...names) {
-  for (const candidate of names) {
-    const value = message[candidate];
-    if (typeof value === "string" && value.trim() !== "") return value.trim();
-  }
-  return "";
-}
-
-/** Whether a mailbox message is already delivered, mirroring isUndelivered in src/team/mailbox-outstanding.ts. */
-function isDelivered(message) {
-  if (message.delivered === true) return true;
-  return [message.delivered_at, message.deliveredAt, message.delivered].some(
-    (value) => typeof value === "string" && value.trim() !== "",
-  );
-}
-
-/** Names of the teams whose manifest makes this session the leader. */
+/** Names of the teams whose leader is this session. */
 function leaderTeams(omcRoot, sessionId) {
   const teamRoot = join(omcRoot, "state", "team");
   if (!sessionId || !existsSync(teamRoot)) return [];
-  return readdirSync(teamRoot).filter((name) => {
-    if (!TEAM_NAME.test(name)) return false;
-    return readJson(join(teamRoot, name, "manifest.json"))?.leader?.session_id === sessionId;
-  });
+  return readdirSync(teamRoot).filter((name) => TEAM_NAME.test(name) && teamLeaderSession(omcRoot, name) === sessionId);
 }
 
 /**
- * Waiters of the leader of this session: one entry per sender and team of an undelivered message addressed to the leader, oldest
- * request first. Each has the age of that request in milliseconds, its text, and the ids of every undelivered message of the sender.
+ * Waiters of the leader of this session: one entry per worker with an open question to the leader, oldest question first. Each has the
+ * age of its oldest question in milliseconds, the text of its oldest question not in `shown` (the ids already shown; the oldest question
+ * when none is shown), and the ids of every open question of the worker.
  */
-export function stalledWaiters(omcRoot, sessionId, now = Date.now()) {
+export function stalledWaiters(omcRoot, sessionId, now = Date.now(), shown = new Set()) {
   const waiting = new Map();
   for (const team of leaderTeams(omcRoot, sessionId)) {
-    const messages = readMailboxMessages(join(omcRoot, "state", "team", team, "mailbox", `${LEADER_WORKER}.json`));
-    for (const message of messages) {
-      if (!message || typeof message !== "object") continue;
-      if (field(message, "to_worker", "to") !== LEADER_WORKER) continue;
-      if (isDelivered(message)) continue;
-      const from = field(message, "from_worker", "from");
-      if (!from) continue;
-      const created = Date.parse(message.created_at);
-      const at = Number.isFinite(created) ? created : now;
-      const key = `${team}\n${from}`;
-      const entry = waiting.get(key) ?? { id: from, team, at: Infinity, ask: "", messages: [] };
-      waiting.set(key, entry);
-      entry.messages.push({ at, messageId: field(message, "message_id", "id") });
-      if (at < entry.at) {
-        const body = typeof message.body === "string" ? message.body.replace(/\s+/g, " ").trim() : "";
-        entry.at = at;
-        entry.ask = body.slice(0, REQUEST_MAX_CHARS);
+    // openLeaderQuestions is oldest first, so the first question of a worker is its oldest.
+    for (const question of openLeaderQuestions(omcRoot, team)) {
+      const key = `${team}\n${question.fromWorker}`;
+      const text = question.body.replace(/\s+/g, " ").trim();
+      const askCut = text.length > REQUEST_MAX_CHARS;
+      const ask = askCut ? `${text.slice(0, REQUEST_MAX_CHARS)}…` : text;
+      const isShown = shown.has(question.messageId);
+      let entry = waiting.get(key);
+      if (!entry) {
+        const created = Date.parse(question.createdAt);
+        entry = {
+          id: question.fromWorker,
+          team,
+          at: Number.isFinite(created) ? created : now,
+          ask,
+          askCut,
+          askShown: isShown,
+          messageIds: [],
+        };
+        waiting.set(key, entry);
+      } else if (entry.askShown && !isShown) {
+        // The oldest question the leader has not been shown yet is the one to ask about.
+        entry.ask = ask;
+        entry.askCut = askCut;
+        entry.askShown = false;
       }
+      entry.messageIds.push(question.messageId);
     }
   }
   return [...waiting.values()]
     .sort((a, b) => a.at - b.at)
-    .map(({ id, team, at, ask, messages }) => ({
+    .map(({ id, team, at, ask, askCut, messageIds }) => ({
       id,
       ageMs: Math.max(0, now - at),
       ask,
+      askCut,
       team,
-      messageIds: messages
-        .sort((a, b) => a.at - b.at)
-        .map((message) => message.messageId)
-        .filter((messageId) => MESSAGE_ID.test(messageId)),
+      messageIds: messageIds.filter((messageId) => MESSAGE_ID.test(messageId)),
     }));
 }
 
-/**
- * The `omc` prefix of a worker-facing command, rendered as formatOmcCliInvocation does (src/utils/omc-cli-rendering.ts): `omc` when it
- * is on PATH, else the plugin bridge when CLAUDE_PLUGIN_ROOT is set. A plugin-only install has no global `omc`.
- */
-function omcPrefix(env) {
-  const lookup = process.platform === "win32" ? "where" : "which";
-  if (spawnSync(lookup, ["omc"], { stdio: "ignore", env, windowsHide: true }).status === 0) return "omc";
-  const pluginRoot = typeof env.CLAUDE_PLUGIN_ROOT === "string" ? env.CLAUDE_PLUGIN_ROOT.trim() : "";
-  return pluginRoot ? 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs' : "omc";
+/** The command that reads the whole leader mailbox, delivered messages included, to show a question cut in the notice. */
+function mailboxCommand(prefix, team) {
+  return `${prefix} team api mailbox-list --input '${JSON.stringify({ team_name: team, worker: LEADER_WORKER })}' --json`;
 }
 
-/** The command that marks one message of the leader delivered. The caller has checked the team name and the message id. */
-function clearCommand(prefix, team, messageId) {
-  const input = JSON.stringify({ team_name: team, worker: LEADER_WORKER, message_id: messageId });
-  return `${prefix} team api mailbox-mark-delivered --input '${input}' --json`;
-}
-
-/** The sentence that says how to clear a waiter's messages; empty when the team or the message ids cannot be quoted safely. */
-function clearText(prefix, waiter) {
-  if (!TEAM_NAME.test(waiter.team ?? "") || waiter.messageIds.length === 0) return "";
-  const [only] = waiter.messageIds;
-  if (waiter.messageIds.length === 1) return `; once handled, clear it with \`${clearCommand(prefix, waiter.team, only)}\``;
-  const ids = waiter.messageIds.join(", ");
-  return `; it has ${waiter.messageIds.length} undelivered messages (ids: ${ids}); once handled, clear each with \`${clearCommand(prefix, waiter.team, MESSAGE_PLACEHOLDER)}\` and its id`;
+/** The text-form command that answers a waiter: a send-message from the leader, with the answer as the body. */
+function answerCommand(prefix, waiter) {
+  return renderTeamApiText({
+    prefix,
+    operation: "send-message",
+    input: { team_name: waiter.team, from_worker: LEADER_WORKER, to_worker: waiter.id },
+    field: "body",
+    text: ANSWER_PLACEHOLDER,
+    jsonOutput: true,
+  });
 }
 
 // Wording and the three exits follow oh-my-pi (MIT) packages/coding-agent/src/prompts/system/stalled-waiters.md.
-/** Text for the team loop's block reason; empty when nobody waits. `env` is the process environment (for the command prefix). */
+/** Text for the leader's block reason; empty when nobody waits. `env` is the process environment (for the command prefix). */
 export function stalledWaitersNotice(waiters, env = process.env) {
   if (waiters.length === 0) return "";
   const prefix = omcPrefix(env);
-  const lines = waiters.map((waiter) => {
+  const lines = waiters.flatMap((waiter) => {
     const minutes = Math.floor(waiter.ageMs / 60_000);
-    return `- \`${waiter.id}\`, for ${minutes} min: asked "${waiter.ask}"${clearText(prefix, waiter)}`;
+    const count = waiter.messageIds.length > 1 ? ` (${waiter.messageIds.length} open questions)` : "";
+    return [
+      `- \`${waiter.id}\` in team \`${waiter.team}\`, for ${minutes} min: asked "${waiter.ask}"${count}. Answer with:`,
+      "```bash",
+      answerCommand(prefix, waiter),
+      "```",
+      ...(waiter.askCut ? ["The question is cut short. Read it in full with:", "```bash", mailboxCommand(prefix, waiter.team), "```"] : []),
+    ];
   });
   return [
     "These teammates are blocked on you and nothing will wake you when the turn ends:",
     ...lines,
+    "Only an answer closes the question.",
     "Before ending your turn, do one of these for each:",
-    "- Do it now.",
-    "- Work that waits for a run or a time: run the wait in Bash and do the work there.",
+    "- Do it now, then answer.",
+    "- Work that waits for a run or a time: run the wait in Bash and do the work there, then answer.",
     "- Won't do it? Tell the waiter to go on without it.",
   ].join("\n");
+}
+
+/** The start identity of a live process in the format the team runtime records, or null when it cannot be read. */
+function liveStartIdentity(pid) {
+  try {
+    if (process.platform === "linux") {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const ticks = stat.slice(stat.lastIndexOf(")") + 2).trim().split(/\s+/)[19] ?? "";
+      return /^[1-9]\d*$/.test(ticks) ? `linux:${ticks}` : null;
+    }
+    if (process.platform === "win32") {
+      const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`], { encoding: "utf8", windowsHide: true, timeout: START_PROBE_TIMEOUT_MS });
+      const ticks = result.status === 0 ? result.stdout.trim() : "";
+      return /^[1-9]\d*$/.test(ticks) ? `win32:${ticks}` : null;
+    }
+    if (process.platform === "darwin") {
+      // lstart read in UTC is the epoch second the kernel recorded, whatever the zone of this process.
+      const result = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { ...process.env, LC_ALL: "C", TZ: "UTC" }, timeout: START_PROBE_TIMEOUT_MS });
+      const time = result.status === 0 ? Date.parse(`${result.stdout.trim()} UTC`) : NaN;
+      return Number.isFinite(time) ? `darwin:${Math.floor(time / 1000)}:0` : null;
+    }
+  } catch {
+    // An unreadable identity is unknown, and an unknown identity does not prove the process gone.
+  }
+  return null;
+}
+
+/** Whether a recorded start identity may name the process observed under its pid. A darwin token of zero microseconds is second-resolution. */
+function sameStartIdentity(recorded, observed) {
+  if (recorded === observed) return true;
+  const recordedDarwin = /^darwin:(\d+):(\d+)$/.exec(recorded);
+  const observedDarwin = /^darwin:(\d+):(\d+)$/.exec(observed);
+  return recordedDarwin !== null && observedDarwin !== null && recordedDarwin[1] === observedDarwin[1]
+    && (recordedDarwin[2] === "0" || observedDarwin[2] === "0");
+}
+
+/**
+ * Whether `omc team wait` runs for the team: its wait state names a waiter process that still exists and still has the start identity the
+ * wait recorded. As isWaiterRunning in src/team/team-wait.ts: a wait without a valid identity is not running, and an identity that cannot
+ * be read does not prove the process gone.
+ */
+function waitRunning(omcRoot, team) {
+  const waiter = readJson(join(omcRoot, "state", "team", team, "wait-state.json"))?.waiter;
+  const pid = waiter?.pid;
+  const recorded = waiter?.process_started_at;
+  if (!Number.isSafeInteger(pid) || pid <= 0 || typeof recorded !== "string" || !START_IDENTITY.test(recorded)) return false;
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if (error?.code === "ESRCH") return false;
+  }
+  const observed = liveStartIdentity(pid);
+  return observed === null || sameStartIdentity(recorded, observed);
+}
+
+/** The question ids already shown in this session. No record (or a path that cannot hold one) gives none; any other read error throws. */
+function shownQuestionIds(path) {
+  let text;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return [];
+    throw error;
+  }
+  const ids = JSON.parse(text)?.message_ids;
+  return Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : [];
+}
+
+/**
+ * The leader's Stop reminder for the worker questions it has not answered, or null when this Stop is released. `text` is the block reason.
+ * Nothing is written here: `commit()` records the questions shown in state/sessions/<session>/team-question-gate.json and returns false
+ * when that record cannot be written. `sessionId` is the sanitized session id (the record's directory), `sessionIdRaw` the one the team
+ * manifest names. Any error releases the Stop.
+ */
+export function teamQuestionStopReminder(data, omcRoot, sessionId, sessionIdRaw) {
+  try {
+    if (data?.stop_hook_active === true) return null;
+    if (process.env.OMC_TEAM_WORKER) return null;
+    if (process.env.OMC_TEAM_MAIL_REMINDERS === "0") return null;
+    if (!sessionId || !SESSION_ID_ALLOWLIST.test(sessionId) || !sessionIdRaw) return null;
+    // An assistant that ends with a question is waiting for the user, not for the leader's answer.
+    const last = typeof data?.last_assistant_message === "string" ? data.last_assistant_message.trim() : "";
+    if (last.endsWith("?")) return null;
+
+    const recordPath = join(omcRoot, "state", "sessions", sessionId, GATE_FILE);
+    const shown = new Set(shownQuestionIds(recordPath));
+    const fresh = stalledWaiters(omcRoot, sessionIdRaw, Date.now(), shown).filter(
+      (waiter) => !waitRunning(omcRoot, waiter.team) && waiter.messageIds.some((id) => !shown.has(id)),
+    );
+    if (fresh.length === 0) return null;
+    const notice = stalledWaitersNotice(fresh);
+    if (!notice) return null;
+    const recorded = [...new Set([...shown, ...fresh.flatMap((waiter) => waiter.messageIds)])];
+
+    return {
+      text: `[TEAM QUESTION] ${notice}`,
+      commit: () => {
+        try {
+          atomicWriteFileSync(recordPath, JSON.stringify({ message_ids: recorded }));
+          return true;
+        } catch {
+          return false;
+        }
+      },
+    };
+  } catch {
+    return null;
+  }
 }

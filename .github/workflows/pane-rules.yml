@@ -1,0 +1,159 @@
+name: Pane Rules
+
+# Publishes src/team/pane-rules.json as the pane-rules-v1 release asset that teams download. Nothing runs on push.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+# One publish at a time: two runs must not both see the same published version and both upload.
+concurrency:
+  group: pane-rules-publish
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check pane rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Refuse a branch other than dev or main
+        env:
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          case "$GITHUB_REF" in
+            refs/heads/dev | refs/heads/main) ;;
+            *)
+              echo "pane rules are published only from dev or main, not from $GITHUB_REF" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Check out the commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run pane rules and screen tests
+        run: >-
+          npm exec vitest -- run
+          src/team/__tests__/pane-rules.test.ts
+          src/team/__tests__/pane-frames.characterization.test.ts
+          src/team/__tests__/pane-readiness.classify.test.ts
+
+  publish:
+    name: Publish pane rules
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: pane-rules-v1
+    steps:
+      - name: Refuse a branch other than dev or main
+        env:
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          case "$GITHUB_REF" in
+            refs/heads/dev | refs/heads/main) ;;
+            *)
+              echo "pane rules are published only from dev or main, not from $GITHUB_REF" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Check out the commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Read the published release
+        id: published
+        run: |
+          RELEASE_HTTP="$RUNNER_TEMP/pane-rules-release.http"
+          if gh api --include "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$RELEASE_HTTP"; then
+            GH_STATUS=0
+          else
+            GH_STATUS=$?
+          fi
+          IFS=' ' read -r _ HTTP_STATUS _ < "$RELEASE_HTTP"
+          case "$GH_STATUS:$HTTP_STATUS" in
+            0:200) RELEASED=true ;;
+            1:404) RELEASED=false ;;
+            *)
+              echo "expected the release lookup to return 200 or 404, got gh exit $GH_STATUS and HTTP $HTTP_STATUS" >&2
+              exit 1
+              ;;
+          esac
+
+          PUBLISHED_VERSION=0
+          if [ "$RELEASED" = true ]; then
+            # A release can exist without the rules file, for example when an earlier run failed before the upload.
+            # The release lookup response has headers, then a blank line, then the release JSON.
+            HAS_RULES_FILE=$(node -e '
+              const fs = require("fs");
+              const text = fs.readFileSync(process.argv[1], "utf8");
+              const release = JSON.parse(text.slice(text.search(/\r?\n\r?\n/)));
+              console.log(release.assets.some((asset) => asset.name === "pane-rules.json"));
+            ' "$RELEASE_HTTP")
+            if [ "$HAS_RULES_FILE" = true ]; then
+              gh release download "$TAG" --pattern pane-rules.json --dir "$RUNNER_TEMP/published" --clobber
+              PUBLISHED_VERSION=$(node -p "require(process.argv[1]).version" "$RUNNER_TEMP/published/pane-rules.json")
+            fi
+          fi
+
+          echo "released=$RELEASED" >> "$GITHUB_OUTPUT"
+          echo "version=$PUBLISHED_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Refuse a version that is not higher than the published one
+        env:
+          PUBLISHED_VERSION: ${{ steps.published.outputs.version }}
+        run: |
+          RULES="$GITHUB_WORKSPACE/src/team/pane-rules.json"
+          VERSION=$(node -p "require(process.argv[1]).version" "$RULES")
+          SCHEMA_VERSION=$(node -p "require(process.argv[1]).schema_version" "$RULES")
+          if ! [[ "$VERSION" =~ ^[0-9]+$ && "$PUBLISHED_VERSION" =~ ^[0-9]+$ ]]; then
+            echo "version $VERSION and published version $PUBLISHED_VERSION must be whole numbers" >&2
+            exit 1
+          fi
+          # The tag pane-rules-v1 ends in the schema version the file must declare.
+          if [ "$SCHEMA_VERSION" != 1 ]; then
+            echo "schema_version is $SCHEMA_VERSION, but the tag $TAG is for schema version 1" >&2
+            exit 1
+          fi
+          if [ "$VERSION" -le "$PUBLISHED_VERSION" ]; then
+            echo "version $VERSION is not higher than the published version $PUBLISHED_VERSION" >&2
+            exit 1
+          fi
+
+      - name: Create the release once
+        if: steps.published.outputs.released == 'false'
+        # A prerelease keeps /releases/latest on the OMC release.
+        run: >-
+          gh release create "$TAG"
+          --target "$GITHUB_SHA"
+          --prerelease
+          --latest=false
+          --title "Pane rules, schema version 1"
+          --notes "Pane rules that OMC teams fetch when OMC_PANE_RULES_UPDATE=1."
+
+      - name: Upload the rules file
+        run: |
+          cp "$GITHUB_WORKSPACE/src/team/pane-rules.json" "$RUNNER_TEMP/pane-rules.json"
+          gh release upload "$TAG" "$RUNNER_TEMP/pane-rules.json" --clobber

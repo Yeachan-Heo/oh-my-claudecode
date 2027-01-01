@@ -679,3 +679,60 @@ describe('organization policy sources', () => {
     expect(settings.registrySubkeyState('HKLM\\SOFTWARE\\Policies', 'Microsoft')).toBe('present');
   });
 });
+
+// The shim files with the platform faked (any host): on win32 a <name>.cmd sits beside the sh shim, on other platforms only the sh shim is written.
+describe('installShims on Windows with the platform faked (any host)', () => {
+  let tmp;
+  const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+  beforeAll(() => {
+    tmp = makeTmp('provider-shim-cmd-');
+  });
+  afterAll(() => {
+    tmp.cleanup();
+  });
+  const onPlatform = (value, fn) => {
+    Object.defineProperty(process, 'platform', { value });
+    try { return fn(); } finally { Object.defineProperty(process, 'platform', platformDescriptor); }
+  };
+  // A target path with a space and a % sign: both must come out right in the .cmd file.
+  const setup = (name) => {
+    const dir = join(tmp.dir, name);
+    const target = join(dir, 'pro vider%x', 'provider-worker.cjs');
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, '');
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile')).env);
+    return { target, profile, env: { HOME: tmp.home, OMC_PROVIDER_SHIM_DIR: join(dir, 'shims') } };
+  };
+
+  it('on win32 claude.cmd starts the same node and target, passes the arguments and the exit code, with CRLF line ends and doubled %', () => {
+    const { target, profile, env } = setup('cmd-win32');
+    const shims = onPlatform('win32', () => settings.installShims(profile, env, { target }));
+    expect(readdirSync(shims).sort()).toEqual(['claude', 'claude.cmd']);
+    const real = realpathSync(target);
+    const quoted = (value) => `"${value.replace(/%/g, '%%')}"`;
+    expect(readFileSync(join(shims, 'claude.cmd'), 'utf8')).toBe([
+      '@echo off',
+      'chcp 65001 >nul',
+      'rem Generated provider shim "claude". Do not edit; rewritten on every start.',
+      `if not exist ${quoted(real)} (echo provider shim claude: target missing; start aborted 1>&2 & exit /b 3)`,
+      `${quoted(process.execPath)} ${quoted(real)} %*`,
+      'exit /b %ERRORLEVEL%',
+      '',
+    ].join('\r\n'));
+  });
+
+  it('the .cmd of installShims is started by starterCommand as node with the target and the arguments', () => {
+    const { target, profile, env } = setup('cmd-start');
+    const shims = onPlatform('win32', () => settings.installShims(profile, env, { target }));
+    expect(settings.starterCommand(join(shims, 'claude.cmd'), ['-p', 'x'], { platform: 'win32', env: {} })).toEqual({
+      file: process.execPath,
+      args: [realpathSync(target), '-p', 'x'],
+    });
+  });
+
+  it('on other platforms no .cmd is written; the sh shim alone stays', () => {
+    const { target, profile, env } = setup('cmd-linux');
+    const shims = onPlatform('linux', () => settings.installShims(profile, env, { target }));
+    expect(readdirSync(shims).sort()).toEqual(['claude']);
+  });
+});

@@ -111,6 +111,9 @@ export const TeamPaths = {
   shutdown: (teamName: string) =>
     `.omc/state/team/${teamName}/shutdown.json`,
 
+  waitState: (teamName: string) =>
+    `.omc/state/team/${teamName}/wait-state.json`,
+
   tasks: (teamName: string) =>
     `.omc/state/team/${teamName}/tasks`,
 
@@ -140,6 +143,9 @@ export const TeamPaths = {
 
   shutdownAck: (teamName: string, workerName: string) =>
     `.omc/state/team/${teamName}/workers/${workerName}/shutdown-ack.json`,
+
+  providerFailure: (teamName: string, workerName: string) =>
+    `.omc/state/team/${teamName}/workers/${workerName}/provider-failure.json`,
 
   workerLaunchAttemptRoot: (teamName: string, workerName: string, attemptId: string) =>
     `.omc/state/team/${teamName}/workers/${workerName}/launch-attempts/${attemptId}`,
@@ -226,6 +232,9 @@ export const TeamPaths = {
   workerIdentity: (teamName: string, workerName: string) =>
     `.omc/state/team/${teamName}/workers/${workerName}/identity.json`,
 
+  providerState: (teamName: string, workerName: string) =>
+    `.omc/state/team/${teamName}/workers/${workerName}/provider-state.json`,
+
   workerAgentsMd: (teamName: string) =>
     `.omc/state/team/${teamName}/worker-agents.md`,
 
@@ -261,10 +270,18 @@ export const TeamPaths = {
     `.omc/state/team/${teamName}/recovery/intents`,
   recoveryIntent: (teamName: string, recoveryId: string) =>
     `.omc/state/team/${teamName}/recovery/intents/${recoveryId}.json`,
+  recoveryConversation: (teamName: string, recoveryId: string) =>
+    `.omc/state/team/${teamName}/recovery/conversations/${recoveryId}.json`,
   recoveryAttempts: (teamName: string) =>
     `.omc/state/team/${teamName}/recovery/attempts`,
   recoveryAttempt: (teamName: string, recoveryId: string) =>
     `.omc/state/team/${teamName}/recovery/attempts/${recoveryId}.json`,
+  recoveryRemoteMode: (teamName: string, recoveryId: string) => {
+    if (recoveryId.length === 0 || recoveryId.length > 128 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(recoveryId)) {
+      throw new Error('invalid_recovery_request_id');
+    }
+    return `.omc/state/team/${teamName}/recovery/attempts/${recoveryId}.remote-mode.json`;
+  },
   recoveryRefusalSettlement: (teamName: string, recoveryId: string) =>
     `.omc/state/team/${teamName}/recovery/refusal-settlement/${recoveryId}.json`,
   recoveryActivation: (teamName: string, recoveryId: string, paneAttemptId: string) =>
@@ -305,6 +322,11 @@ export const TeamPaths = {
     `.omc/state/team-recovery/index-locks/${workspaceHash}/${teamName}/${recoveryId}.lock`,
   scalingRollbackFailure: (teamName: string, recordedAt: number) =>
     `.omc/state/team/${teamName}/scaling-rollback/${recordedAt}.json`,
+  releaseRecord: (teamName: string, workerName: string, operationId: string) => {
+    const pattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+    if (!pattern.test(workerName) || !pattern.test(operationId)) throw new Error('invalid_release_record_path');
+    return `.omc/state/team/${teamName}/releases/${workerName}-${operationId}.json`;
+  },
   recoveryPaneRollbackFailures: (teamName: string, recoveryId: string) =>
     `.omc/state/team/${teamName}/recovery/rollback-failures/${recoveryId}`,
   recoveryPaneSplits: (teamName: string, recoveryId: string) =>

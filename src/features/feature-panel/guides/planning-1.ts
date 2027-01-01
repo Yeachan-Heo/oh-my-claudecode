@@ -225,6 +225,6 @@ export const guide: GuideFile = {
     OMC_SLASH_SEED_AFTER_FILTERS: 'Turn it on if you also type /autopilot for small tasks. The skill then still runs, but OMC does not hold Claude to it until the work is done, and you see a message about it. For the full mode, write force: autopilot and the task.',
     'omc-jsonc:taskSizeDetection.suppressHeavyModesForSmallTasks': 'On by default, and most people should leave it on. With false, autopilot, ralph and ralplan start for small tasks again. Set false in .claude/omc.jsonc of one project to lift the check only there.',
     OMC_TASK_LIST_STOP: 'Turn it on if Claude often stops halfway. Claude is sent back, but may stop on its next try. At most three reminders while the list stays the same, one for a helper agent. A question to you lets it stop. Each extra round uses tokens.',
-    OMC_TASK_LIST_EAGER: 'Turn it on if Claude starts long jobs without a list. With the task list on, 1 and native ask for the same list. With it off, only native works, using Claude Code\'s task tool; newer models then need CLAUDE_CODE_ENABLE_TODO_TOOLS=1.',
+    OMC_TASK_LIST_EAGER: 'Turn it on if Claude starts jobs without a list. With the task list on, 1 and native ask for the same list. With it off, only native works, via TaskCreate or TodoWrite; newer models need CLAUDE_CODE_ENABLE_TODO_TOOLS=1.',
   },
 };

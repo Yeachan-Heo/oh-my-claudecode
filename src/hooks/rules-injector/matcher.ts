@@ -169,7 +169,7 @@ export function matchingGlob(
 
 /**
  * Check if a rule should apply to the current file based on metadata.
- * With OMC_CONTENT_RULES=1 a rule with a content `condition` or a `when` block is never a path rule: it is matched by matchContentRules.
+ * With OMC_CONTENT_RULES=1 a rule with a content `condition` or a `when` block (also one that does not parse) is never a path rule: it is matched by matchContentRules.
  * With the switch off such a file is a path rule as before, so its globs and alwaysApply still apply.
  */
 export function shouldApplyRule(
@@ -177,7 +177,7 @@ export function shouldApplyRule(
   currentFilePath: string,
   projectRoot: string | null
 ): MatchResult {
-  if ((metadata.condition !== undefined || metadata.when !== undefined) && process.env.OMC_CONTENT_RULES === '1') {
+  if ((metadata.condition !== undefined || metadata.when !== undefined || metadata.invalidFields?.includes('when')) && process.env.OMC_CONTENT_RULES === '1') {
     return { applies: false };
   }
 

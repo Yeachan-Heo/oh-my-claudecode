@@ -24,17 +24,41 @@ const OPTIONAL_BRIDGE_PAYLOADS = Object.freeze([
   'bridge/gyoshu_bridge.py',
   'bridge/run-mcp-server.sh',
 ]);
+// The optional phone feature (scripts/phone and its gate). Listed by hand, so a file added under scripts/phone is
+// shipped only once it is listed here; the npm package test fails for a tracked file that is missing from this list.
+// __pycache__ is never listed.
+export const PHONE_PAYLOADS = Object.freeze([
+  'scripts/phone-gate.mjs',
+  'scripts/phone/agent.py',
+  'scripts/phone/bridge.py',
+  'scripts/phone/config.py',
+  'scripts/phone/dial.py',
+  'scripts/phone/lang.py',
+  'scripts/phone/lang/en.json',
+  'scripts/phone/lang/pl.json',
+  'scripts/phone/metrics.py',
+  'scripts/phone/models.py',
+  'scripts/phone/phone_numbers.py',
+  'scripts/phone/requirements.lock',
+  'scripts/phone/session/CLAUDE.md.tpl',
+  'scripts/phone/twilio_trunk.py',
+]);
 // Runtime modules that hook scripts load through join(...) with literal segments after `dist`. The package takes every
 // built file of dist, so a listed module is included when it exists. A listed module that is missing is skipped; a
 // missing module that is not listed fails verify. A literal '../dist/...' import is a local dependency and is not affected
 // by this list.
 export const OPTIONAL_GENERATED_PAYLOADS = new Set([
   'dist/config/retired-keys.js',
+  'dist/features/abandoned/notice.js',
+  'dist/features/abandoned/sweep.js',
+  'dist/features/agent-cli-updates/check.js',
   'dist/features/enclosing-symbol/index.js',
+  'dist/features/event-rules/inbox.js',
   'dist/features/pr-watch/daemon.js',
   'dist/features/pr-watch/store.js',
   'dist/features/semantic-index/background.js',
   'dist/features/semantic-index/build-lock.js',
+  'dist/features/service/status.js',
   'dist/features/session-archive/hook.js',
   'dist/features/tuner/schedule.js',
   'dist/features/tuner/state.js',
@@ -45,13 +69,16 @@ export const OPTIONAL_GENERATED_PAYLOADS = new Set([
   'dist/hooks/memory-utility-bridge.cjs',
   'dist/hooks/wiki/wiki-evidence.js',
   'dist/lib/code-index/pointers.js',
+  'dist/lib/daemon-code.js',
   'dist/lib/memory-guard/blacklist.js',
   'dist/lib/memory-guard/config.js',
   'dist/lib/memory-guard/verdict.js',
   'dist/lib/presence.js',
+  'dist/notifications/open-alerts.js',
   'dist/notifications/outbox.js',
   'dist/openclaw/hook-wake.js',
   'dist/policy/session-drift.js',
+  'dist/team/team-leader.js',
   'dist/tools/oc-path/oc-path.js',
   'dist/tools/wiki-root.js',
   'dist/voice/stt.js',
@@ -303,6 +330,7 @@ function collectManifestEntrypoints(root) {
   for (const repoPath of collectSkillScriptPaths(root)) paths.add(repoPath);
   if (existsSync(join(root, 'scripts', 'lib', 'config-dir.sh'))) paths.add('scripts/lib/config-dir.sh');
   if (existsSync(join(root, 'scripts', 'research_runner.py'))) paths.add('scripts/research_runner.py');
+  for (const path of PHONE_PAYLOADS) if (existsSync(join(root, path))) paths.add(path);
   for (const path of OPTIONAL_BRIDGE_PAYLOADS) if (existsSync(join(root, path))) paths.add(path);
   return { paths, pluginJson };
 }

@@ -9,6 +9,7 @@ vi.mock('../callbacks.js', () => ({
 
 vi.mock('../../../notifications/index.js', () => ({
   notify: vi.fn(async () => undefined),
+  teamWorkerQuiet: () => false,
 }));
 
 vi.mock('../../../tools/python-repl/bridge-manager.js', () => ({
@@ -141,7 +142,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
     expect(teamCleanupMocks.shutdownTeamV2).toHaveBeenCalledWith(
       'delivery-team',
       tmpDir,
-      { instanceId: INSTANCE_A, force: true, timeoutMs: 0 },
+      { instanceId: INSTANCE_A, force: true, timeoutMs: 0, closedBy: 'leader-session-ended' },
     );
   });
 
@@ -260,7 +261,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
     expect(teamCleanupMocks.shutdownTeamV2).toHaveBeenCalledWith(
       teamName,
       tmpDir,
-      { instanceId: INSTANCE_A, force: true, timeoutMs: 0 },
+      { instanceId: INSTANCE_A, force: true, timeoutMs: 0, closedBy: 'leader-session-ended' },
     );
     expect(JSON.parse(fs.readFileSync(configPath, 'utf-8'))).toMatchObject({
       instance_id: INSTANCE_B,
@@ -382,7 +383,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
     expect(teamCleanupMocks.shutdownTeamV2).toHaveBeenCalledWith(
       'owned-team',
       tmpDir,
-      { instanceId: INSTANCE_A, force: true, timeoutMs: 0 },
+      { instanceId: INSTANCE_A, force: true, timeoutMs: 0, closedBy: 'leader-session-ended' },
     );
   });
 
@@ -417,7 +418,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
     expect(teamCleanupMocks.shutdownTeamV2).toHaveBeenCalledWith(
       'tmux-projected-team',
       tmpDir,
-      { instanceId: INSTANCE_A, force: true, timeoutMs: 0 },
+      { instanceId: INSTANCE_A, force: true, timeoutMs: 0, closedBy: 'leader-session-ended' },
     );
   });
 
@@ -468,7 +469,7 @@ describe('processSessionEnd team cleanup (#1632)', () => {
       cleaned: ['running-team'],
       failed: [],
     });
-    expect(teamCleanupMocks.shutdownTeamV2).toHaveBeenCalledWith('running-team', tmpDir, { instanceId: INSTANCE_A, force: true, timeoutMs: 0 });
+    expect(teamCleanupMocks.shutdownTeamV2).toHaveBeenCalledWith('running-team', tmpDir, { instanceId: INSTANCE_A, force: true, timeoutMs: 0, closedBy: 'leader-session-ended' });
   });
 
   it('does not treat a tmux session name as Claude-session ownership', async () => {

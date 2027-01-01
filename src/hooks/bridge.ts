@@ -43,6 +43,7 @@ import {
 import { SESSION_END_MODE_STATE_FILES } from "../lib/mode-names.js";
 import { formatOmcCliInvocation } from "../utils/omc-cli-rendering.js";
 import { decodedWordValue, tokenizeBash, walkParts, type Part, type Token } from "../../scripts/lib/shell-parse.mjs";
+import { teamApiCommandHead } from "../../scripts/lib/team-api-text-command.mjs";
 import { dispatchNotificationInBackground } from "./background-notifications.js";
 import { readCanonicalTeamStateCandidate } from "./team-canonical-state.js";
 
@@ -152,6 +153,9 @@ const PKILL_FULL_FLAG_PATTERN = /\bpkill\b.*--full\b/;
 const WORKER_BLOCKED_TMUX_PATTERN = /\btmux\s+/i;
 const WORKER_BLOCKED_TEAM_CLI_PATTERN = /\bom[cx]\s+team\b(?!\s+api\b)/i;
 const WORKER_BLOCKED_SKILL_PATTERN = /\$(team|autopilot|ralph)\b/i;
+// The verbs of `omc team api` that a worker is told to call. The text of a text or JSON stdin form is data only for these verbs; the same list is in
+// scripts/provider/provider-bash-guard.cjs and templates/hooks/pre-tool-use.mjs.
+const WORKER_TEAM_API_VERBS = new Set(["claim-task", "transition-task-status", "mailbox-list", "mailbox-mark-delivered", "read-task", "release-task-claim", "renew-task-claim", "send-message", "write-task-checkpoint"]);
 
 const TEAM_TERMINAL_VALUES = new Set([
   "completed",
@@ -1137,6 +1141,17 @@ function teamWorkerIdentityFromEnv(
   return omx;
 }
 
+/**
+ * Whether this process is a team worker whose leader set OMC_TEAM_WORKER_NOTIFY=0: it sends no session-idle notice,
+ * so it must not record the shared idle cooldown either (teamWorkerQuiet in notifications/index.ts).
+ */
+function teamWorkerIdleNoticeOff(): boolean {
+  return (
+    process.env.OMC_TEAM_WORKER_NOTIFY === "0" &&
+    Boolean(process.env.OMC_TEAM_WORKER || process.env.OMX_TEAM_WORKER)
+  );
+}
+
 // Stands for a word whose value the shell parser cannot decode (an ANSI-C escape it does not read). Such a word may spell tmux, so
 // a command that starts with it is refused.
 const UNREADABLE_WORD = "\u0000";
@@ -1360,12 +1375,28 @@ function isShellCommandCall(toolName: string | undefined, toolInput: unknown): b
 }
 
 /**
+ * The command line a worker guard reads. At depth 0 the text between the OMC_TEXT markers of a team API text form is data, so only
+ * its command line is checked, and only for a verb of WORKER_TEAM_API_VERBS. The text of any other team API call is read in full.
+ */
+function workerChannelHead(command: string): string {
+  const head = teamApiCommandHead(command);
+  if (head === command) return command;
+  const words = head.split(" ");
+  return WORKER_TEAM_API_VERBS.has(words[words.indexOf("api") + 1] ?? "") ? head : command;
+}
+
+/**
  * Returns why the team worker may not run `command`, or null. `depth` counts the texts this command is nested in. `quotedWord`
  * marks text read from a quoted word (`watch 'CMD'`, `git commit -m "TEXT"`): it may be data, so a command with an unknown
  * name in it is refused only when its text could spell tmux. Commands that a shell runs (`sh -c`, `eval`, substitutions) are
  * checked in full.
  */
 function workerBashBlockReason(command: string, depth = 0, quotedWord = false): string | null {
+  // The shell drops a NUL byte, so the command that runs is not the text the guard reads (`t\0mux` runs tmux).
+  if (depth === 0 && command.includes("\u0000")) {
+    return "Team worker cannot run a command with a NUL byte: the shell drops it, so the command that runs is not the one the guard reads.";
+  }
+  if (depth === 0) command = workerChannelHead(command);
   if (!command.trim()) return null;
   if (depth > WORKER_BASH_MAX_DEPTH) {
     return "Team worker cannot run a command nested this deeply; the guard cannot read it.";
@@ -2273,7 +2304,7 @@ async function processPersistentMode(input: HookInput): Promise<HookOutput> {
           _openclaw.wake("stop", { sessionId, projectPath: directory });
         }
         // An off-record session sends no idle notification and records no cooldown for it.
-        if (!isOffRecordEgress({ sessionId }) && shouldSendIdleNotification(stateDir, sessionId, idleRepoState)) {
+        if (!isOffRecordEgress({ sessionId }) && !teamWorkerIdleNoticeOff() && shouldSendIdleNotification(stateDir, sessionId, idleRepoState)) {
           recordIdleNotificationSent(stateDir, sessionId, idleRepoState);
           dispatchNotificationInBackground("session-idle", {
             sessionId,
@@ -2386,14 +2417,18 @@ async function processSessionStart(input: HookInput): Promise<HookOutput> {
     Promise.all([
       import("../notifications/reply-listener.js"),
       import("../notifications/config.js"),
+      import("../features/service/status.js"),
     ])
       .then(
         ([
           { startReplyListener },
           { getReplyListenerConfig },
+          { serviceOwns },
         ]) => {
           const daemonConfig = getReplyListenerConfig();
           if (!daemonConfig) return;
+          // A service that runs the reply listener owns it: no second listener while the service is alive or between its children.
+          if (serviceOwns("reply-listener")) return;
           startReplyListener(daemonConfig);
         },
       )

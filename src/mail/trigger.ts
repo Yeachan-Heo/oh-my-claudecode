@@ -22,7 +22,15 @@ import { join } from 'node:path';
 import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
 import type { IngressResult, IngressRoute } from '../ingress/http.js';
 import { holdsLease, type LeaseOwner, processLeaseOwner } from '../mcp/channel-lease.js';
-import { bodyText, decodeHeaderWords, dropReason, headerValue, messageIdOf, parseMessage, type EmailEnvelope } from '../mcp/sources/email-message.js';
+import {
+  bodyTextOf,
+  decodeHeaderWords,
+  dropReason,
+  headerValue,
+  messageIdOf,
+  parseRawMessage,
+  type EmailEnvelope,
+} from '../mcp/sources/email-message.js';
 import { getNotificationConfig } from '../notifications/config.js';
 import { sendDiscordBot, sendTelegram } from '../notifications/dispatcher.js';
 import { redactTokens } from '../notifications/redact.js';
@@ -54,9 +62,9 @@ import {
   writeJsonFile,
   writePending,
 } from './cursor.js';
-import { mailEnvelopeText, mailPrompt, runIsolated } from './isolated.js';
+import { mailEnvelopeText, mailPrompt, replyKey, runIsolated } from './isolated.js';
 
-type RunHimalaya = (args: readonly string[]) => Promise<string>;
+type RunHimalaya = (args: readonly string[], stdin?: string, encoding?: BufferEncoding) => Promise<string>;
 
 const TRUST_LEVELS: readonly TrustLevel[] = ['unverified', 'asserted', 'verified'];
 const SAFE_ACCOUNT = /^[a-z0-9._+-]+@[a-z0-9.-]+$/;
@@ -197,6 +205,8 @@ interface AdmittedMail {
   hasAttachment: boolean;
   /** The dedupe key of a mail without Message-ID, and the event id of its delivery. */
   eventKey: string;
+  /** The key of the saved reply: the same for a polled and a pushed copy of the mail. */
+  replyKey: string;
   label: string;
   /** The handled key of the mail: recorded when it is delivered, or when a piece of its reply reached an owner platform. */
   recorded: string;
@@ -352,7 +362,8 @@ function pollJob(
     uid,
     fromPending,
     run: async (state) => {
-      const raw = await run(['message', 'read', String(uid), '--raw']);
+      // Latin1: the raw bytes of the mail survive, and the charset of each part decides its text.
+      const raw = await run(['message', 'read', String(uid), '--raw'], undefined, 'latin1');
       return handleRaw(
         trigger,
         {
@@ -374,6 +385,7 @@ function pollJob(
 }
 
 interface RawMail {
+  /** The mail as bytes: one char per byte, as himalaya prints a raw mail read as latin1. */
   raw: string;
   /** The dedupe key of a mail without Message-ID, and the event id of its delivery. */
   eventKey: string;
@@ -394,7 +406,7 @@ interface RawMail {
  * Only a failure that may pass on a later attempt throws.
  */
 async function handleRaw(trigger: MailTrigger, mail: RawMail, state: JobState): Promise<JobEnd> {
-  const message = parseMessage(mail.raw);
+  const message = parseRawMessage(mail.raw);
   const messageId = messageIdOf(headerValue(message.headers, 'message-id'));
   const recorded = messageId === undefined ? mail.eventKey : `mid:${messageId}`;
   if (state.admitted === undefined) {
@@ -417,15 +429,18 @@ async function handleRaw(trigger: MailTrigger, mail: RawMail, state: JobState): 
       }
       return { kind: 'done' };
     }
+    const subject = decodeHeaderWords(headerValue(message.headers, 'subject') ?? '');
+    const body = bodyTextOf(message);
     state.admitted = {
       sender: decision.sender,
-      subject: decodeHeaderWords(headerValue(message.headers, 'subject') ?? ''),
-      body: bodyText(mail.raw),
+      subject,
+      body,
       messageId,
       references: headerValue(message.headers, 'references') ?? '',
       envelopeId: mail.envelope?.id,
       hasAttachment: mail.envelope?.hasAttachment ?? false,
       eventKey: mail.eventKey,
+      replyKey: replyKey({ messageId, sender: decision.sender, subject, body, date: headerValue(message.headers, 'date') ?? '' }),
       recorded,
       label: mail.label,
       acceptedMs,
@@ -438,7 +453,8 @@ async function handleRaw(trigger: MailTrigger, mail: RawMail, state: JobState): 
 /**
  * Hands one admitted mail to the configured delivery. Inject goes through the source's session path with the sender of the
  * admission; a `false` from the channel gate is a refusal: the mail waits in the pending list, and the log names the sender to
- * add. Isolated keeps the reply of its run in `state`, so a failed notification retries without a second claude run. Resolves
+ * add. Isolated keeps the reply of its run in `state` and in its out file, so a failed notification retries, and a later job for the
+ * same mail sends it, without a second claude run. Resolves
  * to true when the mail was delivered.
  */
 async function deliver(trigger: MailTrigger, mail: AdmittedMail, state: JobState): Promise<boolean> {
@@ -466,8 +482,10 @@ async function deliver(trigger: MailTrigger, mail: AdmittedMail, state: JobState
     return accepted;
   }
   if (state.reply === undefined) {
+    // runIsolated uses the reply that an earlier job kept for this mail. A send that failed on every attempt leaves the mail
+    // waiting, and the next poll starts a new job with an empty state: claude must not run again for the mail.
     state.reply = await runIsolated({
-      key: mail.eventKey,
+      key: mail.replyKey,
       prompt: mailPrompt(mailEnvelopeText({ from: mail.sender, subject: mail.subject, body: mail.body })),
       outDir: join(trigger.stateDir, 'out'),
     });
@@ -585,10 +603,11 @@ export async function acceptPush(trigger: MailTrigger, body: unknown): Promise<I
     let changed = false;
     let accepted = false;
     for (const message of messages) {
-      // Without raw the mail carries no authentication, so it can only be unverified and the default minimum refuses it.
-      const raw = message.raw ?? syntheticMail(message, nowMs);
+      // Only a raw mail can carry a Message-ID, and its bytes do not depend on the time. They are made once, here, and the job
+      // takes them. A mail built from the fields of a push has no Message-ID and takes its time in the job.
+      const raw = message.raw === undefined ? undefined : bytesOf(message.raw);
       const eventKey = `mail:${trigger.account}:push:${message.id}`;
-      const messageId = messageIdOf(headerValue(parseMessage(raw).headers, 'message-id'));
+      const messageId = raw === undefined ? undefined : messageIdOf(headerValue(parseRawMessage(raw).headers, 'message-id'));
       const id = messageId === undefined ? eventKey : `mid:${messageId}`;
       if (handled.includes(id) || queue.jobs.some((job) => job.id === id) || jobs.some((job) => job.id === id)) continue;
       // A push that already waits is queued again under the time it was first accepted.
@@ -597,7 +616,7 @@ export async function acceptPush(trigger: MailTrigger, body: unknown): Promise<I
         waiting.push({ id, acceptedMs: nowMs, push: message });
         changed = true;
       }
-      jobs.push(pushJob(trigger, message, known?.acceptedMs ?? nowMs, id));
+      jobs.push(pushJob(trigger, message, known?.acceptedMs ?? nowMs, id, raw));
       accepted = true;
     }
     // The entries are written before their jobs are queued, so a queued push always has its entry in the list.
@@ -609,9 +628,18 @@ export async function acceptPush(trigger: MailTrigger, body: unknown): Promise<I
   return { status };
 }
 
-/** A pushed mail as one job: an attempt handles the mail the relay posted, or the mail built from its fields. */
-function pushJob(trigger: MailTrigger, message: PushMessage, acceptedMs: number, id: string): Omit<MailJob, 'epoch'> {
-  const raw = message.raw ?? syntheticMail(message, acceptedMs);
+/**
+ * A pushed mail as one job: an attempt handles the mail the relay posted, or the mail built from its fields. `rawBytes` is the
+ * bytes of a raw mail when the caller has them already; otherwise they are made here.
+ */
+function pushJob(
+  trigger: MailTrigger,
+  message: PushMessage,
+  acceptedMs: number,
+  id: string,
+  rawBytes?: string,
+): Omit<MailJob, 'epoch'> {
+  const raw = rawBytes ?? bytesOf(message.raw ?? syntheticMail(message, acceptedMs));
   return {
     id,
     uid: undefined,
@@ -752,6 +780,11 @@ function removePending(trigger: MailTrigger, id: string): void {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** The bytes of a text as the mail carries them: its UTF-8 encoding, one char per byte. A pushed raw mail is JSON text. */
+function bytesOf(text: string): string {
+  return Buffer.from(text, 'utf8').toString('latin1');
 }
 
 /** A mail built from the fields of a push that carries no raw message. Each header value stays on one line. */

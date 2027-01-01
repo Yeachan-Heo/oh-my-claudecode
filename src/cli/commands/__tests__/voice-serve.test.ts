@@ -66,6 +66,18 @@ describe('omc voice serve', () => {
     expect(process.exitCode).toBe(1);
   });
 
+  it('refuses to start with the mock provider, which opens no port, and builds no runtime', async () => {
+    const createRuntime = vi.fn(() => fakeRuntime(async () => undefined).runtime);
+    await voiceCommand({ env: ON, readConfig: () => config({ provider: 'mock' }), createRuntime }).parseAsync(['serve'], {
+      from: 'user',
+    });
+    expect(errors.join('\n')).toMatch(/mock provider does not open a port/);
+    expect(errors.join('\n')).toContain('set provider to twilio in calls.json');
+    expect(logs.join('\n')).not.toContain('listening');
+    expect(createRuntime).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+  });
+
   it('refuses to start without ownerNumber, and builds no runtime', async () => {
     const createRuntime = vi.fn(() => fakeRuntime(async () => undefined).runtime);
     await voiceCommand({ env: ON, readConfig: () => config({ ownerNumber: undefined }), createRuntime }).parseAsync(['serve'], {
@@ -92,7 +104,8 @@ describe('omc voice serve', () => {
       throw new Error(`twilio secret missing for ${OWNER}`);
     });
     await serve(ON, config(), () => runtime);
-    expect(errors.join('\n')).toMatch(/cannot start/);
+    expect(errors.join('\n')).toMatch(/cannot start: twilio secret missing for \[owner number\]$/);
+    expect(errors.join('\n')).not.toContain(OWNER);
     expect(process.exitCode).toBe(1);
   });
 

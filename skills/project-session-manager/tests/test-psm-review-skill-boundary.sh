@@ -559,7 +559,7 @@ out="$(
     psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
 )" || rc=$?
 assert_equals "relative filter: the worktree function fails" "1" "$rc"
-assert_contains "relative filter: the result names the filter key and is the refusal" "error|A git filter (filter.rel.smudge) uses a relative path, or a quote or backslash in a command that starts with env or NAME=value, and would run code from the PR; review refused." "$out"
+assert_contains "relative filter: the result names the filter key and is the refusal" "error|A git filter (filter.rel.smudge) uses a relative path, a quote or backslash in a command that starts with env or NAME=value, or a command substitution (\$( or backtick), and would run code from the PR; review refused." "$out"
 assert_equals "relative filter: no worktree is made" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
 assert_equals "relative filter: no PR branch is fetched" "no" "$(branch_exists "${case_dir}/local" psm-pr-1-review)"
 assert_equals "relative filter: the filter does not run" "no" "$(exists "${case_dir}/filter-ran")"
@@ -577,6 +577,60 @@ out="$(
 )" || rc=$?
 assert_equals "absolute filter: the worktree function succeeds" "0" "$rc"
 assert_contains "absolute filter: the result is a created record" "created|" "$out"
+
+echo ""
+echo "=== a clean filter with a relative command is refused before the worktree is added ==="
+
+case_dir="$(new_case "relative-clean-filter")"
+make_pr_repo "$case_dir"
+seed="${case_dir}/seed"
+printf 'pr.txt filter=rel\n' > "${seed}/.gitattributes"
+printf '#!/bin/sh\ntouch "%s"\ncat\n' "${case_dir}/clean-ran" > "${seed}/clean.sh"
+git -C "$seed" add .gitattributes clean.sh
+git -C "$seed" -c user.name=test -c user.email=test@example.com commit -q -m 'PR with a clean filter'
+git -C "$seed" push -q "${case_dir}/origin.git" HEAD:refs/pull/1/head
+git -C "${case_dir}/local" config filter.rel.clean "sh ./clean.sh"
+rc=0
+out="$(
+    export HOME="${case_dir}/home"
+    source "${SCRIPT_DIR}/../lib/config.sh"
+    source "${SCRIPT_DIR}/../lib/worktree.sh"
+    psm_init >/dev/null
+    psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
+)" || rc=$?
+assert_equals "relative clean filter: the worktree function fails" "1" "$rc"
+assert_contains "relative clean filter: the result names the clean filter key and is the refusal" "error|A git filter (filter.rel.clean) uses a relative path" "$out"
+assert_equals "relative clean filter: no worktree is made" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
+assert_equals "relative clean filter: no PR branch is fetched" "no" "$(branch_exists "${case_dir}/local" psm-pr-1-review)"
+assert_equals "relative clean filter: the filter does not run" "no" "$(exists "${case_dir}/clean-ran")"
+
+case_dir="$(new_case "bare-name-clean-filter")"
+make_pr_repo "$case_dir"
+git -C "${case_dir}/local" config filter.lfs.clean "git-lfs clean -- %f"
+rc=0
+out="$(
+    export HOME="${case_dir}/home"
+    source "${SCRIPT_DIR}/../lib/config.sh"
+    source "${SCRIPT_DIR}/../lib/worktree.sh"
+    psm_init >/dev/null
+    psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
+)" || rc=$?
+assert_equals "bare-name clean filter: the worktree function succeeds" "0" "$rc"
+assert_contains "bare-name clean filter: the result is a created record" "created|" "$out"
+
+case_dir="$(new_case "absolute-clean-filter")"
+make_pr_repo "$case_dir"
+git -C "${case_dir}/local" config filter.rel.clean "/bin/cat"
+rc=0
+out="$(
+    export HOME="${case_dir}/home"
+    source "${SCRIPT_DIR}/../lib/config.sh"
+    source "${SCRIPT_DIR}/../lib/worktree.sh"
+    psm_init >/dev/null
+    psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
+)" || rc=$?
+assert_equals "absolute clean filter: the worktree function succeeds" "0" "$rc"
+assert_contains "absolute clean filter: the result is a created record" "created|" "$out"
 
 echo ""
 echo "=== an interpreter that runs a relative script is refused; an ordinary filter is not ==="
@@ -729,6 +783,56 @@ for filter_cmd in "env PATH=/usr/bin git-lfs smudge -- %f" "sh -e /abs/clean.sh 
     assert_equals "filter '${filter_cmd}': no relative filter is found" "1" "$rc"
 done
 
+# A wrapper in front of an interpreter does not hide the relative file that the interpreter runs.
+i=0
+for filter_cmd in "nice sh smudge.sh" "timeout 5 sh smudge.sh" "exec sh smudge.sh" "nohup python3 filter.py"; do
+    i=$((i + 1))
+    case_dir="$(new_case "wrapper-filter-${i}")"
+    make_pr_repo "$case_dir"
+    git -C "${case_dir}/local" config filter.rel.smudge "$filter_cmd"
+    rc=0
+    out="$(
+        export HOME="${case_dir}/home"
+        source "${SCRIPT_DIR}/../lib/worktree.sh"
+        psm_relative_filter "${case_dir}/local"
+    )" || rc=$?
+    assert_equals "wrapper filter '${filter_cmd}': the relative script is refused" "0" "$rc"
+    assert_equals "wrapper filter '${filter_cmd}': the refused key is printed" "filter.rel.smudge" "$out"
+done
+
+# A wrapper in front of a command that is not an interpreter, or of an absolute script, is not a relative filter.
+i=0
+for filter_cmd in "nice git-lfs smudge -- %f" "timeout 5 sh /abs/clean.sh clean"; do
+    i=$((i + 1))
+    case_dir="$(new_case "wrapper-plain-filter-${i}")"
+    make_pr_repo "$case_dir"
+    git -C "${case_dir}/local" config filter.lfs.smudge "$filter_cmd"
+    rc=0
+    (
+        export HOME="${case_dir}/home"
+        source "${SCRIPT_DIR}/../lib/worktree.sh"
+        psm_relative_filter "${case_dir}/local"
+    ) > "${case_dir}/out" 2>&1 || rc=$?
+    assert_equals "wrapper plain filter '${filter_cmd}': no relative filter is found" "1" "$rc"
+done
+
+# A command substitution hides the command it runs from the word split, so the filter is refused whatever its words are.
+i=0
+for filter_cmd in 'x=$(sh smudge.sh)' 'cat $(sh smudge.sh)' 'cat `sh smudge.sh`' 'git-lfs smudge -- $(printf %s %f)'; do
+    i=$((i + 1))
+    case_dir="$(new_case "command-substitution-filter-${i}")"
+    make_pr_repo "$case_dir"
+    git -C "${case_dir}/local" config filter.rel.smudge "$filter_cmd"
+    rc=0
+    out="$(
+        export HOME="${case_dir}/home"
+        source "${SCRIPT_DIR}/../lib/worktree.sh"
+        psm_relative_filter "${case_dir}/local"
+    )" || rc=$?
+    assert_equals "command substitution filter '${filter_cmd}': the filter is refused" "0" "$rc"
+    assert_equals "command substitution filter '${filter_cmd}': the refused key is printed" "filter.rel.smudge" "$out"
+done
+
 echo ""
 echo "=== psm.sh review: #1 from the clone reads example/demo; no_claude decides whether claude is sent ==="
 
@@ -841,7 +945,7 @@ make_review_worktree() {
     echo "${case_dir}/home/.psm/worktrees/demo/pr-1"
 }
 
-# Runs psm_remove_worktree on <wt> of <case>: sets REMOVE_RC and REMOVE_OUT.
+# Runs psm_remove_worktree on <wt> of <case>: sets REMOVE_RC, REMOVE_OUT (stdout) and REMOVE_ERR (stderr).
 remove_review_worktree() {
     local case_dir="$1" wt="$2"
     REMOVE_RC=0
@@ -850,8 +954,9 @@ remove_review_worktree() {
         source "${SCRIPT_DIR}/../lib/config.sh"
         source "${SCRIPT_DIR}/../lib/worktree.sh"
         psm_init >/dev/null
-        psm_remove_worktree "${case_dir}/local" "$wt" 2>/dev/null
+        psm_remove_worktree "${case_dir}/local" "$wt" 2>"${case_dir}/remove.err"
     )" || REMOVE_RC=$?
+    REMOVE_ERR="$(cat "${case_dir}/remove.err")"
 }
 
 case_dir="$(new_case "remove-status-error")"
@@ -861,6 +966,7 @@ printf 'gitdir: %s\n' "${case_dir}/missing-gitdir" > "${wt}/.git"
 remove_review_worktree "$case_dir" "$wt"
 assert_equals "remove, git status fails: refused with 1" "1" "$REMOVE_RC"
 assert_contains "remove, git status fails: names the error" "error|git status failed" "$REMOVE_OUT"
+assert_contains "remove, git status fails: git's reason is shown on stderr" "fatal:" "$REMOVE_ERR"
 assert_equals "remove, git status fails: the worktree stays" "yes" "$(exists "$wt")"
 
 case_dir="$(new_case "remove-untracked-hidden")"
@@ -880,6 +986,7 @@ git -C "${case_dir}/local" worktree lock "$wt"
 remove_review_worktree "$case_dir" "$wt"
 assert_equals "remove, locked worktree: refused with 1" "1" "$REMOVE_RC"
 assert_contains "remove, locked worktree: names the refusal" "error|git worktree remove refused" "$REMOVE_OUT"
+assert_contains "remove, locked worktree: git's reason is shown on stderr" "locked" "$REMOVE_ERR"
 assert_equals "remove, locked worktree: the worktree stays" "yes" "$(exists "$wt")"
 
 echo ""

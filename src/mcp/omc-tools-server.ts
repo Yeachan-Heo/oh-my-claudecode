@@ -19,6 +19,7 @@ import { createCompressTools } from "../tools/compress-tools.js";
 import { createSandboxTools } from "../tools/sandbox/sandbox-tools.js";
 import { allTools as registryTools } from "./tool-registry.js";
 import { filterDisabledTools, tagCategory } from "./disable-tools.js";
+import { withWriteOrigin } from "../lib/write-origin.js";
 export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js";
 
 export interface OmcToolContext {
@@ -36,6 +37,12 @@ interface ToolDef {
   handler: (args: unknown, context?: OmcToolContext) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
 }
 
+
+/** The `workingDirectory` argument of a call when it is a non-empty string; the directory the call writes from. */
+function workingDirectoryOf(args: unknown): string | undefined {
+  const workingDirectory = typeof args === "object" && args !== null ? (args as { workingDirectory?: unknown }).workingDirectory : undefined;
+  return typeof workingDirectory === "string" && workingDirectory.length > 0 ? workingDirectory : undefined;
+}
 
 // Aggregate all custom tools with category metadata (full list, unfiltered)
 const interopToolsEnabled = process.env.OMC_INTEROP_TOOLS_ENABLED === '1';
@@ -99,7 +106,12 @@ export function createOmcToolsServer(context?: OmcToolContext) {
         inputSchema: def.schema as Parameters<typeof tool>[2],
         ...(def._meta ? { _meta: def._meta } : {}),
       },
-      async (args: unknown) => await def.handler(args, context)
+      async (args: unknown) => {
+        // A call without its own workingDirectory writes from the session directory.
+        const workingDirectory = workingDirectoryOf(args) ?? context?.workingDirectory;
+        const call = () => def.handler(args, context);
+        return await (workingDirectory === undefined ? call() : withWriteOrigin(resolve(workingDirectory), call));
+      }
     );
     const describe = def.describe;
     if (describe) {
