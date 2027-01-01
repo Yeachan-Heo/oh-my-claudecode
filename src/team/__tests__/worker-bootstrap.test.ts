@@ -88,13 +88,37 @@ describe('worker-bootstrap', () => {
       expect(`[OMC_TMUX_INJECT] ${withoutClosing}`.length).toBeLessThanOrEqual(200);
     });
 
-    it('names the relative mailbox path for a repository-root leader and the plain omc read command when the absolute path overflows', () => {
+    it('names the read command for a repository-root leader and keeps it when the absolute path overflows', () => {
       delete process.env.CLAUDE_PLUGIN_ROOT;
       const teamName = 'demo';
-      expect(generateLeaderMailboxTriggerMessage(teamName))
-        .toBe('1 new msg(s). Read .omc/state/team/demo/mailbox/leader-fixed.json, act now, report concrete progress.');
-      expect(generateLeaderMailboxTriggerMessage(teamName, `${longRoot}/demo`))
-        .toBe(`1 new msg(s): run omc team api mailbox-list --input '{"team_name":"demo","worker":"leader-fixed"}' --json, act and report progress.`);
+      const readSentence = `1 new msg(s): run omc team api mailbox-list --input '{"team_name":"demo","worker":"leader-fixed"}' --json, act and report progress.`;
+      expect(generateLeaderMailboxTriggerMessage(teamName)).toBe(readSentence);
+      expect(generateLeaderMailboxTriggerMessage(teamName, `${longRoot}/demo`)).toBe(readSentence);
+    });
+
+    it('names a short absolute mailbox path with the mark-delivered clause', () => {
+      expect(generateLeaderMailboxTriggerMessage('demo', '$OMC_TEAM_STATE_ROOT'))
+        .toBe('1 new msg(s): check $OMC_TEAM_STATE_ROOT/mailbox/leader-fixed.json, act, mark it delivered and report progress.');
+    });
+
+    it('drops the mark-delivered clause before it drops the mailbox path', () => {
+      const root = `/${'r'.repeat(98)}`;
+      const path = `${root}/mailbox/leader-fixed.json`;
+      const marked = `1 new msg(s): check ${path}, act, mark it delivered and report progress.`;
+      const plain = `1 new msg(s): check ${path}, act and report progress.`;
+      expect(`[OMC_TMUX_INJECT] ${marked}`.length).toBeGreaterThan(200);
+      expect(`[OMC_TMUX_INJECT] ${plain}`.length).toBeLessThanOrEqual(200);
+      expect(generateLeaderMailboxTriggerMessage('demo', root)).toBe(plain);
+    });
+
+    it('keeps the bridge-prefixed trigger within the injection limit for every team name length', () => {
+      process.env.CLAUDE_PLUGIN_ROOT = '/plugin-root';
+      process.env.PATH = '';
+      for (let length = 2; length <= 30; length += 1) {
+        const teamName = 'a'.repeat(length);
+        const trigger = generateLeaderMailboxTriggerMessage(teamName, `${longRoot}/${teamName}`);
+        expect(`[OMC_TMUX_INJECT] ${trigger}`.length).toBeLessThanOrEqual(200);
+      }
     });
   });
 
@@ -106,6 +130,13 @@ describe('worker-bootstrap', () => {
       expect(generateMailboxTriggerMessage('test-team', 'worker-1', 2)).toContain('.omc/state/team/test-team/mailbox/worker-1.json');
       expect(generateMailboxTriggerMessage('test-team', 'worker-1', 2)).toContain('act now');
       expect(generateMailboxTriggerMessage('test-team', 'worker-1', 2)).toContain('concrete progress');
+    });
+
+    it('tells a worker to mark a read mailbox message delivered in both trigger forms', () => {
+      expect(generateMailboxTriggerMessage('test-team', 'worker-1', 2))
+        .toBe('2 new msg(s). Read .omc/state/team/test-team/mailbox/worker-1.json, act now, mark it delivered, report concrete progress.');
+      expect(generateMailboxTriggerMessage('test-team', 'worker-1', 2, '$OMC_TEAM_STATE_ROOT'))
+        .toBe('2 new msg(s): check $OMC_TEAM_STATE_ROOT/mailbox/worker-1.json, act, mark it delivered and report progress.');
     });
 
     it('keeps trigger messages under sendToWorker 200-char limit even with long names', () => {
@@ -594,6 +625,16 @@ describe('worker-bootstrap', () => {
         const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'gemini' });
         const [poll] = bashBlocks(protocol).filter(block => block.includes('"include_delivered":false'));
         expect(poll!).toMatch(/^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api mailbox-list --input '\{"team_name":"test-team","worker":"worker-1","include_delivered":false\}' --json$/);
+      });
+
+      it('tells every worker to mark a read message delivered once, in the protocol and the overlay', () => {
+        const sentence = 'After you have read a message, mark it with the mark-delivered command.';
+        for (const agentType of ['claude', 'codex', 'gemini'] as const) {
+          const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType });
+          const overlay = generateWorkerOverlay({ ...baseParams, agentType });
+          expect(count(protocol, sentence)).toBe(1);
+          expect(count(overlay, sentence)).toBe(1);
+        }
       });
 
       it('keeps the mailbox commands once in the overlay, taken from the protocol', () => {

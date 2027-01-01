@@ -6,16 +6,31 @@
  * A message is unread while none of its delivery fields is set (`isUndelivered`). Its kind is `ack`,
  * `report` or `question` (`messageKind`). A question to the leader stays open until the leader answers
  * the asker directly or sets `answered_at`; a delivery receipt alone does not close it.
+ *
+ * `describeUnreadMail` turns the unread work into the lines `omc team status` prints: worker messages
+ * that have waited more than five minutes, and the leader's reports and open questions with the commands
+ * that read, mark and answer them.
  */
 
 import { readFile, readdir } from 'fs/promises';
 import { existsSync } from 'fs';
 import { join } from 'path';
-import type { TeamMessageKind } from './types.js';
+import type { TeamDispatchRequest, TeamMessageKind } from './types.js';
 import { absPath, TeamPaths } from './state-paths.js';
+import { listDispatchRequests } from './dispatch-queue.js';
+import { MAILBOX_REASON_TEXT } from './mailbox-reasons.js';
+import { formatOmcCliInvocation, resolveOmcCliPrefix } from '../utils/omc-cli-rendering.js';
+import { renderTeamApiText } from '../../scripts/lib/team-api-text-command.mjs';
 
 const LEADER_WORKER = 'leader-fixed';
 const TASK_FILE = /^(task-)?(\d{1,20})\.json$/;
+/** A message to a worker is reported only once it has waited longer than this. */
+const WORKER_UNREAD_AFTER_MS = 5 * 60_000;
+/** Unread messages listed per worker; the rest are counted in a `more=` line. */
+const WORKER_UNREAD_LINES = 3;
+/** Characters of a message body shown on a status line. */
+const PREVIEW_CHARS = 60;
+const ANSWER_PLACEHOLDER = '<answer>';
 
 export interface OpenLeaderQuestion {
   messageId: string;
@@ -122,7 +137,7 @@ async function readJsonRecord(filePath: string): Promise<Record<string, unknown>
   }
 }
 
-/** Names of the team's workers from config.json; empty when the config is missing or unreadable. */
+/** Names of the team's workers from config.json, in config order; empty when the config is missing or unreadable. */
 async function readWorkerNames(teamName: string, cwd: string): Promise<Set<string>> {
   const config = await readJsonRecord(absPath(cwd, TeamPaths.config(teamName)));
   const workers: unknown = config?.workers;
@@ -157,9 +172,9 @@ async function readTaskStatusesByOwner(teamName: string, cwd: string): Promise<M
   return statuses;
 }
 
-/** The leader's mailbox: its canonical JSON when that yields a message array, else the legacy JSONL. */
-async function readLeaderMailbox(teamName: string, cwd: string): Promise<unknown[]> {
-  const canonical = absPath(cwd, TeamPaths.mailbox(teamName, LEADER_WORKER));
+/** A team mailbox's messages: its canonical JSON when that yields a message array, else the legacy JSONL. */
+async function readMailbox(teamName: string, cwd: string, worker: string): Promise<unknown[]> {
+  const canonical = absPath(cwd, TeamPaths.mailbox(teamName, worker));
   return (await readMailboxFileMessages(canonical)) ?? readMailboxFileMessagesJsonl(`${canonical.slice(0, -'.json'.length)}.jsonl`);
 }
 
@@ -177,9 +192,43 @@ function isOpenLeaderQuestion(
   return statuses.length === 0 || statuses.some((status) => status !== 'completed' && status !== 'failed');
 }
 
-function createdAtTime(message: unknown): number {
-  const time = Date.parse(fieldOf(message, 'created_at'));
-  return Number.isFinite(time) ? time : 0;
+/** The time a message was created, in milliseconds; NaN when `created_at` is missing or not a date. */
+function messageTime(message: unknown): number {
+  return Date.parse(fieldOf(message, 'created_at'));
+}
+
+/** Oldest first. A message without a valid time sorts as the epoch. */
+function byCreatedAt(a: unknown, b: unknown): number {
+  const timeA = messageTime(a);
+  const timeB = messageTime(b);
+  return (Number.isFinite(timeA) ? timeA : 0) - (Number.isFinite(timeB) ? timeB : 0);
+}
+
+interface LeaderInbox {
+  /** Open questions to the leader, oldest first. */
+  questions: unknown[];
+  /** Unread reports to the leader, oldest first: not an ack, not answered, not an open question. */
+  reports: unknown[];
+}
+
+/** The leader's open questions and unread reports. An unreadable config, task or mailbox gives empty lists. */
+async function readLeaderInbox(teamName: string, cwd: string): Promise<LeaderInbox> {
+  const workers = await readWorkerNames(teamName, cwd);
+  const statusesByOwner = await readTaskStatusesByOwner(teamName, cwd);
+  const inbox = (await readMailbox(teamName, cwd, LEADER_WORKER)).filter(
+    (message) => messageToWorker(message) === LEADER_WORKER,
+  );
+  const isOpen = (message: unknown): boolean => isOpenLeaderQuestion(message, workers, statusesByOwner);
+  return {
+    questions: inbox.filter(isOpen).sort(byCreatedAt),
+    reports: inbox
+      .filter((message) =>
+        isUndelivered(message)
+        && messageKind(message) !== 'ack'
+        && fieldOf(message, 'answered_at').trim() === ''
+        && !isOpen(message))
+      .sort(byCreatedAt),
+  };
 }
 
 /**
@@ -187,17 +236,135 @@ function createdAtTime(message: unknown): number {
  * A delivery receipt does not close a question; `answered_at` and the leader's direct reply do.
  */
 export async function listOpenLeaderQuestions(teamName: string, cwd: string): Promise<OpenLeaderQuestion[]> {
-  const workers = await readWorkerNames(teamName, cwd);
-  if (workers.size === 0) return [];
-  const statusesByOwner = await readTaskStatusesByOwner(teamName, cwd);
-  const messages = await readLeaderMailbox(teamName, cwd);
-  return messages
-    .filter((message) => isOpenLeaderQuestion(message, workers, statusesByOwner))
-    .sort((a, b) => createdAtTime(a) - createdAtTime(b))
-    .map((message) => ({
-      messageId: messageId(message),
-      fromWorker: messageFromWorker(message),
-      body: fieldOf(message, 'body'),
-      createdAt: fieldOf(message, 'created_at'),
-    }));
+  const { questions } = await readLeaderInbox(teamName, cwd);
+  return questions.map((message) => ({
+    messageId: messageId(message),
+    fromWorker: messageFromWorker(message),
+    body: fieldOf(message, 'body'),
+    createdAt: fieldOf(message, 'created_at'),
+  }));
+}
+
+/** The command that reads the leader's mailbox without delivered messages. It also returns the open questions. */
+export function leaderMailboxListCommand(teamName: string): string {
+  const input = JSON.stringify({ team_name: teamName, worker: LEADER_WORKER, include_delivered: false });
+  return formatOmcCliInvocation(`team api mailbox-list --input '${input}' --json`);
+}
+
+/** The command that marks one message of the leader delivered. */
+export function leaderMarkDeliveredCommand(teamName: string, messageId: string): string {
+  const input = JSON.stringify({ team_name: teamName, worker: LEADER_WORKER, message_id: messageId });
+  return formatOmcCliInvocation(`team api mailbox-mark-delivered --input '${input}' --json`);
+}
+
+/** The text-form command in which the leader answers a worker. The answer goes in the here-document. */
+export function leaderAnswerCommand(teamName: string, worker: string): string {
+  return renderTeamApiText({
+    prefix: resolveOmcCliPrefix(),
+    operation: 'send-message',
+    input: { team_name: teamName, from_worker: LEADER_WORKER, to_worker: worker },
+    field: 'body',
+    text: ANSWER_PLACEHOLDER,
+    jsonOutput: true,
+  });
+}
+
+/**
+ * The age of a message at `now`: minutes below an hour, hours below a day, then days.
+ * A missing or invalid time gives `unknown`.
+ */
+function formatAge(time: number, now: number): string {
+  if (!Number.isFinite(time)) return 'unknown';
+  const minutes = Math.max(0, Math.floor((now - time) / 60_000));
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  return hours < 24 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
+}
+
+/** The age of the oldest message in the list; `unknown` when none has a valid time. */
+function oldestAge(messages: unknown[], now: number): string {
+  const times = messages.map(messageTime).filter((time) => Number.isFinite(time));
+  return formatAge(Math.min(...times), now);
+}
+
+function isControlCharacter(char: string): boolean {
+  const code = char.codePointAt(0) ?? 0;
+  return code < 0x20 || (code >= 0x7f && code <= 0x9f);
+}
+
+/** The first characters of a message body on one line: whitespace runs become one space and control characters go. */
+function previewText(body: string): string {
+  const flat = [...body.replace(/\s+/g, ' ')].filter((char) => !isControlCharacter(char)).join('').trim();
+  return [...flat].slice(0, PREVIEW_CHARS).join('');
+}
+
+/** What the status says about a worker's unread message: the notification state, or the reason it was not sent. */
+function notificationReason(request: TeamDispatchRequest | undefined): string {
+  if (!request) return 'no notification was recorded';
+  if (request.status === 'notified' || request.status === 'delivered') return 'notified, not marked read yet';
+  const code = request.last_reason?.trim() ?? '';
+  if (code === '') return 'no notification was recorded';
+  return Object.hasOwn(MAILBOX_REASON_TEXT, code) ? `${MAILBOX_REASON_TEXT[code]} (${code})` : code;
+}
+
+/** Worker messages that are still unread after the threshold: the oldest few per worker, then a count of the rest. */
+async function workerUnreadLines(teamName: string, cwd: string, now: number): Promise<string[]> {
+  const requests = await listDispatchRequests(teamName, cwd, { kind: 'mailbox' });
+  const requestByMessage = new Map<string, TeamDispatchRequest>();
+  for (const request of requests) {
+    if (request.message_id) requestByMessage.set(request.message_id, request);
+  }
+
+  const lines: string[] = [];
+  for (const worker of await readWorkerNames(teamName, cwd)) {
+    if (worker === LEADER_WORKER) continue;
+    const unread = (await readMailbox(teamName, cwd, worker))
+      .filter((message) => messageToWorker(message) === worker && isUndelivered(message))
+      .filter((message) => {
+        const time = messageTime(message);
+        return !Number.isFinite(time) || now - time > WORKER_UNREAD_AFTER_MS;
+      })
+      .sort(byCreatedAt);
+    for (const message of unread.slice(0, WORKER_UNREAD_LINES)) {
+      const id = messageId(message);
+      const reason = notificationReason(requestByMessage.get(id));
+      const preview = previewText(fieldOf(message, 'body'));
+      lines.push(
+        `unread worker=${worker} age=${formatAge(messageTime(message), now)} from=${messageFromWorker(message) || 'unknown'}`
+        + ` message_id=${id || 'unknown'} reason=${JSON.stringify(reason)} text=${JSON.stringify(preview)}`,
+      );
+    }
+    if (unread.length > WORKER_UNREAD_LINES) lines.push(`unread worker=${worker} more=${unread.length - WORKER_UNREAD_LINES}`);
+  }
+  return lines;
+}
+
+/** The leader's unread reports and open questions, each with the command that reads or answers it. Nothing when there are none. */
+async function leaderUnreadLines(teamName: string, cwd: string, now: number): Promise<string[]> {
+  const { questions, reports } = await readLeaderInbox(teamName, cwd);
+  if (questions.length === 0 && reports.length === 0) return [];
+
+  const lines = [
+    `leader_unread reports=${reports.length} questions=${questions.length} oldest=${oldestAge([...reports, ...questions], now)}`,
+    `read: ${leaderMailboxListCommand(teamName)}`,
+    `mark handled: ${leaderMarkDeliveredCommand(teamName, '<message_id>')}`,
+  ];
+  for (const question of questions) {
+    const worker = messageFromWorker(question);
+    const preview = previewText(fieldOf(question, 'body'));
+    lines.push(`question worker=${worker} age=${formatAge(messageTime(question), now)} text=${JSON.stringify(preview)}`);
+    lines.push(...leaderAnswerCommand(teamName, worker).split('\n'));
+  }
+  return lines;
+}
+
+/**
+ * The lines that show unread mail in `omc team status`: worker messages older than five minutes, oldest first,
+ * then the leader's unread reports and open questions. Empty when nothing is unread.
+ */
+export async function describeUnreadMail(teamName: string, cwd: string, now = Date.now()): Promise<string[]> {
+  return [
+    ...(await workerUnreadLines(teamName, cwd, now)),
+    ...(await leaderUnreadLines(teamName, cwd, now)),
+  ];
 }

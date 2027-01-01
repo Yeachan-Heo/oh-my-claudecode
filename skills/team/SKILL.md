@@ -365,7 +365,8 @@ When all real tasks (non-internal) are completed or failed:
 
 1. **Verify results** -- Check that all real tasks (non-internal) are marked `completed` in TodoWrite or the active task-list surface. For a verification or measurement result, drop any result that omits the exact SHAs or method its brief names and respawn that worker once through the active team surface. After a second miss, record an explicit non-pass gap; a completion summary is not a pass.
 2. **Sentinel readiness** -- Only when the raw config sets `guards.sentinel.enabled` to `true` (read the files as Step 7.7 of `skills/ralph/SKILL.md` describes). First write `.omc/state/factcheck/claims.json` from this run's facts, in the format of Step 7.7 of `skills/ralph/SKILL.md`, then run `omc factcheck --claims .omc/state/factcheck/claims.json` from the project root, then run `omc factcheck readiness`. A gate that did not run stays `false`. A FAIL verdict or a not-ready result is a blocker: report it with the command output and the missing evidence, then continue with shutdown and cleanup. Do not loop back to team-fix for it and do not announce success.
-3. **Shutdown teammates** -- Send `shutdown_request` to each active teammate through the active team surface:
+3. **Leader mailbox** -- For omc team workers, run omc team status and read and mark every unread report first.
+4. **Shutdown teammates** -- Send `shutdown_request` to each active teammate through the active team surface:
    ```json
    {
      "type": "shutdown_request",

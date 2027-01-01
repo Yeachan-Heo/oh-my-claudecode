@@ -39,6 +39,18 @@ vi.mock('../../../team/mailbox-redrive.js', () => ({
   redriveMailboxNotifications: redriveMocks.redriveMailboxNotifications,
 }));
 
+const unreadMocks = vi.hoisted(() => ({
+  describeUnreadMail: vi.fn(async (): Promise<string[]> => []),
+}));
+
+vi.mock('../../../team/mailbox-unread.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../team/mailbox-unread.js')>();
+  return {
+    ...actual,
+    describeUnreadMail: unreadMocks.describeUnreadMail,
+  };
+});
+
 type SnapshotWorker = TeamSnapshotV2['workers'][number];
 
 const NOW = Date.now();
@@ -323,6 +335,55 @@ describe('teamCommand status attention lines', () => {
       expect(lines.some((line) => line.startsWith('leader_next_action='))).toBe(true);
       expect(lines.some((line) => line.startsWith('mail_retry '))).toBe(false);
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('redrive failed'));
+      expect(process.exitCode).toBe(0);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('prints the unread mail lines after mail_retry and before the leader line', async () => {
+    runtimeV2Mocks.monitorTeamV2.mockResolvedValue(snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'] })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    ));
+    redriveMocks.redriveMailboxNotifications.mockResolvedValueOnce({ attempted: 1, notified: 1 });
+    unreadMocks.describeUnreadMail.mockResolvedValueOnce([
+      'unread worker=worker-1 age=12m from=leader-fixed message_id=m1 reason="the pane is in copy mode (pane_in_copy_mode)" text="hello"',
+      'leader_unread reports=1 questions=0 oldest=1h',
+    ]);
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['status', 'fix-the-bug']);
+
+    expect(unreadMocks.describeUnreadMail).toHaveBeenCalledWith('fix-the-bug', expect.any(String), expect.any(Number));
+    const lines = logSpy.mock.calls.flat() as string[];
+    const mailIndex = lines.indexOf('mail_retry attempted=1 notified=1');
+    const unreadIndex = lines.findIndex((line) => line.startsWith('unread worker=worker-1 '));
+    const leaderUnreadIndex = lines.findIndex((line) => line.startsWith('leader_unread '));
+    const nextActionIndex = lines.findIndex((line) => line.startsWith('leader_next_action='));
+    expect(mailIndex).toBeGreaterThanOrEqual(0);
+    expect(mailIndex).toBeLessThan(unreadIndex);
+    expect(unreadIndex).toBeLessThan(leaderUnreadIndex);
+    expect(leaderUnreadIndex).toBeLessThan(nextActionIndex);
+  });
+
+  it('keeps the status output when reading the unread mail fails', async () => {
+    runtimeV2Mocks.monitorTeamV2.mockResolvedValue(snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'] })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    ));
+    unreadMocks.describeUnreadMail.mockRejectedValueOnce(new Error('unread read failed'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const { teamCommand } = await import('../team.js');
+
+      await teamCommand(['status', 'fix-the-bug']);
+
+      const lines = logSpy.mock.calls.flat() as string[];
+      expect(lines.some((line) => line.startsWith('tasks: total='))).toBe(true);
+      expect(lines.some((line) => line.startsWith('leader_next_action='))).toBe(true);
+      expect(lines.some((line) => line.startsWith('unread ') || line.startsWith('leader_unread '))).toBe(false);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('unread read failed'));
       expect(process.exitCode).toBe(0);
     } finally {
       warn.mockRestore();

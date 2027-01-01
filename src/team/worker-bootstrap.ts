@@ -90,18 +90,33 @@ export function generatePromptModeStartupPrompt(
   return cliOutputContract ? `${base}\n${cliOutputContract}` : base;
 }
 
+/**
+ * A mailbox trigger that names the mailbox path. With `markDelivered` it also asks the reader to mark the message delivered.
+ */
+function mailboxPathTrigger(
+  teamName: string,
+  workerName: string,
+  count: number,
+  teamStateRoot: string,
+  markDelivered: boolean,
+): string {
+  const normalizedCount = Number.isFinite(count) ? Math.max(1, Math.floor(count)) : 1;
+  const mailboxPath = buildTeamStateInstructionPath(teamName, teamStateRoot, 'mailbox', `${workerName}.json`);
+  if (teamStateRoot !== DEFAULT_INSTRUCTION_STATE_ROOT) {
+    const act = markDelivered ? 'act, mark it delivered and report progress' : 'act and report progress';
+    return `${normalizedCount} new msg(s): check ${mailboxPath}, ${act}.`;
+  }
+  const act = markDelivered ? 'act now, mark it delivered, report concrete progress' : 'act now, report concrete progress';
+  return `${normalizedCount} new msg(s). Read ${mailboxPath}, ${act}.`;
+}
+
 export function generateMailboxTriggerMessage(
   teamName: string,
   workerName: string,
   count = 1,
   teamStateRoot = DEFAULT_INSTRUCTION_STATE_ROOT,
 ): string {
-  const normalizedCount = Number.isFinite(count) ? Math.max(1, Math.floor(count)) : 1;
-  const mailboxPath = buildTeamStateInstructionPath(teamName, teamStateRoot, 'mailbox', `${workerName}.json`);
-  if (teamStateRoot !== DEFAULT_INSTRUCTION_STATE_ROOT) {
-    return `${normalizedCount} new msg(s): check ${mailboxPath}, act and report progress.`;
-  }
-  return `${normalizedCount} new msg(s). Read ${mailboxPath}, act now, report concrete progress.`;
+  return mailboxPathTrigger(teamName, workerName, count, teamStateRoot, true);
 }
 
 // Leader injection takes at most 200 characters and prepends an 18-character marker (see tmux-session.ts).
@@ -113,23 +128,27 @@ function fitsLeaderInjection(trigger: string): boolean {
 }
 
 /**
- * Trigger for a leader mailbox message. It names the mailbox path, which is absolute when the leader runs outside the
- * repository root. When that path would overflow the leader injection, it names the read command instead, with the
- * `omc` or plugin-bridge prefix from `formatOmcCliInvocation`. The closing ` act and report progress.` is dropped only
- * when the sentence would overflow the injection with it, which the longer bridge prefix does for long team names.
+ * Trigger for a leader mailbox message. With the default state root it always names the read command, with the `omc` or
+ * plugin-bridge prefix from `formatOmcCliInvocation`. The closing ` act and report progress.` is dropped only when the
+ * sentence would overflow the injection with it, which the longer bridge prefix does for long team names. With an absolute
+ * root it names the mailbox path, because a CLI run from another directory may not find the team: the path carries
+ * `mark it delivered` when that fits, and goes without it when only that fits; otherwise it falls back to the read command.
  */
 export function generateLeaderMailboxTriggerMessage(
   teamName: string,
   teamStateRoot = DEFAULT_INSTRUCTION_STATE_ROOT,
   count = 1,
 ): string {
-  const pathTrigger = generateMailboxTriggerMessage(teamName, 'leader-fixed', count, teamStateRoot);
-  if (fitsLeaderInjection(pathTrigger)) return pathTrigger;
   const normalizedCount = Number.isFinite(count) ? Math.max(1, Math.floor(count)) : 1;
   const readCommand = formatOmcCliInvocation(`team api mailbox-list --input '{"team_name":"${teamName}","worker":"leader-fixed"}' --json`);
   const fullSentence = `${normalizedCount} new msg(s): run ${readCommand}, act and report progress.`;
-  if (fitsLeaderInjection(fullSentence)) return fullSentence;
-  return `${normalizedCount} new msg(s): run ${readCommand}.`;
+  const readSentence = fitsLeaderInjection(fullSentence) ? fullSentence : `${normalizedCount} new msg(s): run ${readCommand}.`;
+  if (teamStateRoot === DEFAULT_INSTRUCTION_STATE_ROOT) return readSentence;
+  const markedPath = mailboxPathTrigger(teamName, 'leader-fixed', count, teamStateRoot, true);
+  if (fitsLeaderInjection(markedPath)) return markedPath;
+  const plainPath = mailboxPathTrigger(teamName, 'leader-fixed', count, teamStateRoot, false);
+  if (fitsLeaderInjection(plainPath)) return plainPath;
+  return readSentence;
 }
 
 /** Free text and JSON reach `omc team api` through a quoted here-document, which the shell never expands. */
@@ -225,6 +244,7 @@ export function renderWorkerMessageProtocol(params: { teamName: string; workerNa
     'The answer is a message from leader-fixed that is newer than your question.',
     ...answerLines,
     '',
+    'After you have read a message, mark it with the mark-delivered command.',
     `- Check mailbox: \`${mailboxListCommand}\``,
     `- Mark delivered: \`${mailboxDeliveredCommand}\``,
   ].join('\n');
