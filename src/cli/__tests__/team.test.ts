@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
-import { join } from 'path';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { delimiter, join } from 'path';
 import { execFileSync } from 'child_process';
 import { homedir, tmpdir } from 'os';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -12,14 +12,27 @@ const INSTANCE_ID = '11111111-1111-4111-8111-111111111111';
 // isProcessIdentityDead rejects foreign-platform tokens (e.g. linux:* on win32).
 const DEAD_OWNER_START_IDENTITY = process.platform === 'darwin' ? 'darwin:99999:0' : `${process.platform}:99999`;
 
-const mocks = vi.hoisted(() => ({ shutdownTeamV2: vi.fn(), startTeamV2: vi.fn(), monitorTeamV2: vi.fn() }));
-
-vi.mock('../../team/runtime-v2.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../team/runtime-v2.js')>()),
-  shutdownTeamV2: mocks.shutdownTeamV2,
-  startTeamV2: mocks.startTeamV2,
-  monitorTeamV2: mocks.monitorTeamV2,
+const mocks = vi.hoisted(() => ({
+  shutdownTeamV2: vi.fn(),
+  startTeamV2: vi.fn(),
+  monitorTeamV2: vi.fn(),
+  /** Hosts added to the config the plan is resolved from; the CLI does not parse the `@host` argument yet. */
+  extraWorkerHosts: undefined as Array<{ name: string; workspace?: string } | undefined> | undefined,
 }));
+
+vi.mock('../../team/runtime-v2.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../team/runtime-v2.js')>();
+  return {
+    ...actual,
+    shutdownTeamV2: mocks.shutdownTeamV2,
+    startTeamV2: mocks.startTeamV2,
+    monitorTeamV2: mocks.monitorTeamV2,
+    resolveTeamStartupPlan: (
+      config: Parameters<typeof actual.resolveTeamStartupPlan>[0],
+      deps: Parameters<typeof actual.resolveTeamStartupPlan>[1],
+    ) => actual.resolveTeamStartupPlan(mocks.extraWorkerHosts === undefined ? config : { ...config, workerHosts: mocks.extraWorkerHosts }, deps),
+  };
+});
 
 // The start resolves the agent binary; the test machine may not have Claude Code installed.
 vi.mock('../../team/cli-detection.js', async (importOriginal) => ({
@@ -73,6 +86,7 @@ describe('team cli', () => {
     mocks.shutdownTeamV2.mockReset();
     mocks.startTeamV2.mockReset();
     mocks.monitorTeamV2.mockReset();
+    mocks.extraWorkerHosts = undefined;
     process.exitCode = 0;
     for (const projectDir of projectDirs.splice(0)) rmSync(projectDir, { recursive: true, force: true });
   });
@@ -446,5 +460,37 @@ describe('team cli', () => {
     const options = mocks.startTeamV2.mock.calls[0]?.[0] as object | undefined;
     expect(options).toBeDefined();
     expect(Object.keys(options ?? {})).not.toContain('repos');
+  });
+
+  it('shows a remote worker with its host and folder in the dry run, and starts nothing', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    enterProject('omc-team-cli-dry-run-host-');
+    const registry = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-team-cli-registry-')));
+    projectDirs.push(registry);
+    writeFileSync(join(registry, 'ssh-hosts.json'), JSON.stringify([{ name: 'build', host: 'build.example.com' }]));
+    // A fake ssh on PATH records any call. The dry run must leave the marker absent.
+    const fakeBin = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-team-cli-fake-ssh-')));
+    projectDirs.push(fakeBin);
+    const marker = join(fakeBin, 'ssh-called');
+    writeFileSync(join(fakeBin, 'ssh'), `#!/bin/sh\ntouch "${marker}"\n`);
+    chmodSync(join(fakeBin, 'ssh'), 0o755);
+    vi.stubEnv('OMC_HOME', registry);
+    vi.stubEnv('PATH', `${fakeBin}${delimiter}${process.env.PATH ?? ''}`);
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    mocks.extraWorkerHosts = [undefined, { name: 'build', workspace: '/srv/app' }];
+
+    await teamCommand(['--dry-run', '--json', '1:claude,1:codex', 'add a logging line']);
+
+    const preview = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as { configured_agents: Array<Record<string, unknown>> };
+    expect(preview.configured_agents).toEqual([
+      expect.objectContaining({ worker: 'worker-1', agent_type: 'claude' }),
+      expect.objectContaining({ worker: 'worker-2', agent_type: 'codex', host: 'build', workspace: '/srv/app', binary_path: null }),
+    ]);
+    expect(preview.configured_agents[0]).not.toHaveProperty('host');
+    expect(mocks.startTeamV2).not.toHaveBeenCalled();
+    // The fake ssh is a shell script, so only POSIX hosts can run it.
+    if (process.platform !== 'win32') expect(existsSync(marker)).toBe(false);
   });
 });
