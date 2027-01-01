@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
 import { installExternalPushGuard } from '../external-push-guard.js';
@@ -8,6 +8,7 @@ import type { CliAgentType } from '../model-contract.js';
 import { buildRemoteAgentLaunch, type RemoteAgentLaunch } from '../remote-exec-launch.js';
 import { remoteWorkerDir, workerStateRoot } from '../remote-host-store.js';
 import { remoteWorkerId, type RemoteStart, type RemoteWorkerSpec } from '../remote-protocol.js';
+import { removeWithPushGuards } from './push-guard-cleanup.js';
 
 const TEAM = 'team-a';
 const WORKER = 'w1';
@@ -42,7 +43,7 @@ afterEach(() => {
     else process.env[key] = value;
   }
   savedEnv.clear();
-  rmSync(root, { recursive: true, force: true });
+  removeWithPushGuards(root);
 });
 
 function binaryOf(agentType: CliAgentType): string {
