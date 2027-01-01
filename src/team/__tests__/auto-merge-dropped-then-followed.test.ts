@@ -226,6 +226,8 @@ describe('dropped leader lines that the worker changed in several steps', () => 
     ['a list entry', '- fast', '- slow'],
     ['a text in a list', '"fast",', '"slow",'],
     ['a call', 'run();', 'go();'],
+    ['a call with a one-letter name', 'f();', 'enableSlow();'],
+    ['a call with a one-letter name and a number', 'g(1);', 'enableSlow();'],
     ['a setting', 'fast: 1', 'fast: 2'],
     ['a heading', '# Fast', '# Slow'],
   ])('holds a worker that copied %s of a few characters and edited the copy', async (_name, line, edited) => {
@@ -253,6 +255,18 @@ describe('dropped leader lines that the worker changed in several steps', () => 
   ])('when the leader drops `%s` and the worker has `%s` in its place, the worker is %s', async (line, other, result) => {
     const edited = text('first();', other, 'last();');
     expect(await run({ before: plain, dropped: text('first();', line, 'last();'), kept: edited, edits: [{ 'x.ts': edited }] })).toBe(result);
+  });
+
+  it.each([
+    ['f();', 'held'],
+    ['g(1);', 'held'],
+    ['return;', 'merged'],
+  ])('when the leader drops `%s` and the worker moved it to another place before it changed it, the worker is %s', async (line, result) => {
+    const edited = text('first();', ...far, 'enableSlow();', 'last();');
+    expect(await run({
+      before: text('first();', ...far, 'last();'), dropped: text('first();', line, ...far, 'last();'), kept: edited,
+      edits: [{ 'x.ts': text('first();', ...far, line, 'last();') }, { 'x.ts': edited }],
+    })).toBe(result);
   });
 
   it.skipIf(process.platform === 'win32').each([

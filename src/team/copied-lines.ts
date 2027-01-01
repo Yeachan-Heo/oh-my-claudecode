@@ -1,5 +1,5 @@
 // Whether a worker still has lines of a dropped leader commit that it copied to another place, judged from its history.
-import { followedLinesIn, followLines, isStillLine, KEYWORDS, linesSince, topicsOf } from './line-history.js';
+import { followedLinesIn, followLines, hasCall, isStillLine, KEYWORDS, linesSince, topicsOf } from './line-history.js';
 import {
   addedByFile, addedLines, changedPaths, entryAt, git, GITLINK_MODE, hasLine, hunksOf, isTelling, pathOfHeader, renamesSince, SYMLINK_MODE,
 } from './undone-change.js';
@@ -26,7 +26,7 @@ const linkTargets = (repoRoot: string, sha: string): Set<string> => {
 export function copiesLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
   const canTell = (line: string): boolean => !IMPORT_LINE.test(line) && (isTelling(line)
     ? (line.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? []).some((word) => !KEYWORDS.has(word))
-    : topicsOf(line).size > 0 && !BLOCK_EDGE.test(line));
+    : (topicsOf(line).size > 0 || hasCall(line)) && !BLOCK_EDGE.test(line));
   const files = Array.from(changedPaths(repoRoot, `${commit}^`, commit).keys()).flatMap((path) => (
     Array.from(addedByFile(repoRoot, `${commit}^`, commit, 0, [path]).values(), (hunks) => ({ path, lines: hunks.flat().filter(canTell) }))
   )).filter(({ lines }) => lines.length > 0);
