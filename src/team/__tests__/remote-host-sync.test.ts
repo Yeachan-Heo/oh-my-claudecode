@@ -176,8 +176,11 @@ function sendReply(connection: Connection, id: string, answer: unknown): void {
   }
 }
 
-/** Writes the run record of the worker: alive when the pid of this test process is the agent, dead when its identity is another one. */
-function writeAgentRun(dir: string, alive: boolean): void {
+/**
+ * Writes the run record of the worker: alive when the pid of this test process is the agent, dead when its identity is another one.
+ * The record carries `started` only when the agent has received its command.
+ */
+function writeAgentRun(dir: string, alive: boolean, started = false): void {
   const own = currentStrictProcessStartIdentity(process.pid);
   if (own === null) throw new Error('this process has no start identity');
   const identity = alive ? own : own.replace(/\d$/, (digit) => (digit === '1' ? '2' : '1'));
@@ -187,6 +190,7 @@ function writeAgentRun(dir: string, alive: boolean): void {
     run: 1,
     launch_attempt_id: 'attempt-1',
     started_at: new Date().toISOString(),
+    ...(started ? { started: true } : {}),
   }));
 }
 
@@ -293,6 +297,30 @@ describe('connections', () => {
     sendReply(conn, OTHER_MESSAGE_ID, { ok: true, operation: 'read-config', data: {} });
     await waitUntil(() => linesOf(conn, 'replied').some((line) => line.id === OTHER_MESSAGE_ID));
     expect(existsSync(join(dir, 'replies', `${OTHER_MESSAGE_ID}.json`))).toBe(false);
+    conn.close();
+  });
+
+  it('adds started to the state line once the run record carries it', async () => {
+    const { id, dir } = prepare();
+    writeAgentRun(dir, true);
+
+    const conn = connect(id);
+    await waitUntil(() => linesOf(conn, 'state').length > 0);
+    expect(linesOf(conn, 'state')[0]).not.toHaveProperty('started');
+
+    writeAgentRun(dir, true, true);
+    await waitUntil(() => linesOf(conn, 'state').some((line) => line.started === true));
+    expect(linesOf(conn, 'state').pop()).toMatchObject({ alive: true, started: true });
+    conn.close();
+  });
+
+  it('sends started in the first state line of a new connection to a started agent', async () => {
+    const { id, dir } = prepare();
+    writeAgentRun(dir, true, true);
+
+    const conn = connect(id);
+    await waitUntil(() => linesOf(conn, 'state').length > 0);
+    expect(linesOf(conn, 'state')[0]).toMatchObject({ alive: true, started: true });
     conn.close();
   });
 

@@ -51,6 +51,8 @@ export interface WireState {
   head: string;
   dirty: boolean;
   drained: boolean;
+  /** True once the agent has passed its startup screens and received the leader's command. Absent before that. */
+  started?: true;
   /** The host clock as an ISO 8601 string. */
   now: string;
   exit?: NonNullable<RemoteWorkerState['exit']>;

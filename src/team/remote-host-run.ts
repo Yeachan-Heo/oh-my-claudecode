@@ -242,6 +242,7 @@ export function workerState(workerId: string, grant: string): RemoteWorkerState 
   if (run !== null) {
     state.run = run.run;
     state.launch_attempt_id = run.launch_attempt_id;
+    if (run.started === true) state.started = true;
   }
   const worktree = join(dir, 'worktree');
   if (existsSync(worktree)) {

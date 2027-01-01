@@ -52,6 +52,8 @@ export interface RemoteRun {
   launch_attempt_id: string;
   started_at: string;
   fresh?: boolean;
+  /** True once the agent has passed its startup screens and received the leader's command. */
+  started?: true;
 }
 
 /** The answer to worker_state. */
@@ -65,6 +67,7 @@ export interface RemoteWorkerState {
   dirty?: boolean;
   missing?: true;
   reused?: true;
+  started?: true;
   exit?: { code: number | null; reason: string };
 }
 

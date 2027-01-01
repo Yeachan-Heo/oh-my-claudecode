@@ -299,7 +299,11 @@ import {
   paneHasTrustPrompt,
   paneLooksReady,
   waitForStartupPaneReady,
+  waitForStartupScreen,
+  typeStartupCommand,
+  resubmitStartupCommand,
   type StartupPaneContext,
+  type StartupScreen,
   type WorkerPaneOwnership,
 } from '../tmux-session.js';
 import { observePane } from '../pane-readiness.js';
@@ -2343,5 +2347,75 @@ describe('Claude resume offer in the startup wait', () => {
     await expect(waitForStartupPaneReady(context, { timeoutMs: 3_000, pollIntervalMs: 1, attemptAlreadyFenced: true }))
       .resolves.toEqual({ ok: true });
     expect(sentKeys()).toEqual([]);
+  });
+});
+
+describe('startup screen seam', () => {
+  const command = 'Read inbox.md, execute now.';
+  const corpus = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pane-frames');
+  const readFrame = (file: string) => readFileSync(join(corpus, file), 'utf8');
+
+  // Answers each read with the next capture (the last one repeats) and records every action taken on the screen.
+  function fakeClaudeScreen(captures: string[]): { screen: StartupScreen; actions: string[] } {
+    const actions: string[] = [];
+    let reads = 0;
+    const screen: StartupScreen = {
+      provider: 'claude',
+      label: 'pane=fake attempt=fake',
+      read: async () => {
+        const captured = captures[Math.min(reads, captures.length - 1)]!;
+        reads += 1;
+        return { ok: true, captured };
+      },
+      type: async text => {
+        actions.push(`type:${text}`);
+      },
+      key: async key => {
+        actions.push(`key:${key}`);
+      },
+    };
+    return { screen, actions };
+  }
+
+  it('types the command once and presses Enter twice on a ready screen', async () => {
+    const { screen, actions } = fakeClaudeScreen(['❯ ']);
+
+    await expect(typeStartupCommand(screen, command))
+      .resolves.toEqual({ ok: true, kind: 'attempted_unconfirmed' });
+    expect(actions).toEqual([`type:${command}`, 'key:Enter', 'key:Enter']);
+  });
+
+  it('stops at the Claude folder trust dialog without sending any key', async () => {
+    const { screen, actions } = fakeClaudeScreen([readFrame('claude/2.1.325/trust.txt')]);
+
+    await expect(typeStartupCommand(screen, command))
+      .resolves.toEqual({ ok: false, reason: 'claude_directory_consent_required' });
+    expect(actions).toEqual([]);
+  });
+
+  it('returns the read reason and never types into a screen that is not readable', async () => {
+    const screen: StartupScreen = {
+      provider: 'claude',
+      label: 'pane=fake attempt=fake',
+      read: async () => ({ ok: false, reason: 'copy_mode' }),
+      type: async () => {
+        throw new Error('text typed into a screen in copy mode');
+      },
+      key: async () => {
+        throw new Error('key sent to a screen in copy mode');
+      },
+    };
+
+    await expect(waitForStartupScreen(screen, { timeoutMs: 50, pollIntervalMs: 1 }))
+      .resolves.toEqual({ ok: false, reason: 'copy_mode' });
+    await expect(typeStartupCommand(screen, command))
+      .resolves.toEqual({ ok: false, reason: 'copy_mode' });
+  });
+
+  it('presses Enter once on the typed command still unsent, and never types', async () => {
+    const { screen, actions } = fakeClaudeScreen([`❯ ${command}\n`]);
+
+    await expect(resubmitStartupCommand(screen, command)).resolves.toBe('resubmitted');
+    expect(actions).toEqual(['key:Enter']);
   });
 });

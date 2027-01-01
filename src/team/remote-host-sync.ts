@@ -305,6 +305,7 @@ class HostSync {
       head: state.head ?? '',
       dirty: state.dirty ?? false,
       drained: state.drained,
+      ...(state.started === undefined ? {} : { started: state.started }),
       ...(state.exit === undefined ? {} : { exit: state.exit }),
       ...(this.lastError === undefined ? {} : { error: this.lastError.slice(0, ERROR_MAX_CHARS) }),
     };
