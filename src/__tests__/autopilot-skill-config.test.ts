@@ -75,10 +75,25 @@ describe('autopilot skill config keys', () => {
     expect(SKILL).toContain('A Stop that arrives with `stop_hook_active` true is a re-entry of a continuation');
     expect(SKILL).toContain('names itself as the last one before the cap');
     expect(SKILL).toContain('Raising the key works while the autopilot state is current');
-    expect(SKILL).toContain('older than 2 hours, so after that run `/autopilot` again to resume');
+    expect(SKILL).toContain('older than 2 hours, and `/autopilot` then starts a new run (see Resume)');
     expect(SKILL).toContain('A value the hook does not take (0, a negative number, a fraction, a string) sets nothing');
     expect(SKILL).toContain('a bad project value gives the user file its say');
     expect(SKILL).toContain('`/oh-my-claudecode:cancel` ends the resumptions');
+  });
+
+  it('says what resumes, and how a new run takes up the saved files', () => {
+    const resume = SKILL.slice(SKILL.indexOf('## Resume'), SKILL.indexOf('## Best Practices for Input'));
+    expect(resume).toContain('resumes when the same workflow name is given again in the same session');
+    expect(resume).toContain('Any other run does not resume');
+    expect(resume).toContain('the plan (`planOutput`, or `.omc/plans/ralplan-*.md` of a consensus run)');
+    expect(resume).toContain('check that they belong to it and are complete');
+    expect(resume).toContain('continue with the first phase whose output is missing or fails that check; leave out the phases that the Config keys turn off');
+    expect(resume).toContain('goes through the Critic again');
+    expect(SKILL.match(/plan exists and passes the check in Resume/g)).toHaveLength(2);
+    expect(resume).toContain('ask the user to confirm the spec or the plan before you go past that pause');
+    expect(resume).toContain('write `phase` and `current_phase`');
+    expect(resume).toContain('both again at each later phase change');
+    expect(resume).toContain('`/autopilot --workflow <name> <the same task text>`');
   });
 
   it('says who counts verification.maxIterations and what a pass is', () => {

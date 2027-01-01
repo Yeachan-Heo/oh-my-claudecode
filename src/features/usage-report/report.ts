@@ -1,4 +1,4 @@
-import { costOf, loadPricing, priceOf, pricesFor, type ModelPrice, type PriceTable, type UsageRow } from '../../../scripts/lib/usage-ledger.mjs';
+import { costOf, priceOf, type ModelPrice, type PriceTable, type UsageRow } from '../../../scripts/lib/usage-ledger.mjs';
 import type { UsageEvent } from './codex-usage.js';
 import { projectOf, type UsageCollection } from './collect.js';
 
@@ -60,11 +60,6 @@ export function fieldsOf(value: string): ReportField[] {
 
 function isReportField(value: string): value is ReportField {
   return (REPORT_FIELDS as readonly string[]).includes(value);
-}
-
-/** The bundled prices with the models of OMC_PRICING_FILE added or replaced, so a file of Codex prices keeps the Claude prices. Throws on a malformed file. */
-export function reportPricesOf(pricingFile: string | undefined): PriceTable {
-  return { ...pricesFor(undefined), ...(pricingFile ? loadPricing(pricingFile) : {}) };
 }
 
 /**

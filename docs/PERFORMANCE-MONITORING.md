@@ -404,7 +404,7 @@ if (summary.bottlenecks.length > 0) {
 **Symptoms**: Costs higher than expected, context window filling quickly
 
 **Solutions**:
-1. Set `OMC_RUN_BUDGET_TOKENS` to limit session spending (see REFERENCE.md for details)
+1. Set `OMC_RUN_BUDGET_TOKENS` and `OMC_BUDGET_ENFORCE=hard` to limit the spending of an unattended run (see [budget-gate](HOOKS.md#budget-gate-budget-gatemjs)). The token variable alone refuses no tool call. The budget hooks need the plugin
 2. Check for unnecessary file reads in agent prompts
 3. Review the Agent Observatory in HUD (or replay logs) for agent-level breakdown
 4. Enable cache - check cache efficiency in analytics

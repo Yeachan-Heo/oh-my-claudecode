@@ -1,15 +1,20 @@
 import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
+  chmodSync,
+  cpSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { hostname, tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { bootTimeNow, readMachineId } from '../../scripts/lib/session-recover.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
 const root = process.cwd();
@@ -63,9 +68,10 @@ interface RunResult {
 function runReporter(
   payload: Record<string, unknown>,
   extraEnv?: Record<string, string>,
+  hookScript = script,
 ): Promise<RunResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn('node', [script], {
+    const child = spawn('node', [hookScript], {
       cwd: (payload.cwd as string) ?? root,
       env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -402,5 +408,178 @@ describe('stale-run reporter hook', () => {
     const result = await runReporter({ cwd: dir });
     const ctx = result.parsed.hookSpecificOutput?.additionalContext ?? '';
     expect(ctx.indexOf('team')).toBeLessThan(ctx.indexOf('ralph'));
+  });
+});
+
+describe('stale-run reporter and omc recover', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const SID = 'sess-recover-1';
+  // No process has this pid, so the recorded claude host is gone.
+  const DEAD_PID = 2147483640;
+  const HOST_START = 'Mon Dec 21 08:00:00 2026';
+
+  function globalRootFixture(): string {
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-stale-recover-')));
+    fixtures.push(dir);
+    return dir;
+  }
+
+  // An interrupted session as the hooks record it: its host is gone, its turn never ended, and its transcript ends with an answer.
+  async function seedInterruptedSession(
+    dir: string,
+    globalRoot: string,
+    options: { transcript?: boolean; hostPid?: number } = {},
+  ): Promise<number> {
+    // The hook reads the state root from OMC_STATE_DIR, so the state this test writes must be under the same root.
+    vi.stubEnv('OMC_STATE_DIR', globalRoot);
+    const omcRoot = await resolveOmcStateRoot(dir);
+    const sessionDir = join(omcRoot, 'state', 'sessions', SID);
+    mkdirSync(sessionDir, { recursive: true });
+    const transcript = join(globalRoot, `${SID}.jsonl`);
+    writeFileSync(
+      transcript,
+      `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'done' }] } })}\n`,
+    );
+    const bootTime = bootTimeNow();
+    writeFileSync(join(sessionDir, 'recover.json'), JSON.stringify({
+      machineId: readMachineId(),
+      hostname: hostname(),
+      hostPid: options.hostPid ?? DEAD_PID,
+      hostStart: HOST_START,
+      hostUnreadable: false,
+      bootTime,
+      cwd: dir,
+      ...(options.transcript === false ? {} : { transcript_path: transcript }),
+    }));
+    writeFileSync(join(sessionDir, 'turn.json'), JSON.stringify({ state: 'started', ts: new Date().toISOString() }));
+    mkdirSync(join(globalRoot, 'recover'), { recursive: true });
+    writeFileSync(
+      join(globalRoot, 'recover', 'projects.jsonl'),
+      `${JSON.stringify({ projectRoot: dir, omcRoot, ts: new Date().toISOString() })}\n`,
+    );
+    await writeModeState(dir, 'ralph', { active: true }, SID, 9);
+    return bootTime;
+  }
+
+  function recoverEnv(globalRoot: string, recover = '1'): Record<string, string> {
+    return { OMC_RECOVER: recover, OMC_STATE_DIR: globalRoot };
+  }
+
+  it('names the resume command from a copy of the plugin that has no node_modules', async () => {
+    const dir = fixture();
+    const globalRoot = globalRootFixture();
+    await seedInterruptedSession(dir, globalRoot);
+    // Only the scripts and the built recovery modules are copied, so zod cannot be resolved from the copy.
+    const plugin = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-stale-plugin-')));
+    fixtures.push(plugin);
+    mkdirSync(join(plugin, 'scripts'));
+    cpSync(script, join(plugin, 'scripts', 'stale-run-reporter.mjs'));
+    cpSync(join(root, 'scripts', 'lib'), join(plugin, 'scripts', 'lib'), { recursive: true });
+    cpSync(join(root, 'dist', 'features', 'session-recovery'), join(plugin, 'dist', 'features', 'session-recovery'), { recursive: true });
+    cpSync(join(root, 'package.json'), join(plugin, 'package.json'));
+    const result = await runReporter(
+      { cwd: dir },
+      recoverEnv(globalRoot),
+      join(plugin, 'scripts', 'stale-run-reporter.mjs'),
+    );
+    const ctx = result.parsed.hookSpecificOutput?.additionalContext ?? '';
+    expect(ctx).toContain(`  resume it with: omc recover resume ${SID}`);
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the stale text without the resume command when the resume check runs past its budget', async () => {
+    const dir = fixture();
+    const globalRoot = globalRootFixture();
+    // The host of the session is this test process, so the check asks the process table, and a `ps` that does not answer makes it slow.
+    await seedInterruptedSession(dir, globalRoot, { hostPid: process.pid });
+    const bin = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-stale-ps-')));
+    fixtures.push(bin);
+    writeFileSync(join(bin, 'ps'), '#!/bin/sh\nsleep 5\n');
+    chmodSync(join(bin, 'ps'), 0o755);
+    const started = Date.now();
+    const result = await runReporter(
+      { cwd: dir },
+      { ...recoverEnv(globalRoot), PATH: `${bin}${delimiter}${process.env.PATH ?? ''}` },
+    );
+    const elapsed = Date.now() - started;
+    const ctx = result.parsed.hookSpecificOutput?.additionalContext ?? '';
+    expect(result.parsed.continue).toBe(true);
+    expect(ctx).toContain('[STALE RUN]');
+    expect(ctx).not.toContain('omc recover resume');
+    // Without a budget the check waits for `ps` (3 s); with one the advisory returns well before that.
+    expect(elapsed).toBeLessThan(2500);
+  });
+
+  it('names the resume command for a stale run whose session omc recover lists', async () => {
+    const dir = fixture();
+    const globalRoot = globalRootFixture();
+    await seedInterruptedSession(dir, globalRoot);
+    const result = await runReporter({ cwd: dir }, recoverEnv(globalRoot));
+    const ctx = result.parsed.hookSpecificOutput?.additionalContext ?? '';
+    expect(result.parsed.continue).toBe(true);
+    expect(ctx).toContain('[STALE RUN]');
+    expect(ctx).toContain(`  resume it with: omc recover resume ${SID}`);
+  });
+
+  it('keeps the text without the resume command when the recovery switch is off', async () => {
+    const dir = fixture();
+    const globalRoot = globalRootFixture();
+    await seedInterruptedSession(dir, globalRoot);
+    const result = await runReporter({ cwd: dir }, recoverEnv(globalRoot, '0'));
+    const ctx = result.parsed.hookSpecificOutput?.additionalContext ?? '';
+    expect(ctx).toContain('[STALE RUN]');
+    expect(ctx).not.toContain('omc recover resume');
+  });
+
+  it('keeps the text without the resume command when the operator dismissed the interruption', async () => {
+    const dir = fixture();
+    const globalRoot = globalRootFixture();
+    const bootTime = await seedInterruptedSession(dir, globalRoot);
+    // The interruption key: the same fields, in the same order, as interruptionOfRecord hashes.
+    const interruption = createHash('sha256')
+      .update([DEAD_PID, HOST_START, bootTime, false].map(String).join('|'))
+      .digest('hex');
+    mkdirSync(join(globalRoot, 'recover'), { recursive: true });
+    writeFileSync(join(globalRoot, 'recover', 'offers.json'), JSON.stringify({
+      schema_version: 1,
+      offers: [{
+        session_id: SID,
+        interruption,
+        state: 'dismissed',
+        at: new Date().toISOString(),
+        owner_pid: null,
+        owner_start: null,
+        reason: null,
+      }],
+    }));
+    const result = await runReporter({ cwd: dir }, recoverEnv(globalRoot));
+    const ctx = result.parsed.hookSpecificOutput?.additionalContext ?? '';
+    expect(ctx).toContain('[STALE RUN]');
+    expect(ctx).not.toContain('omc recover resume');
+  });
+
+  it('keeps the text without the resume command when the session has no readable transcript', async () => {
+    const dir = fixture();
+    const globalRoot = globalRootFixture();
+    await seedInterruptedSession(dir, globalRoot, { transcript: false });
+    const result = await runReporter({ cwd: dir }, recoverEnv(globalRoot));
+    const ctx = result.parsed.hookSpecificOutput?.additionalContext ?? '';
+    expect(ctx).toContain('[STALE RUN]');
+    expect(ctx).not.toContain('omc recover resume');
+  });
+
+  it('still reports the stale run when its recover record is corrupt', async () => {
+    const dir = fixture();
+    const globalRoot = globalRootFixture();
+    await seedInterruptedSession(dir, globalRoot);
+    writeFileSync(join(await resolveOmcStateRoot(dir), 'state', 'sessions', SID, 'recover.json'), '{ not json');
+    const result = await runReporter({ cwd: dir }, recoverEnv(globalRoot));
+    const ctx = result.parsed.hookSpecificOutput?.additionalContext ?? '';
+    expect(result.parsed.continue).toBe(true);
+    expect(ctx).toContain('[STALE RUN]');
+    expect(ctx).toContain(`(session ${SID})`);
+    expect(ctx).not.toContain('omc recover resume');
   });
 });

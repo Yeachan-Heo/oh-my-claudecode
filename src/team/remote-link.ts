@@ -1,4 +1,4 @@
-import { readFile } from 'fs/promises';
+import { readFile, stat } from 'fs/promises';
 import { atomicWriteJson } from '../lib/atomic-write.js';
 import { REMOTE_TASK_LEASE_MS } from './remote-protocol.js';
 import type { WorkerInfo } from './types.js';
@@ -26,6 +26,8 @@ export interface RemoteLinkRecord {
   dropped_verdicts?: DroppedVerdictRecord[];
   /** The exit reason of the run that ended, as the host reported it; an empty string when it gave none. Absent until a run of this attempt has ended. */
   run_exit?: string;
+  /** True while a request to remove the worker's copy on the host has no reply yet. Absent otherwise. */
+  removal_requested?: true;
 }
 
 /** A verdict the leader holds: the sha256 of its version, and the head it was held at (empty when the host had reported none). */
@@ -107,8 +109,8 @@ function parseDroppedVerdicts(raw: unknown): DroppedVerdictRecord[] | undefined 
 }
 
 /**
- * Every key but held, held_verdicts, rejected_verdicts, dropped_verdicts, run_exit and started must be present; a missing or mistyped key
- * makes the whole record invalid.
+ * Every key but held, held_verdicts, rejected_verdicts, dropped_verdicts, run_exit, started and removal_requested must be present; a missing
+ * or mistyped key makes the whole record invalid.
  */
 function parseRemoteLink(raw: unknown): RemoteLinkRecord | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
@@ -126,6 +128,7 @@ function parseRemoteLink(raw: unknown): RemoteLinkRecord | null {
     rejected_verdicts: rejectedVerdicts,
     dropped_verdicts: droppedVerdicts,
     run_exit: runExit,
+    removal_requested: removalRequested,
   } = value;
   if (typeof host !== 'string') return null;
   if (!REMOTE_LINK_STATES.includes(state as RemoteLinkState)) return null;
@@ -142,6 +145,7 @@ function parseRemoteLink(raw: unknown): RemoteLinkRecord | null {
   const dropped = parseDroppedVerdicts(droppedVerdicts);
   if (dropped === null) return null;
   if (runExit !== undefined && typeof runExit !== 'string') return null;
+  if (removalRequested !== undefined && removalRequested !== true) return null;
   return {
     host,
     state: state as RemoteLinkState,
@@ -155,6 +159,7 @@ function parseRemoteLink(raw: unknown): RemoteLinkRecord | null {
     ...(refused !== undefined && refused.length > 0 ? { rejected_verdicts: refused } : {}),
     ...(dropped !== undefined && dropped.length > 0 ? { dropped_verdicts: dropped } : {}),
     ...(typeof runExit === 'string' ? { run_exit: runExit } : {}),
+    ...(removalRequested === true ? { removal_requested: true as const } : {}),
   };
 }
 
@@ -174,6 +179,21 @@ export async function readRemoteLink(
     return parseRemoteLink(raw);
   } catch {
     return null;
+  }
+}
+
+/**
+ * Whether the link file of one remote worker exists, whatever it holds. Only a missing file is absent: a file that cannot be read or parsed
+ * still counts as a link. Throws for an unsafe path.
+ */
+export async function remoteLinkFileExists(teamName: string, workerName: string, cwd: string): Promise<boolean> {
+  const path = remoteLinkPath(teamName, workerName);
+  await assertTeamStatePathSafe(cwd, path);
+  try {
+    await stat(absPath(cwd, path));
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ENOENT';
   }
 }
 

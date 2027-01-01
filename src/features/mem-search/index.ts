@@ -5,7 +5,9 @@
  * read carry it. Observation and summary rows have the kinds `observation` and `summary`: they come from the events database
  * under the project's OMC state root, and the ids the session start index shows name them. Only transcript rows whose
  * working directory (`cwd`) lies inside the project's roots are indexed. With OMC_PRIVATE_TAGS=1 the private blocks of a row
- * are removed, and secrets are masked, before a row is stored.
+ * are removed, and secrets are masked, before a row is stored. A session that was ever switched off-record (offRecordEverSync, the
+ * rule session_search follows) is left out: its rows are not indexed, a pass that finds it removes the rows it indexed earlier,
+ * and the readers skip its rows.
  */
 
 import { createHash } from 'node:crypto';
@@ -36,11 +38,13 @@ import {
   type EventsDb,
 } from '../../../scripts/lib/observation-store.mjs';
 import { getOmcRoot, getWorktreeRoot, OmcPaths, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
+import { sessionIdentity, type SessionTarget } from '../session-artifacts.js';
 import {
   buildCurrentProjectTargets,
   currentProjectRootsOf,
   extractTranscriptTexts,
   isWithinProject,
+  offRecordChecker,
 } from '../session-history-search/index.js';
 
 /** A row as it is read from its source. `pos` orders the rows of one reference (a transcript line, or a database row id). */
@@ -73,8 +77,9 @@ const INDEX_NAME = 'mem-v2';
 // The index file of the earlier version. Its rows carry no project kind, so the file is removed at the first open.
 const LEGACY_INDEX_NAME = 'mem';
 const KIND_PREFIX = 'transcript-';
-// v3: the state key carries the project kind. A state of an earlier version has another key, so its files are read again.
-const STATE_PREFIX = 'transcript-state:v3:';
+// v5: the state also lists the sessions a read left out, so a session that is on record again brings its rows back on the next
+// pass. A state of an earlier version has another key, so its files are read again.
+const STATE_PREFIX = 'transcript-state:v5:';
 const TITLE_CHARS = 80;
 const SEARCH_CANDIDATES = 50;
 const TRANSCRIPT_TARGETS = new Set(['project-transcript', 'legacy-transcript']);
@@ -121,10 +126,10 @@ function indexedText(text: string): string {
   return maskSecrets(privateTagsOn() ? stripPrivate(text) : text);
 }
 
-function readTranscript(ref: string, roots: string[]): MemRow[] {
-  const fallback = Math.floor(statSync(ref).mtimeMs);
+function readTranscript(target: SessionTarget, roots: string[]): MemRow[] {
+  const fallback = Math.floor(statSync(target.filePath).mtimeMs);
   const rows: MemRow[] = [];
-  readFileSync(ref, 'utf-8').split('\n').forEach((raw, index) => {
+  readFileSync(target.filePath, 'utf-8').split('\n').forEach((raw, index) => {
     if (!raw.trim()) return;
     let parsed: unknown;
     try {
@@ -145,7 +150,7 @@ function readTranscript(ref: string, roots: string[]): MemRow[] {
       pos: index + 1,
       text,
       created: Number.isFinite(time) ? time : fallback,
-      session: typeof entry.sessionId === 'string' ? entry.sessionId : null,
+      session: sessionIdentity(target, entry)?.sessionId ?? null,
     });
   });
   return rows;
@@ -182,7 +187,27 @@ function stateOf(ref: string, stat: Stats): string {
   });
 }
 
-// Indexes one reference under a row kind, unless its state did not change. Returns the number of rows added or changed.
+// The state a reference is stored with: its file state, the sessions whose rows it kept when it was last read, and the sessions
+// it left out then (off-record at that time).
+interface RefState {
+  file: string;
+  sessions: string[];
+  left: string[];
+}
+
+function storedStateOf(value: string | null): RefState | null {
+  if (value === null) return null;
+  try {
+    return JSON.parse(value) as RefState;
+  } catch {
+    return null;
+  }
+}
+
+// Indexes one reference under a row kind, unless its file did not change and no session changed its off-record status since the
+// last read. A kept session that is off-record now loses its rows; a left-out session that is on record now brings them back, so a
+// session whose marker was unreadable for a while is read again once the marker can be read. Rows of a session that is off-record
+// are left out, so a read removes the rows indexed before the switch. Returns the number of rows added or changed.
 function indexReference(store: FtsStore, kind: string, ref: string, read: () => MemRow[]): number {
   let stat: Stats;
   try {
@@ -191,15 +216,23 @@ function indexReference(store: FtsStore, kind: string, ref: string, read: () => 
     return 0;
   }
   const stateKey = `${STATE_PREFIX}${kind}:${ref}`;
-  const state = stateOf(ref, stat);
-  if (getMeta(store, stateKey) === state) return 0;
+  const file = stateOf(ref, stat);
+  const leftOut = offRecordChecker();
+  const stored = storedStateOf(getMeta(store, stateKey));
+  if (
+    stored !== null &&
+    stored.file === file &&
+    !stored.sessions.some((session) => leftOut(session)) &&
+    !stored.left.some((session) => !leftOut(session))
+  ) return 0;
   let rows: MemRow[];
   try {
     rows = read();
   } catch {
     return 0;
   }
-  const result = upsert(store, kind, ref, rows.map((row) => ({
+  const kept = rows.filter((row) => !leftOut(row.session));
+  const result = upsert(store, kind, ref, kept.map((row) => ({
     key: rowId(kind, ref, row.pos),
     pos: row.pos,
     text: row.text,
@@ -208,7 +241,10 @@ function indexReference(store: FtsStore, kind: string, ref: string, read: () => 
   })));
   // A damaged index was replaced by an empty one: no state is written, so the next pass reads this file again.
   if (result === null) return 0;
-  setMeta(store, stateKey, state);
+  const sessions = [...new Set(kept.map((row) => row.session).filter((session): session is string => session !== null))];
+  const left = [...new Set(rows.map((row) => row.session).filter((session): session is string => session !== null && leftOut(session)))];
+  const state: RefState = { file, sessions, left };
+  setMeta(store, stateKey, JSON.stringify(state));
   return result.added;
 }
 
@@ -249,7 +285,7 @@ export function indexMemSources(store: FtsStore | null, projectRoot: string): nu
   let added = 0;
   for (const target of buildCurrentProjectTargets(projectRoot)) {
     if (!TRANSCRIPT_TARGETS.has(target.sourceType)) continue;
-    added += indexReference(store, kind, target.filePath, () => readTranscript(target.filePath, roots));
+    added += indexReference(store, kind, target.filePath, () => readTranscript(target, roots));
   }
   const events = observationsOn(process.env) ? eventsDbPath(getOmcRoot(projectRoot)) : null;
   if (events !== null && existsSync(events)) {
@@ -310,6 +346,7 @@ export function searchMem(store: FtsStore | null, projectRoot: string, options: 
 
 /**
  * The one decision on whether an indexed row belongs to the project. A transcript row does when it carries the project's kind.
+ * A row of a session that was ever switched off-record never does: session_search leaves that session out too.
  * In the project's own OMC state directory every observation and summary row does, also one that `omc memory import` brought
  * from another machine. Outside git and outside a workspace there is no own directory: every such folder shares the events
  * database under `$OMC_STATE_DIR/non-git` or `~/.omc`, so there a row belongs to the project only when the index holds a
@@ -317,8 +354,10 @@ export function searchMem(store: FtsStore | null, projectRoot: string, options: 
  */
 function projectRowFilter(store: FtsStore, projectRoot: string): (row: Row) => boolean {
   const kind = kindOf(projectRoot);
+  const leftOut = offRecordChecker();
   let shared: boolean | undefined;
   return (row) => {
+    if (leftOut(row.session)) return false;
     if (row.kind === kind) return true;
     if (!EVENT_KINDS.has(row.kind)) return false;
     if (shared === undefined) {
@@ -331,7 +370,7 @@ function projectRowFilter(store: FtsStore, projectRoot: string): (row: Row) => b
 
 /**
  * The row of the project with this id and up to `before` and `after` rows of the same reference around it, in time order.
- * Null for an unknown id and for a row of another project.
+ * Null for an unknown id, for a row of another project and for a row of an off-record session.
  */
 export function timelineMem(
   store: FtsStore | null,
@@ -348,7 +387,7 @@ export function timelineMem(
   return rows.filter(ownRow).map(entryOf);
 }
 
-/** The whole row of the project with this id, or null (also for a row of another project). */
+/** The whole row of the project with this id, or null (also for a row of another project or of an off-record session). */
 export function getMem(store: FtsStore | null, projectRoot: string, id: string): MemEntry | null {
   if (!store) return null;
   const row = getRow(store, id);

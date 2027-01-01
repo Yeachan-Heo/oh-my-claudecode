@@ -8,9 +8,10 @@
  * Default: disabled (opt-in only)
  */
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync } from 'fs';
-import { join } from 'path';
+import { existsSync, readFileSync, mkdirSync, lstatSync, unlinkSync } from 'fs';
+import { join, relative, sep } from 'path';
 import { execFileSync } from 'child_process';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getGlobalOmcConfigCandidates } from '../../utils/paths.js';
 import { recordSimplifierTriggerShadow } from './jev-shadow.js';
 
@@ -108,18 +109,36 @@ export function isAlreadyTriggered(stateDir: string): boolean {
   return existsSync(join(stateDir, TRIGGER_MARKER_FILENAME));
 }
 
+// True when a component below base, down to filePath itself, is a symbolic link. The base is not checked: it may be a link.
+function pathHasSymbolicLink(base: string, filePath: string): boolean {
+  let current = base;
+  for (const part of relative(base, filePath).split(sep).filter(Boolean)) {
+    current = join(current, part);
+    try {
+      if (lstatSync(current).isSymbolicLink()) return true;
+    } catch {
+      // A missing component is not a link.
+    }
+  }
+  return false;
+}
+
 /**
  * Write the trigger marker to prevent re-triggering in the same turn cycle.
+ * Returns false, and writes nothing, when the marker path is a link: a link is never written through.
  */
-export function writeTriggerMarker(stateDir: string): void {
+export function writeTriggerMarker(stateDir: string): boolean {
+  const markerPath = join(stateDir, TRIGGER_MARKER_FILENAME);
+  if (pathHasSymbolicLink(stateDir, markerPath)) return false;
   try {
     if (!existsSync(stateDir)) {
       mkdirSync(stateDir, { recursive: true });
     }
-    writeFileSync(join(stateDir, TRIGGER_MARKER_FILENAME), new Date().toISOString(), 'utf-8');
+    atomicWriteFileSync(markerPath, new Date().toISOString());
   } catch {
     // Ignore write errors — marker is best-effort
   }
+  return true;
 }
 
 /**
@@ -159,7 +178,7 @@ Use: Task(subagent_type="oh-my-claudecode:code-simplifier", prompt="Simplify the
  * 2. If already triggered this turn (marker present), clear marker and allow stop
  * 3. Get modified files via git diff HEAD
  * 4. Return early if no relevant files are modified
- * 5. Write trigger marker and inject the simplifier delegation message
+ * 5. Write trigger marker (no block when its path is a link) and inject the simplifier delegation message
  */
 export function processCodeSimplifier(
   cwd: string,
@@ -194,7 +213,10 @@ export function processCodeSimplifier(
     shouldBlock: true,
   }).catch(() => {});
 
-  writeTriggerMarker(stateDir);
+  // Without a marker the block would repeat at every Stop, so a link on the marker path ends the Stop here.
+  if (!writeTriggerMarker(stateDir)) {
+    return { shouldBlock: false, message: '' };
+  }
 
   return {
     shouldBlock: true,

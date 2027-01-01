@@ -841,6 +841,86 @@ operable program or batch file.`);
       errorSpy.mockRestore();
     }
   });
+
+  const ALL_EXITED_ZERO = 'ralph verify: all 1 gate command(s) exited 0';
+
+  it('prints the all-exited-0 line before the clean verdict when every command exits 0', () => {
+    writePrinter('all checks passed');
+    expect(ralphVerify({ session: 'sess-all-zero', writeBaseline: true }, dir)).toBe(0);
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(ralphVerify({ session: 'sess-all-zero' }, dir)).toBe(0);
+      const lines = logSpy.mock.calls.map((call) => String(call[0]));
+      const allZero = lines.indexOf(ALL_EXITED_ZERO);
+      expect(allZero).toBeGreaterThanOrEqual(0);
+      expect(allZero).toBeLessThan(lines.findIndex((line) => line.startsWith('ralph verify: clean vs baseline')));
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it('prints the all-exited-0 line when no baseline exists and every command exits 0', () => {
+    writePrinter('all checks passed');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(ralphVerify({ session: 'sess-all-zero-no-baseline' }, dir)).toBe(0);
+      expect(logSpy.mock.calls.map((call) => String(call[0]))).toContain(ALL_EXITED_ZERO);
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it('does not print the all-exited-0 line when the command exits 1 with a failure the baseline already has', () => {
+    writePackage('node failer.js');
+    writeFailer('FAIL a.test.js > known failure');
+    expect(ralphVerify({ session: 'sess-known-failure', writeBaseline: true }, dir)).toBe(0);
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(ralphVerify({ session: 'sess-known-failure' }, dir)).toBe(0);
+      const output = logSpy.mock.calls.flat().join('\n');
+      expect(output).toContain('clean vs baseline');
+      expect(output).not.toContain('gate command(s) exited 0');
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it('does not print the all-exited-0 line in JSON output', () => {
+    writePrinter('all checks passed');
+    expect(ralphVerify({ session: 'sess-all-zero-json', writeBaseline: true }, dir)).toBe(0);
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(ralphVerify({ session: 'sess-all-zero-json', json: true }, dir)).toBe(0);
+      expect(logSpy.mock.calls.flat().join('\n')).not.toContain('gate command(s) exited 0');
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it('does not print the all-exited-0 line when the baseline is written', () => {
+    writePrinter('all checks passed');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(ralphVerify({ session: 'sess-all-zero-write', writeBaseline: true }, dir)).toBe(0);
+      expect(logSpy.mock.calls.flat().join('\n')).not.toContain('gate command(s) exited 0');
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it('does not print the all-exited-0 line when no baseline exists and the command fails with a candidate', () => {
+    writePackage('node failer.js');
+    writeFailer('FAIL a.test.js > candidate failure');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(ralphVerify({ session: 'sess-candidate-failure' }, dir)).toBe(0);
+      const output = logSpy.mock.calls.flat().join('\n');
+      expect(output).toContain('candidate: npm run test: FAIL a.test.js > candidate failure');
+      expect(output).not.toContain('gate command(s) exited 0');
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
 });
 
 describe('ralph verify timeout resolution', () => {

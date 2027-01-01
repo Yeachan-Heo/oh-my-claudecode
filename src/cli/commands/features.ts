@@ -36,6 +36,7 @@ import type {
 } from '../../features/feature-panel/types.js';
 import { effectsOfChange, modeOfChange } from '../../features/feature-panel/types.js';
 import { readUserSettingsEnv, TOOL_GROUP_VARIABLES } from '../../features/whats-new/index.js';
+import { keptOnByReset, resetViewOf } from '../features-screen/state.js';
 import { loadedFromSettings } from '../settings-env.js';
 import { bundleCommand, conflictsOfFeature, controlOf, placeText, placesOfFeature, settingDetails, stateWord, titleOf } from './features-bundle.js';
 import type { Control, FeatureDetails, SettingDetails } from './features-bundle.js';
@@ -342,9 +343,14 @@ function previewLines(intent: Intent, codeDefault: 'on' | 'off' | undefined): st
   const target = intent.to === 'reset' ? 'its default' : intent.to;
   const named = modeOfChange(intent.view, intent.to, intent.mode);
   const mode = named === undefined ? '' : ` (mode ${named})`;
-  const effects = effectsOfChange(intent.view, intent.to, intent.mode);
+  // A reset that another place keeps on leads to on: the effects and the default shown are those of on.
+  const view = intent.to === 'reset' ? resetViewOf(intent.view) : intent.view;
+  const effects = effectsOfChange(view, intent.to, intent.mode);
   const lines = [`Before it is saved: ${intent.label} to ${target}${mode}.`, ...effectLines(effects)];
-  if (intent.to === 'reset') lines.push(`Default after reset: ${defaultAfterResetText(intent.view.whenUnset, codeDefault)}`);
+  if (intent.to === 'reset') {
+    const resetTo = keptOnByReset(intent.view) ? 'on' : codeDefault;
+    lines.push(`Default after reset: ${defaultAfterResetText(view.whenUnset, resetTo)}`);
+  }
   lines.push(...missingLines(intent.missing));
   return lines;
 }

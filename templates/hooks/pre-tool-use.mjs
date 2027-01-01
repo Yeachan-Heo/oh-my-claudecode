@@ -93,12 +93,18 @@ function getSkillProtection(skillName) {
   return SKILL_PROTECTION[normalized] || 'light';
 }
 
+// A bare name and the OMC namespaces (oh-my-claudecode:, omc:) name an OMC skill. A name under any other plugin namespace
+// does not, so it returns null and writes no state.
+const OMC_SKILL_NAMESPACES = ['oh-my-claudecode', 'omc'];
+
 function getInvokedSkillName(toolInput) {
   if (!toolInput || typeof toolInput !== 'object') return null;
   const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command || null;
   if (typeof rawSkill !== 'string' || !rawSkill.trim()) return null;
-  const normalized = rawSkill.trim();
-  return normalized.includes(':') ? normalized.split(':').at(-1).toLowerCase() : normalized.toLowerCase();
+  const normalized = rawSkill.trim().toLowerCase();
+  const colon = normalized.lastIndexOf(':');
+  if (colon === -1) return normalized;
+  return OMC_SKILL_NAMESPACES.includes(normalized.slice(0, colon)) ? normalized.slice(colon + 1) : null;
 }
 
 const SESSION_ID_ALLOWLIST = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
@@ -172,6 +178,8 @@ async function clearAwaitingConfirmationFlag(directory, stateName, sessionId) {
       if (pathHasSymbolicLink(stateDir, statePath) || !existsSync(statePath)) continue;
       const state = JSON.parse(readFileSync(statePath, 'utf-8'));
       if (!state || typeof state !== 'object' || !state.awaiting_confirmation) continue;
+      // A record that names another session, or a session when this call has none, belongs to that session and stays as it is.
+      if (state.session_id && state.session_id !== (sessionId || '')) continue;
       delete state.awaiting_confirmation;
       atomicWriteFileSync(statePath, JSON.stringify(state, null, 2));
     } catch {

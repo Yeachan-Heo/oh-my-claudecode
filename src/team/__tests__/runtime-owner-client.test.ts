@@ -1010,11 +1010,23 @@ describe('recover-worker client window', () => {
     const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-window-caller-'));
     try {
       seedTeamWithWorker(cwd, true);
-      const dispatch = vi.fn(async (input: RecoverDeadWorkerOwnerInput) => publishSuccess(input.cwd, input.requestId));
+      // Dispatch runs after an awaited instance check and the window is wall-clock time, so the
+      // outcome may be a timeout. The assertion therefore waits for the dispatch call itself.
+      let onDispatch!: () => void;
+      const dispatched = new Promise<void>(resolve => { onDispatch = () => resolve(); });
+      const dispatch = vi.fn(async (input: RecoverDeadWorkerOwnerInput) => {
+        const result = publishSuccess(input.cwd, input.requestId);
+        onDispatch();
+        return result;
+      });
       const client = createRecoveryOwnerClient(dispatch, { minTimeoutMs: 100, maxTimeoutMs: 100, pollIntervalMs: 10 });
 
-      await expect(client.recoverDeadWorker({ teamName: TEAM, cwd, workerName: 'worker-1', requestId: 'caller-window-request',
-        instanceId: INSTANCE_ID, timeoutMs: 200_000 })).resolves.toMatchObject({ outcome: 'recovered' });
+      await Promise.all([
+        dispatched,
+        client.recoverDeadWorker({ teamName: TEAM, cwd, workerName: 'worker-1', requestId: 'caller-window-request',
+          instanceId: INSTANCE_ID, timeoutMs: 200_000 }),
+      ]);
+      expect(dispatch).toHaveBeenCalledTimes(1);
       expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 100 }));
     } finally {
       rmSync(cwd, { recursive: true, force: true });

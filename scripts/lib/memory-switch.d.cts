@@ -15,3 +15,6 @@ export declare function memorySwitch<N extends MemorySwitchName>(name: N, env?: 
 
 /** The environment variable of every memory switch, OMC_MEMORY included. */
 export declare const SWITCH_VARIABLES: readonly string[];
+
+/** The memory switches that OMC_MEMORY turns on, in the order of memory-switch.cjs. */
+export declare const UMBRELLA_SWITCHES: readonly Exclude<MemorySwitchName, 'memory' | 'capture'>[];

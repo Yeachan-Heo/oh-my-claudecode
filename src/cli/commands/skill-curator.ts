@@ -48,7 +48,7 @@ const USAGE = [
   '  archive <name>           move a user skill to the archive now',
   '  restore <name|path>      move the latest archived copy back to its original path',
   '  list-archived            list archive files',
-  '  backup                   copy every learned skill directory into the backups directory',
+  '  backup                   copy the user skill directories into the backups directory (project skills are not copied)',
   '  purge <name> --yes       delete the latest archived copy for good',
   '  ledger                   print the ledger as JSON lines',
 ].join('\n');

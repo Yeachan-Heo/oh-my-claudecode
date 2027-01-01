@@ -102,14 +102,16 @@ ast_grep_replace({
   dryRun: true  // Preview only
 })
 
-// Convert var to const
+// Convert var to let
 ast_grep_replace({
-  pattern: "var $NAME = $VALUE",
-  replacement: "const $NAME = $VALUE",
+  pattern: "var $NAME = $VALUE;",
+  replacement: "let $NAME = $VALUE;",
   language: "typescript",
-  dryRun: false  // Apply changes
+  dryRun: true  // Read the preview, then set false to apply
 })
 ```
+
+Read the preview before you apply; it shows at most 50 changes. The `var` example is wrong for a variable that is declared twice or used outside its block. Keep the semicolons in both strings: without them the pattern also matches `var a = 1, b = 2;`, and the replacement drops `b`.
 
 **Meta-variable syntax:**
 - `$NAME` - Matches any single AST node (identifier, expression, etc.)

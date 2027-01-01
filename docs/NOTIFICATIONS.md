@@ -22,7 +22,7 @@ code reads. `whatsapp-cloud` is described in `docs/REFERENCE.md`.
 }
 ```
 
-3. `OMC_NOTIFY=0` turns all notifications off.
+3. `OMC_NOTIFY=0` (set by `omc --notify false`) turns all notifications off, including the Telegram, Discord and Slack targets of the legacy `stopHookCallbacks` block. The `file` target of that block is not a notification: `OMC_NOTIFY=0` does not stop it, and it still writes the session summary to its path.
 
 Which events an active adapter receives is set by the verbosity (`OMC_NOTIFY_VERBOSITY`, or `verbosity` in the
 notifications block; default `session`). At `minimal` and `session` it receives session-start, session-end, session-idle,

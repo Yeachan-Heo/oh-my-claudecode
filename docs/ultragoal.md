@@ -27,6 +27,10 @@ snapshot JSON to share back for ledger reconciliation.
   ledger.jsonl   Append-only audit trail of plan/goal events
 ```
 
+The ledger is append-only while its plan stands. `create-goals --force` replaces
+all three files with those of the new plan and keeps no copy of the old ones.
+Copy the directory first when you need the old record.
+
 The plan stores a `claudeGoalMode`:
 
 - `aggregate` (default): one Claude `/goal` covers the whole ultragoal run;

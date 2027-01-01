@@ -664,4 +664,44 @@ describe('triggerStopCallbacks', () => {
     // Telegram + Discord = 2 fetch calls
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
+
+  describe('with OMC_NOTIFY', () => {
+    const chatsAndFileConfig = {
+      silentAutoUpdate: false,
+      stopHookCallbacks: {
+        file: { enabled: true, path: '/tmp/test.md' },
+        telegram: { enabled: true, botToken: '123456789:ABCdefGHIjklMNOpqrSTUvwxyz012345678', chatId: '12345' },
+        discord: { enabled: true, webhookUrl: 'https://discord.com/api/webhooks/test' },
+        slack: { enabled: true, webhookUrl: 'https://hooks.slack.com/services/T000/B000/XXXX' },
+      },
+    };
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it('sends no chat message when OMC_NOTIFY=0, and still writes the file', async () => {
+      const mockFetch = vi.fn().mockResolvedValue({ ok: true, text: () => Promise.resolve('OK') });
+      vi.stubGlobal('fetch', mockFetch);
+      vi.stubEnv('OMC_NOTIFY', '0');
+      mockGetConfig.mockReturnValue(chatsAndFileConfig);
+
+      await triggerStopCallbacks(createTestMetrics(), testInput);
+
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(mockWriteFileSync).toHaveBeenCalledTimes(1);
+    });
+
+    it('sends every chat message when OMC_NOTIFY=1', async () => {
+      const mockFetch = vi.fn().mockResolvedValue({ ok: true, text: () => Promise.resolve('OK') });
+      vi.stubGlobal('fetch', mockFetch);
+      vi.stubEnv('OMC_NOTIFY', '1');
+      mockGetConfig.mockReturnValue(chatsAndFileConfig);
+
+      await triggerStopCallbacks(createTestMetrics(), testInput);
+
+      // Telegram + Discord + Slack = 3 fetch calls
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+    });
+  });
 });
