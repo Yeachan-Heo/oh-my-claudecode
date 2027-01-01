@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { dirname, join } from 'path';
+import { dirname, join, relative } from 'path';
 import { assertHostRecordedLaunch } from '../container-launch-record.js';
 import { validateWorkerLaunchDescriptor } from '../model-contract.js';
 import { buildRemoteLaunchDescriptor, isRemoteLaunch, readRemoteSpec, remoteSpecPath, writeRemoteSpec } from '../remote-launch.js';
@@ -20,6 +20,7 @@ const ENV_KEYS = [
   'OMC_WORKER_BINARY_ATTEST',
   'OMC_WORKER_DESCRIPTOR_TRUST_CHECK',
   'OMC_TEAM_EXECUTION_BACKEND',
+  'OMC_RUNTIME_CLI_PATH',
 ] as const;
 const SKIP_ON_WINDOWS = process.platform === 'win32';
 const TEAM = 'remote-launch-team';
@@ -43,6 +44,7 @@ beforeEach(() => {
   delete process.env.OMC_WORKER_BINARY_ATTEST;
   delete process.env.OMC_WORKER_DESCRIPTOR_TRUST_CHECK;
   delete process.env.OMC_TEAM_EXECUTION_BACKEND;
+  installBridge();
 });
 
 afterEach(() => {
@@ -90,6 +92,25 @@ function writeRaw(path: string, text: string): void {
   writeFileSync(path, text);
 }
 
+/** Writes the runtime CLI and the OMC CLI beside it in a bridge directory of the test, and names the runtime CLI. */
+function installBridge(): void {
+  const bridge = join(base, 'bridge');
+  writeRaw(join(bridge, 'runtime-cli.cjs'), '');
+  writeRaw(join(bridge, 'cli.cjs'), '');
+  process.env.OMC_RUNTIME_CLI_PATH = join(bridge, 'runtime-cli.cjs');
+}
+
+/** Runs `run` as if the process had been started with `entry` as its script. */
+function withEntry<T>(entry: string, run: () => T): T {
+  const saved = process.argv;
+  process.argv = [process.execPath, entry];
+  try {
+    return run();
+  } finally {
+    process.argv = saved;
+  }
+}
+
 describe('remoteSpecPath', () => {
   it('puts remote.json in the worker directory of the team state', () => {
     expect(specPathOf(WORKER)).toBe(join(teamStateRoot(leader, TEAM), 'workers', WORKER, 'remote.json'));
@@ -98,15 +119,52 @@ describe('remoteSpecPath', () => {
 });
 
 describe('buildRemoteLaunchDescriptor', () => {
-  it('runs node on the OMC CLI with the panel command and the spec file', () => {
+  it('runs node on the OMC CLI beside the runtime CLI with the panel command and the spec file', () => {
     const descriptor = buildRemoteLaunchDescriptor('codex', 'gpt-5.5', specPathOf(WORKER));
     expect(descriptor).toEqual({
       schema_version: 1,
       provider: 'codex',
       model: 'gpt-5.5',
       binary: process.execPath,
-      args: [process.argv[1], 'team', 'remote-attach', '--spec', specPathOf(WORKER)],
+      args: [join(base, 'bridge', 'cli.cjs'), 'team', 'remote-attach', '--spec', specPathOf(WORKER)],
     });
+  });
+
+  it('takes the OMC CLI beside the runtime CLI when the owner process runs the runtime CLI', () => {
+    const descriptor = withEntry(join(base, 'bridge', 'runtime-cli.cjs'), () => (
+      buildRemoteLaunchDescriptor('codex', 'gpt-5.5', specPathOf(WORKER))
+    ));
+    expect(descriptor.args[0]).toBe(join(base, 'bridge', 'cli.cjs'));
+  });
+
+  it('gives the same OMC CLI when the OMC CLI itself builds the descriptor', () => {
+    const descriptor = withEntry(join(base, 'bridge', 'cli.cjs'), () => (
+      buildRemoteLaunchDescriptor('codex', 'gpt-5.5', specPathOf(WORKER))
+    ));
+    expect(descriptor.args[0]).toBe(join(base, 'bridge', 'cli.cjs'));
+  });
+
+  it('takes the OMC CLI beside a runtime CLI that OMC_RUNTIME_CLI_PATH names outside the bridge', () => {
+    writeRaw(join(base, 'custom', 'runtime.cjs'), '');
+    writeRaw(join(base, 'custom', 'cli.cjs'), '');
+    process.env.OMC_RUNTIME_CLI_PATH = join(base, 'custom', 'runtime.cjs');
+    const descriptor = withEntry(join(base, 'bridge', 'runtime-cli.cjs'), () => (
+      buildRemoteLaunchDescriptor('codex', 'gpt-5.5', specPathOf(WORKER))
+    ));
+    expect(descriptor.args[0]).toBe(join(base, 'custom', 'cli.cjs'));
+  });
+
+  it('gives an absolute OMC CLI path when OMC_RUNTIME_CLI_PATH is relative', () => {
+    if (SKIP_ON_WINDOWS) return;
+    process.env.OMC_RUNTIME_CLI_PATH = relative(process.cwd(), join(base, 'bridge', 'runtime-cli.cjs'));
+    const descriptor = buildRemoteLaunchDescriptor('codex', 'gpt-5.5', specPathOf(WORKER));
+    expect(descriptor.args[0]).toBe(join(base, 'bridge', 'cli.cjs'));
+  });
+
+  it('refuses to build the panel, naming the OMC CLI, when that CLI is missing', () => {
+    rmSync(join(base, 'bridge', 'cli.cjs'));
+    expect(() => buildRemoteLaunchDescriptor('codex', 'gpt-5.5', specPathOf(WORKER)))
+      .toThrow(join(base, 'bridge', 'cli.cjs'));
   });
 
   it('carries no attestation while the attestation switch is off', () => {
@@ -127,6 +185,11 @@ describe('isRemoteLaunch', () => {
 
   it('accepts the panel of the worker that its spec names', () => {
     expect(isRemoteLaunch(descriptor(), TEAM, WORKER, leader)).toBe(true);
+  });
+
+  it('accepts the panel that the runtime CLI builds when it recovers the worker', () => {
+    const built = withEntry(join(base, 'bridge', 'runtime-cli.cjs'), descriptor);
+    expect(isRemoteLaunch(built, TEAM, WORKER, leader)).toBe(true);
   });
 
   it('refuses the panel of another worker', () => {

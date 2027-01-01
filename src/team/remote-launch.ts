@@ -2,8 +2,8 @@
  * The launch of the panel of a remote worker on the leader. The panel is `omc team remote-attach --spec <remote.json>` run by node:
  * the descriptor names it, isRemoteLaunch tells it from any other program, and remote.json holds the spec the panel reads.
  */
-import { mkdirSync, readFileSync } from 'fs';
-import { dirname, join } from 'path';
+import { existsSync, mkdirSync, readFileSync } from 'fs';
+import { dirname, join, resolve } from 'path';
 import { RemoteError } from '../../scripts/lib/remote-runs.mjs';
 import { loadSshHosts, type SshHost } from '../lib/ssh-hosts.js';
 import { attestWorkerBinary } from './binary-attestation.js';
@@ -15,6 +15,7 @@ import { readRemoteLink, writeRemoteLink } from './remote-link.js';
 import { REMOTE_ATTACH_ARGS, REMOTE_WORKER_ID_PATTERN, type RemoteLaunchSpec } from './remote-protocol.js';
 import { HOST_JSON_MAX_BYTES } from './remote-sync-wire.js';
 import { transfer, type TransferReply } from './remote-transfer.js';
+import { resolveRuntimeCliPath } from './runtime-owner-client.js';
 import { absPath, TeamPaths } from './state-paths.js';
 import type { WorkerInfo, WorkerLaunchDescriptor } from './types.js';
 
@@ -24,7 +25,8 @@ export function remoteSpecPath(leaderCwd: string, teamName: string, workerName: 
 }
 
 /**
- * The descriptor of the panel of a remote worker: node runs the OMC CLI of this process with `team remote-attach --spec <specPath>`.
+ * The descriptor of the panel of a remote worker: node runs the OMC CLI beside the runtime CLI with `team remote-attach --spec <specPath>`.
+ * The runtime CLI builds it too, when it recovers a worker, so the CLI is not taken from the process that builds the descriptor.
  * The attestation, when OMC_WORKER_BINARY_ATTEST=1, is of node; the agent itself is checked on the host.
  */
 export function buildRemoteLaunchDescriptor(
@@ -33,8 +35,8 @@ export function buildRemoteLaunchDescriptor(
   specPath: string,
 ): WorkerLaunchDescriptor {
   if (!isBuiltinAgentType(provider)) throw new Error(`remote workers run built-in providers only: ${provider}`);
-  const cli = process.argv[1];
-  if (cli === undefined) throw new Error('the path of the OMC CLI is unknown');
+  const cli = resolve(dirname(resolveRuntimeCliPath()), 'cli.cjs');
+  if (!existsSync(cli)) throw new Error(`the OMC CLI of the remote worker's panel is missing: ${cli}`);
   const attestation = attestWorkerBinary('node', process.execPath);
   return validateWorkerLaunchDescriptor({
     schema_version: 1,
