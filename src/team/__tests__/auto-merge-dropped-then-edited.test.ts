@@ -131,4 +131,43 @@ describe('dropped leader work that the worker edited', () => {
     expect(records === '').toBe(takeOut);
     expect(unmerged).toHaveLength(takeOut ? 0 : 1);
   }, 60_000);
+
+  // Registered only after the leader dropped the commit. `undone`: the leader had removed the work in another commit first.
+  it.each([
+    { name: 'kept the work', undone: false, restored: false },
+    { name: 'kept an edited copy of undone work', undone: true, restored: false },
+    { name: 'control: the leader has the work again', undone: false, restored: true },
+  ])('without the leader reflog, registered after the drop: $name', async ({ undone, restored }) => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0]!;
+    const wt = worker.worktreePath;
+    const base = fixture.getBranchSha(leaderBranch);
+    writeFileSync(join(repoRoot, 'removed.txt'), text(LINES));
+    commit(repoRoot);
+    const dropped = fixture.getBranchSha(leaderBranch);
+    git(wt, 'merge', '-q', '--ff-only', leaderBranch);
+    if (undone) {
+      git(wt, 'mv', 'removed.txt', 'kept.txt');
+      git(wt, 'commit', '-qm', 'rename');
+      git(repoRoot, 'rm', '-q', 'removed.txt');
+      git(repoRoot, 'commit', '-qm', 'undo');
+      git(wt, 'merge', '-q', '-s', 'ours', '--no-edit', leaderBranch);
+    }
+    writeFileSync(join(wt, 'worker.txt'), 'worker work\n');
+    commit(wt);
+    git(repoRoot, 'reset', '-q', '--hard', base);
+    const handle = active = await startMergeOrchestrator(config);
+    await handle.registerWorker(worker.name, base);
+    await handle.pollOnce();
+    git(repoRoot, 'reflog', 'expire', '--expire=all', `refs/heads/${leaderBranch}`, 'HEAD');
+    if (restored) git(repoRoot, 'cherry-pick', dropped);
+    writeFileSync(join(wt, 'last.txt'), 'last\n');
+    commit(wt);
+    for (let i = 0; i < 4; i += 1) await handle.pollOnce();
+    const files = git(repoRoot, 'ls-tree', '--name-only', leaderBranch).split('\n');
+    const { unmerged } = await handle.drainAndStop();
+    expect(files.includes('last.txt')).toBe(restored);
+    expect(files).not.toContain('kept.txt');
+    expect(unmerged).toHaveLength(restored ? 0 : 1);
+  }, 60_000);
 });

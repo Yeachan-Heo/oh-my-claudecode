@@ -6,6 +6,8 @@ import { commit, config, fixture, git, leaderFiles, poll, start, useDroppedCommi
 
 const list = (...entries: string[]): string => `first line of the file\n${entries.map((entry) => `${entry}\n`).join('')}last line of the file\n`;
 
+const far = Array.from({ length: 24 }, (_, i) => `const value${i} = ${i};`);
+
 describe('dropped leader work in the history of a worker', () => {
   useDroppedCommitFixture();
 
@@ -89,6 +91,8 @@ describe('dropped leader work in the history of a worker', () => {
     ['a setting that it edited twice', list(), list('mode: fast'), [list('mode: medium'), list('mode: slow')], list('mode: slow'), []],
     ['a setting that it turned into a comment and set again', list(), list('mode: fast'), [list('# mode: fast'), list('mode: slow')], list('mode: slow'), []],
     ['a setting that it edited while it added one above', list(), list('mode: fast'), [list('size: big', 'mode: slow')], list('size: big', 'mode: slow'), []],
+    ['a heading that it moved far away and then edited', list(...far), list('# Fast mode', ...far), [list(...far, '# Fast mode'), list(...far, '# Slow mode')],
+      list(...far, '# Slow mode'), []],
     ['an entry that it edited twice', list(), list('- fast'), [list('- medium'), list('- slow')], list('- slow'), []],
     ['an entry of a JSON array', list(), list('  "fast",'), [list('  "slow",')], list('  "slow",'), []],
     ['an entry of a JSON array that got a comment', list(), list('  "fast",'), [list('  "slow", // rationale')], list('  "slow", // rationale'), []],
@@ -142,6 +146,8 @@ describe('dropped leader work in the history of a worker', () => {
     ['set the same name to another number after the undo', list(), list('timeout: 100'), [], list(), [list('timeout: 250')]],
     ['wrote a similar line itself after the undo', list(), list('const limit = 100;'), [], list(), [list('const limit = 250; // mine')]],
     ['wrote a similar heading itself after the undo', list(), list('# Fast mode'), [], list(), [list('# Slow mode')]],
+    ['moved a heading far away, and wrote a similar one there after the undo', list(...far), list('# Fast mode', ...far), [list(...far, '# Fast mode')],
+      list(...far), [list(...far, '# Slow mode')]],
     ['set the same name itself after the undo', list(), list('mode: fast'), [], list(), [list('mode: slow')]],
     ['deleted the file after the undo and made it again with the same name set', list(), list('mode: fast'), [], list(),
       [undefined, list('mode: slow')]],

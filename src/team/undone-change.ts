@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { blobHunksOf, hasEditedLineOf, KEYWORDS, linesSince, parseHunks, setsTheSame, type Place } from './line-history.js';
+import { blobHunksOf, followedLinesIn, hasEditedLineOf, KEYWORDS, linesSince, parseHunks, setsTheSame, type Place } from './line-history.js';
 
 const MAX_BUFFER = 256 * 1024 * 1024;
 
@@ -578,14 +578,15 @@ function editsHunksOf(
   since?: { commit: string; path: string; name: string },
 ): boolean {
   const pairs = mine.flatMap((own) => hunks.filter((theirs) => samePlace(own, theirs)).map((theirs) => [own, theirs] as const));
-  if (pairs.length === 0) return false;
+  // The history also finds a line that the worker moved to another place of the file before it edited it.
+  if (mine.length === 0 || (pairs.length === 0 && since === undefined)) return false;
   const leader = changedPaths(repoRoot, leaderSha, tip).get(path)?.from;
   const known = wordsOf(leader && /^100/.test(leader.mode) ? git(repoRoot, 'cat-file', 'blob', leader.sha).toString('utf-8') : '');
   // New work can be where the commits had only added lines, so its place alone says nothing.
   return pairs.some(([own, theirs]) => theirs.start < theirs.end
     || editsWordless(own, theirs) || editsSpaces(own, theirs)
     || (since === undefined && (editedLinesOf(own, theirs, known).length > 0 || setsTheSame(own, theirs))))
-    || (since !== undefined && hasEditedLineOf(repoRoot, since.commit, since.path, tip, since.name, pairs,
+    || (since !== undefined && hasEditedLineOf(repoRoot, since.commit, since.path, tip, since.name, pairs, mine, hunks,
       (own, theirs) => editedLinesOf(own, theirs, known)));
 }
 
@@ -780,25 +781,33 @@ export function movesLinesOf(repoRoot: string, commit: string, base: string, tip
 /** Many files import the same, so such a line does not show where it came from. */
 const IMPORT_LINE = /^(?:import|from|use|using|require|#include|export\b.*\bfrom)\b/;
 
+/** The path of the file with this header line of Git in the change `from..to`. */
+function pathOfHeader(repoRoot: string, from: string, to: string, header: string): string | undefined {
+  const paths = Array.from(changedPaths(repoRoot, from, to).keys());
+  // Git quotes a path with special characters in the header.
+  return paths.find((path) => header === `diff --git a/${path} b/${path}`)
+    ?? paths.find((path) => addedByFile(repoRoot, from, to, 0, [path]).has(header));
+}
+
 /**
- * Whether the change `base..tip` adds a line that the worker copied to another file while it had this commit, also a single one. The history
- * shows it: a commit of the worker adds the line to that file while the file of this commit has it. The same line written after the worker
- * took the removal is its own. A line that the leader still has is not withdrawn. One that the repository had before this commit, that imports
- * something, or that has only keywords, such as `return undefined;`, says nothing.
+ * Whether the change `base..tip` adds a line that the worker copied to another file while it had this commit, also a single one, and also if
+ * it edited the copy later. The history shows it: a commit of the worker adds the line to that file while the file of this commit has it. The
+ * same line written after the worker took the removal is its own. A line that the leader still has is not withdrawn. One that the repository
+ * had before this commit, that imports something, or that has only keywords, such as `return undefined;`, says nothing.
  */
 export function copiesLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
-  const added = new Set(addedLines(repoRoot, base, tip).flat(2));
-  const known = new Map<string, boolean>();
-  const isNew = (line: string): boolean => {
-    if (!isTelling(line) || IMPORT_LINE.test(line) || !added.has(line)) return false;
-    if (!(line.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? []).some((word) => !KEYWORDS.has(word))) return false;
-    if (!known.has(line)) known.set(line, hasLine(repoRoot, `${commit}^`, line) || hasLine(repoRoot, leaderSha, line));
-    return !known.get(line);
-  };
+  const canTell = (line: string): boolean => isTelling(line) && !IMPORT_LINE.test(line)
+    && (line.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? []).some((word) => !KEYWORDS.has(word));
   const files = Array.from(changedPaths(repoRoot, `${commit}^`, commit).keys()).flatMap((path) => (
-    Array.from(addedByFile(repoRoot, `${commit}^`, commit, 0, [path]), ([header, hunks]) => ({ path, header, lines: hunks.flat().filter(isNew) }))
+    Array.from(addedByFile(repoRoot, `${commit}^`, commit, 0, [path]), ([header, hunks]) => ({ path, header, lines: hunks.flat().filter(canTell) }))
   )).filter(({ lines }) => lines.length > 0);
   if (files.length === 0) return false;
+  const added = new Set(addedLines(repoRoot, base, tip).flat(2));
+  const withdrawn = new Map<string, boolean>();
+  const isWithdrawn = (line: string): boolean => {
+    if (!withdrawn.has(line)) withdrawn.set(line, !hasLine(repoRoot, `${commit}^`, line) && !hasLine(repoRoot, leaderSha, line));
+    return withdrawn.get(line)!;
+  };
   const contents = new Map<string, Set<string>>();
   const has = (sha: string, path: string, line: string): boolean => {
     const key = `${sha}:${path}`;
@@ -811,6 +820,22 @@ export function copiesLinesOf(repoRoot: string, commit: string, base: string, le
     }
     return content.has(line);
   };
+  // Whether `tip` still has an edited form of one of these lines, which `sha` added to the file.
+  const keepsEdited = (parent: string, sha: string, header: string, copied: Set<string>): boolean => {
+    const path = pathOfHeader(repoRoot, parent, sha, header);
+    if (path === undefined) return false;
+    const lines = new Map<number, string>();
+    for (const { to, text } of hunksOf(repoRoot, parent, sha, path)) {
+      text.split('\n').filter((line) => line.startsWith('+')).forEach((line, i) => {
+        if (copied.has(line.slice(1).trim())) lines.set(to + i, line.slice(1).trim());
+      });
+    }
+    return [path, ...(renamesSince(repoRoot, sha, tip).get(path) ?? [])].some((name) => {
+      const kept = linesSince(repoRoot, sha, path, lines, tip, name);
+      return kept !== undefined && kept.size > 0
+        && followedLinesIn(hunksOf(repoRoot, base, tip, name), kept).some(({ line, first }) => line !== first && isWithdrawn(first));
+    });
+  };
   return git(repoRoot, 'rev-list', '--parents', '--ancestry-path', `${commit}..${tip}`, `^${leaderSha}`).toString('utf-8').split('\n').filter(Boolean)
     .some((entry) => {
       const [sha, ...parents] = entry.split(' ') as [string, ...string[]];
@@ -818,9 +843,12 @@ export function copiesLinesOf(repoRoot: string, commit: string, base: string, le
       const [first, ...others] = parents.map((parent) => addedByFile(repoRoot, parent, sha));
       return Array.from(first ?? []).some(([target, hunks]) => {
         const lines = new Set(hunks.flat());
-        return files.some(({ path, header, lines: dropped }) => header !== target && dropped.some((line) => (
-          lines.has(line) && others.every((other) => other.get(target)?.flat().includes(line)) && parents.some((parent) => has(parent, path, line))
-        )));
+        const inOthers = others.map((other) => new Set(other.get(target)?.flat()));
+        const copied = new Set(files.filter(({ header }) => header !== target).flatMap(({ path, lines: dropped }) => dropped.filter((line) => (
+          lines.has(line) && inOthers.every((other) => other.has(line)) && parents.some((parent) => has(parent, path, line))
+        ))));
+        return copied.size > 0
+          && (Array.from(copied).some((line) => added.has(line) && isWithdrawn(line)) || keepsEdited(parents[0]!, sha, target, copied));
       });
     });
 }
