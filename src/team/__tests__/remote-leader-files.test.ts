@@ -4,7 +4,8 @@
  * Where the leader already has a reader for a file, the stored file is read back through that reader.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, truncateSync, writeFileSync } from 'fs';
+import { createHash } from 'crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, truncateSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { readShutdownAck } from '../monitor.js';
@@ -14,6 +15,7 @@ import {
   leaderFilesFor,
   REMOTE_DIR_MAX_ENTRIES,
   type HostFileInput,
+  type LeaderFileCache,
   type LeaderFilesInput,
 } from '../remote-leader-files.js';
 import { REMOTE_FILE_MAX_BYTES } from '../remote-protocol.js';
@@ -126,14 +128,14 @@ describe('leaderFilesFor', () => {
     put(`workers/${WORKER}/shutdown-ack.json`, '{"status":"reject","reason":"still working","updated_at":"2026-12-31T05:00:00.000Z"}\n');
   }
 
-  function sent(firstSync: boolean, assignedTasks: string[] = ['3']) {
-    return leaderFilesFor({ teamRoot, worker: WORKER, assignedTasks, firstSync, rewrite: rewrite() });
+  function sent(firstSync: boolean, assignedTasks: string[] = ['3'], cache?: LeaderFileCache) {
+    return leaderFilesFor({ teamRoot, worker: WORKER, assignedTasks, firstSync, rewrite: rewrite(), cache });
   }
 
   function bytesOf(path: string): string {
     const found = sent(false).files.find((file) => file.path === path);
     if (found === undefined) throw new Error(`${path} was not sent`);
-    return found.bytes.toString('utf8');
+    return found.read().toString('utf8');
   }
 
   it('sends exactly the worker files, its own tasks and the tasks it is assigned to', () => {
@@ -213,6 +215,43 @@ describe('leaderFilesFor', () => {
 
     expect(sentInDir).toHaveLength(REMOTE_DIR_MAX_ENTRIES);
     expect(result.problems).toEqual([`workers/${WORKER}/files/in/many: 1 entries over the ${REMOTE_DIR_MAX_ENTRIES} limit, not sent`]);
+  });
+
+  it('gives each file the sha256 of its bytes, and its bytes from read()', () => {
+    seedLeaderState();
+    const file = sent(false).files.find((entry) => entry.path === `workers/${WORKER}/files/in/a.txt`);
+
+    expect(file?.sha256).toBe(createHash('sha256').update('a').digest('hex'));
+    expect(file?.read().toString('utf8')).toBe('a');
+  });
+
+  it('keeps the hash of a file from the cache while its size and mtime are unchanged', () => {
+    seedLeaderState();
+    const cache: LeaderFileCache = new Map();
+    const path = `workers/${WORKER}/files/in/a.txt`;
+    sent(false, ['3'], cache);
+    const cached = cache.get(path);
+    if (cached === undefined) throw new Error('the scan did not keep the hash of the file');
+    cache.set(path, { ...cached, sha256: 'from-cache' });
+
+    expect(sent(false, ['3'], cache).files.find((file) => file.path === path)?.sha256).toBe('from-cache');
+  });
+
+  it('hashes a file again when its size changes, and drops the cache entry of a file that is gone', () => {
+    seedLeaderState();
+    const cache: LeaderFileCache = new Map();
+    const path = `workers/${WORKER}/files/in/a.txt`;
+    const gone = `workers/${WORKER}/files/in/gone.txt`;
+    put(gone, 'g');
+    sent(false, ['3'], cache);
+    expect(cache.has(gone)).toBe(true);
+
+    put(path, 'changed');
+    rmSync(join(teamRoot, gone));
+    const file = sent(false, ['3'], cache).files.find((entry) => entry.path === path);
+
+    expect(file?.sha256).toBe(createHash('sha256').update('changed').digest('hex'));
+    expect(cache.has(gone)).toBe(false);
   });
 
   it('does not send a file over 64 MiB and reports it', () => {
@@ -448,5 +487,44 @@ describe('acceptHostFile', () => {
     expect(existsSync(join(teamRoot, `${dir}/new.txt`))).toBe(false);
     expect(accept(`${dir}/old-0.txt`, 'replaced')).toEqual({});
     expect(text(`${dir}/old-0.txt`)).toBe('replaced');
+  });
+
+  it('refuses a new directory under files/out when the directory above it already holds 200 entries', () => {
+    const dir = `workers/${WORKER}/files/out`;
+    for (let index = 0; index < REMOTE_DIR_MAX_ENTRIES; index += 1) put(`${dir}/old-${index}.txt`, 'x');
+
+    expect(accept(`${dir}/new-dir/file.txt`, 'x').rejected).toBe(`the directory already holds ${REMOTE_DIR_MAX_ENTRIES} entries`);
+    expect(existsSync(join(teamRoot, `${dir}/new-dir`))).toBe(false);
+  });
+
+  it('refuses a new directory in a subdirectory of files/out that already holds 200 entries', () => {
+    const dir = `workers/${WORKER}/files/out/sub`;
+    for (let index = 0; index < REMOTE_DIR_MAX_ENTRIES; index += 1) put(`${dir}/old-${index}.txt`, 'x');
+
+    expect(accept(`${dir}/new-dir/file.txt`, 'x').rejected).toBe(`the directory already holds ${REMOTE_DIR_MAX_ENTRIES} entries`);
+    expect(existsSync(join(teamRoot, `${dir}/new-dir`))).toBe(false);
+  });
+
+  it('refuses a host file whose name the leader cannot store, and leaves no temporary file behind', () => {
+    const dir = `workers/${WORKER}/files/out`;
+
+    expect(accept(`${dir}/${'n'.repeat(256)}`, 'x').rejected).toEqual(expect.any(String));
+    expect(readdirSync(join(teamRoot, dir))).toEqual([]);
+  });
+
+  it('refuses a host file whose directory is a file the leader holds', () => {
+    const dir = `workers/${WORKER}/files/out`;
+    put(`${dir}/report.txt`, 'kept');
+
+    expect(accept(`${dir}/report.txt/part.bin`, 'x').rejected).toEqual(expect.any(String));
+    expect(text(`${dir}/report.txt`)).toBe('kept');
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a host file whose name is a directory the leader holds', () => {
+    const dir = `workers/${WORKER}/files/out`;
+    put(`${dir}/folder/keep.txt`, 'kept');
+
+    expect(accept(`${dir}/folder`, 'x').rejected).toEqual(expect.any(String));
+    expect(text(`${dir}/folder/keep.txt`)).toBe('kept');
   });
 });

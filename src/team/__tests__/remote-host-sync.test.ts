@@ -4,11 +4,12 @@
  * so no test depends on how fast the machine is.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { PassThrough } from 'stream';
+import { TMUX_SOCKET } from '../remote-host-run.js';
 import { readDelivered, remoteWorkerDir, workerStateRoot } from '../remote-host-store.js';
 import { remoteWorkerId } from '../remote-protocol.js';
 import { runHostSync, type HostSyncDeps, type HostSyncEnd } from '../remote-host-sync.js';
@@ -23,6 +24,9 @@ const OTHER_WORKER = 'worker-2';
 const TICK_MS = 10;
 const STATE_MS = 60_000;
 const WAIT_MS = 5_000;
+const ERROR_MAX_CHARS = 2000;
+const LONG_OUTPUT_BYTES = 100 * 1024;
+const REAL_TMUX = process.platform !== 'win32' && spawnSync('tmux', ['-V']).status === 0;
 const MESSAGE_ID = '6f1e2c9a-5b3d-4e8f-9a7b-2c4d6e8f0a1b';
 const OTHER_MESSAGE_ID = '0b9c1d2e-3f40-4a5b-8c6d-7e8f90a1b2c3';
 const ENV_KEYS = [
@@ -35,6 +39,7 @@ const ENV_KEYS = [
   'GIT_AUTHOR_EMAIL',
   'GIT_COMMITTER_NAME',
   'GIT_COMMITTER_EMAIL',
+  'TMUX_TMPDIR',
 ] as const;
 
 type Line = Record<string, unknown>;
@@ -198,6 +203,18 @@ function initRepo(worktree: string): string {
   execFileSync('git', ['init', '-q'], { cwd: worktree, env });
   execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-q', '-m', 'base'], { cwd: worktree, env });
   return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktree, encoding: 'utf8', env }).trim();
+}
+
+/** Writes a git hook of the worktree. Git runs it on each commit of the worktree, before the commit is made. */
+function writeHook(worktree: string, name: string, body: string): void {
+  writeFileSync(join(worktree, '.git', 'hooks', name), `#!/bin/sh\n${body}`, { mode: 0o755 });
+}
+
+function setCommitIdentity(): void {
+  process.env.GIT_AUTHOR_NAME = 'omc-test';
+  process.env.GIT_AUTHOR_EMAIL = 'omc-test@example.invalid';
+  process.env.GIT_COMMITTER_NAME = 'omc-test';
+  process.env.GIT_COMMITTER_EMAIL = 'omc-test@example.invalid';
 }
 
 function writeWorkerFile(stateRoot: string, name: string, content: string | Buffer): string {
@@ -452,7 +469,104 @@ describe('verdicts', () => {
     expect(entry?.rejected).toContain('not committed before the verdict');
     conn.close();
   });
+
+  it('states the head before it sends a verdict over a clean worktree', async () => {
+    setCommitIdentity();
+    const { id, stateRoot, worktree } = prepare();
+    initRepo(worktree);
+    execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-q', '-m', 'agent work'], { cwd: worktree });
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktree, encoding: 'utf8' }).trim();
+    writeWorkerFile(stateRoot, 'verdict.json', verdict);
+
+    const conn = connect(id);
+    await waitUntil(() => fileLinesAt(conn, verdictPath).length > 0);
+    const lines = conn.lines();
+    const known = lines.findIndex((line) => line.event === 'state' && line.head === head);
+    const sent = lines.findIndex((line) => line.event === 'file' && line.path === verdictPath);
+    expect(known).toBeGreaterThanOrEqual(0);
+    expect(sent).toBeGreaterThan(known);
+    conn.close();
+  });
+
+  it('sends a rejected verdict again when its bytes change and the head does not', async () => {
+    const { id, stateRoot, worktree } = prepare();
+    initRepo(worktree);
+    writeWorkerFile(stateRoot, 'verdict.json', verdict);
+
+    const conn = connect(id);
+    await waitUntil(() => fileLinesAt(conn, verdictPath).length === 1);
+    conn.send({ event: 'stored', path: verdictPath, sha256: sha256Of(verdict), rejected: 'the verdict is not valid JSON' });
+    await waitUntil(() => readDelivered(id)[verdictPath]?.rejected !== undefined);
+
+    const fixed = '{"verdict":"reject"}\n';
+    writeWorkerFile(stateRoot, 'verdict.json', fixed);
+    await waitUntil(() => fileLinesAt(conn, verdictPath).length === 2);
+    expect(bytesOf(fileLinesAt(conn, verdictPath)[1])).toEqual(Buffer.from(fixed));
+    conn.close();
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps a long commit failure within the state line', async () => {
+    setCommitIdentity();
+    const { id, stateRoot, worktree } = prepare();
+    initRepo(worktree);
+    writeHook(worktree, 'pre-commit', `yes x | head -c ${LONG_OUTPUT_BYTES} >&2\nexit 1\n`);
+    writeFileSync(join(worktree, 'a.test.ts'), 'test\n');
+    writeWorkerFile(stateRoot, 'verdict.json', verdict);
+
+    const conn = connect(id);
+    await waitUntil(() => linesOf(conn, 'state').some((line) => typeof line.error === 'string'));
+    const error = String(linesOf(conn, 'state').find((line) => typeof line.error === 'string')?.error);
+    expect(error.startsWith(`${verdictPath}: the worker changes were not committed before the verdict`)).toBe(true);
+    expect(error.length).toBeLessThanOrEqual(ERROR_MAX_CHARS);
+    conn.close();
+  });
+
+  it.skipIf(process.platform === 'win32')('does not take the token back from a newer connection that took it during a commit', async () => {
+    setCommitIdentity();
+    const { id, dir, stateRoot, worktree } = prepare();
+    initRepo(worktree);
+    const newer = JSON.stringify({ token: 'newer-connection', verdict_heads: {} });
+    writeHook(worktree, 'pre-commit', `printf '%s' '${newer}' > '${join(dir, 'sync.json')}'\nexit 1\n`);
+    writeFileSync(join(worktree, 'a.test.ts'), 'test\n');
+    writeWorkerFile(stateRoot, 'verdict.json', verdict);
+
+    const conn = connect(id);
+    await waitUntil(() => readDelivered(id)[verdictPath]?.rejected !== undefined);
+    expect(JSON.parse(readFileSync(join(dir, 'sync.json'), 'utf8'))).toMatchObject({ token: 'newer-connection' });
+    conn.close();
+  });
 });
+
+describe.skipIf(!REAL_TMUX)('nudge in a real tmux session', () => {
+  let tmuxDir = '';
+
+  beforeEach(() => {
+    tmuxDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-tmux-')));
+    process.env.TMUX_TMPDIR = tmuxDir;
+  });
+
+  afterEach(() => {
+    try {
+      execFileSync('tmux', ['-L', TMUX_SOCKET, 'kill-server'], { stdio: 'ignore' });
+    } catch {
+      // No tmux server of this test is running.
+    }
+    rmSync(tmuxDir, { recursive: true, force: true });
+  });
+
+  it('types the nudge into the agent session of the worker', async () => {
+    const { id } = prepare();
+    execFileSync('tmux', ['-L', TMUX_SOCKET, 'new-session', '-d', '-s', id, 'cat'], { stdio: 'ignore' });
+    const conn = connect(id);
+    conn.send({ event: 'nudge', text: 'wake up' });
+    await waitUntil(() => paneText(id).includes('wake up'));
+    conn.close();
+  });
+});
+
+function paneText(id: string): string {
+  return execFileSync('tmux', ['-L', TMUX_SOCKET, 'capture-pane', '-p', '-t', `=${id}:`], { encoding: 'utf8' });
+}
 
 describe('agent end', () => {
   it('checks the files again after the agent ends, before it reports the worker drained', async () => {

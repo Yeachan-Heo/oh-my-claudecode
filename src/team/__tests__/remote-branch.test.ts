@@ -89,6 +89,8 @@ function specOf(
   return { host: HOST, workerId: WORKER_ID, repo: leader, worktree, branch: BRANCH, fetchedHead, saveFetchedHead };
 }
 
+const BRANCH_SWITCHED_MESSAGE = `The host's worker branch does not hold the worker's commits. On the host, run git switch omc-remote/${WORKER_ID}, then run the same command again.`;
+
 function rewrittenMessage(sent: string): string {
   return `Commit ${sent} was already sent to the leader and is no longer in your branch. Run git reset --soft ${sent}, commit the result, then run the same command again.`;
 }
@@ -169,7 +171,34 @@ describe('fetchRemoteBranch', () => {
 
     expect(await fetchRemoteBranch(specOf(null, save), reported)).toEqual({
       fetched_head: null,
-      error: { code: 'remote_result_not_fetched', message: 'the bundle does not hold the head the host reported' },
+      error: { code: 'remote_branch_switched', message: BRANCH_SWITCHED_MESSAGE },
+    });
+    expect(save).not.toHaveBeenCalled();
+    expect(git(leader, 'rev-parse', BRANCH)).toBe(base);
+  });
+
+  it('reports a branch switched on the host when the host works on a detached head the worker branch lacks', async () => {
+    hostCommit('one\n');
+    git(hostRepo, 'checkout', '-q', '--detach');
+    const detached = commitFile(hostRepo, 'work.txt', 'detached\n', 'detached work');
+    const save = vi.fn(async (_head: string): Promise<void> => {});
+
+    expect(await fetchRemoteBranch(specOf(null, save), detached)).toEqual({
+      fetched_head: null,
+      error: { code: 'remote_branch_switched', message: BRANCH_SWITCHED_MESSAGE },
+    });
+    expect(save).not.toHaveBeenCalled();
+    expect(git(leader, 'rev-parse', BRANCH)).toBe(base);
+  });
+
+  it('reports a branch switched on the host when the host has no bundle of the worker branch', async () => {
+    const head = hostCommit('one\n');
+    const save = vi.fn(async (_head: string): Promise<void> => {});
+    transferMock.mockResolvedValueOnce({ event: 'file', missing: true });
+
+    expect(await fetchRemoteBranch(specOf(null, save), head)).toEqual({
+      fetched_head: null,
+      error: { code: 'remote_branch_switched', message: BRANCH_SWITCHED_MESSAGE },
     });
     expect(save).not.toHaveBeenCalled();
     expect(git(leader, 'rev-parse', BRANCH)).toBe(base);

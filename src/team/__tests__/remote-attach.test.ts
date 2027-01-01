@@ -28,6 +28,9 @@ const ENV_KEYS = [
   'FAKE_ATTACH_DRAIN_ON_SCREEN',
   'FAKE_ATTACH_SCREEN_END',
   'FAKE_ATTACH_DROP',
+  'FAKE_ATTACH_START_ERROR',
+  'FAKE_ATTACH_STALE_RUN',
+  'FAKE_ATTACH_EXIT',
 ] as const;
 const TEAM = 'attach-team';
 const WORKER = 'worker-2';
@@ -60,10 +63,15 @@ const FAKE_SSH = [
   '    const timer = setInterval(() => {',
   '      if (!fs.existsSync(env.FAKE_ATTACH_SCREEN_END)) return;',
   '      clearInterval(timer);',
+  "      fs.rmSync(env.FAKE_ATTACH_SCREEN_END);",
   '      process.exit(0);',
   '    }, 20);',
   '  }',
   '} else {',
+  "  process.on('SIGTERM', () => {",
+  "    log('sync_stopped');",
+  '    process.exit(0);',
+  '  });',
   '  let head;',
   "  let pending = '';",
   "  const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n');",
@@ -87,11 +95,14 @@ const FAKE_SSH = [
   "    if (head.op === 'worker_probe') return reply(JSON.parse(env.FAKE_ATTACH_PROBE));",
   "    if (head.op === 'worker_prepare') return reply({ event: 'prepared', worker_id: head.worker_id });",
   "    if (head.op === 'worker_start') {",
+  "      if (env.FAKE_ATTACH_START_ERROR === '1') return reply({ event: 'error', code: 'agent_unavailable', message: 'no agent can start on the host' });",
   "      if (head.expect_attempt_id !== undefined && env.FAKE_ATTACH_ALIVE === '0') return reply(state({ run: 0, alive: false, drained: false }));",
+  "      if (env.FAKE_ATTACH_ALIVE === 'ended') return reply(state({ run: 1, alive: false, drained: false }));",
   '      return reply(state({ run: 1, alive: true, drained: false }));',
   '    }',
   "    if (head.op === 'worker_sync') {",
-  '      send(state({ run: 0, alive: false, drained: false }));',
+  "      if (env.FAKE_ATTACH_STALE_RUN !== undefined) send(state({ run: 1, alive: false, drained: true, launch_attempt_id: env.FAKE_ATTACH_STALE_RUN, exit: { code: 0, reason: 'agent_exited' } }));",
+  "      else send(state({ run: 0, alive: false, drained: false }));",
   '      const timer = setInterval(() => {',
   "        if (env.FAKE_ATTACH_DROP !== undefined && fs.existsSync(env.FAKE_ATTACH_DROP)) {",
   '          fs.rmSync(env.FAKE_ATTACH_DROP);',
@@ -99,7 +110,7 @@ const FAKE_SSH = [
   '        }',
   '        if (!fs.existsSync(env.FAKE_ATTACH_DRAIN)) return;',
   '        clearInterval(timer);',
-  "        send(state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } }));",
+  "        send(state({ run: 1, alive: false, drained: true, exit: { code: Number(env.FAKE_ATTACH_EXIT || '0'), reason: 'agent_exited' } }));",
   '      }, 20);',
   '      return;',
   '    }',
@@ -206,6 +217,9 @@ beforeEach(() => {
   delete process.env.FAKE_ATTACH_DRAIN_ON_SCREEN;
   delete process.env.FAKE_ATTACH_SCREEN_END;
   delete process.env.FAKE_ATTACH_DROP;
+  delete process.env.FAKE_ATTACH_START_ERROR;
+  delete process.env.FAKE_ATTACH_STALE_RUN;
+  delete process.env.FAKE_ATTACH_EXIT;
   process.env.FAKE_ATTACH_LOG = join(base, 'ssh.log');
   process.env.FAKE_ATTACH_DRAIN = join(base, 'drain');
   process.env.FAKE_ATTACH_ATTEMPT = ATTEMPT;
@@ -260,22 +274,66 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
     expect(logLines()).toEqual([]);
   }, TEST_MS);
 
-  it('ends the link and shows no screen when the expected agent is not running', async () => {
+  it('stops the sync and fails when no agent of the attempt is running', async () => {
     process.env.FAKE_ATTACH_ALIVE = '0';
 
-    const code = await runRemoteAttach(writeSpec({ expect_attempt_id: EXPECTED }), base);
+    try {
+      const code = await runRemoteAttach(writeSpec({ expect_attempt_id: EXPECTED }), base);
 
-    expect(code).toBe(0);
-    expect(logLines()).toContain('worker_start');
-    expect(logLines()).not.toContain('screen');
-    expect(await readRemoteLink(TEAM, WORKER, base)).toMatchObject({ host: 'build', state: 'ended', launch_attempt_id: ATTEMPT });
-
-    // The sync of the bridge is still connected. Its run ends once the host has drained it.
-    writeFileSync(join(base, 'drain'), '');
-    await untilLogHas('input_ended');
+      expect(code).toBe(1);
+      expect(logLines()).toContain('worker_start');
+      expect(logLines()).not.toContain('screen');
+      expect(await readRemoteLink(TEAM, WORKER, base)).toMatchObject({ host: 'build', state: 'ended', launch_attempt_id: ATTEMPT });
+      await untilLogHas('sync_stopped');
+    } finally {
+      writeFileSync(join(base, 'drain'), '');
+    }
   }, TEST_MS);
 
-  it('shows a lost link at once, while the screen is still up', async () => {
+  it('stops the sync and fails when the host refuses the start', async () => {
+    process.env.FAKE_ATTACH_START_ERROR = '1';
+
+    try {
+      const code = await runRemoteAttach(writeSpec(), base);
+
+      expect(code).toBe(1);
+      expect(logLines()).toContain('worker_start');
+      expect(logLines()).not.toContain('screen');
+      expect(await readRemoteLink(TEAM, WORKER, base)).toMatchObject({ state: 'ended', last_error: 'no agent can start on the host' });
+      await untilLogHas('sync_stopped');
+    } finally {
+      writeFileSync(join(base, 'drain'), '');
+    }
+  }, TEST_MS);
+
+  it('starts the agent after the host reports a finished run of an old attempt', async () => {
+    process.env.FAKE_ATTACH_STALE_RUN = EXPECTED;
+    process.env.FAKE_ATTACH_DRAIN_ON_SCREEN = '1';
+
+    const code = await runRemoteAttach(writeSpec(), base);
+
+    expect(code).toBe(0);
+    const lines = logLines();
+    expect(lines).toContain('worker_start');
+    expect(lines.indexOf('worker_start')).toBeLessThan(lines.indexOf('screen'));
+  }, TEST_MS);
+
+  it('ends with the exit code of the agent once the host has drained its run', async () => {
+    process.env.FAKE_ATTACH_ALIVE = 'ended';
+    process.env.FAKE_ATTACH_EXIT = '3';
+
+    const run = runRemoteAttach(writeSpec(), base);
+    try {
+      await untilLogHas('worker_start');
+    } finally {
+      writeFileSync(join(base, 'drain'), '');
+    }
+
+    expect(await run).toBe(3);
+    expect(logLines()).not.toContain('screen');
+  }, TEST_MS);
+
+  it('shows a lost link at once, and shows the screen again once the link is back', async () => {
     process.env.FAKE_ATTACH_SCREEN_END = join(base, 'screen-end');
     process.env.FAKE_ATTACH_DROP = join(base, 'drop');
     const written: string[] = [];
@@ -284,14 +342,19 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
       return true;
     }) as typeof process.stdout.write);
     let ended = false;
+    const run = runRemoteAttach(writeSpec(), base).then((code) => {
+      ended = true;
+      return code;
+    });
     try {
-      const run = runRemoteAttach(writeSpec(), base).then((code) => {
-        ended = true;
-        return code;
-      });
       await untilLogHas('screen');
       writeFileSync(join(base, 'drop'), '');
       await until(() => written.some((text) => text.includes('[omc] connection to build lost, retrying')));
+      expect(ended).toBe(false);
+
+      // The screen ends while the link is down, and is shown again once the link is back.
+      writeFileSync(join(base, 'screen-end'), '');
+      await until(() => logLines().filter((line) => line === 'screen').length === 2);
       expect(ended).toBe(false);
 
       writeFileSync(join(base, 'drain'), '');
@@ -299,6 +362,8 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
       expect(await run).toBe(0);
     } finally {
       spy.mockRestore();
+      writeFileSync(join(base, 'drain'), '');
+      writeFileSync(join(base, 'screen-end'), '');
     }
   }, TEST_MS);
 });

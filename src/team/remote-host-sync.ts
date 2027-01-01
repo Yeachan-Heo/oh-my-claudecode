@@ -64,6 +64,8 @@ const PROVIDER_FAILURE = 'provider-failure.json';
 /** The most files one directory under files/out holds; the rest are refused. */
 const FILES_PER_DIRECTORY = 200;
 const NUDGE_MAX_CHARS = 200;
+/** The most characters of the last error that a state line carries, so a long hook or commit output stays within the wire line limit. */
+const ERROR_MAX_CHARS = 2000;
 const LOCK_TIMEOUT_MS = 30_000;
 const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
@@ -115,7 +117,8 @@ export async function runHostSync(options: HostSyncOptions, deps: HostSyncDeps =
 
 /** Types text into the agent session of a worker with tmux, then presses Enter. */
 function sendKeysToSession(workerId: string, text: string): void {
-  const target = `=${workerId}`;
+  // The pane of the session: the window part is empty, so tmux takes the active window of the exact session name.
+  const target = `=${workerId}:`;
   if (text !== '') tmux(['send-keys', '-l', '-t', target, '--', text]);
   tmux(['send-keys', '-t', target, 'Enter']);
 }
@@ -233,10 +236,14 @@ class HostSync {
 
   /** Whether this connection still holds the token. When it does not, it writes the superseded line and ends. */
   private current(): boolean {
-    if (readJsonObjectOrNull(join(this.home, SYNC_FILE), 'sync_invalid')?.token === this.token) return true;
+    if (this.holdsToken()) return true;
     this.write({ event: 'superseded' });
     this.finish('superseded');
     return false;
+  }
+
+  private holdsToken(): boolean {
+    return readJsonObjectOrNull(join(this.home, SYNC_FILE), 'sync_invalid')?.token === this.token;
   }
 
   private writeMarker(): void {
@@ -299,7 +306,7 @@ class HostSync {
       dirty: state.dirty ?? false,
       drained: state.drained,
       ...(state.exit === undefined ? {} : { exit: state.exit }),
-      ...(this.lastError === undefined ? {} : { error: this.lastError }),
+      ...(this.lastError === undefined ? {} : { error: this.lastError.slice(0, ERROR_MAX_CHARS) }),
     };
     const key = JSON.stringify(body);
     const now = Date.now();
@@ -373,8 +380,8 @@ class HostSync {
     const key = statKey(stat);
     const rejectedVerdict = isVerdictPath(this.worker, rel) && this.delivered[rel]?.rejected !== undefined;
     if (rejectedVerdict) {
-      // A rejected verdict is sent again only when the head has changed since it was rejected.
-      if (this.heads[rel] === head) return;
+      // A rejected verdict is sent again when its head or its bytes change: the leader rejects a verdict it cannot read, and the agent may rewrite it.
+      if (this.heads[rel] === (head ?? '') && fileVersion(path) === this.delivered[rel]?.sha256) return;
     } else if (this.memo.get(rel) === key) {
       return;
     }
@@ -428,7 +435,11 @@ class HostSync {
    */
   private verdictGate(rel: string, sha: string): 'send' | 'retry' | 'settled' {
     const state = this.refresh();
-    if (state.dirty !== true) return 'send';
+    if (state.dirty !== true) {
+      // The agent may have committed after the head of this tick was read: the leader gets the head before the verdict.
+      this.emitState();
+      return 'send';
+    }
     const failure = autoCommitWorkerWorktree(this.worktree(), [CLAUDE_HOOK_SETTINGS_PATH], VERDICT_COMMIT_MESSAGE);
     if (failure === undefined) {
       // The commit moved the head and cleaned the worktree, so the state is read again before it is sent.
@@ -465,7 +476,8 @@ class HostSync {
   private rememberVerdictRejection(rel: string): void {
     if (!isVerdictPath(this.worker, rel)) return;
     this.heads[rel] = this.refresh().head ?? '';
-    this.writeMarker();
+    // A newer connection may have taken the token during a commit; this one must not take it back.
+    if (this.holdsToken()) this.writeMarker();
   }
 
   private onFile(line: LeaderLine): void {
