@@ -4104,12 +4104,12 @@ describe('browser skill', () => {
     expect(description).not.toMatch(/Playwright/);
   });
 
-  it('says each native Chrome session gets its own window, new_page pages go into it, and the agent works only in the pages this session opened', () => {
+  it('says each native Chrome session gets its own window, new_page opens there, and the agent works only in pages it opened and closes no others', () => {
     const skill = readFileSync(join(REPO, 'skills', 'browser', 'SKILL.md'), 'utf8');
     expect(skill).toContain('its own window');
-    expect(skill).toContain('pages that `new_page` opens go into that window');
-    expect(skill).toContain('says which pages this session opened');
-    expect(skill).toContain('does not close windows or pages it did not open');
+    expect(skill).toContain('`new_page` opens there');
+    expect(skill).toContain('work only in pages it opened');
+    expect(skill).toContain('close no others');
   });
 
   it('needs no npm package on Node.js 22 and does not ask a plugin user to install ws', () => {
