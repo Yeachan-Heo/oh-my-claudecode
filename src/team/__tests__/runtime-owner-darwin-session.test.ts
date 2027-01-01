@@ -47,8 +47,9 @@ vi.mock('../../graph/runtime/native-contained-fs.js', async (importOriginal) => 
     native.isMac ? realAddon().processStartTime(pid) : linuxStartTime(pid)
   );
   const environment = (pid: number) => {
-    if (native.isMac) return realAddon().processEnvironment(pid);
+    // macOS hides the environment of a system binary only with System Integrity Protection, which the Macs in CI do not have.
     if (native.hiddenEnvironments.has(pid)) return 'unavailable' as const;
+    if (native.isMac) return realAddon().processEnvironment(pid);
     try {
       return readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0').filter((entry) => entry.length > 0);
     } catch (error) {
