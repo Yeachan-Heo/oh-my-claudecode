@@ -104,6 +104,11 @@ function readJson(text: string): { workers: Array<Record<string, unknown>> } {
   return JSON.parse(text) as { workers: Array<Record<string, unknown>> };
 }
 
+// The launch environment recorded on the first worker of a config or manifest text.
+function launchEnvOf(text: string): Record<string, string> {
+  return (readJson(text).workers[0]?.launch_env ?? {}) as Record<string, string>;
+}
+
 // The attempt id of a pane must be a UUID; deriving it from the pane keeps the workers of one team apart.
 function attemptIdFor(paneId: string): string {
   return `11111111-1111-4111-8111-${paneId.slice(1).padStart(12, '0')}`;
@@ -232,11 +237,37 @@ describe('launch environment recorded on a worker, across recovery, start and sc
     return pending.gate.env ?? {};
   }
 
+  // The environment the pane spawn passed to the worker of this name; a missing spawn fails the test.
+  function spawnedEnvOf(workerName: string): Record<string, string | undefined> {
+    const call = mocks.spawnOwnedWorkerInPane.mock.calls.find(
+      (args) => (args[2] as { workerName?: string } | undefined)?.workerName === workerName,
+    );
+    const config = call?.[2] as { envVars: Record<string, string | undefined> } | undefined;
+    if (!config) throw new Error(`no pane spawn for ${workerName}`);
+    return config.envVars;
+  }
+
   // A recovered Claude worker recorded on Bedrock gets that route back when this process does not set it.
   it('restores a recorded CLAUDE_CODE_USE_BEDROCK when the recovering process lacks it', async () => {
     vi.stubEnv('CLAUDE_CODE_USE_BEDROCK', undefined);
     const env = await recoveredEnv({ launch_env: { CLAUDE_CODE_USE_BEDROCK: '1' } });
     expect(env.CLAUDE_CODE_USE_BEDROCK).toBe('1');
+  });
+
+  // A recovered Claude worker keeps the chat settings recorded at start when this process sets no chat switch; recovery and wake take this environment.
+  it('gives a recovered Claude worker the chat settings recorded at start, when this process sets no chat switch', async () => {
+    const recorded = JSON.stringify({ OMC_TELEGRAM: '1', OMC_NOTIFY_PROFILE: 'work' });
+    const env = await recoveredEnv({ launch_env: { OMC_WORKER_ALERT_LEAD: recorded } });
+    expect(env.OMC_WORKER_ALERT_LEAD).toBe(recorded);
+  });
+
+  // A chat switch this process sets makes it compute the chat settings itself; the recorded settings do not replace them.
+  it('computes the chat settings from this process when it sets a chat switch, instead of the recorded ones', async () => {
+    vi.stubEnv('OMC_SLACK', '1');
+    const env = await recoveredEnv({ launch_env: { OMC_WORKER_ALERT_LEAD: JSON.stringify({ OMC_TELEGRAM: '1' }) } });
+    const lead = JSON.parse(env.OMC_WORKER_ALERT_LEAD ?? '') as Record<string, string>;
+    expect(lead).toMatchObject({ OMC_SLACK: '1' });
+    expect(lead).not.toHaveProperty('OMC_TELEGRAM');
   });
 
   // The model the recovering process sets wins over the one recorded at start.
@@ -266,6 +297,43 @@ describe('launch environment recorded on a worker, across recovery, start and sc
     expect(manifestText).not.toContain('worker-secret-value-0001');
     expect(readJson(configText).workers[0]?.launch_env_missing_names).toEqual(['OMC_TEST_WORKER_SECRET']);
     expect(readJson(manifestText).workers[0]?.launch_env_missing_names).toEqual(['OMC_TEST_WORKER_SECRET']);
+  });
+
+  // The failed-turn alert of a Claude worker gets the lead's chat switches from OMC_WORKER_ALERT_LEAD. The chat token is read by the worker's
+  // launch, so it must not reach config.json or the manifest.
+  it('records the chat switches of a Claude lead in config.json and the manifest, never the chat token', async () => {
+    vi.stubEnv('OMC_TELEGRAM', '1');
+    vi.stubEnv('OMC_TELEGRAM_BOT_TOKEN', 'chat-token-0001-secret');
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    await startTeamV2({ teamName: `${TEAM}-chat`, workerCount: 1, agentTypes: ['claude'], tasks: TASKS, cwd, pluginConfig: {} });
+
+    const configText = await readFile(absPath(cwd, TeamPaths.config(`${TEAM}-chat`)), 'utf8');
+    const manifestText = await readFile(absPath(cwd, TeamPaths.manifest(`${TEAM}-chat`)), 'utf8');
+    expect(configText).not.toContain('chat-token-0001-secret');
+    expect(manifestText).not.toContain('chat-token-0001-secret');
+    expect(JSON.parse(launchEnvOf(configText).OMC_WORKER_ALERT_LEAD ?? '')).toMatchObject({ OMC_TELEGRAM: '1' });
+    expect(launchEnvOf(manifestText)).toEqual(launchEnvOf(configText));
+  });
+
+  // A Claude worker added by scale-up takes the chat settings of the environment scale-up is given; its chat token reaches neither its environment nor its record.
+  it('gives a Claude worker added by scale-up the chat settings and never the chat token', async () => {
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    const { scaleUp } = await import('../scaling.js');
+    await startTeamV2({ teamName: `${TEAM}-chat-scale`, workerCount: 1, agentTypes: ['claude'], tasks: TASKS, cwd, pluginConfig: {} });
+
+    const scaleEnv = { ...SCALE_ENV, OMC_TELEGRAM: '1', OMC_TELEGRAM_BOT_TOKEN: 'chat-token-0002-secret' } as NodeJS.ProcessEnv;
+    const result = await scaleUp(`${TEAM}-chat-scale`, 1, 'claude', TASKS, cwd, scaleEnv);
+    expect(result).toMatchObject({ ok: true, newWorkerCount: 2 });
+
+    const envVars = spawnedEnvOf('worker-2');
+    expect(JSON.parse(envVars.OMC_WORKER_ALERT_LEAD ?? '')).toMatchObject({ OMC_TELEGRAM: '1' });
+    expect(envVars).not.toHaveProperty('OMC_TELEGRAM_BOT_TOKEN');
+    expect(Object.values(envVars)).not.toContain('chat-token-0002-secret');
+
+    const configText = await readFile(absPath(cwd, TeamPaths.config(`${TEAM}-chat-scale`)), 'utf8');
+    expect(configText).not.toContain('chat-token-0002-secret');
+    const scaledWorker = readJson(configText).workers.find((worker) => worker.name === 'worker-2');
+    expect(scaledWorker?.launch_env).toHaveProperty('OMC_WORKER_ALERT_LEAD');
   });
 
   // A Codex team with no settings records an empty launch_env, at start and for a worker added by scale-up.
@@ -324,16 +392,6 @@ describe('launch environment recorded on a worker, across recovery, start and sc
     function assignAccount(dir: string): void {
       execFileSync('git', ['config', '--local', 'omc.githubAccount', ACCOUNT_LOGIN], { cwd: dir, stdio: 'pipe' });
       execFileSync('git', ['config', '--local', 'omc.githubHost', 'github.com'], { cwd: dir, stdio: 'pipe' });
-    }
-
-    // The environment the pane spawn passed to the worker of this name; a missing spawn fails the test.
-    function spawnedEnvOf(workerName: string): Record<string, string | undefined> {
-      const call = mocks.spawnOwnedWorkerInPane.mock.calls.find(
-        (args) => (args[2] as { workerName?: string } | undefined)?.workerName === workerName,
-      );
-      const config = call?.[2] as { envVars: Record<string, string | undefined> } | undefined;
-      if (!config) throw new Error(`no pane spawn for ${workerName}`);
-      return config.envVars;
     }
 
     it('gives a started worker the session-bus and keyring variables, never the token', async () => {

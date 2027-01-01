@@ -1137,17 +1137,6 @@ function stopFailureRecordPreCheck(targetPath, env = process.env) {
   return 0;
 }
 
-// The chat switches that turn a platform on: the five built-in platforms (isPlatformActivated in src/notifications/config.ts) and
-// platformSwitchName(id) of every adapter in BUILTIN_PLATFORM_ADAPTERS (src/notifications/platforms/builtin.ts). The list is literal,
-// so run.cjs loads no build output; src/__tests__/turn-failed-notify.test.ts keeps it equal to the registry.
-const TURN_FAILED_PLATFORM_SWITCHES = [
-  'OMC_TELEGRAM', 'OMC_DISCORD', 'OMC_SLACK', 'OMC_FEISHU', 'OMC_WEBHOOK',
-  'OMC_RELAY', 'OMC_NTFY', 'OMC_IRC', 'OMC_MATTERMOST', 'OMC_MATRIX', 'OMC_SIGNAL', 'OMC_SIMPLEX', 'OMC_SMS', 'OMC_LINE',
-  'OMC_GOOGLE_CHAT', 'OMC_RAFT', 'OMC_BUZZ', 'OMC_DINGTALK', 'OMC_WECOM', 'OMC_WEIXIN', 'OMC_NEXTCLOUD_TALK',
-  'OMC_SYNOLOGY_CHAT', 'OMC_ZALO_BOT', 'OMC_TEAMS', 'OMC_CLICKCLACK', 'OMC_TWITCH', 'OMC_NOSTR', 'OMC_QQBOT',
-  'OMC_WHATSAPP', 'OMC_WHATSAPP_CLOUD', 'OMC_ZALO_PERSONAL', 'OMC_TLON',
-];
-
 // Whether notify() would send turn-failed for these variables: the sections and the hook-file rule of sessionStopSwitchedOn
 // (scripts/persistent-mode.mjs), with events['turn-failed'] in place of session-stop. A missing or unreadable file counts as off.
 function turnFailedEntryOn(env) {
@@ -1181,16 +1170,18 @@ function turnFailedEntryOn(env) {
 }
 
 // turn-failed-notify.mjs (StopFailure) sends the alert only when OMC_NOTIFY is not 0, the session is not an account worker, a chat
-// switch is 1 (or OMC_WORKER_ALERT_ENV is set for a team worker) and events.turn-failed is enabled. Returns 0 to exit without
-// starting it, or null to run it. Without a switch, or without the entry, only run.cjs itself starts. turn-failed-notify.mjs
-// calls this function too (through require), so a direct run is gated the same way.
+// switch is 1 and events.turn-failed is enabled. The switch is read from the environment with OMC_WORKER_ALERT_ENV applied
+// (scripts/lib/worker-alert-env.cjs: a team worker's chat settings). Returns 0 to exit without starting it, or null to run it.
+// Without a switch, or without the entry, only run.cjs itself starts. turn-failed-notify.mjs calls this function too (through
+// require), so a direct run is gated the same way.
 function turnFailedPreCheck(targetPath, env = process.env) {
   if (basename(targetPath) !== 'turn-failed-notify.mjs') return null;
-  if (env.OMC_NOTIFY === '0') return 0;
-  if (String(env.OMC_ACCOUNTS_WORKER_ID ?? '').trim() !== '') return 0;
-  const chatOn = TURN_FAILED_PLATFORM_SWITCHES.some((name) => env[name] === '1');
-  if (!chatOn && String(env.OMC_WORKER_ALERT_ENV ?? '').trim() === '') return 0;
-  return turnFailedEntryOn(env) ? null : 0;
+  const { CHAT_SWITCHES, withWorkerAlertEnv } = require('./lib/worker-alert-env.cjs');
+  const alertEnv = withWorkerAlertEnv(env);
+  if (alertEnv.OMC_NOTIFY === '0') return 0;
+  if (String(alertEnv.OMC_ACCOUNTS_WORKER_ID ?? '').trim() !== '') return 0;
+  if (!CHAT_SWITCHES.some((name) => alertEnv[name] === '1')) return 0;
+  return turnFailedEntryOn(alertEnv) ? null : 0;
 }
 
 // The memory hooks are registered on every prompt, compaction and stop. With their switch off they exit here, before
@@ -1633,7 +1624,6 @@ module.exports = {
   checkQueuePreCheck,
   checkQueueReleasePreCheck,
   turnFailedPreCheck,
-  TURN_FAILED_PLATFORM_SWITCHES,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,
