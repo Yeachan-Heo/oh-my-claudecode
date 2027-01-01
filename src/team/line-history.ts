@@ -99,6 +99,25 @@ function sharedTopics(line: string, next: string): string[] {
 /** The signs before the first word, such as `#` of a heading or `//` of a comment. */
 const markerOf = (line: string): string => /^[^\p{L}\p{N}\s"'`_$]*/u.exec(line)![0];
 
+/** A call that stands alone in its line, such as `enableFast();`. */
+const isCall = (line: string): boolean => {
+  const name = /^(?:await\s+)?([\p{L}_$][\p{L}\p{N}_$.:]*)\s*\(.*\)\s*[;,]?$/u.exec(line)?.[1];
+  return name !== undefined && !KEYWORDS.has(name);
+};
+
+/** A line that gives something a name or imports one. Another line of the same form then names another thing. */
+const isNaming = (line: string): boolean => (
+  definedIn(line) !== undefined
+  || /^(?:import\b|(?:\p{L}+\s+)*(?:function|class|def|func|fn|interface|type|enum|namespace|module|struct|trait)\b)/u.test(line)
+);
+
+/** Whether both lines are calls, or differ only in their words, such as `<Fast />` and `<Slow />`. Words alone have no form. */
+function hasSameForm(line: string, next: string): boolean {
+  if (isCall(line) && isCall(next)) return true;
+  const form = (text: string): string => text.replace(/[\p{L}\p{N}_$]+/gu, 'x');
+  return !isNaming(line) && !isNaming(next) && /[^x\s]/.test(form(line)) && form(line) === form(next);
+}
+
 /** A shorter line, such as `return;`, can be anywhere, so an equal one in another place says nothing. */
 const TELLING_LENGTH = 8;
 
@@ -106,7 +125,7 @@ const TELLING_LENGTH = 8;
  * Where these lines are after the hunks. A line stays where its hunk has it again, or an edited form of it:
  * - For an entry, nothing shows which new one is the edited one and which was added next to it or edited from another, so each counts.
  * - A setting such as `mode: fast` stays where a new line has its name, also in a comment.
- * - Any other line stays where a new one shares a word with it, or has the same marker, such as another heading.
+ * - Any other line stays where a new one shares a word with it, or has the same marker or form, such as another heading or call.
  * A line that is nowhere in its hunk can have been moved to another one, also with an edit that keeps more than half of its words.
  */
 function moveLines(lines: Lines, hunks: Place[]): Lines {
@@ -127,7 +146,7 @@ function moveLines(lines: Lines, hunks: Place[]): Lines {
         const isText = (next: string): boolean => {
           if (topicsOf(next).size === 0 || [before, text].every((line) => topicsOf(line).size === 0) || !isNew(next)) return false;
           return [before, text].some((line) => sharedTopics(line, next).length > 0)
-            || (markerOf(next) !== '' && markerOf(next) === markerOf(before));
+            || (markerOf(next) !== '' && markerOf(next) === markerOf(before)) || hasSameForm(before, next);
         };
         const same = to[at] !== undefined && isSame(to[at]!, before) ? at : to.findIndex((next) => isSame(next, before));
         if (same >= 0) places = [hunk.to + same];
