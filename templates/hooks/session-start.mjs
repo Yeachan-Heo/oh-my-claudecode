@@ -1624,7 +1624,15 @@ ${agentsContent}
     if (topLevelSession && ['startup', 'resume', 'clear'].includes(data.source)) {
       try {
         const { teamMailStartBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'team-mail-start.mjs')).href);
-        teamMailBlock = teamMailStartBlock({ omcRoot, sessionId, now: Date.now(), env: process.env });
+        // The leader reader ships in the plugin build; without a plugin root a team led by another session stays unknown.
+        const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT?.trim();
+        teamMailBlock = teamMailStartBlock({
+          omcRoot,
+          sessionId,
+          now: Date.now(),
+          env: process.env,
+          leaderModule: pluginRoot ? join(pluginRoot, 'dist', 'team', 'team-leader.js') : null,
+        });
       } catch {
         // A failure of the team mail never breaks session start.
       }
