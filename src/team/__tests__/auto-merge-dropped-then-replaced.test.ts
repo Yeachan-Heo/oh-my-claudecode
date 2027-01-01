@@ -68,6 +68,8 @@ describe('dropped leader work in the history of a worker', () => {
     ['an entry that it edited while it added a comment', list(), list('- fast'), [list('# why', '- slow')], list('# why', '- slow'), []],
     ['a JSON entry that it edited while it added one', list(), list('  "fast",'), [list('  "slow",', '  "own",')], list('  "slow",', '  "own",'), []],
     ['an entry that it edited while it removed the one above', list('- keep'), list('- keep', '- fast'), [list('- slow')], list('- slow'), []],
+    ['a dropped entry that it edited with another one and then removed that one', list('- keep'), list('- fast', '- keep'),
+      [list('- own', '- slow'), list('- slow')], list('- slow'), []],
     ['a final boolean in a JSON array', list(), list('  true'), [list('  false')], list('  false'), []],
     ['a final null in a JSON array', list(), list('  null'), [list('  "slow"')], list('  "slow"'), []],
     ['a final bare entry of a list', list(), list('  fast'), [list('  slow')], list('  slow'), []],

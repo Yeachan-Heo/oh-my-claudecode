@@ -361,6 +361,7 @@ describe('auto-merge leader hooksPath', () => {
 
   it.skipIf(process.platform === 'win32').each([
     ['runs the leader hook with its untracked helper when the merge strategy keeps all leader files', '-s ours', true],
+    ['does so when an earlier strategy in its list is ours', '-s ours -s ort', true],
     ['blocks when the default strategy takes a worker hook that needs an untracked helper', '-s ort', false],
   ])('%s', async (_name, options, merges) => {
     const { repoRoot, leaderBranch } = config;

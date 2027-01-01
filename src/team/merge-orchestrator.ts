@@ -888,8 +888,9 @@ function versionedHooksFolderChanged(
 ): boolean {
   if (!incomingTree) return false;
   const strategy = leaderMergeStrategy(cwd);
-  // This strategy keeps all files of the leader. A trial merge cannot run another one than the default.
-  if (strategy.names.length === 1 && strategy.names[0] === 'ours') return false;
+  // This strategy keeps all files of the leader, and always succeeds when it is tried first. A trial merge cannot run
+  // another strategy than the default.
+  if (strategy.names[0] === 'ours') return false;
   const isDefault = strategy.names.every(name => name === 'ort' || name === 'recursive');
   const differs = (left: string, right: string): boolean => {
     const paths = symlinksEnabled ? [relativePath, ...trackedLinksBelow(cwd, left, relativePath)] : [relativePath];

@@ -67,39 +67,51 @@ const isEntry = (line: string): boolean => (
   })
 );
 
-/** Line numbers, each with the text that the line had in the first commit. */
-type Lines = ReadonlyMap<number, string>;
+/** Line numbers, each with the texts that the line can have had in the first commit. */
+type Lines = ReadonlyMap<number, ReadonlySet<string>>;
+
+function addLines(lines: Map<number, Set<string>>, line: number, text: string): void {
+  const texts = lines.get(line);
+  if (texts) texts.add(text);
+  else lines.set(line, new Set([text]));
+}
+
+function mergeLines(into: Map<number, Set<string>>, from: Lines): void {
+  for (const [line, texts] of from) for (const text of texts) addLines(into, line, text);
+}
 
 /**
- * Where these lines are after the hunks. An entry stays in its place when as many other ones replaced its hunk. With another number of
- * lines, nothing shows which new entry is the edited one and which was added next to it, so each of them counts. A setting such as
- * `mode: fast` stays where a new line of its hunk has the name, also in a comment.
+ * Where these lines are after the hunks. An entry stays where a new one has the same text. Otherwise nothing shows which new entry is
+ * the edited one and which was added next to it, so each of them counts, also when as many entries replaced its hunk: the history
+ * then keeps every text that could be its own. A setting such as `mode: fast` stays where a new line of its hunk has the name, also in
+ * a comment.
  */
 function moveLines(lines: Lines, hunks: Place[]): Lines {
-  const moved = new Map<number, string>();
-  for (const [line, text] of lines) {
-    const name = isEntry(text) ? undefined : settingOf(text)?.slice(0, -1).replace(/["'`]/g, '');
-    let shift = 0;
-    let places = [line];
-    for (const hunk of hunks) {
-      if (hunk.end <= line) shift += hunk.added - (hunk.end - hunk.start);
-      else if (hunk.start <= line) {
-        const [from, to] = [linesWith(hunk, '-'), linesWith(hunk, '+')];
-        const at = line - hunk.start;
-        const isSame = (a: string, b: string): boolean => withoutComma(a) === withoutComma(b);
-        const isEdit = (next: string): boolean => (
-          isEntry(next) && settingOf(next) === settingOf(from[at]!) && !from.some((old) => isSame(old, next))
-        );
-        const same = to.findIndex((next) => isSame(next, from[at]!));
-        if (same >= 0) places = [hunk.to + same];
-        else if (name) places = to.flatMap((next, i) => (next.includes(name) ? [hunk.to + i] : []));
-        else if (from.length === to.length && [...from, ...to].every(isEntry) && isEdit(to[at]!)) places = [hunk.to + at];
-        else places = to.flatMap((next, i) => (isEdit(next) ? [hunk.to + i] : []));
-        shift = 0;
-        break;
-      } else break;
+  const moved = new Map<number, Set<string>>();
+  for (const [line, texts] of lines) {
+    for (const text of texts) {
+      const name = isEntry(text) ? undefined : settingOf(text)?.slice(0, -1).replace(/["'`]/g, '');
+      let shift = 0;
+      let places = [line];
+      for (const hunk of hunks) {
+        if (hunk.end <= line) shift += hunk.added - (hunk.end - hunk.start);
+        else if (hunk.start <= line) {
+          const [from, to] = [linesWith(hunk, '-'), linesWith(hunk, '+')];
+          const at = line - hunk.start;
+          const isSame = (a: string, b: string): boolean => withoutComma(a) === withoutComma(b);
+          const isEdit = (next: string): boolean => (
+            isEntry(next) && settingOf(next) === settingOf(from[at]!) && !from.some((old) => isSame(old, next))
+          );
+          const same = to.findIndex((next) => isSame(next, from[at]!));
+          if (same >= 0) places = [hunk.to + same];
+          else if (name) places = to.flatMap((next, i) => (next.includes(name) ? [hunk.to + i] : []));
+          else places = to.flatMap((next, i) => (isEdit(next) ? [hunk.to + i] : []));
+          shift = 0;
+          break;
+        } else break;
+      }
+      for (const place of places) addLines(moved, place + shift, text);
     }
-    for (const place of places) moved.set(place + shift, text);
   }
   return moved;
 }
@@ -188,7 +200,10 @@ export function linesSince(repoRoot: string, commit: string, path: string, lines
           const to = blobAt(sha, target);
           if (!to) continue;
           const moved = from === to || known.size === 0 ? known : moveLines(known, blobHunksOf(repoRoot, from, to));
-          files.set(target, new Map([...(files.get(target) ?? []), ...moved]));
+          const combined = new Map<number, Set<string>>();
+          mergeLines(combined, files.get(target) ?? new Map());
+          mergeLines(combined, moved);
+          files.set(target, combined);
         }
       }
     }
@@ -205,18 +220,18 @@ export function linesSince(repoRoot: string, commit: string, path: string, lines
 export function hasEditedEntryOf(
   repoRoot: string, commit: string, path: string, tip: string, name: string, pairs: ReadonlyArray<readonly [Place, Place]>,
 ): boolean {
-  const lines = new Map<number, string>();
+  const lines = new Map<number, Set<string>>();
   for (const [, theirs] of pairs) {
     const replaced = new Set(linesWith(theirs, '-').map(withoutComma));
     linesWith(theirs, '+').forEach((line, i) => {
-      if (isEntry(line) && !replaced.has(withoutComma(line))) lines.set(theirs.to + i, line);
+      if (isEntry(line) && !replaced.has(withoutComma(line))) addLines(lines, theirs.to + i, line);
     });
   }
   if (lines.size === 0) return false;
-  const kept = linesSince(repoRoot, commit, path, lines, tip, name) ?? new Map<number, string>();
+  const kept = linesSince(repoRoot, commit, path, lines, tip, name) ?? new Map<number, Set<string>>();
   return pairs.some(([mine]) => linesWith(mine, '+').some((line, i) => {
     const dropped = kept.get(mine.to + i);
-    return dropped !== undefined && line !== '' && line !== dropped;
+    return dropped !== undefined && line !== '' && Array.from(dropped).some((text) => line !== text);
   }));
 }
 
@@ -230,16 +245,16 @@ export function hasEditedSettingOf(
 ): boolean {
   const same = pairs.filter(([mine, theirs]) => setsTheSame(mine, theirs));
   if (same.length === 0) return false;
-  const lines = new Map<number, string>();
+  const lines = new Map<number, Set<string>>();
   for (const [, theirs] of same) {
     linesWith(theirs, '+').forEach((line, i) => {
-      if (settingOf(line) !== undefined) lines.set(theirs.to + i, line);
+      if (settingOf(line) !== undefined) addLines(lines, theirs.to + i, line);
     });
   }
   const kept = linesSince(repoRoot, commit, path, lines, tip, name);
   if (!kept) return true;
   return same.some(([mine]) => linesWith(mine, '+').some((line, i) => {
     const dropped = kept.get(mine.to + i);
-    return dropped !== undefined && line !== dropped && settingOf(line) === settingOf(dropped);
+    return dropped !== undefined && Array.from(dropped).some((text) => line !== text && settingOf(line) === settingOf(text));
   }));
 }

@@ -400,24 +400,31 @@ function isCommonLine(repoRoot: string, line: string, dropped: Set<string>, hunk
     && hasLine(repoRoot, leaderSha, line);
 }
 
+/** The diff header that addedByFile() gives `path` between two commits, or undefined when they do not differ. */
+function diffHeaderOf(repoRoot: string, from: string, to: string, path: string): string | undefined {
+  return addedByFile(repoRoot, from, to, 0, [path], true).keys().next().value;
+}
+
 /**
  * The lines, without surrounding space, that `tip` has from this commit of its history: it never wrote them itself. By the
- * header line of the file, because the same line in another file, such as a blank one, can be the worker's own.
+ * header line of the file, because the same line in another file, such as a blank one, can be the worker's own. Each target
+ * names the file in `tip` and the header that diff uses for it, so a renamed or copied file is blamed under its new name.
  */
-function inheritedLines(repoRoot: string, commit: string, tip: string): Map<string, Set<string>> {
+function inheritedLines(
+  repoRoot: string, commit: string, tip: string, targets: ReadonlyArray<{ name: string; header: string }>,
+): Map<string, Set<string>> {
   const files = new Map<string, Set<string>>();
-  for (const [path, { to }] of changedPaths(repoRoot, `${commit}^`, commit)) {
-    if (!to.mode.startsWith('100') || !hasFile(repoRoot, tip, path)) continue;
+  for (const { name, header } of targets) {
     const lines = new Set<string>();
-    for (const file of addedByFile(repoRoot, `${commit}^`, commit, 0, [path]).keys()) files.set(file, lines);
     let mine = false;
     for (const line of git(
-      repoRoot, 'blame', '--line-porcelain', '--no-textconv', '--ignore-revs-file=', `${commit}^..${tip}`, '--', path,
+      repoRoot, 'blame', '--line-porcelain', '--no-textconv', '--ignore-revs-file=', `${commit}^..${tip}`, '--', name,
     ).toString('utf-8').split('\n')) {
       if (line.startsWith('\t')) {
         if (mine) lines.add(line.trim());
       } else if (/^[0-9a-f]{40,64} \d+ \d+/.test(line)) mine = line.startsWith(`${commit} `);
     }
+    files.set(header, lines);
   }
   return files;
 }
@@ -434,20 +441,69 @@ export function keepsLinesOf(repoRoot: string, commit: string, base: string, lea
   const [added, notInLeader, own] = [[base, tip], [leaderSha, tip], [`${commit}^`, commit]]
     .map(([from, to]) => addedByFile(repoRoot, from!, to!, 0, [], true)) as [LinesByFile, LinesByFile, LinesByFile];
   const word = (line: string): boolean => /[\p{L}\p{N}]/u.test(line);
+  const changed = Array.from(changedPaths(repoRoot, `${commit}^`, commit))
+    .filter(([, { to }]) => to.mode.startsWith('100')).map(([path]) => path);
+  const renames = changed.length > 0 ? renamesSince(repoRoot, commit, tip, changed) : new Map<string, Set<string>>();
+  const sourceHeaders = new Map<string, string | undefined>();
+  const sourceHeaderOf = (path: string): string | undefined => {
+    if (!sourceHeaders.has(path)) sourceHeaders.set(path, diffHeaderOf(repoRoot, `${commit}^`, commit, path));
+    return sourceHeaders.get(path);
+  };
+  const targets: Array<{ name: string; header: string }> = [];
+  for (const path of changed) {
+    const source = sourceHeaderOf(path);
+    if (source === undefined) continue;
+    const names = new Set<string>();
+    if (hasFile(repoRoot, tip, path)) names.add(path);
+    for (const name of renames.get(path) ?? []) if (hasFile(repoRoot, tip, name)) names.add(name);
+    for (const name of names) {
+      const header = name === path ? source : diffHeaderOf(repoRoot, base, tip, name);
+      if (header !== undefined) targets.push({ name, header });
+    }
+  }
   let inherited: Map<string, Set<string>> | undefined;
   // Where the commit also added lines that the leader has nowhere, the worker's new code can match a common one by chance.
   // A blank line has no text that could match: blame alone tells whether the worker has it from the commit.
   const isFromCommit = (file: string, line: string): boolean => (
-    (inherited ??= inheritedLines(repoRoot, commit, tip)).get(file)?.has(line) === true
+    (inherited ??= inheritedLines(repoRoot, commit, tip, targets)).get(file)?.has(line) === true
   );
   const isInherited = (file: string, line: string, others: string[]): boolean => (
     (line === '' || others.every((other) => other === '' || hasLine(repoRoot, leaderSha, other))) && isFromCommit(file, line)
   );
-  return keptLines(repoRoot, `${commit}^`, commit, tip, true).some(([file, line]) => {
-    const lines = own.get(file)?.flat() ?? [];
+  const keeps = (file: string, source: string, line: string): boolean => {
+    const lines = own.get(source)?.flat() ?? [];
     if (line !== '' && !word(line) && lines.some(word) && !isFromCommit(file, line)) return false;
     return [added, notInLeader].every((byFile) => byFile.get(file)?.flat().includes(line))
       && ((line !== '' && !isCommonLine(repoRoot, line, new Set(lines), notInLeader.get(file)!, leaderSha)) || isInherited(file, line, lines));
+  };
+  if (keptLines(repoRoot, `${commit}^`, commit, tip, true).some(([file, line]) => keeps(file, file, line))) return true;
+  if (targets.length === 0) return false;
+  const lacked = lackedLines(repoRoot, commit, `${commit}^`, true);
+  const sourceLines = new Map<string, Map<number, Set<string>>>();
+  const linesOfSource = (source: string): Map<number, Set<string>> => {
+    let lines = sourceLines.get(source);
+    if (!lines) {
+      lines = new Map();
+      for (const [place, line] of lacked) {
+        const at = place.lastIndexOf('\0');
+        if (place.slice(0, at) === source) lines.set(Number(place.slice(at + 1)), new Set([line]));
+      }
+      sourceLines.set(source, lines);
+    }
+    return lines;
+  };
+  return changed.some((path) => {
+    const source = sourceHeaderOf(path);
+    if (source === undefined) return false;
+    return Array.from(renames.get(path) ?? []).filter((name) => name !== path && hasFile(repoRoot, tip, name)).some((name) => {
+      const target = diffHeaderOf(repoRoot, base, tip, name);
+      if (target === undefined) return false;
+      const kept = linesSince(repoRoot, commit, path, linesOfSource(source), tip, name);
+      if (!kept) return false;
+      const texts = new Set<string>();
+      for (const values of kept.values()) for (const text of values) texts.add(text);
+      return Array.from(texts).some((line) => keeps(target, source, line));
+    });
   });
 }
 
