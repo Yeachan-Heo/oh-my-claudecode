@@ -453,7 +453,7 @@ describe('memory index: match modes, wiki_lookup and aliases', () => {
       .toContain('## Kubernetes');
   });
 
-  it('ranks by BM25 term frequency: a page repeating one query word beats a page holding both words once', async () => {
+  it('ranks a page holding both query words above one repeating a single word: repeats add no weight', async () => {
     await wikiAddIndexTool.handler({ title: 'Spam page', content: 'alpha alpha alpha alpha alpha alpha alpha alpha', workingDirectory: root });
     await wikiAddIndexTool.handler({ title: 'Pair page', content: 'alpha beta notes', workingDirectory: root });
     for (let i = 0; i < 9; i++) {
@@ -462,8 +462,7 @@ describe('memory index: match modes, wiki_lookup and aliases', () => {
 
     const found = titles((await wikiQueryIndexTool.handler({ query: 'alpha beta', workingDirectory: root })).content[0].text);
 
-    expect(found[0]).toBe('Spam page');
-    expect(found.indexOf('Pair page')).toBeGreaterThan(0);
+    expect(found).toEqual(['Pair page', 'Spam page']);
   });
 
   it('weights the title above the body: a page titled with the query word beats one repeating it six times in its body', async () => {
@@ -535,7 +534,7 @@ describe('memory index: match modes, wiki_lookup and aliases', () => {
   });
 });
 
-describe('memory index: freshness, origin weight and MMR ranking', () => {
+describe('memory index: age, origin weight and MMR ranking', () => {
   let root: string;
   let originalCwd: string;
   const saved: Record<string, string | undefined> = {};
@@ -569,23 +568,60 @@ describe('memory index: freshness, origin weight and MMR ranking', () => {
     wikiQueryIndexTool.handler({ query: text, limit, workingDirectory: root });
   const DAY = 86_400_000;
 
-  it('ranks a page updated 400 days ago below an identical page updated now', async () => {
-    const body = 'Rollout checklist for the billing service.';
-    const now = new Date().toISOString();
-    const old = new Date(Date.now() - 400 * DAY).toISOString();
-    const page = (filename: string, updated: string) => ({
+  it('keeps the score of a decision written 400 days before the search, the same as one written that day', async () => {
+    const NOW = Date.parse('2026-12-31T12:00:00Z');
+    const page = (filename: string, day: string) => ({
       filename,
       frontmatter: {
-        title: 'Rollout checklist', tags: [], created: updated, updated, sources: [], links: [],
+        title: 'Rollout checklist', tags: [], created: day, updated: day, sources: [], links: [],
         category: 'reference' as const, confidence: 'medium' as const, schemaVersion: WIKI_SCHEMA_VERSION,
       },
-      content: `\n# Rollout checklist\n\n${body}\n`,
+      content: '\n# Rollout checklist\n\nRollout checklist for the billing service.\n',
     });
-    // The old page sorts first by name, so the order can only come from the ranking.
-    writePage(root, page('a-old-checklist.md', old));
-    writePage(root, page('z-new-checklist.md', now));
+    writePage(root, page('a-old-checklist.md', '2025-11-26'));
+    writePage(root, page('z-new-checklist.md', '2026-12-31'));
 
-    expect(files((await query('rollout')).content[0].text)).toEqual(['z-new-checklist.md', 'a-old-checklist.md']);
+    const matches = (await searchMemoryWiki(root, 'rollout', { kinds: ['wiki'], limit: 5, now: NOW }))?.matches ?? [];
+    const scoreOf = (file: string) => matches.find(match => match.doc.path.endsWith(file))?.score;
+
+    expect(scoreOf('a-old-checklist.md')).toBeGreaterThan(0);
+    expect(scoreOf('a-old-checklist.md')).toBe(scoreOf('z-new-checklist.md'));
+  });
+
+  it('lowers the score of a working note a year later, and keeps the score of a wiki page with the same text', async () => {
+    const NOW = Date.parse('2026-12-31T12:00:00Z');
+    const WRITTEN = Date.parse('2025-11-26T12:00:00Z');
+    writePage(root, {
+      filename: 'rollout-pnpm.md',
+      frontmatter: {
+        title: 'Rollout pnpm', tags: [], created: '2025-11-26', updated: '2025-11-26', sources: [], links: [],
+        category: 'reference' as const, confidence: 'medium' as const, schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content: '\n# Rollout pnpm\n\nRollout uses pnpm.\n',
+    });
+    await saveProjectMemory(root, {
+      version: '1.0.0',
+      lastScanned: NOW,
+      projectRoot: root,
+      techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: [{ timestamp: WRITTEN, source: 'manual', category: 'env', content: 'Rollout uses pnpm.' }],
+      directoryMap: {},
+      hotPaths: [],
+      userDirectives: [],
+    } as never);
+    const scoreOf = async (kind: 'wiki' | 'note', now: number) =>
+      (await searchMemoryWiki(root, 'rollout', { kinds: [kind], limit: 5, now }))?.matches[0]?.score;
+
+    const pageWritten = await scoreOf('wiki', WRITTEN);
+    const noteWritten = await scoreOf('note', WRITTEN);
+
+    expect(pageWritten).toBeGreaterThan(0);
+    expect(noteWritten).toBeGreaterThan(0);
+    expect(await scoreOf('wiki', NOW)).toBe(pageWritten);
+    expect(await scoreOf('note', NOW)).toBeLessThan(noteWritten ?? 0);
   });
 
   it('ranks an auto-captured page below an identical hand-written page, and an env weight can flip it', async () => {
@@ -1327,7 +1363,7 @@ describe('memory index: readOnly, now, refreshIndex and the memory location', ()
     expect(existsSync(memoryIndexPath(root))).toBe(true);
   });
 
-  it('reads freshness at now: a page one half-life old scores half of the same page updated now', async () => {
+  it('reads age at now: a wiki page keeps its score a half-life later, the same as when it was written', async () => {
     process.env.OMC_MEMORY_INDEX = '1';
     const updated = Date.parse('2026-01-01T00:00:00.000Z');
     writePage(root, {
@@ -1344,7 +1380,7 @@ describe('memory index: readOnly, now, refreshIndex and the memory location', ()
     const aged = await scoreAt(updated + 90 * DAY);
 
     expect(fresh).toBeGreaterThan(0);
-    expect(aged).toBeCloseTo((fresh ?? 0) / 2, 10);
+    expect(aged).toBe(fresh);
   });
 
   it('with OMC_MEMORY=1 a folder that is no repository keeps its memory in its own .omc and sees no notes of the shared ~/.omc', async () => {

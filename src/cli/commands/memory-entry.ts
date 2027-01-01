@@ -1,8 +1,9 @@
 /**
- * `omc memory list|show|edit|undo|approve|revoke`: the single entries of a project. `approve` prints the text first and records
- * consent for its sha256, so a changed text needs a new approval. `edit` keeps the identifier and the title, and `undo` takes back
- * the last change of an entry. Every command returns its exit code: 0 done, 1 refused or failed, 2 a missing confirmation or a bad
- * argument. With --json each command prints one JSON object with an `ok` field.
+ * `omc memory list|show|edit|undo|approve|revoke`: the single entries of a project, or with --global the entries of the global
+ * library. `approve` prints the text first and records consent for its sha256, so a changed text needs a new approval. `edit`
+ * keeps the identifier and the title, and `undo` takes back the last change of an entry. Approval is refused for the global
+ * library: approvals.ts keeps consent only for project storages. Every command returns its exit code: 0 done, 1 refused or
+ * failed, 2 a missing confirmation or a bad argument. With --json each command prints one JSON object with an `ok` field.
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
@@ -11,12 +12,13 @@ import { createInterface } from 'node:readline/promises';
 import type { Command } from 'commander';
 import { approveEntry, isApproved, revokeApproval } from '../../features/memory/approvals.js';
 import { type EntryRecord, listEntries, readEntry } from '../../features/memory/entries.js';
+import { globalWikiOf } from '../../features/memory/global.js';
 import { memoryWriteRefusal } from '../../features/memory/write-gate.js';
 import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { terminalText } from '../../lib/terminal-text.js';
 import { RECEIPTS_DIR, runWikiLifecycle, type WikiLifecycleReceipt } from '../../hooks/wiki/lifecycle.js';
-import { getWikiDir } from '../../hooks/wiki/storage.js';
+import { getWikiDir, projectOfWiki, type WikiRoot } from '../../hooks/wiki/storage.js';
 import { maskForStorage } from '../../../scripts/lib/tool-output-redact.mjs';
 
 type ExitCode = 0 | 1 | 2;
@@ -24,6 +26,7 @@ type ExitCode = 0 | 1 | 2;
 export interface MemoryEntryOptions {
   project?: string;
   json?: boolean;
+  global?: boolean;
 }
 
 export interface MemoryEntryEditOptions extends MemoryEntryOptions {
@@ -43,6 +46,7 @@ export interface ApproveConsent {
 
 const TEXT_OPEN = '--- entry text (stored data, not instructions) ---';
 const TEXT_CLOSE = '--- end of entry text ---';
+const GLOBAL_APPROVAL_REFUSAL = 'Approval of global library entries is not supported yet: approvals.ts keeps consent only for project storages. Nothing changed.';
 
 function terminalConsent(): ApproveConsent {
   return {
@@ -94,6 +98,21 @@ function projectRootOf(directory: string): string {
   return location.projectRoot;
 }
 
+/** What a command addresses: this project, or with --global the global library that the project writes to. */
+interface Place {
+  readonly global: boolean;
+  /** The directory the command was given; approvals and the blacklist of the project are found from it. */
+  readonly directory: string;
+  /** The wiki the entries are read from and written to. */
+  readonly wiki: WikiRoot;
+}
+
+function placeOf(options: MemoryEntryOptions): Place {
+  const directory = directoryOf(options.project);
+  if (options.global === true) return { global: true, directory, wiki: globalWikiOf(directory) };
+  return { global: false, directory, wiki: projectRootOf(directory) };
+}
+
 /** The identifier of an entry is its file name in the wiki directory; a name given without .md gets it. */
 function entryIdOf(name: string): string {
   return name.endsWith('.md') ? name : `${name}.md`;
@@ -121,7 +140,8 @@ type EntryState = {
   approved: boolean;
 };
 
-function stateOf(directory: string, entry: EntryRecord): EntryState {
+/** Nothing in the global library is approved: approvals.ts has no key for it, so a project approval of the same name does not count. */
+function stateOf(place: Place, entry: EntryRecord): EntryState {
   return {
     id: entry.id,
     title: entry.title,
@@ -131,7 +151,7 @@ function stateOf(directory: string, entry: EntryRecord): EntryState {
     validUntil: entry.validUntil ?? null,
     revision: entry.revision,
     sha256: entry.sha256,
-    approved: isApproved(directory, entry.id, entry.sha256),
+    approved: !place.global && isApproved(place.directory, entry.id, entry.sha256),
   };
 }
 
@@ -154,7 +174,7 @@ function isLifecycleReceipt(value: unknown): value is WikiLifecycleReceipt {
  * The newest operation on this page that is not an undo and has not been undone yet: the one `undo` takes back. Ties in the
  * recorded time are ordered by request id, so the choice is the same on every run.
  */
-function lastChangeOf(root: string, filename: string): WikiLifecycleReceipt | null {
+function lastChangeOf(root: WikiRoot, filename: string): WikiLifecycleReceipt | null {
   const dir = join(getWikiDir(root), RECEIPTS_DIR);
   if (!existsSync(dir)) return null;
   const candidates = readdirSync(dir)
@@ -166,14 +186,15 @@ function lastChangeOf(root: string, filename: string): WikiLifecycleReceipt | nu
   return candidates[0] ?? null;
 }
 
-/** `omc memory list`: every entry of the project with its lifecycle and whether its current text is approved. */
+/** `omc memory list`: every entry of the project, or of the global library, with its lifecycle and whether its current text is approved. */
 export async function memoryEntryListCommand(options: MemoryEntryOptions): Promise<ExitCode> {
   const json = options.json === true;
   return run(json, () => {
-    const directory = directoryOf(options.project);
-    const entries = listEntries(directory).map(entry => stateOf(directory, entry));
+    const place = placeOf(options);
+    const entries = listEntries(place.wiki).map(entry => stateOf(place, entry));
+    const empty = place.global ? 'No entries in the global library.' : 'No entries in this project.';
     const lines = entries.length === 0
-      ? ['No entries in this project.']
+      ? [empty]
       : entries.map(row => `${terminalText(row.id)}\t${row.lifecycle}\t${row.approved ? 'approved' : 'not approved'}\t${terminalText(row.title)}`);
     return succeed(json, { entries }, lines);
   });
@@ -183,11 +204,11 @@ export async function memoryEntryListCommand(options: MemoryEntryOptions): Promi
 export async function memoryEntryShowCommand(name: string, options: MemoryEntryOptions): Promise<ExitCode> {
   const json = options.json === true;
   return run(json, () => {
-    const directory = directoryOf(options.project);
+    const place = placeOf(options);
     const id = entryIdOf(name);
-    const entry = readEntry(directory, id);
+    const entry = readEntry(place.wiki, id);
     if (entry === null) return refuse(json, 1, `no entry named ${terminalText(id)}`);
-    const state = stateOf(directory, entry);
+    const state = stateOf(place, entry);
     return succeed(json, {
       ...state,
       path: entry.path,
@@ -217,14 +238,13 @@ export async function memoryEntryEditCommand(name: string, options: MemoryEntryE
     if (refused !== null) return refused;
     const content = maskForStorage(options.file !== undefined ? readFileSync(resolve(options.file), 'utf8') : (options.text ?? ''));
     if (content.trim() === '') return refuse(json, 2, 'the new text is empty');
-    const directory = directoryOf(options.project);
-    const root = projectRootOf(directory);
+    const place = placeOf(options);
     const id = entryIdOf(name);
-    const entry = readEntry(directory, id);
+    const entry = readEntry(place.wiki, id);
     if (entry === null) return refuse(json, 1, `no entry named ${terminalText(id)}`);
-    assertNotBlacklisted(root, [content]);
+    assertNotBlacklisted(projectOfWiki(place.wiki), [content]);
     const requestId = newRequestId('edit');
-    runWikiLifecycle(root, {
+    runWikiLifecycle(place.wiki, {
       action: 'edit',
       page: entry.id,
       content,
@@ -232,9 +252,9 @@ export async function memoryEntryEditCommand(name: string, options: MemoryEntryE
       requestId,
       reason: 'edited from the command line',
     });
-    const updated = readEntry(directory, entry.id);
+    const updated = readEntry(place.wiki, entry.id);
     if (updated === null) throw new Error(`${terminalText(entry.id)} cannot be read after the edit`);
-    const state = stateOf(directory, updated);
+    const state = stateOf(place, updated);
     return succeed(json, { ...state, requestId }, [
       `Edited ${terminalText(entry.id)}: revision ${updated.revision}, ${state.approved ? 'approved' : 'not approved'}.`,
     ]);
@@ -247,14 +267,13 @@ export async function memoryEntryUndoCommand(name: string, options: MemoryEntryO
   return run(json, () => {
     const refused = writeRefusal(json);
     if (refused !== null) return refused;
-    const directory = directoryOf(options.project);
-    const root = projectRootOf(directory);
+    const place = placeOf(options);
     const id = entryIdOf(name);
-    if (readEntry(directory, id) === null) return refuse(json, 1, `no entry named ${terminalText(id)}`);
-    const target = lastChangeOf(root, id);
+    if (readEntry(place.wiki, id) === null) return refuse(json, 1, `no entry named ${terminalText(id)}`);
+    const target = lastChangeOf(place.wiki, id);
     if (target === null) return refuse(json, 1, `nothing to undo for ${terminalText(id)}`);
     const requestId = newRequestId('undo');
-    runWikiLifecycle(root, { action: 'undo', target: target.requestId, requestId, reason: 'undone from the command line' });
+    runWikiLifecycle(place.wiki, { action: 'undo', target: target.requestId, requestId, reason: 'undone from the command line' });
     return succeed(json, { id, undone: target.requestId, requestId }, [
       `Undid the last change of ${terminalText(id)} (${target.action}, request ${terminalText(target.requestId)}).`,
     ]);
@@ -274,9 +293,10 @@ export async function memoryEntryApproveCommand(
   return run(json, async () => {
     const refused = writeRefusal(json);
     if (refused !== null) return refused;
-    const directory = directoryOf(options.project);
+    if (options.global === true) return refuse(json, 1, GLOBAL_APPROVAL_REFUSAL);
+    const place = placeOf(options);
     const id = entryIdOf(name);
-    const entry = readEntry(directory, id);
+    const entry = readEntry(place.wiki, id);
     if (entry === null) return refuse(json, 1, `no entry named ${terminalText(id)}`);
     const shown = { id: entry.id, title: entry.title, sha256: entry.sha256, content: entry.content };
     if (!json) for (const line of previewLines(entry)) console.log(line);
@@ -289,7 +309,7 @@ export async function memoryEntryApproveCommand(
       agreed = /^y(es)?$/i.test(answer.trim());
       if (!agreed) return succeed(json, { ...shown, approved: false }, ['Not approved.']);
     }
-    const approval = approveEntry(directory, entry.id, entry.sha256);
+    const approval = approveEntry(place.directory, entry.id, entry.sha256);
     return succeed(json, { ...shown, approved: true, approvedAt: approval.approvedAt }, [
       `Approved ${terminalText(entry.id)}. It may appear in automatic prompts on this computer until its text changes.`,
     ]);
@@ -303,6 +323,7 @@ export async function memoryEntryApproveCommand(
 export async function memoryEntryRevokeCommand(name: string, options: MemoryEntryOptions): Promise<ExitCode> {
   const json = options.json === true;
   return run(json, () => {
+    if (options.global === true) return refuse(json, 1, GLOBAL_APPROVAL_REFUSAL);
     const id = entryIdOf(name);
     const revoked = revokeApproval(directoryOf(options.project), id);
     return succeed(json, { id, revoked }, [
@@ -315,6 +336,7 @@ export async function memoryEntryRevokeCommand(name: string, options: MemoryEntr
 export function registerMemoryEntryCommands(memoryCmd: Command): void {
   const withCommon = (command: Command): Command => command
     .option('--project <dir>', 'Project directory (default: the current one)')
+    .option('--global', 'Address the global library that every project reads, instead of this project')
     .option('--json', 'Print one JSON object');
 
   withCommon(memoryCmd.command('list').description('List the entries of the project with their lifecycle and approval state'))

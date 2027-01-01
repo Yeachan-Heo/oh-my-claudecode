@@ -19,6 +19,7 @@ import { OUTPUT_INDEX_NAME } from '../../scripts/lib/tool-output-compress.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { writeEntry } from '../lib/shared-memory.js';
 import { encodeProjectPath } from '../features/session-history-search/index.js';
+import { sha256Hex } from '../hooks/wiki/history.js';
 import { memoryIndexPath } from '../hooks/wiki/memory-index.js';
 import { buildAllTools, getEnabledTools } from '../mcp/tool-registry.js';
 import { clearWorktreeCache, getOmcRoot } from '../lib/worktree-paths.js';
@@ -626,9 +627,13 @@ describe('recall_search: typos, empty answers and Claude Code notes', () => {
     const { memorySaveTool } = await import('../tools/memory-save.js');
     const replaced = findSimilar(root, { title: 'Deploy rule', content: NOTE_TEXT }).find((entry) => entry.source === 'native');
     expect(replaced).toBeDefined();
+    // Replacing a Claude Code note checks the hash of its body, so the save carries it.
+    const expectedSha256 = sha256Hex(NOTE_TEXT);
+    expect(replaced?.sha256).toBe(expectedSha256);
 
     const saved = await memorySaveTool.handler({
-      title: 'Deploy rule', content: DECISION_TEXT, decided_at: '2026-12-31', replaces: replaced?.id, workingDirectory: root,
+      title: 'Deploy rule', content: DECISION_TEXT, decided_at: '2026-12-31', replaces: replaced?.id,
+      expected_sha256: expectedSha256, workingDirectory: root,
     });
 
     expect(JSON.stringify(saved)).toContain('"saved"');

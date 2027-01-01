@@ -208,23 +208,48 @@ describe('rankMemory groups and projects', () => {
 });
 
 describe('rankMemory duplicates', () => {
-  it('shows a shared text once, from the wiki', () => {
-    const text = 'Używamy PostgreSQL 16 w produkcji.';
+  const text = 'Używamy PostgreSQL 16 w produkcji.';
+
+  it('shows a Claude Code note and a wiki page with the same text once, as the wiki page', () => {
     const hits = rankMemory(query('postgresql'), [
       entry({ id: 'c', kind: 'claude', title: 'Notatka', body: text }),
       entry({ id: 'w', kind: 'wiki', title: 'Baza', body: text }),
     ]);
     expect(hits.map(hit => hit.candidate.id)).toEqual(['w']);
+    expect(hits[0].candidate.kind).toBe('wiki');
   });
 
-  it('keeps the current project copy over a wiki copy from another project', () => {
-    const text = 'Używamy PostgreSQL 16 w produkcji.';
+  it('keeps the wiki page from another project, and drops the Claude Code note of the current project', () => {
     const hits = rankMemory(query('postgresql'), [
       entry({ id: 'c', kind: 'claude', title: 'Notatka', body: text }),
       entry({ id: 'w', kind: 'wiki', project: 'bakery', title: 'Baza', body: text }),
     ]);
-    expect(hits.map(hit => hit.candidate.id)).toEqual(['c']);
-    expect(hits[0].group).toBe('project');
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['w']);
+    expect(hits[0].group).toBe('other');
+  });
+
+  it('keeps two wiki pages with the same text', () => {
+    const hits = rankMemory(query('postgresql'), [
+      entry({ id: 'w2', kind: 'wiki', title: 'Baza', body: text }),
+      entry({ id: 'w1', kind: 'wiki', title: 'Baza', body: text }),
+    ]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['w1', 'w2']);
+  });
+
+  it('keeps two Claude Code notes with the same text', () => {
+    const hits = rankMemory(query('postgresql'), [
+      entry({ id: 'c2', kind: 'claude', title: 'Notatka', body: text }),
+      entry({ id: 'c1', kind: 'claude', title: 'Notatka', body: text }),
+    ]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['c1', 'c2']);
+  });
+
+  it('keeps a Claude Code note and a wiki page whose texts differ', () => {
+    const hits = rankMemory(query('postgresql'), [
+      entry({ id: 'c', kind: 'claude', title: 'Notatka', body: text }),
+      entry({ id: 'w', kind: 'wiki', title: 'Baza', body: 'PostgreSQL 16 działa na dwóch serwerach.' }),
+    ]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['c', 'w']);
   });
 });
 

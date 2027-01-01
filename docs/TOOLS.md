@@ -1003,11 +1003,21 @@ One query over the context stores. Registered only when `OMC_RECALL_SEARCH=1` is
 
 #### `recall_search`
 
-Hits for `query` (at most `limit`, 1 to 10, default 5). A reply is at most 3 000 bytes.
+Hits for `query` (at most `limit`, 1 to 10, default 5). A reply is at most 3 000 bytes. Takes:
+
+- `query`: the words to find. A keyword hit needs at least half of them.
+- `scopes`: the stores to search; default all six.
+- `limit`: the number of hits, 1 to 10, default 5.
+- `about`: a file, issue number or component. Entries whose `about` matches it exactly are found.
+- `as_of`: a day as `YYYY-MM-DD`. The entries are returned as they held on that day. On the day a decision changed, the new decision is returned; the replaced one is returned only for the days before.
+- `refine`: a second round of the same query. It skips the entries already shown and needs every important word of the query.
+
+Each hit starts with a line such as `[1] scope=wiki ref=wiki:cache-ttl score=0.83`, then its text, and carries the labels `project`, `date`, `origin` (`owner`, `agent`, `imported` or `team`), `state` (`active`, `superseded` or `withdrawn`) and `id`. Entries of other projects are searched only for projects that gave consent (`omc memory projects allow`); at most two of their hits are shown, each with its project label. Without consent the reply says only that other projects were not searched. Entries of the global library come after the project's own entries, with their own label.
 
 ```
 recall_search(query="blue green deploy")
 recall_search(query="blue green deploy", scopes=["wiki"])
+recall_search(query="cache ttl", as_of="2026-11-01")
 ```
 
 ---
@@ -2647,7 +2657,7 @@ The results are framed as untrusted text, because transcripts can hold content f
 
 ## Memory Save and Entry
 
-Registered only when `OMC_MEMORY=1` is set when the MCP server starts. Without it neither tool exists. Both tools work on the project's wiki in `.omc/wiki`. The variables they read are listed under [Memory switches](#memory-switches).
+Registered only when `OMC_MEMORY=1` is set when the MCP server starts. Without it neither tool exists. Both tools work on the project's wiki in `.omc/wiki`; with `scope: "global"` they work on the global library instead. The variables they read are listed under [Memory switches](#memory-switches).
 
 Propose a save for a decision, for a change of a decision, or for a conclusion from a failure. A conclusion from a failure has four parts in `content`: the situation, the action, the result and the conclusion.
 
@@ -2656,34 +2666,53 @@ Propose a save for a decision, for a change of a decision, or for a conclusion f
 Saves a decision or a conclusion as a wiki entry, or shows what a save would do. Takes:
 
 - `title`, `content`: the title and text of the entry.
-- `decided_at`: the date of the decision. It becomes the entry's `valid_from`; the save date is kept as `created`.
+- `decided_at`: the day of the decision, as `YYYY-MM-DD`, not later than today. It becomes the entry's `valid_from`; the save date is kept as `created`.
 - `about`: files, issue numbers or components the entry is about. Matched exactly.
 - `evidence`: a short quote or link the entry rests on.
-- `preview`: when `true`, nothing is written. The reply gives the project and the path the entry would be written to, its text, and up to three similar entries. Each similar entry has `id`, `source` (`wiki` or `native`), `title`, `revision`, `sha256` and `reason`.
+- `preview`: when `true`, nothing is written. The reply has `status: "needs_choice"` and a `preview` object with `place` (the wiki directory the entry would go to), `title`, `content` and `similar`, up to three similar entries. Each similar entry has `id`, `source` (`wiki` or `native`), `title`, `revision`, `sha256` and `reason` (the query words and fragments it matched). A global preview also has `preview_token`.
 - `replaces`: the `id` of an entry this one replaces. A replaced wiki entry keeps its history and is marked superseded; searches return the new one. A Claude Code note is not changed or deleted. OMC keeps its path and hash, and hides it from results while its text stays the same.
 - `keep_both`: `true` saves the new entry next to a similar one; neither replaces the other.
-- `expected_revision`: the `revision` of the entry named in `replaces`, as the preview showed it. A change since the preview gives `stale_preview`.
+- `expected_revision`: the `revision` of the wiki entry named in `replaces`, as the preview showed it. A change since the preview gives `stale_preview`. Do not give it when the replaced entry is a Claude Code note.
+- `expected_sha256`: the 64-character `sha256` the preview showed. It is required when `replaces` names a Claude Code note; a change to the note since the preview gives `stale_preview`. For a wiki entry it is an extra check of the page file, when given.
+- `scope`: `project` (the default) or `global`. A global entry goes to the global library, which every project reads. It needs a preview first: call with `scope: "global"` and `preview: true`, then repeat the same call, with the same `title` and `content`, and the `preview_token` that the preview returned. Without a matching token the save is refused and nothing is written.
+- `preview_token`: the 64-character token of a global preview, given with `scope: "global"`. A project save does not check it.
 
 The reply has a `status`:
 
-- `saved`: the entry is written. Unless the user asked for it in this session (a remember request), it waits for the user's approval on this computer and is not offered in automatic hints until then.
+- `saved`: the entry is written. The reply has `id`, `path`, `replaces` (`{ source, id }` of the entry it replaced, or `null`) and `approved`. Unless the user asked for it in this session (a remember request), `approved` is `false`: the entry waits for the user's approval on this computer and is not offered in automatic hints until then. A global entry always has `approved: false`, and its reply has `scope: "global"`.
 - `needs_choice`: a similar entry exists, so nothing is written. The reply lists the similar entries. Call again with `replaces` set to one of them, or with `keep_both: true`. When the choice is unclear, ask the user first.
 - `stale_preview`: the entry being replaced, or a similar entry, changed after the preview, so nothing is written. The reply gives a new preview; decide again from it.
 
 A save refuses when the project cannot be told apart: a home directory, a drive root, or a directory that cannot be read. While the session is off-record (`omc: off-record` on the first line of a prompt, with `OMC_OFF_RECORD=1`, or `OMC_MEMORY=1` with `OMC_OFF_RECORD` unset), saves are refused with a message that says how to return: `omc: on-record` on the first line of a prompt. `preview` still works.
 
+A global entry is previewed, then saved with the token of that preview:
+
+```
+memory_save(title="Commit messages", content="...", scope="global", preview=true)
+memory_save(title="Commit messages", content="...", scope="global", preview_token="<64-character token from the preview>")
+```
+
 #### `memory_entry`
 
 Shows and changes one wiki entry. `action` is one of:
 
-- `show`: the entry with its state, dates and source. A withdrawn entry gives its state without its text.
-- `list`: the project's entries with their states.
+- `show`: the title, `id`, state (`active`, `superseded` or `withdrawn`), `revision`, the `valid from` and `valid until` days when set, the entry that replaced it, then the text.
+- `list`: the project's entries with their `id`, title, state and revision.
 - `history`: the stored versions, newest first.
-- `edit`: writes a new version of the same entry with `content`. The title and `id` stay. `expected_revision` must match the current revision; otherwise nothing is written and the call is refused.
-- `withdraw`: marks the entry withdrawn. Its text stays in its history.
-- `undo`: puts back the content from before the last change, as a new version. The version it replaces stays in the history.
+- `edit`: writes a new version of the same entry with `content` and `reason`. The title and `id` stay. `expected_revision` must match the current revision; otherwise nothing is written and the call is refused.
+- `withdraw`: marks the entry withdrawn, with `reason` and `expected_revision`. Its text stays in its history.
+- `undo`: reverts the change named by `target`, the request id that `history` shows, with a `reason`. The result is a new version; the version it replaces stays in the history.
+- `link`: relates the entry `id` to the entry named by `to` (its title or file name). `relation` is `causes`, `supports`, `contradicts` or `depends_on`, or a relation name from the wiki's `SCHEMA.md` Relations table when it has one. `evidence` is a quote that must appear in the text of `id`. A relation that already exists is not written again.
+- `unlink`: removes the relation `relation` from `id` to `to`, and reports how many were removed. The other entry is not changed.
 
-There is no action that deletes an entry for good. `edit`, `withdraw` and `undo` are refused in an off-record session, as `memory_save` is; `show`, `list` and `history` still work.
+`link` and `unlink` write no receipt, so `undo` cannot revert them; `unlink` is the way to remove a link.
+
+Other arguments:
+
+- `id`: the entry's file name, as `list` shows it (for example `cache-ttl.md`). Needed by `show`, `history`, `edit`, `withdraw`, `link` and `unlink`.
+- `scope`: `project` (the default, this project's entries) or `global` (the global library that every project reads, the one `memory_save` with `scope: "global"` writes to). `link` and `unlink` refuse `global`: relations live in one project wiki.
+
+There is no action that deletes an entry for good. `edit`, `withdraw`, `undo`, `link` and `unlink` are refused in an off-record session, as `memory_save` is; `show`, `list` and `history` still work.
 
 ### Memory switches
 

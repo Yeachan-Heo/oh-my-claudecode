@@ -28,6 +28,7 @@ import {
   watchRootsFromEnv,
   writeBundleDir,
 } from '../../features/memory-bundle/index.js';
+import { consentOf, setConsent, type SyncConsent } from '../../features/memory-bundle/sync.js';
 import {
   formatMemoryJsonl,
   type MemoryEntry,
@@ -557,15 +558,35 @@ export interface MemorySyncOptions {
   push?: boolean;
   pull?: boolean;
   yes?: boolean;
+  /** The version history of the wiki pages: true keeps the consent to share it for this project, false withdraws it. */
+  history?: boolean;
+  /** The global library: true keeps the consent to share it for this project, false withdraws it. */
+  global?: boolean;
+  /** Takes the entries this device deleted that a folder carries again, instead of holding them. */
+  acceptReturned?: boolean;
   allowProjectRemote?: boolean;
   allowNonPrivate?: boolean;
+}
+
+/**
+ * The consent flags of a sync are kept for the project, then the sync runs with the consents kept. Says what is shared now.
+ */
+function rememberConsent(projectRoot: string, options: MemorySyncOptions): SyncConsent {
+  const change: Partial<SyncConsent> = {};
+  if (options.history !== undefined) change.history = options.history;
+  if (options.global !== undefined) change.global = options.global;
+  if (Object.keys(change).length === 0) return consentOf(projectRoot);
+  const consent = setConsent(projectRoot, change);
+  console.log(`consent kept for this project: history ${consent.history ? 'on' : 'off'}, global library ${consent.global ? 'on' : 'off'}`);
+  return consent;
 }
 
 const SYNC_USAGE = 'memory sync: give exactly one of --dir <folder> or --git <remote>';
 
 /**
  * `omc memory sync --dir <folder> [--push|--pull]` or `omc memory sync --git <remote> [--yes]`. Without a flag both directions run for --dir.
- * Exit 1 for a usage error, 2 when a bundle was rejected, 3 when approval is needed for --git.
+ * Exit 1 for a usage error, 2 when a bundle was rejected, 3 when approval is needed: for --git, or for --dir when a deleted entry came back
+ * and waits for --accept-returned.
  */
 export async function memorySyncCommand(options: MemorySyncOptions): Promise<number> {
   if (options.git !== undefined) {
@@ -580,21 +601,28 @@ export async function memorySyncCommand(options: MemorySyncOptions): Promise<num
     return 1;
   }
   try {
+    const projectRoot = projectRootOf(options.project);
+    rememberConsent(projectRoot, options);
     const both = options.push !== true && options.pull !== true;
     const report = await syncMemory({
-      projectRoot: projectRootOf(options.project),
+      projectRoot,
       dir: options.dir,
       push: both || options.push === true,
       pull: both || options.pull === true,
+      acceptReturned: options.acceptReturned === true,
     });
     for (const pulled of report.pulled) {
       console.log(`pulled ${pulled.device}: ${pulled.written} written, ${pulled.unchanged} unchanged, ${pulled.conflicts} conflicts`);
     }
     for (const warning of report.warnings) console.error(`warning: ${warning}`);
     for (const rejected of report.rejected) console.error(`rejected ${rejected.device}: ${rejected.reason}`);
+    for (const item of report.returned) {
+      console.error(`returned ${item.key} from ${item.device}: deleted on this device, not imported; run the same command with --accept-returned to take it`);
+    }
+    for (const item of report.restored) console.log(`restored ${item.key} from ${item.device}`);
     if (report.pushed > 0) console.log(`pushed ${report.pushed} files`);
     console.log(`changed ${report.changed}`);
-    return report.code;
+    return report.code === 0 && report.returned.length > 0 ? 3 : report.code;
   } catch (error) {
     console.error(`memory sync failed: ${errorMessage(error)}`);
     return 1;
@@ -612,10 +640,13 @@ async function memorySyncGitCommand(options: MemorySyncOptions & { git: string }
   }
   const address = redact(options.git);
   try {
+    const projectRoot = projectRootOf(options.project);
+    rememberConsent(projectRoot, options);
     const report = await syncMemoryGit({
-      projectRoot: projectRootOf(options.project),
+      projectRoot,
       remote: options.git,
       yes: options.yes === true,
+      acceptReturned: options.acceptReturned === true,
       allowProjectRemote: options.allowProjectRemote === true,
       allowNonPrivate: options.allowNonPrivate === true,
     });
@@ -683,6 +714,11 @@ export function registerMemoryBundleCommands(memoryCmd: Command): void {
     .option('--push', 'Only write this device bundle (with --dir)')
     .option('--pull', 'Only import the other devices bundles (with --dir)')
     .option('--yes', 'Approve the held devices, skills and directives, and the first push (with --git)')
+    .option('--history', 'Share the version history of the wiki pages; kept for this project (with --dir or --git)')
+    .option('--no-history', 'Stop sharing the version history of the wiki pages; kept for this project')
+    .option('--global', 'Share the global library, as a folder of its own; kept for this project (with --dir or --git)')
+    .option('--no-global', 'Stop sharing the global library; kept for this project')
+    .option('--accept-returned', 'Take the deleted entries that a folder carries again, instead of holding them (with --dir or --git)')
     .option('--allow-project-remote', 'Allow an address that is a remote of this project (with --git)')
     .option('--allow-non-private', 'Allow an address that is public or not confirmed private on GitHub (with --git)')
     .option('--project <dir>', 'Project directory (default: the current one)')

@@ -125,6 +125,11 @@ function wikiElement(page: WikiPage, history: BundleHistoryEntry[] | undefined):
   };
 }
 
+/** A wiki page as a bundle element, without its stored versions. */
+export function pageElement(page: WikiPage): BundleElement {
+  return wikiElement(page, undefined);
+}
+
 /**
  * The stored versions of a wiki page, oldest first. A stored version carries its bytes; a marker row carries none. A version whose bytes are
  * gone is left out and named in `skipped`.
@@ -515,5 +520,20 @@ export async function buildMemoryBundle(options: {
     files.set(`${dir}/${id}.md`, renderConcept({ ...element, id }, options.bundleId, at));
   }
   refreshBundleIndex(files, { bundleId: options.bundleId, complete: true });
+  return files;
+}
+
+/**
+ * The global library as a bundle of its own, written in a device folder beside the project bundle: its pages as masked wiki elements, without
+ * their stored versions. The bundle id is the device id.
+ */
+export function buildGlobalBundle(wiki: GlobalWiki, bundleId: string, now: Date): Map<string, string> {
+  const at = now.toISOString();
+  const files = new Map<string, string>();
+  for (const page of readAllPages(wiki)) {
+    const element = maskElement(pageElement(page));
+    files.set(`${KIND_DIR[element.kind]}/${element.id}.md`, renderConcept(element, bundleId, at));
+  }
+  refreshBundleIndex(files, { bundleId, complete: true });
   return files;
 }

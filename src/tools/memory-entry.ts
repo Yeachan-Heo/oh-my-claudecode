@@ -6,24 +6,34 @@
  * is removed: a withdrawn entry keeps its text in the history. link and unlink store or remove one relation between two
  * entries (hooks/wiki/relations.ts); neither touches the target entry. The write actions refuse first when memory writes
  * are off; the read actions keep working.
+ *
+ * scope "global" addresses the global library (features/memory/global.ts) instead of the project. Its entries are kept apart
+ * from the project entries, even under the same file name. link and unlink refuse the global library: relations live in one
+ * project wiki.
  */
 
 import { randomUUID } from 'crypto';
 import { z } from 'zod';
 import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
 import { listEntries, readEntry } from '../features/memory/entries.js';
+import { globalWikiOf } from '../features/memory/global.js';
 import { memoryWriteRefusal } from '../features/memory/write-gate.js';
 import { historyEnabled, unsafePageFilename } from '../hooks/wiki/history.js';
 import { runWikiLifecycle, type WikiLifecycleEffect } from '../hooks/wiki/lifecycle.js';
 import { formatPageHistory, listPageVersions } from '../hooks/wiki/past-time.js';
 import { linkPage, unlinkPage } from '../hooks/wiki/relations.js';
+import type { WikiRoot } from '../hooks/wiki/storage.js';
 import { resolveMemoryLocation } from '../lib/memory-location.js';
 import type { ToolDefinition } from './types.js';
 
 const WRITE_ACTIONS: ReadonlySet<string> = new Set(['edit', 'withdraw', 'undo', 'link', 'unlink']);
 
+const GLOBAL_RELATIONS_REFUSAL = 'link and unlink do not work on the global library: relations are kept in one project wiki, '
+  + 'and a relation between a project entry and the global library is refused. Nothing changed.';
+
 const memoryEntrySchema = {
   action: z.enum(['show', 'list', 'history', 'edit', 'withdraw', 'undo', 'link', 'unlink']).describe('Operation to run'),
+  scope: z.enum(['project', 'global']).optional().describe('project (default): the entries of this project; global: the global library that every project reads'),
   id: z.string().max(200).optional().describe('Entry id: its file name as list shows it (e.g., "cache-ttl.md"). show, history, edit, withdraw, link, unlink'),
   content: z.string().max(50_000).optional().describe('edit: the new text of the entry; its title and id stay'),
   expected_revision: z.number().int().min(1).optional().describe('edit, withdraw: revision the entry must have now, as show reports it'),
@@ -55,6 +65,11 @@ function entryRoot(project: string): string {
   return location.projectRoot;
 }
 
+/** The wiki an action addresses: the project root of the directory, or with scope global the library the project writes to. */
+function wikiOf(project: string, scope: MemoryEntryArgs['scope']): WikiRoot {
+  return scope === 'global' ? globalWikiOf(project) : entryRoot(project);
+}
+
 function need(action: string, value: string | undefined, name: string): string {
   if (value === undefined || value === '') throw new Error(`${action} needs ${name}`);
   return value;
@@ -65,8 +80,8 @@ function expectedRevisionOf(args: MemoryEntryArgs): number {
   return args.expected_revision;
 }
 
-function show(project: string, id: string): ToolResult {
-  const entry = readEntry(project, id);
+function show(wiki: WikiRoot, id: string): ToolResult {
+  const entry = readEntry(wiki, id);
   if (entry === null) return failure(`Entry not found: ${id}`);
   const lines = [
     `title: ${entry.title}`,
@@ -80,16 +95,16 @@ function show(project: string, id: string): ToolResult {
   return result(`${lines.join('\n')}\n\n${entry.content.trim()}`);
 }
 
-function list(project: string): ToolResult {
-  const entries = listEntries(project);
+function list(wiki: WikiRoot): ToolResult {
+  const entries = listEntries(wiki);
   if (entries.length === 0) return result('No memory entries.');
   return result(entries.map(entry => `- ${entry.id} | ${entry.title} | ${entry.lifecycle} | revision ${entry.revision}`).join('\n'));
 }
 
-function history(project: string, id: string): ToolResult {
+function history(wiki: WikiRoot, id: string): ToolResult {
   if (!historyEnabled()) return failure('Error reading memory history: needs OMC_MEMORY=1 or OMC_WIKI_HISTORY=1 when the MCP server starts.');
   if (unsafePageFilename(id)) return failure(`Entry not found: ${id}`);
-  const versions = listPageVersions(entryRoot(project), id);
+  const versions = listPageVersions(wiki, id);
   if (versions.length === 0) return failure(`Entry not found: ${id}`);
   return result(formatPageHistory(id, versions));
 }
@@ -108,14 +123,14 @@ function run(args: MemoryEntryArgs): ToolResult {
   const project = args.workingDirectory ?? process.cwd();
   switch (args.action) {
     case 'show':
-      return show(project, need(args.action, args.id, 'id'));
+      return show(wikiOf(project, args.scope), need(args.action, args.id, 'id'));
     case 'list':
-      return list(project);
+      return list(wikiOf(project, args.scope));
     case 'history':
-      return history(project, need(args.action, args.id, 'id'));
+      return history(wikiOf(project, args.scope), need(args.action, args.id, 'id'));
     case 'edit': {
       const id = need(args.action, args.id, 'id');
-      const receipt = runWikiLifecycle(entryRoot(project), {
+      const receipt = runWikiLifecycle(wikiOf(project, args.scope), {
         action: 'edit',
         page: id,
         content: maskForStorage(need(args.action, args.content, 'content')),
@@ -127,7 +142,7 @@ function run(args: MemoryEntryArgs): ToolResult {
     }
     case 'withdraw': {
       const id = need(args.action, args.id, 'id');
-      const receipt = runWikiLifecycle(entryRoot(project), {
+      const receipt = runWikiLifecycle(wikiOf(project, args.scope), {
         action: 'withdraw',
         page: id,
         expectedRevision: expectedRevisionOf(args),
@@ -138,7 +153,7 @@ function run(args: MemoryEntryArgs): ToolResult {
     }
     case 'undo': {
       const target = need(args.action, args.target, 'target');
-      const receipt = runWikiLifecycle(entryRoot(project), {
+      const receipt = runWikiLifecycle(wikiOf(project, args.scope), {
         action: 'undo',
         target,
         requestId: args.request_id ?? randomUUID(),
@@ -147,6 +162,7 @@ function run(args: MemoryEntryArgs): ToolResult {
       return result(`Undid request ${target}. Request ${receipt.requestId}.`);
     }
     case 'link': {
+      if (args.scope === 'global') return failure(GLOBAL_RELATIONS_REFUSAL);
       const id = need(args.action, args.id, 'id');
       const linked = linkPage(entryRoot(project), {
         page: id,
@@ -158,6 +174,7 @@ function run(args: MemoryEntryArgs): ToolResult {
       return result(linked.added ? `Linked ${text}.` : `Already linked ${text}; nothing changed.`);
     }
     case 'unlink': {
+      if (args.scope === 'global') return failure(GLOBAL_RELATIONS_REFUSAL);
       const id = need(args.action, args.id, 'id');
       const rel = need(args.action, args.relation, 'relation');
       const to = need(args.action, args.to, 'to');
@@ -171,7 +188,7 @@ function run(args: MemoryEntryArgs): ToolResult {
 
 export const memoryEntryTool: ToolDefinition<typeof memoryEntrySchema> = {
   name: 'memory_entry',
-  description: 'Show, list, or change a memory entry without losing its history. show and list read entries; history lists the stored versions of one. edit stores new text under the same file name and title (expected_revision must match the entry revision). withdraw stops serving an entry. undo reverts an earlier edit, withdraw or undo, given by target (the request id history shows). link relates an entry to another one by causes, supports, contradicts or depends_on (or a relation of the wiki SCHEMA.md table), with a quote from the entry as evidence; unlink removes that relation and leaves both entries as they are. Nothing is deleted. Write actions refuse while memory writes are off; reads still work.',
+  description: 'Show, list, or change a memory entry without losing its history. show and list read entries; history lists the stored versions of one. edit stores new text under the same file name and title (expected_revision must match the entry revision). withdraw stops serving an entry. undo reverts an earlier edit, withdraw or undo, given by target (the request id history shows). link relates an entry to another one by causes, supports, contradicts or depends_on (or a relation of the wiki SCHEMA.md table), with a quote from the entry as evidence; unlink removes that relation and leaves both entries as they are. Nothing is deleted. Write actions refuse while memory writes are off; reads still work. scope "global" works on the global library that every project reads, instead of this project; link and unlink do not work there.',
   schema: memoryEntrySchema,
   handler: async (args: MemoryEntryArgs): Promise<ToolResult> => {
     try {

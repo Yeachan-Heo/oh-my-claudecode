@@ -52,6 +52,7 @@ Use this only when `memory_save` is in your tool list. Without it, use the place
    Never choose `replaces` from similarity alone.
 4. Save with the same fields and your choice. When you replace, pass `expected_revision` from the preview. On `stale_preview`, the entry changed: show the new preview and ask again.
 5. If `memory_save` refuses (for example, the project is unclear), report the reason. Do not write the fact to another store instead.
+6. Use `scope: "global"` only when the user asks for a rule that holds for every project. Call `memory_save` with `scope: "global"` and `preview: true`, then show the user the place and the text. After the user agrees, repeat the same call with the same `title` and `content`, and the `preview_token` from the preview. Without that token the save is refused. A global entry is not approved by this session, so its result has `approved: false`.
 
 A similar Claude Code note is shown in the preview. Never copy its text. Replacing it records its path and hash; the note itself is not edited.
 
@@ -80,5 +81,5 @@ A similar Claude Code note is shown in the preview. Never copy its text. Replaci
 - What was stored
 - Where it was stored
 - Any duplicates/conflicts found
-- For `memory_save`: the id, and whether it replaced an entry or kept both
+- For `memory_save`: the id, and whether it replaced an entry, kept both, or went to the global library
 

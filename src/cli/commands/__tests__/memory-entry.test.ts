@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 import { isApproved } from '../../../features/memory/approvals.js';
 import { createEntry, listEntries, readEntry } from '../../../features/memory/entries.js';
+import { globalWikiOf } from '../../../features/memory/global.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import {
   type ApproveConsent,
@@ -470,6 +471,126 @@ describe('undo', () => {
     expect(await cli(['undo', id, '--project', dir])).toBe(1);
 
     expect(entryOf(dir, id).sha256).toBe(sha);
+  });
+});
+
+describe('global library', () => {
+  /** A project entry and a library entry under one title: they share an identifier and differ in text. */
+  function seedBoth(dir: string): string {
+    const id = seed(dir);
+    const libraryId = createEntry(globalWikiOf(dir), { title: 'Port rule', body: 'Reservations keep port 9090 everywhere.' }).id;
+    expect(libraryId).toBe(id);
+    return id;
+  }
+
+  function libraryEntry(dir: string, id: string) {
+    const entry = readEntry(globalWikiOf(dir), id);
+    if (entry === null) throw new Error(`no library entry ${id}`);
+    return entry;
+  }
+
+  it('list --global names only library entries, and list names only project entries', async () => {
+    const dir = project();
+    const id = seed(dir);
+    const bakery = createEntry(globalWikiOf(dir), { title: 'Bakery hours', body: 'Open at six.' }).id;
+
+    expect(await cli(['list', '--global', '--project', dir])).toBe(0);
+    expect(logs).toEqual([`${bakery}\tactive\tnot approved\tBakery hours`]);
+
+    clearOutput();
+    expect(await cli(['list', '--project', dir])).toBe(0);
+    expect(logs).toEqual([`${id}\tactive\tnot approved\tPort rule`]);
+  });
+
+  it('list --global says so for an empty library', async () => {
+    const dir = project();
+    seed(dir);
+
+    expect(await cli(['list', '--global', '--project', dir])).toBe(0);
+
+    expect(logs).toEqual(['No entries in the global library.']);
+  });
+
+  it('show --global reads the library text, and show reads the project text of the same identifier', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+
+    expect(await cli(['show', id, '--global', '--project', dir, '--json'])).toBe(0);
+    expect(lastJson()).toMatchObject({ ok: true, id, approved: false });
+    expect(String(lastJson().content)).toContain('9090 everywhere');
+
+    clearOutput();
+    expect(await cli(['show', id, '--project', dir, '--json'])).toBe(0);
+    expect(String(lastJson().content)).toContain(ORIGINAL);
+  });
+
+  it('edit --global changes only the library text, and the project entry keeps its text', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+    const projectSha = entryOf(dir, id).sha256;
+
+    at(1);
+    expect(await cli(['edit', id, '--global', '--text', 'Reservations keep port 7070.', '--project', dir, '--json'])).toBe(0);
+
+    expect(lastJson()).toMatchObject({ ok: true, id, approved: false });
+    expect(libraryEntry(dir, id).content).toContain('7070');
+    expect(entryOf(dir, id).sha256).toBe(projectSha);
+  });
+
+  it('undo --global takes back the last library edit and leaves the project entry', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+    const projectSha = entryOf(dir, id).sha256;
+    at(1);
+    expect(await cli(['edit', id, '--global', '--text', 'Reservations keep port 7070.', '--project', dir])).toBe(0);
+
+    at(2);
+    expect(await cli(['undo', id, '--global', '--project', dir])).toBe(0);
+
+    expect(libraryEntry(dir, id).content).toContain('9090');
+    expect(entryOf(dir, id).sha256).toBe(projectSha);
+  });
+
+  it('approve --global is refused before the text is shown, and approves nothing', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+
+    expect(await cli(['approve', id, '--global', '--project', dir, '--yes'])).toBe(1);
+
+    expect(logs).toEqual([]);
+    expect(errors.join('\n')).toContain('Approval of global library entries is not supported yet');
+
+    clearOutput();
+    expect(await cli(['approve', id, '--global', '--project', dir, '--json'])).toBe(1);
+    expect(lastJson()).toMatchObject({ ok: false });
+    expect(approved(dir, id)).toBe(false);
+  });
+
+  it('revoke --global is refused', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+
+    expect(await cli(['revoke', id, '--global', '--project', dir])).toBe(1);
+
+    expect(errors.join('\n')).toContain('Approval of global library entries is not supported yet');
+  });
+
+  it('edit --global is refused by the off-record gate and changes nothing', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+    const before = libraryEntry(dir, id).sha256;
+    expect(setOffRecord({ sessionId: SESSION, offRecord: true }, process.env)).toBe(true);
+
+    expect(await cli(['edit', id, '--global', '--text', 'Reservations keep port 7070.', '--project', dir])).toBe(1);
+
+    expect(libraryEntry(dir, id).sha256).toBe(before);
+    expect(errors.join('\n')).toContain('off-record');
+  });
+
+  it('--global refuses a directory that cannot identify one project, and prints nothing', async () => {
+    expect(await cli(['list', '--global', '--project', join(base, 'home')])).toBe(1);
+
+    expect(logs).toEqual([]);
   });
 });
 

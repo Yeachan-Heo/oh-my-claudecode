@@ -3,6 +3,8 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { createEntry, listEntries, readEntry } from '../../features/memory/entries.js';
+import { globalWikiOf } from '../../features/memory/global.js';
+import { globalWikiDir } from '../../hooks/wiki/memory-index.js';
 import { deletePage, readPage } from '../../hooks/wiki/storage.js';
 import { clearWorktreeCache } from '../../lib/worktree-paths.js';
 import { memoryEntryTool } from '../memory-entry.js';
@@ -435,5 +437,220 @@ describe('memory_entry link and unlink', () => {
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain(`no relation CAUSES to ${to} on ${from}`);
     expect(readFileSync(join(dir, '.omc', 'wiki', from))).toEqual(before);
+  });
+});
+
+describe('memory_entry on the global library', () => {
+  /** A project and its global library, each with an entry under the same file name and a different text. */
+  function seedBoth(name: string): { dir: string; id: string } {
+    const dir = project(name);
+    const id = createEntry(dir, { title: 'Cache TTL', body: 'Use 30 seconds.', decidedOn: '2026-03-04' }).id;
+    const libraryId = createEntry(globalWikiOf(dir), { title: 'Cache TTL', body: 'Use 90 seconds everywhere.', decidedOn: '2026-03-04' }).id;
+    expect(libraryId).toBe(id);
+    return { dir, id };
+  }
+
+  /** The file of a library entry, as the library keeps it. */
+  function libraryFile(id: string): string {
+    return join(globalWikiDir(), id);
+  }
+
+  it('show with scope global reads the library text, and without it the project text', async () => {
+    const { dir, id } = seedBoth('show-scopes');
+
+    const inProject = await memoryEntryTool.handler({ action: 'show', id, workingDirectory: dir });
+    const inLibrary = await memoryEntryTool.handler({ action: 'show', id, scope: 'global', workingDirectory: dir });
+
+    expect(inProject.isError).toBeUndefined();
+    expect(textOf(inProject)).toContain('Use 30 seconds.');
+    expect(textOf(inProject)).not.toContain('everywhere');
+    expect(inLibrary.isError).toBeUndefined();
+    expect(textOf(inLibrary)).toContain('Use 90 seconds everywhere.');
+    expect(textOf(inLibrary)).not.toContain('Use 30 seconds.');
+  });
+
+  it('list with scope global names only library entries, and list without it only project entries', async () => {
+    const { dir, id } = seedBoth('list-scopes');
+    const bakery = createEntry(dir, { title: 'Bakery hours', body: 'Open at six.', decidedOn: '2026-03-04' }).id;
+
+    const inLibrary = await memoryEntryTool.handler({ action: 'list', scope: 'global', workingDirectory: dir });
+    const inProject = await memoryEntryTool.handler({ action: 'list', workingDirectory: dir });
+
+    expect(textOf(inLibrary)).toBe(`- ${id} | Cache TTL | active | revision 1`);
+    expect(textOf(inProject)).toContain(`- ${id} | Cache TTL | active | revision 1`);
+    expect(textOf(inProject)).toContain(`- ${bakery} | Bakery hours`);
+    expect(textOf(inLibrary)).not.toContain('Bakery hours');
+  });
+
+  it('edit with scope global changes only the library text, and keeps the identifier and the title', async () => {
+    const { dir, id } = seedBoth('edit-global');
+    const projectBefore = readFileSync(join(dir, '.omc', 'wiki', id));
+
+    const result = await memoryEntryTool.handler({
+      action: 'edit',
+      id,
+      scope: 'global',
+      content: 'Use 120 seconds everywhere.',
+      expected_revision: 1,
+      request_id: 'req-global-edit',
+      reason: 'new default',
+      workingDirectory: dir,
+    });
+
+    expect(result.isError).toBeUndefined();
+    expect(readEntry(globalWikiOf(dir), id)).toMatchObject({ id, title: 'Cache TTL', revision: 2, lifecycle: 'active' });
+    expect(readEntry(globalWikiOf(dir), id)?.content).toContain('Use 120 seconds everywhere.');
+    expect(readFileSync(join(dir, '.omc', 'wiki', id))).toEqual(projectBefore);
+  });
+
+  it('an edit without scope changes the project entry, and the library entry of the same name stays', async () => {
+    const { dir, id } = seedBoth('edit-default');
+    const libraryBefore = readFileSync(libraryFile(id));
+
+    const result = await memoryEntryTool.handler({
+      action: 'edit',
+      id,
+      content: 'Use 60 seconds.',
+      expected_revision: 1,
+      request_id: 'req-project-edit',
+      reason: 'typo in the TTL',
+      workingDirectory: dir,
+    });
+
+    expect(result.isError).toBeUndefined();
+    expect(readEntry(dir, id)?.revision).toBe(2);
+    expect(readEntry(dir, id)?.content).toContain('Use 60 seconds.');
+    expect(readFileSync(libraryFile(id))).toEqual(libraryBefore);
+  });
+
+  it('a stale revision of a library entry is refused, and the library entry does not change', async () => {
+    const { dir, id } = seedBoth('stale-global');
+    await memoryEntryTool.handler({
+      action: 'edit',
+      id,
+      scope: 'global',
+      content: 'Use 45 seconds everywhere.',
+      expected_revision: 1,
+      request_id: 'req-global-first',
+      reason: 'first change',
+      workingDirectory: dir,
+    });
+    const before = readFileSync(libraryFile(id));
+
+    const result = await memoryEntryTool.handler({
+      action: 'edit',
+      id,
+      scope: 'global',
+      content: 'Use 60 seconds everywhere.',
+      expected_revision: 1,
+      request_id: 'req-global-stale',
+      reason: 'based on an old view',
+      workingDirectory: dir,
+    });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/revision_mismatch/);
+    expect(readFileSync(libraryFile(id))).toEqual(before);
+  });
+
+  it('undo with scope global takes back the library edit, and the project entry stays', async () => {
+    const { dir, id } = seedBoth('undo-global');
+    await memoryEntryTool.handler({
+      action: 'edit',
+      id,
+      scope: 'global',
+      content: 'Use 120 seconds everywhere.',
+      expected_revision: 1,
+      request_id: 'req-global-undo',
+      reason: 'new default',
+      workingDirectory: dir,
+    });
+    const projectBefore = readFileSync(join(dir, '.omc', 'wiki', id));
+
+    const result = await memoryEntryTool.handler({
+      action: 'undo',
+      scope: 'global',
+      target: 'req-global-undo',
+      request_id: 'req-global-undo-2',
+      reason: 'wrong edit',
+      workingDirectory: dir,
+    });
+
+    expect(result.isError).toBeUndefined();
+    expect(readEntry(globalWikiOf(dir), id)?.content).toContain('Use 90 seconds everywhere.');
+    expect(readEntry(globalWikiOf(dir), id)?.content).not.toContain('Use 120');
+    expect(readFileSync(join(dir, '.omc', 'wiki', id))).toEqual(projectBefore);
+  });
+
+  it('withdraw with scope global stops serving the library entry, and history with scope global shows it', async () => {
+    const { dir, id } = seedBoth('withdraw-global');
+
+    const result = await memoryEntryTool.handler({
+      action: 'withdraw',
+      scope: 'global',
+      id,
+      expected_revision: 1,
+      request_id: 'req-global-withdraw',
+      reason: 'no longer true',
+      workingDirectory: dir,
+    });
+
+    expect(result.isError).toBeUndefined();
+    expect(readEntry(globalWikiOf(dir), id)?.lifecycle).toBe('withdrawn');
+    expect(readEntry(dir, id)?.lifecycle).toBe('active');
+    const libraryHistory = await memoryEntryTool.handler({ action: 'history', scope: 'global', id, workingDirectory: dir });
+    expect(libraryHistory.isError).toBeUndefined();
+    expect(textOf(libraryHistory)).toContain('req-global-withdraw');
+    const projectHistory = await memoryEntryTool.handler({ action: 'history', id, workingDirectory: dir });
+    expect(textOf(projectHistory)).not.toContain('req-global-withdraw');
+  });
+
+  it('link and unlink with scope global are refused, and the library entry does not change', async () => {
+    const { dir, id } = seedBoth('links-global');
+    const other = createEntry(globalWikiOf(dir), { title: 'Cache Warmup', body: 'Warm the cache at boot.', decidedOn: '2026-03-04' }).id;
+    const before = readFileSync(libraryFile(id));
+
+    const linked = await memoryEntryTool.handler({
+      action: 'link', scope: 'global', id, relation: 'supports', to: other, evidence: 'Use 90 seconds everywhere.', workingDirectory: dir,
+    });
+    const unlinked = await memoryEntryTool.handler({
+      action: 'unlink', scope: 'global', id, relation: 'supports', to: other, workingDirectory: dir,
+    });
+
+    for (const result of [linked, unlinked]) {
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain('link and unlink do not work on the global library');
+    }
+    expect(readFileSync(libraryFile(id))).toEqual(before);
+  });
+
+  it('a write to the library is refused while off-record, and reads of the library still work', async () => {
+    const { dir, id } = seedBoth('off-record-global');
+    gate.refusal = REFUSAL;
+    const before = readFileSync(libraryFile(id));
+
+    const edited = await memoryEntryTool.handler({
+      action: 'edit',
+      id,
+      scope: 'global',
+      content: 'Use 120 seconds everywhere.',
+      expected_revision: 1,
+      request_id: 'req-global-refused',
+      reason: 'typo in the TTL',
+      workingDirectory: dir,
+    });
+    const shown = await memoryEntryTool.handler({ action: 'show', id, scope: 'global', workingDirectory: dir });
+
+    expect(edited.isError).toBe(true);
+    expect(textOf(edited)).toBe(REFUSAL);
+    expect(shown.isError).toBeUndefined();
+    expect(textOf(shown)).toContain('Use 90 seconds everywhere.');
+    expect(readFileSync(libraryFile(id))).toEqual(before);
+  });
+
+  it('a global call from a directory that cannot identify a project is refused', async () => {
+    const result = await memoryEntryTool.handler({ action: 'list', scope: 'global', workingDirectory: join(base, 'home') });
+
+    expect(result.isError).toBe(true);
   });
 });

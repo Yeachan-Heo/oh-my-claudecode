@@ -355,14 +355,15 @@ function headFieldOf(weight: number, texts: readonly string[], query: QueryWords
 const NO_HEAD_WORDS: ReadonlySet<string> = new Set<string>();
 
 /**
- * The fields of an entry, its dedupe key, and the trigrams of all its words, collected once for the entry. The key is its
- * body words, or its id when the body is empty: an empty body is never a duplicate of another entry.
+ * The fields of an entry, its dedupe key, and the trigrams of all its words, collected once for the entry. The key is the
+ * body words of a Claude Code note or a wiki page, so that a note and a page with the same text share it. It is null for
+ * any other kind and for an empty body.
  */
 function fieldsOf(
   candidate: MemoryRankCandidate,
   query: QueryWords,
   cache: Map<string, Set<string>>,
-): { fields: Field[]; key: string; grams: Set<string> } {
+): { fields: Field[]; key: string | null; grams: Set<string> } {
   const body = searchTokens(candidate.body);
   const fields: Field[] = [
     headFieldOf(TITLE_WEIGHT, [candidate.title], query),
@@ -374,7 +375,9 @@ function fieldsOf(
   for (const field of fields) {
     for (const word of field.words) for (const gram of gramSetOf(word, cache)) grams.add(gram);
   }
-  return { fields, key: body.length === 0 ? `id:${candidate.id}` : `body:${body.join(' ')}`, grams };
+  const shared = candidate.kind === 'claude' || candidate.kind === 'wiki';
+  const key = shared && body.length > 0 ? body.join(' ') : null;
+  return { fields, key, grams };
 }
 
 /**
@@ -416,26 +419,11 @@ function compareHits(a: MemoryRankHit, b: MemoryRankHit): number {
   );
 }
 
-/** The wiki copy of a shared text wins over the Claude Code copy, within the same group. */
-function preference(hit: MemoryRankHit): number {
-  return hit.candidate.kind === 'wiki' ? 0 : 1;
-}
-
-/**
- * Which copy of a shared text is kept: the group decides first, so the current project's copy beats a copy from
- * another project; then the wiki copy; then the usual order.
- */
-function copyOrder(a: MemoryRankHit, b: MemoryRankHit): number {
-  return (
-    GROUP_ORDER.indexOf(a.group) - GROUP_ORDER.indexOf(b.group) || preference(a) - preference(b) || compareHits(a, b)
-  );
-}
-
 /** An entry in force, with its group, dedupe key and the matched query terms. */
 interface Row {
   candidate: MemoryRankCandidate;
   group: MemoryRankGroup;
-  key: string;
+  key: string | null;
   matches: TermMatch[];
 }
 
@@ -449,6 +437,9 @@ interface Row {
  * the rarest. An entry is also returned when an exact title, alias or tag word of it weighs at least
  * HEAD_WORD_MIN_WEIGHT, and its exact words make up enough of that text (see headFieldOf). The field weights and the age
  * only order the hits. A replaced entry is returned only for a date before its replacement.
+ *
+ * A Claude Code note is not returned when a returned wiki page has the same text. Two wiki pages with the same text, or two
+ * notes, are both returned.
  */
 export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRankCandidate[]): MemoryRankHit[] {
   const terms = queryTermsOf(query.text);
@@ -487,7 +478,7 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
     total += weight;
   }
 
-  const pairs: Array<{ hit: MemoryRankHit; key: string }> = [];
+  const pairs: Array<{ hit: MemoryRankHit; key: string | null }> = [];
   for (const row of rows) {
     let matched = 0;
     let ordered = 0;
@@ -517,24 +508,20 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
     });
   }
 
-  pairs.sort((a, b) => copyOrder(a.hit, b.hit));
-  const seen = new Set<string>();
-  const unique: MemoryRankHit[] = [];
-  for (const { hit, key } of pairs) {
-    if (seen.has(key)) continue;
-    seen.add(key);
-    unique.push(hit);
-  }
-
-  unique.sort(compareHits);
-  const result: MemoryRankHit[] = [];
+  pairs.sort((a, b) => compareHits(a.hit, b.hit));
+  const kept: Array<{ hit: MemoryRankHit; key: string | null }> = [];
   let otherCount = 0;
-  for (const hit of unique) {
-    if (hit.group === 'other') {
+  for (const pair of pairs) {
+    if (pair.hit.group === 'other') {
       otherCount++;
       if (otherCount > OTHER_PROJECT_LIMIT) continue;
     }
-    result.push(hit);
+    kept.push(pair);
   }
-  return result;
+  // The wiki page is the copy kept of a text that a returned wiki page and a Claude Code note share.
+  const wikiKeys = new Set<string>();
+  for (const { hit, key } of kept) if (hit.candidate.kind === 'wiki' && key !== null) wikiKeys.add(key);
+  return kept
+    .filter(({ hit, key }) => !(hit.candidate.kind === 'claude' && key !== null && wikiKeys.has(key)))
+    .map(({ hit }) => hit);
 }
