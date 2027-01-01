@@ -204,11 +204,15 @@ function similarLines(index: NewLines, before: string, text: string): Set<number
   return places;
 }
 
+/** A line without letters, numbers, `_` or `$`, such as a separator: it too follows an edit to another one in its place. */
+const isWordlessLine = (line: string): boolean => line.trim() !== '' && !/[\p{L}\p{N}_$]/u.test(line);
+
 /**
  * Where these lines are after the hunks. A line stays where its hunk has it again, or an edited form of it:
  * - For an entry, nothing shows which new one is the edited one and which was added next to it or edited from another, so each counts.
  * - A setting such as `mode: fast` stays where a new line has its name, also in a comment.
  * - Any other line stays where a new one shares a word with it, or has the same marker or form, such as another heading or call.
+ * - A line without words, such as a separator, stays where its hunk has another wordless line in its place.
  * A line that is nowhere in its hunk can have been moved to another one, also with an edit that keeps more than half of its words.
  */
 function moveLines(lines: Lines, hunks: Place[]): Lines {
@@ -236,6 +240,7 @@ function moveLines(lines: Lines, hunks: Place[]): Lines {
         if (same !== undefined) found = [same];
         else if (name) found = to.flatMap((next, i) => (next.includes(name) ? [i] : []));
         else if (isEntry(text)) found = entries.get(settingOf(before)) ?? [];
+        else if (isWordlessLine(before) && to[at] !== undefined && isWordlessLine(to[at]!)) found = [at];
         else found = similarLines(fresh, before, text);
         places = Array.from(found, (i) => hunk.to + i);
         if (places.length === 0 && (before.length >= TELLING_LENGTH || isEntry(before) || topicsOf(before).size > 0)) {

@@ -487,8 +487,8 @@ function editsHunksOf(
   const known = wordsOf(leader && /^100/.test(leader.mode) ? git(repoRoot, 'cat-file', 'blob', leader.sha).toString('utf-8') : '');
   // New work can be where the commits had only added lines, so its place alone says nothing.
   return pairs.some(([own, theirs]) => theirs.start < theirs.end
-    || editsWordless(own, theirs) || editsSpaces(own, theirs)
-    || (since === undefined && (editedLinesOf(own, theirs, known).length > 0 || setsTheSame(own, theirs))))
+    || editsSpaces(own, theirs)
+    || (since === undefined && (editsWordless(own, theirs) || editedLinesOf(own, theirs, known).length > 0 || setsTheSame(own, theirs))))
     || (since !== undefined && hasEditedLineOf(repoRoot, since.commit, since.path, tip, since.name, pairs, mine, hunks,
       (own, theirs) => editedLinesOf(own, theirs, known)));
 }
