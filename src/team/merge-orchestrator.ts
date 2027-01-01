@@ -874,8 +874,8 @@ export async function startMergeOrchestrator(
     persistState();
   }
 
-  /** Keeps the dropped leader commits that a held worker has, so the hold outlasts the leader's reflog. */
-  function recordCarriedCommits(entry: WorkerEntry, commits: string[]): void {
+  /** Keeps the dropped leader commits that a held worker has, so the hold outlasts the leader's reflog. False if Git refused: that is owed. */
+  function recordCarriedCommits(entry: WorkerEntry, commits: string[]): boolean {
     const hadCommits = carriedByBranch.get(entry.workerBranch) ?? new Set<string>();
     const carriedDropped = commits.filter((sha) => !recordedDroppedCommits.has(sha) || !hadCommits.has(sha));
     if (carriedDropped.length > 0) {
@@ -886,8 +886,10 @@ export async function startMergeOrchestrator(
         carriedByBranch.set(entry.workerBranch, new Set([...hadCommits, ...carriedDropped]));
       } catch {
         entry.noticeOwed = true; // the next poll records the evidence, although nothing moved
+        return false;
       }
     }
+    return true;
   }
 
   async function applyWithdrawnStatus(
@@ -927,8 +929,9 @@ export async function startMergeOrchestrator(
         }
         // The worker's base can be one that both still have. Without this record it would count again once the reflog has expired.
         const dropped = droppedLeaderCommit(tips);
-        recordCarriedCommits(entry, Array.from(new Set([...(dropped ? [dropped] : []), ...carriedDroppedLeaderCommits(entry.workerBranch, tips)])));
+        const recorded = recordCarriedCommits(entry, Array.from(new Set([...(dropped ? [dropped] : []), ...carriedDroppedLeaderCommits(entry.workerBranch, tips)])));
         await reportUnknownBase(entry, tips);
+        if (!recorded) entry.noticeOwed = true; // the message does not settle the evidence
       }
       return;
     }

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { editedLinesOf, editsBinary, editsSpaces, samePlace, wordlessEditsOf, wordsOf } from './line-edits.js';
-import { blobHunksOf, followedLinesIn, hasEditedLineOf, KEYWORDS, linesSince, parseHunks, setsTheSame, type Place } from './line-history.js';
+import { blobHunksOf, followedLinesIn, hasEditedLineOf, KEYWORDS, linesSince, parseHunks, setsTheSame, takenBackSince, type Place } from './line-history.js';
 
 const MAX_BUFFER = 256 * 1024 * 1024;
 
@@ -484,10 +484,12 @@ function editsHunksOf(
   // The history also finds a line that the worker moved to another place of the file before it edited it.
   if (mine.length === 0 || (pairs.length === 0 && since === undefined)) return false;
   const leader = changedPaths(repoRoot, leaderSha, tip).get(path)?.from;
-  const known = wordsOf(leader && /^100/.test(leader.mode) ? git(repoRoot, 'cat-file', 'blob', leader.sha).toString('utf-8') : '');
+  const leaderText = leader && /^100/.test(leader.mode) ? git(repoRoot, 'cat-file', 'blob', leader.sha).toString('utf-8') : '';
+  const known = wordsOf(leaderText);
+  const isTakenBack = since ? takenBackSince(repoRoot, since, tip, leaderText) : (): boolean => false;
   const similar = (own: Place, theirs: Place): string[] => [...wordlessEditsOf(own, theirs), ...editedLinesOf(own, theirs, known)];
-  // New work can be where the commits had only added lines, so its place alone says nothing.
-  return pairs.some(([own, theirs]) => theirs.start < theirs.end
+  // New work can be where the commits had only added lines, or where the worker took the leader's lines back, so its place alone says nothing.
+  return pairs.some(([own, theirs]) => (theirs.start < theirs.end && !isTakenBack(theirs))
     || editsBinary(own, theirs) || editsSpaces(own, theirs)
     || (since === undefined && (similar(own, theirs).length > 0 || setsTheSame(own, theirs))))
     || (since !== undefined && hasEditedLineOf(repoRoot, since.commit, since.path, tip, since.name, pairs, mine, hunks, similar));
