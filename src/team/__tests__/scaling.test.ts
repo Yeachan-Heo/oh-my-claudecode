@@ -221,6 +221,7 @@ vi.mock('../model-contract.js', async (importOriginal) => ({
   hostLaunchBinary: (await importOriginal<typeof import('../model-contract.js')>()).hostLaunchBinary,
   readGuardDecision: (await importOriginal<typeof import('../model-contract.js')>()).readGuardDecision,
   recordableLaunchEnv: (await importOriginal<typeof import('../model-contract.js')>()).recordableLaunchEnv,
+  isPromptModeAgent: (await importOriginal<typeof import('../model-contract.js')>()).isPromptModeAgent,
   removeWorkerContainer: (await importOriginal<typeof import('../model-contract.js')>()).removeWorkerContainer,
   resolveClaudeWorkerModel: modelContractMocks.resolveClaudeWorkerModel,
   resolveDefaultWorkerModel: modelContractMocks.resolveDefaultWorkerModel,
