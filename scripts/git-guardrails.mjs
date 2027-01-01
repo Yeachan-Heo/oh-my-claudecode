@@ -1782,6 +1782,13 @@ function shellCommandInfo(tokens) {
   return read;
 }
 
+// The texts without a plain word that repeats the one right before it, as a long tail of -cc gives: running such a word once more changes nothing, and
+// reading each of 130000 takes seconds. A directory word stays, since two runs move twice. One further on stays too: it can end a here-document.
+const PLAIN_WORD_TEXT = /^[A-Za-z0-9_@%:,./-]+$/;
+function withoutRepeatedWords(texts) {
+  return texts.filter((text, i) => i === 0 || text !== texts[i - 1] || !PLAIN_WORD_TEXT.test(text) || DIRECTORY_WORDS.has(text));
+}
+
 function readShellCommand(tokens, budget) {
   const command = commandStart(tokens);
   if (!command) return { text: null, trap: false };
@@ -1800,7 +1807,7 @@ function readShellCommand(tokens, budget) {
     // Under xargs a shell with no script in any reading runs the input: its script, or the files it names (xargs sh, xargs bash -x, xargs bash file).
     if (command.xargs && !readings.some((reading) => reading.scripted)) texts.push(INPUT_TEXT);
   }
-  return { text: texts.length > 0 ? texts.join('\n') : null, trap };
+  return { text: texts.length > 0 ? withoutRepeatedWords(texts).join('\n') : null, trap };
 }
 
 // The long options the verdict tests, per subcommand. git takes any unique prefix of a long option (reset --har, clean --f, branch --forc), so a
