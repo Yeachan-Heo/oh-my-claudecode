@@ -80,12 +80,24 @@ type ToolArgs = Parameters<typeof memorySaveTool.handler>[0];
 interface SaveBody {
   status: 'saved' | 'needs_choice' | 'stale_preview';
   id?: string;
+  path?: string;
   approved?: boolean;
   replaces?: { source: string; id: string } | null;
+  /** Set when the entry went to the global library */
+  scope?: 'global';
   preview?: {
     place: string;
+    title: string;
+    content: string;
     preview_token?: string;
-    similar: Array<{ id: string; source: string; revision: number | null; sha256: string }>;
+    similar: Array<{
+      id: string;
+      source: string;
+      title: string;
+      revision: number | null;
+      sha256: string;
+      reason: string[];
+    }>;
   };
 }
 

@@ -13,7 +13,7 @@ import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, UserDirective } from '../../hooks/project-memory/types.js';
 import { readHistoryRows, readSnapshotBytes } from '../../hooks/wiki/history.js';
-import { getWikiDir, parseFrontmatter, readAllPages, serializePage } from '../../hooks/wiki/storage.js';
+import { getWikiDir, type GlobalWiki, parseFrontmatter, readAllPages, serializePage } from '../../hooks/wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { getNotepadPath } from '../../hooks/notepad/index.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
