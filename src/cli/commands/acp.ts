@@ -166,7 +166,8 @@ export function acpCommand(): Command {
     .command('close [target]')
     .description('Close a session: a running turn is cancelled and the session cannot be resumed')
     .option('--cwd <dir>', 'Project directory', process.cwd())
-    .action(async (target: string | undefined, options: { cwd: string }) => {
+    .option('--strict', 'Exit with code 1 instead of warning when a one-shot run is still going')
+    .action(async (target: string | undefined, options: { cwd: string; strict?: boolean }) => {
       assertAcpEnabled();
       const record = resolveSessionTarget(options.cwd, target);
       const cwd = resolve(options.cwd);
@@ -182,7 +183,7 @@ export function acpCommand(): Command {
             'On Windows wait for its end instead: there the signal ends omc only, and the agent can go on. ' +
             'A run of the acp_run tool has no terminal: that process is the MCP server, and the run ends by itself or at its timeout.';
         console.error(`${record.id} is not closed: its run is still going (pid ${record.ownerPid}). ${howToStop}`);
-        process.exitCode = 1;
+        if (options.strict) process.exitCode = 1;
         return;
       }
       // Closed first: the turn that ends after the cancel keeps the record closed. It is saved in this project's directory, the one it was found in.

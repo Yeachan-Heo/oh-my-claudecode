@@ -13,7 +13,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [v5.31.0: Removed CLI Commands](#v5310-removed-cli-commands)
 - [After v5.31.0: `omc ask` Refuses Its Flags After the Prompt](#after-v5310-omc-ask-refuses-its-flags-after-the-prompt)
 - [v5.31.0: Deprecated APIs](#v5310-deprecated-apis)
-- [After v5.31.0: `omc acp close` Refuses a Running One-Shot Run](#after-v5310-omc-acp-close-refuses-a-running-one-shot-run)
+- [After v5.31.0: `omc acp close` Warns About a Running One-Shot Run](#after-v5310-omc-acp-close-warns-about-a-running-one-shot-run)
 - [v5.31.0: babysit Skill Deprecated](#v5310-babysit-skill-deprecated)
 - [v5.31.0: Deprecated Names](#v5310-deprecated-names)
 - [v5.31.0: Deprecated MCP Tools](#v5310-deprecated-mcp-tools)
@@ -107,9 +107,9 @@ These symbols are deprecated in the next release and are removed in the next maj
 
 ---
 
-## After v5.31.0: `omc acp close` Refuses a Running One-Shot Run
+## After v5.31.0: `omc acp close` Warns About a Running One-Shot Run
 
-`omc acp close` on a one-shot run (`--mode run`) that is still going exits with code 1 and leaves its record as it is. Up to v5.31.1 it marked the record closed and exited with code 0, while the agent kept working.
+`omc acp close` on a one-shot run (`--mode run`) that is still going leaves its record as it is and prints a warning on stderr; it exits with code 0. Up to v5.31.1 it marked the record closed and exited with code 0, while the agent kept working. Pass `--strict` to make `close` exit with code 1 instead when it leaves such a run open.
 
 A script that closes runs must wait until the run ends, or stop it first: Ctrl-C in its terminal, or SIGTERM to its `omc` process (not on Windows, where the signal ends `omc` only and the agent can go on). Then `close` works as before. To be able to cancel from another terminal, start the agent with `--mode session`.
 

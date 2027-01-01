@@ -142,7 +142,7 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
     );
   });
 
-  it('close refuses a one-shot run that is still going: the record stays running, exit code 1, and the run goes on to its end', async () => {
+  it('close warns about a one-shot run that is still going: the record stays running, exit code 0, and the run goes on to its end', async () => {
     const { cwd, log } = projectWithAlias(['--mode', 'pong', '--delay-ms', '1500']);
     const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     try {
@@ -154,10 +154,30 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
       expect(readSession(cwd, before.id)).toEqual(before);
       expect(before).toMatchObject({ mode: 'run', status: 'running', ownerPid: process.pid });
       expect(output).toEqual([]);
-      expect(process.exitCode).toBe(1);
+      expect(process.exitCode).toBeUndefined();
       const message = errors.mock.calls.flat().join('\n');
       expect(message).toContain(`${before.id} is not closed: its run is still going (pid ${process.pid})`);
       expect(message).toContain('Ctrl-C in its terminal');
+      await turn;
+      expect(readSession(cwd, before.id)).toMatchObject({ status: 'closed', lastStopReason: 'end_turn' });
+    } finally {
+      errors.mockRestore();
+    }
+  }, 20_000);
+
+  it('close --strict exits 1 on a one-shot run that is still going: the record stays running and the run goes on to its end', async () => {
+    const { cwd, log } = projectWithAlias(['--mode', 'pong', '--delay-ms', '1500']);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const turn = runAcp(['run', 'stub', '--cwd', cwd, '--task', 'ping']);
+      await waitDuring(turn, log, 'prompt ping');
+      const before = resolveSessionTarget(cwd);
+      const output = await runAcp(['close', '--strict', '--cwd', cwd]);
+
+      expect(readSession(cwd, before.id)).toEqual(before);
+      expect(output).toEqual([]);
+      expect(process.exitCode).toBe(1);
+      expect(errors.mock.calls.flat().join('\n')).toContain(`${before.id} is not closed: its run is still going (pid ${process.pid})`);
       await turn;
       expect(readSession(cwd, before.id)).toMatchObject({ status: 'closed', lastStopReason: 'end_turn' });
     } finally {

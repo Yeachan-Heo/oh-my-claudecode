@@ -53,11 +53,11 @@ describe('omc acp close and the owner of a run', () => {
     ['the claim holds no start', claimOf(null), 'second'],
     ['there is no claim', undefined, 'second'],
     ['the claim is empty', '', 'second'],
-  ])('keeps the run open and asks to check the pid when %s', async (_name, claim, now) => {
+  ])('keeps the run open with a warning and asks to check the pid when %s', async (_name, claim, now) => {
     const cwd = crashedRun(claim, now);
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-    await runAcp(['close', '--cwd', cwd]);
-    expect(process.exitCode).toBe(1);
+    expect(await runAcp(['close', '--cwd', cwd])).toEqual([]);
+    expect(process.exitCode).toBeUndefined();
     expect(error.mock.calls.flat().join('\n')).toContain('check first that the pid still belongs to omc');
     expect(readSession(cwd, ID)?.status).toBe('running');
   });
@@ -66,7 +66,7 @@ describe('omc acp close and the owner of a run', () => {
     const cwd = crashedRun(claimOf('first', await deadPid()), 'second');
     vi.spyOn(console, 'error').mockImplementation(() => {});
     await runAcp(['close', '--cwd', cwd]);
-    expect(process.exitCode).toBe(1);
+    expect(process.exitCode).toBeUndefined();
     expect(readSession(cwd, ID)?.status).toBe('running');
   });
 
@@ -75,10 +75,19 @@ describe('omc acp close and the owner of a run', () => {
     saveSession({ ...readSession(cwd, ID)!, team_worker: 'demo/worker-1' });
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     await runAcp(['close', ID, '--cwd', cwd]);
-    expect(process.exitCode).toBe(1);
+    expect(process.exitCode).toBeUndefined();
     const message = error.mock.calls.flat().join('\n');
     expect(message).toContain('team worker demo/worker-1: Ctrl-C in its pane ends its turn, and Ctrl-C without a turn ends the worker');
     expect(message).toContain('check that the pid still belongs to omc');
+    expect(readSession(cwd, ID)?.status).toBe('running');
+  });
+
+  it('exits 1 with --strict when the run is still going, and leaves the record running', async () => {
+    const cwd = crashedRun(claimOf('first'), 'first');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await runAcp(['close', ID, '--strict', '--cwd', cwd])).toEqual([]);
+    expect(process.exitCode).toBe(1);
+    expect(error.mock.calls.flat().join('\n')).toContain(`${ID} is not closed: its run is still going`);
     expect(readSession(cwd, ID)?.status).toBe('running');
   });
 
