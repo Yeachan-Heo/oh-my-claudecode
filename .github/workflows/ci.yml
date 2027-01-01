@@ -55,14 +55,14 @@ jobs:
         run: npm run test:contracts
 
   test-shard:
-    name: Test (shard ${{ matrix.shard }}/2)
+    name: Test (shard ${{ matrix.shard }}/3)
     if: github.event_name != 'push' || github.ref_type != 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -96,10 +96,10 @@ jobs:
           command -v tmux || { sudo apt-get update && sudo apt-get install -y tmux; }
           tmux -V
 
-      - name: Run functional tests (shard ${{ matrix.shard }}/2)
-        run: npm test -- --run --shard=${{ matrix.shard }}/2
+      - name: Run functional tests (shard ${{ matrix.shard }}/3)
+        run: npm test -- --run --shard=${{ matrix.shard }}/3
 
-      # Runs once, in shard 1, so the tmux smoke test is not run by both shards. The smoke test builds its own runtime CLI bundle
+      # Runs once, in shard 1, so the tmux smoke test is not run by every shard. The smoke test builds its own runtime CLI bundle
       # in its cache, so the bridge/ builds above are not read by it.
       - name: Run tmux smoke tests (omc team wait, ACP workers, Codex rollout)
         if: matrix.shard == 1
@@ -146,7 +146,7 @@ jobs:
           OMC_TEAM_TMUX_SMOKE: '1'
         run: npx vitest run src/team/__tests__/team-restart-e2e.test.ts
 
-  # The release job runs the full suite unsharded on Node 24, while test-shard runs it in two shards on Node 20. Run the
+  # The release job runs the full suite unsharded on Node 24, while test-shard runs it in three shards on Node 20. Run the
   # release command on pull requests to main so a release PR sees the Node 24-only failures before a tag is pushed.
   test-main-node24:
     name: Test (main PR, Node 24)

@@ -9,7 +9,7 @@ const PERF_TARGET = "tests/perf/subagent-lock.bench.ts";
 const PERF_SCRIPT = "test:perf:subagent-lock";
 const PERF_COMMAND = `npm exec vitest -- run ${PERF_TARGET} --fileParallelism=false --maxWorkers=1`;
 const FUNCTIONAL_RUN = "npm test -- --run";
-const SHARD_FUNCTIONAL_RUN = "npm test -- --run --shard=${{ matrix.shard }}/2";
+const SHARD_FUNCTIONAL_RUN = "npm test -- --run --shard=${{ matrix.shard }}/3";
 const FUNCTIONAL_SCRIPTS = {
   test: ["vitest"],
   "test:run": ["vitest", "run"],
@@ -186,7 +186,7 @@ describe("subagent-lock test contract", () => {
 
     assertWorkflowCommands(ci, "test-shard", SHARD_FUNCTIONAL_RUN);
     const shardJob = extractJob(ci, "test-shard");
-    expect(shardJob).toMatch(/^        shard: \[1, 2\]$/m);
+    expect(shardJob).toMatch(/^        shard: \[1, 2, 3\]$/m);
     const shardPerf = extractSteps(shardJob).find(
       (step) => step.run === PERF_COMMAND,
     );
