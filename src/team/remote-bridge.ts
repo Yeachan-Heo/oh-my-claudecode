@@ -437,9 +437,6 @@ class RemoteBridge {
 
   private async handleText(text: string): Promise<void> {
     const value = parseJson(text);
-    if (isRecord(value) && value.event === 'superseded') {
-      throw fatal('superseded', 'a newer connection to the worker took over');
-    }
     if (isRecord(value) && value.event === 'error') {
       throw fatal(
         typeof value.code === 'string' ? value.code : 'host_refused',
@@ -467,6 +464,8 @@ class RemoteBridge {
         return;
       case 'ping':
         return;
+      case 'superseded':
+        throw fatal('superseded', 'a newer connection to the worker took over');
       default:
         throw fatal('bad_line', `the host sent a ${line.event} line, which the leader does not take`);
     }
@@ -639,6 +638,7 @@ class RemoteBridge {
       { maxBytes: HOST_JSON_MAX_BYTES, timeoutMs: PROBE_TIMEOUT_MS },
     );
     if (reply.event !== 'state') throw new RemoteError('remote_result_not_fetched', 'the host did not report the head of the worker');
+    if (reply.dirty === true) throw new RemoteError('worktree_dirty', 'the worker has changes that are not committed on the host');
     const head = typeof reply.head === 'string' ? reply.head : '';
     if (head === '') return;
     const result = await this.fetchHead(head);
