@@ -193,6 +193,31 @@ describe('Windows owner tree classification and recovery', () => {
     },
   );
 
+  it.skipIf(process.platform === 'win32').each([
+    ['holds cleanup for a team-tied orphan', ['2147483640|2147483641|7000|7000|sh.exe|sh -c hook C:\\team-repo\\.git\\hooks\\post-checkout'], true],
+    ['ignores the new process\'s own team-tied descendants', [
+      '2147483641|2147483647|6000|6000|git.exe|git -C C:\\team-repo status',
+      '2147483640|2147483641|7000|7000|sh.exe|sh -c hook C:\\team-repo\\.git\\hooks\\post-checkout',
+    ], false],
+    ['ignores an orphan that names no team path', ['2147483640|2147483641|7000|7000|sh.exe|sh -c hook'], false],
+  ] as const)('after another process got the Windows owner PID, %s that started later', (_name, rows, held) => {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform');
+    const restorePowerShell = installFakeWindowsPowerShell([
+      '1|0|1|1|System|',
+      '2147483647|1|5000|5000|new-owner.exe|',
+      ...rows,
+    ].join('\n') + '\n');
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      expect(inspectServiceOwnerGroup(2_147_483_647, 'win32:1000', 'win32:1000', ['C:\\team-repo'])).toEqual(
+        held ? { status: 'unknown', pids: [2_147_483_640] } : { status: 'stopped' },
+      );
+    } finally {
+      restorePowerShell();
+      if (original) Object.defineProperty(process, 'platform', original);
+    }
+  });
+
   it.skipIf(process.platform === 'win32') (
     'ignores a Windows orphan that cannot be tied to the team',
     () => {

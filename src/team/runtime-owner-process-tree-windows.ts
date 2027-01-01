@@ -322,8 +322,8 @@ export function readWindowsOwnerTree(
       } catch {
         continue;
       }
+      // A process that got the owner's PID does not explain an orphan: a surviving hook can have started it later.
       if (ticks < rootTicks) continue;
-      if (excludeChildAtOrAfter !== undefined && ticks >= excludeChildAtOrAfter) continue;
       if (!windowsParentLinkIsBroken(table, { pid: candidatePid, ppid: entry.ppid, startTicks: entry.startTicks })) continue;
       if (!windowsCommandLineNamesTeam(entry.commandLine, teamPaths)) continue;
       orphanPids.add(candidatePid);

@@ -2708,14 +2708,14 @@ export async function startMergeOrchestrator(
   function hasWorkAgain(originalSha: string, landed: string, workerSha: string): boolean {
     const changesOf = (range: string[]): Set<string> => {
       const changes = new Set<string>();
-      const raw = gitOutputOfAnySize(config.repoRoot, 'diff', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-relative', ...range).split('\0');
+      const raw = gitOutputOfAnySize(config.repoRoot, 'diff', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-relative', '--ignore-submodules=none', ...range).split('\0');
       for (let i = 0; i + 1 < raw.length; i += 2) {
         const blob = raw[i]!.split(' ')[3]!;
         changes.add(`path ${raw[i + 1]}`);
         if (!/^0+$/.test(blob)) changes.add(`blob ${blob}`);
       }
       let inHunk = false;
-      const patch = gitOutputOfAnySize(config.repoRoot, 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-relative', ...range);
+      const patch = gitOutputOfAnySize(config.repoRoot, 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-relative', '--ignore-submodules=none', ...range);
       for (const line of patch.split('\n')) {
         if (line.startsWith('diff --git ')) inHunk = false;
         else if (line.startsWith('@@ ')) inHunk = true;
