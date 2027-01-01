@@ -518,7 +518,7 @@ describe('start preflight: remote workers', () => {
   let omcHome: string;
   beforeEach(() => {
     omcHome = tempDir('omc-start-preflight-home-');
-    writeFileSync(join(omcHome, 'ssh-hosts.json'), JSON.stringify([{ name: 'build', host: 'build.example.com' }]));
+    writeFileSync(join(omcHome, 'ssh-hosts.json'), JSON.stringify([{ name: 'build', host: 'build.example.com', root: '/srv/app' }]));
     vi.stubEnv('OMC_HOME', omcHome);
   });
   afterEach(() => {

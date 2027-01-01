@@ -11,6 +11,8 @@ export const REMOTE_FILE_MAX_BYTES = 64 * 1024 * 1024;
 export const REMOTE_BUNDLE_MAX_BYTES = 512 * 1024 * 1024;
 /** A remote worker id is <team>-<worker>-<16 hex digits>, at most 128 characters. It names a directory and a tmux session. */
 export const REMOTE_WORKER_ID_PATTERN = /^(?=.{1,128}$)[a-z0-9][a-z0-9-]*-[0-9a-f]{16}$/;
+/** The arguments of a remote worker's panel after the OMC CLI path: `team remote-attach --spec <remote.json>`. */
+export const REMOTE_ATTACH_ARGS: readonly string[] = ['team', 'remote-attach', '--spec'];
 
 /** What the host needs to start one remote worker. The spec file of the worker holds it. */
 export interface RemoteWorkerSpec {

@@ -35,6 +35,8 @@ const TEAM = 'finalize-team';
 const WORKER = 'worker-1';
 const WORKER_ID = remoteWorkerId(TEAM, WORKER, 'instance-finalize');
 const HOST_ID = '6f1c2b3a-0000-4000-8000-000000000004';
+/** The repository path on the host. It does not exist on the leader, so the leader must never use it. */
+const HOST_REPO = '/srv/app';
 const OLD_HEAD = 'b'.repeat(40);
 const NEW_HEAD = 'c'.repeat(40);
 const HOST: SshHost = { name: 'build', host: 'build.example', scope: 'user' };
@@ -74,7 +76,7 @@ function spec(): RemoteLaunchSpec {
   return {
     host: 'build',
     host_id: HOST_ID,
-    repo: join(cwd, 'repo'),
+    repo: HOST_REPO,
     team: TEAM,
     worker: WORKER,
     worker_id: WORKER_ID,
@@ -94,8 +96,8 @@ function stopped(extra: Partial<TransferReply> = {}): TransferReply {
   return { event: 'stopped', ...extra };
 }
 
-function state(run: number, head?: string): TransferReply {
-  return { event: 'state', alive: false, drained: true, run, ...(head === undefined ? {} : { head }) };
+function state(run: number, head: string): TransferReply {
+  return { event: 'state', alive: false, drained: true, run, head };
 }
 
 /** Answers the host in turn: stop requests by their mode, state requests from `states`. Each step is recorded in `steps`. */
@@ -172,7 +174,7 @@ describe('finalizeRemoteWorker', () => {
       expect.objectContaining({
         host: HOST,
         workerId: WORKER_ID,
-        repo: join(cwd, 'repo'),
+        repo: cwd,
         worktree: join(cwd, 'wt'),
         branch: `omc-team/${TEAM}/${WORKER}`,
         fetchedHead: OLD_HEAD,
@@ -241,21 +243,28 @@ describe('finalizeRemoteWorker', () => {
     });
   });
 
-  it('removes a worker that never ran without a sync or a fetch', async () => {
-    hostReplies({ states: [state(0)] });
+  it('removes a prepared copy that never ran, with its base commit as the fetched head and no link', async () => {
+    hostReplies({ states: [state(0, OLD_HEAD)] });
 
     expect(await finalizeRemoteWorker(worker, context())).toEqual({ outcome: 'removed', warnings: [] });
-    expect(steps).toEqual(['keep', 'state', 'remove']);
+    expect(steps).toEqual(['keep', 'state', `remove:${OLD_HEAD}`]);
     expect(vi.mocked(syncRemoteWorker)).not.toHaveBeenCalled();
     expect(vi.mocked(fetchRemoteBranch)).not.toHaveBeenCalled();
   });
 
-  it('removes a worker that has run but has no commit, without a fetch', async () => {
-    hostReplies({ states: [state(1), state(1)] });
+  it('does not remove a worker that never ran when its head is not the base commit and the leader has no link', async () => {
+    hostReplies({ states: [state(0, NEW_HEAD)] });
+
+    await expect(finalizeRemoteWorker(worker, context())).rejects.toThrow('worker_remote_cleanup_failed:');
+    expect(steps).toEqual(['keep', 'state']);
+  });
+
+  it('fetches the head of a worker that has run but made no commit', async () => {
+    hostReplies({ states: [state(1, OLD_HEAD), state(1, OLD_HEAD)] });
+    await writeLink(OLD_HEAD);
 
     expect(await finalizeRemoteWorker(worker, context())).toEqual({ outcome: 'removed', warnings: [] });
-    expect(steps).toEqual(['keep', 'state', 'sync', 'state', 'remove']);
-    expect(vi.mocked(fetchRemoteBranch)).not.toHaveBeenCalled();
+    expect(steps).toEqual(['keep', 'state', 'sync', 'state', 'fetch', `remove:${OLD_HEAD}`]);
   });
 
   it.each(['remote_history_rewritten', 'remote_merge_failed'] as const)(

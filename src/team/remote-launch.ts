@@ -7,12 +7,12 @@ import { dirname, join } from 'path';
 import { RemoteError } from '../../scripts/lib/remote-runs.mjs';
 import { loadSshHosts, type SshHost } from '../lib/ssh-hosts.js';
 import { attestWorkerBinary } from './binary-attestation.js';
-import { type CliAgentType, REMOTE_ATTACH_ARGS, validateWorkerLaunchDescriptor } from './model-contract.js';
+import { type CliAgentType, validateWorkerLaunchDescriptor } from './model-contract.js';
 import { isBuiltinAgentType } from './providers.js';
 import { fetchRemoteBranch } from './remote-branch.js';
 import { writeJsonAtomic } from './remote-files.js';
 import { readRemoteLink, writeRemoteLink } from './remote-link.js';
-import { REMOTE_WORKER_ID_PATTERN, type RemoteLaunchSpec } from './remote-protocol.js';
+import { REMOTE_ATTACH_ARGS, REMOTE_WORKER_ID_PATTERN, type RemoteLaunchSpec } from './remote-protocol.js';
 import { HOST_JSON_MAX_BYTES } from './remote-sync-wire.js';
 import { transfer, type TransferReply } from './remote-transfer.js';
 import { absPath, TeamPaths } from './state-paths.js';
@@ -199,7 +199,13 @@ async function finalizeCopy(worker: WorkerInfo, context: RemoteWorkerContext): P
     state = await workerHead(host, workerId);
   }
 
-  const fetchedHead = state.head === '' ? undefined : await fetchWorkerHead(worker, context, host, workerId, state.head, warnings);
+  let fetchedHead: string | undefined;
+  if (state.head !== '') {
+    // A copy prepared but never started holds only its base commit, which the leader has: nothing to fetch, and no link was written.
+    const neverStarted = state.run === 0
+      && state.head === readRemoteSpec(remoteSpecPath(context.cwd, context.teamName, worker.name)).base_commit;
+    fetchedHead = neverStarted ? state.head : await fetchWorkerHead(worker, context, host, workerId, state.head, warnings);
+  }
   const removal = await transfer(
     host,
     {
@@ -235,12 +241,12 @@ async function fetchWorkerHead(
   const worktree = worker.worktree_path;
   const branch = worker.worktree_branch;
   if (worktree === undefined || branch === undefined) throw new RemoteError('worktree_missing', 'the worker has no worktree in the leader');
-  const spec = readRemoteSpec(remoteSpecPath(context.cwd, context.teamName, worker.name));
+  // The repository is the leader's: remote.json holds the path of the repository on the host.
   const result = await fetchRemoteBranch(
     {
       host,
       workerId,
-      repo: spec.repo,
+      repo: context.cwd,
       worktree,
       branch,
       fetchedHead: link.fetched_head,

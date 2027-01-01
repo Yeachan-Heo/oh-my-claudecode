@@ -42,6 +42,7 @@ import { loadAcpConfig } from '../acp/config.js';
 import { AcpError } from '../acp/jsonrpc.js';
 import type { AcpWorkerProvider } from './acp-worker.js';
 import { resolveRuntimeCliPath } from './runtime-owner-client.js';
+import { REMOTE_ATTACH_ARGS } from './remote-protocol.js';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
@@ -800,9 +801,6 @@ export function hostLaunchBinary(providerBinary: string, env: NodeJS.ProcessEnv 
   const backend = resolveExecutionBackend(env);
   return backend === 'host' ? providerBinary : resolveContainerRuntimeBinary(backend);
 }
-
-/** The arguments of a remote worker's panel after the OMC CLI path: `team remote-attach --spec <remote.json>`. */
-export const REMOTE_ATTACH_ARGS: readonly string[] = ['team', 'remote-attach', '--spec'];
 
 /** Whether an argv is the panel of a remote worker: the OMC CLI path, then REMOTE_ATTACH_ARGS, then the spec file. */
 function isRemoteAttachArgv(argv: readonly string[]): boolean {

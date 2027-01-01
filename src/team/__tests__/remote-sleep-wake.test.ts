@@ -17,8 +17,14 @@ const state = vi.hoisted(() => ({
   events: [] as string[],
   /** The host does not confirm the park of a remote agent. */
   parkFails: false,
-  /** The sync of a parked remote worker ends on its own once the host has drained it, so its pane goes away. */
-  syncEndsOnPark: true,
+  /** Remote workers whose bridge is still running. The launch provider of a worker runs while its bridge runs. */
+  bridgeRunning: new Set<string>(),
+  /** The bridge of a parked remote worker ends on its own once the host has drained it. */
+  bridgeEndsOnPark: true,
+  /** The host reports the parked agent as missing: it stopped nothing. */
+  parkMissing: false,
+  /** Liveness of the pane of each remote worker at the moment it is parked. */
+  paneAtPark: [] as string[],
   /** Agent types whose binary is not installed on this machine. */
   missingBinaries: [] as string[],
   tasks: [] as Array<{ id: string; owner?: string; status: string }>,
@@ -28,8 +34,11 @@ const state = vi.hoisted(() => ({
 vi.mock('../remote-launch.js', () => ({
   parkRemoteWorker: vi.fn(async (worker: WorkerInfo, _context: RemoteWorkerContext): Promise<{ missing: boolean }> => {
     state.events.push(`park:${worker.name}`);
+    state.paneAtPark.push(state.liveness.get(worker.pane_id ?? '') ?? 'unknown');
     if (state.parkFails) throw new Error('remote_host_unreachable');
-    if (state.syncEndsOnPark && worker.pane_id) state.liveness.set(worker.pane_id, 'dead');
+    if (state.parkMissing) return { missing: true };
+    // The pane is a shell and stays alive after the bridge ends: only the leader's kill stops it.
+    if (state.bridgeEndsOnPark) state.bridgeRunning.delete(worker.name);
     return { missing: false };
   }),
   finalizeRemoteWorker: vi.fn(async (_worker: WorkerInfo, _context: RemoteWorkerContext) => ({
@@ -41,7 +50,10 @@ vi.mock('../remote-launch.js', () => ({
 vi.mock('../tmux-session.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../tmux-session.js')>()),
   getOwnedWorkerLiveness: vi.fn(async (ownership: { paneId: string }) => state.liveness.get(ownership.paneId) ?? 'unknown'),
-  killOwnedWorkerPane: vi.fn(async () => undefined),
+  killOwnedWorkerPane: vi.fn(async (ownership: { paneId: string }) => {
+    state.events.push(`kill:${ownership.paneId}`);
+    state.liveness.set(ownership.paneId, 'dead');
+  }),
 }));
 
 vi.mock('../runtime-v2.js', async (importOriginal) => ({
@@ -59,11 +71,12 @@ vi.mock('../worker-launch-ack.js', async (importOriginal) => {
     ...actual,
     loadWorkerLaunchAttempt: vi.fn(async (input: { workerName: string }) =>
       ({ worker_name: input.workerName }) as unknown as Awaited<ReturnType<typeof actual.loadWorkerLaunchAttempt>>),
-    retireAndCleanupCurrentWorkerLaunchAttempt: vi.fn(async (attempt: { worker_name: string }) => {
+    retireAndCleanupCurrentWorkerLaunchAttempt: vi.fn(async (attempt: { worker_name: string }, _reason: string, cleanup: () => Promise<boolean>) => {
       state.events.push(`retire:${attempt.worker_name}`);
-      return true;
+      return cleanup();
     }),
-    observeWorkerLaunchProvider: vi.fn(async () => 'dead' as const),
+    observeWorkerLaunchProvider: vi.fn(async (attempt: { worker_name: string }) =>
+      state.bridgeRunning.has(attempt.worker_name) ? ('alive' as const) : ('dead' as const)),
   };
 });
 
@@ -195,7 +208,10 @@ beforeEach(() => {
   state.liveness.set('%2', 'dead');
   state.events = [];
   state.parkFails = false;
-  state.syncEndsOnPark = true;
+  state.bridgeRunning.clear();
+  state.bridgeEndsOnPark = true;
+  state.parkMissing = false;
+  state.paneAtPark = [];
   state.missingBinaries = [];
   state.tasks = [];
   recoveryCalls.length = 0;
@@ -216,7 +232,8 @@ afterEach(() => {
 });
 
 describe('sleeping a team with a remote worker', () => {
-  it('parks the remote agent on its host, waits for its sync to end, then stops its pane; a local worker stops as before', async () => {
+  it('parks the remote agent on its host, waits for its bridge to end, then stops its pane; a local worker stops as before', async () => {
+    state.bridgeRunning.add('worker-1');
     writeConfig(teamConfig([remoteWorker('worker-1', '%1'), localWorker('worker-2', '%2')]));
 
     const result = await sleep({ remoteSyncEndTimeoutMs: 50 });
@@ -224,7 +241,10 @@ describe('sleeping a team with a remote worker', () => {
     expect(result.outcome).toBe('asleep');
     expect(result.workers.map((worker) => worker.stopped)).toEqual([true, true]);
     expect(state.events.filter((event) => event.startsWith('park:'))).toEqual(['park:worker-1']);
+    // The pane is alive when the agent is parked; it is stopped only by the leader's kill after the bridge ended.
+    expect(state.paneAtPark).toEqual(['alive']);
     expect(state.events.indexOf('park:worker-1')).toBeLessThan(state.events.indexOf('retire:worker-1'));
+    expect(state.events.indexOf('retire:worker-1')).toBeLessThan(state.events.indexOf('kill:%1'));
     const saved = readConfigFile();
     const parked = saved.workers.find((worker) => worker.name === 'worker-1');
     expect(parked?.pane_id).toBeUndefined();
@@ -234,9 +254,46 @@ describe('sleeping a team with a remote worker', () => {
 
   it('keeps the pane of a remote worker whose host does not confirm the park; the sleep is partial', async () => {
     state.parkFails = true;
+    state.bridgeRunning.add('worker-1');
     writeConfig(teamConfig([remoteWorker('worker-1', '%1'), localWorker('worker-2', '%2')]));
 
     const result = await sleep({ remoteSyncEndTimeoutMs: 50 });
+
+    expect(result.outcome).toBe('partial');
+    expect(result.workers.find((worker) => worker.name === 'worker-1')?.stopped).toBe(false);
+    expect(state.events).not.toContain('retire:worker-1');
+    expect(state.events).not.toContain('kill:%1');
+    const saved = readConfigFile();
+    const kept = saved.workers.find((worker) => worker.name === 'worker-1');
+    expect(kept?.pane_id).toBe('%1');
+    expect(kept?.parked).toBeUndefined();
+    expect(saved.sleep?.phase).toBe('partial');
+  });
+
+  it('keeps the pane of a remote worker whose bridge does not end within the limit; the sleep is partial', async () => {
+    state.bridgeEndsOnPark = false;
+    state.bridgeRunning.add('worker-1');
+    writeConfig(teamConfig([remoteWorker('worker-1', '%1')]));
+
+    const result = await sleep({ remoteSyncEndTimeoutMs: 20 });
+
+    expect(result.outcome).toBe('partial');
+    expect(state.events.filter((event) => event.startsWith('park:'))).toEqual(['park:worker-1']);
+    expect(state.events).not.toContain('retire:worker-1');
+    expect(state.events).not.toContain('kill:%1');
+    expect(state.liveness.get('%1')).toBe('alive');
+    const kept = readConfigFile().workers.find((worker) => worker.name === 'worker-1');
+    expect(kept?.pane_id).toBe('%1');
+    expect(kept?.parked).toBeUndefined();
+  });
+
+  it('treats a remote worker the host reports missing as not stopped, even with its pane gone: the sleep is partial and its pane_id stays', async () => {
+    state.parkMissing = true;
+    // The pane is already gone (closed by hand), so only the host's answer decides.
+    state.liveness.set('%1', 'dead');
+    writeConfig(teamConfig([remoteWorker('worker-1', '%1')]));
+
+    const result = await sleep({ remoteSyncEndTimeoutMs: 20 });
 
     expect(result.outcome).toBe('partial');
     expect(result.workers.find((worker) => worker.name === 'worker-1')?.stopped).toBe(false);
@@ -246,20 +303,6 @@ describe('sleeping a team with a remote worker', () => {
     expect(kept?.pane_id).toBe('%1');
     expect(kept?.parked).toBeUndefined();
     expect(saved.sleep?.phase).toBe('partial');
-  });
-
-  it('keeps the pane of a remote worker whose sync does not end within the limit; the sleep is partial', async () => {
-    state.syncEndsOnPark = false;
-    writeConfig(teamConfig([remoteWorker('worker-1', '%1')]));
-
-    const result = await sleep({ remoteSyncEndTimeoutMs: 20 });
-
-    expect(result.outcome).toBe('partial');
-    expect(state.events.filter((event) => event.startsWith('park:'))).toEqual(['park:worker-1']);
-    expect(state.events).not.toContain('retire:worker-1');
-    const kept = readConfigFile().workers.find((worker) => worker.name === 'worker-1');
-    expect(kept?.pane_id).toBe('%1');
-    expect(kept?.parked).toBeUndefined();
   });
 });
 

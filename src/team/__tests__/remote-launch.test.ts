@@ -59,7 +59,7 @@ function specOf(overrides: Partial<RemoteLaunchSpec> = {}): RemoteLaunchSpec {
   return {
     host: 'build',
     host_id: HOST_ID,
-    repo: join(base, 'repo'),
+    repo: '/srv/app',
     team: TEAM,
     worker: WORKER,
     worker_id: WORKER_ID,
