@@ -275,6 +275,15 @@ export function buildContainerRemoveArgv(name: string): string[] {
   return ['rm', '-f', name];
 }
 
+/** The variable names a container run passes with `-e`, as `-e NAME` or `-e NAME=value`. */
+export function containerRunEnvNames(runArgs: readonly string[]): Set<string> {
+  const names = new Set<string>();
+  runArgs.forEach((arg, index) => {
+    if (runArgs[index - 1] === '-e') names.add(arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg);
+  });
+  return names;
+}
+
 /** Whether a persisted worker launch runs in that worker's container. */
 export function isContainerLaunch(
   descriptor: { binary: string; args: readonly string[] },

@@ -38,6 +38,7 @@ import {
   type UnifiedMcpRegistrySyncResult,
 } from '../../installer/mcp-registry.js';
 import { integerOption } from '../utils/integer-option.js';
+import { printOpenSessionsReport } from './mcp-stale.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -527,6 +528,7 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
     if (scope === 'project') {
       await addToClaudeProjectScope(name, config, io.claudeTimeoutMs ?? CLAUDE_MCP_TIMEOUT_MS);
       console.log(`Added ${name} to the Claude Code project scope.`);
+      await printOpenSessionsReport();
       return 0;
     }
     const sync = addUnifiedMcpRegistryEntry(name, config);
@@ -543,6 +545,7 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
       return 1;
     }
     console.log(`${verb} ${name} in the OMC MCP registry (${sync.registryPath}) and synced Claude and Codex config.`);
+    await printOpenSessionsReport();
     return 0;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

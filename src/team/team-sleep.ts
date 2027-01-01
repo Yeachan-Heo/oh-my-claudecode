@@ -1,4 +1,5 @@
 import { migrateTeamConfigRevision, readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
+import { appendTeamEvent } from './events.js';
 import { removeWorkerContainer } from './model-contract.js';
 import { parkRemoteWorker } from './remote-launch.js';
 import { ensureRuntimeCheckpoints } from './runtime-checkpoint.js';
@@ -14,6 +15,7 @@ import { withSleep } from './team-config-commit.js';
 import { getOwnedWorkerLiveness, killOwnedWorkerPane, type WorkerPaneOwnership } from './tmux-session.js';
 import { loadWorkerLaunchAttempt, observeWorkerLaunchProvider, retireAndCleanupCurrentWorkerLaunchAttempt, type WorkerLaunchAttempt } from './worker-launch-ack.js';
 import { resolveWorkerConversation, type WorkerConversation } from './worker-conversation.js';
+import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
 import type { TeamConfig, TeamInstanceId, TeamSleepState, WorkerInfo, WorkerParked } from './types.js';
 
 /** Retries of the final write after a lost revision race, on top of the first attempt. */
@@ -24,6 +26,7 @@ const CONFIRM_IDLE_TIMEOUT_MS = 8_000;
 const REMOTE_SYNC_END_TIMEOUT_MS = 60_000;
 /** How often the launch provider of a remote worker is observed while its bridge ends. */
 const REMOTE_SYNC_POLL_MS = 500;
+const logEventFailure = createSwallowedErrorLogger('team.team-sleep sleepTeam appendTeamEvent failed');
 
 export interface SleepTeamOptions {
   instanceId: TeamInstanceId;
@@ -337,5 +340,12 @@ export async function sleepTeam(teamName: string, cwd: string, options: SleepTea
   });
   if ('refused' in committed) throw new Error(committed.refused);
   const allStopped = committed.info.every((result) => result.stopped);
-  return { outcome: allStopped ? 'asleep' : 'partial', workers: committed.info };
+  const outcome = allStopped ? 'asleep' : 'partial';
+  // The event is recorded after the final write and never changes the result: a failed write is only logged.
+  await appendTeamEvent(teamName, {
+    type: 'team_sleep',
+    worker: 'leader-fixed',
+    reason: `${outcome}:${options.reason}`,
+  }, cwd).catch(logEventFailure);
+  return { outcome, workers: committed.info };
 }

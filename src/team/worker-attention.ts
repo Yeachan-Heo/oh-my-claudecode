@@ -178,21 +178,26 @@ function attentionFor(
     };
   }
 
-  // A worker whose remote link is down keeps working on its host, so the link is the problem here, not a stall or silence.
+  // While the link reconnects, the worker may keep working on its host, so the link is the problem here, not a stall or silence.
+  // An ended link means the sync stopped, not necessarily the agent: the agent on the host may still work, so the entry stays until the worker is recovered.
   const link = worker.remoteLink;
-  if (link?.state === 'reconnecting' && open.length > 0 && now - Date.parse(link.since) >= REMOTE_DISCONNECTED_MS) {
-    const downMs = now - Date.parse(link.since);
+  const linkDown = link?.state === 'reconnecting' || link?.state === 'ended';
+  if (link && linkDown && open.length > 0 && now - Date.parse(link.since) >= REMOTE_DISCONNECTED_MS) {
+    const minutes = Math.floor((now - Date.parse(link.since)) / MINUTE_MS);
     return {
       worker: worker.name,
       kind: 'remote_disconnected',
-      reason: `the remote link to ${link.host} has been down for ${Math.floor(downMs / MINUTE_MS)}m`,
+      reason:
+        link.state === 'ended'
+          ? `the remote link to ${link.host} ended ${minutes}m ago and the worker still has open tasks; its agent on the host may still be working`
+          : `the remote link to ${link.host} has been down for ${minutes}m`,
       since: link.since,
       task_ids: open,
       key: `remote_disconnected:${worker.name}`,
     };
   }
 
-  if (worker.stallReason && unchangedSince !== null && link?.state !== 'reconnecting') {
+  if (worker.stallReason && unchangedSince !== null && !linkDown) {
     const taskIds = worker.stallReason === 'missing_dependency' ? open : workable;
     if (idleMs >= stallGraceMs && taskIds.length > 0) {
       // Stale reports use the screen clock: a heartbeat-only refresh does not move
@@ -218,7 +223,7 @@ function attentionFor(
   if (
     worker.liveness === 'alive' &&
     !worker.stallReason &&
-    link?.state !== 'reconnecting' &&
+    !linkDown &&
     silenceMs > 0 &&
     now - silentSince >= silenceMs &&
     workable.length > 0

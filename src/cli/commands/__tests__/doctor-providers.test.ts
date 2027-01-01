@@ -66,7 +66,7 @@ describe.skipIf(isWindows)('omc doctor providers', () => {
   let logs: string[];
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'omc-doctor-providers-'));
+    dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-doctor-providers-')));
     const bin = join(dir, 'bin');
     const home = join(dir, 'home');
     mkdirSync(bin, { recursive: true });
@@ -390,7 +390,7 @@ describe('omc doctor providers on Windows', () => {
     realSpawnSync = (await vi.importActual<typeof import('node:child_process')>('node:child_process')).spawnSync;
     originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
     Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
-    dir = mkdtempSync(join(tmpdir(), 'omc-doctor-providers-win32-'));
+    dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-doctor-providers-win32-')));
     process.env.ComSpec = comSpec;
     process.env.OMC_PROVIDER_PROFILES_FILE = join(dir, 'missing-providers.jsonc');
     mocks.loadConfig.mockReturnValue({ team: { roleRouting: {} } });
@@ -429,7 +429,7 @@ describe('omc doctor providers on Windows', () => {
     expect(report.fixes.join('\n')).not.toContain('claude auth login');
     expect(vi.mocked(spawnSync)).toHaveBeenCalledWith(
       comSpec,
-      ['/d', '/v:off', '/s', '/c', `""${claudeCmd}" auth status"`],
+      ['/d', '/s', '/c', `""${claudeCmd}" "auth" "status""`],
       expect.objectContaining({ windowsVerbatimArguments: true, timeout: 3000 }),
     );
   });

@@ -1424,6 +1424,8 @@ export async function scaleUpOwned(
         return { ok: false, error };
       };
 
+      // One refusal line per provider for this call: the reason is the same for every worker of the provider.
+      const acpRefusalReported = new Set<string>();
       for (let i = 0; i < count; i++) {
         if (!(await assertScaleUpEffectsAuthority())) {
           return await rollbackScaleUp("scale_up_instance_authority_lost");
@@ -1670,7 +1672,14 @@ export async function scaleUpOwned(
               ? { reasoningEffort: workerReasoningEffort }
               : {}),
           };
-          const workerTransport = resolveWorkerTransport(workerAgentType, env, workCwd).transport;
+          const transportResolution = resolveWorkerTransport(workerAgentType, env, workCwd);
+          const workerTransport = transportResolution.transport;
+          if (transportResolution.reason !== undefined && !acpRefusalReported.has(workerAgentType)) {
+            acpRefusalReported.add(workerAgentType);
+            process.stderr.write(
+              `ACP is not used for ${workerAgentType}: ${transportResolution.reason}; the worker runs in its own screen.\n`,
+            );
+          }
 
           let launchDescriptor;
           if (workerTransport === "acp") {

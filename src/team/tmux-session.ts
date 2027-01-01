@@ -1727,6 +1727,8 @@ export interface CreateTeamSessionOptions {
 export interface WorkerPaneConfig {
   teamName: string;
   workerName: string;
+  /** Names the launch passes through; defaults to OMC_TEAM_WORKER_ENV_PASSTHROUGH of this process. */
+  envPassthrough?: readonly string[];
   /** Required for owned launches; omitted by legacy inline/non-owned panes. */
   instanceId?: TeamInstanceId;
   envVars: Record<string, string>;
@@ -2193,7 +2195,8 @@ function discardPaneEnvFile(envFile: string | null): void {
   rmSync(dirname(envFile), { recursive: true, force: true });
 }
 
-export function workerPaneShellCommand(): WorkerPaneShell {
+/** `env` supplies the baseline and the OMC_TEAM_WORKER_ENV_PASSTHROUGH values of the new pane. */
+export function workerPaneShellCommand(env: NodeJS.ProcessEnv = process.env): WorkerPaneShell {
   if (process.platform === "win32" && !isUnixLikeOnWindows()) {
     return { args: [getDefaultShell()], envFile: null };
   }
@@ -2203,13 +2206,13 @@ export function workerPaneShellCommand(): WorkerPaneShell {
   // Start pane shells from the worker-launch baseline while preserving the
   // terminal and pane identity needed by interactive and nested team commands.
   const shell = getDefaultShell();
-  const baseline = buildProviderEnvironment({ SHELL: shell });
+  const baseline = buildProviderEnvironment({ SHELL: shell }, env);
   // OMC_TEAM_WORKER_ENV_PASSTHROUGH values are often credentials. Only the
   // fixed baseline goes inline; passthrough values travel through a private
   // file that the pane shell sources and removes before exec'ing the login shell.
   const inline = buildProviderEnvironment(
     { SHELL: shell },
-    process.env,
+    env,
     process.platform,
     [],
   );
@@ -2822,6 +2825,7 @@ export async function splitTeamWorkerPaneWithEvidence(
   tmuxServerIdentity?: TmuxServerIdentity,
   serverIdentityDependencies?: TmuxServerIdentityDependencies,
   herdrWorkspaceId?: string,
+  paneEnv?: NodeJS.ProcessEnv,
 ): Promise<WorkerPaneSplitEvidence> {
   try {
     if (provider === "herdr") {
@@ -2896,7 +2900,7 @@ export async function splitTeamWorkerPaneWithEvidence(
       };
     }
     const splitType = direction === "right" ? "-h" : "-v";
-    const splitPaneShell = workerPaneShellCommand();
+    const splitPaneShell = workerPaneShellCommand(paneEnv);
     const splitArgs = [
       "split-window",
       splitType,
@@ -3935,6 +3939,7 @@ export async function spawnWorkerInPane(
         providerArgv: getLaunchWords(config),
         cwd: config.cwd,
         providerEnv: config.envVars,
+        envPassthrough: config.envPassthrough,
         releaseAfterSpawn: Boolean(config.envVars.OMC_RECOVERY_GATE_SPEC),
         ...(config.binaryAttestation
           ? { binaryAttestation: config.binaryAttestation }

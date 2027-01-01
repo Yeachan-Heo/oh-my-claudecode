@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { readTeamEvents, readTeamEventsByType } from '../events.js';
 import { hostBootNow } from '../host-boot.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { executeTeamApiOperation } from '../api-interop.js';
@@ -638,5 +639,91 @@ describe('isFormerLeaderSession', () => {
     writeFileSync(configPath(), '{not json');
 
     expect(await isFormerLeaderSession(TEAM, cwd, OLD_SESSION)).toBe(false);
+  });
+});
+
+describe('the team_takeover event and append-event', () => {
+  it('records one team_takeover event after the new leader is saved, naming the state of the previous leader', async () => {
+    writeConfig(baseConfig());
+
+    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
+
+    expect(result).toMatchObject({ outcome: 'taken_over', previous_leader: { state: 'dead' } });
+    const events = await readTeamEventsByType(TEAM, 'team_takeover', cwd);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ type: 'team_takeover', worker: 'leader-fixed', reason: 'previous_leader:dead' });
+  });
+
+  it('records no event when the current leader takes the team again', async () => {
+    writeConfig(baseConfig({ leader_session_id: NEW_SESSION }));
+
+    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
+
+    expect(result).toMatchObject({ outcome: 'taken_over', previous_leader: { session_id: NEW_SESSION, state: 'same' } });
+    expect(await readTeamEvents(TEAM, cwd)).toEqual([]);
+  });
+
+  it('records no event when the takeover stops for a confirmation', async () => {
+    state.processes = new Map([[OLD_PID, 'matching']]);
+    writeConfig(baseConfig());
+    const before = readConfigText();
+
+    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
+
+    expect(result).toMatchObject({ outcome: 'confirm_required' });
+    expect(readConfigText()).toBe(before);
+    expect(await readTeamEvents(TEAM, cwd)).toEqual([]);
+  });
+
+  it('keeps the takeover result when the event cannot be written', async () => {
+    writeConfig(baseConfig());
+    // The events log is a directory, so the append fails while the takeover itself is saved.
+    mkdirSync(absPath(cwd, TeamPaths.events(TEAM)), { recursive: true });
+
+    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
+
+    expect(result).toMatchObject({ outcome: 'taken_over' });
+    expect(readConfigFile().leader_session_id).toBe(NEW_SESSION);
+  });
+
+  it.each(['team_sleep', 'team_wake', 'team_takeover'])('refuses append-event of %s from any caller, and records nothing', async (type) => {
+    writeConfig(baseConfig());
+
+    const result = await executeTeamApiOperation('append-event', { team_name: TEAM, type, worker: 'leader-fixed' }, cwd);
+
+    expect(result).toEqual({
+      ok: false,
+      operation: 'append-event',
+      error: {
+        code: 'event_type_reserved',
+        message: `${type} is written only by OMC itself, when a team sleeps, wakes or changes its leader; append-event cannot record it`,
+      },
+    });
+    expect(await readTeamEvents(TEAM, cwd)).toEqual([]);
+  });
+
+  it('names only the event types append-event accepts when the type is not one of them', async () => {
+    writeConfig(baseConfig());
+
+    const result = await executeTeamApiOperation('append-event', { team_name: TEAM, type: 'no_such_event', worker: 'leader-fixed' }, cwd);
+
+    expect(result).toEqual({
+      ok: false,
+      operation: 'append-event',
+      error: {
+        code: 'invalid_input',
+        message: 'type must be one of: task_completed, task_failed, worker_idle, worker_stopped, message_received, shutdown_ack, shutdown_gate, shutdown_gate_forced, approval_decision, team_leader_nudge',
+      },
+    });
+    expect(await readTeamEvents(TEAM, cwd)).toEqual([]);
+  });
+
+  it('still records an ordinary event type through append-event', async () => {
+    writeConfig(baseConfig());
+
+    const result = await executeTeamApiOperation('append-event', { team_name: TEAM, type: 'team_leader_nudge', worker: 'leader-fixed', reason: 'check' }, cwd);
+
+    expect(result).toMatchObject({ ok: true, operation: 'append-event' });
+    expect(await readTeamEventsByType(TEAM, 'team_leader_nudge', cwd)).toHaveLength(1);
   });
 });

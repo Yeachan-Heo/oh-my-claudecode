@@ -17,6 +17,12 @@ const DEFAULT_HOST = "127.0.0.1";
 /** A send gives up after this long, as the other adapters' sends do. */
 const SEND_TIMEOUT_MS = 10_000;
 
+/** The reply of an incoming webhook: success false with an error code when the post was refused. */
+interface SynologyChatReply {
+  success?: unknown;
+  error?: { code?: unknown } | null;
+}
+
 export interface SynologyChatSettings {
   token?: string;
   webhookUrl?: string;
@@ -60,7 +66,20 @@ export function synologyChatRoute(token: string): WebhookRoute {
   };
 }
 
-/** Posts the text as the payload field of the incoming webhook. */
+/** The refusal reason when the reply says success: false, otherwise undefined. A reply that is not JSON counts as sent. */
+function synologyChatRefusal(reply: string): string | undefined {
+  let parsed: SynologyChatReply | null;
+  try {
+    parsed = JSON.parse(reply) as SynologyChatReply | null;
+  } catch {
+    return undefined;
+  }
+  if (parsed?.success !== false) return undefined;
+  const code = parsed?.error?.code;
+  return code === undefined || code === null ? "refused without an error code" : `error code ${String(code)}`;
+}
+
+/** Posts the text as the payload field of the incoming webhook. DSM answers 200 even when it refuses the post. */
 export async function sendSynologyChat(
   payload: NotificationPayload,
   env: NodeJS.ProcessEnv = process.env,
@@ -83,6 +102,10 @@ export async function sendSynologyChat(
     });
     if (!response.ok) {
       return { platform: "synology-chat", success: false, error: `Synology Chat send failed: HTTP ${response.status}` };
+    }
+    const refusal = synologyChatRefusal(await response.text());
+    if (refusal !== undefined) {
+      return { platform: "synology-chat", success: false, error: `Synology Chat send failed: ${refusal}` };
     }
   } catch (error) {
     return { platform: "synology-chat", success: false, error: `Synology Chat send failed: ${String(error)}` };

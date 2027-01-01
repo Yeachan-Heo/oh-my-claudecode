@@ -407,7 +407,7 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
   const { teamName, workerName, agentType, tasks, bootstrapInstructions, reviewerRole, prFlowBaseBranch, packagesNotLinked, workspaceRepoNames } = params;
   const instructionStateRoot = params.instructionStateRoot ?? DEFAULT_INSTRUCTION_STATE_ROOT;
   const workspaceRepoNote = workspaceRepoNames !== undefined && workspaceRepoNames.length > 0
-    ? `## Repositories\nThis folder holds one copy of each repository of the team: ${workspaceRepoNames.map((name) => `${sanitizePromptContent(name)}/`).join(', ')}. Make changes in the copy of the repository the task names, and run git commands inside that copy, not in the folder itself.\n\n`
+    ? `## Repositories\nThis folder holds one copy of each repository of the team: ${workspaceRepoNames.map((name) => `${sanitizePromptContent(name)}/`).join(', ')}. Make changes in the copy of the repository the task names, and run git commands inside that copy, not in the folder itself. Each copy is a separate git repository: commit in each one you change. Before you change a copy, read its AGENTS.md and CLAUDE.md if they exist. Do not leave files directly in this folder.\n\n`
     : '';
 
   // Sanitize all task content before embedding

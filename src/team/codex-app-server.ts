@@ -6,8 +6,8 @@
 import { spawn, spawnSync, type ChildProcessByStdio } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
+import { commandInvocation } from '../../scripts/lib/windows-shim.mjs';
 import { getRuntimePackageVersion } from '../lib/version.js';
-import { isLiteralSafeBatchPath } from './cli-detection.js';
 import { resolveCliBinaryPath } from './model-contract.js';
 
 const STOP_GRACE_MS = 1_000;
@@ -82,20 +82,17 @@ function defaultCodexBinary(): string {
 }
 
 /**
- * Starts `<binary> app-server`. On Windows a .cmd or .bat shim runs through COMSPEC, as model-contract and cli-detection run it,
- * because Node cannot spawn a batch file without a shell. Throws synchronously when the spawn is refused.
+ * Starts `<binary> app-server`. A .cmd or .bat shim starts through commandInvocation, as the sign-in probe starts it, so a path
+ * that holds a non-ASCII letter works. Throws synchronously when the spawn is refused.
  */
 function spawnAppServer(binary: string, env: NodeJS.ProcessEnv | undefined): AppServer {
-  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary)) {
-    if (!isLiteralSafeBatchPath(binary)) throw new Error('codex shim path is not literal-safe');
-    return spawn(process.env.COMSPEC || 'cmd.exe', ['/d', '/s', '/c', `""${binary}" app-server"`], {
-      stdio: ['pipe', 'pipe', 'ignore'],
-      windowsHide: true,
-      windowsVerbatimArguments: true,
-      env,
-    });
-  }
-  return spawn(binary, ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'], env });
+  const invocation = commandInvocation(binary, ['app-server']);
+  return spawn(invocation.file, invocation.args, {
+    stdio: ['pipe', 'pipe', 'ignore'],
+    windowsHide: true,
+    windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+    env,
+  });
 }
 
 function spawned(child: AppServer): Promise<void> {

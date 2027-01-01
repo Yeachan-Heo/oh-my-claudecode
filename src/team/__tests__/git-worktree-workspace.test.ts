@@ -12,6 +12,7 @@ import {
   workerWorktreeHead,
 } from '../git-worktree.js';
 import type { WorkspaceRepo } from '../../lib/workspace-copies.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 
 const teamName = 'ws-team';
 const workerName = 'worker1';
@@ -206,6 +207,34 @@ describe('worker folder with one copy per repository of a workspace', () => {
     }
   });
 
+  it('removal does not treat a .claude folder that holds only settings.local.json as dirty', () => {
+    const info = ensureWorkerWorkspaceCopies(teamName, workerName, ws, repos(), { mode: 'named' });
+    mkdirSync(join(info.path, '.claude'), { recursive: true });
+    writeFileSync(join(info.path, '.claude', 'settings.local.json'), '{}\n');
+
+    expect(() => removeWorkerWorktree(teamName, workerName, ws, ws)).not.toThrow();
+    expect(existsSync(info.path)).toBe(false);
+    expect(listTeamWorktrees(teamName, ws)).toEqual([]);
+    for (const member of info.members ?? []) {
+      expect(existsSync(member.path)).toBe(false);
+      expect(branchExists(member.repoRoot, getBranchName(teamName, workerName))).toBe(false);
+    }
+  });
+
+  it('removal after a copy was deleted by hand removes the other copies, their branches and the folder', () => {
+    const info = ensureWorkerWorkspaceCopies(teamName, workerName, ws, repos(), { mode: 'named' });
+    rmSync(join(info.path, 'frontend'), { recursive: true, force: true });
+
+    expect(() => removeWorkerWorktree(teamName, workerName, ws, ws)).not.toThrow();
+    expect(existsSync(info.path)).toBe(false);
+    expect(listTeamWorktrees(teamName, ws)).toEqual([]);
+    for (const member of info.members ?? []) {
+      expect(existsSync(member.path)).toBe(false);
+      expect(branchExists(member.repoRoot, getBranchName(teamName, workerName))).toBe(false);
+      expect(registeredWorktrees(member.repoRoot)).not.toContain(toPosixPath(member.path));
+    }
+  });
+
   it('removal refuses a folder with a dirty copy and removes nothing', () => {
     const info = ensureWorkerWorkspaceCopies(teamName, workerName, ws, repos(), { mode: 'named' });
     writeFileSync(join(info.path, 'frontend', 'draft.txt'), 'work\n');
@@ -219,7 +248,7 @@ describe('worker folder with one copy per repository of a workspace', () => {
     expect(listTeamWorktrees(teamName, ws)).toHaveLength(1);
   });
 
-  it('removal refuses a copy whose branch holds a commit that no other ref has, and removes nothing', () => {
+  it('removal refuses a copy whose branch holds a commit that no other branch (except omc-team/*), tag or remote has, and removes nothing', () => {
     const info = ensureWorkerWorkspaceCopies(teamName, workerName, ws, repos(), { mode: 'named' });
     const backendCopy = join(info.path, 'backend');
     writeFileSync(join(backendCopy, 'feature.txt'), 'feature\n');
@@ -307,5 +336,21 @@ describe('worker folder with one copy per repository of a workspace', () => {
     const marker = JSON.parse(readFileSync(join(info.path, '.omc-workspace'), 'utf-8')) as { id: string };
 
     expect(marker.id).toMatch(/^ws-[0-9a-f]{16}$/);
+  });
+
+  it('with OMC_STATE_DIR, two workspace folders get two different state folders, neither the non-git one', () => {
+    const state = join(base, 'state');
+    const other = join(base, 'b', 'ws');
+    mkdirSync(other, { recursive: true });
+    writeFileSync(join(other, '.omc-workspace'), '{}\n');
+
+    const first = getOmcRoot(ws, { OMC_STATE_DIR: state });
+    const second = getOmcRoot(other, { OMC_STATE_DIR: state });
+
+    expect(first).not.toBe(second);
+    for (const root of [first, second]) {
+      expect(dirname(root)).toBe(state);
+      expect(root.endsWith('non-git')).toBe(false);
+    }
   });
 });

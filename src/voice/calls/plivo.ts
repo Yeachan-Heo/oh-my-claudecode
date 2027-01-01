@@ -16,6 +16,8 @@ const REQUEST_TIMEOUT_MS = 15_000;
 const KEEP_ALIVE_SECONDS = 14400;
 /** Seconds the call waits while its turn runs. A redirect then asks the answer URL again. Plivo's default wait is 1 s. */
 const POLL_WAIT_SECONDS = 1;
+/** Marks the id of a placed call that is still a request: no call UUID is known yet. Ids without it are call UUIDs. */
+const REQUEST_ID_PREFIX = 'request:';
 
 /** The V3 signature for one request. `params` is the form body of a POST; a GET has none. */
 export function plivoSignature(
@@ -68,7 +70,7 @@ export class PlivoProvider implements CallProvider {
     this.fetchFn = settings.fetchFn ?? fetch;
   }
 
-  /** The request UUID stands for the call until the answer webhook reports the call UUID. */
+  /** The request UUID stands for the call until the answer webhook reports the call UUID. It is prefixed so hangup can cancel the request. */
   async initiate(request: { callId: string; to: string; from?: string }): Promise<{ providerCallId: string }> {
     const webhook = `${this.settings.publicBaseUrl}/voice/plivo?callId=${encodeURIComponent(request.callId)}`;
     const body = await this.request('POST', '/Call/', {
@@ -81,14 +83,21 @@ export class PlivoProvider implements CallProvider {
     });
     const uuid = typeof body.request_uuid === 'string' ? body.request_uuid : undefined;
     if (uuid === undefined) throw new Error('plivo returned no request_uuid');
-    return { providerCallId: uuid };
+    return { providerCallId: `${REQUEST_ID_PREFIX}${uuid}` };
   }
 
   async hangup(target: CallTarget): Promise<void> {
+    const requestUuid = pendingRequestUuid(target.providerCallId);
+    if (requestUuid !== undefined) {
+      await this.request('DELETE', `/Request/${encodeURIComponent(requestUuid)}/`);
+      return;
+    }
     await this.request('DELETE', `/Call/${encodeURIComponent(target.providerCallId)}/`);
   }
 
   async say(target: CallTarget, text: string): Promise<void> {
+    // A request names no call yet: the answer webhook binds the call UUID before a line can be spoken.
+    if (pendingRequestUuid(target.providerCallId) !== undefined) throw new Error('plivo call is not answered yet');
     await this.request('POST', `/Call/${encodeURIComponent(target.providerCallId)}/Speak/`, {
       text,
       language: this.settings.language,
@@ -178,4 +187,9 @@ function xml(body: string): IngressResult {
 
 function headerValue(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
+}
+
+/** The request UUID of an id that is still a request, or undefined for a call UUID (including ids stored before the prefix). */
+function pendingRequestUuid(providerCallId: string): string | undefined {
+  return providerCallId.startsWith(REQUEST_ID_PREFIX) ? providerCallId.slice(REQUEST_ID_PREFIX.length) : undefined;
 }

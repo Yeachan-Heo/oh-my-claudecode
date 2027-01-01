@@ -86,6 +86,9 @@ const AUTO_COMMIT_MARKER = 'auto-commit by worker ';
 /** Default debounce interval for the fallback poller (ms). */
 const DEFAULT_POLL_DEBOUNCE_MS = 3000;
 
+/** Longest a fallback poller's stop() waits for auto-commits that are still running (ms). */
+const STOP_COMMIT_WAIT_MS = 10_000;
+
 /**
  * Allowed worker-name pattern. The name is interpolated into a single-quoted
  * `sh -c '...'` body in the PostToolUse hook command, so a single-quote in the
@@ -278,7 +281,8 @@ async function mergeSettingsWithHook(
  * Writes `{worktreePath}/.claude/settings.local.json` containing a PostToolUse hook
  * that auto-commits after every Write/Edit/MultiEdit.
  *
- * Skips installation if the .hook-paused sentinel is present.
+ * The hook is written also while the .hook-paused sentinel is present: the hook command skips the commit
+ * itself then, so the hook is already in place when the pause ends.
  */
 export async function installPostToolUseHook(
   worktreePath: string,
@@ -296,10 +300,6 @@ async function writePostToolUseHook(worktreePath: string, workerName: string): P
   // The legacy hook in settings.json runs a plain `git add -A`, so it is dropped whichever mechanism is chosen.
   const claudeDir = join(worktreePath, '.claude');
   await removeAutoCommitHookFrom(join(claudeDir, 'settings.json'), { readFile, writeFile });
-
-  if (isHookPaused(worktreePath)) {
-    return 'hook';
-  }
 
   await mkdir(claudeDir, { recursive: true });
 
@@ -382,7 +382,25 @@ function gitDirEntryPath(worktreePath: string, name: string): string {
 // ---------------------------------------------------------------------------
 
 export interface FallbackPollerHandle {
-  stop: () => void;
+  /**
+   * Stops the poller at once: no commit starts after this call. The promise resolves when the commits already
+   * running have ended, or after STOP_COMMIT_WAIT_MS. It never rejects on a failed commit. Callers that cannot
+   * await may ignore it.
+   */
+  stop: () => Promise<void>;
+}
+
+/** Resolves when every commit has ended, or after STOP_COMMIT_WAIT_MS, whichever comes first. */
+async function waitForCommits(commits: Promise<void>[]): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const bound = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, STOP_COMMIT_WAIT_MS);
+  });
+  try {
+    await Promise.race([Promise.all(commits), bound]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -405,6 +423,8 @@ export function startFallbackPoller(
   const debounceMs = opts?.intervalMs ?? DEFAULT_POLL_DEBOUNCE_MS;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
+  /** Auto-commits started by this poller that have not ended yet. */
+  const running = new Set<Promise<void>>();
 
   const runAutoCommit = (): void => {
     if (stopped) return;
@@ -417,10 +437,16 @@ export function startFallbackPoller(
     }
 
     const cmd = buildHookCommand(workerName);
-    exec(cmd, { cwd: worktreePath }, (_err) => {
+    // The promise resolves on every exit, so stop() can wait for the commit without seeing its error.
+    const commit = new Promise<void>((resolve) => {
       // Errors are intentionally swallowed here — empty-diff case exits non-zero
       // from the sh -c preamble, and we do not want to crash the poller on
       // transient git errors. Persistent errors surface through normal git state.
+      exec(cmd, { cwd: worktreePath }, () => resolve());
+    });
+    running.add(commit);
+    void commit.then(() => {
+      running.delete(commit);
     });
   };
 
@@ -446,13 +472,14 @@ export function startFallbackPoller(
   });
 
   return {
-    stop(): void {
+    stop(): Promise<void> {
       stopped = true;
       if (debounceTimer !== null) {
         clearTimeout(debounceTimer);
         debounceTimer = null;
       }
       watcher.close();
+      return waitForCommits([...running]);
     },
   };
 }

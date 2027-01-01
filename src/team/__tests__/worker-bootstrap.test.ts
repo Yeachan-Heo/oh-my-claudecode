@@ -772,6 +772,14 @@ describe('worker-bootstrap', () => {
       expect(overlay.indexOf('api/, web/')).toBeLessThan(overlay.indexOf('## MANDATORY WORKFLOW'));
     });
 
+    it('tells the worker to commit in each copy, read its instructions first, and keep files out of the folder', () => {
+      const overlay = generateWorkerOverlay({ ...baseParams, workspaceRepoNames: ['api', 'web'] });
+      const beforeWorkflow = overlay.slice(0, overlay.indexOf('## MANDATORY WORKFLOW'));
+      expect(beforeWorkflow).toContain('Each copy is a separate git repository: commit in each one you change.');
+      expect(beforeWorkflow).toContain('Before you change a copy, read its AGENTS.md and CLAUDE.md if they exist.');
+      expect(beforeWorkflow).toContain('Do not leave files directly in this folder.');
+    });
+
     it('leaves the overlay unchanged when the field is absent', () => {
       const overlay = generateWorkerOverlay(baseParams);
       expect(overlay).not.toContain('## Repositories');

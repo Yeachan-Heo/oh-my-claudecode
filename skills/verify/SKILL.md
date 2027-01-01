@@ -41,6 +41,7 @@ Turn vague “it should work” claims into concrete evidence.
 - A result from an earlier round may be cited only with its artifact and the commit it was produced on.
 - Evidence without a commit, or produced before a change to a file it covers, is INCONCLUSIVE.
 - A `full run` of every check is mandatory before the final gate.
+- With `OMC_RALPH_VERIFY_REUSE=1`, between rounds use `omc check`: it runs the checks related to the change and reuses a pass of the same files. It does not replace the `full run` before the final gate.
 
 ## Evidence matrix
 Record one row per scenario:

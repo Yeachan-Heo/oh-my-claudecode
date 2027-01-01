@@ -312,6 +312,12 @@ export interface RecoverDeadWorkerV2OutcomeBase {
   /** Whether the replacement worker resumed its provider conversation or started a fresh one. */
   conversation?: 'resumed' | 'fresh';
   conversation_reason?: string;
+  /**
+   * Names of launch variables that the pane a new recovery started did not pass on, so recovery did not carry them. Names only, never values.
+   * An empty list means the new pane passes on every name it was asked for. Absent when the recovery started no new pane here, or the
+   * worker is remote: this process cannot see the host's environment.
+   */
+  missing_env_names?: string[];
 }
 
 export interface RecoverDeadWorkerV2Success extends RecoverDeadWorkerV2OutcomeBase {
@@ -542,7 +548,7 @@ export interface WorkerInfo {
    * recordableLaunchEnv allows on disk. Absent on records written before this field existed.
    */
   launch_env?: Record<string, string>;
-  /** Names of launch variables whose values are not kept (see recordableLaunchEnv). Written to the record only; nothing reads them back or reports them. */
+  /** Names of launch variables whose values are not kept (see recordableLaunchEnv). Read by wake and by recovery; never the values. */
   launch_env_missing_names?: string[];
   /**
    * Set while the worker is parked by a sleep or a restart. Without the worker's own pane_id the worker is stopped; with pane_id a return is
@@ -884,7 +890,10 @@ export interface TeamEvent {
     | 'shutdown_gate'
     | 'shutdown_gate_forced'
     | 'approval_decision'
-    | 'team_leader_nudge';
+    | 'team_leader_nudge'
+    | 'team_sleep'
+    | 'team_wake'
+    | 'team_takeover';
   worker: string;
   task_id?: string;
   message_id?: string | null;

@@ -2,7 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync } from 'fs';
 import { spawnSync } from 'child_process';
 import { clearSecurityConfigCache } from '../../lib/security-config.js';
-import { detectCli, detectAllClis, probeCli, probeTeamCli } from '../cli-detection.js';
+import { detectCli, detectAllClis, probeCli, probeTeamCli, runResolvedCli } from '../cli-detection.js';
+import { findWindowsCommand } from '../../../scripts/lib/windows-shim.mjs';
+
+vi.mock('../../../scripts/lib/windows-shim.mjs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../scripts/lib/windows-shim.mjs')>();
+  return {
+    ...actual,
+    findWindowsCommand: vi.fn(actual.findWindowsCommand),
+  };
+});
 
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
@@ -51,11 +60,13 @@ function spawnResult(
 describe('cli-detection', () => {
   const mockSpawnSync = vi.mocked(spawnSync);
   const mockExistsSync = vi.mocked(existsSync);
+  const mockFindWindowsCommand = vi.mocked(findWindowsCommand);
   let restorePlatform: (() => void) | undefined;
 
   beforeEach(() => {
     mockSpawnSync.mockReset();
     mockExistsSync.mockReset();
+    mockFindWindowsCommand.mockReset();
     vi.unstubAllEnvs();
   });
 
@@ -144,6 +155,41 @@ describe('cli-detection', () => {
       windowsHide: true,
     });
     expect(mockSpawnSync).toHaveBeenNthCalledWith(2, 'C:\\Tools\\codex.cmd', ['--version'], expect.objectContaining({ shell: false }));
+  });
+
+  it('takes the PATH match when where.exe output is not readable as UTF-8', () => {
+    restorePlatform = setProcessPlatform('win32');
+    mockFindWindowsCommand.mockReturnValueOnce('C:\\Narzędzia (test)\\codex.cmd');
+    mockSpawnSync
+      .mockReturnValueOnce(spawnResult({ status: 0, stdout: 'C:\\Narz\uFFFDdzia (test)\\codex.cmd\r\n' }))
+      .mockReturnValueOnce(spawnResult({ status: 0, stdout: 'codex 3.0.0\r\n' }));
+
+    expect(probeCli('codex')).toEqual({
+      found: true,
+      path: 'C:\\Narzędzia (test)\\codex.cmd',
+      version: 'codex 3.0.0',
+    });
+    expect(mockFindWindowsCommand).toHaveBeenCalledWith('codex');
+    expect(mockSpawnSync).toHaveBeenNthCalledWith(2, 'C:\\Narzędzia (test)\\codex.cmd', ['--version'], expect.any(Object));
+  });
+
+  it('reports a missing CLI when where.exe output is not readable and the PATH search finds nothing', () => {
+    restorePlatform = setProcessPlatform('win32');
+    mockFindWindowsCommand.mockReturnValueOnce(null);
+    mockSpawnSync.mockReturnValueOnce(spawnResult({ status: 0, stdout: 'C:\\Narz\uFFFDdzia\\codex.cmd\r\n' }));
+
+    expect(probeCli('codex')).toEqual({ found: false, error: 'CLI resolver failed' });
+    expect(mockSpawnSync).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not search PATH when where.exe output is readable', () => {
+    restorePlatform = setProcessPlatform('win32');
+    mockSpawnSync
+      .mockReturnValueOnce(spawnResult({ status: 0, stdout: 'C:\\Tools\\codex.cmd\r\n' }))
+      .mockReturnValueOnce(spawnResult({ status: 0, stdout: 'codex 3.1.0\r\n' }));
+
+    expect(probeCli('codex')).toMatchObject({ found: true, path: 'C:\\Tools\\codex.cmd' });
+    expect(mockFindWindowsCommand).not.toHaveBeenCalled();
   });
 
   it('prefers the first where.exe candidate whose extension is in PATHEXT', () => {
@@ -305,7 +351,7 @@ describe('cli-detection', () => {
     expect(mockSpawnSync).toHaveBeenNthCalledWith(
       3,
       'C:\\Windows\\System32\\cmd.exe',
-      ['/d', '/v:off', '/s', '/c', '""C:\\Program Files\\Provider\\provider.cmd" --version"'],
+      ['/d', '/s', '/c', '""C:\\Program Files\\Provider\\provider.cmd" "--version""'],
       {
         timeout: 3000,
         encoding: 'utf8',
@@ -363,16 +409,8 @@ describe('cli-detection', () => {
     ['non-batch path', 'C:\\Tools\\provider.exe', spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
     ['percent path', 'C:\\Tools\\provider%inject.cmd', spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
     ['exclamation path', 'C:\\Tools\\provider!inject.cmd', spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
-    ['caret path', 'C:\\Tools\\provider^inject.cmd', spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
-    ['ampersand path', 'C:\\Tools\\provider&inject.cmd', spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
-    ['pipe path', 'C:\\Tools\\provider|inject.cmd', spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
-    ['less-than path', 'C:\\Tools\\provider<inject.cmd', spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
-    ['greater-than path', 'C:\\Tools\\provider>inject.cmd', spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
-    ['parentheses path', 'C:\\Tools\\provider(inject).cmd', spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
     ['quoted path', 'C:\\Tools\\provider"inject.cmd', spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
     ['NUL path', `C:\\Tools\\provider${String.fromCharCode(0)}inject.cmd`, spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
-    ['UNC path', '\\\\server\\share\\provider.cmd', spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
-    ['device path', '\\\\?\\C:\\Tools\\provider.cmd', spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
     ['completed zero-exit path', 'C:\\Tools\\provider.cmd', spawnResult({ status: 0, signal: null, stdout: '' })],
     ['completed nonzero path', 'C:\\Tools\\provider.cmd', spawnResult({ status: 1, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
     ['signaled path', 'C:\\Tools\\provider.cmd', spawnResult({ status: null, signal: 'SIGTERM', error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
@@ -398,15 +436,67 @@ describe('cli-detection', () => {
     restorePlatform = setProcessPlatform('win32');
     vi.stubEnv('COMSPEC', 'C:\\Windows\\System32\\cmd.exe');
     mockSpawnSync
-      .mockReturnValueOnce(spawnResult({ status: 0, stdout: 'C:\\Tools\\provider&inject.cmd\r\n' }))
+      .mockReturnValueOnce(spawnResult({ status: 0, stdout: 'C:\\Tools\\provider%PATH%.cmd\r\n' }))
       .mockReturnValueOnce(spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException }));
 
     expect(probeCli('provider')).toEqual({
       found: true,
-      path: 'C:\\Tools\\provider&inject.cmd',
+      path: 'C:\\Tools\\provider%PATH%.cmd',
       error: 'version probe skipped: batch path is not literal-safe',
     });
     expect(mockSpawnSync).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps cmd.exe metacharacters of a batch path inside its quotes', () => {
+    restorePlatform = setProcessPlatform('win32');
+    vi.stubEnv('COMSPEC', 'C:\\Windows\\System32\\cmd.exe');
+    const resolvedPath = 'C:\\Tools\\provider&calc ^(x)|y<z>w.cmd';
+    mockSpawnSync
+      .mockReturnValueOnce(spawnResult({ status: 0, stdout: `${resolvedPath}\r\n` }))
+      .mockReturnValueOnce(spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException }))
+      .mockReturnValueOnce(spawnResult({ status: 0, stdout: 'provider 7.0.0\r\n' }));
+
+    expect(probeCli('provider')).toEqual({ found: true, path: resolvedPath, version: 'provider 7.0.0' });
+    expect(mockSpawnSync).toHaveBeenNthCalledWith(
+      3,
+      'C:\\Windows\\System32\\cmd.exe',
+      ['/d', '/s', '/c', '""C:\\Tools\\provider&calc ^(x)|y<z>w.cmd" "--version""'],
+      expect.objectContaining({ shell: false, windowsVerbatimArguments: true }),
+    );
+  });
+
+  it('starts a batch file whose path has a non-ASCII letter and parentheses', () => {
+    restorePlatform = setProcessPlatform('win32');
+    vi.stubEnv('COMSPEC', 'C:\\Windows\\System32\\cmd.exe');
+    const resolvedPath = 'C:\\Tools\\Zażółć (x)\\provider.cmd';
+    mockSpawnSync
+      .mockReturnValueOnce(spawnResult({ status: 0, stdout: `${resolvedPath}\r\n` }))
+      .mockReturnValueOnce(spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException }))
+      .mockReturnValueOnce(spawnResult({ status: 0, stdout: 'provider 8.0.0\r\n' }));
+
+    expect(probeCli('provider')).toEqual({ found: true, path: resolvedPath, version: 'provider 8.0.0' });
+    expect(mockSpawnSync).toHaveBeenNthCalledWith(
+      3,
+      'C:\\Windows\\System32\\cmd.exe',
+      ['/d', '/s', '/c', '""C:\\Tools\\Zażółć (x)\\provider.cmd" "--version""'],
+      expect.objectContaining({ windowsVerbatimArguments: true }),
+    );
+  });
+
+  it('runs a batch file with a non-ASCII letter and parentheses through COMSPEC with literal arguments', () => {
+    restorePlatform = setProcessPlatform('win32');
+    vi.stubEnv('COMSPEC', 'C:\\Windows\\System32\\cmd.exe');
+    mockSpawnSync
+      .mockReturnValueOnce(spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException }))
+      .mockReturnValueOnce(spawnResult({ status: 0, stdout: 'ok\r\n' }));
+
+    expect(runResolvedCli('C:\\Tools\\Zażółć (x)\\provider.cmd', ['auth', 'status'], 5000)).toMatchObject({ status: 0, stdout: 'ok\r\n' });
+    expect(mockSpawnSync).toHaveBeenNthCalledWith(
+      2,
+      'C:\\Windows\\System32\\cmd.exe',
+      ['/d', '/s', '/c', '""C:\\Tools\\Zażółć (x)\\provider.cmd" "auth" "status""'],
+      expect.objectContaining({ timeout: 5000, windowsVerbatimArguments: true }),
+    );
   });
 
   it('preserves the legacy detectAllClis keys', () => {

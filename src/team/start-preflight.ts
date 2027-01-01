@@ -17,7 +17,10 @@ import { workerRoleOf } from './track-record.js';
 import { parseEnvPassthrough, workerReceivesEnvName } from './worker-launch-ack.js';
 import { resolveWorkerTransport } from './worker-transport.js';
 import { WORKER_LAUNCH_ENV_NAME_PATTERN, type WorkerTransport } from './types.js';
+import { agentCliUpdateCheckEnabled } from '../features/agent-cli-updates/check.js';
 import { AGENT_CLI_UPDATING_LINES, agentCliUpdateRunning } from '../features/agent-cli-updates/install.js';
+import { readAgentCliUpdateState, type AgentCliUpdateState } from '../features/agent-cli-updates/state.js';
+import { updatesLine } from '../hud/elements/update-hint.js';
 import { collectEvidence, type SettingsSource } from '../policy/evidence.js';
 import { readProjectRequirements } from '../../scripts/lib/project-requirements.mjs';
 import { missingBin } from '../../scripts/lib/requirement-names.mjs';
@@ -55,6 +58,8 @@ export interface PreflightHost {
   uid?: number;
   /** Whether an agent CLI update holds its lock; read from the lock when absent. */
   agentCliUpdating?: boolean;
+  /** The agent CLI versions the check recorded; read from the state file when absent. Only read when OMC_AGENT_CLI_UPDATE_CHECK is 1. */
+  agentCliState?: AgentCliUpdateState;
 }
 
 /** A worker as its launch passes it to its CLI. The start check prints one line per worker. */
@@ -84,6 +89,9 @@ const SKIPPABLE_CODES: readonly string[] = [
   'requires_invalid',
   'project_config_unreadable',
   'agent_cli_updating',
+  'agent_cli_outdated',
+  'push_unavailable',
+  'push_refused_by_guard',
   ...CODEX_CODES,
 ];
 
@@ -104,6 +112,18 @@ const CONTAINER_SETTINGS_LABELS = ['settings.project', 'settings.local'];
 
 /** Names a container worker has whatever the leader holds: PATH from its image, the HOME the launch sets, and the team identity. */
 const CONTAINER_OWN_ENV_NAMES: readonly string[] = ['PATH', 'HOME', 'OMC_TEAM_IN_CONTAINER', ...WORKER_ENV_NAMES];
+
+/** The longest the start waits for the push check; git and gh share this one deadline. */
+const PUSH_CHECK_TIMEOUT_MS = 5000;
+
+/** The prefix every line of the push check carries. It is not part of a finding's message. */
+const PUSH_CHECK_PREFIX = 'Push check: ';
+
+/** The advice for a push check line that has no second sentence, such as a missing reply. */
+const PUSH_RECHECK_FIX = 'Run omc doctor push to check it again.';
+
+const PUSH_GUARD_FIX =
+  'Push from the leader session at the end, or start the team with OMC_TEAM_PR_FLOW=1 so that each worker opens its own pull request.';
 
 const CLAUDE_ROOT_FIX =
   'Start omc team as a regular user, or set OMC_TEAM_WORKER_PERMISSIONS=guarded (calls outside the profile are refused; allow more with team.workerAllow). If your claude command already handles root, set OMC_TEAM_PREFLIGHT_SKIP=claude_root_bypass.';
@@ -167,6 +187,7 @@ export function localFindings(input: PreflightInput, host: PreflightHost = {}): 
   if (rootBypass) findings.push(rootBypass);
   findings.push(...requirementFindings(input, host));
   findings.push(...acpEffortFindings(input, env));
+  findings.push(...agentCliOutdatedFindings(input, env, host));
   if (host.agentCliUpdating ?? agentCliUpdateRunning()) {
     findings.push({
       level: 'warning',
@@ -176,6 +197,20 @@ export function localFindings(input: PreflightInput, host: PreflightHost = {}): 
     });
   }
   return applySkips(findings, env);
+}
+
+/**
+ * Warning for an agent of this team that is behind its latest version, as the agent CLI check recorded it. Read only: nothing
+ * is queried, and nothing is read while OMC_AGENT_CLI_UPDATE_CHECK is not 1.
+ */
+function agentCliOutdatedFindings(input: PreflightInput, env: NodeJS.ProcessEnv, host: PreflightHost): PreflightFinding[] {
+  if (!agentCliUpdateCheckEnabled(env)) return [];
+  const state = host.agentCliState ?? readAgentCliUpdateState();
+  const teamAgents = new Set<string>(input.workers.map((worker) => worker.agentType));
+  const agents = Object.fromEntries(Object.entries(state.agents).filter(([agent]) => teamAgents.has(agent)));
+  const line = updatesLine({ ...state, agents });
+  if (line === null) return [];
+  return [{ level: 'warning', code: 'agent_cli_outdated', message: line, fix: 'Run omc update --agents.' }];
 }
 
 function claudeRootBypassFinding(
@@ -445,10 +480,14 @@ function requirementFindings(input: PreflightInput, host: PreflightHost): Prefli
   return findings;
 }
 
-/** What the Codex account question needs from the launch: the workers as their launch passes them, and the binaries the start resolved. */
+/**
+ * What the Codex account question needs from the launch: the workers as their launch passes them, and the binaries the start resolved.
+ * What the push check needs: the leader's folder, whether the run opens pull requests, and whether the goal needs a push.
+ */
 export interface PreflightExtra {
   selections?: PreflightWorker[];
   binaries?: ReadonlyMap<CliAgentType, string>;
+  push?: { cwd: string; prFlow: boolean; needed: boolean };
 }
 
 export async function runTeamStartPreflight(
@@ -457,7 +496,63 @@ export async function runTeamStartPreflight(
   extra: PreflightExtra = {},
 ): Promise<{ findings: PreflightFinding[] }> {
   const findings = localFindings(input, host);
-  return { findings: [...findings, ...(await codexAccountFindings(input, host, extra, findings))] };
+  const [codex, push] = await Promise.all([
+    codexAccountFindings(input, host, extra, findings),
+    pushFindings(input, host, extra, findings),
+  ]);
+  return { findings: [...findings, ...codex, ...push] };
+}
+
+/**
+ * Warnings from the push check: whether the branch can be pushed and a pull request opened, and whether git refuses the pushes of
+ * the workers. Asked only when OMC_PUSH_CHECK is 1, when the goal needs a push, and when the local checks found no problem. Nothing is
+ * pushed: checkPush dry-runs the push. A warning never blocks the start.
+ */
+async function pushFindings(
+  input: PreflightInput,
+  host: PreflightHost,
+  extra: PreflightExtra,
+  findings: PreflightFinding[],
+): Promise<PreflightFinding[]> {
+  const env = host.env ?? process.env;
+  const push = extra.push;
+  if (push === undefined || !push.needed || env.OMC_PUSH_CHECK !== '1') return [];
+  if (findings.some((finding) => finding.level === 'problem')) return [];
+
+  const skipped = skipEntries(env);
+  const unavailable: PreflightFinding[] = [];
+  if (!skipped.includes('push_unavailable')) {
+    // Loaded only when the check runs, so a start that asks no push question never loads it.
+    const { checkPush, pushCheckWarnings } = await import('../../scripts/lib/push-check.mjs');
+    const check = await checkPush({ cwd: push.cwd, pr: true, env, timeoutMs: PUSH_CHECK_TIMEOUT_MS });
+    unavailable.push(...pushCheckWarnings(check).map(pushUnavailableFinding));
+  }
+  // git refuses the pushes of these workers through its pre-push hook, whatever the push check answers.
+  const refused = input.workers.filter((worker) => worker.agentType !== 'claude').map((worker) => worker.name);
+  const guard: PreflightFinding[] =
+    !push.prFlow && refused.length > 0 && backendOf(env) === 'host'
+      ? [
+          {
+            level: 'warning',
+            code: 'push_refused_by_guard',
+            message: `${refused.join(', ')}: git refuses git push from these workers.`,
+            fix: PUSH_GUARD_FIX,
+          },
+        ]
+      : [];
+  return [...unavailable, ...guard].filter((finding) => !skipped.includes(finding.code));
+}
+
+/** A push check line as a finding: its first sentence, without the prefix, is the message, and the rest is the fix. */
+function pushUnavailableFinding(line: string): PreflightFinding {
+  const text = line.replace(PUSH_CHECK_PREFIX, '');
+  const end = text.indexOf('. ');
+  return {
+    level: 'warning',
+    code: 'push_unavailable',
+    message: end === -1 ? text : text.slice(0, end + 1),
+    fix: end === -1 ? PUSH_RECHECK_FIX : text.slice(end + 2),
+  };
 }
 
 /**

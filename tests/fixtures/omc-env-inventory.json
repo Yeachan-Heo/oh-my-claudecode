@@ -2054,6 +2054,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_RECOVERY_OWNER_RAISER_PID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_RECOVERY_OWNER_RAISER_STARTED_AT",
+      "class": "internal"
+    },
+    {
       "name": "OMC_RECOVERY_OWNER_RECOVERY_ID",
       "class": "internal"
     },

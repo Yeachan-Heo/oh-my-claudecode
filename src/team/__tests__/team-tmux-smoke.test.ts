@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { closeSync, existsSync, openSync } from 'node:fs';
+import { closeSync, existsSync, openSync, realpathSync } from 'node:fs';
 import { chmod, link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -10,7 +10,9 @@ import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { shutdownTeamV2, startTeamV2 } from '../runtime-v2.js';
 import { executeTeamApiOperation } from '../api-interop.js';
+import { listDispatchRequests } from '../dispatch-queue.js';
 import { readTeamConfig } from '../monitor.js';
+import { readProviderState } from '../provider-state.js';
 import { createTeamInstanceBinding } from '../team-instance.js';
 import { observeProcessIdentity } from '../team-owner-epoch.js';
 import type { TeamEvent } from '../types.js';
@@ -497,6 +499,113 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
     expect(claims, await traceDiagnostics()).toHaveLength(1);
   }, 180_000);
 
+  it('waits for a permission answer typed into the pane over ACP, then completes and shuts down', async () => {
+    // opencode keeps each permission question in its pane. --ask-permission makes the stand-in agent ask after it claims the task and before it completes it.
+    await writeExecutable(join(binDir, 'opencode'), [
+      '#!/bin/sh',
+      `export PATH=${shellQuote(binDir)}:"$PATH"`,
+      `exec ${shellQuote(process.execPath)} --import ${shellQuote(TSX_LOADER_URL)} ${shellQuote(FAKE_ACP_AGENT)} --trace ${shellQuote(tracePath)} --ask-permission "$@"`,
+    ]);
+    process.env.OMC_TEAM_ACP = 'opencode';
+    const runtime = await startTeamV2({
+      teamName: `tmux-smoke-${randomUUID().slice(0, 8)}`,
+      workerCount: 1,
+      agentTypes: ['opencode'],
+      tasks: [{ subject: 'Smoke task', description: 'Claim this task, complete it, then wait for shutdown.' }],
+      pluginConfig: {},
+      cwd,
+    });
+    const leaderCwd = runtime.cwd;
+
+    expect(runtime.startupFailures, await traceDiagnostics()).toEqual([]);
+    const [worker] = runtime.config.workers;
+    expect(worker, await traceDiagnostics()).toMatchObject({ name: 'worker-1', launch_descriptor: { transport: 'acp' }, pane_id: expect.stringMatching(/^%\d+$/) });
+    const paneId = worker!.pane_id!;
+    const socketPath = runtime.config.tmux_server_identity?.socket_path;
+    expect(socketPath).toEqual(expect.any(String));
+
+    const statePath = absPath(leaderCwd, TeamPaths.providerState(runtime.teamName, 'worker-1'));
+    const readState = async () => JSON.parse(await readFile(statePath, 'utf8').catch(() => 'null')) as { state?: string } | null;
+    const taskStatus = async () => {
+      const envelope = await executeTeamApiOperation('read-task', { team_name: runtime.teamName, task_id: '1' }, leaderCwd);
+      return envelope.ok ? (envelope.data.task as { status?: string }).status : null;
+    };
+
+    await waitFor('the ACP host to hold a permission question', readState, state => state?.state === 'waiting', 60_000, traceDiagnostics);
+    expect(await readState()).toMatchObject({ source: 'acp', state: 'waiting', reason: 'permission' });
+    const teamStatus = await runOmc(['team', 'status', runtime.teamName]).done;
+    expect(teamStatus.code, teamStatus.stderr).toBe(0);
+    expect(teamStatus.stdout).toContain('provider_state worker=worker-1 state=waiting source=acp reason=permission');
+    // The task is not done while its question waits.
+    expect(await taskStatus(), await traceDiagnostics()).toBe('in_progress');
+
+    // The answer is typed into the pane, where the ACP worker reads its input.
+    await tmuxCmdAsync(['-S', socketPath!, 'send-keys', '-t', paneId, 'y', 'Enter'], { timeout: 2_000, stripTmux: true });
+    await waitFor('task 1 to be completed through the worker API', taskStatus, taskState => taskState === 'completed', 60_000, traceDiagnostics);
+    await waitFor('the ACP host to record the worker idle', readState, state => state?.state === 'idle', 10_000, traceDiagnostics);
+
+    const shutdown = await shutdownTeamV2(runtime.teamName, leaderCwd, {
+      instanceId: runtime.instanceId,
+      timeoutMs: SHUTDOWN_ACK_TIMEOUT_MS,
+    });
+    expect(shutdown, await traceDiagnostics()).toEqual({ outcome: 'cleaned' });
+    const entries = await readTrace();
+    const steps = entries.map(entry => entry.step);
+    expect(steps, await traceDiagnostics()).toContain('permission-granted');
+    expect(steps.indexOf('request-permission'), await traceDiagnostics()).toBeGreaterThan(steps.indexOf('claim-task'));
+    expect(steps.filter(step => step === 'claim-task'), await traceDiagnostics()).toHaveLength(1);
+    // The agent exits once it has acked the shutdown.
+    const [agent] = entries.filter(entry => entry.step === 'start');
+    await waitFor('the agent to exit after its shutdown ack', () => isProcessAlive(agent!.pid), alive => !alive, 10_000, traceDiagnostics);
+  }, 240_000);
+
+  it('reads a Codex worker whose turn ends on a usage limit from its rollout, with no hook installed', async () => {
+    // Codex reads its home from HOME. The shim pins HOME to this test's home, so the real ~/.codex is never read.
+    await writeExecutable(join(binDir, 'codex'), [
+      '#!/bin/sh',
+      `export PATH=${shellQuote(binDir)}:"$PATH"`,
+      `export HOME=${shellQuote(join(fixtureRoot, 'home'))}`,
+      `exec ${shellQuote(process.execPath)} --import ${shellQuote(TSX_LOADER_URL)} ${shellQuote(FAKE_PROVIDER)} --trace ${shellQuote(tracePath)} --scenario codex-usage-limit "$@"`,
+    ]);
+    // The rollout's session cwd is compared with the worker's cwd as written, so the worker's cwd is the real path.
+    cwd = realpathSync.native(cwd);
+    const runtime = await startTeamV2({
+      teamName: `tmux-smoke-${randomUUID().slice(0, 8)}`,
+      workerCount: 1,
+      agentTypes: ['codex'],
+      tasks: [{ subject: 'Smoke task', description: 'Claim this task, complete it, then wait for shutdown.' }],
+      pluginConfig: {},
+      cwd,
+    });
+    const leaderCwd = runtime.cwd;
+
+    expect(runtime.startupFailures, await traceDiagnostics()).toEqual([]);
+    const [worker] = runtime.config.workers;
+    expect(worker, await traceDiagnostics()).toMatchObject({ name: 'worker-1', worker_cli: 'codex' });
+    const attemptId = worker!.launch_attempt_id;
+    expect(attemptId).toEqual(expect.any(String));
+
+    const state = await waitFor(
+      'the Codex rollout to be read as a failed turn',
+      () => readProviderState(runtime.teamName, 'worker-1', leaderCwd, attemptId),
+      record => record?.state === 'failed',
+      60_000,
+      traceDiagnostics,
+    );
+    expect(state).toMatchObject({ source: 'rollout', state: 'failed', reason: 'usage_limit_exceeded' });
+    const teamStatus = await runOmc(['team', 'status', runtime.teamName]).done;
+    expect(teamStatus.code, teamStatus.stderr).toBe(0);
+    expect(teamStatus.stdout).toContain('provider_state worker=worker-1 state=failed source=rollout reason=usage_limit_exceeded');
+
+    // The failed worker's task is still in progress, so the shutdown is forced; the worker still acks it.
+    const shutdown = await shutdownTeamV2(runtime.teamName, leaderCwd, {
+      instanceId: runtime.instanceId,
+      force: true,
+      timeoutMs: SHUTDOWN_ACK_TIMEOUT_MS,
+    });
+    expect(shutdown, await traceDiagnostics()).toEqual({ outcome: 'cleaned' });
+  }, 240_000);
+
   it('ends a recovery whose worker liveness stays unknown, so shutdown is not blocked', async () => {
     await writeExecutable(join(binDir, 'claude'), [
       '#!/bin/sh',
@@ -759,7 +868,35 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
       reason: 'worker_dead',
       workers: [expect.objectContaining({ worker: 'worker-2', kind: 'dead', task_ids: ['2'] })],
     });
-  }, 180_000);
+
+    // Status names the dead worker once, and the wait woken by that death stays open for the rest of the work.
+    const status = await runOmc(['team', 'status', runtime.teamName]).done;
+    expect(status.code, status.stderr).toBe(0);
+    const attention = status.stdout.split('\n').filter(line => line.startsWith('attention '));
+    expect(attention, status.stdout).toHaveLength(1);
+    expect(attention[0]).toContain('worker=worker-2');
+
+    const resumed = runOmc(['team', 'wait', runtime.teamName, '--json']);
+    await sleep(15_000);
+    expect(resumed.child.exitCode, await traceDiagnostics()).toBeNull();
+
+    // Both tasks finish through the worker API, each with the claim token from its task file.
+    for (const taskId of ['1', '2']) {
+      const { claim } = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(runtime.teamName, taskId)), 'utf8')) as { claim: { token: string } };
+      const transition = await executeTeamApiOperation('transition-task-status', {
+        team_name: runtime.teamName,
+        task_id: taskId,
+        from: 'in_progress',
+        to: 'completed',
+        claim_token: claim.token,
+        result: 'Summary: finished by the test\nVerification: fixture task, nothing to verify\nSubagent skip reason: worker protocol forbids nested subagents',
+      }, cwd);
+      expect(transition, await traceDiagnostics()).toMatchObject({ ok: true, data: { ok: true } });
+    }
+    const finished = await resumed.done;
+    expect(finished.code, finished.stderr).toBe(0);
+    expect(JSON.parse(finished.stdout.trim())).toMatchObject({ ok: true, team: runtime.teamName, reason: 'all_tasks_finished' });
+  }, 240_000);
 
   it('wakes omc team wait with team_closed when shutdown --force runs during the wait', async () => {
     const runtime = await startHoldingTeam();
@@ -782,4 +919,109 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
     // The wait must not recreate the state that shutdown removed.
     expect(existsSync(absPath(cwd, TeamPaths.root(runtime.teamName)))).toBe(false);
   }, 180_000);
+
+  it('carries a worker question, its answer and the report', async () => {
+    // Mail retry resends the answer the leader could not type while the worker's choice dialog was open.
+    const savedRetry = process.env.OMC_TEAM_MAIL_RETRY;
+    process.env.OMC_TEAM_MAIL_RETRY = '1';
+    try {
+      await writeClaudeShim('question');
+      const runtime = await startTeamV2({
+        teamName: `tmux-question-${randomUUID().slice(0, 8)}`,
+        workerCount: 1,
+        agentTypes: ['claude'],
+        tasks: [{ subject: 'Question task', description: 'Ask the leader a question, then report its answer.' }],
+        pluginConfig: {},
+        cwd,
+      });
+      expect(runtime.startupFailures, await traceDiagnostics()).toEqual([]);
+      const serverIdentity = runtime.config.tmux_server_identity;
+      expect(serverIdentity?.socket_path).toEqual(expect.any(String));
+      const socketPath = serverIdentity!.socket_path;
+      const [worker] = runtime.config.workers;
+      const paneId = worker!.pane_id!;
+
+      // The open question ends the first wait; nothing else about the idle worker is due yet.
+      const asked = await runOmc(['team', 'wait', runtime.teamName, '--json']).done;
+      expect(asked.code, asked.stderr).toBe(0);
+      expect(JSON.parse(asked.stdout.trim()), await traceDiagnostics()).toMatchObject({
+        ok: true,
+        team: runtime.teamName,
+        reason: 'question',
+        questions: [{ worker: 'worker-1', new: true, text: expect.stringMatching(/^question [0-9a-f-]{36}$/) }],
+      });
+      const questionText = (JSON.parse(asked.stdout.trim()) as { questions: Array<{ text: string }> }).questions[0]!.text;
+      const questionId = questionText.slice('question '.length);
+
+      await waitFor(
+        'the worker to draw its choice dialog',
+        () => capturePane(socketPath, paneId),
+        screen => screen.includes('Do you want to proceed?'),
+        120_000,
+        traceDiagnostics,
+      );
+      const answer = await executeTeamApiOperation('send-message', {
+        team_name: runtime.teamName,
+        from_worker: 'leader-fixed',
+        to_worker: 'worker-1',
+        body: 'Use the default branch.',
+      }, cwd);
+      expect(answer, await traceDiagnostics()).toMatchObject({ ok: true });
+      if (!answer.ok) throw new Error(`send-message rejected: ${answer.error.message}`);
+      const answerId = (answer.data.message as { message_id: string }).message_id;
+
+      // The leader records why it held the answer, and the dispatch row carries that reason before send-message returns.
+      const held = await waitFor(
+        'the answer to be held behind the choice dialog',
+        async () => (await listDispatchRequests(runtime.teamName, cwd, { kind: 'mailbox', to_worker: 'worker-1' }))
+          .find(request => request.message_id === answerId),
+        request => request?.last_reason === 'choice_dialog_open',
+        30_000,
+        traceDiagnostics,
+      );
+      expect(held, await traceDiagnostics()).toMatchObject({ status: 'pending', last_reason: 'choice_dialog_open' });
+      expect(await capturePane(socketPath, paneId), await traceDiagnostics()).not.toContain('new msg(s)');
+
+      // The leader cannot type the answer into the dialog. Closing it lets the next wait redrive the answer, once its last attempt is 30 s old.
+      await writeFile(`${tracePath}.close-dialog`, '');
+      const resumed = await runOmc(['team', 'wait', runtime.teamName, '--json']).done;
+      expect(resumed.code, resumed.stderr).toBe(0);
+      expect(JSON.parse(resumed.stdout.trim()), await traceDiagnostics()).toMatchObject({
+        ok: true,
+        team: runtime.teamName,
+        reason: 'all_tasks_finished',
+      });
+
+      const steps = (await readTrace()).map(entry => entry.step);
+      expect(steps.slice(steps.indexOf('choice-dialog'), steps.indexOf('read-answer') + 1), await traceDiagnostics()).toEqual([
+        'choice-dialog', 'idle-prompt', 'await-mail-trigger', 'read-answer',
+      ]);
+
+      const leaderMail = await executeTeamApiOperation('mailbox-list', { team_name: runtime.teamName, worker: 'leader-fixed' }, cwd);
+      expect(leaderMail, await traceDiagnostics()).toMatchObject({
+        ok: true,
+        data: { messages: expect.arrayContaining([expect.objectContaining({ from_worker: 'worker-1', body: `report ${questionId}` })]) },
+      });
+      const workerMail = await executeTeamApiOperation('mailbox-list', { team_name: runtime.teamName, worker: 'worker-1' }, cwd);
+      expect(workerMail, await traceDiagnostics()).toMatchObject({
+        ok: true,
+        data: {
+          messages: expect.arrayContaining([expect.objectContaining({
+            from_worker: 'leader-fixed',
+            body: 'Use the default branch.',
+            delivered_at: expect.any(String),
+          })]),
+        },
+      });
+
+      const shutdown = await shutdownTeamV2(runtime.teamName, cwd, {
+        instanceId: runtime.instanceId,
+        timeoutMs: SHUTDOWN_ACK_TIMEOUT_MS,
+      });
+      expect(shutdown).toEqual({ outcome: 'cleaned' });
+    } finally {
+      if (savedRetry === undefined) delete process.env.OMC_TEAM_MAIL_RETRY;
+      else process.env.OMC_TEAM_MAIL_RETRY = savedRetry;
+    }
+  }, 240_000);
 });

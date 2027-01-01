@@ -3318,9 +3318,9 @@ doctorCmd
 Examples:
   $ omc doctor mcp                              Show each server's status
 
-Servers named in mcp.required of .omc-config.json are marked (required). The exit code is 1 when one of them is not connected or the list cannot be read.`)
-  .action(() => {
-    process.exit(doctorMcpCommand());
+Servers named in mcp.required of .omc-config.json are marked (required). The exit code is 1 when one of them is not connected or the list cannot be read. Open sessions whose server list cannot be compared with their start are counted after the table (with OMC_MCP_LIST_RECORD=1) and do not change the exit code.`)
+  .action(async () => {
+    process.exit(await doctorMcpCommand());
   });
 
 doctorCmd

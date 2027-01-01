@@ -7,7 +7,7 @@ import { configuredServers } from '../../../../scripts/lib/mcp-config.mjs';
 import { recordMcpList } from '../../../../scripts/lib/mcp-list-record.mjs';
 import { getClaudeMcpConfigPath } from '../../../installer/mcp-registry.js';
 import { configuredServersFor } from '../mcp-call.js';
-import { findStaleSessions, runMcpStale } from '../mcp-stale.js';
+import { findStaleSessions, printOpenSessionsReport, runMcpStale } from '../mcp-stale.js';
 
 const SESSION = 'a1b2c3d4-stale-session';
 const START = Date.parse('2026-12-30T10:00:00.000Z');
@@ -384,5 +384,57 @@ describe.skipIf(process.platform === 'win32')('omc mcp stale', () => {
     expect(output.host).toBe('ok');
     expect(output.sessions[0]).toMatchObject({ session_id: SESSION, state: 'stale', added: ['linear'] });
     expect(printed()).not.toContain(SECRET);
+  });
+
+  it('the open-session report prints the stale session in the lines of omc mcp stale', async () => {
+    recordStart();
+    writeClaudeConfig({ github: httpServer('https://github.example.com/mcp'), linear: httpServer('https://linear.example.com/mcp') });
+    setHost([sessionRow(SESSION)]);
+
+    await printOpenSessionsReport();
+
+    expect(printed()).toContain('open session may have an old MCP server list');
+    expect(printed()).toContain('+linear');
+    expect(printed()).not.toContain(SECRET);
+  });
+
+  it('the open-session report prints nothing when no session is stale', async () => {
+    recordStart();
+    setHost([sessionRow(SESSION)]);
+
+    await printOpenSessionsReport();
+
+    expect(logSpy).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it('the open-session report asks no host and prints nothing while the recording is off', async () => {
+    vi.stubEnv('OMC_MCP_LIST_RECORD', '0');
+    // A failing host would be printed as an error, so silence shows that the host was not asked.
+    setHost('fail');
+
+    await printOpenSessionsReport();
+
+    expect(printed()).toBe('');
+  });
+
+  it('the open-session report says when the host did not list its sessions, without throwing', async () => {
+    setHost('fail');
+
+    await expect(printOpenSessionsReport()).resolves.toBeUndefined();
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('No session was checked'));
+  });
+
+  it('the open-session report prints its own failure and does not throw', async () => {
+    recordStart();
+    writeClaudeConfig({ github: httpServer('https://github.example.com/mcp'), linear: httpServer('https://linear.example.com/mcp') });
+    setHost([sessionRow(SESSION)]);
+    // The first line of the report is the header: a stdout that fails at it is a failure of the report.
+    logSpy.mockImplementationOnce(() => {
+      throw new Error('stdout closed');
+    });
+
+    await expect(printOpenSessionsReport()).resolves.toBeUndefined();
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('Open sessions were not checked: stdout closed'));
   });
 });

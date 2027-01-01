@@ -192,6 +192,15 @@ describe('omc sandbox merge', () => {
     expect(provider.list().snapshots.length).toBe(snapshotsBefore);
   });
 
+  it('refuses a change that overlaps an untracked file in the main tree, and changes no file', () => {
+    const repo = repoWithIgnore('', { 'a.txt': LINES });
+    const sandbox = sandboxWith(repo, (loc) => put(loc, 'new.txt', 'AGENT\n'));
+    put(repo, 'new.txt', 'OWNER\n');
+    const before = digest(repo);
+    expect(codeOf(() => mergeIntoMainTree(repo, sandbox.branch_isolation_id))).toBe('merge_dirty_overlap');
+    expect(digest(repo)).toBe(before);
+  });
+
   it('merges a change in other files while the main tree has unsaved changes elsewhere', () => {
     const repo = newRepo();
     writeFileSync(join(repo, 'a.txt'), LINES);

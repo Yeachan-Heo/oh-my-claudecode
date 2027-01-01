@@ -1,14 +1,17 @@
 // Stand-in provider CLI for a team worker pane. It uses only what a real
 // worker sees: pane text, the stdin trigger, the inbox, the `omc team api`
 // commands rendered there, and the shutdown-ack file. No model or network.
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import process from 'node:process';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { currentStrictProcessStartIdentity } from '../../team-owner-epoch.ts';
+import { commandAt } from './team-command.mjs';
 
 const IDLE_PROMPT = '❯ ';
 const SHUTDOWN_POLL_MS = 100;
@@ -28,7 +31,8 @@ function expandStateRoot(path) {
   return path.replace(/^\$OMC_TEAM_STATE_ROOT/, process.env.OMC_TEAM_STATE_ROOT ?? '');
 }
 
-function runTeamApi(command) {
+// Only task commands answer with `data.ok`; send-message and the mailbox commands do not, so they pass taskResult false.
+function runTeamApi(command, { taskResult = true } = {}) {
   let stdout;
   try {
     stdout = execFileSync('/bin/sh', ['-c', command], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
@@ -36,7 +40,7 @@ function runTeamApi(command) {
     throw new Error(`team_api_exit:${error.status}:${String(error.stdout ?? '').trim()}:${String(error.stderr ?? '').trim()}`);
   }
   const envelope = JSON.parse(stdout.trim().split('\n').at(-1));
-  if (envelope.ok !== true || envelope.data?.ok !== true) throw new Error(`team_api_rejected:${stdout.trim()}`);
+  if (envelope.ok !== true || (taskResult && envelope.data?.ok !== true)) throw new Error(`team_api_rejected:${stdout.trim()}`);
   return envelope.data;
 }
 
@@ -129,21 +133,12 @@ const awaitStartupTrigger = {
   name: 'await-startup-trigger',
   run: async () => {
     for (;;) {
-      const match = /Read (\S+\/inbox\.md), execute now/.exec(await nextLine('stdin_closed_before_trigger'));
-      if (match) return { inboxPath: expandStateRoot(match[1]) };
+      const line = await nextLine('stdin_closed_before_trigger');
+      const match = /Read (\S+\/inbox\.md), execute now/.exec(line);
+      if (match) return { inboxPath: expandStateRoot(match[1]), trigger: line };
     }
   },
 };
-// The command that starts on a line. A here-document command runs through
-// its closing OMC_TEXT line; a one-line command is the line itself.
-function commandAt(lines, index) {
-  const first = lines[index].trim();
-  if (!first.endsWith(`<<'OMC_TEXT'`)) return first;
-  const end = lines.indexOf('OMC_TEXT', index + 1);
-  if (end < 0) throw new Error('inbox_command_unterminated');
-  return [first, ...lines.slice(index + 1, end + 1)].join('\n');
-}
-
 // Every team API command of an inbox, each read whole. The body of a
 // here-document is data, so the lines inside it are skipped.
 function inboxCommands(lines) {
@@ -157,10 +152,16 @@ function inboxCommands(lines) {
   return commands;
 }
 
+// The inline "- Check mailbox:" and "- Mark delivered:" lines hold their command between backticks.
+function inlineCommand(inbox, label) {
+  return new RegExp(`^- ${label}: \`(.+)\`$`, 'm').exec(inbox)?.[1];
+}
+
 const readInbox = {
   name: 'read-inbox',
   run: ({ inboxPath }) => {
-    const lines = readFileSync(inboxPath, 'utf8').split('\n');
+    const inbox = readFileSync(inboxPath, 'utf8');
+    const lines = inbox.split('\n');
     const commands = inboxCommands(lines);
     const claimCommand = commands.find(command => /\bteam api claim-task\b/.test(command));
     const completeCommand = commands.find(command => /\bteam api transition-task-status\b/.test(command) && command.includes('"to":"completed"'));
@@ -171,7 +172,14 @@ const readInbox = {
       stdin.on('line', line => { if (/Read \S+\/inbox\.md, execute now/.test(line)) trace('trigger-while-idle'); });
       return { idle: true };
     }
-    return { claimCommand, completeCommand };
+    return {
+      claimCommand,
+      completeCommand,
+      questionCommand: commands.find(command => command.includes('"kind":"question"')),
+      reportCommand: commands.find(command => command.includes('"kind":"report"')),
+      mailboxListCommand: inlineCommand(inbox, 'Check mailbox'),
+      markDeliveredCommand: inlineCommand(inbox, 'Mark delivered'),
+    };
   },
 };
 const claimTask = {
@@ -188,6 +196,26 @@ const completeTask = {
 const holdTask = {
   name: 'hold-task',
   run: () => { trace('holding', { worker: process.env.OMC_TEAM_WORKER }); },
+};
+// Codex writes its rollout under its home as the turn runs. This one records the launch's first message, which carries the
+// [launch:...] marker of the trigger, then a turn that ends on a usage limit. The home is HOME, as Codex reads it without CODEX_HOME.
+const writeUsageLimitRollout = {
+  name: 'write-usage-limit-rollout',
+  run: ({ trigger }) => {
+    const marker = /\[launch:[^\]\s]+\]/.exec(trigger)?.[0];
+    if (marker === undefined) throw new Error('launch_marker_missing');
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    const dir = join(homedir(), '.codex', 'sessions', '2027', '01', '01');
+    mkdirSync(dir, { recursive: true });
+    const lines = [
+      { timestamp: now, type: 'session_meta', payload: { id, timestamp: now, cwd: process.cwd() } },
+      { timestamp: now, type: 'event_msg', payload: { type: 'user_message', message: trigger } },
+      { timestamp: now, type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-1' } },
+      { timestamp: now, type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1', error: { codex_error_info: 'usage_limit_exceeded' } } },
+    ];
+    writeFileSync(join(dir, `rollout-${now.replace(/[:.]/g, '-')}-${id}.jsonl`), `${lines.map(line => JSON.stringify(line)).join('\n')}\n`);
+  },
 };
 const completedPrompt = {
   name: 'idle-prompt',
@@ -208,6 +236,55 @@ const writeShutdownAck = {
   name: 'write-shutdown-ack',
   run: ({ ackPath }) => {
     writeFileSync(ackPath, JSON.stringify({ status: 'accept', reason: 'ok', updated_at: new Date().toISOString() }));
+  },
+};
+
+// Asks the leader with the question command of the inbox. The question names a fresh id, which the report repeats.
+const askQuestion = {
+  name: 'ask-question',
+  run: ({ questionCommand }) => {
+    const questionId = randomUUID();
+    const askedAt = new Date().toISOString();
+    runTeamApi(questionCommand.replace('<question>', `question ${questionId}`), { taskResult: false });
+    return { questionId, askedAt };
+  },
+};
+// Draws a choice dialog and keeps it until the test creates the close file. Lines sent meanwhile stay buffered for the next read.
+const choiceDialog = {
+  name: 'choice-dialog',
+  run: async () => {
+    process.stdout.write(`${CLEAR_SCREEN}Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel`);
+    while (!existsSync(`${tracePath}.close-dialog`)) await sleep(100);
+  },
+};
+const awaitMailTrigger = {
+  name: 'await-mail-trigger',
+  run: async () => {
+    for (;;) {
+      if (/new msg\(s\)/.test(await nextLine('stdin_closed_before_mail_trigger'))) return;
+    }
+  },
+};
+// The answer is the leader's message to this worker that is newer than the question.
+const readAnswer = {
+  name: 'read-answer',
+  run: ({ mailboxListCommand, askedAt }) => {
+    const { messages } = runTeamApi(mailboxListCommand, { taskResult: false });
+    const answer = messages.find(message => message.from_worker === 'leader-fixed' && Date.parse(message.created_at) > Date.parse(askedAt));
+    if (!answer) throw new Error('answer_missing');
+    return { answerId: answer.message_id };
+  },
+};
+const markDelivered = {
+  name: 'mark-delivered',
+  run: ({ markDeliveredCommand, answerId }) => {
+    runTeamApi(markDeliveredCommand.replace('<id>', answerId), { taskResult: false });
+  },
+};
+const sendReport = {
+  name: 'send-report',
+  run: ({ reportCommand, questionId }) => {
+    runTeamApi(reportCommand.replace('<message>', `report ${questionId}`), { taskResult: false });
   },
 };
 
@@ -304,6 +381,29 @@ function lifecycle({ startup, working = [], completed = completedPrompt }) {
 
 const CLAUDE_IDLE = 'claude/2.1.325/idle.txt';
 
+// Every start records its argv and worker, so a test can read the --resume id a restarted provider was given.
+const recordArgv = {
+  name: 'record-argv',
+  run: () => { trace('argv', { args: process.argv.slice(2), worker: process.env.OMC_TEAM_WORKER }); },
+};
+// OMC_FAKE_EXIT_ON_RESUME=1 ends a resumed start before its prompt, as a provider that cannot reopen its conversation does.
+const exitOnResume = {
+  name: 'exit-on-resume',
+  run: () => {
+    if (process.env.OMC_FAKE_EXIT_ON_RESUME === '1' && process.argv.includes('--resume')) throw new Error('resume_refused');
+  },
+};
+// A recovery continuation yields its checkpoint commands; any other inbox is read as the lifecycle reads it.
+const readInboxOrContinuations = {
+  name: 'read-inbox',
+  run: (context) => {
+    const inbox = readFileSync(context.inboxPath, 'utf8');
+    return inbox.includes('## Recovery Continuation')
+      ? { continuations: parseRecoveryContinuations(inbox) }
+      : readInbox.run(context);
+  },
+};
+
 const SCENARIOS = {
   default: lifecycle({ startup: [banner, idlePrompt] }),
   'claude-trust': lifecycle({
@@ -375,6 +475,18 @@ const SCENARIOS = {
   'wrapped-trust-35col': lifecycle({
     startup: [claudeSelector('claude/2.1.310/trust-35col.txt'), showFrame('idle-prompt', CLAUDE_IDLE)],
   }),
+  // A Codex worker that reaches its usage limit on the first turn. It writes its rollout before it claims its task: the claim is the
+  // startup evidence, and the start reads the rollout once, right after it. The task stays in progress, and no hook is installed, so
+  // the state is read from the rollout alone.
+  'codex-usage-limit': [
+    showFrame('idle-prompt', 'codex/0.167.0/idle.txt'),
+    awaitStartupTrigger,
+    writeUsageLimitRollout,
+    readInbox,
+    claimTask,
+    awaitShutdownRequest,
+    writeShutdownAck,
+  ],
   'provider-exit-to-shell-prompt': [
     showFrame('idle-prompt', CLAUDE_IDLE),
     pause('provider-running', PROVIDER_EXIT_MS),
@@ -383,6 +495,33 @@ const SCENARIOS = {
   'provider-exit-before-prompt': [
     showFrame('shell-prompt', 'claude/synthetic/shell-prompt-after-exit-heavy-angle.txt'),
   ],
+  // Asks while its task is in progress. The answer is read once the choice dialog left by the question has closed.
+  question: lifecycle({
+    startup: [banner, idlePrompt],
+    working: [askQuestion, choiceDialog, showFrame('idle-prompt', CLAUDE_IDLE), awaitMailTrigger, readAnswer, markDelivered, sendReport],
+  }),
+  // Claims its task and holds it in progress. After a restart it checkpoints the recovery continuation of that task and holds it
+  // again, so the task stays with this worker until shutdown.
+  'team-return': [
+    recordArgv,
+    exitOnResume,
+    banner,
+    idlePrompt,
+    awaitStartupTrigger,
+    readInboxOrContinuations,
+    { ...claimTask, skip: ({ continuations, idle }) => continuations !== undefined || idle === true },
+    {
+      name: 'write-checkpoint',
+      skip: ({ continuations }) => continuations === undefined,
+      run: ({ continuations }) => { for (const { checkpointCommand } of continuations) runTeamApi(checkpointCommand); },
+    },
+    showFrame('busy', 'claude/2.1.325/busy-spinner.txt'),
+    holdTask,
+    awaitShutdownRequest,
+    writeShutdownAck,
+  ],
+  // Claims and completes its task, then idles. After a restart there is no task in progress, so only the conversation is reopened.
+  'team-return-done': lifecycle({ startup: [recordArgv, exitOnResume, banner, idlePrompt] }),
   'recovery-continuation': [
     banner,
     idlePrompt,

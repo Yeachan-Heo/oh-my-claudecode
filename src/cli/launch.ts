@@ -1726,23 +1726,23 @@ function normalizeTmuxEnvironmentName(name: string): string {
   return process.platform === 'win32' ? name.toUpperCase() : name;
 }
 
-function getProcessEnvironmentValue(name: string): string | undefined {
-  if (process.platform !== 'win32') return process.env[name];
+function getProcessEnvironmentValue(name: string, env: NodeJS.ProcessEnv): string | undefined {
+  if (process.platform !== 'win32') return env[name];
 
   // Windows environment names are case-insensitive even though Object.keys
   // can expose the live PATH entry as `Path`. Prefer the enumerated matching
   // entry so a casing-only difference cannot drop the launcher's PATH.
   const normalizedName = name.toUpperCase();
-  const matchingEntries = Object.entries(process.env)
+  const matchingEntries = Object.entries(env)
     .filter(([entryName, value]) => value !== undefined && entryName.toUpperCase() === normalizedName);
   if (matchingEntries.length > 0) return matchingEntries.at(-1)?.[1];
-  return process.env[name];
+  return env[name];
 }
 
 export function buildEnvExportPrefix(vars: string[]): string {
   const parts: string[] = [];
   for (const name of vars) {
-    const value = getProcessEnvironmentValue(name);
+    const value = getProcessEnvironmentValue(name, process.env);
     // A variable missing from this shell is unset in the pane, or the value of an old tmux server would stay.
     if (value === undefined) {
       parts.push(`unset ${name}`);
@@ -1796,9 +1796,12 @@ function removeSensitiveEnvArtifacts(file: string | undefined, dir: string | und
  * removed by the command and by cleanup() on pre-execution failures. Windows
  * values retain the existing percent escaping and NUL/CR/LF rejection.
  */
-export function buildSensitiveEnvFilePrefix(vars: string[]): SensitiveEnvTransport {
+export function buildSensitiveEnvFilePrefix(
+  vars: string[],
+  env: NodeJS.ProcessEnv = process.env,
+): SensitiveEnvTransport {
   const sensitive = vars.filter((name) => {
-    const value = getProcessEnvironmentValue(name);
+    const value = getProcessEnvironmentValue(name, env);
     return value !== undefined && isSensitiveTmuxEnvironmentVariable(name, value);
   });
   if (sensitive.length === 0) return emptySensitiveEnvTransport();
@@ -1812,8 +1815,8 @@ export function buildSensitiveEnvFilePrefix(vars: string[]): SensitiveEnvTranspo
     // directory when a credential contains a rejected control character.
     const values = sensitive.map((name) => ({
       name,
-      value: getProcessEnvironmentValue(name) as string,
-      encoded: nativeWindows ? escapeForCmdSet(getProcessEnvironmentValue(name) as string) : null,
+      value: getProcessEnvironmentValue(name, env) as string,
+      encoded: nativeWindows ? escapeForCmdSet(getProcessEnvironmentValue(name, env) as string) : null,
     }));
 
     dir = mkdtempSync(join(tmpdir(), 'omc-launch-env-'));
@@ -1891,9 +1894,9 @@ function canonicalTmuxEnvironmentName(name: string): string | null {
  * after the server was started; forwarding the current values preserves the
  * direct-launch contract across respawn-pane.
  */
-function getEffectiveTmuxEnvironment(): Record<string, string> {
+function getEffectiveTmuxEnvironment(env: NodeJS.ProcessEnv): Record<string, string> {
   const forwarded: Record<string, string> = {};
-  for (const [name, value] of Object.entries(process.env)) {
+  for (const [name, value] of Object.entries(env)) {
     if (value === undefined) continue;
     const canonicalName = canonicalTmuxEnvironmentName(name);
     if (canonicalName) forwarded[canonicalName] = value;
@@ -1908,7 +1911,7 @@ function getEffectiveTmuxEnvironment(): Record<string, string> {
  * replaces the launcher node process in the existing pane, leaving Claude as
  * the pane's foreground process after any login-shell setup and env exports.
  */
-interface TmuxClaudeLaunch {
+export interface TmuxClaudeLaunch {
   command: string;
   cleanup(): void;
 }
@@ -1936,7 +1939,7 @@ function tmuxServerEnvironmentNames(): string[] {
 }
 
 // Supported variables this launcher's shell does not set, as they may still sit in a reused pane.
-function tmuxEnvironmentNamesToUnset(): string[] {
+function tmuxEnvironmentNamesToUnset(env: NodeJS.ProcessEnv): string[] {
   const names = new Set(TMUX_ENV_FORWARD);
   for (const name of tmuxServerEnvironmentNames()) {
     const canonicalName = canonicalTmuxEnvironmentName(name);
@@ -1946,7 +1949,7 @@ function tmuxEnvironmentNamesToUnset(): string[] {
   return [...names].filter((name) => (
     !TMUX_ENV_NEVER_UNSET.has(normalizeTmuxEnvironmentName(name))
     && normalizeTmuxEnvironmentName(name) !== 'NODEFAULTCURRENTDIRECTORYINEXEPATH'
-    && getProcessEnvironmentValue(name) === undefined
+    && getProcessEnvironmentValue(name, env) === undefined
   ));
 }
 
@@ -1956,17 +1959,21 @@ function withoutSensitiveEnv(env: Record<string, string>): Record<string, string
   );
 }
 
-function buildTmuxClaudeLaunch(
+/**
+ * The pane's Claude receives this process's environment. Credential values reach the pane
+ * only through the private transport file.
+ */
+export function buildTmuxClaudeLaunch(
   args: string[],
   options: { useExec: boolean; preflight: string; inTmux: boolean },
 ): TmuxClaudeLaunch {
-  const forwardedEnv = getEffectiveTmuxEnvironment();
+  const forwardedEnv = getEffectiveTmuxEnvironment(process.env);
   const forwardedEnvNames = Object.keys(forwardedEnv);
   // Supported variables this shell lacks are unset in a tmux pane; a reused pane would keep their stale values.
   // Only a command that goes to tmux reads the tmux server environment.
-  const unsetNames = options.inTmux ? tmuxEnvironmentNamesToUnset() : [];
+  const unsetNames = options.inTmux ? tmuxEnvironmentNamesToUnset(process.env) : [];
   const nativeWindows = isNativeWindowsShell();
-  const transport = buildSensitiveEnvFilePrefix(forwardedEnvNames);
+  const transport = buildSensitiveEnvFilePrefix(forwardedEnvNames, process.env);
   try {
     const rawClaudeCmd = nativeWindows
       ? buildTmuxShellCommandWithEnv('claude', args, withoutSensitiveEnv(forwardedEnv))
@@ -1989,6 +1996,7 @@ function buildTmuxClaudeLaunch(
     const command = wrapWithLoginShell(
       `${windowsSecurityPrefix}${windowsUnsetPrefix}${envPrefix}${options.preflight}${missingBinaryGuard}${options.useExec ? 'exec ' : ''}${rawClaudeCmd}`,
       nativeWindows ? [] : unsetNames,
+      process.env,
     );
     return { command, cleanup: transport.cleanup };
   } catch (error) {

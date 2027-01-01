@@ -2,9 +2,8 @@
  * Agent CLI version check. Off unless OMC_AGENT_CLI_UPDATE_CHECK=1: then nothing is queried or written.
  *
  * A team start records the agents it used. A detached child reads the installed and latest version of each agent used in
- * the last 30 days: at most once a day, and at once for an agent the last check did not cover. The HUD shows the agents
- * that are behind; the team start does not show them. With OMC_AGENT_CLI_AUTO_UPDATE=1 the detached child updates them
- * instead (install.ts).
+ * the last 30 days: at most once a day, and at once for an agent the last check did not cover. The HUD and the team start
+ * show the agents that are behind. With OMC_AGENT_CLI_AUTO_UPDATE=1 the detached child updates them instead (install.ts).
  */
 
 import { spawn, type SpawnOptions } from 'node:child_process';

@@ -1660,7 +1660,7 @@ Limits:
 - No resource subscriptions, and the server cannot send requests to a session.
 - All sessions share one working directory.
 - Reconnect in `/mcp` restarts only the bridge, not the shared process. Use `omc mcp shared restart <name>` to restart the process. Calls in progress then fail with error `-32001`.
-- Open sessions keep the MCP server list they started with. With `OMC_MCP_LIST_RECORD=1`, `share` and `unshare` name the open sessions that keep an old list; without it they say the lists cannot be compared.
+- Open sessions keep the MCP server list they started with. With `OMC_MCP_LIST_RECORD=1`, a successful `omc mcp add`, `share` and `unshare` print, after their own output, the open sessions whose list differs from the one they started with, in the lines of `omc mcp stale`; on Linux and macOS the report also gives the `--restart` hint. Sessions that cannot be compared are counted in the same report, and only when it names a stale session. Without `OMC_MCP_LIST_RECORD=1` they print no session report. If Claude Code does not list its sessions, the report says so on stderr; the exit code does not change.
 - Windows: every command refuses with `Shared MCP servers are not available on Windows.`, because shared servers need Unix sockets.
 
 ## Repository Map

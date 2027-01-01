@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
 import { resolvePreflightBinaryPath } from './cli-detection.js';
+import { appendTeamEvent } from './events.js';
 import { atomicWriteJson } from './fs-utils.js';
 import { readWorkerStatus } from './monitor.js';
 import { ensureRuntimeCheckpoints } from './runtime-checkpoint.js';
@@ -46,6 +48,7 @@ const RETURN_TIMEOUT_MS = 300_000;
 /** Longest last-saved text kept in the report. */
 const LAST_SAVED_MAX_LENGTH = 300;
 const WAKE_REPORT_FILE = 'wake-report.json';
+const logEventFailure = createSwallowedErrorLogger('team.team-wake wakeTeam appendTeamEvent failed');
 
 export type WakeWorkerOutcome = 'resumed' | 'fresh' | 'not_returned' | 'not_attempted';
 export type WakeLeaderState = 'ready' | 'waiting' | 'unknown';
@@ -63,8 +66,13 @@ export interface WakeReportWorker {
   task_subject: string | null;
   last_saved: string | null;
   last_saved_at: string | null;
-  /** Launch variables the helper needs that its record does not keep a value for. */
+  /**
+   * Launch variables, by name: the candidates of the wake until a return of this helper reports its list, then the list the runtime reports. A
+   * return without a list keeps the variables the record does not keep, unchecked. Names only, never values.
+   */
   missing_env: string[];
+  /** Set once a return of this helper reported its list, an empty list included. Absent in reports written before, and while unchecked. */
+  missing_env_checked?: true;
 }
 
 /** Written to `wake-report.json` in the team state root after every helper. */
@@ -255,7 +263,10 @@ function writeReport(run: WakeRun): void {
   atomicWriteJson(wakeReportPath(run.cwd, run.teamName), run.report);
 }
 
-/** The report rows of the given helpers, all not attempted, with the launch variables each one still lacks. */
+/**
+ * The report rows of the given helpers, all not attempted. Each row lists the launch variables this process does not have set, so a
+ * variable set here, even to a value the record does not keep, is not listed.
+ */
 function notAttemptedWorkers(workers: WorkerInfo[]): WakeReportWorker[] {
   return workers.map((worker): WakeReportWorker => ({
     name: worker.name,
@@ -265,7 +276,7 @@ function notAttemptedWorkers(workers: WorkerInfo[]): WakeReportWorker[] {
     task_subject: null,
     last_saved: null,
     last_saved_at: null,
-    missing_env: worker.launch_env_missing_names ?? [],
+    missing_env: (worker.launch_env_missing_names ?? []).filter((name) => !process.env[name]),
   }));
 }
 
@@ -324,12 +335,29 @@ async function workerDetails(run: WakeRun, name: string): Promise<Pick<WakeRepor
   };
 }
 
-/** Records one helper's outcome and writes the report atomically before the next helper starts. */
-async function settle(run: WakeRun, name: string, outcome: WakeWorkerOutcome, reason: string | null): Promise<void> {
+/**
+ * Records one helper's outcome and writes the report atomically before the next helper starts. A list of missing launch variables the runtime
+ * reports replaces the candidates of this process, an empty list included, and marks the row checked. Without that list the row keeps its
+ * candidates, unless an earlier return checked them, and `candidates` replaces them unchecked.
+ */
+async function settle(
+  run: WakeRun,
+  name: string,
+  outcome: WakeWorkerOutcome,
+  reason: string | null,
+  missingEnv?: string[],
+  candidates?: string[],
+): Promise<void> {
   const index = run.report.workers.findIndex((worker) => worker.name === name);
   const next: WakeReportWorker = index < 0
     ? { name, outcome, reason, task_id: null, task_subject: null, last_saved: null, last_saved_at: null, missing_env: [] }
     : { ...run.report.workers[index]!, outcome, reason };
+  if (missingEnv !== undefined) {
+    next.missing_env = [...missingEnv];
+    next.missing_env_checked = true;
+  } else if (candidates !== undefined && next.missing_env_checked !== true) {
+    next.missing_env = [...candidates];
+  }
   // The outcome is recorded before the details are read, so a helper that came back is counted even when its details cannot be read.
   if (index < 0) run.report.workers.push(next);
   else run.report.workers[index] = next;
@@ -337,15 +365,32 @@ async function settle(run: WakeRun, name: string, outcome: WakeWorkerOutcome, re
   writeReport(run);
 }
 
-function settleBack(run: WakeRun, name: string, result: RecoverDeadWorkerV2Success): Promise<void> {
+/**
+ * Records a helper that came back. A list the runtime reports checks its row. Without a list the row carries the variables the record does not
+ * keep, unfiltered by this process's environment, and stays unchecked, so the report can say the helper may be without them.
+ */
+async function settleReturned(
+  run: WakeRun,
+  name: string,
+  outcome: WakeWorkerOutcome,
+  reason: string | null,
+  missingEnv: string[] | undefined,
+): Promise<void> {
+  if (missingEnv !== undefined) return settle(run, name, outcome, reason, missingEnv);
+  const record = (await currentConfig(run)).workers.find((worker) => worker.name === name);
+  return settle(run, name, outcome, reason, undefined, record?.launch_env_missing_names ?? []);
+}
+
+async function settleBack(run: WakeRun, name: string, result: RecoverDeadWorkerV2Success): Promise<void> {
   const outcome: WakeWorkerOutcome = result.conversation === 'resumed' ? 'resumed' : 'fresh';
   const reason = result.conversation === undefined ? 'conversation_unreported' : (result.conversation_reason ?? null);
-  return settle(run, name, outcome, reason);
+  return settleReturned(run, name, outcome, reason, result.missing_env_names);
 }
 
 /**
- * Runs one recovery of a helper with the caller's conversation mode and the largest timeout. Checkpoints are published first; a
- * checkpoint that cannot be published is left to the recovery, which reports it.
+ * Runs one recovery of a helper with the caller's conversation mode and the largest timeout. This process's environment is offered for the
+ * helper's missing launch variables. Checkpoints are published first; a checkpoint that cannot be published is left to the recovery, which
+ * reports it.
  */
 async function recover(
   run: WakeRun,
@@ -359,6 +404,7 @@ async function recover(
     requestId,
     instanceId: run.instanceId,
     timeoutMs: RETURN_TIMEOUT_MS,
+    callerEnvironment: true,
     ...(resumeConversation === undefined ? {} : { resumeConversation }),
   });
 }
@@ -404,7 +450,7 @@ async function settleFailure(run: WakeRun, name: string, failed: RecoverDeadWork
     if (await providerProvenDead(run, worker)) await movePaneToParked(run, name, worker.pane_id);
     else reason = 'worker_process_not_proven_dead';
   }
-  await settle(run, name, 'not_returned', reason);
+  await settle(run, name, 'not_returned', reason, failed.missing_env_names);
 }
 
 /**
@@ -468,7 +514,7 @@ async function returnWorkers(run: WakeRun, claimed: TeamConfig): Promise<void> {
     if (holder === null && isSecondAttemptDue(result, await currentConfig(run))) {
       const second = await recover(run, name, randomUUID(), undefined);
       if (isBack(second)) {
-        await settle(run, name, 'fresh', 'conversation_resume_failed');
+        await settleReturned(run, name, 'fresh', 'conversation_resume_failed', second.missing_env_names);
         continue;
       }
       result = second;
@@ -526,8 +572,12 @@ function withCarriedAttach(attach: string | null, previous: WakeReport | null, c
   return attach === null ? line : `${line}\n${attach}`;
 }
 
+function workersBack(report: WakeReport): number {
+  return report.workers.filter((worker) => worker.outcome === 'resumed' || worker.outcome === 'fresh').length;
+}
+
 function resultOf(report: WakeReport): WakeTeamResult {
-  const back = report.workers.filter((worker) => worker.outcome === 'resumed' || worker.outcome === 'fresh').length;
+  const back = workersBack(report);
   const lines = [
     `Team "${report.team}": ${back} of ${report.workers.length} workers are back.`,
     ...report.workers.map((worker) => `${worker.name}  ${worker.outcome}${worker.reason ? `  ${worker.reason}` : ''}`),
@@ -672,6 +722,12 @@ export async function wakeTeam(teamName: string, cwd: string, options: WakeTeamO
     await finishWake(run);
     run.report.finished_at = new Date().toISOString();
     writeReport(run);
+    // The event is recorded after the sleep is removed and never changes the result: a failed write is only logged.
+    await appendTeamEvent(teamName, {
+      type: 'team_wake',
+      worker: 'leader-fixed',
+      reason: `${workersBack(run.report)}/${run.report.workers.length}`,
+    }, cwd).catch(logEventFailure);
     return resultOf(run.report);
   } catch (error) {
     const message = errorText(error);

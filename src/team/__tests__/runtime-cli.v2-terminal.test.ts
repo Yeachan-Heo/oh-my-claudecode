@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { Readable } from 'stream';
@@ -8,6 +8,7 @@ import { monitorTeamV2, shutdownTeamV2, startTeamV2, type TeamSnapshotV2 } from 
 import { waitForSentinelReadiness } from '../sentinel-gate.js';
 import { readTeamEventsByType } from '../events.js';
 import { absPath, TeamPaths } from '../state-paths.js';
+import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { reserveTeamInstance } from '../team-instance.js';
 
 vi.mock('../runtime-v2.js', async importOriginal => ({
@@ -32,13 +33,14 @@ class ExitSignal extends Error {
 }
 
 let cwd: string;
-let previousHome: string | undefined;
 let stderr: string;
 
 beforeEach(() => {
-  cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-terminal-'));
-  previousHome = process.env.HOME;
-  process.env.HOME = cwd;
+  cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'runtime-cli-terminal-')));
+  vi.stubEnv('HOME', cwd);
+  vi.stubEnv('USERPROFILE', cwd);
+  vi.stubEnv('OMC_HOME', join(cwd, 'omc-home'));
+  vi.stubEnv('OMC_RUNTIME_CLI_PATH', join(cwd, 'bridge', 'runtime-cli.cjs'));
   stderr = '';
   vi.spyOn(process, 'exit').mockImplementation(((code?: string | number | null) => {
     throw new ExitSignal(code);
@@ -61,8 +63,6 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
-  if (previousHome === undefined) delete process.env.HOME;
-  else process.env.HOME = previousHome;
   rmSync(cwd, { recursive: true, force: true });
 });
 
@@ -117,10 +117,10 @@ function snapshot(
 }
 
 /** Runs the real main() loop and returns the exit code it requested, or 'returned'. */
-async function runMain(): Promise<unknown> {
+async function runMain(agentTypes: string[] = ['claude']): Promise<unknown> {
   const input = JSON.stringify({
     teamName: TEAM,
-    agentTypes: ['claude'],
+    agentTypes,
     tasks: [{ subject: 'first' }, { subject: 'second' }],
     cwd,
     instanceId: INSTANCE_ID,
@@ -314,5 +314,90 @@ describe('runtime-cli persistent owner bootstrap', () => {
 
     expect(reconciled).toHaveLength(1);
     expect(reconciled[0]).toMatchObject({ state_revision: 2 });
+  });
+});
+
+describe('runtime-cli refreshes the installed provider hook script', () => {
+  const SCRIPT = 'provider-state-hook.mjs';
+  const USER_HOOKS = '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"user-stop-script"}]}]}}\n';
+
+  function copyPath(): string {
+    return getGlobalOmcStatePath('provider-hooks', SCRIPT);
+  }
+
+  function hooksPath(): string {
+    return join(cwd, '.codex', 'hooks.json');
+  }
+
+  function writeReleaseScript(): void {
+    mkdirSync(join(cwd, 'scripts'), { recursive: true });
+    writeFileSync(join(cwd, 'scripts', SCRIPT), 'release script\n');
+  }
+
+  function writeOldCopy(): void {
+    mkdirSync(join(copyPath(), '..'), { recursive: true });
+    writeFileSync(copyPath(), 'old script\n');
+  }
+
+  function writeUserHooks(): void {
+    mkdirSync(join(cwd, '.codex'), { recursive: true });
+    writeFileSync(hooksPath(), USER_HOOKS);
+  }
+
+  function completeTeam(): void {
+    vi.mocked(monitorTeamV2).mockResolvedValue(snapshot({ pending: 0, blocked: 0, in_progress: 0, completed: 2, failed: 0 }, 'completed'));
+    vi.mocked(waitForSentinelReadiness).mockResolvedValue({ ready: true, blockers: [], skipped: false, timedOut: false, elapsedMs: 0, attempts: 1 });
+  }
+
+  it('refreshes an old installed copy before a codex team starts and leaves hooks.json alone', async () => {
+    await writeTeam();
+    writeReleaseScript();
+    writeOldCopy();
+    writeUserHooks();
+    completeTeam();
+
+    expect(await runMain(['codex'])).toBe(0);
+    expect(readFileSync(copyPath(), 'utf8')).toBe('release script\n');
+    expect(readFileSync(hooksPath(), 'utf8')).toBe(USER_HOOKS);
+  });
+
+  it('refreshes an old installed copy before a cursor team starts', async () => {
+    await writeTeam();
+    writeReleaseScript();
+    writeOldCopy();
+    completeTeam();
+
+    expect(await runMain(['cursor'])).toBe(0);
+    expect(readFileSync(copyPath(), 'utf8')).toBe('release script\n');
+  });
+
+  it('creates no hook copy for a codex team when none is installed', async () => {
+    await writeTeam();
+    writeReleaseScript();
+    completeTeam();
+
+    expect(await runMain(['codex'])).toBe(0);
+    expect(existsSync(copyPath())).toBe(false);
+  });
+
+  it('leaves the installed copy alone for a team without codex or cursor', async () => {
+    await writeTeam();
+    writeReleaseScript();
+    writeOldCopy();
+    completeTeam();
+
+    expect(await runMain(['claude'])).toBe(0);
+    expect(readFileSync(copyPath(), 'utf8')).toBe('old script\n');
+  });
+
+  it('warns on stderr and starts the team when the release script is missing', async () => {
+    await writeTeam();
+    writeOldCopy();
+    completeTeam();
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    expect(await runMain(['cursor'])).toBe(0);
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining('warning: the provider hook script was not refreshed'));
+    expect(vi.mocked(startTeamV2)).toHaveBeenCalledTimes(1);
   });
 });

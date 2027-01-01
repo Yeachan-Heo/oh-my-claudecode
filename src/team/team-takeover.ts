@@ -1,5 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { tmuxExecAsync } from '../cli/tmux-utils.js';
+import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
+import { appendTeamEvent } from './events.js';
 import { isTeamFromEarlierBoot } from './host-boot.js';
 import {
   FORMER_LEADERS_LIMIT,
@@ -28,6 +30,7 @@ const TAKEOVER_MESSAGE_LIMIT = 20;
 const CONFIRM_PREFIX_LENGTH = 8;
 /** The token of a leader that has no recorded session id. */
 const UNKNOWN_LEADER_TOKEN = 'unknown';
+const logEventFailure = createSwallowedErrorLogger('team.team-takeover takeoverTeam appendTeamEvent failed');
 
 export interface TakeoverTeamOptions {
   /** The calling session: `resolveHostBashSessionId()`. */
@@ -241,11 +244,21 @@ async function undeliveredLeaderMessages(teamName: string, cwd: string): Promise
 export async function takeoverTeam(teamName: string, cwd: string, options: TakeoverTeamOptions): Promise<TakeoverTeamResult> {
   if (!options.sessionId) return refused('no_session');
   const sessionId = options.sessionId;
-  return withTeamInstanceLifecycleLock(cwd, teamName, async () => {
+  const result = await withTeamInstanceLifecycleLock(cwd, teamName, async () => {
     const current = (await readRevisionedTeamConfig(teamName, cwd)) ?? (await migrateTeamConfigRevision(teamName, cwd));
     if (!current) return refused('team_not_found');
     return takeOverLocked(current.config, current.stateRevision, cwd, sessionId, options);
   });
+  // The event is recorded after the lock is released, for a takeover that saved a new leader. A caller that already led the team
+  // replaced no leader, so it records nothing. A failed write is only logged.
+  if (result.outcome === 'taken_over' && result.previous_leader && result.previous_leader.state !== 'same') {
+    await appendTeamEvent(teamName, {
+      type: 'team_takeover',
+      worker: 'leader-fixed',
+      reason: `previous_leader:${result.previous_leader.state}`,
+    }, cwd).catch(logEventFailure);
+  }
+  return result;
 }
 
 async function takeOverLocked(

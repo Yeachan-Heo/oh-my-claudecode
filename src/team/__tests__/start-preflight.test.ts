@@ -20,10 +20,18 @@ import { launchSelection, type CliAgentType } from '../model-contract.js';
 import { resolveTeamStartupPlan, type StartTeamV2Config, type TeamStartupPlan } from '../runtime-v2.js';
 import type { CanonicalTeamRole } from '../../shared/types.js';
 import type { CodexModelDiscovery } from '../../lib/codex-model-discovery.js';
+import type { AgentCliUpdateState } from '../../features/agent-cli-updates/state.js';
 
 // The Codex question starts the codex app-server; the tests answer it from this stub and count the calls.
 const codexAccount = vi.hoisted(() => ({ readCodexAccount: vi.fn() }));
 vi.mock('../codex-account-check.js', () => ({ readCodexAccount: codexAccount.readCodexAccount }));
+
+// The push check runs git and gh; the tests answer it from this stub and count the calls.
+const pushCheck = vi.hoisted(() => ({ checkPush: vi.fn() }));
+vi.mock('../../../scripts/lib/push-check.mjs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../scripts/lib/push-check.mjs')>();
+  return { ...actual, checkPush: pushCheck.checkPush };
+});
 
 // Guarded claude workers read team.workerAllow from the loaded config; a fixed config keeps the test off the account.
 vi.mock('../../config/loader.js', async (importOriginal) => {
@@ -711,6 +719,49 @@ describe('start preflight: agent CLI update', () => {
   });
 });
 
+describe('start preflight: agent CLI versions behind', () => {
+  const CHECK_ON = { OMC_AGENT_CLI_UPDATE_CHECK: '1' };
+  const behindCodex: AgentCliUpdateState = {
+    used: { codex: '2026-12-30T10:00:00.000Z' },
+    checkedAgents: ['codex'],
+    agents: { codex: { installed: '0.177.0', latest: '0.180.0' } },
+    tried: {},
+  };
+  const outdated = (state: AgentCliUpdateState, env: NodeJS.ProcessEnv, workers = [codexWorker]) =>
+    localFindings(input(workers), { env, platform: 'linux', uid: 1000, agentCliUpdating: false, agentCliState: state });
+
+  it('warns once with the behind version of a team agent, and does not block the start', () => {
+    const findings = outdated(behindCodex, CHECK_ON);
+    expect(findings).toEqual([
+      {
+        level: 'warning',
+        code: 'agent_cli_outdated',
+        message: 'codex 0.180.0 (installed 0.177.0)',
+        fix: 'Run omc update --agents.',
+      },
+    ]);
+    expect(() => assertNoPreflightProblems(input([codexWorker]), findings, {})).not.toThrow();
+  });
+
+  it('reports nothing while OMC_AGENT_CLI_UPDATE_CHECK is not 1', () => {
+    expect(outdated(behindCodex, {})).toEqual([]);
+    expect(outdated(behindCodex, { OMC_AGENT_CLI_UPDATE_CHECK: '0' })).toEqual([]);
+  });
+
+  it('reports nothing for an agent that is not in the team', () => {
+    expect(outdated(behindCodex, CHECK_ON, claudeWorkers)).toEqual([]);
+  });
+
+  it('reports nothing for a version the user already tried', () => {
+    const tried = { ...behindCodex, tried: { codex: '0.180.0' } };
+    expect(outdated(tried, CHECK_ON)).toEqual([]);
+  });
+
+  it('removes the warning when OMC_TEAM_PREFLIGHT_SKIP names agent_cli_outdated', () => {
+    expect(outdated(behindCodex, { ...CHECK_ON, OMC_TEAM_PREFLIGHT_SKIP: 'agent_cli_outdated' })).toEqual([]);
+  });
+});
+
 describe('launchSelection', () => {
   it('gives the model and effort the contract passes, and null for those it does not pass', () => {
     expect(launchSelection('codex', 'gpt-5.5', 'high')).toEqual({ model: 'gpt-5.5', effort: 'high' });
@@ -885,5 +936,131 @@ describe('start preflight: Codex account of the Codex workers', () => {
     codexAccount.readCodexAccount.mockResolvedValue(codexAnswer({ rateLimits: [{ minutes: 300, usedPercent: 96, resetsAt: futureReset() }] }));
     const { findings } = await codexCheck(dir, one('gpt-9'), { OMC_TEAM_PREFLIGHT_SKIP: 'codex_model_not_listed' });
     expect(codesOf(findings)).toEqual(['codex_limit_low']);
+  });
+});
+
+describe('start preflight: push check', () => {
+  beforeEach(() => {
+    pushCheck.checkPush.mockReset();
+    pushCheck.checkPush.mockResolvedValue({ push: 'ok', gh: 'skipped', reason: null, remote: 'origin', host: null });
+  });
+
+  /** A start check that asks the push question for a leader folder of its own, on a Linux host. */
+  function pushRun(
+    workers: PreflightInput['workers'],
+    env: NodeJS.ProcessEnv = {},
+    extra: { prFlow?: boolean; needed?: boolean } = {},
+    missingBinaries: PreflightInput['missingBinaries'] = [],
+  ) {
+    const dir = project({});
+    return runTeamStartPreflight(
+      { teamName: 'team', cwd: dir, worktrees: false, workers, missingBinaries },
+      { env: { PATH: '', OMC_PUSH_CHECK: '1', ...env }, platform: 'linux', uid: 1000, agentCliUpdating: false },
+      { push: { cwd: dir, prFlow: extra.prFlow ?? false, needed: extra.needed ?? true } },
+    );
+  }
+
+  const failedAuth = { push: 'failed', gh: 'skipped', reason: 'auth', remote: 'origin', host: null };
+
+  it('warns that git refuses the pushes of codex workers after a successful check, and keeps the start going', async () => {
+    const { findings } = await pushRun([claudeWorker, codexWorker]);
+    expect(findings).toEqual([
+      {
+        level: 'warning',
+        code: 'push_refused_by_guard',
+        message: 'worker-2: git refuses git push from these workers.',
+        fix: 'Push from the leader session at the end, or start the team with OMC_TEAM_PR_FLOW=1 so that each worker opens its own pull request.',
+      },
+    ]);
+    expect(pushCheck.checkPush).toHaveBeenCalledWith(expect.objectContaining({ pr: true, timeoutMs: 5000 }));
+  });
+
+  it('does not warn about the guard for claude workers alone, when the run opens pull requests, or on a container backend', async () => {
+    expect((await pushRun([claudeWorker])).findings).toEqual([]);
+    expect((await pushRun([codexWorker], {}, { prFlow: true })).findings).toEqual([]);
+    expect((await pushRun([codexWorker], { OMC_TEAM_EXECUTION_BACKEND: 'docker' })).findings).toEqual([]);
+  });
+
+  it('warns about the guard after a failed check too, and the failed push as push_unavailable', async () => {
+    pushCheck.checkPush.mockResolvedValue(failedAuth);
+    const { findings } = await pushRun([codexWorker]);
+    expect(codesOf(findings)).toEqual(['push_unavailable', 'push_refused_by_guard']);
+  });
+
+  it('splits a failed push into the sentence as message and the rest as advice, and does not block the start', async () => {
+    pushCheck.checkPush.mockResolvedValue(failedAuth);
+    const { findings } = await pushRun([claudeWorker]);
+    expect(findings).toEqual([
+      {
+        level: 'warning',
+        code: 'push_unavailable',
+        message: 'git push to origin would fail (not logged in).',
+        fix: 'Run gh auth login and gh auth setup-git, or save a login for this remote.',
+      },
+    ]);
+    expect(() => assertNoPreflightProblems(input([claudeWorker]), findings, {})).not.toThrow();
+  });
+
+  it('gives the advice of the other failure row, and the recheck advice when the check has no reply', async () => {
+    pushCheck.checkPush.mockResolvedValue({ push: 'failed', gh: 'skipped', reason: 'other', remote: 'origin', host: null });
+    expect((await pushRun([claudeWorker])).findings).toEqual([
+      {
+        level: 'warning',
+        code: 'push_unavailable',
+        message: 'git push to origin would fail.',
+        fix: 'Run omc doctor push to check it again, or git push --dry-run to see the git message.',
+      },
+    ]);
+
+    pushCheck.checkPush.mockResolvedValue({ push: 'timeout', gh: 'skipped', reason: null, remote: 'origin', host: null });
+    expect((await pushRun([claudeWorker])).findings).toEqual([
+      {
+        level: 'warning',
+        code: 'push_unavailable',
+        message: 'no answer from origin in time, so push access is unknown.',
+        fix: 'Run omc doctor push to check it again.',
+      },
+    ]);
+  });
+
+  it('gives the gh sentence and its login advice when gh is not logged in', async () => {
+    pushCheck.checkPush.mockResolvedValue({ push: 'ok', gh: 'failed', reason: null, remote: 'origin', host: 'github.com' });
+    expect((await pushRun([claudeWorker])).findings).toEqual([
+      {
+        level: 'warning',
+        code: 'push_unavailable',
+        message: 'gh is not logged in on github.com, so a pull request cannot be opened.',
+        fix: 'Run gh auth login.',
+      },
+    ]);
+  });
+
+  it('asks nothing without OMC_PUSH_CHECK=1, when the goal needs no push, or when a local check finds a problem', async () => {
+    pushCheck.checkPush.mockResolvedValue(failedAuth);
+    expect((await pushRun([codexWorker], { OMC_PUSH_CHECK: undefined })).findings).toEqual([]);
+    expect((await pushRun([codexWorker], { OMC_PUSH_CHECK: '0' })).findings).toEqual([]);
+    expect((await pushRun([codexWorker], {}, { needed: false })).findings).toEqual([]);
+    const blocked = await pushRun([codexWorker], {}, {}, [{ agentType: 'codex', reason: 'not on PATH.' }]);
+    expect(codesOf(blocked.findings)).toEqual(['cli_missing']);
+    expect(pushCheck.checkPush).not.toHaveBeenCalled();
+  });
+
+  it('does not run git when OMC_TEAM_PREFLIGHT_SKIP names push_unavailable, and keeps the guard warning', async () => {
+    pushCheck.checkPush.mockResolvedValue(failedAuth);
+    const { findings } = await pushRun([codexWorker], { OMC_TEAM_PREFLIGHT_SKIP: 'push_unavailable' });
+    expect(pushCheck.checkPush).not.toHaveBeenCalled();
+    expect(codesOf(findings)).toEqual(['push_refused_by_guard']);
+  });
+
+  it('drops the guard warning when OMC_TEAM_PREFLIGHT_SKIP names push_refused_by_guard, and keeps the check', async () => {
+    pushCheck.checkPush.mockResolvedValue(failedAuth);
+    const { findings } = await pushRun([codexWorker], { OMC_TEAM_PREFLIGHT_SKIP: 'push_refused_by_guard' });
+    expect(pushCheck.checkPush).toHaveBeenCalledTimes(1);
+    expect(codesOf(findings)).toEqual(['push_unavailable']);
+  });
+
+  it('keeps the guard warning when the git guardrail is off', async () => {
+    const { findings } = await pushRun([codexWorker], { OMC_GIT_GUARDRAILS: '0' });
+    expect(codesOf(findings)).toEqual(['push_refused_by_guard']);
   });
 });

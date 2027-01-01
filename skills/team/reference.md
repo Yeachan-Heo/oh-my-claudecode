@@ -441,6 +441,10 @@ state_write(mode="ralph", session_id="<current_session_id>", active=true, iterat
 6. If fix loop exceeds `max_fix_loops`: Ralph increments iteration and retries the full pipeline
 7. If Ralph exceeds `max_iterations`: terminal `failed` state
 
+## Team verify
+
+With `OMC_RALPH_VERIFY_REUSE=1`, the lead runs `omc check` first; it reuses a pass of the same files. The full suite still runs once for the team.
+
 ## Gotchas
 
 1. **Internal/lifecycle task entries may pollute task-list output** -- If Claude Code reports internal lifecycle entries for spawned teammates, filter them when counting real task progress. The subject of an internal task is often the teammate's name.

@@ -618,14 +618,49 @@ describe('scaleUp duplicate worker guard', () => {
       expect(workerTwo()?.launch_descriptor).not.toHaveProperty('transport');
     });
 
-    it('runs a refused ACP worker natively when its launch needs the worker screen', async () => {
-      const result = await scaleUp('demo-team', 1, 'gemini', tasks, cwd,
-        { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1', OMC_TEAM_ACP: 'gemini', OMC_SANDBOX_MODE: 'workspace-write' } as NodeJS.ProcessEnv);
+    it('runs refused ACP workers natively and states the reason once per provider', async () => {
+      // Each split gets its own pane id, so the two scaled-up workers do not share one pane.
+      const previousSpawn = tmuxUtilsMocks.tmuxSpawn.getMockImplementation();
+      let splits = 0;
+      tmuxUtilsMocks.tmuxSpawn.mockImplementation((args: string[]) => {
+        if (args[0] === 'split-window') return { status: 0, stdout: `%${20 + splits++}\n`, stderr: '' };
+        return previousSpawn!(args);
+      });
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      try {
+        const result = await scaleUp('demo-team', 2, 'gemini', tasks, cwd,
+          { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1', OMC_TEAM_ACP: 'gemini', OMC_SANDBOX_MODE: 'workspace-write' } as NodeJS.ProcessEnv);
 
-      expect(result).toMatchObject({ ok: true });
-      const launch = spawnedLaunch();
-      expect(launch.launchArgs).not.toContain('--acp-worker');
-      expect(launch.envVars).not.toHaveProperty('OMC_TEAM_WORKER_TRANSPORT');
+        expect(result).toMatchObject({ ok: true, newWorkerCount: 3 });
+        const refusals = stderr.mock.calls.map(([chunk]) => String(chunk)).filter((text) => text.startsWith('ACP is not used for'));
+        expect(refusals).toEqual([
+          'ACP is not used for gemini: OMC_SANDBOX_MODE is set; the worker runs in its own screen.\n',
+        ]);
+        const launches = tmuxSessionMocks.spawnOwnedWorkerInPane.mock.calls.map(([, , launch]) => launch as unknown as {
+          launchArgs: string[];
+          envVars: Record<string, string>;
+        });
+        expect(launches).toHaveLength(2);
+        for (const launch of launches) {
+          expect(launch.launchArgs).not.toContain('--acp-worker');
+          expect(launch.envVars).not.toHaveProperty('OMC_TEAM_WORKER_TRANSPORT');
+        }
+      } finally {
+        stderr.mockRestore();
+      }
+    });
+
+    it('states no ACP reason when OMC_TEAM_ACP does not name the provider', async () => {
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      try {
+        const result = await scaleUp('demo-team', 1, 'gemini', tasks, cwd,
+          { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1', OMC_SANDBOX_MODE: 'workspace-write' } as NodeJS.ProcessEnv);
+
+        expect(result).toMatchObject({ ok: true });
+        expect(stderr.mock.calls.some(([chunk]) => String(chunk).startsWith('ACP is not used'))).toBe(false);
+      } finally {
+        stderr.mockRestore();
+      }
     });
 
     it('refuses an unknown OMC_TEAM_ACP value before any worker is reserved or launched', async () => {

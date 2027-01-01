@@ -9,6 +9,7 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawn, spawnSync } from 'child_process';
+import { createHash } from 'crypto';
 import { once } from 'events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, type Dirent } from 'fs';
 import { tmpdir } from 'os';
@@ -16,7 +17,8 @@ import { basename, delimiter, isAbsolute, join, relative, sep } from 'path';
 import { removeWithPushGuards } from '../team/__tests__/push-guard-cleanup.js';
 import { readTeamConfig } from '../team/monitor.js';
 import { readRemoteLink } from '../team/remote-link.js';
-import { absPath, TeamPaths } from '../team/state-paths.js';
+import { OmcPaths } from '../lib/worktree-paths.js';
+import { absPath, TeamPaths, teamStateRoot } from '../team/state-paths.js';
 import { observeProcessIdentity } from '../team/team-owner-epoch.js';
 import { teamListTasks } from '../team/team-ops.js';
 import type { TeamTask } from '../team/types.js';
@@ -57,13 +59,16 @@ const INHERITED_LEADER_ENV = [
 /** The longest wait for a condition. Each check decides the outcome; the bound only ends a wait that never holds. */
 const WAIT_MS = 120_000;
 const POLL_MS = 100;
-/** The longest one stage may take. The stages run one after another in one job, so their sum must fit the job's time limit. */
+/**
+ * The longest one stage may take. The ten stages of this file run one after another, so together they may take up to ten times this limit,
+ * and that sum is what the test-shard CI job has to fit: its 60-minute limit covers the whole shard, this file included.
+ */
 const STAGE_MS = 300_000;
 const TMUX_AGENT = process.platform !== 'win32' && spawnSync('tmux', ['-V']).status === 0;
 
 /** The messages the test sends from the host, each with its own body so the leader's copy of it can be found. */
 const BODY_WORK = 'work message sent before the link drops';
-const BODY_LAST = 'last second message sent before the team closes';
+const BODY_LEADER = 'message from the leader while the link is down';
 const BODY_OUTAGE = 'message sent while the link is down';
 const BODY_TAKEOVER = 'message sent after the team was taken over';
 /** Removing the fixture may meet a process that still writes into it: the removal is retried this often before it fails. */
@@ -90,11 +95,13 @@ const SECRET_KEY = /env|token|secret|passw|auth|credential/i;
 /**
  * The agent the fake panes run. It prints the idle prompt; on the startup command it reads its inbox, claims its task and completes it
  * with the team API, as the inbox tells it. A host agent (--commands) also runs the shell commands queued in that folder, once each, and
- * writes their output and exit code next to each command. The source is plain JavaScript, written to the fixture as fake-agent.mjs.
+ * writes their output and exit code next to each command. An agent with --hold keeps its claim in the hold folder, and completes the task
+ * only once the release file of that folder exists; then it ends. The source is plain JavaScript, written to the fixture as fake-agent.mjs.
  */
 const FAKE_AGENT_SOURCE = String.raw`import { appendFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const IDLE_PROMPT = '❯ ';
@@ -106,6 +113,7 @@ function option(name) {
 }
 
 const errorLog = option('--error-log');
+const holdDir = option('--hold');
 
 function fail(message) {
   if (errorLog !== undefined) appendFileSync(errorLog, message + '\n');
@@ -148,30 +156,105 @@ function inboxCommands(lines) {
   return commands;
 }
 
-function takeTask(inboxPath) {
-  const lines = readFileSync(expandStateRoot(inboxPath), 'utf8').split('\n');
+function holdFile(inboxPath) {
+  const key = createHash('sha256').update(expandStateRoot(inboxPath)).digest('hex').slice(0, 16);
+  return join(holdDir, 'claim-' + key + '.json');
+}
+
+// The shell word of a value, for a command the agent runs.
+function shellQuote(text) {
+  return "'" + text.replaceAll("'", "'\\''") + "'";
+}
+
+// The JSON of the --input argument of a claim command, which holds it in single quotes.
+function claimInput(claimCommand) {
+  const match = /--input '([^']*)'/.exec(claimCommand);
+  if (!match) throw new Error('inbox_claim_input_missing');
+  return JSON.parse(match[1]);
+}
+
+// The first checkpoint of a claim, at sequence 1. A recovery needs a checkpoint of a task in progress, and the worker publishes one as its
+// protocol says; the inbox names no checkpoint command, so the command is built from the claim and its answer.
+function publishFirstCheckpoint(claimCommand, claimed) {
+  const input = claimInput(claimCommand);
+  const prefix = claimCommand.slice(0, claimCommand.indexOf('team api'));
+  const checkpoint = {
+    team_name: input.team_name,
+    task_id: input.task_id,
+    worker: input.worker,
+    claim_token: claimed.claimToken,
+    task_version: claimed.task.version,
+    sequence: 1,
+    resume_payload: { next_action: 'finish the task' },
+  };
+  runTeamApi(prefix + 'team api write-task-checkpoint --input ' + shellQuote(JSON.stringify(checkpoint)) + ' --json');
+}
+
+// The owner-adopted continuation of a recovery, when the inbox holds one: its task and the claim token the recovery gave that task.
+function recoveryContinuation(text) {
+  const section = text.split('## Recovery Continuation')[1];
+  if (section === undefined) return undefined;
+  const owned = /You own adopted task (\S+) at checkpoint sequence \d+\./.exec(section);
+  const token = /"claim_token":"([^"]+)"/.exec(section);
+  if (!owned || !token) throw new Error('recovery_continuation_unparseable');
+  return { taskId: owned[1], claimToken: token[1] };
+}
+
+// The status the agent writes when it starts an adopted task. The leader reads it as the proof that the new agent started the task.
+function writeStartedStatus(inboxPath, taskId) {
+  const statusPath = join(dirname(expandStateRoot(inboxPath)), 'status.json');
+  writeFileSync(statusPath, JSON.stringify({ state: 'working', current_task_id: taskId, launch_attempt_id: process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID, updated_at: new Date().toISOString() }));
+}
+
+// Claims the task of the inbox and returns the command that completes it, or null when the inbox names no task. Under a hold the claim is
+// kept in the hold folder, so an agent started again for the same copy uses that claim and does not claim a second time. A recovery
+// continuation carries a new claim instead: the held command takes that token, and the agent starts the adopted task.
+function claimTask(inboxPath) {
+  const file = holdDir === undefined ? undefined : holdFile(inboxPath);
+  const text = readFileSync(expandStateRoot(inboxPath), 'utf8');
+  const continuation = recoveryContinuation(text);
+  if (continuation !== undefined) {
+    if (file === undefined || !existsSync(file)) throw new Error('recovery_continuation_without_hold');
+    const held = JSON.parse(readFileSync(file, 'utf8'));
+    const command = held.completeCommand.replaceAll(held.claimToken, continuation.claimToken);
+    writeFileSync(file, JSON.stringify({ claimToken: continuation.claimToken, completeCommand: command }));
+    writeStartedStatus(inboxPath, continuation.taskId);
+    return command;
+  }
+  if (file !== undefined && existsSync(file)) return JSON.parse(readFileSync(file, 'utf8')).completeCommand;
+  const lines = text.split('\n');
   const commands = inboxCommands(lines);
   const claimCommand = commands.find((command) => /\bteam api claim-task\b/.test(command));
   const completeCommand = commands.find((command) => /\bteam api transition-task-status\b/.test(command) && command.includes('"to":"completed"'));
   if (!claimCommand || !completeCommand) {
     // A worker whose task is already finished gets only this note after a recovery, and it does nothing more.
-    if (lines.some((line) => line.trim().startsWith('Recovery completed for this idle worker.'))) return;
+    if (lines.some((line) => line.trim().startsWith('Recovery completed for this idle worker.'))) return null;
     throw new Error('inbox_lifecycle_commands_missing');
   }
-  const { claimToken } = runTeamApi(claimCommand);
-  runTeamApi(completeCommand.replace('<claim_token>', claimToken));
+  const claimed = runTeamApi(claimCommand);
+  publishFirstCheckpoint(claimCommand, claimed);
+  const command = completeCommand.replace('<claim_token>', claimed.claimToken);
+  if (file !== undefined) writeFileSync(file, JSON.stringify({ claimToken: claimed.claimToken, completeCommand: command }));
+  return command;
 }
 
 let inboxPath;
 let taskDone = false;
+// The completion of a held task, until the release.
+let held;
 
 const input = createInterface({ input: process.stdin });
 input.on('line', (text) => {
   const match = /Read (\S+\/inbox\.md), execute now/.exec(text);
-  if (!match || taskDone) return;
+  if (!match || taskDone || held !== undefined) return;
   inboxPath = match[1];
   try {
-    takeTask(inboxPath);
+    const command = claimTask(inboxPath);
+    if (command !== null && holdDir !== undefined) {
+      held = command;
+      return;
+    }
+    if (command !== null) runTeamApi(command);
   } catch (error) {
     fail(error.message);
   }
@@ -214,6 +297,18 @@ if (commandsDir !== undefined) {
   }, 200);
 }
 
+if (holdDir !== undefined) {
+  setInterval(() => {
+    if (held === undefined || !existsSync(join(holdDir, 'release'))) return;
+    const command = held;
+    held = undefined;
+    // The completion is left to finish on its own: its entry stays in the outbox until the leader answers it, so the agent ends now.
+    spawn('/bin/sh', ['-c', command], { detached: true, stdio: 'ignore' }).unref();
+    process.stdout.write('\ntask completed\n');
+    process.exit(0);
+  }, 100);
+}
+
 process.stdout.write(IDLE_PROMPT);
 `;
 
@@ -234,6 +329,8 @@ interface Fixture {
   hostTmux: string;
   /** While this file exists, the fake ssh refuses connections, as a host that cannot be reached does. */
   linkDown: string;
+  /** The folder of the held task: the claim of each task a host agent holds, and the release file that ends the hold. */
+  hold: string;
 }
 
 interface Proc {
@@ -254,6 +351,8 @@ let fixture: Fixture | undefined;
 let team = '';
 let workerId = '';
 let taskId = '';
+/** The head of the worker branch on the leader when the worker has finished its work. */
+let finishedHead = '';
 let leaderSocket: string | undefined;
 let commandCount = 0;
 /** The first stage that failed. Every later stage fails at once with its name, instead of waiting for a condition that can no longer hold. */
@@ -429,25 +528,6 @@ async function endFixtureProcesses(root: string): Promise<void> {
     }
   } catch {
     // No process listing: the fixture is removed below in any case.
-  }
-}
-
-/** The file where the last stage's background send writes the pid of its process, so that the cleanup can end it. */
-function backgroundSendPidFile(): string {
-  return join(fx().root, 'background-send.pid');
-}
-
-/**
- * Ends the send the last stage left running on the host. Its command line names no path of the fixture, so the fixture's processes do not
- * find it: the pid it wrote is ended, when that pid still runs the send.
- */
-function endBackgroundSend(): void {
-  const pid = Number(readTextIfPresent(backgroundSendPidFile())?.trim());
-  if (!Number.isSafeInteger(pid) || pid <= 0) return;
-  try {
-    if (processes().some((proc) => proc.pid === pid && proc.args.includes('send-message'))) process.kill(pid, 'SIGKILL');
-  } catch {
-    // The process has already ended, or the process listing is not available: the fixture removal reports what is left.
   }
 }
 
@@ -768,6 +848,88 @@ function hostOutboxHas(text: string): boolean {
   return namesIn(outbox).some((name) => readTextIfPresent(join(outbox, name))?.includes(text) === true);
 }
 
+/** The state root of the worker on the host: the team files its agent keeps there. */
+function hostStateRoot(): string {
+  return join(hostWorkerDir(), OmcPaths.STATE, 'team', team);
+}
+
+/** The state root of the team on the leader. */
+function leaderStateRoot(): string {
+  return teamStateRoot(fx().leaderRepo, team);
+}
+
+/** The operations of the host's outbox entries: each one waits for the leader's answer. */
+function hostOutboxOps(): string[] {
+  const outbox = join(hostWorkerDir(), 'outbox');
+  // An outbox entry is a .json file; the temporary file of an atomic write has a dot in front of its name.
+  return namesIn(outbox).filter((name) => name.endsWith('.json') && !name.startsWith('.')).flatMap((name) => {
+    const text = readTextIfPresent(join(outbox, name));
+    const entry = text === undefined ? undefined : (JSON.parse(text) as { op?: unknown } | null);
+    const op = entry?.op;
+    return typeof op === 'string' ? [op] : [];
+  });
+}
+
+/** The messages of every mailbox file under a team state root, each as the file holds it. */
+function mailboxMessages(stateRoot: string): Record<string, unknown>[] {
+  return filesUnder(join(stateRoot, 'mailbox'))
+    .filter((file) => file.endsWith('.json'))
+    .flatMap((file) => {
+      const text = readTextIfPresent(file);
+      const messages = text === undefined ? undefined : (JSON.parse(text) as { messages?: unknown } | null)?.messages;
+      return Array.isArray(messages) ? (messages as Record<string, unknown>[]) : [];
+    });
+}
+
+/** The messages with this body under a team state root: each message is stored once, so each body counts once. */
+function messagesWithBody(stateRoot: string, body: string): Record<string, unknown>[] {
+  return mailboxMessages(stateRoot).filter((message) => message.body === body);
+}
+
+/** The claim files of the hold folder: one per task that a host agent holds. */
+function claimFiles(): string[] {
+  return namesIn(fx().hold).filter((name) => name.startsWith('claim-'));
+}
+
+/** The claim tokens of the hold. The remote.log must never name one. */
+function claimTokens(): string[] {
+  return claimFiles().flatMap((name) => {
+    const text = readTextIfPresent(join(fx().hold, name));
+    const claim = text === undefined ? undefined : (JSON.parse(text) as { claimToken?: unknown } | null);
+    const token = claim?.claimToken;
+    return typeof token === 'string' ? [token] : [];
+  });
+}
+
+/** Whether the lines that start with `prefixes`, in that order, appear in `lines`. Other lines may stand between them. */
+function inOrder(lines: string[], prefixes: string[]): boolean {
+  let next = 0;
+  for (const text of lines) {
+    if (next < prefixes.length && text.startsWith(prefixes[next] ?? '')) next += 1;
+  }
+  return next === prefixes.length;
+}
+
+function sha256(bytes: Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+/** Starts the team of the suite from the leader's session, and keeps its name, its remote worker and its tmux socket for the stages after it. */
+async function startTeamRun(): Promise<void> {
+  const started = await runOmcWatched(['team', '1:claude,1:codex@build', TASK]);
+  expect(started.code, started.stderr + started.stdout).toBe(0);
+  const name = /^Team started: (\S+)/m.exec(started.stdout)?.[1];
+  expect(name, started.stdout).toBeDefined();
+  team = name ?? '';
+
+  const config = await readTeamConfig(team, fx().leaderRepo);
+  const remote = config?.workers.find((worker) => worker.name === REMOTE)?.remote;
+  expect(remote).toMatchObject({ host: HOST, workspace: fx().hostRepo });
+  expect(config?.workers.find((worker) => worker.name === LOCAL)?.remote).toBeUndefined();
+  workerId = remote?.worker_id ?? '';
+  leaderSocket = config?.tmux_server_identity?.socket_path;
+}
+
 /** Sends a message from the host and waits until the host agent has run the send, which answers after its own reply wait. */
 async function messageFromHost(body: string): Promise<void> {
   await hostCommandDone(runOnHost(sendCommand(body)), MESSAGE_MS);
@@ -864,8 +1026,9 @@ function makeFixture(): Fixture {
     hostCommands: join(root, 'host-commands'),
     hostTmux: realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-tmux-'))),
     linkDown: join(root, 'link-down'),
+    hold: join(root, 'hold'),
   };
-  for (const dir of [f.leaderHome, f.leaderUser, f.leaderBin, f.sshBin, f.hostHome, f.hostUser, f.hostBin, f.hostCommands]) {
+  for (const dir of [f.leaderHome, f.leaderUser, f.leaderBin, f.sshBin, f.hostHome, f.hostUser, f.hostBin, f.hostCommands, f.hold]) {
     mkdirSync(dir, { recursive: true });
   }
   // A login shell sets PATH from its profile (Debian /etc/profile, macOS path_helper), and the worker start sources the rc file
@@ -883,7 +1046,7 @@ function makeFixture(): Fixture {
   writeFileSync(join(root, 'fake-agent.mjs'), FAKE_AGENT_SOURCE);
   writeExecutable(join(f.leaderBin, 'claude'), agentScript(f, 'fake claude', []));
   writeExecutable(join(f.leaderBin, 'omc'), omcScript());
-  writeExecutable(join(f.hostBin, 'codex'), agentScript(f, 'fake codex', ['--commands', f.hostCommands, '--launch-log', join(root, 'host-agent.log')]));
+  writeExecutable(join(f.hostBin, 'codex'), agentScript(f, 'fake codex', ['--commands', f.hostCommands, '--launch-log', join(root, 'host-agent.log'), '--hold', f.hold]));
   writeExecutable(join(f.hostBin, 'omc'), omcScript());
   writeExecutable(join(f.sshBin, 'ssh'), fakeSshScript(f));
   return f;
@@ -977,7 +1140,6 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
       spawnSync('tmux', ['-S', socket, 'kill-server'], { env: leaderEnv(LEADER_SESSION), stdio: 'ignore' });
     }
     spawnSync('tmux', ['-L', HOST_TMUX_SOCKET, 'kill-server'], { env: hostEnvironment(f), stdio: 'ignore' });
-    endBackgroundSend();
     await endFixtureProcesses(f.root);
     // The root holds the push guard directories of the leader and the host, which are read-only: removeWithPushGuards makes every
     // directory under it writable before the removal. Each directory is removed even when an earlier removal fails.
@@ -1002,34 +1164,26 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
   }, 60_000);
 
   it('starts a team with a claude here and a codex on the host, and the host runs one agent', async () => {
-    const started = await runOmcWatched(['team', '1:claude,1:codex@build', TASK]);
-    expect(started.code, started.stderr + started.stdout).toBe(0);
-    const name = /^Team started: (\S+)/m.exec(started.stdout)?.[1];
-    expect(name, started.stdout).toBeDefined();
-    team = name ?? '';
-
-    const config = await readTeamConfig(team, fx().leaderRepo);
-    const remote = config?.workers.find((worker) => worker.name === REMOTE)?.remote;
-    expect(remote).toMatchObject({ host: HOST, workspace: fx().hostRepo });
-    expect(config?.workers.find((worker) => worker.name === LOCAL)?.remote).toBeUndefined();
-    workerId = remote?.worker_id ?? '';
-    leaderSocket = config?.tmux_server_identity?.socket_path;
+    await startTeamRun();
 
     await waitUntil(async () => (await hostState()).alive === true);
     expect(hostAgents()).toHaveLength(1);
     await waitUntil(async () => (await leaderLink())?.state === 'connected');
   }, STAGE_MS);
 
-  it('the host agent takes and finishes its task, commits and sends a message from the host, and the leader has the message', async () => {
+  it('the host agent claims its task and holds it, commits and sends a message from the host, and the leader has the message', async () => {
     const task = (await teamListTasks(team, fx().leaderRepo)).find((entry) => entry.owner === REMOTE);
     expect(task, 'a task owned by the remote worker').toBeDefined();
     taskId = task?.id ?? '';
 
-    // Every agent finishes its task on its own, so the team has no open task once the agents have started.
-    await waitUntil(async () => agentErrors().length > 0 || (await teamListTasks(team, fx().leaderRepo)).every((entry) => entry.status === 'completed'));
-    expect(agentErrors(), 'every agent finishes its task').toEqual([]);
-    await waitUntil(async () => (await teamListTasks(team, fx().leaderRepo)).every((entry) => entry.status === 'completed'));
-    expect((await taskNow())?.result).toMatch(/Subagent skip reason: \S/);
+    // The local agent finishes its own task. The host agent claims its task and keeps it until the release of the stage that finishes it.
+    await waitUntil(async () => agentErrors().length > 0 || (await taskNow())?.status === 'in_progress');
+    expect(agentErrors(), 'every agent claims its task').toEqual([]);
+    await waitUntil(async () => (await teamListTasks(team, fx().leaderRepo)).filter((entry) => entry.owner !== REMOTE).every((entry) => entry.status === 'completed'));
+    // The host agent writes its claim file once the leader has answered the claim. The file is waited for before the link is cut.
+    await waitUntil(async () => claimFiles().length === 1);
+    expect(claimFiles()).toHaveLength(1);
+    expect((await taskNow())?.status).toBe('in_progress');
 
     // A plain commit is brought to the leader by a task completion, a verdict or the end of the run. Here the sync is shown by the message;
     // the commits are compared with the leader's branch at the shutdown.
@@ -1039,7 +1193,7 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
     expect(hostAgents()).toHaveLength(1);
   }, STAGE_MS);
 
-  it('keeps the host agent running through a lost connection, and syncs again once the link is back', async () => {
+  it('keeps the host agent and its task running through a lost connection, and each message of the outage arrives once', async () => {
     const bridges = bridgeProcesses();
     expect(bridges).toHaveLength(1);
 
@@ -1054,10 +1208,23 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
     // restored once the entry is there, and the send ends when the leader answers it.
     const sent = runOnHost(sendCommand(BODY_OUTAGE));
     await waitUntil(async () => hostOutboxHas(BODY_OUTAGE));
+    // The leader writes its message to the worker at once; the link carries it to the host once it is back.
+    expect(teamApi('send-message', { team_name: team, from_worker: 'leader-fixed', to_worker: REMOTE, body: BODY_LEADER })).toMatchObject({ ok: true });
     rmSync(fx().linkDown);
     await hostCommandDone(sent, MESSAGE_MS);
     await waitUntil(async () => (await leaderLink())?.state === 'connected');
     await waitUntil(async () => leaderHas(BODY_OUTAGE));
+    await waitUntil(async () => messagesWithBody(hostStateRoot(), BODY_LEADER).length > 0);
+
+    // Each message of the outage is in its mailbox once, on the side that receives it.
+    expect(messagesWithBody(leaderStateRoot(), BODY_OUTAGE)).toHaveLength(1);
+    expect(messagesWithBody(leaderStateRoot(), BODY_LEADER)).toHaveLength(1);
+    expect(messagesWithBody(hostStateRoot(), BODY_LEADER)).toHaveLength(1);
+    // The task stays with the worker, in progress, and its lease runs on past now.
+    const task = await taskNow();
+    expect(task?.owner).toBe(REMOTE);
+    expect(task?.status).toBe('in_progress');
+    expect(Date.parse(task?.claim?.leased_until ?? '')).toBeGreaterThan(Date.now());
     expect(hostAgents()).toHaveLength(1);
   }, STAGE_MS);
 
@@ -1084,7 +1251,7 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
     expect(hostAgents()).toHaveLength(1);
     expect(agentLaunches()).toHaveLength(launchesBefore);
     expect(readInbox()).toBe(inboxBefore);
-    expect((await taskNow())?.status).toBe('completed');
+    expect((await taskNow())?.status).toBe('in_progress');
   }, STAGE_MS);
 
   it('recovers a worker whose agent was killed, with a new agent in the same copy of the repository', async () => {
@@ -1143,36 +1310,76 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
     expect(hostAgents()).toHaveLength(1);
   }, STAGE_MS);
 
-  it('shuts the team down with a commit and a message from the host, and the unmerged work stays with the leader', async () => {
-    // The bridge is stopped first, as a lost panel leaves it: the agent keeps running on the host, and no sync reaches the leader from here
-    // on. The commit and the message are made on the host, and the shutdown has to bring the commit and the message to the leader by itself.
+  it('finishes the task across a lost connection: the commit and the file reach the leader, the agent ends, and the link comes back', async () => {
+    await hostCommandDone(commitOnHost('finished'));
+    const head = hostHead();
+    const fileName = 'report.txt';
+    const hostOut = join(hostStateRoot(), 'workers', REMOTE, 'files', 'out');
+    await hostCommandDone(runOnHost(`mkdir -p ${shellQuote(hostOut)} && echo finished > ${shellQuote(join(hostOut, fileName))}`));
+    const leaderFile = join(workerDirOnLeader(), 'files', 'out', fileName);
+    await waitUntil(async () => existsSync(leaderFile));
+
     const bridges = bridgeProcesses();
     expect(bridges).toHaveLength(1);
-    signalAll([...bridges, ...childrenOf(bridges)].map((proc) => proc.pid));
+    writeFileSync(fx().linkDown, '');
+    signalAll(childrenOf(bridges).map((proc) => proc.pid));
+    await waitUntil(async () => (await leaderLink())?.state === 'reconnecting');
+
+    // The release ends the hold. The agent completes its task and ends while the link is still down: the completion waits in the host's outbox.
+    writeFileSync(join(fx().hold, 'release'), '');
+    await waitUntil(async () => hostAgents().length === 0);
+    await waitUntil(async () => hostOutboxOps().includes('transition-task-status'));
+    rmSync(fx().linkDown);
+    // The sync ends once the host has nothing left to send, so the completion has reached the leader when the bridge has ended.
     await waitUntil(async () => bridgeProcesses().length === 0);
-    expect(hostAgents()).toHaveLength(1);
 
-    await hostCommandDone(commitOnHost('last-second'));
-    const last = hostHead();
-    // The send runs in the background on the host, and the test waits only until its entry is in the host's outbox. Before the shutdown,
-    // the leader has neither the message nor the commit.
-    await hostCommandDone(runOnHost(`${sendCommand(BODY_LAST)} >/dev/null 2>&1 </dev/null & echo $! > ${shellQuote(backgroundSendPidFile())}`));
-    await waitUntil(async () => hostOutboxHas(BODY_LAST));
-    expect(leaderHas(BODY_LAST)).toBe(false);
-    expect(leaderBranchHead()).not.toBe(last);
+    const task = await taskNow();
+    expect(task?.status).toBe('completed');
+    expect(task?.owner).toBe(REMOTE);
+    expect(leaderBranchHead()).toBe(head);
+    expect(sha256(readFileSync(leaderFile))).toBe(sha256(readFileSync(join(hostOut, fileName))));
+    finishedHead = head;
+  }, STAGE_MS);
 
+  it('closes the team with the worker work unmerged: the worktree and the branch stay with the leader', async () => {
     const closed = runOmc(['team', 'shutdown', team], NEXT_SESSION);
-    // A send still running ends here, so that it does not write into the host's home while the assertions below read it.
-    endBackgroundSend();
-    // The worker commits are reachable from no other branch, so the worktree and its branch are preserved with the team state, and the
-    // shutdown reports the preservation rather than success: the branch with the commits remains in the leader's repository.
+    // The worker commit is reachable from no other branch, so the shutdown keeps the worktree and its branch, and reports that it did.
     expect(closed.code, closed.stdout).not.toBe(0);
     expect(closed.stderr + closed.stdout).toContain('worktrees_preserved');
-    expect(leaderBranchHead()).toBe(last);
-    // The host keeps an outbox entry until the leader's reply is in, and the shutdown's sync ends only once the host has drained, so the
-    // message is in the leader's mailbox by then.
-    expect(leaderHas(BODY_LAST)).toBe(true);
+    expect(leaderBranchHead()).toBe(finishedHead);
     expect(existsSync(hostWorkerDir())).toBe(false);
     expect(hostAgents()).toHaveLength(0);
+  }, STAGE_MS);
+
+  it('writes the remote.log of the worker in order: each lost connection is followed by a new one', () => {
+    const log = readTextIfPresent(join(workerDirOnLeader(), 'remote.log')) ?? '';
+    // Each line starts with its time and a space; the checks below compare the message after it.
+    const lines = log
+      .split('\n')
+      .filter((text) => text !== '')
+      .map((text) => text.slice(text.indexOf(' ') + 1));
+    expect(inOrder(lines, ['connection opened', 'connection ended', 'connection opened'])).toBe(true);
+    const endings = lines.flatMap((text, index) => (text.startsWith('connection ended') ? [index] : []));
+    const lastEnding = endings[endings.length - 1] ?? -1;
+    expect(lastEnding, 'a lost connection in the log').toBeGreaterThanOrEqual(0);
+    expect(lines.slice(lastEnding + 1).some((text) => text.startsWith('connection opened'))).toBe(true);
+    // The log names no message and no token.
+    expect(claimTokens().length, 'the claim of the held task').toBeGreaterThan(0);
+    for (const secret of [BODY_WORK, BODY_OUTAGE, BODY_LEADER, BODY_TAKEOVER, ...claimTokens()]) {
+      expect(log).not.toContain(secret);
+    }
+  });
+
+  it('merges the worker branch, closes the team again as cleaned, and a new team with the same name starts', async () => {
+    const previous = team;
+    git(fx().leaderRepo, ['merge', '--no-edit', `omc-team/${previous}/${REMOTE}`]);
+    const closed = runOmc(['team', 'shutdown', previous], NEXT_SESSION);
+    expect(closed.code, closed.stderr + closed.stdout).toBe(0);
+    expect(closed.stdout).toContain(`Team shutdown complete: ${previous}`);
+
+    // The release file of the previous hold would end the next agent at once, so it is removed before the new team starts.
+    rmSync(join(fx().hold, 'release'), { force: true });
+    await startTeamRun();
+    expect(team).toBe(previous);
   }, STAGE_MS);
 });

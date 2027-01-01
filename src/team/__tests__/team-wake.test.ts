@@ -3,8 +3,9 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { readTeamEventsByType } from '../events.js';
 import { absPath, TeamPaths } from '../state-paths.js';
-import { readWakeReport, wakeTeam } from '../team-wake.js';
+import { readWakeReport, wakeReportPath, wakeTeam } from '../team-wake.js';
 import { setRuntimeOwnerRecoveryClient, type RuntimeOwnerRecoveryClient } from '../runtime-v2.js';
 import type { RecoverDeadWorkerV2Error, RecoverDeadWorkerV2Result, TeamConfig, WorkerInfo, WorkerParked } from '../types.js';
 
@@ -83,7 +84,7 @@ let previousSession: string | undefined;
 let previousPreflight: string | undefined;
 
 /** Recovery calls the fake client received, in order. */
-const calls: Array<{ workerName: string; requestId: string; resumeConversation?: boolean; timeoutMs?: number }> = [];
+const calls: Array<{ workerName: string; requestId: string; resumeConversation?: boolean; timeoutMs?: number; callerEnvironment?: true }> = [];
 let inFlight = 0;
 let maxInFlight = 0;
 /** Answers one recovery call; the default is a clean return. */
@@ -91,7 +92,13 @@ let answer: (input: Parameters<RuntimeOwnerRecoveryClient['requestRuntimeOwnerRe
 
 const fakeClient: RuntimeOwnerRecoveryClient = {
   requestRuntimeOwnerRecovery: async (input) => {
-    calls.push({ workerName: input.workerName, requestId: input.requestId, resumeConversation: input.resumeConversation, timeoutMs: input.timeoutMs });
+    calls.push({
+      workerName: input.workerName,
+      requestId: input.requestId,
+      resumeConversation: input.resumeConversation,
+      timeoutMs: input.timeoutMs,
+      callerEnvironment: input.callerEnvironment,
+    });
     inFlight++;
     maxInFlight = Math.max(maxInFlight, inFlight);
     try {
@@ -219,6 +226,73 @@ describe('wakeTeam', () => {
     expect(readConfigFile().sleep).toBeUndefined();
   });
 
+  it('offers the environment of this process to every return, so the owner can serve the launch variables a helper lacks', async () => {
+    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked() }), worker('worker-2', 2, { parked: parked() })]));
+
+    const result = await wakeTeam(teamName, cwd);
+
+    expect(result.code).toBe(0);
+    expect(calls).toHaveLength(2);
+    expect(calls.every((call) => call.callerEnvironment === true)).toBe(true);
+  });
+
+  it('reports a launch variable the runtime names as missing, even when this process has it', async () => {
+    process.env.WAKE_TEST_CALLER_VAR = 'held-here';
+    try {
+      writeConfig(baseConfig([worker('worker-1', 1, { parked: parked(), launch_env_missing_names: ['WAKE_TEST_CALLER_VAR'] })]));
+      answer = async (input) => ({ ...back(input), missing_env_names: ['WAKE_TEST_CALLER_VAR'] });
+
+      const result = await wakeTeam(teamName, cwd);
+
+      expect(result.report?.workers[0]).toMatchObject({ name: 'worker-1', outcome: 'resumed', missing_env: ['WAKE_TEST_CALLER_VAR'] });
+      expect(JSON.stringify(result.report)).not.toContain('held-here');
+    } finally {
+      delete process.env.WAKE_TEST_CALLER_VAR;
+    }
+  });
+
+  it('reports the launch variables a failed return names, and not the ones this process lacks', async () => {
+    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked() })]));
+    answer = async (input) => ({ ...failed(input, 'launch_descriptor_unresolvable'), missing_env_names: ['WAKE_TEST_OWNER_VAR'] });
+
+    const result = await wakeTeam(teamName, cwd);
+
+    expect(result.report?.workers[0]).toMatchObject({ outcome: 'not_returned', missing_env: ['WAKE_TEST_OWNER_VAR'] });
+  });
+
+  it('keeps the launch variables this process lacks as candidates when the runtime reports no list, unchecked', async () => {
+    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked(), launch_env_missing_names: ['WAKE_TEST_ABSENT_VAR'] })]));
+
+    const result = await wakeTeam(teamName, cwd);
+
+    expect(result.report?.workers[0]).toMatchObject({ outcome: 'resumed', missing_env: ['WAKE_TEST_ABSENT_VAR'] });
+    expect(result.report?.workers[0]).not.toHaveProperty('missing_env_checked');
+  });
+
+  it('keeps a launch variable this process holds as a candidate when a returned helper reports no list, unchecked', async () => {
+    process.env.WAKE_TEST_HELD_VAR = 'held-here';
+    try {
+      writeConfig(baseConfig([worker('worker-1', 1, { parked: parked(), launch_env_missing_names: ['WAKE_TEST_HELD_VAR'] })]));
+
+      const result = await wakeTeam(teamName, cwd);
+
+      expect(result.report?.workers[0]).toMatchObject({ outcome: 'resumed', missing_env: ['WAKE_TEST_HELD_VAR'] });
+      expect(result.report?.workers[0]).not.toHaveProperty('missing_env_checked');
+      expect(JSON.stringify(result.report)).not.toContain('held-here');
+    } finally {
+      delete process.env.WAKE_TEST_HELD_VAR;
+    }
+  });
+
+  it('replaces the candidates with an empty list when the runtime reports that no launch variable is missing, and marks it checked', async () => {
+    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked(), launch_env_missing_names: ['WAKE_TEST_ABSENT_VAR'] })]));
+    answer = async (input) => ({ ...back(input), missing_env_names: [] });
+
+    const result = await wakeTeam(teamName, cwd);
+
+    expect(result.report?.workers[0]).toMatchObject({ outcome: 'resumed', missing_env: [], missing_env_checked: true });
+  });
+
   it('retries once without the conversation after a resumed start that did not come up, with a new request ID', async () => {
     writeConfig(baseConfig([worker('worker-1', 1, { parked: parked() })]));
     answer = async (input) => (input.resumeConversation
@@ -291,6 +365,8 @@ describe('wakeTeam', () => {
     expect(second).toMatchObject({ code: 4, reason: 'wake_in_progress' });
     expect(calls).toHaveLength(1);
     expect(done.code).toBe(0);
+    // Only the wake that did the work records an event.
+    expect(await readTeamEventsByType(teamName, 'team_wake', cwd)).toHaveLength(1);
   });
 
   it('refuses a helper whose earlier cleanup is pending when the team has no tmux server identity to move into, and writes nothing', async () => {
@@ -553,5 +629,76 @@ describe('wakeTeam', () => {
     expect(calls.map((call) => [call.workerName, call.requestId])).toEqual([['worker-1', 'dead-request']]);
     expect(result.code).toBe(4);
     expect(result.report?.workers[0]).toMatchObject({ name: 'worker-1', outcome: 'not_returned', reason: 'worker_startup_not_ready' });
+  });
+});
+
+describe('readWakeReport', () => {
+  it('reads a report written before the checked marker existed, its rows unchecked, and one whose checked row has an empty list', () => {
+    const path = wakeReportPath(cwd, teamName);
+    mkdirSync(join(path, '..'), { recursive: true });
+    const row = { reason: null, task_id: null, task_subject: null, last_saved: null, last_saved_at: null };
+    writeFileSync(path, JSON.stringify({
+      schema_version: 1, team: teamName, reason: 'user', started_at: NOW, finished_at: NOW, error: null, leader: null, attach: null,
+      owner: DEAD_OWNER,
+      workers: [
+        { name: 'worker-1', outcome: 'resumed', ...row, missing_env: ['WAKE_TEST_OLD_VAR'] },
+        { name: 'worker-2', outcome: 'resumed', ...row, missing_env: [], missing_env_checked: true },
+      ],
+    }));
+
+    const report = readWakeReport(cwd, teamName);
+
+    expect(report?.workers.map((entry) => [entry.missing_env, entry.missing_env_checked])).toEqual([
+      [['WAKE_TEST_OLD_VAR'], undefined],
+      [[], true],
+    ]);
+  });
+});
+
+describe('the team_wake event', () => {
+  it('records one event with the helpers back out of all, when every helper is back', async () => {
+    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked() }), worker('worker-2', 2, { parked: parked() })]));
+
+    const result = await wakeTeam(teamName, cwd);
+
+    expect(result.code).toBe(0);
+    const events = await readTeamEventsByType(teamName, 'team_wake', cwd);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ type: 'team_wake', worker: 'leader-fixed', reason: '2/2' });
+  });
+
+  it('records one event for a partial wake, with the helpers back out of all', async () => {
+    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked() }), worker('worker-2', 2, { parked: parked() })]));
+    answer = async (input) => (input.workerName === 'worker-2'
+      ? failed(input, 'worker_startup_not_ready', { conversation: 'resumed' })
+      : back(input));
+
+    const result = await wakeTeam(teamName, cwd);
+
+    expect(result.code).toBe(4);
+    const events = await readTeamEventsByType(teamName, 'team_wake', cwd);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ reason: '1/2' });
+  });
+
+  it('records no event when the team is already awake or the wake is refused', async () => {
+    writeConfig(baseConfig([worker('worker-1', 1)]));
+    expect(await wakeTeam(teamName, cwd)).toMatchObject({ code: 0, message: `Team "${teamName}" is already awake.` });
+
+    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked() })], { lifecycle_state: 'shutting_down' }));
+    expect(await wakeTeam(teamName, cwd)).toMatchObject({ code: 2, reason: 'team_not_active' });
+
+    expect(await readTeamEventsByType(teamName, 'team_wake', cwd)).toEqual([]);
+  });
+
+  it('keeps the wake result when the event cannot be written', async () => {
+    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked() })]));
+    // The events log is a directory, so the append fails while the wake itself succeeds.
+    mkdirSync(absPath(cwd, TeamPaths.events(teamName)), { recursive: true });
+
+    const result = await wakeTeam(teamName, cwd);
+
+    expect(result.code).toBe(0);
+    expect(readConfigFile().sleep).toBeUndefined();
   });
 });

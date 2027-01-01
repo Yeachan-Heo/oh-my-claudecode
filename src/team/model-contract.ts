@@ -37,6 +37,7 @@ import {
 import { teamStateRoot } from './state-paths.js';
 import { recordContainerLaunch } from './container-launch-record.js';
 import { findWorkspaceRoot, WORKSPACE_MARKER } from '../lib/worktree-paths.js';
+import { findWindowsCommand } from '../../scripts/lib/windows-shim.mjs';
 import type { CliHome } from '../shared/types.js';
 import { isReadOnlyRole, isReadRoleGuarded, resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
 import { loadAcpConfig } from '../acp/config.js';
@@ -242,6 +243,18 @@ export interface CliBinaryOptions {
 
 const DEFAULT_BINARY_NAME = /^[A-Za-z0-9._-]+$/;
 
+/**
+ * The candidate lines of a where or which run. On Windows, where.exe writes in the console code page, so a path with a letter
+ * outside ASCII reads back with U+FFFD; the PATH search finds the file then. Empty when that search finds nothing either.
+ */
+function finderCandidates(binary: string, stdout: string): string[] {
+  if (process.platform === 'win32' && stdout.includes('\uFFFD')) {
+    const found = findWindowsCommand(binary);
+    return found ? [found] : [];
+  }
+  return stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+}
+
 /** Resolve a CLI binary on PATH, reject untrusted locations, and cache the result. */
 export function resolveCliBinaryPath(binary: string, options: CliBinaryOptions = {}): string {
   assertBinaryName(binary, options.namePattern ?? DEFAULT_BINARY_NAME);
@@ -260,8 +273,7 @@ export function resolveCliBinaryPath(binary: string, options: CliBinaryOptions =
     throw new Error(`CLI binary '${binary}' not found in PATH`);
   }
 
-  const stdout = result.stdout?.toString().trim() ?? '';
-  const candidates = stdout.split('\n').map(line => line.trim()).filter(Boolean);
+  const candidates = finderCandidates(binary, result.stdout?.toString() ?? '');
   if (candidates.length === 0) {
     throw new Error(`CLI binary '${binary}' not found in PATH`);
   }
@@ -542,10 +554,7 @@ function resolveBinaryPath(binary: string): string {
     const result = spawnSync(resolver, [searchTarget], { timeout: 5000, encoding: 'utf8' });
     if (result.status !== 0) return binary;
 
-    const lines = result.stdout
-      ?.split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean) ?? [];
+    const lines = finderCandidates(binary, result.stdout ?? '');
 
     // Same selection as resolveCliBinaryPath: on win32 `where` lists the extensionless npm shim first.
     const firstPath = process.platform === 'win32'
@@ -1377,6 +1386,8 @@ const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'CLAUDE_CONFIG_DIR',
   'CLAUDE_SECURESTORAGE_CONFIG_DIR',
   'CLAUDE_CODE_EFFORT_LEVEL',
+  'CLAUDE_CODE_TOOL_MEMORY_LIMIT',
+  'CLAUDE_CODE_TOOL_MEMORY_CGROUP_EXCLUDE',
   'OMC_PROXY_TRANSPARENT',
   'OMC_WORKER_LEAN_START',
 ] as const;

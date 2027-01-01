@@ -161,6 +161,43 @@ describe("synology chat webhook", () => {
     expect(calls[0].url).toBe(env.OMC_SYNOLOGY_CHAT_WEBHOOK_URL);
     expect(new URLSearchParams(calls[0].body).get("payload")).toBe(JSON.stringify({ text: "reply" }));
   });
+
+  it("reports the error code, and not the webhook address, when the webhook answers 200 with success false", async () => {
+    const fakeFetch = (async () =>
+      new Response(JSON.stringify({ success: false, error: { code: 404 } }), { status: 200 })) as typeof fetch;
+    const env = { OMC_SYNOLOGY_CHAT_WEBHOOK_URL: "https://nas.example/webhook/secret-path-7f3a" };
+    const result = await sendSynologyChat({ platform: "x", event: "e", message: "reply", sessionId: "s" } as never, env, fakeFetch);
+    expect(result).toEqual({ platform: "synology-chat", success: false, error: "Synology Chat send failed: error code 404" });
+  });
+
+  it("reports a refusal without an error code as refused, not as an undefined code", async () => {
+    const fakeFetch = (async () => new Response(JSON.stringify({ success: false }), { status: 200 })) as typeof fetch;
+    const env = { OMC_SYNOLOGY_CHAT_WEBHOOK_URL: "https://nas.example/webhook/secret-path-7f3a" };
+    const result = await sendSynologyChat({ platform: "x", event: "e", message: "reply", sessionId: "s" } as never, env, fakeFetch);
+    expect(result).toEqual({
+      platform: "synology-chat",
+      success: false,
+      error: "Synology Chat send failed: refused without an error code",
+    });
+  });
+
+  it("reports the HTTP status when the webhook answers 500", async () => {
+    const fakeFetch = (async () => new Response("boom", { status: 500 })) as typeof fetch;
+    const env = { OMC_SYNOLOGY_CHAT_WEBHOOK_URL: "https://nas.example/webhook/secret-path-7f3a" };
+    const result = await sendSynologyChat({ platform: "x", event: "e", message: "reply", sessionId: "s" } as never, env, fakeFetch);
+    expect(result).toEqual({ platform: "synology-chat", success: false, error: "Synology Chat send failed: HTTP 500" });
+  });
+
+  it.each([
+    ["an empty 200", ""],
+    ["a 200 that is not JSON", "<html>ok</html>"],
+    ["a 200 with success true", JSON.stringify({ success: true })],
+  ])("counts %s as sent", async (_label, reply) => {
+    const fakeFetch = (async () => new Response(reply, { status: 200 })) as typeof fetch;
+    const env = { OMC_SYNOLOGY_CHAT_WEBHOOK_URL: "https://nas.example/webhook/secret-path-7f3a" };
+    const result = await sendSynologyChat({ platform: "x", event: "e", message: "reply", sessionId: "s" } as never, env, fakeFetch);
+    expect(result).toEqual({ platform: "synology-chat", success: true });
+  });
 });
 
 describe("zalo bot webhook", () => {

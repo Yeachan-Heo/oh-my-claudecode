@@ -17,10 +17,10 @@ import { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance } from './leader
 import { deriveWorkerAttention, formatWorkerAttention } from './worker-attention.js';
 import { waitForSentinelReadiness } from './sentinel-gate.js';
 import { sentinelLogPath } from '../hooks/factcheck/sentinel.js';
-import { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, shutdownTeamV2, executeRecoverDeadWorkerV2Owner, prepareRecoveryOwnerBootstrap, reconcileCommittedTeamServices, runAutoMergeServiceLoop, type AutoMergeServiceInput } from './runtime-v2.js';
+import { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, shutdownTeamV2, executeRecoverDeadWorkerV2Owner, hasUnpersistedRecoveryPanes, prepareRecoveryOwnerBootstrap, reconcileCommittedTeamServices, runAutoMergeServiceLoop, stopTeamCadenceForHandOff, resumeTeamCadenceAfterHandOff, type AutoMergeServiceInput } from './runtime-v2.js';
 import type { TeamSnapshotV2 } from './runtime-v2.js';
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
-import { parseRecoveryIntent, setRuntimeOwnerDispatch, type RecoverDeadWorkerOwnerInput } from './runtime-owner-client.js';
+import { parseRecoveryIntent, setRuntimeOwnerDispatch, type RecoveryCallerEnvironment, type RecoveryIntentRecord, type RecoveryRaiserIdentity, type RecoverDeadWorkerOwnerInput } from './runtime-owner-client.js';
 import {
   isValidTeamInstanceId,
   isValidTmuxServerIdentity,
@@ -34,12 +34,15 @@ import { runWorkerActivationGate, type RecoveryActivationGate } from './worker-a
 import { readAndConsumeWorkerLaunchDescriptor, runWorkerLaunchBootstrap } from './worker-launch-ack.js';
 import { readRevisionedTeamConfig, readTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
 import { resolveTaskFailureLimit } from './state/task-failures.js';
-import { checkOwnerFence, currentProcessStartIdentity, requireOwnerProcessIdentity, type OwnerFence } from './team-owner-epoch.js';
+import { checkOwnerFence, currentProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, processStartIdentitiesMayMatch, requireOwnerProcessIdentity, type OwnerFence } from './team-owner-epoch.js';
+import { scaleFenceBlocksTeamMutations } from './scaling.js';
 import { assertTeamInstanceUnderLock, createTeamInstanceBinding, withTeamInstanceLifecycleLock } from './team-instance.js';
 import { runTmuxServerIdentityGuard } from './tmux-session.js';
+import { quiesceMergeOrchestrators, resumeMergeOrchestrators } from './merge-orchestrator.js';
 export { runTmuxServerIdentityGuard } from './tmux-session.js';
 import { ACP_WORKER_PROVIDERS, runAcpWorker, type AcpWorkerProvider } from './acp-worker.js';
 import { refreshPaneRules } from './pane-rules-update.js';
+import { refreshInstalledHookScript } from './provider-hooks-file.js';
 
 hardenWindowsExeSearch();
 
@@ -186,6 +189,7 @@ export async function processPendingRecoveryIntents(
   cwd: string,
   execute: (input: RecoverDeadWorkerOwnerInput) => Promise<RecoverDeadWorkerV2Result> = handleRecoverDeadWorkerV2Owner,
   expectedInstanceId: string,
+  skip?: (intent: RecoveryIntentRecord) => boolean,
 ): Promise<void> {
   const normalizedExpectedInstanceId = normalizeRuntimeInstanceId(expectedInstanceId);
   // A persistent caller must provide the immutable binding it owns.  Without
@@ -201,6 +205,7 @@ export async function processPendingRecoveryIntents(
       const pathRecoveryId = basename(name, '.json');
       const intent = validateCanonicalRecoveryIntent(teamName, cwd, pathRecoveryId, path);
       if (intent.instance_id.toLowerCase() !== normalizedExpectedInstanceId) continue;
+      if (skip?.(intent)) continue;
       if (!await assertRuntimeInstance(teamName, cwd, normalizedExpectedInstanceId)) continue;
       const ownerInput: RecoverDeadWorkerOwnerInput = {
         teamName,
@@ -473,15 +478,19 @@ export async function fenceAllDeadRecoveryExpiry(teamName: string, cwd: string, 
 
 export interface PersistentRecoveryOwnerLoopOptions {
   expectedEpoch?: number;
+  /** The process that raised this owner, when the raise came from a recovery request. */
+  raiser?: RecoveryRaiserIdentity | null;
   pollIntervalMs?: number;
   sleep?: (ms: number) => Promise<void>;
   execute?: (input: RecoverDeadWorkerOwnerInput) => Promise<RecoverDeadWorkerV2Result>;
-  processIntents?: (teamName: string, cwd: string, expectedInstanceId: string) => Promise<void>;
+  processIntents?: (teamName: string, cwd: string, expectedInstanceId: string, skip: (intent: RecoveryIntentRecord) => boolean) => Promise<void>;
   reconcileServices?: (config: PersistedTeamConfig, cwd: string) => Promise<'synced' | 'repair_required'>;
   monitor?: (teamName: string, cwd: string, expectedInstanceId: string) => Promise<TeamSnapshotV2 | null>;
   verifyFence?: (input: RecoverDeadWorkerOwnerInput, fence: OwnerFence, expectedEpoch?: number) => boolean;
   shouldContinue?: (iteration: number) => boolean;
   shutdown?: (teamName: string, cwd: string, options: { force: boolean; instanceId: string; closedBy: 'runtime-exit' }) => Promise<void>;
+  /** The cleanup a yielding owner runs before it exits. Resolves true when the merges were quiesced within its bound. */
+  settleBeforeYield?: (teamName: string) => Promise<boolean>;
 }
 
 function ownsPersistentRecoveryFence(input: RecoverDeadWorkerOwnerInput, fence: OwnerFence, expectedEpoch?: number): boolean {
@@ -492,25 +501,105 @@ function ownsPersistentRecoveryFence(input: RecoverDeadWorkerOwnerInput, fence: 
   return true;
 }
 
+/** A recovery intent only asks for a caller's environment while it is younger than this. */
+const OWNER_YIELD_INTENT_MAX_AGE_MS = 120_000;
+
+function isCallerProcessLive(caller: RecoveryCallerEnvironment): boolean {
+  try {
+    process.kill(caller.pid, 0);
+  } catch {
+    return false;
+  }
+  const observed = currentProcessStartIdentity(caller.pid);
+  return observed !== null && processStartIdentitiesMayMatch(caller.process_started_at, observed);
+}
+
+/**
+ * The owner keeps ownership of the request it was raised for until that request has a final result, while its raiser lives
+ * and the intent is younger than the limit. Each of the three ends the hold: the final result, the raiser's death, or the age.
+ */
+function ownRequestHoldsOwner(cwd: string, intent: RecoveryIntentRecord, raiser: RecoveryRaiserIdentity | null): boolean {
+  if (!raiser || isProcessIdentityDead({ pid: raiser.pid, process_started_at: raiser.processStartedAt })) return false;
+  if (Date.now() - Date.parse(intent.created_at) >= OWNER_YIELD_INTENT_MAX_AGE_MS) return false;
+  return readRecoveryOutcome(cwd, intent.request_id)?.kind !== 'final';
+}
+
+/**
+ * Whether a live caller that lacks a missing launch variable should receive this owner's ownership. The caller is not served
+ * when it lacks a name this worker needs and offers no name this owner lacks: this owner already holds what the caller would
+ * add.
+ */
+function callerYieldsOwnership(
+  intent: RecoveryIntentRecord,
+  cwd: string,
+  config: PersistedTeamConfig,
+  raiser: RecoveryRaiserIdentity | null,
+): boolean {
+  const caller = intent.caller_env;
+  if (!caller) return false;
+  if (Date.now() - Date.parse(intent.created_at) >= OWNER_YIELD_INTENT_MAX_AGE_MS) return false;
+  if (readRecoveryOutcome(cwd, intent.request_id)?.kind === 'final') return false;
+  if (!isCallerProcessLive(caller)) return false;
+  if (raiser && caller.pid === raiser.pid && processStartIdentitiesMayMatch(caller.process_started_at, raiser.processStartedAt)) return false;
+  const needed = config.workers?.find(worker => worker.name === intent.worker_name)?.launch_env_missing_names ?? [];
+  const callerLacksNeeded = needed.some(name => !caller.names.includes(name));
+  const ownerHoldsAllOfCaller = caller.names.every(name => Boolean(process.env[name]));
+  return !(callerLacksNeeded && ownerHoldsAllOfCaller);
+}
+
+/**
+ * Whether this owner hands its ownership to a live caller whose environment it lacks. The owner keeps ownership while a
+ * recovery is active, while scaling or shutdown is in progress, while it holds an unpersisted recovery pane, and while it
+ * still owes its own raised request a final result (see ownRequestHoldsOwner). A caller that holds any requested name wins
+ * even when this owner holds the same name, since the caller's value may be newer, unless callerYieldsOwnership keeps it.
+ */
+function recoveryOwnerYieldsToCaller(
+  teamName: string,
+  cwd: string,
+  expectedInstanceId: TeamInstanceId,
+  config: PersistedTeamConfig,
+  own: { requestId: string; raiser: RecoveryRaiserIdentity | null },
+): boolean {
+  if (config.active_recovery || scaleFenceBlocksTeamMutations(config) || config.lifecycle_state === 'shutting_down'
+    || config.shutdown_attempt !== undefined || hasUnpersistedRecoveryPanes()) return false;
+  const root = absPath(cwd, TeamPaths.recoveryIntents(teamName));
+  let names: string[];
+  try { names = readdirSync(root).filter(name => name.endsWith('.json')); } catch { return false; }
+  const intents: RecoveryIntentRecord[] = [];
+  for (const name of names) {
+    const path = join(root, name);
+    const recoveryId = canonicalRecoveryIntentEntryId(name, path);
+    if (!recoveryId) continue;
+    let intent: RecoveryIntentRecord;
+    try { intent = validateCanonicalRecoveryIntent(teamName, cwd, recoveryId, path); } catch { continue; }
+    if (intent.instance_id.toLowerCase() === expectedInstanceId) intents.push(intent);
+  }
+  const ownIntent = intents.find(intent => intent.request_id === own.requestId);
+  if (ownIntent && ownRequestHoldsOwner(cwd, ownIntent, own.raiser)) return false;
+  return intents.some(intent => callerYieldsOwnership(intent, cwd, config, own.raiser));
+}
+
 /**
  * Keep a detached successor alive as a normal v2 owner. It never starts a
  * team: it drains durable recovery intent, reconciles durable services, and
  * maintains persisted all-dead grace while its exact epoch is authoritative.
+ * Resolves to 'yielded' when it hands ownership to a caller that holds a missing launch variable, after its exit cleanup; the intent stays pending for the next owner. A caller that dies during the cleanup does not hand over: the owner keeps serving.
  */
 export async function runPersistentRecoveryOwnerLoop(
   input: RecoverDeadWorkerOwnerInput,
   options: PersistentRecoveryOwnerLoopOptions = {},
-): Promise<void> {
+): Promise<'yielded' | void> {
   const execute = options.execute ?? handleRecoverDeadWorkerV2Owner;
   const expectedInstanceId = normalizeRuntimeInstanceId(input.instanceId);
   if (!expectedInstanceId) return;
   const processIntents = options.processIntents
-    ?? ((teamName: string, cwd: string, instanceId: string) =>
-      processPendingRecoveryIntents(teamName, cwd, undefined, instanceId));
+    ?? ((teamName: string, cwd: string, instanceId: string, skip: (intent: RecoveryIntentRecord) => boolean) =>
+      processPendingRecoveryIntents(teamName, cwd, options.execute, instanceId, skip));
   const reconcileServices = options.reconcileServices ?? reconcileCommittedTeamServices;
   const monitor = options.monitor ?? monitorTeamV2;
   const sleep = options.sleep ?? (async ms => { await new Promise(resolve => setTimeout(resolve, ms)); });
   const shutdown = options.shutdown ?? shutdownTeamV2;
+  const settleBeforeYield = options.settleBeforeYield ?? settleRecoveryOwnerBeforeExit;
   let iteration = 0;
   let bootstrapBindingRequired = Boolean(input.bootstrap);
   let bootstrapPending = true;
@@ -572,18 +661,43 @@ export async function runPersistentRecoveryOwnerLoop(
 
     try {
       const binding = runtimeInstanceBinding(input.teamName, input.cwd, expectedInstanceId);
-      await withTeamInstanceLifecycleLock(binding.cwd, binding.team_name, async () => {
+      const yieldsToCaller = (config: PersistedTeamConfig): boolean => recoveryOwnerYieldsToCaller(input.teamName, input.cwd,
+        expectedInstanceId, config, { requestId: input.requestId, raiser: options.raiser ?? null });
+      const callerStillYields = (): Promise<boolean> => withTeamInstanceLifecycleLock(binding.cwd, binding.team_name, async () => {
+        await assertTeamInstanceUnderLock(binding);
+        const latest = await readRevisionedTeamConfig(input.teamName, input.cwd);
+        return Boolean(latest && yieldsToCaller(latest.config));
+      });
+      // The owner runs the intent it was raised for (execute above) before it may yield to another caller.
+      const yielded = await withTeamInstanceLifecycleLock(binding.cwd, binding.team_name, async () => {
         await assertTeamInstanceUnderLock(binding);
         // Re-read under the lock: execute() above may have committed a new config.
         const latest = await readRevisionedTeamConfig(input.teamName, input.cwd);
+        if (latest && yieldsToCaller(latest.config)) return true;
         await reconcileServices(latest?.config ?? current.config, input.cwd);
+        return false;
       });
+      if (yielded) {
+        // The cleanup runs first. A caller that died during it leaves nobody to hand to: this owner keeps serving its intents,
+        // and the services it stopped for the hand-over are resumed. A caller still alive gets the ownership, as before.
+        if (await settleBeforeYield(input.teamName) && !await callerStillYields()) {
+          resumeMergeOrchestrators();
+          resumeTeamCadenceAfterHandOff(input.teamName);
+          continue;
+        }
+        return 'yielded';
+      }
     } catch (error) {
       process.stderr.write(`[runtime-cli/v2] recovery owner service maintenance failed: ${error}\n`);
     }
     try {
       if (!await assertRuntimeInstance(input.teamName, input.cwd, expectedInstanceId)) return;
-      await processIntents(input.teamName, input.cwd, expectedInstanceId);
+      // This owner serves its own request and the intents that need no caller environment. An intent of a caller that
+      // takes ownership stays pending, for the owner it is handed to.
+      const intentConfig = (await readRevisionedTeamConfig(input.teamName, input.cwd))?.config ?? current.config;
+      await processIntents(input.teamName, input.cwd, expectedInstanceId,
+        intent => intent.request_id !== input.requestId
+          && callerYieldsOwnership(intent, input.cwd, intentConfig, options.raiser ?? null));
     } catch (error) {
       process.stderr.write(`[runtime-cli/v2] recovery owner intent maintenance failed: ${error}\n`);
     }
@@ -1130,8 +1244,11 @@ export async function main(): Promise<void> {
   // Start the team — v2 uses direct tmux spawn with CLI API inbox (no done.json, no watchdog)
   // Published pane rules are fetched only for a team with a non-Claude agent. The fetch ends within 3 seconds and never fails the start.
   const fetchesPaneRules = agentTypes.some((agentType) => agentType !== 'claude');
+  // A Codex or Cursor team refreshes an installed hook script as the terminal start does. It never changes a hooks file.
+  const refreshesHookScript = agentTypes.some((agentType) => agentType === 'codex' || agentType === 'cursor');
   try {
     if (fetchesPaneRules) await refreshPaneRules();
+    if (refreshesHookScript) refreshInstalledHookScript();
     const v2Runtime = await startTeamV2({
       teamName,
       instanceId,
@@ -1429,6 +1546,59 @@ export async function runAcpWorkerFromEnvironment(argv: readonly string[] = proc
   });
 }
 
+/** A yielding recovery owner gives its exit cleanup this long in total, then exits anyway. */
+const RECOVERY_OWNER_EXIT_CLEANUP_TIMEOUT_MS = 10_000;
+
+export interface RecoveryOwnerExitCleanup {
+  stopCadence: (teamName: string) => Promise<void>;
+  quiesce: (timeoutMs: number) => Promise<boolean>;
+}
+
+/**
+ * Cleanup before a yielding recovery owner exits: stops the team's commit cadence, then waits for the merges in flight.
+ * Both steps share one bound. A failure or a hang is reported on stderr and never keeps the process alive. Resolves true only
+ * when the merges were quiesced within the bound; the owner may then resume instead of exiting.
+ */
+export async function settleRecoveryOwnerBeforeExit(
+  teamName: string,
+  timeoutMs = RECOVERY_OWNER_EXIT_CLEANUP_TIMEOUT_MS,
+  cleanup: RecoveryOwnerExitCleanup = { stopCadence: stopTeamCadenceForHandOff, quiesce: quiesceMergeOrchestrators },
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  const report = (message: string): void => {
+    process.stderr.write(`[runtime-cli/v2] ${message}\n`);
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const bound = new Promise<'timed-out'>((resolve) => {
+    timer = setTimeout(() => resolve('timed-out'), timeoutMs);
+  });
+  let mergesQuiesced = false;
+  const work = (async (): Promise<'done'> => {
+    // The cadence goes first: it is the part that leaves state on disk (the worker's hook) when the bound cuts the cleanup short.
+    try {
+      await cleanup.stopCadence(teamName);
+    } catch (err) {
+      report(`commit cadence was not stopped: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    try {
+      mergesQuiesced = await cleanup.quiesce(Math.max(0, deadline - Date.now()));
+      if (!mergesQuiesced) report('recovery owner exits while a merge is still running');
+    } catch (err) {
+      report(`merge quiesce failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return 'done';
+  })();
+  try {
+    if (await Promise.race([work, bound]) === 'timed-out') {
+      report('recovery owner exits before its cleanup finished');
+      return false;
+    }
+    return mergesQuiesced;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Detached durable recovery-owner entry point. It remains the persistent v2 owner until its fence or team lifecycle is lost. */
 export async function runRecoveryOwnerFromEnvironment(): Promise<void> {
   const raw = process.env.OMC_RECOVERY_OWNER_INPUT;
@@ -1463,15 +1633,23 @@ export async function runRecoveryOwnerFromEnvironment(): Promise<void> {
     pid: process.pid, processStartedAt, nonce: bootstrapNonce, recoveryId };
   await prepareRecoveryOwnerBootstrap({ teamName: input.teamName, cwd: input.cwd, workerName: input.workerName,
     requestId: input.requestId, instanceId: normalizeRuntimeInstanceId(input.instanceId)!, bootstrap });
+  const raiserPid = Number(process.env.OMC_RECOVERY_OWNER_RAISER_PID);
+  const raiserStartedAt = process.env.OMC_RECOVERY_OWNER_RAISER_STARTED_AT;
+  const raiser: RecoveryRaiserIdentity | null = Number.isSafeInteger(raiserPid) && raiserPid >= 1
+    && isValidProcessStartIdentity(raiserStartedAt)
+    ? { pid: raiserPid, processStartedAt: raiserStartedAt }
+    : null;
   setRuntimeOwnerDispatch(handleRecoverDeadWorkerV2Owner);
-  await runPersistentRecoveryOwnerLoop({
+  const outcome = await runPersistentRecoveryOwnerLoop({
     teamName: input.teamName,
     cwd: input.cwd,
     workerName: input.workerName,
     requestId: input.requestId,
     instanceId: normalizeRuntimeInstanceId(input.instanceId)!,
     bootstrap,
-  }, { expectedEpoch });
+  }, { expectedEpoch, raiser });
+  // The loop has run the exit cleanup before it yields.
+  if (outcome === 'yielded') process.exit(0);
 }
 
 /** Detached auto-merge owner entry point. It never starts a team; it keeps one service generation until the durable state ends it. */

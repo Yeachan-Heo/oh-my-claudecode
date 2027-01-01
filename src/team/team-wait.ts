@@ -15,6 +15,7 @@ import {
   isProcessIdentityDead,
   isValidProcessStartIdentity,
 } from './team-owner-epoch.js';
+import { shellQuote } from './tmux-session.js';
 import {
   DEFAULT_SILENCE_MS,
   STALL_GRACE_MS,
@@ -45,6 +46,8 @@ export const RECOVERY_QUIET_MS = 5 * 60_000;
 const MONITOR_FAILURE_LIMIT = 12;
 const WAIT_STATE_SCHEMA_VERSION = 1;
 const OPEN_TASK_STATUSES: ReadonlySet<string> = new Set(['pending', 'blocked', 'in_progress']);
+/** A tmux pane id as tmux prints it: the only kind of pane a close command names. */
+const TMUX_PANE_ID = /^%\d+$/;
 /** Longest question text a wait result carries, in characters. */
 const QUESTION_TEXT_MAX_CHARS = 500;
 /**
@@ -363,16 +366,20 @@ function isFreeWorker(
   if (attention?.kind === 'provider_error' || attention?.kind === 'waiting') return false;
   // A worker whose remote link is down still works on its host: neither its pane nor its silence frees it.
   if (worker.remoteLink?.state === 'reconnecting') return false;
-  if (
-    attention &&
-    attention.kind !== 'silent' &&
-    attention.kind !== 'remote_disconnected' &&
-    worker.paneState !== 'busy'
-  ) {
-    return true;
-  }
+  // An ended link stops the sync, not necessarily the agent: until the worker is recovered, its open tasks keep it from counting as free.
+  if (worker.remoteLink?.state === 'ended' && hasOpenTask(worker, tasks)) return false;
+  if (attention && attention.kind !== 'silent' && worker.paneState !== 'busy') return true;
   if (worker.paneState === 'idle' || worker.paneState === 'trust') return true;
   return workableTaskIds(worker, tasks).length === 0 && now - silenceStartMs(worker) >= DEFAULT_SILENCE_MS;
+}
+
+/** Whether the worker owns an open task, or an unowned one listed in its assignedTasks: the same tasks worker-attention counts as open. */
+function hasOpenTask(worker: SnapshotWorker, tasks: SnapshotTasks): boolean {
+  return tasks.items.some(
+    (task) =>
+      OPEN_TASK_STATUSES.has(task.status) &&
+      (task.owner ? task.owner === worker.name : worker.assignedTasks.includes(task.id)),
+  );
 }
 
 function countTasks(tasks: SnapshotTasks): TeamWaitTasks {
@@ -390,6 +397,55 @@ function openTaskIds(tasks: SnapshotTasks): string[] {
   return tasks.items.filter((task) => OPEN_TASK_STATUSES.has(task.status)).map((task) => task.id).sort();
 }
 
+/** A remote worker whose link ended: the command that closes its panel, when the panel can be closed from this round. */
+interface EndedRemoteWorker {
+  worker: string;
+  closeCommand: string | undefined;
+}
+
+/** What the next step says about workers: the ended remote links, and the dead workers split into local and remote by name. */
+interface RemoteNext {
+  ended: EndedRemoteWorker[];
+  deadLocal: string[];
+  deadRemote: string[];
+}
+
+/** The remote workers of one round: their names, and the command that closes the panel of each one that can be closed. */
+interface RemoteRound {
+  names: ReadonlySet<string>;
+  closeCommands: ReadonlyMap<string, string>;
+}
+
+/**
+ * The remote workers of a round. A close command is kept only for a panel that is a tmux pane, alive in this round, and placed
+ * on the team's tmux server; the socket is quoted the way `attachWithLine` quotes it.
+ */
+function remoteRound(cfg: TeamConfig, snap: TeamSnapshotV2): RemoteRound {
+  const names = new Set<string>();
+  const closeCommands = new Map<string, string>();
+  const alive = new Set(snap.workers.filter((worker) => worker.liveness === 'alive').map((worker) => worker.name));
+  const socket = cfg.tmux_server_identity?.socket_path;
+  for (const row of cfg.workers) {
+    if (row.remote === undefined) continue;
+    names.add(row.name);
+    if (socket === undefined || row.pane_id === undefined || !TMUX_PANE_ID.test(row.pane_id) || !alive.has(row.name)) continue;
+    closeCommands.set(row.name, `tmux -S ${shellQuote(socket)} kill-pane -t ${row.pane_id}`);
+  }
+  return { names, closeCommands };
+}
+
+/** The remote part of the next step, from the workers of the round. */
+function remoteNext(workers: TeamWaitWorker[], endedLinks: ReadonlySet<string>, remote: RemoteRound): RemoteNext {
+  const dead = workers.filter((entry) => entry.kind === 'dead').map((entry) => entry.worker);
+  return {
+    ended: workers
+      .filter((entry) => entry.kind === 'remote_disconnected' && endedLinks.has(entry.worker))
+      .map((entry) => ({ worker: entry.worker, closeCommand: remote.closeCommands.get(entry.worker) })),
+    deadLocal: dead.filter((name) => !remote.names.has(name)),
+    deadRemote: dead.filter((name) => remote.names.has(name)),
+  };
+}
+
 /**
  * The sentence `omc team wait` prints as `next`; the commands are rendered for the caller's install.
  * The notes about questions go before the step: a step can end with a command, and a sentence after it would read as part of that command.
@@ -401,8 +457,9 @@ function nextStep(
   sleepPhase: TeamSleepState['phase'] | undefined,
   questions: TeamWaitQuestion[],
   workers: TeamWaitWorker[],
+  remote: RemoteNext,
 ): string {
-  const step = reasonStep(reason, team, blockedIds, sleepPhase);
+  const step = reasonStep(reason, team, blockedIds, sleepPhase, remote);
   if (reason === 'question') {
     const askers = new Set(questions.map((question) => question.worker));
     return workers.some((entry) => !askers.has(entry.worker))
@@ -416,7 +473,13 @@ function nextStep(
 }
 
 /** The step for one reason, without the note about open questions. */
-function reasonStep(reason: TeamWaitReason, team: string, blockedIds: string[], sleepPhase?: TeamSleepState['phase']): string {
+function reasonStep(
+  reason: TeamWaitReason,
+  team: string,
+  blockedIds: string[],
+  sleepPhase: TeamSleepState['phase'] | undefined,
+  remote: RemoteNext,
+): string {
   const waitAgain = (): string => `${formatOmcCliInvocation(`team wait ${team}`)} again in the background`;
   const status = formatOmcCliInvocation(`team status ${team}`);
   switch (reason) {
@@ -439,8 +502,13 @@ function reasonStep(reason: TeamWaitReason, team: string, blockedIds: string[], 
       return `Review the results and any failed tasks, then run: ${formatOmcCliInvocation(`team shutdown ${team}`)}`;
     case 'task_blocked_after_failures':
       return `Decide on ${blockedIds.length > 1 ? 'tasks' : 'task'} ${blockedIds.join(', ')}: read ${status}, then retry ${blockedIds.length > 1 ? 'them' : 'it'} with --override or drop ${blockedIds.length > 1 ? 'them' : 'it'}.`;
-    case 'worker_dead':
-      return `Recover the worker with ${formatOmcCliInvocation('team api recover-worker')} or finish its tasks yourself, then run ${waitAgain()}.`;
+    case 'worker_dead': {
+      const recover = formatOmcCliInvocation('team api recover-worker');
+      if (remote.deadRemote.length === 0) return `Recover the worker with ${recover} or finish its tasks yourself, then run ${waitAgain()}.`;
+      // A dead remote worker's agent may still run on its host, so its tasks are not handed to the leader to finish.
+      if (remote.deadLocal.length === 0) return `Recover the worker with ${recover}, then run ${waitAgain()}.`;
+      return `Recover the worker with ${recover}. You may finish the tasks of ${remote.deadLocal.join(', ')} yourself, but do not finish the tasks of ${remote.deadRemote.join(', ')} by hand, because their agents on the host may still be working. Then run ${waitAgain()}.`;
+    }
     case 'worker_provider_error':
       return `Open the worker pane and check its provider limit or login, then run ${waitAgain()}.`;
     case 'question':
@@ -450,6 +518,17 @@ function reasonStep(reason: TeamWaitReason, team: string, blockedIds: string[], 
     case 'worker_waiting':
       return `Open the worker pane and answer the question, then run ${waitAgain()}.`;
     case 'worker_remote_disconnected':
+      if (remote.ended.length > 0) {
+        // The agent may still work on the host. Its panel is closed, never its screen: a key typed there would end the agent.
+        const steps = remote.ended.map((entry) => {
+          const input = JSON.stringify({ team_name: team, worker: entry.worker, request_id: randomUUID() });
+          const close = entry.closeCommand === undefined
+            ? `Close the panel of ${entry.worker} in your terminal multiplexer.`
+            : `Close the panel of ${entry.worker} by running this command:\n${entry.closeCommand}`;
+          return `${close}\nThis closes only the view: the agent keeps running on the host. Do not type /exit or Ctrl+C into its screen, because that would end the agent. Then run this command:\n${formatOmcCliInvocation(`team api recover-worker --input '${input}'`)}`;
+        });
+        return `The remote link of ${remote.ended.map((entry) => entry.worker).join(', ')} ended and the worker's open tasks are still open; its agent on the host may still be working. Do not merge its work by hand while the agent may still change it.\n${steps.join('\n')}\nThen run ${waitAgain()}.`;
+      }
       return `The worker's remote link is down, and the worker may still be working on its host. Check ${status}, then run ${waitAgain()}.`;
     case 'worker_not_reporting':
     case 'worker_silent':
@@ -503,6 +582,8 @@ export async function waitForTeam(
     questions: TeamWaitQuestion[],
     blockedIds: string[] = [],
     sleepPhase?: TeamSleepState['phase'],
+    endedLinks: ReadonlySet<string> = new Set<string>(),
+    remote: RemoteRound = { names: new Set<string>(), closeCommands: new Map<string, string>() },
   ): TeamWaitResult => ({
     ok: true,
     team,
@@ -513,7 +594,7 @@ export async function waitForTeam(
     tasks,
     workers,
     questions,
-    next: nextStep(reason, team, blockedIds, sleepPhase, questions, workers),
+    next: nextStep(reason, team, blockedIds, sleepPhase, questions, workers, remoteNext(workers, endedLinks, remote)),
   });
 
   // The reported map of the last round; kept when this wait drops its waiter.
@@ -617,6 +698,10 @@ export async function waitForTeam(
       (entry) => !(entry.kind === 'dead' && (entry.worker === recovering || sleeping)),
     );
     const attentionByWorker = new Map(attention.map((entry) => [entry.worker, entry] as const));
+    const endedLinks = new Set(
+      snap.workers.filter((worker) => worker.remoteLink?.state === 'ended').map((worker) => worker.name),
+    );
+    const remote = remoteRound(cfg, snap);
     const deadKeys = new Set(attention.filter((entry) => entry.kind === 'dead').map((entry) => entry.key));
     // A dead entry counts only when the same key was also seen in the previous successful round.
     const visible = attention.filter((entry) => entry.kind !== 'dead' || previousDeadKeys.has(entry.key));
@@ -686,7 +771,7 @@ export async function waitForTeam(
         if (isNew(key)) reported[key] = new Date(at).toISOString();
       }
       await release();
-      return done(reason, at, tasks, workers, openQuestions, blockedIds, cfg.sleep?.phase);
+      return done(reason, at, tasks, workers, openQuestions, blockedIds, cfg.sleep?.phase, endedLinks, remote);
     };
 
     if (cfg.sleep?.phase === 'asleep' || cfg.sleep?.phase === 'partial') return finish('team_asleep');

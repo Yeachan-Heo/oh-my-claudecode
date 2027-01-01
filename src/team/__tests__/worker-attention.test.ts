@@ -961,6 +961,40 @@ describe('deriveWorkerAttention: remote link', () => {
     expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual(['dead']);
   });
 
+  it('gives one remote_disconnected entry saying the agent may still work once an ended link has stayed ended for ten minutes', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'], unchangedSince: minutesAgo(40), remoteLink: link('ended', minutesAgo(10)) })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-1',
+        kind: 'remote_disconnected',
+        reason:
+          'the remote link to build ended 10m ago and the worker still has open tasks; its agent on the host may still be working',
+        since: minutesAgo(10),
+        task_ids: ['1'],
+        key: 'remote_disconnected:worker-1',
+      },
+    ]);
+  });
+
+  it('gives no entry for an ended link before it has been ended for ten minutes, even with a screen still for forty minutes', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'], unchangedSince: minutesAgo(40), remoteLink: link('ended', minutesAgo(9)) })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('gives no entry for an ended link without open tasks', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'], unchangedSince: minutesAgo(40), remoteLink: link('ended', minutesAgo(30)) })],
+      [task('1', 'completed', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
   it('the silence clock starts when a connected link came back, not at the last screen change', () => {
     const fresh = snapshotOf(
       [worker({ name: 'worker-1', unchangedSince: minutesAgo(40), assignedTasks: ['1'], remoteLink: link('connected', minutesAgo(5)) })],

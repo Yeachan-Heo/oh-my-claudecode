@@ -99,17 +99,52 @@ jobs:
       - name: Run functional tests (shard ${{ matrix.shard }}/2)
         run: npm test -- --run --shard=${{ matrix.shard }}/2
 
-      # Runs once, in shard 1, so the tmux smoke test is not run by both shards.
-      - name: Run omc team wait tmux smoke test
+      # Runs once, in shard 1, so the tmux smoke test is not run by both shards. The smoke test builds its own runtime CLI bundle
+      # in its cache, so the bridge/ builds above are not read by it.
+      - name: Run tmux smoke tests (omc team wait, ACP workers, Codex rollout)
         if: matrix.shard == 1
         env:
           OMC_TEAM_TMUX_SMOKE: '1'
-        run: npx vitest run src/team/__tests__/team-tmux-smoke.test.ts -t "wakes omc team wait"
+        run: npx vitest run src/team/__tests__/team-tmux-smoke.test.ts -t "wakes omc team wait|carries a worker question|runs a gemini worker over ACP from start to completed|waits for a permission answer typed into the pane over ACP|reads a Codex worker whose turn ends on a usage limit"
 
       # Runs once, in shard 1: the benchmark is serialized and must not share the runner pool with another shard.
       - name: Run subagent-lock performance test
         if: matrix.shard == 1
         run: npm exec vitest -- run tests/perf/subagent-lock.bench.ts --fileParallelism=false --maxWorkers=1
+
+  # The host-reboot test runs in its own job with the same conditions as test-shard. It runs the whole file, not a name filter, and
+  # with OMC_TEAM_TMUX_SMOKE=1 the file fails when tmux is missing, so the job cannot pass with every case skipped. The file builds its
+  # own runtime CLI bundle in its cache, so the bridge/ builds of test-shard are not needed here.
+  team-restart-tmux:
+    name: Team restart tmux test (host reboot, Linux)
+    if: github.event_name != 'push' || github.ref_type != 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install tmux
+        timeout-minutes: 5
+        run: |
+          command -v tmux || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
+
+      - name: Run team restart tmux test (host reboot, all cases)
+        env:
+          OMC_TEAM_TMUX_SMOKE: '1'
+        run: npx vitest run src/team/__tests__/team-restart-e2e.test.ts
 
   # The release job runs the full suite unsharded on Node 24, while test-shard runs it in two shards on Node 20. Run the
   # release command on pull requests to main so a release PR sees the Node 24-only failures before a tag is pushed.
@@ -154,16 +189,16 @@ jobs:
       - name: Run functional tests (unsharded, Node 24)
         run: npm test -- --run
 
-  # Required check. Passes only when every shard and the Node 22 fallback job succeeded; fails when one failed, was cancelled, or was skipped.
+  # Required check. Passes only when every shard, the Node 22 fallback job and the host-reboot job succeeded; fails when one failed, was cancelled, or was skipped.
   test:
     name: Test
     if: always() && (github.event_name != 'push' || github.ref_type != 'tag')
-    needs: [test-shard, sqlite-fallback]
+    needs: [test-shard, sqlite-fallback, team-restart-tmux]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every test shard to succeed
-        run: test "${{ needs.test-shard.result }}" = "success" && test "${{ needs.sqlite-fallback.result }}" = "success"
+        run: test "${{ needs.test-shard.result }}" = "success" && test "${{ needs.sqlite-fallback.result }}" = "success" && test "${{ needs.team-restart-tmux.result }}" = "success"
 
   # The stores fall back to node:sqlite when better-sqlite3 does not load (scripts/lib/sqlite-engine.mjs). The `test-shard` jobs
   # run on Node 20, where that fallback does not exist, so this job runs the fallback suites on Node 22. There they fail, not
@@ -324,10 +359,11 @@ jobs:
           -t "legacy.*lock"
 
       # The nested-snapshot case has a file of its own: the rest of local-worktree.test.ts uses mkfifo and symlinks.
-      - name: Run Windows sandbox nested-snapshot test
+      - name: Run Windows sandbox nested-snapshot and letter-case merge tests
         run: >-
           npx vitest run --fileParallelism=false
           src/features/sandbox/__tests__/local-worktree-nested-snapshot.test.ts
+          src/features/sandbox/__tests__/merge-letter-case.test.ts
 
   native-fusion:
     name: Native fusion (Node ${{ matrix.node }}, ${{ matrix.os }})
