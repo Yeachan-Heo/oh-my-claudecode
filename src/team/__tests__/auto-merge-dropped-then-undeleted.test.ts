@@ -26,9 +26,9 @@ describe('a worker that kept a part of a dropped removal and squashed its commit
     git(cwd, 'commit', '--allow-empty', '-m', 'Write files');
   };
 
-  interface Steps { removed?: Record<string, string | null>; kept: Record<string, string | null>; between?: Array<Record<string, string | null>>; later?: Array<Record<string, string | null>> }
+  interface Steps { removed?: Record<string, string | null>; kept: Record<string, string | null>; between?: Array<Record<string, string | null>>; later?: Array<Record<string, string | null>>; conflict?: boolean }
 
-  async function run({ removed = { 'x.ts': textWith([]) }, kept, between = [], later = [] }: Steps): Promise<string> {
+  async function run({ removed = { 'x.ts': textWith([]) }, kept, between = [], later = [], conflict = false }: Steps): Promise<string> {
     const cwd = fixture.workers[0]!.worktreePath;
     write(config.repoRoot, { 'x.ts': ALL, 'y.ts': ALL.replaceAll('export', 'const y; export') });
     const before = { 'x.ts': ALL, 'y.ts': ALL.replaceAll('export', 'const y; export') };
@@ -49,6 +49,15 @@ describe('a worker that kept a part of a dropped removal and squashed its commit
     git(config.repoRoot, 'reflog', 'expire', '--expire=all', '--all');
     git(cwd, 'reset', '--soft', base);
     git(cwd, 'commit', '--allow-empty', '-m', 'Squash the work');
+    if (conflict) {
+      // The leader has the whole removal again for a while, but the worker conflicts with it in another file.
+      write(cwd, { 'own.txt': 'text of the worker\n' });
+      write(config.repoRoot, { ...removed, 'own.txt': 'text of the leader\n' });
+      await poll(handle);
+      expect(git(config.repoRoot, 'show', `${config.leaderBranch}:own.txt`)).toBe('text of the leader');
+      git(config.repoRoot, 'reset', '--hard', base);
+      git(config.repoRoot, 'reflog', 'expire', '--expire=all', '--all');
+    }
     for (const files of later) write(cwd, files);
     commit(cwd, 'newer.txt', 'newer work\n');
     await poll(handle);
@@ -63,12 +72,17 @@ describe('a worker that kept a part of a dropped removal and squashed its commit
     ['it and renamed the file', { kept: { 'x.ts': KEPT }, later: [{ 'x.ts': null, 'renamed.ts': KEPT }] }],
     ['one of two removed files', { removed: { 'x.ts': null, 'y.ts': null }, kept: { 'x.ts': null } }],
     ['the lines of one of two files', { removed: { 'x.ts': textWith([]), 'y.ts': null }, kept: { 'x.ts': KEPT } }],
+    ['one of three removed lines, after a merge that conflicted while the leader had the removal again', { kept: { 'x.ts': KEPT }, conflict: true }],
+    ['one of two removed files, after a merge that conflicted while the leader had the removal again', {
+      removed: { 'x.ts': null, 'y.ts': null }, kept: { 'x.ts': null }, conflict: true,
+    }],
   ] as Array<[string, Steps]>)('holds it while it keeps %s', async (_name, steps) => {
     expect(await run(steps)).toBe('held');
   });
 
   it.each([
     ['put the line back', { kept: { 'x.ts': KEPT }, later: [{ 'x.ts': ALL }] }],
+    ['put the line back after a merge that conflicted while the leader had the removal again', { kept: { 'x.ts': KEPT }, conflict: true, later: [{ 'x.ts': ALL }] }],
     ['put the line back and then took it out itself', { kept: { 'x.ts': KEPT }, later: [{ 'x.ts': ALL }, { 'x.ts': KEPT }] }],
     ['put the file back and then took it out itself', {
       removed: { 'x.ts': null, 'y.ts': null }, kept: { 'x.ts': null }, later: [{ 'x.ts': ALL }, { 'x.ts': null }],
