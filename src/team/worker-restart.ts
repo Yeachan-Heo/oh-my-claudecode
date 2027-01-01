@@ -3,6 +3,7 @@ import { containerRuntimeOfBinary } from './container-launch.js';
 import { assertHostRecordedLaunch, recordContainerLaunch } from './container-launch-record.js';
 import { removeWorkerContainer } from './model-contract.js';
 import { readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
+import { parkRemoteWorker } from './remote-launch.js';
 import { resolveRuntimeCliPath } from './runtime-owner-client.js';
 import type { TeamConfig, WorkerInfo, WorkerLaunchDescriptor } from './types.js';
 import { withTeamInstanceLifecycleLock } from './team-instance.js';
@@ -108,13 +109,15 @@ async function waitForProviderDeath(attempt: WorkerLaunchAttempt): Promise<boole
 
 /**
  * Stops the provider of one worker and returns only once its launch receipt proves it dead.
+ * A remote worker's agent runs on its host, so the host stops it before the panel is killed; a host that does not
+ * confirm that, or reports the worker missing, leaves the panel running.
  * Refuses while the team is busy or shutting down, and when the provider state is unknown.
  */
 export async function stopWorkerProvider(
   teamName: string,
   cwd: string,
   config: TeamConfig,
-  worker: ProviderLivenessWorker,
+  worker: WorkerInfo,
 ): Promise<WorkerRestartResult> {
   const fresh = await readRevisionedTeamConfig(teamName, cwd);
   if (!fresh) return { ok: false, error: 'team_not_found' };
@@ -124,6 +127,18 @@ export async function stopWorkerProvider(
   const attempt = await loadWorkerAttempt(teamName, cwd, config.instance_id, worker);
   if (!attempt) return { ok: false, error: 'worker_liveness_unknown' };
   const liveness = await observeWorkerLaunchProvider(attempt);
+  if (liveness !== 'alive' && liveness !== 'dead') return { ok: false, error: 'worker_liveness_unknown' };
+
+  // Parked only once the panel state is known: an unknown state leaves the host untouched.
+  if (worker.remote) {
+    try {
+      const parked = await parkRemoteWorker(worker, { teamName, cwd: config.leader_cwd ?? cwd });
+      if (parked.missing) return { ok: false, error: 'worker_stop_unverified' };
+    } catch {
+      return { ok: false, error: 'worker_stop_unverified' };
+    }
+  }
+
   if (liveness === 'dead') {
     // A dead runtime client does not prove that its container stopped, so the container is removed here too.
     try {
@@ -133,7 +148,6 @@ export async function stopWorkerProvider(
     }
     return { ok: true };
   }
-  if (liveness !== 'alive') return { ok: false, error: 'worker_liveness_unknown' };
 
   // A refused fence or an unverified termination is left to the death check below.
   try {
