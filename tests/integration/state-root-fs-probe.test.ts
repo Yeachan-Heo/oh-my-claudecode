@@ -289,6 +289,8 @@ function homeSuperproject(): { home: string; src: string } {
   execFileSync('git', ['-C', lib, 'commit', '-q', '-m', 'init'], { env: git, stdio: 'ignore' });
   execFileSync('git', ['init', '-q', home], { env: git, stdio: 'ignore' });
   execFileSync('git', ['-C', home, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', lib, 'sub'], { env: git, stdio: 'ignore' });
+  // `submodule add` records the library path as origin. Without origin the project identifier is named by the path, as identifierOf expects.
+  execFileSync('git', ['-C', join(home, 'sub'), 'remote', 'remove', 'origin'], { env: git, stdio: 'ignore' });
   const src = join(home, 'sub', 'src');
   mkdirSync(src, { recursive: true });
   return { home, src };
@@ -351,8 +353,11 @@ describe('memory backup launch under a HOME that is a repository or a symlink', 
     const repo = join(home, 'repo');
     mkdirSync(repo);
     execFileSync('git', ['init', '-q', repo], { stdio: 'ignore' });
+    const url = 'https://example.invalid/repo.git';
+    execFileSync('git', ['-C', repo, 'remote', 'add', 'origin', url], { stdio: 'ignore' });
     const memoryOmc = join(repo, '.omc');
-    writeSnapshot(memoryOmc, identifierOf(repo), '.', SNAPSHOT_TIME);
+    // With an origin the project identifier is named by the origin URL, so the expected name does not depend on how the path is written.
+    writeSnapshot(memoryOmc, `${basename(repo)}-${hashOf(url)}`, '.', SNAPSHOT_TIME);
     const env: Record<string, string> = { OMC_MEMORY_BACKUP: '1' };
     const spawned: unknown[][] = [];
     const spawn = (...args: unknown[]) => { spawned.push(args); return { on: () => {}, unref: () => {} }; };
