@@ -175,8 +175,16 @@ describe('undoChange', () => {
     const later = [lineHunks('A\nC\n', 'X\n')];
     expect(undoChange('X\n', hunks, later)).toEqual({ ok: false, reason: 'later' });
     expect(undoChange('X\n', hunks, later, { appendAtEnd: true })).toEqual({ ok: true, text: 'X\nB\n' });
-    // B is there already, and the block still goes back whole.
-    expect(undoChange('X\nB\n', hunks, later, { appendAtEnd: true })).toEqual({ ok: true, text: 'X\nB\nB\n' });
+    // The later change left X as the last line; a B after it is not the text it wrote, so the history does not match.
+    expect(undoChange('X\nB\n', hunks, later, { appendAtEnd: true })).toEqual({ ok: false, reason: 'chain' });
+  });
+
+  it('appends a removed block whole at the end when the same lines are there already', () => {
+    // The later change replaces the lines on both sides of the removed block, so the block goes to the end, B included.
+    const hunks = lineHunks('A\nB\nC\nD\n', 'A\nC\nD\n');
+    const later = [lineHunks('A\nC\nD\n', 'Y\nD\n')];
+    expect(undoChange('Y\nD\n', hunks, later, { appendAtEnd: true })).toEqual({ ok: true, text: 'Y\nD\nB\n' });
+    expect(undoChange('Y\nD\nB\n', hunks, later, { appendAtEnd: true })).toEqual({ ok: true, text: 'Y\nD\nB\nB\n' });
   });
 
   it('appends a removed block whole at the end, repeated and blank lines included', () => {

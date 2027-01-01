@@ -19,6 +19,7 @@ import {
   enabledSinks,
   enqueuePublish,
   listPublishQueue,
+  missingExcludedPaths,
   publishEnabled,
   publishExcludedBy,
   publishQueueDir,
@@ -271,6 +272,15 @@ describe('OMC_MEMORY_PUBLISH_EXCLUDE', () => {
     expect(enabledWith(join(loop, 'project'))).toBe(false);
     // The real name of the project is not known here, so a name in the list may be it.
     expect(enabledWith('other', loop)).toBe(false);
+  });
+
+  it('does not report a path that cannot be worked out as missing', () => {
+    const loop = join(base, 'loop');
+    const missing = join(base, 'missing');
+    symlinkSync(loop, loop, 'junction');
+    writeFileSync(join(base, 'notes'), '');
+    const belowFile = join(base, 'notes', 'secret');
+    expect(missingExcludedPaths({ OMC_MEMORY_PUBLISH_EXCLUDE: `${loop}, ${missing}, ${belowFile}` })).toEqual([missing, belowFile]);
   });
 
   it('matches another letter case only where the file system does', () => {

@@ -1209,6 +1209,10 @@ describe('team wait: mail retry', () => {
   const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
   const redrive = redriveMocks.redriveMailboxNotifications;
 
+  beforeEach(() => {
+    redrive.mockClear();
+  });
+
   afterEach(() => {
     redrive.mockClear();
     redrive.mockResolvedValue({ attempted: 0, notified: 0 });

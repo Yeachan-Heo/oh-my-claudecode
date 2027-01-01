@@ -186,6 +186,8 @@ vi.mock('../external-push-guard.js', async (importOriginal) => {
 
 vi.mock('../model-contract.js', async (importOriginal) => ({
   assertSandboxAllowsWorktreeFlow: vi.fn(),
+  // The worker overlay asks the contract whether the agent runs in prompt mode; it is the real function here.
+  isPromptModeAgent: (await importOriginal<typeof import('../model-contract.js')>()).isPromptModeAgent,
   buildWorkerArgv: modelContractMocks.buildWorkerArgv,
   clearResolvedPathCache: modelContractMocks.clearResolvedPathCache,
   resolveValidatedBinaryPath: modelContractMocks.resolveValidatedBinaryPath,

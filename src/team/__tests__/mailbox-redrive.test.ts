@@ -241,7 +241,7 @@ describe('mailbox redrive', () => {
       teamName,
       recipient: 'worker-1',
       triggerMessage: 'trigger-msg-1',
-    }));
+    }), expect.anything());
   });
 
   it('makes no attempt for a request that is less than 30 s old', async () => {
@@ -312,7 +312,7 @@ describe('mailbox redrive', () => {
     expect(requests).toHaveLength(1);
     expect(requests[0]).toMatchObject({ message_id: 'msg-1', pane_id: '%1', last_reason: 'notification_not_started' });
     expect(mailboxMocks.attempt).toHaveBeenCalledTimes(1);
-    expect(mailboxMocks.attempt).toHaveBeenCalledWith(expect.objectContaining({ requestId: requests[0]?.request_id }));
+    expect(mailboxMocks.attempt).toHaveBeenCalledWith(expect.objectContaining({ requestId: requests[0]?.request_id }), expect.anything());
   });
 
   it('makes one attempt for the oldest of three pending requests and none for the rest after a success', async () => {
@@ -335,7 +335,7 @@ describe('mailbox redrive', () => {
     expect(first).toEqual({ attempted: 1, notified: 1 });
     expect(second).toEqual({ attempted: 0, notified: 0 });
     expect(mailboxMocks.attempt).toHaveBeenCalledTimes(1);
-    expect(mailboxMocks.attempt).toHaveBeenCalledWith(expect.objectContaining({ requestId: oldest?.request_id }));
+    expect(mailboxMocks.attempt).toHaveBeenCalledWith(expect.objectContaining({ requestId: oldest?.request_id }), expect.anything());
   });
 
   it('retargets a pending request to the configured pane before the attempt', async () => {

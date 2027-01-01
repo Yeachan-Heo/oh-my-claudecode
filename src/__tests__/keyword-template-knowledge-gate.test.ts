@@ -13,7 +13,8 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const TEMPLATE_ROOT = realpathSync.native(mkdtempSync(join(tmpdir(), 'keyword-template-knowledge-gate-')));
 const TEMPLATE_PATH = join(TEMPLATE_ROOT, 'hooks', 'keyword-detector.mjs');
 const GATE_START = '[OMC CONTEXT: knowledge]';
-const KNOWLEDGE_PROMPT = 'ultragoal: przygotuj raport o rynku i strategię dla interesariuszy';
+// ultragoal is explicit-only: a bare `ultragoal:` prefix does not start it, so the prompt names an activation verb.
+const KNOWLEDGE_PROMPT = 'use ultragoal: przygotuj raport o rynku i strategię dla interesariuszy';
 
 interface HookOutput {
   hookSpecificOutput?: { additionalContext?: string };

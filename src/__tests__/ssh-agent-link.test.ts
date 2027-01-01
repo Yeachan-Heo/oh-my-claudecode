@@ -103,9 +103,10 @@ function sessionEnv(agent: string | undefined, extra: NodeJS.ProcessEnv = {}): N
 const PRE_TOOL_HOOK = fileURLToPath(new URL('../../scripts/pre-tool-enforcer.mjs', import.meta.url));
 
 // The stdout of the PreToolUse hook for one Bash call. An env entry set to undefined is removed, so the hook sees the variable as unset.
-function runBashHook(env: NodeJS.ProcessEnv): string {
+// The advisory throttle keeps one message per session for a cooldown, so each caller picks its own session to see the same first answer.
+function runBashHook(env: NodeJS.ProcessEnv, sessionId = 'ssh-agent-link-session'): string {
   const hookEnv = Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined));
-  const payload = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, cwd: root, session_id: 'ssh-agent-link-session' };
+  const payload = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, cwd: root, session_id: sessionId };
   const result = spawnSync(process.execPath, [PRE_TOOL_HOOK], { cwd: root, env: hookEnv, input: JSON.stringify(payload), encoding: 'utf8' });
   return result.stdout;
 }
@@ -319,9 +320,9 @@ describe.skipIf(process.platform === 'win32')('ssh-agent-link', () => {
     const aPath = join(root, 'agent-a.sock');
     const a = await listen(aPath);
     await closeServer(a);
-    // No answer file: the tmux stub exits with an error.
-    const withLink = runBashHook(sessionEnv(aPath));
-    const withoutLink = runBashHook(sessionEnv(aPath, { OMC_SSH_AGENT_LINK: undefined }));
+    // No answer file: the tmux stub exits with an error. Separate sessions, so the second run is not throttled by the first.
+    const withLink = runBashHook(sessionEnv(aPath), 'ssh-agent-link-with');
+    const withoutLink = runBashHook(sessionEnv(aPath, { OMC_SSH_AGENT_LINK: undefined }), 'ssh-agent-link-without');
     expect(withLink).toBe(withoutLink);
   });
 });

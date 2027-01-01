@@ -699,7 +699,7 @@ describe('cron command surface', () => {
   it('lists a job whose run history cannot be read, with the reason, and the other jobs', async () => {
     writeScript('.omc/cron-scripts/disk.sh', 'true\n');
     const env = { runner: fakeHost('').runner, platform: 'linux' as const, execPath: '/usr/bin/node', cliPath: '/opt/omc/bin/omc.js' };
-    expect(cron.addCronJob({ cwd, name: 'disk', cron: '0 * * * *', script: '.omc/cron-scripts/disk.sh' }, env).exitCode).toBe(0);
+    expect(cron.addCronJob({ cwd, name: 'disk', cron: '0 * * * *', script: '.omc/cron-scripts/disk.sh', platforms: ['slack'] }, env).exitCode).toBe(0);
     // A history path that is a directory cannot be read as a file.
     mkdirSync(join(cwd, '.omc', 'cron', 'disk.history.jsonl'), { recursive: true });
     const writes: string[] = [];

@@ -2135,7 +2135,9 @@ describe('recovery of a parked worker', () => {
 });
 
 describe('recovery onto a Codex folder trust dialog', () => {
-  const trustDialog = 'Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No, quit\n';
+  // Codex's folder dialog, as Codex 0.177 draws it. The startup wait stops at it and reports codex_workspace_untrusted; the
+  // legacy "Do you trust the contents of this directory?" dialog is answered with its first choice instead, so it is not used here.
+  const trustDialog = 'Trust this folder? Codex can read, edit, and run files here, subject to your permission settings.\n› 1. Trust and continue\n  2. Quit\n';
 
   it('ends a worker with a pending task as worker_startup_not_ready, with one start and no active recovery', async () => {
     cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'recovery-codex-trust-')));

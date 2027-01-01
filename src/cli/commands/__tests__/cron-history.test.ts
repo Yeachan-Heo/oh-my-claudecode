@@ -130,7 +130,7 @@ describe('missed runs before a new run starts', () => {
     const gap = unrecordedRuns(rows, timing, new Date(2026, 11, 30, 12, 2, 30));
 
     expect(gap?.count).toBe(1);
-    expect(gap?.last).toBe(new Date(2026, 11, 30, 12, 1).toISOString());
+    expect(gap?.last).toEqual(new Date(2026, 11, 30, 12, 1));
   });
 });
 

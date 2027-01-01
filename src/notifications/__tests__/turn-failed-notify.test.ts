@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 // The platform stub: the dispatcher records the platforms it is asked to send to.
-type DispatchCall = [unknown, string, { message: string }, Set<string>];
+// dispatchNotifications(config, event, payload, platformMessages?, platforms?): platforms is the fifth argument.
+type DispatchCall = [unknown, string, { message: string }, Map<string, string> | undefined, Set<string>];
 const mockDispatch = vi.fn<(...args: DispatchCall) => Promise<unknown>>(async () => ({
   anySuccess: false,
   results: [],
@@ -50,7 +51,7 @@ const ENV_KEYS = ["HOME", "USERPROFILE", "OMC_TELEGRAM", "OMC_SLACK", "OMC_CHANN
 /** The platforms the dispatcher was asked to send to by the one call the test made. */
 function sentPlatforms(): string[] {
   expect(mockDispatch).toHaveBeenCalledTimes(1);
-  return [...mockDispatch.mock.calls[0][3]].sort();
+  return [...mockDispatch.mock.calls[0][4]].sort();
 }
 
 describe("turn-failed is sent only when its entry is enabled", () => {

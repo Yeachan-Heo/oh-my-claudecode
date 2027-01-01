@@ -210,7 +210,12 @@ describe('omc event-rules command', () => {
 
   it('saves a rule off and names the test command', async () => {
     expect(await add('pr-rule', addOptions({ session: 'sess-1', author: 'alice' }))).toBe(0);
-    expect(logs).toEqual(['rule pr-rule added, off. Check it with: omc event-rules test pr-rule']);
+    // A session target also says what the session must do to be woken; no waiter record exists here, so it is not listening.
+    expect(logs).toEqual([
+      'rule pr-rule added, off. Check it with: omc event-rules test pr-rule',
+      'The session must run with OMC_EVENT_WATCH=1. It listens for 12 hours after each turn.',
+      'The session is not listening now. It starts listening after its next turn.',
+    ]);
     const { rules } = listRules(file);
     expect(rules).toHaveLength(1);
     expect(rules[0]).toMatchObject({ name: 'pr-rule', enabled: false, filter: { author: 'alice' }, maxRunsPerDay: 10 });

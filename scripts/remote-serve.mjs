@@ -19,7 +19,7 @@ import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
 import { createReadStream, createWriteStream, existsSync, rmSync } from 'fs';
 import { homedir } from 'os';
-import { dirname, isAbsolute, join } from 'path';
+import { basename, dirname, isAbsolute, join } from 'path';
 import { PassThrough } from 'stream';
 import { pipeline } from 'stream/promises';
 import { isatty } from 'tty';
@@ -91,6 +91,8 @@ let body;
 let earlyBody;
 // The lines of worker_sync: the bytes after its request line, then the rest of stdin. Ending them ends the sync, not the agent.
 let syncInput;
+// Set when stdin ends. The end can come before the body's file is open, so takeBody checks it then: a body still short is refused.
+let stdinEnded = false;
 
 // A caller that has gone away must not fail the run's last write.
 process.stdout.on('error', () => {});
@@ -340,10 +342,9 @@ function isPlainObject(value) {
 }
 
 /** The built module of the worker host. A build without it cannot run remote workers. */
-async function loadBuilt(name) {
-  const path = join(PACKAGE_ROOT, 'dist', 'team', name);
+async function loadBuilt(path) {
   if (!existsSync(path)) {
-    throw new RemoteError('capability_unsupported', `this OMC install has no build (dist/team/${name}), so it cannot run remote workers`);
+    throw new RemoteError('capability_unsupported', `this OMC install has no build (dist/team/${basename(path)}), so it cannot run remote workers`);
   }
   return import(pathToFileURL(path).href);
 }
@@ -422,6 +423,7 @@ function takeBody(size, file) {
       take(chunk);
     }
     if (left === 0) complete();
+    else if (stdinEnded) abort(new RemoteError('bad_request', 'the request ended before its body'));
     else if (body !== undefined && !sink.writableNeedDrain) process.stdin.resume();
   });
 }
@@ -434,7 +436,7 @@ async function runWorkerOp(op, request) {
   const workerId = request.worker_id;
   switch (op) {
     case 'worker_probe': {
-      const host = await loadBuilt('remote-host-probe.js');
+      const host = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-host-probe.js'));
       emit(await host.workerProbe({ ...request, grant }));
       break;
     }
@@ -443,14 +445,14 @@ async function runWorkerOp(op, request) {
       if (isPlainObject(request.spec) && request.spec.grant !== undefined && request.spec.grant !== grant) {
         throw new RemoteError('worker_not_found', 'the spec names another grant');
       }
-      const host = await loadBuilt('remote-host.js');
+      const host = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-host.js'));
       emit(await host.workerPrepare({ grant, worker_id: workerId, spec: request.spec }));
       break;
     }
     case 'worker_put': {
       const kind = request.kind;
       if (kind !== 'bundle' && kind !== 'file') throw new RemoteError('bad_request', 'kind must be bundle or file');
-      const protocol = await loadBuilt('remote-protocol.js');
+      const protocol = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-protocol.js'));
       const limit = kind === 'bundle' ? protocol.REMOTE_BUNDLE_MAX_BYTES : protocol.REMOTE_FILE_MAX_BYTES;
       const { size } = request;
       if (!Number.isSafeInteger(size) || size < 0) throw new RemoteError('bad_request', 'size must be a number of bytes');
@@ -461,14 +463,14 @@ async function runWorkerOp(op, request) {
         throw new RemoteError('bad_request', 'sha256 must be 64 lowercase hex digits');
       }
       if (kind === 'file' && typeof request.path !== 'string') throw new RemoteError('bad_request', 'path must be a string');
-      const store = await loadBuilt('remote-host-store.js');
+      const store = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-host-store.js'));
       // A file goes to a prepared worker of this grant. A bundle comes before the spec, so only the worker id is checked first.
       if (kind === 'file') store.requireGrantSpec(workerId, grant);
       else store.readGrantSpec(workerId, grant);
       const staged = store.stagingPath();
       try {
         await takeBody(size, staged);
-        const host = await loadBuilt('remote-host.js');
+        const host = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-host.js'));
         emit(await host.storeUpload({ grant, worker_id: workerId, kind, path: request.path, sha256: request.sha256, staged }));
       } catch (error) {
         rmSync(staged, { force: true });
@@ -477,7 +479,7 @@ async function runWorkerOp(op, request) {
       break;
     }
     case 'worker_get': {
-      const host = await loadBuilt('remote-host.js');
+      const host = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-host.js'));
       const opened = await host.openDownload({
         grant,
         worker_id: workerId,
@@ -505,7 +507,7 @@ async function runWorkerOp(op, request) {
       break;
     }
     case 'worker_state': {
-      const host = await loadBuilt('remote-host-run.js');
+      const host = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-host-run.js'));
       emit(host.workerState(workerId, grant));
       break;
     }
@@ -518,7 +520,7 @@ async function runWorkerOp(op, request) {
           throw new RemoteError('bad_request', `${field} must be a string`);
         }
       }
-      const host = await loadBuilt('remote-host-run.js');
+      const host = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-host-run.js'));
       emit(await host.workerStart({
         grant,
         worker_id: workerId,
@@ -530,7 +532,7 @@ async function runWorkerOp(op, request) {
       break;
     }
     case 'worker_sync': {
-      const host = await loadBuilt('remote-host-sync.js');
+      const host = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-host-sync.js'));
       // Its lines go to stdout. It ends when its input ends, and the agent it serves keeps running.
       await host.runHostSync({
         grant,
@@ -543,7 +545,7 @@ async function runWorkerOp(op, request) {
       break;
     }
     case 'worker_stop': {
-      const host = await loadBuilt('remote-host-stop.js');
+      const host = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-host-stop.js'));
       emit(await host.workerStop({ grant, worker_id: workerId, mode: request.mode, fetched_head: request.fetched_head }));
       break;
     }
@@ -557,7 +559,7 @@ async function runWorkerOp(op, request) {
 async function attachWorker(workerId) {
   try {
     if (!allowedOps(grant).includes('worker')) throw new RemoteError('op_not_allowed', 'the grant does not allow worker operations');
-    const store = await loadBuilt('remote-host-store.js');
+    const store = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-host-store.js'));
     store.requireGrantSpec(workerId, grant);
     if (!isatty(0) || !isatty(1)) throw new RemoteError('pty_required', 'worker-attach needs a terminal; connect with ssh -t');
   } catch (error) {
@@ -625,6 +627,7 @@ function onStdinGone() {
     fail('bad_request', 'stdin ended before a request line');
     return;
   }
+  stdinEnded = true;
   // A body that ends early is refused; its operation closes and removes the file it was writing.
   if (body !== undefined) {
     body.abort(new RemoteError('bad_request', 'the request ended before its body'));

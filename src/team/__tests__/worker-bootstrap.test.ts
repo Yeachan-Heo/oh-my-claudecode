@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, it, expect } from 'vitest';
 import { formatOmcCliInvocation } from '../../utils/omc-cli-rendering.js';
+import { installCustomProviders } from '../custom-providers.js';
 import type { CustomProviderName } from '../providers.js';
 import {
   generateLeaderMailboxTriggerMessage,
@@ -384,9 +385,15 @@ describe('worker-bootstrap', () => {
       expect(geminiOverlay).toContain('milestone');
     });
     it('names a custom provider in its own guidance header, not the claude one', () => {
-      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'acme-llm' as CustomProviderName });
-      expect(overlay).toContain('### Agent-Type Guidance (acme-llm)');
-      expect(overlay).not.toContain('Agent-Type Guidance (claude)');
+      // A custom provider is known to the team runtime only once its config is registered, as loadConfig does at start.
+      installCustomProviders({ 'acme-llm': { binary: 'acme-llm' } });
+      try {
+        const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'acme-llm' as CustomProviderName });
+        expect(overlay).toContain('### Agent-Type Guidance (acme-llm)');
+        expect(overlay).not.toContain('Agent-Type Guidance (claude)');
+      } finally {
+        installCustomProviders({});
+      }
     });
     it('keeps a cursor executor in session after the task transition', () => {
       const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'cursor' });

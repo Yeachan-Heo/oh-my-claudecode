@@ -680,7 +680,8 @@ describe('omc recover offers', () => {
     mkdirSync(join(f.omcRoot, 'state', 'team', 'empty'), { recursive: true });
     writeFileSync(join(f.omcRoot, 'state', 'team', 'notes.txt'), '');
     mkdirSync(join(f.omcRoot, 'state', 'team', 'alpha'));
-    writeFileSync(join(f.omcRoot, 'state', 'team', 'alpha', 'config.json'), JSON.stringify(config));
+    // A team config lists its workers, as omc team writes it; a config without them is unreadable, not a team.
+    writeFileSync(join(f.omcRoot, 'state', 'team', 'alpha', 'config.json'), JSON.stringify({ workers: [], ...config }));
     useFake(f);
     process.env.OMC_RECOVER = '1';
     const auto = captured();
