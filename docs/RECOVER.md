@@ -43,7 +43,7 @@ The host process is recognized by its command line: `claude`; `node` or `bun` ru
 ## Commands
 
 ```
-omc recover list [--json]
+omc recover list [--json] [--teams]
 omc recover resume <session-id...> [--max 10] [--prompt <text>] [--allow-bypass] [--dry-run]
 omc recover auto
 omc recover dismiss <session-id...>
@@ -53,6 +53,7 @@ omc recover dismiss --all
 - `list` shows each interrupted session with its kind and reason. Reason `boot-changed`: the machine restarted after the
   session was last started. Reason `host-exited`: its host process ended in the same boot, for example after a crash or
   a closed terminal. A session whose resume failed is shown at the end of its row as `failed: <reason>`. A dismissed session is not shown.
+  Each interrupted team is shown as `team <name>  interrupted  <workers> workers  <cwd>` (see Teams). `list --json` prints the sessions only; `list --json --teams` prints the teams as a JSON array.
 - `resume` starts `claude --resume <id>` in a detached tmux session named `omc-recover-<first 8 letters or digits of the
   id>`, in the saved directory. It needs `tmux` and `claude` on PATH. The tmux session gets `OMC_RECOVER=1`, so the resumed session records its host again. The plugin root is passed with `--plugin-dir` when
   it is outside the plugin folder of the saved config directory. The saved config directory is set for the resumed session as `CLAUDE_CONFIG_DIR`; with none saved, that variable is removed from its environment. It is taken from `CLAUDE_CONFIG_DIR`, then `OMC_CLAUDE_CONFIG_DIR`, then the part of the transcript path before its last `/projects/`. A directory derived this way (from `OMC_CLAUDE_CONFIG_DIR` or the transcript) that is `~/.claude` is not saved, so the resume uses the default. The
@@ -74,6 +75,7 @@ omc recover dismiss --all
   A session from before the restart whose host cannot be checked, or whose pid another live Claude process has now, is not resumed,
   but its activity counts for the 30-minute limit.
   A crash can cut off the last line of the index or a ledger: `auto` then names the line and stays off until that line is removed.
+- `auto` brings back the interrupted teams first (see Teams), then resumes the sessions. A team's leader is never resumed a second time as a session.
 
 ```
 [Unit]
@@ -102,6 +104,31 @@ the user manager. A user unit may not inherit the shell PATH, so use absolute pa
   command exits 2 (with `--all` too). The other sessions are dismissed as usual.
 
 `OMC_RECOVER_BOOT_TIME` (seconds since the epoch) replaces the current boot time. It exists for tests.
+
+## Teams
+
+A team is listed when it is active and its `host_boot` names this machine in an earlier boot. Its last activity is the newest
+modification time of its config, its leader's transcript, and each helper's transcript, status and heartbeat. A team whose last
+activity is more than 24 h before the boot is `too old; not resumed`.
+
+`auto` handles the teams one at a time, before the sessions. An error in one team does not stop the next:
+
+- `asleep`: nothing is started. The output says `team <name>: asleep; wake it with omc team wake <name>`.
+- `partial`: the helpers are parked as asleep, since the restart ended their processes, and the team stays asleep. The same row is printed.
+- Any other phase (`waking`, `stopping`, or none): the leader is resumed first, in a detached tmux session named as for a session.
+  A wake report is begun before the leader starts, so the leader never reads the report of an earlier wake. The leader gets a
+  prompt that tells it to run `omc team wake <name> --report --wait 100` until every helper is back. The leader takes the same
+  limits and reservation as a session resume. Its pane is then read for up to 60 s: a focused "Resume" offer gets one Enter,
+  any other focused option gets no key. The team is woken with the leader's pane as `ready`, or as `waiting` (or `unknown`), in
+  which case the output names `tmux attach -t <session>`.
+- A leader that cannot be resumed (no restart record on this machine, a dismissed or failed offer, the resume limit, a tmux
+  failure, or a pane that is gone) leaves the team as it is. A wake report that was begun ends with the error `leader_not_resumed`.
+  The output says `team <name>: leader session not resumed; open claude in the project and run omc team takeover <name>`, and the
+  exit code is 2.
+- A wake that refuses ends its wake report with the refusal, so the leader does not wait for it. Its exit code (2 refused, 4 some
+  workers not back) is the exit code of `auto`.
+
+A team config that cannot be read is named, and the sessions are then not resumed, since the team's leader cannot be told apart.
 
 ## Offers
 
@@ -151,7 +178,8 @@ transcript time against the boot time, so this limit stands. A record written wh
 - `1`: `tmux` or `claude` is not on PATH, `auto` runs without `OMC_RECOVER=1`, or `offers.json` is unreadable (`resume`, `auto`
   and `dismiss` refuse; `list` still works and shows every interrupted session). `auto` also exits 1 when its scan is not
   complete. A failed tmux start is also `1`.
-- `2`: the session is not an interrupted session (this includes a session whose host still runs), is `degraded_history`,
+- `4`: a team woken by `auto` has workers that are not back yet (see `omc team wake --report`).
+- `2`: the session is not an interrupted session (this includes a session whose host still runs), is `degraded_history`, a team whose leader was not resumed,
   its saved directory no longer exists, another live process holds its reservation, or its session record changed after the
   scan (nothing is reserved or started). `dismiss` exits 2 for an id that is not an interrupted session, and also when it
   leaves a session held by another live process (`--all` included).
