@@ -4,9 +4,13 @@
  * The checks are pure over `PreflightInput`. Host facts (env, platform, uid) come in through `PreflightHost`, so the
  * caller and the tests decide them explicitly instead of reading the account they run under.
  */
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { codexModelListed, type CodexModelDiscovery } from '../lib/codex-model-discovery.js';
+import { readCodexAccount } from './codex-account-check.js';
 import { getContract, getWorkerEnv, launchSelection, type CliAgentType } from './model-contract.js';
 import { resolveExecutionBackend, type ExecutionBackend } from './container-launch.js';
-import { resolveWorkerPermission } from './worker-permissions.js';
+import { codexWorkerHome, resolveWorkerPermission } from './worker-permissions.js';
 import { cliHomeEnv } from './stage-router.js';
 import { workerRoleOf } from './track-record.js';
 import { parseEnvPassthrough, workerReceivesEnvName } from './worker-launch-ack.js';
@@ -58,6 +62,9 @@ export interface PreflightWorker {
   effort_source: 'role' | 'CLAUDE_CODE_EFFORT_LEVEL' | 'unknown' | null;
 }
 
+/** Warnings from the Codex account. They never block the start. */
+const CODEX_CODES: readonly string[] = ['codex_model_not_listed', 'codex_limit_low'];
+
 /** Codes an operator may list in OMC_TEAM_PREFLIGHT_SKIP. While the check is on, every other check blocks the start. */
 const SKIPPABLE_CODES: readonly string[] = [
   'claude_root_bypass',
@@ -66,7 +73,14 @@ const SKIPPABLE_CODES: readonly string[] = [
   'bin_missing',
   'requires_invalid',
   'project_config_unreadable',
+  ...CODEX_CODES,
 ];
+
+/** A usage window at or above this share of its limit is reported. */
+const CODEX_LIMIT_WARN_PERCENT = 90;
+
+/** The most model names a warning lists. */
+const CODEX_LISTED_MODELS_SHOWN = 10;
 
 /** Variables that tell Claude Code it runs inside a sandbox, where it accepts the bypass flag as root. */
 const SANDBOX_VARIABLES = ['IS_SANDBOX', 'CLAUDE_CODE_BUBBLEWRAP'] as const;
@@ -184,11 +198,16 @@ function adviceNames(names: string[]): string[] {
   return names.filter((name) => WORKER_LAUNCH_ENV_NAME_PATTERN.test(name));
 }
 
-function applySkips(findings: PreflightFinding[], env: NodeJS.ProcessEnv): PreflightFinding[] {
-  const entries = (env.OMC_TEAM_PREFLIGHT_SKIP ?? '')
+/** The entries of OMC_TEAM_PREFLIGHT_SKIP, trimmed, without the empty ones. */
+function skipEntries(env: NodeJS.ProcessEnv): string[] {
+  return (env.OMC_TEAM_PREFLIGHT_SKIP ?? '')
     .split(',')
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0);
+}
+
+function applySkips(findings: PreflightFinding[], env: NodeJS.ProcessEnv): PreflightFinding[] {
+  const entries = skipEntries(env);
   const skipped = new Set(entries.filter((entry) => SKIPPABLE_CODES.includes(entry)));
   const unknown: PreflightFinding[] = [];
   entries.forEach((entry, index) => {
@@ -316,11 +335,118 @@ function requirementFindings(input: PreflightInput, host: PreflightHost): Prefli
   return findings;
 }
 
+/** What the Codex account question needs from the launch: the workers as their launch passes them, and the binaries the start resolved. */
+export interface PreflightExtra {
+  selections?: PreflightWorker[];
+  binaries?: ReadonlyMap<CliAgentType, string>;
+}
+
 export async function runTeamStartPreflight(
   input: PreflightInput,
   host: PreflightHost = {},
+  extra: PreflightExtra = {},
 ): Promise<{ findings: PreflightFinding[] }> {
-  return { findings: localFindings(input, host) };
+  const findings = localFindings(input, host);
+  return { findings: [...findings, ...(await codexAccountFindings(input, host, extra, findings))] };
+}
+
+/**
+ * Warnings from the Codex account that the Codex workers use: the model a worker names and the usage windows of the account.
+ * Asked only when OMC_CODEX_DISCOVERY is 1, on a host backend, when the local checks found no problem, and when the start
+ * resolved a Codex binary. Nothing is asked when both codes are skipped. Each Codex home is asked once, and the homes in parallel.
+ */
+async function codexAccountFindings(
+  input: PreflightInput,
+  host: PreflightHost,
+  extra: PreflightExtra,
+  findings: PreflightFinding[],
+): Promise<PreflightFinding[]> {
+  const env = host.env ?? process.env;
+  const binary = extra.binaries?.get('codex');
+  const skipped = skipEntries(env);
+  if (CODEX_CODES.every((code) => skipped.includes(code))) return [];
+  if (env.OMC_CODEX_DISCOVERY !== '1' || extra.selections === undefined || binary === undefined) return [];
+  if (backendOf(env) !== 'host' || findings.some((finding) => finding.level === 'problem')) return [];
+
+  const perHome = await Promise.all(
+    codexHomeGroups(input, env, extra.selections).map(async (group) =>
+      codexGroupFindings(group, await readCodexAccount({ binary, home: group.home, env: group.env })),
+    ),
+  );
+  return perHome.flat().filter((finding) => !skipped.includes(finding.code));
+}
+
+interface CodexHomeGroup {
+  home: string;
+  env: NodeJS.ProcessEnv;
+  /** Each Codex worker of this home, with the model its launch passes; null when none is passed. */
+  workers: Array<{ name: string; model: string | null }>;
+}
+
+/** The Codex workers grouped by the Codex home their account uses, the same directory the worker permission check reads. */
+function codexHomeGroups(input: PreflightInput, env: NodeJS.ProcessEnv, selections: PreflightWorker[]): CodexHomeGroup[] {
+  const groups = new Map<string, CodexHomeGroup>();
+  for (const selection of selections) {
+    if (selection.agent_type !== 'codex') continue;
+    const cliHome = input.workers.find((worker) => worker.name === selection.name)?.cliHome;
+    const home = codexWorkerHome(env, cliHome);
+    if ('unknown' in home) continue;
+    const dir = home.env.CODEX_HOME?.trim() || join(homedir(), '.codex');
+    const group = groups.get(dir) ?? { home: dir, env: home.env, workers: [] };
+    group.workers.push({ name: selection.name, model: selection.model });
+    groups.set(dir, group);
+  }
+  return [...groups.values()];
+}
+
+function codexGroupFindings(group: CodexHomeGroup, answer: CodexModelDiscovery): PreflightFinding[] {
+  const findings: PreflightFinding[] = [];
+  const modelWorkers = new Map<string, string[]>();
+  for (const worker of group.workers) {
+    if (worker.model === null || codexModelListed(answer, worker.model) !== false) continue;
+    modelWorkers.set(worker.model, [...(modelWorkers.get(worker.model) ?? []), worker.name]);
+  }
+  for (const [model, names] of modelWorkers) {
+    findings.push({
+      level: 'warning',
+      code: 'codex_model_not_listed',
+      message: `${names.join(', ')}: codex does not list the model ${model}.`,
+      fix: `Listed models: ${listedModelsText(answer)}. Change it in team.roleRouting or externalModels.defaults.codexModel.`,
+    });
+  }
+  const names = group.workers.map((worker) => worker.name).join(', ');
+  for (const limit of answer.rateLimits ?? []) {
+    if (limit.usedPercent < CODEX_LIMIT_WARN_PERCENT) continue;
+    const state = limit.usedPercent >= 100 ? 'is used up' : `is ${limit.usedPercent}% used`;
+    const reset = limit.resetsAt === null ? '' : ` and resets at ${localStamp(limit.resetsAt)}`;
+    findings.push({
+      level: 'warning',
+      code: 'codex_limit_low',
+      message: `${names}: the codex ${windowName(limit.minutes)} limit ${state}${reset}.`,
+      fix: 'Wait for the reset or give these tasks to another agent.',
+    });
+  }
+  return findings;
+}
+
+function listedModelsText(answer: CodexModelDiscovery): string {
+  if (answer.models.length === 0) return 'none';
+  const shown = answer.models.slice(0, CODEX_LISTED_MODELS_SHOWN).map((entry) => entry.id);
+  const more = answer.models.length - shown.length;
+  return [shown.join(', '), ...(more > 0 ? [`and ${more} more`] : [])].join(', ');
+}
+
+function windowName(minutes: number | null): string {
+  if (minutes === 300) return '5 hour';
+  if (minutes === 10080) return 'weekly';
+  return 'usage';
+}
+
+/** A Unix time in seconds as local `YYYY-MM-DD HH:MM`. */
+function localStamp(seconds: number): string {
+  const date = new Date(seconds * 1000);
+  const pad = (value: number): string => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 /**
