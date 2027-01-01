@@ -57,7 +57,7 @@ const wikiEvidenceSchema = {
 /** wiki_evidence: attach a source to a claim, read it back with its state, or find files that changed. */
 export const wikiEvidenceTool: ToolDefinition<typeof wikiEvidenceSchema> = {
   name: 'wiki_evidence',
-  description: 'Evidence for wiki claims. attach records a file (its sha256, and a copy up to 1 MiB) or a reference (url, session, command, page) and returns its id. get returns the record and its state: ok, drift (the file changed since attach), missing, or not-hashed. reconcile lists drifted and missing files; with dryRun false it stores the current hashes.',
+  description: 'Evidence for wiki claims. attach records a file (its sha256, and a copy up to 1 MiB) or a reference (url, session, command, page) and returns its id. get returns the record and its state: ok, drift (the file changed since attach), missing, or not-hashed. reconcile lists drifted and missing files; with dryRun false it stores the current hashes and overwrites the saved copies.',
   schema: wikiEvidenceSchema,
   handler: async (args) => {
     // get and a dry reconcile only read. Attach, a reconcile that stores hashes, and any action the schema does not name write.
