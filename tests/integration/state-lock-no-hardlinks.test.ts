@@ -94,10 +94,35 @@ afterAll(() => {
 });
 
 // Removes the empty lock publication a moment after the contender has started retrying.
+// It reports READY before arming the timer, so a cold process start never runs inside
+// the lock artifact's freshness window.
 const RELEASE_SCRIPT = `
 const { unlinkSync } = require('fs');
-setTimeout(() => unlinkSync(process.argv[1]), 300);
+const lockPath = process.argv[1];
+process.stdin.once('data', () => setTimeout(() => {
+  unlinkSync(lockPath);
+  process.exit(0);
+}, 100));
+console.log('READY');
 `;
+
+function startReleaser(target: string) {
+  const child: ChildProcess = spawn(
+    process.execPath,
+    ['-e', RELEASE_SCRIPT, target],
+    { stdio: ['pipe', 'pipe', 'ignore'] },
+  );
+  let output = '';
+  const ready = new Promise<void>((resolve, reject) => {
+    child.stdout?.on('data', (chunk) => {
+      output += chunk;
+      if (output.includes('READY')) resolve();
+    });
+    child.on('exit', () => reject(new Error(`releaser exited before it was ready: ${output}`)));
+  });
+  const exited = new Promise<number | null>((resolve) => child.on('exit', (code) => resolve(code)));
+  return { child, ready, exited };
+}
 
 type Backend = 'owner-file' | 'sqlite';
 
@@ -119,13 +144,17 @@ describe.each(['owner-file', 'sqlite'] as Backend[])('empty lock file on the %s 
 
   it('retries a fresh empty lock file and takes the lock once it is released', async () => {
     const lockPath = join(tmpRoot, `${backend}-fresh.json.mutation.lock`);
+    const releaser = startReleaser(lockPath);
+    await releaser.ready;
+
+    // Stamp the fresh empty publication only once the releaser is running, so its
+    // unlink cannot be delayed past the freshness window by a cold process start.
     writeFileSync(lockPath, '');
-    const releaser = spawn(process.execPath, ['-e', RELEASE_SCRIPT, lockPath], { stdio: 'ignore' });
-    const released = new Promise<number | null>((resolve) => releaser.on('exit', (code) => resolve(code)));
+    releaser.child.stdin?.write('release\n');
 
     const lock = lib.acquireStateFileLockAtPathSync(lockPath, 1000);
     expect(lock, 'a fresh empty publication is held, then free after its release').not.toBeNull();
-    expect(await released).toBe(0);
+    expect(await releaser.exited).toBe(0);
     expect(lib.releaseStateFileLockSync(lock!)).toBe(true);
   }, 30_000);
 
