@@ -316,6 +316,47 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     }
   });
 
+  /** Starts what a tmux server with one pane looks like: a process without a terminal and a child that has one. */
+  async function spawnTerminalServer(cwd: string, env: NodeJS.ProcessEnv, clearPane: boolean): Promise<{ server: number; pane: number }> {
+    const pane = [
+      'import fcntl, os, termios, time',
+      'leader, terminal = os.openpty()',
+      'fcntl.ioctl(terminal, termios.TIOCSCTTY, 0)',
+      'print(os.getpid(), flush=True)',
+      'time.sleep(60)',
+    ].join('\n');
+    const script = [
+      "const { spawn } = require('node:child_process');",
+      `const env = ${clearPane} ? { PATH: process.env.PATH } : process.env;`,
+      `spawn('python3', ['-c', ${JSON.stringify(pane)}], { env, detached: true, stdio: ['ignore', 'inherit', 'ignore'] });`,
+      'setTimeout(() => {}, 60_000);',
+    ].join('\n');
+    const child = track(spawn(process.execPath, ['-e', script], { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'ignore'] }));
+    return { server: child.pid!, pane: Number(String((await once(child.stdout!, 'data'))[0]).trim()) };
+  }
+
+  it.each([
+    ['skips the tmux server of the owner', false, false, false, 'stopped', 'already-dead'],
+    ['skips the tmux server of the owner and ends the hook beside it', false, false, true, 'ours-running', 'terminated'],
+    ['waits for the tmux server of a hook whose pane cleared its environment', true, true, false, 'unknown', 'unknown'],
+  ] as const)('%s, in a team path', async (_name, fromHook, clearPane, beside, status, result) => {
+    const root = tempDir('omc-darwin-terminal-server-');
+    const instanceId = 'darwin-terminal-server';
+    const { pid, startedAt } = await startOwner(true);
+    const env = markedEnv(instanceId);
+    delete env.GIT_PREFIX;
+    const { server, pane } = await spawnTerminalServer(root, fromHook ? { ...env, GIT_PREFIX: '' } : env, clearPane);
+    try {
+      const hook = beside ? await spawnReady(process.execPath, ['-e', READY_SLEEP], root, { ...env, GIT_PREFIX: '' }) : undefined;
+      expect(inspectServiceOwnerGroup(pid, startedAt, startedAt, [root], instanceId).status).toBe(status);
+      await expect(terminateServiceOwnerProcessGroup(pid, startedAt, startedAt, 5_000, [root], instanceId)).resolves.toBe(result);
+      if (hook) await vi.waitFor(() => expect(isAlive(hook.pid!)).toBe(false), { timeout: 5_000 });
+      expect([isAlive(server), isAlive(pane)]).toEqual([true, true]);
+    } finally {
+      if (isAlive(pane)) process.kill(pane, 'SIGKILL');
+    }
+  });
+
   it.each([
     ['gpg-agent', true, 'stopped', 'already-dead'],
     ['ssh-agent', true, 'stopped', 'already-dead'],

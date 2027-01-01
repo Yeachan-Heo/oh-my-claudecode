@@ -188,6 +188,20 @@ function outsideMarkedState(
   return command.some((argument) => GIT_HOOK_NAMES.has(basename(argument))) ? 'hook' : 'unknown';
 }
 
+/** Every ancestor of a process that has a terminal. A tmux server has no terminal of its own, but its panes have one. */
+function terminalAncestorPids(entries: ReadonlyMap<number, DarwinProcessEntry>): Set<number> {
+  const ancestors = new Set<number>();
+  for (const entry of entries.values()) {
+    if (!hasControllingTerminal(entry.tty) || entry.stat.startsWith('Z') || entry.stat.startsWith('X')) continue;
+    let parent = entry.ppid;
+    while (parent > 1 && !ancestors.has(parent)) {
+      ancestors.add(parent);
+      parent = entries.get(parent)?.ppid ?? 0;
+    }
+  }
+  return ancestors;
+}
+
 /** PIDs of this process and its ancestors; never a hook left behind by the owner. */
 function inspectorProcessPids(entries: ReadonlyMap<number, DarwinProcessEntry>): Set<number> {
   const pids = new Set<number>([process.pid]);
@@ -218,6 +232,7 @@ export function inspectDarwinFencedHooks(context: DarwinFencedHookContext, exclu
     const listing = readDarwinProcessListing();
     if (!listing) return { status: 'unknown' };
     const inspectorPids = inspectorProcessPids(listing.entries);
+    const terminalAncestors = terminalAncestorPids(listing.entries);
     const members: OwnerGroupMember[] = [];
     let exited = false;
     for (const entry of listing.entries.values()) {
@@ -270,6 +285,11 @@ export function inspectDarwinFencedHooks(context: DarwinFencedHookContext, exclu
           else if (typeof cwd !== 'string') outside = 'unknown';
           else if (context.teamRoots.some((root) => pathIsWithinRoot(cwd, root))) outside = 'hook';
           else outside = outsideMarkedState(entry, listing.entries, environment, context.marker, native);
+          // A tmux server holds a user's sessions. One that a hook started looks like a hook, so cleanup waits for it.
+          if (outside === 'hook' && terminalAncestors.has(entry.pid)) {
+            outside = isMarkedHook(environment, context.marker)
+              || hasMarkedGitAbove(entry, listing.entries, context.marker, native) ? 'unknown' : 'skip';
+          }
         } catch {
           return { status: 'unknown' };
         }
