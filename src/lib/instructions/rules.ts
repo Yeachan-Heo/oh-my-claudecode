@@ -7,6 +7,8 @@ import { createHash } from 'crypto';
 import { redactTokens } from '../../notifications/redact.js';
 import { directiveId, isDirectiveActive } from '../../hooks/project-memory/directive-lifecycle.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
+import { PRIVATE_KEY_BLOCK } from './file.js';
+import { maskKeyShapes } from '../../../scripts/lib/credential-shapes.mjs';
 
 export interface InstructionRule {
   /** Stable id: the directive id, or a hash of the note text. */
@@ -15,6 +17,27 @@ export interface InstructionRule {
   text: string;
 }
 
+// A GitHub installation token with a JWT. redactTokens stops at its first dot, so maskKeys joins the parts to one word. A name such as
+// `TOKEN` at its end stays readable for redactTokens. Without the dots the first part is consumed all the same, so no text is searched again
+// from the middle and the time stays linear.
+const GITHUB_JWT = /(?<![A-Za-z0-9])ghs_(?:\d+_)?eyJ(?:[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*[A-Za-z0-9-]|[A-Za-z0-9_-]*[A-Za-z0-9-])/g;
+// The GitHub and Slack rules of redactTokens stop inside some tokens: the part of a token that they leave after their mask. A `_` at its
+// end can be Markdown emphasis and stays.
+const UNMASKED_TAIL = /(gh[pos]_|github_pat_|xox[bpae]-|xapp-)\*{4}[A-Za-z0-9_-]*[A-Za-z0-9-]/g;
+// The pattern of a `<hex>.<chars>` key does not look after a `=` or before the end of a sentence.
+const HEX_EDGES = /=(?=[0-9a-f]{24})|(?<=[A-Za-z0-9_-])(?=\.+(?![A-Za-z0-9_.-]))/g;
+
+// A NUL is a word boundary for every pattern.
+const maskKeys = (text: string, keyShapes?: boolean): string => {
+  const tokens = redactTokens(text.replace(GITHUB_JWT, (token) => token.replaceAll('.', '_')), { tokenShapedAuthorization: true, keyShapes });
+  return maskKeyShapes(tokens.replace(UNMASKED_TAIL, '$1****').replace(HEX_EDGES, '$&\0')).replaceAll('\0', '');
+};
+
+// The `_` of Markdown emphasis and the end of a sentence hide the edge of a key from the patterns. An `_` can also be a part of the key, so
+// the opening edges are read in two ways: at the start of a word, and after any other character than a letter, a digit or `_`.
+const OPENING_EDGES = [/(?<![A-Za-z0-9_.-])[_.-]*_(?=[A-Za-z0-9])/g, /(?<![A-Za-z0-9_])_+(?=[A-Za-z0-9])/g];
+const CLOSING_EDGE = /(?<=[A-Za-z0-9-])(?=[_.]+(?![A-Za-z0-9_.-]))/g;
+
 const RULE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 function sha1(text: string): string {
@@ -22,14 +45,31 @@ function sha1(text: string): string {
 }
 
 /**
- * One line, without comment delimiters (they would hide or fake a marker), with secrets masked. A Bearer or Bot word is
- * masked only before a token-shaped value, so prose such as `The Bot account must not push` stays. Delimiters are removed
+ * `text` with secrets masked. A Bearer or Bot word is masked only before a token-shaped value, so prose such as `The Bot
+ * account must not push` stays. Other secrets are found by the shape of a known key, not by a name before them: `Tests must
+ * pass: run npm test` stays. Text with a private key block is returned as it is: a mask could hide the header alone, and
+ * checkInstructionBytes, which refuses the file, would then let the key through.
+ */
+export function maskRuleSecrets(text: string): string {
+  if (PRIVATE_KEY_BLOCK.test(text)) return text;
+  // The text is read as it is, then with the edges set apart. Each reading only adds to what is masked. The names that
+  // OMC_REDACT_KEY_SHAPES=1 looks for are read in the first.
+  let masked = maskKeys(text.replaceAll('\0', ' '));
+  for (const opening of OPENING_EDGES) {
+    masked = maskKeys(masked.replace(opening, '$&\0').replace(CLOSING_EDGE, '\0'), false);
+    masked = maskKeys(masked.replace(opening, '$&\0'), false);
+  }
+  return masked;
+}
+
+/**
+ * One line, without comment delimiters (they would hide or fake a marker), with secrets masked. Delimiters are removed
  * until none is left: one pass would join the pieces of a nested one (`<!<!---->--` becomes `<!--`).
  */
 function sanitizeRuleText(text: string): string {
-  let stripped = text.replace(/<!--|-->/g, '');
+  let stripped = text.replaceAll('\0', ' ').replace(/<!--|-->/g, '');
   while (/<!--|-->/.test(stripped)) stripped = stripped.replace(/<!--|-->/g, '');
-  return redactTokens(stripped.replace(/\s+/g, ' ').trim(), { tokenShapedAuthorization: true });
+  return maskRuleSecrets(stripped.replace(/\s+/g, ' ').trim());
 }
 
 /**

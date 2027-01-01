@@ -302,6 +302,17 @@ describe('rankMemory counts the words no entry has', () => {
     expect(rankMemory(query('デプ'), [japanese])).toEqual([]);
   });
 
+  it('does not admit a short Japanese title by a particle and one word of it', () => {
+    const japanese = entry({ id: 'ja', title: '予約の変更' });
+    expect(rankMemory(query('ダッシュボードの変数を変更してください'), [japanese])).toEqual([]);
+  });
+
+  it('admits a short Japanese title by its words, when the question has them', () => {
+    const japanese = entry({ id: 'ja', title: '予約の変更' });
+    const hits = rankMemory(query('この予約の変更はできますか'), [japanese]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['ja']);
+  });
+
   it('keeps the one-character letters of Hindi, so that a Hindi word is found', () => {
     const hits = rankMemory(query('सेवा'), [entry({ id: 'e', title: 'सेवा' })]);
     expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
@@ -405,6 +416,54 @@ describe('rankMemory admits by title words', () => {
     const note = entry({ id: 'n', title: '', body: 'Deploy' });
     expect(rankMemory(query('deploy na produkcji'), [note])).toEqual([]);
     expect(rankMemory(query('deploy'), [note]).map(hit => hit.candidate.id)).toEqual(['n']);
+  });
+});
+
+describe('rankMemory judges a CJK title by its characters in the question', () => {
+  it('does not admit a Chinese title of which half is in a long command that does not hold it whole', () => {
+    const chinese = entry({ id: 'zh', title: '密码重置' });
+    const asked = query('请把这个表格组件里的筛选条件重置按钮改成图标，并补上单元测试');
+    expect(rankMemory(asked, [chinese])).toEqual([]);
+  });
+
+  it('admits a Chinese title of which half is in a short question', () => {
+    const hits = rankMemory(query('密码多久要改'), [entry({ id: 'zh', title: '密码重置' })]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['zh']);
+  });
+
+  it('admits a Chinese title that a long command holds whole', () => {
+    const asked = query('请把这个表格组件里的筛选条件去掉，密码重置页面也改成图标，并补上单元测试');
+    const hits = rankMemory(asked, [entry({ id: 'zh', title: '密码重置' })]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['zh']);
+  });
+
+  it('admits a Chinese title by half of its characters in a question of eleven different characters only', () => {
+    const chinese = entry({ id: 'zh', title: '密码重置' });
+    expect(rankMemory(query('密码一年内要换几次吗呢'), [chinese]).map(hit => hit.candidate.id)).toEqual(['zh']);
+    expect(rankMemory(query('密码一年内要换几次吗呢啊'), [chinese])).toEqual([]);
+  });
+
+  it('admits a short Japanese title by half of its characters in a short question', () => {
+    const hits = rankMemory(query('備品の一覧'), [entry({ id: 'ja', title: '備品の貸出' })]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['ja']);
+  });
+
+  it('does not admit a Korean title of which half is in a long command', () => {
+    const korean = entry({ id: 'ko', title: '결제 변경' });
+    const asked = query('대시보드 컴포넌트의 변수 이름을 변경하고 모든 사용처도 함께 수정해 주세요');
+    expect(rankMemory(asked, [korean])).toEqual([]);
+  });
+
+  it('admits a Korean title by half of its characters in a short question', () => {
+    const hits = rankMemory(query('결제는 언제 하나요'), [entry({ id: 'ko', title: '결제 변경' })]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['ko']);
+  });
+
+  it('applies the same rule to an alias and a tag', () => {
+    const long = query('请把这个表格组件里的筛选条件重置按钮改成图标，并补上单元测试');
+    expect(rankMemory(long, [entry({ id: 'alias', aliases: ['密码重置'] })])).toEqual([]);
+    const hits = rankMemory(query('密码多久要改'), [entry({ id: 'tag', tags: ['密码重置'] })]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['tag']);
   });
 });
 
