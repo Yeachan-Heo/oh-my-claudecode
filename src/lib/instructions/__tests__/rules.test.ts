@@ -79,6 +79,20 @@ describe('collectRules', () => {
     expect(textsOf(tokens.map((token) => `Never print ${token} here`))).toEqual(masked);
   });
 
+  it.each(['', '1'])('masks the signature of an emphasized GitHub JWT that holds a key shape (OMC_REDACT_KEY_SHAPES=%s)', (keyShapes) => {
+    vi.stubEnv('OMC_REDACT_KEY_SHAPES', keyShapes);
+    const jwt = ['ghs_eyJ' + 'a'.repeat(20), 'b'.repeat(10) + '-sk-' + 'c'.repeat(12) + 'd'.repeat(10), 'e'.repeat(30)].join('.');
+
+    const masked = textsOf([`Use _${jwt}_ here`, `Use __${jwt}__ here`]);
+
+    for (const text of masked) {
+      expect(text).toMatch(/^Use _+ghs_\*+_* here$/);
+      expect(text).not.toContain('bbbbbbbbbb');
+      expect(text).not.toContain('cccccccccccc');
+      expect(text).not.toContain('eeeeeeeeee');
+    }
+  });
+
   it('masks a key that a token is compared with, and masks nothing more in a masked rule', () => {
     const [masked] = textsOf([`Fail if access_token===${GOOGLE_API_KEY.value} or ghs_abc_defghijklmnopq`]);
     expect(masked).toBe('Fail if access_token===AIza[REDACTED] or ghs_****');
@@ -122,9 +136,13 @@ describe('collectRules', () => {
 
   it('masks a GitHub token with a JWT behind a name, and one with a part that looks like another key', () => {
     expect(textsOf([`prefix_${jwtToken}`, `Use my_prefix_${jwtToken}.`])).toEqual(['prefix_ghs_****', 'Use my_prefix_ghs_****.']);
-    expect(textsOf(['_Bearer sensitivevalue_ghs_eyJabcde.def.ghi_'])).toEqual(['_Bearer ****_']);
+    const value = 'a1B2'.repeat(6);
+    expect(textsOf([`_Bearer ${value}_ghs_eyJabcde.def.ghi_`, `Bearer ${value}._ghs_bbbbbbbbbb.${'c'.repeat(30)}`])).toEqual(['_Bearer ****_', 'Bearer ****']);
     const keyShaped = `ghs_eyJ${'x'.repeat(20)}.eyJ${'y'.repeat(20)}-sk-${'y'.repeat(20)}.${'z'.repeat(30)}`;
-    expect(textsOf([`Use __${keyShaped}__ here`, `Use _${keyShaped}_.`])).toEqual(['Use __ghs_****[REDACTED]__ here', 'Use _ghs_****[REDACTED]_.']);
+    expect(textsOf([`Use __${keyShaped}__ here`, `Use _${keyShaped}_.`])).toEqual(['Use __ghs_****__ here', 'Use _ghs_****_.']);
+    const liveKey = ['sk', 'live', 'a'.repeat(16)].join('_');
+    const texts = [`prefix_${keyShaped}`, `Use prefix_ghs_eyJabc.def-${liveKey}.signature here`, `Use _ghs_eyJabc-${liveKey}.def.signature_`];
+    expect(textsOf(texts)).toEqual(['prefix_ghs_****', 'Use prefix_ghs_**** here', 'Use _ghs_****_']);
   });
 
   it('masks a key with an underscore at an edge of its parts', () => {
