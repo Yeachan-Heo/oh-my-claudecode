@@ -149,7 +149,7 @@ const ALLOWED: readonly Allowed[] = [
   {
     path: 'scripts/lib/memory-session-launch.mjs',
     kind: 'child_process',
-    reason: 'Starts the detached CLI of this machine for the memory backup and the watch import; it sends nothing itself.',
+    reason: 'Starts the detached CLI of this machine for the memory backup and the watch import, and asks local git for the common directory and the origin of the checkout; it sends nothing itself.',
   },
   {
     path: 'scripts/probe-memory-publish.mjs',

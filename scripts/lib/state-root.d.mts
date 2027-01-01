@@ -20,6 +20,9 @@ export function resolveOmcStateRoot(directory: string, inlineOnly?: boolean): Pr
 /** The project identifier of a working tree: the name of its centralized OMC state directory. */
 export function projectIdentifierOf(directory: string, env?: Record<string, string | undefined>): Promise<string>;
 
+/** The workspace root above a directory (the directory holding .omc-workspace), stopping at the home directory, or null. */
+export function findWorkspaceRoot(directory: string, env?: Record<string, string | undefined>): string | null;
+
 /** The project root that holds the .omc of a directory (workspace root, or git top), or null outside both. */
 export function projectRootOf(directory: string): string | null;
 

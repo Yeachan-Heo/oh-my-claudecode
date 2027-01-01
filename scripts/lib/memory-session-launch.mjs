@@ -2,14 +2,14 @@
 // and the watch roots are imported when OMC_MEMORY_WATCH_IMPORT=1 (their folders are in OMC_MEMORY_WATCH_ROOTS). Each job runs as a detached child of the omc CLI, and the hook does not
 // wait for it. The snapshot name format is the one features/memory-bundle/backup.ts writes.
 import { createHash } from 'node:crypto';
-import { execFileSync, spawn as spawnChild } from 'node:child_process';
+import { spawn as spawnChild } from 'node:child_process';
 import { closeSync, existsSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
-import { basename, dirname, join, sep } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { memorySwitch } from './memory-switch.cjs';
 import { checkoutIdentityOf } from './memory-root.mjs';
 import { gitCommonDirOf, isHomeOrFilesystemRoot } from './memory-project.mjs';
-import { findWorkspaceRoot, sessionAnchorOf, workspaceIdentifier } from './state-root.mjs';
+import { findWorkspaceRoot, gitTopOf, repositoryIdentifierOfRoot, stateTopOf, workspaceIdentifier } from './state-root.mjs';
 
 const SNAPSHOT_FILE = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z\.ndjson$/;
 const HOUR_MS = 3_600_000;
@@ -57,38 +57,28 @@ function headerOf(path) {
 }
 
 /**
- * The project directory of `directory`, as projectRootOf in features/memory-bundle/backup.ts resolves it: its session anchor (sessionAnchorOf: the
- * superproject of a submodule, unless OMC_STATE_DIR is set). Under OMC_MEMORY=1 an anchor that is the home directory or a filesystem root is no
- * project, so the directory itself is used. Synchronous, so the session start needs no built module.
+ * The project directory of `directory`, as projectRootOf in features/memory-bundle/backup.ts resolves it. The CLI picks its memory location by the
+ * worktree root (the outermost superproject of a submodule), also under OMC_STATE_DIR, and uses the directory itself when that root is refused;
+ * otherwise the project is the git top level under OMC_STATE_DIR and the worktree root without it. Under OMC_MEMORY=1 a worktree root that is the
+ * home directory or a filesystem root is refused. Synchronous, so the session start needs no built module.
  */
 function projectDirOf(directory, env) {
-  const anchor = sessionAnchorOf(directory);
-  return memorySwitch('memory', env) && isHomeOrFilesystemRoot(anchor) ? directory : anchor;
-}
-
-/** The trimmed output of a git call run in `cwd`, or null when it fails. */
-function gitTextOf(cwd, args) {
-  try {
-    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: { ...process.env, LC_ALL: 'C' } }).trim();
-  } catch {
-    return null;
-  }
+  const top = gitTopOf(directory);
+  if (top === null) return directory;
+  const worktree = stateTopOf(top);
+  if (memorySwitch('memory', env) && isHomeOrFilesystemRoot(worktree)) return directory;
+  return env.OMC_STATE_DIR ? top : worktree;
 }
 
 /**
  * The project identifier of a project directory, as getProjectIdentifier in src/lib/worktree-paths.ts names it for the root the CLI resolves: the
- * workspace's identifier when the directory is in a workspace. Otherwise the name of its primary root (the parent of a common .git directory, else
- * the directory itself) with the hash of the origin URL, or of that root. The directory is the root, so no git top level is asked for again.
+ * workspace's identifier when the directory is in a workspace, else repositoryIdentifierOfRoot of the directory, which is the root, so no git top
+ * level is asked for again.
  */
 function projectIdentifierSync(project, env) {
   const workspace = findWorkspaceRoot(project, env);
   if (workspace !== null) return workspaceIdentifier(workspace);
-  const commonDir = gitTextOf(project, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
-  const linked = commonDir !== null && basename(commonDir) === '.git' && !commonDir.includes(`${sep}.git${sep}modules`) && dirname(commonDir) !== project;
-  const primary = linked ? dirname(commonDir) : project;
-  const origin = gitTextOf(project, ['remote', 'get-url', 'origin']);
-  const hash = createHash('sha256').update(origin || primary).digest('hex').slice(0, 16);
-  return `${basename(primary).replace(/[^a-zA-Z0-9_-]/g, '_')}-${hash}`;
+  return repositoryIdentifierOfRoot(project);
 }
 
 /** The SHA-256 (hex) of the realpath of a common git directory, as commonDirDigest in features/memory-bundle/backup.ts computes it. */

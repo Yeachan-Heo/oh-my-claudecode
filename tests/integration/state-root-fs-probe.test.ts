@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -13,7 +13,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 
 // Long-path form of the temp root: mkdtempSync can inherit an 8.3 short
 // name from tmpdir(), which makes exact path comparisons flaky on Windows.
-const longTmp = realpathSync(tmpdir());
+const longTmp = realpathSync.native(tmpdir());
 
 const fixtures: string[] = [];
 
@@ -238,5 +238,129 @@ describe('state-root CJS mirror with OMC_STATE_DIR', () => {
       expect(resolved.cjs).toBe(resolved.esm);
       expect(resolved.esm).toBe(join(stateDir, 'non-git'));
     }
+  });
+});
+
+// The variables a HOME test sets: HOME and USERPROFILE, and the memory switches the session launch reads. All of them are restored afterwards.
+const HOME_VARIABLES = ['HOME', 'USERPROFILE', 'OMC_MEMORY', 'OMC_MEMORY_BACKUP', 'OMC_STATE_DIR'] as const;
+
+function withHomeEnv<T>(home: string, values: Record<string, string>, fn: () => T): T {
+  const saved = HOME_VARIABLES.map((name) => [name, process.env[name]] as const);
+  for (const name of HOME_VARIABLES) delete process.env[name];
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  Object.assign(process.env, values);
+  try {
+    return fn();
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
+// A real directory and a link to it, the way a $HOME reached through a symlink looks. The link sits in a fixture directory of its own.
+function linkedHome(): { home: string; link: string } {
+  const base = mkdtempSync(join(longTmp, 'omc-state-root-link-'));
+  fixtures.push(base);
+  const home = join(base, 'real');
+  mkdirSync(home);
+  const link = join(base, 'home');
+  symlinkSync(home, link, 'junction');
+  return { home, link };
+}
+
+// A superproject that is the HOME of a test: a git repository with one submodule `sub`, and a directory `sub/src` inside the submodule.
+function homeSuperproject(): { home: string; src: string } {
+  const home = mkdtempSync(join(longTmp, 'omc-state-root-home-super-'));
+  const lib = mkdtempSync(join(longTmp, 'omc-state-root-home-lib-'));
+  fixtures.push(home, lib);
+  const git = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'omc-test',
+    GIT_AUTHOR_EMAIL: 'omc-test@example.invalid',
+    GIT_COMMITTER_NAME: 'omc-test',
+    GIT_COMMITTER_EMAIL: 'omc-test@example.invalid',
+  };
+  execFileSync('git', ['init', '-q', lib], { env: git, stdio: 'ignore' });
+  writeFileSync(join(lib, 'README'), 'library\n');
+  execFileSync('git', ['-C', lib, 'add', 'README'], { env: git, stdio: 'ignore' });
+  execFileSync('git', ['-C', lib, 'commit', '-q', '-m', 'init'], { env: git, stdio: 'ignore' });
+  execFileSync('git', ['init', '-q', home], { env: git, stdio: 'ignore' });
+  execFileSync('git', ['-C', home, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', lib, 'sub'], { env: git, stdio: 'ignore' });
+  const src = join(home, 'sub', 'src');
+  mkdirSync(src, { recursive: true });
+  return { home, src };
+}
+
+// The snapshot a backup writes at `time`: a folder under backups/memory named by its time, whose first line is the header.
+function writeSnapshot(omcRoot: string, projectId: string, checkout: string, time: number): void {
+  const dir = join(omcRoot, 'backups', 'memory');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${new Date(time).toISOString().replace(/[:.]/g, '-')}.ndjson`), `${JSON.stringify({ projectId, checkout })}\n`);
+}
+
+// The project identifier of a root without an origin: its name and the hash of its path, as getProjectIdentifier gives it.
+function identifierOf(root: string): string {
+  return `${basename(root)}-${hashOf(root)}`;
+}
+
+const HOUR_MS = 3_600_000;
+const SNAPSHOT_TIME = Date.UTC(2027, 0, 1, 10);
+
+describe('workspace root under a HOME reached through a symlink', () => {
+  it('does not take the workspace marker at HOME for a repository under it, and still finds a nearer one', async () => {
+    const { findWorkspaceRoot } = await import('../../scripts/lib/state-root.mjs');
+    const { home, link } = linkedHome();
+    writeFileSync(join(home, '.omc-workspace'), '{"id":"home-marker"}\n');
+    const repo = join(home, 'repo');
+    const workspace = join(home, 'workspace');
+    const nested = join(workspace, 'repo');
+    mkdirSync(repo);
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), '{"id":"workspace"}\n');
+    withHomeEnv(link, {}, () => {
+      expect(findWorkspaceRoot(repo, {})).toBeNull();
+      expect(findWorkspaceRoot(nested, {})).toBe(workspace);
+    });
+  });
+});
+
+describe('memory backup launch under a HOME that is a repository or a symlink', () => {
+  it('finds the snapshot of a submodule directory under OMC_STATE_DIR when HOME is the superproject', async () => {
+    const { startMemoryBackupInBackground } = await import('../../scripts/lib/memory-session-launch.mjs');
+    const { home, src } = homeSuperproject();
+    const memoryOmc = join(src, '.omc');
+    writeSnapshot(memoryOmc, identifierOf(src), '.', SNAPSHOT_TIME);
+    const env: Record<string, string> = { OMC_MEMORY: '1', OMC_MEMORY_BACKUP: '1', OMC_STATE_DIR: join(longTmp, 'omc-state-root-launch-state') };
+    const spawned: unknown[][] = [];
+    const spawn = (...args: unknown[]) => { spawned.push(args); return { on: () => {}, unref: () => {} }; };
+    withHomeEnv(home, env, () => {
+      expect(startMemoryBackupInBackground({ projectRoot: src, memoryOmc, env, now: SNAPSHOT_TIME + HOUR_MS, spawn })).toBe(false);
+      expect(spawned).toHaveLength(0);
+      expect(startMemoryBackupInBackground({ projectRoot: src, memoryOmc, env, now: SNAPSHOT_TIME + 25 * HOUR_MS, spawn })).toBe(true);
+      expect(spawned).toHaveLength(1);
+    });
+  });
+
+  it('names a repository under a HOME reached through a symlink by its own root, not by the marker at HOME', async () => {
+    const { startMemoryBackupInBackground } = await import('../../scripts/lib/memory-session-launch.mjs');
+    const { home, link } = linkedHome();
+    writeFileSync(join(home, '.omc-workspace'), '{"id":"home-marker"}\n');
+    const repo = join(home, 'repo');
+    mkdirSync(repo);
+    execFileSync('git', ['init', '-q', repo], { stdio: 'ignore' });
+    const memoryOmc = join(repo, '.omc');
+    writeSnapshot(memoryOmc, identifierOf(repo), '.', SNAPSHOT_TIME);
+    const env: Record<string, string> = { OMC_MEMORY_BACKUP: '1' };
+    const spawned: unknown[][] = [];
+    const spawn = (...args: unknown[]) => { spawned.push(args); return { on: () => {}, unref: () => {} }; };
+    withHomeEnv(link, env, () => {
+      expect(startMemoryBackupInBackground({ projectRoot: repo, memoryOmc, env, now: SNAPSHOT_TIME + HOUR_MS, spawn })).toBe(false);
+      expect(spawned).toHaveLength(0);
+      expect(startMemoryBackupInBackground({ projectRoot: repo, memoryOmc, env, now: SNAPSHOT_TIME + 25 * HOUR_MS, spawn })).toBe(true);
+      expect(spawned).toHaveLength(1);
+    });
   });
 });

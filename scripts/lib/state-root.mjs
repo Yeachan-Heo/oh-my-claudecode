@@ -27,10 +27,11 @@ import { fileURLToPath, pathToFileURL } from 'url';
 
 export function findWorkspaceRoot(directory, env = process.env) {
   if (env.OMC_DISABLE_MULTIREPO === '1') return null;
-  const home = resolve(homedir());
+  // Compared by real path, as findWorkspaceRoot in src/lib/worktree-paths.ts does: a $HOME reached through a symlink is still $HOME.
+  const home = canonicalPath(homedir());
   let cursor = resolve(directory);
   while (true) {
-    if (cursor === home) return null;
+    if (canonicalPath(cursor) === home) return null;
     if (existsSync(join(cursor, '.omc-workspace'))) return cursor;
     const parent = dirname(cursor);
     if (parent === cursor) return null;
@@ -149,7 +150,7 @@ export function repositoryIdentifierOf(directory) {
 
 // The identifier of a git root as getProjectIdentifier gives it: the name of the primary root, and the hash of the origin URL or,
 // without one, of the primary root. `root` is the git top level the state paths are built from (getGitTopLevel), as the caller gives it.
-function repositoryIdentifierOfRoot(root) {
+export function repositoryIdentifierOfRoot(root) {
   const primaryRoot = primaryGitRoot(root);
   const origin = gitOutputOf(root, ['remote', 'get-url', 'origin'])?.trim();
   const hash = createHash('sha256').update(origin || primaryRoot).digest('hex').slice(0, 16);
@@ -235,7 +236,7 @@ export function anchoredOmcRootSync(directory) {
 
 // Mirror the canonical resolver: a Git submodule's state lives in the outermost superproject's .omc (resolveSuperprojectRoot),
 // not the submodule checkout. Stopping one level up would split the state tree for a submodule of a submodule.
-function stateTopOf(gitRoot) {
+export function stateTopOf(gitRoot) {
   return superprojectOf(gitRoot) ?? gitRoot;
 }
 
