@@ -75,7 +75,7 @@ vi.mock('../../cli/tmux-utils.js', async importOriginal => ({
     stderr: '',
   })),
   tmuxCmdAsync: vi.fn(async (args: string[]) => ({
-    stdout: args.includes('#{pid}') ? `${process.pid}\n` : '',
+    stdout: args.includes('#{pid}') ? `${process.pid}\n` : args.includes('#{pane_in_mode}') ? '0\n' : '',
     stderr: '',
   })),
 }));
@@ -2079,6 +2079,14 @@ describe('recovery onto a Codex folder trust dialog', () => {
       }],
       agent_type: 'codex', created_at: new Date().toISOString(), tmux_session: `${teamName}:0`,
       lifecycle_state: 'active', state_revision: 1, leader_pane_id: '%9',
+      service_descriptor: {
+        schema_version: 1,
+        service_generation: 1,
+        service_attempt_id: 'service-attempt',
+        workspace_root: cwd,
+        auto_merge_enabled: false,
+        cadence_policy: 'disabled',
+      },
     }));
     await activatePersistedTeamInstance(teamName, cwd);
     await attachPersistedPriorLaunch(teamName, configPath);
@@ -2161,9 +2169,9 @@ describe('recovery onto a Codex folder trust dialog', () => {
       vi.mocked(tmuxExecAsync).mockImplementation(defaultTmuxExec);
       vi.mocked(resolveValidatedBinaryPath).mockImplementation(defaultValidatedBinary);
       paneMocks.killOwnedWorkerPane.mockImplementation(defaultKill);
+      if (replacement.attempt) await retireAndCleanupCurrentWorkerLaunchAttempt(replacement.attempt, 'test_cleanup', async () => true).catch(() => false);
       writeFileSync(stopPath, 'stop');
       await replacement.bootstrap?.catch(() => undefined);
-      if (replacement.attempt) await retireWorkerLaunchAttempt(replacement.attempt, 'test_cleanup').catch(() => false);
     }
     // One start: the trust dialog stops the worker's first start, and the failure is final rather than transient.
     expect(result).toMatchObject({
