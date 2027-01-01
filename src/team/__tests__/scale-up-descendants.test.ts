@@ -89,8 +89,8 @@ function testStartIdentity(): string {
   return `linux:${stat.startTicks}`;
 }
 
-function spawnChild(marker?: string): number {
-  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+function spawnChild(marker?: string, command = [process.execPath, '-e', 'setInterval(() => {}, 1000)']): number {
+  const child = spawn(command[0]!, command.slice(1), {
     env: { ...process.env, ...(marker ? { [SCALE_UP_DESCENDANT_ENV_KEY]: marker } : {}) },
     stdio: 'ignore',
   });
@@ -199,7 +199,8 @@ describe('scale-up descendant inspection', () => {
     'scans again when a process with an empty environment turns out to be %s',
     async (after) => {
       const marker = `scale-up-empty-${after}-${process.pid}`;
-      const parent = spawnChild();
+      // One thread only: a process whose first thread ends while another one runs is not exiting.
+      const parent = spawnChild(undefined, ['sleep', '1000']);
       const pid = spawnChild(marker);
       await vi.waitFor(() => {
         expect(readFileSync(`/proc/${pid}/environ`, 'utf8')).toContain(`${SCALE_UP_DESCENDANT_ENV_KEY}=${marker}`);
