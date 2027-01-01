@@ -46,8 +46,8 @@ const NOTE: CustomNote = { timestamp: Date.UTC(2027, 0, 15, 12, 0), source: 'man
 const OTHER_NOTE: CustomNote = { timestamp: Date.UTC(2027, 0, 15, 12, 1), source: 'manual', category: 'inbox', content: 'Keep port 8080.' };
 const LEARNED: CustomNote = { timestamp: Date.UTC(2027, 0, 15, 12, 2), source: 'learned', category: 'runtime', content: 'Node 22 is used.' };
 const CONFLICTED: CustomNote = { ...NOTE, timestamp: Date.UTC(2027, 0, 15, 12, 3), content: 'Conflicted note.', conflicted: true };
-const DIRECTIVE: UserDirective = { timestamp: Date.UTC(2027, 0, 15, 12, 4), directive: 'Use the release branch' };
-const EXPIRED: UserDirective = { timestamp: Date.UTC(2026, 0, 1), directive: 'Expired rule', expiresAt: Date.UTC(2026, 6, 1) };
+const DIRECTIVE: UserDirective = { timestamp: Date.UTC(2027, 0, 15, 12, 4), directive: 'Use the release branch', context: '', source: 'explicit', priority: 'high' };
+const EXPIRED: UserDirective = { timestamp: Date.UTC(2026, 0, 1), directive: 'Expired rule', context: '', source: 'explicit', priority: 'normal', expiresAt: Date.UTC(2026, 6, 1) };
 
 const saved: Record<string, string | undefined> = {};
 let base = '';
