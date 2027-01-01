@@ -15,6 +15,7 @@ import { cliHomeEnv } from './stage-router.js';
 import { workerRoleOf } from './track-record.js';
 import { parseEnvPassthrough, workerReceivesEnvName } from './worker-launch-ack.js';
 import { WORKER_LAUNCH_ENV_NAME_PATTERN } from './types.js';
+import { AGENT_CLI_UPDATING_LINES, agentCliUpdateRunning } from '../features/agent-cli-updates/install.js';
 import { collectEvidence, type SettingsSource } from '../policy/evidence.js';
 import { readProjectRequirements } from '../../scripts/lib/project-requirements.mjs';
 import { missingBin } from '../../scripts/lib/requirement-names.mjs';
@@ -47,6 +48,8 @@ export interface PreflightHost {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   uid?: number;
+  /** Whether an agent CLI update holds its lock; read from the lock when absent. */
+  agentCliUpdating?: boolean;
 }
 
 /** A worker as its launch passes it to its CLI. The start check prints one line per worker. */
@@ -73,6 +76,7 @@ const SKIPPABLE_CODES: readonly string[] = [
   'bin_missing',
   'requires_invalid',
   'project_config_unreadable',
+  'agent_cli_updating',
   ...CODEX_CODES,
 ];
 
@@ -139,6 +143,14 @@ export function localFindings(input: PreflightInput, host: PreflightHost = {}): 
   const rootBypass = claudeRootBypassFinding(input, env, platform, uid);
   if (rootBypass) findings.push(rootBypass);
   findings.push(...requirementFindings(input, host));
+  if (host.agentCliUpdating ?? agentCliUpdateRunning()) {
+    findings.push({
+      level: 'warning',
+      code: 'agent_cli_updating',
+      message: AGENT_CLI_UPDATING_LINES[0],
+      fix: AGENT_CLI_UPDATING_LINES[1],
+    });
+  }
   return applySkips(findings, env);
 }
 

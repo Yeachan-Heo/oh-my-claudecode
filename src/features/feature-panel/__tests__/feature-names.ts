@@ -262,6 +262,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'omc-jsonc:requires.env',
     'omc-jsonc:requires.bin',
     'KEEP_TEAMS_AFTER_RESTART',
+    'AGENT_CLI_AUTO_UPDATE',
     'AGENT_CLI_UPDATE_CHECK',
     'UPDATE_REGISTRY_BASE',
     'team-provider-hooks',
