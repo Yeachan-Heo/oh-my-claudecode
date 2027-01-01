@@ -11,7 +11,7 @@ import {
 import { inspectServiceOwnerGroup, ownerTeamTreePaths, terminateServiceOwnerProcessGroup } from './runtime-owner-process-tree.js';
 import type { ShutdownOptionsV2, ShutdownTeamV2Result } from './runtime-v2.js';
 import { assertTeamStatePathSafeSync, canonicalTeamStatePath, teamOmcRoot, TeamPaths } from './state-paths.js';
-import { assertTeamInstanceUnderLock, createTeamInstanceBinding, withTeamInstanceLifecycleLock } from './team-instance.js';
+import { assertTeamInstanceUnderLock, createTeamInstanceBinding, isTeamInstanceDisposalRecorded, withTeamInstanceLifecycleLock } from './team-instance.js';
 import { checkOwnerFence, currentProcessStartIdentity, isProcessIdentityDead, isValidStrictProcessStartIdentity, observeProcessIdentity, requireOwnerProcessIdentity } from './team-owner-epoch.js';
 import { isValidTeamInstanceId, type TeamConfig, type TeamInstanceBinding, type TeamInstanceId, type TeamRuntimeOwnerEpoch } from './types.js';
 import { readRevisionedTeamConfig } from './monitor.js';
@@ -371,6 +371,8 @@ async function retireStalledServiceOwner(
   return withTeamInstanceLifecycleLock(cwd, teamName, async () => {
     const message = readShutdownMessage(cwd, path);
     if (message?.id !== id || !message.options) return false;
+    // The owner disposed the team and replies soon. If it ended before that, the local shutdown finishes the disposal.
+    if (await isTeamInstanceDisposalRecorded(binding)) return isProcessIdentityDead(owner);
     return retireServiceOwnerGroupUnderLock(binding, owner, allowDrain, message.options.force === true);
   });
 }

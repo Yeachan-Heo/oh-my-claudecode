@@ -145,14 +145,18 @@ function isMarkedHook(environment: readonly string[], marker: string): boolean {
   return environment.includes(marker) && environment.some((variable) => variable.startsWith('GIT_PREFIX='));
 }
 
-/** The command line of a process, split at spaces because `ps` does not show where an argument ends. Null if it has ended. */
+/**
+ * The command line of a process, split at spaces because `ps` does not show where an argument ends. Null if it has ended.
+ * The title of a shared SSH connection, `ssh: <socket> [mux]`, stays one argument, as Linux shows it.
+ */
 function readDarwinCommand(pid: number): string[] | null {
   const shown = spawnSync('ps', ['-ww', '-p', String(pid), '-o', 'args='], {
     encoding: 'utf8', stdio: 'pipe', timeout: 2_000, windowsHide: true,
   });
   if (shown.error) throw shown.error;
   const command = shown.stdout.trim();
-  return shown.status === 0 && command ? command.split(/\s+/) : null;
+  if (shown.status !== 0 || !command) return null;
+  return isAgent([command]) ? [command] : command.split(/\s+/);
 }
 
 /** Whether a living Git process with the owner's marker is above this one. */

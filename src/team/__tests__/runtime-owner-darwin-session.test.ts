@@ -362,6 +362,8 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     ['ssh-agent', true, 'stopped', 'already-dead'],
     ['watchman', true, 'stopped', 'already-dead'],
     ['git-credential-cache--daemon', true, 'stopped', 'already-dead'],
+    ['ssh: /tmp/a b/socket [mux]', true, 'stopped', 'already-dead'],
+    ['ssh: /tmp/a b/socket', true, 'unknown', 'unknown'],
     ['helper', true, 'unknown', 'unknown'],
     ['helper', false, 'stopped', 'already-dead'],
     ['post-checkout', true, 'ours-running', 'terminated'],
@@ -372,8 +374,11 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     const { pid, startedAt } = await startOwner(true);
     const env = markedEnv(instanceId);
     delete env.GIT_PREFIX;
-    symlinkSync(process.execPath, join(outside, program));
-    const other = await spawnReady(join(outside, program), ['-e', READY_SLEEP], outside, fromGit ? { ...env, GIT_PREFIX: '' } : env);
+    // A shared SSH connection is called `ssh` and then changes its title.
+    const isTitle = program.startsWith('ssh: ');
+    const file = join(outside, isTitle ? 'ssh' : program);
+    symlinkSync(process.execPath, file);
+    const other = await spawnReady(file, ['-e', isTitle ? `process.title = ${JSON.stringify(program)}; ${READY_SLEEP}` : READY_SLEEP], outside, fromGit ? { ...env, GIT_PREFIX: '' } : env);
     expect(inspectServiceOwnerGroup(pid, startedAt, startedAt, [root], instanceId).status).toBe(status);
     await expect(terminateServiceOwnerProcessGroup(pid, startedAt, startedAt, 10_000, [root], instanceId)).resolves.toBe(result);
     if (result === 'terminated') await vi.waitFor(() => expect(isAlive(other.pid!)).toBe(false), { timeout: 5_000 });

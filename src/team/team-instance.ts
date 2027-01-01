@@ -987,6 +987,12 @@ export async function disposeTeamInstanceUnderLock(
   return resumeCleanupUnderLock(binding, authorization, receipt, options);
 }
 
+/** Whether the disposal of this instance has started. Only `retryTeamInstanceDisposal` can go on with it then. */
+export async function isTeamInstanceDisposalRecorded(binding: TeamInstanceBinding): Promise<boolean> {
+  await assertExternalCleanupPathsSafe(binding);
+  return Boolean(await readCleanupReceipt(binding));
+}
+
 /** Convenience disposal form for callers that do not already own the lock. */
 export function disposeTeamInstance(
   input: BoundTeamInstance,

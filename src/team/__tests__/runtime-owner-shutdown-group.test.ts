@@ -1,13 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync as createTempDir, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync as createTempDir, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { requestOwnerShutdown } from '../runtime-owner-shutdown.js';
 import { startServiceOwner } from '../runtime-owner-client.js';
-import { createTeamInstanceBinding } from '../team-instance.js';
+import { createTeamInstanceBinding, disposeTeamInstance } from '../team-instance.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { currentProcessStartIdentity, isProcessIdentityDead, publishOwnerEpoch } from '../team-owner-epoch.js';
 import { readRevisionedTeamConfig } from '../monitor.js';
@@ -356,6 +356,51 @@ setsid sh -c 'echo $$ > hook.pid; sleep 6; echo ran > hook-ran.txt' >/dev/null 2
     },
     20_000,
   );
+
+  it.skipIf(process.platform !== 'linux' && process.platform !== 'darwin').each([
+    ['waits for the reply of an owner that has disposed the team', true],
+    ['finishes locally for an owner that ended after it disposed the team', false],
+  ])('%s', async (_name, replies) => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-owner-disposed-'));
+    dirs.push(cwd);
+    seedServiceTeam(cwd);
+    const ownerScript = join(cwd, 'idle-owner.cjs');
+    writeFileSync(ownerScript, `
+      process.once('message', input => { process.send(input.attemptId); setInterval(() => {}, 1000); });
+    `);
+    vi.stubEnv('OMC_RUNTIME_CLI_PATH', ownerScript);
+    const { config } = (await readRevisionedTeamConfig(TEAM, cwd))!;
+    await startServiceOwner(config, cwd, {});
+    const owner = config.runtime_owner_epoch!;
+    owners.push(owner.pid);
+
+    const binding = createTeamInstanceBinding({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
+    const retryLocally = vi.fn(async () => ({ outcome: 'cleaned' as const }));
+    const wait = requestOwnerShutdown(binding, owner, { force: true, timeoutMs: 5_000 }, retryLocally);
+    const mailboxes = absPath(cwd, TeamPaths.teamInstanceAuthorityRoot(binding.workspace_hash, TEAM));
+    const mailbox = join(mailboxes, readdirSync(mailboxes).find((name) => name.startsWith('shutdown-'))!);
+    await disposeTeamInstance(binding, {
+      protocol: 'caller-owned-final-state-v1', providers: 'disposed', panes: 'disposed', worktrees: 'disposed',
+    });
+    if (!replies) {
+      process.kill(owner.pid, 'SIGKILL');
+      await waitFor(() => isProcessIdentityDead(owner));
+    }
+    const result = wait();
+    // The owner is asked to end after five seconds without a reply.
+    const reply = replies ? new Promise<void>((resolve, reject) => setTimeout(() => {
+      try {
+        const { id, deadline } = JSON.parse(readFileSync(mailbox, 'utf8')) as { id: string; deadline: number };
+        writeFileSync(mailbox, JSON.stringify({ id, deadline, result: { outcome: 'cleaned' } }));
+        resolve();
+      } catch (error) {
+        reject(error);
+      }
+    }, 7_000)) : Promise.resolve();
+    await expect(Promise.all([result, reply])).resolves.toEqual([{ outcome: 'cleaned' }, undefined]);
+    expect(retryLocally).toHaveBeenCalledTimes(replies ? 0 : 1);
+    expect(isProcessIdentityDead(owner)).toBe(!replies);
+  }, 30_000);
 
   it('allows local cleanup for a dead owner without a strict identity when its group is empty', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'omc-owner-no-strict-'));
