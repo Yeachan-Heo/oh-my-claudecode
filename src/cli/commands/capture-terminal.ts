@@ -35,7 +35,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
-import { redactTokens } from '../../notifications/redact.js';
+import { redactConversationText } from '../../notifications/redact.js';
 import { captureTeamPane, isCmuxSurfaceTarget, isHerdrPaneId } from '../../team/tmux-session.js';
 import { stripAnsi } from '../../utils/string-width.js';
 import { quoteShellArg, tmuxExec } from '../tmux-utils.js';
@@ -517,7 +517,7 @@ type TextSanitizer = (text: string) => string;
 // The prose pass masks the value of an Authorization header that names Bot or Bearer, of any length. The token-shaped pass
 // masks a bare Bot or Bearer token that has no header word before it.
 function maskTerminalText(text: string): string {
-  return maskSecrets(redactTokens(redactTokens(text, { prose: true }), { tokenShapedAuthorization: true }));
+  return maskSecrets(redactConversationText(text));
 }
 
 /**

@@ -1,5 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { redactTokens } from '../redact.js';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
+import { redactConversationText, redactReplyTokens, redactTokens } from '../redact.js';
 
 describe('redactTokens', () => {
   const SWITCH = 'OMC_REDACT_KEY_SHAPES';
@@ -806,6 +807,67 @@ describe('redactTokens key-shape masking (OMC_REDACT_KEY_SHAPES=1)', () => {
       const tLarge = median(() => redactTokens(large));
       expect(tLarge).toBeLessThanOrEqual(tSmall * 2.5 + 5);
     });
+  });
+});
+
+describe.each(['', '1'])('a GitHub installation token with a JWT (OMC_REDACT_KEY_SHAPES=%s)', (keyShapes) => {
+  beforeEach(() => vi.stubEnv('OMC_REDACT_KEY_SHAPES', keyShapes));
+  afterEach(() => vi.unstubAllEnvs());
+
+  const jwt = (id = '') => `ghs_${id}eyJ${'a'.repeat(33)}.eyJ${'b'.repeat(40)}.${'c'.repeat(20)}-_${'d'.repeat(20)}`;
+  const masks: Array<[string, (text: string) => string]> = [
+    ['redactTokens', (text) => redactTokens(text)],
+    ['redactTokens in prose', (text) => redactTokens(text, { prose: true })],
+    ['redactReplyTokens', (text) => redactReplyTokens(text)],
+    ['redactConversationText', redactConversationText],
+  ];
+
+  it.each(masks)('%s masks all of its parts', (_name, mask) => {
+    for (const token of [jwt(), jwt('12345_')]) {
+      expect(mask(`push to https://x-access-token:${token}@github.com/o/r failed`)).toMatch(/^push to https:\/\/x-access-token:(?:ghs_)?\*{4}(?:@github\.com\/o\/r)? failed$/);
+      expect(mask(`https://12345678:${token}@github.com/o/r`)).toBe('https://12345678:ghs_****@github.com/o/r');
+      expect(mask(`See ${token}. Next`)).toBe('See ghs_****. Next');
+      for (const edge of ['_', '__']) {
+        expect(mask(`See ${edge}${token}${edge} next`)).toBe(`See ${edge}ghs_****${edge} next`);
+        expect(mask(`${edge}See ${token}.${edge}`)).toBe(`${edge}See ghs_****.${edge}`);
+        expect(mask(`${edge}${token}.${edge}`)).toBe(`${edge}ghs_****.${edge}`);
+      }
+      expect(mask(`See ${token}-${token} next`)).toBe('See ghs_**** next');
+      for (const cut of [20, 50, 90]) expect(mask(`See ${token.slice(0, cut)}...`), `${cut}`).toBe('See ghs_****...');
+    }
+  });
+
+  it('keeps a longer value around it masked as a whole', () => {
+    const value = `abc-${jwt()}/rest`;
+    expect(redactTokens(`Bearer ${value}`)).toBe('Bearer ****');
+    expect(redactTokens(`Bearer ${value}`, { tokenShapedAuthorization: true })).toBe('Bearer ****');
+    for (const text of [`Bearer ${value}`, `Bearer short-_${jwt()}_`, `Bearer short._${jwt()}_`, `Bearer _${jwt()}/rest`]) expect(redactConversationText(text)).toBe('Bearer ****');
+    expect(redactConversationText(`Authorization: Bearer ${value}`)).toBe('Authorization: Bearer ****');
+  });
+
+  it('masks it in front of a name or a scheme word, which stays for a later mask of the value', () => {
+    const value = 'v'.repeat(24);
+    for (const behind of ['_TOKEN=', '_TOKEN = ', '_TOKEN_VALUE=', '.TOKEN2=', '.password: ', '-api_key="', '-Bearer ', '.Bot ']) {
+      const text = `${jwt('12345_')}${behind}${value}`;
+      for (const [name, mask] of masks) expect(mask(text), `${name} ${behind}`).not.toMatch(/aaa|bbb|ccc|ddd/);
+      expect(maskSecrets(redactConversationText(text)), behind).not.toContain(value);
+    }
+  });
+
+  it('leaves other words with the prefix as they were', () => {
+    expect(redactTokens('ghs_abc_def and ghs_abc.def')).toBe('ghs_****_def and ghs_****.def');
+    expect(redactTokens('ghs_eyJToken=canary')).toBe(keyShapes ? 'ghs_****=****' : 'ghs_****=canary');
+  });
+
+  it('reads joined and rejected tokens in linear time', () => {
+    const time = (n: number) => {
+      const text = `${'ghs_eyJxx-'.repeat(n)}=`;
+      const start = performance.now();
+      for (let i = 0; i < 5; i++) redactTokens(text, { prose: true });
+      return performance.now() - start;
+    };
+    time(1_000);
+    expect(time(40_000)).toBeLessThan(40 * Math.max(time(5_000), 1));
   });
 });
 
