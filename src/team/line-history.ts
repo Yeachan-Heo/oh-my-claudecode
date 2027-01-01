@@ -67,13 +67,47 @@ const isEntry = (line: string): boolean => (
   })
 );
 
+export const KEYWORDS = new Set((
+  'as async await break case class const continue default delete do else enum export extends false final fn for from func function '
+  + 'if import in instanceof interface let mut new null of private protected public readonly return static switch this throw true try '
+  + 'type typeof undefined val var void while yield'
+).split(' '));
+
 /** Line numbers, each with the text that the line had in the first commit. */
 type Lines = ReadonlyMap<number, string>;
 
+/** The words of a line that say what it is about, in lower case. */
+const topicsOf = (line: string): Set<string> => new Set((line.match(/[\p{L}\p{N}_$]{2,}/gu) ?? [])
+  .filter((word) => !/^\d/.test(word) && !KEYWORDS.has(word)).map((word) => word.toLowerCase()));
+
+/** The name that a line gives a value, in lower case: `limit` for `const limit: number = 100;`. */
+const definedIn = (line: string): string | undefined => (
+  /^(?:\p{L}+\s+)*?([\p{L}_$][\p{L}\p{N}_$.]*)\s*(?::[^=]*)?=(?![=>])/u.exec(line)?.[1]!.toLowerCase()
+);
+
 /**
- * Where these lines are after the hunks. An entry stays in its place when as many other ones replaced its hunk. With another number of
- * lines, nothing shows which new entry is the edited one and which was added next to it, so each of them counts. A setting such as
- * `mode: fast` stays where a new line of its hunk has the name, also in a comment.
+ * The words of `line` that `next` has too. A line that defines another name, such as `const size = limit;` after `const limit = 100;`, only
+ * uses the first name, so that one does not count.
+ */
+function sharedTopics(line: string, next: string): string[] {
+  const own = topicsOf(next);
+  const [name, other] = [definedIn(line), definedIn(next)];
+  const isUse = name !== undefined && other !== undefined && name !== other;
+  return Array.from(topicsOf(line)).filter((word) => own.has(word) && !(isUse && word === name));
+}
+
+/** The signs before the first word, such as `#` of a heading or `//` of a comment. */
+const markerOf = (line: string): string => /^[^\p{L}\p{N}\s"'`_$]*/u.exec(line)![0];
+
+/** A shorter line, such as `return;`, can be anywhere, so an equal one in another place says nothing. */
+const TELLING_LENGTH = 8;
+
+/**
+ * Where these lines are after the hunks. A line stays where its hunk has it again, or an edited form of it:
+ * - For an entry, nothing shows which new one is the edited one and which was added next to it or edited from another, so each counts.
+ * - A setting such as `mode: fast` stays where a new line has its name, also in a comment.
+ * - Any other line stays where a new one shares a word with it, or has the same marker, such as another heading.
+ * A line that is nowhere in its hunk can have been moved to another one, also with an edit that keeps more than half of its words.
  */
 function moveLines(lines: Lines, hunks: Place[]): Lines {
   const moved = new Map<number, string>();
@@ -86,15 +120,26 @@ function moveLines(lines: Lines, hunks: Place[]): Lines {
       else if (hunk.start <= line) {
         const [from, to] = [linesWith(hunk, '-'), linesWith(hunk, '+')];
         const at = line - hunk.start;
+        const before = from[at]!;
         const isSame = (a: string, b: string): boolean => withoutComma(a) === withoutComma(b);
-        const isEdit = (next: string): boolean => (
-          isEntry(next) && settingOf(next) === settingOf(from[at]!) && !from.some((old) => isSame(old, next))
-        );
-        const same = to.findIndex((next) => isSame(next, from[at]!));
+        const isNew = (next: string): boolean => !from.some((old) => isSame(old, next));
+        const isEdit = (next: string): boolean => isEntry(next) && settingOf(next) === settingOf(before) && isNew(next);
+        const isText = (next: string): boolean => {
+          if (topicsOf(next).size === 0 || [before, text].every((line) => topicsOf(line).size === 0) || !isNew(next)) return false;
+          return [before, text].some((line) => sharedTopics(line, next).length > 0)
+            || (markerOf(next) !== '' && markerOf(next) === markerOf(before));
+        };
+        const same = to[at] !== undefined && isSame(to[at]!, before) ? at : to.findIndex((next) => isSame(next, before));
         if (same >= 0) places = [hunk.to + same];
         else if (name) places = to.flatMap((next, i) => (next.includes(name) ? [hunk.to + i] : []));
-        else if (from.length === to.length && [...from, ...to].every(isEntry) && isEdit(to[at]!)) places = [hunk.to + at];
+        else if (!isEntry(text)) places = to.flatMap((next, i) => (isText(next) ? [hunk.to + i] : []));
         else places = to.flatMap((next, i) => (isEdit(next) ? [hunk.to + i] : []));
+        if (places.length === 0 && before.length >= TELLING_LENGTH) {
+          const added = hunks.flatMap((other) => linesWith(other, '+').map((next, i) => ({ next, place: other.to + i })));
+          const equal = added.filter(({ next }) => next === before);
+          const isMostly = (next: string): boolean => sharedTopics(before, next).length * 2 > topicsOf(before).size;
+          places = (equal.length > 0 || isEntry(text) || name ? equal : added.filter(({ next }) => isMostly(next))).map(({ place }) => place);
+        }
         shift = 0;
         break;
       } else break;
@@ -198,48 +243,72 @@ export function linesSince(repoRoot: string, commit: string, path: string, lines
 }
 
 /**
- * Whether `tip` still has a list entry that a dropped commit added, with another text. Each pair is a hunk of `tip` and the one of the
- * commit in the same place, both against the leader. Two entries such as `- fast` and `- slow` have nothing in common, and only the
- * history tells an edit from an own new entry.
+ * The commits that a branch at `tip` had before and that `tip` does not contain, such as those before a squash. Undefined when no reflog
+ * goes back to the time before the branch had `commit`: then there can have been others.
  */
-export function hasEditedEntryOf(
+function discardedTips(repoRoot: string, tip: string, commit: string): string[] | undefined {
+  const words = (...args: string[]): string[] => run(repoRoot, args).split('\n').filter(Boolean);
+  for (const branch of words('for-each-ref', '--format=%(refname)', `--points-at=${tip}`, 'refs/heads/')) {
+    const entries = words('log', '-g', '--format=%H %gs', branch, '--');
+    const first = entries.at(-1);
+    if (!first) continue;
+    const shas = Array.from(new Set(entries.map((entry) => entry.slice(0, entry.indexOf(' ')))));
+    const without = new Set(words('rev-list', '--no-walk', '--ignore-missing', ...shas, `^${commit}`));
+    const containing = new Set(words('rev-list', '--ancestry-path', '--ignore-missing', ...shas, `^${commit}`).concat(commit));
+    const [oldest, message] = [first.slice(0, first.indexOf(' ')), first.slice(first.indexOf(' ') + 1)];
+    if (containing.has(oldest) && !message.startsWith('branch: Created')) continue;
+    const outside = new Set(words('rev-list', '--ignore-missing', ...shas, `^${tip}`));
+    return shas.filter((sha) => outside.has(sha) && without.has(sha) && containing.has(sha));
+  }
+  return undefined;
+}
+
+/**
+ * Whether `tip` still has a line that a dropped commit added, with another text. Each pair is a hunk of `tip` and the one of the commit in
+ * the same place, both against the leader, and `similar` gives the lines of the second one that the first one has in a similar form.
+ * A worker that took the removal of a line and wrote a similar one later has its own line: the history does not lead from one to the other.
+ * A squash hides the edit, so the lines are followed through the earlier tips of the branch too. A file that was deleted
+ * and made again under its name is the worker's own. Where the branch does not have the commit, its history does not lead to a file with
+ * another name, or the earlier tips are not known, the text decides. In a file with another name, an unchanged line counts as well,
+ * because the other rules look at the first name only.
+ */
+export function hasEditedLineOf(
   repoRoot: string, commit: string, path: string, tip: string, name: string, pairs: ReadonlyArray<readonly [Place, Place]>,
+  similar: (mine: Place, theirs: Place) => string[],
 ): boolean {
   const lines = new Map<number, string>();
   for (const [, theirs] of pairs) {
     const replaced = new Set(linesWith(theirs, '-').map(withoutComma));
     linesWith(theirs, '+').forEach((line, i) => {
-      if (isEntry(line) && !replaced.has(withoutComma(line))) lines.set(theirs.to + i, line);
+      if ((line !== '' || name !== path) && !replaced.has(withoutComma(line))) lines.set(theirs.to + i, line);
     });
   }
   if (lines.size === 0) return false;
-  const kept = linesSince(repoRoot, commit, path, lines, tip, name) ?? new Map<number, string>();
-  return pairs.some(([mine]) => linesWith(mine, '+').some((line, i) => {
-    const dropped = kept.get(mine.to + i);
-    return dropped !== undefined && line !== '' && line !== dropped;
-  }));
-}
-
-/**
- * Whether `tip` still has a setting that a dropped commit added, with another value. The pairs are those of hasEditedEntryOf(). A worker
- * that took the removal of the setting and set the name again later has its own setting. Where the history does not have the file all the
- * way, the equal name decides.
- */
-export function hasEditedSettingOf(
-  repoRoot: string, commit: string, path: string, tip: string, name: string, pairs: ReadonlyArray<readonly [Place, Place]>,
-): boolean {
-  const same = pairs.filter(([mine, theirs]) => setsTheSame(mine, theirs));
-  if (same.length === 0) return false;
-  const lines = new Map<number, string>();
-  for (const [, theirs] of same) {
-    linesWith(theirs, '+').forEach((line, i) => {
-      if (settingOf(line) !== undefined) lines.set(theirs.to + i, line);
-    });
-  }
   const kept = linesSince(repoRoot, commit, path, lines, tip, name);
-  if (!kept) return true;
-  return same.some(([mine]) => linesWith(mine, '+').some((line, i) => {
-    const dropped = kept.get(mine.to + i);
-    return dropped !== undefined && line !== dropped && settingOf(line) === settingOf(dropped);
+  const isSimilar = (): boolean => pairs.some(([mine, theirs]) => setsTheSame(mine, theirs) || similar(mine, theirs).length > 0);
+  if (!kept) {
+    const isInHistory = run(repoRoot, ['rev-list', '-1', commit, `^${tip}`]) === '';
+    return !(isInHistory && name === path) && isSimilar();
+  }
+  const has = (places: Lines): boolean => {
+    const left = new Set(places.values());
+    return pairs.some(([mine, theirs]) => similar(mine, theirs).some((line) => left.has(line))
+      || linesWith(mine, '+').some((line, i) => {
+        const dropped = places.get(mine.to + i);
+        if (dropped === undefined) return false;
+        if (line === dropped) return name !== path;
+        return line !== '' && (isEntry(dropped) || settingOf(dropped) === undefined || settingOf(line) === settingOf(dropped));
+      }));
+  };
+  if (has(kept)) return true;
+  const discarded = discardedTips(repoRoot, tip, commit);
+  if (!discarded) return isSimilar();
+  const files = Array.from(new Set([path, name]));
+  const blobs = blobsOf(repoRoot, [tip, ...discarded], files);
+  const now = blobs.get(`${tip}:${name}`);
+  return now !== undefined && discarded.some((sha) => files.some((file) => {
+    const before = blobs.get(`${sha}:${file}`);
+    const then = before && linesSince(repoRoot, commit, path, lines, sha, file);
+    return then && has(before === now ? then : moveLines(then, blobHunksOf(repoRoot, before, now)));
   }));
 }

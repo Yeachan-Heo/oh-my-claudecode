@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { blobHunksOf, hasEditedEntryOf, hasEditedSettingOf, linesSince, parseHunks, setsTheSame, type Place } from './line-history.js';
+import { blobHunksOf, hasEditedLineOf, KEYWORDS, linesSince, parseHunks, setsTheSame, type Place } from './line-history.js';
 
 const MAX_BUFFER = 256 * 1024 * 1024;
 
@@ -494,12 +494,6 @@ const withoutValues = (line: string): string => line.replace(
   ),
 );
 
-const KEYWORDS = new Set((
-  'as async await break case class const continue default delete do else enum export extends false final fn for from func function '
-  + 'if import in instanceof interface let mut new null of private protected public readonly return static switch this throw true try '
-  + 'type typeof undefined val var void while yield'
-).split(' '));
-
 /** The names in a line, in order, without its comments, numbers and quoted texts: `limit` for `const limit = 100; // max`. */
 const namesOf = (line: string): string[] => Array.from(new Set(line
   .replace(/"[^"]*"|'[^']*'|`[^`]*`/g, ' ').replace(/\/\*.*?\*\/|\/\/.*$|\s#\s.*$/g, ' ')
@@ -512,15 +506,15 @@ function namesTheSame(line: string, own: string): boolean {
 }
 
 /**
- * Whether `mine` has an edited form of a line that `theirs` adds. Lines that share a word and differ only in a value are one,
+ * The lines that `theirs` adds and `mine` has in an edited form. Lines that share a word and differ only in a value are one,
  * such as `timeout: 100` and `timeout: 250`. So is one that still names the same things, the first one first,
  * such as `const limit = 250; // max`. Otherwise more than half of the words must be the same, and one of them must not be
  * in the leader's file, which can have common words such as `const` too. Equal lines are not edited.
  */
-function editsLineOf(mine: Place, theirs: Place, known: Set<string>): boolean {
+function editedLinesOf(mine: Place, theirs: Place, known: Set<string>): string[] {
   const added = ({ text }: Place): string[] => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!.trim());
   const lines = added(mine);
-  return added(theirs).filter((line) => !lines.includes(line)).some((line) => lines.some((own) => {
+  return added(theirs).filter((line) => !lines.includes(line)).filter((line) => lines.some((own) => {
     const [words, ownWords] = [wordsOf(line), wordsOf(own)];
     const shared = Array.from(words).filter((word) => ownWords.has(word));
     return namesTheSame(line, own) || (shared.length > 0 && withoutValues(line) === withoutValues(own))
@@ -550,8 +544,8 @@ function editsSpaces(mine: Place, theirs: Place): boolean {
 
 /**
  * Whether `tip` changes the leader's file in the place of one of these hunks, and so can have an edited form of it. With `since`, a
- * dropped commit that had the file as `path` and is in the history of `tip`, which has it as `name`, a list entry that the history put in
- * place of a dropped one counts too, whatever its text is, and a setting of the same name counts only if the history edited the dropped one.
+ * dropped commit that had the file as `path` and is in the history of `tip`, which has it as `name`, the history decides what is an edited
+ * form of a dropped line: similar text can be the worker's own, and an edited line can have nothing in common with the first one.
  */
 function editsHunksOf(
   repoRoot: string, leaderSha: string, tip: string, path: string, hunks: Place[], mine = hunksOf(repoRoot, leaderSha, tip, path),
@@ -563,10 +557,10 @@ function editsHunksOf(
   const known = wordsOf(leader && /^100/.test(leader.mode) ? git(repoRoot, 'cat-file', 'blob', leader.sha).toString('utf-8') : '');
   // New work can be where the commits had only added lines, so its place alone says nothing.
   return pairs.some(([own, theirs]) => theirs.start < theirs.end
-    || editsLineOf(own, theirs, known) || editsWordless(own, theirs) || editsSpaces(own, theirs)
-    || (since === undefined && setsTheSame(own, theirs)))
-    || (since !== undefined && (hasEditedEntryOf(repoRoot, since.commit, since.path, tip, since.name, pairs)
-      || hasEditedSettingOf(repoRoot, since.commit, since.path, tip, since.name, pairs)));
+    || editsWordless(own, theirs) || editsSpaces(own, theirs)
+    || (since === undefined && (editedLinesOf(own, theirs, known).length > 0 || setsTheSame(own, theirs))))
+    || (since !== undefined && hasEditedLineOf(repoRoot, since.commit, since.path, tip, since.name, pairs,
+      (own, theirs) => editedLinesOf(own, theirs, known)));
 }
 
 /** The user's configuration must not change output that is parsed: log.showSignature adds the signature check of each commit. */
@@ -700,7 +694,7 @@ function addsEditedCopy(repoRoot: string, formerTip: string, base: string, tip: 
   if (pairs.length === 0) return false;
   const { mode, sha } = changedPaths(repoRoot, base, tip).get(path)!.from;
   const known = wordsOf(/^100/.test(mode) ? git(repoRoot, 'cat-file', 'blob', sha).toString('utf-8') : '');
-  return pairs.some(([mine, theirs]) => editsLineOf(mine, theirs, known) || setsTheSame(mine, theirs));
+  return pairs.some(([mine, theirs]) => editedLinesOf(mine, theirs, known).length > 0 || setsTheSame(mine, theirs));
 }
 
 /**
