@@ -110,6 +110,15 @@ describe('collectRules', () => {
     expect(textsOf([`Use ghs_123456_eyJ${'a'.repeat(20)}.${'b'.repeat(5000)}.${'c'.repeat(40)} here`])).toEqual(['Use ghs_**** here']);
   });
 
+  it('masks an emphasized Bearer or Bot value inside emphasized text, and keeps emphasized prose', () => {
+    const value = 'a1B2'.repeat(8);
+    for (const word of ['Bearer', 'bearer', 'Bot']) {
+      expect(textsOf([`_${word} _${value}_`, `__Send ${word} _${value}___`, `Use __${word} _${value}___ here`])).toEqual([`_${word} ****_`, `__Send ${word} ****`, `Use __${word} ****___ here`]);
+    }
+    const prose = ['_Bearer of bad news_', '_Bot _accounts_ must not push_', `my_bearer ${value}`];
+    expect(textsOf(prose)).toEqual(prose);
+  });
+
   it('masks the value of a name that starts like a GitHub token with OMC_REDACT_KEY_SHAPES=1', () => {
     vi.stubEnv('OMC_REDACT_KEY_SHAPES', '1');
     const value = 'canary-value';
