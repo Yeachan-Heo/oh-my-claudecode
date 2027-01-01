@@ -1,0 +1,90 @@
+// The leader drops a line and its removal. A worker copied the line in the commit that edited it, or squashed its commits later.
+import { describe, expect, it } from 'vitest';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { commit, config, fixture, git, leaderFiles, poll, restoredText, start, useDroppedCommitFixture } from './helpers/dropped-commit-fixture.js';
+
+describe('a dropped line that a worker edited', () => {
+  useDroppedCommitFixture();
+
+  const LINE = '  const leaderSecond = items[1];';
+  const EDITED = '  const leaderSecond = items[2];';
+  const block = (line: string): string => `export function leader(items) {\n${line}\n  return items;\n}\n`;
+  const own = (line: string): string => `export function own(items) {\n${line}\n}\n`;
+
+  /** Commits all files, then merges the leader and takes its text of `x.ts`. */
+  function commitAll(cwd: string, files: Record<string, string>): void {
+    for (const [path, content] of Object.entries(files)) writeFileSync(join(cwd, path), content);
+    git(cwd, 'add', '-A', '.');
+    git(cwd, 'commit', '-m', `Update ${Object.keys(files).join(', ')}`);
+  }
+
+  function takeRemoval(cwd: string, text: string): void {
+    try {
+      git(cwd, 'merge', '--no-commit', '--no-ff', config.leaderBranch);
+    } catch {
+      // A conflict: the worker takes the text below.
+    }
+    commitAll(cwd, { 'x.ts': text });
+  }
+
+  it.each([
+    ['copied it to another file in the same commit', [{ 'x.ts': restoredText() + block(EDITED), 'own.ts': own(EDITED) }], '', false],
+    ['copied it to another place of the file in the same commit', [{ 'x.ts': own(EDITED) + restoredText() + block(EDITED) }], own(EDITED), false],
+    ['copied a copy of it in the commit that edited the copy', [
+      { 'own.ts': own(LINE) }, { 'own.ts': own(EDITED), 'again.ts': own(EDITED) }, { 'own.ts': own('  return 0;') },
+    ], '', false],
+    ['only edited it in its place and wrote another line elsewhere', [{ 'x.ts': restoredText() + block(EDITED), 'own.ts': own('  return 0;') }], '', true],
+  ] as Array<[string, Array<Record<string, string>>, string, boolean]>)('handles a worker that %s and then took the removal', async (_name, edits, before, expected) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    commit(config.repoRoot, 'x.ts', restoredText());
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'x.ts', restoredText() + block(LINE));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(config.repoRoot, 'x.ts', restoredText());
+    for (const files of edits) commitAll(cwd, files);
+    takeRemoval(cwd, before + restoredText());
+    commit(cwd, 'newer.txt', 'newer work\n');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(leaderFiles().includes('newer.txt')).toBe(expected);
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+  });
+
+  it.each([
+    ['holds a worker that squashed its commits with the edited line', 'enableSlow();\n', false],
+    ['merges a worker that took the line out before it squashed its commits', '', true],
+  ])('%s after the leader reflog expired', async (_name, later, expected) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    commit(config.repoRoot, 'x.ts', restoredText());
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    const merged = commit(cwd, 'worker.txt', 'worker work\n');
+    await poll(handle);
+    expect(leaderFiles()).toContain('worker.txt');
+
+    commit(config.repoRoot, 'x.ts', `${restoredText()}enableFast();\n`);
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'x.ts', `${restoredText()}enableSlow();\n`);
+    commit(config.repoRoot, 'x.ts', restoredText());
+    takeRemoval(cwd, `${restoredText()}enableSlow();\n`);
+    git(config.repoRoot, 'reset', '--hard', base);
+    git(config.repoRoot, 'cherry-pick', merged);
+    await poll(handle);
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).not.toContain('enable');
+
+    git(config.repoRoot, 'reflog', 'expire', '--expire=all', '--all');
+    if (later === '') commit(cwd, 'x.ts', restoredText());
+    git(cwd, 'reset', '--soft', merged);
+    commit(cwd, 'newer.txt', 'newer work\n');
+    expect(git(cwd, 'show', 'HEAD:x.ts').includes('enableSlow')).toBe(later !== '');
+    await poll(handle);
+
+    expect(leaderFiles().includes('newer.txt')).toBe(expected);
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+  });
+});

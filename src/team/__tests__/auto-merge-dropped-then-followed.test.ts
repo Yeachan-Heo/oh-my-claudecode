@@ -212,6 +212,8 @@ describe('dropped leader lines that the worker changed in several steps', () => 
     ['handlers["slow"]();', 'held'],
     ['this.handlers[names[0]]?.();', 'held'],
     ['(slow ?? fallback)();', 'held'],
+    ['enableSlow<() => void>();', 'held'],
+    ['enableSlow<(done: (code: number) => void) => void>();', 'held'],
     ['await (0, modes.slow)();', 'held'],
     ['handlers["slow"]`now`;', 'held'],
     ['await import("./slow.js");', 'held'],

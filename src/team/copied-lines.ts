@@ -10,6 +10,11 @@ const IMPORT_LINE = /^(?:import|from|use|using|require|#include|export\b.*\bfrom
 /** A short line that only opens or closes a block, such as `done` or `</ul>`. Many files have the same. */
 const BLOCK_EDGE = /^(?:(?:done|fi|esac|then|begin|end|endif|pass|EOF);?|<\/?[a-z][a-z0-9]*>)$/;
 
+/** Whether a line says where it came from: it does not import something and has more than keywords or the edge of a block. */
+const canTell = (line: string): boolean => !IMPORT_LINE.test(line) && (isTelling(line)
+  ? (line.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? []).some((word) => !KEYWORDS.has(word))
+  : (topicsOf(line).size > 0 || hasCall(line)) && !BLOCK_EDGE.test(line));
+
 /** The targets of all symlinks in a commit. The search for lines leaves links out. */
 const linkTargets = (repoRoot: string, sha: string): Set<string> => {
   const links = git(repoRoot, 'ls-tree', '-r', '-z', '--full-tree', sha).toString('utf-8').split('\0').filter((entry) => entry.startsWith(`${SYMLINK_MODE} `));
@@ -24,9 +29,6 @@ const linkTargets = (repoRoot: string, sha: string): Set<string> => {
  * had before this commit, that imports something, or that has only keywords, such as `return undefined;`, says nothing.
  */
 export function copiesLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
-  const canTell = (line: string): boolean => !IMPORT_LINE.test(line) && (isTelling(line)
-    ? (line.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? []).some((word) => !KEYWORDS.has(word))
-    : (topicsOf(line).size > 0 || hasCall(line)) && !BLOCK_EDGE.test(line));
   const files = Array.from(changedPaths(repoRoot, `${commit}^`, commit).keys()).flatMap((path) => (
     Array.from(addedByFile(repoRoot, `${commit}^`, commit, 0, [path]).values(), (hunks) => ({ path, lines: hunks.flat().filter(canTell) }))
   )).filter(({ lines }) => lines.length > 0);
@@ -66,6 +68,14 @@ export function copiesLinesOf(repoRoot: string, commit: string, base: string, le
       Array.from(places, ([place, first]) => ({ line: linesOf(sha, path)[place - 1], first }))
         .flatMap(({ line, first }) => (line !== undefined && line !== first && canTell(line) ? [line] : []))
     ));
+  };
+  // Whether a commit adds the line to a file beside the followed lines that it edited there: a copy made in the commit of the edit.
+  const addsCopy = (parent: string, sha: string, header: string, line: string, places: Map<string, ReadonlyMap<number, string>> | undefined): boolean => {
+    const path = pathOfHeader(repoRoot, parent, sha, header);
+    if (path === undefined) return false;
+    const count = (at: string): number => linesOf(at, path).filter((other) => other === line).length;
+    const edited = Array.from(places?.get(path)?.keys() ?? []).filter((place) => linesOf(sha, path)[place - 1] === line).length;
+    return count(sha) - count(parent) > edited;
   };
   // The worker can have renamed the file before it copied the line.
   const names = new Map<string, Map<string, Set<string>>>();
@@ -111,16 +121,20 @@ export function copiesLinesOf(repoRoot: string, commit: string, base: string, le
     const places = followLines(repoRoot, sha, new Map([[path, lines]]), tip);
     return history.some(([later, ...parents]) => {
       const now = new Map<string, string>();
-      for (const from of parents) {
+      const same = new Map<string, string>();
+      for (const from of [later, ...parents]) {
         for (const [file, left] of places.get(from) ?? []) {
           for (const [place, first] of left) {
             const line = linesOf(from, file)[place - 1];
-            if (line !== undefined && canTell(line) && isStillLine(line, first) && isWithdrawn(line)) now.set(line, copied.get(first)!);
+            if (line !== undefined && canTell(line) && isStillLine(line, first) && isWithdrawn(line)) (from === later ? same : now).set(line, copied.get(first)!);
           }
         }
       }
-      return now.size > 0 && addedIn(later, parents).some(([target, added]) => {
-        const again = new Map(Array.from(now).filter(([line]) => added.has(line)));
+      return now.size + same.size > 0 && addedIn(later, parents).some(([target, added]) => {
+        const again = new Map([
+          ...Array.from(same).filter(([line]) => added.has(line) && addsCopy(parents[0]!, later, target, line, places.get(later))),
+          ...Array.from(now).filter(([line]) => added.has(line)),
+        ]);
         return again.size > 0 && keepsEdited(parents[0]!, later, target, again);
       });
     });
@@ -130,7 +144,36 @@ export function copiesLinesOf(repoRoot: string, commit: string, base: string, le
       lines.has(line) && parents.some((parent) => namesIn(parent, path).some((name) => linesOf(parent, name).includes(line)))
     ))));
     for (const line of parents.flatMap(editedIn)) if (lines.has(line)) copied.add(line);
+    for (const line of editedIn(sha)) {
+      if (lines.has(line) && !copied.has(line) && addsCopy(parents[0]!, sha, target, line, followed!.get(sha))) copied.add(line);
+    }
     return copied.size > 0
       && (Array.from(copied).some((line) => added.has(line) && isWithdrawn(line)) || keepsEdited(parents[0]!, sha, target, new Map(Array.from(copied, (line) => [line, line]))));
   }));
+}
+
+/**
+ * Whether `tip` adds an edited form of a line of this commit, by the history of `heldTip`. The worker had that tip when it was held, and
+ * then rewrote its branch: its own history no longer leads from the dropped line to the edited one.
+ */
+export function keepsEditedLinesOf(repoRoot: string, commit: string, heldTip: string, bases: string[], leaderSha: string, tip: string): boolean {
+  const starts = new Map(Array.from(changedPaths(repoRoot, `${commit}^`, commit).keys(), (path) => [
+    path,
+    new Map(hunksOf(repoRoot, `${commit}^`, commit, path).flatMap(({ to, text }) => (
+      text.split('\n').filter((line) => line.startsWith('+')).map((line, i) => [to + i, line.slice(1).trim()] as const)
+    ))),
+  ] as const).filter(([, lines]) => lines.size > 0));
+  if (starts.size === 0) return false;
+  const edited = new Set<string>();
+  for (const [path, places] of followLines(repoRoot, commit, starts, heldTip).get(heldTip) ?? []) {
+    const entry = entryAt(repoRoot, heldTip, path);
+    if (!entry || entry.mode === GITLINK_MODE) continue;
+    const content = git(repoRoot, 'cat-file', 'blob', entry.sha).toString('utf-8').split('\n');
+    for (const [place, first] of places) {
+      const line = content[place - 1]?.trim();
+      if (line !== undefined && line !== first && canTell(line) && isStillLine(line, first)
+        && !hasLine(repoRoot, `${commit}^`, line) && !hasLine(repoRoot, leaderSha, line)) edited.add(line);
+    }
+  }
+  return edited.size > 0 && bases.some((base) => addedLines(repoRoot, base, tip).flat(2).some((line) => edited.has(line)));
 }
