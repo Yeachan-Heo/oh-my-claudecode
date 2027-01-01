@@ -2326,6 +2326,19 @@ async function handleTeamApi(args: string[], cwd: string): Promise<void> {
     throw error;
   }
 
+  // A worker with an SSH agent socket may hold a dead link to it: repoint it before the call. The config is the leader's, since a
+  // worktree has its own state directory. A failure here never changes the answer.
+  if (process.env.SSH_AUTH_SOCK && process.env.OMC_TEAM_WORKER && process.env.OMC_TEAM_NAME) {
+    try {
+      const { readTeamConfig } = await import('../../team/monitor.js');
+      const { refreshTeamAgentLink } = await import('../../team/ssh-agent.js');
+      const config = await readTeamConfig(process.env.OMC_TEAM_NAME, process.env.OMC_TEAM_LEADER_CWD || cwd);
+      if (config) await refreshTeamAgentLink(config, process.env);
+    } catch {
+      // The link is advisory: the call goes on with the link as it is.
+    }
+  }
+
   const envelope = await executeTeamApiOperation(parsedApi.operation, parsedApi.input, cwd);
   const next = teamApiNextStep(parsedApi.operation, envelope);
   if (parsedApi.json) {

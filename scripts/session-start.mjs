@@ -2774,6 +2774,15 @@ async function main() {
   const sessionStartDeadline = Date.now() + Math.max(0, SESSION_START_INNER_MS - performance.now());
   try {
     ensureNonInteractiveEnv(process.env.CLAUDE_ENV_FILE);
+    // Opt-in SSH agent link (OMC_SSH_AGENT_LINK=1): the session gets a stable SSH_AUTH_SOCK path. Without the variable the module is not loaded.
+    if (process.env.OMC_SSH_AGENT_LINK === '1') {
+      try {
+        const { ensureSshAgentEnv } = await import(pathToFileURL(join(__dirname, 'lib', 'ssh-agent-link.mjs')).href);
+        await ensureSshAgentEnv(process.env.CLAUDE_ENV_FILE, process.env);
+      } catch {
+        // the agent link is advisory: session start goes on
+      }
+    }
     contextText = await loadContextText();
     envelopeText = await loadEnvelope();
     const input = await readStdin();

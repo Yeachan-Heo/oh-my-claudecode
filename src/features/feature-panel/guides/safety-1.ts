@@ -167,6 +167,7 @@ export const guide: GuideFile = {
   },
   options: {
     OMC_GIT_NO_PROMPTS: 'Turn it on if git or ssh waits for a password; it fails instead. Your own askpass program (GIT_ASKPASS, SSH_ASKPASS, core.askPass) may still open. GPG signing is not covered; OpenSSH older than 8.4 may still ask in the terminal.',
+    OMC_SSH_AGENT_LINK: 'Turn it on if ssh or git in a tmux session fails with a dead agent after you reconnect over SSH. Claude then uses one stable socket path that moves to the live agent. Read-only workers and containers get no agent socket from it.',
     OMC_TOOL_POLICY_NO_DOWNLOAD: 'A pack is a set of ready rules. With this on, download it yourself, look into it and add it from disk with omc tool-policy add. It also covers omc commands you type in your own terminal.',
     'policy:block-sudo': 'Turn it on where Claude should not use sudo. It is found also behind env or timeout and inside bash -c, but su, doas and sudo inside a script file pass. If an installation needs it, you run that command yourself.',
     'policy:block-rm-rf': 'For anyone who could lose files to a wrong path. Only node_modules, dist, build, .next, __pycache__, coverage and .turbo directly in the current folder may be deleted. rm without -r still works, and so does deleting from a script file.',
