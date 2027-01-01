@@ -85,17 +85,6 @@ const definedIn = (line: string): string | undefined => (
   /^(?:\p{L}+\s+)*?([\p{L}_$][\p{L}\p{N}_$.]*)\s*(?::[^=]*)?=(?![=>])/u.exec(line)?.[1]!.toLowerCase()
 );
 
-/**
- * The words of `line` that `next` has too. A line that defines another name, such as `const size = limit;` after `const limit = 100;`, only
- * uses the first name, so that one does not count.
- */
-function sharedTopics(line: string, next: string): string[] {
-  const own = topicsOf(next);
-  const [name, other] = [definedIn(line), definedIn(next)];
-  const isUse = name !== undefined && other !== undefined && name !== other;
-  return Array.from(topicsOf(line)).filter((word) => own.has(word) && !(isUse && word === name));
-}
-
 /** The signs before the first word, such as `#` of a heading or `//` of a comment. */
 const markerOf = (line: string): string => /^[^\p{L}\p{N}\s"'`_$]*/u.exec(line)![0];
 
@@ -125,15 +114,95 @@ const hasCall = (line: string): boolean => {
   return Array.from(code.matchAll(CALLED)).some(([, first, name]) => !KEYWORDS.has(first ?? name!));
 };
 
-/** Whether both lines call something, or differ only in their words, such as `<Fast />` and `<Slow />`. Words alone have no form. */
-function hasSameForm(line: string, next: string): boolean {
-  if (hasCall(line) && hasCall(next)) return true;
-  const form = (text: string): string => text.replace(/[\p{L}\p{N}_$]+/gu, 'x');
-  return !isNaming(line) && !isNaming(next) && /[^x\s]/.test(form(line)) && form(line) === form(next);
-}
+/** A line with its words left out: lines such as `<Fast />` and `<Slow />` have the same form. */
+const formOf = (line: string): string => line.replace(/[\p{L}\p{N}_$]+/gu, 'x');
 
 /** A shorter line, such as `return;`, can be anywhere, so an equal one in another place says nothing. */
 const TELLING_LENGTH = 8;
+
+/** New lines by what they can share with an earlier one, so that not every pair of lines has to be compared. */
+interface NewLines {
+  equal: Map<string, number[]>;
+  topics: Map<string, number[]>;
+  defined: Map<number, string | undefined>;
+  markers: Map<string, number[]>;
+  forms: Map<string, number[]>;
+  calls: number[];
+}
+
+interface HunkIndex {
+  from: string[];
+  to: string[];
+  /** The first new line with this text. */
+  first: Map<string, number>;
+  /** The new lines that the old side does not have. */
+  fresh: NewLines;
+  /** The entries among them, by the setting that they are. */
+  entries: Map<string | undefined, number[]>;
+}
+
+function addTo<K>(map: Map<K, number[]>, key: K, place: number): void {
+  const places = map.get(key);
+  if (places) places.push(place);
+  else map.set(key, [place]);
+}
+
+function indexLines(lines: ReadonlyArray<readonly [number, string]>): NewLines {
+  const index: NewLines = { equal: new Map(), topics: new Map(), defined: new Map(), markers: new Map(), forms: new Map(), calls: [] };
+  for (const [place, line] of lines) {
+    addTo(index.equal, line, place);
+    const topics = topicsOf(line);
+    // A line without words is similar to none.
+    if (topics.size === 0) continue;
+    for (const word of topics) addTo(index.topics, word, place);
+    index.defined.set(place, definedIn(line));
+    addTo(index.markers, markerOf(line), place);
+    if (!isNaming(line)) addTo(index.forms, formOf(line), place);
+    if (hasCall(line)) index.calls.push(place);
+  }
+  return index;
+}
+
+function indexHunk(hunk: Place): HunkIndex {
+  const [from, to] = [linesWith(hunk, '-'), linesWith(hunk, '+')];
+  const old = new Set(from.map(withoutComma));
+  const first = new Map<string, number>();
+  to.forEach((line, i) => { if (!first.has(withoutComma(line))) first.set(withoutComma(line), i); });
+  const fresh = to.flatMap((line, i): Array<[number, string]> => (old.has(withoutComma(line)) ? [] : [[i, line]]));
+  const entries = new Map<string | undefined, number[]>();
+  for (const [i, line] of fresh) if (isEntry(line)) addTo(entries, settingOf(line), i);
+  return { from, to, first, fresh: indexLines(fresh), entries };
+}
+
+/**
+ * How many words of `line` each new line has too. A line that defines another name, such as `const size = limit;` after
+ * `const limit = 100;`, only uses the first name, so that one does not count.
+ */
+function sharedCounts(index: NewLines, line: string): Map<number, number> {
+  const counts = new Map<number, number>();
+  const name = definedIn(line);
+  for (const word of topicsOf(line)) {
+    for (const place of index.topics.get(word) ?? []) {
+      const other = index.defined.get(place);
+      if (word === name && other !== undefined && other !== name) continue;
+      counts.set(place, (counts.get(place) ?? 0) + 1);
+    }
+  }
+  return counts;
+}
+
+/** The new lines that share a word with `before` or `text`, the same line in the first commit, or have the marker or form of `before`. */
+function similarLines(index: NewLines, before: string, text: string): Set<number> {
+  const places = new Set<number>();
+  if ([before, text].every((line) => topicsOf(line).size === 0)) return places;
+  const add = (found: Iterable<number> = []): void => { for (const place of found) places.add(place); };
+  for (const line of new Set([before, text])) add(sharedCounts(index, line).keys());
+  if (markerOf(before) !== '') add(index.markers.get(markerOf(before)));
+  // Words alone have no form.
+  if (!isNaming(before) && /[^x\s]/.test(formOf(before))) add(index.forms.get(formOf(before)));
+  if (hasCall(before)) add(index.calls);
+  return places;
+}
 
 /**
  * Where these lines are after the hunks. A line stays where its hunk has it again, or an edited form of it:
@@ -144,6 +213,13 @@ const TELLING_LENGTH = 8;
  */
 function moveLines(lines: Lines, hunks: Place[]): Lines {
   const moved = new Map<number, string>();
+  const indexes = new Map<Place, HunkIndex>();
+  const indexOf = (hunk: Place): HunkIndex => {
+    const index = indexes.get(hunk) ?? indexHunk(hunk);
+    indexes.set(hunk, index);
+    return index;
+  };
+  let added: NewLines | undefined;
   for (const [line, text] of lines) {
     const name = isEntry(text) ? undefined : settingOf(text)?.slice(0, -1).replace(/["'`]/g, '');
     let shift = 0;
@@ -151,27 +227,24 @@ function moveLines(lines: Lines, hunks: Place[]): Lines {
     for (const hunk of hunks) {
       if (hunk.end <= line) shift += hunk.added - (hunk.end - hunk.start);
       else if (hunk.start <= line) {
-        const [from, to] = [linesWith(hunk, '-'), linesWith(hunk, '+')];
+        const { from, to, first, fresh, entries } = indexOf(hunk);
         const at = line - hunk.start;
         const before = from[at]!;
-        const isSame = (a: string, b: string): boolean => withoutComma(a) === withoutComma(b);
-        const isNew = (next: string): boolean => !from.some((old) => isSame(old, next));
-        const isEdit = (next: string): boolean => isEntry(next) && settingOf(next) === settingOf(before) && isNew(next);
-        const isText = (next: string): boolean => {
-          if (topicsOf(next).size === 0 || [before, text].every((line) => topicsOf(line).size === 0) || !isNew(next)) return false;
-          return [before, text].some((line) => sharedTopics(line, next).length > 0)
-            || (markerOf(next) !== '' && markerOf(next) === markerOf(before)) || hasSameForm(before, next);
-        };
-        const same = to[at] !== undefined && isSame(to[at]!, before) ? at : to.findIndex((next) => isSame(next, before));
-        if (same >= 0) places = [hunk.to + same];
-        else if (name) places = to.flatMap((next, i) => (next.includes(name) ? [hunk.to + i] : []));
-        else if (!isEntry(text)) places = to.flatMap((next, i) => (isText(next) ? [hunk.to + i] : []));
-        else places = to.flatMap((next, i) => (isEdit(next) ? [hunk.to + i] : []));
+        const key = withoutComma(before);
+        const same = to[at] !== undefined && withoutComma(to[at]!) === key ? at : first.get(key);
+        let found: Iterable<number>;
+        if (same !== undefined) found = [same];
+        else if (name) found = to.flatMap((next, i) => (next.includes(name) ? [i] : []));
+        else if (isEntry(text)) found = entries.get(settingOf(before)) ?? [];
+        else found = similarLines(fresh, before, text);
+        places = Array.from(found, (i) => hunk.to + i);
         if (places.length === 0 && before.length >= TELLING_LENGTH) {
-          const added = hunks.flatMap((other) => linesWith(other, '+').map((next, i) => ({ next, place: other.to + i })));
-          const equal = added.filter(({ next }) => next === before);
-          const isMostly = (next: string): boolean => sharedTopics(before, next).length * 2 > topicsOf(before).size;
-          places = (equal.length > 0 || isEntry(text) || name ? equal : added.filter(({ next }) => isMostly(next))).map(({ place }) => place);
+          added ??= indexLines(hunks.flatMap((other) => indexOf(other).to.map((next, i): [number, string] => [other.to + i, next])));
+          places = added.equal.get(before) ?? [];
+          if (places.length === 0 && !isEntry(text) && !name) {
+            const half = topicsOf(before).size / 2;
+            places = Array.from(sharedCounts(added, before)).filter(([, count]) => count > half).map(([place]) => place);
+          }
         }
         shift = 0;
         break;

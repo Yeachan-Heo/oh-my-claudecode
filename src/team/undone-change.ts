@@ -499,12 +499,6 @@ const namesOf = (line: string): string[] => Array.from(new Set(line
   .replace(/"[^"]*"|'[^']*'|`[^`]*`/g, ' ').replace(/\/\*.*?\*\/|\/\/.*$|\s#\s.*$/g, ' ')
   .match(/[\p{L}\p{N}_$]+/gu))).filter((word) => !/^\d/.test(word) && !KEYWORDS.has(word));
 
-/** Whether a line still names all that this one named, the first name first: a new line only uses it, as `size = limit`. */
-function namesTheSame(line: string, own: string): boolean {
-  const [names, ownNames] = [namesOf(line), namesOf(own)];
-  return names.length > 0 ? names[0] === ownNames[0] && names.every((name) => ownNames.includes(name)) : false;
-}
-
 /**
  * The lines that `theirs` adds and `mine` has in an edited form. Lines that share a word and differ only in a value are one,
  * such as `timeout: 100` and `timeout: 250`. So is one that still names the same things, the first one first,
@@ -514,12 +508,44 @@ function namesTheSame(line: string, own: string): boolean {
 function editedLinesOf(mine: Place, theirs: Place, known: Set<string>): string[] {
   const added = ({ text }: Place): string[] => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!.trim());
   const lines = added(mine);
-  return added(theirs).filter((line) => !lines.includes(line)).filter((line) => lines.some((own) => {
-    const [words, ownWords] = [wordsOf(line), wordsOf(own)];
-    const shared = Array.from(words).filter((word) => ownWords.has(word));
-    return namesTheSame(line, own) || (shared.length > 0 && withoutValues(line) === withoutValues(own))
-      || (shared.length * 2 > words.size && shared.some((word) => !known.has(word)));
-  }));
+  const own = new Set(lines);
+  const dropped = added(theirs).filter((line) => !own.has(line));
+  if (dropped.length === 0) return [];
+  // Looked up by word, because comparing each pair takes too long for a large rewrite.
+  const byWord = new Map<string, string[]>();
+  const names = new Map<string, string[]>();
+  const values = new Map<string, string>();
+  for (const line of own) {
+    for (const word of wordsOf(line)) {
+      const others = byWord.get(word);
+      if (others) others.push(line);
+      else byWord.set(word, [line]);
+    }
+    names.set(line, namesOf(line));
+    values.set(line, withoutValues(line));
+  }
+  const byFirstName = new Map<string, string[]>();
+  for (const [line, [first]] of names) {
+    if (first === undefined) continue;
+    const others = byFirstName.get(first);
+    if (others) others.push(line);
+    else byFirstName.set(first, [line]);
+  }
+  return dropped.filter((line) => {
+    // A line still names the same things if it has all the names, the first one first: a new line only uses it, as `size = limit`.
+    const ownNames = namesOf(line);
+    if (ownNames.length > 0 && (byFirstName.get(ownNames[0]!) ?? []).some((other) => ownNames.every((name) => names.get(other)!.includes(name)))) return true;
+    const words = wordsOf(line);
+    const value = withoutValues(line);
+    const shared = new Map<string, { count: number; isNew: boolean }>();
+    for (const word of words) {
+      for (const other of byWord.get(word) ?? []) {
+        const { count, isNew } = shared.get(other) ?? { count: 0, isNew: false };
+        shared.set(other, { count: count + 1, isNew: isNew || !known.has(word) });
+      }
+    }
+    return Array.from(shared).some(([other, { count, isNew }]) => values.get(other) === value || (isNew && count * 2 > words.size));
+  });
 }
 
 /** Whether both add binary content, or both only signs such as `=====`, but not the same: it has no words to compare. */
@@ -773,10 +799,17 @@ export function copiesLinesOf(repoRoot: string, commit: string, base: string, le
     Array.from(addedByFile(repoRoot, `${commit}^`, commit, 0, [path]), ([header, hunks]) => ({ path, header, lines: hunks.flat().filter(isNew) }))
   )).filter(({ lines }) => lines.length > 0);
   if (files.length === 0) return false;
+  const contents = new Map<string, Set<string>>();
   const has = (sha: string, path: string, line: string): boolean => {
-    const entry = entryAt(repoRoot, sha, path);
-    return entry !== undefined && entry.mode !== GITLINK_MODE
-      && git(repoRoot, 'cat-file', 'blob', entry.sha).toString('utf-8').split('\n').some((own) => own.trim() === line);
+    const key = `${sha}:${path}`;
+    let content = contents.get(key);
+    if (!content) {
+      const entry = entryAt(repoRoot, sha, path);
+      const text = entry && entry.mode !== GITLINK_MODE ? git(repoRoot, 'cat-file', 'blob', entry.sha).toString('utf-8') : '';
+      content = new Set(text.split('\n').map((own) => own.trim()));
+      contents.set(key, content);
+    }
+    return content.has(line);
   };
   return git(repoRoot, 'rev-list', '--parents', '--ancestry-path', `${commit}..${tip}`, `^${leaderSha}`).toString('utf-8').split('\n').filter(Boolean)
     .some((entry) => {
