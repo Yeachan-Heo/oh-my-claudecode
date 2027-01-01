@@ -213,10 +213,13 @@ describe('worker rebases between two owners', () => {
   it.each([
     ['reset to it', ['reset', '-q', '--hard']],
     ['fast-forwarded to it', ['merge', '-q', '--ff-only']],
+    ['cherry-picked it as a fast-forward', ['cherry-pick', '--ff']],
     ['moved its branch to it', ['checkout', '-q', '-B', '<branch>']],
   ])('keeps a dropped leader commit out without a leader reflog when the worker %s', async (_name, move) => {
     const { repoRoot, worker, config } = await setup(`move-dropped-${randomUUID().slice(0, 12)}`);
     const saved = await integrate(config, worker);
+    // Git only fast-forwards a cherry-pick when HEAD is the parent of the commit.
+    if (move[0] === 'cherry-pick') git(worker.worktreePath, 'merge', '-q', '--ff-only', saved);
     takeDroppedCommit(repoRoot, saved, worker.worktreePath, ...move.map((part) => (part === '<branch>' ? worker.branch : part)));
     await fixture.commitFile(worker.name, 'later.txt', 'later\n');
     removeLeaderReflog(repoRoot);

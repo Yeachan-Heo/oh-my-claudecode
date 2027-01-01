@@ -2134,12 +2134,14 @@ export async function startMergeOrchestrator(
       }
       if (isNoOpReflogEntry(entry)) continue;
       const merges = isMergeReflogEntry(message, phase);
-      const makesCommit = !merges && /^(?:commit\b|cherry-pick\b|revert\b|am: )/.test(message);
+      // `git cherry-pick --ff` takes the commit itself when it can, like a merge that fast-forwards.
+      const picksItself = message === 'cherry-pick: fast-forward';
+      const makesCommit = !merges && !picksItself && /^(?:commit\b|cherry-pick\b|revert\b|am: )/.test(message);
       if (!onBranch && !rebase) {
         if (isKnown(oldSha) && (makesCommit || (merges && mergesKnown(oldSha, newSha)))) own.push(newSha);
         continue;
       }
-      const fastForward = /: (?:updating HEAD|Fast-forward)$/.test(message);
+      const fastForward = picksItself || /: (?:updating HEAD|Fast-forward)$/.test(message);
       // The `merge` command of an interactive rebase has the reflog name of a normal rebase step.
       if (merges || (phase === 'other' && isMergeCommit(newSha))) {
         // A fast-forward did not create `newSha`; it must itself already be known instead of a dropped merge.

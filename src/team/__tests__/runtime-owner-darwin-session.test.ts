@@ -244,6 +244,39 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     expect(inspectServiceOwnerGroup(pid, startedAt, startedAt, [root], instanceId)).toEqual({ status: 'stopped' });
   });
 
+  /** Starts a marked process with a terminal of its own. The process that holds the terminal has no marker. */
+  async function spawnInTerminal(cwd: string, env: NodeJS.ProcessEnv): Promise<number> {
+    const script = [
+      'import json, os, pty, sys',
+      'pid, fd = pty.fork()',
+      'if pid == 0: os.execve(sys.argv[1], [sys.argv[1], "-e", sys.argv[2]], json.loads(sys.argv[3]))',
+      'os.read(fd, 1)',
+      'print(pid, flush=True)',
+      'while True: os.read(fd, 100)',
+    ].join('\n');
+    const holder = track(spawn('python3', ['-c', script, process.execPath, READY_SLEEP, JSON.stringify(env)], {
+      cwd, env: unmarkedEnv(), detached: true, stdio: ['ignore', 'pipe', 'ignore'],
+    }));
+    const pid = Number(String((await once(holder.stdout!, 'data'))[0]).trim());
+    expect(pid).toBeGreaterThan(1);
+    return pid;
+  }
+
+  it.each([
+    ['reports unknown for a marked Git hook', { GIT_PREFIX: '' }, 'unknown', 'unknown'],
+    ['does not hold cleanup on a marked process that Git did not start', {}, 'stopped', 'already-dead'],
+  ] as const)('%s with a terminal of its own, and does not kill it', async (_name, env, status, result) => {
+    const root = tempDir('omc-darwin-fenced-terminal-');
+    const instanceId = 'darwin-fenced-terminal';
+    const { pid, startedAt } = await startOwner(true);
+    const inherited = markedEnv(instanceId);
+    delete inherited.GIT_PREFIX;
+    const hook = await spawnInTerminal(root, { ...inherited, ...env });
+    expect(inspectServiceOwnerGroup(pid, startedAt, startedAt, [root], instanceId)).toEqual({ status });
+    await expect(terminateServiceOwnerProcessGroup(pid, startedAt, startedAt, 1_000, [root], instanceId)).resolves.toBe(result);
+    expect(isAlive(hook)).toBe(true);
+  });
+
   it('reports unknown and never kills a hidden-environment process inside the team paths', async () => {
     const root = tempDir('omc-darwin-fenced-hidden-');
     const instanceId = 'darwin-fenced-hidden';

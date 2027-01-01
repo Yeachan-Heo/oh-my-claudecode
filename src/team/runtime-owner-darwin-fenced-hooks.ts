@@ -123,8 +123,9 @@ function inspectorProcessPids(entries: ReadonlyMap<number, DarwinProcessEntry>):
 
 /**
  * Find marked hooks of the owner that left its process group and session. Only processes of this user that started at
- * or after the owner and have no controlling terminal (nor an ancestor with one) are considered. A hidden environment
- * is never killed: inside a team path it makes the answer unknown, elsewhere the process is skipped.
+ * or after the owner are considered. One with a terminal (or an ancestor with one) is never killed: it makes the answer
+ * unknown if it has the marker and Git started it, else it is skipped, such as a tmux server of the owner and its panes.
+ * A hidden environment is never killed either: inside a team path it makes the answer unknown, elsewhere it is skipped.
  */
 export function inspectDarwinFencedHooks(context: DarwinFencedHookContext): DarwinFencedHooksInspection {
   const native = darwinProcessReader();
@@ -142,10 +143,7 @@ export function inspectDarwinFencedHooks(context: DarwinFencedHookContext): Darw
       if (entry.pid <= 1 || entry.pid === listing.psPid || inspectorPids.has(entry.pid) || settled.has(entry.pid)) continue;
       if (entry.stat.startsWith('Z') || entry.stat.startsWith('X')) continue;
       if (entry.uid !== uid) continue;
-      if (hasTerminalOrTerminalAncestor(entry, listing.entries)) {
-        settled.add(entry.pid);
-        continue;
-      }
+      const inTerminal = hasTerminalOrTerminalAncestor(entry, listing.entries);
       let started: ProcessStart | null;
       try {
         started = native.processStartTime(entry.pid);
@@ -169,6 +167,13 @@ export function inspectDarwinFencedHooks(context: DarwinFencedHookContext): Darw
       }
       if (environment === null) {
         exited = true;
+        continue;
+      }
+      if (inTerminal) {
+        // Git gives its hooks GIT_PREFIX. Such a hook can still change refs after it took a terminal.
+        if (Array.isArray(environment) && environment.includes(context.marker)
+          && environment.some((variable) => variable.startsWith('GIT_PREFIX='))) return { status: 'unknown' };
+        settled.add(entry.pid);
         continue;
       }
       if (Array.isArray(environment)) {
