@@ -30,6 +30,7 @@ const ENV_KEYS = [
   'FAKE_ATTACH_DROP',
   'FAKE_ATTACH_START_ERROR',
   'FAKE_ATTACH_STALE_RUN',
+  'FAKE_ATTACH_ADOPTED',
   'FAKE_ATTACH_EXIT',
 ] as const;
 const TEAM = 'attach-team';
@@ -98,10 +99,12 @@ const FAKE_SSH = [
   "      if (env.FAKE_ATTACH_START_ERROR === '1') return reply({ event: 'error', code: 'agent_unavailable', message: 'no agent can start on the host' });",
   "      if (head.expect_attempt_id !== undefined && env.FAKE_ATTACH_ALIVE === '0') return reply(state({ run: 0, alive: false, drained: false }));",
   "      if (env.FAKE_ATTACH_ALIVE === 'ended') return reply(state({ run: 1, alive: false, drained: false }));",
+  "      if (env.FAKE_ATTACH_ADOPTED !== undefined) return reply(state({ run: 1, alive: true, drained: false, launch_attempt_id: env.FAKE_ATTACH_ADOPTED }));",
   '      return reply(state({ run: 1, alive: true, drained: false }));',
   '    }',
   "    if (head.op === 'worker_sync') {",
-  "      if (env.FAKE_ATTACH_STALE_RUN !== undefined) send(state({ run: 1, alive: false, drained: true, launch_attempt_id: env.FAKE_ATTACH_STALE_RUN, exit: { code: 0, reason: 'agent_exited' } }));",
+  "      if (env.FAKE_ATTACH_ADOPTED !== undefined) send(state({ run: 1, alive: true, drained: false, launch_attempt_id: env.FAKE_ATTACH_ADOPTED }));",
+  "      else if (env.FAKE_ATTACH_STALE_RUN !== undefined) send(state({ run: 1, alive: false, drained: true, launch_attempt_id: env.FAKE_ATTACH_STALE_RUN, exit: { code: 0, reason: 'agent_exited' } }));",
   "      else send(state({ run: 0, alive: false, drained: false }));",
   '      const timer = setInterval(() => {',
   "        if (env.FAKE_ATTACH_DROP !== undefined && fs.existsSync(env.FAKE_ATTACH_DROP)) {",
@@ -110,7 +113,7 @@ const FAKE_SSH = [
   '        }',
   '        if (!fs.existsSync(env.FAKE_ATTACH_DRAIN)) return;',
   '        clearInterval(timer);',
-  "        send(state({ run: 1, alive: false, drained: true, exit: { code: Number(env.FAKE_ATTACH_EXIT || '0'), reason: 'agent_exited' } }));",
+  "        send(state({ run: 1, alive: false, drained: true, launch_attempt_id: env.FAKE_ATTACH_ADOPTED ?? env.FAKE_ATTACH_ATTEMPT, exit: { code: Number(env.FAKE_ATTACH_EXIT || '0'), reason: 'agent_exited' } }));",
   '      }, 20);',
   '      return;',
   '    }',
@@ -219,6 +222,7 @@ beforeEach(() => {
   delete process.env.FAKE_ATTACH_DROP;
   delete process.env.FAKE_ATTACH_START_ERROR;
   delete process.env.FAKE_ATTACH_STALE_RUN;
+  delete process.env.FAKE_ATTACH_ADOPTED;
   delete process.env.FAKE_ATTACH_EXIT;
   process.env.FAKE_ATTACH_LOG = join(base, 'ssh.log');
   process.env.FAKE_ATTACH_DRAIN = join(base, 'drain');
@@ -316,6 +320,21 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
     const lines = logLines();
     expect(lines).toContain('worker_start');
     expect(lines.indexOf('worker_start')).toBeLessThan(lines.indexOf('screen'));
+  }, TEST_MS);
+
+  it('ends with the exit code of an adopted agent of an older attempt once the host has drained its run', async () => {
+    process.env.FAKE_ATTACH_ADOPTED = EXPECTED;
+    process.env.FAKE_ATTACH_EXIT = '3';
+
+    const run = runRemoteAttach(writeSpec({ expect_attempt_id: EXPECTED }), base);
+    try {
+      await untilLogHas('screen');
+    } finally {
+      writeFileSync(join(base, 'drain'), '');
+    }
+
+    expect(await run).toBe(3);
+    expect(logLines()).toContain('worker_start');
   }, TEST_MS);
 
   it('ends with the exit code of the agent once the host has drained its run', async () => {
