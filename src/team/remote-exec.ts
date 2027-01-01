@@ -1,7 +1,8 @@
 /**
  * `omc team remote-exec <worker home>`: the process a remote worker runs in its tmux session on this host. It takes a run slot of
- * the worker's grant, starts the agent in the worker's worktree, records the run, and keeps the agent while the leader keeps
- * contacting the host. It always ends by writing the exit record and then freeing the slot.
+ * the worker's grant, starts the agent in the worker's worktree, records the run, types the leader's startup command once the agent
+ * is ready, and keeps the agent while the leader keeps contacting the host. It always ends by writing the exit record and then
+ * freeing the slot.
  */
 import { type ChildProcess, spawn } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, statSync, writeFileSync } from 'fs';
@@ -9,7 +10,7 @@ import { homedir } from 'os';
 import { basename, dirname, isAbsolute, join } from 'path';
 import { acquireSlot, allowedOps, RemoteError, releaseSlot } from '../../scripts/lib/remote-runs.mjs';
 import { assignTrees, type ProcessRow, readProcessTable } from '../platform/process-table.js';
-import { getPromptModeArgs } from './model-contract.js';
+import { getPromptModeArgs, isPromptModeAgent } from './model-contract.js';
 import { buildRemoteAgentLaunch, type RemoteAgentLaunch, type RemoteAgentLaunchDeps } from './remote-exec-launch.js';
 import { readJsonObjectOrNull, writeJsonAtomic } from './remote-files.js';
 import { STOP_GRACE_MS } from './remote-host-run.js';
@@ -21,7 +22,10 @@ import {
   workerStateRoot,
 } from './remote-host-store.js';
 import { REMOTE_CONTACT_LIMIT_MS, REMOTE_WORKER_ID_PATTERN, type RemoteRun, type RemoteStart } from './remote-protocol.js';
+import { deliverRemoteStart, remoteAgentScreen } from './remote-startup.js';
+import { buildStartupInboxTrigger, getWorkerStartupEvidencePolicy } from './runtime-v2.js';
 import { currentStrictProcessStartIdentity, observeProcessIdentity } from './team-owner-epoch.js';
+import type { StartupScreen } from './tmux-session.js';
 import { findCodexWorkerConversation, type WorkerConversation } from './worker-conversation.js';
 
 /** How often the leader's contact is checked. */
@@ -48,6 +52,8 @@ export interface RemoteExecOptions {
   deps?: Partial<RemoteAgentLaunchDeps>;
   /** The OMC CLI that the `omc` command of the worker runs. Defaults to the CLI that runs this process. */
   cli?: string;
+  /** The screen the startup command is typed into. Defaults to the tmux session of the worker; tests replace it. */
+  screen?: StartupScreen;
 }
 
 /** The text of the `omc` command of a worker: the CLI, run by the node that runs this process, with the arguments it is given. */
@@ -88,8 +94,14 @@ function lastContactMs(dir: string, startedMs: number): number {
   return existsSync(path) ? statSync(path).mtimeMs : startedMs;
 }
 
-/** Writes run.json for a new run: this process is the run, and its run number is one above the previous run's. */
-function writeRunRecord(dir: string, record: { identity: string; launchAttemptId: string; startedMs: number; fresh: boolean }): void {
+/**
+ * Writes run.json for a new run: this process is the run, and its run number is one above the previous run's. `started` is set when the
+ * run needs no startup command, as for a prompt-mode agent.
+ */
+function writeRunRecord(
+  dir: string,
+  record: { identity: string; launchAttemptId: string; startedMs: number; fresh: boolean; started: boolean },
+): void {
   const previous = readJsonObjectOrNull(join(dir, 'run.json'), 'worker_state_invalid');
   const previousRun: unknown = previous === null ? 0 : previous.run;
   if (!Number.isSafeInteger(previousRun)) throw new RemoteError('worker_state_invalid', 'run.json does not hold a run number');
@@ -101,7 +113,15 @@ function writeRunRecord(dir: string, record: { identity: string; launchAttemptId
     started_at: new Date(record.startedMs).toISOString(),
     fresh: record.fresh,
   };
+  if (record.started) run.started = true;
   writeJsonAtomic(join(dir, 'run.json'), run);
+}
+
+/** Marks the run of this process as started: its agent has received the leader's command. */
+function markRunStarted(dir: string): void {
+  const run = readJsonObjectOrNull(join(dir, 'run.json'), 'worker_state_invalid');
+  if (run === null) throw new RemoteError('worker_state_invalid', 'run.json does not exist');
+  writeJsonAtomic(join(dir, 'run.json'), { ...run, started: true });
 }
 
 /**
@@ -271,6 +291,31 @@ function superviseAgent(
       if (spawned) terminate();
     };
 
+    /**
+     * Types the leader's command into the agent once its screen is ready, then marks the run started. A start that ends with a reason
+     * stops the agent with that reason. The screen reads as gone once the agent has ended or is being stopped.
+     */
+    const startCommand = (): void => {
+      const gone = (): boolean => exited || stopReason !== undefined;
+      const screen = options.screen ?? remoteAgentScreen(workerId, spec.agent, gone);
+      void deliverRemoteStart({
+        screen,
+        message: buildStartupInboxTrigger(dir, spec.team, spec.worker, start.launch_attempt_id),
+        resumeChoice: spec.agent === 'claude' && !launch.fresh,
+        policy: getWorkerStartupEvidencePolicy(spec.agent),
+        onStarted: () => {
+          if (!gone()) markRunStarted(dir);
+        },
+      })
+        .then((result) => {
+          if (!result.ok && !exited) stop(result.reason);
+        })
+        .catch((error: unknown) => {
+          console.error(error instanceof Error ? error.message : String(error));
+          if (!exited) stop('start_failed');
+        });
+    };
+
     child.once('error', (error) => {
       if (spawned) {
         console.error(error.message);
@@ -305,13 +350,15 @@ function superviseAgent(
         }, CODEX_POLL_MS);
         intervals.add(poll);
       }
+      const promptMode = isPromptModeAgent(spec.agent);
       try {
-        writeRunRecord(dir, { identity, launchAttemptId: start.launch_attempt_id, startedMs, fresh: launch.fresh });
+        writeRunRecord(dir, { identity, launchAttemptId: start.launch_attempt_id, startedMs, fresh: launch.fresh, started: promptMode });
       } catch (error) {
         console.error(error instanceof Error ? error.message : String(error));
         stop('start_failed');
       }
       if (stopReason !== undefined) terminate();
+      else if (!promptMode) startCommand();
     });
 
     child.once('exit', (code) => {
