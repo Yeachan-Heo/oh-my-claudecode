@@ -364,6 +364,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'GIT_GUARDRAILS',
     'GIT_NO_PROMPTS',
     'SSH_AGENT_LINK',
+    'PUSH_CHECK',
     'SHARED_CHECKOUT_GUARD',
     'guard-set',
     'TOOL_POLICIES',

@@ -2192,9 +2192,38 @@ function explicitTeamModes(prompt, directory) {
   return isExplicitTeamSlashInvocation(prompt) && !keywordSkillDenied('team', directory) ? ['team'] : [];
 }
 
-// The requires notice for the runs that start in `modes`: `context` is the text for additionalContext, `systemMessage` the bare
-// notice (both '' when nothing is missing). Each part has its own try/catch, so a failing part gives '' and the hook goes on. Never throws.
-async function startNotices(directory, sessionId, modes) {
+// Push check (OMC_PUSH_CHECK=1, scripts/lib/push-check.mjs): the texts for a run that must push. It runs only for a push prompt and a
+// mode that ends with a push. Its time is the hook deadline less 1.5 s, at most 5 s. Under 1 s it is skipped, and it says so.
+const PUSH_CHECK_MODES = new Set(['ralph', 'autopilot', 'ultragoal', 'team']);
+const PUSH_CHECK_MAX_MS = 5000;
+const PUSH_CHECK_MIN_MS = 1000;
+const PUSH_CHECK_ANSWER_MS = 1500;
+const PUSH_CHECK_NO_TIME = 'Push check: skipped, there was no time left. Run omc doctor push.';
+const PUSH_CHECK_NO_ANSWER = 'Push check: no answer from origin in time, so push access is unknown.';
+const PUSH_CHECK_GH_FAILED = 'Push check: gh is not logged in on github.com, so a pull request cannot be opened. Run gh auth login.';
+const PUSH_CHECK_GUARD = 'Push check: in this mode the git guardrail refuses git push from the agent. Push the branch yourself at the end, or start Claude Code with OMC_GIT_GUARDRAILS=0.';
+
+// The push check texts of one run, empty when the check does not apply. A check that ran shows the guardrail text too, whether the push
+// worked or not, because the guardrail refuses the push from the agent either way. The module loads only with OMC_PUSH_CHECK=1.
+async function pushCheckTexts(directory, modes, prompt) {
+  if (process.env.OMC_PUSH_CHECK !== '1' || !modes.some(mode => PUSH_CHECK_MODES.has(mode))) return [];
+  const { checkPush, pushFailureText, wantsPr, wantsPush } = await import(pathToFileURL(join(__dirname, 'lib', 'push-check.mjs')).href);
+  if (!wantsPush(prompt)) return [];
+  const deadline = Number(process.env.OMC_HOOK_DEADLINE_MS);
+  const timeoutMs = deadline > 0 ? Math.min(PUSH_CHECK_MAX_MS, deadline - Date.now() - PUSH_CHECK_ANSWER_MS) : PUSH_CHECK_MAX_MS;
+  if (timeoutMs < PUSH_CHECK_MIN_MS) return [PUSH_CHECK_NO_TIME];
+  const result = await checkPush({ cwd: directory, pr: wantsPr(prompt), env: process.env, timeoutMs });
+  const texts = [];
+  if (result.push === 'failed') texts.push(pushFailureText(result.remote, result.reason));
+  else if (result.push === 'timeout') texts.push(PUSH_CHECK_NO_ANSWER);
+  if (result.gh === 'failed') texts.push(PUSH_CHECK_GH_FAILED);
+  if (result.push !== 'skipped' && process.env.OMC_GIT_GUARDRAILS !== '0') texts.push(PUSH_CHECK_GUARD);
+  return texts;
+}
+
+// The requires notice and the push check for the runs that start in `modes`: `context` is the text for additionalContext, `systemMessage`
+// the bare texts (both '' when there is none). Each part has its own try/catch, so a failing part gives '' and the hook goes on. Never throws.
+async function startNotices(directory, sessionId, modes, prompt) {
   let notice = '';
   try {
     if (modes.some(mode => REQUIREMENT_NOTICE_MODES.has(mode))) {
@@ -2202,15 +2231,29 @@ async function startNotices(directory, sessionId, modes) {
       notice = projectRequirementsNotice(directory, process.env, process.platform);
     }
   } catch { /* fail-open: no notice */ }
-  if (!notice) return { context: '', systemMessage: '' };
+  let context = '';
+  let systemMessage = '';
+  if (notice) {
+    try {
+      if (typeof sessionId === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId)) {
+        const { recordNotice } = await import(pathToFileURL(join(__dirname, 'lib', 'project-requirements.mjs')).href);
+        const { writePath } = await resolveSessionStatePathsForHook(directory, 'requirements-notice', sessionId);
+        recordNotice(writePath, notice, Date.now());
+      }
+    } catch { /* fail-open: the notice is shown again next time */ }
+    context = `[OMC CHECK] ${notice} Tell the user this first, before other work.\n\n`;
+    systemMessage = notice;
+  }
+  // The push check follows the notice in its own try/catch, and its texts are a block of their own.
   try {
-    if (typeof sessionId === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId)) {
-      const { recordNotice } = await import(pathToFileURL(join(__dirname, 'lib', 'project-requirements.mjs')).href);
-      const { writePath } = await resolveSessionStatePathsForHook(directory, 'requirements-notice', sessionId);
-      recordNotice(writePath, notice, Date.now());
+    const pushTexts = await pushCheckTexts(directory, modes, prompt);
+    if (pushTexts.length > 0) {
+      const pushText = pushTexts.join(' ');
+      systemMessage = [systemMessage, pushText].filter(Boolean).join('\n');
+      context += `[OMC CHECK] ${pushText} Tell the user this first, before other work.\n\n`;
     }
-  } catch { /* fail-open: the notice is shown again next time */ }
-  return { context: `[OMC CHECK] ${notice} Tell the user this first, before other work.\n\n`, systemMessage: notice };
+  } catch { /* fail-open: the push check gives no text */ }
+  return { context, systemMessage };
 }
 
 // Sets systemMessage on a hook output, when there is one to set.
@@ -2661,7 +2704,7 @@ async function main() {
         const resumedPrompt = await resumeWorkflowProfile(directory, invocationSessionId, workflowInvocation.workflowName);
         if (resumedPrompt === false) throw new Error('workflow_descriptor_integrity_failed');
         if (resumedPrompt) {
-          const notice = await startNotices(directory, sessionId, ['autopilot']);
+          const notice = await startNotices(directory, sessionId, ['autopilot'], prompt);
           commitWorkContextNote();
           console.log(JSON.stringify(withSystemMessage(createHookOutput(workContextNoteText + notice.context + resumedPrompt), notice.systemMessage)));
           return;
@@ -2671,7 +2714,7 @@ async function main() {
         if (!stagePrompt) {
           throw new Error('Could not persist workflow state.');
         }
-        const notice = await startNotices(directory, sessionId, ['autopilot']);
+        const notice = await startNotices(directory, sessionId, ['autopilot'], prompt);
         commitWorkContextNote();
         console.log(JSON.stringify(withSystemMessage(createHookOutput(workContextNoteText + notice.context + stagePrompt), notice.systemMessage)));
       } catch (error) {
@@ -2809,7 +2852,7 @@ async function main() {
 
     // No matches - pass through (with any opt-in note that is due)
     if (enabledMatches.length === 0) {
-      const notice = await startNotices(directory, sessionId, explicitTeamModes(prompt, directory));
+      const notice = await startNotices(directory, sessionId, explicitTeamModes(prompt, directory), prompt);
       console.log(JSON.stringify(taskSizeNotes.length > 0 || notice.context
         ? withSystemMessage(createHookOutput(notice.context + taskSizeNotes.join('')), notice.systemMessage)
         : { continue: true, suppressOutput: true }));
@@ -2872,7 +2915,7 @@ async function main() {
     }
 
     // The requires notice for the runs that start here: the activated states and an explicit /team.
-    const requirementsNotice = await startNotices(directory, sessionId, [...stateModes.map(m => m.name), ...explicitTeamModes(prompt, directory)]);
+    const requirementsNotice = await startNotices(directory, sessionId, [...stateModes.map(m => m.name), ...explicitTeamModes(prompt, directory)], prompt);
     const additionalContextParts = [...(requirementsNotice.context ? [requirementsNotice.context] : []), ...taskSizeNotes, ...(gateNote ? [gateNote] : [])];
     for (const [keywordName, message] of [
       ['deepsearch', SEARCH_MESSAGE],

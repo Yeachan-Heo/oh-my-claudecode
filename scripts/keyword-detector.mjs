@@ -3208,9 +3208,33 @@ async function startPromptPrerequisites(directory, sessionId, prompt, keywords) 
 
 const REQUIREMENT_NOTICE_MODES = new Set(['ralph', 'autopilot', 'team']);
 
+// Push check (OMC_PUSH_CHECK=1, scripts/lib/push-check.mjs): the texts for a run that must push. It runs only for a push prompt and a
+// mode that ends with a push. Its time is the hook deadline less 1.5 s, at most 5 s. Under 1 s it is skipped, and it says so.
+const PUSH_CHECK_MODES = new Set(['ralph', 'autopilot', 'ultragoal', 'team']);
+const PUSH_CHECK_MAX_MS = 5000;
+const PUSH_CHECK_MIN_MS = 1000;
+const PUSH_CHECK_ANSWER_MS = 1500;
+const PUSH_CHECK_NO_TIME = 'Push check: skipped, there was no time left. Run omc doctor push.';
+const PUSH_CHECK_GUARD = 'Push check: in this mode the git guardrail refuses git push from the agent. Push the branch yourself at the end, or start Claude Code with OMC_GIT_GUARDRAILS=0.';
+
+// The push check texts of one run, empty when the check does not apply. A check that ran shows the guardrail text too, whether the push
+// worked or not, because the guardrail refuses the push from the agent either way.
+async function pushCheckTexts(directory, modes, prompt) {
+  if (process.env.OMC_PUSH_CHECK !== '1' || !modes.some(mode => PUSH_CHECK_MODES.has(mode))) return [];
+  const { checkPush, pushCheckWarnings, wantsPr, wantsPush } = await import('./lib/push-check.mjs');
+  if (!wantsPush(prompt)) return [];
+  const deadline = Number(process.env.OMC_HOOK_DEADLINE_MS);
+  const timeoutMs = deadline > 0 ? Math.min(PUSH_CHECK_MAX_MS, deadline - Date.now() - PUSH_CHECK_ANSWER_MS) : PUSH_CHECK_MAX_MS;
+  if (timeoutMs < PUSH_CHECK_MIN_MS) return [PUSH_CHECK_NO_TIME];
+  const result = await checkPush({ cwd: directory, pr: wantsPr(prompt), env: process.env, timeoutMs });
+  const texts = pushCheckWarnings(result);
+  if (result.push !== 'skipped' && process.env.OMC_GIT_GUARDRAILS !== '0') texts.push(PUSH_CHECK_GUARD);
+  return texts;
+}
+
 // Notices for the runs that start, as a text for the additionalContext ("" when there is none). Each part has its own try/catch, so a
 // failing part is empty and the others still run. The notice is also set as systemMessage and its shown time is recorded per session.
-// Never throws.
+// The push check follows the notice in its own try/catch, and its texts are a block of their own. Never throws.
 async function startNotices(directory, sessionId, modes, prompt) {
   const parts = [];
   try {
@@ -3220,16 +3244,27 @@ async function startNotices(directory, sessionId, modes, prompt) {
     }
   } catch { /* fail-open: this part is empty */ }
   const notice = parts.filter(Boolean).join('\n');
-  if (!notice) return '';
-  attachSystemMessage(notice);
+  let text = '';
+  if (notice) {
+    attachSystemMessage(notice);
+    try {
+      if (typeof sessionId === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId)) {
+        const { recordNotice } = await import('./lib/project-requirements.mjs');
+        const { writePath } = await resolveSessionStatePathsForHook(directory, 'requirements-notice', sessionId);
+        recordNotice(writePath, notice, Date.now());
+      }
+    } catch { /* fail-open: the notice is shown again next time */ }
+    text = `[OMC CHECK] ${notice} Tell the user this first, before other work.\n\n`;
+  }
   try {
-    if (typeof sessionId === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId)) {
-      const { recordNotice } = await import('./lib/project-requirements.mjs');
-      const { writePath } = await resolveSessionStatePathsForHook(directory, 'requirements-notice', sessionId);
-      recordNotice(writePath, notice, Date.now());
+    const pushTexts = await pushCheckTexts(directory, modes, prompt);
+    if (pushTexts.length > 0) {
+      const pushText = pushTexts.join(' ');
+      attachSystemMessage(pushText);
+      text += `[OMC CHECK] ${pushText} Tell the user this first, before other work.\n\n`;
     }
-  } catch { /* fail-open: the notice is shown again next time */ }
-  return `[OMC CHECK] ${notice} Tell the user this first, before other work.\n\n`;
+  } catch { /* fail-open: the push check gives no text */ }
+  return text;
 }
 
 // Memory history (OMC_MEMORY_HISTORY=1, scripts/lib/memory-history.mjs). The switch is read here, before any module loads, so with the
