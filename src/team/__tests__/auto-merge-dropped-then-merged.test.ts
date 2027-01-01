@@ -2,9 +2,10 @@
 // again, but a worker that took them out itself must not stay held.
 import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { commit, config, dropAfterMerge, fixture, git, leaderFiles, mergeLeader, poll, start, useDroppedCommitFixture } from './helpers/dropped-commit-fixture.js';
+import { mergedTipRef } from '../merge-tip-refs.js';
 import { orchestratorEventLogPath, readEventLog } from './helpers/git-fixture.js';
 
 describe('dropped leader commits that a worker still has', () => {
@@ -481,6 +482,53 @@ describe('dropped leader commits that a worker still has', () => {
     expect(leaderFiles()).toContain('newer.txt');
     expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe(body(true, false).trim());
     expect((await handle.drainAndStop()).unmerged).toEqual([]);
+  });
+
+  it('releases a worker that sets its own value where the leader added and removed a setting', async () => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const body = (...lines: string[]): string => `top\n${lines.join('\n')}\nbottom\n`;
+    commit(config.repoRoot, 'x.ts', body('middle'));
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'x.ts', body('timeout: 100', 'middle'));
+    commit(config.repoRoot, 'x.ts', body('middle'));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    git(config.repoRoot, 'reset', '--hard', base);
+    commit(config.repoRoot, 'x.ts', body('timeout: 200', 'middle'));
+    mergeLeader(cwd);
+    commit(cwd, 'x.ts', body('timeout: 250', 'middle'));
+    await poll(handle);
+
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe(body('timeout: 250', 'middle').trim());
+    expect((await handle.drainAndStop()).unmerged).toEqual([]);
+  });
+
+  it('keeps the dropped-commit evidence when its write failed once and the ref lock is gone', async () => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const dropped = commit(config.repoRoot, 'leader-own.txt', 'leader own work\n');
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'newer.txt', 'newer work\n');
+    git(config.repoRoot, 'reset', '--hard', base);
+
+    const droppedRef = mergedTipRef(config.repoRoot, config.teamName, `dropped/${dropped}`);
+    const lockPath = join(config.repoRoot, '.git', `${droppedRef}.lock`);
+    mkdirSync(dirname(lockPath), { recursive: true });
+    writeFileSync(lockPath, '');
+
+    const handle = await start(base);
+    rmSync(lockPath, { force: true });
+    for (let i = 0; i < 4; i += 1) await handle.pollOnce();
+
+    expect(git(config.repoRoot, 'rev-parse', droppedRef)).toBe(dropped);
+    git(config.repoRoot, 'reflog', 'expire', '--expire=all', '--all');
+    commit(cwd, 'later.txt', 'later work\n');
+    await poll(handle);
+
+    expect(leaderFiles()).not.toContain('leader-own.txt');
+    expect(leaderFiles()).not.toContain('newer.txt');
+    expect((await handle.drainAndStop()).unmerged).toEqual([{ workerName: fixture.workers[0]!.name, reason: 'worker-base-unknown' }]);
   });
 
   it('releases a worker that puts its own separator where the leader added and removed another', async () => {
