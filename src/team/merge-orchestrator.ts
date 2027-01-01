@@ -2545,7 +2545,7 @@ export async function startMergeOrchestrator(
    * The base of a worker that, by its HEAD reflog, only committed or amended since originalSha. A rebase that was aborted
    * changed nothing. A reset, checkout or fast-forward to a commit the leader still has discards what came before, so that
    * commit is the base if only commits follow, and `landed` is set. Any other move is unproven; `rewound` tells that it went
-   * back to a commit between the base and originalSha that the leader does not have. Undefined when the reflog cannot reach originalSha
+   * back to an own commit that the leader does not have: one between the base and originalSha, or one made since. Undefined when the reflog cannot reach originalSha
    * or shows another rebase, so the normal rewrite proof decides. Entries that Git expired can have been resets, so a gap is
    * no proof either.
    */
@@ -2589,7 +2589,17 @@ export async function startMergeOrchestrator(
     const landed = lastMove.newSha;
     if (!reachesWorker(landed, rest.slice(rest.indexOf(lastMove) + 1))) return { unproven: true };
     if (!isAncestor(landed, leaderSha)) {
-      return isAncestor(baseSha, landed) && isAncestor(landed, originalSha) ? { unproven: true, rewound: true } : { unproven: true };
+      const made = new Set<string>();
+      const isOwn = (sha: string): boolean => isAncestor(baseSha, sha) && (made.has(sha) || isAncestor(sha, originalSha));
+      let cursor = originalSha;
+      let onOwn = true;
+      for (const entry of rest.slice(0, rest.indexOf(lastMove))) {
+        onOwn &&= entry.oldSha === cursor;
+        if (!isPlain(entry)) onOwn = isOwn(entry.newSha);
+        else if (onOwn) made.add(entry.newSha);
+        cursor = entry.newSha;
+      }
+      return isOwn(landed) ? { unproven: true, rewound: true } : { unproven: true };
     }
     // Amending the leader's own commit would leave it out of the worker's history.
     return isAncestor(landed, workerSha) ? { base: landed, landed: true } : { unproven: true };

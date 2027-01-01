@@ -346,6 +346,55 @@ describe('pending registration bases across reflog expiry and active rebases', (
     else expect(drained.unmerged).toEqual([]);
   }, 30_000);
 
+  it.each([
+    ['merges the replacement after a reset to an amended commit', '', true],
+    ['merges the replacement after two resets to amended commits', 'twice', true],
+    ['holds the replacement when the leader had merged the amended commit and dropped it', 'dropped', false],
+    ['holds the replacement after a reset to a foreign commit', 'foreign', false],
+    ['holds the replacement after a reset to a commit made on a foreign one', 'on foreign', false],
+  ])('%s', async (_name, step, merges) => {
+    const teamName = `pending-amended-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, worker, config } = await setup(teamName);
+    const wt = worker.worktreePath;
+    await fixture.commitFile(worker.name, 'saved.txt', 'saved\n');
+    await registerAndStop({ ...config, drainTimeoutMs: 0 }, worker.name, base);
+    git(wt, 'commit', '-q', '--amend', '-m', 'Amended work');
+    let target = git(wt, 'rev-parse', 'HEAD');
+    if (step === 'twice') {
+      await fixture.commitFile(worker.name, 'first.txt', 'first\n');
+      git(wt, 'reset', '-q', '--hard', target);
+      git(wt, 'commit', '-q', '--amend', '-m', 'Amended work again');
+      target = git(wt, 'rev-parse', 'HEAD');
+    }
+    if (step === 'dropped') {
+      git(repoRoot, 'merge', '-q', '--no-ff', '--no-edit', target);
+      git(repoRoot, 'reset', '-q', '--hard', base);
+    }
+    const discarded = await fixture.commitFile(worker.name, 'discarded.txt', 'discarded\n');
+    if (step.includes('foreign')) {
+      createConflictingForeignBranch(repoRoot, base);
+      target = git(repoRoot, 'rev-parse', 'foreign');
+      git(wt, 'reset', '-q', '--hard', target);
+      if (step === 'on foreign') {
+        target = await fixture.commitFile(worker.name, 'on-foreign.txt', 'on foreign\n');
+        await fixture.commitFile(worker.name, 'discarded-too.txt', 'discarded\n');
+      }
+    }
+    git(wt, 'reset', '-q', '--hard', target);
+    const replacement = await fixture.commitFile(worker.name, 'replacement.txt', 'replacement\n');
+
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name, base);
+    for (let poll = 0; poll < 5; poll += 1) await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(isAncestorOfLeader(discarded)).toBe(false);
+    expect(isAncestorOfLeader(replacement)).toBe(merges);
+    expect(drained.unmerged).toHaveLength(merges ? 0 : 1);
+  }, 30_000);
+
   it('keeps the pending base through an active conflicting rebase so an abort still merges', async () => {
     const teamName = `pending-abort-${randomUUID().slice(0, 12)}`;
     const { repoRoot, base, worker, config } = await setup(teamName);
