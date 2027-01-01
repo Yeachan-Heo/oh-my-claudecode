@@ -99,22 +99,18 @@ function sharedTopics(line: string, next: string): string[] {
 /** The signs before the first word, such as `#` of a heading or `//` of a comment. */
 const markerOf = (line: string): string => /^[^\p{L}\p{N}\s"'`_$]*/u.exec(line)![0];
 
-/** A call that stands alone in its line, such as `enableFast();`. */
+/**
+ * A call that stands alone, such as `enableFast();` or `if (ready) await enableFast();`, or the first line of one that goes on below, such
+ * as `enableFast(`. A method has a body after its closing bracket, so it is none.
+ */
 const isCall = (line: string): boolean => {
-  const name = /^(?:await\s+)?([\p{L}_$][\p{L}\p{N}_$.:]*)\s*\(.*\)\s*[;,]?$/u.exec(line)?.[1];
-  return name !== undefined && !KEYWORDS.has(name);
+  const [, name, rest = ''] = /^(?:if\s*\(.*?\)\s*)?(?:!|(?:await|void|new|return|yield|throw|delete|typeof)\s+)*([\p{L}_$][\p{L}\p{N}_$.:?!#<>[\]]*)\s*(\(.*)$/u.exec(line) ?? [];
+  if (name === undefined || KEYWORDS.has(name)) return false;
+  return /\)\s*[;,]?$/.test(rest) || rest.split('(').length > rest.split(')').length;
 };
 
-/** A call split over several lines, such as `enableSlow(`, `250,` and `);`: where it starts and how many lines it has. */
-function linesOfCall(to: string[]): { at: number; count: number } | undefined {
-  for (let at = 0; at + 1 < to.length; at += 1) {
-    if (!/^(?:await\s+)?[\p{L}_$][\p{L}\p{N}_$.:]*\s*\(/u.test(to[at]!) || isCall(to[at]!)) continue;
-    for (let end = at + 1; end < to.length; end += 1) {
-      if (isCall(to.slice(at, end + 1).join(' '))) return { at, count: end - at + 1 };
-    }
-  }
-  return undefined;
-}
+/** What a line assigns: `enableFast();` of `const handle = enableFast();`. */
+const assignedIn = (line: string): string => line.replace(/^(?:(?:const|let|var)\s+)?[^=()"'`]+=(?![=>])\s*/, '');
 
 /** A line that gives something a name or imports one. Another line of the same form then names another thing. */
 const isNaming = (line: string): boolean => (
@@ -124,7 +120,7 @@ const isNaming = (line: string): boolean => (
 
 /** Whether both lines are calls, or differ only in their words, such as `<Fast />` and `<Slow />`. Words alone have no form. */
 function hasSameForm(line: string, next: string): boolean {
-  if (isCall(line) && isCall(next)) return true;
+  if (isCall(line) && isCall(assignedIn(next))) return true;
   const form = (text: string): string => text.replace(/[\p{L}\p{N}_$]+/gu, 'x');
   return !isNaming(line) && !isNaming(next) && /[^x\s]/.test(form(line)) && form(line) === form(next);
 }
@@ -162,11 +158,8 @@ function moveLines(lines: Lines, hunks: Place[]): Lines {
         const same = to[at] !== undefined && isSame(to[at]!, before) ? at : to.findIndex((next) => isSame(next, before));
         if (same >= 0) places = [hunk.to + same];
         else if (name) places = to.flatMap((next, i) => (next.includes(name) ? [hunk.to + i] : []));
-        else if (!isEntry(text)) {
-          places = to.flatMap((next, i) => (isText(next) ? [hunk.to + i] : []));
-          const call = places.length === 0 && (isCall(before) || isCall(text)) ? linesOfCall(to) : undefined;
-          if (call) places = Array.from({ length: call.count }, (_, i) => hunk.to + call.at + i);
-        } else places = to.flatMap((next, i) => (isEdit(next) ? [hunk.to + i] : []));
+        else if (!isEntry(text)) places = to.flatMap((next, i) => (isText(next) ? [hunk.to + i] : []));
+        else places = to.flatMap((next, i) => (isEdit(next) ? [hunk.to + i] : []));
         if (places.length === 0 && before.length >= TELLING_LENGTH) {
           const added = hunks.flatMap((other) => linesWith(other, '+').map((next, i) => ({ next, place: other.to + i })));
           const equal = added.filter(({ next }) => next === before);
