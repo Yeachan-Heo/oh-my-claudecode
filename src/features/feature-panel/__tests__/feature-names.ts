@@ -264,6 +264,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'KEEP_TEAMS_AFTER_RESTART',
     'AGENT_CLI_UPDATE_CHECK',
     'UPDATE_REGISTRY_BASE',
+    'team-provider-hooks',
   ],
   planning: [
     'RALPLAN_INTENT',
@@ -684,4 +685,4 @@ export const COMMAND_IDS: readonly string[] = [
 ];
 
 /** The manual entries: the user sets them by hand, so the id is the name. */
-export const MANUAL_IDS: readonly string[] = ['five-hour-guard', 'interop-direct'];
+export const MANUAL_IDS: readonly string[] = ['five-hour-guard', 'interop-direct', 'team-provider-hooks'];

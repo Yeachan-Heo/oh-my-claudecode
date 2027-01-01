@@ -1108,7 +1108,7 @@ omc team shutdown review-auth-flow --force
 omc team api claim-task --input '{"team_name":"auth-review","task_id":"1","worker":"worker-1"}' --json
 ```
 
-Supported entrypoints: direct start (`omc team [N:agent] "<task>"`), `status`, `wait`, `shutdown`, `retry`, and `api`.
+Supported entrypoints: direct start (`omc team [N:agent] "<task>"`), `status`, `wait`, `shutdown`, `retry`, `hooks`, and `api`.
 
 Startup reserves the team name for an immutable instance. Shutdown and job cleanup
 require matching instance and worker-launch evidence; `--force` skips graceful
@@ -1139,6 +1139,29 @@ A takeover never closes a window. When the caller takes over from a pane on the 
 A takeover of a team whose previous leader may still be alive (or whose leader process is unknown) needs `--confirm <first 8 characters of that session id>`, or `--confirm unknown` when no session id was recorded; without it the command exits 3 and names the leader. A team that records neither a leader session nor a leader process (`previous_leader.state` `none`) needs no confirmation. Exit codes: 0 taken over, 2 refused, 3 confirmation required, 4 some panes did not go back. The result lists the previous leader's state and up to 20 undelivered `leader-fixed` messages; they are not marked read.
 
 A session that a takeover replaced is cut off from writes to the team: `create-task`, `update-task`, `write-worker-inbox`, `recover-worker`, `cleanup`, `orphan-cleanup`, `write-shutdown-request`, `write-task-approval`, `mailbox-mark-delivered` and `mailbox-mark-notified` with `worker: leader-fixed`, and `send-message` or `broadcast` with `from_worker: leader-fixed` return `leader_moved`. The two mailbox marks for any other worker are not refused. `omc team sleep`, `wake` and `shutdown` refuse it too. With `--json`, sleep and wake print the refusal as a JSON error object, `{"schema_version":"1.0","ok":false,"error":{"code":"leader_moved","message":...}}`, and exit 2; shutdown prints it as text. `omc team wake --report` is not refused: it only reads the last report. The current leader and other sessions are not refused. Reads stay open. A call without a session id works as before; that is the limit of this protection. A `/clear` gives the replaced session a new id: the SessionStart after that `/clear` adds the new id to `former_leaders` of the teams that already name the replaced session, so the new id is refused from then on. That hand-over is limited to 2 s; if it does not finish, its marker stays for the next SessionStart of this host, and the new id is not refused until it does.
+
+#### `omc team hooks`
+
+```bash
+omc team hooks status [--codex-home <dir>]
+omc team hooks install codex [--codex-home <dir>] [--yes]
+omc team hooks remove codex [--codex-home <dir>]
+```
+
+Codex status hooks let a Codex worker report its state, including its permission questions, from Codex's own hook events instead of reading the worker's screen. `install codex` sets them up in the Codex home, `~/.codex` unless `--codex-home <dir>` names another one:
+
+- It copies the hook script to the OMC state directory (`provider-hooks/provider-state-hook.mjs`, readable by its owner only) and adds one hook group to each of the seven events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PermissionRequest`, `PostToolUse`, `Stop`, `Interrupt`) in `<dir>/hooks.json`. Each hook has a 3-second timeout. The hooks run in every Codex session, and do nothing outside `omc team` workers.
+- On Windows the command is `node "<script>" codex`, so `node` must be on `PATH`; otherwise the install exits 1.
+- Every other field and hook is kept. Before the first change the original file is copied to `hooks.json.omc-backup`. A `hooks.json` that is not valid JSON, is not an object, or has a `hooks` value that is not an object is refused without a write. A file that changes during the install stops it: run the command again.
+- It then asks Codex, through its app-server, to trust the new hooks, so Codex runs them without a review prompt. When Codex does not accept them, `hooks.json` gets back the bytes it had, and the message says whether `config.toml` may keep trust entries.
+- It asks `[y/N]` on a terminal. Without a terminal it needs `--yes`. Without either, nothing is written and the command exits 1.
+- A repeat install replaces OMC's groups in place, so each event keeps one group of OMC's.
+
+`status` prints `trusted`, `not installed`, or `untrusted: <events>`, changes nothing, and exits 1 unless the hooks are trusted. `remove codex` deletes only OMC's groups from `hooks.json`. The script copy stays, because another Codex home may use it. Codex may ask you to review hooks added after these, and `config.toml` may keep unused trust entries.
+
+Workers get `CODEX_HOME` only through `OMC_TEAM_WORKER_ENV_PASSTHROUGH`, not from the leader. When that list names `CODEX_HOME` and `--codex-home` is missing, the command exits 1 and names the option.
+
+At team start, a Codex worker refreshes the installed script copy when there is one. The start never changes `hooks.json`. Once per project, when `~/.codex/hooks.json` holds no OMC hook, the start prints to stderr that Codex permission questions are read from the screen and names this command. The marker is `.omc/state/codex-hooks-hint.json`.
 
 #### `omc team retry`
 
