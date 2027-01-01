@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { setOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
@@ -262,11 +262,21 @@ describe('resolveTeamStartupPlan: remote workers', () => {
     expectNothingStarted(cwd);
   });
 
-  it('startTeamV2 stops a remote start before the team state exists', async () => {
+  it('startTeamV2 probes the host before any team state, and stops when the host does not answer', async () => {
     const cwd = rootDir('omc-remote-start-cwd-');
+    git(cwd, ['init', '-q']);
+    writeFileSync(join(cwd, 'README.md'), 'remote\n');
+    git(cwd, ['add', '.']);
+    git(cwd, ['commit', '-q', '-m', 'Initial commit']);
 
-    await expect(startTeamV2(config(cwd, { pluginConfig: {} })))
-      .rejects.toThrow('Remote workers cannot be started yet, so no worker can run on "build".');
-    expectNothingStarted(cwd);
+    await expect(startTeamV2(config(cwd, {
+      workerCount: 1,
+      agentTypes: ['claude'],
+      workerHosts: [{ name: 'build' }],
+      pluginConfig: {},
+    }))).rejects.toThrow('did not answer');
+    expect(existsSync(teamStateRoot(cwd, TEAM))).toBe(false);
+    // The fake ssh is called once: the probe. Nothing is prepared or started on the host.
+    expect(readFileSync(sshLog, 'utf8')).toBe('called\n');
   });
 });

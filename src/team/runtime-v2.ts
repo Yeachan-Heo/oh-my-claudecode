@@ -352,7 +352,7 @@ import {
 import { withProcessIdentityFileLock } from "./process-identity-lock.js";
 import { registerLocalTeam, unregisterLocalTeam } from "./local-teams.js";
 import { admitHostLoadForStart } from "../lib/host-load-gate.js";
-import { loadSshHosts } from "../lib/ssh-hosts.js";
+import { loadSshHosts, type SshHost } from "../lib/ssh-hosts.js";
 import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
 import {
   claimRefusedForPlanApproval,
@@ -460,6 +460,20 @@ import {
 } from "./worker-provider-error.js";
 import { readCodexWorkerLimit, type CodexUsageLimit } from "./codex-usage-limit.js";
 import { adoptionLeaseMs, readRemoteLink, type RemoteLinkRecord } from "./remote-link.js";
+import {
+  buildRemoteLaunchDescriptor,
+  isRemoteLaunch,
+  remoteSpecPath,
+  writeRemoteSpec,
+} from "./remote-launch.js";
+import {
+  prepareRemoteWorker,
+  probeRemoteWorkers,
+  type RemoteWorkerPrepareSpec,
+  type RemoteWorkerProbe,
+  type RemoteWorkerTarget,
+} from "./remote-prepare.js";
+import { remoteWorkerId } from "./remote-protocol.js";
 import { isProcessIdentityLive } from "../platform/process-utils.js";
 import {
   activateTeamInstanceUnderLock,
@@ -3093,6 +3107,72 @@ async function readUnresolvedStartupLaunch(
   }
 }
 
+/** How long a fresh remote start waits for its link to show this launch attempt connected, before the startup evidence is awaited. */
+const REMOTE_LINK_START_WAIT_MS = 60_000;
+const REMOTE_LINK_POLL_MS = 500;
+
+/**
+ * Waits until the link of a remote worker shows this launch attempt connected. `ended` means the panel gave up on this attempt;
+ * `timeout` means the link did not come up in time. A slow link is waited for; it is not taken for a missing startup.
+ */
+export async function waitForRemoteLink(
+  teamName: string,
+  workerName: string,
+  cwd: string,
+  launchAttemptId: string,
+  timeoutMs: number,
+): Promise<"connected" | "ended" | "timeout"> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const link = await readRemoteLink(teamName, workerName, cwd);
+    if (link !== null && link.launch_attempt_id === launchAttemptId) {
+      if (link.state === "connected") return "connected";
+      if (link.state === "ended") return "ended";
+    }
+    if (Date.now() >= deadline) return "timeout";
+    await new Promise((resolve) => setTimeout(resolve, REMOTE_LINK_POLL_MS));
+  }
+}
+
+/**
+ * Creates the copy of a remote worker on its host, and writes the remote.json that its panel reads. Nothing starts on the host here:
+ * the agent starts when the panel attaches. The returned descriptor runs the panel, and the remote record goes to the worker.
+ */
+async function prepareRemoteWorkerStart(input: {
+  leaderCwd: string;
+  teamName: string;
+  instanceId: string;
+  target: RemoteWorkerTarget;
+  probe: RemoteWorkerProbe;
+  initialPrompt: string | undefined;
+}): Promise<{ descriptor: WorkerLaunchDescriptor; remote: NonNullable<WorkerInfo["remote"]> }> {
+  const { leaderCwd, teamName, target, probe, initialPrompt } = input;
+  const workerId = remoteWorkerId(teamName, target.worker, input.instanceId);
+  const prepareSpec: RemoteWorkerPrepareSpec = {
+    repo: target.workspace,
+    team: teamName,
+    worker: target.worker,
+    worker_id: workerId,
+    agent: target.agent,
+    model: target.model,
+    effort: target.effort,
+    role: target.role,
+    ...(initialPrompt !== undefined ? { initial_prompt: initialPrompt } : {}),
+  };
+  const baseCommit = await prepareRemoteWorker(leaderCwd, target.host, prepareSpec, probe);
+  const specPath = remoteSpecPath(leaderCwd, teamName, target.worker);
+  writeRemoteSpec(specPath, {
+    ...prepareSpec,
+    host: target.host.name,
+    host_id: probe.host_id,
+    base_commit: baseCommit,
+  });
+  return {
+    descriptor: buildRemoteLaunchDescriptor(target.agent, target.model, specPath),
+    remote: { host: target.host.name, workspace: target.workspace, worker_id: workerId },
+  };
+}
+
 /**
  * Spawn a single v2 worker in a tmux pane.
  * Writes CLI API inbox (no done.json), waits for ready, sends inbox path.
@@ -3467,6 +3547,23 @@ async function spawnV2Worker(
             inboxCorrelationKey: `startup:${opts.workerName}:${opts.taskId}:${startupContext.attempt.attempt_id}`,
             notify: async (_target, triggerMessage) => {
               paneBusyEvidenceMiss = false;
+              // A remote worker's agent starts on its host once the panel's link is up. The evidence window opens after that.
+              if (opts.workerRecord.remote !== undefined) {
+                const link = await waitForRemoteLink(
+                  opts.teamName,
+                  opts.workerName,
+                  opts.cwd,
+                  startupContext.attempt.attempt_id,
+                  REMOTE_LINK_START_WAIT_MS,
+                );
+                if (link !== "connected") {
+                  return {
+                    ok: false,
+                    transport: usePromptMode ? ("prompt_stdin" as const) : ("tmux_send_keys" as const),
+                    reason: link === "ended" ? "worker_startup_not_ready:remote_agent_ended" : "startup_ack_timeout",
+                  };
+                }
+              }
               if (usePromptMode) {
                 const settlement = await waitForBoundedStartupEvidence();
                 paneBusyEvidenceMiss =
@@ -9350,6 +9447,11 @@ export async function rollbackStartedNativeWorktreeStartup(args: {
     args.workerPaneIds.length > 0 ||
     args.sessionMode !== "split-pane" ||
     herdrWorkspaceCreated;
+  // A remote worker's agent may already run on its host once its panel was launched. Until its work is fetched back, the local
+  // copy and the team state are the only copy of that work, so neither is removed here. The panels are still stopped below.
+  const remoteAgentMayRun = args.startedContainers.some((container) =>
+    isRemoteLaunch(container.descriptor, args.teamName, container.workerName, args.cwd),
+  );
   try {
     await writeStartedStartupRollbackEvidence({
       ...args,
@@ -9549,7 +9651,7 @@ export async function rollbackStartedNativeWorktreeStartup(args: {
         }
       }
     }
-    if (cleanupErrors.length === 0 && worktreeCleanupRequired) {
+    if (cleanupErrors.length === 0 && worktreeCleanupRequired && !remoteAgentMayRun) {
       const cleanup = cleanupTeamWorktrees(args.teamName, args.cwd);
       if (cleanup.preserved.length > 0) {
         throw new Error(
@@ -9557,7 +9659,7 @@ export async function rollbackStartedNativeWorktreeStartup(args: {
         );
       }
     }
-    if (cleanupErrors.length === 0) {
+    if (cleanupErrors.length === 0 && !remoteAgentMayRun) {
       try {
         await disposeTeamInstanceUnderLock(
           args.instance,
@@ -9571,6 +9673,9 @@ export async function rollbackStartedNativeWorktreeStartup(args: {
     }
   } catch (error) {
     cleanupErrors.push(error);
+  }
+  if (remoteAgentMayRun) {
+    cleanupErrors.push(new Error("worker_cleanup_incomplete:remote_agent_may_run"));
   }
   if (cleanupErrors.length === 0) return;
   try {
@@ -9795,6 +9900,32 @@ function resolveRemoteWorkerHosts(
     }
     return { name: host.name, workspace };
   });
+}
+
+/** The remote workers of a plan with the host each one runs on. Empty when every worker is local. Reads the user registry only. */
+function remoteWorkerTargetsOf(plan: TeamStartupPlan): RemoteWorkerTarget[] {
+  const targets: RemoteWorkerTarget[] = [];
+  if (plan.workerHosts === undefined) return targets;
+  const registry = loadSshHosts(plan.leaderCwd);
+  plan.workerNames.forEach((worker, index) => {
+    const remote = plan.workerHosts?.[index];
+    if (remote === undefined) return;
+    const host: SshHost | undefined = registry.find((candidate) => candidate.name === remote.name);
+    if (host === undefined) throw new Error(`Host "${remote.name}" is not in the user ssh registry.`);
+    if (remote.workspace === undefined) throw new Error(`Host "${remote.name}" has no workspace.`);
+    const assignment = plan.startupAssignments.get(worker);
+    if (!assignment) throw new Error(`Missing startup assignment for ${worker}`);
+    targets.push({
+      worker,
+      host,
+      workspace: remote.workspace,
+      agent: assignment.agentType,
+      model: assignment.model ? assignment.model : null,
+      effort: assignment.reasoningEffort ?? null,
+      role: assignment.role ?? null,
+    });
+  });
+  return targets;
 }
 
 /**
@@ -10213,11 +10344,6 @@ export async function startTeamV2(
     resolveLeaderBranch,
     routing: await loadTeamRoutingState(resolve(config.cwd)),
   });
-  // Until the remote launch exists, a remote worker stops the start here, before any team state is written.
-  const remoteHost = plan.workerHosts?.find((host) => host !== undefined);
-  if (remoteHost !== undefined) {
-    throw new Error(`Remote workers cannot be started yet, so no worker can run on "${remoteHost.name}".`);
-  }
   if (plan.missingBinaryReasons.length > 0) {
     const missing = plan.missingBinaryReasons
       .map(({ agentType, reason }) => `${agentType}:${reason}`)
@@ -10265,6 +10391,13 @@ export async function startTeamV2(
       process.stderr.write(
         `ACP is not used for ${agentType}: ${resolved.reason}; the worker runs in its own screen.\n`,
       );
+  }
+
+  // Each remote host is probed before the team name is reserved, so a host that cannot run the worker starts nothing.
+  const remoteTargets = remoteWorkerTargetsOf(plan);
+  const remoteProbes = await probeRemoteWorkers(leaderCwd, remoteTargets);
+  for (const probe of remoteProbes.values()) {
+    for (const warning of probe.warnings) console.error(warning);
   }
 
   // Clean up any stale reservations from dead processes BEFORE acquiring the lifecycle lock.
@@ -10345,6 +10478,7 @@ export async function startTeamV2(
         cliHome?: CliHome;
         descriptor: WorkerLaunchDescriptor;
         verdictAssignmentId?: string;
+        remote?: NonNullable<WorkerInfo["remote"]>;
       }
     >();
     try {
@@ -10465,6 +10599,51 @@ export async function startTeamV2(
           outputFile && assignment.role
             ? renderCliWorkerOutputContract(assignment.role, outputFile)
             : undefined;
+        const remoteTarget = remoteTargets.find((target) => target.worker === workerName);
+        if (remoteTarget !== undefined) {
+          // The panel of a remote worker is the only program the leader runs for it. Its prompt names the host's state root,
+          // and its verdict file is the one the host writes under the same identifiers as the local output file.
+          const remoteOutputFile =
+            taskIndex !== undefined &&
+            assignment.role &&
+            shouldInjectContract(assignment.role, assignment.agentType)
+              ? cliWorkerOutputFilePath("$OMC_TEAM_STATE_ROOT", workerName, {
+                  taskId: String(taskIndex + 1),
+                  assignmentId: verdictAssignmentId,
+                })
+              : undefined;
+          const initialPrompt =
+            taskIndex !== undefined && usesPromptMode(assignment.agentType, undefined)
+              ? generatePromptModeStartupPrompt(
+                  sanitized,
+                  workerName,
+                  "$OMC_TEAM_STATE_ROOT",
+                  remoteOutputFile && assignment.role
+                    ? renderCliWorkerOutputContract(assignment.role, remoteOutputFile)
+                    : undefined,
+                )
+              : undefined;
+          const probe = remoteProbes.get(workerName);
+          if (!probe) throw new Error(`Missing remote probe for ${workerName}`);
+          const remoteStart = await prepareRemoteWorkerStart({
+            leaderCwd,
+            teamName: sanitized,
+            instanceId: instance.instance_id,
+            target: remoteTarget,
+            probe,
+            initialPrompt,
+          });
+          preparedLaunches.set(workerName, {
+            agentType: assignment.agentType,
+            ...(assignment.role ? { role: assignment.role } : {}),
+            ...(assignment.permissionRole ? { permissionRole: assignment.permissionRole } : {}),
+            readGuard: readGuardDecision(assignment.agentType, assignment.permissionRole, process.env),
+            descriptor: remoteStart.descriptor,
+            remote: remoteStart.remote,
+            ...(verdictAssignmentId ? { verdictAssignmentId } : {}),
+          });
+          continue;
+        }
         const binary = resolvedBinaryPaths.get(assignment.agentType);
         if (!binary)
           throw new Error(
@@ -10575,7 +10754,8 @@ export async function startTeamV2(
           ...(packagesNeedInstallNote(worktree?.packagesNotLinked) ? { packagesNotLinked: true } : {}),
           ...(workspaceRepos !== undefined ? { workspaceRepoNames: workspaceRepos.map((repo) => repo.name) } : {}),
         });
-        if (worktree) {
+        // A remote worker's commits merge back fast-forward only; an installed root AGENTS.md here would block that merge.
+        if (worktree && prepared.remote === undefined) {
           const overlayContent = await readFile(overlayPath, "utf-8");
           installWorktreeRootAgents(
             sanitized,
@@ -10612,6 +10792,7 @@ export async function startTeamV2(
     // Build workers info for config
     const workersInfo: WorkerInfo[] = workerNames.map((wName, i) => {
       const worktree = workerWorktrees.get(wName);
+      const remoteOfWorker = preparedLaunches.get(wName)?.remote;
       const recordedLaunchEnv = recordableLaunchEnv(
         preparedLaunches.get(wName)!.descriptor.provider,
         process.env,
@@ -10636,6 +10817,7 @@ export async function startTeamV2(
         assigned_tasks: [] as string[],
         working_dir: worktree?.path ?? leaderCwd,
         team_state_root: teamStateRoot(leaderCwd, sanitized),
+        ...(remoteOfWorker !== undefined ? { remote: remoteOfWorker } : {}),
         ...(worktree
           ? {
               worktree_repo_root: leaderCwd,
