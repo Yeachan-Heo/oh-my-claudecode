@@ -297,7 +297,8 @@ function hostEnvironment(f: Fixture): Record<string, string> {
 
 /**
  * The environment of the leader's `omc` commands: its own OMC home, home and tmux directory, the session of the caller, and the fake
- * ssh and agents first on the PATH. The extra variables name a window of the leader's tmux server when a test needs one.
+ * ssh and agents first on the PATH. The extra variables name a window of the leader's tmux server when a test needs one. The panes of
+ * the leader start their login shell from SHELL, so it names bash, the shell whose rc files the fixture writes.
  */
 function leaderEnv(session: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const f = fx();
@@ -308,6 +309,7 @@ function leaderEnv(session: string, extra: Record<string, string> = {}): NodeJS.
     OMC_HOME: f.leaderHome,
     HOME: f.leaderUser,
     USERPROFILE: f.leaderUser,
+    SHELL: '/bin/bash',
     TMUX_TMPDIR: f.leaderTmux,
     CLAUDE_SESSION_ID: session,
     PATH: [f.leaderBin, f.sshBin, process.env.PATH ?? ''].join(delimiter),
@@ -574,6 +576,11 @@ function makeFixture(): Fixture {
   for (const dir of [f.leaderHome, f.leaderUser, f.leaderBin, f.sshBin, f.hostHome, f.hostUser, f.hostBin, f.hostCommands]) {
     mkdirSync(dir, { recursive: true });
   }
+  // A login shell sets PATH from its profile (Debian /etc/profile, macOS path_helper), and the worker start sources the rc file
+  // after that. Both files put the fake ssh and the fake agents first again: the panel spawns ssh from its own PATH, and the
+  // agents run omc from theirs.
+  const pathLine = `export PATH=${shellQuote([f.leaderBin, f.sshBin].join(delimiter))}:"$PATH"\n`;
+  for (const rcFile of ['.profile', '.bashrc']) writeFileSync(join(f.leaderUser, rcFile), pathLine);
 
   // The leader's registry names the host; its root is the host's clone, which the host trusts.
   writeFileSync(join(f.leaderHome, 'ssh-hosts.json'), JSON.stringify([{ name: HOST, host: 'build.invalid', root: hostRepo }]));
@@ -766,6 +773,8 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
     signalAll(agent ? [agent.pid] : []);
     await waitUntil(async () => hostAgents().length === 0);
     await waitUntil(async () => (await hostState()).alive === false);
+    // The panel ends once the host has drained the run; recovery must not find it still running.
+    await waitUntil(async () => bridgeProcesses().length === 0);
 
     expect(recoverWorker()).toMatchObject({ ok: true, data: { result: { outcome: 'recovered' } } });
     await waitUntil(async () => hostAgents().length === 1);

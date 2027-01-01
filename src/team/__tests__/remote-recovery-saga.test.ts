@@ -441,9 +441,9 @@ describe('remote worker recovery, from the choice to the start of the new panel'
     expect(panel.expectAttemptId).toBe('attempt-live');
     // The leader published the gate's run record under the new launch attempt.
     expect(JSON.parse(readFileSync(panel.runPath, 'utf8'))).toMatchObject({ launch_attempt_id: panel.attemptId, worker_name: WORKER });
-    // The open task stays with the worker: this attempt adopted it, under a new claim token.
+    // The open task stays with the worker. A reattach adopts nothing: the rebinding in writeRun moves the claim to this attempt and keeps its token.
     expect(readTask()).toMatchObject({ status: 'in_progress', owner: WORKER, claim: { launch_attempt_id: panel.attemptId } });
-    expect(readTask().claim?.token).not.toBe(CLAIM_TOKEN);
+    expect(readTask().claim?.token).toBe(CLAIM_TOKEN);
     // The provider record follows the attempt too.
     expect(JSON.parse(readFileSync(workerFile('provider-session.json'), 'utf8'))).toEqual({ launch_attempt_id: panel.attemptId, session_id: 'session-1' });
     // A reattached agent gets no new instruction.
@@ -465,9 +465,9 @@ describe('remote worker recovery, from the choice to the start of the new panel'
     expect(spawned).toHaveLength(1);
     // The panel that never started is stopped.
     expect(tmuxMocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
-    // The open task stays in progress with the worker. Its adoption moved the claim to this panel's attempt before the start was waited for.
+    // The open task stays in progress with the worker. The rebinding moved the claim to this panel's attempt before the run record was published, and kept its token.
     expect(readTask()).toMatchObject({ status: 'in_progress', owner: WORKER, claim: { launch_attempt_id: spawned[0]!.attemptId } });
-    expect(readTask().claim?.token).not.toBe(CLAIM_TOKEN);
+    expect(readTask().claim?.token).toBe(CLAIM_TOKEN);
   });
 
   it('replaces a dead agent that had no work: the replacement succeeds once the host reports it started, with no evidence to wait for', async () => {
@@ -494,7 +494,7 @@ describe('remote worker recovery, from the choice to the start of the new panel'
       recoveryId: RECOVERY_ID,
     });
     expect(spawned).toHaveLength(1);
-    // The open task stays in progress with the worker, adopted by this panel's attempt under a new claim: a failed start does not requeue it.
+    // The open task stays in progress with the worker. A replace adopts it before the start, under a new claim token; a failed start does not requeue it.
     expect(readTask()).toMatchObject({ status: 'in_progress', owner: WORKER, claim: { launch_attempt_id: spawned[0]!.attemptId } });
     expect(readTask().claim?.token).not.toBe(CLAIM_TOKEN);
     // The inbox holds the continuation that adoption composed before the start, not the instruction of the dead agent.
@@ -513,11 +513,10 @@ describe('remote worker recovery, from the choice to the start of the new panel'
     const firstAttempt = spawned[0]!.attemptId;
     const saved = JSON.parse(readFileSync(absPath(cwd, TeamPaths.config(TEAM)), 'utf8')) as { workers: Array<{ launch_attempt_id?: string }> };
     expect(saved.workers[0]!.launch_attempt_id).toBe(firstAttempt);
-    // Adoption of the open claim already ran before the rebinding: the claim names this attempt and has a new token.
-    // The provider record still names the dead attempt, because the rebinding that moves it did not run.
-    expect(readTask().claim?.launch_attempt_id).toBe(firstAttempt);
-    const adoptedToken = readTask().claim?.token;
-    expect(adoptedToken).not.toBe(CLAIM_TOKEN);
+    // A reattach adopts nothing, so the open claim still names the dead attempt and keeps its token: the rebinding did not run.
+    // The provider record still names the dead attempt for the same reason.
+    expect(readTask().claim?.launch_attempt_id).toBe(deadAttempt.attempt_id);
+    expect(readTask().claim?.token).toBe(CLAIM_TOKEN);
     expect(JSON.parse(readFileSync(workerFile('provider-session.json'), 'utf8'))).toEqual({ launch_attempt_id: deadAttempt.attempt_id, session_id: 'session-1' });
 
     // The retry adopts the panel the first run started instead of starting another one. Its rebinding moves the provider record
@@ -527,6 +526,6 @@ describe('remote worker recovery, from the choice to the start of the new panel'
     expect(teamRebindRemoteClaims).toHaveBeenLastCalledWith(TEAM, WORKER, firstAttempt, cwd, deadAttempt.attempt_id);
     expect(JSON.parse(readFileSync(workerFile('provider-session.json'), 'utf8'))).toEqual({ launch_attempt_id: firstAttempt, session_id: 'session-1' });
     expect(readTask()).toMatchObject({ status: 'in_progress', owner: WORKER, claim: { launch_attempt_id: firstAttempt } });
-    expect(readTask().claim?.token).toBe(adoptedToken);
+    expect(readTask().claim?.token).toBe(CLAIM_TOKEN);
   });
 });
