@@ -41,7 +41,7 @@ function runningLinuxThread(pid: number): { tid: number; state: string } | null 
 }
 
 /** The path of a /proc file of a process. The first thread of a process loses its directory, environment and command line when it ends. */
-export function linuxProcPath(pid: number, file: 'cwd' | 'environ' | 'cmdline'): string {
+export function linuxProcPath(pid: number, file: 'cwd' | 'environ' | 'cmdline' | 'comm' | 'fd' | 'fdinfo'): string {
   const thread = readLinuxStatFile(`/proc/${pid}/stat`)?.exiting ? runningLinuxThread(pid) : null;
   return thread ? `/proc/${pid}/task/${thread.tid}/${file}` : `/proc/${pid}/${file}`;
 }
@@ -153,19 +153,60 @@ export function linuxProcCwd(pid: number): string | null {
 }
 
 /**
- * Whether the process or one of its living ancestors has a terminal: a shell, a tmux pane, or a program one of them
- * started. A hook that outlived its operation has neither. The search ends at the inspector, which can be the
- * subreaper that adopted the hook.
+ * Whether the process `pid`, the parent of a session leader, opened the terminal `tty` of that session: it then holds the other end. A
+ * parent that only adopted the leader, such as init or a subreaper, does not. One whose files this user cannot read, such as
+ * sshd or login, counts as the one that opened it.
  */
-export function belongsToTerminal(pid: number): boolean {
+function opensTerminal(pid: number, tty: number): boolean {
+  if (pid <= 1) return pid === 0; // PID 0 stands for a parent outside this container.
+  const gone = (error: unknown): boolean => ['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code ?? '');
+  const index = (tty & 0xff) | ((tty >>> 12) & 0xfff00);
+  let files: string[];
+  try {
+    if (readFileSync(linuxProcPath(pid, 'comm'), 'utf8').trim() === 'systemd') return false;
+    files = readdirSync(linuxProcPath(pid, 'fd'));
+  } catch (error) {
+    if (gone(error)) return false;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'EACCES' || code === 'EPERM') return true;
+    throw error;
+  }
+  return files.some((file) => {
+    try {
+      if (!/\/ptmx$/.test(readlinkSync(`${linuxProcPath(pid, 'fd')}/${file}`))) return false;
+      const found = /^tty-index:\s*(\d+)$/m.exec(readFileSync(`${linuxProcPath(pid, 'fdinfo')}/${file}`, 'utf8'));
+      return !found || Number(found[1]) === index;
+    } catch (error) {
+      if (gone(error)) return false;
+      throw error;
+    }
+  });
+}
+
+/** The nearest of the process and its living ancestors that has a terminal. The search ends at the inspector, which can be the subreaper that adopted it. */
+function nearestWithTerminal(pid: number): LinuxProcStat | null {
   let current = pid;
   while (current > 1 && current !== process.pid) {
     const stat = readLinuxProcStat(current);
-    if (!stat) return false;
-    if (stat.tty !== 0) return true;
+    if (!stat || stat.tty !== 0) return stat;
     current = stat.ppid;
   }
-  return false;
+  return null;
+}
+
+/** Whether the process or one of its living ancestors has a terminal: a shell, a tmux pane, or a program one of them started. */
+export function belongsToTerminal(pid: number): boolean {
+  return nearestWithTerminal(pid) !== null;
+}
+
+/**
+ * Whether that terminal is open: the program that opened it is still the parent of its session leader. A hook that outlived
+ * its operation can have taken a terminal of its own, but its session leader is an orphan or gone.
+ */
+function belongsToOpenTerminal(pid: number): boolean {
+  const stat = nearestWithTerminal(pid);
+  const leader = stat && readLinuxProcStat(stat.session);
+  return leader !== null && opensTerminal(leader.ppid, leader.tty);
 }
 
 export function normalizeProcessRoots(roots: readonly string[]): string[] {
@@ -368,7 +409,7 @@ function scanScaleUpDescendants(
       continue;
     }
     // A hook that cleared its environment and called setsid left both the marker and the recorded groups. It still
-    // works in a root of this operation, in a session of its own, without a terminal. A session whose leader has
+    // works in a root of this operation, in a session of its own, without an open terminal. A session whose leader has
     // exited counts too. Everything else is unrelated, so cleanup can finish while terminals are open in the repository.
     let cwd: string | null;
     try {
@@ -405,7 +446,7 @@ function scanScaleUpDescendants(
       }
       let terminal: boolean;
       try {
-        terminal = belongsToTerminal(pid);
+        terminal = belongsToOpenTerminal(pid);
       } catch {
         pendingUnknown.set(pid, `proc_parent_unreadable:${pid}`);
         continue;
@@ -449,7 +490,7 @@ function scanScaleUpDescendants(
     try {
       cwdMatchesRoot = processRoots.some((root) => pathIsWithinRoot(cwd, root));
       ownSession = current.session === pid || readLinuxProcStat(current.session) === null;
-      terminal = belongsToTerminal(pid);
+      terminal = belongsToOpenTerminal(pid);
     } catch {
       unknown.push({ pid, reason: `proc_parent_unreadable:${pid}` });
       continue;

@@ -159,6 +159,40 @@ describe('a setsid hook that clears its environment', () => {
   );
 
   it.skipIf(process.platform !== 'linux')(
+    'blocks on an orphaned hook that took a terminal of its own',
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), 'omc-setsid-pty-'));
+      dirs.push(root);
+      const pidFile = join(root, 'hook.pid');
+      // The hook holds both ends of the terminal, so it stays open after the parent has exited.
+      const parent = spawn('python3', ['-c', `
+import fcntl, os, termios
+ends = os.openpty()
+if os.fork(): os._exit(0)
+os.setsid()
+fcntl.ioctl(ends[1], termios.TIOCSCTTY, 0)
+for end in ends: os.set_inheritable(end, True)
+with open('hook.pid', 'w') as file: file.write(str(os.getpid()))
+os.execve('/bin/sleep', ['sleep', '60'], {})
+`], { cwd: root, stdio: 'ignore' });
+      track(parent);
+      let hookPid = 0;
+      await vi.waitFor(() => {
+        hookPid = Number(readFileSync(pidFile, 'utf8'));
+        expect(readFileSync(`/proc/${hookPid}/environ`, 'utf8')).toBe('');
+        expect(readLinuxProcStat(hookPid)).toMatchObject({ session: hookPid });
+      }, { timeout: 5_000 });
+      try {
+        expect(readLinuxProcStat(hookPid)!.tty).not.toBe(0);
+        expect(inspectScaleUpDescendants(`scale-up-pty-${process.pid}`, testStartIdentity(), undefined, 'scale_up', [], [root]))
+          .toMatchObject({ status: 'unknown', pids: expect.arrayContaining([hookPid]) });
+      } finally {
+        process.kill(hookPid, 'SIGKILL');
+      }
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
     'blocks on a hook whose session leader has exited',
     async () => {
       const root = mkdtempSync(join(tmpdir(), 'omc-setsid-orphan-'));
