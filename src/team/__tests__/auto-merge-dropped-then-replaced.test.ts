@@ -102,6 +102,7 @@ describe('dropped leader work in the history of a worker', () => {
       [list(...far, '  fast,'), list(...far, '  slow,')], list(...far, '  slow,'), []],
     ['an entry that it edited twice', list(), list('- fast'), [list('- medium'), list('- slow')], list('- slow'), []],
     ['an entry of a JSON array', list(), list('  "fast",'), [list('  "slow",')], list('  "slow",'), []],
+    ['an entry of a JSON array that it replaced with a call', list(), list('  "fast",'), [list('  slowMode(),')], list('  slowMode(),'), []],
     ['an entry of a JSON array that got a comment', list(), list('  "fast",'), [list('  "slow", // rationale')], list('  "slow", // rationale'), []],
     ['an entry with a comment before its comma', list(), list('  "fast" /* a */,'), [list('  "slow" /* b */,')], list('  "slow" /* b */,'), []],
     ['a bare entry that got a comment', list(), list('  fast,'), [list('  slow, # rationale')], list('  slow, # rationale'), []],

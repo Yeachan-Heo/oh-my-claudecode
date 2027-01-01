@@ -150,6 +150,12 @@ function addTo<K>(map: Map<K, number[]>, key: K, place: number): void {
   else map.set(key, [place]);
 }
 
+/** A new line that can stand in place of an entry: an entry, a call, or another expression that ends with a comma. */
+const isEntryLine = (line: string): boolean => {
+  const code = line.replace(COMMENT, '').trim();
+  return isEntry(line) || hasCall(line) || (code.length > 1 && code.endsWith(','));
+};
+
 function indexLines(lines: ReadonlyArray<readonly [number, string]>): NewLines {
   const index: NewLines = { equal: new Map(), topics: new Map(), defined: new Map(), markers: new Map(), forms: new Map(), calls: [] };
   for (const [place, line] of lines) {
@@ -173,7 +179,7 @@ function indexHunk(hunk: Place): HunkIndex {
   to.forEach((line, i) => { if (!first.has(withoutComma(line))) first.set(withoutComma(line), i); });
   const fresh = to.flatMap((line, i): Array<[number, string]> => (old.has(withoutComma(line)) ? [] : [[i, line]]));
   const entries = new Map<string | undefined, number[]>();
-  for (const [i, line] of fresh) if (isEntry(line)) addTo(entries, settingOf(line), i);
+  for (const [i, line] of fresh) if (isEntryLine(line)) addTo(entries, settingOf(line), i);
   return { from, to, first, fresh: indexLines(fresh), entries };
 }
 
