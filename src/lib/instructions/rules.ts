@@ -34,8 +34,13 @@ const maskKeys = (text: string, keyShapes?: boolean): string => {
 };
 
 // The `_` of Markdown emphasis and the end of a sentence hide the edge of a key from the patterns. An `_` can also be a part of the key, so
-// the opening edges are read in two ways: at the start of a word, and after any other character than a letter, a digit or `_`.
-const OPENING_EDGES = [/(?<![A-Za-z0-9_.-])[_.-]*_(?=[A-Za-z0-9])/g, /(?<![A-Za-z0-9_])_+(?=[A-Za-z0-9])/g];
+// the opening edges are read in three ways: at the start of a word, after any other character than a letter, a digit or `_`, and only before
+// a `Bearer` or `Bot`, whose value can have an `_` of its own at its start (`_Bearer _<value>_`) that must not be set apart from it.
+const OPENING_EDGES = [
+  /(?<![A-Za-z0-9_.-])[_.-]*_(?=[A-Za-z0-9])/g,
+  /(?<![A-Za-z0-9_])_+(?=[A-Za-z0-9])/g,
+  /(?<![A-Za-z0-9_])_+(?=(?:Bearer|Bot)\s)/gi,
+];
 const CLOSING_EDGE = /(?<=[A-Za-z0-9-])(?=[_.]+(?![A-Za-z0-9_.-]))/g;
 
 const RULE_ID = /^[A-Za-z0-9_-]{1,64}$/;
