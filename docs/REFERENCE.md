@@ -4123,7 +4123,7 @@ omc update --agents --check  # only list the agents that are out of date
 
 ### Uninstall
 
-Run `bash <plugin root>/scripts/uninstall.sh` first and answer `y` at its prompt: it removes OMC's hooks and HUD statusLine from settings.json and the OMC block from CLAUDE.md (and CLAUDE-omc.md when it holds nothing else), which `/plugin uninstall` leaves in place (`<plugin root>` is the plugin's install directory, the one that contains `scripts/`). The script backs up settings.json and CLAUDE.md before it changes them. It deletes `.omc-config.json`, your OMC settings, without a backup: copy that file first if you plan to reinstall. The file stays only when a `find-node.sh` launcher remains in the `hud/` or `hooks/` folder of the config directory.
+Run `bash <plugin root>/scripts/uninstall.sh` first and answer `y` at its prompt: it removes OMC's hooks and HUD statusLine from settings.json and the OMC block from CLAUDE.md (and CLAUDE-omc.md when it holds nothing else), which `/plugin uninstall` leaves in place (`<plugin root>` is the plugin's install directory, the one that contains `scripts/`). The script first copies each of these files that it changes to `<file>.bak`, for example `settings.json.bak` and `CLAUDE.md.bak` (with the date added when that name is taken). It deletes `.omc-config.json`, your OMC settings, without a backup: copy that file first if you plan to reinstall. The file stays only when a `find-node.sh` launcher remains in the `hud/` or `hooks/` folder of the config directory.
 
 Then use Claude Code's plugin management:
 
