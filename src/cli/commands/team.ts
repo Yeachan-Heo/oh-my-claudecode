@@ -5,6 +5,7 @@
  *   omc team [N:agent-type] "task"          Start team (spawns tmux worker panes)
  *   omc team status <team-name>             Monitor team status
  *   omc team shutdown <team-name> [--force] Shutdown team
+ *   omc team release <team-name> <worker> [--force] Release one worker
  *   omc team api <operation> --input '...'  Worker CLI API
  */
 
@@ -24,7 +25,7 @@ import type { PreflightFinding, PreflightWorker } from '../../team/start-preflig
 import type { WakeReport, WakeReportWorker, WakeWorkerOutcome } from '../../team/team-wake.js';
 import type { TeamWaitResult } from '../../team/team-wait.js';
 import type { WorkerReadEntry, WorkerReadResult } from '../../team/worker-read.js';
-import { isValidTeamInstanceId, type TeamTaskDelegationPlan } from '../../team/types.js';
+import { isValidTeamInstanceId, type TeamConfig, type TeamTaskDelegationPlan } from '../../team/types.js';
 import { loadConfig } from '../../config/loader.js';
 import { isKnownProvider, listKnownProviders } from '../../team/providers.js';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -43,8 +44,9 @@ import { replanStateAnchor } from '../../features/replan-hints/config.js';
 import { terminalText } from '../../lib/terminal-text.js';
 import { safeRealpath } from '../../lib/safe-realpath.js';
 import type { LocalTeam } from '../../team/local-teams.js';
+import type { ScaleError } from '../../team/scaling.js';
 import { retryTeamTask } from '../../team/task-retry.js';
-import { teamCommandErrorText } from '../../team/team-command-errors.js';
+import { teamCommandErrorText, type TeamCommandErrorContext } from '../../team/team-command-errors.js';
 import type { TeamClosedBy, TeamHistoryRecord } from '../../team/team-history.js';
 import type { TakeoverTeamResult } from '../../team/team-takeover.js';
 import { resolveHostBashSessionId } from '../../lib/session-id.js';
@@ -82,6 +84,7 @@ Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decomp
        omc team wake <team-name> [--wait <seconds>] [--report] [--json]
        omc team takeover <team-name> [--confirm <id>] [--json]
        omc team shutdown <team-name> [--force]
+       omc team release <team-name> <worker> [--force]
        omc team retry <team-name> <task-id> [--worker <name>] [--model <id>] [--effort <level>] [--override "<reason>"]
        omc team list|ls [--all] [--json]
        omc team show <team-name|instance-id> [--json]
@@ -134,6 +137,12 @@ Auto-merge (v2-only):
                         The merge service runs in a detached process; the command returns at once.
                         Stop it with: omc team shutdown <team-name>.
                         Equivalent to OMC_TEAMS_AUTO_MERGE=1.
+
+Release one worker (the other workers keep running):
+  omc team release <team-name> <worker> [--force]
+                       Stops that worker and returns its tasks to the queue. A worktree with
+                       unsaved work is kept, and its path is printed. Without --force the
+                       worker gets up to 30 seconds to finish, then it is stopped anyway.
 
 Startup preview:
   --dry-run            Print the startup preview as JSON (trust, roles, task assignments, future gates); starts nothing.
@@ -2343,6 +2352,110 @@ async function handleTeamShow(args: string[], cwd: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Team release (one worker)
+// ---------------------------------------------------------------------------
+
+const RELEASE_USAGE = 'Usage: omc team release <team-name> <worker> [--force]';
+
+async function handleTeamRelease(args: string[], cwd: string): Promise<void> {
+  const flags = args.filter((arg) => arg.startsWith('--'));
+  const positional = args.filter((arg) => !arg.startsWith('--'));
+  if (positional.length !== 2 || flags.some((flag) => flag !== '--force')) {
+    console.error(RELEASE_USAGE);
+    process.exitCode = 1;
+    return;
+  }
+  const [teamName, workerName] = positional;
+  const force = flags.includes('--force');
+  const context: TeamCommandErrorContext = { team: teamName, worker: workerName, command: 'release' };
+  const refuse = (text: string): void => {
+    console.error(text);
+    process.exitCode = 1;
+  };
+
+  if (getTeamWorkerIdentityFromEnv()) {
+    refuse(teamCommandErrorText('leader_only', context));
+    return;
+  }
+  if (await refuseFormerLeader(teamName, cwd, false)) return;
+
+  const { readTeamConfig } = await import('../../team/monitor.js');
+  const { scaleDown } = await import('../../team/scaling.js');
+
+  const config = await readTeamConfig(teamName, cwd);
+  if (!config) {
+    refuse(teamCommandErrorText('team_not_found', context));
+    return;
+  }
+  if (!config.workers.some((worker) => worker.name === workerName)) {
+    refuse(teamCommandErrorText('worker_not_found', context));
+    return;
+  }
+  // scaleDown does not check the lifecycle; a team that is going down must not lose a worker.
+  if (config.lifecycle_state === 'shutting_down' || config.lifecycle_state === 'stopped') {
+    refuse(teamCommandErrorText('team_shutting_down', context));
+    return;
+  }
+
+  const outcome = await scaleDown(teamName, cwd, { workerNames: [workerName], force, release: true })
+    .catch((error: unknown): ScaleError => ({ ok: false, error: error instanceof Error ? error.message : String(error) }));
+  if (!outcome.ok) {
+    refuse(releaseRefusalText(teamName, workerName, outcome.error));
+    return;
+  }
+
+  const released = outcome.removedWorkers[0] ?? workerName;
+  const lines = [outcome.newWorkerCount === 0
+    ? `Released ${released}. The team has no workers left; stop it with: omc team shutdown ${teamName}.`
+    : `Released ${released}. The other workers keep running.`];
+  if (outcome.returnedTaskIds.length > 0) {
+    const liveWorker = await firstLiveWorker(await readTeamConfig(teamName, cwd), teamName, cwd);
+    for (const taskId of outcome.returnedTaskIds) {
+      if (!liveWorker) {
+        lines.push(`Task ${taskId} has no worker now, and no running worker can take it.`);
+        continue;
+      }
+      const input = JSON.stringify({
+        team_name: teamName,
+        from_worker: 'leader-fixed',
+        to_worker: liveWorker,
+        body: `Claim task ${taskId} and do it.`,
+      });
+      lines.push(
+        `Task ${taskId} has no worker now. Give it to ${liveWorker} with:`,
+        `  omc team api send-message --input '${input}' --json`,
+      );
+    }
+  }
+  for (const kept of outcome.keptWorktrees) {
+    lines.push(`Kept its worktree with unsaved work: ${kept.path} (${kept.reason})`);
+  }
+  lines.push(`Record: ${outcome.releaseRecordPath}`);
+  console.log(lines.join('\n'));
+}
+
+/** The text for a refused release. An unknown code comes back from teamCommandErrorText as itself. */
+function releaseRefusalText(teamName: string, workerName: string, code: string): string {
+  const unfinished = /^release_unfinished:(.+)$/.exec(code);
+  if (unfinished) {
+    const stale = unfinished[1];
+    return `Release of ${stale} is unfinished. Run: omc team release ${teamName} ${stale}`;
+  }
+  const text = teamCommandErrorText(code, { team: teamName, worker: workerName, command: 'release' });
+  return text === code ? `${workerName} was not released: ${code}. Run the same command again.` : text;
+}
+
+/** The first remaining worker whose provider is proven alive, or undefined when none is. */
+async function firstLiveWorker(config: TeamConfig | null, teamName: string, cwd: string): Promise<string | undefined> {
+  if (!config) return undefined;
+  const { getWorkerProviderLiveness } = await import('../../team/worker-provider-liveness.js');
+  for (const worker of config.workers) {
+    if (await getWorkerProviderLiveness(teamName, cwd, config.instance_id, worker) === 'alive') return worker.name;
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
 // API subcommand handler
 // ---------------------------------------------------------------------------
 
@@ -2543,6 +2656,7 @@ async function handleTeamHooks(args: string[]): Promise<void> {
  *   omc team read <team-name> <worker>      -> What a worker did, from its conversation
  *   omc team wait <team-name> [options]     -> Block until the team needs attention
  *   omc team shutdown <team-name> [--force] -> Shutdown
+ *   omc team release <team-name> <worker> [--force] -> Release one worker
  *   omc team retry <team-name> <task-id> [...] -> Run a failed task again
  *   omc team api <operation> [--input] ...  -> Worker CLI API
  *   omc team hooks status|install|remove codex -> Codex status hooks
@@ -2669,6 +2783,12 @@ export async function teamCommand(args: string[]): Promise<void> {
       console.error(error instanceof Error ? error.message : String(error));
       process.exitCode = 1;
     }
+    return;
+  }
+
+  // omc team release <team-name> <worker> [--force]
+  if (subcommand === 'release') {
+    await handleTeamRelease(args.slice(1), cwd);
     return;
   }
 

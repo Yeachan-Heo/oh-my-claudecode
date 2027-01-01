@@ -192,6 +192,11 @@ describe('teamCommand help output', () => {
     expect(logs[0]).toContain('omc team api <operation>');
   });
 
+  it('lists the release command in team help', async () => {
+    const logs = await captureLog(() => teamCommand(['--help']));
+    expect(logs[0]).toContain('omc team release <team-name> <worker> [--force]');
+  });
+
   it('prints api help for omc team api --help', async () => {
     const logs = await captureLog(() => teamCommand(['api', '--help']));
     expect(logs[0]).toContain('Supported operations');
@@ -211,6 +216,25 @@ describe('teamCommand help output', () => {
     const logs = await captureLog(() => teamCommand(['api', '--help', 'claim-task']));
     expect(logs[0]).toContain('Usage: omc team api claim-task');
     expect(logs[0]).toContain('expected_version');
+  });
+});
+
+describe('teamCommand release without a worker', () => {
+  afterEach(() => {
+    process.exitCode = 0;
+  });
+
+  it('exits with code 1 and prints the usage when no worker is named', async () => {
+    const errors: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => errors.push(args.map(String).join(' '));
+    try {
+      await teamCommand(['release', 't']);
+      expect(process.exitCode).toBe(1);
+      expect(errors).toEqual(['Usage: omc team release <team-name> <worker> [--force]']);
+    } finally {
+      console.error = originalError;
+    }
   });
 });
 

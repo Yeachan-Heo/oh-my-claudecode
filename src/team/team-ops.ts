@@ -85,6 +85,7 @@ import {
   transitionTaskStatus as transitionTaskStatusImpl,
   releaseTaskClaim as releaseTaskClaimImpl,
   renewTaskClaim as renewTaskClaimImpl,
+  returnTasksOfReleasedWorker as returnTasksOfReleasedWorkerImpl,
   reopenFailedTask as reopenFailedTaskImpl,
   type ReopenFailedTaskInput,
   type ReopenFailedTaskResult,
@@ -1140,6 +1141,22 @@ export async function teamReleaseRecoveryReservation(teamName: string, cwd: stri
 /** Runtime-owner-only continuation adoption; call before provider launch. */
 export async function teamAdoptRecoveryReservations(teamName: string, cwd: string, taskIds: string[], workerName: string, proof: TaskRecoveryAdoptionProof, launchAttemptId?: string): Promise<TaskRecoveryAdoptionResult[]> {
   return adoptRecoveryReservationsImpl(taskIds, workerName, proof, recoveryTransitionDeps(teamName, cwd, launchAttemptId));
+}
+
+/** Hands a released worker's in_progress, pending and blocked tasks back to the queue; throws when a task's claim lock cannot be taken. */
+export async function teamReturnTasksOfReleasedWorker(teamName: string, workerName: string, cwd: string): Promise<string[]> {
+  return returnTasksOfReleasedWorkerImpl(workerName, {
+    teamName,
+    cwd,
+    readTask: teamReadTask,
+    readTeamConfig: teamReadConfig as (tn: string, c: string) => Promise<{ workers: Array<{ name: string }> } | null>,
+    withTaskClaimLock,
+    normalizeTask,
+    isTerminalTaskStatus: isTerminalTeamTaskStatus,
+    taskFilePath: (tn: string, tid: string, c: string) => canonicalTaskFilePath(tn, tid, c),
+    writeAtomic,
+    listTasks: teamListTasks,
+  });
 }
 
 /**

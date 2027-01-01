@@ -1937,7 +1937,7 @@ const internal: GroupFile['internal'] = [
   },
   {
     name: 'OMC_TEAM_SCALING_ENABLED',
-    reason: 'Gate of scaleUp and scaleDown in src/team/scaling.ts; src/team/index.ts exports both for programs, and no command or hook calls them.',
+    reason: 'Gate of scaleUp in src/team/scaling.ts; src/team/index.ts exports it for programs, and no command or hook calls it. scaleDown, used by omc team release, has no gate.',
   },
   {
     name: 'OMC_FLEET_GH_TOKEN',

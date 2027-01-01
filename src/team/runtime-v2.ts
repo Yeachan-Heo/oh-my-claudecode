@@ -1220,6 +1220,9 @@ export async function runAutoMergeServiceLoop(
     return stalledSince === undefined ? 0 : clock() - stalledSince;
   };
   let synced = false;
+  // Worker names of the config that the last successful reconcile matched. Only a reconcile unregisters a removed worker,
+  // so a changed list must reconcile again; an unchanged list must not.
+  let syncedWorkers: string | undefined;
   publish("starting");
   for (;;) {
     let current: Awaited<ReturnType<typeof readRevisionedTeamConfig>>;
@@ -1265,6 +1268,8 @@ export async function runAutoMergeServiceLoop(
       continue;
     }
     stalledFor(undefined);
+    const workerNames = JSON.stringify(current.config.workers.map((worker) => worker.name).sort());
+    if (workerNames !== syncedWorkers) synced = false;
     // Reconcile until the team is synced, not merely until an orchestrator exists: a partial reconcile is retried.
     if (!synced) {
       const outcome = await reconcileCommittedTeamServices(current.config, input.cwd);
@@ -1276,6 +1281,7 @@ export async function runAutoMergeServiceLoop(
         continue;
       }
       synced = true;
+      syncedWorkers = workerNames;
       publish("ready");
     }
     failures = 0;
@@ -12859,6 +12865,8 @@ async function shutdownTeamState(
     );
   };
   let ownedShutdownNonce: string | null = null;
+  // The scale-down fence the shutdown took off the config, kept so a rollback restores it.
+  let detachedScaleDown: NonNullable<TeamConfig["active_scale_down"]> | undefined;
   let instance!: TeamInstanceBinding;
   let config: TeamConfig | null = await withTeamInstanceLifecycleLock(
     cwd,
@@ -12908,9 +12916,17 @@ async function shutdownTeamState(
         throw new Error(
           `shutdown_blocked:active_recovery:${current.config.active_recovery.recovery_id}`,
         );
-      if (current.config.active_scale_down)
+      // A failed release is a record of work that stopped: it does not block the shutdown, and its fence leaves the config with the
+      // shutdown (see the save below). A draining or effects attempt of a live owner still blocks; one whose owner is dead is checked
+      // with the same process check scaling.ts uses (isProcessIdentityDead) and does not block.
+      const scaleDown = current.config.active_scale_down;
+      if (
+        scaleDown &&
+        scaleDown.phase !== "failed" &&
+        !isProcessIdentityDead(scaleDown)
+      )
         throw new Error(
-          `shutdown_blocked:active_scale_down:${current.config.active_scale_down.operation_id}`,
+          `shutdown_blocked:active_scale_down:${scaleDown.operation_id}`,
         );
       if (
         current.config.active_scale_up &&
@@ -12981,6 +12997,8 @@ async function shutdownTeamState(
         },
         // Clearing all_dead_recovery when adopting into a real shutdown attempt.
         all_dead_recovery: undefined,
+        // The scale-down fence leaves the config with the shutdown; a rejected shutdown puts it back (rollbackRejectedShutdownFence).
+        active_scale_down: undefined,
       };
       if (
         !(await saveTeamConfigAtRevision(
@@ -12992,13 +13010,17 @@ async function shutdownTeamState(
             ...(current.config.shutdown_attempt
               ? { reclaim: { shutdown_attempt: true as const } }
               : {}),
-            ...(current.config.all_dead_recovery
-              ? { release: { all_dead_recovery: true as const } }
-              : {}),
+            release: {
+              ...(current.config.all_dead_recovery
+                ? { all_dead_recovery: true as const }
+                : {}),
+              ...(scaleDown ? { active_scale_down: true as const } : {}),
+            },
           },
         ))
       )
         throw new Error("stale_state_revision");
+      detachedScaleDown = scaleDown;
       return next;
     },
   );
@@ -13102,6 +13124,14 @@ async function shutdownTeamState(
         ...current.config,
         lifecycle_state: "active" as const,
         shutdown_attempt: undefined,
+        ...(detachedScaleDown
+          ? {
+              active_scale_down: {
+                ...detachedScaleDown,
+                state_revision: current.stateRevision + 1,
+              },
+            }
+          : {}),
         state_revision: current.stateRevision + 1,
       };
       return saveTeamConfigAtRevision(

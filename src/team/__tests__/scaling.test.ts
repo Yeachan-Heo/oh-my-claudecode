@@ -38,6 +38,7 @@ const teamOpsMocks = vi.hoisted(() => ({
   teamReadWorkerStatus: vi.fn(),
   teamAppendEvent: vi.fn(),
   writeAtomic: vi.fn(),
+  teamReturnTasksOfReleasedWorker: vi.fn(async (_teamName: string, _workerName: string, _cwd: string): Promise<string[]> => []),
 }));
 
 const monitorMocks = vi.hoisted(() => ({
@@ -140,7 +141,7 @@ const tmuxSessionMocks = vi.hoisted(() => {
       leaderPaneId: string;
       provider?: 'tmux' | 'cmux';
       tmuxServerIdentity?: TmuxServerIdentity;
-    }) => ({
+    }): Promise<{ ok: boolean; reason?: string; ownership?: Record<string, unknown> }> => ({
       ok: true as const,
       ownership: {
         provider: input.provider ?? 'tmux' as const,
@@ -204,6 +205,7 @@ const workerLaunchMocks = vi.hoisted(() => ({
     await beforeProviderTermination?.();
     return cleanup();
   }),
+  observeWorkerLaunchProvider: vi.fn(async (_attempt: unknown, _deadlineAt?: number): Promise<'alive' | 'dead' | 'unknown'> => 'unknown'),
 }));
 
 vi.mock('../../cli/tmux-utils.js', () => ({
@@ -236,6 +238,7 @@ vi.mock('../team-ops.js', () => ({
   teamReadWorkerStatus: teamOpsMocks.teamReadWorkerStatus,
   teamAppendEvent: teamOpsMocks.teamAppendEvent,
   writeAtomic: teamOpsMocks.writeAtomic,
+  teamReturnTasksOfReleasedWorker: teamOpsMocks.teamReturnTasksOfReleasedWorker,
 }));
 
 vi.mock('../monitor.js', () => ({
@@ -2326,6 +2329,438 @@ describe('scaleUp duplicate worker guard', () => {
       { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
 
     expect(result).toEqual({ ok: false, error: 'team_mutation_busy' });
+  });
+
+  function stubLiveDrainedWorker(): void {
+    teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'done', updated_at: new Date().toISOString() });
+    tmuxSessionMocks.getWorkerLiveness.mockResolvedValue('dead');
+  }
+
+  it('scale-down runs without OMC_TEAM_SCALING_ENABLED', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+    stubLiveDrainedWorker();
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000 });
+
+    expect(result).toEqual({ ok: true, removedWorkers: ['worker-2'], newWorkerCount: 1 });
+  });
+
+  it('a release may take the last worker, and without release that stays refused', async () => {
+    config = makeConfig({ state_revision: 4 });
+    stubLiveDrainedWorker();
+
+    const refused = await scaleDown('demo-team', cwd, { workerNames: ['worker-1'], drainTimeoutMs: 1_000 });
+    expect(refused).toMatchObject({ ok: false, error: expect.stringContaining('Cannot remove all workers') });
+
+    const released = await scaleDown('demo-team', cwd, { workerNames: ['worker-1'], drainTimeoutMs: 1_000, release: true });
+    expect(released).toMatchObject({ ok: true, removedWorkers: ['worker-1'], newWorkerCount: 0 });
+    expect(config.workers).toEqual([]);
+  });
+
+  it('a release names exactly one worker', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2' },
+      ],
+    });
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-1', 'worker-2'], release: true });
+
+    expect(result).toEqual({ ok: false, error: 'release_requires_one_worker' });
+    expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
+  });
+
+  it('a release refuses to retarget the unfinished failed attempt of another worker, before it changes anything', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2' },
+      ],
+      active_scale_down: {
+        operation_id: 'failed-worker-2', phase: 'failed', instance_id: TEAM_INSTANCE_ID, pid: 999_999,
+        process_started_at: 'dead-process', workers: [{ name: 'worker-2', pane_id: '%2' }],
+        state_revision: 4, failure_reason: 'pane_cleanup_failed',
+        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      },
+    });
+    processIdentityMocks.isProcessIdentityDead.mockReturnValue(true);
+    processIdentityMocks.currentProcessStartIdentity.mockReturnValue('linux:live');
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-1'], drainTimeoutMs: 1_000, release: true });
+
+    expect(result).toEqual({ ok: false, error: 'release_unfinished:worker-2' });
+    expect(monitorMocks.saveTeamConfigAtRevision).not.toHaveBeenCalled();
+    expect(config.active_scale_down).toMatchObject({ operation_id: 'failed-worker-2', phase: 'failed' });
+  });
+
+  it('a release resumes the effects of a dead owner and reports the returned tasks and the record', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+      active_scale_down: {
+        operation_id: 'effects-dead-owner', phase: 'effects', instance_id: TEAM_INSTANCE_ID, pid: 999_999,
+        process_started_at: 'dead-process',
+        workers: [{ name: 'worker-2', pane_id: '%2', launch_attempt_id: 'attempt-2', provider: 'claude', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR }],
+        state_revision: 4,
+        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      },
+    });
+    processIdentityMocks.isProcessIdentityDead.mockReturnValue(true);
+    processIdentityMocks.currentProcessStartIdentity.mockReturnValue('linux:live');
+    stubLiveDrainedWorker();
+    teamOpsMocks.teamReturnTasksOfReleasedWorker.mockResolvedValueOnce(['3', '5']);
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+    expect(result).toMatchObject({
+      ok: true,
+      removedWorkers: ['worker-2'],
+      newWorkerCount: 1,
+      returnedTaskIds: ['3', '5'],
+      keptWorktrees: [],
+      releaseRecordPath: expect.stringContaining('releases/worker-2-effects-dead-owner.json'),
+    });
+    expect(teamOpsMocks.teamReturnTasksOfReleasedWorker).toHaveBeenCalledWith('demo-team', 'worker-2', resolve(cwd));
+    expect(teamOpsMocks.writeAtomic).toHaveBeenCalledWith(
+      expect.stringContaining('releases/worker-2-effects-dead-owner.json'),
+      expect.stringContaining('"returned_task_ids": ['),
+    );
+  });
+
+  it('a release whose task return fails stops before the config drops the worker, failed and resumable', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+    stubLiveDrainedWorker();
+    teamOpsMocks.teamReturnTasksOfReleasedWorker.mockRejectedValueOnce(Object.assign(new Error('task 3 claim is held'), { taskId: '3' }));
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+    expect(result).toEqual({ ok: false, error: 'task_release_failed:3' });
+    expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
+    expect(config.active_scale_down).toMatchObject({ phase: 'failed', failure_reason: 'task_release_failed:3' });
+  });
+
+  it('a release takes a parked worker without a pane as stopped: no drain and no pane close, while its tasks and record still go', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [],
+          parked: { pane_id: '%2', reason: 'sleep', interrupted: false, parked_at: '2026-12-31T07:00:00.000Z', conversation: null } },
+      ],
+    });
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+    expect(result).toMatchObject({ ok: true, removedWorkers: ['worker-2'], newWorkerCount: 1 });
+    expect(tmuxSessionMocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+    expect(teamOpsMocks.writeAtomic.mock.calls.some(([, body]) => String(body).includes('"draining"'))).toBe(false);
+    expect(teamOpsMocks.teamReturnTasksOfReleasedWorker).toHaveBeenCalledWith('demo-team', 'worker-2', resolve(cwd));
+    expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1']);
+    expect(config.active_scale_down).toBeUndefined();
+  });
+
+  it('a release takes a worker that was never launched as stopped: no pane is closed and the worker leaves the config', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [] },
+      ],
+    });
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+    expect(result).toMatchObject({ ok: true, removedWorkers: ['worker-2'], newWorkerCount: 1 });
+    expect(tmuxSessionMocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+    expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1']);
+    expect(config.active_scale_down).toBeUndefined();
+  });
+
+  it('refuses a release of a worker without a pane whose death cannot be proved, and leaves the team unchanged', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+    expect(result).toEqual({ ok: false, error: 'scale_down_worker_liveness_unknown:missing_pane_id:worker-2' });
+    expect(monitorMocks.saveTeamConfigAtRevision).not.toHaveBeenCalled();
+    expect(teamOpsMocks.teamReturnTasksOfReleasedWorker).not.toHaveBeenCalled();
+    expect(config.active_scale_down).toBeUndefined();
+    expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
+  });
+
+  it('refuses a release of a parked worker whose cleanup is still pending, and leaves the team unchanged', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [],
+          parked: { pane_id: '%2', reason: 'restart', interrupted: true, parked_at: '2026-12-31T07:00:00.000Z', conversation: null, cleanup_pending: true } },
+      ],
+    });
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+    expect(result).toEqual({ ok: false, error: 'scale_down_worker_liveness_unknown:missing_pane_id:worker-2' });
+    expect(monitorMocks.saveTeamConfigAtRevision).not.toHaveBeenCalled();
+    expect(config.active_scale_down).toBeUndefined();
+    expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
+  });
+
+  it('a release of a cmux worker takes its provider death from the launch record once the surface is closed', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: 'surface-2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+    // A cmux surface reads as unknown once it is closed, never as dead.
+    let closed = false;
+    tmuxSessionMocks.getWorkerLiveness.mockImplementation(async (paneId?: string) => (closed && paneId === 'surface-2' ? 'unknown' : 'alive'));
+    teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'done', updated_at: new Date().toISOString() });
+    tmuxSessionMocks.killOwnedWorkerPane.mockImplementationOnce(async () => {
+      closed = true;
+      return { outcome: 'exited', survivors: [] };
+    });
+    workerLaunchMocks.observeWorkerLaunchProvider.mockResolvedValue('dead');
+    try {
+      const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+      expect(result).toMatchObject({ ok: true, removedWorkers: ['worker-2'], newWorkerCount: 1 });
+      expect(tmuxSessionMocks.killOwnedWorkerPane).toHaveBeenCalledTimes(1);
+      expect(workerLaunchMocks.observeWorkerLaunchProvider).toHaveBeenCalled();
+      expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1']);
+      expect(config.active_scale_down).toBeUndefined();
+    } finally {
+      workerLaunchMocks.observeWorkerLaunchProvider.mockResolvedValue('unknown');
+    }
+  });
+
+  it('a release of a cmux worker whose provider death is not proved fails as before and keeps the worker', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: 'surface-2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+    let closed = false;
+    tmuxSessionMocks.getWorkerLiveness.mockImplementation(async (paneId?: string) => (closed && paneId === 'surface-2' ? 'unknown' : 'alive'));
+    teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'done', updated_at: new Date().toISOString() });
+    tmuxSessionMocks.killOwnedWorkerPane.mockImplementationOnce(async () => {
+      closed = true;
+      return { outcome: 'exited', survivors: [] };
+    });
+    workerLaunchMocks.observeWorkerLaunchProvider.mockResolvedValue('unknown');
+    try {
+      const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+      expect(result).toEqual({ ok: false, error: 'pane_cleanup_failed:worker-2:pane_liveness_unknown' });
+      expect(tmuxSessionMocks.killOwnedWorkerPane).toHaveBeenCalledTimes(1);
+      expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
+      expect(config.active_scale_down).toMatchObject({
+        phase: 'failed',
+        failure_reason: 'pane_cleanup_failed:worker-2:pane_liveness_unknown',
+      });
+    } finally {
+      workerLaunchMocks.observeWorkerLaunchProvider.mockResolvedValue('unknown');
+    }
+  });
+
+  it('a retried release of a cmux worker whose surface an earlier attempt closed takes the provider death from its launch record', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: 'surface-2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+    let closed = false;
+    tmuxSessionMocks.getWorkerLiveness.mockImplementation(async (paneId?: string) => (closed && paneId === 'surface-2' ? 'unknown' : 'alive'));
+    teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'done', updated_at: new Date().toISOString() });
+    tmuxSessionMocks.killOwnedWorkerPane.mockImplementationOnce(async () => {
+      closed = true;
+      return { outcome: 'exited', survivors: [] };
+    });
+    // The surface is closed, and then the return of the tasks fails: the release stops after the retirement.
+    teamOpsMocks.teamReturnTasksOfReleasedWorker.mockRejectedValueOnce(Object.assign(new Error('task 3 claim is held'), { taskId: '3' }));
+    workerLaunchMocks.observeWorkerLaunchProvider.mockResolvedValue('dead');
+    try {
+      const first = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+      expect(first).toEqual({ ok: false, error: 'task_release_failed:3' });
+      expect(tmuxSessionMocks.killOwnedWorkerPane).toHaveBeenCalledTimes(1);
+      expect(config.active_scale_down).toMatchObject({ phase: 'failed', failure_reason: 'task_release_failed:3' });
+
+      // The retry finds the surface no longer listed: it is refused as foreign, and nothing is closed a second time.
+      tmuxSessionMocks.adoptWorkerPaneOwnership.mockImplementationOnce(async () => ({ ok: false, reason: 'pane_foreign' }));
+      // The closed surface is no longer in the workspace: the membership read used by the cleanup is false, once.
+      tmuxSessionMocks.workerPaneBelongsToOwnedProviderTarget.mockImplementationOnce(async () => false);
+      const retry = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+      expect(retry).toMatchObject({ ok: true, removedWorkers: ['worker-2'], newWorkerCount: 1 });
+      expect(tmuxSessionMocks.killOwnedWorkerPane).toHaveBeenCalledTimes(1);
+      expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1']);
+      expect(config.active_scale_down).toBeUndefined();
+    } finally {
+      workerLaunchMocks.observeWorkerLaunchProvider.mockResolvedValue('unknown');
+    }
+  });
+
+  it('a release of a cmux worker whose surface was gone before the first attempt is judged by its launch record and closes nothing', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: 'surface-2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+    tmuxSessionMocks.getWorkerLiveness.mockImplementation(async (paneId?: string) => (paneId === 'surface-2' ? 'unknown' : 'alive'));
+    teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'done', updated_at: new Date().toISOString() });
+    tmuxSessionMocks.adoptWorkerPaneOwnership.mockImplementationOnce(async () => ({ ok: false, reason: 'pane_foreign' }));
+    // The surface is not in the workspace: the membership read used by the cleanup is false, once.
+    tmuxSessionMocks.workerPaneBelongsToOwnedProviderTarget.mockImplementationOnce(async () => false);
+    workerLaunchMocks.observeWorkerLaunchProvider.mockResolvedValue('dead');
+    try {
+      const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+      expect(result).toMatchObject({ ok: true, removedWorkers: ['worker-2'], newWorkerCount: 1 });
+      expect(tmuxSessionMocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+      expect(tmuxUtilsMocks.tmuxExec).not.toHaveBeenCalledWith(['kill-pane', '-t', 'surface-2'], { stdio: 'pipe' });
+      expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1']);
+      expect(config.active_scale_down).toBeUndefined();
+    } finally {
+      workerLaunchMocks.observeWorkerLaunchProvider.mockResolvedValue('unknown');
+    }
+  });
+
+  it('a release of a cmux worker refused as foreign without proof of its death fails, and closes nothing', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: 'surface-2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+    tmuxSessionMocks.getWorkerLiveness.mockImplementation(async (paneId?: string) => (paneId === 'surface-2' ? 'unknown' : 'alive'));
+    teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'done', updated_at: new Date().toISOString() });
+    tmuxSessionMocks.adoptWorkerPaneOwnership.mockImplementationOnce(async () => ({ ok: false, reason: 'pane_foreign' }));
+    // The surface is not in the workspace: the membership read used by the cleanup is false, once.
+    tmuxSessionMocks.workerPaneBelongsToOwnedProviderTarget.mockImplementationOnce(async () => false);
+    workerLaunchMocks.observeWorkerLaunchProvider.mockResolvedValue('unknown');
+    try {
+      const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+      expect(result).toEqual({ ok: false, error: 'pane_cleanup_failed:worker-2:pane_liveness_unknown' });
+      expect(tmuxSessionMocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+      expect(tmuxUtilsMocks.tmuxExec).not.toHaveBeenCalledWith(['kill-pane', '-t', 'surface-2'], { stdio: 'pipe' });
+      expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
+      expect(config.active_scale_down).toMatchObject({
+        phase: 'failed',
+        failure_reason: 'pane_cleanup_failed:worker-2:pane_liveness_unknown',
+      });
+    } finally {
+      workerLaunchMocks.observeWorkerLaunchProvider.mockResolvedValue('unknown');
+    }
+  });
+
+  it('a release of a cmux worker whose pane membership cannot be read is still refused before the retirement', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: 'surface-2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+    tmuxSessionMocks.getWorkerLiveness.mockImplementation(async (paneId?: string) => (paneId === 'surface-2' ? 'unknown' : 'alive'));
+    teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'done', updated_at: new Date().toISOString() });
+    tmuxSessionMocks.adoptWorkerPaneOwnership.mockImplementationOnce(async () => ({ ok: false, reason: 'pane_membership_unavailable' }));
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+    expect(result).toEqual({ ok: false, error: 'pane_cleanup_failed:worker-2:pane_membership_unavailable' });
+    expect(tmuxSessionMocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+    expect(workerLaunchMocks.observeWorkerLaunchProvider).not.toHaveBeenCalled();
+    expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
+  });
+
+  it('a release resumes a failed fence that stopped on a missing pane, once the worker is provably stopped', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [],
+          parked: { pane_id: '%2', reason: 'sleep', interrupted: false, parked_at: '2026-12-31T07:00:00.000Z', conversation: null } },
+      ],
+      active_scale_down: {
+        operation_id: 'failed-missing-pane', phase: 'failed', instance_id: TEAM_INSTANCE_ID, pid: 999_999,
+        process_started_at: 'dead-process', workers: [{ name: 'worker-2' }],
+        state_revision: 4, failure_reason: 'scale_down_worker_liveness_unknown:missing_pane_id:worker-2',
+        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      },
+    });
+    processIdentityMocks.isProcessIdentityDead.mockReturnValue(true);
+    processIdentityMocks.currentProcessStartIdentity.mockReturnValue('linux:live');
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 1_000, release: true });
+
+    expect(result).toMatchObject({ ok: true, removedWorkers: ['worker-2'], newWorkerCount: 1 });
+    expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1']);
+    expect(config.active_scale_down).toBeUndefined();
+  });
+
+  it('scale-up still refuses to run without OMC_TEAM_SCALING_ENABLED', async () => {
+    await expect(scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd, {} as NodeJS.ProcessEnv))
+      .rejects.toThrow('Dynamic scaling is disabled');
   });
 
   it('reclaims a committed scale-up fence after release write failure without duplicating workers', async () => {
