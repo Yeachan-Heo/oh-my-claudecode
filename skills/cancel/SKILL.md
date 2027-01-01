@@ -302,7 +302,7 @@ failures separately from scoped session failures.
 
 The explicit compatibility set is:
 
-- `.omc/state/{autopilot,ralph,ralph-plan,ralph-verification}-state.json`
+- `.omc/state/{ralph,ralph-plan,ralph-verification}-state.json`
 - `.omc/state/{ultrawork,ultraqa,ultrapilot,pipeline,omc-teams}-state.json`
 - `.omc/state/{ultrapilot-ownership,plan-consensus,ralplan,boulder,hud}.json`
 - `.omc/state/subagent-tracking.json` and `.omc/state/subagent-tracker.lock`
@@ -312,9 +312,15 @@ The explicit compatibility set is:
 - shared legacy Team bridge heartbeats and
   `.omc/state/team-mcp-workers.json`, only after captured owners succeed
 
+Autopilot is not in this set. Never call `state_clear(mode="autopilot")` without a
+`session_id`: it also deletes the paused state of every session, which step 3 keeps
+for resume. When an `autopilot-state.json` of this project still has `active: true` after
+step 3 (in the state root, in the folder of another session or in `~/.omc/state/`), leave it
+in place, count it as unresolved and report its path: the Stop hook can still read it.
+
 These names expand to the following legacy records (and no session-owned
-replacement): `autopilot-state.json`, `ralph-state.json`,
-`ralph-plan-state.json`, `ralph-verification.json`, `ultrawork-state.json`,
+replacement): `ralph-state.json`, `ralph-plan-state.json`,
+`ralph-verification.json`, `ultrawork-state.json`,
 `ultraqa-state.json`, `ultrapilot-state.json`, `ultrapilot-ownership.json`,
 `pipeline-state.json`, `omc-teams-state.json`, `plan-consensus.json`,
 `ralplan-state.json`, `boulder.json`, `hud-state.json`,
