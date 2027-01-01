@@ -44,11 +44,11 @@ const RESUME_OFFER = 'Resume this conversation?\n❯ 1. Resume\n  2. Start a new
 const OTHER_OFFER = 'Resume this conversation?\n  1. Resume\n❯ 2. Start a new conversation\n';
 const READY = 'done\n❯ ';
 
-// Fake tmux: each call appends its argv, tab-separated, as one line of the log. The pane is the file in OMC_PANE_SCREEN; a
+// Fake tmux: each call appends its argv, tab-separated, as one NUL-terminated record of the log: an argument may hold newlines, as the prompt of a resumed leader does. The pane is the file in OMC_PANE_SCREEN; a
 // send-keys copies the file in OMC_PANE_AFTER over it, and a capture of a pane that OMC_PANE_GONE marks as gone fails.
 const FAKE_TMUX = [
   '#!/bin/sh',
-  '{ printf "%s" "$(basename "$0")"; for a in "$@"; do printf "\\t%s" "$a"; done; printf "\\n"; } >> "$OMC_FAKE_LOG"',
+  '{ printf "%s" "$(basename "$0")"; for a in "$@"; do printf "\\t%s" "$a"; done; printf "\\0"; } >> "$OMC_FAKE_LOG"',
   'for a in "$@"; do',
   '  case "$a" in',
   '    new-session) printf "%s\\n" "%42"; exit 0 ;;',
@@ -64,7 +64,7 @@ const FAKE_TMUX = [
 
 const FAKE_CLAUDE = [
   '#!/bin/sh',
-  '{ printf "%s" "$(basename "$0")"; for a in "$@"; do printf "\\t%s" "$a"; done; printf "\\n"; } >> "$OMC_FAKE_LOG"',
+  '{ printf "%s" "$(basename "$0")"; for a in "$@"; do printf "\\t%s" "$a"; done; printf "\\0"; } >> "$OMC_FAKE_LOG"',
   'exit 0',
   '',
 ].join('\n');
@@ -136,7 +136,7 @@ beforeEach(() => {
 function tmuxCalls(f: Fixture): string[][] {
   if (!existsSync(f.log)) return [];
   return readFileSync(f.log, 'utf8')
-    .split('\n')
+    .split('\0')
     .filter((line) => line.length > 0)
     .map((line) => line.split('\t'))
     .filter((argv) => argv[0] === 'tmux');
