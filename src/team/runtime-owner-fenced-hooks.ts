@@ -164,15 +164,17 @@ const isGit = (command: string): boolean => /^git(?:-|$)/.test(basename(command)
 
 /**
  * Whether a living Git process with the owner's marker is above this one. Git then waits for it, or for a process that started it, so
- * ending Git would remove the only trace of a hook that hid or cleared its own environment.
+ * ending Git would remove the only trace of a hook that hid or cleared its own environment. A Git process of this user that hides its
+ * environment too counts as marked, because nothing shows that it is not.
  */
 function hasMarkedGitAbove(pid: number, marker: string): boolean {
   try {
     for (const ancestor of linuxAncestors(pid) ?? []) {
       const environment = readLinuxHookEnvironment(ancestor);
-      // A failed read does not show that a Git process has no marker.
-      const mayBeMarked = environment.kind === 'error' || (environment.kind === 'ok' && environment.value.split('\0').includes(marker));
-      if (mayBeMarked && isGit(readFileSync(`/proc/${ancestor}/cmdline`, 'utf8').split('\0')[0] ?? '')) return true;
+      if (environment.kind === 'gone' || (environment.kind === 'ok' && !environment.value.split('\0').includes(marker))) continue;
+      if (!isGit(readFileSync(`/proc/${ancestor}/cmdline`, 'utf8').split('\0')[0] ?? '')) continue;
+      // A failed or denied read does not show that a Git process has no marker. One of another user is not the owner's.
+      if (environment.kind !== 'denied' || linuxProcEntryOwner(ancestor) !== 'other') return true;
     }
     return false;
   } catch (error) {

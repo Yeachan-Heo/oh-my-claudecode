@@ -13,6 +13,7 @@ const fault = vi.hoisted(() => ({
   environOnce: new Set<number>(),
   environAlways: new Set<number>(),
   environDenied: new Set<number>(),
+  otherUser: new Set<number>(),
   cwdOnce: new Set<number>(),
   cwdDenied: new Set<number>(),
 }));
@@ -37,6 +38,8 @@ vi.mock('node:fs', async (importOriginal) => {
           throw Object.assign(new Error('EACCES: simulated denied /proc environ read'), { code: 'EACCES' });
         }
       }
+      const status = /^\/proc\/(\d+)\/status$/.exec(String(args[0]));
+      if (status && fault.otherUser.has(Number(status[1]))) return 'Uid:\t4294967294\t4294967294\t4294967294\t4294967294\n';
       return realReadFileSync(...args);
     }) as typeof realReadFileSync,
     readlinkSync: ((...args: Parameters<typeof realReadlinkSync>) => {
@@ -118,6 +121,7 @@ afterEach(async () => {
   fault.environOnce.clear();
   fault.environAlways.clear();
   fault.environDenied.clear();
+  fault.otherUser.clear();
   fault.cwdOnce.clear();
   fault.cwdDenied.clear();
   await Promise.all(children.splice(0).map(killChild));
@@ -524,16 +528,19 @@ while True:
   }, 30_000);
 
   it.each([
-    ['', false],
-    [', also when one read of the environment of Git fails', true],
-  ])('does not end a live owner while its Git waits for a hidden program that the hook became%s', async (_name, failedRead) => {
+    ['', 'readable'],
+    [', also when one read of the environment of Git fails', 'failed once'],
+    [', also when Git hides its environment too', 'denied'],
+  ])('does not end a live owner while its Git waits for a hidden program that the hook became%s', async (_name, gitEnvironment) => {
     const { root, pid, gitChild: owner, gitEnded: ownerEnded } = await startHiddenHook('helper', false, true);
     const ticks = readLinuxProcStat(owner.pid!)!.startTicks;
     const terminate = (deadlineMs: number) => terminateServiceOwnerProcessGroup(
       owner.pid!, `linux:${ticks}`, `linux:${readLinuxBootId()}:${ticks}`, deadlineMs, [root], INSTANCE_ID,
     );
 
-    if (failedRead) fault.environOnce.add(readLinuxProcStat(pid)!.ppid);
+    const gitPid = readLinuxProcStat(pid)!.ppid;
+    if (gitEnvironment === 'failed once') fault.environOnce.add(gitPid);
+    if (gitEnvironment === 'denied') fault.environDenied.add(gitPid);
     await expect(terminate(500)).resolves.toBe('unknown');
     expect(fault.environOnce.size).toBe(0);
     expect(owner.signalCode).toBeNull();
@@ -544,4 +551,16 @@ while True:
     expect(['terminated', 'unknown']).toContain(await terminate(5_000));
     await ownerEnded;
   }, 30_000);
+
+  it('skips a hidden program below a hidden Git process of another user', async () => {
+    const { root, pid, gitChild } = await startHiddenHook('helper', false);
+    const { processStartedAt, strictStartedAt } = startTicksForDeadOwner();
+    const inspect = () => inspectServiceOwnerGroup(DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], INSTANCE_ID).status;
+    expect(readLinuxProcStat(pid)!.ppid).toBe(gitChild.pid);
+    fault.environDenied.add(gitChild.pid!);
+    fault.cwdDenied.add(gitChild.pid!);
+    expect(inspect()).toBe('unknown');
+    fault.otherUser.add(gitChild.pid!);
+    await waitFor(() => inspect() === 'stopped');
+  }, 20_000);
 });
