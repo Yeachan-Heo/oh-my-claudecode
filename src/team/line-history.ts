@@ -103,32 +103,13 @@ const isNaming = (line: string): boolean => (
   || /^(?:import\b(?!\s*[(.])|(?:\p{L}+\s+)*(?:function|class|def|func|fn|interface|type|enum|namespace|module|struct|trait)\b)/u.test(line)
 );
 
-/** A line without its comments, where a marker inside a quoted string is not a comment. Code can follow a closed block comment. */
-function withoutComments(line: string): string {
-  let code = '';
-  let i = 0;
-  while (i < line.length) {
-    const char = line[i]!;
-    if (char === '"' || char === "'" || char === '`') {
-      let end = i + 1;
-      while (end < line.length && line[end] !== char) end += line[end] === '\\' ? 2 : 1;
-      const after = Math.min(line.length, end + 1);
-      code += line.slice(i, after);
-      i = after;
-    } else if ((char === '/' && line[i + 1] === '/') || (char === '#' && (i === 0 || /\s/.test(line[i - 1]!)))) {
-      return code.replace(/\s+$/, '');
-    } else if (char === '/' && line[i + 1] === '*') {
-      const end = line.indexOf('*/', i + 2);
-      if (end === -1) return code.replace(/\s+$/, '');
-      i = end + 2;
-      while (i < line.length && /\s/.test(line[i]!)) i += 1;
-    } else {
-      code += char;
-      i += 1;
-    }
-  }
-  return code;
-}
+/** A text in quotes, or a regular expression: one begins where a value can. */
+const TEXT = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|(?<=(?:^|[(=,:!&|?{};]|\breturn)\s*)\/(?![*/])(?:[^/\\[]|\\.|\[(?:[^\]\\]|\\.)*\])+\//u;
+/** A closed block comment, which code can follow, or a comment up to the end of the line. The `//` of a URL is not one. */
+const COMMENT = /\/\*.*?\*\/\s*|\s*(?:(?<!\p{L}:)\/\/|\/\*).*$|(?:^|\s+)#.*$/u;
+const TEXT_OR_COMMENT = new RegExp(`(${TEXT.source})|${COMMENT.source}`, 'gu');
+/** A line without its comments. The signs of a comment can also be in a text, such as `"https://example.com"`. */
+const withoutComments = (line: string): string => line.replace(TEXT_OR_COMMENT, (_all, text?: string) => text ?? '');
 /** The head of a method, such as `stop(code) {`, also with its body. */
 const METHOD = /^(?:\p{L}+\s+)*[\p{L}_$#][\p{L}\p{N}_$]*\s*\([^()]*\)[^()=|&?]*\{/u;
 /** The head of a control-flow statement, such as `if (ready) {`, which has the shape of a method but is not a declaration. */
