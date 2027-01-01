@@ -53,6 +53,13 @@ export interface SharedSessionStreams {
   readonly output: Writable;
 }
 
+/** What a status query reports: the sessions open now, and when the oldest call still waiting for an answer was accepted. */
+export interface SharedServerStatus {
+  readonly sessions: number;
+  /** Epoch milliseconds, or null when no call waits for an answer. */
+  readonly oldestCallAt: number | null;
+}
+
 /** The child process. A `spawn` call with piped stdio satisfies this shape. */
 export interface SharedChild extends EventEmitter {
   readonly pid?: number;
@@ -103,6 +110,8 @@ interface PendingCall {
   readonly id: JsonRpcId;
   readonly progressToken: number | undefined;
   readonly timer: Timer;
+  /** When the request was accepted, as in ClientRequest.admittedAt. */
+  readonly startedAt: number;
 }
 
 export class SharedMcpServer {
@@ -166,6 +175,14 @@ export class SharedMcpServer {
   /** Stops the server: closes every session and ends the child. Does not wait for the session source to end. */
   stop(): void {
     this.shutdown(undefined);
+  }
+
+  /** Reads the sessions and the oldest unanswered call. It changes nothing, so it does not keep an idle server alive. */
+  status(): SharedServerStatus {
+    let oldest = Number.POSITIVE_INFINITY;
+    for (const call of this.pending.values()) oldest = Math.min(oldest, call.startedAt);
+    for (const queued of this.queue) oldest = Math.min(oldest, queued.request.admittedAt);
+    return { sessions: this.sessions.size, oldestCallAt: oldest === Number.POSITIVE_INFINITY ? null : oldest };
   }
 
   private async consumeSessions(): Promise<void> {
@@ -321,7 +338,7 @@ export class SharedMcpServer {
       params = { ...params, _meta: { ...meta, progressToken } };
     }
     const timer = setTimeout(() => this.timeoutCall(childId), CALL_TIMEOUT_MS - (Date.now() - request.admittedAt));
-    this.pending.set(childId, { sessionId: session.id, id: request.id, progressToken, timer });
+    this.pending.set(childId, { sessionId: session.id, id: request.id, progressToken, timer, startedAt: request.admittedAt });
     session.calls.set(idKey(request.id), childId);
     this.writeChild(child, { jsonrpc: '2.0', id: childId, method: request.method, params });
   }

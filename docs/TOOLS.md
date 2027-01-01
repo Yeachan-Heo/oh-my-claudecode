@@ -54,6 +54,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [GitLab](#gitlab) — Reads and changes GitLab through the `glab` CLI (opt-in with `OMC_ENABLE_TOOLS=gitlab`)
 - [Code Index](#code-index) — Search and structure of the project code, with prompt pointers (opt-in with `OMC_ENABLE_TOOLS=code`)
 - [Media Frames](#media-frames) — `media_frame` tool, with media understanding before a turn (`OMC_MEDIA_UNDERSTANDING=1`)
+- [Shared MCP servers](#shared-mcp-servers) — `omc mcp share` runs one user-scope stdio server once for all open sessions (off until you share a server)
 
 ---
 
@@ -1639,6 +1640,28 @@ Renders a Mermaid diagram to plain text for the terminal. Opt-in: registered onl
 Renders Mermaid source with beautiful-mermaid. Takes `mermaid` (up to 20000 characters) and an optional `config` (`useAscii`, `paddingX`, `paddingY`, `boxBorderPadding`; the spacing values are 0 to 20). The renderer runs in the tool worker with a 15 second limit. The arguments are checked before the render: a diagram over the limit or a spacing value out of range returns an error. The result is capped at 16 KB; the full text is saved to `.omc/artifacts/mermaid/<hash>.txt`, and the last line of the result gives that path. The header line of the diagram must stand alone: `graph LR; A --> B` is rejected, `graph LR` followed by a newline is accepted.
 
 ---
+
+## Shared MCP servers
+
+`omc mcp share` runs one user-scope stdio MCP server once for every open Claude session, instead of once per session. Nothing is shared until you run it.
+
+| Command | Effect |
+|---------|--------|
+| `omc mcp share <name> [--pass-env NAME...] [--yes]` | Replaces the server's entry with a bridge (`omc-mcp-shared connect <name>`) and keeps the original entry in `shared-mcp.json` in the OMC config directory (mode 0600). |
+| `omc mcp unshare <name>` | Puts the original entry back in each place it came from, then stops the server's shared process with SIGTERM. |
+| `omc mcp shared [--json]` | Lists the shared processes: name, `running`, `starting` or `stopped`, pid, open sessions, age of the oldest call in progress, and the log path. |
+| `omc mcp shared restart <name>` | SIGTERM to the process; after 5 s, SIGKILL to its process group. The bridges start it again on their next call. |
+
+A server from a project or a plugin, a server with a `url`, an entry that uses `${CLAUDE_PROJECT_DIR}`, a dormant registry server, and a registry server whose Claude copy has a field the registry cannot keep (such as `cwd`) are refused. `share` asks before it changes anything unless `--yes` is given. Share only a server that keeps no per-session state, such as a browser or a REPL.
+
+Limits:
+
+- One process serves all sessions. It runs with the definition's `cwd` and environment; from the session it gets only the basic environment variables and the names given with `--pass-env`.
+- No resource subscriptions, and the server cannot send requests to a session.
+- All sessions share one working directory.
+- Reconnect in `/mcp` restarts only the bridge, not the shared process. Use `omc mcp shared restart <name>` to restart the process. Calls in progress then fail with error `-32001`.
+- Open sessions keep the MCP server list they started with. With `OMC_MCP_LIST_RECORD=1`, `share` and `unshare` name the open sessions that keep an old list; without it they say the lists cannot be compared.
+- Windows: every command refuses with `Shared MCP servers are not available on Windows.`, because shared servers need Unix sockets.
 
 ## Repository Map
 
