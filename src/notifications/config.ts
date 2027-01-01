@@ -571,6 +571,8 @@ const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   "agent-stuck",
   // Like agent-stuck: sent only when the session-stop event is explicitly enabled, so it is never dropped by verbosity.
   "session-stop",
+  // Like session-stop: sent only when the turn-failed event is explicitly enabled, so it is never dropped by verbosity.
+  "turn-failed",
   // Script messages are sent on purpose by omc notify send; a coarse verbosity must not drop them.
   "script-message",
 ]);

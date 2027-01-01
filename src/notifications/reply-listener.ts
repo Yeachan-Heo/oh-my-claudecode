@@ -69,7 +69,7 @@ import {
 } from "../team/herdr-session.js";
 import { isHerdrPaneId, resolveTeamMultiplexer, tmuxFormatEscape } from "../team/tmux-session.js";
 import { getCurrentHerdrPaneId } from "./tmux.js";
-import { CHANNEL_TICK_MS, createDaemonChannelStream } from "./channel-stream.js";
+import { CHANNEL_TICK_MS, createDaemonChannelStream, parseChannelStreamFlags } from "./channel-stream.js";
 import { ensureChatWorker } from "./chat-outbox.js";
 import { busyChatCount } from "./chat-state.js";
 import {
@@ -183,7 +183,13 @@ import {
 
 import type { NotificationConfig, ReplyConfig, ReplyRoute, XReplyConfig } from "./types.js";
 import type { DiscordVoiceSession } from "../meetings/discord-voice.js";
-import { defaultChannelHttp } from "./channel-transports.js";
+import {
+  defaultChannelHttp,
+  discordDestination,
+  slackDestination,
+  telegramDestination,
+  type ChannelDestination,
+} from "./channel-transports.js";
 import { runChannelAction } from "./channel-actions.js";
 import {
   INJECTION_REACTIONS,
@@ -395,6 +401,8 @@ export interface ReplyListenerState {
   voiceOrigin?: VoiceOrigin;
   /** Platforms that refused their credentials at startup (OMC_CHANNELS_OPS=1). */
   startupFailures?: StartupFailure[];
+  /** Chats the channel stream writes text blocks to, as `<platform>|<target>`; empty unless OMC_CHANNEL_STREAM has blocks. */
+  streamBlockTargets?: string[];
 }
 
 /** When a Telegram voice message reached a session (ISO time), and which session it was. */
@@ -565,6 +573,35 @@ function writeDaemonState(state: ReplyListenerState): void {
 /** The last Telegram voice message delivered to a session, or null. */
 export function getVoiceOrigin(): VoiceOrigin | null {
   return readDaemonState()?.voiceOrigin ?? null;
+}
+
+/**
+ * The chats the running daemon's channel stream writes text blocks to, as `<platform>|<target>`. Empty when no daemon runs.
+ * The daemon records the list at start (streamBlockTargetsOf) and clears it when it stops.
+ */
+export function activeStreamBlockTargets(): string[] {
+  if (!isDaemonRunning()) return [];
+  return readDaemonState()?.streamBlockTargets ?? [];
+}
+
+/**
+ * The chat targets the channel stream writes text blocks to: the same destinations createDaemonChannelStream builds, only
+ * with the blocks flag set. Empty without that flag.
+ * @internal Exported for testing only.
+ */
+export function streamBlockTargetsOf(config: ReplyListenerDaemonConfig, env: NodeJS.ProcessEnv): string[] {
+  if (!parseChannelStreamFlags(env.OMC_CHANNEL_STREAM).has("blocks")) return [];
+  const destinations: ChannelDestination[] = [];
+  if (config.telegramBotToken && config.telegramChatId) {
+    destinations.push(telegramDestination({ botToken: config.telegramBotToken, chatId: config.telegramChatId }, defaultChannelHttp));
+  }
+  if (config.discordBotToken && config.discordChannelId) {
+    destinations.push(discordDestination({ botToken: config.discordBotToken, channelId: config.discordChannelId }, defaultChannelHttp));
+  }
+  if (config.slackBotToken && config.slackChannelId) {
+    destinations.push(slackDestination({ botToken: config.slackBotToken, channelId: config.slackChannelId }, defaultChannelHttp));
+  }
+  return destinations.map((destination) => `${destination.platform}|${destination.target}`);
 }
 
 /** Writes one line to the reply-listener log. The voice-reply path uses it because its Stop-hook child discards stderr. */
@@ -4519,6 +4556,7 @@ async function pollLoop(): Promise<void> {
   }
 
   const state = resumeDaemonState(readDaemonState());
+  state.streamBlockTargets = streamBlockTargetsOf(config, process.env);
   await recordDaemonStartIdentity(state);
 
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
@@ -4789,10 +4827,11 @@ async function pollLoop(): Promise<void> {
     if (process.env.OMC_SERVICE === "1") {
       log(`OMC ${next.version} is installed; exiting with code ${SERVICE_RESTART_EXIT} so the service starts it`);
       // The stopped state is written from a copy: when a write fails, the live state still runs and the inputs restart.
-      writeDaemonState({ ...state, isRunning: false, pid: null });
+      writeDaemonState({ ...state, isRunning: false, pid: null, streamBlockTargets: [] });
       removePidFile();
       state.isRunning = false;
       state.pid = null;
+      state.streamBlockTargets = [];
       return SERVICE_RESTART_EXIT;
     }
     writeDaemonState(state);
@@ -4877,6 +4916,7 @@ async function pollLoop(): Promise<void> {
     stopInputs();
     log("Shutdown signal received");
     state.isRunning = false;
+    state.streamBlockTargets = [];
     writeDaemonState(state);
     removePidFile();
     process.exit(0);
@@ -4941,6 +4981,7 @@ async function pollLoop(): Promise<void> {
         if (channelOpsEnabled() && verdict === "all-failed" && !adapterListening) {
           log("ERROR: Every configured platform refused its credentials, exiting");
           state.isRunning = false;
+          state.streamBlockTargets = [];
           writeDaemonState(state);
           removePidFile();
           process.exit(1);
@@ -5363,7 +5404,7 @@ function launchSuccessor(modulePath: string, carried: ReplyListenerState): Launc
 /** Writes the stopped state with its cursors and the mark that the next start takes them over, and removes the PID record. */
 function keepStoppedState(carried: ReplyListenerState): void {
   try {
-    writeDaemonState({ ...carried, isRunning: false, pid: null, replacementFailed: true });
+    writeDaemonState({ ...carried, isRunning: false, pid: null, replacementFailed: true, streamBlockTargets: [] });
     removePidFile();
   } catch (error) {
     log(`Could not record the failed replacement: ${errorText(error)}`);
@@ -5499,6 +5540,7 @@ export async function stopReplyListener(): Promise<DaemonResponse> {
     removePidFile();
     state.isRunning = false;
     state.pid = null;
+    state.streamBlockTargets = [];
     writeDaemonState(state);
     log(`Reply listener daemon stopped (PID ${record.pid})`);
     return {
