@@ -2125,7 +2125,7 @@ The other host reads these files from its OMC config root: `OMC_HOME` when it is
 - `remote-workspaces.json`: a JSON array of absolute workspace paths it trusts. A workspace is compared after symlinks resolve. Any other path is refused with `workspace_not_trusted` before claude starts.
 - `remote-grants.json`: the operations each grant may run, as `{"<grant>": {"ops": ["task", "overview", "worker"]}}`. A grant with no entry may run `task` only; an entry is the full list. Bad JSON, a wrong shape or an unknown operation name refuse every request except `status` with `grants_invalid`, before anything runs. `omc remote allow` and `omc remote deny` write it with mode 0600.
 - `remote-ceiling.json`: `{"permission_mode": "default"}` by default. A requested mode above the ceiling is lowered to it. Only the host's owner changes this file. `worker_probe`, `worker_prepare` and `worker_start` need a ceiling of `bypassPermissions`; a lower one refuses them with `worker_needs_bypass_ceiling`.
-- `remote-runs/<grant>/`: the run slots of a grant. A grant runs 16 tasks at a time; the 17th gets `grant_limit`. Worker operations take no slot.
+- `remote-runs/<grant>/`: the run slots of a grant. A grant runs 16 tasks at a time; the 17th gets `grant_limit`. Worker operations take no slot, but each worker agent holds one while it runs.
 - `remote-workers/<worker_id>/`: the home of one remote team worker of a grant: its spec, its git worktree, and its state under `.omc/state/team/<team>`. The host needs `tmux` and `git` for workers.
 
 On the calling host, `remote-pools.json` in the same config root names pools of registry hosts: `{"pool": ["b", "c"]}`. A `host` that is a pool name goes to the first member, in list order, whose remote runner reports a free slot. No free member is `remote_pool_full`. A pool name that is also a registry host name is the host. Members that are not registered hosts are skipped with a warning.
@@ -2140,7 +2140,7 @@ A run is `claude -p --output-format stream-json --verbose --permission-mode <mod
 
 ### Grants on the host
 
-`omc remote` manages the grants and live runs on the host that runs the tasks. `omc remote grant NAME --pubkey FILE` prints the authorized_keys line for a public key, and prints `grant NAME allows: ...` on stderr when `remote-grants.json` has an entry for NAME. `omc remote list` shows the live runs.
+`omc remote` manages the grants and live runs on the host that runs the tasks. `omc remote grant NAME --pubkey FILE` prints the authorized_keys line for a public key, and prints `grant NAME allows: ...` on stderr when `remote-grants.json` has an entry for NAME. `omc remote list` shows the live runs; a worker agent is listed with its worker id.
 
 `omc remote allow NAME OP` adds an operation to a grant and `omc remote deny NAME OP` removes it. `OP` is `task`, `overview` or `worker`; another name fails with `unknown operation OP; known: task, overview, worker`. The name `worker` is a grant permission only, not a request operation: a request named `worker` is refused with `unsupported_op`.
 
@@ -2150,11 +2150,11 @@ A request names its operation with `"op"`; a request without it is a `task`. An 
 
 `overview` returns a summary of the agents on this computer: the session names and their directories, what each agent waits on, the questions of the queue items, the last answers, the goal titles and failure reasons of ultragoal, the names of blocked missions and of teams, and, for a team worker with no transcript answer, the last three lines of its terminal (not for a Claude worker with no recorded conversation). Off-record sessions are left out, with their workers and mission items. Goal titles, goal failure reasons and team names are not filtered by off-record. A team worker is left out only when its own session is off-record. Off-record is read from the marker files under the Jev log directory: `OMC_JEV_LOG_DIR` when it is set, else `~/.omc/state/jev`. A forced ssh command has none of your shell variables and does not see `CLAUDE_CONFIG_DIR`, so the overview reads `~/.claude/settings.json`; a custom `OMC_JEV_LOG_DIR` must therefore be in the `env` block of that file, or the overview does not see the markers. The summary is not limited to the trusted workspaces, and it does not take one of the grant's run slots. It runs `attention --agents --json --exclude-off-record` through the bundled OMC CLI, in the home directory, with a limit of 8 s; a timeout, a failure or a missing CLI file is refused with `overview_failed`. The text comes back in parts. Closing the connection stops it. `allow NAME overview` adds a line that says what the key can now read.
 
-`omc remote revoke NAME` removes every operation except `task` from the entry of a grant, `worker` included, and then stops its live task runs. It does not stop worker agents, which hold no run slot. The permissions go first, so a start cannot begin between the stop and the removal. If the permissions cannot be removed, the runs are still stopped and the command exits with that error. An entry left with only `task` is removed; an entry with nothing left is kept as `"ops": []`, which allows no operation, not even `task`. A key added later under the same name therefore does not inherit `overview`. It prints `removed the extra permissions of grant NAME` when it removed something. Removing the grant's line from `authorized_keys` stops new runs.
+`omc remote revoke NAME` removes every operation except `task` from the entry of a grant, `worker` included, and then stops its live runs: task runs and worker agents alike, since a worker agent holds a run slot too. A stopped worker agent records `terminated` as its exit reason. The permissions go first, so no worker operation and no `overview` can start between the stop and the removal; `task` stays, so a new task run is accepted until the grant's line is removed from `authorized_keys`. If the permissions cannot be removed, the runs are still stopped and the command exits with that error. An entry left with only `task` is removed; an entry with nothing left is kept as `"ops": []`, which allows no operation, not even `task`. A key added later under the same name therefore does not inherit `overview`. It prints `removed the extra permissions of grant NAME` when it removed something. Removing the grant's line from `authorized_keys` stops new runs.
 
 ### Remote team workers
 
-A remote team worker is an agent that runs on another host, in a git worktree of a repository there. The host side of the worker operations is in this OMC build. The leader side is not: no `omc team` command sends these operations, and no syntax for addressing a worker on another host is defined here. `worker_start` answers `agent_unavailable` in this build (see [Not in place](#not-in-place)).
+A remote team worker is an agent that runs on another host, in a git worktree of a repository there. The host side of the worker operations is in this OMC build. The leader side is not: no `omc team` command sends these operations, and no syntax for addressing a worker on another host is defined here. `worker_start` runs the agent through `omc team remote-exec <worker home>`, a hidden command of the OMC CLI that `omc team --help` does not list.
 
 #### Consent
 
@@ -2166,13 +2166,13 @@ To enable it on the host:
 2. Run `omc remote allow NAME worker`.
 3. Run `omc remote grant NAME --worker --pubkey FILE` and put the printed line in `authorized_keys`. Its `restrict,pty` lets the same key run `worker-attach <worker_id>`, which attaches the terminal to the worker's tmux session and detaches other clients of it. It needs a terminal on the connection and the `worker` permission.
 
-To disable it, run `omc remote deny NAME worker`, or `omc remote revoke NAME`, which also removes `overview`. Neither ends a worker agent that is already running, and `omc remote list` shows task runs only. Removing the key line stops new connections. Setting `remote-ceiling.json` back to `default` makes `worker_probe`, `worker_prepare` and `worker_start` refuse with `worker_needs_bypass_ceiling`.
+To disable it, run `omc remote deny NAME worker`, or `omc remote revoke NAME`, which also removes `overview` and stops the live runs of the grant, worker agents among them. `deny` does not end a worker agent that is already running; end one with `tmux -L omc-remote kill-session -t '=<worker_id>'`, which ends its session and the agent in it. Removing the key line stops new connections. Setting `remote-ceiling.json` back to `default` makes `worker_probe`, `worker_prepare` and `worker_start` refuse with `worker_needs_bypass_ceiling`.
 
 #### Protocol
 
 A worker operation is one JSON request line on stdin, at most 64 KiB, with `op` set to the operation name. Only `worker_put` has a body, and it follows the request line. The grant is the one named by `--grant` in the key line; a `grant` field in the request is not read. The answer is NDJSON on stdout: the events of the operation, or one `error` event with `code` and `message`, which ends the operation. A worker operation takes no run slot and keeps running when the caller closes stdin. Only a `worker_put` body that ends early is refused, and its staged bytes are removed.
 
-A worker id is `<team>-<worker>-<16 lowercase hex digits>`, at most 128 characters. The team follows the team name rule (`^[a-z0-9][a-z0-9-]{0,48}[a-z0-9]$`), and the worker is 1 to 64 letters, digits, `_` or `-`. A worker of another grant looks the same as no worker: operations answer `worker_not_found`, and `worker_state` and `worker_stop` answer `missing: true`.
+A worker id is `<team>-<worker>-<16 lowercase hex digits>`, at most 128 characters, with only lowercase letters, digits and `-`. The team follows the team name rule (`^[a-z0-9][a-z0-9-]{0,48}[a-z0-9]$`). The worker name is 1 to 64 lowercase letters, digits or `-`, starting with a letter or digit: `worker_prepare` does not check it, and the agent start refuses a name outside that rule. A worker of another grant looks the same as no worker: operations answer `worker_not_found`, and `worker_state` and `worker_stop` answer `missing: true`.
 
 A path in `worker_put` and `worker_get` is a wire path: names separated by `/`, none empty, `.` or `..`, with no `\`, `:` or NUL. A path that is a link is neither written nor sent. Files move through `workers/<worker>/files/in` (uploads) and `workers/<worker>/files/out` (downloads), which lie in the team state of the worker: `remote-workers/<worker_id>/.omc/state/team/<team>/`. Staged bytes older than an hour are removed by a later upload or download.
 
@@ -2230,9 +2230,9 @@ Errors: `worker_state_invalid` (a state file holds the wrong shape), `delivered_
 
 Request: `worker_id`, `launch_attempt_id` (required), and optional `resume_session_id` and `expect_attempt_id`. Each id starts with a letter or digit, then letters, digits, `_` or `-`, at most 128 characters.
 
-Under the worker lock, the worker needs its spec of this grant, the `bypassPermissions` ceiling and a worktree (`worker_not_prepared` otherwise). When `expect_attempt_id` is given and no live run has it, nothing starts and the answer is `state` with `alive: false`. When a run is live already, nothing starts and the answer is `state` with `reused: true`. Otherwise the host writes `start.json` with `launch_attempt_id` and `resume_session_id` in the worker home, starts the agent in tmux, and waits up to 15 s for `run.json` with that launch attempt or for `exit.json`. It then answers `state`.
+Under the worker lock, the worker needs its spec of this grant, the `bypassPermissions` ceiling, and its repository on the trusted list (`workspace_not_trusted` otherwise). The start then refreshes the leader contact, as `worker_prepare`, `worker_put` and `worker_get` do. When `expect_attempt_id` is given and no live run has it, nothing starts and the answer is `state` with `alive: false`. When a run is live already, nothing starts and the answer is `state` with `reused: true`. Otherwise the worker needs its worktree (`worker_not_prepared` otherwise), the host writes `start.json` with `launch_attempt_id` and `resume_session_id` in the worker home, starts `omc team remote-exec <worker home>` in tmux, and waits up to 15 s for `run.json` with that launch attempt or for `exit.json`. It then answers `state`.
 
-Errors: `agent_unavailable` (tmux cannot start the agent, or neither a run nor an exit is recorded in time), `worker_needs_bypass_ceiling`, `worker_not_found`, `worker_not_prepared`, `worker_conflict`, `bad_request`.
+Errors: `agent_unavailable` (tmux cannot start the agent, or neither a run nor an exit is recorded in time), `workspace_not_trusted`, `worker_needs_bypass_ceiling`, `worker_not_found`, `worker_not_prepared`, `worker_conflict`, `bad_request`.
 
 #### `worker_stop`
 
@@ -2251,13 +2251,26 @@ Otherwise the copy is removed: its worktree, its branch `omc-remote/<worker_id>`
 
 Errors: `bad_request`, `worker_conflict`, `worktree_failed` (the repository is gone while its worktree is there, or git cannot remove a step), `ref_failed`.
 
+#### Leader contact and the 24-hour limit
+
+`worker_prepare`, `worker_put`, `worker_get` and `worker_start` refresh the leader contact of the worker, which is the mtime of the `contact` file in its home. `worker_state` and `worker_stop` do not. The agent's `omc team remote-exec` checks the contact once a minute. Without a contact file, the start of the run counts as the contact. When the last contact is more than 24 hours old, it stops the agent (SIGTERM, then SIGKILL after 5 s if it is still there), writes `exit.json` with reason `leader_gone`, and frees its run slot. The worker home and its worktree copy stay; `worker_stop` removes them later.
+
+#### Team API on a worker
+
+The agent of a remote worker runs `omc team api <operation>`, as a local worker does. The host sets `OMC_TEAM_REMOTE_HOME` to the worker home for that agent, so the call reads and writes nothing in the team state of the host. The call writes an entry `outbox/<12 digits>-<id>.json` and waits up to 90 s for the leader's answer in `replies/<id>.json`, a team API envelope with `ok`:
+
+- `send-message` and `broadcast` make their own entry. Without an answer within 90 s the call succeeds with `data.queued: true`, and the entry stays in the outbox. A message is never written to the local mailbox.
+- Reads (`mailbox-list`, `list-tasks`, `read-task`, `read-config`, `read-manifest`, `read-worker-status`, `read-worker-heartbeat`, `read-shutdown-ack`, `read-monitor-snapshot`, `read-task-approval`, `read-recovery-result` and `get-summary`) make their own entry. Without an answer within 90 s the call removes the entry and fails with `leader_unreachable`.
+- Other changes join an unanswered entry with the same operation and input. Without an answer within 90 s the call fails with `leader_unreachable` and keeps the entry, so running the same command again gets the answer.
+
+Errors: `request_too_large` (the request is over 256 KiB of JSON; nothing is written), `worker_not_prepared` (the worker home has no outbox; prepare the worker first), and `leader_unreachable`.
+
 ### Not in place
 
 - No `omc team` command sends a worker operation, and this build defines no syntax for addressing a remote worker.
-- `worker_start` answers `agent_unavailable`. The runner starts `team remote-exec <worker home>` in tmux, this OMC build has no `remote-exec` subcommand, and nothing writes `run.json` or `exit.json`. The start therefore ends with `agent_unavailable` when the session ends, or after 15 s.
+- Nothing in this build writes `replies/<id>.json`, so every message stays in the outbox and every read ends with `leader_unreachable` (see [Team API on a worker](#team-api-on-a-worker)).
 - `worker_sync` is not served. A grant with `worker` gets `unsupported_op` for it; a grant without `worker` gets `op_not_allowed`.
 - Nothing in this build writes `delivered.json`, so a worker with a status file, a verdict or a file under `files/out` stays undrained.
-- No worker is stopped for lack of contact. The 24-hour contact limit of the protocol is defined, but no code reads it.
 
 ---
 
