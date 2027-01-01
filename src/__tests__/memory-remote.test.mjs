@@ -999,7 +999,8 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
   });
 
   it('adopts the legacy queue of a checkout once, and moves nothing while the legacy spool lock is busy', async () => {
-    const cwd = tempDir('remote-legacy-adopt-');
+    // A linked worktree: its own .omc is the legacy queue, while the project memory of the main worktree is another one.
+    const cwd = linkedWorktreeOf(mainWithCommit('remote-legacy-adopt-'));
     const env = { ...ingestEnv('https://ingest.example.com'), OMC_MEMORY: '1' };
     const config = loadRemoteIngestConfig(env);
     // The legacy queue is the one of the checkout without OMC_MEMORY; the queue of the project is the one with it.

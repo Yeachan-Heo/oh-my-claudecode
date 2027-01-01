@@ -6,6 +6,7 @@ import { join } from 'node:path';
 
 import { tmuxExec } from '../../cli/tmux-utils.js';
 import { hostBootNow } from '../host-boot.js';
+import { resolveRuntimeCliPath } from '../runtime-owner-client.js';
 import { setRuntimeOwnerRecoveryClient, type RuntimeOwnerRecoveryClient } from '../runtime-v2.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { parkTeamAfterRestart, relocateTeam } from '../team-relocate.js';
@@ -561,6 +562,10 @@ describe('wakeTeam after a restart', () => {
     delete process.env.TMUX;
     delete process.env.CMUX_SURFACE_ID;
     mocks.createTeamSession.mockImplementationOnce(actualTmux.createTeamSession);
+    // The tmux server guard runs this file, so it must exist. The stub exits 0 and stands in for the built runtime.
+    const runtimeStub = join(tmuxDir, 'runtime-cli.cjs');
+    writeFileSync(runtimeStub, '');
+    vi.mocked(resolveRuntimeCliPath).mockReturnValue(runtimeStub);
     writeConfig(baseConfig([running(1), running(2)]));
     let socket: string | null = null;
     try {
@@ -573,6 +578,7 @@ describe('wakeTeam after a restart', () => {
       tmuxExec(['-S', identity.socket_path, 'has-session', '-t', stored.tmux_session], { stripTmux: true, stdio: 'pipe' });
       expect(stored.leader_pane_id).not.toBe('%777');
     } finally {
+      vi.mocked(resolveRuntimeCliPath).mockReturnValue('/usr/bin/omc-runtime');
       if (socket !== null) {
         try {
           tmuxExec(['-S', socket, 'kill-server'], { stripTmux: true, stdio: 'ignore' });

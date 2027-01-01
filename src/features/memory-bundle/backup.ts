@@ -174,6 +174,15 @@ function checkoutExists(checkout: string, memoryRoot: string): boolean {
   return match !== null && (match[2] === '.' || existsSync(join(commonDir, match[2])));
 }
 
+/**
+ * The root that checkout identities of a project are named from (checkoutIdentity): the project root of its memory location. Null when that
+ * location is refused, so no checkout can be judged to be gone.
+ */
+function identityRootOf(projectRoot: string): string | null {
+  const location = resolveMemoryLocation(projectRoot, process.env);
+  return location.ok ? location.projectRoot : null;
+}
+
 /** The newest regular snapshot taken in `checkout`, or null. */
 function newestRegularOf(omcRoot: string, checkout: string, legacy: string): SnapshotFile | null {
   return listSnapshotFiles(omcRoot).find((snapshot) => !snapshot.preRestore && checkoutOfSnapshot(snapshot.path, legacy) === checkout) ?? null;
@@ -276,8 +285,10 @@ function markdownNames(dir: string): string[] {
 /**
  * Keeps the newest `retain` snapshots of each kind for each checkout that exists, so a checkout that takes snapshots often cannot remove the
  * only snapshot another checkout has. A checkout that is gone (a removed linked worktree) keeps only its newest snapshot. Removes the rest.
+ * `memoryRoot` is the root of the checkout identities (identityRootOf); when it is unknown nothing is removed.
  */
-function pruneSnapshots(omcRoot: string, retain: number, legacy: string, memoryRoot: string): void {
+function pruneSnapshots(omcRoot: string, retain: number, legacy: string, memoryRoot: string | null): void {
+  if (memoryRoot === null) return;
   const snapshots = listSnapshotFiles(omcRoot); // newest first
   const exists = new Map<string, boolean>();
   const existing = (checkout: string): boolean => {
@@ -341,7 +352,7 @@ function writeSnapshot(projectRoot: string, options: RunBackupOptions, env: Node
   const temp = `${path}.tmp-${randomUUID()}`;
   writeFileSync(temp, encoded.text, { flag: 'wx', mode: 0o600 });
   renameSync(temp, path);
-  pruneSnapshots(omcRoot, retain, legacyCheckoutOf(checkout, env), projectMemoryRootOf(projectRoot));
+  pruneSnapshots(omcRoot, retain, legacyCheckoutOf(checkout, env), identityRootOf(projectRoot));
   return { name, path, records: encoded.records, files: files.length };
 }
 

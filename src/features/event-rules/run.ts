@@ -385,7 +385,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
   const groups = new Map<number, ProcessId>();
   /** Runs that are ending: their notices and rows. close() waits for them. */
   const ending = new Set<Promise<void>>();
-  /** The runs file faults in force. The owner is told once when a fault begins, and again only after a success has ended it. */
+  /** The runs file faults in force. The owner is told once when a fault begins, and once more when a success ends it. */
   const faults = new Set<'read' | 'written'>();
   let closed = false;
   let closing = false;
@@ -415,9 +415,10 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     track(tell(`Rule sessions are paused: ${runsFile} cannot be ${what} (${reason}).`));
   }
 
-  /** The kind of runs file fault that a success has ended. */
+  /** A success ends a fault in force, and the owner is told once that the runs file works again. */
   function resume(what: 'read' | 'written'): void {
-    faults.delete(what);
+    if (!faults.delete(what)) return;
+    track(tell(`Rule sessions are running again: ${runsFile} can be ${what} again.`));
   }
 
   function readState(): RuleState | null {
@@ -904,10 +905,12 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       const decision = admission(state, ref, maxRunsPerDay, clock());
       if (decision === 'full') break;
       if (decision !== 'start') continue;
-      if (!journal.flush()) {
+      const flushed = journal.flushReport();
+      if (flushed === 'waiting') {
         pause('written', 'earlier rows are still waiting');
         return;
       }
+      if (flushed === 'wrote') resume('written');
       const run = randomUUID();
       let reserved: Admission;
       try {
@@ -933,7 +936,9 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
 
   async function runTick(): Promise<void> {
     pruneGroups();
-    if (!journal.flush()) pause('written', 'earlier rows are still waiting');
+    const flushed = journal.flushReport();
+    if (flushed === 'waiting') pause('written', 'earlier rows are still waiting');
+    else if (flushed === 'wrote') resume('written');
     const state = readState();
     if (state !== null) await settleOpenRuns(state, clock());
     let rules: EventRule[];

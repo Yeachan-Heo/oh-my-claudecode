@@ -41,6 +41,9 @@ import type { DriverContext, SessionDriver } from './session-driver.js';
 export const CLAUDE_MINIMUM = [2, 1, 345] as const;
 /** Languages with a language pack in scripts/phone/lang. en-US is not checked on a real call yet. */
 export const PHONE_LANGUAGES = ['pl-PL', 'en-US'] as const;
+/** The trunks a failed removal can leave behind, by the names twilio_trunk.py gives them, for the operator to delete by hand. */
+export const TRUNKS_BY_HAND =
+  'the SIP trunk and the credential list named omc-phone in the Twilio console, and the outbound trunk named omc-phone-twilio in LiveKit';
 
 const TWILIO_API = 'https://api.twilio.com/2010-04-01';
 const SIP_PASSWORD = 'OMC_PHONE_SIP_PASSWORD';
@@ -480,7 +483,7 @@ async function trunkRefusal(
   const failure = await deleteTrunks(io, python, dir, answers.twilioToken, answers.secrets);
   if (failure === null) return `${cause} The trunks this run made were removed. Run setup again.`;
   undo.retain(phonePaths().root);
-  return `${cause} ${failure} The phone files are kept, so omc phone remove deletes the trunks; run it, then setup again. If it cannot, delete the SIP trunk and the credential list named omc-phone in the Twilio console.`;
+  return `${cause} ${failure} The phone files are kept, so omc phone remove deletes the trunks; run it, then setup again. If it cannot, it deletes the files and names the trunks to delete by hand: ${TRUNKS_BY_HAND}.`;
 }
 
 function secretValues(answers: Answers): string[] {

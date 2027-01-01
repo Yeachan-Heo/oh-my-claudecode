@@ -15,10 +15,10 @@ import { readPhoneConfig, writePhoneConfig } from '../../../phone/config.js';
 import { getRuntimePackageVersion } from '../../../lib/version.js';
 import { phonePaths } from '../../../phone/paths.js';
 import { callActive, startVoice, stopVoice, venvPythonOf, voiceRunning, voiceVersionDir } from '../../../phone/process.js';
-import type { CommandResult, RunCommand } from '../../../phone/python-env.js';
+import { writeRuntimeFile, type CommandResult, type RunCommand } from '../../../phone/python-env.js';
 import type { SessionDriver } from '../../../phone/session-driver.js';
 import { writeSecrets } from '../../../phone/secrets.js';
-import { writeRuntimeFile, type SetupIo } from '../../../phone/setup.js';
+import type { SetupIo } from '../../../phone/setup.js';
 import { runVoiceSupervisor } from '../../../phone/supervisor.js';
 import { phoneCommand } from '../phone.js';
 
@@ -548,6 +548,30 @@ describe('omc phone remove', () => {
     expect(allText()).toContain('and the files are deleted');
     expect(allText()).not.toContain('trunks');
     expect(existsSync(phonePaths().root)).toBe(false);
+  });
+
+  it('an unfinished install whose Python environment is gone deletes its files and names the trunks to delete by hand', async () => {
+    installPhone();
+    writePhoneConfig({ trunkId: undefined });
+    writeRuntimeFile(readPhoneConfig());
+    rmSync(versionDir(), { recursive: true, force: true });
+    io = new FakeIo([], () => ok(''));
+    expect(await run('remove')).toBe(1);
+    expect(allText()).toContain('omc-phone-twilio');
+    expect(allText()).not.toContain('The settings are kept');
+    expect(existsSync(phonePaths().root)).toBe(false);
+  });
+
+  it('keeps an unfinished install when no Twilio Auth Token is given, so a later remove can ask again', async () => {
+    installPhone();
+    writePhoneConfig({ trunkId: undefined });
+    writeRuntimeFile(readPhoneConfig());
+    delete process.env.OMC_TWILIO_AUTH_TOKEN;
+    io = new FakeIo([''], () => ok(''));
+    expect(await run('remove')).toBe(1);
+    expect(io.commands.some((command) => command.args[1]?.includes('twilio_trunk.remove'))).toBe(false);
+    expect(allText()).toContain('The settings are kept');
+    expect(existsSync(phonePaths().root)).toBe(true);
   });
 
   it('deletes nothing while another live process holds the lock on calls.json, and a later remove finishes the job', async () => {

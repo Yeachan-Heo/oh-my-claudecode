@@ -89,6 +89,9 @@ export interface RuleState {
 
 export type Admission = 'start' | 'open' | 'closed' | 'limit' | 'full';
 
+/** What a flush did: `wrote` when rows that waited were written now, `idle` when none waited, `waiting` when some still do. */
+export type FlushReport = 'wrote' | 'idle' | 'waiting';
+
 export type Settlement = { kind: 'hold' } | { kind: 'end'; end: RunEnd; reason: string; kill: boolean };
 
 export interface RunJournal {
@@ -102,6 +105,8 @@ export interface RunJournal {
   commitSpawn(row: Spawning): boolean;
   /** Writes the rows, in order. Never throws: rows that cannot be written wait for the next flush. */
   write(rows: readonly RuleRow[]): void;
+  /** Writes the waiting rows and reports what became of them. Never throws. */
+  flushReport(): FlushReport;
   /** Writes the waiting rows. False: some rows still wait. Never throws. */
   flush(): boolean;
 }
@@ -259,16 +264,20 @@ export function createJournal(options: { dir?: string; clock?: () => number; log
     return appendBoundedJsonl(file, rows, { keep: RUNS_KEEP, retain: keepRecent(clock()), durable: true, when });
   }
 
-  function flush(): boolean {
-    if (pending.length === 0) return true;
+  function flushReport(): FlushReport {
+    if (pending.length === 0) return 'idle';
     try {
       persist(pending, () => true);
       pending = [];
-      return true;
+      return 'wrote';
     } catch (error) {
       options.log(`[event-rules] ${file} cannot be written: ${messageOf(error)}`);
-      return false;
+      return 'waiting';
     }
+  }
+
+  function flush(): boolean {
+    return flushReport() !== 'waiting';
   }
 
   /** A start or a commit waits for the rows still pending: until they are written, nothing new is decided. */
@@ -310,6 +319,7 @@ export function createJournal(options: { dir?: string; clock?: () => number; log
     reserve,
     commitSpawn,
     write,
+    flushReport,
     flush,
   };
 }

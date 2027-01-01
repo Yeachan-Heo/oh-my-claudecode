@@ -1,6 +1,6 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -78,7 +78,7 @@ let notices: string[];
 const sleepers: number[] = [];
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'event-rules-run-'));
+  dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'event-rules-run-')));
   file = join(dir, 'rules.json');
   stateDir = join(dir, 'state');
   now = T;
@@ -1028,6 +1028,33 @@ describe('event rule runs', () => {
     await runner.tick();
     await runner.close();
     expect(claude.calls).toHaveLength(1);
+    expect(notices).toEqual([expect.stringContaining('Rule sessions are paused'), expect.stringContaining('running again')]);
+  });
+
+  it('a runs file fault ends when the waiting rows are written, and the owner is told once', async () => {
+    enable(readRule('review'), T - 60 * MIN);
+    const claude = fakeClaude();
+    const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: claude.run });
+    // The done row of the run waits: the file refuses it.
+    faults.failTypes = ['done'];
+    await runner.tick();
+    await waitFor(() => logs.some((line) => line.includes('cannot be written')), 5_000);
+    now += MIN;
+    await runner.tick();
+    expect(notices).toEqual([expect.stringContaining('Rule sessions are paused')]);
+
+    // The file works again. The next tick writes the waiting row, with no new event, and tells the owner once.
+    faults.failTypes = [];
+    now += MIN;
+    await runner.tick();
+    expect(notices).toEqual([expect.stringContaining('Rule sessions are paused'), expect.stringContaining('running again')]);
+
+    now += MIN;
+    await runner.tick();
+    await runner.close();
+    expect(notices).toHaveLength(2);
+    expect(claude.calls).toHaveLength(1);
+    expect(rowsOf('done')).toEqual([expect.objectContaining({ end: 'ok' })]);
   });
 
   it('a run whose started row could not be written still counts against the daily limit', async () => {
@@ -1576,6 +1603,8 @@ describe('event rule runs', () => {
 describe('event rule inbox', () => {
   const SESSION = 'sess-inbox';
   let savedHome: string | undefined;
+  let savedUserHome: string | undefined;
+  let savedUserProfile: string | undefined;
 
   /** A rule that resumes SESSION for merged pull requests. */
   function sessionRule(name: string): NewRule {
@@ -1592,12 +1621,20 @@ describe('event rule inbox', () => {
 
   beforeEach(() => {
     savedHome = process.env.OMC_HOME;
+    savedUserHome = process.env.HOME;
+    savedUserProfile = process.env.USERPROFILE;
     process.env.OMC_HOME = join(dir, 'omc');
+    process.env.HOME = join(dir, 'home');
+    process.env.USERPROFILE = join(dir, 'home');
   });
 
   afterEach(() => {
     if (savedHome === undefined) delete process.env.OMC_HOME;
     else process.env.OMC_HOME = savedHome;
+    if (savedUserHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedUserHome;
+    if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = savedUserProfile;
   });
 
   it('writes a merged pull request to the inbox of its session once, and starts no claude', async () => {

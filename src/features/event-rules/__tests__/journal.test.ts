@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -72,7 +72,7 @@ let now: number;
 let logs: string[];
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'event-rules-journal-'));
+  dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'event-rules-journal-')));
   now = T;
   logs = [];
 });
@@ -131,6 +131,19 @@ describe('rows that cannot be written', () => {
     rmSync(file, { recursive: true });
     expect(writer.reserve(copying('r2', T, 'pr:13'), 5)).toBe('start');
     expect(rowsInFile().map((row) => row.type)).toEqual(['started', 'copying']);
+  });
+
+  it('flushReport says whether it wrote the waiting rows: an idle flush writes nothing and reports nothing', () => {
+    const file = ruleRunsFile(dir);
+    const writer = journal();
+    mkdirSync(file);
+    writer.write([started('r1', T, 'pr:12')]);
+    expect(writer.flushReport()).toBe('waiting');
+
+    rmSync(file, { recursive: true });
+    expect(writer.flushReport()).toBe('wrote');
+    expect(rowsInFile().map((row) => row.type)).toEqual(['started']);
+    expect(writer.flushReport()).toBe('idle');
   });
 
   it('rows() throws when the file cannot be read', () => {

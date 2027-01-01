@@ -1,8 +1,10 @@
 /**
  * `omc phone remove`: ends the call and the session, deletes the Twilio and LiveKit trunks, then the files of the phone.
  * The steps run in that order, and a failed step stops the rest. The settings stay in place, so a second remove can
- * finish the job, and the message names the step that failed. The phone object of calls.json goes with the files; every
- * other key of calls.json stays. The trunks are deleted only when setup may have made one, and with the account of the phone.
+ * finish the job, and the message names the step that failed. The one exception is an install that never finished: it has
+ * no trunk id, so its files go even when the trunks cannot be removed, and the message names the trunks to delete by hand.
+ * The phone object of calls.json goes with the files; every other key of calls.json stays. The trunks are deleted only
+ * when setup may have made one, and with the account of the phone.
  */
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { atomicWriteJsonSync, userFileWriteTarget } from '../lib/atomic-write.js';
@@ -13,7 +15,7 @@ import { phonePaths } from './paths.js';
 import { callActive, callDriverContext, stopVoice, venvPythonOf, voiceVersionDir } from './process.js';
 import { readSecrets } from './secrets.js';
 import type { SessionDriver } from './session-driver.js';
-import { deleteTrunks, type SetupIo } from './setup.js';
+import { deleteTrunks, TRUNKS_BY_HAND, type SetupIo } from './setup.js';
 
 export interface RemoveOptions {
   /** Prompts, commands and output; the terminal in the command, fakes in tests. */
@@ -47,9 +49,20 @@ export async function removePhone({ io, driver }: RemoveOptions): Promise<number
   // Setup writes runtime.json before it creates the trunk, and names the trunk in calls.json only after that. A run that
   // stopped in between has a trunk that only the runtime file shows. The account of the phone is the one it was made in.
   const trunks = config.trunkId !== undefined || existsSync(phonePaths().runtimeFile);
+  // Setup refuses while the files of an unfinished install stay, and calls.json has no trunk id to retry with. So its
+  // files go even when the trunks cannot be removed: the operator deletes those trunks by hand, and it is said so.
+  let trunksLeft = false;
   if (trunks) {
     const failure = await removeTrunks(io);
-    if (failure !== null) return fail(io, failure);
+    if (failure !== null) {
+      if (config.trunkId !== undefined || failure.answerNeeded) {
+        return fail(io, `${failure.message} The settings are kept; run omc phone remove again.`);
+      }
+      trunksLeft = true;
+      io.print(
+        `${failure.message} Setup did not finish, so calls.json has no trunk id. The phone files are deleted anyway, and omc phone remove cannot find these trunks again. Delete any that still exist: ${TRUNKS_BY_HAND}.`,
+      );
+    }
   }
 
   try {
@@ -57,6 +70,7 @@ export async function removePhone({ io, driver }: RemoveOptions): Promise<number
   } catch (error) {
     return fail(io, `Deleting the files failed (${errorName(error)}). Run omc phone remove again.`);
   }
+  if (trunksLeft) return 1;
   io.print(
     trunks
       ? 'The phone is removed: the call and the session are ended, the trunks and the files are deleted.'
@@ -65,17 +79,26 @@ export async function removePhone({ io, driver }: RemoveOptions): Promise<number
   return 0;
 }
 
-/** Deletes the trunks by name. Returns the message for the operator when that fails, or null when it succeeded. */
-async function removeTrunks(io: SetupIo): Promise<string | null> {
+/**
+ * Why the trunks were not removed: the line for the operator, and whether an answer from the operator fixes it (then the
+ * files are kept even for an unfinished install).
+ */
+interface TrunkFailure {
+  message: string;
+  answerNeeded: boolean;
+}
+
+/** Deletes the trunks by name. Returns what went wrong, or null when the trunks are gone. */
+async function removeTrunks(io: SetupIo): Promise<TrunkFailure | null> {
   const dir = installedDirOrNull();
   if (dir === null) {
-    return 'The phone Python environment is missing, so the trunks cannot be removed. Run omc phone setup, then omc phone remove again.';
+    return { message: 'The phone Python environment is missing, so the trunks cannot be removed. Run omc phone setup to restore it.', answerNeeded: false };
   }
   const token = process.env.OMC_TWILIO_AUTH_TOKEN?.trim() || (await io.ask('Twilio Auth Token', { secret: true })).trim();
-  if (token === '') return 'The Twilio Auth Token is needed to remove the trunks. The settings are kept.';
+  if (token === '') return { message: 'The Twilio Auth Token is needed to remove the trunks.', answerNeeded: true };
 
   const failure = await deleteTrunks(io, venvPythonOf(dir), dir, token, readSecrets());
-  return failure === null ? null : `${failure} The settings are kept; run omc phone remove again.`;
+  return failure === null ? null : { message: failure, answerNeeded: false };
 }
 
 /** The folder of the version the phone uses now, or null when no install finished. */

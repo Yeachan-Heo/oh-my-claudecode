@@ -138,7 +138,7 @@ function ghEnv(mode: 'ok' | 'old' | 'refuse' | 'sleep', log: string): NodeJS.Pro
 echo "$*" >> "${log}"
 if [ "$1" = auth ] && [ "$2" = token ]; then printf tok-work; exit 0; fi
 case "$PUSH_CHECK_TEST_GH_MODE" in
-  sleep) exec sleep 30 ;;
+  sleep) exec sleep 30.731 ;;
   refuse) exit 1 ;;
   old) case "$*" in *--active*) echo "unknown flag: --active" >&2; exit 1 ;; esac ;;
 esac
@@ -153,14 +153,15 @@ exit 0
   });
 }
 
-// The `sleep 30` processes that ps lists, by the lines it prints.
+// The `sleep 30.731` processes that ps lists, by the lines it prints. The odd duration is unique to the gh stand-in, so a sleep of
+// another test is never counted.
 function sleepProcesses(): string[] {
   return execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' })
     .split('\n')
-    .filter((line) => /^\s*\d+ sleep 30$/.test(line));
+    .filter((line) => /^\s*\d+ sleep 30\.731$/.test(line));
 }
 
-// The `sleep 30` processes that started after the snapshot `before`, once they have had up to 5 s to exit.
+// The `sleep 30.731` processes that started after the snapshot `before`, once they have had up to 5 s to exit.
 async function sleepsLeftAfter(before: string[]): Promise<string[]> {
   for (let attempt = 0; attempt < 50; attempt += 1) {
     const left = sleepProcesses().filter((line) => !before.includes(line));
@@ -574,7 +575,7 @@ describe.skipIf(!POSIX)('checkPush and gh (posix)', () => {
 
     expect(result).toEqual({ push: 'ok', gh: 'timeout', reason: null, remote: 'origin', host: 'github.com' });
     expect(Date.now() - started).toBeLessThan(8_000);
-    // Stopping gh must stop the sleep it runs too, not leave it behind.
+    // The stand-in execs sleep, so the sleep is the gh process itself: stopping gh must leave no sleep behind.
     expect(await sleepsLeftAfter(before)).toEqual([]);
   });
 

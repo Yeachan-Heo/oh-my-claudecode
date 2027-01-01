@@ -3252,6 +3252,8 @@ async function resolvePersistentModeBlock(
   // sessions don't re-arm priority checks until TTL prune or fresh activation.
   const tombstonedWorkflowModes = new Set<string>();
   let workflowAuthority: string | null = null;
+  // A live Ralph slot is a child of the autopilot unless the ledger names another parent (see runRalphPriority).
+  let ralphUnderAutopilot = false;
   try {
     const { readSkillActiveStateNormalized, resolveAuthoritativeWorkflowSkill } =
       await import('../skill-state/index.js');
@@ -3260,6 +3262,13 @@ async function resolvePersistentModeBlock(
     workflowAuthority = authority?.skill_name ?? null;
     for (const [name, slot] of Object.entries(ledger.active_skills)) {
       if (slot.completed_at) tombstonedWorkflowModes.add(name);
+      if (name === 'ralph' && !slot.completed_at) {
+        // No recorded parent (null or absent) means the autopilot: it is the workflow that leads a session's Ralph loop.
+        const parent = typeof slot.parent_skill === 'string'
+          ? slot.parent_skill.toLowerCase().replace(/^oh-my-claudecode:/, '')
+          : 'autopilot';
+        ralphUnderAutopilot = parent === 'autopilot';
+      }
     }
   } catch {
     // Ledger unavailable — fall back to legacy mode-file detection.
@@ -3308,8 +3317,8 @@ async function resolvePersistentModeBlock(
     // restored/cache artifacts (including tombstoned workflow slots) after
     // cancel/state_clear has made the registry empty.
     if (tombstonedWorkflowModes.has('ralph') || !isModeActive('ralph', workingDir, sessionId)) return null;
-    // A paused autopilot that is the live parent releases its Ralph child too, so the Ralph loop under it does not resume the paused run.
-    if (autopilotPriorityFirst && isPausedAutopilotRun(workingDir, sessionId)) return null;
+    // A paused autopilot releases the Ralph loop under it, so the loop does not resume the paused run.
+    if (ralphUnderAutopilot && isPausedAutopilotRun(workingDir, sessionId)) return null;
     return checkRalphLoop(sessionId, workingDir, cancelInProgress, stopContext?.transcript_path ?? stopContext?.transcriptPath);
   };
 

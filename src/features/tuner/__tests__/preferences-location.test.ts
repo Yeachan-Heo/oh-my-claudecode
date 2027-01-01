@@ -184,7 +184,6 @@ describe('tuner memory location', () => {
     renameSync(wt, moved);
     const movedRoot = realpathSync(moved);
     setTunerMode(movedRoot, 'on');
-    await memoryAt(movedRoot, [tabsDirective]);
     writeSessionIn(box, movedRoot, 'sess-moved', [{ role: 'user', text: 'we use spaces now', ts: new Date(NOW - HOUR / 2).toISOString() }]);
     setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: 'we use spaces now' }));
 

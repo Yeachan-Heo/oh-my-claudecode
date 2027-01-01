@@ -18,10 +18,12 @@ import {
   unlinkSync,
   openSync,
   closeSync,
+  readSync,
+  statSync,
 } from "fs";
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { nudgeThreshold, SERIES_WINDOW_MS } from './lib/jev-failure-signature.mjs';
-import { evaluateEndGates, settleEndGate, settledBlockOutput } from './lib/end-gates.mjs';
+import { endGateShown, evaluateEndGates, settleEndGate, settledBlockOutput } from './lib/end-gates.mjs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
@@ -1180,6 +1182,24 @@ function isAuthoritativeModeActive(stateDir, mode, loaded, sessionId) {
   return true;
 }
 
+/**
+ * Whether the live Ralph slot of the session is a child of the autopilot run. The ledger names the parent of a slot; a slot with
+ * no recorded parent (parent_skill null or absent) is taken as a child of the autopilot, since the autopilot is the workflow that
+ * leads a session's Ralph loop.
+ */
+function isRalphUnderAutopilot(stateDir, sessionId) {
+  const safeSessionId = sanitizeSessionId(sessionId);
+  const ledgerPath = safeSessionId
+    ? join(stateDir, "sessions", safeSessionId, "skill-active-state.json")
+    : join(stateDir, "skill-active-state.json");
+  const slot = readJsonFile(ledgerPath)?.active_skills?.ralph;
+  if (!slot || typeof slot !== "object" || slot.completed_at) return false;
+  const parent = typeof slot.parent_skill === "string"
+    ? slot.parent_skill.toLowerCase().replace(/^oh-my-claudecode:/, "")
+    : "autopilot";
+  return parent === "autopilot";
+}
+
 
 function getActiveSubagentCount(trackingPath) {
   try {
@@ -1223,6 +1243,38 @@ function isContextLimitStop(data) {
       legacyStopReason(data.end_turn_reason, data.endTurnReason),
     ].filter((value) => value !== "");
   return reasons.some((reason) => contextPatterns.some((p) => reason.includes(p)));
+}
+
+const CRITICAL_CONTEXT_STOP_PERCENT = 95;
+
+function estimateContextPercent(transcriptPath) {
+  if (!transcriptPath || !existsSync(transcriptPath)) return 0;
+  let fd = -1;
+  try {
+    const size = statSync(transcriptPath).size;
+    if (size === 0) return 0;
+
+    // Read only the last 4KB to avoid OOM on large transcripts (10-100MB)
+    const readSize = Math.min(4096, size);
+    const buf = Buffer.alloc(readSize);
+    fd = openSync(transcriptPath, "r");
+    readSync(fd, buf, 0, readSize, size - readSize);
+    closeSync(fd);
+    fd = -1;
+
+    const content = buf.toString("utf-8");
+    const windowMatch = content.match(/"context_window"\s{0,5}:\s{0,5}(\d+)/g);
+    const inputMatch = content.match(/"input_tokens"\s{0,5}:\s{0,5}(\d+)/g);
+    if (!windowMatch || !inputMatch) return 0;
+
+    const lastWindow = parseInt(windowMatch[windowMatch.length - 1].match(/(\d+)/)[1], 10);
+    const lastInput = parseInt(inputMatch[inputMatch.length - 1].match(/(\d+)/)[1], 10);
+    if (!Number.isFinite(lastWindow) || lastWindow <= 0 || !Number.isFinite(lastInput)) return 0;
+    return Math.round((lastInput / lastWindow) * 100);
+  } catch {
+    if (fd !== -1) try { closeSync(fd); } catch { /* best-effort */ }
+    return 0;
+  }
 }
 
 /**
@@ -1657,6 +1709,10 @@ async function main() {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
+    if (estimateContextPercent(data.transcript_path || data.transcriptPath || "") >= CRITICAL_CONTEXT_STOP_PERCENT) {
+      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
 
     // Respect user abort (Ctrl+C, cancel)
     if (isUserAbort(data)) {
@@ -1851,10 +1907,13 @@ async function main() {
     teamQuestion = question;
 
     // Priority 1: Ralph Loop (explicit persistence mode)
-    // Skip if state is stale (older than 2 hours) - prevents blocking new sessions
+    // Skip if state is stale (older than 2 hours) - prevents blocking new sessions.
+    // A paused autopilot releases the Ralph loop under it, so the loop does not resume the paused run.
+    const ralphReleasedWithAutopilot = isCurrentAutopilotState(autopilot.state, directory, autopilot.isGlobal, hasValidSessionId, sessionId) &&
+      isAutopilotPaused(autopilot.state) && isRalphUnderAutopilot(stateDir, sessionId);
     if (
       isAuthoritativeModeActive(stateDir, "ralph", ralph, sessionId) && !isAwaitingConfirmation(ralph.state) &&
-      !isStaleState(ralph.state) &&
+      !ralphReleasedWithAutopilot && !isStaleState(ralph.state) &&
       isStateForCurrentProject(ralph.state, directory, ralph.isGlobal)
     ) {
       const sessionMatches = hasValidSessionId
@@ -2198,25 +2257,28 @@ async function main() {
       return;
     }
 
-    // OpenClaw stop wake (OMC_OPENCLAW=1 only; not awaited). Reached only when the hook releases the stop.
-    if (hasValidSessionId && process.env.OMC_OPENCLAW === '1') {
-      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('stop', { sessionId, projectPath: directory, stateDir }), () => {});
-    }
-
-    // A worker's open question is held here, before the release below, so the Stop is not released without it.
-    if (teamQuestion) {
-      const held = withTeamQuestion({ continue: true, ...(autopilotCapNote ? { systemMessage: autopilotCapNote } : {}) });
-      if (held.decision === "block") { console.log(JSON.stringify(held)); return; }
-    }
-
-    // No blocking needed. A finalize release keeps its system message.
+    // No blocking needed. A finalize release keeps its system message; the messages go with a held question too.
     const release = endGate ?? { continue: true, suppressOutput: true };
     const systemMessage = [
       release.systemMessage,
       researchGate?.decision === "release" ? researchGate.systemMessage : undefined,
       autopilotCapNote,
     ].filter(Boolean).join("\n");
+
+    // A worker's open question is held here, before the release below, so the Stop is not released without it. Only a block
+    // that goes out marks the end gate message shown.
+    if (teamQuestion) {
+      const held = withTeamQuestion(systemMessage ? { continue: true, systemMessage } : { continue: true });
+      if (held.decision === "block") { console.log(JSON.stringify(held)); endGateShown(endGate); return; }
+    }
+
+    // OpenClaw stop wake (OMC_OPENCLAW=1 only; not awaited). Reached only when the hook releases the stop.
+    if (hasValidSessionId && process.env.OMC_OPENCLAW === '1') {
+      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('stop', { sessionId, projectPath: directory, stateDir }), () => {});
+    }
+
     console.log(JSON.stringify(withTeamQuestion(systemMessage ? { ...release, systemMessage } : release)));
+    endGateShown(endGate);
   } catch (error) {
     // On any error, allow stop rather than blocking forever
     // CRITICAL: Use process.stdout.write instead of console.log to avoid

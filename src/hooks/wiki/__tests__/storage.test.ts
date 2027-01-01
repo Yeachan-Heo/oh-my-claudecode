@@ -261,6 +261,47 @@ body`;
       expect(parsed.frontmatter.about).toEqual(['Deploy']);
       expect(serializePage({ filename: 'test-page.md', frontmatter: parsed.frontmatter, content: parsed.content })).toContain('about: ["Deploy"]');
     });
+
+    it('keeps a scalar about through a parse and a write', () => {
+      const raw = '---\ntitle: "Right"\nabout: Billing service\ncreated: 2025-01-01T00:00:00.000Z\nupdated: 2025-01-01T00:00:00.000Z\n---\nbody';
+
+      const parsed = parseFrontmatter(raw);
+      if (parsed === null) throw new Error('frontmatter did not parse');
+      expect(parsed.frontmatter.extra).toEqual(['about: Billing service']);
+      const written = serializePage({ filename: 'test-page.md', frontmatter: parsed.frontmatter, content: parsed.content });
+      expect(written).toContain('\nabout: Billing service\n');
+      expect(written.match(/^about:/gm)).toHaveLength(1);
+      expect(parseFrontmatter(written)!.frontmatter.extra).toEqual(['about: Billing service']);
+    });
+
+    it('keeps a block-scalar about through a parse and a write', () => {
+      const raw = '---\ntitle: "Right"\nabout: |\n  Billing service\n  owns invoices\ncreated: 2025-01-01T00:00:00.000Z\nupdated: 2025-01-01T00:00:00.000Z\n---\nbody';
+
+      const parsed = parseFrontmatter(raw);
+      if (parsed === null) throw new Error('frontmatter did not parse');
+      expect(parsed.frontmatter.extra).toEqual(['about: |', '  Billing service', '  owns invoices']);
+      const written = serializePage({ filename: 'test-page.md', frontmatter: parsed.frontmatter, content: parsed.content });
+      expect(written).toContain('\nabout: |\n  Billing service\n  owns invoices\n');
+      expect(parseFrontmatter(written)!.frontmatter.extra).toEqual(['about: |', '  Billing service', '  owns invoices']);
+    });
+
+    it('replaces a scalar about when the caller sets or clears the list', () => {
+      const raw = '---\ntitle: "Right"\nabout: Billing service\ncreated: 2025-01-01T00:00:00.000Z\nupdated: 2025-01-01T00:00:00.000Z\n---\nbody';
+
+      const set = parseFrontmatter(raw);
+      if (set === null) throw new Error('frontmatter did not parse');
+      set.frontmatter.about = ['Deploy'];
+      const written = serializePage({ filename: 'test-page.md', frontmatter: set.frontmatter, content: set.content });
+      expect(written).toContain('about: ["Deploy"]');
+      expect(written).not.toContain('Billing service');
+
+      const cleared = parseFrontmatter(raw);
+      if (cleared === null) throw new Error('frontmatter did not parse');
+      cleared.frontmatter.about = [];
+      const clearedWritten = serializePage({ filename: 'test-page.md', frontmatter: cleared.frontmatter, content: cleared.content });
+      expect(clearedWritten).not.toContain('about');
+      expect(clearedWritten).not.toContain('Billing service');
+    });
   });
 
   describe('titleToSlug', () => {

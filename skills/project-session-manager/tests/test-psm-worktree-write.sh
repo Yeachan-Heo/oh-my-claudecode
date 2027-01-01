@@ -1089,6 +1089,7 @@ psm_in_home() {
     (
         export HOME="$home"
         source "${PSM_LIB_DIR}/config.sh"
+        source "${PSM_LIB_DIR}/parse.sh"
         source "${PSM_LIB_DIR}/worktree.sh"
         psm_init >/dev/null
         "$@"

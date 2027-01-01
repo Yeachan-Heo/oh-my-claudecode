@@ -208,7 +208,6 @@ function finishedNow(workers: WakeReport['workers'], overrides: Partial<WakeRepo
 
 beforeEach(() => {
   tmp = realpathSync.native(mkdtempSync(join(tmpdir(), 'team-sleep-wake-')));
-  mkdirSync(teamStateRoot(tmp, 'api'), { recursive: true });
   vi.spyOn(process, 'cwd').mockReturnValue(tmp);
   logs = [];
   errors = [];
@@ -222,6 +221,7 @@ beforeEach(() => {
   process.env.HOME = join(tmp, 'home');
   process.env.USERPROFILE = join(tmp, 'home');
   process.env.OMC_HOME = join(tmp, 'omc-home');
+  mkdirSync(teamStateRoot(tmp, 'api'), { recursive: true });
   vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { logs.push(args.map(String).join(' ')); });
   vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')); });
   for (const mock of Object.values(mocks)) mock.mockReset();

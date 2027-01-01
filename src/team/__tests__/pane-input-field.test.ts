@@ -81,6 +81,11 @@ describe('readPaneInputField', () => {
       .toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'first\n  second', styled: false });
   });
 
+  it('reads a Codex draft above a GPT footer that has a status segment before the directory', () => {
+    expect(readPaneInputField('› first\n  second\n\n  gpt-5.3-codex high · 80% left · ~/proj'))
+      .toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'first\n  second', styled: false });
+  });
+
   it('reports Codex chooser screens as unknown instead of reading the selected row as text', () => {
     const frames: string[][] = [
       ['codex', '0.167.0', 'trust.txt'],

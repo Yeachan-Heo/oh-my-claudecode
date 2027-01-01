@@ -9,12 +9,15 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
+import { currentProcessStartIdentity } from '../team/team-owner-epoch.js';
 import { stalledWaiters, stalledWaitersNotice, teamQuestionStopReminder } from '../../scripts/lib/stalled-waiters.mjs';
 
 const SESSION = 'sess-1';
 const NOW = Date.parse('2026-12-19T10:00:00.000Z');
 const MINUTES_AGO = new Date(NOW - 5 * 60_000).toISOString();
 const ENV_KEYS = ['OMC_TEAM_WORKER', 'OMC_TEAM_MAIL_REMINDERS'];
+// A start identity of the current platform that no live process has (the runtime records the real one, team-owner-epoch.ts).
+const OTHER_START_IDENTITY = process.platform === 'darwin' ? 'darwin:1:0' : `${process.platform}:1`;
 
 function makeRoot() {
   return realpathSync.native(mkdtempSync(join(tmpdir(), 'stalled-waiters-')));
@@ -67,6 +70,7 @@ describe('stalled waiters', () => {
     expect(notice).toContain('Only an answer closes the question.');
     expect(notice).toContain('Tell the waiter to go on without it.');
     expect(notice).not.toContain('mailbox-mark-delivered');
+    expect(notice).not.toContain('mailbox-list');
   });
 
   it('names the plugin bridge when omc is not on PATH and CLAUDE_PLUGIN_ROOT is set', () => {
@@ -105,6 +109,17 @@ describe('stalled waiters', () => {
 
     expect(waiters).toEqual([expect.objectContaining({ id: 'worker-1', ask: 'first', messageIds: ['q1', 'q2'] })]);
     expect(stalledWaitersNotice(waiters, {})).toContain('(2 open questions)');
+  });
+
+  it('cuts a long question with an ellipsis and names the command that reads it in full', () => {
+    writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1', { body: 'a'.repeat(130) })] });
+
+    const waiters = stalledWaiters(omcRoot, SESSION, NOW);
+
+    expect(waiters[0].ask).toBe(`${'a'.repeat(120)}…`);
+    expect(stalledWaitersNotice(waiters, {})).toContain(
+      `omc team api mailbox-list --input '{"team_name":"alpha","worker":"leader-fixed"}' --json`,
+    );
   });
 
   it('drops a question once the leader has answered it', () => {
@@ -188,10 +203,10 @@ describe('team question reminder', () => {
   const reminder = (data = {}, sessionId = SESSION, sessionIdRaw = SESSION) =>
     teamQuestionStopReminder(data, omcRoot, sessionId, sessionIdRaw);
   const gatePath = (sessionId = SESSION) => join(omcRoot, 'state', 'sessions', sessionId, 'team-question-gate.json');
-  const waitState = (team, pid) =>
+  const waitState = (team, pid, startedAt = currentProcessStartIdentity(pid)) =>
     writeFileSync(
       join(omcRoot, 'state', 'team', team, 'wait-state.json'),
-      JSON.stringify({ schema_version: 1, waiter: { token: 't', pid, process_started_at: null }, reported: {} }),
+      JSON.stringify({ schema_version: 1, waiter: { token: 't', pid, process_started_at: startedAt }, reported: {} }),
     );
 
   it('holds the Stop once for an open question, with the answer command, and records the question', () => {
@@ -263,6 +278,7 @@ describe('team question reminder', () => {
 
     expect(teamQuestionStopReminder({}, omcRoot, '', '')).toBeNull();
     expect(teamQuestionStopReminder({}, omcRoot, '../escape', '../escape')).toBeNull();
+    expect(teamQuestionStopReminder({}, omcRoot, '../escape', SESSION)).toBeNull();
   });
 
   it('releases the Stop when the leader last wrote a question to the user', () => {
@@ -303,6 +319,23 @@ describe('team question reminder', () => {
     const again = reminder();
     expect(again).not.toBeNull();
     expect(again.text).toContain('in team `alpha`');
+  });
+
+  it('holds the Stop when the wait pid now belongs to another process', () => {
+    writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
+    waitState('alpha', process.pid, OTHER_START_IDENTITY);
+
+    const held = reminder();
+
+    expect(held).not.toBeNull();
+    expect(held.text).toContain('in team `alpha`');
+  });
+
+  it('holds the Stop when the wait state records no start identity', () => {
+    writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
+    waitState('alpha', process.pid, null);
+
+    expect(reminder()).not.toBeNull();
   });
 
   it('releases the Stop when the record of shown questions cannot be read', () => {

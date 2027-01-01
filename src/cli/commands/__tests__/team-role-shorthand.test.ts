@@ -684,7 +684,7 @@ describe('teamCommand role-only shorthand', () => {
     codexAccountMocks.readCodexAccount.mockResolvedValueOnce({
       models: [{ id: 'gpt-5.5' }],
       entitlement: 'unverified',
-      rateLimits: [{ minutes: 300, usedPercent: 96, resetsAt: 1798725900 }],
+      rateLimits: [{ minutes: 300, usedPercent: 96, resetsAt: Math.floor(Date.now() / 1000) + 3600 }],
     });
     const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(cwd);
     try {

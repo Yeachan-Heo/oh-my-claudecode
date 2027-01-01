@@ -192,7 +192,9 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
     const conflictWith = listValue('conflict_with', fm.conflict_with);
     const aboutLine = singleLineValue(yamlBlock, 'about');
     const aboutClaimed = blockLists.has('about') || /^\[.*\]$/.test(aboutLine ?? '');
-    const about = aboutClaimed ? listValue('about', fm.about) : [];
+    // A scalar `about` is not read as a list: its raw lines are kept, as for an unreadable list.
+    const aboutRaw = !aboutClaimed && fm.about !== undefined;
+    const about = aboutClaimed ? listValue('about', fm.about) : aboutRaw ? unreadableList() : [];
     // evidence, origin and about are claimed only in the forms the serializer writes; other spellings stay raw lines.
     const evidenceLine = singleLineValue(yamlBlock, 'evidence');
     const evidence = fm.evidence && evidenceLine !== undefined && !/^[|>[{]/.test(evidenceLine) ? fm.evidence : undefined;
@@ -243,7 +245,7 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       ...(fm.recall_summary ? { recall_summary: fm.recall_summary } : {}),
       ...(origin ? { origin } : {}),
       ...(evidence ? { evidence } : {}),
-      ...(about.length > 0 || unreadable('about') ? { about } : {}),
+      ...(about.length > 0 || unreadable('about') || aboutRaw ? { about } : {}),
       ...(extra.length > 0 ? { extra } : {}),
     };
     return { frontmatter, content };
@@ -355,8 +357,9 @@ const BLOCK_LIST_KEYS = new Set([
 const BLOCK_LIST_BOUNDARY = /^[^\s#-]/;
 
 /**
- * The empty list a block list this version cannot read gets in memory. Its raw lines stay in `extra`, and a write keeps
- * them only while the field still holds this same list: a caller that sets or clears the field replaces it.
+ * The empty list a field gets in memory when its raw lines are not a list this version reads: an unreadable block list,
+ * or a scalar `about`. Its raw lines stay in `extra`, and a write keeps them only while the field still holds this same
+ * list: a caller that sets or clears the field replaces it.
  */
 const unreadableLists = new WeakSet<string[]>();
 
@@ -461,7 +464,7 @@ export function serializePage(page: WikiPage): string {
     ['tags', fm.tags], ['sources', fm.sources], ['links', fm.links], ['aliases', fm.aliases], ['supersedes', fm.supersedes],
     ['merged_from', fm.merged_from], ['conflict_with', fm.conflict_with], ['about', fm.about],
   ];
-  // A list this version could not read is written as its raw lines, in place of the empty default of its key.
+  // A list this version could not read, or a scalar `about`, is written as its raw lines, not as its empty default.
   const standIns = new Set(lists.filter(([, list]) => standsIn(list)).map(([key]) => key));
   const known = [
     `title: "${escapeYamlString(fm.title)}"`,

@@ -5,6 +5,7 @@
  */
 import { type ChildProcess, spawn } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, statSync, writeFileSync } from 'fs';
+import { readFile } from 'fs/promises';
 import { homedir } from 'os';
 import { basename, dirname, isAbsolute, join } from 'path';
 import { acquireSlot, allowedOps, RemoteError, releaseSlot } from '../../scripts/lib/remote-runs.mjs';
@@ -38,6 +39,8 @@ const KILL_AFTER_MS = STOP_GRACE_MS - 2_000;
 /** After the agent has ended, its descendants that are still running are checked this often. */
 const SETTLE_POLL_MS = 100;
 const DIR_MODE = 0o700;
+/** The variable that names the launch attempt of a worker. The launch sets it for the agent, and the agent's children inherit it. */
+const LAUNCH_ATTEMPT_VARIABLE = 'OMC_WORKER_LAUNCH_ATTEMPT_ID';
 
 export interface RemoteExecOptions {
   /** How long the leader may go without contacting the host before the agent is stopped. Defaults to 24 hours. */
@@ -145,22 +148,69 @@ interface ProcessRef {
 }
 
 /**
- * The descendants of the agent, each with its start identity. A process is listed only when a second read of the process table still
- * puts it under the agent, so a pid reused between the reads is not taken for a descendant. Empty when the table cannot be read.
+ * The descendants of the agent, each with its start identity: the processes that a second read of the process table still puts under
+ * the agent, so a pid reused between the reads is not taken for a descendant, and the processes of the launch attempt that have lost
+ * their parent. Empty when the table cannot be read. When the second read fails, only the processes of the launch attempt are kept.
  */
-async function agentDescendants(agentPid: number): Promise<ProcessRef[]> {
+async function agentDescendants(agentPid: number, launchAttemptId: string): Promise<ProcessRef[]> {
   const descendantPids = (table: ReadonlyMap<number, ProcessRow>): number[] =>
     (assignTrees(table, [{ key: 'agent', pid: agentPid }]).get('agent') ?? []).filter((pid) => pid !== agentPid);
   const first = await readProcessTable();
   if (first === null) return [];
-  const listed = descendantPids(first).flatMap((pid) => {
+  const underAgent = descendantPids(first);
+  const listed = underAgent.flatMap((pid) => {
     const identity = currentStrictProcessStartIdentity(pid);
     return identity === null ? [] : [{ pid, process_started_at: identity }];
   });
+  const orphans = await launchAttemptOrphans(first, agentPid, launchAttemptId, new Set(underAgent));
   const second = await readProcessTable();
-  if (second === null) return [];
-  const still = new Set(descendantPids(second));
-  return listed.filter((ref) => still.has(ref.pid));
+  const still = new Set(second === null ? [] : descendantPids(second));
+  return [...listed.filter((ref) => still.has(ref.pid)), ...orphans];
+}
+
+/**
+ * The processes of the launch attempt that are no longer under the agent, because their parent ended before the listing. Linux only:
+ * the environment of a process names the launch attempt that started it. A process whose environment cannot be read is not taken. The
+ * agent, this process, their ancestors and the processes already listed under the agent are never taken.
+ */
+async function launchAttemptOrphans(
+  table: ReadonlyMap<number, ProcessRow>,
+  agentPid: number,
+  launchAttemptId: string,
+  underAgent: ReadonlySet<number>,
+): Promise<ProcessRef[]> {
+  if (process.platform !== 'linux') return [];
+  const ancestors = ancestorsOf(table, process.pid);
+  const candidates = [...table.keys()].filter((pid) => pid !== agentPid && !underAgent.has(pid) && !ancestors.has(pid));
+  const found = await Promise.all(candidates.map(async (pid) => {
+    // The identity is read before the environment. A pid reused in between then gives an identity that signalSame refuses, and a
+    // process whose environment was read is the one the identity names.
+    const identity = currentStrictProcessStartIdentity(pid);
+    if (identity === null || !(await startedUnderLaunchAttempt(pid, launchAttemptId))) return null;
+    return { pid, process_started_at: identity };
+  }));
+  return found.filter((ref): ref is ProcessRef => ref !== null);
+}
+
+/** The process and its ancestors in the table. The walk stops at a missing parent or at a pid it has seen. */
+function ancestorsOf(table: ReadonlyMap<number, ProcessRow>, pid: number): Set<number> {
+  const found = new Set<number>([pid]);
+  let parent = table.get(pid)?.ppid;
+  while (parent !== undefined && !found.has(parent)) {
+    found.add(parent);
+    parent = table.get(parent)?.ppid;
+  }
+  return found;
+}
+
+/** Whether the environment of a process, as it was when the process started, names the launch attempt. Unreadable is not a match. */
+async function startedUnderLaunchAttempt(pid: number, launchAttemptId: string): Promise<boolean> {
+  try {
+    const entries = (await readFile(`/proc/${pid}/environ`, 'utf8')).split('\0');
+    return entries.includes(`${LAUNCH_ATTEMPT_VARIABLE}=${launchAttemptId}`);
+  } catch {
+    return false;
+  }
 }
 
 /** Signals a process only while it still has the identity it was listed with. A process that has already ended is not an error. */
@@ -252,7 +302,7 @@ function superviseAgent(
       if (terminating || agentPid === undefined) return;
       terminating = true;
       killTimer = setTimeout(killAll, KILL_AFTER_MS);
-      void agentDescendants(agentPid).then((found) => {
+      void agentDescendants(agentPid, start.launch_attempt_id).then((found) => {
         collected = true;
         descendants = found;
         if (!exited && !killed) child.kill('SIGTERM');

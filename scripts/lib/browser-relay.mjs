@@ -25,8 +25,9 @@
  *     shaped by it. A read that the client cancels is not kept. Without `snapshots` no message is changed.
  *   - With `effects` (the effects log of browser-effects.mjs, OMC_BROWSER_EFFECTS=1), the window and the pages the session opened are
  *     owned by the log, and an action on one of those pages begins an effects record before it is sent. Its answer is held
- *     EFFECTS_SETTLE_MS after the server's answer, then it gets an `Effects:` list of what the pages did (answerAction). A cancelled action
- *     drops its record. Without `effects` no message, timing or answer changes.
+ *     EFFECTS_SETTLE_MS after the server's answer, then it gets an `Effects:` list of what the pages did (answerAction). A cancel before
+ *     the server's answer drops the record; a cancel during the hold does not stop the answer, as for any forwarded call. Without `effects`
+ *     no message, timing or answer changes.
  * While a new_page is being opened or a page is being checked, tools/call messages from the client wait behind it. A waiting call the
  * client cancelled is dropped, and so is a waiting new_page or checked call once the client's input has ended. Notifications and answers
  * pass at once.
@@ -34,6 +35,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { SNAPSHOT_HEADING } from './browser-snapshot-delta.mjs';
 import { closeTarget, listTargets, openSessionWindow, openTabInWindow, popupsOf, targetWithTag } from './browser-window.mjs';
 
 const OWN_ID_PREFIX = 'omc-relay:';
@@ -117,13 +119,33 @@ function effectPayload(effect) {
     .replace(/^(?:Now at|Opened a new page|Download started|Load failed|Console error)(?::)?\s*/, '');
 }
 
-// The answer with its effects added as an `Effects:` list, one line each. A line whose address or text the answer already has is left
-// out. With no line left the answer is returned unchanged. An error answer keeps its error and gets the list in its message.
+// The words of the answer's text, without its snapshot section. The section runs from its heading line to the next `## ` line: a snapshot
+// repeats the links and names of the page, which the effects do not repeat.
+function answerWords(message) {
+  const kept = [];
+  let inSnapshot = false;
+  for (const line of answerText(message).split('\n')) {
+    if (line.startsWith('## ')) inSnapshot = line.trimEnd() === SNAPSHOT_HEADING;
+    if (!inSnapshot) kept.push(line);
+  }
+  return kept.join('\n').split(/\s+/);
+}
+
+// Whether `words` occur in `text` as whole words, one after another.
+function hasWords(text, words) {
+  for (let at = 0; at + words.length <= text.length; at += 1) {
+    if (words.every((word, offset) => text[at + offset] === word)) return true;
+  }
+  return false;
+}
+
+// The answer with its effects added as an `Effects:` list, one line each. A line whose address or text the answer already has as whole
+// words is left out. With no line left the answer is returned unchanged. An error answer keeps its error and gets the list in its message.
 function withEffects(line, message, effectLines) {
-  const answered = answerText(message);
+  const words = answerWords(message);
   const listed = effectLines.filter((effect) => {
-    const payload = effectPayload(effect);
-    return payload === '' || !answered.includes(payload);
+    const wanted = effectPayload(effect).split(/\s+/).filter((word) => word !== '');
+    return wanted.length === 0 || !hasWords(words, wanted);
   });
   if (listed.length === 0) return line;
   const note = ['Effects:', ...listed.map((effect) => `- ${effect}`)].join('\n');
@@ -576,11 +598,13 @@ export function relayStdio({ server, input, output, sessionWindow = null, snapsh
   };
 
   // Whether the session opened the page `pageId`: 'own' (with the targetId it is known by, or null), 'foreign', or 'absent' when list_pages
-  // does not name it. Its address must be shown by a target; when none shows it, the targets are read once more after PAGE_POLL_MS.
-  // A number the session did not open is its own when every target with its address is the session's window, one of its pages, or a
-  // popup of one (see ownRoots and popupsOf). A number it opened is its own when a target with its address is the one it was recorded
-  // for, or one of the session's pages: a number the server reused for another page is refused.
+  // does not name it. A number recorded with its target is the session's own without a look at the address: the server does not give a
+  // page number to another page again. Any other number is its own when every target with its address is the session's window, one of its
+  // pages, or a popup of one (see ownRoots and popupsOf). Its address must be shown by a target; when none shows it, the targets are read
+  // once more after PAGE_POLL_MS.
   const pageOwnership = async (pageId, signal) => {
+    const entry = ownEntry(pageId);
+    if (entry !== undefined && entry.targetId !== null) return { kind: 'own', targetId: entry.targetId };
     let found = await pageTargets(pageId, signal);
     if (found === null) return { kind: 'absent' };
     if (found.matching.length === 0) {
@@ -591,15 +615,8 @@ export function relayStdio({ server, input, output, sessionWindow = null, snapsh
     if (found.matching.length === 0) return { kind: 'foreign' };
     const roots = ownRoots();
     const own = new Set([...roots, ...popupsOf(found.targets, roots)]);
-    const entry = ownEntry(pageId);
-    if (entry === undefined) {
-      if (!found.matching.every((target) => own.has(target.targetId))) return { kind: 'foreign' };
-      return { kind: 'own', targetId: found.matching.length === 1 ? found.matching[0].targetId : null };
-    }
-    const mine = found.matching.filter((target) => target.targetId === entry.targetId || own.has(target.targetId));
-    if (mine.length === 0) return { kind: 'foreign' };
-    const recorded = mine.find((target) => target.targetId === entry.targetId);
-    return { kind: 'own', targetId: recorded?.targetId ?? (mine.length === 1 ? mine[0].targetId : null) };
+    if (!found.matching.every((target) => own.has(target.targetId))) return { kind: 'foreign' };
+    return { kind: 'own', targetId: found.matching.length === 1 ? found.matching[0].targetId : null };
   };
 
   // Checks an action on the page `pageId` before it goes on, whether or not the session has the number recorded. An own page keeps its

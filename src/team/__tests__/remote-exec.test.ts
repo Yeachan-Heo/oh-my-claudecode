@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
+import { randomUUID } from 'crypto';
 import {
   chmodSync,
   existsSync,
@@ -24,15 +25,14 @@ import { type RemoteWorkerSpec, remoteWorkerId } from '../remote-protocol.js';
 const TEAM = 'team-a';
 const WORKER = 'w1';
 const GRANT = 'grant-a';
-const ATTEMPT = 'attempt-1';
+/** Unique per run: a stop signals every process that carries the launch attempt, so two test files must not share one. */
+const ATTEMPT = `attempt-${randomUUID()}`;
 const ID = remoteWorkerId(TEAM, WORKER, 'instance-1');
 const CLI = '/opt/omc/bridge/cli.cjs';
 const ENV_KEYS = ['OMC_HOME', 'HOME', 'USERPROFILE', 'CODEX_HOME'] as const;
 const FAKE_TIMERS = ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] as const;
 /** A bound for waiting on a child process. It only ends a wait that never completes; no expectation depends on its length. */
 const WAIT_MS = 30_000;
-/** An agent that ignores the stop signals, as a stuck agent does: only SIGKILL ends it. */
-const STUCK_AGENT = "trap '' TERM HUP\nwhile :; do sleep 1; done";
 const savedEnv = new Map<string, string | undefined>();
 
 let root: string;
@@ -93,6 +93,14 @@ function writeSpec(overrides: Partial<RemoteWorkerSpec>): void {
 
 function writeStart(attempt: string): void {
   writeJsonAtomic(join(home, 'start.json'), { launch_attempt_id: attempt });
+}
+
+/**
+ * An agent that ignores the stop signals, as a stuck agent does: only SIGKILL ends it. It writes `ready` once its trap is set, and one
+ * line to `received` for each stop signal it gets, so a test can wait for the SIGTERM before it moves the fake clock to the SIGKILL.
+ */
+function stuckAgent(ready: string, received: string): string {
+  return `RECEIVED='${received}'\ntrap 'echo stop >> "$RECEIVED"' TERM HUP\n: > '${ready}'\nwhile :; do sleep 1; done`;
 }
 
 /** An agent program: a shell script that ignores the arguments of the launch. */
@@ -157,6 +165,10 @@ function processGone(pid: number): boolean {
 
 function processGroupOf(pid: number): string {
   return execFileSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8' }).trim();
+}
+
+function parentOf(pid: number): number {
+  return Number(execFileSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' }).trim());
 }
 
 describe('omcCommandScript', () => {
@@ -302,24 +314,33 @@ describe.skipIf(process.platform === 'win32')('runRemoteExec', () => {
 
   it('kills an agent that ignores SIGTERM and SIGHUP when its grant is revoked', async () => {
     vi.useFakeTimers({ toFake: [...FAKE_TIMERS] });
-    const running = runRemoteExec(home, optionsFor(agentScript('stuck', STUCK_AGENT)));
-    await waitFor(() => runRecord() !== null, 'the run record');
+    const ready = join(root, 'stuck.ready');
+    const received = join(root, 'stuck.received');
+    const running = runRemoteExec(home, optionsFor(agentScript('stuck', stuckAgent(ready, received))));
+    await waitFor(() => existsSync(ready), 'the agent to set its traps');
 
     process.emit('SIGTERM', 'SIGTERM');
-    // Past the SIGKILL timer of the stop. Nothing before SIGKILL can end the agent.
+    // The SIGTERM follows the listing of the descendants, which runs on real timers: the SIGKILL timer is moved only after it arrived.
+    await waitFor(() => existsSync(received), 'the agent to receive SIGTERM');
     vi.advanceTimersByTime(10_000);
     await running;
 
+    expect(readFileSync(received, 'utf8')).toBe('stop\n');
     expect(exitRecord()).toEqual({ code: null, reason: 'terminated' });
     expect(slotFiles()).toEqual([]);
   });
 
   it('kills an agent that ignores SIGTERM and SIGHUP when the leader has gone', async () => {
     vi.useFakeTimers({ toFake: [...FAKE_TIMERS] });
-    const running = runRemoteExec(home, optionsFor(agentScript('stuck', STUCK_AGENT), { contactLimitMs: 2_000, checkMs: 100 }));
-    await waitFor(() => runRecord() !== null, 'the run record');
+    const ready = join(root, 'stuck.ready');
+    const received = join(root, 'stuck.received');
+    const program = agentScript('stuck', stuckAgent(ready, received));
+    const running = runRemoteExec(home, optionsFor(program, { contactLimitMs: 2_000, checkMs: 100 }));
+    await waitFor(() => existsSync(ready), 'the agent to set its traps');
 
-    // The leader is gone after 2 s of fake time; the SIGKILL timer starts at that stop and fires within this advance.
+    // The leader is gone after 2 s of fake time. The stop sends SIGTERM once the listing has run; the SIGKILL timer is moved after that.
+    vi.advanceTimersByTime(2_500);
+    await waitFor(() => existsSync(received), 'the agent to receive SIGTERM');
     vi.advanceTimersByTime(10_000);
     await running;
 
@@ -336,7 +357,7 @@ describe.skipIf(process.platform === 'win32')('runRemoteExec', () => {
     await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim() !== '', 'the descendant');
     const descendant = Number(readFileSync(pidFile, 'utf8').trim());
     try {
-      expect(processGroupOf(descendant)).not.toBe(processGroupOf(process.pid));
+      await waitFor(() => processGroupOf(descendant) !== processGroupOf(process.pid), 'the descendant to start a group of its own');
 
       process.emit('SIGTERM', 'SIGTERM');
       await running;
@@ -345,6 +366,29 @@ describe.skipIf(process.platform === 'win32')('runRemoteExec', () => {
       expect(exitRecord()).toEqual({ code: null, reason: 'terminated' });
     } finally {
       if (!processGone(descendant)) process.kill(descendant, 'SIGKILL');
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('stops a process of the agent whose parent ended before the stop', async () => {
+    const orphanFile = join(root, 'orphan.pid');
+    const agentFile = join(root, 'agent.pid');
+    // The background job is a child of a subshell that ends before the agent continues, so the job is re-parented; the agent then
+    // writes its pid and becomes the sleep. Only the launch attempt in its environment ties the job to this agent.
+    const program = agentScript('orphans', `( sleep 1000 & echo $! > '${orphanFile}' )\necho $$ > '${agentFile}'\nexec sleep 1000`);
+    const running = runRemoteExec(home, optionsFor(program));
+    await waitFor(() => existsSync(agentFile) && readFileSync(agentFile, 'utf8').trim() !== '', 'the agent');
+    const agent = Number(readFileSync(agentFile, 'utf8').trim());
+    const orphan = Number(readFileSync(orphanFile, 'utf8').trim());
+    try {
+      expect(parentOf(orphan)).not.toBe(agent);
+
+      process.emit('SIGTERM', 'SIGTERM');
+      await running;
+
+      expect(processGone(orphan)).toBe(true);
+      expect(exitRecord()).toEqual({ code: null, reason: 'terminated' });
+    } finally {
+      if (!processGone(orphan)) process.kill(orphan, 'SIGKILL');
     }
   });
 

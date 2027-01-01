@@ -1458,7 +1458,7 @@ function secretChanged(repo: Repo, sha: string, path: string): boolean {
   if (stats.isSymbolicLink()) {
     if (mode !== "120000") return true;
     const target = readlinkSync(abs, { encoding: "buffer" });
-    return gitBytesGroupKilled(repo, ["hash-object", "--no-filters", "--stdin"], { input: target }).toString("utf8").trim() !== blob;
+    return gitBytes(repo, ["hash-object", "--no-filters", "--stdin"], { input: target }).toString("utf8").trim() !== blob;
   }
   if (!stats.isFile() || mode === "120000") return true;
   return gitBytesGroupKilled(repo, ["hash-object", `--path=${path}`, "--", path]).toString("utf8").trim() !== blob;

@@ -6,7 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawn, spawnSync } from 'child_process';
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { once } from 'events';
 import { tmpdir } from 'os';
@@ -19,7 +19,8 @@ const TEAM = 'demo-team';
 const WORKER = 'w1';
 const WORKER_ID = 'demo-team-w1-0123456789abcdef';
 const GRANT = 'b';
-const ATTEMPT = 'attempt-1';
+/** Unique per run: a stop signals every process that carries the launch attempt, so two test files must not share one. */
+const ATTEMPT = `attempt-${randomUUID()}`;
 const MESSAGE = '{"team_name":"demo-team","from_worker":"w1","to_worker":"leader-fixed","body":"ACK"}';
 const TMUX_SOCKET = 'omc-remote';
 const GIT_IDENTITY = {
@@ -221,15 +222,16 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  // The directories are kept in locals: this hook may still run when the next test has assigned the globals.
+  const dirs = [root, tmuxDir];
   endTmuxServer();
   try {
     // Ending the tmux server stops the agent, and the host writes its exit record only once the agent has ended.
     if (existsSync(join(workerDir(), 'run.json'))) await waitUntil(async () => exitRecord() !== null);
   } finally {
-    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-    rmSync(tmuxDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    for (const dir of dirs) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
-});
+}, WAIT_MS * 2);
 
 describe('remote worker end to end', () => {
   it('prepares a worker from a bundle of the leader, and stops it with keep and then with remove', async () => {

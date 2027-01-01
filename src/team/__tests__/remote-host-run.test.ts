@@ -15,6 +15,14 @@ const TEAM = 'team-a';
 const WORKER = 'worker-1';
 const SLEEPING_AGENT = { command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'] };
 const EXITING_AGENT = { command: process.execPath, args: ['-e', 'process.exit(0)'] };
+/** An agent that ignores SIGTERM and SIGHUP, and writes a file once both handlers are installed. */
+const TERM_IGNORING_AGENT = {
+  command: process.execPath,
+  args: [
+    '-e',
+    "process.on('SIGTERM', () => {}); process.on('SIGHUP', () => {}); require('fs').writeFileSync('../ignores-stop', ''); setInterval(() => {}, 1000)",
+  ],
+};
 /** An agent that records its exit the way remote-exec does, then ends. */
 const RECORDING_EXIT_AGENT = {
   command: process.execPath,
@@ -377,6 +385,44 @@ describe.skipIf(!hasTmux)('worker_start in tmux', () => {
     expect(existsSync(join(dir, 'start.json'))).toBe(false);
   });
 
+  it('starts nothing when the expected attempt ended', async () => {
+    const { id } = prepare();
+    await startRecorded(startInput(id));
+    await stopWorkerProcess(id, 2_000);
+
+    const state = await workerStart(startInput(id, { expect_attempt_id: 'attempt-1' }));
+
+    expect(state).toMatchObject({ event: 'state', alive: false, run: 1, launch_attempt_id: 'attempt-1' });
+    expect(sessionExists(id)).toBe(false);
+  });
+
+  it('leaves a running agent of another attempt alone', async () => {
+    const { id, dir } = prepare();
+    await startRecorded(startInput(id));
+    const pid = panePid(id);
+
+    const state = await workerStart(startInput(id, { expect_attempt_id: 'attempt-old' }));
+
+    expect(state).toMatchObject({ event: 'state', alive: false, run: 1, launch_attempt_id: 'attempt-1' });
+    expect(sessionExists(id)).toBe(true);
+    expect(panePid(id)).toBe(pid);
+    expect(JSON.parse(readFileSync(join(dir, 'run.json'), 'utf8')).pid).toBe(pid);
+  });
+
+  it('kills the agent that ignores SIGTERM and SIGHUP once the grace period has passed', async () => {
+    const { id, dir } = prepare();
+    await startRecorded(startInput(id, { agent: TERM_IGNORING_AGENT }));
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(join(dir, 'ignores-stop')) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(existsSync(join(dir, 'ignores-stop'))).toBe(true);
+
+    await stopWorkerProcess(id, 500);
+    expect(workerState(id, GRANT)).toMatchObject({ alive: false });
+    expect(sessionExists(id)).toBe(false);
+  });
+
   it('stops the agent and ends its session', async () => {
     const { id } = prepare();
     await startRecorded(startInput(id));
@@ -387,21 +433,42 @@ describe.skipIf(!hasTmux)('worker_start in tmux', () => {
   });
 });
 
+/**
+ * Writes a run record whose pid is this process with the start identity of an earlier process, as a pid reused after the
+ * agent ended leaves it.
+ */
+function writeReusedRun(dir: string): void {
+  const own = currentStrictProcessStartIdentity(process.pid);
+  expect(own).not.toBeNull();
+  const earlier = (own as string).replace(/\d$/, (digit) => (digit === '1' ? '2' : '1'));
+  writeFileSync(join(dir, 'run.json'), JSON.stringify({
+    pid: process.pid,
+    start_identity: earlier,
+    run: 1,
+    launch_attempt_id: 'attempt-1',
+    started_at: new Date().toISOString(),
+  }));
+}
+
 describe('a reused pid is not the worker', () => {
   it('reports the worker gone and never signals the process that holds the pid', async () => {
     const { id, dir } = prepare();
-    const own = currentStrictProcessStartIdentity(process.pid);
-    expect(own).not.toBeNull();
-    // The same pid with the start identity of an earlier process: the pid was reused after the agent ended.
-    const earlier = (own as string).replace(/\d$/, (digit) => (digit === '1' ? '2' : '1'));
-    writeFileSync(join(dir, 'run.json'), JSON.stringify({
-      pid: process.pid,
-      start_identity: earlier,
-      run: 1,
-      launch_attempt_id: 'attempt-1',
-      started_at: new Date().toISOString(),
-    }));
+    writeReusedRun(dir);
     const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+
+    expect(workerState(id, GRANT)).toMatchObject({ alive: false, drained: true, run: 1 });
+    await stopWorkerProcess(id, 1_000);
+    expect(kill.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([]);
+  });
+
+  it('reports the worker gone when the pid can no longer be signalled and its start identity differs', async () => {
+    const { id, dir } = prepare();
+    writeReusedRun(dir);
+    const denied = Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+    const kill = vi.spyOn(process, 'kill').mockImplementation((_pid, signal) => {
+      if (signal === 0) throw denied;
+      return true;
+    });
 
     expect(workerState(id, GRANT)).toMatchObject({ alive: false, drained: true, run: 1 });
     await stopWorkerProcess(id, 1_000);

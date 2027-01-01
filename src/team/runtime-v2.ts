@@ -1368,14 +1368,25 @@ function takeOverAutoMergeService(config: TeamConfig, cwd: string, descriptor: S
   });
 }
 
+/**
+ * The unfinished active_scale_up fence that blocks shutdown and service repair: one whose owner is alive. A committed fence blocks
+ * nothing, and a dead owner's fence is reconciled by the operation that reclaims it, as the scale-down fence is.
+ */
+function blockingScaleUpFence(
+  config: TeamConfig,
+): NonNullable<TeamConfig["active_scale_up"]> | undefined {
+  const scaleUp = config.active_scale_up;
+  return scaleUp && scaleUpFenceBlocks(config) && !isProcessIdentityDead(scaleUp)
+    ? scaleUp
+    : undefined;
+}
+
 export async function reconcileCommittedTeamServices(
   config: TeamConfig,
   cwd: string,
 ): Promise<"synced" | "repair_required"> {
   registerTeamCustomProviders(cwd);
-  // Only truly active (non-committed) scale-up fences block service repair.
-  // A lingering phase=committed fence is reconcilable and must not wedge recovery/services.
-  if (scaleUpFenceBlocks(config)) return "repair_required";
+  if (blockingScaleUpFence(config)) return "repair_required";
 
   /** Re-read authoritative lifecycle; abort service side effects if shutdown owns the team. */
   const assertLifecycleStillActive = async (): Promise<boolean> => {
@@ -2072,16 +2083,20 @@ function isTeamInstanceBoundaryError(error: unknown): boolean {
 }
 
 /**
- * A worker status whose state, timestamp or task id is not a string cannot be compared or stored. It reads as unknown for that
- * worker only, the same as a status file that is missing.
+ * A worker status whose state or timestamp is not a string, or whose task id is neither a string nor absent, cannot be compared or
+ * stored. It reads as unknown for that worker only, the same as a status file that is missing. A missing or null updated_at reads as
+ * "" and a null current_task_id as absent: the worker bootstrap asks for a blocked status that carries no timestamp.
  */
 function stringFieldsOrUnknownStatus(status: WorkerStatus): WorkerStatus {
-  const stringsOnly =
-    typeof status.state === "string" &&
-    typeof status.updated_at === "string" &&
-    (status.current_task_id === undefined ||
-      typeof status.current_task_id === "string");
-  return stringsOnly ? status : { state: "unknown", updated_at: "" };
+  if (typeof status.state !== "string") return { state: "unknown", updated_at: "" };
+  const updatedAt = status.updated_at ?? "";
+  const currentTaskId = status.current_task_id ?? undefined;
+  if (
+    typeof updatedAt !== "string" ||
+    (currentTaskId !== undefined && typeof currentTaskId !== "string")
+  )
+    return { state: "unknown", updated_at: "" };
+  return { ...status, updated_at: updatedAt, current_task_id: currentTaskId };
 }
 
 function isFreshTimestamp(
@@ -13201,13 +13216,10 @@ async function shutdownTeamState(
         throw new Error(
           `shutdown_blocked:active_scale_down:${scaleDown.operation_id}`,
         );
-      if (
-        current.config.active_scale_up &&
-        current.config.active_scale_up.phase !== "committed" &&
-        !isProcessIdentityDead(current.config.active_scale_up)
-      ) {
+      const blockingScaleUp = blockingScaleUpFence(current.config);
+      if (blockingScaleUp) {
         throw new Error(
-          `shutdown_blocked:active_scale_up:${current.config.active_scale_up.operation_id}`,
+          `shutdown_blocked:active_scale_up:${blockingScaleUp.operation_id}`,
         );
       }
       if (teamSleepBlocksShutdown(current.config))
@@ -13308,8 +13320,7 @@ async function shutdownTeamState(
         !current ||
         current.config.lifecycle_state !== "shutting_down" ||
         current.config.active_recovery ||
-        (current.config.active_scale_up &&
-          current.config.active_scale_up.phase !== "committed") ||
+        blockingScaleUpFence(current.config) ||
         (current && teamSleepBlocksShutdown(current.config)) ||
         !attempt ||
         attempt.nonce !== ownedShutdownNonce ||
@@ -13337,8 +13348,7 @@ async function shutdownTeamState(
       !current ||
       current.config.lifecycle_state !== "shutting_down" ||
       current.config.active_recovery ||
-      (current.config.active_scale_up &&
-        current.config.active_scale_up.phase !== "committed") ||
+      blockingScaleUpFence(current.config) ||
       (current && teamSleepBlocksShutdown(current.config)) ||
       !attempt ||
       attempt.nonce !== ownedShutdownNonce ||
@@ -13385,8 +13395,7 @@ async function shutdownTeamState(
         !current ||
         current.config.lifecycle_state !== "shutting_down" ||
         current.config.active_recovery ||
-        (current.config.active_scale_up &&
-          current.config.active_scale_up.phase !== "committed") ||
+        blockingScaleUpFence(current.config) ||
         teamSleepBlocksShutdown(current.config) ||
         current.stateRevision !== expected.state_revision ||
         current.config.shutdown_attempt?.nonce !== ownedShutdownNonce ||

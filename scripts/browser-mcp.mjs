@@ -259,7 +259,7 @@ async function runSession({ profile, env }) {
         sessionWindow,
         snapshots: snapshotMemoryFor(env),
         guardPages,
-        effects,
+        effects: guard === null ? null : effects,
       });
     }
     const code = await new Promise((resolveExit) => {

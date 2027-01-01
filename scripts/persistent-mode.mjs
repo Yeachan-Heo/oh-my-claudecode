@@ -1469,6 +1469,24 @@ function isAuthoritativeModeActive(stateDir, mode, loaded, sessionId) {
   return true;
 }
 
+/**
+ * Whether the live Ralph slot of the session is a child of the autopilot run. The ledger names the parent of a slot; a slot with
+ * no recorded parent (parent_skill null or absent) is taken as a child of the autopilot, since the autopilot is the workflow that
+ * leads a session's Ralph loop.
+ */
+function isRalphUnderAutopilot(stateDir, sessionId) {
+  const safeSessionId = sanitizeSessionId(sessionId);
+  const ledgerPath = safeSessionId
+    ? join(stateDir, "sessions", safeSessionId, "skill-active-state.json")
+    : join(stateDir, "skill-active-state.json");
+  const slot = readJsonFile(ledgerPath)?.active_skills?.ralph;
+  if (!slot || typeof slot !== "object" || slot.completed_at) return false;
+  const parent = typeof slot.parent_skill === "string"
+    ? slot.parent_skill.toLowerCase().replace(/^oh-my-claudecode:/, "")
+    : "autopilot";
+  return parent === "autopilot";
+}
+
 function normalizePhaseValue(value) {
   return typeof value === "string" && value.trim().length > 0
     ? value.trim().toLowerCase()
@@ -2296,7 +2314,9 @@ function withTeamQuestion(output) {
   teamQuestion = null;
   if (!commit()) return output;
   if (output.decision === "block") return { ...output, reason: [output.reason, text].filter(Boolean).join("\n\n") };
-  return { decision: "block", reason: text, ...(output.systemMessage ? { systemMessage: output.systemMessage } : {}) };
+  // A release turned into a block keeps its system message and the autopilot cap note, which emit() adds only to releases.
+  const systemMessage = [output.systemMessage, autopilotCapNote].filter(Boolean).join("\n");
+  return { decision: "block", reason: text, ...(systemMessage ? { systemMessage } : {}) };
 }
 
 function emit(output, { turnEnds = true } = {}) {
@@ -2783,10 +2803,13 @@ async function main() {
     };
 
     // Priority 1: Ralph Loop (explicit persistence mode)
-    // Skip if state is stale (older than 2 hours) - prevents blocking new sessions
+    // Skip if state is stale (older than 2 hours) - prevents blocking new sessions.
+    // A paused autopilot releases the Ralph loop under it, so the loop does not resume the paused run.
+    const ralphReleasedWithAutopilot = isCurrentAutopilotState(autopilot.state, directory, autopilot.isGlobal, hasValidSessionId, sessionId) &&
+      isAutopilotPaused(autopilot.state) && isRalphUnderAutopilot(stateDir, sessionId);
     ralphPriority: if (
       isAuthoritativeModeActive(stateDir, "ralph", ralph, sessionId) && !isAwaitingConfirmation(ralph.state) &&
-      !isStaleState(ralph.state) &&
+      !ralphReleasedWithAutopilot && !isStaleState(ralph.state) &&
       isStateForCurrentProject(ralph.state, directory, ralph.isGlobal)
     ) {
       const sessionMatches = hasValidSessionId
@@ -3485,9 +3508,20 @@ async function main() {
     }
 
     // A worker's open question is held here, before the idle notification below, so the Stop is not released without it.
+    // The messages of this Stop's release go with the question, and only a block that goes out marks them shown.
     if (teamQuestion) {
-      const held = withTeamQuestion({ continue: true, ...(autopilotCapNote ? { systemMessage: autopilotCapNote } : {}) });
-      if (held.decision === "block") { emit(held); return; }
+      const heldMessage = [
+        endGate?.systemMessage,
+        researchGate?.decision === "release" ? researchGate.systemMessage : undefined,
+        advisorNote?.text,
+      ].filter(Boolean).join("\n");
+      const held = withTeamQuestion(heldMessage ? { continue: true, systemMessage: heldMessage } : { continue: true });
+      if (held.decision === "block") {
+        emit(held);
+        endGateShown(endGate);
+        if (advisorNote) markAdvisorDelivered(stateDir, advisorNote.keys);
+        return;
+      }
     }
 
     // No blocking needed. A finalize release keeps its system message; the idle notification and the learner hint still go out.

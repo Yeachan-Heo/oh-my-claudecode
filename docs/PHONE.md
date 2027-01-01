@@ -264,10 +264,15 @@ Remove does this, in order:
 3. Deletes the trunks, when setup may have made one: the Twilio trunk `omc-phone` with its credential list `omc-phone`, and the LiveKit trunk `omc-phone-twilio`. Setup may have made one when `calls.json` names a trunk or `runtime.json` exists, because setup writes `runtime.json` before it creates the trunk. Without either, this step is skipped and prints nothing. It asks for the Twilio Auth Token unless `OMC_TWILIO_AUTH_TOKEN` is set, and does not store it.
 4. Deletes the phone folder, the bridge inbox in it, and the `phone` object of `calls.json`. Every other key of `calls.json` stays.
 
-When a first setup fails after it has created a trunk and cannot remove that trunk itself, it keeps the phone files, so `omc phone remove` can delete the trunk. Until `omc phone remove` has deleted that trunk, a new setup refuses to run, before it asks anything. Otherwise a failed setup removes the files it created and gives back the bytes of the files it changed.
+When a first setup fails after it has created a trunk and cannot remove that trunk itself, it keeps the phone files, so `omc phone remove` can delete the trunk. Until `omc phone remove` has removed those files, a new setup refuses to run, before it asks anything. Otherwise a failed setup removes the files it created and gives back the bytes of the files it changed.
 
 If Twilio or LiveKit refuses, or a step fails, remove stops there and keeps the settings. The message says so. Run
-`omc phone remove` again to finish.
+`omc phone remove` again to finish. One exception is an install that never finished, whose `calls.json` has no trunk id.
+When its trunks cannot be removed, remove still deletes the phone files, because a second remove could no longer find
+those trunks. It prints the trunks to delete by hand (the SIP trunk and the credential list `omc-phone` in the Twilio
+console, and the outbound trunk `omc-phone-twilio` in LiveKit), then exits with code 1. The same happens when the phone's
+Python environment is missing and the install never finished. The settings are kept when the Twilio Auth Token is empty,
+and after any failure of an install that did finish.
 
 Remove does not close your Twilio or LiveKit accounts, does not release your phone number, and does not delete the
 voice you chose at Fish Audio.

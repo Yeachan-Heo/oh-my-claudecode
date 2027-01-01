@@ -684,6 +684,53 @@ describe('omc memory backup of a linked worktree without OMC_MEMORY', () => {
   });
 });
 
+describe('omc memory backup of the repositories of a workspace without OMC_MEMORY', () => {
+  let base: string;
+  let repoA: string;
+  let repoB: string;
+
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(homedir(), 'omc-backup-workspace-dev-')));
+    mkdirSync(join(base, 'home'));
+    vi.stubEnv('OMC_MEMORY', '');
+    vi.stubEnv('OMC_STATE_DIR', '');
+    vi.stubEnv('HOME', join(base, 'home'));
+    vi.stubEnv('USERPROFILE', join(base, 'home'));
+    const ws = join(base, 'ws');
+    repoA = join(ws, 'repo-a');
+    repoB = join(ws, 'repo-b');
+    mkdirSync(ws);
+    writeFileSync(join(ws, '.omc-workspace'), '{}\n');
+    execFileSync('git', ['init', '-q', repoA]);
+    execFileSync('git', ['init', '-q', repoB]);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('keeps the snapshots of another repository of the workspace when this repository takes more snapshots than the retention keeps', () => {
+    const seeded = [T0 - 2 * HOUR, T0 - HOUR].map((at) => writeCheckoutSnapshot(repoA, 'repo-b:.', new Date(at)));
+    for (let i = 0; i < 8; i++) runMemoryBackup({ projectRoot: repoA, now: new Date(T0 + i * HOUR) });
+
+    expect(listMemoryBackups(repoA).filter((snap) => snap.checkout === 'repo-b:.').map((snap) => snap.name)).toEqual([seeded[1], seeded[0]]);
+  });
+});
+
+/** A snapshot of `checkout` taken at `at`, in the snapshot folder of `root`, written as a snapshot of that checkout is. */
+function writeCheckoutSnapshot(root: string, checkout: string, at: Date): string {
+  const dir = join(getOmcRoot(root), 'backups', 'memory');
+  mkdirSync(dir, { recursive: true });
+  const name = snapshotName(at);
+  const snapshot = encodeBackup(
+    { createdAt: at.toISOString(), omcVersion: '0.0.0', projectId: getProjectIdentifier(root), checkout },
+    [{ path: 'notepad.md', mode: 0o600, data: Buffer.from('notes\n') }],
+  );
+  writeFileSync(join(dir, `${name}.ndjson`), snapshot.text);
+  return name;
+}
+
 describe('omc memory backup of the repositories of a workspace under OMC_MEMORY=1', () => {
   let base: string;
   let ws: string;

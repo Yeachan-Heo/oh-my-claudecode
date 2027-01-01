@@ -387,7 +387,31 @@ describe.runIf(process.platform === 'linux')('omc service install with the node 
     const code = await serviceCommand(['install', 'wait']);
 
     expect(code).toBe(0);
-    expect(readFileSync(unitPath('wait'), 'utf8')).toContain(`ExecStart="${link}" `);
+    expect(readFileSync(unitPath('wait'), 'utf8')).toContain(`ExecStart=${link} `);
+  });
+
+  it('runs the running binary, not a directory link on PATH into its version directory (fnm)', async () => {
+    // fnm puts a per-shell directory link first on PATH; its bin/node is the running binary, and the link is removed when
+    // its shell ends. The unit must name the version directory instead.
+    const versionDir = join(root, 'fnm', 'node-versions', 'v22.0.0');
+    mkdirSync(join(versionDir, 'bin'), { recursive: true });
+    const running = join(versionDir, 'bin', 'node');
+    writeFileSync(running, '#!/bin/sh\nexit 0\n');
+    chmodSync(running, 0o755);
+    symlinkSync(versionDir, join(root, 'fnm_multishell'));
+    process.env.PATH = `${join(root, 'fnm_multishell', 'bin')}:${process.env.PATH ?? ''}`;
+    const execPath = process.execPath;
+    process.execPath = running;
+    try {
+      const code = await serviceCommand(['install', 'wait']);
+
+      expect(code).toBe(0);
+      const unit = readFileSync(unitPath('wait'), 'utf8');
+      expect(unit).toContain(`ExecStart=${running} `);
+      expect(unit).not.toContain('fnm_multishell');
+    } finally {
+      process.execPath = execPath;
+    }
   });
 });
 

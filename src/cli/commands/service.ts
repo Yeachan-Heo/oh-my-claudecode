@@ -6,7 +6,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import { applyChangesWith, loadPanelWith, withoutOldSessionValues } from '../../features/feature-panel/panel.js';
@@ -215,7 +215,11 @@ function checkServiceManager(platform: Platform): void {
   }
 }
 
-/** The node binary the services run: the PATH entry that links to the running one, so a Homebrew upgrade to a new version directory keeps the unit valid. */
+/**
+ * The node binary the services run: a PATH entry that is a file link to the running one, so a Homebrew upgrade to a new
+ * version directory keeps the unit valid. A directory link on PATH (fnm's per-shell path) is not used: it is removed when
+ * its shell ends, and the running binary is then the stable choice.
+ */
 function stableNodePath(): string {
   const running = process.execPath;
   let real: string;
@@ -228,7 +232,7 @@ function stableNodePath(): string {
     if (!isAbsolute(dir)) continue;
     const candidate = join(dir, basename(running));
     try {
-      if (realpathSync.native(candidate) === real) return candidate;
+      if (lstatSync(candidate).isSymbolicLink() && realpathSync.native(candidate) === real) return candidate;
     } catch {
       // Not in this directory.
     }

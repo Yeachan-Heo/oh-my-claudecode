@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -23,6 +24,8 @@ const tmuxMocks = vi.hoisted(() => {
     setServerIdentity: (value: { socket_path: string; server_pid: number; process_started_at: string }) => { state.serverIdentity = value; },
     setPaneLiveness: (paneId: string, value: 'alive' | 'dead' | 'unknown') => { state.paneLiveness.set(paneId, value); },
     clearPaneLiveness: () => { state.paneLiveness.clear(); },
+    killOwnedWorkerPane: vi.fn(async () => undefined),
+    killTeamSession: vi.fn(async () => true),
     getOwnedWorkerLiveness: vi.fn(async (ownership: { paneId: string }) => state.paneLiveness.get(ownership.paneId) ?? 'unknown'),
     getWorkerLiveness: vi.fn(async (paneId: string) => state.paneLiveness.get(paneId) ?? 'unknown'),
     captureOwnedTeamPane: vi.fn(async () => ''),
@@ -50,6 +53,7 @@ import {
   finalizeRecoveryOwnerResult,
   recoverDeadWorkerV2,
   setRuntimeOwnerRecoveryClient,
+  shutdownTeamV2,
   type RuntimeOwnerRecoveryClient,
 } from '../runtime-v2.js';
 import { absPath, TeamPaths } from '../state-paths.js';
@@ -731,6 +735,75 @@ describe('runtime owner team mutation contention', () => {
   });
 
 
+});
+
+describe('shutdown behind a scale-up fence', () => {
+  beforeEach(() => {
+    cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'runtime-owner-shutdown-scale-up-')));
+    process.env.HOME = cwd;
+    process.env.USERPROFILE = cwd;
+    delete process.env.OMC_STATE_DIR;
+    execFileSync('git', ['init'], { cwd, stdio: 'pipe' });
+    tmuxMocks.setPaneLiveness('%78', 'dead');
+  });
+
+  /** A one-worker team whose scale-up fence is in `phase`. `proven` marks the worker's pane as one that never spawned a provider. */
+  async function writeTeamWithScaleUp(
+    teamName: string,
+    fence: { phase: 'reserved' | 'effects'; owner: { pid: number; process_started_at: string } },
+    proven: boolean,
+  ): Promise<string> {
+    await reserveFixtureInstance(teamName, cwd);
+    const configPath = absPath(cwd, TeamPaths.config(teamName));
+    mkdirSync(join(configPath, '..'), { recursive: true });
+    const now = new Date().toISOString();
+    writeFileSync(configPath, JSON.stringify({
+      name: teamName,
+      instance_id: TEAM_INSTANCE_ID,
+      tmux_server_identity: fixtureTmuxServerIdentity(cwd),
+      task: 'demo',
+      agent_type: 'claude',
+      worker_launch_mode: 'interactive',
+      worker_count: 1,
+      max_workers: 20,
+      workers: [{
+        name: 'worker-2', index: 2, role: 'executor', assigned_tasks: [], pane_id: '%78',
+        ...(proven ? { proven_unspawned_pane: true } : {}),
+      }],
+      created_at: now,
+      tmux_session: `${teamName}:0`,
+      tmux_window_owned: false,
+      lifecycle_state: 'active',
+      state_revision: 4,
+      next_task_id: 1,
+      active_scale_up: {
+        operation_id: `scale-up-${fence.phase}`, phase: fence.phase, instance_id: TEAM_INSTANCE_ID,
+        ...fence.owner, state_revision: 4, created_at: now, updated_at: now,
+      },
+    }));
+    return configPath;
+  }
+
+  it.each(['reserved', 'effects'] as const)('closes a team whose scale-up in phase %s belongs to a dead owner', async (phase) => {
+    const teamName = `shutdown-scale-up-${phase}-dead-owner`;
+    const configPath = await writeTeamWithScaleUp(teamName, { phase, owner: deadOwnerFence() }, true);
+
+    await expect(shutdownTeamV2(teamName, cwd, { timeoutMs: 0, force: true }))
+      .resolves.toEqual({ outcome: 'cleaned' });
+    expect(existsSync(configPath)).toBe(false);
+  });
+
+  it('keeps the team and its dead-owner scale-up fence when the shutdown is preserved', async () => {
+    const teamName = 'shutdown-scale-up-preserved';
+    const configPath = await writeTeamWithScaleUp(teamName, { phase: 'effects', owner: deadOwnerFence() }, false);
+
+    await expect(shutdownTeamV2(teamName, cwd, { timeoutMs: 0, force: true }))
+      .resolves.toEqual({ outcome: 'preserved', reason: 'provider_cleanup_unverified', workers: ['worker-2'] });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))).toMatchObject({
+      lifecycle_state: 'active',
+      active_scale_up: { operation_id: 'scale-up-effects', phase: 'effects' },
+    });
+  });
 });
 
 describe('recovery owner retry deadline', () => {

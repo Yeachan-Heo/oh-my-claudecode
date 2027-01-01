@@ -610,7 +610,7 @@ async function removeStaleElements(
     }
     if (file !== undefined && presentPaths.some((present) => isSameFile(file, present))) {
       spared.add(key);
-      const label = entry.kind === 'skill' ? String(entry.location) : `wiki page ${entry.id}.md`;
+      const label = entry.kind === 'skill' ? `skill ${String(entry.location)}` : `wiki page ${entry.id}.md`;
       warnings.push(`${label} was not removed: the bundle holds the same file under another name`);
       return false;
     }
@@ -656,7 +656,7 @@ async function removeStaleElements(
     } catch (error) {
       // A file the system refuses to remove stays: it is spared, so the journal still counts it as this import's element.
       spared.add(keyOf(entry));
-      const label = entry.kind === 'skill' ? String(entry.location) : `wiki page ${entry.id}.md`;
+      const label = entry.kind === 'skill' ? `skill ${String(entry.location)}` : `wiki page ${entry.id}.md`;
       warnings.push(`${label} was not removed: ${(error as Error).message}`);
     }
   }
