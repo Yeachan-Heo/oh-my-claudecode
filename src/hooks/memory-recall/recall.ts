@@ -115,9 +115,14 @@ export function externalAutoRecallOn(cwd: string, root: string, env: NodeJS.Proc
   return autoRecallServiceOf(cwd, root, env) !== null;
 }
 
-export function dedupedRecently(state: RecallState, id: string): boolean {
+/**
+ * Whether an approved item was shown within the dedupe window, by a prompt or by the session start. `sha256` is the text's current
+ * digest: when given (under OMC_MEMORY=1), a text that changed since it was shown is not in the window, so the new text comes back.
+ */
+export function dedupedRecently(state: RecallState, id: string, sha256?: string): boolean {
   const record = state.injected[id];
-  return record !== undefined && state.turn - record.turn < DEDUPE_TURNS;
+  if (record === undefined || state.turn - record.turn >= DEDUPE_TURNS) return false;
+  return sha256 === undefined || record.sha256 === sha256;
 }
 
 /** A wiki hit injected, or shown as a title, within the dedupe window. A title is not injected content, so it is kept apart. */
@@ -376,7 +381,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
         .sort((a, b) => b.score - a.score)
     : [];
   // Dedupe before the cut: an item recalled in the last turns does not take one of the three places.
-  const hits = scored.filter(hit => !dedupedRecently(state, hit.item.id)).slice(0, MAX_ITEMS);
+  const hits = scored.filter(hit => !dedupedRecently(state, hit.item.id, memoryOn ? hit.item.sha256 : undefined)).slice(0, MAX_ITEMS);
   const approvedItems: MemoryItem[] = hits.map(hit => ({ id: hit.item.id, text: hit.item.text }));
   const approvedIds = new Set(approvedItems.map(item => item.id));
 
@@ -553,4 +558,23 @@ function pageStillServed(root: string, id: string): boolean {
 /** After a compaction the injected text may be gone from the context: the next turn may inject it again. */
 export function postCompactClear(root: string, sessionId: string): void {
   expireDedupe(root, sessionId);
+}
+
+/**
+ * Records the approved pages that the session start showed, so the prompts of the session do not show them again within the dedupe
+ * window. The start calls it from its commit() once its blocks are in the hook output. Nothing is recorded when the secret store
+ * is unreadable, because the recall then selects nothing either.
+ */
+export function recordShownApproved(root: string, sessionId: string, pages: Candidate[]): void {
+  const secrets = loadSecretLiterals();
+  if (secrets.notice || pages.length === 0) return;
+  const state = readState(root, sessionId);
+  for (const page of pages) {
+    state.injected[page.id] = {
+      turn: state.turn,
+      sha256: page.sha256,
+      preview: cpSlice(maskMemoryText(page.text, secrets.literals), PREVIEW_CHARS),
+    };
+  }
+  writeState(root, sessionId, state);
 }

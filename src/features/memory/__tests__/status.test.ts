@@ -6,11 +6,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { sha256Of } from '../../../hooks/memory-recall/candidates.js';
 import { refreshIndex, memoryIndexPath } from '../../../hooks/wiki/memory-index.js';
 import { WIKI_SCHEMA_VERSION } from '../../../hooks/wiki/types.js';
-import { writePage } from '../../../hooks/wiki/storage.js';
+import { writePage, type WikiRoot } from '../../../hooks/wiki/storage.js';
 import { memoryEgress } from '../../../lib/external-policy.js';
 import { getProjectOmcDir } from '../../../lib/worktree-paths.js';
-import { approveEntry } from '../approvals.js';
+import { approvalStorePath, approveEntry, approveGlobalEntry } from '../approvals.js';
 import { readEntry } from '../entries.js';
+import { globalWikiOf } from '../global.js';
 import { listProjects, projectRegistryPath, projectStorageKey, resolveProject } from '../projects.js';
 import { memoryStatus, type MemoryStatus } from '../status.js';
 
@@ -64,7 +65,16 @@ afterEach(() => {
 });
 
 function page(filename: string, recall: boolean, summary: string): void {
-  writePage(root, {
+  pageIn(root, filename, recall, summary);
+}
+
+/** A page of the global library, which every project reads. */
+function libraryPage(filename: string, recall: boolean, summary: string): void {
+  pageIn(globalWikiOf(root), filename, recall, summary);
+}
+
+function pageIn(wiki: WikiRoot, filename: string, recall: boolean, summary: string): void {
+  writePage(wiki, {
     filename,
     frontmatter: {
       title: filename.replace(/\.md$/, ''),
@@ -88,6 +98,13 @@ function approvePage(filename: string): void {
   const entry = readEntry(root, filename);
   if (entry === null) throw new Error(`no entry ${filename}`);
   approveEntry(root, filename, entry.sha256);
+}
+
+/** Approves a page of the global library the same way, in the approvals of this computer. */
+function approveLibraryPage(filename: string): void {
+  const entry = readEntry(globalWikiOf(root), filename);
+  if (entry === null) throw new Error(`no library entry ${filename}`);
+  approveGlobalEntry(filename, entry.sha256);
 }
 
 function gapIds(status: MemoryStatus): string[] {
@@ -214,6 +231,58 @@ describe('memoryStatus', () => {
     page('deploy.md', true, 'Deploy on Mondays only.');
 
     expect(memoryStatus(root, FULL_ENV).counts.waitingForConsent).toEqual(['deploy.md', 'draft.md', 'pnpm.md']);
+  });
+
+  it('lists the library pages that no approval covers, and a library page changed after its approval', () => {
+    libraryPage('shared-deploy.md', true, SUMMARY);
+    libraryPage('shared-draft.md', false, OTHER_SUMMARY);
+
+    const before = memoryStatus(root, FULL_ENV);
+    expect(before.counts.globalWikiPages).toBe(2);
+    expect(before.counts.waitingForConsentGlobal).toEqual(['shared-deploy.md', 'shared-draft.md']);
+    expect(before.counts.waitingForConsent).toEqual([]);
+
+    approveLibraryPage('shared-deploy.md');
+    expect(memoryStatus(root, FULL_ENV).counts.waitingForConsentGlobal).toEqual(['shared-draft.md']);
+
+    libraryPage('shared-deploy.md', true, 'Deploy on Mondays only.');
+    expect(memoryStatus(root, FULL_ENV).counts.waitingForConsentGlobal).toEqual(['shared-deploy.md', 'shared-draft.md']);
+  });
+
+  it('keeps the project pages and the library pages apart in the counts', () => {
+    page('deploy.md', true, SUMMARY);
+    libraryPage('shared-deploy.md', true, OTHER_SUMMARY);
+    approveLibraryPage('shared-deploy.md');
+
+    const status = memoryStatus(root, FULL_ENV);
+
+    expect(status.counts.wikiPages).toBe(1);
+    expect(status.counts.waitingForConsent).toEqual(['deploy.md']);
+    expect(status.counts.globalWikiPages).toBe(1);
+    expect(status.counts.waitingForConsentGlobal).toEqual([]);
+  });
+
+  it('offers no library page and no library count when OMC_MEMORY is off', () => {
+    libraryPage('shared-deploy.md', true, SUMMARY);
+
+    const status = memoryStatus(root, { ...FULL_ENV, OMC_MEMORY: undefined });
+
+    expect(status.counts.globalWikiPages).toBeNull();
+    expect(status.counts.waitingForConsentGlobal).toEqual([]);
+  });
+
+  it('an unreadable approval store leaves both waiting lists unknown, and the library count still known', () => {
+    page('deploy.md', true, SUMMARY);
+    libraryPage('shared-deploy.md', true, OTHER_SUMMARY);
+    mkdirSync(dirname(approvalStorePath()), { recursive: true });
+    writeFileSync(approvalStorePath(), '{ not json');
+
+    const status = memoryStatus(root, FULL_ENV);
+
+    expect(gapIds(status)).toContain('approvals');
+    expect(status.counts.waitingForConsent).toBeNull();
+    expect(status.counts.waitingForConsentGlobal).toBeNull();
+    expect(status.counts.globalWikiPages).toBe(1);
   });
 
   it('offers no page as waiting for consent when OMC_MEMORY is off', () => {

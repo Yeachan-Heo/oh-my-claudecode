@@ -144,6 +144,16 @@ function memoryStatusLines(status: MemoryStatus): string[] {
     lines.push(`  waiting for consent: ${counts.waitingForConsent.length}`);
     for (const id of counts.waitingForConsent) lines.push(`    ${terminalText(id)}`);
   }
+  // The library is listed apart from the project; it is counted under OMC_MEMORY=1 only.
+  if (counts.globalWikiPages !== null) {
+    lines.push(`  global library pages: ${counts.globalWikiPages}`);
+    if (counts.waitingForConsentGlobal === null) {
+      lines.push('  global library waiting for consent: unknown');
+    } else {
+      lines.push(`  global library waiting for consent: ${counts.waitingForConsentGlobal.length}`);
+      for (const id of counts.waitingForConsentGlobal) lines.push(`    ${terminalText(id)}`);
+    }
+  }
   if (status.gaps.length === 0) {
     lines.push('missing: none');
   } else {

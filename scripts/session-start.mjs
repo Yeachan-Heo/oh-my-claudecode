@@ -1105,7 +1105,7 @@ function hasProjectMemoryContent(memory) {
   );
 }
 
-async function resolveProjectMemorySummary(projectRoot, projectMemoryModules, directory) {
+async function resolveProjectMemorySummary(projectRoot, projectMemoryModules, directory, memoryPending) {
   const {
     formatContextSummary,
     isTunerOn,
@@ -1118,7 +1118,11 @@ async function resolveProjectMemorySummary(projectRoot, projectMemoryModules, di
   }
 
   // The rescan before this step saves the memory; this only reads it.
-  const memory = await loadProjectMemory?.(projectRoot);
+  const loaded = await loadProjectMemory?.(projectRoot);
+  // Under OMC_MEMORY=1 the rules (directives and manual notes) are in the memory context (memoryStartContext) when it delivered them: the
+  // summary leaves them out then. A memory context that did not answer leaves them here, as the start did before the memory context.
+  const memoryDelivered = memorySwitch('memory', process.env) && (await memoryPending)?.delivered === true;
+  const memory = loaded && memoryDelivered ? { ...loaded, userDirectives: [], customNotes: [] } : loaded;
 
   if (!hasProjectMemoryContent(memory)) {
     return '';
@@ -1425,6 +1429,7 @@ function selectSessionStartSections(messages, isStable = null) {
     /\[AUTO MEMORY\]/,
     /\[OBSERVATION INDEX\]/,
     /\[SESSION AUDIT\]/,
+    /\[MEMORY CONTEXT\]/,
     /\[NOTEPAD - Priority Context\]/,
     /<repo-map>/,
     /The repo map refresh is off/,
@@ -2597,9 +2602,13 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
       refreshOffNotice = resolved === null ? null : repoMapRefreshOffNotice(runtimeBase, resolved);
     } catch { /* best-effort: the refresh never breaks SessionStart */ }
   }
-  const [wiki, summary, autoMemory, tree, repoMap, observations, external] = await Promise.all([
+  // The memory context is read after the rescan, so the rules it shows are the ones the rescan saved. The project memory summary waits
+  // for it: its rules are left out only when the memory context delivered them.
+  const memoryPending = settledStep(memoryStartContext(directory, sessionId, deadline));
+  const [memory, wiki, summary, autoMemory, tree, repoMap, observations, external] = await Promise.all([
+    memoryPending,
     settledStep(absorbedWikiIndex(data, rescanChild)),
-    projectMemoryModules ? projectMemorySummaryMessage(projectMemoryRoot, projectMemoryModules, directory) : null,
+    projectMemoryModules ? projectMemorySummaryMessage(projectMemoryRoot, projectMemoryModules, directory, memoryPending) : null,
     lean ? null : autoMemoryMessage(autoStore),
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryRoot, projectMemoryModules)) : null,
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
@@ -2612,7 +2621,15 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   const observationMessage = observations && envelopeText ? envelopeText.untrustedEnvelopeAround(observations, 'file-content') : observations;
   if (observationMessage && envelopeText) indivisibleMessages.add(observationMessage);
   const quota = quotaHorizonNote({ omcRoot, sessionId });
-  return { advisories: [wikiMessage, summary, autoMemory, observationMessage, quota?.text, escalation, external, ...(await runs), changeWindowAdvisory(directory), referencesMessage(directory)].filter(Boolean), tree, autoMemory, quota, repoMap, refreshOffNotice };
+  return {
+    advisories: [memory?.message ?? null, wikiMessage, summary, autoMemory, observationMessage, quota?.text, escalation, external, ...(await runs), changeWindowAdvisory(directory), referencesMessage(directory)].filter(Boolean),
+    memory: memory ?? NO_MEMORY_START,
+    tree,
+    autoMemory,
+    quota,
+    repoMap,
+    refreshOffNotice,
+  };
 }
 
 // npm root -g runs synchronously in the hook process: it gets at most the time left of the hook's own budget.
@@ -2671,6 +2688,58 @@ async function workspaceTreeBlock(directory, projectRoot, projectMemoryModules) 
   const skipPaths = await hotPathSkipPaths(directory, projectRoot, projectMemoryModules);
   const tree = await runAbsorbedStep('tree', { directory, deadlineMs: WORKSPACE_TREE_BUDGET_MS, skipPaths });
   return tree?.full ? tree : null;
+}
+
+// The memory context at session start under OMC_MEMORY=1, from the bridge's sessionStartMemory. Its blocks come labelled by kind:
+// the Priority Context is written as the notepad block is written (`notepad`); the rules, approved pages, environment and summary go
+// in one memory-context section (`message`). Each text is cleaned as the notepad block is cleaned. The section names the pages still
+// waiting for approval by count and never lists their titles. `delivered` is true when the module answered: then the rules and the
+// Priority Context are in this context. When it did not (no bundle, a failure, or a budget that ran out) the notice is the message and
+// the notepad and the rules come back the old way (see the callers). Without the switch nothing is read. A refused location delivers
+// no blocks. `commit` records the pages of the message as shown; the caller runs it through commitMemoryStart only.
+const MEMORY_START_MAX_MS = 3000;
+const MEMORY_START_UNAVAILABLE_NOTICE = '[Memory: the memory context is left out at this start (time limit or unavailable bundle); use recall_search]';
+const NO_MEMORY_START = Object.freeze({ delivered: false, notepad: null, message: null, commit: () => {} });
+async function memoryStartContext(directory, sessionId, deadline) {
+  if (!memorySwitch('memory', process.env)) return NO_MEMORY_START;
+  try {
+    const budgetMs = Math.min(MEMORY_START_MAX_MS, deadline - Date.now() - SESSION_START_OUTPUT_RESERVE_MS);
+    const bridge = budgetMs > 0 ? loadRecallBridge() : null;
+    const context = bridge ? await bridge.sessionStartMemory({ cwd: directory, sessionId, env: process.env, budgetMs }) : null;
+    if (!context) return { delivered: false, notepad: null, message: MEMORY_START_UNAVAILABLE_NOTICE, commit: () => {} };
+    let notepad = null;
+    const lines = [];
+    for (const block of context.blocks) {
+      if (block.kind === 'priority') notepad = `<notepad-context>\n[NOTEPAD - Priority Context]\n${cleanBlock(block.text)}\n</notepad-context>`;
+      else lines.push(cleanBlock(block.text));
+    }
+    if (context.waiting > 0) {
+      const pages = context.waiting === 1 ? '1 page waits' : `${context.waiting} pages wait`;
+      lines.push(`[Memory: ${pages} for approval; list them with \`omc memory list\` and approve one with \`omc memory approve <id>\`.]`);
+    }
+    let message = null;
+    if (lines.length > 0) {
+      const body = lines.join('\n');
+      const framed = envelopeText ? envelopeText.untrustedEnvelopeAround(body, 'file-content') : body;
+      message = `<memory-context>\n\n[MEMORY CONTEXT]\n${framed}\n\n</memory-context>\n\n---\n`;
+      if (envelopeText) indivisibleMessages.add(message);
+    }
+    return { delivered: true, notepad, message, commit: () => context.commit() };
+  } catch {
+    // The memory context is advisory: a failure leaves the notice in place of the blocks, and the old notepad and rules come back.
+    return { delivered: false, notepad: null, message: MEMORY_START_UNAVAILABLE_NOTICE, commit: () => {} };
+  }
+}
+
+// Records the pages of a memory context as shown, once the output is written. Only a memory section that the final context carries
+// whole counts: a section cut by the start budget shows no page, so its pages are offered again at the next start.
+function commitMemoryStart(memory, additionalContext) {
+  if (!memory.delivered || memory.message === null || !additionalContext.includes(memory.message)) return;
+  try {
+    memory.commit();
+  } catch {
+    // The pages are offered again at the next start when the state cannot be written.
+  }
 }
 
 // The external memory context at session start (OMC_MEMORY_EXTERNAL_CONFIG with the claude-mem provider): one request for the
@@ -2788,9 +2857,9 @@ async function whatsNewNoticeMessage() {
   }
 }
 
-async function projectMemorySummaryMessage(projectRoot, projectMemoryModules, directory) {
+async function projectMemorySummaryMessage(projectRoot, projectMemoryModules, directory, memoryPending) {
   try {
-    const summary = await resolveProjectMemorySummary(projectRoot, projectMemoryModules, directory);
+    const summary = await resolveProjectMemorySummary(projectRoot, projectMemoryModules, directory, memoryPending);
     if (!summary) return null;
     return `<project-memory-context>
 
@@ -3011,10 +3080,14 @@ async function main() {
       const teamMailBlock = await teamMailStart(rawDirectory, data);
       // Finished media jobs live under the state root the media tool writes to, the one the workspace path resolves.
       const mediaBlock = isTopLevelSession(data) && mediaGroupEnabled() ? await mediaStartBlock(await resolveOmcStateRoot(rawDirectory)) : null;
-      // The notepad of a directory outside a workspace is read only under OMC_MEMORY=1, from its memory location; without the switch none is.
-      const noWorkspaceNotepadRoot = memorySwitch('memory', process.env) ? await memoryOmcRoot(rawDirectory) : null;
-      const noWorkspaceNotepadBlock = noWorkspaceNotepadRoot === null ? null : notepadPriorityMessage(join(noWorkspaceNotepadRoot, 'notepad.md'));
-      const beforeMedia = [outsidePendingBlock, journalText ? cleanBlock(journalText) : '', noWorkspaceNotepadBlock, noWorkspaceAutoMemory, ...advisories].filter(Boolean);
+      // The memory context of a directory outside a workspace, read only under OMC_MEMORY=1: its Priority Context and rules, or, when the
+      // module does not answer, the notepad of its memory location (as before the memory context). Without the switch none is read.
+      const noWorkspaceMemory = await memoryStartContext(rawDirectory, noWorkspaceSessionId, sessionStartDeadline);
+      const noWorkspaceNotepadRoot = memorySwitch('memory', process.env) && !noWorkspaceMemory.delivered ? await memoryOmcRoot(rawDirectory) : null;
+      const noWorkspaceNotepadBlock = noWorkspaceMemory.delivered
+        ? noWorkspaceMemory.notepad
+        : noWorkspaceNotepadRoot === null ? null : notepadPriorityMessage(join(noWorkspaceNotepadRoot, 'notepad.md'));
+      const beforeMedia = [outsidePendingBlock, journalText ? cleanBlock(journalText) : '', noWorkspaceNotepadBlock, noWorkspaceMemory.message, noWorkspaceAutoMemory, ...advisories].filter(Boolean);
       // The project references do not need a workspace: their clones are started here too (OMC_REFERENCES=1).
       const afterMedia = [await whatsNewNoticeMessage(), referencesMessage(rawDirectory)].filter(Boolean);
       // The media notice is delivered only when it fits the final context, as in the workspace path.
@@ -3041,6 +3114,8 @@ async function main() {
       } else {
         console.log(JSON.stringify({ continue: true }));
       }
+      // After the output: the pages of the memory context count as shown only now, and only when the output carries them whole.
+      commitMemoryStart(noWorkspaceMemory, additionalContext);
       // Last, after the output: the context is already written, so a timeout here loses none of it. The probe leaves a reserve for the write.
       await recordMcpListAtStart(rawDirectory, noWorkspaceSessionId, data.source, sessionStartDeadline, noWorkspaceOccupancy);
       return;
@@ -3556,10 +3631,6 @@ Treat this as prior-session context only. Prioritize the user's newest request, 
 `);
     }
 
-    // Check for notepad Priority Context: the memory's notepad (memoryOmc), else the state root's.
-    const notepadBlock = memoryOmc === null ? null : notepadPriorityMessage(join(memoryOmc, 'notepad.md'));
-    if (notepadBlock) messages.push(notepadBlock);
-
     // Open wishes (OMC_WISHLIST=1): a short summary; `omc wish list` shows them all.
     if (process.env.OMC_WISHLIST === '1' && !leanStart) {
       try {
@@ -3914,7 +3985,12 @@ ${framed}
     // context, restore included, still fits, so a slow or failing step drops only its own text.
     // The batch collect runs beside the advisories and reports to the user (systemMessage), not to the model context.
     const batchLine = batchCollectMessage(directory);
-    const { advisories: workspaceAdvisories, tree, autoMemory, quota, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules, projectMemoryRoot, autoStore, deadline: sessionStartDeadline });
+    const { advisories: workspaceAdvisories, memory: memoryContext, tree, autoMemory, quota, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules, projectMemoryRoot, autoStore, deadline: sessionStartDeadline });
+    // The Priority Context: the memory context's when it delivered one (OMC_MEMORY=1); otherwise the notepad of the memory's .omc root
+    // (memoryOmc), else the state root's. It is added once the memory context is read, so the handoff, plan and note blocks fitted
+    // earlier do not count its length; the final selection keeps it ahead of them by priority.
+    const notepadBlock = memoryContext.delivered ? memoryContext.notepad : memoryOmc === null ? null : notepadPriorityMessage(join(memoryOmc, 'notepad.md'));
+    if (notepadBlock) messages.push(notepadBlock);
     if (refreshOffNotice) userMessages.push(cleanBlock(refreshOffNotice));
     const advisories = [...workspaceAdvisories, await whatsNewNoticeMessage()].filter(Boolean);
     const batchNotice = await batchLine;
@@ -4107,6 +4183,8 @@ ${framed}
     } else {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
     }
+    // The pages of the memory context count as shown only after the output is written, and only when it carries them whole.
+    commitMemoryStart(memoryContext, additionalContext);
     // Last, after the output: the context is already written, so a timeout here loses none of it. The probe leaves a reserve for the write.
     await recordMcpListAtStart(directory, sessionId, data.source, sessionStartDeadline, occupancyResolution);
   } catch (error) {

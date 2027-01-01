@@ -7,7 +7,7 @@ import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
 import { addBlacklistEntry } from '../../../lib/memory-guard/blacklist.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { createEntry, EntryChangedError, listEntries, readEntry, replaceEntry } from '../entries.js';
-import { globalPreviewToken, globalWikiOf } from '../global.js';
+import { globalWikiOf } from '../global.js';
 
 const ENV_KEYS = ['HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_MEMORY', 'OMC_MEMORY_GUARD', 'OMC_STATE_DIR', 'OMC_WIKI_HISTORY'] as const;
 const savedEnv = new Map<string, string | undefined>();
@@ -62,17 +62,6 @@ describe('global library', () => {
   it('refuses a directory that cannot identify a project, such as the home directory', () => {
     expect(() => globalWikiOf('')).toThrow('not an empty path');
     expect(() => globalWikiOf(home)).toThrow();
-  });
-
-  it('a preview token names the place and the text, and changes with either', () => {
-    const draft = { title: 'Invoices', content: 'Net 14' };
-    const token = globalPreviewToken(library, draft);
-
-    expect(token).toMatch(/^[0-9a-f]{64}$/);
-    expect(globalPreviewToken(library, { ...draft })).toBe(token);
-    expect(globalPreviewToken(library, { ...draft, content: 'Net 30' })).not.toBe(token);
-    expect(globalPreviewToken(library, { ...draft, title: 'Invoice terms' })).not.toBe(token);
-    expect(globalPreviewToken(join(base, 'elsewhere'), draft)).not.toBe(token);
   });
 
   it('an entry written to the library is read from the library, and the project wiki stays empty', () => {

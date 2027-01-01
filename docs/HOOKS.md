@@ -133,11 +133,18 @@ With `OMC_OFF_RECORD=1`, or `OMC_MEMORY=1` while `OMC_OFF_RECORD` is unset (defa
 `scripts/memory-recall.mjs` reads the first line of each prompt on `UserPromptSubmit` and makes a mark when it is a remember request. Only with `OMC_MEMORY=1` and `OMC_MEMORY_RECALL` not `off`, and only in the plugin (see [Memory recall](#memory-recall-opt-in-omc_memory_recall-or-omc_memory1)).
 
 - The first line is `omc: remember` (in any letter case), or a remember word of English, Polish, German, Spanish, Turkish, Arabic, Japanese or Chinese at its start, such as `remember:` or `zapamiętaj:`. A question mark makes the line a question, not a request, unless a colon or a comma follows the remember word or the line starts with `omc: remember`. Turkish and Japanese forms also count at the end of the first line, after final punctuation.
-- The mark holds for the turn of the request. The next `memory_save` call in the same session approves the entry it saves, once; a `scope: global` save is not approved and leaves the mark for the next save, and the mark expires after 30 minutes. The prompt text is not stored.
+- The mark holds for the turn of the request. The next `memory_save` call in the same session approves the entry it saves, once, whether it goes to the project or to the global library. A directory with no project approves nothing, and the mark stays unused. The mark expires after 30 minutes. The prompt text is not stored.
 - Any other first line ends the mark.
 - The mark needs `CLAUDE_CODE_SESSION_ID`. Without it, `omc: remember` does not mark the turn, and `omc memory status` says so.
 
 The mark saves nothing by itself: Claude saves the decision with `memory_save`.
+
+## Memory write rule, consent and start context (opt-in, OMC_MEMORY=1)
+
+- The write rule is `MEMORY_WRITE_RULE` in `scripts/lib/memory-write-rule.mjs`: one fact goes to one place, chosen by what the fact is. The `memory_save` tool description and the save reminder before a compaction carry it; `docs/CLAUDE.md` and `skills/remember/SKILL.md` hold the same text.
+- Consent: a wiki page reaches automatic prompts only while the approval of this computer names the SHA-256 of its current file, stored in `approvals.json` in the OMC state. A changed file needs a new approval. A `memory_save` with a remember request approves the entry it saves; `omc memory approve <id>` approves it, with `--global` for the library, and `omc memory revoke <id>` withdraws the approval.
+- Automatic recall takes only approved wiki pages; claims, notes and directives are left out of it. The session start still shows the rules (directives and manual notes) without approval.
+- The start blocks come from `src/hooks/memory-context/`: Priority Context, rules, approved pages of the project and the library, the environment page, and the summary text a caller passes in, in that order. Each block has its own character limit (600, 700, 1200, 400 and 900 characters), and room a block leaves unused goes to the next one. Items that do not fit are left out and the block says how many. The SessionStart hook shows these blocks, shows the environment page without approval, and names the pages still waiting for approval by count. A page that a block shows is recorded only after the blocks are written out, so the prompts of the session do not repeat it within the dedupe window.
 
 ## Memory recall (opt-in, OMC_MEMORY_RECALL or OMC_MEMORY=1)
 

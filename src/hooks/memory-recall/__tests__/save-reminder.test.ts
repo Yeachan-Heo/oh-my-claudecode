@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { MEMORY_WRITE_RULE } from '../../../../scripts/lib/memory-write-rule.mjs';
 import * as bridge from '../bridge.js';
 import { recallSaveReminder, SAVE_REMINDER } from '../save-reminder.js';
 
@@ -79,6 +80,31 @@ describe('recallSaveReminder', () => {
   it('is withheld in a directory without a memory location, such as the home directory', () => {
     process.env.OMC_MEMORY = '1';
     expect(recallSaveReminder({ cwd: home, sessionId: SESSION })).toBeNull();
+  });
+
+  it('tells the summary which scope each kind of decision takes', () => {
+    process.env.OMC_MEMORY = '1';
+    const reminder = recallSaveReminder({ cwd: projectDir(), sessionId: SESSION });
+    expect(reminder).toContain('scope: "global"');
+    expect(reminder).toContain('a preference of the user');
+    expect(reminder).toContain('a fact about a machine or a tool');
+    expect(reminder).toContain('a rule that holds for every project');
+    expect(reminder).toContain('a fact about this repository');
+  });
+
+  it('carries the one write rule, on one line', () => {
+    process.env.OMC_MEMORY = '1';
+    const reminder = recallSaveReminder({ cwd: projectDir(), sessionId: SESSION });
+    expect(reminder).toContain(MEMORY_WRITE_RULE.replace(/\s*\n\s*/g, ' '));
+    expect(reminder).not.toContain('\n');
+  });
+
+  it('saves without asking first and does not wait for the user approval', () => {
+    process.env.OMC_MEMORY = '1';
+    const reminder = recallSaveReminder({ cwd: projectDir(), sessionId: SESSION });
+    expect(reminder).toContain('with memory_save, without asking first');
+    expect(reminder).not.toContain("Do not save without the user's approval");
+    expect(reminder).not.toContain('propose saving');
   });
 
   it('is the same function the bridge exports', () => {

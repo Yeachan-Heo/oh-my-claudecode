@@ -567,7 +567,7 @@ export const wikiAddTool: ToolDefinition<{
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'wiki_add',
-  description: 'Quick-add a wiki page. Simpler than wiki_ingest — creates a single page directly.',
+  description: 'Quick-add a descriptive wiki page. Simpler than wiki_ingest — creates a single page directly. A decision or a "remember this" goes to memory_save when it is available.',
   schema: {
     title: z.string().max(200).describe('Page title (max 200 chars)'),
     content: z.string().max(50_000).describe('Page content in markdown (max 50KB)'),

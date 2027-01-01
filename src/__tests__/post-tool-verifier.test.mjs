@@ -6,7 +6,7 @@
 import { describe, it, expect } from 'vitest';
 import { execFileSync, execSync, spawn } from 'child_process';
 import { isAbsolute, join } from 'path';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, cpSync, utimesSync } from 'fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, cpSync, utimesSync } from 'fs';
 import { createHash } from 'crypto';
 import { pathToFileURL } from 'url';
 import { tmpdir } from 'os';
@@ -1866,6 +1866,45 @@ describe('Agent is handled like Task', () => {
       );
 
       expect(out.hookSpecificOutput?.additionalContext).toContain('[OMC WARNING] Context at 72%');
+    });
+  });
+
+  it('names notepad_write_working, not the notepad files, in the warning and critical messages', () => {
+    withTempDir((tempDir) => {
+      const dir = realpathSync.native(tempDir);
+      const cases = [
+        { percent: 72, prefix: '[OMC WARNING]', sessionId: 'preemptive-notepad-warning' },
+        { percent: 91, prefix: '[OMC CRITICAL]', sessionId: 'preemptive-notepad-critical' },
+      ];
+      for (const { percent, prefix, sessionId } of cases) {
+        const transcriptPath = join(dir, `${sessionId}.jsonl`);
+        writeFileSync(
+          transcriptPath,
+          `${JSON.stringify({ message: { usage: { input_tokens: percent, context_window: 100 } } })}\n`,
+        );
+
+        const out = runPostToolVerifier(
+          {
+            cwd: dir,
+            transcript_path: transcriptPath,
+            tool_name: 'Read',
+            tool_input: {},
+            tool_response: 'read output',
+            session_id: sessionId,
+          },
+          {
+            OMC_QUIET: '2',
+            OMC_PREEMPTIVE_COMPACTION_WARNING_PERCENT: '70',
+            OMC_PREEMPTIVE_COMPACTION_CRITICAL_PERCENT: '90',
+          },
+        );
+
+        const context = out.hookSpecificOutput?.additionalContext ?? '';
+        expect(context).toContain(`${prefix} Context at ${percent}%`);
+        expect(context).toContain('save work state with notepad_write_working.');
+        expect(context).not.toContain('.omc/notepad.md');
+        expect(context).not.toContain('.omc/state');
+      }
     });
   });
 

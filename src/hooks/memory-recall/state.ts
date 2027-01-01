@@ -13,7 +13,7 @@ import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 export const DEDUPE_TURNS = 8;
 
 export interface InjectedRecord {
-  /** Turn number of the last injection. */
+  /** Turn number of the last showing, by a prompt or by the session start. */
   turn: number;
   /** sha256 of the text injected, for the change reminder. */
   sha256: string;
@@ -23,7 +23,7 @@ export interface InjectedRecord {
 
 export interface RecallState {
   turn: number;
-  /** Approved items injected in the last turns: dedupe, reminders and the pre-compaction list. */
+  /** Approved items shown in the last turns, by a prompt or by the session start: dedupe, reminders and the pre-compaction list. */
   injected: Record<string, InjectedRecord>;
   /** Wiki hits the judge or the reranker chose, injected in the last turns: dedupe and the pre-compaction list only. */
   freeInjected: Record<string, InjectedRecord>;

@@ -15,11 +15,14 @@ import {
 import { readPage, writePage } from '../../../hooks/wiki/storage.js';
 import { WIKI_SCHEMA_VERSION } from '../../../hooks/wiki/types.js';
 import { saveProjectMemory } from '../../../hooks/project-memory/storage.js';
+import { approveGlobalEntry } from '../../../features/memory/approvals.js';
+import { readEntry } from '../../../features/memory/entries.js';
+import { globalWikiOf } from '../../../features/memory/global.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { clearSecurityConfigCache } from '../../../lib/security-config.js';
 
 const ENV_KEYS = [
-  'OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_MEMORY_SCOPE', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV',
+  'OMC_HOME', 'OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_MEMORY_SCOPE', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV',
 ] as const;
 
 interface Captured {
@@ -243,6 +246,44 @@ describe('omc memory subcommands', () => {
     expect(text).toContain('missing:');
     expect(text).toContain('  sqlite: ');
     expect(out.lines[out.lines.length - 1]).toMatch(/^vectors: /);
+  });
+
+  it('status lists the global library apart from the project, with its waiting pages, under OMC_MEMORY=1 only', async () => {
+    const omcHome = realpathSync(mkdtempSync(join(tmpdir(), 'memory-cli-omc-')));
+    process.env.OMC_HOME = omcHome;
+    try {
+      page('deploy-plan.md', []);
+      writePage(globalWikiOf(root), {
+        filename: 'use-pnpm.md',
+        frontmatter: {
+          title: 'use-pnpm', tags: [], created: '2026-01-02T00:00:00.000Z', updated: '2026-01-02T00:00:00.000Z',
+          sources: [], links: [], category: 'reference', confidence: 'medium', schemaVersion: WIKI_SCHEMA_VERSION,
+        },
+        content: '\nBody.\n',
+      });
+      const off = capture();
+      await memoryStatusCommand(root, off.logger);
+      expect(off.lines.join('\n')).not.toContain('global library pages');
+
+      process.env.OMC_MEMORY = '1';
+      process.env.OMC_MEMORY_INDEX = '0';
+      process.env.OMC_TEST_SQLITE_NO_FTS5 = '1';
+      const waiting = capture();
+      await memoryStatusCommand(root, waiting.logger);
+      expect(waiting.lines).toContain('  waiting for consent: 1');
+      expect(waiting.lines).toContain('  global library pages: 1');
+      expect(waiting.lines).toContain('  global library waiting for consent: 1');
+      expect(waiting.lines).toContain('    use-pnpm.md');
+
+      const entry = readEntry(globalWikiOf(root), 'use-pnpm.md');
+      if (entry === null) throw new Error('no library entry use-pnpm.md');
+      approveGlobalEntry('use-pnpm.md', entry.sha256);
+      const approved = capture();
+      await memoryStatusCommand(root, approved.logger);
+      expect(approved.lines).toContain('  global library waiting for consent: 0');
+    } finally {
+      rmSync(omcHome, { recursive: true, force: true });
+    }
   });
 
   it('status names the security switch when a remote embedder is blocked by disableExternalLLM', async () => {

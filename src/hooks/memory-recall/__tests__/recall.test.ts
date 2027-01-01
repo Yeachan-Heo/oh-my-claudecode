@@ -30,6 +30,7 @@ import { globalWikiOf } from '../../../features/memory/global.js';
 import { askJudge, endpointAllowed, hintFor, judgeConfigFrom, rerankConfigFrom, rerankScores, selectRelevant, summarizeHits } from '../judge.js';
 import { memoryEgress } from '../../../lib/external-policy.js';
 import { recallForPrompt } from '../bridge.js';
+import { composeMemoryContext } from '../../memory-context/index.js';
 import { recordFeedback, recordOwnerCorrection } from '../../memory-utility/record.js';
 import { readObservations } from '../../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../../lib/memory-utility/projection.js';
@@ -919,6 +920,39 @@ describe('approved items under OMC_MEMORY=1', () => {
     const text = await preCompactText(root, SESSION);
     expect(text).not.toContain('wiki:deploy');
     expect(text).not.toContain('Thursday');
+  });
+
+  it('shows a changed approved text again within the dedupe window, in the same session', async () => {
+    await writeSchedule(SUMMARY);
+    approveAsSaved('deploy.md');
+    expect((await ask(SCHEDULE_PROMPT)).context).toContain(`- wiki:deploy: ${SUMMARY}`);
+
+    await writeSchedule(CHANGED);
+    approveAsSaved('deploy.md');
+    expect((await ask(SCHEDULE_PROMPT)).context).toContain(`- wiki:deploy: ${CHANGED}`);
+  });
+
+  it('does not show again a page the session start showed, and shows it again after a compaction', async () => {
+    await writeSchedule(SUMMARY);
+    approveAsSaved('deploy.md');
+    const start = await composeMemoryContext({ moment: 'start', cwd: root, sessionId: SESSION });
+    expect(start.blocks.map(block => block.text).join('\n')).toContain(SUMMARY);
+    start.commit();
+    expect((await ask(SCHEDULE_PROMPT)).context ?? '').not.toContain(`- wiki:deploy: ${SUMMARY}`);
+    expect(await preCompactText(root, SESSION)).toContain('wiki:deploy');
+
+    postCompactClear(root, SESSION);
+    expect((await ask(SCHEDULE_PROMPT)).context).toContain(`- wiki:deploy: ${SUMMARY}`);
+  });
+
+  it('keeps a changed text out of the dedupe window without OMC_MEMORY=1, as before', async () => {
+    delete process.env.OMC_MEMORY;
+    const env = { OMC_MEMORY_RECALL: 'on' };
+    await writeSchedule(SUMMARY);
+    expect((await ask(PAST_SCHEDULE_PROMPT, `${SESSION}-plain`, env)).context).toContain(`- wiki:deploy: ${SUMMARY}`);
+
+    await writeSchedule(CHANGED);
+    expect((await ask(PAST_SCHEDULE_PROMPT, `${SESSION}-plain`, env)).context ?? '').not.toContain(`- wiki:deploy: ${CHANGED}`);
   });
 
   it('shows a page approved as memory_save approves it, with no recall flag and no summary, until its text changes', async () => {
@@ -2281,6 +2315,35 @@ describe('background answer records only what the block shows', () => {
     expect(block).toContain('wiki:first');
     expect(block).not.toContain('wiki:second');
     expect(Object.keys(readState(root, SESSION).injected)).toEqual(['wiki:first']);
+  });
+
+  it('delivers an item under OMC_MEMORY=1 only when its text changed since it was recorded', async () => {
+    const savedMemory = process.env.OMC_MEMORY;
+    process.env.OMC_MEMORY = '1';
+    try {
+      const RECORDED = 'Deploy notes in full.';
+      const CHANGED = 'Deploy notes, revised.';
+      // The worker settles the current text of the item; the state holds the text shown earlier.
+      const deliver = async (runId: string, shownText: string): Promise<string | null> => {
+        writeState(root, SESSION, {
+          ...emptyState(),
+          turn: 1,
+          injected: { 'wiki:deploy': { turn: 1, sha256: sha256Of(shownText), preview: shownText } },
+        });
+        const handle: RecallHandle = {
+          runId, pid: null, procStart: null, startedAt: '2026-12-31T00:00:00.000Z', settledAt: '2026-12-31T00:00:01.000Z',
+          items: [{ id: 'wiki:deploy', sha256: sha256Of(CHANGED), preview: CHANGED, text: CHANGED }],
+        };
+        await fsp.mkdir(path.dirname(recallHandlePath(root, SESSION)), { recursive: true });
+        await fsp.writeFile(recallHandlePath(root, SESSION), JSON.stringify(handle));
+        return deliverRecallAnswer(root, SESSION);
+      };
+      expect(await deliver('run-changed', RECORDED)).toContain(CHANGED);
+      expect(await deliver('run-unchanged', CHANGED)).toBeNull();
+    } finally {
+      if (savedMemory === undefined) delete process.env.OMC_MEMORY;
+      else process.env.OMC_MEMORY = savedMemory;
+    }
   });
 });
 

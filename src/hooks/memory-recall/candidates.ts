@@ -26,6 +26,7 @@ import { loadProjectMemory, readableMemoryPath } from '../project-memory/storage
 import { isDirectiveActive } from '../project-memory/directive-lifecycle.js';
 import type { MemoryRankCandidate, MemoryRankKind } from '../wiki/memory-rank.js';
 import type { WikiPage } from '../wiki/types.js';
+import type { ProjectMemory, UserDirective } from '../project-memory/types.js';
 import { ApprovalError, approvedHashesOf, type ApprovedHashes } from '../../features/memory/approvals.js';
 import { globalWikiOf } from '../../features/memory/global.js';
 import { ProjectRegistryError } from '../../features/memory/projects.js';
@@ -147,6 +148,97 @@ function approvedHashesOrNone(root: string): ApprovedHashes {
 }
 
 /**
+ * The approved wiki pages of the project and of the global library as they are now, and how many servable pages still wait for
+ * consent. This is the one consent filter of the session start and of the recall under OMC_MEMORY=1: a page is approved only while
+ * the approval of this computer holds the sha256 of its current file. Its text is the recall summary, or the start of the page text.
+ * The approvals are read once for the call. Unreadable approvals approve nothing, so every servable page waits.
+ */
+export function consentedPagesOf(root: string, now: number): { pages: Candidate[]; waiting: number } {
+  const approved = approvedHashesOrNone(root);
+  const pages: Candidate[] = [];
+  let waiting = 0;
+  const scan = (files: WikiFile[], hashes: ReadonlyMap<string, string>, scope: 'wiki' | 'global'): void => {
+    for (const file of files) {
+      if (!servablePage(file.page, now)) continue;
+      if (hashes.get(file.filename) !== file.sha256) {
+        waiting += 1;
+        continue;
+      }
+      const text = approvedTextOf(file.page);
+      if (text === '') continue;
+      pages.push({
+        id: `${scope}:${stemOf(file.filename)}`,
+        kind: 'wiki',
+        created: dayOf(Date.parse(file.page.frontmatter.created), now),
+        title: file.page.frontmatter.title,
+        text,
+        sha256: sha256Of(text),
+      });
+    }
+  };
+  scan(wikiFilesOf(root), approved.project, 'wiki');
+  scan(wikiFilesOf(globalWikiOf(root)), approved.global, 'global');
+  return { pages, waiting };
+}
+
+/** A project directive with text, its public id, and the time it was written. */
+export interface IdentifiedDirective {
+  id: string;
+  directive: UserDirective;
+  writtenAt: number;
+}
+
+/** The modification time of the project memory file: the time an entry without a timestamp is taken to be written. */
+function memoryMtimeOf(root: string): number {
+  return statSync(readableMemoryPath(root), { throwIfNoEntry: false })?.mtimeMs ?? Date.now();
+}
+
+/**
+ * The directives of the project memory that have text, each with the public id the memory index gives it. A correction is matched
+ * to its directive by this id, so two directives with the same text stay apart. The ids are assigned before any filter, in the order
+ * the memory holds the directives.
+ */
+export function identifiedDirectivesOf(root: string, memory: ProjectMemory | null): IdentifiedDirective[] {
+  const seenIds = new Set<string>();
+  const mtime = memoryMtimeOf(root);
+  const out: IdentifiedDirective[] = [];
+  (memory?.userDirectives ?? []).forEach((directive, index) => {
+    if (typeof directive.directive !== 'string') return;
+    const writtenAt = typeof directive.timestamp === 'number' ? directive.timestamp : mtime;
+    out.push({ id: publicMemoryItemId(seenIds, 'directive', writtenAt, index), directive, writtenAt });
+  });
+  return out;
+}
+
+/**
+ * The project's directives and manual notes as the memory holds them now. A directive is kept while it is active and not conflicted,
+ * a note while it is not conflicted and not empty. They have no approval of their own, so nothing here gates them: the recall
+ * leaves them out under OMC_MEMORY=1, and the session start shows them as before. A missing project memory file yields none.
+ */
+export async function projectRulesOf(root: string, now: number): Promise<Candidate[]> {
+  const out: Candidate[] = [];
+  const add = (id: string, kind: MemoryRankKind, writtenAt: number, title: string, text: string): void => {
+    out.push({ id, kind, created: dayOf(writtenAt, now), title, text, sha256: sha256Of(text) });
+  };
+  const memory = await loadProjectMemory(root);
+  for (const { id, directive, writtenAt } of identifiedDirectivesOf(root, memory)) {
+    if (directive.conflicted) continue;
+    if (!isDirectiveActive(directive, now)) continue;
+    add(id, 'directive', writtenAt, directive.directive, directive.directive);
+  }
+  const seenIds = new Set<string>();
+  const mtime = memoryMtimeOf(root);
+  const timestampOf = (timestamp: unknown): number => (typeof timestamp === 'number' ? timestamp : mtime);
+  (memory?.customNotes ?? []).forEach((note, index) => {
+    if (typeof note.content !== 'string') return;
+    const id = publicMemoryItemId(seenIds, 'note', timestampOf(note.timestamp), index);
+    if (note.conflicted || note.content.trim() === '') return;
+    add(id, 'note', timestampOf(note.timestamp), '', note.content);
+  });
+  return out;
+}
+
+/**
  * Every approved item of the project as it is now. A missing project memory file yields no directives or notes. Under
  * OMC_MEMORY=1 only the wiki pages of the project or of the global library are approved, each when the approval of this computer
  * holds the sha256 of its current file; its text is the recall summary, or the start of the page text when there is none. Claims,
@@ -167,19 +259,8 @@ export async function loadApprovedCandidates(
     if (text !== '') add(id, 'wiki', Date.parse(page.frontmatter.created), page.frontmatter.title, text);
   };
   if (localApproval) {
-    // The approvals are read once for this call. The approval names the file bytes, so a changed file is not approved until it is
-    // approved again.
-    const approved = approvedHashesOrNone(root);
-    for (const file of wikiFilesOf(root)) {
-      if (!servablePage(file.page, now) || approved.project.get(file.filename) !== file.sha256) continue;
-      addPage(`wiki:${stemOf(file.filename)}`, file.page, approvedTextOf(file.page));
-    }
-    for (const file of wikiFilesOf(globalWikiOf(root))) {
-      if (!servablePage(file.page, now) || approved.global.get(file.filename) !== file.sha256) continue;
-      addPage(`global:${stemOf(file.filename)}`, file.page, approvedTextOf(file.page));
-    }
     // A claim, a note and a directive have no approval of their own yet, so under OMC_MEMORY=1 none of them is shown.
-    return out;
+    return consentedPagesOf(root, now).pages;
   }
 
   for (const page of readAllPages(root)) {
@@ -195,24 +276,7 @@ export async function loadApprovedCandidates(
     add(`claim:${claim.frontmatter.id}`, 'wiki', Date.parse(claim.frontmatter.recorded_at), '', summary);
   }
 
-  const memory = await loadProjectMemory(root);
-  const seenIds = new Set<string>();
-  const mtime = statSync(readableMemoryPath(root), { throwIfNoEntry: false })?.mtimeMs ?? Date.now();
-  const timestampOf = (timestamp: unknown): number => (typeof timestamp === 'number' ? timestamp : mtime);
-  (memory?.userDirectives ?? []).forEach((directive, index) => {
-    if (typeof directive.directive !== 'string') return;
-    // The id is assigned for every entry, before the filters, so it matches the memory index.
-    const id = publicMemoryItemId(seenIds, 'directive', timestampOf(directive.timestamp), index);
-    if (directive.conflicted) return;
-    if (!isDirectiveActive(directive, now)) return;
-    add(id, 'directive', timestampOf(directive.timestamp), directive.directive, directive.directive);
-  });
-  (memory?.customNotes ?? []).forEach((note, index) => {
-    if (typeof note.content !== 'string') return;
-    const id = publicMemoryItemId(seenIds, 'note', timestampOf(note.timestamp), index);
-    if (note.conflicted || note.content.trim() === '') return;
-    add(id, 'note', timestampOf(note.timestamp), '', note.content);
-  });
+  out.push(...(await projectRulesOf(root, now)));
   return out;
 }
 

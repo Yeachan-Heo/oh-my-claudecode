@@ -16,12 +16,13 @@ import {
   type MemorySwitchName,
   type RecallMode,
 } from '../../../scripts/lib/memory-switch.cjs';
-import { servablePage, wikiFilesOf } from '../../hooks/memory-recall/candidates.js';
+import { servablePage, wikiFilesOf, type WikiFile } from '../../hooks/memory-recall/candidates.js';
 import { globalWikiDir, memoryIndexPath } from '../../hooks/wiki/memory-index.js';
 import { getWikiDir, listPages } from '../../hooks/wiki/storage.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { approvalStorePath, approvedHashesOf } from './approvals.js';
+import { globalWikiOf } from './global.js';
 import { listProjects, projectRegistryPath, type ProjectEntry } from './projects.js';
 
 // The switches in the order of SWITCH_VARIABLES, which lists the variable of each switch in the order of memory-switch.cjs.
@@ -60,6 +61,10 @@ export interface MemoryCounts {
   readonly consentedProjects: number | null;
   /** File names of the wiki pages that automatic prompts could show and that no approval of this computer covers. Null when the approvals cannot be read. */
   readonly waitingForConsent: string[] | null;
+  /** Pages of the global library; null when OMC_MEMORY is off or the directory has no memory location. */
+  readonly globalWikiPages: number | null;
+  /** The same as waitingForConsent, for the global library: a library page waits until its approval names its current bytes. */
+  readonly waitingForConsentGlobal: string[] | null;
 }
 
 export interface MemoryStatus {
@@ -82,10 +87,9 @@ function isBlank(value: string | undefined): boolean {
  * The wiki pages that automatic prompts could show under OMC_MEMORY=1 and that no approval of this computer covers, by file name.
  * The same pages the recall hook considers, so a page that memory_save wrote and nobody approved is listed.
  */
-function waitingForConsent(root: string): string[] {
-  const approved = approvedHashesOf(root).project;
+function waitingForConsent(files: WikiFile[], approved: ReadonlyMap<string, string>): string[] {
   const waiting: string[] = [];
-  for (const file of wikiFilesOf(root)) {
+  for (const file of files) {
     if (!servablePage(file.page, Date.now()) || approved.get(file.filename) === file.sha256) continue;
     waiting.push(file.filename);
   }
@@ -210,11 +214,21 @@ export function memoryStatus(root: string, env: NodeJS.ProcessEnv = process.env)
     });
   }
 
+  // The library is shown under OMC_MEMORY=1 only, like the consent of its pages.
+  const globalWikiPages = memoryOn && resolvable ? listPages(globalWikiOf(root)).length : null;
   let waiting: string[] | null = null;
+  let waitingGlobal: string[] | null = null;
   if (resolvable) {
     try {
       // Consent is asked only under OMC_MEMORY=1: without it the recall hook shows no page that waits for one.
-      waiting = memoryOn ? waitingForConsent(root) : [];
+      if (memoryOn) {
+        const approved = approvedHashesOf(root);
+        waiting = waitingForConsent(wikiFilesOf(root), approved.project);
+        waitingGlobal = waitingForConsent(wikiFilesOf(globalWikiOf(root)), approved.global);
+      } else {
+        waiting = [];
+        waitingGlobal = [];
+      }
     } catch (error) {
       gaps.push({
         id: 'approvals',
@@ -240,6 +254,8 @@ export function memoryStatus(root: string, env: NodeJS.ProcessEnv = process.env)
       projects: projects === null ? null : projects.length,
       consentedProjects: projects === null ? null : projects.filter((project) => project.consent).length,
       waitingForConsent: waiting,
+      globalWikiPages,
+      waitingForConsentGlobal: waitingGlobal,
     },
     gaps,
   };

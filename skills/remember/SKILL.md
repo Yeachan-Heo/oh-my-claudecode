@@ -16,14 +16,21 @@ Promote durable, reusable knowledge into the right memory surface instead of lea
 
 If `memory_save` is not in your tool list, decision memory is off. Say it once in your reply: `omc features enable memory` turns it on, and a new session applies it. Then follow this skill as usual.
 
-## Memory surfaces
-- **Claude Code auto memory** — ordinary "remember" requests: a preference, a fact about the project, a one-off instruction
-- **Project memory (OMC)** — only rules that have an expiry or a priority, or when the user explicitly asks for project memory
-- **OMC wiki (`memory_save`)** — decisions and conclusions, only when the `memory_save` tool is available (see below)
-- **CLAUDE.md** — stable team rules; when auto memory is disabled (see above), a remember request goes here
-- **Notepad priority** — short high-signal context for the next turns
-- **Notepad working** — temporary active-session notes
-- **Docs / AGENTS / CLAUDE files** — durable instructions and conventions when they truly belong there
+## Memory rule
+<!-- memory-write-rule:start -->
+Memory rule: one fact goes to one place. Choose the place by what the fact is, not by when you learn it.
+- A decision, a conclusion, or a "remember this" about this project: memory_save.
+- A preference of the user, or a fact about a machine or a tool: memory_save with scope "global".
+- A rule with an expiry or a priority: project_memory_add_directive.
+- A standing rule for the whole team: CLAUDE.md, only when the user agrees.
+- The state of the current work: notepad_write_working. It is not long-term memory.
+Save a decision when it is made; do not ask first, unless memory_save returns needs_choice for a similar entry. If the user did not ask to remember it and memory_save is available, the entry waits for approval and is not shown automatically. Tell the user how to approve it.
+A subagent does not save long-term memory. It puts findings in <remember> tags in its final report, and OMC writes each tag to the project notepad. A team worker puts them in its task result. The main session decides what to save long-term.
+If memory_save is not available, use Claude Code auto memory for the first two kinds. If auto memory is off too, use CLAUDE.md when the user agrees.
+Never copy one fact to a second place, and never edit files under .omc by hand to save memory.
+<!-- memory-write-rule:end -->
+
+Durable instructions go to docs, AGENTS or CLAUDE files when they belong there.
 
 ## Workflow
 1. Gather the relevant session findings.
@@ -36,30 +43,27 @@ If `memory_save` is not in your tool list, decision memory is off. Say it once i
    - durable project fact
    - duplicate / stale / conflicting information
    - temporary working note (notepad, not project memory)
-3. Propose the best destination for each item.
-4. Write or update only the appropriate memory surface.
-5. Call out duplicates or conflicts that should be cleaned up.
+3. Write or update each item only in the place the memory rule names.
+4. Call out duplicates or conflicts that should be cleaned up.
 
 ## Decisions with memory_save
 
-Use this only when `memory_save` is in your tool list. Without it, use the places above.
+Use this only when `memory_save` is in your tool list.
 
 1. Save a decision or a conclusion. An incident conclusion has four parts: situation, action, result, conclusion. Set `decided_at` to the day the decision was made.
-2. Before saving, call `memory_save` with `preview: true`. Show the user the place, the text and any similar entries.
-3. If there are similar entries, ask the user which applies:
-   - `replaces: <id>` when the new decision changes the old one;
+2. Call `memory_save` with the fields. One call saves, unless similar entries exist. Similar entries are searched in this project and in the global library.
+3. If the result is `needs_choice`, nothing was written. Show the user the place, the text and the similar entries, then ask which applies:
+   - `replaces: <id>` when the new decision changes the old one. The id must be an entry of the same store; for an entry of the other library, use `keep_both`;
    - `keep_both: true` when they are different decisions.
    Never choose `replaces` from similarity alone.
-4. Save with the same fields and your choice. When you replace, pass `expected_revision` from the preview. On `stale_preview`, the entry changed: show the new preview and ask again.
+4. Repeat the call with the same fields and your choice. When you replace, pass `expected_revision` from the preview. On `stale_preview`, the entry changed: show the new preview and ask again.
 5. If `memory_save` refuses (for example, the project is unclear), report the reason. Do not write the fact to another store instead.
-6. Use `scope: "global"` only when the user asks for a rule that holds for every project. Call `memory_save` with `scope: "global"` and `preview: true`, then show the user the place and the text. After the user agrees, repeat the same call with the same `title` and `content`, and the `preview_token` from the preview. Without that token the save is refused. A global entry is not approved by this session, so its result has `approved: false`.
+6. Global entries (`scope: "global"`) are saved at once. When the result's `approved` is `false`, show the user its `commands` so they can approve or revoke the entry. In a directory with no project, a global save is refused; report it.
 
 A similar Claude Code note is shown in the preview. Never copy its text. Replacing it records its path and hash; the note itself is not edited.
 
 ## Rules
-- Do not dump everything into one store.
-- Choose the store by kind: decisions and conclusions go to `memory_save` when it is available; ordinary remember requests go to Claude Code auto memory, stable team rules go to CLAUDE.md, and OMC project memory is used only for rules with an expiry or priority, or on an explicit request. Auto memory counts as disabled when this session gives no auto memory store (no auto memory instructions or directory are provided); then use CLAUDE.md.
-- Prefer notepad for short-lived working context.
+- Auto memory counts as disabled when this session gives no auto memory store (no auto memory instructions or directory are provided).
 - Keep entries concise and actionable.
 - If something is uncertain, mark it as uncertain rather than storing it as fact.
 - When the destination is a user memory note (a file under
@@ -68,8 +72,7 @@ A similar Claude Code note is shown in the preview. Never copy its text. Replaci
   `metadata.expires` for dated state, and set `metadata.lastVerified` when
   you checked the note against the repository or system. For a repeated
   user correction, record the `count` field as described in `correct` (load it through `skill-router`).
-  The `metadata.*` fields and `count` are a convention for the note; the agent
-  that reads the note follows it, and no OMC code reads these fields.
+  The `metadata.*` fields and `count` are a convention for the note; no OMC code reads them.
 - Do not store failures that are environment-dependent, such as a missing binary or absent credentials. They describe the machine at that moment, not the project.
 - Do not store a negative claim such as "tool X does not work". Store the fix that made it work, so the next reader gets a method instead of a dead end.
 - Do not store transient errors that went away on a retry.
@@ -81,5 +84,5 @@ A similar Claude Code note is shown in the preview. Never copy its text. Replaci
 - What was stored
 - Where it was stored
 - Any duplicates/conflicts found
-- For `memory_save`: the id, and whether it replaced an entry, kept both, or went to the global library
+- For `memory_save`: the id, the place, `approved`, and whether it replaced, kept both, was `unchanged`, or went to the global library
 

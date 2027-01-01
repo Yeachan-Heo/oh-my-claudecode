@@ -19,6 +19,7 @@ import { resolveMemoryUtilityRoot, resolveSessionMemoryRoot } from '../project-m
 import { refreshIndex } from '../wiki/memory-index.js';
 import { memoryEgress } from '../../lib/external-policy.js';
 import { recordUserRequest } from '../../features/memory/confirmation.js';
+import { composeMemoryContext, type MemoryContext } from '../memory-context/index.js';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 
 /** The internal budget of one prompt turn; the hook entry in hooks/hooks.json allows 8 s. */
@@ -189,6 +190,26 @@ export async function refreshMemoryIndex(root: string | null, cwd?: string): Pro
 /** The external memory context of a session start (claude-mem), framed as untrusted data; null when none, or when the budget ends first. The request itself ends at the budget too. */
 export function sessionStartExternal(input: { cwd: string; env?: NodeJS.ProcessEnv; budgetMs: number }): Promise<string | null> {
   return within(externalSessionStartText(input.cwd, input.env ?? process.env, input.budgetMs), input.budgetMs, null);
+}
+
+export { composeMemoryContext };
+
+/**
+ * The memory context of a session start (composeMemoryContext), or null when it fails or the budget ends first. The caller calls the
+ * result's commit() once the blocks are written out; nothing is recorded as shown before that.
+ */
+export function sessionStartMemory(input: {
+  cwd: string;
+  sessionId: string;
+  env?: NodeJS.ProcessEnv;
+  summary?: string;
+  budgetMs: number;
+}): Promise<MemoryContext | null> {
+  return within<MemoryContext | null>(
+    composeMemoryContext({ moment: 'start', cwd: input.cwd, sessionId: input.sessionId, env: input.env ?? process.env, summary: input.summary }),
+    input.budgetMs,
+    null,
+  );
 }
 
 /** The list of items injected in this session, for the summary before a compaction. Only with OMC_MEMORY_RECALL=on. */

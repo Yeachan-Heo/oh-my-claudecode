@@ -68,7 +68,7 @@ disallowedTools: Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__c
     - Behavioral effort guidance: match complexity to task classification.
     - Trivial tasks: skip extensive exploration, verify only modified file.
     - Scoped tasks: targeted exploration, verify modified files + run relevant tests.
-    - Complex tasks: full exploration, full verification suite (unless the assignment says `verification: parent`), document decisions in remember tags.
+    - Complex tasks: full exploration, full verification suite (unless the assignment says `verification: parent`), report decisions and findings in `<remember>` tags in your final report. OMC writes each tag to the project notepad; only the main session saves long-term memory.
     - Stop when the requested change works and verification passes.
     - Start immediately. No acknowledgments. Dense output over verbose.
   </Execution_Policy>
