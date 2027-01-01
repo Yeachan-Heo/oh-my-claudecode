@@ -439,11 +439,21 @@ export function keepsLinesOf(repoRoot: string, commit: string, base: string, lea
   const isFromCommit = (file: string, line: string): boolean => (
     (inherited ??= inheritedLines(repoRoot, commit, tip)).get(file)?.has(line) === true
   );
+  // Beside it the worker only edited lines that the leader has, and added none: the line is not part of new code.
+  const isBesideEdits = (file: string, line: string, dropped: string[]): boolean => {
+    const path = pathOfHeader(repoRoot, leaderSha, tip, file);
+    return path !== undefined && hunksOf(repoRoot, leaderSha, tip, path).some(({ start, end, text }) => {
+      const lines = text.split('\n').filter((other) => other.startsWith('+')).map((other) => other.slice(1).trim());
+      return lines.includes(line) && lines.filter((other) => !dropped.includes(other)).length <= end - start;
+    });
+  };
+  const isInherited = (file: string, line: string, others: string[]): boolean => isFromCommit(file, line)
+    && (line === '' || others.every((other) => other === '' || hasLine(repoRoot, leaderSha, other)) || isBesideEdits(file, line, others));
   return keptLines(repoRoot, `${commit}^`, commit, tip, true).some(([file, line]) => {
     const lines = own.get(file)?.flat() ?? [];
     if (line !== '' && !word(line) && lines.some(word) && !isFromCommit(file, line)) return false;
     return [added, notInLeader].every((byFile) => byFile.get(file)?.flat().includes(line))
-      && ((line !== '' && !isCommonLine(repoRoot, line, new Set(lines), notInLeader.get(file)!, leaderSha)) || isFromCommit(file, line));
+      && ((line !== '' && !isCommonLine(repoRoot, line, new Set(lines), notInLeader.get(file)!, leaderSha)) || isInherited(file, line, lines));
   });
 }
 
@@ -683,8 +693,8 @@ function pathOfHeader(repoRoot: string, from: string, to: string, header: string
 }
 
 /**
- * Whether the change `base..tip` adds a line that the worker copied to another file while it had this commit, also a single one, and also if
- * it edited the copy later. The history shows it: a commit of the worker adds the line to that file while the file of this commit has it. The
+ * Whether the change `base..tip` adds a line that the worker copied to another place while it had this commit, also a single one, and also if
+ * it edited the copy later. The history shows it: a commit of the worker adds the line there while the file of this commit has it. The
  * same line written after the worker took the removal is its own. A line that the leader still has is not withdrawn. One that the repository
  * had before this commit, that imports something, or that has only keywords, such as `return undefined;`, says nothing.
  */
@@ -692,7 +702,7 @@ export function copiesLinesOf(repoRoot: string, commit: string, base: string, le
   const canTell = (line: string): boolean => isTelling(line) && !IMPORT_LINE.test(line)
     && (line.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? []).some((word) => !KEYWORDS.has(word));
   const files = Array.from(changedPaths(repoRoot, `${commit}^`, commit).keys()).flatMap((path) => (
-    Array.from(addedByFile(repoRoot, `${commit}^`, commit, 0, [path]), ([header, hunks]) => ({ path, header, lines: hunks.flat().filter(canTell) }))
+    Array.from(addedByFile(repoRoot, `${commit}^`, commit, 0, [path]).values(), (hunks) => ({ path, lines: hunks.flat().filter(canTell) }))
   )).filter(({ lines }) => lines.length > 0);
   if (files.length === 0) return false;
   const added = new Set(addedLines(repoRoot, base, tip).flat(2));
@@ -737,7 +747,7 @@ export function copiesLinesOf(repoRoot: string, commit: string, base: string, le
       return Array.from(first ?? []).some(([target, hunks]) => {
         const lines = new Set(hunks.flat());
         const inOthers = others.map((other) => new Set(other.get(target)?.flat()));
-        const copied = new Set(files.filter(({ header }) => header !== target).flatMap(({ path, lines: dropped }) => dropped.filter((line) => (
+        const copied = new Set(files.flatMap(({ path, lines: dropped }) => dropped.filter((line) => (
           lines.has(line) && inOthers.every((other) => other.has(line)) && parents.some((parent) => has(parent, path, line))
         ))));
         return copied.size > 0
