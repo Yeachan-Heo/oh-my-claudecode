@@ -705,7 +705,7 @@ function pathOfHeader(repoRoot: string, from: string, to: string, header: string
 /**
  * Whether the change `base..tip` adds a line that the worker copied to another place while it had this commit, also a single one, and also if
  * it edited the line before or the copy later. The history shows it: a commit of the worker adds the line there while the file of this commit has it. The
- * same line written after the worker took the removal is its own. The worker can have renamed the file first. A line that the leader still has is not withdrawn. One that the repository
+ * same line written after the worker took the removal is its own. The worker can have renamed the file first, or copied the line again from a copy. A line that the leader still has is not withdrawn. One that the repository
  * had before this commit, that imports something, or that has only keywords, such as `return undefined;`, says nothing.
  */
 export function copiesLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
@@ -769,20 +769,59 @@ export function copiesLinesOf(repoRoot: string, commit: string, base: string, le
         && followedLinesIn(hunksOf(repoRoot, base, tip, name), kept).some(({ line, first }) => line !== first && isWithdrawn(first));
     });
   };
-  return git(repoRoot, 'rev-list', '--parents', '--ancestry-path', `${commit}..${tip}`, `^${leaderSha}`).toString('utf-8').split('\n').filter(Boolean)
+  // Partial copies of a dropped line that a later commit can copy or edit again.
+  const partials: Array<ReturnType<typeof followLines>> = [];
+  let partialLines = new Map<string, Set<string>>();
+  const copiedInPartial = (parent: string, line: string): boolean => {
+    let found = partialLines.get(parent);
+    if (!found) {
+      found = new Set<string>();
+      for (const partial of partials) {
+        for (const [path, places] of partial.get(parent) ?? []) {
+          for (const place of places.keys()) {
+            const current = linesOf(parent, path)[place - 1];
+            if (current !== undefined && canTell(current)) found.add(current);
+          }
+        }
+      }
+      partialLines.set(parent, found);
+    }
+    return found.has(line);
+  };
+  return git(repoRoot, 'rev-list', '--topo-order', '--parents', '--ancestry-path', `${commit}..${tip}`, `^${leaderSha}`).toString('utf-8').split('\n').filter(Boolean).reverse()
     .some((entry) => {
       const [sha, ...parents] = entry.split(' ') as [string, ...string[]];
       // A merge adds only what none of its parents has.
       const [first, ...others] = parents.map((parent) => addedByFile(repoRoot, parent, sha));
-      return Array.from(first ?? []).some(([target, hunks]) => {
+      const seeds = new Map<string, Map<number, string>>();
+      const kept = Array.from(first ?? []).some(([target, hunks]) => {
         const lines = new Set(hunks.flat());
         const inOthers = others.map((other) => new Set(other.get(target)?.flat()));
-        const copied = new Set(files.flatMap(({ path, lines: dropped }) => dropped.filter((line) => (
-          lines.has(line) && inOthers.every((other) => other.has(line)) && parents.some((parent) => namesIn(parent, path).some((name) => linesOf(parent, name).includes(line)))
-        ))));
+        const copied = new Set(Array.from(lines).filter((line) => inOthers.every((other) => other.has(line))
+          && (files.some(({ path, lines: dropped }) => dropped.includes(line)
+            && parents.some((parent) => namesIn(parent, path).some((name) => linesOf(parent, name).includes(line))))
+            || parents.some((parent) => copiedInPartial(parent, line)))));
         for (const line of parents.flatMap(editedIn)) if (lines.has(line) && inOthers.every((other) => other.has(line))) copied.add(line);
-        return copied.size > 0
-          && (Array.from(copied).some((line) => added.has(line) && isWithdrawn(line)) || keepsEdited(parents[0]!, sha, target, copied));
+        if (copied.size === 0) return false;
+        if (Array.from(copied).some((line) => added.has(line) && isWithdrawn(line)) || keepsEdited(parents[0]!, sha, target, copied)) return true;
+        const path = pathOfHeader(repoRoot, parents[0]!, sha, target);
+        if (path !== undefined) {
+          const places = new Map<number, string>();
+          for (const { to, text } of hunksOf(repoRoot, parents[0]!, sha, path)) {
+            text.split('\n').filter((line) => line.startsWith('+')).forEach((line, i) => {
+              const own = line.slice(1).trim();
+              if (copied.has(own)) places.set(to + i, own);
+            });
+          }
+          if (places.size > 0) seeds.set(path, places);
+        }
+        return false;
       });
+      if (kept) return true;
+      if (seeds.size > 0) {
+        partials.push(followLines(repoRoot, sha, seeds, tip));
+        partialLines = new Map<string, Set<string>>();
+      }
+      return false;
     });
 }

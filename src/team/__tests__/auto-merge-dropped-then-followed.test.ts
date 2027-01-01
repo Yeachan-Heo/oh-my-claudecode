@@ -1,12 +1,12 @@
 // The leader drops lines and their removal. The worker had changed, moved or copied one of them before it took the removal.
 import { describe, expect, it } from 'vitest';
-import { writeFileSync } from 'node:fs';
+import { unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { commit, config, fixture, git, leaderFiles, poll, start, useDroppedCommitFixture } from './helpers/dropped-commit-fixture.js';
 
 const far = Array.from({ length: 24 }, (_, i) => `const value${i} = ${i};`);
 const text = (...lines: string[]): string => `${lines.join('\n')}\n`;
-type Files = Record<string, string>;
+type Files = Record<string, string | null>;
 
 describe('dropped leader lines that the worker changed in several steps', () => {
   useDroppedCommitFixture();
@@ -17,7 +17,14 @@ describe('dropped leader lines that the worker changed in several steps', () => 
    */
   async function run({ before, dropped, edits, kept, later = [] }: { before: string; dropped: string; edits: Files[]; kept: string; later?: Files[] }): Promise<string> {
     const cwd = fixture.workers[0]!.worktreePath;
-    const commitAll = (files: Files): void => { for (const [path, content] of Object.entries(files)) commit(cwd, path, content); };
+    const commitAll = (files: Files): void => {
+      for (const [path, content] of Object.entries(files)) {
+        if (content === null) unlinkSync(join(cwd, path));
+        else writeFileSync(join(cwd, path), content);
+      }
+      git(cwd, 'add', '-A');
+      git(cwd, 'commit', '-q', '--allow-empty', '-m', 'Change files');
+    };
     commit(config.repoRoot, 'x.ts', before);
     git(cwd, 'reset', '--hard', config.leaderBranch);
     const base = fixture.getBranchSha(config.leaderBranch);
@@ -48,6 +55,7 @@ describe('dropped leader lines that the worker changed in several steps', () => 
   const list = (...entries: string[]): string => text('const modes = [', ...entries, '];');
   const yaml = (...blank: string[]): string => text('text: |', '  first', ...blank, '  second');
   const own = (line: string): string => text('export function own(items: number[]) {', `  ${line}`, '}');
+  const inFinal = (line: string): string => text('export function final(items: number[]) {', `  ${line}`, '}');
 
   it.each([
     ['edited a line and then copied it to another file', {
@@ -58,6 +66,11 @@ describe('dropped leader lines that the worker changed in several steps', () => 
       before: plain, dropped: block('const leaderSecond = items[1];'), kept: plain,
       edits: [{ 'x.ts': block('const leaderSecond = items[2];') }, { 'x.ts': block('const leaderSecond = items[3];') },
         { 'own.ts': own('const leaderSecond = items[3];') }, { 'own.ts': own('const leaderSecond = items[4];') }],
+    }],
+    ['copied an edited line again and deleted the copy that had it', {
+      before: plain, dropped: block('const leaderSecond = items[1];'), kept: plain,
+      edits: [{ 'own.ts': own('const leaderSecond = items[1];') }, { 'own.ts': own('const leaderSecond = items[2];') }],
+      later: [{ 'final.ts': inFinal('const leaderSecond = items[2];'), 'own.ts': null }],
     }],
     ['moved a separator to another place and then changed it', {
       before: text('first', ...far, 'last'), dropped: text('first', '===', ...far, 'last'), kept: text('first', ...far, '---', 'last'),
