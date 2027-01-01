@@ -113,6 +113,17 @@ describe('omc memory copies of one entry', () => {
     expect(readFileSync(snapshotPath(without.name), 'utf8')).toBe(withoutBytes);
   });
 
+  it('keeps the raw header line of a snapshot, with the digest of its git common directory, when it removes the entry', () => {
+    writeAlphaAndBeta();
+    const holding = runMemoryBackup({ projectRoot: project, now: at(1) });
+    const rawHeader = readFileSync(snapshotPath(holding.name), 'utf8').split('\n', 1)[0];
+    expect(JSON.parse(rawHeader)).toHaveProperty('gitCommonDirSha256', expect.any(String));
+
+    purgeCopies(listCopies(project, 'alpha.md'));
+
+    expect(readFileSync(snapshotPath(holding.name), 'utf8').split('\n', 1)[0]).toBe(rawHeader);
+  });
+
   it('removes the entry from the index and the log of the snapshot, not only from its page', () => {
     writeAlphaAndBeta();
     const holding = runMemoryBackup({ projectRoot: project, now: at(1) });

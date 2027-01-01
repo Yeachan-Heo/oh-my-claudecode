@@ -268,9 +268,8 @@ When a first setup fails after it has created a trunk and cannot remove that tru
 
 If Twilio or LiveKit refuses, or a step fails, remove stops there and keeps the settings. The message says so. Run
 `omc phone remove` again to finish. One exception is an install that never finished, whose `calls.json` has no trunk id.
-When its trunks cannot be removed, remove still deletes the phone files, because a second remove could no longer find
-those trunks. It prints the trunks to delete by hand (the SIP trunk and the credential list `omc-phone` in the Twilio
-console, and the outbound trunk `omc-phone-twilio` in LiveKit), then exits with code 1. The same happens when the phone's
+When its trunks cannot be removed, remove asks `Delete the phone files anyway? (yes/no)`. Only `yes` deletes the files, because setup refuses to run while they stay; after `yes` a second remove cannot find those trunks, so it prints the trunks to delete by hand (the SIP trunk and the credential list `omc-phone` in the Twilio
+console, and the outbound trunk `omc-phone-twilio` in LiveKit), then exits with code 1; any other answer keeps the settings. The same question comes when the phone's
 Python environment is missing and the install never finished. The settings are kept when the Twilio Auth Token is empty,
 and after any failure of an install that did finish.
 

@@ -9,7 +9,8 @@ import { wikiHandler } from '../ingest.js';
 import { ChatRegistry, slugify } from '../projects.js';
 import { DEFAULT_WINDOW_OPTIONS, WindowCollector, type ChatWindow } from '../windows.js';
 import { readReplayFile } from '../sources/replay.js';
-import { readAllPages } from '../../../hooks/wiki/storage.js';
+import { getWikiDir, readAllPages, resolvePageFilename } from '../../../hooks/wiki/storage.js';
+import { ingestKnowledge } from '../../../hooks/wiki/ingest.js';
 import type { ChatEvent, ChatSource } from '../types.js';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/two-chats.jsonl', import.meta.url));
@@ -277,6 +278,7 @@ describe('model extraction', () => {
       sourceId: 'imessage',
       registry,
       contacts: {},
+      log: () => {},
       extract: async () => 'Decision: Saturday at 13:00 at Mala.',
     }));
     observer.accept(event({ id: 'm1', ts: T0, text: 'Lunch on Saturday at 13:00?' }), T0);
@@ -287,6 +289,28 @@ describe('model extraction', () => {
     expect(page).toBeDefined();
     expect(page!.frontmatter.tags).toEqual(expect.arrayContaining(['chat', project.slug]));
     expect(page!.content).toContain('Decision: Saturday at 13:00 at Mala.');
+  });
+
+  it('logs the unreadable tags that a window replaces on an existing chat page', async () => {
+    const registry = new ChatRegistry(join(root, 'observer', 'chats.json'));
+    const chat = registry.projectFor('imessage', 'chat-a', 'Weekend crew');
+    ingestKnowledge(root, { title: chat.project, content: 'Earlier notes.', tags: ['chat', chat.slug], category: 'reference' });
+    const file = join(getWikiDir(root), resolvePageFilename(root, chat.project));
+    writeFileSync(file, readFileSync(file, 'utf-8').replace(/^tags: .*$/m, 'tags:\n  key: value'));
+    const logs: string[] = [];
+    const observer = observerWith(wikiHandler({
+      root,
+      sourceId: 'imessage',
+      registry,
+      contacts: {},
+      log: message => { logs.push(message); },
+      extract: async () => 'Decision: Saturday at 13:00 at Mala.',
+    }));
+    observer.accept(event({ id: 'm1', ts: T0, text: 'Lunch on Saturday at 13:00?' }), T0);
+    observer.drain();
+    await observer.settle();
+    expect(logs.join('\n')).toMatch(/Warning: \S+: unreadable tags replaced by this ingest/);
+    expect(logs.join('\n')).toContain(JSON.stringify(['tags:', '  key: value']));
   });
 });
 

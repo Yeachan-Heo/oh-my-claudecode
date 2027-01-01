@@ -14,6 +14,11 @@ export interface BackupHeader {
   projectId: string;
   /** The checkout identity the backup was taken in, as checkoutIdentityOf names it (`.` or `worktrees/<name>`), when the backup is per checkout (memory snapshots). Absent otherwise. */
   checkout?: string;
+  /**
+   * The SHA-256 (hex) of the realpath of the common git directory of the repository the backup was taken in, when git can name it. A checkout
+   * of a memory snapshot is judged gone only in the repository whose digest matches. Absent on backups written before the field existed.
+   */
+  gitCommonDirSha256?: string;
 }
 
 /** The places a backup reads from. */

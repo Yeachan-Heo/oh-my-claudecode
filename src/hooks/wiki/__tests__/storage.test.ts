@@ -526,6 +526,34 @@ body`);
       expect(parsed!.frontmatter.extra).toEqual(['supersedes:', '  - a: [']);
     });
 
+    it('reads an empty aliases, links or merged_from key as an empty list, and keeps no raw line of it', () => {
+      const parsed = parseFrontmatter(`---
+title: T
+aliases:
+links:
+merged_from:
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+body`);
+
+      expect(parsed!.frontmatter.aliases ?? []).toEqual([]);
+      expect(parsed!.frontmatter.links).toEqual([]);
+      expect(parsed!.frontmatter.merged_from ?? []).toEqual([]);
+      expect(parsed!.frontmatter.extra).toBeUndefined();
+    });
+
+    it('reads an empty key in a CRLF page as an empty list, and writes no empty key line back', () => {
+      const raw = ['---', 'title: T', 'aliases:', 'links:', 'created: 2025-01-01T00:00:00.000Z', 'updated: 2025-01-01T00:00:00.000Z', '---', 'body'].join('\r\n');
+      const parsed = parseFrontmatter(raw);
+
+      expect(parsed!.frontmatter.links).toEqual([]);
+      expect(parsed!.frontmatter.extra).toBeUndefined();
+      const written = serializePage({ filename: 'x.md', frontmatter: parsed!.frontmatter, content: parsed!.content });
+      expect(written).not.toMatch(/^(aliases|links|merged_from):$/m);
+      expect(parseFrontmatter(written)!.frontmatter.extra).toBeUndefined();
+    });
+
     it('reads a quoted " #" item and a comment line in a block list, and writes the items', () => {
       const parsed = parseFrontmatter(`---
 title: T

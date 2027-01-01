@@ -899,6 +899,199 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(fs.existsSync(wikiPath('archive/southeast-university.md'))).toBe(true);
   });
 
+  it('refuses a merge of a page whose relations line it cannot read, and changes neither file', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.', {
+      relations: [{ rel: 'OWNS', to: 'billing.md', source: 'notes.md', evidence: 'Alice owns billing' }],
+    });
+    const text = fs.readFileSync(wikiPath('seu.md'), 'utf-8');
+    fs.writeFileSync(wikiPath('seu.md'), text.replace('\n---\n', '\nrelations: [not json\n---\n'));
+    const survivorBefore = sha256Hex(fs.readFileSync(wikiPath('seu.md')));
+    const otherBefore = sha256Hex(fs.readFileSync(wikiPath('southeast-university.md')));
+
+    expect(() => runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-raw-relations',
+      reason: 'same university',
+    })).toThrow(/seu\.md: relations line in page is not valid JSON; fix it by hand; merge refused/);
+
+    expect(sha256Hex(fs.readFileSync(wikiPath('seu.md')))).toBe(survivorBefore);
+    expect(sha256Hex(fs.readFileSync(wikiPath('southeast-university.md')))).toBe(otherBefore);
+    expect(fs.existsSync(wikiPath('archive/southeast-university.md'))).toBe(false);
+  });
+
+  /** Replaces the line of `key` in a page with `raw`, or adds `raw` to its frontmatter when the page has no such line. */
+  function setKeyLines(filename: string, key: string, raw: string): void {
+    const file = wikiPath(filename);
+    const text = fs.readFileSync(file, 'utf-8');
+    const line = new RegExp(`^${key}: .*$`, 'm');
+    fs.writeFileSync(file, line.test(text) ? text.replace(line, raw) : text.replace('\n---\n', `\n${raw}\n---\n`));
+  }
+
+  /** Puts a raw block under `key` in a page: a mapping where a list is expected, which this version cannot read. */
+  function setUnreadableList(filename: string, key: string): void {
+    setKeyLines(filename, key, `${key}:\n  key: value`);
+  }
+
+  it.each([
+    ['aliases', 'seu.md'],
+    ['aliases', 'southeast-university.md'],
+    ['links', 'seu.md'],
+    ['merged_from', 'seu.md'],
+  ])('refuses a merge of a page whose %s line it cannot read (%s), and changes neither file', (key, unreadablePage) => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    setUnreadableList(unreadablePage, key);
+    const survivorBefore = sha256Hex(fs.readFileSync(wikiPath('seu.md')));
+    const otherBefore = sha256Hex(fs.readFileSync(wikiPath('southeast-university.md')));
+
+    expect(() => runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: `req-merge-raw-${key}-${unreadablePage}`,
+      reason: 'same university',
+    })).toThrow(`${unreadablePage}: ${key} line in page is not a list this version reads; write it as ${key}: ["..."] or delete the line; merge refused`);
+
+    expect(sha256Hex(fs.readFileSync(wikiPath('seu.md')))).toBe(survivorBefore);
+    expect(sha256Hex(fs.readFileSync(wikiPath('southeast-university.md')))).toBe(otherBefore);
+    expect(fs.existsSync(wikiPath('archive/southeast-university.md'))).toBe(false);
+  });
+
+  it('refuses a merge of a merged page whose relations line it cannot read, and changes neither file', () => {
+    // Guard: the merged page is refused on a relations line before the change too.
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.', {
+      relations: [{ rel: 'OWNS', to: 'billing.md', source: 'notes.md', evidence: 'Alice owns billing' }],
+    });
+    setKeyLines('southeast-university.md', 'relations', 'relations: [not json');
+    const survivorBefore = sha256Hex(fs.readFileSync(wikiPath('seu.md')));
+    const otherBefore = sha256Hex(fs.readFileSync(wikiPath('southeast-university.md')));
+
+    expect(() => runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-raw-relations-other',
+      reason: 'same university',
+    })).toThrow(/southeast-university\.md: relations line in page is not valid JSON; fix it by hand; merge refused/);
+
+    expect(sha256Hex(fs.readFileSync(wikiPath('seu.md')))).toBe(survivorBefore);
+    expect(sha256Hex(fs.readFileSync(wikiPath('southeast-university.md')))).toBe(otherBefore);
+    expect(fs.existsSync(wikiPath('archive/southeast-university.md'))).toBe(false);
+  });
+
+  it.each(['links', 'merged_from'])('merges when the merged page holds a raw %s line, and archives the page unchanged', key => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    setUnreadableList('southeast-university.md', key);
+    const otherBefore = sha256Hex(fs.readFileSync(wikiPath('southeast-university.md')));
+
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: `req-merge-other-raw-${key}`,
+      reason: 'same university',
+    });
+
+    expect(sha256Hex(fs.readFileSync(wikiPath('archive/southeast-university.md')))).toBe(otherBefore);
+    expect(readPage(tempDir, 'seu.md')?.frontmatter.merged_from).toEqual(['southeast-university.md']);
+  });
+
+  it.each([
+    ['aliases', 'seu.md'],
+    ['aliases', 'southeast-university.md'],
+    ['links', 'seu.md'],
+    ['links', 'southeast-university.md'],
+    ['merged_from', 'seu.md'],
+    ['merged_from', 'southeast-university.md'],
+  ])('merges when the %s key of %s has no value, as an empty list', (key, emptyPage) => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    setKeyLines(emptyPage, key, `${key}:`);
+
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: `req-merge-empty-${key}-${emptyPage}`,
+      reason: 'same university',
+    });
+
+    expect(fs.existsSync(wikiPath('archive/southeast-university.md'))).toBe(true);
+    expect(readPage(tempDir, 'seu.md')?.frontmatter.merged_from).toEqual(['southeast-university.md']);
+  });
+
+  it('merges pages saved with CRLF line endings and one-line lists', () => {
+    // Guard: readable before the change too; it pins that CRLF and one-line lists are not refused.
+    seed('seu.md', 'seu', 'SEU is a university.', { aliases: ['SEU'] });
+    seed('southeast-university.md', 'Southeast University', 'The same university.', {
+      aliases: ['Southeast'],
+      merged_from: ['old.md'],
+    });
+    for (const filename of ['seu.md', 'southeast-university.md']) {
+      fs.writeFileSync(wikiPath(filename), fs.readFileSync(wikiPath(filename), 'utf-8').replace(/\n/g, '\r\n'));
+    }
+
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-crlf-one-line',
+      reason: 'same university',
+    });
+
+    expect(fs.existsSync(wikiPath('archive/southeast-university.md'))).toBe(true);
+    expect(readPage(tempDir, 'seu.md')?.frontmatter.aliases).toEqual(expect.arrayContaining(['SEU', 'Southeast']));
+    expect(readPage(tempDir, 'seu.md')?.frontmatter.merged_from).toEqual(['southeast-university.md']);
+  });
+
+  it('keeps an unreadable links line of a page that the merge redirects to the survivor', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    seed('ana.md', 'Ana', 'Ana studies at [[Southeast University]].');
+    setUnreadableList('ana.md', 'links');
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-redirect-raw-links',
+      reason: 'same university',
+    });
+
+    const ana = fs.readFileSync(wikiPath('ana.md'), 'utf-8');
+    expect(ana).toContain('Ana studies at [[seu]].');
+    expect(ana).toContain('\nlinks:\n  key: value\n');
+  });
+
+  it('undo of a merge keeps the unreadable links line of a third page', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    seed('ana.md', 'Ana', 'Ana studies at [[Southeast University]].');
+    setUnreadableList('ana.md', 'links');
+    const anaBefore = readPage(tempDir, 'ana.md')?.content;
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-third-links',
+      reason: 'same university',
+    });
+
+    runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-third-links',
+      requestId: 'req-undo-third-links',
+      reason: 'merged by mistake',
+    });
+
+    expect(readPage(tempDir, 'ana.md')?.content).toBe(anaBefore);
+    expect(fs.readFileSync(wikiPath('ana.md'), 'utf-8')).toContain('\nlinks:\n  key: value\n');
+  });
+
   it('keeps a dead quote of the merged page out of the survivor and out of the graph', () => {
     seed('seu.md', 'seu', 'SEU is a university.');
     seed('billing.md', 'Billing', 'Billing is run by the finance team.');
@@ -1358,6 +1551,25 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(rewritten?.origin).toBe('agent');
     expect(rewritten?.evidence).toBeUndefined();
     expect(rewritten?.about).toBeUndefined();
+  });
+
+  it('correct keeps a scalar about as the raw line it was written as', () => {
+    seed('auth.md', 'Auth', 'old text');
+    const text = fs.readFileSync(wikiPath('auth.md'), 'utf-8');
+    fs.writeFileSync(wikiPath('auth.md'), text.replace('\n---\n', '\nabout: tekst\n---\n'));
+
+    runWikiLifecycle(tempDir, {
+      action: 'correct',
+      page: 'auth.md',
+      title: 'Auth v2',
+      content: 'new text',
+      expectedRevision: 1,
+      requestId: 'req-correct-scalar-about',
+      reason: 'fixed the flow',
+    });
+
+    expect(fs.readFileSync(wikiPath('auth-v2.md'), 'utf-8')).toContain('\nabout: tekst\n');
+    expect(readPage(tempDir, 'auth-v2.md')?.frontmatter.extra).toContain('about: tekst');
   });
 
   it('correct refuses a decision day before the page holds from, a later day and an impossible day, and changes nothing', () => {

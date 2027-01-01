@@ -424,6 +424,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'CODE_POINTERS',
     'REPO_MAP',
     'HASHLINE',
+    'HOME',
     'LSP_DAEMON',
     'LSP_APPLY',
     'GREP_CONTEXT',

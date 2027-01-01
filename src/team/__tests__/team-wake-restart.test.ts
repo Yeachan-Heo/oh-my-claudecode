@@ -120,7 +120,8 @@ vi.mock('../team-leader.js', async (importOriginal) => ({
 vi.mock('../team-owner-epoch.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../team-owner-epoch.js')>()),
   isProcessIdentityDead: (owner: { pid: number }) => owner.pid === 999_999,
-  currentProcessStartIdentity: () => 'linux:4242',
+  currentProcessStartIdentity: () => (process.platform === 'darwin' ? 'darwin:4242:1'
+    : process.platform === 'win32' ? 'win32:4242' : 'linux:4242'),
 }));
 
 vi.mock('../runtime-owner-client.js', async (importOriginal) => ({

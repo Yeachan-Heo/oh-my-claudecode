@@ -47,6 +47,7 @@ import {
   writePageUnsafe,
   type WikiRoot,
 } from './storage.js';
+import { unreadableRelationsReason } from './relations.js';
 import { WIKI_SCHEMA_VERSION, type WikiCategory, type WikiOrigin, type WikiPage, type WikiPageFrontmatter } from './types.js';
 
 /** Directory of request receipts under the wiki directory; claim writes share it. */
@@ -294,13 +295,31 @@ function ownOverrides(original: WikiPage, request: CorrectRequest): OwnFields {
   };
 }
 
-/** Only the own fields that hold a value: an empty one is not written. */
-function ownFieldsOf(fields: Partial<OwnFields>): Partial<OwnFields> {
+/** The raw lines of `about` in a page's extra: its `about` is a scalar or a block this version does not read. */
+function rawAboutLines(extra: string[] | undefined): string[] {
+  const lines = extra ?? [];
+  const start = lines.findIndex(line => /^about\s*:/.test(line));
+  if (start === -1) return [];
+  let end = start + 1;
+  while (end < lines.length && !/^[^\s#-]/.test(lines[end])) end++;
+  return lines.slice(start, end);
+}
+
+/** The raw `about` lines a correct's replacement takes: the replaced page's, when the request leaves `about` out. */
+function replacementAboutLines(original: WikiPage, request: CorrectRequest): string[] {
+  return request.about === undefined ? rawAboutLines(original.frontmatter.extra) : [];
+}
+
+/**
+ * Only the own fields that hold a value: an empty one is not written. An empty `about` is written when raw `about` lines
+ * go with it, because it is the empty list those lines stand in for.
+ */
+function ownFieldsOf(fields: Partial<OwnFields>, rawAbout: string[]): Partial<OwnFields> {
   const { origin, evidence, about, valid_from, valid_until } = fields;
   return {
     ...(origin ? { origin } : {}),
     ...(evidence ? { evidence } : {}),
-    ...(about && about.length > 0 ? { about } : {}),
+    ...(about && (about.length > 0 || rawAbout.length > 0) ? { about } : {}),
     ...(valid_from ? { valid_from } : {}),
     ...(valid_until ? { valid_until } : {}),
   };
@@ -326,7 +345,8 @@ function isInterruptedReplacement(
     && comparableContent(replacement.content) === comparableContent(content)
     && (request.tags === undefined || canonical(request.tags) === canonical(replacement.frontmatter.tags))
     && (request.category === undefined || request.category === replacement.frontmatter.category)
-    && canonical(ownFieldsOf(ownOverrides(original, request))) === canonical(ownFieldsOf(replacement.frontmatter));
+    && canonical(ownFieldsOf(ownOverrides(original, request), replacementAboutLines(original, request)))
+      === canonical(ownFieldsOf(replacement.frontmatter, rawAboutLines(replacement.frontmatter.extra)));
 }
 
 /** True when the page's last write superseded it for this request, so the interrupted correct got that far. */
@@ -408,6 +428,7 @@ function correct(
   const now = nowIso();
   const relations = (original.frontmatter.relations ?? []).filter(relation => content.includes(relation.evidence));
   const aliases = (original.frontmatter.aliases ?? []).filter(alias => alias !== request.title);
+  const rawAbout = replacementAboutLines(original, request);
   const replacement: WikiPage = {
     filename,
     frontmatter: {
@@ -422,8 +443,9 @@ function correct(
       confidence: original.frontmatter.confidence,
       schemaVersion: WIKI_SCHEMA_VERSION,
       ...(aliases.length > 0 ? { aliases } : {}),
-      ...ownFieldsOf(ownOverrides(original, request)),
+      ...ownFieldsOf(ownOverrides(original, request), rawAbout),
       ...(relations.length > 0 ? { relations } : {}),
+      ...(rawAbout.length > 0 ? { extra: rawAbout } : {}),
       supersedes: [original.filename],
       lifecycle_at: now,
     },
@@ -539,8 +561,11 @@ function redirectLinks(root: WikiRoot, page: WikiPage, other: WikiPage, survivor
   const renameLinks = (text: string): string => text.replace(/\[\[([^\]]+)\]\]/g, (match: string, inner: string) =>
     names.has(inner.trim()) ? `[[${survivor.frontmatter.title}]]` : match);
   const content = renameLinks(page.content);
-  const links = unique(page.frontmatter.links.map(link => (link === other.filename ? survivor.filename : link)))
-    .filter(link => link !== page.filename);
+  // An empty links list stays the same array, so an unreadable links line the page keeps is kept by this write.
+  const links = page.frontmatter.links.length === 0
+    ? page.frontmatter.links
+    : unique(page.frontmatter.links.map(link => (link === other.filename ? survivor.filename : link)))
+      .filter(link => link !== page.filename);
   // A relation's evidence is a quote of the content, so the links it names are renamed the same way.
   const relations = (page.frontmatter.relations ?? []).map(relation => ({
     ...relation,
@@ -623,6 +648,26 @@ function absorbInto(root: WikiRoot, survivor: WikiPage, other: WikiPage): WikiPa
   };
 }
 
+/** The list fields the survivor of a merge is written with, so a raw line of one of them this version cannot carry over refuses the merge. */
+const SURVIVOR_LIST_KEYS = ['aliases', 'links', 'merged_from'] as const;
+
+/**
+ * The list fields of the merged page that the survivor takes over: its aliases. Its other raw lines stay in its archived bytes.
+ */
+const MERGED_PAGE_LIST_KEYS = ['aliases'] as const;
+
+/**
+ * The reason a page holds a raw line of one of `keys` that this version does not read, or undefined. Such a line stays in
+ * extra, and a write that sets its field replaces it.
+ */
+function unreadableListReason(page: WikiPage, keys: readonly string[]): string | undefined {
+  const extra = page.frontmatter.extra ?? [];
+  const key = keys.find(name => extra.some(line => new RegExp(`^${name}\\s*:`).test(line)));
+  return key === undefined
+    ? undefined
+    : `${key} line in page is not a list this version reads; write it as ${key}: ["..."] or delete the line`;
+}
+
 function merge(
   root: WikiRoot,
   survivorName: string,
@@ -639,7 +684,13 @@ function merge(
   requireActive(other);
   assertNotBlacklisted(projectOfWiki(root), [survivor.content, other.content]);
 
-  // Check everything that can refuse before the first write.
+  // Check everything that can refuse before the first write. A line this version cannot read is not carried over by a write
+  // that sets its field, so a merge whose survivor or merged page holds one is refused.
+  const checked: Array<[WikiPage, readonly string[]]> = [[survivor, SURVIVOR_LIST_KEYS], [other, MERGED_PAGE_LIST_KEYS]];
+  for (const [page, keys] of checked) {
+    const unreadable = unreadableRelationsReason(page) ?? unreadableListReason(page, keys);
+    if (unreadable) throw new Error(`${page.filename}: ${unreadable}; merge refused`);
+  }
   const wikiDir = ensureWikiDir(root);
   const archiveDir = join(wikiDir, ARCHIVE_DIR);
   const from = join(wikiDir, other.filename);

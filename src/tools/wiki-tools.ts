@@ -247,7 +247,7 @@ export const wikiIngestTool: ToolDefinition<{
       return {
         content: [{
           type: 'text' as const,
-          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${sourceLines(result)}${formatRelationOutcome(result)}${guardLine(decision)}${settleNote}`,
+          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${sourceLines(result)}${formatRelationOutcome(result)}${formatWarning(result)}${guardLine(decision)}${settleNote}`,
         }],
       };
     } catch (error) {
@@ -284,6 +284,11 @@ function formatRelationOutcome(result: WikiIngestResult): string {
     lines.push(`- Rejected relation ${rejected.rel} -> ${rejected.to}: ${rejected.reason}`);
   }
   return lines.map(line => `\n${line}`).join('');
+}
+
+/** The warning line of an ingest, e.g. the unreadable lists it replaced. Empty when there is no warning. */
+function formatWarning(result: WikiIngestResult): string {
+  return result.warning === undefined ? '' : `\n- Warning: ${result.warning}`;
 }
 
 const wikiRelationArgSchema = z.object({

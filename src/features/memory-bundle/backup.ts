@@ -5,10 +5,10 @@
  * Every entry point takes a directory inside the project and works on the root of its working tree. A snapshot records the checkout it was
  * taken in by identity (checkoutIdentity), never by path, so a moved or cloned project keeps its checkout.
  */
-import { randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { type AtomicBatchWrite, atomicWriteBatchSync, atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { type BackupFile, encodeBackup, parseBackup } from '../backup/index.js';
 import { assertNoBlacklistedField, assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
@@ -18,8 +18,8 @@ import { getMemoryPath, withProjectMemoryLock } from '../../hooks/project-memory
 import { HISTORY_DIR } from '../../hooks/wiki/history.js';
 import { getWikiDir } from '../../hooks/wiki/storage.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
-import { checkoutIdentity, resolveMemoryLocation } from '../../lib/memory-location.js';
-import { getOmcRoot, getProjectIdentifier, getWorktreeRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
+import { checkoutIdentity, isHomeOrFilesystemRoot, resolveMemoryLocation } from '../../lib/memory-location.js';
+import { getOmcRoot, getProjectIdentifier, getWorktreeRoot, OmcPaths, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import { gitCommonDirOf } from '../../../scripts/lib/memory-project.mjs';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { eventsDbPath, vacuumEventsInto } from '../../../scripts/lib/observation-store.mjs';
@@ -114,17 +114,59 @@ export function listSnapshotFiles(omcRoot: string): SnapshotFile[] {
   return found.sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
 }
 
+/** The realpath of a path that exists, or null. */
+function realpathOrNull(path: string): string | null {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return null;
+  }
+}
+
 /**
- * The checkout a directory works in, by identity (checkoutIdentity). Under OMC_MEMORY=1 it is refused when git cannot say where the checkout is:
- * a snapshot filed under another checkout would be restored into the wrong one, so nothing is written, restored or removed then.
+ * Whether `omcRoot` is the `.omc` of `projectRoot` itself, compared by realpath. The `.omc` need not exist yet; its parent must. A folder that
+ * other checkouts or projects can use (OMC_STATE_DIR, a workspace marker) is not the project's own, and neither is a `.omc` that links elsewhere.
  */
-function checkoutOrRefuse(projectRoot: string, env: NodeJS.ProcessEnv): string {
+function isOwnOmcRoot(projectRoot: string, omcRoot: string): boolean {
+  const project = realpathOrNull(projectRoot);
+  const parent = realpathOrNull(dirname(omcRoot));
+  if (project === null || parent === null) return false;
+  const given = realpathOrNull(omcRoot) ?? join(parent, basename(omcRoot));
+  return given === join(project, OmcPaths.ROOT);
+}
+
+/**
+ * The checkout a directory works in, by identity (checkoutIdentity), or null when git cannot name it. A checkout git cannot name (a linked worktree
+ * moved by mv) is the `.` checkout only without OMC_MEMORY and in the project's own .omc, where no other checkout keeps snapshots.
+ */
+function checkoutOrNull(projectRoot: string, env: NodeJS.ProcessEnv): string | null {
   const checkout = checkoutIdentity(projectRoot);
   if (checkout !== null) return checkout;
-  // Under OMC_MEMORY=1 the snapshots of every checkout share one folder, so a checkout git cannot name must not write into it. Without the
-  // switch each checkout keeps its own folder: a checkout git cannot name (a linked worktree moved by mv) keeps its snapshots under `.`.
-  if (!memorySwitch('memory', env)) return '.';
-  throw new Error(`the checkout of ${projectRoot} cannot be told apart: git cannot read its repository; nothing was written or removed`);
+  return !memorySwitch('memory', env) && isOwnOmcRoot(projectRoot, memoryOmcRootOf(projectRoot)) ? '.' : null;
+}
+
+/**
+ * The checkout a directory works in (checkoutOrNull). Otherwise it is refused: under OMC_MEMORY=1, or in a folder shared with other checkouts, its
+ * snapshots would be filed among theirs, so nothing is written, restored or removed.
+ */
+function checkoutOrRefuse(projectRoot: string, env: NodeJS.ProcessEnv): string {
+  const checkout = checkoutOrNull(projectRoot, env);
+  if (checkout !== null) return checkout;
+  throw new Error(`the checkout of ${projectRoot} cannot be told apart: git cannot read its repository, or its snapshots share a folder; nothing was written or removed. ${repairHintOf(projectRoot)}`);
+}
+
+/**
+ * How to reach the snapshots of a checkout that git cannot name: repair its link to the repository, or list the snapshots with the main worktree
+ * (`--project`), which lists the snapshots of every checkout of the project.
+ */
+function repairHintOf(projectRoot: string): string {
+  const commonDir = gitCommonDirOf(projectRoot);
+  const main = commonDir !== null && basename(commonDir) === '.git' ? dirname(commonDir) : null;
+  const repair = `Run \`git worktree repair\` in ${projectRoot}, then retry.`;
+  // A repository whose git directory is not named `.git` (--separate-git-dir) names no main worktree, so only its core.worktree can fix it.
+  const separate = commonDir !== null && basename(commonDir) !== '.git' ? ' If the repository was created with --separate-git-dir, set `core.worktree` in it to its main worktree; `git worktree repair` does not set it.' : '';
+  if (main === null) return `${repair}${separate}`;
+  return `${repair} Until then, \`omc memory backup list --project ${main}\` lists its snapshots.`;
 }
 
 /**
@@ -135,58 +177,112 @@ function legacyCheckoutOf(checkout: string, env: NodeJS.ProcessEnv): string {
   return memorySwitch('memory', env) ? '.' : checkout;
 }
 
-/**
- * The checkout a snapshot was taken in, from its header: `legacy` when the header has none (see legacyCheckoutOf), `?` when the header cannot
- * be read.
- */
-function checkoutOfSnapshot(path: string, legacy: string): string {
+/** The header of a snapshot as an object, or null when it cannot be read. */
+function headerOf(path: string): { projectId?: unknown; checkout?: unknown; gitCommonDirSha256?: unknown } | null {
   let fd: number | undefined;
   try {
     fd = openSync(path, 'r');
     const buffer = Buffer.alloc(HEADER_READ_BYTES);
     const bytes = readSync(fd, buffer, 0, buffer.length, 0);
-    const header = JSON.parse(buffer.subarray(0, bytes).toString('utf8').split('\n', 1)[0]) as { checkout?: unknown };
-    return typeof header.checkout === 'string' ? header.checkout : legacy;
+    const header: unknown = JSON.parse(buffer.subarray(0, bytes).toString('utf8').split('\n', 1)[0]);
+    return header !== null && typeof header === 'object' ? (header as { projectId?: unknown; checkout?: unknown; gitCommonDirSha256?: unknown }) : null;
   } catch {
-    return '?';
+    return null;
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
 }
 
+/**
+ * The checkout a snapshot was taken in, from its header: `legacy` when the header has none (see legacyCheckoutOf), `?` when the header cannot
+ * be read.
+ */
+function checkoutOfSnapshot(path: string, legacy: string): string {
+  const header = headerOf(path);
+  if (header === null) return '?';
+  return typeof header.checkout === 'string' ? header.checkout : legacy;
+}
+
 /** A checkout identity as checkoutIdentity names it: an optional prefix (the checkout's path from the project root), then `.` or `worktrees/<name>`. */
 const CHECKOUT_IDENTITY = /^(?:(.+):)?(\.|worktrees\/[^/]+)$/;
 
-/**
- * Whether a checkout still exists, judged from its identity under the project root `memoryRoot`. A prefix names the checkout's directory
- * under that root, so `a:worktrees/x` is the linked worktree of the repository at `a`: when that directory is gone, so is the checkout.
- * The main worktree of a checkout exists while its directory does, and a linked worktree while git keeps its metadata under the common
- * directory. When git cannot say where that directory is, every checkout is taken to exist: nothing is removed on the strength of a
- * failed git call.
- */
-function checkoutExists(checkout: string, memoryRoot: string): boolean {
-  if (checkout === '.') return true;
-  const match = CHECKOUT_IDENTITY.exec(checkout);
-  const prefix = match?.[1];
-  const root = prefix === undefined ? memoryRoot : join(memoryRoot, prefix);
-  if (prefix !== undefined && !existsSync(root)) return false;
-  const commonDir = gitCommonDirOf(root);
-  if (commonDir === null) return true;
-  return match !== null && (match[2] === '.' || existsSync(join(commonDir, match[2])));
+/** A linked worktree with no prefix: `worktrees/<name>`, the identity of a checkout under the memory root itself (a bare repository's worktree). */
+const LINKED_WORKTREE_IDENTITY = /^worktrees\/[^/]+$/;
+
+/** Whether a path is gone. Only a path that does not exist is: any other failure to read it means it still exists. */
+function isGone(path: string): boolean {
+  try {
+    lstatSync(path);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT';
+  }
+}
+
+/** The SHA-256 (hex) of the realpath of a common git directory: the digest a snapshot header records (BackupHeader.gitCommonDirSha256). */
+function commonDirDigest(commonDir: string): string {
+  return createHash('sha256').update(realpathOrNull(commonDir) ?? commonDir).digest('hex');
 }
 
 /**
- * The root that checkout identities of a project are named from (checkoutIdentity): the project root of its memory location. Null when that
- * location is refused, so no checkout can be judged to be gone.
+ * Whether a checkout of a snapshot is gone, judged in the repository it names. A prefix names the checkout's repository under `memoryRoot`, so
+ * `a:worktrees/x` is the linked worktree `x` of the repository at `a`; the main worktree `.` is never gone. The snapshot's `digest` must be the
+ * digest of the common git directory that the checkout's repository has here, and only then is a linked worktree gone when git keeps no
+ * metadata for it. A snapshot without a digest, with another one, or in a repository that cannot be found or read is never gone: nothing is
+ * removed as a removed checkout on that strength.
+ */
+function checkoutGone(checkout: string, digest: string | undefined, memoryRoot: string): boolean {
+  const match = CHECKOUT_IDENTITY.exec(checkout);
+  if (match === null || match[2] === '.' || digest === undefined) return false;
+  const prefix: string | undefined = match[1];
+  const root = prefix === undefined ? memoryRoot : join(memoryRoot, prefix);
+  if (isGone(root)) return false;
+  const commonDir = gitCommonDirOf(root);
+  if (commonDir === null || commonDirDigest(commonDir) !== digest) return false;
+  return isGone(join(commonDir, match[2]));
+}
+
+/**
+ * The root that checkout identities of a project are named from (checkoutIdentity): the project root of its memory location. A home directory
+ * or a filesystem root is refused as a project, but its snapshots are kept as the `.` checkout, so it is the root itself. Null when the location
+ * is refused, so no checkout can be judged to be gone.
  */
 function identityRootOf(projectRoot: string): string | null {
+  if (isHomeOrFilesystemRoot(projectRoot)) return projectRoot;
   const location = resolveMemoryLocation(projectRoot, process.env);
-  return location.ok ? location.projectRoot : null;
+  if (location.ok) return location.projectRoot;
+  // A linked worktree moved by mv is refused by its location. Without OMC_MEMORY and with its own .omc it is the `.` checkout (checkoutOrNull),
+  // so its snapshots keep their retention in that folder.
+  return !memorySwitch('memory', process.env) && isOwnOmcRoot(projectRoot, memoryOmcRootOf(projectRoot)) ? projectRoot : null;
 }
 
-/** The newest regular snapshot taken in `checkout`, or null. */
-function newestRegularOf(omcRoot: string, checkout: string, legacy: string): SnapshotFile | null {
-  return listSnapshotFiles(omcRoot).find((snapshot) => !snapshot.preRestore && checkoutOfSnapshot(snapshot.path, legacy) === checkout) ?? null;
+/**
+ * The key a live snapshot is counted under: its checkout, or with its digest when another clone sharing the folder wrote it. `here` is the digest
+ * of this clone's common git directory, undefined outside git. Retention (pruneSnapshots) and newestRegularOf both use this key.
+ */
+function liveKeyOf(checkout: string, digest: string | undefined, here: string | undefined): string {
+  return digest !== undefined && digest !== here ? `${checkout}\0${digest}` : checkout;
+}
+
+/** The digest of the common git directory of a checkout, as a snapshot header records it, or undefined outside git. */
+function digestOf(projectRoot: string): string | undefined {
+  const commonDir = gitCommonDirOf(projectRoot);
+  return commonDir === null ? undefined : commonDirDigest(commonDir);
+}
+
+/**
+ * The newest regular snapshot of the project `projectId` taken in `checkout` by this clone (`here`, see liveKeyOf), or null. A snapshot of another
+ * clone sharing the folder is not counted, so it does not delay this clone's own snapshot.
+ */
+function newestRegularOf(omcRoot: string, projectId: string, checkout: string, legacy: string, here: string | undefined): SnapshotFile | null {
+  return listSnapshotFiles(omcRoot).find((snapshot) => {
+    if (snapshot.preRestore) return false;
+    const header = headerOf(snapshot.path);
+    if (header === null || header.projectId !== projectId) return false;
+    const digest = typeof header.gitCommonDirSha256 === 'string' ? header.gitCommonDirSha256 : undefined;
+    const taken = typeof header.checkout === 'string' ? header.checkout : legacy;
+    return liveKeyOf(taken, digest, here) === checkout;
+  }) ?? null;
 }
 
 /**
@@ -301,29 +397,48 @@ function historyNames(wikiDir: string): string[] {
 
 /**
  * Keeps the newest `retain` snapshots of each kind for each checkout that exists, so a checkout that takes snapshots often cannot remove the
- * only snapshot another checkout has. A checkout that is gone (a removed linked worktree) keeps only its newest snapshot. Removes the rest.
- * `memoryRoot` is the root of the checkout identities (identityRootOf); when it is unknown nothing is removed.
+ * only snapshot another checkout has. A checkout that is gone (a removed linked worktree, judged by checkoutGone) keeps only its newest snapshot.
+ * Removes the rest.
+ * Only the snapshots of the project `projectId` are counted or removed, plus those of a linked worktree under `memoryRoot` that is gone: the
+ * linked worktrees of one repository share a memory folder and each has its own project identifier, so their snapshots would stay forever.
+ * A folder outside git, a home directory and a filesystem root can share one `.omc`, and each keeps its own snapshots there. `memoryRoot` is the
+ * root of the checkout identities (identityRootOf); when it is unknown nothing is removed.
+ * `here` is the digest of this checkout's common git directory (undefined outside git). A live snapshot with another digest counts apart, under its
+ * digest, so a clone that shares the folder cannot use up this checkout's retention. A snapshot without a digest, or with this one, counts under
+ * its checkout as before, so the first snapshot of this checkout shares the count with the snapshots it had before the digest existed.
  */
-function pruneSnapshots(omcRoot: string, retain: number, legacy: string, memoryRoot: string | null): void {
+function pruneSnapshots(omcRoot: string, retain: number, legacy: string, projectId: string, memoryRoot: string | null, here: string | undefined): void {
   if (memoryRoot === null) return;
-  const snapshots = listSnapshotFiles(omcRoot); // newest first
-  const exists = new Map<string, boolean>();
-  const existing = (checkout: string): boolean => {
-    let known = exists.get(checkout);
+  const goneByKey = new Map<string, boolean>();
+  const goneOf = (checkout: string, digest: string | undefined): boolean => {
+    const key = `${checkout}\0${digest ?? ''}`;
+    let known = goneByKey.get(key);
     if (known === undefined) {
-      known = checkoutExists(checkout, memoryRoot);
-      exists.set(checkout, known);
+      known = checkoutGone(checkout, digest, memoryRoot);
+      goneByKey.set(key, known);
     }
     return known;
   };
+  const candidates: Array<{ snapshot: SnapshotFile; key: string; gone: boolean }> = [];
+  for (const snapshot of listSnapshotFiles(omcRoot)) { // newest first
+    const header = headerOf(snapshot.path);
+    if (header === null) continue;
+    const checkout = typeof header.checkout === 'string' ? header.checkout : legacy;
+    const digest = typeof header.gitCommonDirSha256 === 'string' ? header.gitCommonDirSha256 : undefined;
+    const own = header.projectId === projectId;
+    if (!own && !LINKED_WORKTREE_IDENTITY.test(checkout)) continue;
+    const checkoutIsGone = goneOf(checkout, digest);
+    // A removed checkout counts apart from a live one with the same name, which another clone sharing this folder may have.
+    const key = checkoutIsGone ? `${checkout}\0${digest ?? ''}` : liveKeyOf(checkout, digest, here);
+    if (own || checkoutIsGone) candidates.push({ snapshot, key, gone: checkoutIsGone });
+  }
   for (const preRestore of [false, true]) {
     const seen = new Map<string, number>();
-    for (const snapshot of snapshots) {
+    for (const { snapshot, key, gone: checkoutIsGone } of candidates) {
       if (snapshot.preRestore !== preRestore) continue;
-      const checkout = checkoutOfSnapshot(snapshot.path, legacy);
-      const before = seen.get(checkout) ?? 0;
-      seen.set(checkout, before + 1);
-      if (before >= (existing(checkout) ? retain : 1)) unlinkSync(snapshot.path);
+      const before = seen.get(key) ?? 0;
+      seen.set(key, before + 1);
+      if (before >= (checkoutIsGone ? 1 : retain)) unlinkSync(snapshot.path);
     }
   }
 }
@@ -349,9 +464,8 @@ export function withSnapshotLock<T>(omcRoot: string, fn: () => T): T {
   return lock.value as T;
 }
 
-function writeSnapshot(projectRoot: string, options: RunBackupOptions, env: NodeJS.ProcessEnv, now: Date): RunBackupResult {
+function writeSnapshot(projectRoot: string, options: RunBackupOptions, env: NodeJS.ProcessEnv, now: Date, checkout: string): RunBackupResult {
   const { retain } = memoryBackupSettings(env);
-  const checkout = checkoutOrRefuse(projectRoot, env);
   const omcRoot = memoryOmcRootOf(projectRoot);
   const dir = snapshotDir(omcRoot);
   mkdirSync(dir, { recursive: true });
@@ -359,28 +473,34 @@ function writeSnapshot(projectRoot: string, options: RunBackupOptions, env: Node
   const path = join(dir, `${name}.ndjson`);
   if (existsSync(path)) throw new Error(`snapshot ${name} already exists`);
   const files = collectMemorySet(projectRoot);
+  const projectId = getProjectIdentifier(projectRoot, env);
+  const digest = digestOf(projectRoot);
   const encoded = encodeBackup({
     createdAt: now.toISOString(),
     omcVersion: getRuntimePackageVersion(),
-    projectId: getProjectIdentifier(projectRoot, env),
+    projectId,
     checkout,
+    ...(digest === undefined ? {} : { gitCommonDirSha256: digest }),
   }, files);
   // Written under a temporary name and renamed, so a snapshot that is listed is always whole.
   const temp = `${path}.tmp-${randomUUID()}`;
   writeFileSync(temp, encoded.text, { flag: 'wx', mode: 0o600 });
   renameSync(temp, path);
-  pruneSnapshots(omcRoot, retain, legacyCheckoutOf(checkout, env), identityRootOf(projectRoot));
+  pruneSnapshots(omcRoot, retain, legacyCheckoutOf(checkout, env), projectId, identityRootOf(projectRoot), digest);
   return { name, path, records: encoded.records, files: files.length };
 }
 
 /** Writes a snapshot of the memory set and applies the retention. The snapshot name is the time, so it must be new. */
 export function runMemoryBackup(options: RunBackupOptions): RunBackupResult {
   const projectRoot = checkedProjectRootOf(options.projectRoot);
-  return withSnapshotLock(memoryOmcRootOf(projectRoot), () => writeSnapshot(projectRoot, options, options.env ?? process.env, options.now ?? new Date()));
+  const env = options.env ?? process.env;
+  // Checked before the lock, so a refused checkout writes nothing, not even the lock file.
+  const checkout = checkoutOrRefuse(projectRoot, env);
+  return withSnapshotLock(memoryOmcRootOf(projectRoot), () => writeSnapshot(projectRoot, options, env, options.now ?? new Date(), checkout));
 }
 
 /**
- * Writes a snapshot only when the newest regular one is at least one interval old. The check runs under the snapshot lock, so sessions
+ * Writes a snapshot only when the newest regular one of this checkout in this clone is at least one interval old. The check runs under the snapshot lock, so sessions
  * that start together take one snapshot between them. Returns null when no snapshot was due.
  */
 export function runMemoryBackupIfDue(options: RunBackupOptions): RunBackupResult | null {
@@ -390,9 +510,9 @@ export function runMemoryBackupIfDue(options: RunBackupOptions): RunBackupResult
   const omcRoot = memoryOmcRootOf(projectRoot);
   const checkout = checkoutOrRefuse(projectRoot, env);
   return withSnapshotLock(omcRoot, () => {
-    const newest = newestRegularOf(omcRoot, checkout, legacyCheckoutOf(checkout, env));
+    const newest = newestRegularOf(omcRoot, getProjectIdentifier(projectRoot, env), checkout, legacyCheckoutOf(checkout, env), digestOf(projectRoot));
     if (newest && now.getTime() - newest.time < memoryBackupSettings(env).intervalHours * HOUR_MS) return null;
-    return writeSnapshot(projectRoot, options, env, now);
+    return writeSnapshot(projectRoot, options, env, now, checkout);
   });
 }
 
@@ -400,6 +520,8 @@ export interface SnapshotStatus {
   name: string;
   /** The checkout the snapshot was taken in, as checkoutIdentity names it. */
   checkout: string;
+  /** True when the snapshot names another project identifier: retention neither counts nor removes it (see the backup retention). */
+  otherProject: boolean;
   bad: boolean;
   reason?: string;
 }
@@ -419,14 +541,20 @@ export function snapshotRootOf(directory: string): string {
   return memoryOmcRootOf(checkedProjectRootOf(directory));
 }
 
-/** Every snapshot of the project, newest first, with its checkout and whether its verification passes. */
+/**
+ * Every snapshot in the snapshot folder of the project, newest first, with its checkout and whether its verification passes. A checkout git cannot
+ * name is not refused here: its snapshots without a checkout field are listed as `?`.
+ */
 export function listMemoryBackups(directory: string): SnapshotStatus[] {
   const projectRoot = checkedProjectRootOf(directory);
-  const legacy = legacyCheckoutOf(checkoutOrRefuse(projectRoot, process.env), process.env);
+  const legacy = legacyCheckoutOf(checkoutOrNull(projectRoot, process.env) ?? '?', process.env);
+  const projectId = getProjectIdentifier(projectRoot, process.env);
   return listSnapshotFiles(memoryOmcRootOf(projectRoot)).map((snapshot) => {
     const reason = snapshotFault(snapshot);
+    const header = headerOf(snapshot.path);
     const checkout = checkoutOfSnapshot(snapshot.path, legacy);
-    return reason === null ? { name: snapshot.name, checkout, bad: false } : { name: snapshot.name, checkout, bad: true, reason };
+    const otherProject = header !== null && header.projectId !== projectId;
+    return reason === null ? { name: snapshot.name, checkout, otherProject, bad: false } : { name: snapshot.name, checkout, otherProject, bad: true, reason };
   });
 }
 
@@ -445,7 +573,7 @@ export function memoryBackupStatus(directory: string, env: NodeJS.ProcessEnv = p
   const { intervalHours } = memoryBackupSettings(env);
   const projectRoot = checkedProjectRootOf(directory);
   const checkout = checkoutOrRefuse(projectRoot, env);
-  const newest = newestRegularOf(memoryOmcRootOf(projectRoot), checkout, legacyCheckoutOf(checkout, env));
+  const newest = newestRegularOf(memoryOmcRootOf(projectRoot), getProjectIdentifier(projectRoot, env), checkout, legacyCheckoutOf(checkout, env), digestOf(projectRoot));
   const ageHours = newest ? (now.getTime() - newest.time) / HOUR_MS : null;
   const newestBad = newest !== null && snapshotFault(newest) !== null;
   return {

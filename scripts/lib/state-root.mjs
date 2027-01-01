@@ -68,7 +68,7 @@ function readRegularText(path) {
 
 export function workspaceIdentifier(workspaceRoot) {
   try {
-    const config = JSON.parse(readRegularText(join(workspaceRoot, '.omc-workspace')));
+    const config = JSON.parse(readRegularText(join(workspaceRoot, '.omc-workspace')).trim());
     if (typeof config.id === 'string' && config.id.trim()) {
       const safeId = config.id.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
       return `${safeId}-${createHash('sha256').update(safeId).digest('hex').slice(0, 16)}`;
@@ -84,12 +84,12 @@ export function workspaceIdentifier(workspaceRoot) {
 // into a thrown error (#4033, mirrors the src/lib/worktree-paths.ts fix).
 function gitEnv() { return { ...process.env, LC_ALL: 'C' }; }
 
-function primaryGitRoot(gitRoot) {
-  try {
-    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim();
-    if (basename(commonDir) === '.git' && !commonDir.includes('/.git/modules/')) return dirname(commonDir);
-  } catch {}
-  return gitRoot;
+// The primary root of the repository `root` belongs to, as getProjectIdentifier picks it: the parent of a common .git directory
+// (a linked worktree's primary checkout), else `root` itself (a submodule's git directory, a bare repository).
+function primaryGitRoot(root) {
+  const commonDir = gitOutputOf(root, ['rev-parse', '--path-format=absolute', '--git-common-dir'])?.trim();
+  if (commonDir && basename(commonDir) === '.git' && !commonDir.includes(`${sep}.git${sep}modules`)) return dirname(commonDir);
+  return root;
 }
 
 /**
@@ -144,11 +144,15 @@ function probeGitRoot(directory) {
 // which the decision trail writer and the verification ledger keep the project's own state. Mirrors the non-workspace branch of
 // src/lib/worktree-paths.ts (hash of the origin URL, or of the primary root; the name of the primary root).
 export function repositoryIdentifierOf(directory) {
-  const gitRoot = probeGitRoot(directory)?.root ?? resolve(directory);
-  const primaryRoot = primaryGitRoot(gitRoot);
-  let source = primaryRoot;
-  try { source = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim() || primaryRoot; } catch {}
-  const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
+  return repositoryIdentifierOfRoot(gitTopOf(directory) ?? resolve(directory));
+}
+
+// The identifier of a git root as getProjectIdentifier gives it: the name of the primary root, and the hash of the origin URL or,
+// without one, of the primary root. `root` is the git top level the state paths are built from (getGitTopLevel), as the caller gives it.
+function repositoryIdentifierOfRoot(root) {
+  const primaryRoot = primaryGitRoot(root);
+  const origin = gitOutputOf(root, ['remote', 'get-url', 'origin'])?.trim();
+  const hash = createHash('sha256').update(origin || primaryRoot).digest('hex').slice(0, 16);
   return `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_')}-${hash}`;
 }
 
@@ -218,13 +222,10 @@ export function anchoredOmcRootSync(directory) {
   const workspaceRoot = findWorkspaceRoot(directory);
   if (customDir) {
     if (workspaceRoot) return join(customDir, workspaceIdentifier(workspaceRoot));
-    const gitRoot = probeGitRoot(directory)?.root;
-    if (!gitRoot) return null;
-    const primaryRoot = primaryGitRoot(gitRoot);
-    let source = primaryRoot;
-    try { source = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim() || primaryRoot; } catch {}
-    const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
-    return join(customDir, `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_')}-${hash}`);
+    // git's top level, or the walk's root when git cannot answer: the root the inline resolver names without OMC_STATE_DIR.
+    const root = gitTopOf(directory) ?? findGitRootFs(directory);
+    if (root === null) return null;
+    return join(customDir, repositoryIdentifierOfRoot(root));
   }
   if (workspaceRoot && isSafeWorkspaceRoot(workspaceRoot)) return join(workspaceRoot, '.omc');
   const gitRoot = probeGitRoot(directory)?.root;
@@ -412,13 +413,7 @@ export async function projectIdentifierOf(directory, env = process.env) {
   }
   const workspaceRoot = findWorkspaceRoot(directory, env);
   if (workspaceRoot) return workspaceIdentifier(workspaceRoot);
-  const primaryRoot = primaryGitRoot(resolve(directory));
-  let source = primaryRoot;
-  try {
-    source = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim() || primaryRoot;
-  } catch {}
-  const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
-  return `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_')}-${hash}`;
+  return repositoryIdentifierOfRoot(resolve(directory));
 }
 
 /**

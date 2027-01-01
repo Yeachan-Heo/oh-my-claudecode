@@ -3,14 +3,14 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { renameSync } from 'fs';
+import { readFileSync, renameSync, writeFileSync } from 'fs';
 import fsp from 'fs/promises';
 import path from 'path';
 import os from 'os';
 import { ingestKnowledge } from '../ingest.js';
 import { lintWiki } from '../lint.js';
 import { getWikiDir, listPages, readPage, readLog, titleToSlug, writePage } from '../storage.js';
-import { WIKI_SCHEMA_VERSION } from '../types.js';
+import { type WikiIngestInput, WIKI_SCHEMA_VERSION } from '../types.js';
 
 describe('Wiki Ingest', () => {
   let tempDir: string;
@@ -356,6 +356,76 @@ describe('Wiki Ingest', () => {
       ingest('Auth');
       ingest('Auth', `See [[${EXPIRY}]].`);
       expect(readPage(tempDir, 'auth.md')!.frontmatter.links).toEqual(['jwt.md']);
+    });
+  });
+
+  describe('unreadable lists', () => {
+    it('keeps the raw lines of unreadable tags, links and sources in the file after an ingest that adds none', () => {
+      ingestKnowledge(tempDir, { title: 'Raw Lists', content: 'First fact.', tags: ['test'], category: 'reference' });
+      const file = path.join(getWikiDir(tempDir), 'raw-lists.md');
+      const text = readFileSync(file, 'utf-8')
+        .replace(/^tags: .*$/m, 'tags:\n  key: value')
+        .replace(/^sources: .*$/m, 'sources:\n  key: value')
+        .replace(/^links: .*$/m, 'links:\n  key: value');
+      writeFileSync(file, text);
+
+      ingestKnowledge(tempDir, { title: 'Raw Lists', content: 'Second fact.', tags: [], category: 'reference' });
+
+      const raw = readFileSync(file, 'utf-8');
+      expect(raw).toContain('\ntags:\n  key: value\n');
+      expect(raw).toContain('\nsources:\n  key: value\n');
+      expect(raw).toContain('\nlinks:\n  key: value\n');
+    });
+
+    /** Puts a raw block under `key` in the page: a mapping where a list is expected, which this version cannot read. */
+    function setUnreadableList(key: string): void {
+      const file = path.join(getWikiDir(tempDir), 'raw-lists.md');
+      const text = readFileSync(file, 'utf-8');
+      const line = new RegExp(`^${key}: .*$`, 'm');
+      const raw = `${key}:\n  key: value`;
+      writeFileSync(file, line.test(text) ? text.replace(line, raw) : text.replace('\n---\n', `\n${raw}\n---\n`));
+    }
+
+    it.each<[string, Partial<WikiIngestInput>]>([
+      ['tags', { tags: ['new'] }],
+      ['sources', { sources: ['Manual note'] }],
+      ['links', { content: 'See [[Other Page]].' }],
+      ['aliases', { aliases: ['Raw Alias'] }],
+    ])('reports that an ingest replaced the unreadable %s list with new items', (key, change) => {
+      ingestKnowledge(tempDir, { title: 'Raw Lists', content: 'First fact.', tags: ['test'], category: 'reference' });
+      setUnreadableList(key);
+
+      const result = ingestKnowledge(tempDir, {
+        title: 'Raw Lists',
+        content: 'Second fact.',
+        tags: [],
+        category: 'reference',
+        ...change,
+      });
+
+      expect(result.warning).toContain(`unreadable ${key} replaced by this ingest`);
+      expect(readFileSync(path.join(getWikiDir(tempDir), 'raw-lists.md'), 'utf-8')).not.toContain(`${key}:\n  key: value`);
+    });
+
+    it('gives no warning when an ingest adds nothing to an unreadable list', () => {
+      ingestKnowledge(tempDir, { title: 'Raw Lists', content: 'First fact.', tags: ['test'], category: 'reference' });
+      setUnreadableList('tags');
+
+      const result = ingestKnowledge(tempDir, { title: 'Raw Lists', content: 'Second fact.', tags: [], category: 'reference' });
+
+      expect(result.warning).toBeUndefined();
+    });
+
+    it('gives no warning when an ingest fills a tags key that has no value', () => {
+      // Without the change an empty key is an unreadable list, so this ingest would warn about it.
+      ingestKnowledge(tempDir, { title: 'Raw Lists', content: 'First fact.', tags: ['test'], category: 'reference' });
+      const file = path.join(getWikiDir(tempDir), 'raw-lists.md');
+      writeFileSync(file, readFileSync(file, 'utf-8').replace(/^tags: .*$/m, 'tags:'));
+
+      const result = ingestKnowledge(tempDir, { title: 'Raw Lists', content: 'Second fact.', tags: ['new'], category: 'reference' });
+
+      expect(result.warning).toBeUndefined();
+      expect(readPage(tempDir, 'raw-lists.md')?.frontmatter.tags).toEqual(['new']);
     });
   });
 });

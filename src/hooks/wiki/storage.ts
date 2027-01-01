@@ -343,6 +343,22 @@ function singleLineValue(yamlBlock: string, key: string): string | undefined {
 }
 
 /**
+ * The raw lines an unknown key holds in `extra`: every key line named `key` and the lines below it up to the next line that
+ * ends a block. A write that replaces the key drops these lines, so an ingest reports them.
+ */
+export function rawLinesOf(extra: readonly string[], key: string): string[] {
+  const keyLine = new RegExp(`^${key}\\s*:`);
+  const lines: string[] = [];
+  let inKey = false;
+  for (const line of extra) {
+    if (keyLine.test(line)) inKey = true;
+    else if (BLOCK_LIST_BOUNDARY.test(line)) inKey = false;
+    if (inKey) lines.push(line);
+  }
+  return lines;
+}
+
+/**
  * Raw lines of the frontmatter keys that are not in `claimed`, in file order. A blank line inside such a key's block is
  * content (a block scalar keeps it), so it is kept; the blank lines after the block's last line are not part of it.
  */
@@ -436,7 +452,8 @@ function readBlockListItems(lines: string[], start: number, key: string): string
     return null;
   }
   const value = typeof doc === 'object' && doc !== null ? (doc as Record<string, unknown>)[key] : undefined;
-  if (value === undefined || value === null) return [];
+  // Under the failsafe schema an empty value is the empty string, not null: `aliases:` alone is an empty list.
+  if (value === undefined || value === null || value === '') return [];
   if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) return null;
   return (value as string[]).filter(Boolean);
 }

@@ -189,6 +189,8 @@ export interface WikiIngestResult {
   rejectedRelations?: WikiRejectedRelation[];
   /** Set when relations were given but ignored, e.g. "graph mode off" */
   notice?: string;
+  /** Set when an ingest replaced an unreadable list of the page; names the lists and the raw lines that left the page */
+  warning?: string;
 }
 
 /** Options for wiki query. */
