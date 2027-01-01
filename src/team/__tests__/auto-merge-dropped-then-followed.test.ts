@@ -205,6 +205,8 @@ describe('dropped leader lines that the worker changed in several steps', () => 
 
   it.each([
     ['handlers["slow"]();', 'held'],
+    ['f();', 'held'],
+    ['g(1);', 'held'],
     ['this.handlers[names[0]]?.();', 'held'],
     ['(slow ?? fallback)();', 'held'],
     ['await (0, modes.slow)();', 'held'],

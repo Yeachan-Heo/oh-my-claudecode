@@ -170,10 +170,7 @@ function indexLines(lines: ReadonlyArray<readonly [number, string]>): NewLines {
   const index: NewLines = { equal: new Map(), topics: new Map(), defined: new Map(), markers: new Map(), forms: new Map(), calls: [] };
   for (const [place, line] of lines) {
     addTo(index.equal, line, place);
-    const topics = topicsOf(line);
-    // A line without words is similar to none.
-    if (topics.size === 0) continue;
-    for (const word of topics) addTo(index.topics, word, place);
+    for (const word of topicsOf(line)) addTo(index.topics, word, place);
     index.defined.set(place, definedIn(line));
     addTo(index.markers, markerOf(line), place);
     if (!isNaming(line)) addTo(index.forms, formOf(line), place);
