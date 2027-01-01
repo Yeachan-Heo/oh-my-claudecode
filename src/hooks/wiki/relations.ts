@@ -199,12 +199,25 @@ export interface RelationLinkInput {
 }
 
 /**
+ * The refusal reason when the page has a relations line the parser does not read, otherwise undefined.
+ * Such a line (block YAML, unquoted flow YAML, or an entry without `source`) is kept as raw text. Writing a new list
+ * next to it would leave two relations lines, or drop the raw one, so every write that sets relations refuses.
+ */
+export function unreadableRelationsReason(page: WikiPage): string | undefined {
+  return page.frontmatter.extra?.some(line => /^relations\s*:/.test(line))
+    ? 'relations line in page is not valid JSON; fix it by hand'
+    : undefined;
+}
+
+/**
  * Store one relation on an entry, under the wiki lock. Throws with the reason when the relation is refused.
  * Returns added: false, and writes nothing, when the same relation is already stored.
  */
 export function linkPage(root: string, input: RelationLinkInput): { relation: WikiRelation; added: boolean } {
   return withWikiLock(root, () => {
     const page = readRelationPage(root, input.page);
+    const unreadable = unreadableRelationsReason(page);
+    if (unreadable) throw new Error(unreadable);
     const target = resolvePageReference(root, input.to);
     if (target === page.filename) throw new Error('an entry cannot relate to itself');
 
@@ -234,6 +247,8 @@ export function linkPage(root: string, input: RelationLinkInput): { relation: Wi
 export function unlinkPage(root: string, input: Omit<RelationLinkInput, 'evidence'>): number {
   return withWikiLock(root, () => {
     const page = readRelationPage(root, input.page);
+    const unreadable = unreadableRelationsReason(page);
+    if (unreadable) throw new Error(unreadable);
     const rel = normalizeRelationName(input.rel);
     const targets = new Set([input.to, resolvePageReference(root, input.to)]);
     const existing = page.frontmatter.relations ?? [];

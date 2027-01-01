@@ -264,7 +264,8 @@ async function freeHits(
       text: cpSlice(previewAround(maskedContent, query, match.citation.offset), PREVIEW_CHARS),
       judgeText: cpSlice(previewAround(redactedContent, query, match.citation.offset), PREVIEW_CHARS),
       recall: page.frontmatter.recall === true,
-      origin: page.frontmatter.origin ?? 'owner',
+      // A page without an origin that an import wrote is marked by its imported tag, not taken for the owner's.
+      origin: page.frontmatter.origin ?? (page.frontmatter.tags.includes('imported') ? 'imported' : 'owner'),
       created: dayOf(Date.parse(page.frontmatter.created), now),
     });
   }

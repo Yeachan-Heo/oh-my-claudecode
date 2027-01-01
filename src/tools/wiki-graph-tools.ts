@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { runWikiGraph } from '../hooks/wiki/graph.js';
 import { runWikiRelationAudit } from '../hooks/wiki/audit.js';
 import { runWikiMerge } from '../hooks/wiki/merge.js';
+import { memoryWriteRefusal } from '../features/memory/write-gate.js';
 import type { ToolDefinition } from './types.js';
 import { resolveWikiRoot } from './wiki-root.js';
 
@@ -40,6 +41,10 @@ export const wikiGraphTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args) => {
+    if (args.op === 'export') {
+      const refusal = memoryWriteRefusal();
+      if (refusal !== null) return { content: [{ type: 'text' as const, text: refusal }], isError: true };
+    }
     try {
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) {
@@ -89,6 +94,10 @@ export const wikiRelationAuditTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args) => {
+    if (Array.isArray(args.verdicts)) {
+      const refusal = memoryWriteRefusal();
+      if (refusal !== null) return { content: [{ type: 'text' as const, text: refusal }], isError: true };
+    }
     try {
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) {
@@ -131,6 +140,10 @@ export const wikiMergeTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args) => {
+    if (args.op === 'apply') {
+      const refusal = memoryWriteRefusal();
+      if (refusal !== null) return { content: [{ type: 'text' as const, text: refusal }], isError: true };
+    }
     try {
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) {

@@ -8,7 +8,7 @@
 
 import { existsSync, readFileSync, readdirSync } from 'fs';
 import { join } from 'path';
-import { getWikiDir, listPages, parseFrontmatter, readPage } from './storage.js';
+import { getWikiDir, listPages, parseFrontmatter, readPage, type WikiRoot } from './storage.js';
 import {
   HISTORY_DIR,
   filenameFromHistorySlug,
@@ -87,7 +87,7 @@ function snapshotPage(wikiDir: string, filename: string, revision: number): Wiki
 }
 
 /** Every version of a page, oldest first. The current version, when the page exists, is last. */
-function loadVersions(root: string, filename: string): Version[] {
+function loadVersions(root: WikiRoot, filename: string): Version[] {
   const wikiDir = getWikiDir(root);
   const rows = readHistoryRows(wikiDir, filename);
   const versions: Version[] = rows.map(row => {
@@ -143,7 +143,7 @@ function loadVersions(root: string, filename: string): Version[] {
 }
 
 /** Every history entry of a page, oldest first, for wiki_history. Empty when the page is unknown. */
-export function listPageVersions(root: string, filename: string): WikiVersionInfo[] {
+export function listPageVersions(root: WikiRoot, filename: string): WikiVersionInfo[] {
   return loadVersions(root, filename).map(version => version.info);
 }
 
@@ -163,7 +163,7 @@ function buildCoverage(knownAsOf: string, verdict: WikiVerdict, gaps: WikiGapRea
  * Only the value verdict carries the page; the others say why no text is returned.
  */
 export function readPastPage(
-  root: string,
+  root: WikiRoot,
   filename: string,
   options: WikiTimeOptions,
   keepWithdrawn = false,

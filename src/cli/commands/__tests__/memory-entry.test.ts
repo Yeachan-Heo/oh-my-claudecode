@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
-import { isApproved } from '../../../features/memory/approvals.js';
+import { isApproved, isGlobalApproved } from '../../../features/memory/approvals.js';
 import { createEntry, listEntries, readEntry } from '../../../features/memory/entries.js';
 import { globalWikiOf } from '../../../features/memory/global.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
@@ -112,7 +112,7 @@ async function cli(args: string[]): Promise<number> {
   await program.parseAsync(['memory', ...args], { from: 'user' });
   const code = process.exitCode ?? 0;
   process.exitCode = undefined;
-  return code;
+  return Number(code);
 }
 
 /** The one line a JSON command printed, parsed. */
@@ -489,6 +489,10 @@ describe('global library', () => {
     return entry;
   }
 
+  function libraryApproved(dir: string, id: string): boolean {
+    return isGlobalApproved(id, libraryEntry(dir, id).sha256);
+  }
+
   it('list --global names only library entries, and list names only project entries', async () => {
     const dir = project();
     const id = seed(dir);
@@ -551,28 +555,91 @@ describe('global library', () => {
     expect(entryOf(dir, id).sha256).toBe(projectSha);
   });
 
-  it('approve --global is refused before the text is shown, and approves nothing', async () => {
+  it('approve --global approves the library text, and the project entry of the same identifier stays unapproved', async () => {
     const dir = project();
     const id = seedBoth(dir);
 
-    expect(await cli(['approve', id, '--global', '--project', dir, '--yes'])).toBe(1);
+    expect(await cli(['approve', id, '--global', '--project', dir, '--yes'])).toBe(0);
 
-    expect(logs).toEqual([]);
-    expect(errors.join('\n')).toContain('Approval of global library entries is not supported yet');
-
-    clearOutput();
-    expect(await cli(['approve', id, '--global', '--project', dir, '--json'])).toBe(1);
-    expect(lastJson()).toMatchObject({ ok: false });
+    expect(libraryApproved(dir, id)).toBe(true);
     expect(approved(dir, id)).toBe(false);
   });
 
-  it('revoke --global is refused', async () => {
+  it('approve --global --json reports the library approval with its sha256', async () => {
     const dir = project();
     const id = seedBoth(dir);
 
-    expect(await cli(['revoke', id, '--global', '--project', dir])).toBe(1);
+    expect(await cli(['approve', id, '--global', '--project', dir, '--yes', '--json'])).toBe(0);
 
-    expect(errors.join('\n')).toContain('Approval of global library entries is not supported yet');
+    expect(lastJson()).toMatchObject({ ok: true, id, approved: true, sha256: libraryEntry(dir, id).sha256 });
+  });
+
+  it('approve --global without --yes asks nothing and approves nothing', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+    const ask = vi.fn(async () => 'yes');
+
+    expect(await memoryEntryApproveCommand(id, { project: dir, global: true }, { interactive: false, ask })).toBe(2);
+
+    expect(ask).not.toHaveBeenCalled();
+    expect(libraryApproved(dir, id)).toBe(false);
+  });
+
+  it('approve --global is refused by the off-record gate and approves nothing', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+    expect(setOffRecord({ sessionId: SESSION, offRecord: true }, process.env)).toBe(true);
+
+    expect(await cli(['approve', id, '--global', '--project', dir, '--yes'])).toBe(1);
+
+    expect(libraryApproved(dir, id)).toBe(false);
+    expect(errors.join('\n')).toContain('off-record');
+  });
+
+  it('list --global shows a library entry as approved, and the project list does not', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+    expect(await cli(['approve', id, '--global', '--project', dir, '--yes'])).toBe(0);
+    clearOutput();
+
+    expect(await cli(['list', '--global', '--project', dir])).toBe(0);
+    expect(logs).toEqual([`${id}\tactive\tapproved\tPort rule`]);
+
+    clearOutput();
+    expect(await cli(['list', '--project', dir])).toBe(0);
+    expect(logs).toEqual([`${id}\tactive\tnot approved\tPort rule`]);
+  });
+
+  it('an edit of the library text takes its approval away, and revoke --global withdraws it', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+    expect(await cli(['approve', id, '--global', '--project', dir, '--yes'])).toBe(0);
+    const approvedSha = libraryEntry(dir, id).sha256;
+
+    at(1);
+    expect(await cli(['edit', id, '--global', '--text', 'Reservations keep port 7070.', '--project', dir])).toBe(0);
+
+    expect(isGlobalApproved(id, approvedSha)).toBe(false);
+    expect(libraryApproved(dir, id)).toBe(false);
+
+    expect(await cli(['approve', id, '--global', '--project', dir, '--yes'])).toBe(0);
+    expect(libraryApproved(dir, id)).toBe(true);
+    expect(await cli(['revoke', id, '--global', '--project', dir])).toBe(0);
+    expect(libraryApproved(dir, id)).toBe(false);
+  });
+
+  it('revoke and revoke --global withdraw only their own approval of the same identifier', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+    expect(await cli(['approve', id, '--project', dir, '--yes'])).toBe(0);
+    expect(await cli(['approve', id, '--global', '--project', dir, '--yes'])).toBe(0);
+
+    expect(await cli(['revoke', id, '--project', dir])).toBe(0);
+    expect(approved(dir, id)).toBe(false);
+    expect(libraryApproved(dir, id)).toBe(true);
+
+    expect(await cli(['revoke', id, '--global', '--project', dir])).toBe(0);
+    expect(libraryApproved(dir, id)).toBe(false);
   });
 
   it('edit --global is refused by the off-record gate and changes nothing', async () => {

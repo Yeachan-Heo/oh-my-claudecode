@@ -16,19 +16,22 @@
  * Two things are shared only with a consent the user gave for this project (see SyncConsent): the version history of the wiki pages, and the global library,
  * which travels in a `global/` folder of the device folder. Without a consent neither leaves this device, and a folder's history or global library is not imported.
  * Deletions are not propagated. A page deleted here (see recordDeletion) is not imported again from another device's folder: that entry is reported as returned and
- * waits for the user to accept it (acceptReturned). Deletion markers keep a key and a digest, never text, and stay on this device.
+ * waits for the user to accept it (acceptReturned). Deletion markers keep a key and a digest, never text, and stay on this device: a project's in its
+ * memory folder, a global entry's beside the global library, so every project of this device checks them.
  * A damaged bundle (a critical lint issue or an unreadable one) is rejected; a skill whose location goes
  * through a symbolic link is skipped with a warning and its text goes once to the conflicts; the other devices still import.
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { machineIdReading } from '../../utils/cache-occupancy.js';
 import { globalWikiOf } from '../memory/global.js';
+import { globalWikiDir } from '../../hooks/wiki/memory-index.js';
 import { type GlobalWiki, pageFileExists, readAllPages, readPage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import {
@@ -219,8 +222,12 @@ function consentFile(projectRoot: string): string {
   return join(syncDirOf(projectRoot), 'consent.json');
 }
 
-function markersFile(projectRoot: string): string {
-  return join(syncDirOf(projectRoot), 'deleted.json');
+/**
+ * The file of the deletion markers of a scope: a project's markers stay in its memory folder, the global library's beside the library, so every
+ * project of this device reads the same global markers.
+ */
+function markersFileOf(projectRoot: string, scope: SyncScope): string {
+  return scope === 'global' ? join(dirname(globalWikiDir()), 'deleted.json') : join(syncDirOf(projectRoot), 'deleted.json');
 }
 
 const NO_CONSENT: SyncConsent = { history: false, global: false };
@@ -251,12 +258,11 @@ function keyOfScope(element: BundleElement, scope: SyncScope): string {
 }
 
 /**
- * The deletion markers of this device: the sync key of each deleted page and the digest of its masked version. No text, and no other field: the
+ * The deletion markers of one file: the sync key of each deleted page and the digest of its masked version. No text, and no other field: the
  * file stays on this device. Unreadable markers throw, so a sync never imports an entry it cannot tell apart from a deleted one.
  */
-function readMarkers(projectRoot: string): Map<string, string> {
+function readMarkers(file: string): Map<string, string> {
   const markers = new Map<string, string>();
-  const file = markersFile(projectRoot);
   if (!existsSync(file)) return markers;
   const stored = JSON.parse(readFileSync(file, 'utf8')) as { entries?: Array<{ key?: unknown; version?: unknown }> };
   for (const entry of stored.entries ?? []) {
@@ -265,10 +271,29 @@ function readMarkers(projectRoot: string): Map<string, string> {
   return markers;
 }
 
-function writeMarkers(projectRoot: string, markers: ReadonlyMap<string, string>): void {
-  mkdirSync(syncDirOf(projectRoot), { recursive: true });
-  const entries = [...markers].map(([key, version]) => ({ key, version }));
-  atomicWriteFileSync(markersFile(projectRoot), `${JSON.stringify({ entries }, null, 2)}\n`);
+/** The lock of a markers file: 5s to wait for another change, as the wiki lock has. */
+const MARKERS_LOCK = { timeoutMs: 5_000, retryDelayMs: 50 };
+
+/**
+ * Changes the markers of one file: reads it, applies the change and writes it atomically, all under the lock of the file. Two changes, from
+ * two projects or a pull and a deletion, never lose one another's marker.
+ */
+function updateMarkers(file: string, change: (markers: Map<string, string>) => void): void {
+  withFileLockSync(lockPathFor(file), () => {
+    const markers = readMarkers(file);
+    change(markers);
+    mkdirSync(dirname(file), { recursive: true });
+    const entries = [...markers].map(([key, version]) => ({ key, version }));
+    atomicWriteFileSync(file, `${JSON.stringify({ entries }, null, 2)}\n`);
+  }, MARKERS_LOCK);
+}
+
+/** Removes the markers of the given keys from one file, when there are any. */
+function forgetMarkers(file: string, keys: readonly string[]): void {
+  if (keys.length === 0) return;
+  updateMarkers(file, (markers) => {
+    for (const key of keys) markers.delete(key);
+  });
 }
 
 /**
@@ -277,9 +302,11 @@ function writeMarkers(projectRoot: string, markers: ReadonlyMap<string, string>)
  * imported only when the user accepts it (acceptReturned). A page that comes back with a different version is a new entry and is not held.
  */
 export function recordDeletion(projectRoot: string, page: BundleElement, scope: SyncScope): void {
-  const markers = readMarkers(projectRoot);
-  markers.set(keyOfScope(page, scope), shareVersionOf(maskElement(page)));
-  writeMarkers(projectRoot, markers);
+  const key = keyOfScope(page, scope);
+  const version = shareVersionOf(maskElement(page));
+  updateMarkers(markersFileOf(projectRoot, scope), (markers) => {
+    markers.set(key, version);
+  });
 }
 
 /**
@@ -569,7 +596,11 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
   const registering = binding !== undefined && memorySwitch('memory', process.env) && !state.worktrees.some((entry) => entry.id === device);
   if (registering) state.worktrees.push({ id: device, binding });
   const worktrees = checkoutIdsOf(state);
-  const markers = readMarkers(options.projectRoot);
+  const markers: Record<SyncScope, Map<string, string>> = {
+    project: readMarkers(markersFileOf(options.projectRoot, 'project')),
+    global: readMarkers(markersFileOf(options.projectRoot, 'global')),
+  };
+  const restoredKeys: Record<SyncScope, string[]> = { project: [], global: [] };
   const acceptReturned = options.acceptReturned === true;
 
   if (options.pull) {
@@ -615,7 +646,7 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
       const folder = consent.history ? taken : withoutHistoryOf(taken);
       try {
         const seenFrom: SyncBase = { ...(state.devices[entry] ?? {}), ...(state.skills[checkout]?.[entry] ?? {}) };
-        const plan = planConflicts(options.projectRoot, folder, entry, now, seenFrom, await projectLocalOf(options.projectRoot), '', markers, acceptReturned);
+        const plan = planConflicts(options.projectRoot, folder, entry, now, seenFrom, await projectLocalOf(options.projectRoot), '', markers.project, acceptReturned);
         const kept = new Map(folder);
         if (plan.dropped.size > 0) {
           for (const path of plan.dropped) kept.delete(path);
@@ -631,7 +662,8 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
           continue;
         }
         for (const key of plan.restored) {
-          markers.delete(key);
+          markers.project.delete(key);
+          restoredKeys.project.push(key);
           report.restored.push({ device: entry, key });
         }
         for (const key of plan.returned) report.returned.push({ device: entry, key });
@@ -692,7 +724,7 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
           }
           const wiki = globalWikiOf(options.projectRoot);
           const seenFrom = state.globals[entry] ?? {};
-          const plan = planConflicts(options.projectRoot, files, entry, now, seenFrom, globalLocalOf(wiki), GLOBAL_PREFIX, markers, acceptReturned);
+          const plan = planConflicts(options.projectRoot, files, entry, now, seenFrom, globalLocalOf(wiki), GLOBAL_PREFIX, markers.global, acceptReturned);
           const kept = new Map(files);
           if (plan.dropped.size > 0) {
             for (const path of plan.dropped) kept.delete(path);
@@ -704,7 +736,8 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
           }
           const written = writeGlobalPages(wiki, kept);
           for (const key of plan.restored) {
-            markers.delete(key);
+            markers.global.delete(key);
+            restoredKeys.global.push(key);
             report.restored.push({ device: entry, key });
           }
           for (const key of plan.returned) report.returned.push({ device: entry, key });
@@ -718,7 +751,8 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
         }
       }
     }
-    if (report.restored.length > 0) writeMarkers(options.projectRoot, markers);
+    forgetMarkers(markersFileOf(options.projectRoot, 'project'), restoredKeys.project);
+    forgetMarkers(markersFileOf(options.projectRoot, 'global'), restoredKeys.global);
   }
 
   if (options.push) {

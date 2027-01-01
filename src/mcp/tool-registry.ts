@@ -49,7 +49,9 @@ import { sessionResumeTool } from '../tools/session-history-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
-import { filterDisabledTools, tagCategory } from './disable-tools.js';
+import { filterDisabledTools, filterOnlyTools, parseOnlyTools, tagCategory } from './disable-tools.js';
+import { resolveClientProject } from '../features/memory/projects.js';
+import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 import { getCustomTools } from '../tools/custom/state.js';
 import { buildCustomTools, buildDefaultOnTools, buildOptInTools, outputToolsEnabled, type OptInEnv } from '../tools/opt-in-tools.js';
@@ -196,8 +198,71 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
   ];
 }
 
+/**
+ * The tools the standalone server lists and calls. Without OMC_ONLY_TOOLS these are all the built-in tools. With it, only the
+ * tools of the named group remain, and with OMC_MEMORY_PROJECT too, the group's tools run in the project that variable names. An
+ * unknown group throws, so a server started with it does not start. The environment is passed in so tests can build the list
+ * for any setting without changing process.env.
+ */
+export function standaloneTools(env: OptInEnv = process.env): ToolDef[] {
+  const group = parseOnlyTools(env.OMC_ONLY_TOOLS);
+  const built = buildAllTools(group === undefined ? env : onlyToolsEnv(env));
+  const tools = filterOnlyTools(built, group);
+  if (group === undefined || env.OMC_MEMORY_PROJECT === undefined) return tools;
+  return tools.map((tool) => bindToMemoryProject(tool, env));
+}
+
+/**
+ * A tool of the memory group, run in the project that OMC_MEMORY_PROJECT names. Each call resolves that project again, and a call
+ * whose project is refused is answered with the reason. The workingDirectory of the call is replaced, so it cannot move the call to
+ * another project.
+ */
+function bindToMemoryProject(tool: ToolDef, env: OptInEnv): ToolDef {
+  return {
+    ...tool,
+    handler: async (args, options) => {
+      const project = resolveClientProject(env, process.cwd());
+      if (!project.ok) {
+        return { content: [{ type: 'text' as const, text: `Memory refused: ${project.reason}` }], isError: true };
+      }
+      const input = { ...(typeof args === 'object' && args !== null ? args : {}), workingDirectory: project.project.root };
+      return options === undefined ? tool.handler(input) : tool.handler(input, options);
+    },
+  };
+}
+
+/** A named group is made of memory tools, so it turns the memory switch on unless the environment sets it. */
+function onlyToolsEnv(env: OptInEnv): OptInEnv {
+  return memorySwitchUnset(env) ? { ...env, OMC_MEMORY: '1' } : env;
+}
+
+/** OMC_MEMORY is unset or blank, which memorySwitch reads the same way. */
+function memorySwitchUnset(env: OptInEnv): boolean {
+  const value = env.OMC_MEMORY;
+  return value === undefined || value.trim() === '';
+}
+
+/**
+ * Prepares this process for the group named in OMC_ONLY_TOOLS, before the list is built. The handlers read process.env, so the
+ * memory switch is set there too. With OMC_MEMORY_PROJECT naming a project that resolves, the process starts in that project:
+ * the memory tools then take it for their own repository, and the checks against foreign repositories stay as they are. A project
+ * that does not resolve is left alone, and the tools refuse each call with the reason.
+ */
+export function prepareOnlyToolsProcess(env: OptInEnv = process.env): void {
+  if (parseOnlyTools(env.OMC_ONLY_TOOLS) === undefined) return;
+  if (memorySwitchUnset(env)) env.OMC_MEMORY = '1';
+  if (env.OMC_MEMORY_PROJECT === undefined) return;
+  // resolveClientProject spawns git by bare name; harden the Windows lookup before it runs.
+  hardenWindowsExeSearch();
+  const project = resolveClientProject(env, process.cwd());
+  if (project.ok) process.chdir(project.project.root);
+}
+
+// The list of the standalone server is built from process.env when the module loads, after the start-up of a named group.
+prepareOnlyToolsProcess();
+
 /** All tools of the standalone server, read from process.env when the module loads. */
-export const allTools: ToolDef[] = buildAllTools();
+export const allTools: ToolDef[] = standaloneTools();
 
 /** The group selectors: the registry reads them, but they are not switches, so the probe below never sets them. */
 const GROUP_SELECTORS = new Set(['OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS']);

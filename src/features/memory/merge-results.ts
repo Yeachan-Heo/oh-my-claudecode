@@ -54,24 +54,28 @@ interface Candidate {
 
 /**
  * Returns at most `limit` results in group order, then in the order of each group. Only active candidates are shown.
- * A decision or content that appears more than once is shown once. The first copy in group order wins; inside a group
- * a wiki page beats a Claude note, and the main wiki beats a branch.
+ * A decision or content that appears more than once is shown once. Copies are compared in priority order: a wiki page of
+ * this project, its branches, the team or the global library first, then a Claude note of this project, then other
+ * projects and sessions. Inside a tier the group order decides, then a wiki page beats a Claude note and the main wiki
+ * beats a branch. A superseded or withdrawn copy hides the others but is never shown itself.
  */
 export function mergeMemoryResults(groups: readonly MemoryGroup[], limit: number): MemoryResult[] {
   if (!Number.isSafeInteger(limit) || limit < 0) {
     throw new RangeError(`limit must be a non-negative integer, got ${limit}`);
   }
 
-  const shown: Candidate[] = [];
+  const candidates: Candidate[] = [];
   groups.forEach((group, groupIndex) => {
-    for (const entry of group.entries) {
-      if (entry.state === 'active') shown.push({ groupIndex, scope: group.scope, entry });
-    }
+    for (const entry of group.entries) candidates.push({ groupIndex, scope: group.scope, entry });
   });
 
   // Array.prototype.sort is stable, so candidates that tie keep the order the caller gave them.
-  const byPriority = [...shown].sort((a, b) => a.groupIndex - b.groupIndex || rankOf(a.entry) - rankOf(b.entry));
+  const byPriority = [...candidates].sort(
+    (a, b) => tierOf(a) - tierOf(b) || a.groupIndex - b.groupIndex || rankOf(a.entry) - rankOf(b.entry),
+  );
 
+  // Every candidate takes part in the copy check, inactive ones included: a superseded or withdrawn decision
+  // blocks its copies in other stores, but is never shown itself.
   const seenKeys = new Set<string>();
   const seenHashes = new Set<string>();
   const kept = new Set<Candidate>();
@@ -80,17 +84,18 @@ export function mergeMemoryResults(groups: readonly MemoryGroup[], limit: number
     // The key names the store, so a Claude note and a wiki page with the same file name are not taken for one decision.
     const key = [item.entry.project, item.entry.source, item.entry.id].join('\0');
     if (seenKeys.has(key) || seenHashes.has(item.entry.sha256)) continue;
-    if (item.scope === 'other-project') {
+    const active = item.entry.state === 'active';
+    if (active && item.scope === 'other-project') {
       if (otherProjectCount === MAX_OTHER_PROJECT_RESULTS) continue;
       otherProjectCount += 1;
     }
     seenKeys.add(key);
     seenHashes.add(item.entry.sha256);
-    kept.add(item);
+    if (active) kept.add(item);
   }
 
   const results: MemoryResult[] = [];
-  for (const item of shown) {
+  for (const item of candidates) {
     if (!kept.has(item)) continue;
     if (results.length === limit) break;
     results.push({ ...item.entry, scope: item.scope, label: labelOf(item) });
@@ -98,10 +103,17 @@ export function mergeMemoryResults(groups: readonly MemoryGroup[], limit: number
   return results;
 }
 
-// Lower wins between two copies in the same group: a wiki page before a Claude note, the main wiki before a branch.
+// Lower wins within a tier and group: a wiki page before a Claude note, the main wiki before a branch.
 function rankOf(entry: MemoryCandidate): number {
   if (entry.source === 'native') return 2;
   return entry.branch === null ? 0 : 1;
+}
+
+// Lower wins between copies of one decision: wiki pages of this project, its branches, the team and the global
+// library first, then a Claude note of this project, then other projects and sessions.
+function tierOf({ scope, entry }: Candidate): number {
+  if (scope === 'other-project' || scope === 'session') return 2;
+  return entry.source === 'native' ? 1 : 0;
 }
 
 function labelOf({ scope, entry }: Candidate): string {

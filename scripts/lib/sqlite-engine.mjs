@@ -124,6 +124,7 @@ function nodeSqliteConstructor() {
 // The better-sqlite3 surface the stores use, over node:sqlite. Transactions nest as savepoints, as they do in better-sqlite3.
 class NodeSqliteDatabase {
   #raw;
+  #closed = false;
   #depth = 0;
 
   constructor(raw) {
@@ -153,7 +154,10 @@ class NodeSqliteDatabase {
     });
   }
 
+  // As better-sqlite3 does: closing a closed database is a no-op. node:sqlite throws on the second close.
   close() {
+    if (this.#closed) return;
+    this.#closed = true;
     this.#raw.close();
   }
 

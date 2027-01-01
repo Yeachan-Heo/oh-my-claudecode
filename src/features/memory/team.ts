@@ -10,6 +10,10 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync } from 'fs';
 import { join } from 'path';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
+import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
+import { maskStoredSecretsIn } from '../../../scripts/lib/secret-literals.mjs';
+import { secretMaskLiterals } from '../../../scripts/lib/secret-mask.mjs';
+import { loadEntries, secretsDir } from '../../../scripts/lib/secret-store.mjs';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
@@ -94,20 +98,41 @@ function toTeamEntry(page: WikiPage, path: string): TeamEntry {
 }
 
 /**
- * Copy an active entry of the project into the shared folder. The text is masked with the secret mask and checked against the
- * memory blacklist before it is written. An existing team file with the same name is replaced. Superseded and withdrawn entries
- * are not shared. Nothing is committed.
+ * The stored secret values as the literals the copy is masked with. A store that cannot be read refuses the copy: a value it holds
+ * could then reach the repository unmasked.
+ */
+function storedSecretLiterals(): string[] {
+  try {
+    return secretMaskLiterals(loadEntries(secretsDir(process.env)));
+  } catch {
+    throw new Error('team entries refused: the secret store cannot be read, so the copy cannot be masked');
+  }
+}
+
+/**
+ * The text as it may reach the repository: stored secret values, private blocks and secret shapes masked, in the order memory
+ * publishing uses (memory-publish/guard.ts).
+ */
+function maskForRepository(text: string, literals: string[]): string {
+  return maskSecrets(stripPrivate(maskStoredSecretsIn(text, literals)));
+}
+
+/**
+ * Copy an active entry of the project into the shared folder. Every text field is masked before it is written: stored secret
+ * values, private blocks and secret shapes. The copy is then checked against the memory blacklist. An existing team file with the
+ * same name is replaced. Superseded and withdrawn entries are not shared. Nothing is committed.
  */
 export function shareEntry(project: string, id: string): EntryRef {
   const entry = readEntry(project, id);
   if (entry === null) throw new Error(`no entry named ${id}`);
   if (entry.lifecycle !== 'active') throw new Error(`${entry.id} is ${entry.lifecycle}: only an active entry is shared`);
   const root = rootOf(project);
-  const title = maskSecrets(entry.title);
-  const tags = entry.tags.map(tag => maskSecrets(tag));
-  const evidence = entry.evidence === undefined ? undefined : maskSecrets(entry.evidence);
-  const about = entry.about.map(item => maskSecrets(item));
-  const content = maskSecrets(entry.content);
+  const literals = storedSecretLiterals();
+  const title = maskForRepository(entry.title, literals);
+  const tags = entry.tags.map(tag => maskForRepository(tag, literals));
+  const evidence = entry.evidence === undefined ? undefined : maskForRepository(entry.evidence, literals);
+  const about = entry.about.map(item => maskForRepository(item, literals));
+  const content = maskForRepository(entry.content, literals);
   assertNotBlacklisted(root, [title, content, evidence ?? '', ...about, ...tags]);
   const page: WikiPage = {
     filename: entry.id,
@@ -139,7 +164,8 @@ export function shareEntry(project: string, id: string): EntryRef {
 
 /**
  * The team entries of a project, sorted by file name. A folder that does not exist has none. Refused when the folder or a page
- * in it is a link. A file that does not parse is skipped, as an entry that does not parse is.
+ * in it is a link. A file that does not parse is skipped, as an entry that does not parse is. Every entry keeps its lifecycle: a
+ * superseded or withdrawn copy is returned with that state, for the caller to rank or leave out.
  */
 export function readTeamEntries(project: string): TeamEntry[] {
   const dir = sharedDirOf(rootOf(project), false);

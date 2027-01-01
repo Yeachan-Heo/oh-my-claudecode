@@ -228,7 +228,7 @@ describe('memory import --from jsonl', () => {
     const project = makeProject('project');
     const file = writeFile('in.jsonl', [
       formatMemoryJsonl([entry({ id: 'alpha', created: '2026-04-10' })]),
-      '{"v":1,"id":"torn",',
+      '{"v":1,"id":"torn",\n',
       formatMemoryJsonl([entry({ id: 'beta', created: '2026-04-10' })]),
     ].join(''));
 

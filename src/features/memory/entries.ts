@@ -132,9 +132,10 @@ export function createEntry(project: WikiRoot, input: EntryInput): EntryRef {
     const now = nowIso();
     const wikiDir = getWikiDir(root);
     const page = newPage(input, decidedOn, now, []);
+    // The note check comes first: a note replaced by another entry is a lost race, also when the title is taken too.
+    if (input.replacesNote) requireNoteUnreplaced(wikiDir, input.replacesNote);
     const taken = [resolvePageFilename(root, input.title), page.filename].find(name => pageFileExists(root, name));
     if (taken !== undefined) throw new Error(`an entry already exists: ${taken}`);
-    if (input.replacesNote) requireNoteUnreplaced(wikiDir, input.replacesNote);
     writePageUnsafe(root, page, { op: 'create' });
     updateIndexUnsafe(root);
     appendLogUnsafe(root, {
@@ -176,7 +177,8 @@ export function listEntries(project: WikiRoot): EntryRecord[] {
  * entry changed since then is refused, and nothing is written. Repeating the same request id completes an interrupted
  * replacement; the decision day is part of the request, so a repeat on a later day names the same day. Needs the wiki
  * history (OMC_MEMORY=1 turns it on), so the replacement can be undone. A revision or file hash that changed since the caller
- * read it throws EntryChangedError under the lock, and nothing is written.
+ * read it, or an entry that another replacement already superseded or withdrew, throws EntryChangedError under the lock, and
+ * nothing is written.
  */
 export function replaceEntry(
   project: WikiRoot,
@@ -296,9 +298,15 @@ function requireNoteUnreplaced(wikiDir: string, note: ReplacedNote): void {
   if (replaced) throw new EntryChangedError(`note already replaced: ${note.path}`);
 }
 
+/**
+ * Messages of a replacement that found the entry changed under the lock: a revision or hash that moved, or a page that another
+ * replacement already superseded or withdrew (lifecycle.ts, requireActive).
+ */
+const CHANGED_UNDER_LOCK = /^(revision|hash)_mismatch:|\bis (superseded|withdrawn), not active$/;
+
 /** The error of a replacement that found the entry changed, as EntryChangedError; any other error is passed on. */
 function changedOrRethrow(error: unknown): unknown {
-  if (error instanceof Error && /^(revision|hash)_mismatch:/.test(error.message)) return new EntryChangedError(error.message);
+  if (error instanceof Error && CHANGED_UNDER_LOCK.test(error.message)) return new EntryChangedError(error.message);
   return error;
 }
 

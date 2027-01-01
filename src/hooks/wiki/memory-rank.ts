@@ -104,6 +104,11 @@ export interface MemoryRankQuery {
   today: string;
   /** Answer for this date, YYYY-MM-DD: the entries in force on it. Without it, the answer is for `today`. */
   asOf?: string;
+  /**
+   * Similarity from which an entry is a hit on its own, without a word match. Without it a vector never admits an entry. The
+   * caller passes it only for a model with a calibrated threshold.
+   */
+  meaningMin?: number;
 }
 
 export interface MemoryRankReason {
@@ -118,6 +123,8 @@ export interface MemoryRankReason {
 export interface MemoryRankHit {
   candidate: MemoryRankCandidate;
   group: MemoryRankGroup;
+  /** Admitted by the query words (see rankMemory), not by the similarity alone. Such a hit comes first in its group. */
+  byWords: boolean;
   /** Order score from 0 to 1, after age. It orders the hits; the word share decides which entries are returned. */
   score: number;
   reason: MemoryRankReason;
@@ -413,6 +420,7 @@ function compareText(a: string, b: string): number {
 function compareHits(a: MemoryRankHit, b: MemoryRankHit): number {
   return (
     GROUP_ORDER.indexOf(a.group) - GROUP_ORDER.indexOf(b.group) ||
+    Number(b.byWords) - Number(a.byWords) ||
     b.score - a.score ||
     (b.reason.meaning ?? -1) - (a.reason.meaning ?? -1) ||
     compareText(a.candidate.id, b.candidate.id)
@@ -428,14 +436,15 @@ interface Row {
 }
 
 /**
- * Ranks the candidates for a query. Returns the hits in group order, then by score, meaning and id. Returns nothing
- * for a query with no words.
+ * Ranks the candidates for a query. Returns the hits in group order, then hits admitted by the words before hits admitted
+ * by the similarity alone, then by score, meaning and id. Returns nothing for a query with no words.
  *
  * Which entries are returned is decided by the word share: the weight of the query terms an entry matches, divided by
  * the weight of all query terms, including those no entry has. A term weighs by wordWeight, counting only the entries of
  * the current project, team and library, so another project's entries never change it. A term none of them has weighs as
  * the rarest. An entry is also returned when an exact title, alias or tag word of it weighs at least
- * HEAD_WORD_MIN_WEIGHT, and its exact words make up enough of that text (see headFieldOf). The field weights and the age
+ * HEAD_WORD_MIN_WEIGHT, and its exact words make up enough of that text (see headFieldOf). An entry with no word match is
+ * returned when its similarity reaches `meaningMin`, and it is then ordered by that similarity. The field weights and the age
  * only order the hits. A replaced entry is returned only for a date before its replacement.
  *
  * A Claude Code note is not returned when a returned wiki page has the same text. Two wiki pages with the same text, or two
@@ -495,14 +504,19 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
       (match.exact ? words : fragments).push(match.term);
     }
     const share = matched / total;
-    const admitted = row.group === 'other' ? share >= OTHER_PROJECT_WORD_SHARE_MIN : head || share >= WORD_SHARE_MIN;
-    if (!admitted) continue;
+    const wordAdmitted = row.group === 'other' ? share >= OTHER_PROJECT_WORD_SHARE_MIN : head || share >= WORD_SHARE_MIN;
+    const meaningAdmitted = query.meaningMin !== undefined
+      && row.candidate.meaning !== undefined
+      && row.candidate.meaning >= query.meaningMin;
+    if (!wordAdmitted && !meaningAdmitted) continue;
+    const base = wordAdmitted ? ordered / (TITLE_WEIGHT * total) : (row.candidate.meaning ?? 0);
     pairs.push({
       key: row.key,
       hit: {
         candidate: row.candidate,
         group: row.group,
-        score: (ordered / (TITLE_WEIGHT * total)) * ageFactor(row.candidate, at),
+        byWords: wordAdmitted,
+        score: base * ageFactor(row.candidate, at),
         reason: { words, fragments, meaning: row.candidate.meaning ?? null },
       },
     });

@@ -23,7 +23,7 @@ import {
   resolvePageFilename,
   extractWikiLinkNames,
 } from './storage.js';
-import { addRelations, checkRelations, readGraphSchema } from './relations.js';
+import { addRelations, checkRelations, readGraphSchema, unreadableRelationsReason } from './relations.js';
 import { mergeStoredSources, recordFileSources, unhashedFilePaths } from './wiki-evidence.js';
 
 /**
@@ -97,13 +97,11 @@ function recordRelations(root: string, page: WikiPage, input: WikiIngestInput, r
     result.notice = 'graph mode off';
     return;
   }
-  // A relations line that is not valid JSON is kept as raw text. Writing the new list next to it would leave two
-  // relations lines, and the next read would take the broken one, so the accepted relations would be lost.
-  if (page.frontmatter.extra?.some(line => /^relations\s*:/.test(line))) {
-    const reason = 'relations line in page is not valid JSON; fix it by hand';
+  const unreadable = unreadableRelationsReason(page);
+  if (unreadable) {
     result.rejectedRelations = [
       ...(result.rejectedRelations ?? []),
-      ...input.relations.map(relation => ({ rel: relation.rel, to: relation.to, reason })),
+      ...input.relations.map(relation => ({ rel: relation.rel, to: relation.to, reason: unreadable })),
     ];
     return;
   }

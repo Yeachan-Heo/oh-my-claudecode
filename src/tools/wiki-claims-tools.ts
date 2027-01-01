@@ -1,6 +1,8 @@
 /**
  * Claim tools (OMC_WIKI_CLAIMS=1): wiki_evidence here; the claim, query, timeline, status and report tools are
  * added alongside it. Registered by wikiToolsFor(..., claims = true), so they exist only with the switch on.
+ * The calls that write (attach, reconcile with dryRun false, add, annotate, correct, withdraw, writeReports) ask
+ * memoryWriteRefusal first, the same calls isMemoryWriteCall in http-invoke.ts lists.
  */
 
 import { z } from 'zod';
@@ -20,6 +22,7 @@ import {
 } from '../hooks/wiki/wiki-evidence.js';
 import { readOntology } from '../hooks/wiki/ontology.js';
 import { listPages } from '../hooks/wiki/storage.js';
+import { memoryWriteRefusal } from '../features/memory/write-gate.js';
 import type { ToolDefinition } from './types.js';
 import { resolveWikiRoot } from './wiki-root.js';
 
@@ -57,6 +60,10 @@ export const wikiEvidenceTool: ToolDefinition<typeof wikiEvidenceSchema> = {
   description: 'Evidence for wiki claims. attach records a file (its sha256, and a copy up to 1 MiB) or a reference (url, session, command, page) and returns its id. get returns the record and its state: ok, drift (the file changed since attach), missing, or not-hashed. reconcile lists drifted and missing files; with dryRun false it stores the current hashes.',
   schema: wikiEvidenceSchema,
   handler: async (args) => {
+    if (args.action === 'attach' || (args.action === 'reconcile' && args.dryRun === false)) {
+      const refusal = memoryWriteRefusal();
+      if (refusal !== null) return { isError: true, content: [{ type: 'text' as const, text: refusal }] };
+    }
     try {
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) return errorResult('Error in wiki evidence', resolved.error);
@@ -156,6 +163,10 @@ export const wikiClaimTool: ToolDefinition<typeof wikiClaimSchema> = {
   description: 'A statement about a wiki page, backed by evidence from wiki_evidence. add writes a claim (it refuses a claim without evidence, and returns reuse:<id> instead of a duplicate). annotate adds a claim that reaffirms, updates or contradicts another; contradicts keeps both active. correct replaces a claim and marks the old one superseded. withdraw stops serving a claim. get returns a claim with the state of its evidence. Writes need expectedRevision (correct, withdraw) and a requestId; a repeat returns the same receipt.',
   schema: wikiClaimSchema,
   handler: async (args) => {
+    if (args.action !== 'get') {
+      const refusal = memoryWriteRefusal();
+      if (refusal !== null) return { isError: true, content: [{ type: 'text' as const, text: refusal }] };
+    }
     try {
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) return errorResult('Error in wiki claim', resolved.error);
@@ -250,6 +261,10 @@ export const wikiLintReportTool: ToolDefinition<typeof wikiLintReportSchema> = {
   description: 'Run health checks on the wiki: orphan pages, stale content, broken cross-references, oversized pages, structural contradictions, and the claim checks claim-contradiction, claim-health and privacy-review. writeReports true also writes the report to .omc/wiki/reports/lint.md.',
   schema: wikiLintReportSchema,
   handler: async (args) => {
+    if (args.writeReports === true) {
+      const refusal = memoryWriteRefusal();
+      if (refusal !== null) return { isError: true, content: [{ type: 'text' as const, text: refusal }] };
+    }
     try {
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) return errorResult('Error linting wiki', resolved.error);

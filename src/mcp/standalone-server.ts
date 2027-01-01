@@ -22,7 +22,7 @@ import { registerStandaloneShutdownHandlers } from './standalone-shutdown.js';
 import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.js';
 import { terminateActiveGhProcesses } from '../lib/gh-process.js';
 import { stopAllResearchRunners } from '../lib/research-runner.js';
-import { allTools, buildAllTools, builtinToolNames, getEnabledTools, type ToolDef } from './tool-registry.js';
+import { allTools, builtinToolNames, getEnabledTools, standaloneTools, type ToolDef } from './tool-registry.js';
 import { closeLspOnShutdown } from '../tools/lsp/shutdown.js';
 import { shutdownDebugSessions } from '../tools/debug/session.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
@@ -122,7 +122,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => listStandaloneTools
 
 // Sends the host the new tool list after a change to the custom tools or to the enabled extension servers.
 const notifyToolListChanged = (): void => {
-  serverTools = buildAllTools();
+  // The list keeps the OMC_ONLY_TOOLS group and its project, as the server started with them.
+  serverTools = standaloneTools();
   if (sdk2) {
     sdk2.notifyToolListChanged();
     return;

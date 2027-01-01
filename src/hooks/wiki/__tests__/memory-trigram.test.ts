@@ -13,6 +13,7 @@ import { join } from 'node:path';
 
 import {
   insertTrigrams,
+  MAX_SCORED_PAGES,
   searchTrigrams,
   type TrigramDatabase,
   type TrigramDoc,
@@ -102,6 +103,50 @@ const DOCS: TrigramDoc[] = [
   { key: 'tr-istanbul', text: 'İstanbul ofisi' },
   { key: 'zh-ja', text: '東京の天気' },
 ];
+
+// Wraps a connection and counts the rows the search reads back from the trigram table: one row is one page scored.
+const countingDatabase = (db: Opened, counter: { rows: number }): TrigramDatabase => ({
+  exec: (sql) => db.exec(sql),
+  prepare: (sql) => {
+    const statement = db.prepare(sql);
+    return {
+      run: (...params) => statement.run(...params),
+      all: (...params) => {
+        const rows = statement.all(...params);
+        if (sql.includes('MATCH')) counter.rows += rows.length;
+        return rows;
+      },
+    };
+  },
+});
+
+describe('trigram index: the cost of a search', () => {
+  it('scores at most MAX_SCORED_PAGES candidate pages and still returns the limit of hits', () => {
+    const docs: TrigramDoc[] = Array.from({ length: MAX_SCORED_PAGES * 3 }, (_, index) => ({
+      key: `page-${index}`,
+      text: `kanapa numer ${index}`,
+    }));
+    const db = openIndex(ENGINES[0], docs);
+    const counter = { rows: 0 };
+    const result = searchTrigrams(countingDatabase(db, counter), 'kanapa', { match: 'any' }, 10);
+    if (!result.supported) throw new Error(result.reason);
+    expect(counter.rows).toBe(MAX_SCORED_PAGES);
+    expect(result.hits).toHaveLength(10);
+  });
+
+  it('scores every candidate page of a small wiki', () => {
+    const db = openIndex(ENGINES[0], [
+      { key: 'first', text: 'kanapa numer 1' },
+      { key: 'second', text: 'kanapa numer 2' },
+      { key: 'other', text: 'nic innego' },
+    ]);
+    const counter = { rows: 0 };
+    const result = searchTrigrams(countingDatabase(db, counter), 'kanapa', { match: 'any' }, 10);
+    if (!result.supported) throw new Error(result.reason);
+    expect(counter.rows).toBe(2);
+    expect(keysOf(result.hits)).toEqual(['first', 'second']);
+  });
+});
 
 describe('trigram index: an engine without the trigram tokenizer', () => {
   it('reports the missing tokenizer as unsupported instead of throwing', () => {

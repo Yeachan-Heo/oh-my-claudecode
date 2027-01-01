@@ -13,8 +13,8 @@ import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, UserDirective } from '../../hooks/project-memory/types.js';
 import { readHistoryRows, readSnapshotBytes } from '../../hooks/wiki/history.js';
-import { getWikiDir, readAllPages } from '../../hooks/wiki/storage.js';
-import type { WikiPage } from '../../hooks/wiki/types.js';
+import { getWikiDir, parseFrontmatter, readAllPages, serializePage } from '../../hooks/wiki/storage.js';
+import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { getNotepadPath } from '../../hooks/notepad/index.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { getOmcRoot, OmcPaths } from '../../lib/worktree-paths.js';
@@ -379,8 +379,38 @@ export function maskValue(value: unknown): unknown {
   return value;
 }
 
+/**
+ * A stored version as the bundle carries it, masked as the page is: the frontmatter field by field and the body as text. A secret right after a
+ * line break in a quoted field is then masked too, which a pass over the serialized text would miss. The bytes are kept when nothing changes.
+ * A text without a readable frontmatter is masked whole; an import refuses it anyway.
+ */
+function maskedVersionText(filename: string, text: string): string {
+  const parsed = parseFrontmatter(text);
+  if (parsed === null) return maskBundleText(text);
+  const frontmatter = maskValue(parsed.frontmatter) as WikiPageFrontmatter;
+  const content = maskBundleText(parsed.content);
+  if (content === parsed.content && JSON.stringify(frontmatter) === JSON.stringify(parsed.frontmatter)) return text;
+  return serializePage({ filename, frontmatter, content });
+}
+
+/** The stored versions of a wiki page, each masked by `maskedVersionText`; their other fields are masked as the rest of the element. */
+function maskHistoryOf(filename: string, history: BundleHistoryEntry[]): BundleHistoryEntry[] {
+  return history.map(({ text, ...row }) => ({
+    ...(maskValue(row) as Omit<BundleHistoryEntry, 'text'>),
+    ...(text === undefined ? {} : { text: maskedVersionText(filename, text) }),
+  }));
+}
+
 export function maskElement(element: BundleElement): BundleElement {
-  return { ...element, body: maskBundleText(element.body), meta: maskValue(element.meta) as Record<string, unknown> };
+  const meta = Object.fromEntries(
+    Object.entries(element.meta).map(([key, value]): [string, unknown] => [
+      key,
+      element.kind === 'wiki' && key === 'history' && Array.isArray(value)
+        ? maskHistoryOf(`${element.id}.md`, value as BundleHistoryEntry[])
+        : maskValue(value),
+    ]),
+  );
+  return { ...element, body: maskBundleText(element.body), meta };
 }
 
 /** Every element of the memory set of `projectRoot`. Order: notes, directives, wiki, skills, notepad, observations. */

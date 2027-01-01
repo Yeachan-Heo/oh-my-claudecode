@@ -21,8 +21,19 @@ import { notepadWriteWorkingTool } from '../../../tools/notepad-tools.js';
 import { clearWorktreeCache, folderProjectMemoryPath } from '../../../lib/worktree-paths.js';
 import { ingestKnowledge } from '../ingest.js';
 import { readPage, resolvePageFilename, serializePage, writePage } from '../storage.js';
-import { WIKI_SCHEMA_VERSION } from '../types.js';
-import { collectMemoryDocs, foldText, memoryIndexPath, memoryVectorState, refreshIndex, searchMemoryWiki, tokensOf } from '../memory-index.js';
+import { WIKI_SCHEMA_VERSION, type WikiPage, type WikiPageFrontmatter } from '../types.js';
+import {
+  collectMemoryDocs,
+  foldText,
+  MEMORY_INDEX_SCHEMA_VERSION,
+  memoryIndexPath,
+  memoryVectorState,
+  refreshIndex,
+  searchMemoryWiki,
+  tokensOf,
+} from '../memory-index.js';
+import { CALIBRATION_PAIRS } from '../../../features/memory/calibration.js';
+import { thresholdStorePath, writeModelThreshold } from '../../../features/memory/calibration-store.js';
 import { loadProjectMemory, readableMemoryPath, saveProjectMemory } from '../../project-memory/storage.js';
 import { memoryEgress } from '../../../lib/external-policy.js';
 import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
@@ -841,9 +852,149 @@ describe('memory index: preview, citation and wiki_read by id', () => {
   });
 });
 
+/** Page for the about, origin and validity tests: a wiki page with the given frontmatter fields. */
+const pageOf = (filename: string, title: string, content: string, extra: Partial<WikiPageFrontmatter>): WikiPage => ({
+  filename,
+  frontmatter: {
+    title,
+    tags: [],
+    created: '2026-01-10T00:00:00.000Z',
+    updated: '2026-01-10T00:00:00.000Z',
+    sources: [],
+    links: [],
+    category: 'decision',
+    confidence: 'high',
+    schemaVersion: WIKI_SCHEMA_VERSION,
+    ...extra,
+  },
+  content,
+});
+
+/** Stores the threshold a calibration gives for a model and dimension, where readModelThreshold reads it back. */
+function storeThreshold(model: string, dimension: number, threshold: number): void {
+  writeModelThreshold({
+    model,
+    dimension,
+    pairsVersion: CALIBRATION_PAIRS.version,
+    threshold,
+    similarMin: 0.9,
+    dissimilarMax: 0.1,
+  });
+}
+
+describe('memory index: about, validity days, the previous schema and read-only search', () => {
+  let root: string;
+  let originalCwd: string;
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    for (const key of ENV_KEYS) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-f-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+    process.env.OMC_MEMORY_INDEX = '1';
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const cache = () => pageOf('cache.md', 'Cache TTL', 'Cache entries live 60 seconds.', {
+    origin: 'owner',
+    about: ['src/cache.ts'],
+    valid_from: '2026-03-04T10:00:00.000Z',
+    valid_until: '2027-03-04',
+  });
+  const queue = () => pageOf('queue.md', 'Queue TTL', 'Queue entries live 60 seconds.', {
+    origin: 'owner',
+    about: ['src/queue.ts'],
+  });
+
+  it('carries origin, about and validity days to each hit, and searches by about exactly', async () => {
+    writePage(root, cache());
+    writePage(root, queue());
+
+    const matches = (await searchMemoryWiki(root, 'seconds', { limit: 5 }))?.matches ?? [];
+    const hit = matches.find(match => match.doc.title === 'Cache TTL');
+
+    expect(hit?.doc).toMatchObject({
+      origin: 'stated',
+      about: ['src/cache.ts'],
+      validFrom: '2026-03-04',
+      validUntil: '2027-03-04',
+    });
+    expect(matches.find(match => match.doc.title === 'Queue TTL')?.doc).toMatchObject({
+      about: ['src/queue.ts'],
+      validFrom: null,
+      validUntil: null,
+    });
+    const about = await searchMemoryWiki(root, 'seconds', { limit: 5, about: ['src/cache.ts'] });
+    expect(about?.matches.map(match => match.doc.title)).toEqual(['Cache TTL']);
+    expect((await searchMemoryWiki(root, 'seconds', { limit: 5, about: ['src/Cache.ts'] }))?.matches).toEqual([]);
+  });
+
+  it('rebuilds an index of the previous schema, which has no about or validity columns', async () => {
+    writePage(root, cache());
+    expect((await searchMemoryWiki(root, 'seconds', { limit: 5 }))?.matches).toHaveLength(1);
+    const previous = new Database(memoryIndexPath(root));
+    previous.pragma('user_version = 10');
+    previous.close();
+
+    const match = (await searchMemoryWiki(root, 'seconds', { limit: 5 }))?.matches[0];
+
+    expect(match?.doc.about).toEqual(['src/cache.ts']);
+    const rebuilt = new Database(memoryIndexPath(root), { readonly: true });
+    try {
+      expect(rebuilt.pragma('user_version', { simple: true })).toBe(MEMORY_INDEX_SCHEMA_VERSION);
+      expect((rebuilt.pragma('table_info(documents)') as Array<{ name: string }>).map(column => column.name))
+        .toEqual(expect.arrayContaining(['about', 'valid_from', 'valid_until']));
+    } finally {
+      rebuilt.close();
+    }
+  });
+
+  it('readOnly reads an index in WAL mode and leaves its bytes as they are', async () => {
+    writePage(root, cache());
+    expect((await searchMemoryWiki(root, 'seconds', { limit: 5 }))?.matches).toHaveLength(1);
+    const index = new Database(memoryIndexPath(root));
+    index.pragma('journal_mode = WAL');
+    index.close();
+    const before = readFileSync(memoryIndexPath(root));
+
+    const found = await searchMemoryWiki(root, 'seconds', { limit: 5, readOnly: true });
+    const none = await searchMemoryWiki(root, 'zzqxw', { limit: 5, readOnly: true });
+
+    expect(found?.matches.map(match => match.doc.title)).toEqual(['Cache TTL']);
+    expect(none?.matches).toEqual([]);
+    expect(readFileSync(memoryIndexPath(root)).equals(before)).toBe(true);
+  });
+
+  it('readOnly on a project with no index creates neither the index nor its folder', async () => {
+    writePage(root, cache());
+
+    const result = await searchMemoryWiki(root, 'seconds', { limit: 5, readOnly: true });
+
+    expect(result).toEqual({ matches: [], vectorPaused: false, searched: 0 });
+    expect(existsSync(dirname(memoryIndexPath(root)))).toBe(false);
+  });
+});
+
 describe('memory index: vectors behind OMC_EMBED_URL', () => {
   let root: string;
   let originalCwd: string;
+  let omcHome: string;
   let server: Server;
   let url: string;
   let requests: number;
@@ -905,6 +1056,9 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     process.env.OMC_MEMORY_INDEX = '1';
     process.env.OMC_EMBED_URL = url;
     process.env.OMC_EMBED_MODEL = 'model-one';
+    omcHome = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-e-home-')));
+    process.env.OMC_HOME = join(omcHome, 'omc');
+    storeThreshold('model-one', 3, 0.5);
     root = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-e-')));
     execFileSync('git', ['init', '-q'], { cwd: root });
     process.chdir(root);
@@ -915,6 +1069,7 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     process.chdir(originalCwd);
     clearWorktreeCache();
     await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(omcHome, { recursive: true, force: true });
     for (const key of ENV_KEYS) {
       if (saved[key] === undefined) delete process.env[key];
       else process.env[key] = saved[key];
@@ -928,6 +1083,86 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     await wikiAddIndexTool.handler({ title: 'Release plan', content: 'Gradual rollout through the regional gateway.', workingDirectory: root });
     await wikiAddIndexTool.handler({ title: 'Lunch menu', content: 'Soup and bread.', workingDirectory: root });
   };
+
+  it('a vector makes a hit on its own only when the model has a calibrated threshold', async () => {
+    await addPages();
+    rmSync(thresholdStorePath(), { force: true });
+
+    const uncalibrated = await searchMemoryWiki(root, 'canary', { limit: 5, egress: memoryEgress(root, root) });
+    expect(uncalibrated?.matches).toEqual([]);
+
+    storeThreshold('model-one', 3, 0.5);
+    const calibrated = await searchMemoryWiki(root, 'canary', { limit: 5, egress: memoryEgress(root, root) });
+    expect(calibrated?.matches[0]?.doc.title).toBe('Release plan');
+    expect(calibrated?.matches[0]?.reasons).toMatchObject({ words: [], fragments: [] });
+  });
+
+  it('a threshold of another model or of another dimension gives a vector alone no hit', async () => {
+    await addPages();
+    rmSync(thresholdStorePath(), { force: true });
+    storeThreshold('model-two', 3, 0.5);
+    storeThreshold('model-one', 8, 0.5);
+
+    const result = await searchMemoryWiki(root, 'canary', { limit: 5, egress: memoryEgress(root, root) });
+
+    expect(result?.matches).toEqual([]);
+  });
+
+  it('meaningMin raises the similarity a vector needs, so a search can ask for more than the calibrated threshold', async () => {
+    await addPages();
+    const egress = memoryEgress(root, root);
+
+    expect((await searchMemoryWiki(root, 'canary', { limit: 5, egress }))?.matches[0]?.doc.title).toBe('Release plan');
+    expect((await searchMemoryWiki(root, 'canary', { limit: 5, egress, meaningMin: 0.999 }))?.matches).toEqual([]);
+  });
+
+  it('a vector alone makes no hit in the all-words mode', async () => {
+    await addPages();
+
+    const result = await searchMemoryWiki(root, 'canary', { limit: 5, mode: 'all', egress: memoryEgress(root, root) });
+
+    expect(result?.matches).toEqual([]);
+  });
+
+  it('puts the page whose body has the query word before the page close in meaning, at limit 1', async () => {
+    await addPages();
+    await wikiAddIndexTool.handler({ title: 'Deploy checklist', content: 'Canary deploy checklist.', workingDirectory: root });
+
+    const result = await searchMemoryWiki(root, 'canary', { limit: 1, egress: memoryEgress(root, root) });
+
+    expect(result?.matches.map(match => match.doc.title)).toEqual(['Deploy checklist']);
+  });
+
+  it('keeps the page whose body has the query word first among three results, ahead of the page close in meaning', async () => {
+    await addPages();
+    await wikiAddIndexTool.handler({ title: 'Deploy checklist', content: 'Canary deploy checklist.', workingDirectory: root });
+
+    const result = await searchMemoryWiki(root, 'canary', { limit: 3, egress: memoryEgress(root, root) });
+
+    expect(result?.matches.map(match => match.doc.title)).toEqual(['Deploy checklist', 'Release plan']);
+  });
+
+  it('keeps the page whose body has the query word first at limit 1 when the origin weight is low', async () => {
+    process.env.OMC_MEMORY_WEIGHT_STATED = '0.01';
+    await addPages();
+    await wikiAddIndexTool.handler({ title: 'Deploy checklist', content: 'Canary deploy checklist.', workingDirectory: root });
+
+    const result = await searchMemoryWiki(root, 'canary', { limit: 1, egress: memoryEgress(root, root) });
+
+    expect(result?.matches.map(match => match.doc.title)).toEqual(['Deploy checklist']);
+  });
+
+  it('memoryVectorState reads an index in WAL mode and leaves its bytes as they are', async () => {
+    await addPages();
+    await searchMemoryWiki(root, 'rollout', { limit: 5, egress: memoryEgress(root, root) });
+    const index = new Database(memoryIndexPath(root));
+    index.pragma('journal_mode = WAL');
+    index.close();
+    const before = readFileSync(memoryIndexPath(root));
+
+    expect(memoryVectorState(root, memoryEgress(root, root))).toEqual({ state: 'ok', model: 'model-one', configuredModel: 'model-one' });
+    expect(readFileSync(memoryIndexPath(root)).equals(before)).toBe(true);
+  });
 
   it('finds a page by a close vector when the query shares no word with it', async () => {
     await addPages();
@@ -951,6 +1186,17 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     expect(vector.content[0].text).not.toContain('vector_paused');
     const lines = warn.mock.calls.map(call => String(call[0])).filter(line => line.includes('embedding'));
     expect(lines).toHaveLength(1);
+  });
+
+  it('with the endpoint down, a calibrated search still answers with the words of the query', async () => {
+    failing = true;
+    await addPages();
+
+    const words = await searchMemoryWiki(root, 'rollout', { limit: 5, egress: memoryEgress(root, root) });
+    const vector = await searchMemoryWiki(root, 'canary', { limit: 5, egress: memoryEgress(root, root) });
+
+    expect(words?.matches.map(match => match.doc.title)).toEqual(['Release plan']);
+    expect(vector?.matches).toEqual([]);
   });
 
   it('fills the vectors of an index built while the endpoint failed, once the endpoint answers again', async () => {

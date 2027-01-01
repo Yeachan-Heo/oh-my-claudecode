@@ -1008,11 +1008,24 @@ Hits for `query` (at most `limit`, 1 to 10, default 5). A reply is at most 3 000
 - `query`: the words to find. A keyword hit needs at least half of them.
 - `scopes`: the stores to search; default all six.
 - `limit`: the number of hits, 1 to 10, default 5.
-- `about`: a file, issue number or component. Entries whose `about` matches it exactly are found.
-- `as_of`: a day as `YYYY-MM-DD`. The entries are returned as they held on that day. On the day a decision changed, the new decision is returned; the replaced one is returned only for the days before.
-- `refine`: a second round of the same query. It skips the entries already shown and needs every important word of the query.
 
-Each hit starts with a line such as `[1] scope=wiki ref=wiki:cache-ttl score=0.83`, then its text, and carries the labels `project`, `date`, `origin` (`owner`, `agent`, `imported` or `team`), `state` (`active`, `superseded` or `withdrawn`) and `id`. Entries of other projects are searched only for projects that gave consent (`omc memory projects allow`); at most two of their hits are shown, each with its project label. Without consent the reply says only that other projects were not searched. Entries of the global library come after the project's own entries, with their own label.
+Under `OMC_MEMORY=1` only (without it these arguments are not in the schema and are ignored):
+
+- `about`: a file, issue number or component. Only wiki pages whose `about` matches it exactly are searched; the other scopes are left out.
+- `as_of`: a day as `YYYY-MM-DD`, which must be a real calendar day; otherwise the wiki scope fails and is named in `scope_errors`. The decisions are returned as they held on that day. On the day a decision changed, the new decision is returned; the replaced one is returned only for the days before. The wiki scope then reads this project's wiki, the team folder and the global library; the branch wiki of a linked worktree and other projects are not read. With no decision recorded on or before the day, the reply says so.
+- `refine`: up to 50 `ref` values of hits already shown, as the reply prints them. They are left out, and every query word is required.
+- `projects`: `false` leaves out the other consented projects (default `true`). They are not searched with `as_of` or `about`.
+
+Each hit starts with a line such as `[1] scope=wiki ref=wiki:cache-ttl label=project score=0.83`, then its text. `label` is shown for memory hits and Claude Code notes:
+
+- `project`: a wiki page of this project;
+- `branch:<name>`: a wiki page of the branch of a linked worktree;
+- `claude-notes`: a Claude Code note;
+- `team`: the team folder;
+- `global`: the global library;
+- `project:<id>`: a page of another project that gave consent.
+
+Hits are ordered by scope rank: notepad 0, shared memory and outputs 10, session history 20, and an output below half of the query words 30. Under `OMC_MEMORY=1` a memory hit and a Claude Code note have a tier instead, which is compared first: this project's wiki and its branch wiki 0, Claude Code notes and project memory 1, team 2, global library 3, other projects 4. Within a tier the order is the merged list, then the score. Other projects are searched only when they gave consent (`omc memory projects allow`); at most two of their hits are shown. Without consent the reply says only that other projects were not searched.
 
 ```
 recall_search(query="blue green deploy")
@@ -2729,6 +2742,35 @@ There is no action that deletes an entry for good. `edit`, `withdraw`, `undo`, `
 | `OMC_MEMORY_CAPTURE` | not set by `OMC_MEMORY` | `1` on only |
 
 `OMC_MEMORY=1` does not set `OMC_WIKI_GRAPH`, `OMC_WIKI_CLAIMS`, `OMC_MEMORY_PALACE`, `OMC_MEMORY_GUARD`, `OMC_MEMORY_UTILITY`, `OMC_EMBED_URL` or `OMC_AUTO_MEMORY`. Each is set on its own.
+
+### Memory in another MCP app
+
+An AI app other than Claude Code that supports MCP can use the three memory tools of the standalone server. Put the variables in the environment of that app's OMC server entry, then restart the app:
+
+```json
+{
+  "mcpServers": {
+    "omc": {
+      "command": "node",
+      "args": ["/path/to/omc/dist/mcp/standalone-server.js"],
+      "env": {
+        "OMC_ONLY_TOOLS": "memory",
+        "OMC_MEMORY_PROJECT": "/path/to/project"
+      }
+    }
+  }
+}
+```
+
+`OMC_ONLY_TOOLS=memory` lists exactly `memory_save`, `memory_entry` and `recall_search`; every other built-in tool is hidden. An unknown group name stops the server at start. `OMC_DISABLE_TOOLS` can still hide any of the three. Without `OMC_ONLY_TOOLS` the server lists all its tools, and `OMC_MEMORY_PROJECT` is ignored.
+
+`OMC_ONLY_TOOLS=memory` turns the memory switch on when `OMC_MEMORY` is unset or blank, so the example does not need it. The server sets the switch in its own environment, where the tool handlers read it. An explicit `OMC_MEMORY=0` wins: the group then lists no tools, except `recall_search` when `OMC_RECALL_SEARCH=1` is also set.
+
+`OMC_MEMORY_PROJECT` names the folder whose memory the three tools use, instead of the folder the server starts in. It works only with `OMC_ONLY_TOOLS` set. It must be an absolute path to an existing folder. It may name a project in another git repository than the one the server starts in. When the folder is valid, the server changes its working folder to it at start. An empty value, a relative path, a missing path, a file, the home folder and the top folder of a drive are refused: each tool call then returns an error that starts with `Memory refused:`. A folder inside a git repository stands for the top folder of that repository. Restart the app after changing the value.
+
+Off-record protection needs a session id. Without `CLAUDE_CODE_SESSION_ID` in the server's environment, a session cannot be matched to its off-record marker, so memory writes are not refused.
+
+To keep the files on the machine that holds the project, run the server there and let the app start it over ssh instead of opening the files over a network drive. Some network shares refuse hard links (`scripts/lib/state-lock.mjs`). Make the app's command `ssh <host> 'cd <project path on the host> && env OMC_ONLY_TOOLS=memory node <omc path on the host>/dist/mcp/standalone-server.js'`. The variables go to the remote side through `env`, because ssh does not pass the local environment on its own.
 
 ---
 

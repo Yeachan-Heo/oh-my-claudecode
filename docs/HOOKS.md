@@ -128,6 +128,17 @@ With `OMC_OFF_RECORD=1`, or `OMC_MEMORY=1` while `OMC_OFF_RECORD` is unset (defa
 - `omc: no-recall <prompt>`: this prompt gets no learned skills, and the hook adds a note saying so. Project memory, the wiki index, auto-memory and CLAUDE.md still load for it. The rest of the prompt is handled as usual.
 - `omc: help`: blocks the prompt with the list of these forms and the session's state. The host keeps the prompt in its transcript.
 
+## Remember request (opt-in, OMC_MEMORY=1)
+
+`scripts/memory-recall.mjs` reads the first line of each prompt on `UserPromptSubmit` and makes a mark when it is a remember request. Only with `OMC_MEMORY=1`.
+
+- The first line is `omc: remember` (in any letter case), or a remember word of English, Polish, German, Spanish, Turkish, Arabic, Japanese or Chinese at its start, such as `remember:` or `zapamiętaj:`. A question mark after the remember word makes the line a question, not a request.
+- The mark holds for the turn of the request. The next `memory_save` call in the same session approves the entry it saves, once. The prompt text is not stored.
+- Any other first line ends the mark.
+- The mark needs `CLAUDE_CODE_SESSION_ID`. Without it, `omc: remember` does not mark the turn, and `omc memory status` says so.
+
+The mark saves nothing by itself: Claude saves the decision with `memory_save`.
+
 ## Memory recall (opt-in, OMC_MEMORY_RECALL or OMC_MEMORY=1)
 
 `scripts/memory-recall.mjs` runs on `UserPromptSubmit` (third entry), `PreCompact` and `PostCompact`. It runs only with the plugin: a standalone install (without the plugin) neither copies nor registers it, and the script loads its modules from the plugin's `dist/`, so `OMC_MEMORY_RECALL` has no effect there. It is off unless `OMC_MEMORY_RECALL` is `on` (inject) or `shadow` (write `.omc/state/memory-recall/shadow.jsonl` only; read it with `omc memory recall-log --tail`; shadow does not simulate the dedupe, the reminders, the judge breaker or the hints, so a row shows the candidates of one turn, not what `on` would inject after earlier turns). Shadow runs the same search, judge and reranker as `on` for its gate, so it sends the same requests; it differs only in what it writes. With `OMC_MEMORY_RECALL` unset and `OMC_MEMORY=1`, it is `on`.

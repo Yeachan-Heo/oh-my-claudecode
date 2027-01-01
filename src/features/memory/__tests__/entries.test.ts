@@ -464,6 +464,18 @@ describe('memory entries', () => {
     expect(listEntries(dir).map(entry => entry.id)).toEqual([first.id]);
   });
 
+  it('refuses a second entry for a note that another entry replaced, also under the same title, as EntryChangedError', () => {
+    const dir = project('note-same-title');
+    const notePath = join(base, 'claude', 'user_role.md');
+    const note = { path: notePath, sha256: sha256Hex('Refunds go to the card.') };
+    const first = createEntry(dir, { title: 'Refund card', body: 'Refunds go to the card.', decidedOn: '2027-01-10', replacesNote: note });
+
+    // The second caller judged the note before the first entry was written, so it names the same title and the same note.
+    expect(() => createEntry(dir, { title: 'Refund card', body: 'Refunds go to the card.', decidedOn: '2027-01-10', replacesNote: note }))
+      .toThrow(EntryChangedError);
+    expect(listEntries(dir).map(entry => entry.id)).toEqual([first.id]);
+  });
+
   it('replaces a note again once its text has changed', () => {
     const dir = project('note-changed');
     const notePath = join(base, 'claude', 'user_role.md');
@@ -503,5 +515,19 @@ describe('memory entries', () => {
     expect(() => replaceEntry(dir, old.id, { title: 'Hash new', body: 'y', decidedOn: '2027-01-14' }, stale)).toThrow(EntryChangedError);
     expect(readEntry(dir, old.id)).toMatchObject({ lifecycle: 'active', revision: current.revision });
     expect(listEntries(dir).map(entry => entry.id)).toEqual([old.id]);
+  });
+
+  it('refuses a replacement judged before another replacement of the same entry, as EntryChangedError, and writes nothing', () => {
+    const dir = project('lost-race');
+    const old = createEntry(dir, { title: 'Race old', body: 'Keep the old text.', decidedOn: '2026-06-01' });
+    // Both callers read the entry before either of them writes.
+    const judged = readEntry(dir, old.id);
+    if (judged === null) throw new Error('the entry was not written');
+    const winner = replaceEntry(dir, old.id, { title: 'Race winner', body: 'y', decidedOn: '2027-01-10' }, optionsFor(judged, 'req-race-winner'));
+
+    expect(() => replaceEntry(dir, old.id, { title: 'Race loser', body: 'z', decidedOn: '2027-01-11' }, optionsFor(judged, 'req-race-loser')))
+      .toThrow(EntryChangedError);
+    expect(readEntry(dir, old.id)).toMatchObject({ lifecycle: 'superseded', supersededBy: winner.id });
+    expect(listEntries(dir).map(entry => entry.id)).toEqual([old.id, winner.id].sort());
   });
 });

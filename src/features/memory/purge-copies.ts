@@ -17,7 +17,7 @@ import { type BackupFile, encodeBackup, type ParsedBackup, parseBackup } from '.
 import { HISTORY_DIR, historySlug } from '../../hooks/wiki/history.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { listSnapshotFiles, snapshotDir, snapshotRootOf, withSnapshotLock } from '../memory-bundle/backup.js';
-import { entryIdOf, PurgeError, scrubLog } from './purge.js';
+import { entryIdOf, PurgeError, type PurgeScope, scrubLog } from './purge.js';
 
 /** A snapshot that holds copies of the entry. purgeCopies removes only those copies and keeps the snapshot. */
 export interface SnapshotCopy {
@@ -67,11 +67,17 @@ const OUT_OF_REACH: readonly OutOfReachCopy[] = [
   { kind: 'commit', label: 'commits in the git history of the project: not rewritten by OMC' },
 ];
 
-/** Lists the copies of an entry. Reads only: nothing is changed, and no link is followed. */
-export function listCopies(project: string, id: string): CopyList {
+/**
+ * Lists the copies of an entry. Reads only: nothing is changed, and no link is followed. The snapshots hold the wiki of the project
+ * only, so a global entry has no removable copies: its copies outside OMC are listed, and a library has no commit.
+ */
+export function listCopies(project: string, id: string, scope: PurgeScope = 'project'): CopyList {
   const entry = entryIdOf(id);
   const location = resolveMemoryLocation(project, process.env);
   if (!location.ok) throw new PurgeError(location.reason);
+  if (scope === 'global') {
+    return { removable: [], outOfReach: OUT_OF_REACH.filter((copy) => copy.kind !== 'commit').map((copy) => ({ ...copy })) };
+  }
   const omcRoot = snapshotRootOf(location.projectRoot);
   const dir = snapshotDir(omcRoot);
   const removable: SnapshotCopy[] = [];

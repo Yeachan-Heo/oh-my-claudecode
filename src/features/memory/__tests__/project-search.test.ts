@@ -1,6 +1,7 @@
 /**
  * Search of other projects' memory: nothing is opened without consent, consented results are labelled and limited to two, a
- * missing checkout is skipped, and a consented index is read without being changed. Each test uses its own home and state root.
+ * missing checkout is skipped, a consented index is read without being changed, the mode all keeps only pages with every query word,
+ * and without SQLite the pages of a consented project are ranked from their files. Each test uses its own home and state root.
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -12,7 +13,7 @@ import { readPageFile } from '../../../hooks/wiki/storage.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { wikiAddTool } from '../../../tools/wiki-tools.js';
 import { mergeMemoryResults } from '../merge-results.js';
-import { searchConsentedProjects } from '../project-search.js';
+import { otherHitKey, searchConsentedProjects } from '../project-search.js';
 import { grantProjectConsent, projectRegistryPath, resolveProject, revokeProjectConsent } from '../projects.js';
 
 vi.mock('../../../hooks/wiki/memory-index.js', async (importOriginal) => {
@@ -36,11 +37,14 @@ const ENV_KEYS = [
   'OMC_MEMORY_PROJECT',
   'OMC_EMBED_URL',
   'OMC_STATE_DIR',
+  'OMC_TEST_SQLITE_NO_FTS5',
 ] as const;
 const saved: Record<string, string | undefined> = {};
 let base = '';
+let originalCwd = '';
 
 beforeEach(() => {
+  originalCwd = process.cwd();
   for (const key of ENV_KEYS) {
     saved[key] = process.env[key];
     delete process.env[key];
@@ -58,6 +62,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // Leave the project directory before it is removed: Windows cannot remove the current directory.
+  process.chdir(originalCwd);
   clearWorktreeCache();
   for (const key of ENV_KEYS) {
     if (saved[key] === undefined) delete process.env[key];
@@ -66,17 +72,33 @@ afterEach(() => {
   rmSync(base, { recursive: true, force: true });
 });
 
-// A git project with one wiki page, and its index built on disk.
+// Runs fn with dir as the process directory, as memory_save does: wiki_add takes its repository from the process directory, and a
+// repository other than it is refused. The previous directory comes back even when fn throws.
+async function inDirectory<T>(dir: string, fn: () => Promise<T>): Promise<T> {
+  const previous = process.cwd();
+  process.chdir(dir);
+  clearWorktreeCache();
+  try {
+    return await fn();
+  } finally {
+    process.chdir(previous);
+    clearWorktreeCache();
+  }
+}
+
+// A git project with one wiki page, and its index built on disk. The page write must succeed: a refused write would leave no page.
 async function project(name: string, title: string, content: string): Promise<string> {
   const dir = join(base, name);
   mkdirSync(dir, { recursive: true });
   execFileSync('git', ['init', '-q'], { cwd: dir });
-  await wikiAddTool.handler({ title, content, workingDirectory: dir });
+  const outcome = await inDirectory(dir, () => wikiAddTool.handler({ title, content, workingDirectory: dir }));
+  expect(outcome.isError).toBeUndefined();
+  expect(outcome.content[0]?.text).toMatch(/^Wiki page created: /);
   await refreshIndex(dir);
   return dir;
 }
 
-const NOTHING = { group: { scope: 'other-project', entries: [] }, otherProjectsSearched: false };
+const NOTHING = { group: { scope: 'other-project', entries: [] }, otherProjectsSearched: false, hits: new Map() };
 
 describe('searching consented projects', () => {
   it(
@@ -211,6 +233,40 @@ describe('searching consented projects', () => {
       expect(merged.map((result) => [result.scope, result.label, result.title])).toEqual([
         ['other-project', `project:${alphaId}`, 'Alpha rollout'],
       ]);
+    },
+    SLOW,
+  );
+
+  it(
+    'ranks the pages of a consented project from their files when no index can be used',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      const alpha = await project('alpha', 'Alpha rollout', 'Alpha rollout steps.');
+      grantProjectConsent(alpha);
+      process.env.OMC_TEST_SQLITE_NO_FTS5 = '1';
+
+      const search = await searchConsentedProjects('alpha rollout', { currentDirectory: current });
+
+      expect(search.otherProjectsSearched).toBe(true);
+      expect(search.group.entries.map((entry) => entry.title)).toEqual(['Alpha rollout']);
+      const [entry] = search.group.entries;
+      expect(search.hits.get(otherHitKey(resolveProject(alpha)?.id ?? '', entry.id))?.text).toContain('Alpha rollout steps.');
+    },
+    SLOW,
+  );
+
+  it(
+    'keeps only the pages that hold every query word in mode all',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      const alpha = await project('alpha', 'Alpha rollout', 'Alpha rollout steps.');
+      const beta = await project('beta', 'Beta rollout', 'Beta rollout steps.');
+      grantProjectConsent(alpha);
+      grantProjectConsent(beta);
+
+      const search = await searchConsentedProjects('alpha steps', { currentDirectory: current, mode: 'all' });
+
+      expect(search.group.entries.map((entry) => entry.title)).toEqual(['Alpha rollout']);
     },
     SLOW,
   );

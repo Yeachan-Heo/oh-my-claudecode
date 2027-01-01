@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { secretsDir, setSecret } from '../../../../scripts/lib/secret-store.mjs';
 import { addBlacklistEntry } from '../../../lib/memory-guard/blacklist.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { createEntry, type EntryRecord, type EntryRef, readEntry, replaceEntry } from '../entries.js';
@@ -10,6 +11,8 @@ import { readTeamEntries, shareEntry } from '../team.js';
 // The AWS example key is a fixed, public test value; it matches the secret mask.
 const SECRET = 'AKIAIOSFODNN7EXAMPLE';
 const BODY = 'Reservations keep port 8080.';
+// Stored as a secret value; its shape matches no credential pattern, so only the stored-value mask can hide it.
+const STORED_VALUE = 'plum-harbor-4471';
 
 const ENV_KEYS = [
   'CLAUDE_CODE_SESSION_ID',
@@ -140,6 +143,46 @@ describe('team entries', () => {
     expect(text).toContain('stays with ops.');
   });
 
+  it('leaves the private blocks out of the copy', () => {
+    const dir = project('private-block');
+    const ref = createEntry(dir, {
+      title: 'Port rule',
+      body: 'Reservations keep port 8080. <private>Acme pays 40 EUR a month</private> Ops owns the port.',
+      decidedOn: '2027-01-10',
+      evidence: 'Ticket 42 <private>Acme contact</private>',
+    });
+
+    shareEntry(dir, ref.id);
+
+    const text = readFileSync(sharedFileOf(dir, ref.id), 'utf-8');
+    expect(text).not.toContain('Acme');
+    expect(text).not.toContain('40 EUR');
+    expect(text).toContain('Ops owns the port.');
+    expect(text).toContain('Ticket 42');
+  });
+
+  it('masks a stored secret value before it is written', () => {
+    const dir = project('stored-secret');
+    setSecret(secretsDir(), { name: 'SHARE_TEST_TOKEN', kind: 'protected', value: STORED_VALUE });
+    const ref = createEntry(dir, { title: 'Port rule', body: `The gate answers to ${STORED_VALUE} at noon.`, decidedOn: '2027-01-10' });
+
+    shareEntry(dir, ref.id);
+
+    const text = readFileSync(sharedFileOf(dir, ref.id), 'utf-8');
+    expect(text).not.toContain(STORED_VALUE);
+    expect(text).toContain('at noon.');
+  });
+
+  it('refuses the copy while the secret store cannot be read, and writes nothing', () => {
+    const dir = project('unreadable-store');
+    const ref = seed(dir);
+    mkdirSync(secretsDir(), { recursive: true });
+    writeFileSync(join(secretsDir(), 'store.json'), 'not json');
+
+    expect(() => shareEntry(dir, ref.id)).toThrow('the secret store cannot be read');
+    expect(existsSync(join(dir, '.omc', 'wiki-shared'))).toBe(false);
+  });
+
   it('leaves the recall fields of the personal page out of the copy', () => {
     const dir = project('personal-recall');
     const ref = seed(dir);
@@ -191,6 +234,40 @@ describe('team entries', () => {
     expect(entries[0]).not.toHaveProperty('recall');
     expect(entries[0]).not.toHaveProperty('recallSummary');
     expect(JSON.stringify(entries)).not.toContain('Always show this');
+  });
+
+  it('returns a team copy with its lifecycle, so a superseded or withdrawn copy is not read as active', () => {
+    const dir = project('lifecycle');
+    const shared = join(dir, '.omc', 'wiki-shared');
+    mkdirSync(shared, { recursive: true });
+    const page = (title: string, lifecycle: string) =>
+      [
+        '---',
+        `title: "${title}"`,
+        'tags: []',
+        'created: 2027-01-10T00:00:00.000Z',
+        'updated: 2027-01-10T00:00:00.000Z',
+        'sources: []',
+        'links: []',
+        'category: decision',
+        'confidence: medium',
+        'schemaVersion: 1',
+        'origin: team',
+        `lifecycle: ${lifecycle}`,
+        '---',
+        '',
+        `# ${title}`,
+        '',
+        'Body text.',
+        '',
+      ].join('\n');
+    writeFileSync(join(shared, 'old.md'), page('Old', 'superseded'));
+    writeFileSync(join(shared, 'gone.md'), page('Gone', 'withdrawn'));
+    writeFileSync(join(shared, 'new.md'), page('New', 'active'));
+
+    const states = Object.fromEntries(readTeamEntries(dir).map(entry => [entry.id, entry.lifecycle]));
+
+    expect(states).toEqual({ 'gone.md': 'withdrawn', 'new.md': 'active', 'old.md': 'superseded' });
   });
 
   it('skips a team file that does not parse and a file that is not a page', () => {

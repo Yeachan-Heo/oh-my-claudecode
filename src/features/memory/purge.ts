@@ -5,45 +5,67 @@
  * when it runs, and returns what is still left. A run that stops half way leaves a state that planPurge reads again: every
  * item is found from the entry id and the files themselves, so the next run finishes the purge.
  *
- * Locations, relative to the .omc directory of the project (memoryStateRoot):
- *   wiki/<id>                       the entry
+ * An entry is either in the wiki of the project (scope project) or in the global library (scope global). Before the page of
+ * a purged entry is removed, its deletion marker is recorded (recordDeletion), so another device does not bring it back
+ * without asking. The marker keeps a key and a digest, never the text.
+ *
+ * Locations, relative to the .omc directory of the project (memoryStateRoot), or to the global library (globalWikiDir):
+ *   wiki/<id>                       the entry (the global library has the same layout)
  *   wiki/archive/<id>               the entry after a merge archived it
  *   wiki/.history/<slug>/           every stored version, archived ones included
  *   wiki/.receipts/*.json           operation receipts that name the entry or one of its claims
- *   wiki/claims/<id>.md             claims whose subject, from or to is the entry
+ *   wiki/claims/<id>.md             claims whose subject, from or to is the entry (project only)
  *   wiki/log.md                     log blocks that name the entry under Pages
  *   wiki/index.md                   regenerated once the entry is gone
+ *   wiki-shared/<id>                the team copy, in the .omc of the project checkout (project only)
  *   state/memory-sync/conflicts/    conflict copies of the entry
- *   state/memory-publish/queue/      queued copies of the entry body, while publishing is on
+ *   state/memory-publish/queue/     queued copies of the entry body, while publishing is on (project only)
  *   state/memory-recall.json        recall state: injected previews (legacy file)
  *   state/sessions/<id>/memory-recall.json   recall state per session
+ *   state/recall/<digest>.json      pending recall handles: their items that name the entry
  *   state/index/memory.db*          the search index, removed whole and built again on the next search
- *   approvals (global store)        the approval of the entry for this project
+ *   approvals (global store)        the approval of the entry: this project's, or the library's for a global entry
  *
- * Links are never followed: a link on any of these paths refuses the purge. Nothing outside the memory of the project is
- * removed, except this project's approval in the global store.
+ * A global entry is also looked for in the recall state, the conflict copies and the search index of every registered
+ * project, since those hold its text as well. Links are never followed: a link on any of these paths refuses the purge.
+ * Nothing outside the memory of the project, the global library and the registered projects is removed, except the approval
+ * of the entry in the global store: this project's approval for a project entry, the library's approval for a global entry.
  */
 
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, type Stats, unlinkSync } from 'fs';
 import { basename, dirname, join, sep } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { copyName } from '../memory-bundle/import.js';
+import { pageElement } from '../memory-bundle/collect.js';
+import { recordDeletion } from '../memory-bundle/sync.js';
 import { listClaims } from '../../hooks/wiki/claims.js';
 import { historyDirFor, removeAllHistoryUnsafe, unsafePageFilename } from '../../hooks/wiki/history.js';
 import { RECEIPTS_DIR } from '../../hooks/wiki/lifecycle.js';
-import { getWikiDir, isPageFilename, updateIndexUnsafe, withWikiLock } from '../../hooks/wiki/storage.js';
+import { globalWikiDir } from '../../hooks/wiki/memory-index.js';
+import { getWikiDir, isPageFilename, readPage, updateIndexUnsafe, withWikiLock, type WikiRoot } from '../../hooks/wiki/storage.js';
 import { memoryStateRoot, resolveMemoryLocation } from '../../lib/memory-location.js';
-import { approvalStorePath, revokeApproval } from './approvals.js';
+import { approvalStorePath, revokeApproval, revokeGlobalApproval } from './approvals.js';
+import { globalWikiOf } from './global.js';
+import { listProjects, projectStorageKey, resolveProject } from './projects.js';
 import { listPublishQueue, publishQueueDir, readPublishEntry } from '../memory-publish/queue.js';
-import { projectStorageKey, resolveProject } from './projects.js';
 
 /** Thrown when a purge is refused: a bad id, a link on the way, or a project that cannot be placed. Nothing is removed. */
 export class PurgeError extends Error {}
+
+/** Where an entry is: the wiki of the project, or the global library. */
+export type PurgeScope = 'project' | 'global';
+
+/** A registered project whose memory could not be read, with the reason. Its text is not checked. */
+export interface PurgeSkip {
+  path: string;
+  reason: string;
+}
 
 export type PurgeKind =
   | 'receipt'
   | 'claim'
   | 'recall'
+  | 'recall-handle'
   | 'conflict'
   | 'publish'
   | 'log'
@@ -51,6 +73,7 @@ export type PurgeKind =
   | 'archive'
   | 'history'
   | 'index'
+  | 'shared'
   | 'index-db'
   | 'approval';
 
@@ -61,10 +84,16 @@ export interface PurgeItem {
 }
 
 export interface PurgePlan {
-  /** Project root: where the wiki of the entry lives */
+  /** Where the entry is: the wiki of the project, or the global library */
+  scope: PurgeScope;
+  /** Project root: where the project wiki, its claims, its team copy and its publish queue live */
   root: string;
   /** The .omc directory that holds the memory of the project */
   stateRoot: string;
+  /** For a global entry: the .omc directories of the other registered projects, which may hold its text in their state */
+  otherStateRoots: string[];
+  /** For a global entry: the other registered projects whose memory could not be read */
+  skipped: PurgeSkip[];
   /** Entry id: the file name of the page */
   id: string;
   items: PurgeItem[];
@@ -77,6 +106,9 @@ export interface PurgeResult {
   remaining: PurgeItem[];
 }
 
+/** What a plan names, without its items. */
+type PurgeTarget = Omit<PurgePlan, 'items' | 'skipped'>;
+
 /**
  * The order the items run in. Receipts and the recall state name claims by id, so they go before the claims; the claims
  * go last, once nothing else needs their ids.
@@ -84,6 +116,7 @@ export interface PurgeResult {
 const ORDER: readonly PurgeKind[] = [
   'receipt',
   'recall',
+  'recall-handle',
   'conflict',
   'publish',
   'log',
@@ -91,39 +124,67 @@ const ORDER: readonly PurgeKind[] = [
   'archive',
   'history',
   'index',
+  'shared',
   'claim',
   'index-db',
   'approval',
 ];
-const WIKI_KINDS: ReadonlySet<PurgeKind> = new Set<PurgeKind>(['receipt', 'claim', 'log', 'page', 'archive', 'history', 'index']);
+const WIKI_KINDS: ReadonlySet<PurgeKind> = new Set<PurgeKind>([
+  'receipt',
+  'claim',
+  'log',
+  'page',
+  'archive',
+  'history',
+  'index',
+  'shared',
+]);
 
 const LOG_FILE = 'log.md';
 const INDEX_FILE = 'index.md';
 const ARCHIVE_DIR = 'archive';
 const CLAIMS_DIR = 'claims';
+const OMC_DIR = '.omc';
+const SHARED_DIR = 'wiki-shared';
 const RESERVED_NAMES = new Set(['index.md', 'log.md', 'environment.md', 'schema.md']);
 const CLAIM_LINK_FIELDS = ['subject', 'from', 'to'] as const;
 const RECALL_MAPS = ['injected', 'freeInjected', 'pointed', 'seen'] as const;
 
-/** Plans the purge of an entry. Reads only: nothing is created, changed or removed. */
-export function planPurge(project: string, id: string): PurgePlan {
+/**
+ * Plans the purge of an entry. Reads only: nothing is created, changed or removed. A global entry is also looked for in the memory
+ * of the other registered projects, unless otherProjects is false: then only the library and this project are read.
+ */
+export function planPurge(
+  project: string,
+  id: string,
+  scope: PurgeScope = 'project',
+  otherProjects = scope === 'global',
+): PurgePlan {
   const entry = entryIdOf(id);
   const location = resolveMemoryLocation(project, process.env);
   if (!location.ok) throw new PurgeError(location.reason);
   const root = location.projectRoot;
   const stateRoot = memoryStateRoot(root);
-  return { root, stateRoot, id: entry, items: scan(root, stateRoot, entry) };
+  const others: { roots: string[]; skipped: PurgeSkip[] } =
+    scope === 'global' && otherProjects ? otherStateRootsOf(stateRoot) : { roots: [], skipped: [] };
+  const target: PurgeTarget = { scope, root, stateRoot, otherStateRoots: others.roots, id: entry };
+  const found = scan(target);
+  return { ...target, skipped: [...others.skipped, ...found.skipped], items: found.items };
 }
 
 /** Runs the items of a plan, in order. Each item is checked again when it runs; an item that is already gone is skipped. */
 export function purgeEntry(plan: PurgePlan): PurgeResult {
-  const id = entryIdOf(plan.id);
-  const base = existsSync(plan.stateRoot) ? realpathSync.native(plan.stateRoot) : null;
-  const done: PurgeItem[] = [];
-  for (const item of sorted(plan.items)) {
-    if (applyItem(plan.root, base, id, item)) done.push(item);
+  const checked: PurgePlan = { ...plan, id: entryIdOf(plan.id) };
+  if (checked.items.some(item => item.kind === 'page')) {
+    // The marker goes first: a page removed without one would come back from another device's folder without asking.
+    const live = readPage(wikiOf(checked), checked.id);
+    if (live !== null) recordDeletion(checked.root, pageElement(live), checked.scope);
   }
-  return { done, remaining: scan(plan.root, plan.stateRoot, id) };
+  const done: PurgeItem[] = [];
+  for (const item of sorted(checked.items)) {
+    if (applyItem(checked, item)) done.push(item);
+  }
+  return { done, remaining: scan(checked).items };
 }
 
 /** The entry id, checked: a page file name that is neither reserved nor a path. Throws PurgeError otherwise. */
@@ -139,106 +200,208 @@ function sorted(items: readonly PurgeItem[]): PurgeItem[] {
   return [...items].sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind));
 }
 
-function scan(root: string, stateRoot: string, id: string): PurgeItem[] {
-  const items: PurgeItem[] = [];
-  const base = existsSync(stateRoot) ? realpathSync.native(stateRoot) : null;
-  if (base !== null) items.push(...stateItems(root, stateRoot, base, id));
-  if (hasApproval(root, id)) items.push({ kind: 'approval', path: approvalStorePath() });
-  return sorted(items);
+function stemOf(id: string): string {
+  return id.slice(0, -'.md'.length);
 }
 
-function stateItems(root: string, stateRoot: string, base: string, id: string): PurgeItem[] {
-  const wikiDir = getWikiDir(root);
-  const stem = id.slice(0, -'.md'.length);
-  const claimIds = ownClaimIds(root, id);
-  const receiptNeedles = [id, ...claimIds];
-  const recallKeys = recallIds(stem, claimIds);
+/** The wiki an entry is in: the wiki of the project, or the global library. */
+function wikiOf(target: PurgeTarget): WikiRoot {
+  return target.scope === 'global' ? globalWikiOf(target.root) : target.root;
+}
+
+/** The folders the memory of an entry lies in. An item outside all of them is refused. */
+function foldersOf(target: PurgeTarget): string[] {
+  return [target.stateRoot, ...target.otherStateRoots, join(target.root, OMC_DIR), dirname(globalWikiDir())];
+}
+
+/**
+ * The .omc folders of the other registered projects whose checkouts exist: their state may hold a global entry. A checkout whose
+ * location cannot be read is named in skipped instead, so one broken project does not stop the purge of the rest.
+ */
+function otherStateRootsOf(stateRoot: string): { roots: string[]; skipped: PurgeSkip[] } {
+  const own = realpathOrNull(stateRoot);
+  const seen = new Set<string>(own === null ? [] : [own]);
+  const roots: string[] = [];
+  const skipped: PurgeSkip[] = [];
+  for (const project of listProjects()) {
+    for (const checkout of project.paths) {
+      if (!existsSync(checkout.path)) continue;
+      let other: string;
+      try {
+        other = memoryStateRoot(checkout.path);
+      } catch (error) {
+        skipped.push({ path: checkout.path, reason: errorMessage(error) });
+        continue;
+      }
+      const real = realpathOrNull(other);
+      if (real === null || seen.has(real)) continue;
+      seen.add(real);
+      roots.push(other);
+    }
+  }
+  return { roots, skipped };
+}
+
+/** Ids of the claims of a project entry. A global entry has no claims of its own. */
+function claimIdsOf(target: PurgeTarget): string[] {
+  return target.scope === 'project' ? ownClaimIds(target.root, target.id) : [];
+}
+
+/** The public ids the recall state gives the entry: its own and, for a project entry, its claims. */
+function recallKeysOf(target: PurgeTarget, claimIds: readonly string[]): Set<string> {
+  const stem = stemOf(target.id);
+  return target.scope === 'global' ? new Set([`global:${stem}`]) : recallIds(stem, claimIds);
+}
+
+/** The sync key of the entry as the conflict copies name it: the project key, or the global one with its prefix. */
+function conflictKeyOf(target: PurgeTarget): string {
+  return `${target.scope === 'global' ? 'global:' : ''}wiki:${stemOf(target.id)}`;
+}
+
+/**
+ * The items the entry has now, and the other registered projects whose memory could not be read. A failure in this project or in
+ * the library stops the scan; a failure in another project is named and its memory left out.
+ */
+function scan(target: PurgeTarget): { items: PurgeItem[]; skipped: PurgeSkip[] } {
+  const folders = realFoldersOf(foldersOf(target));
+  const claimIds = claimIdsOf(target);
+  const keys = recallKeysOf(target, claimIds);
+  const items = entryItems(target, folders, claimIds);
+  items.push(...stateItems(target, target.stateRoot, folders, keys));
+  const skipped: PurgeSkip[] = [];
+  for (const stateRoot of target.otherStateRoots) {
+    try {
+      items.push(...stateItems(target, stateRoot, folders, keys));
+    } catch (error) {
+      skipped.push({ path: stateRoot, reason: errorMessage(error) });
+    }
+  }
+  if (hasApproval(target)) items.push({ kind: 'approval', path: approvalStorePath() });
+  return { items: sorted(items), skipped };
+}
+
+/** The items in the wiki of the entry, and in the team folder and publish queue of a project entry. */
+function entryItems(target: PurgeTarget, folders: readonly string[], claimIds: readonly string[]): PurgeItem[] {
+  const id = target.id;
+  const wikiDir = getWikiDir(wikiOf(target));
   const found: PurgeItem[] = [];
 
-  const claimsDir = join(wikiDir, CLAIMS_DIR);
-  if (presentInside(base, claimsDir)) {
-    // Checked before the claims are read, so a link inside the folder is refused before anything is followed.
-    for (const name of readdirSync(claimsDir)) presentInside(base, join(claimsDir, name));
-  }
-  for (const claimId of claimIds) {
-    const path = join(claimsDir, `${claimId}.md`);
-    if (presentInside(base, path)) found.push({ kind: 'claim', path });
+  if (target.scope === 'project') {
+    const claimsDir = join(wikiDir, CLAIMS_DIR);
+    if (presentInside(folders, claimsDir)) {
+      // Checked before the claims are read, so a link inside the folder is refused before anything is followed.
+      for (const name of readdirSync(claimsDir)) presentInside(folders, join(claimsDir, name));
+    }
+    for (const claimId of claimIds) {
+      const path = join(claimsDir, `${claimId}.md`);
+      if (presentInside(folders, path)) found.push({ kind: 'claim', path });
+    }
   }
 
   const receiptsDir = join(wikiDir, RECEIPTS_DIR);
-  if (presentInside(base, receiptsDir)) {
+  if (presentInside(folders, receiptsDir)) {
+    const needles = [id, ...claimIds];
     for (const name of readdirSync(receiptsDir).sort()) {
       if (!name.endsWith('.json')) continue;
       const path = join(receiptsDir, name);
-      if (presentInside(base, path) && mentions(readFileSync(path, 'utf-8'), receiptNeedles)) found.push({ kind: 'receipt', path });
-    }
-  }
-
-  const sessionsDir = join(stateRoot, 'state', 'sessions');
-  const recallFiles = [join(stateRoot, 'state', 'memory-recall.json')];
-  if (presentInside(base, sessionsDir)) {
-    for (const name of readdirSync(sessionsDir).sort()) recallFiles.push(join(sessionsDir, name, 'memory-recall.json'));
-  }
-  for (const path of recallFiles) {
-    if (presentInside(base, path) && scrubRecall(readFileSync(path, 'utf-8'), recallKeys) !== null) found.push({ kind: 'recall', path });
-  }
-
-  const conflictsDir = join(stateRoot, 'state', 'memory-sync', 'conflicts');
-  const tails = conflictTails(`wiki:${stem}`);
-  if (presentInside(base, conflictsDir)) {
-    for (const name of readdirSync(conflictsDir).sort()) {
-      if (!tails.some(tail => name.endsWith(`-${tail}`))) continue;
-      const path = join(conflictsDir, name);
-      if (presentInside(base, path)) found.push({ kind: 'conflict', path });
-    }
-  }
-
-  const queueDir = publishQueueDir(root);
-  if (presentInside(base, queueDir)) {
-    for (const name of listPublishQueue(root)) {
-      const path = join(queueDir, name);
-      if (!presentInside(base, path)) continue;
-      const queued = readPublishEntry(queueDir, name);
-      if (queued !== null && queued.project === root && queued.key === id) found.push({ kind: 'publish', path });
+      if (presentInside(folders, path) && mentions(readFileSync(path, 'utf-8'), needles)) found.push({ kind: 'receipt', path });
     }
   }
 
   const logPath = join(wikiDir, LOG_FILE);
-  if (presentInside(base, logPath)) {
+  if (presentInside(folders, logPath)) {
     const text = readFileSync(logPath, 'utf-8');
     if (scrubLog(text, id) !== text) found.push({ kind: 'log', path: logPath });
   }
 
   const page = join(wikiDir, id);
-  if (presentInside(base, page)) found.push({ kind: 'page', path: page });
+  if (presentInside(folders, page)) found.push({ kind: 'page', path: page });
   const archived = join(wikiDir, ARCHIVE_DIR, id);
-  if (presentInside(base, archived)) found.push({ kind: 'archive', path: archived });
+  if (presentInside(folders, archived)) found.push({ kind: 'archive', path: archived });
   const history = historyDirFor(wikiDir, id);
-  if (presentInside(base, history)) found.push({ kind: 'history', path: history });
+  if (presentInside(folders, history)) found.push({ kind: 'history', path: history });
 
   const indexPath = join(wikiDir, INDEX_FILE);
-  if (presentInside(base, indexPath) && readFileSync(indexPath, 'utf-8').includes(`](${id})`)) {
+  if (presentInside(folders, indexPath) && readFileSync(indexPath, 'utf-8').includes(`](${id})`)) {
     found.push({ kind: 'index', path: indexPath });
   }
 
+  if (target.scope === 'project') {
+    const shared = join(target.root, OMC_DIR, SHARED_DIR, id);
+    if (presentInside(folders, shared)) found.push({ kind: 'shared', path: shared });
+
+    const queueDir = publishQueueDir(target.root);
+    if (presentInside(folders, queueDir)) {
+      for (const name of listPublishQueue(target.root)) {
+        const path = join(queueDir, name);
+        if (!presentInside(folders, path)) continue;
+        const queued = readPublishEntry(queueDir, name);
+        if (queued !== null && queued.project === target.root && queued.key === id) found.push({ kind: 'publish', path });
+      }
+    }
+  }
+  return found;
+}
+
+/** The items of one .omc folder: recall state, pending recall handles, conflict copies and the search index. */
+function stateItems(target: PurgeTarget, stateRoot: string, folders: readonly string[], keys: ReadonlySet<string>): PurgeItem[] {
+  const found: PurgeItem[] = [];
+
+  const sessionsDir = join(stateRoot, 'state', 'sessions');
+  const recallFiles = [join(stateRoot, 'state', 'memory-recall.json')];
+  if (presentInside(folders, sessionsDir)) {
+    for (const name of readdirSync(sessionsDir).sort()) recallFiles.push(join(sessionsDir, name, 'memory-recall.json'));
+  }
+  for (const path of recallFiles) {
+    if (presentInside(folders, path) && scrubRecall(readFileSync(path, 'utf-8'), keys) !== null) found.push({ kind: 'recall', path });
+  }
+
+  const handlesDir = join(stateRoot, 'state', 'recall');
+  if (presentInside(folders, handlesDir)) {
+    for (const name of readdirSync(handlesDir).sort()) {
+      if (!name.endsWith('.json')) continue;
+      const path = join(handlesDir, name);
+      if (presentInside(folders, path) && scrubHandle(readFileSync(path, 'utf-8'), keys) !== null) {
+        found.push({ kind: 'recall-handle', path });
+      }
+    }
+  }
+
+  const conflictsDir = join(stateRoot, 'state', 'memory-sync', 'conflicts');
+  const tails = conflictTails(conflictKeyOf(target));
+  if (presentInside(folders, conflictsDir)) {
+    for (const name of readdirSync(conflictsDir).sort()) {
+      if (!tails.some(tail => name.endsWith(`-${tail}`))) continue;
+      const path = join(conflictsDir, name);
+      if (presentInside(folders, path)) found.push({ kind: 'conflict', path });
+    }
+  }
+
   const indexDir = join(stateRoot, 'state', 'index');
-  if (presentInside(base, indexDir)) {
+  if (presentInside(folders, indexDir)) {
     for (const name of readdirSync(indexDir).sort()) {
       if (!name.startsWith('memory.db')) continue;
       const path = join(indexDir, name);
-      if (presentInside(base, path)) found.push({ kind: 'index-db', path });
+      if (presentInside(folders, path)) found.push({ kind: 'index-db', path });
     }
   }
   return found;
 }
 
 /** Runs one item. True when it changed something. Wiki items run under the wiki lock. */
-function applyItem(root: string, base: string | null, id: string, item: PurgeItem): boolean {
-  if (item.kind === 'approval') return revokeApproval(root, id);
-  if (base === null || !presentInside(base, item.path)) return false;
-  if (WIKI_KINDS.has(item.kind)) return withWikiLock(root, () => applyWikiItem(root, id, item));
-  if (item.kind === 'recall') {
-    const next = scrubRecall(readFileSync(item.path, 'utf-8'), recallIds(id.slice(0, -'.md'.length), ownClaimIds(root, id)));
+function applyItem(plan: PurgePlan, item: PurgeItem): boolean {
+  if (item.kind === 'approval') {
+    return plan.scope === 'global' ? revokeGlobalApproval(plan.id) : revokeApproval(plan.root, plan.id);
+  }
+  if (!presentInside(realFoldersOf(foldersOf(plan)), item.path)) return false;
+  if (WIKI_KINDS.has(item.kind)) {
+    const wiki = wikiOf(plan);
+    return withWikiLock(wiki, () => applyWikiItem(wiki, plan.id, item));
+  }
+  if (item.kind === 'recall' || item.kind === 'recall-handle') {
+    const keys = recallKeysOf(plan, claimIdsOf(plan));
+    const text = readFileSync(item.path, 'utf-8');
+    const next = item.kind === 'recall' ? scrubRecall(text, keys) : scrubHandle(text, keys);
     if (next === null) return false;
     atomicWriteFileSync(item.path, next);
     return true;
@@ -247,13 +410,13 @@ function applyItem(root: string, base: string | null, id: string, item: PurgeIte
   return true;
 }
 
-function applyWikiItem(root: string, id: string, item: PurgeItem): boolean {
+function applyWikiItem(wiki: WikiRoot, id: string, item: PurgeItem): boolean {
   switch (item.kind) {
     case 'history':
-      removeAllHistoryUnsafe(getWikiDir(root), id);
+      removeAllHistoryUnsafe(getWikiDir(wiki), id);
       return true;
     case 'index':
-      updateIndexUnsafe(root);
+      updateIndexUnsafe(wiki);
       return true;
     case 'log': {
       const text = readFileSync(item.path, 'utf-8');
@@ -268,11 +431,33 @@ function applyWikiItem(root: string, id: string, item: PurgeItem): boolean {
   }
 }
 
+function realpathOrNull(path: string): string | null {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return null;
+  }
+}
+
+/** The folders that exist, by their real paths. */
+function realFoldersOf(folders: readonly string[]): string[] {
+  const real: string[] = [];
+  for (const folder of folders) {
+    const path = realpathOrNull(folder);
+    if (path !== null) real.push(path);
+  }
+  return real;
+}
+
+function insideFolder(path: string, folder: string): boolean {
+  return path === folder || path.startsWith(folder + sep);
+}
+
 /**
- * True for a path that exists inside the memory of the project. A link is refused, and so is a path whose folder is
- * reached through a link outside the memory. A missing path is false.
+ * True for a path that exists inside one of the folders, given by their real paths. A link is refused, and so is a path whose
+ * folder is reached through a link outside the folders. A missing path is false.
  */
-function presentInside(base: string, path: string): boolean {
+function presentInside(folders: readonly string[], path: string): boolean {
   let stat: Stats;
   try {
     stat = lstatSync(path);
@@ -281,7 +466,7 @@ function presentInside(base: string, path: string): boolean {
   }
   if (stat.isSymbolicLink()) throw new PurgeError(`refusing to follow a link: ${path}`);
   const parent = realpathSync.native(dirname(path));
-  if (parent !== base && !parent.startsWith(base + sep)) throw new PurgeError(`outside the memory of this project: ${path}`);
+  if (!folders.some(folder => insideFolder(parent, folder))) throw new PurgeError(`outside the memory of this project: ${path}`);
   return true;
 }
 
@@ -360,17 +545,50 @@ function scrubRecall(text: string, ids: ReadonlySet<string>): string | null {
   return changed ? JSON.stringify(state) : null;
 }
 
+/** The recall handle text without the items that name these public ids, or null when it holds none or does not parse. */
+function scrubHandle(text: string, ids: ReadonlySet<string>): string | null {
+  let handle: unknown;
+  try {
+    handle = JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
+  if (!isRecord(handle) || !Array.isArray(handle.items)) return null;
+  const items = handle.items as unknown[];
+  const kept = items.filter(item => !namesAnyOf(item, ids));
+  if (kept.length === items.length) return null;
+  return JSON.stringify({ ...handle, items: kept });
+}
+
+function namesAnyOf(item: unknown, ids: ReadonlySet<string>): boolean {
+  if (!isRecord(item)) return false;
+  const id = item.id;
+  return typeof id === 'string' && ids.has(id);
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** True when this project has an approval of the entry in the global store. */
-function hasApproval(root: string, id: string): boolean {
-  const project = resolveProject(root);
-  if (project === null) return false;
+/** The storage key of the approvals of the global library. The same value as GLOBAL_STORAGE_KEY in approvals.ts. */
+const GLOBAL_APPROVAL_KEY = 'global-library';
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** True when the approval store holds an approval of the entry under this storage key. */
+function hasApprovalUnder(storageKey: string, id: string): boolean {
   const file = approvalStorePath();
   if (!existsSync(file)) return false;
   const store = JSON.parse(readFileSync(file, 'utf-8')) as { approvals?: Array<{ storageKey?: unknown; entryId?: unknown }> };
-  const key = projectStorageKey(project);
-  return (store.approvals ?? []).some(approval => approval.storageKey === key && approval.entryId === id);
+  return (store.approvals ?? []).some(approval => approval.storageKey === storageKey && approval.entryId === id);
 }
+
+/** True when the entry has an approval in its own scope: this project's for a project entry, the library's for a global one. */
+function hasApproval(target: PurgeTarget): boolean {
+  if (target.scope === 'global') return hasApprovalUnder(GLOBAL_APPROVAL_KEY, target.id);
+  const project = resolveProject(target.root);
+  return project !== null && hasApprovalUnder(projectStorageKey(project), target.id);
+}
+</content>

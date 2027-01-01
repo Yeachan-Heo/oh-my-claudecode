@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -6,6 +7,7 @@ import { isApproved } from '../../features/memory/approvals.js';
 import { recordUserRequest } from '../../features/memory/confirmation.js';
 import { createEntry, listEntries, readEntry } from '../../features/memory/entries.js';
 import { globalWikiOf } from '../../features/memory/global.js';
+import { findSimilar, type SimilarEntry } from '../../features/memory/similar.js';
 import { HISTORY_DIR, sha256Hex } from '../../hooks/wiki/history.js';
 import type { WikiRoot } from '../../hooks/wiki/storage.js';
 import { addBlacklistEntry } from '../../lib/memory-guard/blacklist.js';
@@ -18,6 +20,8 @@ const doubles = vi.hoisted(() => ({
   refusal: null as string | null,
   noteDir: '',
   note: { file: 'payment-policy.md', title: 'Payment policy' },
+  /** When set, the next judgment returns this: what a caller judged before another write that the test makes first. */
+  judged: null as SimilarEntry[] | null,
 }));
 
 vi.mock('../../features/memory/write-gate.js', () => ({
@@ -38,6 +42,11 @@ vi.mock('../../features/memory/similar.js', async () => {
   const firstWord = (text: string): string => (text.trim().split(/\s+/)[0] ?? '').toLowerCase();
   return {
     findSimilar: (project: WikiRoot, draft: { title: string; content: string }) => {
+      const judged = doubles.judged;
+      if (judged !== null) {
+        doubles.judged = null;
+        return judged;
+      }
       const head = firstWord(draft.title);
       const wiki = entries
         .listEntries(project)
@@ -92,9 +101,11 @@ const ENV_KEYS = ['HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_MEMORY', 'OMC_STATE_DI
 let base: string;
 let project: string;
 let noteDir: string;
+let originalCwd: string;
 const savedEnv = new Map<string, string | undefined>();
 
 beforeEach(() => {
+  originalCwd = process.cwd();
   for (const key of ENV_KEYS) savedEnv.set(key, process.env[key]);
   base = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-save-')));
   const home = join(base, 'home');
@@ -109,10 +120,14 @@ beforeEach(() => {
   delete process.env.CLAUDE_CODE_SESSION_ID;
   project = join(base, 'project');
   mkdirSync(project, { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: project });
+  // The project is the working directory: memory_save trusts the process directory as the repository root.
+  process.chdir(project);
   noteDir = join(base, 'claude-memory');
   mkdirSync(noteDir, { recursive: true });
   doubles.noteDir = noteDir;
   doubles.refusal = null;
+  doubles.judged = null;
   clearWorktreeCache();
   // Only Date is faked: the tests name days in January 2027 and do not depend on the real date.
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -120,6 +135,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // Leave the project directory before it is removed: Windows cannot remove the current directory.
+  process.chdir(originalCwd);
+  clearWorktreeCache();
   vi.useRealTimers();
   for (const [key, value] of savedEnv) {
     if (value === undefined) delete process.env[key];
@@ -127,6 +145,7 @@ afterEach(() => {
   }
   savedEnv.clear();
   doubles.refusal = null;
+  doubles.judged = null;
   doubles.noteDir = '';
   rmSync(base, { recursive: true, force: true });
 });
@@ -138,9 +157,11 @@ async function call(args: Omit<ToolArgs, 'workingDirectory'>): Promise<Outcome> 
   return { isError, text, body: isError ? null : (JSON.parse(text) as SaveBody) };
 }
 
-/** The page files of the wiki of the project, sorted. A refused or stale call must leave this list as it was. */
+/** The page files of the wiki of the project, sorted; none before the wiki directory exists. A refused or stale call must leave this list as it was. */
 function wikiFiles(): string[] {
-  return readdirSync(join(project, '.omc', 'wiki')).filter(name => name.endsWith('.md')).sort();
+  const dir = join(project, '.omc', 'wiki');
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).filter(name => name.endsWith('.md')).sort();
 }
 
 function writeNote(text: string): void {
@@ -274,6 +295,36 @@ describe('memory_save', () => {
     expect(second.body?.preview?.similar).toEqual([expect.objectContaining({ id: first.body?.id, revision: 1 })]);
   });
 
+  it('a save judged before another save replaced the same wiki entry returns stale_preview and writes nothing more', async () => {
+    const old = createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
+    // Both callers judge the entry before either of them writes.
+    const judged = findSimilar(project, { title: 'Payment terms revised', content: 'Net 30' });
+    const first = await call({
+      title: 'Payment terms revised',
+      content: 'Net 30',
+      decided_at: '2027-01-15',
+      replaces: old.id,
+      expected_revision: 1,
+    });
+    expect(first.body).toMatchObject({ status: 'saved', replaces: { source: 'wiki', id: old.id } });
+    const before = wikiFiles();
+
+    doubles.judged = judged;
+    const second = await call({
+      title: 'Payment terms by sales',
+      content: 'Net 45',
+      decided_at: '2027-01-15',
+      replaces: old.id,
+      expected_revision: 1,
+    });
+
+    expect(second.isError).toBe(false);
+    expect(second.body?.status).toBe('stale_preview');
+    expect(second.body?.preview?.similar.map(entry => entry.id)).toEqual([first.body?.id]);
+    expect(wikiFiles()).toEqual(before);
+    expect(readEntry(project, old.id)).toMatchObject({ lifecycle: 'superseded', supersededBy: first.body?.id });
+  });
+
   it('replaces together with keep_both is refused and writes nothing', async () => {
     const old = createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
     const before = wikiFiles();
@@ -339,6 +390,36 @@ describe('memory_save', () => {
     expect(outcome.body?.preview?.similar).toEqual([
       expect.objectContaining({ id: doubles.note.file, source: 'native', sha256: sha256Hex('Refunds go to the card within 30 days.') }),
     ]);
+    expect(wikiFiles()).toEqual(before);
+  });
+
+  it('a note judged before another save replaced it returns stale_preview, also under the same title', async () => {
+    writeNote('Refunds go to the card.\n');
+    const noteHash = sha256Hex('Refunds go to the card.');
+    const content = 'Refunds go to the original card.';
+    // Both callers judge the note before either of them writes.
+    const judged = findSimilar(project, { title: 'Payment policy', content });
+    const first = await call({
+      title: 'Payment policy',
+      content,
+      decided_at: '2027-01-15',
+      replaces: doubles.note.file,
+      expected_sha256: noteHash,
+    });
+    expect(first.body).toMatchObject({ status: 'saved', replaces: { source: 'native', id: doubles.note.file } });
+    const before = wikiFiles();
+
+    doubles.judged = judged;
+    const second = await call({
+      title: 'Payment policy',
+      content,
+      decided_at: '2027-01-15',
+      replaces: doubles.note.file,
+      expected_sha256: noteHash,
+    });
+
+    expect(second.isError).toBe(false);
+    expect(second.body?.status).toBe('stale_preview');
     expect(wikiFiles()).toEqual(before);
   });
 

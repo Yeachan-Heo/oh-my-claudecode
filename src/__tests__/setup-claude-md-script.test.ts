@@ -246,6 +246,15 @@ function checkIgnore(fixture: ExcludeFixture, path: string) {
   });
 }
 
+/** Exit status only: 1 when the path is not ignored. With `-v` a negation rule counts as a match and exits 0. */
+function checkIgnoreQuiet(fixture: ExcludeFixture, path: string) {
+  return spawnSync('git', ['check-ignore', '-q', path], {
+    cwd: fixture.projectRoot,
+    env: excludeTestEnv(fixture.homeRoot),
+    encoding: 'utf-8',
+  });
+}
+
 /** Pages under .omc/wiki/ stay ignored by git, and pages under .omc/wiki-shared/ are not ignored. */
 function expectTeamWikiTrackable(fixture: ExcludeFixture): void {
   const files = ['.omc/wiki/private.md', '.omc/wiki-shared/team.md'];
@@ -259,7 +268,7 @@ function expectTeamWikiTrackable(fixture: ExcludeFixture): void {
   expect(privateIgnored.status).toBe(0);
   expect(privateIgnored.stdout).toContain('.omc/*');
 
-  expect(checkIgnore(fixture, '.omc/wiki-shared/team.md').status).toBe(1);
+  expect(checkIgnoreQuiet(fixture, '.omc/wiki-shared/team.md').status).toBe(1);
 
   const untracked = spawnSync('git', ['ls-files', '--others', '--exclude-standard'], {
     cwd: fixture.projectRoot,

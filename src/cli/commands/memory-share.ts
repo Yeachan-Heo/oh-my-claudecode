@@ -1,10 +1,12 @@
 /**
  * `omc memory share <id>`: copies one active entry of the project into `.omc/wiki-shared`, the folder the repository commits.
- * Nothing is committed here; the output names the file to add. Returns its exit code: 0 done, 1 refused or failed. With --json
- * the command prints one JSON object with an `ok` field.
+ * Nothing is committed here; the output names the file to add, or the ignore rule that keeps git from taking it. Returns its
+ * exit code: 0 done, 1 refused or failed. With --json the command prints one JSON object with an `ok` field.
  */
-import { resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { basename, dirname, resolve } from 'node:path';
 import type { Command } from 'commander';
+import { completeOmcGitExclude } from '../../../scripts/lib/omc-git-exclude.mjs';
 import { shareEntry } from '../../features/memory/team.js';
 import { memoryWriteRefusal } from '../../features/memory/write-gate.js';
 import { terminalText } from '../../lib/terminal-text.js';
@@ -15,6 +17,8 @@ export interface MemoryShareOptions {
 }
 
 type ExitCode = 0 | 1;
+
+const GIT_TIMEOUT_MS = 5000;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -37,18 +41,44 @@ function entryIdOf(name: string): string {
   return name.endsWith('.md') ? name : `${name}.md`;
 }
 
+/**
+ * The ignore rule that makes git ignore the file, as `source:line:pattern`, or null when git does not ignore it. Git is asked from
+ * the folder of the file and without --no-index, so a tracked file counts as not ignored, as `git add` treats it. A git that cannot
+ * answer (no repository, timeout) gives null.
+ */
+function ignoringRuleOf(path: string): string | null {
+  const check = (flags: string[]) =>
+    spawnSync('git', ['-C', dirname(path), 'check-ignore', ...flags, '--', basename(path)], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: GIT_TIMEOUT_MS,
+      windowsHide: true,
+    });
+  // check-ignore exits 0 when the file is ignored and 1 when it is not; any other status means git cannot say.
+  if (check(['-q']).status !== 0) return null;
+  const rule = check(['-v']).stdout.split('\t')[0]?.trim() ?? '';
+  return rule === '' ? 'an ignore rule that git does not name' : rule;
+}
+
 /** Copies the entry into the shared folder and prints the file to add. */
 export function memoryShareCommand(name: string, options: MemoryShareOptions): ExitCode {
   const json = options.json === true;
   const refusal = memoryWriteRefusal();
   if (refusal !== null) return refuse(json, refusal);
   try {
-    const id = entryIdOf(name);
-    const ref = shareEntry(resolve(options.project ?? process.cwd()), id);
+    const project = resolve(options.project ?? process.cwd());
+    const ref = shareEntry(project, entryIdOf(name));
+    // A block an older version wrote does not take the shared folder; completing it lets git take the file.
+    completeOmcGitExclude(dirname(dirname(ref.path)));
+    const ignoredBy = ignoringRuleOf(ref.path);
     const path = terminalText(ref.path);
-    return succeed(json, { id: ref.id, path: ref.path }, [
+    const add = `git -C "${terminalText(project)}" add "${path}"`;
+    const data = ignoredBy === null ? { id: ref.id, path: ref.path } : { id: ref.id, path: ref.path, ignoredBy };
+    return succeed(json, data, [
       `Shared ${terminalText(ref.id)} to ${path}.`,
-      `Nothing is committed. Add the file to the repository with: git add "${path}"`,
+      ignoredBy === null
+        ? `Nothing is committed. Add the file to the repository with: ${add}`
+        : `Nothing is committed. Git ignores the file by the rule ${terminalText(ignoredBy)}, so git add will not take it. Change that rule, then run: ${add}`,
     ]);
   } catch (error) {
     return refuse(json, errorMessage(error));

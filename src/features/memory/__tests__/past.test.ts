@@ -197,4 +197,38 @@ describe('decisions in force on a day (OMC_MEMORY=1)', () => {
 
     expect(entriesAt(project, '2026-03-10')).toEqual({ asOf: '2026-03-10', entries: [], recorded: true, unreadable: [] });
   });
+
+  it('answers nothing for a replacement an undo removed, and the decision it replaced holds again without a gap', () => {
+    seed('auth.md', 'Auth', { valid_from: '2026-01-01' });
+    vi.setSystemTime(new Date(noon('2026-03-05')));
+
+    runWikiLifecycle(project, {
+      action: 'correct',
+      page: 'auth.md',
+      title: 'Auth v2',
+      content: 'new text',
+      decidedAt: '2026-03-03',
+      expectedRevision: 1,
+      requestId: 'req-correct-backdated',
+      reason: 'changed',
+    });
+    expect(filenamesOn('2026-03-03')).toEqual(['auth-v2.md']);
+
+    vi.setSystemTime(new Date(noon('2026-03-20')));
+    runWikiLifecycle(project, {
+      action: 'undo',
+      target: 'req-correct-backdated',
+      requestId: 'req-undo-correct',
+      reason: 'wrong day',
+    });
+
+    expect(filenamesOn('2026-03-02')).toEqual(['auth.md']);
+    expect(entriesAt(project, '2026-03-10')).toEqual({
+      asOf: '2026-03-10',
+      entries: [expect.objectContaining({ filename: 'auth.md' })],
+      recorded: true,
+      unreadable: [],
+    });
+    expect(filenamesOn('2026-03-25')).toEqual(['auth.md']);
+  });
 });

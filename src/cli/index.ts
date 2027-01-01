@@ -139,9 +139,15 @@ import { registerMemoryBackupCommands } from './commands/memory-backup.js';
 import { registerMemoryChangesCommand } from './commands/memory-changes.js';
 import { registerMemoryRelocateCommand } from './commands/memory-relocate.js';
 import { registerMemoryModeCommand } from './commands/memory-mode.js';
+import { registerMemoryEntryCommands } from './commands/memory-entry.js';
+import { registerMemoryProjectsCommands } from './commands/memory-projects.js';
+import { registerMemoryDeleteCommand } from './commands/memory-delete.js';
+import { registerMemoryShareCommand } from './commands/memory-share.js';
+import { registerMemorySemanticCommands } from './commands/memory-semantic.js';
 import { registerMediaMemoryCommand } from './commands/media-memory.js';
 import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
+  commandGlobalWiki,
   commandMemoryRoot,
   memoryDiagnoseCommand,
   memoryHistoryCommand,
@@ -2184,8 +2190,9 @@ memoryCmd
   .description('Show the stored versions of a wiki page, or the version that answers a time (needs OMC_WIKI_HISTORY=1)')
   .option('--as-of <time>', 'World time (ISO): whether the version selected by --known-as-of (or the current one) holds then, by its valid_from and valid_until')
   .option('--known-as-of <time>', 'Record time (ISO): the version recorded at or before this instant selects the version to read')
-  .action(async (slug: string, options) => {
-    const root = commandMemoryRoot(memoryProjectRoot);
+  .option('--global', 'Read the page of the global library that every project reads, instead of this project')
+  .action(async (slug: string, options: { asOf?: string; knownAsOf?: string; global?: boolean }) => {
+    const root = options.global === true ? commandGlobalWiki() : commandMemoryRoot(memoryProjectRoot);
     if (root === null) process.exit(1);
     const exitCode = await memoryHistoryCommand(
       root,
@@ -2323,6 +2330,11 @@ registerMemoryBackupCommands(memoryCmd);
 registerMemoryChangesCommand(memoryCmd);
 registerMemoryRelocateCommand(memoryCmd);
 registerMemoryModeCommand(memoryCmd);
+registerMemoryEntryCommands(memoryCmd);
+registerMemoryProjectsCommands(memoryCmd);
+registerMemoryDeleteCommand(memoryCmd);
+registerMemoryShareCommand(memoryCmd);
+registerMemorySemanticCommands(memoryCmd);
 
 memorySkillsCmd
   .command('promote <name>')

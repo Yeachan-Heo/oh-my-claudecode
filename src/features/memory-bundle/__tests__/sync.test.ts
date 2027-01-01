@@ -3,7 +3,7 @@
  */
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryExportCommand, memoryImportCommand, memorySyncCommand } from '../../../cli/commands/memory-bundle.js';
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
@@ -12,9 +12,10 @@ import { deletePage, getWikiDir, readAllPages, readPage, writePage } from '../..
 import { getNotepadPath } from '../../../hooks/notepad/index.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { readHistoryRows } from '../../../hooks/wiki/history.js';
+import { globalWikiDir } from '../../../hooks/wiki/memory-index.js';
 import { globalWikiOf } from '../../memory/global.js';
 import { memoryOmcRootOf, pageElement } from '../collect.js';
-import { consentOf, recordDeletion } from '../sync.js';
+import { consentOf, recordDeletion, setConsent, syncMemory } from '../sync.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
 /** The one file whose write fails with a permission error while it is set. A mock, not file modes, so the failure also happens for root. */
@@ -998,5 +999,70 @@ describe('omc memory sync with the consents, the global library and returned ent
     expect(onDevice(b, () => readPage(b.project, 'approved.md'))?.frontmatter.recall).toBeUndefined();
     expect(globalPages(b).find((entry) => entry.filename === 'approved-global.md')?.content).toBe('global approved\n');
     expect(globalPages(b).find((entry) => entry.filename === 'approved-global.md')?.frontmatter.recall).toBeUndefined();
+  });
+
+  it('holds a global entry that a deletion in another project of this device removed, when a folder of another device carries it again', async () => {
+    const other = deviceNamed('global-returned-other');
+    onDevice(other, () => writePage(globalWikiOf(other.project), page('gone.md', 'global text\n', '2026-12-01T10:00:00.000Z')));
+    expect(await sync(other, { push: true, global: true })).toBe(0);
+
+    // Two projects of one device: they share one global library, under one OMC_HOME.
+    const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-sync-returned-home-')));
+    const a: Device = { project: realpathSync.native(tempDir('omc-sync-returned-a-')), home };
+    const b: Device = { project: realpathSync.native(tempDir('omc-sync-returned-b-')), home };
+    expect(await sync(a, { pull: true, global: true })).toBe(0);
+    expect(globalPages(b).map((entry) => entry.filename)).toEqual(['gone.md']);
+
+    onDevice(a, () => {
+      const live = readPage(globalWikiOf(a.project), 'gone.md');
+      if (live === null) throw new Error('the global page to delete is missing');
+      recordDeletion(a.project, pageElement(live), 'global');
+      deletePage(globalWikiOf(a.project), 'gone.md');
+    });
+    expect(globalPages(b)).toEqual([]);
+    expect(onDevice(a, () => readFileSync(join(dirname(globalWikiDir()), 'deleted.json'), 'utf8'))).toContain('"key": "global:wiki:gone"');
+
+    onDevice(b, () => setConsent(b.project, { global: true }));
+    const [otherFolder] = readdirSync(shared).filter((name) => !name.startsWith('.'));
+    const report = await onDevice(b, () => syncMemory({ projectRoot: b.project, dir: shared, push: false, pull: true }));
+    expect(report.code).toBe(0);
+    expect(report.returned).toEqual([{ device: otherFolder, key: 'global:wiki:gone' }]);
+    expect(report.restored).toEqual([]);
+    expect(globalPages(b)).toEqual([]);
+  });
+
+  it('keeps a project deletion marker in its project: another project of this device takes the page again', async () => {
+    const other = deviceNamed('project-marker-other');
+    onDevice(other, () => writePage(other.project, page('shared.md', 'shared text\n', '2026-12-01T10:00:00.000Z')));
+    expect(await sync(other, { push: true })).toBe(0);
+
+    const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-sync-project-marker-home-')));
+    const a: Device = { project: realpathSync.native(tempDir('omc-sync-project-marker-a-')), home };
+    const b: Device = { project: realpathSync.native(tempDir('omc-sync-project-marker-b-')), home };
+    expect(await sync(a, { pull: true })).toBe(0);
+    onDevice(a, () => {
+      const live = readPage(a.project, 'shared.md');
+      if (live === null) throw new Error('the page to delete is missing');
+      recordDeletion(a.project, pageElement(live), 'project');
+      deletePage(a.project, 'shared.md');
+    });
+
+    const report = await onDevice(b, () => syncMemory({ projectRoot: b.project, dir: shared, push: false, pull: true }));
+    expect(report.returned).toEqual([]);
+    expect(onDevice(b, () => readPage(b.project, 'shared.md'))?.content).toBe('shared text\n');
+  });
+
+  it('refuses a sync while the global deletion markers cannot be read, and imports no global page', async () => {
+    const other = deviceNamed('markers-corrupt-other');
+    onDevice(other, () => writePage(globalWikiOf(other.project), page('rule.md', 'rule\n', '2026-12-01T10:00:00.000Z')));
+    expect(await sync(other, { push: true, global: true })).toBe(0);
+
+    const b = deviceNamed('markers-corrupt-b');
+    onDevice(b, () => {
+      mkdirSync(dirname(globalWikiDir()), { recursive: true });
+      writeFileSync(join(dirname(globalWikiDir()), 'deleted.json'), '{ not json');
+    });
+    expect(await sync(b, { pull: true, global: true })).toBe(1);
+    expect(globalPages(b)).toEqual([]);
   });
 });

@@ -566,7 +566,7 @@ function statOrNull(path: string): Stats | null {
 }
 
 function clientProjectAt(directory: string, source: ClientProject['source']): ClientProjectResult {
-  if (!isAbsolute(directory)) return refused(`project path must be absolute: ${directory}`);
+  if (!isAbsolute(directory)) return refused(`project path must be an absolute path: ${directory}`);
   const stats = statOrNull(directory);
   if (stats === null) return refused(`project directory does not exist or cannot be read: ${directory}`);
   if (!stats.isDirectory()) return refused(`project path is not a directory: ${directory}`);

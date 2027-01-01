@@ -1662,6 +1662,42 @@ describe('omc memory bundle with the stored versions of wiki pages', () => {
     expect(readHistoryRows(getWikiDir(dest), 'alpha.md')[0]?.sha256).toBe(sha256Hex(stored));
   });
 
+  it('masks a secret right after a line break in a field of a stored version, as it masks the page', async () => {
+    const token = `ghp_${'1'.repeat(36)}`;
+    const src = projectAt('src');
+    const first = page('alpha.md', 'v1\n');
+    writePage(src, { ...first, frontmatter: { ...first.frontmatter, evidence: `log:\n${token}` } });
+    writePage(src, page('alpha.md', 'v2\n'));
+    const files = await buildMemoryBundle({ projectRoot: src, bundleId: 'bundle-h', includeHistory: true });
+    for (const text of files.values()) expect(text).not.toContain(token);
+
+    const dest = projectAt('dest');
+    expect((await importMemoryBundle({ projectRoot: dest, files })).code).toBe(0);
+    expect(parseFrontmatter(storedText(dest, 'alpha.md', 1))?.frontmatter.evidence).toBe('log:\nghp_[REDACTED]');
+  });
+
+  it('keeps the bytes of a stored version that holds no secret', async () => {
+    const src = projectAt('src');
+    const first = page('alpha.md', 'v1\n');
+    writePage(src, { ...first, frontmatter: { ...first.frontmatter, evidence: 'log: line one\nline two' } });
+    writePage(src, page('alpha.md', 'v2\n'));
+    const files = await buildMemoryBundle({ projectRoot: src, bundleId: 'bundle-h', includeHistory: true });
+    const history = wikiElementOf(files, 'alpha')?.meta.history;
+    expect(history).toContainEqual(expect.objectContaining({ revision: 1, text: storedText(src, 'alpha.md', 1) }));
+  });
+
+  it('imports a stored version whose title has an unclosed private tag', async () => {
+    const src = projectAt('src');
+    const first = page('alpha.md', 'v1\n');
+    writePage(src, { ...first, frontmatter: { ...first.frontmatter, title: 'Notes <private>open' } });
+    writePage(src, page('alpha.md', 'v2\n'));
+    const files = await buildMemoryBundle({ projectRoot: src, bundleId: 'bundle-h', includeHistory: true });
+
+    const dest = projectAt('dest');
+    expect((await importMemoryBundle({ projectRoot: dest, files })).code).toBe(0);
+    expect(parseFrontmatter(storedText(dest, 'alpha.md', 1))?.content).toBe('v1\n');
+  });
+
   it('takes no recall approval into a stored version', async () => {
     const src = projectAt('src');
     const approved = page('alpha.md', 'v1\n');

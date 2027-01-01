@@ -29,6 +29,7 @@ import {
 import { deletePage, readAllPages } from '../hooks/wiki/storage.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../hooks/project-memory/storage.js';
 import { memoryRootOf } from '../hooks/project-memory/root.js';
+import { memoryWriteRefusal } from '../features/memory/write-gate.js';
 import { resolveWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
 
@@ -73,6 +74,10 @@ export const memoryConflictsTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args: MemoryConflictsArgs) => {
+    if (args.action === 'resolve') {
+      const refusal = memoryWriteRefusal();
+      if (refusal !== null) return { content: [{ type: 'text' as const, text: refusal }], isError: true };
+    }
     try {
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) {
@@ -181,6 +186,10 @@ export const memoryBlacklistTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args: MemoryBlacklistArgs) => {
+    if (args.action === 'add' || args.action === 'remove') {
+      const refusal = memoryWriteRefusal();
+      if (refusal !== null) return { content: [{ type: 'text' as const, text: refusal }], isError: true };
+    }
     try {
       // The wiki root of the call, resolved as the wiki tools resolve it: a directory of another repository is refused,
       // never read in its place. The blacklist file is shared by the worktrees of the repository (blacklistPath).

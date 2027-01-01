@@ -23,13 +23,40 @@ import { deliverRecallAnswer, recallHandlePath, type RecallHandle, type RecallIt
 import { readShadowTail, shadowPath } from '../log.js';
 import { DEDUPE_TURNS, emptyState, readState, writeState, type RecallState } from '../state.js';
 import { loadApprovedCandidates, sha256Of } from '../candidates.js';
-import { approveEntry } from '../../../features/memory/approvals.js';
+import { approvalStorePath, approveEntry, approveGlobalEntry } from '../../../features/memory/approvals.js';
+import { readEntry } from '../../../features/memory/entries.js';
+import { globalWikiOf } from '../../../features/memory/global.js';
 import { askJudge, endpointAllowed, hintFor, judgeConfigFrom, rerankConfigFrom, rerankScores, selectRelevant, summarizeHits } from '../judge.js';
 import { memoryEgress } from '../../../lib/external-policy.js';
 import { recallForPrompt } from '../bridge.js';
 import { recordFeedback, recordOwnerCorrection } from '../../memory-utility/record.js';
 import { readObservations } from '../../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../../lib/memory-utility/projection.js';
+
+// Counts the consent reads of a call: each resolution of the project and each read of the approvals. The real functions run.
+const consentReads = vi.hoisted(() => ({ project: 0, approvals: 0 }));
+
+vi.mock('../../../features/memory/projects.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../features/memory/projects.js')>();
+  return {
+    ...actual,
+    resolveProject: (directory: string) => {
+      consentReads.project += 1;
+      return actual.resolveProject(directory);
+    },
+  };
+});
+
+vi.mock('../../../features/memory/approvals.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../features/memory/approvals.js')>();
+  return {
+    ...actual,
+    approvedHashesOf: (directory: string) => {
+      consentReads.approvals += 1;
+      return actual.approvedHashesOf(directory);
+    },
+  };
+});
 
 const SESSION = 'session-recall-1';
 const ON = { OMC_MEMORY_RECALL: 'on' };
@@ -68,6 +95,13 @@ function deployPage(): WikiPage {
 }
 
 const PAST_PROMPT = 'jak ustaliliśmy wcześniej, kiedy robimy deploy?';
+
+/** Approves a page as memory_save and `omc memory approve` do: with the sha256 of the whole file. */
+function approveAsSaved(filename: string): void {
+  const entry = readEntry(root, filename);
+  if (entry === null) throw new Error(`no entry ${filename}`);
+  approveEntry(root, filename, entry.sha256);
+}
 
 beforeEach(async () => {
   // Projects that write OMC state live under the home directory, not under the system temp directory.
@@ -848,7 +882,7 @@ describe('approved items under OMC_MEMORY=1', () => {
 
   it('injects an approved summary once within the dedupe window', async () => {
     await writeSchedule(SUMMARY);
-    approveEntry(root, 'deploy.md', sha256Of(SUMMARY));
+    approveAsSaved('deploy.md');
     let injected = 0;
     for (let turn = 0; turn < DEDUPE_TURNS; turn += 1) {
       const result = await ask(SCHEDULE_PROMPT);
@@ -859,7 +893,7 @@ describe('approved items under OMC_MEMORY=1', () => {
 
   it('stops injecting a summary that changed after approval, until the new text is approved', async () => {
     await writeSchedule(SUMMARY);
-    approveEntry(root, 'deploy.md', sha256Of(SUMMARY));
+    approveAsSaved('deploy.md');
     expect((await ask(SCHEDULE_PROMPT)).context).toContain(SUMMARY);
 
     await writeSchedule(CHANGED);
@@ -870,13 +904,13 @@ describe('approved items under OMC_MEMORY=1', () => {
     const fresh = await ask(SCHEDULE_PROMPT, `${SESSION}-fresh`);
     expect(fresh.context ?? '').not.toContain('Friday');
 
-    approveEntry(root, 'deploy.md', sha256Of(CHANGED));
+    approveAsSaved('deploy.md');
     expect((await ask(SCHEDULE_PROMPT, `${SESSION}-approved`)).context).toContain(CHANGED);
   });
 
   it('leaves a changed summary out of the summary before a compaction', async () => {
     await writeSchedule(SUMMARY);
-    approveEntry(root, 'deploy.md', sha256Of(SUMMARY));
+    approveAsSaved('deploy.md');
     await ask(SCHEDULE_PROMPT);
     expect(await preCompactText(root, SESSION)).toContain('wiki:deploy');
 
@@ -884,6 +918,53 @@ describe('approved items under OMC_MEMORY=1', () => {
     const text = await preCompactText(root, SESSION);
     expect(text).not.toContain('wiki:deploy');
     expect(text).not.toContain('Thursday');
+  });
+
+  it('shows a page approved as memory_save approves it, with no recall flag and no summary, until its text changes', async () => {
+    writePage(root, wikiPage('deploy.md', 'Deploy schedule', 'Ship on Thursday after 14:00.', { created: OLD }));
+    await refreshIndex(root);
+    expect((await ask(SCHEDULE_PROMPT, `${SESSION}-before`)).context ?? '').not.toContain('Ship on Thursday');
+
+    approveAsSaved('deploy.md');
+    expect((await ask(SCHEDULE_PROMPT, `${SESSION}-approved`)).context).toContain('Ship on Thursday after 14:00.');
+
+    await fsp.appendFile(path.join(getWikiDir(root), 'deploy.md'), '\nShip on Friday instead.\n');
+    expect((await ask(SCHEDULE_PROMPT, `${SESSION}-changed`)).context ?? '').not.toContain('Ship on Thursday');
+  });
+
+  it('does not offer a page approved only for the sha256 of its summary', async () => {
+    await writeSchedule(SUMMARY);
+    approveEntry(root, 'deploy.md', sha256Of(SUMMARY));
+    expect((await ask(SCHEDULE_PROMPT, `${SESSION}-summary-digest`)).context ?? '').not.toContain(SUMMARY);
+  });
+
+  it('offers the start of the text of an approved page that has no recall summary', async () => {
+    const body = 'Ship on Thursday after 14:00. '.repeat(20).trim();
+    writePage(root, wikiPage('deploy.md', 'Deploy schedule', body, { created: OLD }));
+    approveAsSaved('deploy.md');
+    const candidate = (await loadApprovedCandidates(root, Date.now())).find(item => item.id === 'wiki:deploy');
+    expect(candidate?.text).toBe(body.slice(0, 220));
+  });
+
+  it('keeps the title of an import out of the prompt when only its imported tag marks it', async () => {
+    writePage(root, wikiPage('import.md', 'Imported schedule', 'Imported notes in full.', { tags: ['imported'], created: OLD }));
+    await writeSchedule(SUMMARY);
+    const result = await ask(SCHEDULE_PROMPT, `${SESSION}-import`);
+    expect(result.context).toContain('[wiki:deploy] Deploy schedule');
+    expect(result.context ?? '').not.toContain('Imported schedule');
+    expect(result.context ?? '').not.toContain('Imported notes');
+  });
+
+  it('offers a library entry once this computer approves it, and a project approval of the same name does not', async () => {
+    const library = globalWikiOf(root);
+    writePage(library, wikiPage('rule.md', 'Schedule rule', 'Ship on Thursday everywhere.', { created: OLD }));
+    const digest = readEntry(library, 'rule.md')?.sha256;
+    if (digest === undefined) throw new Error('no library entry rule.md');
+    approveEntry(root, 'rule.md', digest);
+    expect((await ask(SCHEDULE_PROMPT, `${SESSION}-project`)).context ?? '').not.toContain('Ship on Thursday everywhere');
+
+    approveGlobalEntry('rule.md', digest);
+    expect((await ask(SCHEDULE_PROMPT, `${SESSION}-library`)).context).toContain('Ship on Thursday everywhere.');
   });
 });
 
@@ -1521,7 +1602,7 @@ describe('local gate (OMC_MEMORY=1)', () => {
   function writeLanguagePages(): void {
     for (const [lang, title, text] of LANGUAGES) {
       writePage(root, wikiPage(`${lang}.md`, title, `${title} notes in full.`, { recall: true, recall_summary: text, created: OLD }));
-      approveEntry(root, `${lang}.md`, sha256Of(text));
+      approveAsSaved(`${lang}.md`);
     }
   }
 
@@ -1549,6 +1630,7 @@ describe('local gate (OMC_MEMORY=1)', () => {
 
   it('sends no request for an ordinary prompt, even with a judge, a reranker and vectors set', async () => {
     writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00', created: OLD }));
+    approveAsSaved('deploy.md');
     process.env.OMC_MEMORY_JUDGE_URL = 'http://127.0.0.1:9/judge';
     process.env.OMC_MEMORY_RERANK_URL = 'http://127.0.0.1:9';
     process.env.OMC_EMBED_URL = 'http://127.0.0.1:9/v1';
@@ -1561,6 +1643,66 @@ describe('local gate (OMC_MEMORY=1)', () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it('leaves out a claim, a note and a directive under OMC_MEMORY=1, which have no approval yet', async () => {
+    const CLAIM = '33333333-3333-4333-8333-333333333333';
+    const claim = {
+      frontmatter: {
+        format: 1 as const,
+        revision: 1,
+        id: CLAIM,
+        subject: 'deploy.md',
+        claim_kind: 'fact',
+        assertion_origin: 'source' as const,
+        evidence: ['e1'],
+        lifecycle: 'active' as const,
+        recorded_at: '2026-12-01T00:00:00.000Z',
+        updated_at: '2026-12-01T00:00:00.000Z',
+        recall_summary: 'Deploy is on Thursday',
+      },
+      text: 'Deploy is on Thursday.',
+    };
+    const claimsDir = path.join(getWikiDir(root), 'claims');
+    await fsp.mkdir(claimsDir, { recursive: true });
+    await fsp.writeFile(path.join(claimsDir, `${CLAIM}.md`), serializeClaim(claim));
+    await saveProjectMemory(root, projectMemory({
+      userDirectives: [{ id: 'd1', timestamp: 1, directive: 'Deploy only on Thursdays', source: 'explicit', priority: 'high' }],
+      customNotes: [{ timestamp: 2, source: 'manual', category: 'inbox', content: 'Deploy notes live in the wiki' }],
+    }));
+    writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00', created: OLD }));
+    approveAsSaved('deploy.md');
+
+    expect((await loadApprovedCandidates(root, Date.now(), LOCAL)).map(candidate => candidate.id)).toEqual(['wiki:deploy']);
+    // Without OMC_MEMORY the same three items are approved by their own flags, so the fixtures reach the candidates.
+    const without = (await loadApprovedCandidates(root, Date.now(), {})).map(candidate => candidate.id);
+    expect(without).toContain(`claim:${CLAIM}`);
+    expect(without.some(id => id.startsWith('directive:'))).toBe(true);
+    expect(without.some(id => id.startsWith('note:'))).toBe(true);
+  });
+
+  it('resolves the project and reads the approvals once per call, however many pages the wiki holds', async () => {
+    for (let index = 0; index < 20; index += 1) {
+      const filename = `page-${index}.md`;
+      writePage(root, wikiPage(filename, `Page ${index}`, `Page ${index} notes in full.`, { recall: true, recall_summary: `Page ${index} deploy`, created: OLD }));
+      approveAsSaved(filename);
+    }
+    const before = { ...consentReads };
+
+    const candidates = await loadApprovedCandidates(root, Date.now(), LOCAL);
+    expect(candidates).toHaveLength(20);
+    expect(consentReads.project - before.project).toBe(1);
+    expect(consentReads.approvals - before.approvals).toBe(1);
+  });
+
+  it('shows no wiki page when the approvals file is damaged, and the path without OMC_MEMORY still shows its pages', async () => {
+    writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00', created: OLD }));
+    approveAsSaved('deploy.md');
+    expect((await loadApprovedCandidates(root, Date.now(), LOCAL)).map(candidate => candidate.id)).toEqual(['wiki:deploy']);
+
+    await fsp.writeFile(approvalStorePath(), '{not json');
+    await expect(loadApprovedCandidates(root, Date.now(), LOCAL)).resolves.toEqual([]);
+    expect((await loadApprovedCandidates(root, Date.now(), {})).map(candidate => candidate.id)).toEqual(['wiki:deploy']);
   });
 
   it('injects nothing for a question unrelated to the memory', async () => {
@@ -1653,7 +1795,7 @@ describe('local gate (OMC_MEMORY=1)', () => {
 
   it('gives no recall for an omc: no-recall turn with OMC_MEMORY=1 alone, and an explicit OMC_OFF_RECORD=0 keeps the recall', async () => {
     writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00', created: OLD }));
-    approveEntry(root, 'deploy.md', sha256Of('Deploy tylko w czwartek po 14:00'));
+    approveAsSaved('deploy.md');
     const question = 'Kiedy robimy deploy na produkcji?';
     const muted = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: `${SESSION}-muted`, prompt: `omc: no-recall ${question}`, env: LOCAL, now: Date.now() });
     expect(muted.context).toBeNull();

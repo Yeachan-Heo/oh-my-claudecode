@@ -358,6 +358,40 @@ Wrap handler at server.py:42 in try/except ClientDisconnectedError...
 
 Project-scoped OMC-authored skills are stored in `.omc/skills/` and are intended to be committed when you want them shared. During slash/skill execution OMC also reads Claude Code workspace skills from `.claude/skills/` and compatibility skills from `.agents/skills/`, so existing workspace-local `SKILL.md` packages remain callable without copying them into user-global skills. If you create project-local skills inside a linked git worktree and do not commit them, they disappear when that worktree is removed.
 
+### Decision memory (opt-in: `OMC_MEMORY=1`)
+
+Claude can keep the decisions you save and find them in later sessions. It is off by default: installing or updating OMC does not turn it on. One command turns it on:
+
+```bash
+omc features enable memory
+```
+
+This prints what it will write and saves `OMC_MEMORY=1` to `settings.json`. It applies to the next Claude Code session. Decisions are saved to `.omc/wiki` in the project. Nothing is sent outside by default.
+
+The first run:
+
+1. **Save.** Start a message with `omc: remember`, for example `omc: remember we keep prices in cents`. Claude saves the decision, and the entry is approved for automatic prompts on this computer. Without that first line, the saved entry waits until you run `omc memory approve <id>`.
+2. **Start a new session and ask** in your own words, for example `how do we store prices?`. Approved entries are searched locally for every message, and up to three matches are added to it.
+3. **Change.** Write the new decision with `omc: remember`. If a similar entry exists, Claude either names it to replace or keeps both, so a decision is never replaced by similarity alone. The replaced version stays in the history: `omc memory history <slug>` needs `OMC_WIKI_HISTORY=1`, which `OMC_MEMORY=1` sets.
+4. **Delete.** `omc memory delete <id>` lists the entry and its copies, then asks. `--yes` skips the question when there is no terminal.
+
+`omc memory status` shows the switch, the search index and what is missing. `omc features disable memory` turns the feature off; the saved files stay.
+
+What works in each setup:
+
+| Setup | Automatic recall before a prompt | `omc memory search` |
+| --- | --- | --- |
+| OMC plugin, SQLite available | yes | yes |
+| OMC plugin, no SQLite | no: finds nothing from the index | exits with code 1 |
+| No OMC plugin | no: the Claude Code hooks do not run | yes, if SQLite is available; the `omc memory` commands still work |
+
+Optional, each one a separate decision:
+
+- **Search by meaning:** set `OMC_EMBED_URL`, and the indexed text and searches go to that server. `omc memory semantic setup` checks it and asks before anything is sent.
+- **Team:** `omc memory share <id>` copies one active entry into `.omc/wiki-shared`. Nothing is committed.
+- **Several computers:** `omc memory sync --git <remote>` or `omc memory sync --dir <folder>`.
+- **Other projects:** `omc memory projects allow [name]` shows whose memory becomes visible and asks first. `omc memory projects deny [name]` withdraws that consent.
+
 ### `.omc/` state and git
 
 OMC writes runtime state, session data, plans, logs, handoffs, research notes, and local artifacts under `.omc/` by default. The repository `.gitignore` keeps that runtime data local with one intentional exception: `.omc/skills/**` remains committable for project-scoped skills you want to share with the team. Treat everything else under `.omc/` as local operational state that may contain prompts, transcripts, or machine-specific paths.

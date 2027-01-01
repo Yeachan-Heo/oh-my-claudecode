@@ -10,6 +10,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'fs';
 import { tmpdir } from 'os';
@@ -20,9 +21,12 @@ import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
 import { type Claim, writeClaimUnsafe } from '../../../hooks/wiki/claims.js';
 import { withWikiLock } from '../../../hooks/wiki/storage.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
-import { approveEntry, isApproved } from '../approvals.js';
+import { approveEntry, approveGlobalEntry, isApproved, isGlobalApproved } from '../approvals.js';
 import { createEntry, type EntryRecord, readEntry, replaceEntry, type ReplaceOptions } from '../entries.js';
+import { globalWikiOf } from '../global.js';
+import { registerProject } from '../projects.js';
 import { planPurge, PurgeError, purgeEntry } from '../purge.js';
+import { shareEntry } from '../team.js';
 
 const ALPHA = 'ALPHA-MARK';
 const BETA = 'BETA-MARK';
@@ -129,6 +133,18 @@ function recallState(previews: Record<string, string>): string {
   return JSON.stringify({ turn: 2, injected, freeInjected: {}, pointed: {}, seen: {}, seenReady: false, judgeTimeouts: 0, judgeOffUntil: 0, hintTimes: [] });
 }
 
+/** A pending recall handle whose items name these public ids and carry the text. */
+function handleText(items: Array<{ id: string; text: string }>): string {
+  return JSON.stringify({
+    runId: 'run-1',
+    pid: null,
+    procStart: null,
+    startedAt: '2027-01-15T11:00:00.000Z',
+    settledAt: null,
+    items: items.map(item => ({ id: item.id, sha256: 'b'.repeat(64), preview: item.text, text: item.text })),
+  });
+}
+
 /**
  * An entry that was replaced by another: the old one keeps a version in the history, and both are in the log, the receipts
  * and the conflict copies. The second entry holds ALPHA, the first holds BETA. The first entry is approved.
@@ -163,6 +179,19 @@ function seed(name: string): { dir: string; first: string; second: string } {
 /** A publish queue file: a page body waiting for a sink, as enqueuePublish writes it. */
 function queuedEntry(dir: string, key: string, body: string): string {
   return JSON.stringify({ project: dir, key, kind: 'wiki', title: key, body, tags: [], sources: [], created: '2027-01-02T00:00:00.000Z', cwd: dir, sinks: ['gbrain'] });
+}
+
+/** A project entry and a library entry with the same id, each approved with the sha256 of its own text. */
+function seedSameIdApproved(name: string): { dir: string; id: string; projectSha: string; librarySha: string } {
+  const dir = project(name);
+  const libraryId = createEntry(globalWikiOf(dir), { title: 'Port rule', body: `Reservations keep port 9090. ${ALPHA}` }).id;
+  const id = createEntry(dir, { title: 'Port rule', body: 'Project keeps port 8080.' }).id;
+  expect(id).toBe(libraryId);
+  const projectSha = sha256Hex(readFileSync(join(wikiOf(dir), id)));
+  const librarySha = sha256Hex(readFileSync(join(globalWikiOf(dir).wikiDir, id)));
+  approveEntry(dir, id, projectSha);
+  approveGlobalEntry(id, librarySha);
+  return { dir, id, projectSha, librarySha };
 }
 
 function claimOf(id: string, subject: string, text: string): Claim {
@@ -366,5 +395,162 @@ describe('purge of a memory entry', () => {
 
     expect(isApproved(dir, first, firstSha)).toBe(false);
     expect(isApproved(dir, second, secondSha)).toBe(true);
+  });
+
+  it('removes a library entry from the library, from the recall state, the conflicts and the index of every project, and keeps the project entry with the same id', () => {
+    const dir = project('library');
+    const other = project('library-other');
+    registerProject(dir);
+    registerProject(other);
+    const library = globalWikiOf(dir).wikiDir;
+    const libraryId = createEntry(globalWikiOf(dir), { title: 'Port rule', body: `Reservations keep port 9090. ${ALPHA}` }).id;
+    const projectId = createEntry(dir, { title: 'Port rule', body: 'Project keeps port 8080.' }).id;
+    expect(projectId).toBe(libraryId);
+    writeText(join(stateOf(dir), 'index', 'memory.db'), `index ${ALPHA}`);
+    writeText(join(stateOf(other), 'index', 'memory.db'), `index ${ALPHA}`);
+    writeText(join(stateOf(other), 'memory-recall.json'), recallState({ [`global:${stem(libraryId)}`]: ALPHA }));
+    writeText(
+      join(stateOf(dir), 'memory-sync', 'conflicts', copyName('2027-01-03T10-00-00-000Z', 'laptop', 'incoming', `global:wiki:${stem(libraryId)}`)),
+      `${ALPHA} conflict copy\n`,
+    );
+
+    const plan = planPurge(dir, libraryId, 'global');
+    expect(plan.items.map(item => item.kind)).toEqual(expect.arrayContaining(['page', 'index-db', 'recall', 'conflict']));
+    purgeEntry(plan);
+
+    expect(existsSync(join(library, libraryId))).toBe(false);
+    expect(existsSync(join(stateOf(dir), 'index', 'memory.db'))).toBe(false);
+    expect(existsSync(join(stateOf(other), 'index', 'memory.db'))).toBe(false);
+    expect(readFileSync(join(stateOf(other), 'memory-recall.json'), 'utf8')).not.toContain(`global:${stem(libraryId)}`);
+    expect(filesContaining(base, ALPHA)).toEqual([]);
+    expect(requireEntry(dir, projectId).title).toBe('Port rule');
+  });
+
+  it('removes the team copy of an entry, and refuses a team copy that is a link', () => {
+    const dir = project('team');
+    const id = createEntry(dir, { title: 'Session cache', body: 'Session cache keeps 5 minutes.', decidedOn: '2027-01-02' }).id;
+    const copy = shareEntry(dir, id).path;
+    expect(planPurge(dir, id).items.map(item => item.kind)).toContain('shared');
+
+    purgeEntry(planPurge(dir, id));
+    expect(existsSync(copy)).toBe(false);
+
+    const bakery = createEntry(dir, { title: 'Bakery hours', body: 'Bakery opens at six.', decidedOn: '2027-01-02' }).id;
+    const linked = shareEntry(dir, bakery).path;
+    const outside = join(base, 'outside-copy.md');
+    writeText(outside, 'outside text\n');
+    unlinkSync(linked);
+    symlinkSync(outside, linked);
+
+    expect(() => planPurge(dir, bakery)).toThrow(PurgeError);
+    expect(readFileSync(outside, 'utf8')).toBe('outside text\n');
+    expect(existsSync(join(wikiOf(dir), bakery))).toBe(true);
+  });
+
+  it('removes from a pending recall handle only the items that name the entry', () => {
+    const dir = project('handles');
+    const id = createEntry(dir, { title: 'Cache TTL', body: 'Cache TTL is 30 seconds.', decidedOn: '2027-01-02' }).id;
+    const handle = join(stateOf(dir), 'recall', 'digest.json');
+    writeText(
+      handle,
+      handleText([
+        { id: `wiki:${stem(id)}`, text: ALPHA },
+        { id: 'wiki:other-entry', text: BETA },
+      ]),
+    );
+
+    const plan = planPurge(dir, id);
+    expect(plan.items.map(item => item.kind)).toContain('recall-handle');
+    purgeEntry(plan);
+
+    const left = readFileSync(handle, 'utf8');
+    expect(left).not.toContain(ALPHA);
+    expect(left).toContain(BETA);
+    expect(left).toContain('wiki:other-entry');
+  });
+
+  it('records a deletion marker for the entry with its key and a digest, and keeps no text', () => {
+    const dir = project('marker');
+    const id = createEntry(dir, { title: 'Session cache', body: `Session cache keeps 5 minutes. ${BETA}`, decidedOn: '2027-01-02' }).id;
+
+    purgeEntry(planPurge(dir, id));
+
+    const markers = readFileSync(join(stateOf(dir), 'memory-sync', 'deleted.json'), 'utf8');
+    expect(markers).toContain(`"key": "wiki:${stem(id)}"`);
+    expect(markers).toMatch(/"version": "[0-9a-f]{64}"/);
+    expect(markers).not.toContain(BETA);
+  });
+
+  it('leaves no file of the memory or the OMC home with the text of the removed entry', () => {
+    const dir = project('no-text');
+    const id = createEntry(dir, { title: 'Cache TTL', body: `Cache TTL is 30 seconds. ${ALPHA}`, decidedOn: '2027-01-02' }).id;
+    const copy = shareEntry(dir, id).path;
+    writeText(join(stateOf(dir), 'index', 'memory.db'), `index ${ALPHA}`);
+    writeText(join(stateOf(dir), 'sessions', 's1', 'memory-recall.json'), recallState({ [`wiki:${stem(id)}`]: ALPHA }));
+    writeText(join(stateOf(dir), 'recall', 'digest.json'), handleText([{ id: `wiki:${stem(id)}`, text: ALPHA }]));
+    writeText(
+      join(stateOf(dir), 'memory-sync', 'conflicts', copyName('2027-01-03T10-00-00-000Z', 'laptop', 'incoming', `wiki:${stem(id)}`)),
+      `${ALPHA} conflict copy\n`,
+    );
+    expect(existsSync(copy)).toBe(true);
+    expect(filesContaining(base, ALPHA).length).toBeGreaterThan(0);
+
+    purgeEntry(planPurge(dir, id));
+
+    expect(filesContaining(base, ALPHA)).toEqual([]);
+  });
+
+  it('removes the approval of the library entry and keeps the approval of the project entry with the same id', () => {
+    const { dir, id, projectSha, librarySha } = seedSameIdApproved('approval-library');
+
+    purgeEntry(planPurge(dir, id, 'global'));
+
+    expect(isGlobalApproved(id, librarySha)).toBe(false);
+    expect(isApproved(dir, id, projectSha)).toBe(true);
+    expect(requireEntry(dir, id).title).toBe('Port rule');
+  });
+
+  it('removes the approval of the project entry and keeps the approval of the library entry with the same id', () => {
+    const { dir, id, projectSha, librarySha } = seedSameIdApproved('approval-project');
+
+    purgeEntry(planPurge(dir, id));
+
+    expect(isApproved(dir, id, projectSha)).toBe(false);
+    expect(isGlobalApproved(id, librarySha)).toBe(true);
+    expect(existsSync(join(globalWikiOf(dir).wikiDir, id))).toBe(true);
+  });
+
+  it('plans nothing for the library when the id is only in the project, and keeps the project approval', () => {
+    const dir = project('approval-typo');
+    const id = createEntry(dir, { title: 'Port rule', body: 'Project keeps port 8080.' }).id;
+    const sha = sha256Hex(readFileSync(join(wikiOf(dir), id)));
+    approveEntry(dir, id, sha);
+
+    const plan = planPurge(dir, id, 'global');
+
+    expect(plan.items).toEqual([]);
+    expect(purgeEntry(plan)).toEqual({ done: [], remaining: [] });
+    expect(isApproved(dir, id, sha)).toBe(true);
+    expect(requireEntry(dir, id).title).toBe('Port rule');
+  });
+
+  it('names a registered project it cannot read, purges the readable ones and leaves the project scope alone', () => {
+    const dir = project('skip-own');
+    const broken = project('skip-broken');
+    registerProject(broken);
+    const good = project('skip-good');
+    registerProject(good);
+    const libraryId = createEntry(globalWikiOf(dir), { title: 'Port rule', body: `Reservations keep port 9090. ${ALPHA}` }).id;
+    writeText(join(stateOf(good), 'memory-recall.json'), recallState({ [`global:${stem(libraryId)}`]: ALPHA }));
+    writeText(join(broken, '.git'), `gitdir: ${join(base, 'missing-git-dir')}\n`);
+
+    const plan = planPurge(dir, libraryId, 'global');
+    expect(plan.skipped.map(skip => skip.path)).toEqual([broken]);
+    expect(plan.items.map(item => item.kind)).toEqual(expect.arrayContaining(['page', 'recall']));
+    purgeEntry(plan);
+
+    expect(existsSync(join(globalWikiOf(dir).wikiDir, libraryId))).toBe(false);
+    expect(readFileSync(join(stateOf(good), 'memory-recall.json'), 'utf8')).not.toContain(`global:${stem(libraryId)}`);
+    expect(planPurge(dir, libraryId, 'project').skipped).toEqual([]);
   });
 });

@@ -5,11 +5,18 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { z } from 'zod';
 import fsp from 'fs/promises';
-import { existsSync, readFileSync, realpathSync } from 'fs';
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'fs';
 import path from 'path';
 import os from 'os';
 import { ingestKnowledge } from '../ingest.js';
-import { activeRelationSchema, parseRelationSchema, readOntologyRelationTypes, readRelationSchema } from '../relations.js';
+import {
+  activeRelationSchema,
+  linkPage,
+  parseRelationSchema,
+  readOntologyRelationTypes,
+  readRelationSchema,
+  unlinkPage,
+} from '../relations.js';
 import { buildAllTools, buildListToolsResponse } from '../../../mcp/tool-registry.js';
 import { parseFrontmatter, readPage, serializePage, writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage, type WikiPageFrontmatter, type WikiRelation } from '../types.js';
@@ -1774,5 +1781,104 @@ describe('explicit relations: one-step neighbours and the relation vocabulary', 
     expect(activeRelationSchema(tempDir)).toEqual({
       relations: [{ rel: 'CONTRIBUTED_TO', from: 'person', to: 'service', notes: '' }],
     });
+  });
+});
+
+describe('link and unlink refuse a relations line the parser does not read', () => {
+  const KEYS = ['HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_WIKI_GRAPH'] as const;
+  const REASON = 'relations line in page is not valid JSON; fix it by hand';
+  const EVIDENCE = 'Alice wrote the billing retry logic';
+  const UNREADABLE_FORMS: Array<[string, string[]]> = [
+    ['a YAML block list', [
+      'relations:',
+      '  - rel: CAUSES',
+      '    to: billing.md',
+      '    source: memory_entry',
+      `    evidence: ${EVIDENCE}`,
+    ]],
+    ['an unquoted flow entry', [
+      `relations: [{rel: CAUSES, to: billing.md, source: memory_entry, evidence: ${EVIDENCE}}]`,
+    ]],
+    ['an entry without source', [
+      `relations: [{"rel": "CAUSES", "to": "billing.md", "evidence": "${EVIDENCE}"}]`,
+    ]],
+  ];
+
+  let tempDir: string;
+  let saved: Record<string, string | undefined>;
+  let alicePath: string;
+
+  beforeEach(async () => {
+    saved = Object.fromEntries(KEYS.map(key => [key, process.env[key]]));
+    tempDir = realpathSync.native(await fsp.mkdtemp(path.join(os.tmpdir(), 'wiki-relation-refusal-')));
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
+    process.env.OMC_HOME = path.join(tempDir, 'omc-home');
+    delete process.env.OMC_WIKI_GRAPH;
+    writePage(tempDir, {
+      filename: 'billing.md',
+      frontmatter: { ...FRONTMATTER_BASE, title: 'Billing', tags: ['service'] },
+      content: '\n# Billing\n',
+    });
+    alicePath = path.join(tempDir, '.omc', 'wiki', 'alice.md');
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+    for (const key of KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+
+  function writeAlice(relationLines: string[]): void {
+    const text = [
+      '---',
+      'title: "Alice"',
+      'tags: ["person"]',
+      'created: 2026-01-01T00:00:00.000Z',
+      'updated: 2026-01-01T00:00:00.000Z',
+      'sources: []',
+      'links: []',
+      'category: reference',
+      'confidence: medium',
+      'schemaVersion: 1',
+      ...relationLines,
+      '---',
+      '',
+      '# Alice',
+      EVIDENCE,
+      '',
+    ].join('\n');
+    writeFileSync(alicePath, text);
+  }
+
+  for (const [form, relationLines] of UNREADABLE_FORMS) {
+    it(`link refuses with the reason and keeps the file byte for byte, for ${form}`, () => {
+      writeAlice(relationLines);
+      const before = readFileSync(alicePath);
+
+      expect(() => linkPage(tempDir, { page: 'alice.md', rel: 'causes', to: 'billing', evidence: EVIDENCE })).toThrow(REASON);
+      expect(readFileSync(alicePath).equals(before)).toBe(true);
+    });
+
+    it(`unlink refuses with the same reason and keeps the file byte for byte, for ${form}`, () => {
+      writeAlice(relationLines);
+      const before = readFileSync(alicePath);
+
+      expect(() => unlinkPage(tempDir, { page: 'alice.md', rel: 'causes', to: 'billing' })).toThrow(REASON);
+      expect(readFileSync(alicePath).equals(before)).toBe(true);
+    });
+  }
+
+  it('link still stores a relation on a page with no relations line', () => {
+    writeAlice([]);
+
+    const linked = linkPage(tempDir, { page: 'alice.md', rel: 'causes', to: 'billing', evidence: EVIDENCE });
+
+    expect(linked.added).toBe(true);
+    expect(readPage(tempDir, 'alice.md')?.frontmatter.relations).toEqual([
+      { rel: 'CAUSES', to: 'billing.md', source: 'memory_entry', evidence: EVIDENCE },
+    ]);
   });
 });

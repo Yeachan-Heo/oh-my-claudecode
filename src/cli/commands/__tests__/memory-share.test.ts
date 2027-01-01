@@ -2,8 +2,9 @@
  * `omc memory share <id>`, run through commander against a temporary project. The write gate is the real one: an off-record
  * session refuses the copy. Only Date is faked, so nothing depends on the real clock.
  */
+import { spawnSync } from 'node:child_process';
 import { Command } from 'commander';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -90,7 +91,7 @@ async function cli(args: string[]): Promise<number> {
   await program.parseAsync(['memory', ...args], { from: 'user' });
   const code = process.exitCode ?? 0;
   process.exitCode = undefined;
-  return code;
+  return Number(code);
 }
 
 /** The one line a JSON command printed, parsed. */
@@ -122,7 +123,7 @@ describe('memory share', () => {
     expect(readFileSync(path, 'utf-8')).toContain('origin: team');
     const output = logs.join('\n');
     expect(output).toContain(`Shared ${ref.id} to ${path}.`);
-    expect(output).toContain(`Nothing is committed. Add the file to the repository with: git add "${path}"`);
+    expect(output).toContain(`Nothing is committed. Add the file to the repository with: git -C "${dir}" add "${path}"`);
   });
 
   it('accepts the id without its .md suffix', async () => {
@@ -176,5 +177,62 @@ describe('memory share', () => {
     expect(lastJson()).toMatchObject({ ok: false });
     expect(String(lastJson().error)).toContain('is a link');
     expect(readdirSync(outside)).toEqual([]);
+  });
+});
+
+/** Runs git in the folder and returns its result. No identity is needed: the tests never commit. */
+function git(dir: string, args: string[]) {
+  return spawnSync('git', ['-C', dir, ...args], { encoding: 'utf-8', windowsHide: true });
+}
+
+/** The OMC block as an older version wrote it: no rule for the shared folder. */
+const OLD_BLOCK = ['# BEGIN OMC local artifacts', '!/.omc/', '.omc/*', '!.omc/skills/', '!.omc/skills/**', '# END OMC local artifacts', ''].join('\n');
+
+describe('memory share in a git repository', () => {
+  it('completes an older OMC block, so git takes the shared file and keeps the user line', async () => {
+    const dir = project('old-block');
+    expect(git(dir, ['init', '-q']).status).toBe(0);
+    const exclude = join(dir, '.git', 'info', 'exclude');
+    mkdirSync(join(dir, '.git', 'info'), { recursive: true });
+    writeFileSync(exclude, `my-private/\n${OLD_BLOCK}`);
+    const ref = seed(dir);
+
+    expect(await cli(['share', ref.id, '--project', dir, '--json'])).toBe(0);
+
+    const path = join(dir, '.omc', 'wiki-shared', ref.id);
+    expect(lastJson()).toEqual({ ok: true, id: ref.id, path });
+    const text = readFileSync(exclude, 'utf-8');
+    expect(text).toContain('my-private/\n');
+    expect(text).toContain('!.omc/wiki-shared/**');
+    expect(text.split('# END OMC local artifacts').length - 1).toBe(1);
+    expect(git(dir, ['add', '--', path]).status).toBe(0);
+    expect(git(dir, ['status', '--porcelain']).stdout).toContain(`A  .omc/wiki-shared/${ref.id}`);
+  });
+
+  it('names the user rule that ignores the file, and leaves that rule as it is', async () => {
+    const dir = project('user-rule');
+    expect(git(dir, ['init', '-q']).status).toBe(0);
+    const ignore = join(dir, '.gitignore');
+    writeFileSync(ignore, '.omc/\n');
+    const ref = seed(dir);
+
+    expect(await cli(['share', ref.id, '--project', dir, '--json'])).toBe(0);
+
+    expect(String(lastJson().ignoredBy)).toContain('.gitignore:1:.omc/');
+    expect(readFileSync(ignore, 'utf-8')).toBe('.omc/\n');
+    expect(git(dir, ['add', '--', join(dir, '.omc', 'wiki-shared', ref.id)]).status).not.toBe(0);
+  });
+
+  it('prints the ignoring rule in the text output instead of the add command', async () => {
+    const dir = project('user-rule-text');
+    expect(git(dir, ['init', '-q']).status).toBe(0);
+    writeFileSync(join(dir, '.gitignore'), '.omc/\n');
+    const ref = seed(dir);
+
+    expect(await cli(['share', ref.id, '--project', dir])).toBe(0);
+
+    const output = logs.join('\n');
+    expect(output).toContain('.gitignore:1:.omc/');
+    expect(output).not.toContain('Add the file to the repository');
   });
 });

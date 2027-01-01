@@ -2,8 +2,9 @@
  * Approvals: the user's consent to show one entry of one project in automatic prompts on this computer. An approval holds the
  * project storage key, the entry identifier and the sha256 of the entry text the user approved, never the text itself. A changed
  * text no longer matches its approval, so it needs a new one. The project is the one the project registry names for the directory,
- * so checkouts of one repository share approvals, while two clones with the same identifier do not. The file is in the global OMC
- * state, is written under a file lock and atomically with mode 0600, and is never overwritten when it cannot be read.
+ * so checkouts of one repository share approvals, while two clones with the same identifier do not. The global library has its own
+ * approvals under a key that no project has, in the same file. The file is in the global OMC state, is written under a file lock
+ * and atomically with mode 0600, and is never overwritten when it cannot be read.
  */
 import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -14,7 +15,7 @@ import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { listProjects, projectStorageKey, registerProject, removeProject, resolveProject } from './projects.js';
 
 export interface Approval {
-  /** Storage key of the project, see projectStorageKey. */
+  /** Storage key of the project, see projectStorageKey, or GLOBAL_STORAGE_KEY for the global library. */
   readonly storageKey: string;
   readonly entryId: string;
   /** sha256 of the entry text the user approved, as lowercase hex. */
@@ -56,6 +57,8 @@ const storeSchema = z
 
 const STORE_FILE = 'approvals.json';
 const STORE_LOCK_TIMEOUT_MS = 5000;
+// A project key is `<ino>:<birthNs>` (projectStorageKey), so this key never equals one.
+const GLOBAL_STORAGE_KEY = 'global-library';
 
 export function approvalStorePath(): string {
   return getGlobalOmcStatePath('memory', STORE_FILE);
@@ -103,19 +106,38 @@ function checkEntryAndHash(entryId: string, sha256: string): void {
   if (!SHA256_PATTERN.test(sha256)) throw new ApprovalError('sha256 must be 64 lowercase hex characters');
 }
 
-/**
- * Approves the entry text with this sha256 for the project of the directory. Registers the project without consent when it is
- * new. A new approval for the same entry replaces the old one. Throws ProjectRegistryError when the directory cannot be placed.
- */
-export function approveEntry(root: string, entryId: string, sha256: string): Approval {
-  checkEntryAndHash(entryId, sha256);
-  const storageKey = projectStorageKey(registerProject(root));
+// Stores the approval of one entry under a storage key, replacing the approval of that entry under the same key.
+function approveUnder(storageKey: string, entryId: string, sha256: string): Approval {
   return mutateStore((store) => {
     const approval: Approval = { storageKey, entryId, sha256, approvedAt: new Date().toISOString() };
     store.approvals = store.approvals.filter((a) => a.storageKey !== storageKey || a.entryId !== entryId);
     store.approvals.push(approval);
     return approval;
   });
+}
+
+// True when the storage key has an approval of this entry with this sha256.
+function approvedUnder(storageKey: string, entryId: string, sha256: string): boolean {
+  const approval = readStore().approvals.find((a) => a.storageKey === storageKey && a.entryId === entryId);
+  return approval !== undefined && approval.sha256 === sha256;
+}
+
+// Removes the approval of this entry under the storage key. Returns false when there was none.
+function revokeUnder(storageKey: string, entryId: string): boolean {
+  return mutateStore((store) => {
+    const before = store.approvals.length;
+    store.approvals = store.approvals.filter((a) => a.storageKey !== storageKey || a.entryId !== entryId);
+    return store.approvals.length !== before;
+  });
+}
+
+/**
+ * Approves the entry text with this sha256 for the project of the directory. Registers the project without consent when it is
+ * new. A new approval for the same entry replaces the old one. Throws ProjectRegistryError when the directory cannot be placed.
+ */
+export function approveEntry(root: string, entryId: string, sha256: string): Approval {
+  checkEntryAndHash(entryId, sha256);
+  return approveUnder(projectStorageKey(registerProject(root)), entryId, sha256);
 }
 
 /**
@@ -125,21 +147,55 @@ export function approveEntry(root: string, entryId: string, sha256: string): App
 export function isApproved(root: string, entryId: string, sha256: string): boolean {
   const project = resolveProject(root);
   if (project === null) return false;
-  const storageKey = projectStorageKey(project);
-  const approval = readStore().approvals.find((a) => a.storageKey === storageKey && a.entryId === entryId);
-  return approval !== undefined && approval.sha256 === sha256;
+  return approvedUnder(projectStorageKey(project), entryId, sha256);
+}
+
+/** The sha256 each entry was approved with, by entry identifier: one map for the project and one for the global library. */
+export interface ApprovedHashes {
+  readonly project: ReadonlyMap<string, string>;
+  readonly global: ReadonlyMap<string, string>;
+}
+
+/**
+ * The approvals of the project of the directory and of the global library, read in one call: the project is resolved once and the store
+ * is read once, so a caller compares each entry against the maps without reading again. The project map is empty when the project is not
+ * registered. Throws ApprovalError when the store cannot be read or is damaged, and ProjectRegistryError when the directory is refused.
+ */
+export function approvedHashesOf(root: string): ApprovedHashes {
+  const project = resolveProject(root);
+  const approvals = readStore().approvals;
+  const hashesUnder = (storageKey: string): Map<string, string> =>
+    new Map<string, string>(approvals.filter((a) => a.storageKey === storageKey).map((a): [string, string] => [a.entryId, a.sha256]));
+  return {
+    project: project === null ? new Map<string, string>() : hashesUnder(projectStorageKey(project)),
+    global: hashesUnder(GLOBAL_STORAGE_KEY),
+  };
 }
 
 /** Removes the approval of this entry for the project of the directory. Returns false when there was none. */
 export function revokeApproval(root: string, entryId: string): boolean {
   const project = resolveProject(root);
   if (project === null) return false;
-  const storageKey = projectStorageKey(project);
-  return mutateStore((store) => {
-    const before = store.approvals.length;
-    store.approvals = store.approvals.filter((a) => a.storageKey !== storageKey || a.entryId !== entryId);
-    return store.approvals.length !== before;
-  });
+  return revokeUnder(projectStorageKey(project), entryId);
+}
+
+/**
+ * Approves the text of a global library entry with this sha256. The library belongs to no project, so no project is registered and
+ * no project consent is needed. A new approval for the same entry replaces the old one.
+ */
+export function approveGlobalEntry(entryId: string, sha256: string): Approval {
+  checkEntryAndHash(entryId, sha256);
+  return approveUnder(GLOBAL_STORAGE_KEY, entryId, sha256);
+}
+
+/** True only when the global library has an approval for this entry and the approved sha256 equals the given one. */
+export function isGlobalApproved(entryId: string, sha256: string): boolean {
+  return approvedUnder(GLOBAL_STORAGE_KEY, entryId, sha256);
+}
+
+/** Removes the approval of this global library entry. Returns false when there was none. */
+export function revokeGlobalApproval(entryId: string): boolean {
+  return revokeUnder(GLOBAL_STORAGE_KEY, entryId);
 }
 
 // Removes the approvals of the storages with these keys.

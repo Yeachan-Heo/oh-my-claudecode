@@ -4,8 +4,8 @@
  * A call with `preview` writes nothing and works while memory writes are refused. Any other call is refused when
  * memoryWriteRefusal says so. Similar entries (wiki pages and Claude Code notes) stop a save until the call names one of
  * them to replace (`replaces`) or says to keep both (`keep_both`). Similar entries are judged before the wiki lock is taken,
- * because the lock does not nest; the replacement then checks the revision or file hash under the lock, and a change makes
- * the call return stale_preview with a new preview and write nothing. The remember request of the session approves the saved
+ * because the lock does not nest; the replacement then checks the revision, the file hash and that the entry is still active under the lock,
+ * and a change makes the call return stale_preview with a new preview and write nothing. The remember request of the session approves the saved
  * entry; without it the entry waits for approval.
  *
  * Without `scope` the entry goes to the project. `scope: global` writes to the global library, which holds for every project: it

@@ -1,11 +1,15 @@
 /**
  * Finds the memory entries that a draft resembles: the wiki entries of its project and the notes that Claude Code keeps
- * for it. The ranking is memory-rank.ts's. Tags and categories take no part in the choice, and no list of words of any
- * language is used: a word is kept or dropped by its length alone. Superseded and withdrawn wiki entries are left out.
+ * for it. The ranking is memory-rank.ts's. Tags and categories take no part in the choice, and no word of the draft is
+ * dropped for its length or its language: a short name such as API or TTL counts, and the ranker weighs each word by how
+ * many entries use it. Superseded and withdrawn wiki entries are left out, and so is a Claude Code note that an active
+ * entry replaced, for as long as the note keeps the text the entry names.
  *
  * Read only. listEntries takes the wiki lock, so a caller must not hold that lock while it calls findSimilar.
  */
 
+import { join } from 'node:path';
+import { nativeMemoryDir } from '../../../scripts/lib/native-memory-dir.mjs';
 import { sha256Hex } from '../../hooks/wiki/history.js';
 import { localDay } from '../../hooks/wiki/lifecycle.js';
 import { type MemoryRankCandidate, rankMemory } from '../../hooks/wiki/memory-rank.js';
@@ -28,28 +32,13 @@ export interface SimilarEntry {
 
 /** Most similar entries that one draft gets. */
 const MAX_SIMILAR = 3;
-/** A word without a CJK character is kept only from this many characters: shorter words (particles, articles, pronouns) tell no decisions apart. */
-const MIN_WORD_LENGTH = 4;
-/** A CJK run is kept only from this many characters: a single character is too common to tell decisions apart. */
-const MIN_CJK_RUN_LENGTH = 2;
-
-const CJK_CHAR = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/u;
-/** A CJK run, or a run of letters, marks and digits with no CJK character. Same pattern as memory-rank.ts. */
-const RUN = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]+|(?:(?![\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF])[\p{L}\p{M}\p{N}])+/gu;
 
 /**
- * The words of a draft that can tell decisions apart, joined by spaces for the ranker. The ranker splits the text into the
- * same runs again, so a CJK run stays whole and keeps its characters and bigrams.
+ * Key of a Claude Code note that an active entry replaced: the path of the note and the sha256 of the text the entry names.
+ * The same key as memory-index.ts uses, so a replaced note is left out of the index and out of this search alike.
  */
-function queryOf(draft: { title: string; content: string }): string {
-  const words: string[] = [];
-  for (const match of `${draft.title}\n${draft.content}`.matchAll(RUN)) {
-    const run = match[0];
-    const length = Array.from(run).length;
-    const kept = CJK_CHAR.test(run) ? length >= MIN_CJK_RUN_LENGTH : length >= MIN_WORD_LENGTH;
-    if (kept) words.push(run);
-  }
-  return words.join(' ');
+function noteKey(path: string, sha256: string): string {
+  return `${path}\n${sha256}`;
 }
 
 function wikiCandidate(target: WikiRoot, entry: EntryRecord): MemoryRankCandidate {
@@ -86,19 +75,24 @@ function nativeCandidate(project: string, note: NativeMemoryEntry, today: string
 
 /**
  * The entries of a wiki that resemble the draft, at most MAX_SIMILAR, in the order of the ranker. A project also has the notes
- * of the Claude Code memory; the global library has none. Returns nothing when the draft has no word that tells decisions apart.
+ * of the Claude Code memory; the global library has none. Returns nothing when no word of the draft matches an entry.
  */
 export function findSimilar(
   project: WikiRoot,
   draft: { title: string; content: string },
   env: NodeJS.ProcessEnv = process.env,
 ): SimilarEntry[] {
-  const text = queryOf(draft);
-  if (text === '') return [];
+  const text = `${draft.title}\n${draft.content}`;
   const today = localDay(new Date());
+  const entries = listEntries(project);
+  const replaced = new Set<string>();
+  for (const entry of entries) {
+    const note = entry.replacedNote;
+    if (entry.lifecycle === 'active' && note !== undefined) replaced.add(noteKey(note.path, note.sha256));
+  }
 
   const sources = new Map<MemoryRankCandidate, Omit<SimilarEntry, 'reason'>>();
-  for (const entry of listEntries(project)) {
+  for (const entry of entries) {
     if (entry.lifecycle !== 'active') continue;
     const candidate = wikiCandidate(project, entry);
     sources.set(candidate, {
@@ -110,14 +104,17 @@ export function findSimilar(
     });
   }
   if (typeof project === 'string') {
+    const dir = nativeMemoryDir(project, env);
     for (const note of readNativeMemoryEntries(project, env)) {
+      const sha256 = sha256Hex(note.body);
+      if (dir !== null && replaced.has(noteKey(join(dir, note.id), sha256))) continue;
       const candidate = nativeCandidate(project, note, today);
       sources.set(candidate, {
         id: note.id,
         source: 'native',
         title: note.title,
         revision: null,
-        sha256: sha256Hex(note.body),
+        sha256,
       });
     }
   }

@@ -55,6 +55,62 @@ describe('searchTokens', () => {
   });
 });
 
+describe('rankMemory admits a vector alone only at meaningMin', () => {
+  const release = entry({ id: 'release.md', title: 'Release plan', body: 'Gradual rollout through the gateway.' });
+
+  it('admits an entry with no word match when its similarity reaches meaningMin, ordered by that similarity', () => {
+    const hits = rankMemory(query('canary', { meaningMin: 0.5 }), [{ ...release, meaning: 0.94 }]);
+
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['release.md']);
+    expect(hits[0].reason).toEqual({ words: [], fragments: [], meaning: 0.94 });
+    expect(hits[0].score).toBeCloseTo(0.94, 10);
+  });
+
+  it('does not admit an entry whose similarity is below meaningMin', () => {
+    const hits = rankMemory(query('canary', { meaningMin: 0.5 }), [{ ...release, meaning: 0.3 }]);
+
+    expect(hits).toEqual([]);
+  });
+
+  it('never admits an entry by its similarity when no meaningMin is given', () => {
+    const hits = rankMemory(query('canary'), [{ ...release, meaning: 1 }]);
+
+    expect(hits).toEqual([]);
+  });
+
+  it('does not admit an entry with no similarity, even with a meaningMin', () => {
+    const hits = rankMemory(query('canary', { meaningMin: 0.5 }), [release]);
+
+    expect(hits).toEqual([]);
+  });
+
+  it('orders an entry admitted by its words before an entry the vector admits alone, whatever the similarity', () => {
+    const wordsOnly = entry({ id: 'words.md', title: 'Deploy', body: 'Canary checklist.' });
+    const hits = rankMemory(query('canary', { meaningMin: 0.5 }), [{ ...release, meaning: 0.99 }, wordsOnly]);
+
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['words.md', 'release.md']);
+    expect(hits.map(hit => hit.byWords)).toEqual([true, false]);
+  });
+
+  it('orders two entries the vector admits alone by their similarity', () => {
+    const hits = rankMemory(query('canary', { meaningMin: 0.5 }), [
+      { ...release, id: 'far.md', meaning: 0.6 },
+      { ...release, id: 'near.md', meaning: 0.9 },
+    ]);
+
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['near.md', 'far.md']);
+  });
+
+  it('orders two entries the vector admits alone by their age, newer first at the same similarity', () => {
+    const hits = rankMemory(query('canary', { meaningMin: 0.5 }), [
+      entry({ id: 'old.md', kind: 'note', title: 'Release', created: '2026-06-30', meaning: 0.9 }),
+      entry({ id: 'new.md', kind: 'note', title: 'Release', created: '2026-12-01', meaning: 0.9 }),
+    ]);
+
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['new.md', 'old.md']);
+  });
+});
+
 describe('rankMemory matches inflections and typos', () => {
   const rows: Array<[string, string, string, string[], string[]]> = [
     ['Polish inflection', 'rezerwacje', 'Rezerwacja terminu', [], ['rezerwacje']],

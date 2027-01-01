@@ -49,6 +49,11 @@ const TRIGRAM_CHARS = 3;
 const MIN_WORD_CHARS = TRIGRAM_CHARS;
 /** A token matches a query word when it shares at least this share of the word's trigrams. */
 const MIN_WORD_SHARE = 0.5;
+/**
+ * Most candidate pages scored by one search. The candidates are the pages sharing a trigram with the query; those past this
+ * cap are left out, best bm25 rank first. A wiki with no more candidates than this gets every one of them scored.
+ */
+export const MAX_SCORED_PAGES = 1000;
 const TABLE = 'memory_trigram';
 const MISSING_TOKENIZER = /unknown tokenizer: trigram/i;
 const UNSUPPORTED_REASON = 'the SQLite engine has no FTS5 trigram tokenizer';
@@ -85,20 +90,82 @@ function queryWords(query: string): string[] {
   return [...words];
 }
 
-function matchPage(key: string, text: string, words: string[], match: TrigramFilter['match']): TrigramHit | null {
-  const tokens = text.split(' ').map((token) => new Set(trigramsOf(token)));
+/** The query words with their trigrams inverted, and the scratch arrays of one search. */
+interface QueryPlan {
+  words: string[];
+  /** Distinct trigrams of the query words, each with the indexes of the words that contain it. */
+  wordsByGram: Map<string, number[]>;
+  /** Number of distinct trigrams of each word. */
+  gramCounts: number[];
+  /** Best share of a word's trigrams found in one token of the page being scored. */
+  best: Float64Array;
+  /** Trigrams of each word found in the token being scored. */
+  shared: Uint32Array;
+  /** Indexes of the words whose `shared` count is above zero in the token being scored. */
+  touched: Uint32Array;
+}
+
+function planQuery(words: string[]): QueryPlan {
+  const wordsByGram = new Map<string, number[]>();
+  const gramCounts = words.map((word, index) => {
+    const grams = trigramsOf(word);
+    for (const gram of grams) {
+      const list = wordsByGram.get(gram);
+      if (list) list.push(index);
+      else wordsByGram.set(gram, [index]);
+    }
+    return grams.length;
+  });
+  return {
+    words,
+    wordsByGram,
+    gramCounts,
+    best: new Float64Array(words.length),
+    shared: new Uint32Array(words.length),
+    touched: new Uint32Array(words.length),
+  };
+}
+
+/**
+ * Score one page. Each distinct token is read once: its trigrams are looked up in the inverted query index, which counts
+ * the shared trigrams of every word that has them. A token therefore costs its own trigrams, not words times tokens.
+ */
+function matchPage(key: string, text: string, plan: QueryPlan, match: TrigramFilter['match']): TrigramHit | null {
+  const { words, wordsByGram, gramCounts, best, shared, touched } = plan;
+  best.fill(0);
+  const seenTokens = new Set<string>();
+  const seenGrams = new Set<string>();
+  for (const token of text.split(' ')) {
+    if (seenTokens.has(token)) continue;
+    seenTokens.add(token);
+    const chars = Array.from(token);
+    seenGrams.clear();
+    let touchedCount = 0;
+    for (let i = 0; i + TRIGRAM_CHARS <= chars.length; i++) {
+      let gram = '';
+      for (let j = 0; j < TRIGRAM_CHARS; j++) gram += chars[i + j];
+      if (seenGrams.has(gram)) continue;
+      seenGrams.add(gram);
+      const list = wordsByGram.get(gram);
+      if (!list) continue;
+      for (const word of list) {
+        if (shared[word] === 0) touched[touchedCount++] = word;
+        shared[word] += 1;
+      }
+    }
+    for (let t = 0; t < touchedCount; t++) {
+      const word = touched[t];
+      const share = shared[word] / gramCounts[word];
+      if (share > best[word]) best[word] = share;
+      shared[word] = 0;
+    }
+  }
   const matched: string[] = [];
   let score = 0;
-  for (const word of words) {
-    const grams = trigramsOf(word);
-    let best = 0;
-    for (const token of tokens) {
-      const shared = grams.filter((gram) => token.has(gram)).length;
-      best = Math.max(best, shared / grams.length);
-    }
-    if (best >= MIN_WORD_SHARE) {
-      matched.push(word);
-      score += best;
+  for (let word = 0; word < words.length; word++) {
+    if (best[word] >= MIN_WORD_SHARE) {
+      matched.push(words[word]);
+      score += best[word];
     }
   }
   const accepted = match === 'all' ? matched.length === words.length : matched.length > 0;
@@ -120,20 +187,22 @@ export function insertTrigrams(db: TrigramDatabase, docs: readonly TrigramDoc[])
 
 /**
  * Pages whose tokens match the query words, best first (score, then key), at most `limit`. A query with no word of
- * three characters matches nothing. Returns `supported: false` when the index has no trigram table.
+ * three characters matches nothing. At most MAX_SCORED_PAGES candidate pages are scored, best bm25 rank first. Returns
+ * `supported: false` when the index has no trigram table.
  */
 export function searchTrigrams(db: TrigramDatabase, query: string, filter: TrigramFilter, limit: number): TrigramSearch {
   if (!Number.isInteger(limit) || limit < 1) throw new TypeError('limit must be a positive integer');
   if (!hasTable(db)) return { supported: false, reason: NO_TABLE_REASON };
   const words = queryWords(query);
   if (words.length === 0) return { supported: true, hits: [] };
-  const grams = new Set(words.flatMap((word) => trigramsOf(word)));
+  const plan = planQuery(words);
+  const match = [...plan.wordsByGram.keys()].map((gram) => `"${gram}"`).join(' OR ');
   const candidates = db
-    .prepare(`SELECT doc_key, text FROM ${TABLE} WHERE ${TABLE} MATCH ?`)
-    .all([...grams].map((gram) => `"${gram}"`).join(' OR ')) as Array<{ doc_key: string; text: string }>;
+    .prepare(`SELECT doc_key, text FROM ${TABLE} WHERE ${TABLE} MATCH ? ORDER BY rank LIMIT ?`)
+    .all(match, MAX_SCORED_PAGES) as Array<{ doc_key: string; text: string }>;
   const hits: TrigramHit[] = [];
   for (const row of candidates) {
-    const hit = matchPage(row.doc_key, row.text, words, filter.match);
+    const hit = matchPage(row.doc_key, row.text, plan, filter.match);
     if (hit) hits.push(hit);
   }
   hits.sort((a, b) => b.score - a.score || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));

@@ -3,8 +3,9 @@
  * (OMC_MEMORY=1).
  *
  * The day is a local calendar day, as localDay in lifecycle.ts gives it. Each page of the wiki, archived pages included,
- * is answered by its current file, or by its last stored version once the file is gone. Its world-time days come from
- * heldDays in past-time.ts. A withdrawn page counts as recorded but is never listed.
+ * is answered by its current file, or by its last stored version once the file is gone. A page that an undo removed as a
+ * creation answers nothing. Its world-time days come from heldDays in past-time.ts. A withdrawn page counts as recorded but
+ * is never listed.
  */
 
 import { existsSync } from 'fs';
@@ -37,6 +38,9 @@ interface HeldVersion {
   withdrawn: boolean;
 }
 
+/** What answers for a page: the version that held, 'undone' for a page an undo removed as a creation, or null when unreadable. */
+type PageAnswer = HeldVersion | 'undone' | null;
+
 /** The decisions of a project that held on a day, given as RRRR-MM-DD. Throws for any other text. */
 export function entriesAt(project: string, asOf: string): EntriesAt {
   const day = requireDay(asOf);
@@ -49,6 +53,7 @@ export function entriesAt(project: string, asOf: string): EntriesAt {
     const result: EntriesAt = { asOf, entries: [], recorded: false, unreadable: [] };
     for (const filename of allPageFilenames(root)) {
       const held = heldVersion(root, filename);
+      if (held === 'undone') continue;
       if (held === null) {
         result.unreadable.push(filename);
         continue;
@@ -76,12 +81,15 @@ function requireDay(asOf: string): string {
 /**
  * The version that answers for a page: its current file, or its last stored version once the file is gone. Null when that
  * version cannot be read. A current file that does not parse leaves its history unused, so an old version never answers for it.
+ * An undo that removed a page it had created stores that page as its last version, with no file left: the page never held a
+ * day, so it answers 'undone'.
  */
-function heldVersion(root: string, filename: string): HeldVersion | null {
+function heldVersion(root: string, filename: string): PageAnswer {
   const versions = listPageVersions(root, filename);
   const version = versions[versions.length - 1];
   if (version === undefined || version.folded !== null) return null;
   if (!version.current && pageFileExists(root, filename)) return null;
+  if (!version.current && version.op === 'undo') return 'undone';
   const read = readStoredVersion(root, filename, version.revision);
   if (read === null || read.page === null) return null;
   if (read.verdict !== 'value' && read.verdict !== 'withdrawn') return null;

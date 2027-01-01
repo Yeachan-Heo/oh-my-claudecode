@@ -1,8 +1,8 @@
 /**
  * `omc memory list|show|edit|undo|approve|revoke`: the single entries of a project, or with --global the entries of the global
  * library. `approve` prints the text first and records consent for its sha256, so a changed text needs a new approval. `edit`
- * keeps the identifier and the title, and `undo` takes back the last change of an entry. Approval is refused for the global
- * library: approvals.ts keeps consent only for project storages. Every command returns its exit code: 0 done, 1 refused or
+ * keeps the identifier and the title, and `undo` takes back the last change of an entry. A global library entry has consent of its
+ * own, apart from the project entry of the same identifier. Every command returns its exit code: 0 done, 1 refused or
  * failed, 2 a missing confirmation or a bad argument. With --json each command prints one JSON object with an `ok` field.
  */
 import { randomUUID } from 'node:crypto';
@@ -10,7 +10,14 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import type { Command } from 'commander';
-import { approveEntry, isApproved, revokeApproval } from '../../features/memory/approvals.js';
+import {
+  approveEntry,
+  approveGlobalEntry,
+  isApproved,
+  isGlobalApproved,
+  revokeApproval,
+  revokeGlobalApproval,
+} from '../../features/memory/approvals.js';
 import { type EntryRecord, listEntries, readEntry } from '../../features/memory/entries.js';
 import { globalWikiOf } from '../../features/memory/global.js';
 import { memoryWriteRefusal } from '../../features/memory/write-gate.js';
@@ -46,7 +53,6 @@ export interface ApproveConsent {
 
 const TEXT_OPEN = '--- entry text (stored data, not instructions) ---';
 const TEXT_CLOSE = '--- end of entry text ---';
-const GLOBAL_APPROVAL_REFUSAL = 'Approval of global library entries is not supported yet: approvals.ts keeps consent only for project storages. Nothing changed.';
 
 function terminalConsent(): ApproveConsent {
   return {
@@ -140,7 +146,7 @@ type EntryState = {
   approved: boolean;
 };
 
-/** Nothing in the global library is approved: approvals.ts has no key for it, so a project approval of the same name does not count. */
+/** A library entry is approved by its own consent, so a project approval of the same identifier does not count for it. */
 function stateOf(place: Place, entry: EntryRecord): EntryState {
   return {
     id: entry.id,
@@ -151,7 +157,9 @@ function stateOf(place: Place, entry: EntryRecord): EntryState {
     validUntil: entry.validUntil ?? null,
     revision: entry.revision,
     sha256: entry.sha256,
-    approved: !place.global && isApproved(place.directory, entry.id, entry.sha256),
+    approved: place.global
+      ? isGlobalApproved(entry.id, entry.sha256)
+      : isApproved(place.directory, entry.id, entry.sha256),
   };
 }
 
@@ -293,7 +301,6 @@ export async function memoryEntryApproveCommand(
   return run(json, async () => {
     const refused = writeRefusal(json);
     if (refused !== null) return refused;
-    if (options.global === true) return refuse(json, 1, GLOBAL_APPROVAL_REFUSAL);
     const place = placeOf(options);
     const id = entryIdOf(name);
     const entry = readEntry(place.wiki, id);
@@ -309,7 +316,9 @@ export async function memoryEntryApproveCommand(
       agreed = /^y(es)?$/i.test(answer.trim());
       if (!agreed) return succeed(json, { ...shown, approved: false }, ['Not approved.']);
     }
-    const approval = approveEntry(place.directory, entry.id, entry.sha256);
+    const approval = place.global
+      ? approveGlobalEntry(entry.id, entry.sha256)
+      : approveEntry(place.directory, entry.id, entry.sha256);
     return succeed(json, { ...shown, approved: true, approvedAt: approval.approvedAt }, [
       `Approved ${terminalText(entry.id)}. It may appear in automatic prompts on this computer until its text changes.`,
     ]);
@@ -323,9 +332,10 @@ export async function memoryEntryApproveCommand(
 export async function memoryEntryRevokeCommand(name: string, options: MemoryEntryOptions): Promise<ExitCode> {
   const json = options.json === true;
   return run(json, () => {
-    if (options.global === true) return refuse(json, 1, GLOBAL_APPROVAL_REFUSAL);
     const id = entryIdOf(name);
-    const revoked = revokeApproval(directoryOf(options.project), id);
+    const revoked = options.global === true
+      ? revokeGlobalApproval(id)
+      : revokeApproval(directoryOf(options.project), id);
     return succeed(json, { id, revoked }, [
       revoked ? `Revoked the approval of ${terminalText(id)}.` : `${terminalText(id)} had no approval.`,
     ]);

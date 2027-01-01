@@ -7,7 +7,8 @@
  * rules of the commands, which read OMC_HOME and OMC_STATE_DIR from the process environment.
  */
 
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { loadSqliteEngine } from '../../../scripts/lib/sqlite-engine.mjs';
 import {
   memorySwitch,
@@ -15,11 +16,12 @@ import {
   type MemorySwitchName,
   type RecallMode,
 } from '../../../scripts/lib/memory-switch.cjs';
-import { sha256Of } from '../../hooks/memory-recall/candidates.js';
+import { servablePage, wikiFilesOf } from '../../hooks/memory-recall/candidates.js';
 import { globalWikiDir, memoryIndexPath } from '../../hooks/wiki/memory-index.js';
-import { getWikiDir, hasActiveLifecycle, listPages, readAllPages } from '../../hooks/wiki/storage.js';
+import { getWikiDir, listPages } from '../../hooks/wiki/storage.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
-import { approvalStorePath, isApproved } from './approvals.js';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { approvalStorePath, approvedHashesOf } from './approvals.js';
 import { listProjects, projectRegistryPath, type ProjectEntry } from './projects.js';
 
 // The switches in the order of SWITCH_VARIABLES, which lists the variable of each switch in the order of memory-switch.cjs.
@@ -56,7 +58,7 @@ export interface MemoryCounts {
   readonly wikiPages: number | null;
   readonly projects: number | null;
   readonly consentedProjects: number | null;
-  /** File names of the wiki pages that have a recall text no approval covers. Null when the approvals cannot be read. */
+  /** File names of the wiki pages that automatic prompts could show and that no approval of this computer covers. Null when the approvals cannot be read. */
   readonly waitingForConsent: string[] | null;
 }
 
@@ -76,16 +78,54 @@ function isBlank(value: string | undefined): boolean {
   return value === undefined || value.trim() === '';
 }
 
-/** The entries that automatic prompts could show: live wiki pages with a recall text, and not approved for this project. */
+/**
+ * The wiki pages that automatic prompts could show under OMC_MEMORY=1 and that no approval of this computer covers, by file name.
+ * The same pages the recall hook considers, so a page that memory_save wrote and nobody approved is listed.
+ */
 function waitingForConsent(root: string): string[] {
+  const approved = approvedHashesOf(root).project;
   const waiting: string[] = [];
-  for (const page of readAllPages(root)) {
-    const { frontmatter } = page;
-    const summary = frontmatter.recall_summary?.trim() ?? '';
-    if (frontmatter.recall !== true || summary === '' || frontmatter.conflicted || !hasActiveLifecycle(page)) continue;
-    if (!isApproved(root, page.filename, sha256Of(summary))) waiting.push(page.filename);
+  for (const file of wikiFilesOf(root)) {
+    if (!servablePage(file.page, Date.now()) || approved.get(file.filename) === file.sha256) continue;
+    waiting.push(file.filename);
   }
   return waiting;
+}
+
+/**
+ * Whether a Claude Code settings file enables the OMC plugin: true or false, or null when the file exists and cannot be read.
+ * A missing file enables nothing. An entry counts as the installer counts it: an enabled key that names oh-my-claudecode.
+ */
+function enablesOmcPlugin(file: string): boolean | null {
+  if (!existsSync(file)) return false;
+  let settings: unknown;
+  try {
+    settings = JSON.parse(readFileSync(file, 'utf-8'));
+  } catch {
+    return null;
+  }
+  const plugins = typeof settings === 'object' && settings !== null ? (settings as { enabledPlugins?: unknown }).enabledPlugins : undefined;
+  if (typeof plugins !== 'object' || plugins === null || Array.isArray(plugins)) return false;
+  return Object.entries(plugins as Record<string, unknown>)
+    .some(([id, enabled]) => enabled === true && id.toLowerCase().includes('oh-my-claudecode'));
+}
+
+type PluginState = 'enabled' | 'absent' | 'unknown';
+
+/**
+ * Whether the OMC plugin runs the hooks. CLAUDE_PLUGIN_ROOT is set by Claude Code for its hooks and servers, and not in a
+ * terminal, so an enabled entry in the user or project settings counts too. Unknown when a settings file cannot be read: then
+ * nothing is claimed either way.
+ */
+function pluginStateOf(root: string, env: NodeJS.ProcessEnv): PluginState {
+  if (!isBlank(env.CLAUDE_PLUGIN_ROOT)) return 'enabled';
+  const states = [
+    join(getClaudeConfigDir(), 'settings.json'),
+    join(root, '.claude', 'settings.json'),
+    join(root, '.claude', 'settings.local.json'),
+  ].map(enablesOmcPlugin);
+  if (states.includes(true)) return 'enabled';
+  return states.includes(null) ? 'unknown' : 'absent';
 }
 
 /**
@@ -137,11 +177,18 @@ export function memoryStatus(root: string, env: NodeJS.ProcessEnv = process.env)
       effect: 'No index: `omc memory index` and `omc memory search` fail with exit code 1, and automatic recall from the index finds nothing.',
     });
   }
-  if (isBlank(env.CLAUDE_PLUGIN_ROOT)) {
+  const plugin = pluginStateOf(root, env);
+  if (plugin === 'absent') {
     gaps.push({
       id: 'plugin',
-      detail: 'CLAUDE_PLUGIN_ROOT is not set',
+      detail: 'CLAUDE_PLUGIN_ROOT is not set and no Claude Code settings enable the OMC plugin',
       effect: 'The Claude Code hooks do not run: no automatic recall before a prompt and no index refresh at session start. The commands still work.',
+    });
+  } else if (plugin === 'unknown') {
+    gaps.push({
+      id: 'plugin',
+      detail: 'a Claude Code settings file cannot be read, so the OMC plugin cannot be checked',
+      effect: 'Whether the Claude Code hooks run cannot be told from here. The commands still work.',
     });
   }
   if (isBlank(env.CLAUDE_CODE_SESSION_ID)) {
@@ -166,7 +213,8 @@ export function memoryStatus(root: string, env: NodeJS.ProcessEnv = process.env)
   let waiting: string[] | null = null;
   if (resolvable) {
     try {
-      waiting = waitingForConsent(root);
+      // Consent is asked only under OMC_MEMORY=1: without it the recall hook shows no page that waits for one.
+      waiting = memoryOn ? waitingForConsent(root) : [];
     } catch (error) {
       gaps.push({
         id: 'approvals',

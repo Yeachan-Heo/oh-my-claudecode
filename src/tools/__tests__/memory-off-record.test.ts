@@ -15,6 +15,16 @@ import {
   projectMemoryRemoveDirectiveTool,
   projectMemoryWriteTool,
 } from '../memory-tools.js';
+import { memoryBlacklistTool, memoryConflictsTool } from '../memory-guard-tools.js';
+import { memoryFeedbackTool } from '../memory-utility-tools.js';
+import {
+  notepadPruneTool,
+  notepadReadTool,
+  notepadStatsTool,
+  notepadWriteManualTool,
+  notepadWritePriorityTool,
+  notepadWriteWorkingTool,
+} from '../notepad-tools.js';
 import {
   wikiAddIndexTool,
   wikiAddTool,
@@ -35,6 +45,7 @@ const ENV_KEYS = [
   'OMC_HOME',
   'OMC_JEV_LOG_DIR',
   'OMC_MEMORY',
+  'OMC_MEMORY_GUARD',
   'OMC_MEMORY_INDEX',
   'OMC_MEMORY_SCOPE',
   'OMC_OFF_RECORD',
@@ -90,8 +101,9 @@ describe('off-record write gate', () => {
   }
 
   describe('memoryWriteRefusal', () => {
-    it('refuses nothing without the memory switch, even when the session marker stands', () => {
-      markOffRecord();
+    it('refuses nothing without the memory switch, even with OMC_OFF_RECORD on and the session marker standing', () => {
+      process.env.OMC_OFF_RECORD = '1';
+      expect(setOffRecord({ sessionId: SESSION, offRecord: true }, process.env)).toBe(true);
       delete process.env.OMC_MEMORY;
 
       expect(memoryWriteRefusal()).toBeNull();
@@ -184,6 +196,65 @@ describe('off-record write gate', () => {
       const memory = await projectMemoryWriteTool.handler({ memory: { note: 'after' }, workingDirectory: root });
       expect(memory.isError).toBeUndefined();
       expect(textOf(memory)).toContain('Successfully wrote project memory.');
+    });
+  });
+
+  describe('notepad, memory guard and feedback tools in an off-record session', () => {
+    it('refuse every write without a hook run, and leave the notepad and the blacklist as they were', async () => {
+      process.env.OMC_MEMORY = '1';
+      expect((await notepadWritePriorityTool.handler({ content: 'Before', workingDirectory: root })).isError).toBeUndefined();
+      await wikiAddTool.handler({ title: 'Deploy', content: 'Deploy with the release script.', workingDirectory: root });
+      const notepadBefore = textOf(await notepadReadTool.handler({ section: 'all', workingDirectory: root }));
+      const blacklistBefore = textOf(await memoryBlacklistTool.handler({ action: 'list', workingDirectory: root }));
+
+      markOffRecord();
+      const refused = [
+        await notepadWritePriorityTool.handler({ content: 'After', workingDirectory: root }),
+        await notepadWriteWorkingTool.handler({ content: 'After', workingDirectory: root }),
+        await notepadWriteManualTool.handler({ content: 'After', workingDirectory: root }),
+        await notepadPruneTool.handler({ daysOld: 1, workingDirectory: root }),
+        await memoryConflictsTool.handler({ action: 'resolve', id: 'wiki:deploy', resolution: 'confirm', workingDirectory: root }),
+        await memoryBlacklistTool.handler({ action: 'add', pattern: 'forbidden text', workingDirectory: root }),
+        await memoryBlacklistTool.handler({ action: 'remove', id: 'bl-00000000', workingDirectory: root }),
+        await memoryFeedbackTool.handler({ id: 'wiki:deploy', verdict: 'harmful', workingDirectory: root }),
+      ];
+
+      for (const result of refused) {
+        expect(result.isError).toBe(true);
+        expect(textOf(result)).toContain(REFUSED_TEXT);
+      }
+      expect(textOf(await notepadReadTool.handler({ section: 'all', workingDirectory: root }))).toBe(notepadBefore);
+      expect(textOf(await memoryBlacklistTool.handler({ action: 'list', workingDirectory: root }))).toBe(blacklistBefore);
+    });
+
+    it('still read the notepad, the blacklist and the conflicts', async () => {
+      process.env.OMC_MEMORY = '1';
+      await notepadWritePriorityTool.handler({ content: 'Before', workingDirectory: root });
+      markOffRecord();
+
+      const read = await notepadReadTool.handler({ section: 'all', workingDirectory: root });
+      expect(read.isError).toBeUndefined();
+      expect(textOf(read)).toContain('Before');
+      expect((await notepadStatsTool.handler({ workingDirectory: root })).isError).toBeUndefined();
+      expect((await memoryBlacklistTool.handler({ action: 'list', workingDirectory: root })).isError).toBeUndefined();
+      expect((await memoryConflictsTool.handler({ action: 'list', workingDirectory: root })).isError).toBeUndefined();
+    });
+
+    it('write as before with OMC_OFF_RECORD on and no OMC_MEMORY, while the session marker stands', async () => {
+      process.env.OMC_MEMORY = '1';
+      await wikiAddTool.handler({ title: 'Deploy', content: 'Deploy with the release script.', workingDirectory: root });
+      process.env.OMC_OFF_RECORD = '1';
+      expect(setOffRecord({ sessionId: SESSION, offRecord: true }, process.env)).toBe(true);
+      delete process.env.OMC_MEMORY;
+
+      expect((await notepadWriteWorkingTool.handler({ content: 'Allowed', workingDirectory: root })).isError).toBeUndefined();
+      expect((await notepadPruneTool.handler({ workingDirectory: root })).isError).toBeUndefined();
+      const blacklist = await memoryBlacklistTool.handler({ action: 'add', pattern: 'allowed text', workingDirectory: root });
+      expect(blacklist.isError).toBeUndefined();
+      expect((await memoryFeedbackTool.handler({ id: 'wiki:deploy', verdict: 'helpful', workingDirectory: root })).isError).toBeUndefined();
+      // No conflict is open, so the resolve fails on its own terms; the point is that the gate does not answer.
+      const resolve = await memoryConflictsTool.handler({ action: 'resolve', id: 'wiki:deploy', resolution: 'confirm', workingDirectory: root });
+      expect(textOf(resolve)).not.toContain(REFUSED_TEXT);
     });
   });
 

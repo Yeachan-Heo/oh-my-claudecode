@@ -9,11 +9,13 @@ import {
   appendLogUnsafe,
   deletePageUnsafe,
   getWikiDir,
+  type GlobalWiki,
   listPages,
   readPage,
   resolvePageReference,
   updateIndexUnsafe,
   withWikiLock,
+  type WikiRoot,
 } from '../../hooks/wiki/storage.js';
 import { historyEnabled, unsafePageFilename } from '../../hooks/wiki/history.js';
 import { claimsEnabled } from '../../hooks/wiki/claims.js';
@@ -36,6 +38,7 @@ import { memoryEgress } from '../../lib/external-policy.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
+import { globalWikiOf } from '../../features/memory/global.js';
 import { memoryStatus, type MemoryStatus } from '../../features/memory/status.js';
 import { stripAnsi } from '../../utils/string-width.js';
 
@@ -87,6 +90,19 @@ export function commandMemoryRoot(unswitched: () => string, logger: LoggerLike =
   if (session.ok) return session.root;
   logger.error(`Memory location refused: ${session.reason}`);
   return null;
+}
+
+/**
+ * The global library of the working directory, for `--global`. A location that cannot name one project prints its reason and
+ * gives null, so the command reads nothing.
+ */
+export function commandGlobalWiki(logger: LoggerLike = console): GlobalWiki | null {
+  try {
+    return globalWikiOf(process.cwd());
+  } catch (error) {
+    logger.error(`Memory location refused: ${error instanceof Error ? error.message : String(error)}`);
+    return null;
+  }
 }
 
 const KINDS: MemoryKind[] = ['wiki', 'note', 'directive', 'notepad'];
@@ -296,11 +312,11 @@ export async function memoryForgetCommand(
 }
 
 /**
- * `omc memory history <slug> [--as-of <time>] [--known-as-of <time>]`: the stored versions of a page;
- * with a time, the verdict and coverage of the version that answers it. Needs OMC_WIKI_HISTORY=1.
+ * `omc memory history <slug> [--as-of <time>] [--known-as-of <time>] [--global]`: the stored versions of a page; with a time, the
+ * verdict and coverage of the version that answers it. `root` is the project root or the global library. Needs OMC_WIKI_HISTORY=1.
  */
 export async function memoryHistoryCommand(
-  root: string,
+  root: WikiRoot,
   slug: string,
   options: { asOf?: string; knownAsOf?: string },
   logger: LoggerLike = console,

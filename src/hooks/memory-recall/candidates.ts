@@ -1,27 +1,36 @@
 /**
- * What the recall hook may inject without a judge. An approved item is a wiki page with `recall: true` and a
- * `recall_summary`, a claim with a `recall_summary`, a project directive or a project note. Conflicted items,
- * withdrawn or superseded pages, and anything past its valid_until or expiry, are left out. A keyword hit on the raw
- * wiki text is never an approval: it is a pointer, or, for a page with `recall: true`, a candidate for the judge or the
- * reranker (see recall.ts).
+ * What the recall hook may inject without a judge. Without OMC_MEMORY an approved item is a wiki page with `recall: true` and a
+ * `recall_summary`, a claim with a `recall_summary`, a project directive or a project note. Under OMC_MEMORY=1 only a page of the
+ * project or of the global library is approved, by the approval of this computer for its file (see below); a claim, a note and a
+ * directive have no approval of their own yet, so they are left out.
+ * Conflicted items, withdrawn or superseded pages, and anything past its valid_until or expiry, are left out. A keyword
+ * hit on the raw wiki text is never an approval: it is a pointer, or, for a page with `recall: true`, a candidate for the
+ * judge or the reranker (see recall.ts).
  *
- * Trust: a project directive or note is taken as stored in the project memory. The directive detector writes each
- * explicit pattern hit of a user message as a directive, so a one-off instruction can be recalled later. A page counts
- * as approved by its `recall` flag and `recall_summary` alone, except under OMC_MEMORY=1: then its summary also needs the
- * approval of this computer (approvals.ts), so a write to those fields alone injects nothing. A claim counts as approved
- * by its own flags alone. Changing either rule needs an owner decision, it is not a default change.
+ * Trust: without OMC_MEMORY a project directive or note is taken as stored in the project memory. The directive detector writes
+ * each explicit pattern hit of a user message as a directive, so a one-off instruction can be recalled later. Without OMC_MEMORY a
+ * page counts as approved by its `recall` flag and `recall_summary` alone. Under OMC_MEMORY=1 a page is approved only while the
+ * approval of this computer names the sha256 of its file bytes (approvals.ts), the digest that memory_save and `omc memory approve`
+ * store: a change to the file, or a recall flag set by hand, approves nothing. Changing either rule needs an owner decision, it is
+ * not a default change.
  */
 
 import { createHash } from 'crypto';
-import { statSync } from 'fs';
+import { readFileSync, statSync } from 'fs';
+import { join } from 'path';
 import { listLiveClaims } from '../wiki/claims.js';
-import { hasActiveLifecycle, readAllPages } from '../wiki/storage.js';
+import { getWikiDir, hasActiveLifecycle, listPages, parseFrontmatter, readAllPages, type WikiRoot } from '../wiki/storage.js';
+import { sha256Hex } from '../wiki/history.js';
 import { publicMemoryItemId } from '../wiki/memory-index.js';
 import { loadProjectMemory, readableMemoryPath } from '../project-memory/storage.js';
 import { isDirectiveActive } from '../project-memory/directive-lifecycle.js';
 import type { MemoryRankCandidate, MemoryRankKind } from '../wiki/memory-rank.js';
-import { isApproved } from '../../features/memory/approvals.js';
+import type { WikiPage } from '../wiki/types.js';
+import { ApprovalError, approvedHashesOf, type ApprovedHashes } from '../../features/memory/approvals.js';
+import { globalWikiOf } from '../../features/memory/global.js';
+import { ProjectRegistryError } from '../../features/memory/projects.js';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
+import { cpSlice } from './format.js';
 
 export interface Candidate {
   /** Public id: wiki:<slug>, claim:<id>, directive:<timestamp> or note:<timestamp>. */
@@ -69,9 +78,75 @@ function expired(until: string | undefined, now: number): boolean {
   return !Number.isNaN(end) && end <= now;
 }
 
+/** Characters of the text of an approved page without a recall summary: one recalled line holds this many. */
+const PAGE_TEXT_CHARS = 220;
+
+/** A wiki page as its file holds it now: the page parsed from the file bytes, and the sha256 of those bytes. */
+export interface WikiFile {
+  filename: string;
+  page: WikiPage;
+  /** The digest approvals name: memory_save and `omc memory approve` store the sha256 of the whole file. */
+  sha256: string;
+}
+
+/**
+ * The readable pages of a wiki, each file read once. The page is parsed from the bytes that are hashed, so the digest names the
+ * text the page has. A file that cannot be read or parsed is left out, as readPage leaves it out.
+ */
+export function wikiFilesOf(root: WikiRoot): WikiFile[] {
+  const wikiDir = getWikiDir(root);
+  const files: WikiFile[] = [];
+  for (const filename of listPages(root)) {
+    let bytes: Buffer;
+    try {
+      bytes = readFileSync(join(wikiDir, filename));
+    } catch {
+      continue;
+    }
+    const parsed = parseFrontmatter(bytes.toString('utf-8'));
+    if (parsed === null) continue;
+    files.push({
+      filename,
+      page: { filename, frontmatter: parsed.frontmatter, content: parsed.content },
+      sha256: sha256Hex(bytes),
+    });
+  }
+  return files;
+}
+
+/** Whether a page may be shown once approved: its lifecycle is active, it is not conflicted, and its valid_until has not passed. */
+export function servablePage(page: WikiPage, now: number): boolean {
+  return hasActiveLifecycle(page) && !page.frontmatter.conflicted && !expired(page.frontmatter.valid_until, now);
+}
+
+/** The text an approved page offers: its recall summary, or else the start of its text. */
+function approvedTextOf(page: WikiPage): string {
+  const summary = page.frontmatter.recall_summary?.trim() ?? '';
+  return summary !== '' ? summary : cpSlice(page.content.trim(), PAGE_TEXT_CHARS);
+}
+
+/** The name of a page without its .md extension, as its public id has it. */
+function stemOf(filename: string): string {
+  return filename.replace(/\.md$/, '');
+}
+
+const NO_APPROVALS: ApprovedHashes = { project: new Map<string, string>(), global: new Map<string, string>() };
+
+// The approvals of this computer for one call. Approvals that cannot be read approve nothing, so the wiki pages wait for consent.
+function approvedHashesOrNone(root: string): ApprovedHashes {
+  try {
+    return approvedHashesOf(root);
+  } catch (error) {
+    if (error instanceof ApprovalError || error instanceof ProjectRegistryError) return NO_APPROVALS;
+    throw error;
+  }
+}
+
 /**
  * Every approved item of the project as it is now. A missing project memory file yields no directives or notes. Under
- * OMC_MEMORY=1 a wiki page is approved only when the approval of this computer holds its current recall_summary.
+ * OMC_MEMORY=1 only the wiki pages of the project or of the global library are approved, each when the approval of this computer
+ * holds the sha256 of its current file; its text is the recall summary, or the start of the page text when there is none. Claims,
+ * notes and directives are left out then, because they have no approval yet.
  */
 export async function loadApprovedCandidates(
   root: string,
@@ -84,14 +159,29 @@ export async function loadApprovedCandidates(
     out.push({ id, kind, created: dayOf(writtenAt, now), title, text, sha256: sha256Of(text) });
   };
 
+  const addPage = (id: string, page: WikiPage, text: string): void => {
+    if (text !== '') add(id, 'wiki', Date.parse(page.frontmatter.created), page.frontmatter.title, text);
+  };
+  if (localApproval) {
+    // The approvals are read once for this call. The approval names the file bytes, so a changed file is not approved until it is
+    // approved again.
+    const approved = approvedHashesOrNone(root);
+    for (const file of wikiFilesOf(root)) {
+      if (!servablePage(file.page, now) || approved.project.get(file.filename) !== file.sha256) continue;
+      addPage(`wiki:${stemOf(file.filename)}`, file.page, approvedTextOf(file.page));
+    }
+    for (const file of wikiFilesOf(globalWikiOf(root))) {
+      if (!servablePage(file.page, now) || approved.global.get(file.filename) !== file.sha256) continue;
+      addPage(`global:${stemOf(file.filename)}`, file.page, approvedTextOf(file.page));
+    }
+    // A claim, a note and a directive have no approval of their own yet, so under OMC_MEMORY=1 none of them is shown.
+    return out;
+  }
+
   for (const page of readAllPages(root)) {
-    const fm = page.frontmatter;
-    const summary = fm.recall_summary?.trim() ?? '';
-    if (fm.recall !== true || summary === '' || !hasActiveLifecycle(page) || fm.conflicted) continue;
-    if (expired(fm.valid_until, now)) continue;
-    // The approval names this exact text, so a changed summary is not approved until it is approved again.
-    if (localApproval && !isApproved(root, page.filename, sha256Of(summary))) continue;
-    add(`wiki:${page.filename.replace(/\.md$/, '')}`, 'wiki', Date.parse(fm.created), fm.title, summary);
+    const summary = page.frontmatter.recall_summary?.trim() ?? '';
+    if (page.frontmatter.recall !== true || summary === '' || !servablePage(page, now)) continue;
+    addPage(`wiki:${stemOf(page.filename)}`, page, summary);
   }
 
   for (const claim of listLiveClaims(root)) {

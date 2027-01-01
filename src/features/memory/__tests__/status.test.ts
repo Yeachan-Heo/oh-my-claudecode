@@ -10,12 +10,14 @@ import { writePage } from '../../../hooks/wiki/storage.js';
 import { memoryEgress } from '../../../lib/external-policy.js';
 import { getProjectOmcDir } from '../../../lib/worktree-paths.js';
 import { approveEntry } from '../approvals.js';
+import { readEntry } from '../entries.js';
 import { listProjects, projectRegistryPath, projectStorageKey, resolveProject } from '../projects.js';
 import { memoryStatus, type MemoryStatus } from '../status.js';
 
 // The variables the helpers read from the process environment. Each test starts without them and gets the old values back.
 const SAVED_KEYS = [
   'HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_STATE_DIR', 'OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_TEST_SQLITE_NO_FTS5',
+  'CLAUDE_CONFIG_DIR', 'OMC_CLAUDE_CONFIG_DIR',
 ] as const;
 const SUMMARY = 'Deploy on Fridays only.';
 const OTHER_SUMMARY = 'Use pnpm in this repository.';
@@ -45,6 +47,8 @@ beforeEach(() => {
   delete process.env.OMC_MEMORY;
   delete process.env.OMC_MEMORY_INDEX;
   delete process.env.OMC_TEST_SQLITE_NO_FTS5;
+  delete process.env.CLAUDE_CONFIG_DIR;
+  delete process.env.OMC_CLAUDE_CONFIG_DIR;
   root = join(base, 'project');
   mkdirSync(root);
   execFileSync('git', ['init', '-q'], { cwd: root });
@@ -79,6 +83,13 @@ function page(filename: string, recall: boolean, summary: string): void {
   });
 }
 
+/** Approves a page as memory_save and `omc memory approve` do: with the sha256 of the whole file. */
+function approvePage(filename: string): void {
+  const entry = readEntry(root, filename);
+  if (entry === null) throw new Error(`no entry ${filename}`);
+  approveEntry(root, filename, entry.sha256);
+}
+
 function gapIds(status: MemoryStatus): string[] {
   return status.gaps.map((gap) => gap.id);
 }
@@ -100,7 +111,7 @@ function listTree(): string[] {
 describe('memoryStatus', () => {
   it('reports no gap when the switches, the runtime markers, the index and the approvals are all in place', async () => {
     page('deploy.md', true, SUMMARY);
-    approveEntry(root, 'deploy.md', sha256Of(SUMMARY));
+    approvePage('deploy.md');
     await refreshIndex(root, memoryEgress(root, root));
 
     const status = memoryStatus(root, FULL_ENV);
@@ -132,6 +143,31 @@ describe('memoryStatus', () => {
       expect(gap?.effect).toContain('hooks do not run');
     }
     expect(gapIds(memoryStatus(root, FULL_ENV))).not.toContain('plugin');
+  });
+
+  it('counts the plugin as on when the user or the project settings enable it, and as off when they disable it', () => {
+    const noVariable = { ...FULL_ENV, CLAUDE_PLUGIN_ROOT: undefined };
+    const user = join(home, '.claude', 'settings.json');
+    mkdirSync(dirname(user), { recursive: true });
+    writeFileSync(user, JSON.stringify({ enabledPlugins: { 'oh-my-claudecode@omc': true } }));
+    expect(gapIds(memoryStatus(root, noVariable))).not.toContain('plugin');
+
+    writeFileSync(user, JSON.stringify({ enabledPlugins: { 'oh-my-claudecode@omc': false } }));
+    expect(memoryStatus(root, noVariable).gaps.find((item) => item.id === 'plugin')?.effect).toContain('hooks do not run');
+
+    mkdirSync(join(root, '.claude'));
+    writeFileSync(join(root, '.claude', 'settings.json'), JSON.stringify({ enabledPlugins: { 'oh-my-claudecode@omc': true } }));
+    expect(gapIds(memoryStatus(root, noVariable))).not.toContain('plugin');
+  });
+
+  it('does not say the hooks do not run when a settings file cannot be read', () => {
+    const user = join(home, '.claude', 'settings.json');
+    mkdirSync(dirname(user), { recursive: true });
+    writeFileSync(user, '{ not json');
+
+    const gap = memoryStatus(root, { ...FULL_ENV, CLAUDE_PLUGIN_ROOT: undefined }).gaps.find((item) => item.id === 'plugin');
+    expect(gap).toBeDefined();
+    expect(gap?.effect).not.toContain('do not run');
   });
 
   it('without a session, says off-record cannot be matched and the remember mark is not set', () => {
@@ -167,17 +203,23 @@ describe('memoryStatus', () => {
     expect(status.counts.waitingForConsent).toBeNull();
   });
 
-  it('lists the recall entries that no approval covers, and an entry changed after its approval', () => {
+  it('lists the wiki pages that no approval covers, and a page changed after its approval', () => {
     page('deploy.md', true, SUMMARY);
     page('pnpm.md', true, OTHER_SUMMARY);
-    page('draft.md', false, 'Not offered automatically.');
-    approveEntry(root, 'deploy.md', sha256Of(SUMMARY));
+    page('draft.md', false, 'Waits for approval like any other page.');
+    approvePage('deploy.md');
 
-    expect(memoryStatus(root, FULL_ENV).counts.waitingForConsent).toEqual(['pnpm.md']);
+    expect(memoryStatus(root, FULL_ENV).counts.waitingForConsent).toEqual(['draft.md', 'pnpm.md']);
 
     page('deploy.md', true, 'Deploy on Mondays only.');
 
-    expect(memoryStatus(root, FULL_ENV).counts.waitingForConsent).toEqual(['deploy.md', 'pnpm.md']);
+    expect(memoryStatus(root, FULL_ENV).counts.waitingForConsent).toEqual(['deploy.md', 'draft.md', 'pnpm.md']);
+  });
+
+  it('offers no page as waiting for consent when OMC_MEMORY is off', () => {
+    page('deploy.md', true, SUMMARY);
+
+    expect(memoryStatus(root, { ...FULL_ENV, OMC_MEMORY: undefined }).counts.waitingForConsent).toEqual([]);
   });
 
   it('reports the shared ~/.omc as skipped and does not read it as project memory', () => {
@@ -204,14 +246,17 @@ describe('memoryStatus', () => {
   it('never returns a storage key, a digest or entry text', () => {
     page('deploy.md', true, SUMMARY);
     page('pnpm.md', true, OTHER_SUMMARY);
-    approveEntry(root, 'pnpm.md', sha256Of(OTHER_SUMMARY));
+    approvePage('pnpm.md');
     const project = resolveProject(root);
     if (project === null) throw new Error('the project is not registered');
     const storageKey = projectStorageKey(project);
+    const digest = readEntry(root, 'deploy.md')?.sha256 ?? '';
 
     const text = JSON.stringify(memoryStatus(root, FULL_ENV));
 
     expect(text).not.toContain(storageKey);
+    expect(digest).not.toBe('');
+    expect(text).not.toContain(digest);
     expect(text).not.toContain(sha256Of(SUMMARY));
     expect(text).not.toContain(sha256Of(OTHER_SUMMARY));
     expect(text).not.toContain(SUMMARY);
@@ -232,7 +277,7 @@ describe('memoryStatus', () => {
 
   it('counts the registered projects and those with consent', () => {
     page('deploy.md', true, SUMMARY);
-    approveEntry(root, 'deploy.md', sha256Of(SUMMARY));
+    approvePage('deploy.md');
 
     const status = memoryStatus(root, FULL_ENV);
 

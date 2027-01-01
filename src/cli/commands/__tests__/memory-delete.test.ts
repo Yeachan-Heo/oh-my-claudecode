@@ -4,11 +4,13 @@
  * makes it stop. Each test sets HOME, USERPROFILE and OMC_HOME before any state is written.
  */
 import { Command } from 'commander';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
+import { approveEntry, approveGlobalEntry, isApproved, isGlobalApproved } from '../../../features/memory/approvals.js';
 import { createEntry, readEntry } from '../../../features/memory/entries.js';
+import { globalWikiOf } from '../../../features/memory/global.js';
 import { purgeEntry } from '../../../features/memory/purge.js';
 import {
   type CopyList,
@@ -17,6 +19,10 @@ import {
   purgeCopies,
   type SnapshotCopy,
 } from '../../../features/memory/purge-copies.js';
+import { registerProject } from '../../../features/memory/projects.js';
+import { shareEntry } from '../../../features/memory/team.js';
+import { sha256Hex } from '../../../hooks/wiki/history.js';
+import { memoryStateRoot } from '../../../lib/memory-location.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { type DeleteConsent, memoryDeleteCommand, registerMemoryDeleteCommand } from '../memory-delete.js';
 
@@ -29,6 +35,9 @@ vi.mock('../../../features/memory/purge.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../features/memory/purge.js')>();
   return { ...actual, purgeEntry: vi.fn(actual.purgeEntry) };
 });
+
+// Links need a privilege on Windows, so the link cases run on the other systems only.
+const itWithLinks = process.platform === 'win32' ? it.skip : it;
 
 const ENTRY_TEXT = 'Reservations keep port 8080.';
 const SNAPSHOT: SnapshotCopy = { path: 'backups/memory-2027-01-10.ndjson', omcRoot: 'omc', id: 'alpha.md', label: 'memory-2027-01-10.ndjson' };
@@ -57,6 +66,26 @@ function seed(): string {
   return createEntry(project, { title: 'Port rule', body: ENTRY_TEXT }).id;
 }
 
+/** A project entry and a library entry with the same id, each approved with the sha256 of its own text. */
+function seedSameIdApproved(): { id: string; projectSha: string; librarySha: string } {
+  const id = seed();
+  createEntry(globalWikiOf(project), { title: 'Port rule', body: 'Library port rule.' });
+  const projectSha = sha256Hex(readFileSync(join(memoryStateRoot(project), 'wiki', id)));
+  const librarySha = sha256Hex(readFileSync(join(globalWikiOf(project).wikiDir, id)));
+  approveEntry(project, id, projectSha);
+  approveGlobalEntry(id, librarySha);
+  return { id, projectSha, librarySha };
+}
+
+/** A registered project whose .git file names a git directory that does not exist, so its memory cannot be located. */
+function registerBrokenCheckout(name: string): string {
+  const dir = join(base, name);
+  mkdirSync(dir, { recursive: true });
+  registerProject(dir);
+  writeFileSync(join(dir, '.git'), `gitdir: ${join(base, `${name}-missing-git-dir`)}\n`);
+  return dir;
+}
+
 function copies(list: Partial<CopyList>): void {
   vi.mocked(listCopies).mockReturnValue({ removable: [], outOfReach: [], ...list });
 }
@@ -80,7 +109,7 @@ async function cli(args: string[]): Promise<number> {
   const program = new Command();
   registerMemoryDeleteCommand(program.command('memory'));
   await program.parseAsync(['memory', 'delete', ...args], { from: 'user' });
-  const code = process.exitCode ?? 0;
+  const code = Number(process.exitCode ?? 0);
   process.exitCode = undefined;
   return code;
 }
@@ -258,12 +287,133 @@ describe('memory delete: other cases', () => {
     expect(readEntry(project, id)).not.toBeNull();
   });
 
-  it('says so and exits 0 when there is nothing to delete, without asking', async () => {
+  it('says there is no such entry, exits 1 and asks nothing when the id is unknown', async () => {
     seed();
     const { consent, confirm } = terminal(true);
-    expect(await memoryDeleteCommand('nothing-here.md', { project }, consent)).toBe(0);
-    expect(logged()).toContain('Nothing to delete.');
+    expect(await memoryDeleteCommand('nothing-here.md', { project }, consent)).toBe(1);
+    expect(errored()).toContain('No entry nothing-here.md in project');
+    expect(logged()).not.toContain('Deleted entry');
     expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it('says there is no such entry when a search index exists, removes the leftover index and exits 1', async () => {
+    const id = seed();
+    const index = join(memoryStateRoot(project), 'state', 'index', 'memory.db');
+    mkdirSync(dirname(index), { recursive: true });
+    writeFileSync(index, ENTRY_TEXT);
+    expect(await memoryDeleteCommand('typo.md', { project, yes: true })).toBe(1);
+    expect(errored()).toContain('No entry typo.md');
+    expect(logged()).not.toContain('Deleted entry');
+    expect(existsSync(index)).toBe(false);
+    expect(readEntry(project, id)).not.toBeNull();
+  });
+
+  it('says where a library entry is when the id is only in the library, and deletes nothing', async () => {
+    const libraryId = createEntry(globalWikiOf(project), { title: 'Bakery hours', body: 'Open at six.' }).id;
+    expect(await memoryDeleteCommand(libraryId, { project, yes: true })).toBe(1);
+    expect(errored()).toContain('use --global');
+    expect(readEntry(globalWikiOf(project), libraryId)).not.toBeNull();
+  });
+
+  it('deletes the project entry and says the library entry with the same id stays', async () => {
+    const id = seed();
+    createEntry(globalWikiOf(project), { title: 'Port rule', body: 'Library port rule.' });
+    expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(0);
+    expect(logged()).toContain('The global library has another entry');
+    expect(readEntry(project, id)).toBeNull();
+    expect(readEntry(globalWikiOf(project), id)).not.toBeNull();
+  });
+
+  it('deletes the library entry with --global and says the project entry with the same id stays', async () => {
+    const id = seed();
+    createEntry(globalWikiOf(project), { title: 'Port rule', body: 'Library port rule.' });
+    expect(await memoryDeleteCommand(id, { project, yes: true, global: true })).toBe(0);
+    expect(logged()).toContain('The project has another entry');
+    expect(readEntry(globalWikiOf(project), id)).toBeNull();
+    expect(readEntry(project, id)).not.toBeNull();
+  });
+
+  it('removes the team copy of the entry and says that its removal must be committed', async () => {
+    const id = seed();
+    const copy = shareEntry(project, id).path;
+    expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(0);
+    expect(existsSync(copy)).toBe(false);
+    expect(logged()).toContain('Commit that removal');
+  });
+});
+
+describe('memory delete: approvals and other registered projects', () => {
+  it('with --global, an id that only the project has deletes nothing and keeps the project entry and its approval', async () => {
+    const id = seed();
+    const sha = sha256Hex(readFileSync(join(memoryStateRoot(project), 'wiki', id)));
+    approveEntry(project, id, sha);
+    expect(await memoryDeleteCommand(id, { project, yes: true, global: true })).toBe(1);
+    expect(readEntry(project, id)).not.toBeNull();
+    expect(isApproved(project, id, sha)).toBe(true);
+  });
+
+  it('with --global, deletes the library entry and keeps the project approval of the same id', async () => {
+    const { id, projectSha } = seedSameIdApproved();
+    expect(await memoryDeleteCommand(id, { project, yes: true, global: true })).toBe(0);
+    expect(readEntry(globalWikiOf(project), id)).toBeNull();
+    expect(isApproved(project, id, projectSha)).toBe(true);
+  });
+
+  it('deletes the project entry and keeps the library approval of the same id', async () => {
+    const { id, librarySha } = seedSameIdApproved();
+    expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(0);
+    expect(readEntry(project, id)).toBeNull();
+    expect(isGlobalApproved(id, librarySha)).toBe(true);
+  });
+
+  it('deletes the project entry when another registered project has a broken git link', async () => {
+    const id = seed();
+    registerBrokenCheckout('broken-link');
+    expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(0);
+    expect(readEntry(project, id)).toBeNull();
+  });
+
+  itWithLinks('deletes the project entry when another registered project has a state folder that links outside it', async () => {
+    const id = seed();
+    const linked = join(base, 'linked-state');
+    mkdirSync(linked, { recursive: true });
+    registerProject(linked);
+    const outside = join(base, 'outside-state');
+    mkdirSync(join(outside, 'index'), { recursive: true });
+    writeFileSync(join(outside, 'index', 'memory.db'), 'index');
+    mkdirSync(join(linked, '.omc'), { recursive: true });
+    symlinkSync(outside, join(linked, '.omc', 'state'));
+    expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(0);
+    expect(readEntry(project, id)).toBeNull();
+  });
+
+  it('with --global, deletes the library entry from the readable projects, names the broken one and exits 1', async () => {
+    const libraryId = createEntry(globalWikiOf(project), { title: 'Bakery hours', body: 'Open at six.' }).id;
+    const stem = libraryId.slice(0, -'.md'.length);
+    const broken = registerBrokenCheckout('broken-global');
+    const good = join(base, 'good-global');
+    mkdirSync(good, { recursive: true });
+    registerProject(good);
+    const goodRecall = join(memoryStateRoot(good), 'state', 'memory-recall.json');
+    mkdirSync(dirname(goodRecall), { recursive: true });
+    writeFileSync(
+      goodRecall,
+      JSON.stringify({
+        turn: 2,
+        injected: { [`global:${stem}`]: { turn: 2, sha256: 'a'.repeat(64), preview: 'Open at six.' } },
+        freeInjected: {},
+        pointed: {},
+        seen: {},
+      }),
+    );
+
+    expect(await memoryDeleteCommand(libraryId, { project, yes: true, global: true })).toBe(1);
+
+    expect(readEntry(globalWikiOf(project), libraryId)).toBeNull();
+    expect(readFileSync(goodRecall, 'utf8')).not.toContain(`global:${stem}`);
+    expect(logged()).toContain(broken);
+    expect(logged()).toContain('in the places that could be read');
+    expect(errored()).toContain('Not every project was checked');
   });
 });
 
@@ -273,7 +423,7 @@ describe('registerMemoryDeleteCommand', () => {
     registerMemoryDeleteCommand(memory);
     const deleteCmd = memory.commands.find((command) => command.name() === 'delete');
     expect(deleteCmd).toBeDefined();
-    expect(deleteCmd?.options.map((option) => option.long)).toEqual(['--project', '--yes', '--also-backups']);
+    expect(deleteCmd?.options.map((option) => option.long)).toEqual(['--project', '--yes', '--also-backups', '--global']);
   });
 
   it('runs through commander: --also-backups reaches the copy removal', async () => {

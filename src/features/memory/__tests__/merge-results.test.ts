@@ -153,6 +153,71 @@ describe('mergeMemoryResults', () => {
     expect(ids(mergeMemoryResults(groups, 10))).toEqual(['current.md']);
   });
 
+  it.each(['superseded', 'withdrawn'] as const)(
+    'hides a %s decision whose copies sit in a branch and in the team',
+    state => {
+      const groups: MemoryGroup[] = [
+        {
+          scope: 'project',
+          entries: [
+            candidate({ id: 'pricing.md', state, sha256: 'old-text' }),
+            candidate({ id: 'pricing.md', branch: 'feature-x', sha256: 'old-text' }),
+          ],
+        },
+        { scope: 'team', entries: [candidate({ id: 'pricing.md', origin: 'team', sha256: 'old-text' })] },
+      ];
+
+      expect(mergeMemoryResults(groups, 10)).toEqual([]);
+    },
+  );
+
+  it('hides a branch copy of a superseded decision and shows the active main page', () => {
+    const groups: MemoryGroup[] = [
+      {
+        scope: 'project',
+        entries: [
+          candidate({ id: 'pricing.md', sha256: 'new-text' }),
+          candidate({ id: 'pricing.md', branch: 'feature-x', state: 'superseded', sha256: 'old-text' }),
+        ],
+      },
+    ];
+
+    expect(mergeMemoryResults(groups, 10).map(result => [result.id, result.label, result.sha256])).toEqual([
+      ['pricing.md', 'project', 'new-text'],
+    ]);
+  });
+
+  it('shows a team wiki copy instead of a Claude note of this project with the same content', () => {
+    const groups: MemoryGroup[] = [
+      {
+        scope: 'project',
+        entries: [candidate({ id: 'user_role.md', source: 'native', origin: 'agent', sha256: 'same-text' })],
+      },
+      { scope: 'team', entries: [candidate({ id: 'decision.md', origin: 'team', sha256: 'same-text' })] },
+    ];
+
+    expect(mergeMemoryResults(groups, 10).map(result => [result.id, result.label])).toEqual([
+      ['decision.md', 'team'],
+    ]);
+  });
+
+  it('keeps a Claude note of this project over a wiki copy in another project with the same content', () => {
+    const groups: MemoryGroup[] = [
+      {
+        scope: 'project',
+        entries: [candidate({ id: 'user_role.md', source: 'native', origin: 'agent', sha256: 'same-text' })],
+      },
+      {
+        scope: 'other-project',
+        entries: [candidate({ id: 'decision.md', project: 'beta', sha256: 'same-text' })],
+      },
+    ];
+
+    expect(mergeMemoryResults(groups, 10).map(result => [result.id, result.label])).toEqual([
+      ['user_role.md', 'claude-notes'],
+    ]);
+  });
+
   it('keeps the own copy of a team or global entry with the same decision and content', () => {
     const groups: MemoryGroup[] = [
       { scope: 'project', entries: [candidate({ id: 'pricing.md', sha256: 'same' })] },

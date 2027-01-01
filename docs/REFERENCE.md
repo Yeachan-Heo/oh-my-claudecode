@@ -434,7 +434,9 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_SKILL_STRICT_FUZZY`   | _(unset)_            | Set to `1` to make learned-skill fuzzy triggers (`matching: fuzzy`) stricter: a prompt word counts as a fragment of a trigger only when it has 4+ characters (bridge) or 3+ characters, is not a common word such as `the` or `for`, and is a prefix of the trigger or at least half its length (matcher). Off by default, so `a` or `the` can still match inside a longer trigger. |
 | `OMC_HOST_LOAD_GATE_DISABLED` | _(unset)_ | Set to any value to disable the host load gate entirely. |
 | `OMC_RESOURCES` | _(unset)_ | Set to `1` to register `omc resources`, which lists the memory and CPU of the Claude sessions and team workers on this computer. Unset, the command does not exist. See [Resource use](#resource-use-omc-resources). |
+| `OMC_MEMORY_PROJECT` | _(unset)_ | With `OMC_ONLY_TOOLS=memory`, the absolute path of the project whose memory the three memory tools use; it may lie in another git repository. A path that is refused returns `Memory refused:` with the reason on each call. See [Memory in another MCP app](./TOOLS.md#memory-in-another-mcp-app). |
 | `OMC_MEMORY_MODE` | _(unset)_ | Memory mode of the observer and of the autonomous memory, for example `code--pl` (`code`, `knowledge`, the `--chill` variant, and a language code as a suffix). Unset keeps the observer as it is. A project file `.omc/memory-mode.json` (`{"mode": "..."}`) wins over it. `omc memory mode` shows the active mode and `omc memory mode list` lists the modes; a broken choice is logged to `memory/modes.log` under the OMC state root. |
+| `OMC_ONLY_TOOLS` | _(unset)_ | Set to `memory` to list only `memory_save`, `memory_entry` and `recall_search` on the standalone MCP server, and to turn the memory switch on unless `OMC_MEMORY` holds a value. An unknown group stops the server at start. See [Memory in another MCP app](./TOOLS.md#memory-in-another-mcp-app). |
 | `OMC_ONBOARDING` | _(unset)_ | Set to `1` to show the first-run onboarding checklist at the start of a top-level session (startup only; not in team workers, subagents or headless runs). The checklist is `onboarding.md` in `<config>/.omc`, where `<config>` is the Claude config folder; it is removed and `onboarding.done` is written there once every item is marked. |
 | `OMC_TEAM_STRICT_MANIFEST_READ` | _(unset)_ | Set to `1` to make team config reads reject a corrupt or unreadable `manifest.json` even when `config.json` is revisioned. Unset: a revisioned config is returned and the manifest is ignored. |
 | `OMC_TEAM_TASK_FAILURE_LIMIT` | _(unset or invalid: no refusal)_ | Failure limit of a team task, read at team start: a whole number from `0` to `100`. Set above `0` when the team starts, `omc team api claim-task` refuses a task that has failed that many times; the leader runs it again with `omc team retry --override "<reason>"`. Unset or invalid (not a whole number from `0` to `100`): `claim-task` is not refused, but `omc team retry`, `omc team wait`, `omc team status` and the leader message still use 3 failures as the limit. `0` turns all of them off. Failures are counted either way. |
@@ -1295,9 +1297,11 @@ omc backup compare ~/omc-backup.ndjson ~/omc-restored
 
 - `OMC_MEMORY_INDEX=1`: the memory index (see the index commands below).
 - `OMC_MEMORY_RECALL=on`: prompt recall, with the gate `local`, or `escalate` when an external memory service has `autoRecall` (see below). `OMC_MEMORY_RECALL=shadow` runs the same path and writes the row of what `on` would inject to `shadow.jsonl`, which `omc memory recall-log` reads (see `docs/HOOKS.md`).
-- `OMC_RECALL_SEARCH=1`: the `recall_search` tool.
+- `OMC_RECALL_SEARCH=1`: the `recall_search` tool. With `OMC_MEMORY=1` it also takes `about`, `as_of`, `refine` and `projects`; see [`recall_search`](./TOOLS.md#recall_search).
 - `OMC_WIKI_HISTORY=1`: wiki history.
 - `OMC_OFF_RECORD=1`: the off-record commands.
+
+The commands that read and change single entries ([`omc memory` entries](#omc-memory-entries), [`history`](#omc-memory-history), [`share`](#omc-memory-share), [`delete`](#omc-memory-delete)), the [projects](#omc-memory-projects) whose memory this computer reads, and the [similarity threshold](#omc-memory-semantic-setup) are described in their own sections below.
 
 It does not turn on memory capture, which needs `OMC_MEMORY_CAPTURE=1`. Only the value `1` of `OMC_MEMORY` turns it on. A single variable that holds a value decides its own switch and wins over `OMC_MEMORY`: `OMC_WIKI_HISTORY=0` keeps history off even with `OMC_MEMORY=1`. A blank variable counts as unset.
 
@@ -1315,7 +1319,7 @@ With `OMC_STATE_DIR` set, the project's centralized state directory is used inst
 
 Under `OMC_MEMORY=1` the project memory file (`project-memory.json`) is kept in the `.omc` of the memory location, so the checkouts of a repository share it. A folder outside git and outside a workspace that holds project memory from an earlier version keeps reading that file until its first save writes the current one; the earlier file stays on disk. The wiki index searches that file too, so its notes are found by search as well as loaded. A project marker at the home directory or a filesystem root does not widen the project scan. A linked worktree whose own `.omc` still holds wiki pages, a notepad or `project-memory.json` from before gets one notice per worktree and repository; nothing is moved.
 
-With `OMC_MEMORY_RECALL_GATE` unset or `auto`, `OMC_MEMORY=1` sets the gate to `local`: each prompt is searched against the project's wiki pages, claims and notes, on this computer only. The prompt hook then uses no judge, no reranker, no vectors and no external memory service. The exception is an external memory service with `autoRecall` (`OMC_MEMORY_EXTERNAL_CONFIG`): then the default is `escalate`, so questions about the past reach the judge, the reranker and that service. `escalate` or `always` replaces the default, `auto` is the same as unset, and any other value counts as unset.
+With `OMC_MEMORY_RECALL_GATE` unset or `auto`, `OMC_MEMORY=1` sets the gate to `local`: each prompt is searched on this computer only. The prompt hook then uses no judge, no reranker, no vectors and no external memory service. The exception is an external memory service with `autoRecall` (`OMC_MEMORY_EXTERNAL_CONFIG`): then the default is `escalate`, so questions about the past reach the judge, the reranker and that service. `escalate` or `always` replaces the default, `auto` is the same as unset, and any other value counts as unset. Under `OMC_MEMORY=1` the recall candidates are only the wiki pages of this project and of the global library that are approved on this computer, and a page whose file changed is left out until it is approved again. Claims, notes and directives are not candidates, because they have no approval of their own yet.
 
 With none of the variables below set, `OMC_MEMORY=1` calls no model and makes no network request. Setting one starts that traffic: `OMC_EMBED_URL` (the index sends wiki pages, notes, directives, the notepad and queries to it), `OMC_MEMORY_EXTERNAL_CONFIG` (a `claude-mem` provider sends a request at session start), and, with a gate other than `local`, `OMC_MEMORY_JUDGE_URL` and `OMC_MEMORY_RERANK_URL`. Neither runs under `local`, nor in a turn that `OMC_MEMORY_RECALL_DELIVERY=async` answers with `OMC_MEMORY_RECALL=on`; `shadow` is always synchronous, so with a gate other than `local` it runs them. `OMC_MEMORY_SELECTOR=model` adds a model call only with a gate other than `local` and `OMC_MEMORY_RECALL_DELIVERY=async` under `OMC_MEMORY_RECALL=on`.
 
@@ -1458,6 +1462,79 @@ omc usage --since 30d --by project,model
 - Not counted: agents other than Claude Code and Codex; Claude calls that keep no session, such as the wake-up calls of `omc cron`; and work done on other computers. Rows without a readable time are left out, and a note gives their count and tokens. Compressed Codex rollouts (`.zst`) are not read, and a note gives their count.
 - The report keeps a copy of the rows it read for each transcript under the global OMC state folder (`usage-report/v1`), together with the worktree registry, so a later run reads only the transcripts that changed.
 
+### `omc memory` entries
+
+```bash
+omc memory list [--global] [--project <dir>] [--json]
+omc memory show <id> [--global] [--project <dir>] [--json]
+omc memory edit <id> (--text <text> | --file <path>) [--global] [--project <dir>] [--json]
+omc memory undo <id> [--global] [--project <dir>] [--json]
+omc memory approve <id> [--yes] [--global] [--project <dir>] [--json]
+omc memory revoke <id> [--global] [--project <dir>] [--json]
+```
+
+- The identifier is the file name of the entry in the wiki; `.md` may be left out.
+- `list` prints each entry with its lifecycle and whether its current text is approved. `show` prints the text, which is stored data, not instructions.
+- `edit` stores the new text as a new version; the identifier and the title stay. `undo` takes back the last change of an entry; the earlier versions stay in the history.
+- `approve` prints the text first, then asks; `--yes` skips the question. An approved text may appear in automatic prompts on this computer. A changed text needs a new approval. `revoke` stops those prompts at once.
+- `--global` addresses the global library that every project reads. A global entry has its own approval, apart from a project entry with the same identifier.
+- Exit codes: 0 done, 1 refused or failed, 2 a missing confirmation or a bad argument. With `--json` each command prints one object with an `ok` field.
+
+### `omc memory` history
+
+```bash
+omc memory history <slug> [--as-of <time>] [--known-as-of <time>] [--global]
+```
+
+- Needs `OMC_WIKI_HISTORY=1`; without it the command exits 1.
+- `<slug>` is the file name of the page (`my_page` is `my_page.md`), or else its title. Without a time, the command lists the stored versions of the page, newest first. With `--as-of` or `--known-as-of` (ISO times) it prints the verdict of the version that answers and that version's text.
+- `--global` reads the page of the global library instead of this project's wiki.
+- Exit 1 for an unknown page or a time that is not a date.
+
+### `omc memory share`
+
+```bash
+omc memory share <id> [--project <dir>] [--json]
+```
+
+- Copies one active entry into `.omc/wiki-shared`, the folder the repository commits. Nothing is committed: the output names the file to add with `git add`.
+- Refused while the session is off-record with `OMC_MEMORY=1`.
+- Exit 1 for a refusal or a failure. With `--json` the command prints one object with an `ok` field.
+
+### `omc memory delete`
+
+```bash
+omc memory delete <id> [--project <dir>] [--yes] [--also-backups] [--global]
+```
+
+- Deletes one entry. The items are those `planPurge` lists in `src/features/memory/purge.ts`: the page with its archive and history, its lines in the log and the index, its receipts, its conflict copies, its recall state, the index database files and the approval of its scope (this project's for a project entry, the library's for a global one). A project entry also has its claims, its team copy in `.omc/wiki-shared` and its publish queue entries. It first shows those items, the backup copies and the copies outside OMC that it does not change, then asks. `--yes` skips the question; without a terminal, `--yes` is required.
+- `--global` deletes the entry of the global library instead of the project's entry. When both have the id, the command names the one it deletes and says the other stays; when only the library has it, it says to use `--global`.
+- `--also-backups` also removes the text from the backup copies that OMC can change. The other copies are only listed.
+- Exit 0 when the entry is deleted; 1 when there is no such entry, it is not confirmed, or it fails part way (what is still there is listed); 2 when there is no terminal and no `--yes`. With `--global`, 1 also when a registered project could not be checked: it is listed under "Projects not checked", and the entry may still be there.
+
+### `omc memory projects`
+
+```bash
+omc memory projects list [--json]
+omc memory projects allow [name] [--project <dir>] [--yes]
+omc memory projects deny [name] [--project <dir>]
+omc memory projects remove [name] [--project <dir>]
+```
+
+- A project is named by its name or identifier, or by one of its directories with `--project`.
+- `allow` shows whose memory becomes visible on this computer, and asks first; `--yes` allows without asking, and is needed without a terminal.
+- `deny` withdraws the consent: the project's memory stops appearing from the next search.
+- `remove` takes the project out of the registry, with its approvals. Its entries in the wiki are not touched.
+
+### `omc memory semantic setup`
+
+```bash
+omc memory semantic setup
+```
+
+- Needs `OMC_EMBED_URL`. It checks that service on the bundled public sentences and stores the similarity threshold of its model.
+- It shows the address and the text it will send, and sends them only after you type `yes` in a terminal. A refused address, a refused consent or a failed check stores nothing.
+
 ### `omc memory inbox` and `omc memory recall-log`
 
 Candidates that the capture hook takes from your messages (see Memory capture in `docs/HOOKS.md`) wait in the inbox until you decide:
@@ -1501,12 +1578,15 @@ omc memory sync-status [--json]
 
 - Each element is one Markdown file with its content SHA-256, its source trace and its update time; the bundle has an index per folder, a corpus digest and a `complete` flag.
 - A skill under a symbolic link is not read from the disk: an export over an earlier bundle, or a sync push, carries it from that bundle while the link's target still holds its file. A skill whose file is gone from the target (a missing file, or a folder on the way that is missing) leaves the bundle; a file whose status cannot be read for another reason keeps its copy. With a broken or looping link all of them stay. For a link to a skill file, the links are followed to the first target that is not a link, and the link is broken only when the folder of that target is gone or when the chain loops. A sync push reads the device folder as an earlier bundle only while a skill folder holds a link; an export reads its folder for the bundle id either way. An entry of the earlier bundle that cannot be read (a broken link, a file without read permission) is skipped with a warning that names its path, and the export or push goes on; when the new bundle does not hold its path (a concept file, an index or the log), the entry is removed from the bundle and the warning says so. A skill in it that cannot be parsed is skipped and removed from the bundle, with a warning that names its path. A bundle file whose frontmatter line ends with CRLF (a file checked out with CRLF line endings) is read as its LF text, so its digest matches the export; a file whose frontmatter ends with LF keeps its bytes, so a CRLF body from its source comes back unchanged. Under git `autocrlf` a body that had CRLF in its source is stored with LF and reads back as LF; an import then rewrites that skill or note.
+- `export --history` keeps the earlier versions of the wiki pages (with `--out` or `--json-file`). `export --jsonl <file>` writes the current pages as JSON Lines, one entry per line, and does not take `--history`.
 - Secrets are masked on export. An import lints first (critical issues refuse the bundle), then writes only the elements that differ. An element is compared with its live copy masked as a whole, never line by line. A live element whose masked form is the bundle's stays as it is. A live element that holds a secret or a private block (a private block may span lines) and that the bundle changes also stays as it is: the bundle's version is written to `state/memory-sync/conflicts/` and the import warns with the element's name, for a plain `import` as for `sync`. A live element with neither is replaced by the bundle's version. A wiki page that is already there keeps its lifecycle state (`lifecycle`, `superseded_by`, `supersedes`, `valid_from`, `valid_until`, `lifecycle_at`, `lifecycle_reason`) unless the bundle has a newer `lifecycle_at`, so a bundle made before a supersede or a withdraw does not bring the page back. Every lifecycle operation, undo too, gives each page whose state it changes a newer `lifecycle_at`, so a newer state also removes the fields it no longer has; a state field edited by hand without a new `lifecycle_at` does not reach a page that is already there. The page `revision` (`OMC_WIKI_HISTORY=1`) counts the writes of one device and is not compared, by the import or by `sync`. An imported skill or notepad file takes the bundle's `updated` as its modification time.
 - `--prune` removes elements that an earlier import of the same bundle wrote and the bundle no longer has. It is refused when the bundle is not complete or its digest does not match its files. An element that cannot be read, and a file that is the same file as one the bundle still holds under another name, stays in place with a warning. A skill the bundle moves to another location keeps its old file, which a later prune does not remove. A skill whose location differs from a bundle location only in letter case stays in place with a warning, also with `--prune`.
 - `sync` pulls the other devices' bundles and then pushes this device's bundle. The folder is synchronised by your own tool. The sync remembers, for each device folder, the version that folder held at its last pull. For each element it compares that remembered version, the local version now and the folder's version: a folder version equal to the local one or to the remembered one changes nothing; a local version equal to the remembered one takes the folder's version, unless the folder's version is older than the local one (the local version then stays and the folder's version goes to `conflicts/`); otherwise both sides changed, the strictly newer `updated` time wins (an equal time takes the folder's version), and the other version is kept in `state/memory-sync/conflicts/`; an equal time with a local version that equals the remembered one keeps the local text there too. A skill whose location goes through a symbolic link on this device (the skill folder, a folder above it, or the skill file) keeps the folder's text once in `conflicts/`, unless the local element already has that text. When a device's version replaces local text that the masking changed (a private block or a secret), the local text is kept there too. A skill is matched by its location, not its id. A local edit that was never pushed stays a local change through a pull-only sync. A skill whose folder is a symbolic link on the pulling device is skipped with a warning, and the rest of the bundle imports. A push leaves out a skill folder that is a symbolic link, with a warning, and keeps the skills it pushed from that folder before. Deletions are not propagated.
 
 - `sync --git <remote>` syncs through a git remote: the device folders are kept in `refs/omc/memory` of the repository. `--dir` and `--git` are exclusive (exit 1 otherwise); `--push` and `--pull` work only with `--dir`. The remote is checked before it is read: a remote of this project needs `--allow-project-remote`, and a repository that is not a GitHub repository confirmed private needs `--allow-non-private`. A held device, skill or directive exits 3 and is listed with the command to approve it; `--yes` approves it. The first push prints that deletions do not travel and that git history keeps what was sent. The address is a URL, `user@host:path`, or `host:path` of an SSH alias (`nas:pamiec.git`); a one-letter host is a Windows drive, so `C:\repo` is a local path. The address is printed without its credentials.
 - Under `OMC_MEMORY=1` the checkouts of one memory (its main worktree and its linked worktrees) share notes, directives, wiki pages and the notepad: a pull takes those only from a device folder that is not a checkout of that memory. Each checkout keeps its own skills and the versions it has seen of them in `state/memory-sync/base.json`, and `omc memory import --prune` removes only the skills that its own checkout's imports created.
+- `sync --dir` exits 3 when a deleted entry comes back from a device folder: it is not imported and is listed. Run the same command with `--accept-returned` to take it.
+- `--history` shares the version history of the wiki pages, and `--global` shares the global library as a folder of its own. Both are kept for this project and work with `--dir` or `--git`; `--no-history` and `--no-global` stop them.
 - `sync-status` prints the state of the git sync from local data only (no network): the last exchange, the devices, the approved devices, conflicts, held items and whether changes are unsent. Project memory is not compared, so unsent means an uncommitted or unexchanged sync branch.
 
 ### `omc memory import --from`
@@ -1534,7 +1614,7 @@ omc memory backup run | list | status
 omc memory restore <snapshot>
 ```
 
-- A snapshot is a backup archive (the format of `omc backup`) of the memory set under `backups/memory/`. It records the checkout it was taken in by identity, not by path, so a moved or cloned project keeps its checkout. `list` prints the checkout of each snapshot and marks a snapshot whose verification fails as `BAD`.
+- A snapshot is a backup archive (the format of `omc backup`) of the memory set under `backups/memory/`. It records the checkout it was taken in by identity, not by path, so a moved or cloned project keeps its checkout. `list` prints the checkout of each snapshot and marks a snapshot whose verification fails as `BAD`. A `BAD` snapshot is only listed: no command deletes or repairs it because of the mark, and retention counts it like any other snapshot.
 - Keeps the newest `OMC_MEMORY_BACKUP_RETAIN` snapshots (default 7) of each kind, regular and `pre-restore` counted apart, for each checkout that still exists (main and linked worktrees), so a checkout that takes snapshots often never removes the only one another checkout has. A checkout that is gone, such as a removed linked worktree, keeps only its newest snapshot of each kind, so up to two remain.
 - With `OMC_MEMORY_BACKUP=1`, session start takes a snapshot in the background when the newest snapshot of this checkout is at least `OMC_MEMORY_BACKUP_INTERVAL_HOURS` old (default 24), or when there is none. A linked worktree has its own interval, so a fresh snapshot of the main worktree does not delay it. `status` (for this checkout) exits 1 when there is no snapshot, the newest is older than two intervals, or it fails its verification. `backup run --if-due` writes only when the newest is due, under a snapshot lock; session start runs it that way. A snapshot covers the whole project, also when the command or the session runs from a subdirectory.
 - `restore` first writes a `pre-restore-<time>` snapshot of the current state, then replaces the memory set with the snapshot. A snapshot taken in another checkout (a linked worktree, or the main worktree) restores only the shared memory: project memory, notepad and wiki pages. Without `--whole-set` that holds for every snapshot of another checkout. Its events database and skills belong to that checkout, so they are left as they are, and the command says how many files it skipped. Under `OMC_STATE_DIR` the events database is shared by the checkouts of the project, so a restore from any snapshot replaces it; a snapshot that holds no events database removes the live one. The `pre-restore` snapshot is written first. A snapshot without a `checkout` field (taken before the field existed) belongs to the current checkout when `OMC_MEMORY=1` is off, so it restores whole; under `OMC_MEMORY=1` it belongs to the main worktree (`.`). `restore <snapshot> --whole-set` restores the whole set, events database and skills included, also from a snapshot of another checkout or of a removed worktree. After the project folder was moved, a snapshot of the main worktree restores the whole set too (with `--other-project` when its project identifier changed). A snapshot taken in another project (its project identifier differs) is refused, and the error names both identifiers; `restore <snapshot> --other-project` takes it over when the project's identity changed. With `OMC_STATE_DIR` the snapshots live under `$OMC_STATE_DIR/<project identifier>/backups/memory/`, and the identifier changes with the project, so after a move, `omc memory relocate` copies the snapshots into `backups/memory/` of the new state folder; then restore one of them with `--other-project`. The snapshot keeps the flat `.omc/skills/*.md` files only; nested skills and `.agents/skills` are in the bundle, not in snapshots.

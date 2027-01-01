@@ -12,7 +12,7 @@ vi.unmock('child_process');
 vi.unmock('node:child_process');
 
 import { spawnSync } from 'child_process';
-import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
+import { offRecordMarkedSync, setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 
 const SCRIPT_PATH = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 const SESSION = 'session-memory-off-record';
@@ -83,7 +83,10 @@ let homeDir = '';
 let projectDir = '';
 let logDir = '';
 
-const MEMORY_ON = { OMC_MEMORY: '1' };
+// The environment of a hook run with the memory switch on. The log directory is set when the tests run, not when they are collected.
+function memoryEnv(): Record<string, string> {
+  return { OMC_MEMORY: '1', OMC_JEV_LOG_DIR: logDir };
+}
 
 beforeAll(() => {
   tmp = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-off-record-hook-')));
@@ -93,7 +96,7 @@ beforeAll(() => {
   for (const dir of [join(homeDir, '.claude'), projectDir, logDir]) {
     mkdirSync(dir, { recursive: true });
   }
-  expect(setOffRecord({ sessionId: SESSION, offRecord: true }, { ...MEMORY_ON, OMC_JEV_LOG_DIR: logDir })).toBe(true);
+  expect(setOffRecord({ sessionId: SESSION, offRecord: true }, memoryEnv())).toBe(true);
 });
 
 afterAll(() => {
@@ -139,31 +142,36 @@ function decisionOf(output: HookOutput): string | undefined {
 
 describe('pre-tool-enforcer: memory writes in an off-record session', () => {
   it.each(WRITES)('refuses %s %j with a deny that names the memory write', (tool, toolInput) => {
-    const output = runHook(toolCall(tool, toolInput), MEMORY_ON);
+    const output = runHook(toolCall(tool, toolInput), memoryEnv());
     expect(decisionOf(output)).toBe('deny');
     expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('writes memory');
   }, HOOK_TIMEOUT_MS);
 
   it('refuses a memory write named through the MCP server prefix', () => {
-    const output = runHook(toolCall('mcp__plugin_oh-my-claudecode_t__wiki_add', { title: 'Deploy' }), MEMORY_ON);
+    const output = runHook(toolCall('mcp__plugin_oh-my-claudecode_t__wiki_add', { title: 'Deploy' }), memoryEnv());
     expect(decisionOf(output)).toBe('deny');
   }, HOOK_TIMEOUT_MS);
 
   it.each(READS)('lets %s %j through, because it only reads or previews', (tool, toolInput) => {
-    const output = runHook(toolCall(tool, toolInput), MEMORY_ON);
+    const env = memoryEnv();
+    // The marker is visible with this environment, so the hook sees it too and a write in this session is refused.
+    expect(offRecordMarkedSync(SESSION, env)).toBe(true);
+    const output = runHook(toolCall(tool, toolInput), env);
     expect(decisionOf(output)).not.toBe('deny');
   }, HOOK_TIMEOUT_MS);
 
   it('takes the session from the hook event: a session that is on record may write', () => {
-    const output = runHook(toolCall('wiki_add', { title: 'Deploy' }, OTHER_SESSION), MEMORY_ON);
+    const env = memoryEnv();
+    expect(offRecordMarkedSync(SESSION, env)).toBe(true);
+    expect(offRecordMarkedSync(OTHER_SESSION, env)).toBe(false);
+    const output = runHook(toolCall('wiki_add', { title: 'Deploy' }, OTHER_SESSION), env);
     expect(decisionOf(output)).not.toBe('deny');
   }, HOOK_TIMEOUT_MS);
 
   it('lets a write through when the session has no marker', () => {
-    const output = runHook(toolCall('memory_save', { title: 'Deploy', content: 'Blue green' }), {
-      ...MEMORY_ON,
-      OMC_JEV_LOG_DIR: join(tmp, 'logs-without-markers'),
-    });
+    const env = { ...memoryEnv(), OMC_JEV_LOG_DIR: join(tmp, 'logs-without-markers') };
+    expect(offRecordMarkedSync(SESSION, env)).toBe(false);
+    const output = runHook(toolCall('memory_save', { title: 'Deploy', content: 'Blue green' }), env);
     expect(decisionOf(output)).not.toBe('deny');
   }, HOOK_TIMEOUT_MS);
 
@@ -173,26 +181,30 @@ describe('pre-tool-enforcer: memory writes in an off-record session', () => {
     mkdirSync(broken, { recursive: true });
     writeFileSync(join(broken, 'off-record'), '');
     const output = runHook(toolCall('memory_save', { title: 'Deploy', content: 'Blue green' }, 'session-unreadable'), {
-      ...MEMORY_ON,
+      ...memoryEnv(),
       OMC_JEV_LOG_DIR: broken,
     });
     expect(decisionOf(output)).toBe('deny');
   }, HOOK_TIMEOUT_MS);
 
   it('refuses a write in an off-record session even when the hook is skipped', () => {
-    const output = runHook(toolCall('wiki_add', { title: 'Deploy' }), { ...MEMORY_ON, OMC_SKIP_HOOKS: 'pre-tool-use' });
+    const output = runHook(toolCall('wiki_add', { title: 'Deploy' }), { ...memoryEnv(), OMC_SKIP_HOOKS: 'pre-tool-use' });
     expect(decisionOf(output)).toBe('deny');
   }, HOOK_TIMEOUT_MS);
 });
 
 describe('pre-tool-enforcer: without OMC_MEMORY the memory tools keep their old behaviour', () => {
-  const OFF_RECORD_ONLY = { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir };
+  // The switch is on through OMC_OFF_RECORD alone, so the marker is the only memory-related input.
+  function offRecordOnlyEnv(): Record<string, string> {
+    return { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDir };
+  }
 
   it('lets a memory write through, while an egress tool stays refused', () => {
-    const write = runHook(toolCall('memory_save', { title: 'Deploy', content: 'Blue green' }), OFF_RECORD_ONLY);
+    expect(offRecordMarkedSync(SESSION, offRecordOnlyEnv())).toBe(true);
+    const write = runHook(toolCall('memory_save', { title: 'Deploy', content: 'Blue green' }), offRecordOnlyEnv());
     expect(decisionOf(write)).not.toBe('deny');
 
-    const egress = runHook(toolCall('tts', { text: 'hello' }), OFF_RECORD_ONLY);
+    const egress = runHook(toolCall('tts', { text: 'hello' }), offRecordOnlyEnv());
     expect(decisionOf(egress)).toBe('deny');
     expect(egress.hookSpecificOutput?.permissionDecisionReason).toContain('sends nothing out');
   }, HOOK_TIMEOUT_MS);

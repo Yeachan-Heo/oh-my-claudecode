@@ -2,7 +2,8 @@
  * recall_search: one query over the context stores (notepad, project memory, wiki, shared memory, outputs and session
  * history). Covers the registration behind OMC_RECALL_SEARCH=1 and OMC_DISABLE_TOOLS=recall, the labelled hits of each scope,
  * the relevance threshold, the de-duplication by normalized text, the precedence of project scopes over session history,
- * the partial result when a scope fails or runs past 3 s, the 3 000-byte bound of a reply, and the memory index switch.
+ * the partial result when a scope fails or runs past 3 s, the 3 000-byte bound of a reply, the memory index switch, and under
+ * OMC_MEMORY=1 the memory groups: their order and labels, as_of, refine, about, consented projects and the schema.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
@@ -20,10 +21,15 @@ import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { writeEntry } from '../lib/shared-memory.js';
 import { encodeProjectPath } from '../features/session-history-search/index.js';
 import { sha256Hex } from '../hooks/wiki/history.js';
-import { memoryIndexPath } from '../hooks/wiki/memory-index.js';
+import { memoryIndexPath, refreshIndex } from '../hooks/wiki/memory-index.js';
 import { buildAllTools, getEnabledTools } from '../mcp/tool-registry.js';
 import { clearWorktreeCache, getOmcRoot } from '../lib/worktree-paths.js';
 import { wikiAddTool } from '../tools/wiki-tools.js';
+import { createEntry, readEntry, replaceEntry } from '../features/memory/entries.js';
+import { readTeamEntries, shareEntry } from '../features/memory/team.js';
+import { globalWikiOf } from '../features/memory/global.js';
+import { linkPage } from '../hooks/wiki/relations.js';
+import { grantProjectConsent } from '../features/memory/projects.js';
 
 const REPLY_MAX_BYTES = 3000;
 const SWITCHES = ['OMC_RECALL_SEARCH', 'OMC_DISABLE_TOOLS', 'OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_OFF_RECORD', 'OMC_JEV_LOG_DIR', 'CLAUDE_CONFIG_DIR'] as const;
@@ -674,5 +680,268 @@ describe('recall_search: the reply', () => {
     const handler = await recallHandler();
     const reply = await handler({ query: QUERY, limit: 11, workingDirectory: root }) as Reply;
     expect(reply.isError).toBe(true);
+  });
+});
+
+describe('recall_search: team copies of a superseded decision', () => {
+  it('does not show the team copy of a decision that a newer one replaced, and keeps that copy active', async () => {
+    process.env.OMC_MEMORY = '1';
+    const ref = createEntry(root, { title: 'Port rule', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+    shareEntry(root, ref.id);
+    const before = readEntry(root, ref.id);
+    if (before === null) throw new Error('the decision was not written');
+    replaceEntry(
+      root,
+      ref.id,
+      { title: 'Port rule two', body: 'Reservations keep port 9090.', decidedOn: '2026-11-15' },
+      { expectedRevision: before.revision, expectedSha256: before.sha256, requestId: 'replace-port-rule' },
+    );
+    expect(readEntry(root, ref.id)?.lifecycle).toBe('superseded');
+    expect(readTeamEntries(root)).toMatchObject([{ id: ref.id, lifecycle: 'active' }]);
+
+    const reply = await (await recallHandler())({ query: 'reservations port', scopes: ['wiki'], workingDirectory: root }) as Reply;
+    const text = replyText(reply);
+
+    expect(reply.isError).toBeUndefined();
+    expect(text).toContain('port 9090');
+    expect(text).not.toContain('port 8080');
+    expect(text).not.toContain('label=team');
+  });
+});
+
+describe('recall_search: memory groups under OMC_MEMORY=1', () => {
+  const QUERY_PORT = 'reservations port';
+  type MemoryArgs = { about?: string; asOf?: string; refine?: string[]; projects?: boolean };
+  let savedOmcHome: string | undefined;
+
+  beforeEach(() => {
+    savedOmcHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = join(tempRoot, 'omc-home');
+    process.env.OMC_MEMORY = '1';
+  });
+
+  afterEach(() => {
+    if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = savedOmcHome;
+  });
+
+  // One decision of this project, one team copy (its project copy removed), and one library entry, all about the same port.
+  function seedGroups(): void {
+    createEntry(root, { title: 'Own port', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+    const team = createEntry(root, { title: 'Team port', body: 'Team reservations use port 6060.', decidedOn: '2026-11-10' });
+    shareEntry(root, team.id);
+    rmSync(team.path);
+    createEntry(globalWikiOf(root), { title: 'Library port', body: 'Reservations use port 7070 everywhere.', decidedOn: '2026-11-10' });
+  }
+
+  /** Runs fn with the environment variables set as given (undefined unsets one), then puts back the values they had. */
+  async function withEnv<T>(env: Record<string, string | undefined>, fn: () => Promise<T>): Promise<T> {
+    const saved = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
+    for (const [name, value] of Object.entries(env)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    try {
+      return await fn();
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  }
+
+  async function search(query: string, extra: MemoryArgs = {}) {
+    const { recallSearch } = await recall();
+    return recallSearch({ query, workingDirectory: root, ...extra });
+  }
+
+  it('orders this project first, then the team and the library, and labels each hit', async () => {
+    seedGroups();
+
+    const result = await search(QUERY_PORT);
+
+    expect(result.hits.map((hit) => hit.label)).toEqual(['project', 'team', 'global']);
+    expect(result.hits.map((hit) => hit.text).join('\n')).toContain('port 7070');
+  });
+
+  it('finds the same three groups without SQLite, from the files', async () => {
+    seedGroups();
+    process.env.OMC_TEST_SQLITE_NO_FTS5 = '1';
+
+    const result = await search(QUERY_PORT);
+
+    expect(result.hits.map((hit) => hit.label)).toEqual(['project', 'team', 'global']);
+  });
+
+  it('answers as_of with the decision in force on that day, and the replacement from its own day', async () => {
+    const ref = createEntry(root, { title: 'Port rule', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+    const before = readEntry(root, ref.id);
+    if (before === null) throw new Error('the decision was not written');
+    replaceEntry(
+      root,
+      ref.id,
+      { title: 'Port rule two', body: 'Reservations keep port 9090.', decidedOn: '2026-11-15' },
+      { expectedRevision: before.revision, expectedSha256: before.sha256, requestId: 'replace-port-rule' },
+    );
+    const textOf = async (extra: MemoryArgs) => (await search(QUERY_PORT, extra)).hits.map((hit) => hit.text).join('\n');
+
+    expect(await textOf({ asOf: '2026-11-14' })).toContain('port 8080');
+    expect(await textOf({ asOf: '2026-11-14' })).not.toContain('port 9090');
+    expect(await textOf({ asOf: '2026-11-15' })).toContain('port 9090');
+    expect(await textOf({ asOf: '2026-11-15' })).not.toContain('port 8080');
+    expect(await textOf({})).toContain('port 9090');
+    expect(await textOf({})).not.toContain('port 8080');
+  });
+
+  it('does not bring back a team copy of a decision that a newer one replaced, on the day of the change', async () => {
+    const ref = createEntry(root, { title: 'Port rule', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+    shareEntry(root, ref.id);
+    const before = readEntry(root, ref.id);
+    if (before === null) throw new Error('the decision was not written');
+    replaceEntry(
+      root,
+      ref.id,
+      { title: 'Port rule two', body: 'Reservations keep port 9090.', decidedOn: '2026-11-15' },
+      { expectedRevision: before.revision, expectedSha256: before.sha256, requestId: 'replace-shared-port-rule' },
+    );
+
+    const result = await search(QUERY_PORT, { asOf: '2026-11-15' });
+    const text = result.hits.map((hit) => hit.text).join('\n');
+
+    expect(text).toContain('port 9090');
+    expect(text).not.toContain('port 8080');
+    expect(result.hits.map((hit) => hit.label)).not.toContain('team');
+  });
+
+  it('reads the wiki of a linked worktree from that worktree, labelled with its branch', async () => {
+    const identity = { GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
+    execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'init'], { cwd: root, env: { ...process.env, ...identity }, stdio: 'ignore', windowsHide: true });
+    const linked = join(realpathSync.native(tempRoot), 'linked-worktree');
+    execFileSync('git', ['worktree', 'add', '-q', '-b', 'feature', linked], { cwd: root, env: { ...process.env, ...identity }, stdio: 'ignore', windowsHide: true });
+    const linkedRoot = realpathSync.native(linked);
+    const home = realpathSync.native(mkdtempSync(join(tempRoot, 'home-')));
+
+    await withEnv({ HOME: home, USERPROFILE: home }, async () => {
+      createEntry(root, { title: 'Own port', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+      // The worktree's own page is written with the memory switch off: with it on, the write goes to the main checkout's wiki.
+      const written = await withEnv({ OMC_MEMORY: undefined }, () => wikiAddTool.handler({
+        title: 'Branch port',
+        content: 'Reservations keep port 7171 on this branch.',
+        workingDirectory: linkedRoot,
+      }));
+      expect(written).not.toMatchObject({ isError: true });
+
+      const { recallSearch } = await recall();
+      const result = await recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: linkedRoot });
+      const text = result.hits.map((hit) => hit.text).join('\n');
+
+      expect(result.scopeErrors).toEqual([]);
+      expect(result.hits.map((hit) => hit.label)).toEqual(['project', 'branch:feature']);
+      expect(text).toContain('port 7171');
+      expect(text).toContain('port 8080');
+    });
+  });
+
+  it('reads the wiki of a folder inside a home directory that is a repository, with no scope error', async () => {
+    const home = realpathSync.native(mkdtempSync(join(tempRoot, 'home-')));
+    execFileSync('git', ['init', '-q', home], { stdio: 'ignore', windowsHide: true });
+    const folder = join(home, 'folder');
+    mkdirSync(folder);
+    const { recallSearch } = await recall();
+
+    const result = await withEnv({ HOME: home, USERPROFILE: home }, async () => {
+      process.chdir(folder);
+      try {
+        createEntry(folder, { title: 'Own port', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+        return await recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: folder });
+      } finally {
+        process.chdir(root);
+      }
+    });
+
+    expect(result.scopeErrors).toEqual([]);
+    expect(result.hits.map((hit) => hit.text).join('\n')).toContain('port 8080');
+  });
+
+  it('says that no decision was recorded before the first one', async () => {
+    createEntry(root, { title: 'Port rule', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+
+    const result = await search(QUERY_PORT, { asOf: '2026-11-09' });
+
+    expect(result.hits).toEqual([]);
+    expect(result.notices).toEqual(['as_of: no decision was recorded on or before 2026-11-09']);
+  });
+
+  it('with refine leaves out the refs already shown and keeps only hits with every query word', async () => {
+    createEntry(root, { title: 'Reservations port', body: 'Reservations keep port 8080.', decidedOn: '2026-12-01' });
+    createEntry(root, { title: 'Deploy rule', body: 'Deploy keeps the reservations port 443.', decidedOn: '2026-12-01' });
+    createEntry(root, { title: 'Reservations', body: 'Reservations open daily.', decidedOn: '2026-12-01' });
+
+    const first = await search(QUERY_PORT);
+    expect(first.hits.length).toBeGreaterThanOrEqual(2);
+    const shown = first.hits[0].ref;
+    const refined = await search(QUERY_PORT, { refine: [shown] });
+
+    expect(refined.hits.map((hit) => hit.ref)).not.toContain(shown);
+    expect(refined.hits.length).toBeGreaterThan(0);
+    for (const hit of refined.hits) {
+      expect(hit.text.toLowerCase()).toContain('reservations');
+      expect(hit.text.toLowerCase()).toContain('port');
+    }
+  });
+
+  it('with about answers only the wiki pages about that file', async () => {
+    createEntry(root, { title: 'Invoice terms', body: 'Invoices are due in 14 days.', about: ['billing.ts'], decidedOn: '2026-12-01' });
+    createEntry(root, { title: 'Invoice shipping', body: 'Invoices ship every month.', about: ['shipping.ts'], decidedOn: '2026-12-01' });
+
+    const result = await search('invoices', { about: 'billing.ts' });
+    const texts = result.hits.map((hit) => hit.text).join('\n');
+
+    expect(texts).toContain('due in 14 days');
+    expect(texts).not.toContain('ship every month');
+    expect(result.hits.every((hit) => hit.scope === 'wiki')).toBe(true);
+  });
+
+  it('leaves another project out until it is consented, then labels its hit with the project', async () => {
+    createEntry(root, { title: 'Own port', body: 'Reservations keep port 8080.', decidedOn: '2026-12-01' });
+    const foreign = realpathSync.native(mkdtempSync(join(tempRoot, 'foreign-')));
+    execFileSync('git', ['init', '-q'], { cwd: foreign });
+    createEntry(foreign, { title: 'Foreign port', body: 'Reservations of a foreign client use port 5555.', decidedOn: '2026-12-01' });
+    await refreshIndex(foreign);
+
+    const refused = await search(QUERY_PORT);
+    expect(refused.hits.map((hit) => hit.text).join('\n')).not.toContain('5555');
+    expect(refused.notices).toEqual(['other projects: not searched']);
+
+    grantProjectConsent(foreign);
+    const consented = await search(QUERY_PORT);
+    const labelled = consented.hits.find((hit) => hit.label?.startsWith('project:'));
+
+    expect(labelled?.text).toContain('5555');
+    expect(consented.notices).toEqual([]);
+  });
+
+  it('names the pages linked to a hit on their own lines, and a neighbour takes no place of a hit', async () => {
+    const a = createEntry(root, { title: 'Reservations port', body: 'Reservations keep port 8080.', decidedOn: '2026-12-01' });
+    const b = createEntry(root, { title: 'Deploy rule', body: 'Deploy waits for the port freeze.', decidedOn: '2026-12-01' });
+    linkPage(root, { page: a.id, rel: 'depends_on', to: b.id, evidence: 'Reservations keep port 8080.' });
+
+    const result = await search(QUERY_PORT);
+
+    expect(result.hits.map((hit) => hit.ref)).toContain(`wiki:${a.id.replace(/\.md$/, '')}`);
+    expect(result.neighbors.some((line) => line.includes(a.id) && line.includes(b.id))).toBe(true);
+    const { formatRecall } = await recall();
+    expect(formatRecall(QUERY_PORT, result)).toContain('neighbor: ');
+  });
+
+  it('adds the memory arguments to the schema only under OMC_MEMORY=1', () => {
+    delete process.env.OMC_MEMORY;
+    const off = buildAllTools(ON).find((tool) => tool.name === 'recall_search');
+    expect(Object.keys(off?.schema ?? {})).not.toContain('as_of');
+
+    process.env.OMC_MEMORY = '1';
+    const on = buildAllTools(ON).find((tool) => tool.name === 'recall_search');
+    expect(Object.keys(on?.schema ?? {})).toEqual(expect.arrayContaining(['about', 'as_of', 'refine', 'projects']));
   });
 });
