@@ -25,7 +25,7 @@ import {
 import { fetchRemoteBranch, type RemoteBranchResult, type RemoteBranchSpec } from './remote-branch.js';
 import { acceptHostFile, leaderFilesFor, type LeaderFileCache, type RemoteTextRewrite } from './remote-leader-files.js';
 import { readRemoteLink, writeRemoteLink, type RemoteLinkRecord } from './remote-link.js';
-import { resolveInside, sha256Of } from './remote-files.js';
+import { isWirePath, resolveInside, sha256Of } from './remote-files.js';
 import { isRemoteHostFile, REMOTE_FILE_MAX_BYTES, REMOTE_WORKER_ID_PATTERN, type RemoteLaunchSpec } from './remote-protocol.js';
 import { SSH_LIFE_ARGS, transfer, type TransferReply } from './remote-transfer.js';
 import {
@@ -294,10 +294,12 @@ class RemoteBridge {
   private readonly heldApi: HeldApi[] = [];
   /** A scan waits in the queue; a tick that falls meanwhile does not queue another scan. */
   private scanWaiting = false;
-  /** Set when the worker's branch is on another branch on the host: the sync ends once the step that found it is done. */
+  /** Set when the last fetch found the worker's branch on another branch on the host. The sync ends once the agent has ended; a fetch that succeeds clears it. */
   private branchSwitched: RemoteError | undefined;
   /** The launch attempt of the panel: a run has ended for the panel when the host reports this attempt. */
   private panelAttempt = '';
+  /** The run the host reported alive under a launch attempt, such as an agent of an older attempt that the panel found running. Its end ends the panel too. */
+  private liveRun: { run: number; attempt: string } | undefined;
   /** The sha256 of the leader files by path, so a scan reads only the files that may have changed. */
   private readonly leaderCache: LeaderFileCache = new Map();
 
@@ -499,9 +501,12 @@ class RemoteBridge {
     this.rejectDone(error);
   }
 
-  /** Ends the sync when the worker is on another branch on the host: a retry cannot bring its head in. Returns whether it ended. */
+  /**
+   * Ends the sync when the worker is on another branch on the host and its agent has ended: a retry cannot bring its head in. While the
+   * agent lives, it can switch the branch back, so the sync goes on. Returns whether it ended.
+   */
   private endIfBranchSwitched(): boolean {
-    if (this.branchSwitched === undefined) return false;
+    if (this.branchSwitched === undefined || this.state?.alive !== false) return false;
     this.fail(this.branchSwitched);
     return true;
   }
@@ -611,14 +616,21 @@ class RemoteBridge {
     if (changed) await this.saveLinkQuietly();
     for (const item of this.deferred.splice(0)) await this.onHostFile(item);
     if (this.endIfBranchSwitched()) return;
-    // A panel ends its sync on the run of its own launch. Another run is one that ended before the panel started it.
-    if (runStarted(line) && !line.alive && line.drained && (this.untilDrained || line.launch_attempt_id === this.panelAttempt)) {
+    if (runStarted(line) && line.alive) this.liveRun = { run: line.run, attempt: line.launch_attempt_id };
+    // A panel ends its sync on the run of its own launch, or on a run it found alive. Another run ended before the panel saw it.
+    if (runStarted(line) && !line.alive && line.drained && (this.untilDrained || this.isPanelRun(line))) {
       await this.finalFetch(line.head);
       if (this.endIfBranchSwitched()) return;
       await this.complete(exitCodeOf(line.exit));
       return;
     }
     this.maybeFirstSync();
+  }
+
+  /** Whether a run that has ended is one of this panel: the run of its own launch attempt, or the run it found alive under the same number and attempt. */
+  private isPanelRun(line: HostLine<'state'>): boolean {
+    if (line.launch_attempt_id === this.panelAttempt) return true;
+    return this.liveRun !== undefined && this.liveRun.run === line.run && this.liveRun.attempt === line.launch_attempt_id;
   }
 
   private async onHostFile(line: HostFileLine): Promise<void> {
@@ -660,6 +672,7 @@ class RemoteBridge {
   }
 
   private async receiveOut(line: HostLine<'out'>, state: WireState): Promise<string | undefined> {
+    if (!isWirePath(line.path)) return 'the file name cannot be sent: it has a backslash, a colon or a NUL, or an empty, . or .. part';
     if (!isRemoteHostFile(this.spec.worker, line.path)) return 'the host may not send this path for the worker';
     if (line.size > REMOTE_FILE_MAX_BYTES) return 'the file is larger than 64 MiB';
     const fetched = await this.fetchOut(line.path, line.sha256);
@@ -799,6 +812,7 @@ class RemoteBridge {
     if (head === '') return { fetched_head: this.link.fetched_head };
     const worker = await readWorker(this.spec, this.cwd);
     const result = await fetchRemoteBranch(this.branchSpec(worker.info), head);
+    this.branchSwitched = undefined;
     if (result.error !== undefined) {
       this.link = { ...this.link, last_error: result.error.message };
       if (result.error.code === 'remote_branch_switched') this.branchSwitched = fatal(result.error.code, result.error.message);

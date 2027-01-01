@@ -114,6 +114,10 @@ function serve(rest) {
     return;
   }
   if (head.op === 'worker_get') {
+    if (/[\\:]/.test(head.path)) {
+      process.stdout.write(JSON.stringify({ event: 'error', code: 'bad_request', message: 'a file path must be relative' }) + '\n', () => process.exit(0));
+      return;
+    }
     const bytes = fs.readFileSync(process.env.FAKE_SSH_FILE);
     const header = { event: 'file', size: bytes.length, sha256: crypto.createHash('sha256').update(bytes).digest('hex') };
     process.stdout.write(Buffer.concat([Buffer.from(JSON.stringify(header) + '\n'), bytes]), () => process.exit(0));
@@ -666,6 +670,28 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     expect(sentLines()).toContainEqual(expect.objectContaining({ event: 'stored', path }));
   });
 
+  it('refuses an out file whose name has a colon, and still stores the verdict that comes with it', async () => {
+    const { second } = setupRepo();
+    const bytes = Buffer.from('report bytes\n');
+    writeFileSync(join(base, 'served.txt'), bytes);
+    process.env.FAKE_SSH_FILE = join(base, 'served.txt');
+    const badPath = `workers/${WORKER}/files/out/report-03:00.md`;
+    const verdictPath = `workers/${WORKER}/verdict-1-${ATTEMPT}.json`;
+    const verdict = Buffer.from(JSON.stringify({ role: 'executor', task_id: '1', verdict: 'approve', summary: 'done', findings: [] }));
+    hostLines([
+      { event: 'out', path: badPath, size: bytes.length, sha256: sha256Of(bytes) },
+      ...fileLines(verdictPath, verdict),
+      state({ run: 1, alive: false, drained: true, head: second, exit: { code: 0, reason: 'agent_exited' } }),
+    ]);
+    const { clock } = manualClock();
+
+    expect(await syncRemoteWorker(writeSpec(), { cwd: base, clock })).toBe(0);
+    expect(sentLines()).toContainEqual(expect.objectContaining({ event: 'stored', path: badPath, rejected: expect.any(String) }));
+    expect(existsSync(join(teamStateRoot(base, TEAM), badPath))).toBe(false);
+    expect(sentLines()).toContainEqual(expect.objectContaining({ event: 'stored', path: verdictPath }));
+    expect(existsSync(join(teamStateRoot(base, TEAM), 'workers', WORKER, `verdict-1-${ATTEMPT}.json`))).toBe(true);
+  });
+
   it('calls onFirstSync once, after the host has stored the leader files', async () => {
     connections(
       { lines: [state({ run: 1, alive: true, drained: false })], echoStored: true, exitOnPing: true },
@@ -826,6 +852,54 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     expect(await syncRemoteWorker(writeSpec(), { cwd: base, clock, launchAttemptId: 'attempt-2' })).toBe(5);
   });
 
+  it('ends a panel on the drained run of an agent it found alive under an older attempt', async () => {
+    const older = 'attempt-older';
+    hostLines([
+      state({ run: 1, launch_attempt_id: older, alive: true, drained: false }),
+      state({ run: 1, launch_attempt_id: older, alive: false, drained: true, exit: { code: 4, reason: 'agent_exited' } }),
+    ]);
+    const { clock } = manualClock();
+
+    expect(await syncRemoteWorker(writeSpec(), { cwd: base, clock })).toBe(4);
+  });
+
+  it('ends a panel started with an expected attempt on the drained run it found alive', async () => {
+    const older = 'attempt-older';
+    hostLines([
+      state({ run: 1, launch_attempt_id: older, alive: true, drained: false }),
+      state({ run: 1, launch_attempt_id: older, alive: false, drained: true, exit: { code: 4, reason: 'agent_exited' } }),
+    ]);
+    const { clock } = manualClock();
+
+    expect(await syncRemoteWorker(writeSpec({ expect_attempt_id: older }), { cwd: base, clock })).toBe(4);
+  });
+
+  it('keeps the run it found alive on a lost connection, and ends on its drained run on the next one', async () => {
+    const older = 'attempt-older';
+    connections(
+      { lines: [state({ run: 1, launch_attempt_id: older, alive: true, drained: false })], exit: true },
+      { lines: [state({ run: 1, launch_attempt_id: older, alive: false, drained: true, exit: { code: 4, reason: 'agent_exited' } })] },
+    );
+    const { clock, fire, active } = manualClock();
+
+    const run = syncRemoteWorker(writeSpec(), { cwd: base, clock });
+    await passRetryPause(fire, active);
+
+    expect(await run).toBe(4);
+  });
+
+  it('does not end a panel on a drained run of an attempt it saw alive under another run number', async () => {
+    const older = 'attempt-older';
+    hostLines([
+      state({ run: 1, launch_attempt_id: older, alive: true, drained: false }),
+      state({ run: 2, launch_attempt_id: older, alive: false, drained: true, exit: { code: 6, reason: 'agent_exited' } }),
+      state({ run: 3, alive: false, drained: true, exit: { code: 7, reason: 'agent_exited' } }),
+    ]);
+    const { clock } = manualClock();
+
+    expect(await syncRemoteWorker(writeSpec(), { cwd: base, clock })).toBe(7);
+  });
+
   it('calls onConnected after the first state of each connection', async () => {
     connections(
       { lines: [state({ run: 1, alive: true, drained: false })], exitOnPing: true },
@@ -905,6 +979,29 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
       }),
     ).rejects.toMatchObject({ code: 'superseded' });
     expect(retries).toEqual([]);
+  });
+
+  it('answers a refused completion from another branch, and keeps the sync while the agent lives', async () => {
+    const message = 'the worker works on another branch on the host';
+    const fetched = 'e'.repeat(40);
+    vi.mocked(fetchRemoteBranch)
+      .mockResolvedValueOnce({ fetched_head: null, error: { code: 'remote_branch_switched', message } })
+      .mockResolvedValueOnce({ fetched_head: fetched });
+    writeTask('in_progress');
+    setWorkerState({ head: 'c'.repeat(40) });
+    const args = { team_name: TEAM, task_id: '1', from: 'in_progress', to: 'completed', claim_token: TOKEN };
+    hostLines([
+      ...apiLines(1, API_ID, 'transition-task-status', args),
+      state({ run: 1, alive: true, drained: false }),
+      ...apiLines(2, SECOND_SEND_ID, 'transition-task-status', args),
+      state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } }),
+    ]);
+    const { clock } = manualClock();
+
+    expect(await syncRemoteWorker(writeSpec(), { cwd: base, clock })).toBe(0);
+    expect(replyEnvelope(API_ID)).toMatchObject({ ok: false, error: { code: 'remote_branch_switched', message } });
+    expect(replyEnvelope(SECOND_SEND_ID)).toMatchObject({ ok: true });
+    expect(taskStatus()).toBe('completed');
   });
 
   it('ends the sync with remote_branch_switched and does not store the verdict it names', async () => {
