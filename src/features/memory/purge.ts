@@ -591,4 +591,3 @@ function hasApproval(target: PurgeTarget): boolean {
   const project = resolveProject(target.root);
   return project !== null && hasApprovalUnder(projectStorageKey(project), target.id);
 }
-</content>
