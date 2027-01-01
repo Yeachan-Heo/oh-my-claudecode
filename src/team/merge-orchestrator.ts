@@ -2538,6 +2538,16 @@ function fastForwardLeaderWorktree(
     gitOutputWithEnv(leaderWt, mergeEnv, ...args, 'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', mergeCommit);
   } catch (err) {
     const mergeError = gitErrorText(err);
+    // Git can fail after a hook (with too much output) moved the ref and checkout. The publication landed then;
+    // report it so the caller keeps its recovery state and fans out, instead of dropping the pending record as blocked.
+    let landed = false;
+    try {
+      gitOutput(repoRoot, 'merge-base', '--is-ancestor', '--', mergeCommit, gitRevParseHead(repoRoot, leaderBranch));
+      landed = true;
+    } catch {
+      // Status 1 means Git did not move the branch; any other failure keeps the original blocked report.
+    }
+    if (landed) return { status: 'advanced' };
     const after = leaderCheckoutState(leaderWt);
     const leftover = before === undefined || after === undefined || before !== after
       ? `\nThe leader branch did not move. Merged changes from ${mergeCommit} may be left in the leader's files and index; ` +

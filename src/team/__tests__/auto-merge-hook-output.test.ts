@@ -6,6 +6,32 @@ import { git, useMergeFixture } from './helpers/merge-fixture.js';
 
 const MIB = 1024 * 1024;
 
+describe('output of a post-merge hook with the leader branch checked out', () => {
+  const context = useMergeFixture();
+  const { start, drain, ancestryStatus, events, installGitHook } = context;
+  let fixture: typeof context.fixture;
+
+  beforeEach(() => {
+    ({ fixture } = context);
+  });
+
+  it('keeps fan-out when the hook exceeds the output limit after the ref moved', async () => {
+    const [worker, receiver] = fixture.workers;
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    await handle.registerWorker(receiver.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    installGitHook('post-merge', `head -c ${257 * MIB} /dev/zero || exit 1`);
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(ancestryStatus(sha, receiver.branch)).toBe(0);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded', worker: worker.name }));
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  }, 60_000);
+});
+
 describe('output of a post-merge hook that runs without a leader checkout', () => {
   const context = useMergeFixture();
   const { start, ancestryStatus, events, installGitHook } = context;

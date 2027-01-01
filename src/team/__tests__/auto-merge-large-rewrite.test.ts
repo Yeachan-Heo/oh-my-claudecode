@@ -7,7 +7,7 @@ import { createGitFixture, type GitFixture } from './helpers/git-fixture.js';
 
 const SIZE = 1_000;
 const LIMIT_MS = 5_000;
-const block = (line: (i: number) => string): string => Array.from({ length: SIZE }, (_, i) => `${line(i)}\n`).join('');
+const block = (line: (i: number) => string, size = SIZE): string => Array.from({ length: size }, (_, i) => `${line(i)}\n`).join('');
 
 describe('a large rewrite of dropped leader lines', () => {
   let fixture: GitFixture;
@@ -27,11 +27,7 @@ describe('a large rewrite of dropped leader lines', () => {
     git(cwd, 'commit', '-qm', 'Update x.ts');
   };
 
-  // Comparing each pair of lines took minutes here. The limit is far above the time that the lookup needs, also on a busy machine.
-  it.each([
-    ['that the leader dropped', false],
-    ['that the leader first removed in another commit', true],
-  ])(`does not block the merge loop for a worker that rewrote ${SIZE} lines %s`, async (_name, undone) => {
+  const pollRewrite = async (size: number, undone: boolean, ownLine: (i: number) => string): Promise<number> => {
     const { repoRoot, leaderBranch } = fixture;
     const worker = fixture.workers[0]!;
     const cwd = worker.worktreePath;
@@ -44,9 +40,9 @@ describe('a large rewrite of dropped leader lines', () => {
     });
     await handle.registerWorker(worker.name, base);
     await handle.pollOnce();
-    commit(repoRoot, block((i) => `const leaderValue${i} = computeLeader(${i});`));
+    commit(repoRoot, block((i) => `const leaderValue${i} = computeLeader(${i});`, size));
     git(cwd, 'merge', '-q', '--ff-only', leaderBranch);
-    commit(cwd, block((i) => `export let mine${i} = [${i}, own${i}];`));
+    commit(cwd, block(ownLine, size));
     if (undone) {
       commit(repoRoot, '');
       git(cwd, 'merge', '-q', '-s', 'ours', '--no-edit', leaderBranch);
@@ -58,6 +54,18 @@ describe('a large rewrite of dropped leader lines', () => {
     await handle.drainAndStop();
 
     expect(git(repoRoot, 'show', `${leaderBranch}:x.ts`)).not.toContain('computeLeader');
-    expect(time).toBeLessThan(LIMIT_MS);
+    return time;
+  };
+
+  // Comparing each pair of lines took minutes here. The limit is far above the time that the lookup needs, also on a busy machine.
+  it.each([
+    ['that the leader dropped', false],
+    ['that the leader first removed in another commit', true],
+  ])(`does not block the merge loop for a worker that rewrote ${SIZE} lines %s`, async (_name, undone) => {
+    expect(await pollRewrite(SIZE, undone, (i) => `export let mine${i} = [${i}, own${i}];`)).toBeLessThan(LIMIT_MS);
+  }, 600_000);
+
+  it('does not scan the common `const` bucket for a large rewrite that keeps the same keywords on both sides', async () => {
+    expect(await pollRewrite(4_000, false, (i) => `const mine${i} = [${i}, own${i}];`)).toBeLessThan(LIMIT_MS);
   }, 600_000);
 });
