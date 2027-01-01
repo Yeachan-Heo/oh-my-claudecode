@@ -316,8 +316,10 @@ export function renderRecoveryContinuationInstruction(instruction: RecoveryConti
     `You own adopted task ${instruction.taskId} at checkpoint sequence ${instruction.sequence}.`,
     'Resume only from this owner-provided safe boundary; do not claim the task again or alter its lifecycle ownership.',
     `Checkpoint payload: \`${JSON.stringify(instruction.resumePayload)}\``,
-    'Before a risky boundary and before yielding, publish the next authenticated checkpoint with this command:',
+    'Each checkpoint replaces the previous one, so the checkpoint you publish must keep the facts of the checkpoint payload above, without its source field, and add your progress.',
+    'First, before other work, and again before a risky boundary and before yielding, publish the next authenticated checkpoint with this command:',
     bashBlock(checkpoint),
+    'If the command reports publication_conflict, publish again with a higher sequence.',
     `Renew the lease before it expires, at least every 10 minutes: \`${renew}\`.`,
   ].join('\n');
 }

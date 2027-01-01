@@ -24,10 +24,12 @@ const environmentIsolation = await vi.hoisted(async () => {
 
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { DEFAULT_TEAM_GOVERNANCE } from '../governance.js';
-import { findPendingOwnedTask, hasCurrentWorkerStartupEvidence, isExactRecoverySidecar } from '../runtime-v2.js';
-import { teamClaimTask, teamCreateTask, teamReopenFailedTask, teamTransitionTaskStatus, teamUpdateTask, teamWriteTaskApproval } from '../team-ops.js';
+import { findPendingOwnedTask, hasCurrentWorkerStartupEvidence, isExactRecoverySidecar, workerTaskStartupFingerprint } from '../runtime-v2.js';
+import { teamClaimTask, teamCreateTask, teamPublishTaskRecoveryCheckpoint, teamReopenFailedTask, teamTransitionTaskStatus, teamUpdateTask, teamWriteTaskApproval } from '../team-ops.js';
 import type { RecoverDeadWorkerOwnerInput } from '../runtime-owner-client.js';
-import type { TeamConfig, TeamTask } from '../types.js';
+import { ensureRuntimeCheckpoints } from '../runtime-checkpoint.js';
+import { TeamPaths, absPath } from '../state-paths.js';
+import type { TaskRecoveryCheckpoint, TeamConfig, TeamTask, TeamTaskV2 } from '../types.js';
 
 const teamName = 'recovery-evidence-team';
 const timestamp = '2026-12-20T10:00:00.000Z';
@@ -113,6 +115,154 @@ describe('startup evidence of a claim that finished quickly', () => {
       { taskFingerprint: null, statusFingerprint: 'no-status' },
       'attempt-1',
     )).resolves.toBe(true);
+  });
+});
+
+describe('own checkpoint as worker startup evidence', () => {
+  let cwd: string;
+
+  beforeEach(async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-recovery-checkpoint-evidence-'));
+    await writeTeamConfig(cwd);
+  });
+
+  afterEach(async () => {
+    restoreEnv('OMC_WORKER_LAUNCH_ATTEMPT_ID', undefined);
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  async function readTaskFile(): Promise<TeamTaskV2> {
+    return JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(teamName, 'task-1')), 'utf8')) as TeamTaskV2;
+  }
+
+  async function writeTaskFile(task: TeamTaskV2): Promise<void> {
+    await writeFile(absPath(cwd, TeamPaths.taskFile(teamName, task.id)), JSON.stringify(task, null, 2), 'utf8');
+  }
+
+  /** Claims task-1 as worker-1 in the given launch attempt and returns the claim token. */
+  async function claimFirstTask(launchAttemptId: string): Promise<string> {
+    process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID = launchAttemptId;
+    await teamCreateTask(teamName, { subject: 'Long task', description: 'takes a while', status: 'pending' }, cwd);
+    const claimed = await teamClaimTask(teamName, 'task-1', 'worker-1', null, cwd);
+    if (!claimed.ok) throw new Error(`claim failed: ${claimed.error}`);
+    return claimed.claimToken;
+  }
+
+  /** Publishes worker-1's checkpoint under the given claim token at the task's current version. */
+  async function publishCheckpoint(claimToken: string, sequence: number) {
+    const task = await readTaskFile();
+    const published = await teamPublishTaskRecoveryCheckpoint({
+      teamName,
+      taskId: 'task-1',
+      workerName: 'worker-1',
+      taskVersion: task.version,
+      claimToken,
+      sequence,
+      resumePayload: { cursor: sequence },
+    }, cwd);
+    if (!published.ok) throw new Error(`publish failed: ${published.error}`);
+    return published;
+  }
+
+  /** Adoption hands task-1 to worker-1 under a new claim in a new attempt, and moves the version by two. */
+  async function adoptTask(resumed: { path: string; checkpoint: TaskRecoveryCheckpoint }): Promise<void> {
+    const task = await readTaskFile();
+    await writeTaskFile({
+      ...task,
+      claim: { owner: 'worker-1', token: 'successor-token', leased_until: '2099-01-01T00:00:00.000Z', launch_attempt_id: 'attempt-2' },
+      version: task.version + 2,
+      recovery_adoption: {
+        recovery_id: 'recovery-a',
+        request_id: 'request-a',
+        continuation_sequence: resumed.checkpoint.sequence,
+        checkpoint_path: resumed.path,
+        checkpoint_hash: resumed.checkpoint.resume_payload_hash,
+        replacement_worker: 'worker-1',
+        replacement_generation: 1,
+        adopted_at: timestamp,
+      },
+    });
+  }
+
+  /** Re-binds the same claim to a new launch attempt, as a repeated adoption does, and moves the version by one. */
+  async function rebindClaim(launchAttemptId: string): Promise<void> {
+    const task = await readTaskFile();
+    await writeTaskFile({ ...task, claim: { ...task.claim!, launch_attempt_id: launchAttemptId }, version: task.version + 1 });
+  }
+
+  /** The baseline a startup records, taken from the task as it stands: only evidence written after it can prove the start. */
+  async function startupEvidence(workerName: string, launchAttemptId: string): Promise<boolean> {
+    const baseline = { taskFingerprint: workerTaskStartupFingerprint(await readTaskFile()), statusFingerprint: 'no-status' };
+    return hasCurrentWorkerStartupEvidence(teamName, workerName, 'task-1', cwd, baseline, launchAttemptId);
+  }
+
+  it('accepts a checkpoint the worker published under its current claim, though the baseline already shows the claim', async () => {
+    const claimToken = await claimFirstTask('attempt-1');
+    await publishCheckpoint(claimToken, 1);
+
+    await expect(startupEvidence('worker-1', 'attempt-1')).resolves.toBe(true);
+  });
+
+  it('does not accept a claim without its own checkpoint when the baseline already shows the claim', async () => {
+    await claimFirstTask('attempt-1');
+
+    await expect(startupEvidence('worker-1', 'attempt-1')).resolves.toBe(false);
+  });
+
+  it('does not accept the checkpoint an adoption resumed from', async () => {
+    const claimToken = await claimFirstTask('attempt-1');
+    await adoptTask(await publishCheckpoint(claimToken, 1));
+
+    await expect(startupEvidence('worker-1', 'attempt-2')).resolves.toBe(false);
+  });
+
+  it('accepts the successor checkpoint published after adoption, with the baseline taken after that publication', async () => {
+    const claimToken = await claimFirstTask('attempt-1');
+    await adoptTask(await publishCheckpoint(claimToken, 1));
+    await publishCheckpoint('successor-token', 2);
+
+    await expect(startupEvidence('worker-1', 'attempt-2')).resolves.toBe(true);
+  });
+
+  it('does not accept the successor checkpoint once the same claim is rebound to a newer attempt', async () => {
+    const claimToken = await claimFirstTask('attempt-1');
+    await adoptTask(await publishCheckpoint(claimToken, 1));
+    await publishCheckpoint('successor-token', 2);
+    await rebindClaim('attempt-3');
+
+    await expect(startupEvidence('worker-1', 'attempt-3')).resolves.toBe(false);
+    await expect(startupEvidence('worker-1', 'attempt-2')).resolves.toBe(false);
+  });
+
+  it('does not accept a checkpoint of another worker', async () => {
+    const claimToken = await claimFirstTask('attempt-1');
+    await publishCheckpoint(claimToken, 1);
+
+    await expect(startupEvidence('worker-2', 'attempt-1')).resolves.toBe(false);
+  });
+
+  it('does not accept a checkpoint of another launch attempt', async () => {
+    const claimToken = await claimFirstTask('attempt-1');
+    await publishCheckpoint(claimToken, 1);
+
+    await expect(startupEvidence('worker-1', 'attempt-9')).resolves.toBe(false);
+  });
+
+  it('does not accept the checkpoint the runtime wrote for the stopped worker under its current claim', async () => {
+    await claimFirstTask('attempt-1');
+    await expect(ensureRuntimeCheckpoints(teamName, 'worker-1', cwd, 'worker_stopped')).resolves.toMatchObject([
+      { ok: true, action: 'published', sequence: 1 },
+    ]);
+
+    await expect(startupEvidence('worker-1', 'attempt-1')).resolves.toBe(false);
+  });
+
+  it('accepts the worker checkpoint published after the runtime checkpoint of its stop', async () => {
+    const claimToken = await claimFirstTask('attempt-1');
+    await ensureRuntimeCheckpoints(teamName, 'worker-1', cwd, 'worker_stopped');
+    await publishCheckpoint(claimToken, 2);
+
+    await expect(startupEvidence('worker-1', 'attempt-1')).resolves.toBe(true);
   });
 });
 

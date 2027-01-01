@@ -492,6 +492,29 @@ describe('worker-bootstrap', () => {
       expect(recovery).not.toContain('<claim_token>');
     });
 
+    it('tells adopted workers to publish the next checkpoint before other work', () => {
+      const recovery = renderRecoveryContinuationInstruction({ teamName: 'test-team', workerName: 'worker-1',
+        taskId: '1', taskVersion: 7, claimToken: 'claim-token', sequence: 4, resumePayload: { cursor: 3 } });
+      expect(recovery).toContain('First, before other work, and again before a risky boundary and before yielding, publish the next authenticated checkpoint with this command:');
+      expect(recovery).toMatch(/publish the next authenticated checkpoint with this command:\n```bash\n/);
+      expect(recovery.indexOf('First, before other work')).toBeLessThan(recovery.indexOf('write-task-checkpoint'));
+    });
+
+    it('tells adopted workers that each checkpoint replaces the previous one and must keep the payload facts', () => {
+      const recovery = renderRecoveryContinuationInstruction({ teamName: 'test-team', workerName: 'worker-1',
+        taskId: '1', taskVersion: 7, claimToken: 'claim-token', sequence: 4, resumePayload: { cursor: 3 } });
+      expect(recovery).toContain('Each checkpoint replaces the previous one, so the checkpoint you publish must keep the facts of the checkpoint payload above, without its source field, and add your progress.');
+      expect(recovery.indexOf('Each checkpoint replaces')).toBeLessThan(recovery.indexOf('First, before other work'));
+      expect(recovery.indexOf('Checkpoint payload:')).toBeLessThan(recovery.indexOf('Each checkpoint replaces'));
+    });
+
+    it('tells adopted workers to publish again with a higher sequence after a publication conflict', () => {
+      const recovery = renderRecoveryContinuationInstruction({ teamName: 'test-team', workerName: 'worker-1',
+        taskId: '1', taskVersion: 7, claimToken: 'claim-token', sequence: 4, resumePayload: { cursor: 3 } });
+      expect(recovery).toContain('If the command reports publication_conflict, publish again with a higher sequence.');
+      expect(recovery.indexOf('write-task-checkpoint')).toBeLessThan(recovery.indexOf('publication_conflict'));
+    });
+
     it('renders plugin-safe CLI lifecycle examples when omc is unavailable in plugin installs', () => {
       process.env.CLAUDE_PLUGIN_ROOT = '/plugin-root';
       process.env.PATH = '';

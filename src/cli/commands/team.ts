@@ -2236,6 +2236,12 @@ function isBackOutcome(outcome: WakeWorkerOutcome): boolean {
   return outcome === 'resumed' || outcome === 'fresh';
 }
 
+/** The reason of a helper, with its original cause in brackets beside it; a cause that repeats the reason is not shown. */
+function wakeReasonText(worker: WakeReportWorker): string | null {
+  if (worker.cause === undefined || worker.cause === worker.reason) return worker.reason;
+  return worker.reason === null ? worker.cause : `${worker.reason} (${worker.cause})`;
+}
+
 /** One line per helper: its outcome, the task it was in, and why it is not back or what it last saved. */
 function wakeWorkerLine(worker: WakeReportWorker): string {
   const task = worker.task_id === null
@@ -2244,7 +2250,7 @@ function wakeWorkerLine(worker: WakeReportWorker): string {
   const saved = worker.last_saved === null
     ? null
     : `last saved: ${worker.last_saved}${worker.last_saved_at === null ? '' : ` (${clockOf(worker.last_saved_at)})`}`;
-  const detail = [worker.reason, saved].filter((part): part is string => part !== null).join('  ');
+  const detail = [wakeReasonText(worker), saved].filter((part): part is string => part !== null).join('  ');
   return `${worker.name.padEnd(8)}  ${WAKE_OUTCOME_LABEL[worker.outcome].padEnd(14)}  ${task.padEnd(22)}  ${detail}`.trimEnd();
 }
 

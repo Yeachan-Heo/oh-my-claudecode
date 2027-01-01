@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -41,12 +41,22 @@ const REAL_TMUX = process.platform !== 'win32' && tmuxRuns();
 // written to `env.json` at start. FAKE_BACKGROUND leaves background work running on /exit; FAKE_IGNORE_EXIT ignores /exit;
 // FAKE_EXIT_DELAY_MS ends after a delay; FAKE_APPEND_ON_EXIT adds text after /exit; FAKE_FAIL_RESUME exits at once on --resume;
 // FAKE_VANISH_ROW makes the row of a resumed process disappear on its first read. FAKE_SWALLOW_ENTER ignores Enter; FAKE_DIALOG
-// opens a dialog with text in its field on /exit, and background work stays running.
+// opens a dialog with text in its field on /exit, and background work stays running. Every start, exit and uncaught error is
+// appended to stand-in.log in the state folder.
 const FAKE_CLAUDE = `#!${process.execPath}
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
 const state = process.env.FAKE_CLAUDE_STATE;
+function log(line) {
+  fs.appendFileSync(path.join(state, 'stand-in.log'), line + '\\n');
+}
+process.on('uncaughtException', (error) => {
+  log('uncaught ' + error.stack);
+  process.exit(1);
+});
+process.on('exit', (code) => log('exit ' + code));
+log('start ' + process.argv.slice(2).join(' '));
 const rows = path.join(state, 'rows');
 fs.mkdirSync(rows, { recursive: true });
 if (process.argv[2] === '--version') {
@@ -135,9 +145,9 @@ function submit() {
 process.stdin.on('data', (chunk) => {
   fs.appendFileSync(path.join(state, 'keys'), chunk);
   for (const ch of chunk.toString('utf8')) {
-    if (ch === '\r' || ch === '\n') {
+    if (ch === '\\r' || ch === '\\n') {
       if (!process.env.FAKE_SWALLOW_ENTER) submit();
-    } else if (ch === '\x7f' || ch === '\b') buffer = buffer.slice(0, -1);
+    } else if (ch === '\\x7f' || ch === '\\b') buffer = buffer.slice(0, -1);
     else if (ch !== '\\x1b') buffer += ch;
   }
   if (process.env.FAKE_APPEND_ON_EXIT && buffer === '/exit') buffer += ' x';
@@ -232,17 +242,47 @@ function rowFileOf(sessionId: string): string | null {
   return null;
 }
 
-/** The pid of the session's claude once its row is written and its field is drawn in the pane. */
+/** The pane's screen now, or the reason it cannot be read: the tmux server may already be gone. */
+function paneScreen(paneId: string): string {
+  try {
+    return capture(paneId);
+  } catch (error) {
+    return `(pane not captured: ${error instanceof Error ? error.message : String(error)})`;
+  }
+}
+
+/**
+ * What the stand-in left behind: its own log, the PATH lookup of claude, and a direct run of its --version. The log is read
+ * before the run, so the run's own lines do not hide the start that failed.
+ */
+function standInReport(): string {
+  const logFile = join(state, 'stand-in.log');
+  const log = existsSync(logFile) ? readFileSync(logFile, 'utf8').trim() : '(none: the stand-in never started)';
+  const lookup = spawnSync('sh', ['-c', 'command -v claude'], { encoding: 'utf8', env: testEnv(), windowsHide: true });
+  const run = spawnSync(join(bin, 'claude'), ['--version'], { encoding: 'utf8', env: testEnv(), timeout: 10_000, windowsHide: true });
+  return [
+    `stand-in log:\n${log}`,
+    `PATH lookup: ${lookup.status === 0 ? lookup.stdout.trim() : `exit ${lookup.status}, stderr: ${lookup.stderr.trim() || '(empty)'}`}`,
+    `stand-in --version: exit ${run.status ?? `signal ${run.signal}`}, stderr:\n${run.stderr.trim() || '(empty)'}`,
+  ].join('\n');
+}
+
+/**
+ * The pid of the session's claude once its row is written and its field is drawn in the pane. On a timeout the error carries
+ * the last pane screen and the stand-in report, so a failing run shows why claude never became ready.
+ */
 async function claudeReady(sessionId: string, paneId: string): Promise<number> {
+  let screen = '(pane not captured)';
   for (let waited = 0; waited < 15_000; waited += 100) {
+    screen = paneScreen(paneId);
     const file = rowFileOf(sessionId);
-    if (file !== null && tmux(['capture-pane', '-p', '-t', paneId]).includes('─')) {
+    if (file !== null && screen.includes('─')) {
       const row = JSON.parse(readFileSync(file, 'utf8')) as { pid: number };
       return row.pid;
     }
     await delay(100);
   }
-  throw new Error(`no claude for ${sessionId}`);
+  throw new Error(`no claude for ${sessionId}\npane:\n${screen.trimEnd()}\n${standInReport()}`);
 }
 
 function setRowStatus(sessionId: string, status: string): void {

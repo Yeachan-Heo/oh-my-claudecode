@@ -505,10 +505,12 @@ describe('atomicWriteJson', () => {
       process.stdout.write(JSON.stringify({ identity, elapsedMs: Date.now() - startedAt }));
     `;
 
+    // The timeout below is only a hang guard for an unbounded probe. It covers Node startup and module import, so it is
+    // generous; the bound under test is measured inside the child, after the import, by elapsedMs.
     const output = execFileSync(process.execPath, ['--input-type=module', '-e', script, stateLockUrl], {
       encoding: 'utf8',
       env: { ...process.env, NODE_ENV: 'test', PATH: directory },
-      timeout: 1000,
+      timeout: 10_000,
     });
 
     expect(JSON.parse(output)).toMatchObject({ identity: null });

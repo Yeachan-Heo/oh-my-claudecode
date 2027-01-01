@@ -73,6 +73,11 @@ export interface WakeReportWorker {
   missing_env: string[];
   /** Set once a return of this helper reported its list, an empty list included. Absent in reports written before, and while unchecked. */
   missing_env_checked?: true;
+  /**
+   * The original failure of a helper that is not back, kept beside `reason`: the error the recovery returned, then the last transient failure of
+   * a recovery that still runs for it. Absent when it would only repeat `reason`.
+   */
+  cause?: string;
 }
 
 /** Written to `wake-report.json` in the team state root after every helper. */
@@ -338,7 +343,8 @@ async function workerDetails(run: WakeRun, name: string): Promise<Pick<WakeRepor
 /**
  * Records one helper's outcome and writes the report atomically before the next helper starts. A list of missing launch variables the runtime
  * reports replaces the candidates of this process, an empty list included, and marks the row checked. Without that list the row keeps its
- * candidates, unless an earlier return checked them, and `candidates` replaces them unchecked.
+ * candidates, unless an earlier return checked them, and `candidates` replaces them unchecked. Only `cause` given here is kept; any other
+ * record drops the cause of an earlier failure.
  */
 async function settle(
   run: WakeRun,
@@ -347,11 +353,14 @@ async function settle(
   reason: string | null,
   missingEnv?: string[],
   candidates?: string[],
+  cause?: string,
 ): Promise<void> {
   const index = run.report.workers.findIndex((worker) => worker.name === name);
   const next: WakeReportWorker = index < 0
     ? { name, outcome, reason, task_id: null, task_subject: null, last_saved: null, last_saved_at: null, missing_env: [] }
     : { ...run.report.workers[index]!, outcome, reason };
+  delete next.cause;
+  if (cause !== undefined) next.cause = cause;
   if (missingEnv !== undefined) {
     next.missing_env = [...missingEnv];
     next.missing_env_checked = true;
@@ -442,15 +451,28 @@ async function movePaneToParked(run: WakeRun, name: string, pane: string): Promi
     }));
 }
 
-/** Final failure of a helper: its pane moves to the parked record only with proof that the provider is dead. */
+/**
+ * Final failure of a helper: its pane moves to the parked record only with proof that the provider is dead. The reason keeps its meaning; the
+ * cause keeps the error the recovery returned, and the last transient failure of a recovery that still runs for this helper.
+ */
 async function settleFailure(run: WakeRun, name: string, failed: RecoverDeadWorkerV2Result): Promise<void> {
   let reason: string = failed.committed ? 'recovery_not_back' : failed.error;
-  const worker = (await currentConfig(run)).workers.find((candidate) => candidate.name === name);
+  const config = await currentConfig(run);
+  const worker = config.workers.find((candidate) => candidate.name === name);
   if (worker?.parked && worker.pane_id) {
     if (await providerProvenDead(run, worker)) await movePaneToParked(run, name, worker.pane_id);
     else reason = 'worker_process_not_proven_dead';
   }
-  await settle(run, name, 'not_returned', reason, failed.missing_env_names);
+  const active = config.active_recovery;
+  const cause = causeOf(failed, active?.worker_name === name ? active.last_failure : undefined);
+  await settle(run, name, 'not_returned', reason, failed.missing_env_names, undefined, cause === reason ? undefined : cause);
+}
+
+/** The error the recovery returned, then the last transient failure of the recovery still running; undefined when neither is known. */
+function causeOf(failed: RecoverDeadWorkerV2Result, lastFailure: string | undefined): string | undefined {
+  const parts = [failed.committed ? undefined : failed.error, lastFailure]
+    .filter((part): part is string => part !== undefined && part !== '');
+  return parts.length === 0 ? undefined : parts.join(': ');
 }
 
 /**

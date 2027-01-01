@@ -643,7 +643,7 @@ describe('runtime-cli recovery intent cleanup', () => {
     });
   }
 
-  async function seedIntent(cwd: string, requestId: string, recoveryId: string): Promise<string> {
+  async function seedIntent(cwd: string, requestId: string, recoveryId: string, resumeConversation = false): Promise<string> {
     const stateRoot = join(cwd, '.omc', 'state', 'team', 'intent-team');
     if (!existsSync(stateRoot)) {
       await reserveTeamInstance({ teamName: 'intent-team', cwd, instanceId: INSTANCE_ID });
@@ -671,6 +671,7 @@ describe('runtime-cli recovery intent cleanup', () => {
       recovery_id: recoveryId, operation: payload.operation, workspace_hash: workspaceHash,
       payload_hash: canonicalRecoveryPayloadHash(payload), team_name: 'intent-team', worker_name: 'worker-1',
       instance_id: INSTANCE_ID,
+      ...(resumeConversation ? { resume_conversation: true } : {}),
       created_at: new Date().toISOString() }));
     return path;
   }
@@ -896,6 +897,37 @@ describe('runtime-cli recovery intent cleanup', () => {
     },
   );
 
+
+  it('resumes the conversation only when the verified intent records it', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-resume-from-intent-'));
+    try {
+      const requestId = 'request-resume-intent';
+      await seedIntent(cwd, requestId, 'recovery-resume-intent', true);
+      const execute = vi.fn();
+      await handleRecoverDeadWorkerV2Owner({
+        teamName: 'intent-team', cwd, workerName: 'worker-1', requestId, instanceId: INSTANCE_ID,
+      }, execute);
+      expect(execute).toHaveBeenCalledWith(expect.objectContaining({ requestId, resumeConversation: true }));
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('starts fresh when the verified intent lacks the resume mark, whatever the caller passes', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-fresh-from-intent-'));
+    try {
+      const requestId = 'request-fresh-intent';
+      await seedIntent(cwd, requestId, 'recovery-fresh-intent');
+      const execute = vi.fn();
+      await handleRecoverDeadWorkerV2Owner({
+        teamName: 'intent-team', cwd, workerName: 'worker-1', requestId, instanceId: INSTANCE_ID, resumeConversation: true,
+      }, execute);
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(execute.mock.calls[0][0]).not.toHaveProperty('resumeConversation');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 
   it('retains an intent and skips execution for a tuple-matching but incomplete final', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-incomplete-final-'));

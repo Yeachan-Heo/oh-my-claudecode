@@ -416,7 +416,7 @@ describe('wakeTeam', () => {
     expect(calls.map((call) => call.workerName)).toEqual(['worker-1']);
   });
 
-  it('a helper whose death is not proven keeps its pane and its parked record, with the reason worker_process_not_proven_dead', async () => {
+  it('a helper whose death is not proven keeps its pane and its parked record, with the reason worker_process_not_proven_dead and the error as the cause', async () => {
     writeConfig(baseConfig([worker('worker-1', 1, { parked: parked({ pane_id: '%9' }), pane_id: '%5' })]));
     answer = async (input) => failed(input, 'launch_descriptor_unresolvable');
 
@@ -425,7 +425,10 @@ describe('wakeTeam', () => {
     const saved = readConfigFile().workers[0]!;
     expect(saved.pane_id).toBe('%5');
     expect(saved.parked).toMatchObject({ pane_id: '%9' });
-    expect(result.report?.workers[0]).toMatchObject({ reason: 'worker_process_not_proven_dead' });
+    expect(result.report?.workers[0]).toMatchObject({
+      reason: 'worker_process_not_proven_dead',
+      cause: 'launch_descriptor_unresolvable',
+    });
   });
 
   it('a busy recovery ends the loop, and the helpers after it are not attempted', async () => {
@@ -517,6 +520,30 @@ describe('wakeTeam', () => {
     expect(result.report?.workers.map((entry) => [entry.name, entry.outcome, entry.reason])).toEqual([
       ['worker-1', 'not_returned', 'recovery_request_timeout'],
       ['worker-2', 'not_attempted', 'blocked_by:worker-1'],
+    ]);
+    // The cause would only repeat the reason, so the row has none.
+    expect(result.report?.workers[0]).not.toHaveProperty('cause');
+  });
+
+  it('a failed return of a recovery that still runs puts its last transient failure into the cause, and the reason stays', async () => {
+    writeConfig(baseConfig(
+      [worker('worker-1', 1, { parked: parked() }), worker('worker-2', 2, { parked: parked() })],
+      {
+        active_recovery: {
+          request_id: 'r-running', recovery_id: 'rec-running', worker_name: 'worker-1', owner_epoch: 1, owner_nonce: 'n',
+          phase: 'active', state_revision: 1, created_at: NOW, updated_at: NOW,
+          last_failure: 'worker_startup_evidence_missing_pane_busy',
+        },
+      },
+    ));
+    answer = async (input) => failed(input, 'recovery_request_timeout');
+
+    const result = await wakeTeam(teamName, cwd);
+
+    expect(calls.map((call) => call.workerName)).toEqual(['worker-1']);
+    expect(result.report?.workers.map((entry) => [entry.name, entry.outcome, entry.reason, entry.cause])).toEqual([
+      ['worker-1', 'not_returned', 'recovery_request_timeout', 'recovery_request_timeout: worker_startup_evidence_missing_pane_busy'],
+      ['worker-2', 'not_attempted', 'blocked_by:worker-1', undefined],
     ]);
   });
 

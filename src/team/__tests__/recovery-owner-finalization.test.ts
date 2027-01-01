@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { validateRevisionedTeamConfig } from '../monitor.js';
 import { finalizeRecoveryOwnerResult, resolveCommittedRecoveryManifestSync, resolveCommittedRecoveryPaneAttempt, selectRecoveryReplayTasks } from '../runtime-v2.js';
 import type { TeamConfig, TeamTask, WorkerInfo } from '../types.js';
 
@@ -253,6 +254,108 @@ describe('runtime owner recovery finalization', () => {
     });
     expect(finalized).toMatchObject({ outcome: 'commit_unknown', error: 'stale_state_revision' });
     expect(publishFinal).not.toHaveBeenCalled();
+  });
+
+  it('keeps the failure message as last_failure of the recovery still in progress', async () => {
+    const saved: TeamConfig[] = [];
+    const result = { outcome: 'failed' as const, committed: false as const, error: 'spawn_failed' as const, message: 'pane did not start',
+      requestId: 'request-a', recoveryId: 'recovery-a', teamName: 'recovery-team', workerName: 'worker-1',
+      updatedAt: new Date().toISOString() };
+
+    await finalizeRecoveryOwnerResult(ownerInput, 'recovery-a', result, {
+      readRevisionedConfig: async () => ({ config: activeConfig(), stateRevision: 5 }),
+      saveConfigAtRevision: async config => { saved.push(config); return true; },
+      publishFinal: vi.fn(),
+    });
+
+    expect(saved[0]?.active_recovery).toMatchObject({ recovery_id: 'recovery-a', phase: 'reserved', last_failure: 'pane did not start' });
+  });
+
+  it('keeps the error code as last_failure when the transient failure has no message', async () => {
+    const saved: TeamConfig[] = [];
+    const result = { outcome: 'failed' as const, committed: false as const, error: 'spawn_failed' as const,
+      requestId: 'request-a', recoveryId: 'recovery-a', teamName: 'recovery-team', workerName: 'worker-1',
+      updatedAt: new Date().toISOString() };
+
+    await finalizeRecoveryOwnerResult(ownerInput, 'recovery-a', result, {
+      readRevisionedConfig: async () => ({ config: activeConfig(), stateRevision: 5 }),
+      saveConfigAtRevision: async config => { saved.push(config); return true; },
+      publishFinal: vi.fn(),
+    });
+
+    expect(saved[0]?.active_recovery).toMatchObject({ recovery_id: 'recovery-a', last_failure: 'spawn_failed' });
+  });
+
+  it('stores last_failure bounded and with its secrets redacted', async () => {
+    const saved: TeamConfig[] = [];
+    const result = { outcome: 'failed' as const, committed: false as const, error: 'spawn_failed' as const,
+      message: `spawn failed --api-key SUPERSECRET ${'x'.repeat(1000)}`,
+      requestId: 'request-a', recoveryId: 'recovery-a', teamName: 'recovery-team', workerName: 'worker-1',
+      updatedAt: new Date().toISOString() };
+
+    await finalizeRecoveryOwnerResult(ownerInput, 'recovery-a', result, {
+      readRevisionedConfig: async () => ({ config: activeConfig(), stateRevision: 5 }),
+      saveConfigAtRevision: async config => { saved.push(config); return true; },
+      publishFinal: vi.fn(),
+    });
+
+    const lastFailure = saved[0]?.active_recovery?.last_failure;
+    expect(lastFailure).toMatch(/^spawn failed --api-key=<redacted> x+…$/);
+    expect(lastFailure?.length).toBeLessThanOrEqual(501);
+  });
+
+  it('drops last_failure from the finished record of a successful recovery', async () => {
+    let persistedConfig = activeConfig();
+    persistedConfig.active_recovery = { ...persistedConfig.active_recovery!, last_failure: 'spawn_failed' };
+    const result = { outcome: 'recovered' as const, committed: true as const, oldPaneId: '%1', newPaneId: '%2',
+      requeuedTaskIds: ['1'], continuationSequenceByTask: { '1': 4 }, stateRevision: 6,
+      activation: 'active' as const, manifestSync: 'synced' as const, servicesSync: 'synced' as const,
+      warnings: [], requestId: 'request-a', recoveryId: 'recovery-a', teamName: 'recovery-team', workerName: 'worker-1',
+      updatedAt: new Date().toISOString() };
+
+    await expect(finalizeRecoveryOwnerResult(ownerInput, 'recovery-a', result, {
+      readRevisionedConfig: async () => ({ config: persistedConfig, stateRevision: persistedConfig.state_revision ?? 5 }),
+      saveConfigAtRevision: async (config, _expectedRevision, _cwd, afterCommit) => {
+        expect(config.last_recovery).toMatchObject({ recovery_id: 'recovery-a', phase: 'adopted' });
+        expect(config.last_recovery).not.toHaveProperty('last_failure');
+        persistedConfig = config;
+        await afterCommit?.();
+        return true;
+      },
+      publishFinal: (_input, _recoveryId, published) => published,
+    })).resolves.toBe(result);
+  });
+
+  it('drops last_failure from the finished record of a failed recovery', async () => {
+    let persistedConfig = activeConfig();
+    persistedConfig.active_recovery = { ...persistedConfig.active_recovery!, last_failure: 'spawn_failed' };
+    const result = { outcome: 'failed' as const, committed: false as const, error: 'team_session_dead' as const,
+      requestId: 'request-a', recoveryId: 'recovery-a', teamName: 'recovery-team', workerName: 'worker-1',
+      updatedAt: new Date().toISOString() };
+
+    await expect(finalizeRecoveryOwnerResult(ownerInput, 'recovery-a', result, {
+      readRevisionedConfig: async () => ({ config: persistedConfig, stateRevision: persistedConfig.state_revision ?? 5 }),
+      saveConfigAtRevision: async (config, _expectedRevision, _cwd, afterCommit) => {
+        expect(config.last_recovery).toMatchObject({ recovery_id: 'recovery-a', phase: 'failed' });
+        expect(config.last_recovery).not.toHaveProperty('last_failure');
+        persistedConfig = config;
+        await afterCommit?.();
+        return true;
+      },
+      publishFinal: (_input, _recoveryId, published) => published,
+    })).resolves.toBe(result);
+  });
+
+  it('validates last_failure as an optional string on the active recovery', () => {
+    const config = activeConfig();
+    config.active_recovery = { ...config.active_recovery!, last_failure: 'spawn_failed' };
+
+    expect(validateRevisionedTeamConfig(config, 'recovery-team')).toBe(config);
+    expect(validateRevisionedTeamConfig(activeConfig(), 'recovery-team')).not.toBeNull();
+    expect(validateRevisionedTeamConfig({
+      ...config,
+      active_recovery: { ...config.active_recovery, last_failure: 42 },
+    }, 'recovery-team')).toBeNull();
   });
 });
 

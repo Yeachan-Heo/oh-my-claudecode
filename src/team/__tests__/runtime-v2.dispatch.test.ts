@@ -5919,10 +5919,13 @@ describe('runtime v2 startup inbox dispatch', () => {
         absPath(cwd, TeamPaths.config(fixture.teamName)),
         'utf8',
       )) as {
-        active_recovery?: { recovery_id?: string };
+        active_recovery?: { recovery_id?: string; last_failure?: string };
         workers?: Array<{ pane_id?: string; recovery_id?: string }>;
       };
       expect(persistedConfig.active_recovery?.recovery_id).toBe(fixture.recoveryId);
+      expect(persistedConfig.active_recovery?.last_failure).toBe(mode === 'probe-throw'
+        ? 'worker_startup_evidence_missing'
+        : 'worker_startup_evidence_missing_pane_busy');
       expect(persistedConfig.workers?.[0]).toMatchObject({
         pane_id: '%2',
         recovery_id: fixture.recoveryId,

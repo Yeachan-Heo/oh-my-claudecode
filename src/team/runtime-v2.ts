@@ -109,6 +109,7 @@ import type {
   TmuxServerIdentity,
   TeamTask,
   TeamTaskDelegationPlan,
+  TeamTaskV2,
   WorkerInfo,
   WorkerLaunchDescriptor,
   WorkerTransport,
@@ -2494,7 +2495,7 @@ interface WorkerStartupBaseline {
   statusFingerprint: string;
 }
 
-function workerTaskStartupFingerprint(task: TeamTask): string {
+export function workerTaskStartupFingerprint(task: TeamTask): string {
   return JSON.stringify({
     owner: task.owner ?? null,
     status: task.status,
@@ -2527,14 +2528,14 @@ async function readWorkerStartupTask(
   teamName: string,
   taskId: string,
   cwd: string,
-): Promise<TeamTask | null> {
+): Promise<TeamTaskV2 | null> {
   try {
     return JSON.parse(
       await readFile(
         absPath(cwd, TeamPaths.taskFile(teamName, taskId)),
         "utf-8",
       ),
-    ) as TeamTask;
+    ) as TeamTaskV2;
   } catch {
     return null;
   }
@@ -2585,7 +2586,56 @@ export async function hasCurrentWorkerStartupEvidence(
     ["working", "blocked", "done", "failed"].includes(status.state) &&
     status.launch_attempt_id === launchAttemptId &&
     workerStatusStartupFingerprint(status) !== baseline.statusFingerprint;
-  return currentClaim || currentStatus;
+  return (
+    currentClaim ||
+    currentStatus ||
+    (await hasOwnClaimCheckpointEvidence(
+      teamName,
+      workerName,
+      task,
+      cwd,
+      launchAttemptId,
+    ))
+  );
+}
+
+/** The runtime marks the checkpoints it writes for a stopped worker with this source. */
+function isRuntimeWrittenCheckpointPayload(payload: unknown): boolean {
+  return typeof payload === "object" && payload !== null && (payload as { source?: unknown }).source === "omc-runtime";
+}
+
+/**
+ * A checkpoint the worker published under its own current claim proves the start without any baseline. The claim must
+ * belong to this worker and this launch attempt, and the checkpoint must carry the claim's token, the task's current
+ * version and the worker's name. That rejects the checkpoint an adoption resumed from (it belongs to the dead claim and
+ * an older version), checkpoints of an earlier attempt, and checkpoints of another worker. A checkpoint the runtime wrote
+ * when a worker stopped is not the worker's own, so it proves nothing.
+ */
+async function hasOwnClaimCheckpointEvidence(
+  teamName: string,
+  workerName: string,
+  task: TeamTaskV2 | null,
+  cwd: string,
+  launchAttemptId: string,
+): Promise<boolean> {
+  if (
+    !task ||
+    task.status !== "in_progress" ||
+    task.owner !== workerName ||
+    !task.claim ||
+    task.claim.owner !== workerName ||
+    task.claim.launch_attempt_id !== launchAttemptId
+  ) {
+    return false;
+  }
+  const selected = await selectTaskRecoveryCheckpoint(teamName, task, cwd);
+  return (
+    selected.ok &&
+    !isRuntimeWrittenCheckpointPayload(selected.checkpoint.resume_payload) &&
+    selected.checkpoint.worker_name === workerName &&
+    selected.checkpoint.claim_token === task.claim.token &&
+    selected.checkpoint.task_version === task.version
+  );
 }
 export interface WorkerStartupEvidencePolicy {
   initialBudgetMs: number;
@@ -5575,6 +5625,9 @@ export async function finalizeRecoveryOwnerResult(
           active_recovery: {
             ...pending.config.active_recovery,
             phase,
+            ...(result.outcome === "failed" || result.outcome === "commit_unknown"
+              ? { last_failure: redactBoundedDiagnostic(result.message || result.error, 500) }
+              : {}),
             state_revision: nextRevision,
             updated_at: new Date().toISOString(),
           },
@@ -5596,6 +5649,8 @@ export async function finalizeRecoveryOwnerResult(
     active.owner_epoch === terminal.config.runtime_owner_epoch?.epoch &&
     active.owner_nonce === terminal.config.runtime_owner_epoch?.nonce
   ) {
+    // last_failure describes a recovery still in progress; the finished record does not keep it.
+    const { last_failure: _lastFailure, ...finished } = active;
     const phase =
       result.outcome === "recovered" || result.outcome === "already_running"
         ? ("adopted" as const)
@@ -5616,7 +5671,7 @@ export async function finalizeRecoveryOwnerResult(
         : {}),
       active_recovery: undefined,
       last_recovery: {
-        ...active,
+        ...finished,
         phase,
         ...(result.outcome === "failed" &&
         result.error === "recovery_request_timeout"
@@ -7311,6 +7366,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
   );
   const recoveryId = reservation?.recovery_id ?? randomUUID();
   let ownerBound = false;
+  let ownerFence: OwnerFence | undefined;
   try {
     if (!isValidTeamInstanceId(input.instanceId)) {
       return recoveryError(
@@ -7448,6 +7504,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       },
     );
     ownerBound = true;
+    ownerFence = owner.fence;
     const expired = await finalizeRecoveryPastDeadline(
       input,
       recoveryId,
@@ -9987,6 +10044,18 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       );
     }
     const result = recoveryError(input, recoveryId, code, message);
+    // A failure the saga threw (for example a missing startup proof) never reaches the saga's own result, so the transient
+    // reason is recorded here. An owner that no longer holds its fence writes nothing.
+    if (
+      ownerBound &&
+      code !== "team_not_found" &&
+      code !== "invalid_persisted_state" &&
+      ownerFence !== undefined &&
+      checkOwnerFence(input.cwd, input.teamName, ownerFence).ok
+    ) {
+      await finalizeRecoveryOwnerResult(input, recoveryId, result).catch(() => undefined);
+      return result;
+    }
     return ownerBound &&
       (code === "team_not_found" || code === "invalid_persisted_state")
       ? await finalizeBoundRecoveryOwnerTerminal(input, recoveryId, result)

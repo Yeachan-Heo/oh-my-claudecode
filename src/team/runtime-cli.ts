@@ -181,7 +181,11 @@ export async function handleRecoverDeadWorkerV2Owner(
   if (!await assertRuntimeInstance(input.teamName, input.cwd, normalizedInstanceId)) {
     throw new Error('invalid_persisted_state');
   }
-  return execute(input);
+  // Only the verified intent decides the conversation mode; the caller's flag is never trusted.
+  const ownerInput: RecoverDeadWorkerOwnerInput = { ...input };
+  delete ownerInput.resumeConversation;
+  if (intent.resume_conversation === true) ownerInput.resumeConversation = true;
+  return execute(ownerInput);
 }
 
 export async function processPendingRecoveryIntents(

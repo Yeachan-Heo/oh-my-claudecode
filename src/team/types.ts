@@ -377,6 +377,8 @@ export interface TeamRecoveryAttempt {
   original_pane_id?: string;
   /** Set on last_recovery when the owner ended the request at its deadline. */
   failure_reason?: 'recovery_request_timeout';
+  /** Why the last transient attempt of a recovery still in progress failed. Absent once the recovery ends. */
+  last_failure?: string;
   state_revision: number;
   created_at: string;
   updated_at: string;

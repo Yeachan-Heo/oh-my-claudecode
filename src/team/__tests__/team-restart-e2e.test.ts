@@ -10,14 +10,16 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { recordWorkerConversation } from '../../../scripts/lib/worker-conversation.mjs';
 import { executeTeamApiOperation } from '../api-interop.js';
+import { ensureRuntimeCheckpoints } from '../runtime-checkpoint.js';
 import { readTeamConfig } from '../monitor.js';
 import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
 import { observeProcessIdentity } from '../team-owner-epoch.js';
 import { readWakeReport } from '../team-wake.js';
 import { observeTmuxServerIdentity, privateTmuxSocketDirectory } from '../tmux-session.js';
 import { findPendingRecovery } from '../runtime-owner-client.js';
+import { taskRecoveryClaimTokenHash } from '../task-recovery-checkpoint.js';
 import { takeoverTeam, type TakeoverTeamResult } from '../team-takeover.js';
-import type { TeamConfig, WorkerInfo } from '../types.js';
+import type { TeamConfig, TeamTaskV2, WorkerInfo } from '../types.js';
 import { loadWorkerLaunchAttempt, type WorkerLaunchAttempt } from '../worker-launch-ack.js';
 import { isTmuxAvailable, tmuxCmdAsync } from '../../cli/tmux-utils.js';
 import { isProcessAlive } from '../../platform/process-utils.js';
@@ -75,6 +77,10 @@ interface Launch {
 interface LaunchChain {
   starterPid: number;
   group: number;
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -196,6 +202,8 @@ describe.skipIf(!SMOKE_ENABLED)('team restart e2e: fake claude workers through a
   let teamName = '';
   let owner: ChildProcess | null = null;
   let foreign: ChildProcess | null = null;
+  // The recover-worker command of the test that runs one, so a failure report can name its output.
+  let recoverWorker: ReturnType<typeof runOmc> | null = null;
   // Every tmux socket the team has had, so cleanup can end each server.
   const sockets = new Set<string>();
   // Sockets that exist before the test. createTeamSession names its socket o-<leader pid>-..., and the leader here is the owner process, so the
@@ -211,6 +219,8 @@ describe.skipIf(!SMOKE_ENABLED)('team restart e2e: fake claude workers through a
   }
   // The conversation session each worker reopens, kept across both restarts.
   const sessions = new Map<string, string>();
+  // The claim tokens this test has seen. Every diagnostic output is scrubbed of them.
+  const claimTokens = new Set<string>();
   const omcChildren: ChildProcess[] = [];
   // Wake runs are detached from their command; each one is ended at cleanup only while its recorded identity still matches.
   const wakeRuns: Array<{ pid: number; process_started_at: string }> = [];
@@ -225,9 +235,97 @@ describe.skipIf(!SMOKE_ENABLED)('team restart e2e: fake claude workers through a
     return `fake provider trace:\n${await readFile(tracePath, 'utf8').catch(() => '<none>')}`;
   }
 
+  // Removes the claim tokens of this test, and any JSON field whose name holds "token", from a diagnostic output.
+  function scrubTokens(text: string): string {
+    let scrubbed = text.replace(/("[^"\n]*token[^"\n]*"\s*:\s*)"[^"\n]*"/gi, '$1"[redacted]"');
+    for (const token of claimTokens) scrubbed = scrubbed.split(token).join('[redacted]');
+    return scrubbed;
+  }
+
+  // A part that cannot be read is named with its error; the other parts are still read and printed.
+  async function section(title: string, read: () => Promise<string>): Promise<string> {
+    const body = await Promise.resolve().then(read).catch((error: unknown) => `<unavailable: ${errorText(error)}>`);
+    return `== ${title} ==\n${body}`;
+  }
+
+  // The task as the runtime holds it. Its claim token is only collected for scrubbing, never printed.
+  async function rawTask(taskId: string): Promise<TeamTaskV2 | null> {
+    const envelope = await executeTeamApiOperation('read-task', { team_name: teamName, task_id: taskId }, cwd);
+    return envelope.ok ? (envelope.data.task as TeamTaskV2) : null;
+  }
+
+  async function taskSummary(taskId: string): Promise<string> {
+    const task = await rawTask(taskId);
+    if (task === null) return '<task not found>';
+    return JSON.stringify({
+      status: task.status,
+      version: task.version,
+      owner: task.owner,
+      claim: task.claim ? { owner: task.claim.owner, leased_until: task.claim.leased_until, launch_attempt_id: task.claim.launch_attempt_id } : null,
+      last_claim_launch_attempt_id: task.last_claim_launch_attempt_id ?? null,
+      recovery_adoption: task.recovery_adoption ?? null,
+    }, null, 2);
+  }
+
+  // The checkpoints of a task under each claim it has had: file names and sequence numbers, never their content.
+  async function checkpointsOfTask(taskId: string): Promise<string> {
+    const token = (await rawTask(taskId))?.claim?.token;
+    if (token === undefined) return '<the task has no claim>';
+    const stem = dirname(absPath(cwd, TeamPaths.checkpoints(teamName, taskId, taskRecoveryClaimTokenHash(token))));
+    const claimDirs = (await readdir(stem).catch(() => [] as string[])).sort();
+    const lines: string[] = [];
+    for (const [index, claimDir] of claimDirs.entries()) {
+      for (const file of (await readdir(join(stem, claimDir))).sort()) {
+        const value = JSON.parse(await readFile(join(stem, claimDir, file), 'utf8')) as { sequence?: unknown };
+        lines.push(`claim ${index + 1}: ${file} sequence ${String(value.sequence)}`);
+      }
+    }
+    return lines.length > 0 ? lines.join('\n') : '<no checkpoints>';
+  }
+
+  // The last 40 lines of a worker's pane, read from the team's tmux server.
+  async function paneTail(worker: WorkerInfo, socketPath: string | undefined): Promise<string> {
+    if (!socketPath || !worker.pane_id) return '<no pane>';
+    const captured = await tmuxCmdAsync(['-S', socketPath, 'capture-pane', '-p', '-t', worker.pane_id, '-S', '-40'], { timeout: 2_000, stripTmux: true });
+    return captured.stdout.split('\n').slice(-40).join('\n');
+  }
+
+  // Everything a failed case needs to explain itself. Each part is read on its own, so this never throws.
   async function diagnostics(): Promise<string> {
-    const log = await readFile(ownerLog, 'utf8').catch(() => '<none>');
-    return `${await traceDiagnostics()}\nruntime-cli stderr:\n${log.split('\n').slice(-40).join('\n')}`;
+    try {
+      for (const taskId of ['1', '2']) {
+        const task = await rawTask(taskId).catch(() => null);
+        if (task?.claim?.token) claimTokens.add(task.claim.token);
+      }
+      const config = await requireConfig().catch(() => null);
+      const recovery = config?.active_recovery ?? config?.last_recovery;
+      const parts: string[] = [
+        await section('fake provider trace', () => readFile(tracePath, 'utf8')),
+        await section('runtime-cli stderr, last 40 lines', async () => (await readFile(ownerLog, 'utf8')).split('\n').slice(-40).join('\n')),
+        await section('active_recovery and last_recovery', async () => config === null ? '<no team config>' : JSON.stringify({
+          active_recovery: config.active_recovery ?? null,
+          last_recovery: config.last_recovery ?? null,
+        }, null, 2)),
+        await section('recovery result of the request', async () => recovery ? JSON.stringify(await recoveryOutcomeOf(recovery.request_id), null, 2) : '<no recovery>'),
+        await section('recovery conversation decision', async () => recovery ? readFile(absPath(cwd, TeamPaths.recoveryConversation(teamName, recovery.recovery_id)), 'utf8') : '<no recovery>'),
+        await section('task 1', () => taskSummary('1')),
+        await section('checkpoints of task 1', () => checkpointsOfTask('1')),
+        await section('wake report', async () => JSON.stringify(readWakeReport(cwd, teamName), null, 2)),
+      ];
+      for (const worker of config?.workers ?? []) {
+        parts.push(await section(`status.json of ${worker.name}`, () => readFile(absPath(cwd, TeamPaths.workerStatus(teamName, worker.name)), 'utf8')));
+      }
+      for (const worker of config?.workers ?? []) {
+        parts.push(await section(`last 40 lines of the pane of ${worker.name}`, () => paneTail(worker, config?.tmux_server_identity?.socket_path)));
+      }
+      const recovering = recoverWorker;
+      if (recovering) {
+        parts.push(await section('recover-worker output so far', async () => `stdout:\n${recovering.output.stdout}\nstderr:\n${recovering.output.stderr}`));
+      }
+      return scrubTokens(parts.join('\n\n'));
+    } catch (error) {
+      return scrubTokens(`diagnostics could not be collected: ${errorText(error)}`);
+    }
   }
 
   // Every provider start of this test names its worker in the trace, and only the fake start step names it.
@@ -500,21 +598,20 @@ describe.skipIf(!SMOKE_ENABLED)('team restart e2e: fake claude workers through a
     expect((await requireConfig()).state_revision).toBe(before);
   }
 
-  // Runs the omc shim in the test's workdir. `done` settles when the process exits.
-  function runOmc(args: string[]): { child: ChildProcess; done: Promise<OmcRun> } {
+  // Runs the omc shim in the test's workdir. `done` settles when the process exits; `output` holds what it has written so far.
+  function runOmc(args: string[]): { child: ChildProcess; done: Promise<OmcRun>; output: { stdout: string; stderr: string } } {
     const child = spawn(join(binDir, 'omc'), args, { cwd, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
     omcChildren.push(child);
-    let stdout = '';
-    let stderr = '';
+    const output = { stdout: '', stderr: '' };
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => { stdout += chunk; });
-    child.stderr.on('data', (chunk: string) => { stderr += chunk; });
+    child.stdout.on('data', (chunk: string) => { output.stdout += chunk; });
+    child.stderr.on('data', (chunk: string) => { output.stderr += chunk; });
     const done = new Promise<OmcRun>((resolveRun, reject) => {
       child.once('error', reject);
-      child.once('close', code => resolveRun({ code, stdout, stderr }));
+      child.once('close', code => resolveRun({ code, stdout: output.stdout, stderr: output.stderr }));
     });
-    return { child, done };
+    return { child, done, output };
   }
 
   // The team owner is a runtime-cli process, as in a real team: the test process cannot be the owner, since the test kills it.
@@ -682,6 +779,8 @@ describe.skipIf(!SMOKE_ENABLED)('team restart e2e: fake claude workers through a
     }
     sockets.clear();
     sessions.clear();
+    claimTokens.clear();
+    recoverWorker = null;
     for (const [key, value] of savedEnv) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -903,14 +1002,29 @@ describe.skipIf(!SMOKE_ENABLED)('team restart e2e: fake claude workers through a
     const instanceId = randomUUID();
     await startTeamWithTasks(instanceId);
     await crashProvider(WORKER_ONE);
+    // The open task of worker-1 needs a recovery checkpoint before the recovery may reserve it, as a worker stopped by the runtime would leave.
+    const checkpoints = await ensureRuntimeCheckpoints(teamName, WORKER_ONE, cwd, 'worker_stopped');
+    expect(checkpoints.find(entry => entry.taskId === '1'), await diagnostics()).toMatchObject({ ok: true });
 
     // The recorded owner of the team's epoch runs the recovery: the team's own owner, or a recovery owner the client raised.
     // It is stopped once the recovery has its active record and worker-1 has a new start, so the recovery cannot finish before the restart.
     // killHost then kills it; afterEach kills it too if the test fails before that.
     const requesting = runOmc(['team', 'api', 'recover-worker', '--input', JSON.stringify({ team_name: teamName, worker: WORKER_ONE }), '--json']);
+    recoverWorker = requesting;
+    // The recovery client is awaited from here on. If it ends before worker-1 has a new start, the wait stops at once and names its code and output.
+    let requestEnded: OmcRun | null = null;
+    requesting.done.then(
+      run => { requestEnded = run; },
+      error => { requestEnded = { code: null, stdout: requesting.output.stdout, stderr: errorText(error) }; },
+    );
     const active = await waitFor(
       'the recovery of worker-1 to be active with a new provider',
-      async () => ({ recovery: (await requireConfig()).active_recovery, starts: (await launchesOf(WORKER_ONE)).length }),
+      async () => {
+        if (requestEnded !== null) {
+          throw new Error(`recover-worker ended before worker-1 had a new start: code=${requestEnded.code}\nstdout:\n${requestEnded.stdout}\nstderr:\n${requestEnded.stderr}`);
+        }
+        return { recovery: (await requireConfig()).active_recovery, starts: (await launchesOf(WORKER_ONE)).length };
+      },
       ({ recovery, starts }) => recovery !== undefined && starts === 2,
       START_TIMEOUT_MS,
       diagnostics,

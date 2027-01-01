@@ -36,6 +36,8 @@ let cwd: string;
 let stderr: string;
 
 beforeEach(() => {
+  // vi.restoreAllMocks() does not clear call history of vi.fn() mocks, so clear it here to keep each test's counts its own.
+  vi.clearAllMocks();
   cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'runtime-cli-terminal-')));
   vi.stubEnv('HOME', cwd);
   vi.stubEnv('USERPROFILE', cwd);

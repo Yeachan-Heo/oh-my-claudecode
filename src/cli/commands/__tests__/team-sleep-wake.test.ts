@@ -453,6 +453,23 @@ describe('omc team wake', () => {
     expect(process.exitCode).toBe(4);
   });
 
+  it('shows the original cause of a helper beside its reason, and does not repeat a cause that equals the reason', async () => {
+    mocks.readTeamConfig.mockResolvedValue(wakingConfig());
+    mocks.readWakeReport.mockImplementation(finishedNow([
+      worker('worker-1', 'not_returned', {
+        reason: 'worker_process_not_proven_dead',
+        cause: 'recovery_request_timeout: worker_startup_evidence_missing_pane_busy',
+      }),
+      worker('worker-2', 'not_returned', { reason: 'recovery_request_timeout', cause: 'recovery_request_timeout' }),
+    ]));
+
+    await teamCommand(['wake', 'api']);
+
+    expect(logs.some((line) => line.startsWith('worker-1') && line.includes('NOT BACK') && line.endsWith('  worker_process_not_proven_dead (recovery_request_timeout: worker_startup_evidence_missing_pane_busy)'))).toBe(true);
+    expect(logs.some((line) => line.startsWith('worker-2') && line.endsWith('  recovery_request_timeout'))).toBe(true);
+    expect(logs.some((line) => line.includes('recovery_request_timeout (recovery_request_timeout)'))).toBe(false);
+  });
+
   it('prints the same report as one JSON object with --json', async () => {
     mocks.readTeamConfig.mockResolvedValue(wakingConfig());
     mocks.readWakeReport.mockImplementation(finishedNow([worker('worker-1', 'resumed'), worker('worker-2', 'resumed')]));
