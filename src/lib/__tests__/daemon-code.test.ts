@@ -5,6 +5,7 @@ import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { runningDaemon, startBackground } from '../../features/event-watch/daemon.js';
 import { startPrWatchDaemon, stopPrWatchDaemon } from '../../features/pr-watch/daemon.js';
+import { getPackageDir } from '../../utils/package-dir.js';
 
 type DaemonCodeModule = typeof import('../daemon-code.js');
 
@@ -380,6 +381,56 @@ describe('serviceUpdate', () => {
     expect(await mod.serviceUpdate()).not.toBeNull();
     mod.rejectDaemonCode('9.9.9');
     expect(await mod.serviceUpdate()).toBeNull();
+    expect(launches()).toBe(1);
+  });
+
+  /**
+   * Loads the module as a service run while settings.json holds `settings`, with a launcher that prints `payload`. The
+   * module reads settings.json when it loads, so the file is written first.
+   */
+  async function serviceModule(settings: string, payload: unknown = { version: '9.9.9', root: '/srv/omc' }): Promise<DaemonCodeModule> {
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'claude');
+    writeFile(join(home, 'claude', 'settings.json'), settings);
+    useLauncher(printing(payload));
+    vi.resetModules();
+    return import('../daemon-code.js');
+  }
+
+  it('gives its own version and root after settings.json changes an OMC_* value, without OMC_DAEMON_HANDOFF', async () => {
+    delete process.env.OMC_DAEMON_HANDOFF;
+    const fresh = await serviceModule(JSON.stringify({ env: { OMC_RELAY: '0' } }));
+    writeFile(join(home, 'claude', 'settings.json'), JSON.stringify({ env: { OMC_RELAY: '1' } }));
+    expect(await fresh.serviceUpdate()).toEqual({ version: fresh.RUNNING_VERSION, root: getPackageDir() });
+    expect(launches()).toBe(0);
+  });
+
+  it('ignores a change of a non-OMC key in the env block', async () => {
+    const fresh = await serviceModule(JSON.stringify({ env: { OMC_RELAY: '0', ANTHROPIC_MODEL: 'a' } }), {
+      version: mod.RUNNING_VERSION,
+      root: '/srv/omc',
+    });
+    writeFile(join(home, 'claude', 'settings.json'), JSON.stringify({ env: { OMC_RELAY: '0', ANTHROPIC_MODEL: 'b' } }));
+    expect(await fresh.serviceUpdate()).toBeNull();
+    expect(launches()).toBe(1);
+  });
+
+  it('ignores a reordered OMC_* block, since the same values are the same block', async () => {
+    const fresh = await serviceModule(JSON.stringify({ env: { OMC_RELAY: '0', OMC_TELEGRAM: '1' } }), {
+      version: mod.RUNNING_VERSION,
+      root: '/srv/omc',
+    });
+    writeFile(join(home, 'claude', 'settings.json'), JSON.stringify({ env: { OMC_TELEGRAM: '1', OMC_RELAY: '0' } }));
+    expect(await fresh.serviceUpdate()).toBeNull();
+    expect(launches()).toBe(1);
+  });
+
+  it('gives null when settings.json cannot be read after the service run started', async () => {
+    const fresh = await serviceModule(JSON.stringify({ env: { OMC_RELAY: '0' } }), {
+      version: mod.RUNNING_VERSION,
+      root: '/srv/omc',
+    });
+    writeFile(join(home, 'claude', 'settings.json'), '{ not json');
+    expect(await fresh.serviceUpdate()).toBeNull();
     expect(launches()).toBe(1);
   });
 });

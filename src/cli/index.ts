@@ -129,6 +129,7 @@ import {
 import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand, type InboxKind } from './commands/memory-inbox.js';
 import { resolveMemoryUtilityRoot, resolveProjectMemoryRoot, resolveReportRoot } from '../hooks/project-memory/root.js';
 import { recoverAutoCommand, recoverDismissCommand, recoverListCommand, recoverResumeCommand } from './commands/recover.js';
+import { serviceCommand } from './commands/service.js';
 import { queueRunCommand, queueStatusCommand } from './commands/queue.js';
 import { annotateRenderCommand } from './commands/annotate.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
@@ -518,6 +519,19 @@ program
   .addHelpText('after', `\n${MODELS_USAGE}`)
   .action(async (args: string[]) => {
     process.exitCode = await modelsCommand(args || []);
+  });
+
+/**
+ * Service command - runs wait, recover, event-watch or the reply listener as user services that restart after a failure
+ */
+program
+  .command('service [args...]')
+  .description('Run wait, recover, event-watch or the reply listener as user services (systemd on Linux, launchd on macOS, Task Scheduler on Windows)')
+  .helpOption(false)
+  .allowUnknownOption()
+  .passThroughOptions()
+  .action(async (args: string[]) => {
+    process.exitCode = await serviceCommand(args || []);
   });
 
 /**

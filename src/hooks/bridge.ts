@@ -2417,14 +2417,18 @@ async function processSessionStart(input: HookInput): Promise<HookOutput> {
     Promise.all([
       import("../notifications/reply-listener.js"),
       import("../notifications/config.js"),
+      import("../features/service/status.js"),
     ])
       .then(
         ([
           { startReplyListener },
           { getReplyListenerConfig },
+          { serviceOwns },
         ]) => {
           const daemonConfig = getReplyListenerConfig();
           if (!daemonConfig) return;
+          // A service that runs the reply listener owns it: no second listener while the service is alive or between its children.
+          if (serviceOwns("reply-listener")) return;
           startReplyListener(daemonConfig);
         },
       )

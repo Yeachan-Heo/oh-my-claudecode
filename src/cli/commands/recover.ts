@@ -569,8 +569,6 @@ function resumeOne(
   }
   const { owner } = reserved;
 
-  // A tmux server started here takes its environment from this process: the switches loaded from the default folder stay out of it.
-  takeLoadedSwitches();
   try {
     const marked = markLaunching(globalRoot, candidate.omcRoot, target, owner, Date.now());
     if (marked !== 'marked') {
@@ -581,6 +579,8 @@ function resumeOne(
     out(`${sid}: ${errorMessage(error)}; not resumed`);
     return 1;
   }
+  // A tmux server started here takes its environment from this process: the settings.json values stay out of it, and the shell values stay in.
+  const taken = takeLoadedSwitches();
   try {
     tmuxExec(['new-session', '-d', '-s', sessionName(sid), '-c', candidate.cwd, command], { stripTmux: true });
   } catch (error) {
@@ -588,6 +588,8 @@ function resumeOne(
     settleSafely(sid, globalRoot, target, owner, reason, out);
     out(`${sid}: ${reason}`);
     return 1;
+  } finally {
+    Object.assign(process.env, taken);
   }
   settleSafely(sid, globalRoot, target, owner, null, out);
   appendJsonLine(resumeLogPath(globalRoot), { ts: new Date().toISOString(), sessionId: sid, event: 'resume' });

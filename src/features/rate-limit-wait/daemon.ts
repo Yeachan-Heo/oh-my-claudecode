@@ -55,6 +55,7 @@ import {
   nextDaemonCode,
   RUNNING_VERSION,
   rejectDaemonCode,
+  SERVICE_BUSY_EXIT,
   SERVICE_RESTART_EXIT,
   serviceUpdate,
   watchSuccessor,
@@ -536,7 +537,8 @@ function spawnDaemonProcess(modulePath: string, configPath: string, env: NodeJS.
 async function takeServiceCode(state: DaemonState, config: Required<DaemonConfig>): Promise<boolean> {
   const update = await serviceUpdate();
   if (update === null) return false;
-  if (!(await loadsInChild(daemonModulePath(update.root)))) {
+  // Running code needs no load check: a settings change restarts the same version.
+  if (update.version !== RUNNING_VERSION && !(await loadsInChild(daemonModulePath(update.root)))) {
     rejectDaemonCode(update.version);
     return false;
   }
@@ -668,8 +670,10 @@ async function pollLoop(config: Required<DaemonConfig>, detached = false): Promi
 
   while (state.isRunning) {
     // Newer code is acted on before any panel work, so a process that hands off never polls again.
-    // Every path needs OMC_DAEMON_HANDOFF=1; with it unset the loop takes no extra await.
-    if (handoffEnabled() && (await takeNewerCode(state, config, detached, lifecycle))) return;
+    // Every path needs OMC_DAEMON_HANDOFF=1 or a service run; otherwise the loop takes no extra await.
+    if ((handoffEnabled() || process.env.OMC_SERVICE === '1') && (await takeNewerCode(state, config, detached, lifecycle))) {
+      return;
+    }
 
     try {
       const previousProfileHash = state.usageProfileHash;
@@ -953,6 +957,8 @@ export async function runDaemonForeground(config?: DaemonConfig): Promise<void> 
 
   // Check if already running
   if (isDaemonRunning(cfg)) {
+    // A service run is restarted by its service without counting a failure; it prints nothing.
+    if (process.env.OMC_SERVICE === '1') process.exit(SERVICE_BUSY_EXIT);
     console.error('Daemon is already running. Use "omc wait daemon stop" first.');
     process.exit(1);
   }

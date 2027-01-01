@@ -4,7 +4,9 @@ After a restart, a crash, or a shutdown, the Claude Code sessions that were runn
 OMC records where each session ran and which claude process ran it. `omc recover` lists the interrupted sessions and
 resumes them.
 
-The switch is off by default. With it off, no recovery file is written and no pending question is kept. A SessionStart with it off clears the host fields of an existing record, so that session is not listed; it writes no new file.
+The switch is off by default. With it off, no recovery file is written and no pending question is kept.
+
+`omc service install recover` turns the switch on in settings.json (`OMC_RECOVER=1`) and installs a user service that runs `omc recover auto` at each login. See [Services](REFERENCE.md#services-omc-service). The recover service reads `OMC_RECOVER` from settings.json each time it starts; the unit does not hold it. `omc features disable recover` turns the switch off in settings.json, and the next start of the service then resumes nothing and exits with code 0. Sessions that are already open are covered after you restart them. A SessionStart with it off clears the host fields of an existing record, so that session is not listed; it writes no new file.
 
 ## What gets recorded
 
@@ -96,6 +98,8 @@ ExecStart=/usr/bin/env omc recover auto
 [Install]
 WantedBy=default.target
 ```
+
+The unit above is an example of a hand-written unit. `omc service install recover` does not write it: the unit it writes runs the program start, which reads `OMC_RECOVER` from settings.json.
 
 `RemainAfterExit=yes` keeps the unit active after `auto` exits. `KillMode=process` makes stopping the unit signal only its
 main process, which has already exited. Without these two lines systemd stops the unit right after `auto` and kills every

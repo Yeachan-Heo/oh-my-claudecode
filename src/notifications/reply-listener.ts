@@ -46,6 +46,7 @@ import {
   nextDaemonCode,
   RUNNING_VERSION,
   rejectDaemonCode,
+  SERVICE_BUSY_EXIT,
   SERVICE_RESTART_EXIT,
   serviceUpdate,
   watchSuccessor,
@@ -4600,6 +4601,13 @@ async function pollLoop(): Promise<void> {
 
   const config = await buildDaemonConfig();
   if (!config) {
+    // Under the service, no config means wait for a settings change: SERVICE_BUSY_EXIT restarts it without counting a failure.
+    if (process.env.OMC_SERVICE === "1") {
+      log(
+        "No notification config for the reply listener: nothing to listen to, the service waits for a settings change",
+      );
+      process.exit(SERVICE_BUSY_EXIT);
+    }
     log("ERROR: No notification config found for reply listener, exiting");
     process.exit(1);
   }
@@ -4959,7 +4967,8 @@ async function pollLoop(): Promise<void> {
     // A busy listener keeps its turn and moves on a later poll.
     if (next === null || listenerBusy()) return null;
     const modulePath = join(next.root, "dist", "notifications", "reply-listener.js");
-    if (!(await loadsInChild(modulePath))) {
+    // Running code needs no load check: a settings change restarts the same version.
+    if (next.version !== RUNNING_VERSION && !(await loadsInChild(modulePath))) {
       log(`OMC ${next.version} does not load; staying on ${RUNNING_VERSION}`);
       rejectDaemonCode(next.version);
       return null;
@@ -5021,8 +5030,8 @@ async function pollLoop(): Promise<void> {
   while (state.isRunning) {
     try {
       // Newer code is acted on before any poll, so a listener that moves never polls again. Every path needs
-      // OMC_DAEMON_HANDOFF=1; with it unset the loop takes no extra await.
-      if (handoffEnabled()) {
+      // OMC_DAEMON_HANDOFF=1 or a service run; otherwise the loop takes no extra await.
+      if (handoffEnabled() || process.env.OMC_SERVICE === "1") {
         const exitCode = await takeNewerCode();
         if (exitCode !== null) {
           process.exit(exitCode);
@@ -5390,6 +5399,43 @@ function startReplyListenerLocked(): DaemonResponse {
       error: errorText(error),
     };
   }
+}
+
+/**
+ * Under the start lock, makes this process the listener when none runs: the saved state keeps its cursors and gets a new
+ * generation, and the PID record and the state name this process. Returns the refusal message, or null when claimed.
+ * @internal Exported for testing only.
+ */
+export function claimForegroundListener(): string | null {
+  const lock = acquireFileLockSync(START_LOCK_PATH, START_LOCK_OPTIONS);
+  if (lock === null) return "Reply listener is being replaced";
+  try {
+    if (isDaemonRunning()) return "Reply listener daemon is already running";
+    const state = resumeDaemonState(readDaemonState());
+    state.generation = randomUUID();
+    state.processStartIdentity = undefined;
+    writePidFile({ pid: process.pid, generation: state.generation });
+    writeDaemonState(state);
+    return null;
+  } finally {
+    releaseFileLockSync(lock);
+  }
+}
+
+/**
+ * Runs the listener in this process, as a service run or a foreground one. A refusal stops the run with SERVICE_BUSY_EXIT
+ * under OMC_SERVICE=1, which the service retries without counting a failure; otherwise the refusal is printed and the code
+ * is 1. Resolves 0 when the poll loop ends.
+ */
+export async function runReplyListenerForeground(): Promise<number> {
+  const refusal = claimForegroundListener();
+  if (refusal !== null) {
+    if (process.env.OMC_SERVICE === "1") return SERVICE_BUSY_EXIT;
+    console.error(refusal);
+    return 1;
+  }
+  await pollLoop();
+  return 0;
 }
 
 /**

@@ -104,6 +104,19 @@ describe('daemon handoff to newer installed code', () => {
     expect(code.announceDaemonCode(newRoot, { OMC_DAEMON_HANDOFF: '1' })).toBe('written');
   }
 
+  // The env block of the user's settings.json, which the service reads at every start of the daemon.
+  function writeSettingsEnv(env: Record<string, string>): void {
+    mkdirSync(join(testDir, '.claude'), { recursive: true });
+    writeFileSync(join(testDir, '.claude', 'settings.json'), JSON.stringify({ env }));
+  }
+
+  // The service flag is read when the modules load, so the daemon is loaded again under the service.
+  async function loadUnderService(): Promise<void> {
+    process.env.OMC_SERVICE = '1';
+    vi.resetModules();
+    daemon = await import('../../features/rate-limit-wait/daemon.js');
+  }
+
   function readJson(file: string): Record<string, unknown> {
     return JSON.parse(readFileSync(file, 'utf-8')) as Record<string, unknown>;
   }
@@ -256,6 +269,36 @@ describe('daemon handoff to newer installed code', () => {
     expect(readFileSync(logFile, 'utf-8')).toContain(
       `OMC ${NEW_VERSION} is installed; exiting with code 75 so the service starts it`,
     );
+  }, TEST_MS);
+
+  it('exits with code 75 under the service without OMC_DAEMON_HANDOFF=1 when the settings change', async () => {
+    delete process.env.OMC_DAEMON_HANDOFF;
+    writeSettingsEnv({ OMC_RELAY: '1' });
+    await loadUnderService();
+    writeSettingsEnv({ OMC_RELAY: '0' });
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+
+    const run = daemon.pollLoop(config);
+    await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(75), { timeout: WAIT_MS });
+    await run;
+
+    expect(mockSpawn).not.toHaveBeenCalled();
+    expect(readFileSync(logFile, 'utf-8')).toContain(
+      `OMC ${running} is installed; exiting with code 75 so the service starts it`,
+    );
+  }, TEST_MS);
+
+  it('keeps polling under the service without OMC_DAEMON_HANDOFF=1 while the settings stay the same', async () => {
+    delete process.env.OMC_DAEMON_HANDOFF;
+    writeSettingsEnv({ OMC_RELAY: '1' });
+    await loadUnderService();
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+
+    void daemon.pollLoop(config);
+    await vi.waitFor(() => expect(readJson(stateFile).lastPollAt).not.toBeNull(), { timeout: WAIT_MS });
+
+    expect(exit).not.toHaveBeenCalled();
+    expect(mockSpawn).not.toHaveBeenCalled();
   }, TEST_MS);
 
   it('without OMC_DAEMON_HANDOFF=1 starts no successor and drops a version an earlier run recorded', async () => {
