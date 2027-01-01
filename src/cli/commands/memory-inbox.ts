@@ -6,9 +6,9 @@
 
 import { readInbox, withInboxLock, writeInbox, type InboxRow } from '../../hooks/memory-capture/inbox.js';
 import { addDirective } from '../../hooks/project-memory/directive-detector.js';
-import { appendCustomNote, CUSTOM_NOTES_FULL_ADVICE } from '../../hooks/project-memory/learner.js';
+import { appendCustomNote, customNotesFullAdvice, manualNotesToRemove } from '../../hooks/project-memory/learner.js';
 import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
-import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
+import { loadProjectMemory, readableMemoryPath, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import { resolvePageFilename } from '../../hooks/wiki/index.js';
 import type { CustomNote, ProjectMemory, UserDirective } from '../../hooks/project-memory/types.js';
 import { ingestKnowledge } from '../../hooks/wiki/ingest.js';
@@ -145,9 +145,10 @@ async function acceptNote(root: string, row: InboxRow, cwd: string): Promise<voi
   await withProjectMemoryLock(root, async () => {
     const memory = await requireMemory(root);
     const note: CustomNote = { timestamp: Date.now(), source: 'manual', category: 'inbox', content: row.text };
-    const notes = appendCustomNote(Array.isArray(memory.customNotes) ? memory.customNotes : [], note);
+    const list = Array.isArray(memory.customNotes) ? memory.customNotes : [];
+    const notes = appendCustomNote(list, note);
     // Refused before any write: the candidate stays in the inbox, and no manual note is dropped to make room.
-    if (notes === null) throw new Error(CUSTOM_NOTES_FULL_ADVICE);
+    if (notes === null) throw new Error(customNotesFullAdvice(readableMemoryPath(root), manualNotesToRemove(list, note)));
     memory.customNotes = notes;
     const id = `note:${note.timestamp}`;
     const decision = await judgeMemoryWrite(root, root, inputOf(note), memory, id, cwd);

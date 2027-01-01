@@ -6,7 +6,7 @@
 // The usage ledger splits cache writes by usage.cache_creation when the transcript carries it; otherwise the whole
 // write is priced at the 1-hour rate, so the sum never understates.
 // Batch, fast mode, regional endpoints (10 percent premium) and the 1.1x US-only inference multiplier are not priced here.
-// OMC_PRICING_FILE replaces this table with its own flat map (model -> input, output, cacheWrite, cacheRead).
+// OMC_PRICING_FILE adds its models to this table; a model it names takes the file's flat map (model -> input, output, cacheWrite, cacheRead) instead of the entry here.
 export const ANTHROPIC_PRICING = Object.freeze({
   source: 'https://platform.claude.com/docs/en/about-claude/pricing',
   readOn: '2026-12-26',

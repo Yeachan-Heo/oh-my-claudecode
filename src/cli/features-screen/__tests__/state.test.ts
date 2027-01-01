@@ -21,6 +21,7 @@ import { stringWidth, stripAnsi } from '../../../utils/string-width.js';
 import { closingLines, plainLines, render, type Size } from '../render.js';
 import { aboutOf, bundleRows, homeRows, isSelectableBundle, selectableAt, type HomeRow } from '../rows.js';
 import {
+  changeText,
   controlsOf,
   exitCodeOf,
   featuresIn,
@@ -563,6 +564,15 @@ const NEEDS_NEEDY = feature('needs-needy', 'Needs the needy value', {
 // A switch that the shell shows as on, and that nothing in settings.json sets.
 const SHELL_ON = feature('shellon', 'Shell on value', { state: 'on', source: 'shell' });
 const withFeatures = (...extra: FeatureView[]): PanelModel => sample({ features: [...sample().features, ...extra] });
+
+describe('features screen: the default that a reset leads to', () => {
+  it('names on when another place keeps the switch on after a reset, and off when nothing keeps it', () => {
+    const kept = feature('kept', 'Kept switch', { whenUnset: { state: 'off' }, secondSource: { offWorks: true } });
+    const plain = feature('plain', 'Plain switch', { whenUnset: { state: 'off' } });
+    expect(changeText({ control: controlsOf(kept)[0] as Control, to: 'reset' })).toBe('default (on)');
+    expect(changeText({ control: controlsOf(plain)[0] as Control, to: 'reset' })).toBe('default (off)');
+  });
+});
 
 describe('features screen: collecting changes', () => {
   it('marks a change as waiting, and Space takes it back', () => {

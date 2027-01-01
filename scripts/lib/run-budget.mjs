@@ -204,8 +204,9 @@ export async function assessRun({ stateRoot, sessionId, transcriptPath, limits }
   const spend = hasBudget ? runSpend(stateRoot, key, transcriptPath, sinceMs, limits.usdBudget, limits.pricingFile) : null;
   const usdExact = spend === null || limits.usdBudget === null || (spend.pricing === null && spend.unpriced.length === 0);
   const note = spend !== null && limits.usdBudget !== null ? usdNote(spend) : null;
-  // USD cannot be checked and no token limit stands in for it: the call is refused, so the cost cap is never skipped silently.
-  const usdBlind = spend !== null && limits.usdBudget !== null && !usdExact && limits.tokenBudget === null;
+  // USD cannot be checked and the call is refused at 100%, so the cost cap is never skipped silently. That holds for an
+  // unreadable price file, and for a model without a price when no token limit stands in for it.
+  const usdBlind = spend !== null && limits.usdBudget !== null && !usdExact && (limits.tokenBudget === null || spend.pricing !== null);
   const ratios = [];
   if (spend !== null && limits.tokenBudget !== null) ratios.push(spend.tokens / limits.tokenBudget);
   if (spend !== null && limits.usdBudget !== null && spend.costUsd !== null) ratios.push(spend.costUsd / limits.usdBudget);
@@ -223,11 +224,24 @@ export async function assessRun({ stateRoot, sessionId, transcriptPath, limits }
     detail,
     note,
     usdBlind,
+    priceFileBroken: spend !== null && spend.pricing !== null,
     plan,
     planBlocked,
     exhausted: (spend !== null && reached(ratio, 1)) || planBlocked,
     reportPath: budgetReportPath(stateRoot),
   };
+}
+
+export const RAISE_HINT = 'To raise the limit, the user runs: omc budget usd <amount>.';
+
+/**
+ * The fix for a cost limit that cannot be checked, or null. Raising the USD limit does not unblock such a run,
+ * so the advice names only this fix. A model without a price and no token limit gets the token limit; an unreadable
+ * price file always gets the price file.
+ */
+export function blindFix(verdict) {
+  if (verdict.planBlocked || !verdict.usdBlind) return null;
+  return verdict.priceFileBroken ? 'fix OMC_PRICING_FILE' : 'set OMC_RUN_BUDGET_TOKENS';
 }
 
 /**
@@ -240,9 +254,11 @@ export async function stopVerdict({ stateRoot, sessionId, transcriptPath }) {
   const verdict = await assessRun({ stateRoot, sessionId, transcriptPath, limits });
   if (verdict === null || !verdict.exhausted) return null;
   const remind = claimStopReminder(stateRoot, sessionId, transcriptPath, verdict.sinceMs);
+  const fix = blindFix(verdict);
+  const why = fix !== null ? `Run cost limit cannot be checked in ${verdict.mode}; ${fix}.` : `Run budget reached (${verdict.percent}%) in ${verdict.mode}.`;
   return {
     mode: verdict.mode,
     remind,
-    reason: `Run budget reached (${verdict.percent}%) in ${verdict.mode}. Write the budget report to ${verdict.reportPath} and stop; this run ends at the next Stop. To raise the limit, the user runs: omc budget usd <amount>.`,
+    reason: `${why} Write the budget report to ${verdict.reportPath} and stop; this run ends at the next Stop.${fix === null ? ` ${RAISE_HINT}` : ''}`,
   };
 }

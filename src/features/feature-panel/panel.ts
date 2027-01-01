@@ -10,6 +10,7 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { bashInterceptRules } from '../../../scripts/lib/bash-intercept.mjs';
+import { SWITCH_VARIABLES } from '../../../scripts/lib/memory-switch.cjs';
 import { TIGHTENING_FLAGS } from '../../lib/security-config.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { ADAPTERS } from './adapters/index.js';
@@ -439,8 +440,8 @@ function withSecondSource(own: Resolved, reader: ReaderName | undefined, name: s
 function unsetState(name: string, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Pick<Resolved, 'state' | 'source' | 'note'> {
   const answer = readerAnswer(reader, name, ctx);
   if (answer === undefined || answer === null) return { state: whenUnset.state, source: 'default' };
-  const note = answer.on && isAlsoOnReader(reader) ? ALSO_ON[reader] : undefined;
-  return { state: answer.on ? 'on' : 'off', source: answer.source, note };
+  if (!answer.on) return { state: 'off', source: answer.source };
+  return { state: 'on', source: answer.source, note: isAlsoOnReader(reader) ? ALSO_ON[reader] : answer.note };
 }
 
 /**
@@ -472,11 +473,16 @@ function withSecondSourceOf(resolved: Resolved, name: string, item: string | und
   return second === undefined ? resolved : { ...resolved, secondSource: second };
 }
 
+/** A blank value of a memory switch variable is unset, as memory-switch.cjs reads it; the panel then shows the state the switch has without it. */
+function isBlankMemorySwitch(name: string, value: unknown): boolean {
+  return typeof value === 'string' && value.trim() === '' && SWITCH_VARIABLES.includes(name);
+}
+
 /** The state of an env switch: its variable's value, with the second source of its reader. */
 function resolveEnv(name: string, sw: OnOff, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Resolved {
   const revision = revisionOf(ctx.layers.user(name));
   const found = ctx.layers.lookup(name);
-  if (found === undefined) {
+  if (found === undefined || isBlankMemorySwitch(name, found.value)) {
     return withSecondSourceOf({ ...unsetState(name, whenUnset, reader, ctx), canToggle: true, revision }, name, undefined, reader, ctx);
   }
   const classified = classify(found.value, sw);

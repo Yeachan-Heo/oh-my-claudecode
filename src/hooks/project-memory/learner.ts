@@ -3,7 +3,7 @@
  * Incrementally learns from PostToolUse events
  */
 
-import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from './storage.js';
+import { loadProjectMemory, readableMemoryPath, saveProjectMemory, withProjectMemoryLock } from './storage.js';
 import { CustomNote } from './types.js';
 import { hotPathRootOf, trackAccess } from './hot-path-tracker.js';
 import { detectDirectivesFromMessage, addDirective } from './directive-detector.js';
@@ -159,9 +159,22 @@ function toolOutputText(output: unknown): string {
 /** The number of custom notes project memory keeps. */
 const CUSTOM_NOTE_LIMIT = 20;
 
-/** The refusal shown when a write would have to drop a manual note, which is never dropped silently. */
-export const CUSTOM_NOTES_FULL_ADVICE =
-  `project memory already holds ${CUSTOM_NOTE_LIMIT} manual notes; remove one from customNotes in .omc/project-memory.json and try again`;
+/**
+ * The number of manual notes a write must remove to fit the limit. Learned notes are dropped first, so only the manual notes
+ * above the limit count. Zero when appendCustomNote keeps the note.
+ */
+export function manualNotesToRemove(notes: CustomNote[], note: CustomNote): number {
+  const manual = [...notes, note].filter((item) => item.source !== 'learned').length;
+  return Math.max(0, manual - CUSTOM_NOTE_LIMIT);
+}
+
+/**
+ * The refusal shown when a write would have to drop manual notes, which are never dropped silently. It names the file that
+ * holds the notes and the number of manual notes to remove from it.
+ */
+export function customNotesFullAdvice(memoryPath: string, toRemove: number): string {
+  return `project memory keeps at most ${CUSTOM_NOTE_LIMIT} manual notes; remove ${toRemove} manual note${toRemove === 1 ? '' : 's'} from customNotes in ${memoryPath} and try again`;
+}
 
 /**
  * Appends a note and keeps the list within the limit by dropping the oldest learned notes first. A manual note is never
@@ -269,13 +282,10 @@ export async function addCustomNote(
           return;
         }
 
-        const notes = appendCustomNote(Array.isArray(memory.customNotes) ? memory.customNotes : [], {
-          timestamp: Date.now(),
-          source: 'manual',
-          category,
-          content,
-        });
-        if (notes === null) throw new Error(CUSTOM_NOTES_FULL_ADVICE);
+        const list = Array.isArray(memory.customNotes) ? memory.customNotes : [];
+        const note: CustomNote = { timestamp: Date.now(), source: 'manual', category, content };
+        const notes = appendCustomNote(list, note);
+        if (notes === null) throw new Error(customNotesFullAdvice(readableMemoryPath(projectRoot), manualNotesToRemove(list, note)));
         memory.customNotes = notes;
 
         await saveProjectMemory(projectRoot, memory);

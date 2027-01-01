@@ -7,7 +7,8 @@
  * A launch is admitted when the spend measured over the window, plus the bounds of the launches
  * that still hold a slot, plus this launch's own bound, stays within the ceiling. A configured
  * number is not a bound by itself: a launch with no OMC_SPEND_LAUNCH_BOUND_TOKENS has no bound.
- * Soft mode admits it with a warning, hard mode refuses it. Hard mode also reserves the response
+ * Soft mode admits it with a warning, hard mode refuses it; a USD ceiling has no token bound, so a soft-mode
+ * USD launch is admitted without that warning. Hard mode also reserves the response
  * margin (OMC_SPEND_RESPONSE_MARGIN_TOKENS) on top of the bound, for the last answer of the agent.
  *
  * The spend of the window counts every transcript the ledger knows: the session's transcript, the subagent
@@ -137,7 +138,7 @@ export function formatSpendReason(result, unit = 'tokens') {
  * `{ error: code }` when it could not be measured. `reservations` are the bounds, in tokens, of the
  * launches that still hold a slot. The reservation is `bound`, plus the margin in hard mode.
  * Returns {decision: 'allow'|'deny', code, warning, reserve, spent, ceiling}; `warning` is true when a
- * soft-mode launch without a bound is admitted, and `code` then names that warning.
+ * soft-mode token launch without a bound is admitted, and `code` then names that warning.
  * The reservations are not reduced by the spend their agents already show in `observed`: a running agent counts
  * twice (its spend, then its full bound). That is the conservative side, and it is kept on purpose.
  */
@@ -152,6 +153,7 @@ export function admit({ ceiling, unit, mode, observed, reservations = [], bound 
   if (launchBound === null) {
     if (mode === 'hard') return verdict('deny', 'spend_launch_bound_unavailable', { spent, ceiling });
     if (spent >= ceiling) return verdict('deny', 'spend_ceiling_exceeded', { spent, ceiling });
+    if (unit === 'usd') return verdict('allow', null, { spent, ceiling });
     return verdict('allow', 'spend_launch_bound_unavailable', { warning: true, spent, ceiling });
   }
   const reserve = launchBound + (mode === 'hard' ? margin : 0);

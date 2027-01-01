@@ -222,7 +222,7 @@ export const guide: GuideFile = {
       when: 'Last night\'s run died with the terminal, and this morning you are about to start a second one beside it.',
       after: 'There is no switch: it is always on when OMC is installed as a plugin. It only reports, so a run is continued or cancelled when you ask for it, for example with /oh-my-claudecode:cancel. OMC_STALE_RUN_HOURS=6 changes the two hours to six.',
       with: [
-        { feature: 'recover', why: 'Can open the sessions of such runs again after a restart.' },
+        { feature: 'recover', why: 'Can open such runs again after a restart; with it on, the report names the command.' },
       ],
     },
     wait: {

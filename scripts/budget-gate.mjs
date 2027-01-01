@@ -16,9 +16,11 @@
  *   a plan (omc budget) that stops the running goal denies the same way
  * The spend counts from the start of the run, for the session and its subagents. The Stop hook
  * (scripts/persistent-mode.mjs) gives a run at its limit one reminder to write the report, then releases it.
- * USD uses the bundled Anthropic price table (scripts/lib/pricing-anthropic.mjs) or OMC_PRICING_FILE when set.
+ * USD uses the bundled Anthropic price table (scripts/lib/pricing-anthropic.mjs) plus the models of OMC_PRICING_FILE when set:
+ * a model the file names is priced by the file, a model it does not name keeps its bundled price.
  * A model without a price shows "no price for <model>": its tokens count only through OMC_RUN_BUDGET_TOKENS,
- * and USD is a lower bound. When USD cannot be checked and there is no token budget, the call is denied at 100%.
+ * and USD is a lower bound. When USD cannot be checked, the call is denied at 100%: an unreadable OMC_PRICING_FILE always,
+ * a model without a price only when there is no token budget.
  * A row without tokens (for example '<synthetic>') costs nothing.
  * OMC_BUDGET_ENFORCE=shadow only writes the would-deny judgments to the enforcement shadow log.
  * OMC_BUDGET_ENFORCE=off turns off only the budget judgment and the tool activity record; OMC_AGENT_MAX_STEPS,
@@ -51,13 +53,12 @@ import { logEnforcement } from './lib/enforcement-log.mjs';
 import { sessionKey } from './lib/usage-ledger.mjs';
 import { spendPolicy, subagentLaunchStop } from './lib/spend-admission.mjs';
 import { noteToolCall } from './lib/unattended-mode.mjs';
-import { assessRun, budgetEnv, budgetGateStatePath, budgetReportPath, claimOnce, positiveNumber, reached, runLimitsOf } from './lib/run-budget.mjs';
+import { assessRun, blindFix, budgetEnv, budgetGateStatePath, budgetReportPath, claimOnce, positiveNumber, RAISE_HINT, reached, runLimitsOf } from './lib/run-budget.mjs';
 import { callSignature, isExempt, loopWarningConfig, readState, resolveStatePath } from './tool-loop-warning.mjs';
 
 const REASON_LIMIT_BYTES = 400;
 const CONTEXT_LIMIT_BYTES = 160;
 const ALLOWED_TOOLS = new Set(['Read', 'Glob', 'Grep']);
-const RAISE_HINT = 'To raise the limit, the user runs: omc budget usd <amount>.';
 
 function capBytes(text, limit) {
   let out = text;
@@ -218,12 +219,15 @@ async function main() {
     }
     if (ALLOWED_TOOLS.has(payload.tool_name) || isAllowedAtLimit(payload, stateRoot)) passCall();
     logEnforcement({ stateRoot, rule: 'budget-deny', mode, outcome: 'block', detail, latencyMs });
+    const fix = blindFix(verdict);
     let why;
     if (verdict.planBlocked) why = `Budget plan: ${verdict.plan.reason} for ${verdict.plan.goal ?? 'the plan'}.`;
-    else if (verdict.usdBlind) why = `Run cost limit cannot be checked in ${mode} (${verdict.note}); set OMC_RUN_BUDGET_TOKENS.`;
+    else if (fix !== null) why = `Run cost limit cannot be checked in ${mode}; ${fix}.`;
     else why = `Run budget exhausted (${percent}%) in ${mode}.`;
-    const caveat = verdict.note !== null && !verdict.usdBlind ? ` ${verdict.note}.` : '';
-    decide('deny', `${why} ${RAISE_HINT} Write the budget report to ${verdict.reportPath} and stop; do not start new work.${caveat}`);
+    // A blind cost limit is not raised by `omc budget usd`, so the raise advice is left out.
+    const advice = fix === null ? ` ${RAISE_HINT}` : '';
+    const caveat = verdict.note !== null ? ` ${verdict.note}.` : '';
+    decide('deny', `${why}${advice} Write the budget report to ${verdict.reportPath} and stop; do not start new work.${caveat}`);
     process.exit(0);
   }
 

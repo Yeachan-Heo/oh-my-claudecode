@@ -92,7 +92,7 @@ describe('admit', () => {
     ['hard without a bound is refused', { ...hard, observed: 0, bound: null }, 'deny', 'spend_launch_bound_unavailable'],
     ['hard reserves the bound plus the response margin', { ...hard, observed: 800000, bound: 150000, margin: 32000 }, 'allow', null],
     ['hard counts the margin toward the ceiling', { ...hard, observed: 850000, bound: 150000, margin: 32000 }, 'deny', 'spend_ceiling_exceeded'],
-    ['usd without a bound is admitted below the ceiling', { ...soft, unit: 'usd', ceiling: 5, observed: 4.5, bound: null }, 'allow', 'spend_launch_bound_unavailable'],
+    ['usd without a bound is admitted below the ceiling with no warning', { ...soft, unit: 'usd', ceiling: 5, observed: 4.5, bound: null }, 'allow', null],
     ['usd at the ceiling is refused', { ...soft, unit: 'usd', ceiling: 5, observed: 5, bound: null }, 'deny', 'spend_ceiling_exceeded'],
     ['usd in hard mode is refused by its own code, whatever the bound', { ...hard, unit: 'usd', ceiling: 5, observed: 0, bound: 1000 }, 'deny', 'spend_usd_hard_unsupported'],
     // Conservative by design: a running agent's spend is in `observed` and its full bound is still reserved.

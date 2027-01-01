@@ -164,7 +164,7 @@ export const guide: GuideFile = {
       does: 'OMC adds up what all sessions of the project have spent in the last 24 hours. Once your limit is used up, Claude cannot start more helper agents, and omc team cannot start workers. The main conversation goes on.',
       when: 'Several sessions start helper agents all day, and you want one limit for all of them together.',
       example: 'OMC_SPEND_CEILING_TOKENS=5000000 refuses new agents after five million tokens in 24 hours.',
-      after: 'You set the limit yourself in the env block of settings.json. Tokens read from the cache count too, so the total grows fast. A limit in dollars, OMC_SPEND_CEILING_USD, needs a price file named in OMC_PRICING_FILE; without it every new agent is refused. OMC_SPEND_WINDOW=7d counts a week.',
+      after: 'You set the limit yourself in the env block of settings.json. Tokens read from the cache count too, so the total grows fast. A dollar limit, OMC_SPEND_CEILING_USD, uses built-in prices; OMC_PRICING_FILE adds or replaces models. A damaged file or an unpriced model refuses new agents. OMC_SPEND_WINDOW=7d counts a week.',
       with: [
         { feature: 'budget-enforce', why: 'Stops a single unattended run at a limit of its own.' },
       ],
