@@ -402,9 +402,14 @@ export function priceOf(model, prices) {
   return ownPrice(prices, id) ?? ownPrice(prices, id.replace(/-\d{8}$/, ''));
 }
 
-/** Price table in force: the OMC_PRICING_FILE map when a file is given, else the bundled Anthropic table. */
+/**
+ * Price table in force: the bundled Anthropic table, with the models of OMC_PRICING_FILE added or replaced when a file is
+ * given. A model the file does not name keeps its bundled price. Throws on a malformed file, so a damaged file is never
+ * priced as if it were absent: a caller that catches the error must refuse or warn.
+ */
 export function pricesFor(pricingFile) {
-  return pricingFile ? loadPricing(pricingFile) : ANTHROPIC_PRICING.models;
+  if (!pricingFile) return ANTHROPIC_PRICING.models;
+  return { ...ANTHROPIC_PRICING.models, ...loadPricing(pricingFile) };
 }
 
 /**

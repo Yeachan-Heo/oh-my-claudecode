@@ -5,7 +5,7 @@ export const guide: GuideFile = {
     'verified-done': {
       does: 'When Claude says a task is done or fixed, a test, lint or type check must have passed after its last code edit. If none has, OMC holds the turn and sends Claude back to run one. Extras can ask for your own final commands or for a test edit before the code.',
       when: 'Claude tells you that everything works, and then you find the failing test yourself.',
-      after: "It adds seven work rules to each session, such as plan first and get a helper agent's review; these and held turns use more tokens. Only a known command run alone counts, such as npm test or pytest. With only your own test script, each edit can cause up to three needless holds. Tests OMC runs at turn end do not count.",
+      after: "It adds seven work rules per session, such as plan first; these and held turns cost tokens. Only a known command run alone counts, such as npm test, or a passing omc check, omc finalize run or omc ralph verify. Your own test script alone can cause up to three needless holds. OMC's turn-end tests count if all pass.",
       youNeed: 'OMC installed as a Claude Code plugin, and a project with a test, lint or type check command.',
     },
     'edit-checks': {
@@ -32,9 +32,9 @@ export const guide: GuideFile = {
       does: 'Claude cannot end its turn with "done" or "fixed" while its last code edit has no passing test, lint or type check after it. OMC sends it back to run one. Each session also starts with seven work rules, for example to plan first and to find the cause of a bug.',
       when: 'Claude reports that a bug is fixed, and you find out that it never ran the tests.',
       example: 'Claude edits a file and writes "Fixed". OMC holds the turn, Claude runs npm test, reads the result and then reports it.',
-      after: 'The rules also ask for a review by a helper agent, which uses tokens. Only a known command run alone counts, such as npm test, pytest or eslint, not a pipe or your own script. After three holds for one edit the turn may end. Claims are read in English, Russian and Korean. Works only with the OMC plugin.',
+      after: 'The rules also ask for a helper\'s review, which uses tokens. Only a known command run alone counts, such as npm test, not a pipe or own script; so does a passing omc check, omc finalize run or omc ralph verify. After three holds per edit the turn may end. Claims in English, Russian and Korean count. OMC plugin only.',
       with: [
-        { feature: 'auto-check', why: 'Its own lint and test runs do not count as a check here.' },
+        { feature: 'auto-check', why: 'Its test run at a turn\'s end counts here too, when all its tests passed.' },
         { feature: 'fresh-test', why: 'While turns are held here, its note rarely appears.' },
       ],
     },
@@ -42,7 +42,7 @@ export const guide: GuideFile = {
       does: 'When Claude says it has finished, you see a short note if code was edited after the last passing test, lint or type check. The note is for you. Claude is not stopped and does not have to run anything.',
       when: "You want to know that a result is unchecked, but you do not want OMC to hold Claude's turn.",
       example: 'The tests pass, Claude edits one more file and writes "Done". The note says that this last edit has no passing check.',
-      after: 'The note comes once per edit. A check counts only when Claude runs one known command alone, such as npm test or cargo test. In mode shadow you see nothing; each claim is only written to a log. Claims are read in English, Russian and Korean. Works only with the OMC plugin.',
+      after: 'The note comes once per edit. A check counts only when Claude runs a known command alone, such as npm test, or a passing omc check, omc finalize run or omc ralph verify. In mode shadow you see nothing; claims only go to a log. Claims are read in English, Russian and Korean. Works only with the OMC plugin.',
       with: [
         { feature: 'discipline', why: 'It holds the turn instead of telling you, so this note then rarely appears.' },
       ],

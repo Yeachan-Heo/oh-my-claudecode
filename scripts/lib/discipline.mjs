@@ -106,18 +106,25 @@ function skipPassThroughPrefix(tokens, command) {
   }
 }
 
-/** True for a single verification command: a test, lint or typecheck runner, with no shell operator after the prefix (its exit code is the check's). */
-export function isVerifyCommand(command) {
-  if (typeof command !== 'string' || command.trim() === '') return false;
+// The words of one command without its leading environment assignments. Null when the text does not parse, or when a shell operator
+// follows its pass-through prefix: then the exit code of the command is not the check's.
+function singleCommandWords(command) {
+  if (typeof command !== 'string' || command.trim() === '') return null;
   const { tokens: parsed, errors } = tokenizeBash(command);
-  if (errors.length > 0) return false;
+  if (errors.length > 0) return null;
   const tokens = skipPassThroughPrefix(parsed, command);
-  if (tokens.some((token) => token.type === 'op')) return false;
+  if (tokens.some((token) => token.type === 'op')) return null;
   const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, command) ?? ''));
   while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
+  return words;
+}
+
+/** True for a single verification command: a test, lint or typecheck runner, with no shell operator after the prefix (its exit code is the check's). */
+export function isVerifyCommand(command) {
+  const words = singleCommandWords(command);
+  if (words === null || words.length === 0) return false;
   if (words.some((word) => NO_CHECK_FLAGS.has(word))) return false;
   const [first, second, third] = words;
-  if (first === undefined) return false;
   const { tool, args } = runnerOf(words);
   if (args.length === 1 && VERSION_FLAGS.get(tool)?.includes(args[0])) return false;
   if ((first === 'npx' || first === 'bunx') && VERIFY_TOOLS.has(second)) return true;
@@ -133,6 +140,63 @@ export function isVerifyCommand(command) {
   if ((first === 'go' || first === 'cargo' || first === 'make') && second === 'test') return true;
   if (first === 'node' && second === '--test') return true;
   return (first === 'python' || first === 'python3') && second === '-m' && third === 'pytest';
+}
+
+// The omc commands that run a check and judge its result themselves. `omc ralph verify --write-baseline` only records the current
+// failures, so it is not one of them.
+function omcCheckOf(words) {
+  const [first, second, third] = words;
+  if (first !== 'omc') return null;
+  if (second === 'check') return 'check';
+  if (second === 'finalize' && third === 'run') return 'finalize';
+  if (second === 'ralph' && third === 'verify' && !words.includes('--write-baseline')) return 'ralph';
+  return null;
+}
+
+const CHECK_PASSED_LINE = 'omc check: passed.';
+// A passing `omc finalize run` prints one line per command: `<name>: passed`, or `<name>: passed in CI run ...` for a CI job.
+const finalizePassedLine = (line) => line.endsWith(': passed') || line.includes(': passed in CI run ');
+const finalizeNotPassedLine = (line) => line.includes(': failed') || line.endsWith(': timeout');
+const ralphAllPassedLine = (line) => line.startsWith('ralph verify: all ') && line.endsWith(' gate command(s) exited 0');
+
+/**
+ * The report of `omc check --json`: the JSON object that ends the output. Text before it (stderr, which the hook joins ahead of
+ * stdout) is skipped. JSON.stringify starts the top-level object on its own line and never puts a raw line break inside a string,
+ * so the last line that starts with `{` opens the report. Text after the report makes it fail to parse.
+ */
+function checkJsonReport(lines) {
+  let start = lines.length - 1;
+  while (start >= 0 && !lines[start].startsWith('{')) start -= 1;
+  if (start < 0) return null;
+  try {
+    return JSON.parse(lines.slice(start).join('\n'));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when `command` is one of the omc checks and `output` is the output of a run that passed. `omc check` ends its text report
+ * with `omc check: passed.`; `omc check --json` prints a report with status passed and exitCode 0. `omc finalize run` prints a passed
+ * line per command and no failure line. `omc ralph verify` prints its all-passed line. A help text, a run that checked nothing and
+ * an error print none of these.
+ */
+export function omcCheckPassed(command, output) {
+  const words = singleCommandWords(command);
+  if (words === null || words.some((word) => NO_CHECK_FLAGS.has(word))) return false;
+  const kind = omcCheckOf(words);
+  if (kind === null || typeof output !== 'string') return false;
+  const lines = output.split(/\r?\n/).map((line) => line.trimEnd()).filter((line) => line !== '');
+  if (kind === 'ralph') return lines.some(ralphAllPassedLine);
+  if (kind === 'finalize') {
+    if (lines.some((line) => line.startsWith('omc finalize run:') || finalizeNotPassedLine(line))) return false;
+    return lines.some(finalizePassedLine);
+  }
+  if (words.includes('--json')) {
+    const report = checkJsonReport(lines);
+    return report?.status === 'passed' && report.exitCode === 0;
+  }
+  return lines.length > 0 && lines[lines.length - 1].startsWith(CHECK_PASSED_LINE);
 }
 
 /** The fresh-test mode from OMC_FRESH_TEST: `on` (one reminder per stale completion), `shadow` (log only) or `off` (default). */
@@ -188,20 +252,30 @@ function isCodeEditCall(toolName, filePath, input) {
   return targets.length === 0 || targets.some((target) => isCodeEdit(target));
 }
 
-/**
- * Counts one successful edit of code (`lastEditSeq`) or one passing check (`lastVerifySeq`). `input` is the input text of an
- * edit_file call. Sequence numbers only grow.
- */
-export function recordDisciplineEvent(path, { toolName, command, filePath, input, failed = false, background = false }) {
-  if (failed) return;
-  const isEdit = EDIT_TOOLS.has(toolName) || isEditFileTool(toolName);
-  // A check started with run_in_background is still running when PostToolUse arrives: it has not passed yet.
-  if (isEdit ? !isCodeEditCall(toolName, filePath, input) : !(CHECK_TOOLS.has(toolName) && !background && isVerifyCommand(command))) return;
-  const field = isEdit ? 'lastEditSeq' : 'lastVerifySeq';
+// Counts one event: the sequence number of the state grows, and `field` takes its value. Sequence numbers only grow.
+function countEvent(path, field) {
   update(path, (state) => {
     const seq = (Number.isInteger(state.seq) ? state.seq : 0) + 1;
     return { ...state, seq, [field]: seq };
   });
+}
+
+/** Counts a passing check that a hook ran itself, such as the test run of auto-check on Stop. It counts as a passing Bash check does. */
+export function recordDisciplinePass(path) {
+  countEvent(path, 'lastVerifySeq');
+}
+
+/**
+ * Counts one successful edit of code (`lastEditSeq`) or one passing check (`lastVerifySeq`). `input` is the input text of an
+ * edit_file call. `output` is the output of a shell call: it tells whether an omc check passed (see omcCheckPassed).
+ */
+export function recordDisciplineEvent(path, { toolName, command, filePath, input, output, failed = false, background = false }) {
+  if (failed) return;
+  const isEdit = EDIT_TOOLS.has(toolName) || isEditFileTool(toolName);
+  // A check started with run_in_background is still running when PostToolUse arrives: it has not passed yet.
+  const passingCheck = CHECK_TOOLS.has(toolName) && !background && (isVerifyCommand(command) || omcCheckPassed(command, output));
+  if (isEdit ? !isCodeEditCall(toolName, filePath, input) : !passingCheck) return;
+  countEvent(path, isEdit ? 'lastEditSeq' : 'lastVerifySeq');
 }
 
 /**

@@ -21,13 +21,24 @@ const CONTROL_WORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'unt
 const BLOCK_STARTS = new Set(['if', 'while', 'until', 'for', 'case']);
 const BLOCK_ENDS = new Set(['fi', 'done', 'esac']);
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
-// Shell options that take the next word as their value, with one or two dashes. Read as a cluster, -rcfile would look like -c.
+// Options that take the next word as their value in bash and sh, with one or two dashes. Read as a cluster, -rcfile would look like -c.
 const LONG_VALUE_SHELL_OPTIONS = new Set(['--rcfile', '--init-file', '-rcfile', '-init-file']);
+// Shells whose o and O each take the next word as their value, wherever they stand in an option cluster (-oc pipefail).
+const NEXT_WORD_OPTION_SHELLS = new Set(['sh', 'bash', 'dash']);
+// Words with no literal text ($X, "$X", ${X}): they may expand to any word, an option included.
+const LITERAL_PART_KINDS = new Set(['lit', 'single', 'ansi']);
 // These read standard input when they get no path, so a command fed by a pipe does not search the working directory.
 const STDIN_SEARCHERS = new Set(['rg', 'ag', 'ack']);
 // A short option cluster (-r, -rn, -R) or a long one written with its dashes.
 const isShortCluster = (text) => /^-[^-]/.test(text);
 const isOption = (text) => text.startsWith('-') && text !== '-';
+function isExpansionWord(word) {
+  if (word.parts.length === 0) return false;
+  return word.parts.every((part) => {
+    if (part.kind !== 'double') return !LITERAL_PART_KINDS.has(part.kind);
+    return part.parts.length > 0 && part.parts.every((inner) => inner.kind !== 'lit');
+  });
+}
 const commandName = (text) => text.split(/[\\/]/).pop().toLowerCase();
 // A tilde prefix the guard cannot resolve (~-, ~user...): rejecting it is safer than reading the literal path.
 const unknownTilde = (prefix) => ({ unknownTilde: prefix });
@@ -2156,7 +2167,15 @@ function commandTarget(words, src, ctx, stdinInput, shellOptions = {}) {
       };
       let k = i + 1;
       let runsScript = false;
+      let shortOptionSeen = false;
       while (k < values.length) {
+        // An expansion in option position is skipped as an unknown option. It does not imply -c: a later -c still sets runsScript.
+        // After -c, a double-quoted expansion is the script itself (bash -c "$CMD" find): it is not skipped.
+        if (isExpansionWord(words[k]) && !(runsScript && words[k].parts[0].kind === 'double')) {
+          shortOptionSeen = true;
+          k += 1;
+          continue;
+        }
         const option = values[k];
         if (!option.startsWith('-') && !option.startsWith('+')) break;
         const sign = option[0];
@@ -2164,25 +2183,32 @@ function commandTarget(words, src, ctx, stdinInput, shellOptions = {}) {
           k += 1;
           break;
         }
-        if (option === '-o' || option === '+o' || option === '-O' || option === '+O' || LONG_VALUE_SHELL_OPTIONS.has(option)) {
+        // --rcfile and --init-file always take a value. -rcfile and -init-file take one only in bash and sh, before the first short option.
+        // Elsewhere they are read as clusters.
+        const valueOption = LONG_VALUE_SHELL_OPTIONS.has(option) && (option.startsWith('--') || ((name === 'bash' || name === 'sh') && !shortOptionSeen));
+        if (!valueOption && option[1] !== '-') shortOptionSeen = true;
+        if (option === '-o' || option === '+o' || option === '-O' || option === '+O' || valueOption) {
           if (option === '-o' || option === '+o') setInvocationOption(values[k + 1], sign);
           k += 2;
           continue;
         }
         if (isShortCluster(option)) {
-          let consumesNext = false;
+          let valueWords = 0;
           for (let ci = 1; ci < option.length; ci += 1) {
             const letter = option[ci];
             if (letter === 'c') runsScript = true;
             else if (letter === 'C') setInvocationOption('noclobber', sign);
             else if (letter === 'P') setInvocationOption('physical', sign);
             if (letter === 'o' || letter === 'O') {
-              if (ci === option.length - 1) consumesNext = true;
-              break;
+              // In the other shells only a final o or O takes the next word.
+              const takesWord = NEXT_WORD_OPTION_SHELLS.has(name) || ci === option.length - 1;
+              if (!takesWord) break;
+              setInvocationOption(values[k + valueWords + 1], sign);
+              valueWords += 1;
+              if (!NEXT_WORD_OPTION_SHELLS.has(name)) break;
             }
           }
-          if (consumesNext && (sign === '-' || sign === '+')) setInvocationOption(values[k + 1], sign);
-          k += consumesNext ? 2 : 1;
+          k += 1 + valueWords;
           continue;
         }
         k += 1;

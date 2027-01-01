@@ -9,7 +9,8 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { modelText } from './observer.mjs';
-import { closeEvents, observationRows, observationStoreUnavailableReason, openEvents } from './observation-store.mjs';
+import { closeEvents, observationRowsOnRecord, observationStoreUnavailableReason, openEvents } from './observation-store.mjs';
+import { offRecordEverSync } from './off-record-gate.mjs';
 import { providerLib } from './provider-lib.mjs';
 
 let claudeChild = null;
@@ -98,7 +99,7 @@ export function buildCorpus({ omcRoot, eventsRoot, name, filters = {} }) {
   let rows = [];
   if (db) {
     try {
-      rows = observationRows(db, 100000);
+      rows = observationRowsOnRecord(db, 100000, offRecordEverSync);
     } finally {
       closeEvents(db);
     }

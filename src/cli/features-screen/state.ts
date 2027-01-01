@@ -259,8 +259,18 @@ export function modeText(mode: Mode): string {
   return mode.label.toLowerCase().startsWith(mode.value.toLowerCase()) ? mode.label : `${mode.value}: ${mode.label}`;
 }
 
+/** A reset leaves the switch on when another place keeps it on once its own variable is gone, whatever its default says. */
+export function keptOnByReset(view: SwitchView): boolean {
+  return view.secondSource !== undefined && view.whenUnset.state !== 'on';
+}
+
+/** The view a reset leads to: the same view, with the default on when another place keeps the switch on. */
+export function resetViewOf(view: SwitchView): SwitchView {
+  return keptOnByReset(view) ? { ...view, whenUnset: { state: 'on' } } : view;
+}
+
 export function changeText(change: Pick<PendingChange, 'control' | 'to' | 'mode'>): string {
-  if (change.to === 'reset') return `default (${change.control.view.whenUnset.state})`;
+  if (change.to === 'reset') return `default (${resetViewOf(change.control.view).whenUnset.state})`;
   const mode = modeOfChange(change.control.view, change.to, change.mode);
   return change.to === 'on' && mode !== undefined ? `on, ${mode}` : change.to;
 }
@@ -356,13 +366,13 @@ export { effectsWhen } from '../../features/feature-panel/types.js';
 /** The states a change can lead to. Going back to a default that depends on something can lead to both. */
 function endStates(change: Pick<PendingChange, 'control' | 'to'>): Array<'on' | 'off'> {
   if (change.to !== 'reset') return [change.to];
-  const { state } = change.control.view.whenUnset;
+  const { state } = resetViewOf(change.control.view).whenUnset;
   return state === 'depends' ? ['on', 'off'] : [state];
 }
 
 /** The effects of a change: those of the state it leads to, see `effectsOfChange`. */
 export function effectsOf(change: PendingChange): Effect[] {
-  return effectsOfChange(change.control.view, change.to, change.mode);
+  return effectsOfChange(change.to === 'reset' ? resetViewOf(change.control.view) : change.control.view, change.to, change.mode);
 }
 
 /** The state of a switch after the save, as far as the screen can tell: its waiting change, or else the state it has now. */
@@ -468,7 +478,7 @@ export function gapsAfterSave(model: PanelModel, planned: readonly PlannedChange
 export function withPending(model: PanelModel, pending: ReadonlyMap<string, PendingChange>): PanelModel {
   if (pending.size === 0) return model;
   const applied = (view: SwitchView, change: PendingChange): SwitchView => {
-    const to = change.to === 'reset' ? change.control.view.whenUnset.state : change.to;
+    const to = change.to === 'reset' ? resetViewOf(change.control.view).whenUnset.state : change.to;
     return { ...view, state: to, mode: modeOfChange(view, to, change.mode), ...(change.to === 'reset' ? { source: 'default' as const } : {}) };
   };
   // A need that a switch meets is met once that switch is on after the save, also when it only waits: the gap goes, in the lists and the bundles alike.

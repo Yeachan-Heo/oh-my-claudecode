@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -11,7 +11,7 @@ describe('session discovery', () => {
   let previousClaudeDir: string | undefined;
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'omc-session-discover-'));
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-session-discover-')));
     project = join(root, 'app');
     mkdirSync(project);
     previousClaudeDir = process.env.CLAUDE_CONFIG_DIR;
@@ -37,6 +37,55 @@ describe('session discovery', () => {
 
     expect(found).toHaveLength(1);
     expect(found[0]).toMatchObject({ path: join(day, 'rollout-2026-12-01T10-00-00-here.jsonl'), cwd: project });
+  });
+
+  it.skipIf(process.platform === 'win32')('finds a Codex session recorded under the real path from a link to the directory', () => {
+    const codexHome = join(root, 'codex');
+    const day = join(codexHome, 'sessions', '2026', '12', '01');
+    mkdirSync(day, { recursive: true });
+    const link = join(root, 'app-link');
+    symlinkSync(project, link, 'dir');
+    const meta = `${JSON.stringify({ type: 'session_meta', payload: { id: 'real-path', cwd: project } })}\n`;
+    writeFileSync(join(day, 'rollout-2026-12-01T10-00-00-real.jsonl'), meta);
+
+    expect(discoverCodexSessions(link, codexHome).map((entry) => entry.sessionId)).toEqual(['real-path']);
+  });
+
+  it.skipIf(process.platform === 'win32')('finds a Codex session recorded under a link from the real path of the directory', () => {
+    const codexHome = join(root, 'codex');
+    const day = join(codexHome, 'sessions', '2026', '12', '01');
+    mkdirSync(day, { recursive: true });
+    const link = join(root, 'app-link');
+    symlinkSync(project, link, 'dir');
+    const meta = `${JSON.stringify({ type: 'session_meta', payload: { id: 'via-link', cwd: link } })}\n`;
+    writeFileSync(join(day, 'rollout-2026-12-01T10-00-00-link.jsonl'), meta);
+
+    expect(discoverCodexSessions(project, codexHome).map((entry) => entry.sessionId)).toEqual(['via-link']);
+  });
+
+  it.skipIf(process.platform === 'win32')('does not list a Codex session of another directory, even through a link', () => {
+    const codexHome = join(root, 'codex');
+    const day = join(codexHome, 'sessions', '2026', '12', '01');
+    mkdirSync(day, { recursive: true });
+    const other = join(root, 'other');
+    mkdirSync(other);
+    const link = join(root, 'other-link');
+    symlinkSync(other, link, 'dir');
+    const meta = `${JSON.stringify({ type: 'session_meta', payload: { id: 'other', cwd: other } })}\n`;
+    writeFileSync(join(day, 'rollout-2026-12-01T10-00-00-other.jsonl'), meta);
+
+    expect(discoverCodexSessions(project, codexHome)).toEqual([]);
+    expect(discoverCodexSessions(link, codexHome).map((entry) => entry.sessionId)).toEqual(['other']);
+  });
+
+  it('finds no Codex session for a directory that does not exist, and does not throw', () => {
+    const codexHome = join(root, 'codex');
+    const day = join(codexHome, 'sessions', '2026', '12', '01');
+    mkdirSync(day, { recursive: true });
+    const meta = `${JSON.stringify({ type: 'session_meta', payload: { id: 'present', cwd: project } })}\n`;
+    writeFileSync(join(day, 'rollout-2026-12-01T10-00-00-present.jsonl'), meta);
+
+    expect(discoverCodexSessions(join(root, 'missing'), codexHome)).toEqual([]);
   });
 
   it('lists a Codex rollout whose session_meta line is longer than 64 KiB', () => {

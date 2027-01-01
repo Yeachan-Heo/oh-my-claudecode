@@ -135,7 +135,7 @@ export async function usageSummaryOf(stateRoot: string, options: { pricingFile?:
   return ledger.usageSummary({ stateRoot, prices, nowMs: options.nowMs ?? Date.now() });
 }
 
-/** Prices of a message at the list prices of OMC_PRICING_FILE, else the bundled Anthropic table. Throws on a malformed pricing file. */
+/** Prices of a message at list prices: the bundled Anthropic table, with the models of OMC_PRICING_FILE added or replacing theirs. Throws on a malformed pricing file. */
 export async function costOfLoaderOf(): Promise<CostOf> {
   const ledger = await usageLedger();
   const prices = ledger.pricesFor(process.env.OMC_PRICING_FILE || undefined);

@@ -1,11 +1,12 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { serializePage } from '../hooks/wiki/storage.js';
+import { getProcessStartIdentitySync, hasProcessEnded } from '../platform/process-utils.js';
 
 // Every command in hooks/hooks.json is run twice in fresh, hermetic sandboxes:
 // once through scripts/run.cjs (as Claude Code invokes it) and once with node
@@ -401,31 +402,64 @@ function waitSync(ms: number): void {
 
 const DETACHED_SETTLE_TIMEOUT_MS = 10_000;
 const DETACHED_SETTLE_POLL_MS = 10;
+// A released worker that stays quiet this long is idle on a timer further away, so it is ended rather than waited for.
+const DETACHED_QUIET_MS = 1_000;
 
-// The session-end hook returns before its detached worker claims and releases the job manifest. Wait until every manifest
-// has been released so run.cjs and direct execution are compared after the worker's claim pass; the final no-op write
-// after release only bumps revision, which withoutVolatileFields normalizes.
+// The session-end hook returns before its detached worker claims and releases the job manifest. A worker that finds work left
+// releases the job and then claims it again from a timer of the same process, so a released manifest does not end its writes.
+// Wait until every manifest has stayed released for DETACHED_QUIET_MS, end the worker processes that owned a manifest and are
+// still running, and return once they have exited. The worker pid and its start identity are read from the manifest owner while
+// the job is claimed, and kept after the release. Only those recorded processes are signalled.
 function waitForDetachedSessionEndWorker(jobsDir: string): void {
   const deadline = Date.now() + DETACHED_SETTLE_TIMEOUT_MS;
+  const workers = new Map<number, string>();
+  let releasedSince: number | undefined;
   for (;;) {
-    const unsettled = listDir(jobsDir)
+    const jobNames = listDir(jobsDir)
       .filter(entry => entry.isFile() && entry.name.endsWith('.json') && entry.name !== 'discovery.json')
-      .map(entry => entry.name)
-      .filter(name => {
-        const text = readText(join(jobsDir, name));
-        if (text === undefined) return false;
-        try {
-          const job = JSON.parse(text) as { owner?: unknown; phase?: unknown };
-          return job.owner !== null || (job.phase !== 'recoverable-failure' && job.phase !== 'complete');
-        } catch {
-          return true;
-        }
-      });
-    if (unsettled.length === 0) return;
+      .map(entry => entry.name);
+    // No job, nothing to wait for.
+    if (jobNames.length === 0) return;
+    const unsettled = jobNames.filter(name => {
+      const text = readText(join(jobsDir, name));
+      if (text === undefined) return false;
+      try {
+        const job = JSON.parse(text) as { owner?: { pid?: unknown; processStartIdentity?: unknown } | null; phase?: unknown };
+        const owner = job.owner;
+        if (owner && typeof owner.pid === 'number' && typeof owner.processStartIdentity === 'string') workers.set(owner.pid, owner.processStartIdentity);
+        return job.owner !== null || (job.phase !== 'recoverable-failure' && job.phase !== 'complete');
+      } catch {
+        return true;
+      }
+    });
+    const running = [...workers.keys()].filter(pid => !hasProcessEnded(pid));
+    if (unsettled.length > 0) {
+      releasedSince = undefined;
+    } else {
+      if (releasedSince === undefined) releasedSince = Date.now();
+      if (Date.now() - releasedSince >= DETACHED_QUIET_MS) {
+        if (running.length === 0) return;
+        for (const pid of running) endRecordedWorker(pid, workers);
+      }
+    }
     if (Date.now() >= deadline) {
-      throw new Error(`detached session-end worker did not settle ${unsettled.join(', ')} in ${jobsDir} within ${DETACHED_SETTLE_TIMEOUT_MS}ms`);
+      const pending = [...unsettled, ...running.map(pid => `worker pid ${pid}`)];
+      throw new Error(`detached session-end worker did not settle ${pending.join(', ')} in ${jobsDir} within ${DETACHED_SETTLE_TIMEOUT_MS}ms`);
     }
     waitSync(DETACHED_SETTLE_POLL_MS);
+  }
+}
+
+// Signals only the process that a manifest recorded. A pid that now has another start identity was reused, so it is not signalled.
+function endRecordedWorker(pid: number, workers: Map<number, string>): void {
+  if (getProcessStartIdentitySync(pid) !== workers.get(pid)) {
+    workers.delete(pid);
+    return;
+  }
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    // Already gone.
   }
 }
 
@@ -607,6 +641,76 @@ describe.skipIf(process.platform === 'win32')('snapshot', () => {
         writeFileSync(join(jobs, name), '{}');
       }
       expect([...snapshot(root).keys()]).toEqual(['proj/.omc/state/session-end-jobs/job.json']);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+// POSIX only, like the parity suite that is the helper's one caller: the worker identity and the signal are POSIX here.
+describe.skipIf(process.platform === 'win32')('waitForDetachedSessionEndWorker', () => {
+  // Starts a worker detached from a short-lived launcher, as the session-end hook starts its worker, so the test process does not own
+  // it and cannot reap it. Returns the worker pid.
+  const startDetachedWorker = (body: string): number => {
+    const launcher = `
+      const { spawn } = require('node:child_process');
+      const child = spawn(process.execPath, ['-e', ${JSON.stringify(body)}], { detached: true, stdio: 'ignore' });
+      child.unref();
+      process.stdout.write(String(child.pid));
+    `;
+    return Number(execFileSync(process.execPath, ['-e', launcher], { encoding: 'utf-8' }));
+  };
+  // The worker starts its timers only once the claimed manifest exists, so how long the launcher takes does not matter. It releases the
+  // job 150 ms after that and then runs `after`.
+  const workerReleasingJob = (jobPath: string, after: string): string => `
+    const { existsSync, writeFileSync } = require('node:fs');
+    const start = () => {
+      if (!existsSync(${JSON.stringify(jobPath)})) { setTimeout(start, 10); return; }
+      setTimeout(() => {
+        writeFileSync(${JSON.stringify(jobPath)}, JSON.stringify({ owner: null, phase: 'recoverable-failure' }));
+        ${after}
+      }, 150);
+    };
+    start();
+  `;
+  // The manifest names the worker with its start identity, as a claim does. It is written whole and renamed into place, so the worker
+  // sees it only once it is complete.
+  const claimJob = (jobPath: string, pid: number): void => {
+    const processStartIdentity = getProcessStartIdentitySync(pid);
+    expect(processStartIdentity).not.toBeNull();
+    writeFileSync(`${jobPath}.tmp`, JSON.stringify({ owner: { pid, processStartIdentity }, phase: 'processing' }));
+    renameSync(`${jobPath}.tmp`, jobPath);
+  };
+
+  it('waits for a worker that writes after it has released its job', () => {
+    const root = mkdtempSync(join(realpathSync.native(tmpdir()), 'omc-parity-wait-'));
+    try {
+      const jobsDir = join(root, 'session-end-jobs');
+      const jobPath = join(jobsDir, 'job.json');
+      const marker = join(root, 'late-write');
+      mkdirSync(jobsDir);
+      // The late write comes 200 ms after the release, well inside the quiet period, so the worker exits by itself.
+      const pid = startDetachedWorker(workerReleasingJob(jobPath, `setTimeout(() => { writeFileSync(${JSON.stringify(marker)}, 'late'); }, 200);`));
+      claimJob(jobPath, pid);
+      waitForDetachedSessionEndWorker(jobsDir);
+      expect(existsSync(marker)).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('ends a released worker that is idle on a distant timer', () => {
+    const root = mkdtempSync(join(realpathSync.native(tmpdir()), 'omc-parity-wait-'));
+    try {
+      const jobsDir = join(root, 'session-end-jobs');
+      const jobPath = join(jobsDir, 'job.json');
+      const marker = join(root, 'far-write');
+      mkdirSync(jobsDir);
+      const pid = startDetachedWorker(workerReleasingJob(jobPath, `setTimeout(() => { writeFileSync(${JSON.stringify(marker)}, 'far'); }, 60_000);`));
+      claimJob(jobPath, pid);
+      waitForDetachedSessionEndWorker(jobsDir);
+      expect(hasProcessEnded(pid)).toBe(true);
+      expect(existsSync(marker)).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

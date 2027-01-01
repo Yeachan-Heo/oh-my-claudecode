@@ -441,6 +441,14 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     journal.write(rows);
   }
 
+  /**
+   * Writes the rows that concern an event: delivered, gap, truncated and expired. Unlike writeRows, these rows end a write fault on their own:
+   * once the file takes them, with whatever backlog they follow, it runs again.
+   */
+  function writeEventRows(rows: readonly RuleRow[]): void {
+    if (journal.write(rows)) resume('written');
+  }
+
   function readState(): RuleState | null {
     try {
       const state = journal.read();
@@ -537,7 +545,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     const last = lastTruncatedAt(repo, kind);
     if (last !== undefined && at - last < DAY_MS) return;
     await tell(`${repo} ${kind}: more events than one read can hold; older ones were skipped. Details: omc event-rules runs`);
-    writeRows([{ type: 'truncated', at: iso(at), repo, kind }]);
+    writeEventRows([{ type: 'truncated', at: iso(at), repo, kind }]);
     log(`[event-rules] ${repo} ${kind}: more events than one read can hold; older ones were skipped`);
   }
 
@@ -554,7 +562,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       log(`[event-rules] ${rule.name}: cannot write the message for session ${sessionId}: ${messageOf(error)}`);
       return;
     }
-    writeRows([{ type: 'delivered', at: iso(clock()), ...ref }]);
+    writeEventRows([{ type: 'delivered', at: iso(clock()), ...ref }]);
   }
 
   /**
@@ -625,7 +633,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       await tell(
         `GitHub events of ${repo} between ${iso(gap.from)} and ${iso(gap.to)} were not read. Matching events of that time start no rule session. Details: omc event-rules runs`,
       );
-      writeRows([{ type: 'gap', at: iso(readAt), repo, from: iso(gap.from), to: iso(gap.to) }]);
+      writeEventRows([{ type: 'gap', at: iso(readAt), repo, from: iso(gap.from), to: iso(gap.to) }]);
     }
     for (const kind of result.truncated) await truncatedNotice(repo, kind, readAt);
 
@@ -879,7 +887,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     const more = expired.length - names.length;
     const list = more > 0 ? `${names.join(', ')} and ${more} more` : names.join(', ');
     await tell(`${expired.length} event(s) expired after 24 h without a session: ${list}. Details: omc event-rules runs`);
-    writeRows(expired.map(({ ref }) => ({ type: 'expired' as const, at: iso(now), ...ref })));
+    writeEventRows(expired.map(({ ref }) => ({ type: 'expired' as const, at: iso(now), ...ref })));
   }
 
   /**

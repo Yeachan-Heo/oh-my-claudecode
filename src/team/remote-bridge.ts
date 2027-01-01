@@ -344,7 +344,7 @@ class RemoteBridge {
   private readonly rejected = new Map<string, RefusedVerdict>();
   /**
    * The verdicts the leader dropped, by wire path, oldest first: a held verdict that a drained run left without bytes, or a verdict the host
-   * refused. They stay in the link for the attempt that dropped them, until the verdict of the path is stored.
+   * refused. They stay in the link for the attempt that dropped them, until the bytes of the path arrive again.
    */
   private readonly dropped = new Map<string, DroppedVerdict>();
   /** The verdicts whose bytes arrived on the current connection. A dead agent's held verdict is judged from these bytes only. */
@@ -396,8 +396,10 @@ class RemoteBridge {
     // judged against the head each was held at.
     const inherited = previous?.held_verdicts ?? [];
     for (const entry of inherited) this.held.set(entry.path, { sha256: entry.sha256, head: entry.head });
-    // A refusal belongs to the attempt that made it: another attempt judges the same bytes afresh.
-    if (sameAttempt) {
+    // A refusal belongs to the attempt that made it: another attempt judges the same bytes afresh. A spec that names the attempt it follows (a
+    // reattach) keeps the refusals of the link it finds, whichever attempt wrote that link: each panel of a reattach writes its own attempt.
+    const carriesRefusals = sameAttempt || this.spec.expect_attempt_id !== undefined;
+    if (carriesRefusals) {
       for (const entry of previous?.rejected_verdicts ?? []) {
         this.remember(entry.path, { sha256: entry.sha256, reason: entry.reason, ...(entry.head === undefined ? {} : { head: entry.head }) });
       }
@@ -419,6 +421,8 @@ class RemoteBridge {
       ...(this.dropped.size > 0 ? { dropped_verdicts: this.droppedRecords() } : {}),
       // The run that ended in this attempt stays ended for it; another attempt starts without it.
       ...(sameAttempt && previous?.run_exit !== undefined ? { run_exit: previous.run_exit } : {}),
+      // The removal request of this attempt waits for its reply on the link, as the other records of the attempt do.
+      ...(sameAttempt && previous?.removal_requested === true ? { removal_requested: true as const } : {}),
     };
     await this.writeLink();
     this.watchProgress(this.timeoutMs ?? 0);
@@ -584,6 +588,11 @@ class RemoteBridge {
     this.stopWatches();
     child?.kill();
     this.log(`sync ends: ${messageOf(error)}`);
+    // A newer connection took the worker over and owns the link record now: a superseded sync writes nothing to it.
+    if (error instanceof RemoteError && error.code === 'superseded') {
+      this.rejectDone(error);
+      return;
+    }
     this.link = { ...this.link, state: 'ended', since: this.nowIso(), last_error: messageOf(error) };
     void this.saveLinkQuietly(true).then(() => {
       this.rejectDone(error);
@@ -620,6 +629,8 @@ class RemoteBridge {
 
   /** Ends the sync once the host has drained a run. The input is closed, so the host ends its side. */
   private async complete(exit: WireState['exit']): Promise<void> {
+    // The sync may have ended while the steps before this one waited, for a watchdog or a caller's abort: its record is final already.
+    if (this.finished) return;
     this.finished = true;
     const child = this.dropConnection();
     this.stopWatches();
@@ -717,11 +728,11 @@ class RemoteBridge {
       this.link = { ...this.link, state: 'connected', since: this.nowIso(), last_error: this.standingError() };
       changed = true;
     }
-    if (line.error !== undefined && line.error !== this.link.last_error) {
+    // The host keeps its last error for the whole connection, so only an error that differs from the previous state line is new.
+    if (line.error !== undefined && line.error !== previousError && line.error !== this.link.last_error) {
       this.link = { ...this.link, last_error: line.error };
       changed = true;
     }
-    // The host keeps its last error for the whole connection, so only an error that differs from the previous state line is a new refusal.
     if (line.error !== undefined && line.error !== previousError && this.dropHostRefusal(line.error)) {
       this.link = { ...this.link, dropped_verdicts: this.droppedRecords() };
       changed = true;
@@ -765,7 +776,8 @@ class RemoteBridge {
     const gen = this.gen;
     for (const [path, verdict] of [...this.held]) {
       if (gen !== this.gen || this.finished) return;
-      if (verdict.bytes === undefined || (arrived !== undefined && !arrived.has(path))) continue;
+      // A verdict whose path the host refused is not judged from its bytes: the refusal stands until the verdict of that path arrives again.
+      if (verdict.bytes === undefined || this.dropped.has(path) || (arrived !== undefined && !arrived.has(path))) continue;
       await this.judgeVerdict(path, verdict.bytes, verdict.sha256, state, verdict);
     }
   }
@@ -776,8 +788,17 @@ class RemoteBridge {
    */
   private async settleHeld(state: HostState): Promise<void> {
     await this.judgeHeld(state);
+    // A verdict whose path the host refused is no longer held, and its refusal keeps the reason it has.
+    const refused = [...this.held.keys()].filter((path) => this.dropped.has(path));
+    for (const path of refused) this.held.delete(path);
     const restored = [...this.held].filter(([, verdict]) => verdict.bytes === undefined);
-    if (restored.length === 0) return;
+    if (restored.length === 0) {
+      if (refused.length > 0) {
+        this.link = { ...this.link, held_verdicts: this.heldRecords() };
+        await this.saveLinkQuietly();
+      }
+      return;
+    }
     const reasons: string[] = [];
     for (const [path, verdict] of restored) {
       const reason = `${path} was dropped: the host drained without sending its bytes`;
@@ -835,6 +856,19 @@ class RemoteBridge {
    */
   private async onVerdict(path: string, bytes: Buffer, sha256: string, state: HostState): Promise<void> {
     this.arrivedVerdicts.add(path);
+    // Bytes that arrive are judged afresh, so the host's refusal of the path ends here, whatever the judgment is.
+    const dropped = this.dropped.get(path);
+    if (dropped !== undefined) {
+      this.dropped.delete(path);
+      // The link shows the host's refusal as its last error; once the refusal is gone, the error that still stands replaces it.
+      const refusalShown = this.link.last_error === dropped.reason || this.link.last_error === `${path}: ${dropped.reason}`;
+      this.link = {
+        ...this.link,
+        dropped_verdicts: this.droppedRecords(),
+        ...(refusalShown ? { last_error: this.standingError() } : {}),
+      };
+      await this.saveLinkQuietly();
+    }
     const refusal = this.rejected.get(path);
     // A refusal of the bytes stands for the same version. A refusal that depends on the repository is judged again, as a held verdict is.
     if (refusal?.sha256 === sha256 && refusal.head === undefined) {
@@ -843,14 +877,15 @@ class RemoteBridge {
     }
     if (refusal !== undefined) {
       this.rejected.delete(path);
+      // A refusal that depends on the repository becomes a held verdict of the same version, so that a lost connection keeps its head.
+      if (refusal.head !== undefined && refusal.sha256 === sha256) this.held.set(path, { sha256, head: refusal.head });
       const lastError = this.link.last_error === refusal.reason ? this.standingError() : this.link.last_error;
-      this.link = { ...this.link, rejected_verdicts: this.refusedRecords(), last_error: lastError };
+      this.link = { ...this.link, rejected_verdicts: this.refusedRecords(), held_verdicts: this.heldRecords(), last_error: lastError };
       await this.saveLinkQuietly();
     }
-    // A new version of a held verdict replaces it. The same version, sent again, is judged against the head it was held at.
+    // A held verdict of the same version is judged against the head it was held at. A new version is judged afresh.
     const held = this.held.get(path);
-    const heldAt: HeldVerdict | undefined = held ?? (refusal?.head === undefined ? undefined : { sha256: refusal.sha256, head: refusal.head });
-    await this.judgeVerdict(path, bytes, sha256, state, heldAt?.sha256 === sha256 ? heldAt : undefined);
+    await this.judgeVerdict(path, bytes, sha256, state, held?.sha256 === sha256 ? held : undefined);
   }
 
   /**
@@ -915,7 +950,6 @@ class RemoteBridge {
     }
     // Answered now, so it is no longer held. A connection that ends before this point keeps a held verdict, for the next connection.
     this.held.delete(path);
-    this.dropped.delete(path);
     this.link = { ...this.link, held_verdicts: this.heldRecords(), dropped_verdicts: this.droppedRecords() };
     await this.saveLinkQuietly();
     this.answerFile(path, undefined, sha256);
@@ -1006,7 +1040,8 @@ class RemoteBridge {
   /** The error the link shows while nothing new happens: the reason the branch is held, else the newest refusal that still stands. */
   private standingError(): string | null {
     const newest = [...this.rejected.values()].pop();
-    return this.link.held ?? newest?.reason ?? null;
+    const newestDropped = [...this.dropped.values()].pop();
+    return this.link.held ?? newest?.reason ?? newestDropped?.reason ?? null;
   }
 
   /** Holds a verdict until retryHeld stores it. The reason is the link's held reason, and onHeld gets it too. */
@@ -1097,7 +1132,10 @@ class RemoteBridge {
     this.awaiting.delete(line.path);
     // A gone is answered without a version. Once the host has answered it, the file is not asked for again.
     if (line.sha256 === undefined) this.leaderPaths.delete(line.path);
-    if (line.rejected !== undefined) this.log(`${line.path} was not stored by the host: ${line.rejected}`);
+    if (line.rejected !== undefined) {
+      const action = line.sha256 === undefined ? 'removed' : 'stored';
+      this.log(`${line.path} was not ${action} by the host: ${line.rejected}`);
+    }
     this.progress();
     this.maybeFirstSync();
   }
@@ -1237,15 +1275,17 @@ class RemoteBridge {
 
   /**
    * Tries each held verdict again, against the host's current state. A verdict whose branch moves now, and whose head the current one
-   * continues, is stored and answered; the others stay held. With no verdict held, a held branch is fetched again, so that its cause goes
-   * once the leader's copy is fixed. Once none is held, a run that has ended ends the sync.
+   * continues, is stored and answered; the others stay held. With no verdict waiting for its bytes, a held branch is fetched again, so that
+   * its cause goes once the leader's copy is fixed. A verdict whose path the host refused does not wait: its bytes are not judged until they
+   * arrive again. Once none is held, a run that has ended ends the sync.
    */
   private async retryHeld(): Promise<void> {
     const gen = this.gen;
     const state = this.state;
     if (state === undefined) return;
     await this.judgeHeld(state);
-    if (gen !== this.gen || this.finished || this.held.size > 0) return;
+    const waiting = [...this.held.keys()].some((path) => !this.dropped.has(path));
+    if (gen !== this.gen || this.finished || waiting) return;
     if (this.link.held !== undefined) {
       await this.fetchHead(state.head);
       if (gen !== this.gen || this.finished) return;
@@ -1274,10 +1314,12 @@ class RemoteBridge {
       this.lastProblems = problems;
       if (problems !== '') this.log(`not sent: ${problems}`);
     }
+    // A file this scan sends under its name is not gone, even where the disk reports that name missing (names that differ in case).
+    const sendNow = new Set(files.files.map((file) => file.path));
     for (const path of this.leaderPaths) {
       // A gone that waits for its answer on this connection is not sent again.
       if (this.awaiting.has(path) && this.awaiting.get(path) === undefined) continue;
-      if (!leaderFileMissing(this.teamRoot, path)) continue;
+      if (!leaderFileMissing(this.teamRoot, path) || sendNow.has(path)) continue;
       this.sent.delete(path);
       this.awaiting.set(path, undefined);
       this.write({ event: 'gone', path });

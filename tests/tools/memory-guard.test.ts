@@ -2815,8 +2815,9 @@ with tempfile.TemporaryDirectory() as d:
     try:
         import time
         deadline = time.monotonic() + 10
-        while not mg._read(f"/proc/{s.pid}/cmdline").startswith("sleep") and time.monotonic() < deadline:
-            time.sleep(0.01)  # the environment read is the one after the exec
+        # until exec the child has its parent's environment, which has no PWD of pkg; PWD=pkg means the new one is read
+        while f"PWD={pkg}" not in mg._read(f"/proc/{s.pid}/environ").split("\\0") and time.monotonic() < deadline:
+            time.sleep(0.01)
         argv = ["node", "--entry-url", "--", "file:cli.js"]
         lc = mg.launch_cwd(s.pid, argv)
         files = mg.file_args(argv, d, tuple(cfg.protected_exe_markers), lc)

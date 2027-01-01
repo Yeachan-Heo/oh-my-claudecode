@@ -14,15 +14,16 @@
 
 import {
   existsSync,
-  writeFileSync,
+  lstatSync,
   mkdirSync,
   unlinkSync,
 } from 'fs';
-import { join } from 'path';
+import { join, relative, sep } from 'path';
 import { execFileSync } from 'child_process';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
+import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
@@ -43,6 +44,20 @@ const SIMPLIFIER_SKIP_BELOW = 0.5;
 
 function isSimplifierApplyEnabled(env = process.env) {
   return ['1', 'true'].includes(String(env.OMC_JEV_SIMPLIFIER_APPLY ?? '').trim().toLowerCase());
+}
+
+// True when a component below base, down to filePath itself, is a symbolic link. The base is not checked: it may be a link.
+function pathHasSymbolicLink(base, filePath) {
+  let current = base;
+  for (const part of relative(base, filePath).split(sep).filter(Boolean)) {
+    current = join(current, part);
+    try {
+      if (lstatSync(current).isSymbolicLink()) return true;
+    } catch {
+      // A missing component is not a link.
+    }
+  }
+  return false;
 }
 
 function getModifiedFiles(cwd, extensions, maxFiles) {
@@ -161,12 +176,18 @@ async function main() {
       }
     }
 
+    // A link on the marker path is never written through. Without a marker a block would repeat at every Stop, so the Stop ends here.
+    if (pathHasSymbolicLink(stateDir, markerPath)) {
+      process.stdout.write(JSON.stringify({ continue: true }) + '\n');
+      return;
+    }
+
     // Write trigger marker to prevent re-triggering within this turn cycle
     try {
       if (!existsSync(stateDir)) {
         mkdirSync(stateDir, { recursive: true });
       }
-      writeFileSync(markerPath, new Date().toISOString(), 'utf-8');
+      atomicWriteFileSync(markerPath, new Date().toISOString());
     } catch {
       // best-effort — proceed even if marker write fails
     }

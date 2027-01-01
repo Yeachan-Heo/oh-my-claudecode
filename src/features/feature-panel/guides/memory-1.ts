@@ -48,7 +48,7 @@ export const guide: GuideFile = {
     'only-tools': {
       does: 'Another AI app sees only three OMC tools: memory_save saves a decision, memory_entry shows or corrects it, and recall_search finds it. All other OMC tools are hidden from that app. The app must support MCP, a common way to give tools to AI apps.',
       when: 'You use a second AI app on the same project. It should share your saved decisions, but it also gets all the other OMC tools.',
-      example: 'In the other app\'s MCP settings, add OMC_MEMORY=1 and OMC_ONLY_TOOLS=memory to the env of the OMC server. Restart the app, and it lists three OMC tools.',
+      example: 'In the other app\'s MCP settings, add OMC_ONLY_TOOLS=memory to the env of the OMC server. Restart the app, and it lists three OMC tools.',
       after: 'A misspelled name stops the server, so the app gets no OMC tools. OMC_MEMORY=0 in the same env takes away all three tools, unless OMC_RECALL_SEARCH=1 keeps recall_search. OMC_DISABLE_TOOLS can still hide some of the three. Do not set this in Claude Code\'s settings.json, or Claude loses its other OMC tools too.',
       with: [
         { feature: 'memory', why: 'Explains how decisions are saved, found and corrected.' },
@@ -59,7 +59,7 @@ export const guide: GuideFile = {
     'memory-project': {
       does: 'You tell OMC which project\'s decisions another AI app works with. You give the full path of the project folder, and the app saves, reads and searches there. Without this path, OMC goes by the folder in which its server was started, which may be a different project.',
       when: 'Your other AI app starts in its own folder, so a decision about your shop is refused or lands in the wrong project.',
-      example: 'In the other app\'s MCP settings, add OMC_MEMORY=1, OMC_ONLY_TOOLS=memory and OMC_MEMORY_PROJECT=/home/anna/shop to the env of the OMC server. On Windows, write C:/Users/anna/shop.',
+      example: 'In the other app\'s MCP settings, add OMC_ONLY_TOOLS=memory and OMC_MEMORY_PROJECT=/home/anna/shop to the env of the OMC server. On Windows, write C:/Users/anna/shop.',
       after: 'It works only together with OMC_ONLY_TOOLS=memory. The tools return an error if the path is empty, not a full path, missing or a file. Your home folder and the top folder of a disk are refused too. A folder inside a git repository stands for its top folder. For another project, change the path and restart the app.',
       with: [
         { feature: 'memory', why: 'Explains how decisions are saved, found and corrected.' },
@@ -67,7 +67,7 @@ export const guide: GuideFile = {
       ],
     },
     'memory-recall': {
-      does: 'Claude gets what you settled earlier without having to look for it. When you ask about the past, or on every message with OMC_MEMORY=1, OMC compares your words with the saved notes and rules and with approved wiki pages, and adds up to three matches to your message.',
+      does: 'Claude gets what you settled earlier without having to look for it. When you ask about the past, or on every message with OMC_MEMORY=1, OMC adds up to three matches to your message. Wiki pages approved for recall count; without OMC_MEMORY=1, saved notes and rules do too.',
       when: 'You ask Claude to remember why the team dropped Redis, and the answer is in a note from last month.',
       example: 'You write: remember how we deploy to staging? The saved note about staging goes to Claude with your question.',
       after: 'With OMC_MEMORY=1, a page is approved by omc memory approve <id> until it changes; else it needs recall: true and a recall_summary. Trigger words like remember, last time or pamiętasz start the lookup, unless OMC_MEMORY=1 makes it every message, locally. Claude Code\'s own memory is not searched. Needs the OMC plugin.',

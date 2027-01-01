@@ -186,7 +186,7 @@ describe('budget-gate hook: spend of the whole session', () => {
     expect(decisionOf(result.stdout).permissionDecision).toBe('deny');
   });
 
-  it('logs a lower-bound USD note when a model has no price, and keeps the token limit when the pricing file is broken', async () => {
+  it('logs a lower-bound USD note for a model without a price, and denies with the pricing fix when the pricing file is broken', async () => {
     const fx = makeFixture([]);
     writeFileSync(fx.transcript, `${JSON.stringify({ type: 'assistant', timestamp: '2026-12-18T10:00:00.000Z', message: { id: 'u-1', model: 'm-unknown', usage: { input_tokens: 1200, output_tokens: 0 } } })}\n`);
     const unpriced = await runHook(base(fx, { tool_name: 'Read', tool_input: { file_path: 'a.md' } }), { OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_USD: '0.5', OMC_PRICING_FILE: join(fx.dir, 'missing.json') });
@@ -195,6 +195,7 @@ describe('budget-gate hook: spend of the whole session', () => {
     expect(log).toContain('pricing file unreadable');
     const tokens = await runHook(base(fx, { tool_name: 'Bash', tool_input: { command: 'ls' } }), { OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_TOKENS: '1000', OMC_RUN_BUDGET_USD: '0.5', OMC_PRICING_FILE: join(fx.dir, 'missing.json') });
     expect(decisionOf(tokens.stdout).permissionDecision).toBe('deny');
+    expect(decisionOf(tokens.stdout).permissionDecisionReason).toContain('fix OMC_PRICING_FILE');
   });
   it('states the USD lower bound when a model has no price and the pricing file is valid', async () => {
     const fx = makeFixture([]);
@@ -429,6 +430,8 @@ describe('budget-gate hook: run cost limit in USD', () => {
     const reason = decisionOf(result.stdout).permissionDecisionReason ?? '';
     expect(decisionOf(result.stdout).permissionDecision).toBe('deny');
     expect(reason).toContain('no price for m-unknown');
+    expect(reason).toContain('set OMC_RUN_BUDGET_TOKENS');
+    expect(reason).not.toContain('omc budget usd');
   });
 
   it('applies the token limit to a model without a price', async () => {
@@ -436,6 +439,35 @@ describe('budget-gate hook: run cost limit in USD', () => {
     priced(fx, 'm-unknown', 1200);
     const result = await runHook(base(fx, bash), { ...USD, OMC_RUN_BUDGET_TOKENS: '1000' });
     expect(decisionOf(result.stdout).permissionDecisionReason).toContain('Run budget exhausted (120%)');
+  });
+
+  it('denies on the USD limit when the price file is broken, though the token limit is not reached', async () => {
+    const fx = makeFixture([]);
+    priced(fx, 'claude-opus-4-8', 1200);
+    const result = await runHook(base(fx, bash), { ...USD, OMC_RUN_BUDGET_TOKENS: '100000', OMC_PRICING_FILE: join(fx.dir, 'missing.json') });
+    const decision = decisionOf(result.stdout);
+    expect(decision.permissionDecision).toBe('deny');
+    expect(decision.permissionDecisionReason).toContain('pricing file unreadable');
+    expect(decision.permissionDecisionReason).toContain('fix OMC_PRICING_FILE');
+    expect(decision.permissionDecisionReason).not.toContain('omc budget usd');
+  });
+
+  it('names the pricing file, not a raised limit, when the USD limit is the only limit and the pricing file is broken', async () => {
+    const fx = makeFixture([]);
+    priced(fx, 'claude-opus-4-8', 1200);
+    const result = await runHook(base(fx, bash), { ...USD, OMC_PRICING_FILE: join(fx.dir, 'missing.json') });
+    const reason = decisionOf(result.stdout).permissionDecisionReason ?? '';
+    expect(decisionOf(result.stdout).permissionDecision).toBe('deny');
+    expect(reason).toContain('fix OMC_PRICING_FILE');
+    expect(reason).not.toContain('OMC_RUN_BUDGET_TOKENS');
+    expect(reason).not.toContain('omc budget usd');
+  });
+
+  it('keeps a model without a price as a lower bound while the token limit stands', async () => {
+    const fx = makeFixture([]);
+    priced(fx, 'm-unknown', 1200);
+    const result = await runHook(base(fx, bash), { ...USD, OMC_RUN_BUDGET_TOKENS: '100000' });
+    expect(result.stdout.trim()).toBe('');
   });
 
   it('counts a graph run as an unattended mode', async () => {
@@ -506,6 +538,18 @@ describe('budget-gate hook: run limit scope, run limit file and Stop reminder', 
       expect(first?.reason).toContain('omc budget usd <amount>');
       const second = await stopVerdict({ stateRoot, sessionId: SESSION, transcriptPath: fx.transcript });
       expect(second?.remind).toBe(false);
+    });
+  });
+
+  it('gives the Stop reminder the pricing fix, not a raised limit, when the pricing file is broken', async () => {
+    const fx = makeFixture([]);
+    priced(fx, 'claude-opus-4-8', 40_000);
+    setRalph(fx, { active: true, started_at: RUN_START, updated_at: new Date().toISOString() });
+    const stateRoot = await resolveOmcStateRoot(fx.dir);
+    await withEnv({ OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_USD: '0.20', OMC_PRICING_FILE: join(fx.dir, 'missing.json'), CLAUDE_CONFIG_DIR: claudeConfig }, async () => {
+      const verdict = await stopVerdict({ stateRoot, sessionId: SESSION, transcriptPath: fx.transcript });
+      expect(verdict?.reason).toContain('fix OMC_PRICING_FILE');
+      expect(verdict?.reason).not.toContain('omc budget usd');
     });
   });
 

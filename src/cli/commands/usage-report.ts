@@ -1,8 +1,8 @@
 import { resolve } from 'node:path';
 import { parseSinceSpec } from '../../features/session-history-search/index.js';
 import { collectUsage, projectOf } from '../../features/usage-report/collect.js';
-import { fieldsOf, renderReport, reportOf, reportPricesOf, type ReportField } from '../../features/usage-report/report.js';
-import type { PriceTable } from '../../../scripts/lib/usage-ledger.mjs';
+import { fieldsOf, renderReport, reportOf, type ReportField } from '../../features/usage-report/report.js';
+import { pricesFor, type PriceTable } from '../../../scripts/lib/usage-ledger.mjs';
 
 export interface UsageReportOptions {
   /** The window: a duration (7d, 24h) or an absolute date. */
@@ -39,7 +39,7 @@ export async function usageReportCommand(options: UsageReportOptions): Promise<n
   let prices: PriceTable;
   try {
     by = fieldsOf(options.by);
-    prices = reportPricesOf(process.env.OMC_PRICING_FILE || undefined);
+    prices = pricesFor(process.env.OMC_PRICING_FILE || undefined);
   } catch (error) {
     return fail(error instanceof Error ? error.message : String(error));
   }

@@ -29,8 +29,8 @@ afterEach(() => {
 });
 
 // Runs session-start as its own process, the way Claude Code runs it. The switch is set per run: undefined removes it.
-// Detached children of a start (the update check of a folder outside git, for one) write into the test folder for seconds after the
-// start returns, and the cleanup would race them. OMC_HOOK_BACKGROUND_CHILD keeps the start from starting any of them.
+// Detached children of a start that check OMC_HOOK_BACKGROUND_CHILD (the update check of a folder outside git, for one) write into the test
+// folder for seconds after the start returns, and the cleanup would race them. Setting the switch keeps the start from starting those.
 function sessionStart(cwd: string, switchValue: string | undefined): string {
   const env: Record<string, string> = {
     ...(process.env as Record<string, string>),

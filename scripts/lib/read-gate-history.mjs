@@ -12,6 +12,7 @@ import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from '
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { closeEvents, eventsDbPath, memRowId, observationRowsForFile, observationsOn, openEvents } from './observation-store.mjs';
 import { neutral } from './observation-index.mjs';
+import { offRecordEverSync } from './off-record-gate.mjs';
 
 // The timeline lists at most this many observations: mem_get reads at most POINTER_IDS ids in one call.
 export const HISTORY_ROWS = 10;
@@ -38,7 +39,7 @@ export function readGateHistoryOn(env = process.env) {
  * the timeline is off, the store is missing or unusable, the lookup takes longer than HISTORY_BUDGET_MS, there is no
  * observation of the file, or the file changed after its newest observation (the timeline would be out of date).
  * A row names the file when its `files` list has the path as the tool call gave it, its realpath, or a path relative to
- * `projectRoot`.
+ * `projectRoot`. Observations of off-record sessions are left out, as in the session start index (offRecordEverSync).
  */
 export function fileObservationRows({ omcRoot, absolutePath, projectRoot = '', env = process.env }) {
   if (!readGateHistoryOn(env)) return null;
@@ -55,7 +56,8 @@ export function fileObservationRows({ omcRoot, absolutePath, projectRoot = '', e
     db = openEvents(omcRoot, { create: false });
     if (!db) return null;
     const started = performance.now();
-    const rows = observationRowsForFile(db, fileSpellings(absolutePath, file, projectRoot), HISTORY_ROWS);
+    const isOff = (session) => offRecordEverSync(session, env);
+    const rows = observationRowsForFile(db, fileSpellings(absolutePath, file, projectRoot), HISTORY_ROWS, isOff);
     // better-sqlite3 runs synchronously and cannot be interrupted, so a late answer is discarded instead.
     if (performance.now() - started > HISTORY_BUDGET_MS) return null;
     if (rows.length === 0 || mtimeMs > rows[0].ts) return null;

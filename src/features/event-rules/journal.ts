@@ -103,8 +103,8 @@ export interface RunJournal {
   reserve(row: Copying, maxRunsPerDay: number): Admission;
   /** Writes the spawning row unless the run has been closed. Throws when a write fails. */
   commitSpawn(row: Spawning): boolean;
-  /** Writes the rows, in order. Never throws: rows that cannot be written wait for the next flush. */
-  write(rows: readonly RuleRow[]): void;
+  /** Writes the rows, in order. Never throws: rows that cannot be written wait for the next flush. True when no row waits afterwards. */
+  write(rows: readonly RuleRow[]): boolean;
   /** Writes the waiting rows and reports what became of them. Never throws. */
   flushReport(): FlushReport;
   /** Writes the waiting rows. False: some rows still wait. Never throws. */
@@ -312,9 +312,9 @@ export function createJournal(options: {
     });
   }
 
-  function write(incoming: readonly RuleRow[]): void {
+  function write(incoming: readonly RuleRow[]): boolean {
     pending.push(...incoming);
-    flush();
+    return flush();
   }
 
   return {

@@ -229,7 +229,8 @@ function commandOf(words) {
 const SHELL_OPTIONS_WITH_VALUE = new Set(['--rcfile', '--init-file']);
 // The single-dash long options of bash and sh: each is one word. Bash reads them only before its first short option; -rcfile and -init-file
 // take the next word as their value. After a short option, or in any other shell, the same word is a cluster of letters.
-const BASH_LONG_OPTIONS = new Set(['-login', '-noediting', '-noprofile', '-norc', '-posix', '-restricted', '-verbose', '-version']);
+// -debug and -debugger are the --debug and --debugger of bash --help (GNU bash 5.2.37); bash accepts both with one dash, and -debugx is refused.
+const BASH_LONG_OPTIONS = new Set(['-debug', '-debugger', '-login', '-noediting', '-noprofile', '-norc', '-posix', '-restricted', '-verbose', '-version']);
 const BASH_LONG_VALUE_OPTIONS = new Set(['-init-file', '-rcfile']);
 const BASH_LONG_OPTION_SHELLS = new Set(['bash', 'sh']);
 // The number of words a single-dash long option of bash or sh takes: 2 for -rcfile FILE, 1 for -norc, 0 when the word is not one of them here.
@@ -282,11 +283,37 @@ const textList = (text) => (typeof text === 'string' ? [text] : []);
 const PLAIN_READING = 1;
 const SEEN_READING = 2;
 
-// The texts of a shell's argument words (see nestedTexts). A word the reader cannot read, or an expansion, is taken as a short option or as
-// no option, and both readings go on with a short option seen. It is not taken as -c, so the word after it is not read as a text: that keeps
-// a script call such as bash "$DIR/run.sh" "text" from reading its argument as a -c text. A -c option makes the next word the text and ends
-// its reading. A single-dash long option (-rcfile) takes the next word as its value, so that word is not the text. A reading that runs out of
-// words reads the standard input. Each word is visited once per reading, so the work is linear in the number of words.
+// The shells whose o and O take the next word as their value, wherever they stand in the cluster (see clusterEnd).
+const NEXT_WORD_OPTION_SHELLS = new Set(['sh', 'bash', 'dash']);
+
+// The index of the word after one option cluster at index. In bash, sh and dash each o or O takes the next word as its value, so -oe pipefail and
+// -oc pipefail take one word each. In the other shells an o or O with letters after it takes the rest of the word, and one that is the last
+// letter takes the next word.
+function clusterEnd(value, index, name) {
+  if (NEXT_WORD_OPTION_SHELLS.has(name)) return index + 1 + (value.match(/[oO]/g) ?? []).length;
+  const option = value.search(/[oO]/);
+  return index + (option === -1 || option < value.length - 1 ? 1 : 2);
+}
+
+// The word a -c option runs: the first word from index that is not an option, and not the -- or - that ends the options. Bash reads options after
+// -c too, so -c -e 'cmd' runs 'cmd', and -c -oe pipefail 'cmd' runs 'cmd' as well (see clusterEnd for the words an o or O takes).
+function commandWordAfter(words, from, name) {
+  let index = from;
+  while (words[index]?.dynamic !== true && typeof words[index]?.value === 'string') {
+    const { value } = words[index];
+    if (value === '--' || value === '-') return words[index + 1];
+    if (!/^[-+][a-zA-Z]+$/.test(value)) break;
+    index = clusterEnd(value, index, name);
+  }
+  return words[index];
+}
+
+// The texts of a shell's argument words (see nestedTexts). A word the reader cannot read, or an expansion, may be a short option or no option:
+// the reading before it goes on unchanged, and a reading after a short option is added. It is not taken as -c, so the word after it is not
+// read as a text: that keeps a script call such as bash "$DIR/run.sh" "text" from reading its argument as a -c text. A -c option makes the
+// first word after it that is neither an option nor -- or - the text, and ends its reading (see commandWordAfter). A single-dash long option
+// (-rcfile) takes the next word as its value, so that word is not the text. A reading that runs out of words reads the standard input. Each
+// word is visited once per reading, so the work is linear in the number of words.
 function shellTexts(words, name, stdin) {
   const texts = [];
   // reached[at] holds the readings that arrive at word at. A reading can skip up to two words, so the array has two extra slots.
@@ -305,7 +332,7 @@ function shellTexts(words, name, stdin) {
       const width = bashLongOptionWidth(value, name, reading === SEEN_READING);
       if (width > 0) reached[at + width] |= reading;
       else if (SHELL_OPTIONS_WITH_VALUE.has(value)) reached[at + 2] |= reading;
-      else if (SHELL_COMMAND_OPTION.test(value)) texts.push(...textList(words[at + 1]?.value));
+      else if (SHELL_COMMAND_OPTION.test(value)) texts.push(...textList(commandWordAfter(words, at, name)?.value));
       else if (/^[-+][A-Za-z]+$/.test(value)) reached[at + 1] |= SEEN_READING;
       else reached[at + 1] |= reading;
     }

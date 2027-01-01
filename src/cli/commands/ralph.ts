@@ -1231,6 +1231,12 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     if (reuse) writeVerifyCache(cachePath, remembered);
     const unrunnableCommands = Object.entries(current).filter(([, entry]) => entry.unrunnable).map(([command]) => command);
     const timedOutCommands = Object.entries(current).filter(([, entry]) => entry.timedOut).map(([command]) => command);
+    // The line the discipline hook reads as a passed gate: every command exited 0 with no failure signature.
+    const printAllExitedZero = () => {
+      if (commands.length > 0 && commands.every((command) => current[command].exitCode === 0 && current[command].signatures.length === 0)) {
+        console.log(`ralph verify: all ${commands.length} gate command(s) exited 0`);
+      }
+    };
     if (strictGate) {
       if (commands.length === 0) {
         console.log('ralph verify: no gate commands were given; nothing ran');
@@ -1341,6 +1347,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
         return 1;
       }
       if (diff.newSignatures.length === 0) deactivateAfterSuccessfulVerification();
+      printAllExitedZero();
       return 0;
     }
     if (diff.newSignatures.length > 0) {
@@ -1363,6 +1370,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
       return 1;
     }
     deactivateAfterSuccessfulVerification();
+    printAllExitedZero();
     console.log(`ralph verify: clean vs baseline${note}${closeout.required ? ' + closeout recorded' : ''}`);
     return 0;
   };

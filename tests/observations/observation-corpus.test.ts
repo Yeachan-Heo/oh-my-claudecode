@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,6 +11,7 @@ import {
   rebuildCorpus,
 } from '../../scripts/lib/observation-corpus.mjs';
 import { closeEvents, insertObservation, openEvents } from '../../scripts/lib/observation-store.mjs';
+import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 
 const reply = (result: string) => ({ code: 0, stdout: JSON.stringify({ is_error: false, result }), stderr: '', error: null, timedOut: false });
 
@@ -75,6 +76,38 @@ describe('observation corpora (knowledge agent)', () => {
     const file = JSON.parse(readFileSync(join(omcRoot, 'corpora', 'auth.json'), 'utf8'));
     expect(file.observations.map((o: { title: string }) => o.title)).toEqual(['auth uses jwt']);
     expect(file.filters).toMatchObject({ query: 'auth', types: ['decision'], limit: 50 });
+  });
+
+  it('leaves the observations of an off-record session out of the corpus', () => {
+    // The off-record lookup reads the home directory and the Jev log directory from the environment: point them at this test's root and restore them after.
+    const home = realpathSync.native(root);
+    const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, OMC_JEV_LOG_DIR: process.env.OMC_JEV_LOG_DIR };
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    delete process.env.OMC_JEV_LOG_DIR;
+    try {
+      setOffRecord({ sessionId: 's-off', offRecord: true }, { OMC_OFF_RECORD: '1', HOME: home, USERPROFILE: home });
+      const db = openEvents(omcRoot)!;
+      try {
+        insertObservation(db, 's-off', 1000, { type: 'decision', title: 'off record title', narrative: 'x', files: 'x', concepts: 'x' });
+        insertObservation(db, 's-on', 2000, { type: 'decision', title: 'on record title', narrative: 'x', files: 'x', concepts: 'x' });
+      } finally {
+        closeEvents(db);
+      }
+
+      const result = buildCorpus({ omcRoot, eventsRoot: omcRoot, name: 'auth', filters: { limit: 50 } });
+
+      // The three rows seeded by beforeEach stay; only the off-record row is left out.
+      expect(result.count).toBe(4);
+      const text = readFileSync(join(omcRoot, 'corpora', 'auth.json'), 'utf8');
+      expect(text).toContain('on record title');
+      expect(text).not.toContain('off record title');
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
   });
 
   it('reads the observations from the events root and writes the corpus under the corpora root', () => {
