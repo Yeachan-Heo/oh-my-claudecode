@@ -2,10 +2,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createGitFixture, type GitFixture } from './helpers/git-fixture.js';
 import { startMergeOrchestrator, type OrchestratorConfig, type OrchestratorHandle } from '../merge-orchestrator.js';
+
+// A reflog file that cannot be read at the moment.
+const reflog = vi.hoisted(() => ({ unreadable: false }));
+vi.mock('../leader-reflog-file.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../leader-reflog-file.js')>();
+  return { ...original, leaderReflogFileId: (...args: Parameters<typeof original.leaderReflogFileId>) => (reflog.unreadable ? 'unknown:0' : original.leaderReflogFileId(...args)) };
+});
 
 const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, {
   cwd, encoding: 'utf-8', stdio: 'pipe', env: { ...process.env, GIT_EDITOR: 'true' },
@@ -26,6 +33,7 @@ describe('a recorded rebase whose original commit the leader removed', () => {
       await active?.drainAndStop();
     } finally {
       active = undefined;
+      reflog.unreadable = false;
       vi.unstubAllEnvs();
       await fixture?.cleanup();
       fixture = undefined;
@@ -36,7 +44,7 @@ describe('a recorded rebase whose original commit the leader removed', () => {
     .flatMap((next) => (['continue', 'abort'] as const).map((how) => ({ starter, next, how }))));
 
   async function run(
-    { starter, next, how }: (typeof rows)[number], removed: boolean,
+    { starter, next, how }: (typeof rows)[number], removed: boolean, log: 'present' | 'missing' | 'made later' | 'unreadable' = 'present',
   ): Promise<{ hasWork: boolean; unmerged: string[] }> {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
@@ -63,6 +71,11 @@ describe('a recorded rebase whose original commit the leader removed', () => {
       return handle;
     };
 
+    if (log === 'missing' || log === 'made later') {
+      git(repoRoot, 'config', 'core.logAllRefUpdates', 'false');
+      rmSync(resolve(repoRoot, git(repoRoot, 'rev-parse', '--git-path', `logs/refs/heads/${leaderBranch}`)));
+    }
+    reflog.unreadable = log === 'unreadable';
     let handle = await open(next === 'the same owner' ? 5_000 : 0);
     if (starter === 'owner') save(a.worktreePath, { 'shared.txt': 'line of worker a\n' }, 'a');
     else {
@@ -77,10 +90,12 @@ describe('a recorded rebase whose original commit the leader removed', () => {
       active = undefined;
     }
 
+    reflog.unreadable = false;
+    if (log === 'made later') git(repoRoot, 'config', 'core.logAllRefUpdates', 'true');
     if (removed) {
       git(repoRoot, 'merge', '-q', '--no-ff', '-X', 'ours', '-m', 'publish worker b', b.branch);
       git(repoRoot, 'reset', '-q', '--hard', leader);
-      git(repoRoot, 'reflog', 'expire', '--expire-unreachable=now', `refs/heads/${leaderBranch}`);
+      if (log !== 'missing') git(repoRoot, 'reflog', 'expire', '--expire-unreachable=now', `refs/heads/${leaderBranch}`);
     }
     const end = (): void => {
       if (how === 'abort') {
@@ -113,6 +128,14 @@ describe('a recorded rebase whose original commit the leader removed', () => {
     expect(hasWork).toBe(false);
     expect(unmerged).toContain(fixture!.workers[1]!.name);
   }, 60_000);
+
+  it.each((['missing', 'made later', 'unreadable'] as const).flatMap((log) => rows.map((row) => ({ ...row, log }))))(
+    'does not bring it back with a leader reflog that is $log: $starter started it, $next saw the $how', async ({ log, ...row }) => {
+      const { hasWork, unmerged } = await run(row, true, log);
+      expect(hasWork).toBe(false);
+      expect(unmerged).toContain(fixture!.workers[1]!.name);
+    }, 60_000,
+  );
 
   it.each(rows)('merges work that was never published: $starter started it, $next saw the $how', async (row) => {
     expect(await run(row, false)).toEqual({ hasWork: true, unmerged: [] });

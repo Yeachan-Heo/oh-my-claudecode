@@ -160,7 +160,7 @@ interface RetiredBaseEvidence {
   leaderLog?: string;
   /** Scratch merge retired before this rebase: its publication must be checked before any base is restored. */
   mergeRetired?: MergeFence;
-  /** The leader when this rebase was first seen. Absent when its reflog file cannot be identified, so that it proves nothing. */
+  /** The leader when this rebase was first seen. Without a reflog file that can be identified, nothing shows later that the worker was not published. */
   seenLeader?: SeenLeader;
 }
 
@@ -1348,9 +1348,8 @@ export async function startMergeOrchestrator(
   }
 
   /** The leader to save with a rebase. `leaderLog` is its reflog file when the original worker tip was first seen. */
-  function seenLeaderOf(leaderSha: string, leaderLog: string | undefined): { seenLeader?: SeenLeader } {
-    const log = leaderLog ?? leaderReflogFileId(config.repoRoot, leaderBranchName);
-    return log !== NO_FILE && isSameReflogFile(log, log) ? { seenLeader: { leaderSha, leaderLog: log } } : {};
+  function seenLeaderOf(leaderSha: string, leaderLog: string | undefined): { seenLeader: SeenLeader } {
+    return { seenLeader: { leaderSha, leaderLog: leaderLog ?? leaderReflogFileId(config.repoRoot, leaderBranchName) } };
   }
 
   /**
@@ -2302,7 +2301,9 @@ export async function startMergeOrchestrator(
     const leaderThen = { leaderSha: evidence.leaderSha ?? evidence.seenLeader?.leaderSha, leaderLog: evidence.leaderLog ?? evidence.seenLeader?.leaderLog };
     const publicationHidden = leaderThen.leaderLog !== undefined && !options?.skipPublicationCheck
       && !isAncestor(evidence.originalSha, leaderSha)
-      && !isSameReflogFile(leaderThen.leaderLog, leaderReflogFileId(config.repoRoot, leaderBranchName));
+      // Without a reflog, during a rebase as well as now, nothing shows a publication either.
+      && ((evidence.leaderLog === undefined && leaderThen.leaderLog === NO_FILE)
+        || !isSameReflogFile(leaderThen.leaderLog, leaderReflogFileId(config.repoRoot, leaderBranchName)));
     const entries = readReflog(worktreePath);
     if (!entries) return { unproven: true };
     if (entries.length === 0) {
