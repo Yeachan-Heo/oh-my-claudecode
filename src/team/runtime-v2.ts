@@ -462,6 +462,7 @@ import { readCodexWorkerLimit, type CodexUsageLimit } from "./codex-usage-limit.
 import { adoptionLeaseMs, readRemoteLink, type RemoteLinkRecord } from "./remote-link.js";
 import {
   buildRemoteLaunchDescriptor,
+  finalizeRemoteWorker,
   isRemoteLaunch,
   remoteSpecPath,
   writeRemoteSpec,
@@ -1702,6 +1703,7 @@ export type ShutdownTeamV2Result =
       reason:
         | "tmux_cleanup_failed"
         | "worker_container_cleanup_failed"
+        | "worker_remote_cleanup_failed"
         | "worktree_cleanup_failed"
         | "state_cleanup_failed";
       detail: string;
@@ -3680,6 +3682,14 @@ async function spawnV2Worker(
         provider: startupContext.attempt.provider,
       };
       throw enriched;
+    }
+    // The panel of a remote worker may have started its agent on the host: the agent stops and its copy is finished before the failure is
+    // reported. A failed finish throws, so the start is rolled back and the copy and the team state stay.
+    if (opts.workerRecord.remote !== undefined) {
+      await finalizeRemoteWorker(opts.workerRecord, {
+        teamName: opts.teamName,
+        cwd: opts.cwd,
+      });
     }
     return {
       paneId,
@@ -9434,6 +9444,8 @@ export async function rollbackStartedNativeWorktreeStartup(args: {
   startedContainers: Array<{
     workerName: string;
     descriptor: WorkerLaunchDescriptor;
+    /** The worker record; a remote worker's copy on its host is finished from it. */
+    worker?: WorkerInfo;
   }>;
   instance: TeamInstanceBinding;
 }): Promise<void> {
@@ -9447,11 +9459,6 @@ export async function rollbackStartedNativeWorktreeStartup(args: {
     args.workerPaneIds.length > 0 ||
     args.sessionMode !== "split-pane" ||
     herdrWorkspaceCreated;
-  // A remote worker's agent may already run on its host once its panel was launched. Until its work is fetched back, the local
-  // copy and the team state are the only copy of that work, so neither is removed here. The panels are still stopped below.
-  const remoteAgentMayRun = args.startedContainers.some((container) =>
-    isRemoteLaunch(container.descriptor, args.teamName, container.workerName, args.cwd),
-  );
   try {
     await writeStartedStartupRollbackEvidence({
       ...args,
@@ -9465,7 +9472,30 @@ export async function rollbackStartedNativeWorktreeStartup(args: {
   // Each container is removed by name before the panes: the pane kill stops only the runtime client, not the container it started.
   // A failure is recorded and the remaining containers and panes are still cleaned up.
   const cleanupErrors: unknown[] = [];
+  // A remote worker's agent may already run on its host once its panel was launched. Its copy is finished first: the agent stops, the work
+  // is fetched, then the copy is removed. A copy that cannot be finished is kept, with the team state that records it. The failure is not
+  // in cleanupErrors yet: the panels are still stopped below, and the session kill is gated on cleanupErrors.
+  const remoteCopyErrors: Error[] = [];
   for (const container of args.startedContainers) {
+    if (
+      isRemoteLaunch(container.descriptor, args.teamName, container.workerName, args.cwd)
+    ) {
+      try {
+        if (container.worker === undefined)
+          throw new Error("remote worker record is missing");
+        await finalizeRemoteWorker(container.worker, {
+          teamName: args.teamName,
+          cwd: args.cwd,
+        });
+      } catch (error) {
+        remoteCopyErrors.push(
+          new Error(
+            `worker_cleanup_incomplete:${container.workerName}:remote_cleanup_failed: ${error instanceof Error ? error.message : String(error)}`,
+          ),
+        );
+      }
+      continue;
+    }
     try {
       removeWorkerContainer(
         container.descriptor,
@@ -9651,7 +9681,7 @@ export async function rollbackStartedNativeWorktreeStartup(args: {
         }
       }
     }
-    if (cleanupErrors.length === 0 && worktreeCleanupRequired && !remoteAgentMayRun) {
+    if (cleanupErrors.length === 0 && worktreeCleanupRequired && remoteCopyErrors.length === 0) {
       const cleanup = cleanupTeamWorktrees(args.teamName, args.cwd);
       if (cleanup.preserved.length > 0) {
         throw new Error(
@@ -9659,7 +9689,7 @@ export async function rollbackStartedNativeWorktreeStartup(args: {
         );
       }
     }
-    if (cleanupErrors.length === 0 && !remoteAgentMayRun) {
+    if (cleanupErrors.length === 0 && remoteCopyErrors.length === 0) {
       try {
         await disposeTeamInstanceUnderLock(
           args.instance,
@@ -9674,9 +9704,7 @@ export async function rollbackStartedNativeWorktreeStartup(args: {
   } catch (error) {
     cleanupErrors.push(error);
   }
-  if (remoteAgentMayRun) {
-    cleanupErrors.push(new Error("worker_cleanup_incomplete:remote_agent_may_run"));
-  }
+  cleanupErrors.push(...remoteCopyErrors);
   if (cleanupErrors.length === 0) return;
   try {
     await writeStartedStartupRollbackEvidence({
@@ -10438,6 +10466,7 @@ export async function startTeamV2(
     const startedContainers: Array<{
       workerName: string;
       descriptor: WorkerLaunchDescriptor;
+      worker?: WorkerInfo;
     }> = [];
     const rollbackAfterConfig = async (
       args: Omit<
@@ -11071,6 +11100,7 @@ export async function startTeamV2(
         startedContainers.push({
           workerName: wName,
           descriptor: prepared.descriptor,
+          worker: workerInfo,
         });
         const workerLaunch = await spawnV2Worker({
           refuseEverywhere: workspaceRepos !== undefined,
@@ -14281,6 +14311,51 @@ async function shutdownTeamState(
       reason: "worker_container_cleanup_failed",
       detail: containerFailures.join("; "),
     };
+  }
+  // A remote worker's copy is finished here, after its panel was stopped above: its agent stops, its work is fetched, and only then its
+  // copy is removed. Every remote worker is tried. A failed finish keeps the team state. A forced shutdown goes on instead and reports that
+  // the agent may still run on its host, except when the leader session ended: then the team state is the only record left, so it stays.
+  const remoteFailures: Array<{ worker: WorkerInfo; message: string }> = [];
+  for (const worker of config.workers) {
+    if (
+      !worker.launch_descriptor ||
+      !isRemoteLaunch(worker.launch_descriptor, sanitized, worker.name, containerCwd)
+    )
+      continue;
+    try {
+      const finalized = await finalizeRemoteWorker(worker, {
+        teamName: sanitized,
+        cwd: containerCwd,
+      });
+      for (const warning of finalized.warnings)
+        process.stderr.write(`[team/runtime-v2] ${warning}\n`);
+      if (finalized.outcome === "kept")
+        process.stderr.write(
+          `Unsaved work was kept on ${worker.remote?.host}: ${finalized.path}\n`,
+        );
+    } catch (err) {
+      remoteFailures.push({
+        worker,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  if (remoteFailures.length > 0) {
+    if (!force || options.closedBy === "leader-session-ended") {
+      return {
+        outcome: "failed",
+        reason: "worker_remote_cleanup_failed",
+        detail: remoteFailures
+          .map(({ worker, message }) => `${worker.name}: ${message}`)
+          .join("; "),
+      };
+    }
+    for (const { worker, message } of remoteFailures) {
+      process.stderr.write(`[team/runtime-v2] ${message}\n`);
+      process.stderr.write(
+        `Remote worker ${worker.name} on ${worker.remote?.host} may still run. On that host run: omc remote revoke <grant>\n`,
+      );
+    }
   }
   forgetContainerLaunches(containerCwd, sanitized);
 

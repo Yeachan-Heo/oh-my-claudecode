@@ -158,6 +158,8 @@ Runtime safety:
   This command reports only the tmux runtime-v2 outcome. An implicit team
   finishing does not make it succeed, and it does not finish an implicit team.
   --force skips the task-status gate, the graceful waits, and the ownership checks of a worker with no recorded pane or with a pane whose ownership cannot be confirmed; the other cleanup verification still applies. After a successful shutdown the team's state is removed, tasks and messages included, unless the result is preserved.
+  A remote worker's work is fetched back before its copy on the host is removed. If the host does not answer, the shutdown fails and
+  keeps the team state; with --force it goes on and names the host to revoke.
   Unverified worker/provider cleanup preserves worktrees and team state. Errors report the outcome and reason/detail; preserved outcomes name affected workers.
   Some failures also write details to stderr.
   Retained paths need later operator or janitor cleanup.
