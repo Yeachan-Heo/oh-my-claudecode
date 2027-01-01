@@ -121,7 +121,8 @@ describe('omc-doctor report: crash journal rows', () => {
 });
 
 describe('omc-doctor report: Claude Code version', () => {
-  it('runs claude without a shell on Linux and macOS', () => {
+  // The claude script here has no extension, so only a real POSIX spawn can run it; win32 is covered by the next case.
+  it.skipIf(process.platform === 'win32')('runs claude without a shell on Linux and macOS', () => {
     const { text, spawns } = report(undefined, { claude: '#!/bin/sh\necho "claude 1.2.3"\n' });
     expect(text).toContain('Claude Code: claude 1.2.3');
     expect(spawns).toEqual([{ file: 'claude', shell: false }]);
