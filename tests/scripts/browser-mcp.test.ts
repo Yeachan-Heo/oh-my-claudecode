@@ -1829,6 +1829,25 @@ setInterval(() => {}, 1000);
     await waitFor(() => !isAlive(pid));
   }, 60_000);
 
+  // Both waits run at once: the first session waits for Chrome, and the second one for the lock that the first one holds.
+  it.runIf(NODE_22_OR_NEWER)('two sessions wait for a Chrome that takes 31 s to open its DevTools port', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const slow = sandboxEnv(sb, { FAKE_CHROME_BIND_DELAY_MS: '31000' });
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    const names = ['slow-a', 'slow-b'];
+    try {
+      const first = acquireBrowser({ profile: managedProfile(names[0]!), ownerPid: process.pid, env: slow });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 300));
+      const second = acquireBrowser({ profile: managedProfile(names[1]!), ownerPid: process.pid, env: sandboxEnv(sb) });
+      const results = await Promise.allSettled([first, second]);
+      expect(results.map((result) => (result.status === 'rejected' ? String(result.reason) : 'started'))).toEqual(['started', 'started']);
+    } finally {
+      for (const name of names) await releaseBrowser({ profile: managedProfile(name), ownerPid: process.pid });
+      process.env.HOME = savedHome;
+    }
+  }, 120_000);
+
   it('starts the browser that the profile executablePath names, not the one on CHROME_PATH', async () => {
     const sb = makeSandbox({ chrome: false });
     const marked = (name: string) => `
@@ -4104,12 +4123,12 @@ describe('browser skill', () => {
     expect(description).not.toMatch(/Playwright/);
   });
 
-  it('says each native Chrome session gets its own window, new_page pages go into it, and the agent works only in the pages this session opened', () => {
+  it('says each native Chrome session gets its own window, new_page opens there, and the agent works only in pages it opened and closes no others', () => {
     const skill = readFileSync(join(REPO, 'skills', 'browser', 'SKILL.md'), 'utf8');
     expect(skill).toContain('its own window');
-    expect(skill).toContain('pages that `new_page` opens go into that window');
-    expect(skill).toContain('says which pages this session opened');
-    expect(skill).toContain('does not close windows or pages it did not open');
+    expect(skill).toContain('`new_page` opens there');
+    expect(skill).toContain('work only in pages it opened');
+    expect(skill).toContain('close no others');
   });
 
   it('needs no npm package on Node.js 22 and does not ask a plugin user to install ws', () => {
@@ -4119,6 +4138,44 @@ describe('browser skill', () => {
     expect(skill).not.toMatch(/Install `ws`/);
   });
 });
+
+// Starts a live launcher session and keeps the launcher's stderr. An unexpected end closes the MCP connection with only
+// "Connection closed", so the thrown error carries the launcher's stderr, which names the reason it exited.
+function connectLive(env: Record<string, string>, name: string) {
+  const client = new Client({ name, version: '0.0.0' });
+  const transport = new StdioClientTransport({ command: process.execPath, args: [SCRIPT, 'run'], env, stderr: 'pipe' });
+  let stderr = '';
+  transport.stderr?.on('data', (chunk: Buffer | string) => {
+    stderr = (stderr + String(chunk)).slice(-8000);
+  });
+  const withStderr = (error: unknown): Error => {
+    const message = error instanceof Error ? error.message : String(error);
+    return new Error(`${message}\nlauncher stderr:\n${stderr || '(empty)'}`, { cause: error });
+  };
+  return {
+    async start(): Promise<void> {
+      try {
+        await client.connect(transport);
+      } catch (error) {
+        throw withStderr(error);
+      }
+    },
+    async callTool(params: Parameters<Client['callTool']>[0]) {
+      try {
+        return await client.callTool(params);
+      } catch (error) {
+        throw withStderr(error);
+      }
+    },
+    async close(): Promise<void> {
+      try {
+        await client.close();
+      } catch (error) {
+        throw withStderr(error);
+      }
+    },
+  };
+}
 
 describe.runIf(Boolean(process.env.CHROME_PATH) && NODE_22_OR_NEWER)('live browser (CHROME_PATH set)', () => {
   it('two sessions of one profile share one Chrome and its tab, as the skill says', async () => {
@@ -4131,10 +4188,10 @@ describe.runIf(Boolean(process.env.CHROME_PATH) && NODE_22_OR_NEWER)('live brows
       OMC_STATE_DIR: sb.state,
       CHROME_PATH: process.env.CHROME_PATH ?? '',
     };
-    const connect = async (): Promise<Client> => {
-      const client = new Client({ name: 'omc-browser-live-test', version: '0.0.0' });
-      await client.connect(new StdioClientTransport({ command: process.execPath, args: [SCRIPT, 'run'], env, stderr: 'ignore' }));
-      return client;
+    const connect = async () => {
+      const session = connectLive(env, 'omc-browser-live-test');
+      await session.start();
+      return session;
     };
 
     const first = await connect();
@@ -4203,10 +4260,10 @@ describe.runIf(Boolean(process.env.CHROME_PATH) && NODE_22_OR_NEWER)('live brows
       OMC_STATE_DIR: sb.state,
       CHROME_PATH: process.env.CHROME_PATH ?? '',
     };
-    const connect = async (): Promise<Client> => {
-      const client = new Client({ name: 'omc-browser-live-native', version: '0.0.0' });
-      await client.connect(new StdioClientTransport({ command: process.execPath, args: [SCRIPT, 'run'], env, stderr: 'ignore' }));
-      return client;
+    const connect = async () => {
+      const session = connectLive(env, 'omc-browser-live-native');
+      await session.start();
+      return session;
     };
 
     const first = await connect();

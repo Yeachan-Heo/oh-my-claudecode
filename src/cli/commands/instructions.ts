@@ -22,7 +22,7 @@ import { checkInstructionBytes, chooseInstructionTarget, InstructionsError, refu
 import { planInstructionFile } from '../../lib/instructions/plan.js';
 import { proposeInstructions } from '../../lib/instructions/propose.js';
 import { syncInstructionDecisions } from '../../lib/instructions/sync.js';
-import { collectRules, memoryHoldsRuleSource, type InstructionRule } from '../../lib/instructions/rules.js';
+import { collectRules, maskRuleSecrets, memoryHoldsRuleSource, type InstructionRule } from '../../lib/instructions/rules.js';
 
 export interface InstructionsOptions {
   /** Directory inside the repository to work in. */
@@ -109,7 +109,7 @@ export async function instructionsPlanCommand(options: InstructionsOptions, logg
     }
     logger.log(`--- ${target}`);
     logger.log(`+++ ${target} (planned)`);
-    for (const line of plan.removed) logger.log(`-${line}`);
+    for (const line of plan.removed) logger.log(`-${maskRuleSecrets(line)}`);
     for (const line of plan.added) logger.log(`+${line}`);
     return 0;
   } catch (error) {

@@ -473,14 +473,19 @@ const features: FeatureEntry[] = [
     id: 'team-mail-reminders',
     group: 'teams',
     title: 'Remind Claude of team mail',
-    summary: 'At session start, show team work that waits: unread worker reports and finished results.',
+    summary: 'At session start, show team work that waits, and hold one Stop per open worker question.',
     switch: { kind: 'env', env: 'OMC_TEAM_MAIL_REMINDERS', on: '1', off: '0' },
     whenUnset: { state: 'on' },
     effects: [
       {
+        kind: 'blocks',
+        when: 'on',
+        text: 'A stop is held once for each worker question the leader has not answered.',
+      },
+      {
         kind: 'writes-files',
         when: 'on',
-        text: 'Remembers which finished results it has shown.',
+        text: 'Remembers which finished results it has shown, and the questions already shown.',
       },
     ],
     surface: 'session',
@@ -1960,6 +1965,10 @@ const internal: GroupFile['internal'] = [
   {
     name: 'OMC_TEAM_READ_GUARD',
     reason: 'Set to 1 by the team launch for Claude read-only workers when OMC_TEAM_WORKER_PERMISSIONS is guarded or probe; the PreToolUse guard reads it. The panel switch is OMC_TEAM_WORKER_PERMISSIONS.',
+  },
+  {
+    name: 'OMC_TEAM_REMOTE_HOME',
+    reason: 'Set by the remote worker start to the home directory of the remote worker; the team API then sends its requests to the outbox there. The user does not set it.',
   },
   {
     name: 'OMC_TEAM_STATE_ROOT',

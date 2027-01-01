@@ -6,6 +6,9 @@
 // Order matters: narrower patterns run before the generic long-token pattern.
 
 const BEARER_PATTERN = [/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]'];
+// These two go by the name before a value, not by the shape of the value.
+const TOKEN_PARAMETER_PATTERN = [/((?:[?&;_]|^)token=)[^&\s"']{4,}/gi, '$1[REDACTED]'];
+const JSON_CREDENTIAL_PATTERN = [/("(?:api_key|authorization|x-api-key|token|access_token|bearer)"\s*:\s*)"[^"]*"/gi, '$1"[REDACTED]"'];
 const CREDENTIAL_SHAPE_PATTERNS = [
   BEARER_PATTERN,
   [/\b(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{12,}/g, '$1[REDACTED]'],
@@ -17,8 +20,8 @@ const CREDENTIAL_SHAPE_PATTERNS = [
   [/\b(gsk_|xai-)[A-Za-z0-9]{20}[A-Za-z0-9_-]*/g, '$1[REDACTED]'],
   // AWS access key ids, permanent (AKIA) and temporary (ASIA).
   [/\b(AKIA|ASIA)[0-9A-Z]{16}\b/g, '$1[REDACTED]'],
-  [/((?:[?&;_]|^)token=)[^&\s"']{4,}/gi, '$1[REDACTED]'],
-  [/("(?:api_key|authorization|x-api-key|token|access_token|bearer)"\s*:\s*)"[^"]*"/gi, '$1"[REDACTED]"'],
+  TOKEN_PARAMETER_PATTERN,
+  JSON_CREDENTIAL_PATTERN,
   // PEM and OpenSSH private key blocks: from the BEGIN line to the END line, body included. Without an END line, the header and the key lines after it are masked when at least one key line follows; the first other line ends the block, so a header quoted in prose masks nothing after it. The newlines of a match are kept,
   // so a masked text keeps its line numbers. A JSON-escaped line break (\r\n or \n) and a quote after the last line also end a block. A body line is base64 with a JSON-escaped slash (\/) allowed; a short last line (1 to 15 characters, ending the text, the quote or a line break) is masked only when it ends with `=`, or holds a digit, `+`, `/`, or both upper and lower case letters.
   // The END search stops at the next BEGIN line, so each unclosed header costs time only up to that line and a text of many headers stays linear.
@@ -64,4 +67,19 @@ function maskCredentialShapesExceptBearer(text) {
   return applyPatterns(text, SHAPE_PATTERNS_EXCEPT_BEARER);
 }
 
-module.exports = { mask, maskSpecific, maskCredentialShapes, maskCredentialShapesExceptBearer, SECRET_PATTERNS };
+// Only values with the shape of a known key, for text that people write: `access_token===undefined` or `"token": "string"` there is no credential.
+const NAMED_VALUE_PATTERNS = [BEARER_PATTERN, TOKEN_PARAMETER_PATTERN, JSON_CREDENTIAL_PATTERN];
+const KEY_SHAPE_PATTERNS = CREDENTIAL_SHAPE_PATTERNS.filter((pattern) => !NAMED_VALUE_PATTERNS.includes(pattern));
+function maskKeyShapes(text) {
+  let s = String(text ?? '');
+  for (const [re, replacement] of KEY_SHAPE_PATTERNS) {
+    // The `_` at the end of a match can be Markdown emphasis, so it stays.
+    s = s.replace(re, (match, head) => {
+      const masked = typeof replacement === 'function' ? replacement(match) : replacement.replace('$1', () => head);
+      return masked + (/(?<!_)_+$/.exec(match) ?? [''])[0];
+    });
+  }
+  return s;
+}
+
+module.exports = { mask, maskSpecific, maskCredentialShapes, maskCredentialShapesExceptBearer, maskKeyShapes, SECRET_PATTERNS };

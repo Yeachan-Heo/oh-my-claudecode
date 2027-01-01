@@ -463,7 +463,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'removes-protection',
         when: 'on',
-        text: 'While the host lists background work, the main Stop passes. The team stop block only names the teammates that wait for the leader.',
+        text: 'While the host lists background work, the main Stop passes.',
       },
       {
         kind: 'writes-files',

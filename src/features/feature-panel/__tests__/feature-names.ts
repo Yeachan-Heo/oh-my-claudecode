@@ -184,6 +184,8 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'VISION_BRIDGE',
     'WEBCHAT',
     'ENABLE_LEGACY_OFFICE',
+    'BROWSER_PAGE_GUARD',
+    'BROWSER_EFFECTS',
     'ENDPOINT_PROFILES_FILE',
     'GBRAIN_BIN',
     'GBRAIN_SLUG_PREFIX',

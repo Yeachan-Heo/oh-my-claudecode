@@ -418,7 +418,7 @@ describe('memory entries', () => {
     expect(() => replaceEntry('', 'nowhere.md', input, replacing)).toThrow(empty);
     expect(existsSync(join(process.cwd(), '.omc', 'wiki', 'nowhere.md'))).toBe(false);
     expect(() => createEntry(join(base, 'missing'), input)).toThrow(`${join(base, 'missing')}: cannot be read`);
-    expect(() => createEntry(process.env.HOME!, input)).toThrow('is a home directory or a filesystem root, not a project');
+    expect(() => createEntry(process.env.HOME!, input)).toThrow(`${process.env.HOME!}: a home directory or a filesystem root, not a project`);
     expect(existsSync(join(process.env.HOME!, '.omc'))).toBe(false);
   });
 

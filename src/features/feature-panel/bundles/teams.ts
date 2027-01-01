@@ -39,6 +39,7 @@ export const bundles: readonly BundleEntry[] = [
       {
         feature: 'team-mail-reminders',
         without: 'Reports left by a stopped session stay unread, and nobody tells Claude about them.',
+        onBecause: 'It holds one stop per question.',
       },
       {
         feature: 'file-locks',

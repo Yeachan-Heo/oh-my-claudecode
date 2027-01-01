@@ -52,10 +52,11 @@ import type { TakeoverTeamResult } from '../../team/team-takeover.js';
 import { resolveHostBashSessionId } from '../../lib/session-id.js';
 
 const HELP_TOKENS = new Set(['--help', '-h', 'help']);
-const RESERVED_TEAM_SUBCOMMANDS = new Set(['resume', 'logs', 'attach', 'remote-exec']);
+const RESERVED_TEAM_SUBCOMMANDS = new Set(['resume', 'logs', 'attach']);
 // Every word teamCommand takes as a subcommand; a start that would take one of them for a task is refused.
 const TEAM_SUBCOMMANDS = new Set([
   'api', 'list', 'ls', 'show', 'read', 'status', 'wait', 'sleep', 'wake', 'wake-run', 'takeover', 'shutdown', 'release', 'retry', 'hooks',
+  'remote-exec',
   ...RESERVED_TEAM_SUBCOMMANDS,
 ]);
 // Start flags that take a value, so the word after one is not a subcommand.
@@ -1842,6 +1843,7 @@ async function refuseFormerLeader(team: string, cwd: string, json: boolean): Pro
 
 const TEAM_WAKE_USAGE = 'Usage: omc team wake <team-name> [--wait <seconds>] [--report] [--json]';
 const TEAM_WAKE_RUN_USAGE = 'Usage: omc team wake-run <team-name> [--host-pane <id>]';
+const TEAM_REMOTE_EXEC_USAGE = 'Usage: omc team remote-exec <worker home>';
 /** Longest wait for the report, and the default wait. */
 const TEAM_WAKE_MAX_WAIT_SECONDS = 100;
 const TEAM_WAKE_POLL_MS = 500;
@@ -2168,6 +2170,18 @@ async function wakeTeamCommand(parsed: TeamWakeArgs, cwd: string): Promise<void>
 function hostSocketPath(env: NodeJS.ProcessEnv = process.env): string | undefined {
   const socket = (env.TMUX ?? '').split(',')[0]?.trim();
   return socket ? socket : undefined;
+}
+
+/** `omc team remote-exec <worker home>`: hidden, run in the tmux session of a remote worker on this host. */
+async function handleTeamRemoteExec(args: string[]): Promise<void> {
+  const [home, ...rest] = args;
+  if (home === undefined || rest.length > 0) {
+    console.error(TEAM_REMOTE_EXEC_USAGE);
+    process.exitCode = 1;
+    return;
+  }
+  const { runRemoteExec } = await import('../../team/remote-exec.js');
+  await runRemoteExec(home);
 }
 
 /** `omc team wake-run <team-name> [--host-pane <id>]`: the hidden detached process `omc team wake` starts; it runs the wake. */
@@ -2890,6 +2904,17 @@ export async function teamCommand(args: string[]): Promise<void> {
   if (subcommand === 'wake-run') {
     try {
       await handleTeamWakeRun(args.slice(1), cwd);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  // omc team remote-exec <worker home>: hidden, run in the tmux session of a remote worker on this host
+  if (subcommand === 'remote-exec') {
+    try {
+      await handleTeamRemoteExec(args.slice(1));
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));
       process.exitCode = 1;

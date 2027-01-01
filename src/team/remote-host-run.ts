@@ -32,8 +32,11 @@ import { observeProcessIdentity, type ProcessIdentityObservation } from './team-
 /** How long workerStart waits for the agent to record its run or to exit. */
 const START_WAIT_MS = 15_000;
 const START_POLL_MS = 50;
-/** How long stopWorkerProcess waits for the agent after SIGTERM before it sends SIGKILL. */
-const STOP_GRACE_MS = 5_000;
+/**
+ * How long stopWorkerProcess waits for the agent after SIGTERM before it sends SIGKILL to the process group. remote-exec stops its
+ * agent and their descendants sooner (KILL_AFTER_MS there), so the exit record exists before this group signal.
+ */
+export const STOP_GRACE_MS = 5_000;
 const STOP_POLL_MS = 50;
 const TMUX_SOCKET = 'omc-remote';
 /** The launch attempt and the provider session are names, never paths, so they use the same narrow set of characters. */

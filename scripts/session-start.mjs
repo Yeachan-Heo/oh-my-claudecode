@@ -2528,7 +2528,13 @@ function mediaGroupEnabled() {
 async function teamMailStart(directory, data) {
   if (!isTopLevelSession(data) || !['startup', 'resume', 'clear'].includes(data.source)) return null;
   try {
-    return teamMailStartBlock({ omcRoot: await resolveOmcStateRoot(directory), sessionId: data.session_id || data.sessionId || '', now: Date.now(), env: process.env });
+    return teamMailStartBlock({
+      omcRoot: await resolveOmcStateRoot(directory),
+      sessionId: data.session_id || data.sessionId || '',
+      now: Date.now(),
+      env: process.env,
+      leaderModule: join(__dirname, '..', 'dist', 'team', 'team-leader.js'),
+    });
   } catch {
     return null;
   }
