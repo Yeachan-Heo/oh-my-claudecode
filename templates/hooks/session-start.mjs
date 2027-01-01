@@ -1695,7 +1695,7 @@ ${agentsContent}
       additionalContext = buildSessionStartAdditionalContext(messages);
     }
 
-    if (teamMailText && additionalContext.includes(teamMailText)) teamMailBlock.commit();
+    if (teamMailText && additionalContext.includes(teamMailText)) teamMailBlock.commit(teamMailText);
     if (messages.length > 0 || userMessages.length > 0) {
       const output = {
         continue: true,
