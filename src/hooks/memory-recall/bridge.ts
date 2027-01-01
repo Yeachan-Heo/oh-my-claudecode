@@ -204,15 +204,15 @@ export type SessionStartMemory = MemoryContext;
 
 /**
  * The memory blocks of a session start (composeMemoryContext). The caller runs it in a child process with a time limit. Nothing is
- * recorded here: the caller calls commitSessionStartMemory once it has written the blocks out. A failure gives no blocks and
- * no waiting count.
+ * recorded here: the caller calls commitSessionStartMemory once it has written the blocks out. A valid answer is always an object,
+ * also one with no blocks. Null means the module failed, so the caller must not read it as an empty context.
  */
-export async function sessionStartMemory(input: SessionStartMemoryInput): Promise<SessionStartMemory> {
+export async function sessionStartMemory(input: SessionStartMemoryInput): Promise<SessionStartMemory | null> {
   try {
     return await composeMemoryContext({ cwd: input.cwd, sessionId: input.sessionId, source: input.source, env: input.env });
   } catch {
-    // Fail-open: the start goes on without memory blocks.
-    return { blocks: [], shown: [], waiting: 0 };
+    // Fail-open: the start goes on without memory, and the caller sees the failure as null.
+    return null;
   }
 }
 

@@ -1,11 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
-import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
-import { getOmcRoot } from '../lib/worktree-paths.js';
+import { clearWorktreeCache, getOmcRoot } from '../lib/worktree-paths.js';
+import { memoryBlacklistTool } from '../tools/memory-guard-tools.js';
+import { wikiAddTool } from '../tools/wiki-tools.js';
 
 const PRE_TOOL_ENFORCER = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 const DEPLOY_PLAN = 'Deploy runs every week on friday at noon in production.';
@@ -36,6 +38,11 @@ describe('memory-write-guard hook (native memory files)', () => {
   });
 
   const memoryFile = (name: string) => join(home, '.claude', 'projects', 'x', 'memory', name);
+
+  // A temporary directory outside git, with no list of its own.
+  function tempDir(prefix: string): string {
+    return realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
+  }
 
   it('asks instead of passing when a regex blacklist entry does not compile', () => {
     writeFileSync(join(root, '.omc', 'memory', 'blacklist.json'), JSON.stringify([{
@@ -150,6 +157,7 @@ describe('memory-write-guard hook (native memory files)', () => {
     try {
       cpSync(join(process.cwd(), 'scripts'), join(plugin, 'scripts'), { recursive: true });
       cpSync(join(process.cwd(), 'dist'), join(plugin, 'dist'), { recursive: true });
+      cpSync(join(process.cwd(), 'package.json'), join(plugin, 'package.json'));
       writeDeploySchedulePage();
 
       const output = run({ tool_name: 'Write', tool_input: { file_path: memoryFile('a.md'), content: DEPLOY_PLAN } }, '1', {}, join(plugin, 'scripts', 'pre-tool-enforcer.mjs'));
@@ -292,6 +300,34 @@ describe('memory-write-guard hook (native memory files)', () => {
     }
   });
 
+  it('checks a home-directory write against the library list when the plugin copy has no dist', () => {
+    const omcHome = tempDir('memory-write-guard-library-');
+    const copy = tempDir('memory-write-guard-nodist-home-');
+    try {
+      cpSync(join(process.cwd(), 'scripts'), join(copy, 'scripts'), { recursive: true });
+      mkdirSync(join(omcHome, 'global-memory'), { recursive: true });
+      writeFileSync(join(omcHome, 'global-memory', 'blacklist.json'), JSON.stringify([{
+        id: 'bl-library1',
+        pattern: 'api_key=',
+        kind: 'substring',
+        reason: 'secret',
+        createdAt: new Date().toISOString(),
+      }]));
+
+      const output = run({
+        cwd: home,
+        tool_name: 'Write',
+        tool_input: { file_path: memoryFile('a.md'), content: 'Set api_key=abc for the deploy' },
+      }, '1', { OMC_MEMORY: '1', OMC_HOME: omcHome, USERPROFILE: home }, join(copy, 'scripts', 'pre-tool-enforcer.mjs'));
+
+      expect(output).toMatchObject({ permissionDecision: 'deny' });
+      expect(output.permissionDecisionReason).toContain('BLACKLISTED:bl-library1');
+    } finally {
+      rmSync(copy, { recursive: true, force: true });
+      rmSync(omcHome, { recursive: true, force: true });
+    }
+  });
+
   it('says nothing for text identical to a wiki page, whatever the file is named', () => {
     writeDeploySchedulePage();
 
@@ -412,5 +448,174 @@ describe('memory-write-guard hook (native memory files)', () => {
     } finally {
       rmSync(stateDir, { recursive: true, force: true });
     }
+  });
+
+  it('lets a write from the home directory through with OMC_MEMORY=1, which has no project list', () => {
+    const omcHome = tempDir('memory-write-guard-library-');
+    try {
+      const output = run({
+        cwd: home,
+        tool_name: 'Write',
+        tool_input: { file_path: memoryFile('a.md'), content: 'harmless text' },
+      }, '1', { OMC_MEMORY: '1', OMC_HOME: omcHome, USERPROFILE: home });
+
+      expect(output).toBeNull();
+    } finally {
+      rmSync(omcHome, { recursive: true, force: true });
+    }
+  });
+
+  it('checks a write from the home directory against the library blacklist', () => {
+    const omcHome = tempDir('memory-write-guard-library-');
+    try {
+      mkdirSync(join(omcHome, 'global-memory'), { recursive: true });
+      writeFileSync(join(omcHome, 'global-memory', 'blacklist.json'), JSON.stringify([{
+        id: 'bl-library1',
+        pattern: 'api_key=',
+        kind: 'substring',
+        reason: 'secret',
+        createdAt: new Date().toISOString(),
+      }]));
+
+      const output = run({
+        cwd: home,
+        tool_name: 'Write',
+        tool_input: { file_path: memoryFile('a.md'), content: 'Set api_key=abc for the deploy' },
+      }, '1', { OMC_MEMORY: '1', OMC_HOME: omcHome, USERPROFILE: home });
+
+      expect(output).toMatchObject({ permissionDecision: 'deny' });
+      expect(output.permissionDecisionReason).toContain('BLACKLISTED:bl-library1');
+    } finally {
+      rmSync(omcHome, { recursive: true, force: true });
+    }
+  });
+
+  it('applies the blacklist of a folder outside git to that folder and not to another one', () => {
+    const folder = tempDir('memory-write-guard-folder-');
+    const other = tempDir('memory-write-guard-other-');
+    try {
+      mkdirSync(join(folder, '.omc', 'memory'), { recursive: true });
+      writeFileSync(join(folder, '.omc', 'memory', 'blacklist.json'), JSON.stringify([{
+        id: 'bl-folder01',
+        pattern: 'api_key=',
+        kind: 'substring',
+        reason: 'secret',
+        createdAt: new Date().toISOString(),
+      }]));
+      const tool = { tool_name: 'Write', tool_input: { file_path: memoryFile('a.md'), content: 'Set api_key=abc for the deploy' } };
+
+      const output = run({ ...tool, cwd: folder }, '1', { OMC_MEMORY: '1' });
+      expect(output).toMatchObject({ permissionDecision: 'deny' });
+      expect(output.permissionDecisionReason).toContain('BLACKLISTED:bl-folder01');
+
+      expect(run({ ...tool, cwd: other }, '1', { OMC_MEMORY: '1' })).toBeNull();
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+      rmSync(other, { recursive: true, force: true });
+    }
+  });
+
+  it('sees a pair allowed in a folder outside git in that folder allowlist', () => {
+    const folder = tempDir('memory-write-guard-allowed-');
+    try {
+      writeDeploySchedulePage(join(folder, '.omc', 'wiki'));
+      const payload = { cwd: folder, tool_name: 'Write', tool_input: { file_path: memoryFile('a.md'), content: DEPLOY_PLAN } };
+      expect(run(payload, '1', { OMC_MEMORY: '1' })).toMatchObject({ permissionDecision: 'ask' });
+
+      const [first, second] = [DEPLOY_PLAN, DEPLOY_SCHEDULE]
+        .map(text => createHash('sha256').update(text).digest('hex'))
+        .sort();
+      mkdirSync(join(folder, '.omc', 'memory'), { recursive: true });
+      writeFileSync(join(folder, '.omc', 'memory', 'conflict-allowlist.json'), JSON.stringify([{
+        a: first,
+        b: second,
+        at: new Date().toISOString(),
+      }]));
+
+      expect(run(payload, '1', { OMC_MEMORY: '1' })).toBeNull();
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
+  it('checks a folder under a home directory that is a repository against its own list only', () => {
+    execFileSync('git', ['init', '-q'], { cwd: home });
+    const folderUnderHome = join(home, 'notes');
+    mkdirSync(join(folderUnderHome, '.omc', 'memory'), { recursive: true });
+    writeFileSync(join(folderUnderHome, '.omc', 'memory', 'blacklist.json'), JSON.stringify([{
+      id: 'bl-folder02',
+      pattern: 'deploy token=',
+      kind: 'substring',
+      reason: 'secret',
+      createdAt: new Date().toISOString(),
+    }]));
+    const env = { OMC_MEMORY: '1', USERPROFILE: home };
+
+    const denied = run({
+      cwd: folderUnderHome,
+      tool_name: 'Write',
+      tool_input: { file_path: memoryFile('a.md'), content: 'Set deploy token=abc for the deploy' },
+    }, '1', env);
+    expect(denied).toMatchObject({ permissionDecision: 'deny' });
+    expect(denied.permissionDecisionReason).toContain('BLACKLISTED:bl-folder02');
+
+    // The list of the project the test runs in (root) does not reach a folder under the home directory.
+    expect(run({
+      cwd: folderUnderHome,
+      tool_name: 'Write',
+      tool_input: { file_path: memoryFile('a.md'), content: 'Set api_key=abc for the deploy' },
+    }, '1', env)).toBeNull();
+  });
+});
+
+describe('memory guard tools in a folder under a home directory that is a repository', () => {
+  const GUARD_ENV = ['OMC_MEMORY_GUARD', 'OMC_MEMORY', 'HOME', 'USERPROFILE'] as const;
+  const saved: Record<string, string | undefined> = {};
+  let originalCwd: string;
+  let home: string;
+  let folder: string;
+
+  beforeEach(() => {
+    for (const name of GUARD_ENV) saved[name] = process.env[name];
+    home = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-write-guard-tool-home-')));
+    execFileSync('git', ['init', '-q'], { cwd: home });
+    folder = join(home, 'notes');
+    mkdirSync(folder);
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    process.env.OMC_MEMORY = '1';
+    process.env.OMC_MEMORY_GUARD = '1';
+    originalCwd = process.cwd();
+    process.chdir(folder);
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    for (const name of GUARD_ENV) {
+      if (saved[name] === undefined) delete process.env[name];
+      else process.env[name] = saved[name];
+    }
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it('stores a blacklist entry in the folder and refuses a stored write that matches it', async () => {
+    const added = await memoryBlacklistTool.handler({
+      action: 'add',
+      pattern: 'api_key=',
+      kind: 'substring',
+      workingDirectory: folder,
+    });
+    expect(added.isError).toBeUndefined();
+    expect(existsSync(join(folder, '.omc', 'memory', 'blacklist.json'))).toBe(true);
+
+    const result = await wikiAddTool.handler({
+      title: 'Deploy',
+      content: 'Set api_key=abc for the deploy',
+      workingDirectory: folder,
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('BLACKLISTED:');
   });
 });

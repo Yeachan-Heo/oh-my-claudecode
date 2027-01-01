@@ -402,11 +402,10 @@ ALL pass? → commit atomic unit, mark \`[x]\`, next task.`;
  * Build boulder continuation message
  */
 export function buildBoulderContinuation(
-  planName: string,
   remaining: number,
   total: number
 ): string {
-  return BOULDER_CONTINUATION_PROMPT.replace(/{PLAN_NAME}/g, planName) +
+  return BOULDER_CONTINUATION_PROMPT +
     `\n\n[Status: ${total - remaining}/${total} completed, ${remaining} remaining]`;
 }
 
@@ -415,7 +414,7 @@ export function buildBoulderContinuation(
  * <remember>content</remember> -> Working Memory
  * <remember priority>content</remember> -> Priority Context
  */
-function processRememberTags(output: string, directory: string): void {
+function processRememberTags(output: string, directory: string, sessionId?: string): void {
   // Match priority remember tags
   const priorityMatches = output.matchAll(/<remember\s+priority>([\s\S]*?)<\/remember>/gi);
   for (const match of priorityMatches) {
@@ -430,7 +429,7 @@ function processRememberTags(output: string, directory: string): void {
   for (const match of regularMatches) {
     const content = match[1].trim();
     if (content) {
-      addWorkingMemoryEntry(directory, content);
+      addWorkingMemoryEntry(directory, content, sessionId);
     }
   }
 }
@@ -542,7 +541,7 @@ export function processOrchestratorPostTool(
   input: ToolExecuteInput,
   output: string
 ): ToolExecuteOutput {
-  const { toolName, toolInput, directory } = input;
+  const { toolName, toolInput, directory, sessionId } = input;
   const workDir = directory || process.cwd();
 
   // Handle write/edit tools; NotebookEdit and MultiEdit only under strict enforcement
@@ -569,7 +568,7 @@ export function processOrchestratorPostTool(
     }
 
     // Process <remember> tags from agent output
-    processRememberTags(output, workDir);
+    processRememberTags(output, workDir, sessionId);
 
     // Get git stats and build enhanced output
     const gitStats = getGitDiffStats(workDir);
@@ -628,7 +627,7 @@ export function checkBoulderContinuation(directory: string): {
 
   return {
     shouldContinue: true,
-    message: buildBoulderContinuation(boulderState.plan_name, remaining, progress.total),
+    message: buildBoulderContinuation(remaining, progress.total),
   };
 }
 

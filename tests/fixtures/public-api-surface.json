@@ -567,6 +567,7 @@
       "saveVersionMetadata",
       "scanLookout",
       "searchSessionHistory",
+      "sessionWorkingMemory",
       "setCurrentStory",
       "setEnvironmentVariables",
       "setLearnerConfigValue",

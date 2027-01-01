@@ -104,8 +104,8 @@ export interface MemoryRankCandidate {
 
 export interface MemoryRankQuery {
   text: string;
-  /** Identifier of the current project. */
-  project: string;
+  /** Identifier of the current project, or null when the query has none: every project entry then ranks as another project's. */
+  project: string | null;
   /** Today's date, YYYY-MM-DD. Passed in so the module stays pure. */
   today: string;
   /** Answer for this date, YYYY-MM-DD: the entries in force on it. Without it, the answer is for `today`. */
@@ -443,7 +443,7 @@ function ageFactor(candidate: MemoryRankCandidate, at: string): number {
   return 0.5 ** (days / NOTE_HALF_LIFE_DAYS);
 }
 
-function groupOf(candidate: MemoryRankCandidate, project: string): MemoryRankGroup {
+function groupOf(candidate: MemoryRankCandidate, project: string | null): MemoryRankGroup {
   if (candidate.kind === 'session') return 'session';
   if (candidate.scope === 'global') return 'global';
   if (candidate.project !== project) return 'other';

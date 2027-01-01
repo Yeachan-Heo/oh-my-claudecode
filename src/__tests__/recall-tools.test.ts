@@ -7,12 +7,14 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { createServer, type Server } from 'node:http';
+import { delimiter, dirname, join, parse } from 'node:path';
 
 import { addWorkingMemoryEntry } from '../hooks/notepad/index.js';
 import { saveProjectMemory } from '../hooks/project-memory/storage.js';
+import type { CustomNote, UserDirective } from '../hooks/project-memory/types.js';
 import { add, closeStore, openStore } from '../../scripts/lib/fts-store.mjs';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 import { nativeMemoryDir } from '../../scripts/lib/native-memory-dir.mjs';
@@ -23,10 +25,13 @@ import { encodeProjectPath } from '../features/session-history-search/index.js';
 import { sha256Hex } from '../hooks/wiki/history.js';
 import { getWikiDir, readPageFile, serializePage } from '../hooks/wiki/storage.js';
 import type { WikiLifecycle } from '../hooks/wiki/types.js';
-import { memoryIndexPath, refreshIndex } from '../hooks/wiki/memory-index.js';
+import { globalIndexPath, memoryIndexPath, refreshIndex } from '../hooks/wiki/memory-index.js';
 import { buildAllTools, getEnabledTools } from '../mcp/tool-registry.js';
 import { clearWorktreeCache, getOmcRoot } from '../lib/worktree-paths.js';
+import { NO_PROJECT_REASON } from '../lib/memory-location.js';
 import { wikiAddTool } from '../tools/wiki-tools.js';
+import { approveEntry, approveGlobalEntries } from '../features/memory/approvals.js';
+import { approvableOf } from '../features/memory/approvable.js';
 import { createEntry, readEntry, replaceEntry } from '../features/memory/entries.js';
 import { readTeamEntries, shareEntry } from '../features/memory/team.js';
 import { globalWikiOf } from '../features/memory/global.js';
@@ -174,6 +179,72 @@ describe('recall_search: scopes over the real stores', () => {
 
     expect(replyText(reply)).toContain('scope=wiki ');
     expect(existsSync(memoryIndexPath(root))).toBe(false);
+  });
+});
+
+describe('recall_search: the query vector notice', () => {
+  const NOTICE = 'vector search: query not embedded';
+  let server: Server;
+  let failing = false;
+  let savedOmcHome: string | undefined;
+
+  beforeEach(async () => {
+    failing = false;
+    savedOmcHome = process.env.OMC_HOME;
+    server = createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        if (failing) {
+          res.writeHead(500, { 'content-type': 'text/plain' });
+          res.end('overloaded');
+          return;
+        }
+        const { input } = JSON.parse(body) as { input: string[] };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: input.map((_, index) => ({ index, embedding: [1, 0, 0] })) }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    process.env.OMC_MEMORY_INDEX = '1';
+    process.env.OMC_EMBED_URL = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`;
+    process.env.OMC_EMBED_MODEL = 'model-one';
+  });
+
+  afterEach(async () => {
+    delete process.env.OMC_EMBED_URL;
+    delete process.env.OMC_EMBED_MODEL;
+    if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = savedOmcHome;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  async function noticeLines(scopes?: string[]): Promise<number> {
+    await wikiAddTool.handler({ title: 'deploy', content: 'Deploy with blue green rollout.', workingDirectory: root });
+    const reply = await (await recallHandler())({ query: QUERY, scopes, workingDirectory: root }) as Reply;
+    return replyText(reply).split('\n').filter((line) => line === NOTICE).length;
+  }
+
+  it('adds the notice once, across all readers, when the endpoint fails on the query vector under OMC_MEMORY=1', async () => {
+    process.env.OMC_MEMORY = '1';
+    process.env.OMC_HOME = join(tempRoot, 'omc-home');
+    failing = true;
+    expect(await noticeLines()).toBe(1);
+  });
+
+  it('adds no notice without OMC_MEMORY=1, though the endpoint fails on the query vector', async () => {
+    failing = true;
+    expect(await noticeLines()).toBe(0);
+  });
+
+  it('adds no notice when the endpoint answers the query vector', async () => {
+    expect(await noticeLines(['wiki'])).toBe(0);
+  });
+
+  it('adds no notice when no vector endpoint is configured', async () => {
+    delete process.env.OMC_EMBED_URL;
+    expect(await noticeLines()).toBe(0);
   });
 });
 
@@ -856,6 +927,33 @@ describe('recall_search: memory groups under OMC_MEMORY=1', () => {
     expect(result.hits.map((hit) => hit.text).join('\n')).toContain('port 7070');
   });
 
+  it('gives each own and library hit its day, and labels it not-approved until the owner approves its text', async () => {
+    seedGroups();
+
+    const result = await search(QUERY_PORT);
+    const { formatRecall } = await recall();
+
+    for (const hit of result.hits) {
+      if (hit.label === 'team') {
+        expect(hit.approval).toBeUndefined();
+        continue;
+      }
+      expect(hit.date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+      expect(hit.approval).toBe('not-approved');
+    }
+    expect(formatRecall(QUERY_PORT, result)).toMatch(/label=project not-approved date=\d{4}-\d{2}-\d{2} score=/);
+
+    const ref = createEntry(root, { title: 'Approved port', body: 'Reservations keep port 9090.', decidedOn: '2026-11-10' });
+    const saved = readEntry(root, ref.id);
+    if (saved === null) throw new Error('the entry was not saved');
+    approveEntry(root, ref.id, saved.sha256);
+
+    const approved = await search('approved port');
+    const approvedHit = approved.hits.find((hit) => hit.ref === `wiki:${ref.id.replace(/\.md$/, '')}`);
+    expect(approvedHit).toBeDefined();
+    expect(approvedHit?.approval).toBeUndefined();
+  });
+
   it('finds the same three groups without SQLite, from the files', async () => {
     seedGroups();
     process.env.OMC_TEST_SQLITE_NO_FTS5 = '1';
@@ -1033,6 +1131,56 @@ describe('recall_search: memory groups under OMC_MEMORY=1', () => {
     expect(texts).not.toContain('port 7000');
   });
 
+  it('does not show a page of this project whose lifecycle this version does not know, for a question it matches or not', async () => {
+    const ref = createEntry(root, { title: 'Port rule', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+    writeFileSync(ref.path, readFileSync(ref.path, 'utf-8').replace('schemaVersion: 1\n', 'schemaVersion: 1\nlifecycle: parked\n'));
+
+    const unrelated = await search('deploy rollout');
+    const related = await search(QUERY_PORT);
+
+    expect(unrelated.hits.map((hit) => hit.text).join('\n')).not.toContain('port 8080');
+    expect(related.hits.map((hit) => hit.text).join('\n')).not.toContain('port 8080');
+  });
+
+  it('does not show a page of this project whose lifecycle this version does not know, on a day it held', async () => {
+    const ref = createEntry(root, { title: 'Port rule', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+    const textOf = async () => (await search(QUERY_PORT, { asOf: '2026-11-12' })).hits.map((hit) => hit.text).join('\n');
+    expect(await textOf()).toContain('port 8080');
+
+    writeFileSync(ref.path, readFileSync(ref.path, 'utf-8').replace('schemaVersion: 1\n', 'schemaVersion: 1\nlifecycle: parked\n'));
+
+    expect(await textOf()).not.toContain('port 8080');
+  });
+
+  it('does not show a page of the branch wiki whose lifecycle this version does not know, for a question it matches or not', async () => {
+    const identity = { GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
+    execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'init'], { cwd: root, env: { ...process.env, ...identity }, stdio: 'ignore', windowsHide: true });
+    const linked = join(realpathSync.native(tempRoot), 'unknown-lifecycle-worktree');
+    execFileSync('git', ['worktree', 'add', '-q', '-b', 'feature', linked], { cwd: root, env: { ...process.env, ...identity }, stdio: 'ignore', windowsHide: true });
+    const linkedRoot = realpathSync.native(linked);
+    const home = realpathSync.native(mkdtempSync(join(tempRoot, 'home-')));
+
+    await withEnv({ HOME: home, USERPROFILE: home }, async () => {
+      const written = await withEnv({ OMC_MEMORY: undefined }, () => wikiAddTool.handler({
+        title: 'Branch port',
+        content: 'Reservations keep port 7171 on this branch.',
+        workingDirectory: linkedRoot,
+      }));
+      expect(written).not.toMatchObject({ isError: true });
+      const wikiDir = join(getOmcRoot(linkedRoot), 'wiki');
+      const file = join(wikiDir, readdirSync(wikiDir).find((name) => name.includes('branch')) ?? '');
+      writeFileSync(file, readFileSync(file, 'utf-8').replace('schemaVersion: 1\n', 'schemaVersion: 1\nlifecycle: parked\n'));
+
+      const { recallSearch } = await recall();
+      const unrelated = await recallSearch({ query: 'deploy rollout', scopes: ['wiki'], workingDirectory: linkedRoot });
+      const related = await recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: linkedRoot });
+
+      expect(unrelated.hits.map((hit) => hit.text).join('\n')).not.toContain('port 7171');
+      expect(related.hits.map((hit) => hit.text).join('\n')).not.toContain('port 7171');
+      expect(related.hits.map((hit) => hit.label)).not.toContain('branch:feature');
+    });
+  });
+
   it('names the team folder as not searched when its keys cannot be read, and still answers the other stores', async () => {
     createEntry(root, { title: 'Own port', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
     createEntry(globalWikiOf(root), { title: 'Library port', body: 'Reservations use port 7070 everywhere.', decidedOn: '2026-11-10' });
@@ -1068,7 +1216,8 @@ describe('recall_search: memory groups under OMC_MEMORY=1', () => {
       const text = result.hits.map((hit) => hit.text).join('\n');
 
       expect(result.scopeErrors).toEqual([]);
-      expect(result.hits.map((hit) => hit.label)).toEqual(['project', 'branch:feature']);
+      // Both pages sit in one window, and the day of a branch page is the day of the run: the labels are compared sorted.
+      expect(result.hits.map((hit) => hit.label).sort()).toEqual(['branch:feature', 'project']);
       expect(text).toContain('port 7171');
       expect(text).toContain('port 8080');
     });
@@ -1118,7 +1267,8 @@ describe('recall_search: memory groups under OMC_MEMORY=1', () => {
       const plainResult = await withEnv(shimmed, () => recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: root }));
 
       expect(linkedResult.scopeErrors).toEqual([]);
-      expect(linkedResult.hits.map((hit) => hit.label)).toEqual(['project', 'branch:feature']);
+      // Both pages sit in one window, and the day of a branch page is the day of the run: the labels are compared sorted.
+      expect(linkedResult.hits.map((hit) => hit.label).sort()).toEqual(['branch:feature', 'project']);
       expect(linkedResult.hits.map((hit) => hit.text).join('\n')).toContain('port 7171');
       expect(plainResult.hits.map((hit) => hit.label)).toEqual(['project']);
     });
@@ -1134,12 +1284,8 @@ describe('recall_search: memory groups under OMC_MEMORY=1', () => {
     const result = await withEnv({ HOME: home, USERPROFILE: home }, async () => {
       process.chdir(folder);
       try {
-        // The memory switch is off for this write, as in the linked worktree test above.
-        await withEnv({ OMC_MEMORY: undefined }, () => wikiAddTool.handler({
-          title: 'Folder port',
-          content: 'Reservations keep port 8080.',
-          workingDirectory: folder,
-        }));
+        createEntry(folder, { title: 'Folder port', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+        createEntry(globalWikiOf(folder), { title: 'Library port', body: 'Reservations use port 7070 everywhere.', decidedOn: '2026-12-01' });
         return await recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: folder });
       } finally {
         process.chdir(root);
@@ -1147,7 +1293,8 @@ describe('recall_search: memory groups under OMC_MEMORY=1', () => {
     });
 
     expect(result.scopeErrors).toEqual([]);
-    expect(result.hits.map((hit) => hit.label).filter((label) => label?.startsWith('branch:'))).toEqual([]);
+    // The folder's own page is labelled as the project, never as a branch: the folder is not a linked worktree.
+    expect(result.hits.map((hit) => hit.label).sort()).toEqual(['global', 'project']);
   });
 
   it('says that no decision was recorded before the first one', async () => {
@@ -1229,5 +1376,389 @@ describe('recall_search: memory groups under OMC_MEMORY=1', () => {
     process.env.OMC_MEMORY = '1';
     const on = buildAllTools(ON).find((tool) => tool.name === 'recall_search');
     expect(Object.keys(on?.schema ?? {})).toEqual(expect.arrayContaining(['about', 'as_of', 'refine', 'projects']));
+  });
+
+  /**
+   * Runs fn with a loopback vector endpoint that counts the requests it answers and gives every text the same vector. The index is on, so
+   * the query and the indexed texts go to it. Returns what fn returns; the endpoint is closed after it.
+   */
+  async function withVectorEndpoint<T>(fn: (requests: () => number) => Promise<T>): Promise<T> {
+    let requests = 0;
+    const server = createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        requests += 1;
+        const { input } = JSON.parse(body) as { input: string[] };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: input.map((_, index) => ({ index, embedding: [1, 0, 0] })) }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    try {
+      return await withEnv({ OMC_MEMORY_INDEX: '1', OMC_EMBED_URL: `http://127.0.0.1:${port}`, OMC_EMBED_MODEL: 'model-one' }, () => fn(() => requests));
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+
+  it('asks the vector service once for the wiki groups of one search', async () => {
+    createEntry(root, { title: 'Own port', body: 'Reservations keep port 8080.', decidedOn: '2026-12-01' });
+    createEntry(globalWikiOf(root), { title: 'Library port', body: 'Reservations use port 7070 everywhere.', decidedOn: '2026-12-01' });
+    const { recallSearch } = await recall();
+
+    await withVectorEndpoint(async (requests) => {
+      // The first search builds the indexes and fills their vectors; the second one is the search that is counted.
+      await recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: root });
+      const before = requests();
+
+      const result = await recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: root });
+
+      expect(result.hits.map((hit) => hit.label)).toEqual(expect.arrayContaining(['project', 'global']));
+      expect(requests() - before).toBe(1);
+    });
+  });
+
+  it('asks the vector service once for a search over all scopes, the notepad and the project memory included', async () => {
+    addWorkingMemoryEntry(root, 'Reservations keep port 8080.');
+    createEntry(root, { title: 'Own port', body: 'Reservations keep port 8080.', decidedOn: '2026-12-01' });
+    createEntry(globalWikiOf(root), { title: 'Library port', body: 'Reservations use port 7070 everywhere.', decidedOn: '2026-12-01' });
+    const { recallSearch } = await recall();
+
+    await withVectorEndpoint(async (requests) => {
+      // The first search builds the indexes and fills their vectors; the second one is the search that is counted.
+      await recallSearch({ query: QUERY_PORT, workingDirectory: root });
+      const before = requests();
+
+      await recallSearch({ query: QUERY_PORT, workingDirectory: root });
+
+      expect(requests() - before).toBe(1);
+    });
+  });
+
+  it('puts a better library hit before a weaker hit of this project', async () => {
+    createEntry(root, { title: 'Port note', body: 'Reservations wait at night.', decidedOn: '2026-12-20' });
+    createEntry(globalWikiOf(root), { title: 'Reservations port', body: 'Reservations keep port 7070 everywhere.', decidedOn: '2026-12-01' });
+
+    const result = await search(QUERY_PORT);
+    const labels = result.hits.map((hit) => hit.label);
+
+    expect(labels).toContain('global');
+    expect(labels).toContain('project');
+    expect(labels.indexOf('global')).toBeLessThan(labels.indexOf('project'));
+  });
+
+  it('keeps the library hits when the combined index search cannot answer', async () => {
+    createEntry(globalWikiOf(root), { title: 'Library port', body: 'Reservations use port 7070 everywhere.', decidedOn: '2026-12-01' });
+    process.env.OMC_MEMORY_INDEX = '1';
+    process.env.OMC_TEST_SQLITE_NO_FTS5 = '1';
+
+    const result = await search(QUERY_PORT);
+
+    expect(result.hits.map((hit) => hit.label)).toContain('global');
+  });
+
+  it('reads the library from its files when only the library index cannot answer', async () => {
+    createEntry(root, { title: 'Own port', body: 'Reservations keep port 8080.', decidedOn: '2026-12-01' });
+    createEntry(globalWikiOf(root), { title: 'Library port', body: 'Reservations use port 7070 everywhere.', decidedOn: '2026-12-01' });
+    // A directory where the library's index file belongs: the library index cannot be opened, while the project index still answers.
+    mkdirSync(globalIndexPath(), { recursive: true });
+
+    const result = await search(QUERY_PORT);
+
+    expect(result.hits.map((hit) => hit.label)).toEqual(expect.arrayContaining(['project', 'global']));
+  });
+
+  it('labels a project note with its day, not-approved until approved, and a learned note automatic', async () => {
+    const manual: CustomNote = { timestamp: Date.parse('2026-12-03T10:00:00Z'), source: 'manual', category: 'ops', content: 'Ports are reserved for the billing service.' };
+    const learned: CustomNote = { timestamp: Date.parse('2026-12-04T10:00:00Z'), source: 'learned', category: 'env', content: 'Node 22 serves the billing service ports.' };
+    await saveProjectMemory(root, {
+      version: '1.0.0',
+      projectRoot: root,
+      lastScanned: '2026-12-10T10:00:00.000Z',
+      customNotes: [manual, learned],
+      userDirectives: [],
+    } as unknown as Parameters<typeof saveProjectMemory>[1]);
+    const { recallSearch } = await recall();
+    const manualId = approvableOf({ kind: 'note', note: manual });
+    const query = 'billing service ports';
+
+    const before = await recallSearch({ query, scopes: ['wiki'], workingDirectory: root });
+    const manualHit = before.hits.find((hit) => hit.text.startsWith('ops. Ports'));
+    const learnedHit = before.hits.find((hit) => hit.text.startsWith('env. Node'));
+    expect(manualHit).toMatchObject({ ref: `note:${manualId.entryId}`, date: '2026-12-03', approval: 'not-approved' });
+    expect(learnedHit).toMatchObject({ date: '2026-12-04', approval: 'automatic' });
+
+    approveEntry(root, manualId.entryId, manualId.sha256);
+    const after = await recallSearch({ query, scopes: ['wiki'], workingDirectory: root });
+    const afterHit = after.hits.find((hit) => hit.text.startsWith('ops. Ports'));
+    expect(afterHit).toBeDefined();
+    expect(afterHit?.approval).toBeUndefined();
+  });
+
+  /** The memory file fields that parse as a memory file, with the notes and directives given. */
+  function memoryFile(entries: { customNotes?: CustomNote[]; userDirectives?: UserDirective[] }): Parameters<typeof saveProjectMemory>[1] {
+    return {
+      version: '1.0.0',
+      projectRoot: root,
+      lastScanned: '2026-12-10T10:00:00.000Z',
+      customNotes: entries.customNotes ?? [],
+      userDirectives: entries.userDirectives ?? [],
+    } as unknown as Parameters<typeof saveProjectMemory>[1];
+  }
+
+  it('answers the notes from project memory when the wiki scope is not asked for, and shows each note once', async () => {
+    const manual: CustomNote = { timestamp: Date.parse('2026-12-03T10:00:00Z'), source: 'manual', category: 'ops', content: 'Ports are reserved for the billing service.' };
+    await saveProjectMemory(root, memoryFile({ customNotes: [manual] }));
+    const { recallSearch } = await recall();
+    const query = 'billing service ports';
+
+    const alone = await recallSearch({ query, scopes: ['project-memory'], workingDirectory: root });
+    expect(alone.hits.find((hit) => hit.text.startsWith('ops. Ports'))).toMatchObject({ scope: 'project-memory', approval: 'not-approved' });
+
+    const both = await recallSearch({ query, scopes: ['project-memory', 'wiki'], workingDirectory: root });
+    expect(both.hits.filter((hit) => hit.text.startsWith('ops. Ports'))).toHaveLength(1);
+  });
+
+  it('asks no approval for a learned note outside the learner categories', async () => {
+    const learned: CustomNote = { timestamp: Date.parse('2026-12-05T10:00:00Z'), source: 'learned', category: 'deploy', content: 'Deploy the billing service through the ports.' };
+    await saveProjectMemory(root, memoryFile({ customNotes: [learned] }));
+    const { recallSearch } = await recall();
+
+    const result = await recallSearch({ query: 'billing service ports', scopes: ['wiki'], workingDirectory: root });
+
+    expect(result.hits.find((hit) => hit.text.startsWith('deploy. Deploy'))?.approval).toBe('not-approved');
+  });
+
+  it('shows a directive by its text alone, so the context the owner did not approve is not shown', async () => {
+    const directive: UserDirective = { timestamp: Date.parse('2026-12-03T10:00:00Z'), source: 'explicit', priority: 'normal', directive: 'Reservations keep port 8080.', context: 'Ports were moved by the billing team.' };
+    await saveProjectMemory(root, memoryFile({ userDirectives: [directive] }));
+    const { recallSearch } = await recall();
+
+    const result = await recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: root });
+
+    expect(result.hits.find((hit) => hit.text.startsWith('Reservations keep port 8080'))?.text).toBe('Reservations keep port 8080.');
+  });
+
+  it('keeps a notepad hit ahead of a hit of another consented project when the limit is reached', async () => {
+    const foreign = realpathSync.native(mkdtempSync(join(tempRoot, 'foreign-')));
+    execFileSync('git', ['init', '-q'], { cwd: foreign });
+    createEntry(foreign, { title: 'Foreign port', body: 'Reservations of a foreign client use port 5555.', decidedOn: '2026-12-01' });
+    await refreshIndex(foreign);
+    grantProjectConsent(foreign);
+    const { recallSearch } = await recall();
+
+    const result = await recallSearch({ query: QUERY_PORT, scopes: ['notepad', 'wiki'], limit: 1, workingDirectory: root }, {
+      readers: { notepad: async () => [{ scope: 'notepad', ref: 'notepad:line 1', text: 'Reservations keep port 8080.' }] },
+    });
+
+    expect(result.hits.map((hit) => hit.scope)).toEqual(['notepad']);
+
+    // With room for more hits the other project's hit is there, labelled with its project: the limit alone kept it out above.
+    const wider = await recallSearch({ query: QUERY_PORT, scopes: ['notepad', 'wiki'], limit: 5, workingDirectory: root }, {
+      readers: { notepad: async () => [{ scope: 'notepad', ref: 'notepad:line 1', text: 'Reservations keep port 8080.' }] },
+    });
+
+    expect(wider.hits.find((hit) => hit.label?.startsWith('project:'))?.text).toContain('5555');
+  });
+
+  it('does not fail the wiki scope on a note whose timestamp no date can show', async () => {
+    const huge: CustomNote = { timestamp: 1e20, source: 'manual', category: 'ops', content: 'Reservations keep port 8080.' };
+    await saveProjectMemory(root, memoryFile({ customNotes: [huge] }));
+    const { recallSearch } = await recall();
+
+    const result = await recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: root });
+
+    expect(result.scopeErrors).toEqual([]);
+  });
+
+  it('finds a note whose timestamp is not a number in the wiki scope, and keeps it in the reply', async () => {
+    // A hand-written memory file may hold a timestamp that is not a number: the index keys such a note by the file's modification time.
+    const note = { timestamp: '2026-12-03T10:00:00Z', source: 'manual', category: 'ops', content: 'Reservations keep port 8080.' } as unknown as CustomNote;
+    await saveProjectMemory(root, memoryFile({ customNotes: [note] }));
+    const { recallSearch } = await recall();
+
+    const result = await recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: root });
+
+    expect(result.hits.map((hit) => hit.text)).toContain('ops. Reservations keep port 8080.');
+  });
+
+  it('leaves out a directive that ended before the day asked about, also when only the project memory is asked for', async () => {
+    const ended: UserDirective = { timestamp: Date.parse('2026-12-03T10:00:00Z'), expiresAt: Date.parse('2026-12-10T10:00:00Z'), source: 'explicit', priority: 'normal', directive: 'Reservations keep port 8080.', context: 'Ports were moved.' };
+    const held: UserDirective = { timestamp: Date.parse('2026-12-03T10:00:00Z'), source: 'explicit', priority: 'normal', directive: 'Reservations keep port 7070.', context: 'Ports were moved.' };
+    await saveProjectMemory(root, memoryFile({ userDirectives: [ended, held] }));
+    const { recallSearch } = await recall();
+
+    const result = await recallSearch({ query: QUERY_PORT, scopes: ['project-memory'], asOf: '2026-12-20', workingDirectory: root });
+    const texts = result.hits.map((hit) => hit.text);
+
+    expect(texts).toContain('Reservations keep port 7070.');
+    expect(texts).not.toContain('Reservations keep port 8080.');
+  });
+});
+
+describe('recall_search: a directory in no project under OMC_MEMORY=1', () => {
+  const QUERY_PORT = 'reservations port';
+  let home = '';
+  let savedOmcHome: string | undefined;
+  let savedHome: Record<'HOME' | 'USERPROFILE', string | undefined>;
+
+  beforeEach(() => {
+    savedOmcHome = process.env.OMC_HOME;
+    savedHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+    home = realpathSync.native(mkdtempSync(join(tempRoot, 'home-')));
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    process.env.OMC_HOME = join(tempRoot, 'omc-home');
+    process.env.OMC_MEMORY = '1';
+    // The trusted root of a call is the working directory of the process, so the calls below name a directory inside it.
+    process.chdir(home);
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    for (const [name, value] of Object.entries({ ...savedHome, OMC_HOME: savedOmcHome })) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+
+  /** Writes with the memory switch off, as a session without OMC_MEMORY=1 writes the files of a directory in no project. */
+  function withoutSwitch(write: () => unknown): void {
+    delete process.env.OMC_MEMORY;
+    try {
+      write();
+    } finally {
+      process.env.OMC_MEMORY = '1';
+    }
+  }
+
+  it('searches the library alone from the home directory, names the project memory as not searched, and reads no file of the home directory', async () => {
+    withoutSwitch(() => addWorkingMemoryEntry(home, 'Reservations keep port 8080.'));
+    createEntry(globalWikiOf(home), { title: 'Library port', body: 'Reservations use port 7070 everywhere.', decidedOn: '2026-12-01' });
+    const { recallSearch } = await recall();
+
+    const result = await recallSearch({ query: QUERY_PORT, scopes: ['notepad', 'wiki'], workingDirectory: home });
+
+    expect(result.hits.map((hit) => hit.label)).toEqual(['global']);
+    expect(result.hits.map((hit) => hit.text).join('\n')).not.toContain('port 8080');
+    expect(result.refusals.notepad).toBe(NO_PROJECT_REASON.home);
+    expect(result.notices).toContain(`project memory not searched: ${NO_PROJECT_REASON.home}`);
+  });
+
+  it('shows a library page as approved once its owner approved it, from the home directory', async () => {
+    const ref = createEntry(globalWikiOf(home), { title: 'Library port', body: 'Reservations use port 7070 everywhere.', decidedOn: '2026-12-01' });
+    const { recallSearch } = await recall();
+    const before = await recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: home });
+    expect(before.hits.map((hit) => hit.approval)).toEqual(['not-approved']);
+
+    approveGlobalEntries([{ entryId: ref.id, sha256: sha256Hex(readFileSync(ref.path)) }]);
+    const after = await recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: home });
+
+    expect(after.hits.map((hit) => hit.approval)).toEqual([undefined]);
+  });
+
+  it('reads the library from its files when its index cannot answer from the home directory', async () => {
+    createEntry(globalWikiOf(home), { title: 'Library port', body: 'Reservations use port 7070 everywhere.', decidedOn: '2026-12-01' });
+    process.env.OMC_MEMORY_INDEX = '1';
+    // A directory where the library's index file belongs: the library index cannot be opened.
+    mkdirSync(globalIndexPath(), { recursive: true });
+    const { recallSearch } = await recall();
+
+    const result = await recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: home });
+
+    expect(result.hits.map((hit) => hit.label)).toEqual(['global']);
+    expect(result.scopeErrors).toEqual([]);
+  });
+
+  it('refuses an explicit project-memory scope from the home directory, with the reason', async () => {
+    const { recallSearch, formatRecall } = await recall();
+
+    const result = await recallSearch({ query: QUERY_PORT, scopes: ['project-memory'], workingDirectory: home });
+
+    expect(result.hits).toEqual([]);
+    expect(result.refusals['project-memory']).toBe(NO_PROJECT_REASON.home);
+    expect(result.scopeErrors).toEqual(['project-memory']);
+    expect(formatRecall(QUERY_PORT, result)).toContain(`Memory location refused for project-memory: ${NO_PROJECT_REASON.home}`);
+  });
+
+  it('searches the library alone from a filesystem root', async () => {
+    createEntry(globalWikiOf(home), { title: 'Library port', body: 'Reservations use port 7070 everywhere.', decidedOn: '2026-12-01' });
+    process.chdir(parse(home).root);
+    clearWorktreeCache();
+    const { recallSearch } = await recall();
+
+    const result = await recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: parse(home).root });
+
+    expect(result.hits.map((hit) => hit.label)).toEqual(['global']);
+    expect(result.notices).toContain(`project memory not searched: ${NO_PROJECT_REASON.home}`);
+  });
+
+  it('reads a folder outside git as a project, its own wiki with the library, and reads nothing into the folder', async () => {
+    createEntry(globalWikiOf(home), { title: 'Library port', body: 'Reservations use port 7070 everywhere.', decidedOn: '2026-12-01' });
+    const folder = join(tempRoot, 'plain-folder');
+    mkdirSync(folder);
+    const real = realpathSync.native(folder);
+    process.chdir(real);
+    clearWorktreeCache();
+    createEntry(real, { title: 'Folder port', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+    const before = readdirSync(real);
+    const { recallSearch } = await recall();
+
+    const result = await recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: real });
+    const texts = result.hits.map((hit) => hit.text).join('\n');
+
+    expect(result.hits.map((hit) => hit.label).sort()).toEqual(['global', 'project']);
+    expect(texts).toContain('port 8080');
+    expect(texts).toContain('port 7070');
+    expect(result.notices.filter((notice) => notice.startsWith('project memory not searched'))).toEqual([]);
+    expect(readdirSync(real)).toEqual(before);
+  });
+});
+
+describe('recall_search: the library notice without OMC_MEMORY=1', () => {
+  const QUERY_PORT = 'reservations port';
+  let savedOmcHome: string | undefined;
+  let savedScope: string | undefined;
+
+  beforeEach(() => {
+    savedOmcHome = process.env.OMC_HOME;
+    savedScope = process.env.OMC_MEMORY_SCOPE;
+    process.env.OMC_HOME = join(tempRoot, 'omc-home');
+    process.env.OMC_MEMORY_INDEX = '1';
+    process.env.OMC_MEMORY_SCOPE = 'project-tagged';
+  });
+
+  afterEach(() => {
+    if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = savedOmcHome;
+    if (savedScope === undefined) delete process.env.OMC_MEMORY_SCOPE;
+    else process.env.OMC_MEMORY_SCOPE = savedScope;
+  });
+
+  it('says the library was not searched when its index cannot answer, and keeps the project hit', async () => {
+    createEntry(root, { title: 'Own port', body: 'Reservations keep port 8080.', decidedOn: '2026-12-01' });
+    // A directory where the library's index file belongs: the library index cannot be opened, while the project index still answers.
+    mkdirSync(globalIndexPath(), { recursive: true });
+    const { recallSearch } = await recall();
+
+    const result = await recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: root });
+
+    expect(result.hits.map((hit) => hit.text).join('\n')).toContain('Reservations keep port 8080.');
+    expect(result.notices).toContain('global library not searched: its index did not answer');
+  });
+
+  it('names no library under the default scope, which does not search it', async () => {
+    createEntry(root, { title: 'Own port', body: 'Reservations keep port 8080.', decidedOn: '2026-12-01' });
+    mkdirSync(globalIndexPath(), { recursive: true });
+    process.env.OMC_MEMORY_SCOPE = 'project';
+    const { recallSearch } = await recall();
+
+    const result = await recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: root });
+
+    expect(result.hits.map((hit) => hit.text).join('\n')).toContain('Reservations keep port 8080.');
+    expect(result.notices).toEqual([]);
   });
 });

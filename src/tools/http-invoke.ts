@@ -46,7 +46,7 @@ const MEMORY_WRITE_TOOL_NAMES: ReadonlySet<string> = new Set([
 ]);
 // The tools that also read: a call reads only when its action is one of the listed ones, so a missing or unknown action writes.
 const MEMORY_READ_ACTIONS: ReadonlyMap<string, readonly unknown[]> = new Map<string, readonly unknown[]>([
-  ['memory_entry', ['show', 'list', 'history']],
+  ['memory_entry', ['show', 'list', 'history', 'neighbors']],
   ['memory_conflicts', ['list']],
   ['memory_blacklist', ['list']],
   ['wiki_claim', ['get']],

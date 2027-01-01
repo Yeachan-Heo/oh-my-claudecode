@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -47,9 +48,11 @@ afterEach(() => {
   rmSync(base, { recursive: true, force: true });
 });
 
+/** A project: a git repository, so its memory is in the repository and not in the folder memory of a directory outside git. */
 function project(name: string): string {
   const dir = join(base, name);
   mkdirSync(dir, { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: dir });
   return dir;
 }
 
@@ -648,9 +651,19 @@ describe('memory_entry on the global library', () => {
     expect(readFileSync(libraryFile(id))).toEqual(before);
   });
 
-  it('a global call from a directory that cannot identify a project is refused', async () => {
+  it('a global list from the home directory, which has no project, reads the library', async () => {
     const result = await memoryEntryTool.handler({ action: 'list', scope: 'global', workingDirectory: join(base, 'home') });
 
+    expect(result.isError).toBeUndefined();
+  });
+
+  it('a global call from a repository git cannot read is refused with the reason', async () => {
+    const foreign = join(base, 'foreign');
+    mkdirSync(foreign);
+    writeFileSync(join(foreign, '.git'), 'gitdir: /nonexistent-memory-entry-gitdir\n');
+    const result = await memoryEntryTool.handler({ action: 'list', scope: 'global', workingDirectory: foreign });
+
     expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('git cannot read the repository');
   });
 });

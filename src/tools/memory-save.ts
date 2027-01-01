@@ -10,10 +10,12 @@
  * preview and write nothing.
  *
  * Without `scope` the entry goes to the project. In OMC_ONLY_TOOLS=memory it goes to the global library, which holds for every
- * project. A directory with no project is refused with the reason. The remember request of the session approves the saved entry, in
- * the project or in the library; without it the entry waits for approval. Approval is granted when the entry read back has the
- * title and text that were written, and no recall summary the user has not seen. An identical entry that the user already approved
- * as it is stays approved. The result names the place, the text and the commands that approve and revoke the entry.
+ * project. With OMC_MEMORY=1 a directory in no project (the home directory, a filesystem root, or a folder outside git with no
+ * workspace) saves to the global library, and the result says why. A folder outside git also compares the save with the similar
+ * entries of its own memory, and nothing is written to that memory. `scope: project` is refused in the home directory and a filesystem root. The remember request of the session approves the saved entry, in the project or in the library; without it the entry waits
+ * for approval. Approval is granted when the entry read back has the title and text that were written, and no recall summary the
+ * user has not seen. An identical entry that the user already approved as it is stays approved. The result names the place, the text
+ * and the commands that approve and revoke the entry.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -36,6 +38,7 @@ import {
 import { findSimilar, type SimilarEntry } from '../features/memory/similar.js';
 import { memoryWriteRefusal } from '../features/memory/write-gate.js';
 import { parseOnlyTools } from '../mcp/disable-tools.js';
+import { NO_PROJECT_REASON, type NoProject, noProjectOf } from '../lib/memory-location.js';
 import { localDay } from '../hooks/wiki/lifecycle.js';
 import { getWikiDir, projectOfWiki, type WikiRoot } from '../hooks/wiki/storage.js';
 import { resolveWikiRoot } from './wiki-root.js';
@@ -70,8 +73,10 @@ interface Draft {
 interface Place {
   target: WikiRoot;
   stores: WikiRoot[];
-  /** The project of the directory of the call */
-  project: string;
+  /** The project of the directory of the call; null when the directory is in no project */
+  project: string | null;
+  /** Why the entry goes to the library; null when the directory is in a project */
+  reason: string | null;
 }
 
 /** A similar entry and the store it was found in. */
@@ -89,6 +94,8 @@ interface Preview {
   title: string;
   content: string;
   similar: PreviewEntry[];
+  /** Set when the directory is in no project: why the entry goes to the library */
+  reason?: string;
 }
 
 interface ApprovalOutcome {
@@ -113,6 +120,8 @@ type SaveResult =
       replaces: { source: SimilarEntry['source']; id: string } | null;
       /** Set when the entry went to the global library */
       scope?: 'global';
+      /** Set when the directory is in no project: why the entry went to the library */
+      reason?: string;
       commands: { approve: string; revoke: string };
     }
   | { status: 'needs_choice'; preview: Preview }
@@ -155,19 +164,25 @@ function findAll(stores: WikiRoot[], draft: Draft): Found[] {
   return stores.flatMap(root => findSimilar(root, draft).map(entry => ({ root, entry })));
 }
 
-/** The preview of a save into the target: the similar entries, each with the store it is in. */
-function previewOf(target: WikiRoot, draft: Draft, found: Found[]): Preview {
+/** The preview of a save into the target: the similar entries, each with the store it is in, and why the entry is in the library. */
+function previewOf(place: Place, draft: Draft, found: Found[]): Preview {
   const similar = found.map((f): PreviewEntry => ({ ...f.entry, scope: typeof f.root === 'string' ? 'project' : 'global' }));
-  return { place: getWikiDir(target), title: draft.title, content: draft.content, similar };
+  return {
+    place: getWikiDir(place.target),
+    title: draft.title,
+    content: draft.content,
+    similar,
+    ...(place.reason === null ? {} : { reason: place.reason }),
+  };
 }
 
 function needsChoice(place: Place, draft: Draft, found: Found[]): SaveResult {
-  return { status: 'needs_choice', preview: previewOf(place.target, draft, found) };
+  return { status: 'needs_choice', preview: previewOf(place, draft, found) };
 }
 
 /** A new preview of the current state. Judged again here, so the caller sees what a save would do now. */
 function staleOf(place: Place, draft: Draft): SaveResult {
-  return { status: 'stale_preview', preview: previewOf(place.target, draft, findAll(place.stores, draft)) };
+  return { status: 'stale_preview', preview: previewOf(place, draft, findAll(place.stores, draft)) };
 }
 
 /** True when the named entry of the target store is still active: it is among the similar entries of that store, or its wiki page is active. */
@@ -203,7 +218,10 @@ function write(
 ): EntryRef {
   if (replaced === null) return createEntry(root, input);
   if (replaced.source === 'native') {
-    const path = noteFile(projectOfWiki(root), replaced.id);
+    // Claude Code notes are found only in a project, so a library with no project has none to replace.
+    const project = projectOfWiki(root);
+    if (project === null) throw new Error('the library has no project, so it has no Claude Code notes to replace');
+    const path = noteFile(project, replaced.id);
     return createEntry(root, { ...input, replacesNote: { path, sha256: replaced.sha256 } });
   }
   if (replaced.revision === null) throw new EntryChangedError(`no revision for ${replaced.id}`);
@@ -226,7 +244,8 @@ function approveWritten(place: Place, id: string, draft: Draft): ApprovalOutcome
     if (isApprovedIn(place, id, entry.sha256)) return { approved: true };
     const sha256 = approvableSha256(place, id, draft);
     if (sha256 === null) return { approved: false };
-    if (!consumeUserRequest(place.project, process.env.CLAUDE_CODE_SESSION_ID)) return { approved: false };
+    // A directory in no project has no remember request of its own: its library save waits for approval.
+    if (place.project === null || !consumeUserRequest(place.project, process.env.CLAUDE_CODE_SESSION_ID)) return { approved: false };
     // The page is read again after the request is found: a change made in between is not approved.
     if (approvableSha256(place, id, draft) !== sha256) return { approved: false };
     if (typeof place.target === 'string') approveEntry(place.target, id, sha256);
@@ -273,6 +292,7 @@ function savedOf(place: Place, draft: Draft, id: string, path: string, replaced:
     unchanged,
     replaces: replaced === null ? null : { source: replaced.source, id: replaced.id },
     ...(typeof place.target === 'string' ? {} : { scope: 'global' as const }),
+    ...(place.reason === null ? {} : { reason: place.reason }),
     commands: commandsOf(place.target, id),
   };
 }
@@ -331,12 +351,24 @@ function save(place: Place, args: MemorySaveArgs): SaveResult {
   return savedOf(place, draft, ref.id, ref.path, replaced?.entry ?? null, false);
 }
 
-/** Where a call with this scope goes: the project, or the global library of the project. Both are searched for similar entries. */
-function placeOf(scope: 'project' | 'global', project: string): Place {
-  const library = globalWikiOf(project);
-  return scope === 'global'
-    ? { target: library, stores: [library, project], project }
-    : { target: project, stores: [project, library], project };
+/**
+ * Where a call with this scope goes: the project, or the global library. Both are searched for similar entries, so a save to the
+ * library is compared with the entries of the project too. A global call from a directory in no project (noProject) goes to the library:
+ * from the home directory or a filesystem root that is the library alone. From a folder outside git the wiki and the Claude Code notes
+ * of the folder are searched too, as for a project; nothing is written to them.
+ */
+function placeOf(scope: 'project' | 'global', root: string, noProject: NoProject | null): Place {
+  // The library of a directory in no project names that directory, not the root the resolver returned: a folder under the home
+  // directory resolves to the home directory, and its blacklist still applies.
+  if (noProject !== null) {
+    const library = globalWikiOf(noProject.dir);
+    // A folder outside git is its own project root, so its memory is the wiki of that directory.
+    const stores = noProject.kind === 'folder' ? [library, noProject.dir] : [library];
+    return { target: library, stores, project: null, reason: NO_PROJECT_REASON[noProject.kind] };
+  }
+  const library = globalWikiOf(root);
+  if (scope === 'global') return { target: library, stores: [library, root], project: root, reason: null };
+  return { target: root, stores: [root, library], project: root, reason: null };
 }
 
 /** True when OMC_ONLY_TOOLS names the memory group: a memory-only server has no other use for a scope than the library. */
@@ -354,20 +386,26 @@ export const memorySaveTool: ToolDefinition<typeof memorySaveShape> = {
     + 'When similar entries exist, a save waits: name one of them in the same store with replaces and expected_revision '
     + '(for a note: expected_sha256), or set keep_both. '
     + 'When the entry changed since the preview, the result is stale_preview with a new preview and nothing is written. '
-    + 'Without scope the entry goes to this project, or to the global library when the server runs only the memory tools. A directory with no project is refused with the reason. '
+    + 'Without scope the entry goes to this project, or to the global library when the server runs only the memory tools. '
+    + 'A directory in no project (the home directory, a filesystem root, or a folder outside git) saves to the global library, and the result gives the reason; scope project is refused in the home directory and a filesystem root. '
     + 'scope "global" saves to the global library, which holds for every project.',
   schema: memorySaveShape,
   handler: async (rawArgs) => {
     const args: MemorySaveArgs = { ...rawArgs, title: toLf(rawArgs.title), content: toLf(rawArgs.content) };
-    const resolved = resolveWikiRoot(args.workingDirectory);
-    // A directory with no project is refused here with the reason: the memory location says why.
+    // The scope is settled before the root is resolved: a global call passes the library option, which lets the home directory and a
+    // filesystem root resolve. Without OMC_MEMORY=1 no directory is in no project, so the scope and the root are as before.
+    const noProject = noProjectOf(args.workingDirectory);
+    const scope = args.scope ?? (noProject !== null || onlyMemoryTools() ? 'global' : 'project');
+    if (scope === 'project' && noProject?.kind === 'home') {
+      return failure(`memory_save: scope project needs a project, and ${NO_PROJECT_REASON.home}. Save with scope global, or run from a project directory.`);
+    }
+    const resolved = resolveWikiRoot(args.workingDirectory, { library: scope === 'global' });
     if (!resolved.ok) return failure(resolved.error.message);
-    const scope = args.scope ?? (onlyMemoryTools() ? 'global' : 'project');
     try {
-      const place = placeOf(scope, resolved.root);
+      const place = placeOf(scope, resolved.root, scope === 'global' ? noProject : null);
       const draft: Draft = { title: args.title, content: args.content };
       if (args.preview === true) {
-        return reply({ status: 'needs_choice', preview: previewOf(place.target, draft, findAll(place.stores, draft)) });
+        return reply({ status: 'needs_choice', preview: previewOf(place, draft, findAll(place.stores, draft)) });
       }
       const refusal = memoryWriteRefusal();
       if (refusal !== null) return failure(refusal);

@@ -27,7 +27,8 @@
  *   state/memory-recall.json        recall state: injected previews (legacy file)
  *   state/sessions/<id>/memory-recall.json   recall state per session
  *   state/recall/<digest>.json      pending recall handles: their items that name the entry
- *   state/index/memory.db*          the search index, removed whole and built again on the next search
+ *   state/index/memory.db*          the search index, removed whole and built again on the next search; its lock files stay, with a build in progress
+ *   global library state/index/memory.db*   the library's search index, removed whole for a global entry and built again on the next search; its lock files stay
  *   approvals (global store)        the approval of the entry: this project's, or the library's for a global entry
  *
  * A global entry is also looked for in the recall state, the conflict copies and the search index of every registered
@@ -48,7 +49,7 @@ import { recordDeletion } from '../memory-bundle/sync.js';
 import { listClaims } from '../../hooks/wiki/claims.js';
 import { historyDirFor, removeAllHistoryUnsafe, unsafePageFilename } from '../../hooks/wiki/history.js';
 import { RECEIPTS_DIR } from '../../hooks/wiki/lifecycle.js';
-import { globalWikiDir } from '../../hooks/wiki/memory-index.js';
+import { globalIndexDir, globalWikiDir } from '../../hooks/wiki/memory-index.js';
 import {
   getWikiDir,
   isPageFilename,
@@ -323,6 +324,7 @@ function scan(target: PurgeTarget): { items: PurgeItem[]; skipped: PurgeSkip[] }
       skipped.push({ path: stateRoot, reason: errorMessage(error) });
     }
   }
+  if (target.scope === 'global') items.push(...libraryIndexItems(folders));
   if (hasApproval(target)) items.push({ kind: 'approval', path: approvalStorePath() });
   return { items: sorted(items), skipped };
 }
@@ -456,10 +458,23 @@ function stateItems(target: PurgeTarget, stateRoot: string, folders: readonly st
   const indexDir = join(stateRoot, 'state', 'index');
   if (presentInside(folders, indexDir)) {
     for (const name of readdirSync(indexDir).sort()) {
-      if (!name.startsWith('memory.db')) continue;
+      if (!name.startsWith('memory.db') || name.endsWith('.lock')) continue;
       const path = join(indexDir, name);
       if (presentInside(folders, path)) found.push({ kind: 'index-db', path });
     }
+  }
+  return found;
+}
+
+/** The search index files of the global library: a global entry is in the library's index, which is removed whole. */
+function libraryIndexItems(folders: readonly string[]): PurgeItem[] {
+  const indexDir = globalIndexDir();
+  const found: PurgeItem[] = [];
+  if (!presentInside(folders, indexDir)) return found;
+  for (const name of readdirSync(indexDir).sort()) {
+    if (!name.startsWith('memory.db') || name.endsWith('.lock')) continue;
+    const path = join(indexDir, name);
+    if (presentInside(folders, path)) found.push({ kind: 'index-db', path });
   }
   return found;
 }

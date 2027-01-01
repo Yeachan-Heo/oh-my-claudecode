@@ -205,7 +205,7 @@ export const notepadWriteWorkingTool: ToolDefinition<{
       const root = notepadRootOf(workingDirectory);
 
       const decision = memoryGuardEnabled() ? await judgeMemoryWrite(guardWikiRoot(workingDirectory), memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: maskForStorage(content), tags: [] }, undefined, undefined, workingDirectory) : null;
-      const success = addWorkingMemoryEntry(root, maskForStorage(content));
+      const success = addWorkingMemoryEntry(root, maskForStorage(content), process.env.CLAUDE_CODE_SESSION_ID);
 
       if (!success) {
         return {

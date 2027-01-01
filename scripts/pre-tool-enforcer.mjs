@@ -4797,7 +4797,7 @@ const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'message_channel'
 const MEMORY_WRITE_TOOLS = new Set(['memory_feedback', 'project_memory_write', 'project_memory_add_directive', 'project_memory_remove_directive', 'notepad_write_priority', 'notepad_write_working', 'notepad_write_manual', 'notepad_prune', 'wiki_ingest', 'wiki_add', 'wiki_delete', 'wiki_lifecycle', 'shared_memory_write', 'shared_memory_delete', 'shared_memory_cleanup']);
 // The tools that also read: a call reads only when its action is one of the listed ones, so a missing or unknown action writes.
 // Tools whose write depends on another argument are in isMemoryWriteCall. The list mirrors MEMORY_READ_ACTIONS in src/tools/http-invoke.ts.
-const MEMORY_READ_ACTIONS = new Map([['memory_entry', ['show', 'list', 'history']], ['memory_conflicts', ['list']], ['memory_blacklist', ['list']], ['wiki_claim', ['get']]]);
+const MEMORY_READ_ACTIONS = new Map([['memory_entry', ['show', 'list', 'history', 'neighbors']], ['memory_conflicts', ['list']], ['memory_blacklist', ['list']], ['wiki_claim', ['get']]]);
 function offRecordEgressToolName(toolName) {
   const name = String(toolName || '');
   return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;

@@ -203,13 +203,14 @@ export const memoryBlacklistTool: ToolDefinition<{
       if (refusal !== null) return { content: [{ type: 'text' as const, text: refusal }], isError: true };
     }
     try {
-      // The wiki root of the call, resolved as the wiki tools resolve it: a directory of another repository is refused,
-      // never read in its place. The blacklist file is shared by the worktrees of the repository (blacklistPath).
-      const resolved = resolveWikiRoot(args.workingDirectory);
-      if (!resolved.ok) throw resolved.error;
-      const root = resolved.root;
       // The list the call works on: the project's, or the global library's own list and pages.
       const scope = args.scope ?? 'project';
+      // The wiki root of the call, resolved as the wiki tools resolve it: a directory of another repository is refused,
+      // never read in its place. Only the library scope takes the home directory. The blacklist file is shared by the
+      // worktrees of the repository (blacklistPath).
+      const resolved = resolveWikiRoot(args.workingDirectory, { library: scope === 'global' });
+      if (!resolved.ok) throw resolved.error;
+      const root = resolved.root;
       const target = scope === 'global' ? globalWikiOf(root) : root;
       const where = scope === 'global' ? ' in the global library' : '';
 

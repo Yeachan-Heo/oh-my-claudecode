@@ -7,13 +7,14 @@ import { describe, it, expect } from 'vitest';
 import { execFileSync, execSync, spawn } from 'child_process';
 import { isAbsolute, join } from 'path';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, cpSync, utimesSync } from 'fs';
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { pathToFileURL } from 'url';
 import { tmpdir } from 'os';
 import process from 'process';
 import { detectAnnouncedBackgroundLaunch, detectBashFailure, detectWriteFailure, isBackgroundToolInvocation, isClaudeCodeWriteSuccess, isNonZeroExitWithOutput, summarizeAgentResult } from '../../scripts/post-tool-verifier.mjs';
 import { acquireStateFileLockAtPathSync, releaseStateFileLockSync } from '../../scripts/lib/state-lock.mjs';
 import { claimAdvisoryMark, sweepSessionAdvisories } from '../../scripts/lib/advisory-marks.mjs';
+import { memoryOmcRoot } from '../../scripts/lib/memory-root.mjs';
 const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'post-tool-template-'));
 const TEMPLATE_HOOK_PATH = join(TEMPLATE_ROOT, 'hooks', 'post-tool-use.mjs');
 cpSync(join(process.cwd(), 'scripts', 'lib'), join(TEMPLATE_ROOT, 'hooks', 'lib'), { recursive: true });
@@ -21,6 +22,8 @@ cpSync(join(process.cwd(), 'templates', 'hooks'), join(TEMPLATE_ROOT, 'hooks'), 
 execFileSync('npx', ['tsx', '-e', `import { provisionStandaloneStateLockBridge } from './src/installer/index.ts'; provisionStandaloneStateLockBridge(${JSON.stringify(process.cwd())}, ${JSON.stringify(join(TEMPLATE_ROOT, 'hooks', 'lib', 'state-lock.mjs'))});`], { cwd: process.cwd(), stdio: 'inherit' });
 process.on('exit', () => rmSync(TEMPLATE_ROOT, { recursive: true, force: true }));
 const SCRIPT_PATH = join(process.cwd(), 'scripts', 'post-tool-verifier.mjs');
+const SUBAGENT_TRACKER_PATH = join(process.cwd(), 'scripts', 'subagent-tracker.mjs');
+const SUBAGENT_AGENT_TYPE = 'oh-my-claudecode:executor';
 const PYTEST_RED_RUN_OUTPUT = [
   'Error: Exit code 1',
   '============================= test session starts ==============================',
@@ -92,6 +95,38 @@ function runHookScript(scriptPath, input, env = {}) {
   }
 }
 
+// The SubagentStop hook as the host starts it when the agent stops. Its remember tags come from last_assistant_message.
+function runSubagentStop(input, env = {}) {
+  const fixture = scopedHookEnvironment(input.cwd, env);
+  try {
+    execFileSync(process.execPath, [SUBAGENT_TRACKER_PATH, 'stop'], {
+      cwd: input.cwd,
+      input: JSON.stringify({
+        hook_event_name: 'SubagentStop',
+        stop_hook_active: false,
+        session_id: 'subagent-stop-remember',
+        agent_id: 'subagent-stop-remember-agent',
+        agent_type: SUBAGENT_AGENT_TYPE,
+        ...input,
+      }),
+      encoding: 'utf-8',
+      timeout: 30000,
+      env: fixture.childEnv,
+    });
+  } finally {
+    fixture.cleanup();
+  }
+}
+
+// The same remember tags saved by each path: the stop hook of a subagent, and the template hook of the standalone install.
+const REMEMBER_RUNS = {
+  stop: { remember: (text, cwd) => runSubagentStop({ cwd, last_assistant_message: text, agent_id: randomUUID() }), source: SUBAGENT_AGENT_TYPE },
+  template: {
+    remember: (text, cwd) => runHookScript(TEMPLATE_HOOK_PATH, { tool_name: 'Task', tool_input: {}, tool_response: text, cwd }),
+    source: 'Task',
+  },
+};
+
 function withTempDir(fn) {
   const tempDir = mkdtempSync(join(tmpdir(), 'post-tool-verifier-'));
   try {
@@ -99,6 +134,39 @@ function withTempDir(fn) {
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
+}
+
+// A git repository and a separate home directory under one real temp directory, for runs under OMC_MEMORY=1.
+async function withRepoAndHome(fn) {
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'post-tool-verifier-memory-')));
+  try {
+    const repo = join(base, 'repo');
+    const home = join(base, 'home');
+    mkdirSync(repo);
+    mkdirSync(home);
+    return await fn({ repo, home });
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+
+// Runs fn with these variables set in this process, then restores them. An undefined value unsets the variable.
+async function withProcessEnv(vars, fn) {
+  const saved = Object.keys(vars).map((name) => [name, process.env[name]]);
+  Object.assign(process.env, vars);
+  try {
+    return await fn();
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
+// The notepad the template hook writes under OMC_MEMORY=1: the file of the memory location of the repository.
+async function memoryNotepadOf(repo, home) {
+  return withProcessEnv({ HOME: home, USERPROFILE: home }, async () => join(await memoryOmcRoot(repo), 'notepad.md'));
 }
 
 function skillStatePath(tempDir, sessionId) {
@@ -1678,14 +1746,9 @@ describe('headings inside <remember> notes in the template hook', () => {
 });
 
 describe('agent priority notes keep the user text', () => {
-  const runs = {
-    script: (input) => runPostToolVerifier(input),
-    template: (input) => runHookScript(TEMPLATE_HOOK_PATH, input),
-  };
-
-  it.each(['script', 'template'])('%s appends a note under the user text and sends a long note to MANUAL', (runner) => {
+  it.each(['stop', 'template'])('%s appends a note under the user text and sends a long note to MANUAL', (runner) => {
     withTempDir((tempDir) => {
-      const remember = (text) => runs[runner]({ tool_name: 'Task', tool_input: {}, tool_response: text, cwd: tempDir });
+      const remember = (text) => REMEMBER_RUNS[runner].remember(text, tempDir);
       remember('<remember>seed</remember>');
       const notepadFile = join(tempDir, '.omc', 'notepad.md');
       writeFileSync(notepadFile, '# Notepad\n\n## Priority Context\n<!-- ALWAYS loaded. -->\nUser rule: keep tests green\n\n## Working Memory\n\n## MANUAL\n');
@@ -1696,7 +1759,7 @@ describe('agent priority notes keep the user text', () => {
       const notepad = readFileSync(notepadFile, 'utf-8');
       const priority = notepad.split('## Working Memory')[0];
       expect(priority).toContain('User rule: keep tests green');
-      expect(priority).toContain('[untrusted agent output from Task]\nshort agent note');
+      expect(priority).toContain(`[untrusted agent output from ${REMEMBER_RUNS[runner].source}]\nshort agent note`);
       expect(priority).not.toContain('xxxx');
       expect(notepad.split('## MANUAL')[1]).toContain('x'.repeat(600));
     });
@@ -1704,14 +1767,9 @@ describe('agent priority notes keep the user text', () => {
 });
 
 describe('repeated agent priority notes are stored once', () => {
-  const runs = {
-    script: (input) => runPostToolVerifier(input),
-    template: (input) => runHookScript(TEMPLATE_HOOK_PATH, input),
-  };
-
-  it.each(['script', 'template'])('%s keeps one copy of a note that is sent twice', (runner) => {
+  it.each(['stop', 'template'])('%s keeps one copy of a note that two reports send', (runner) => {
     withTempDir((tempDir) => {
-      const remember = (text) => runs[runner]({ tool_name: 'Task', tool_input: {}, tool_response: text, cwd: tempDir });
+      const remember = (text) => REMEMBER_RUNS[runner].remember(text, tempDir);
       remember('<remember>seed</remember>');
       const notepadFile = join(tempDir, '.omc', 'notepad.md');
       writeFileSync(notepadFile, '# Notepad\r\n\r\n## Priority Context\r\nUser rule: keep tests green\r\n\r\n## Working Memory\r\n\r\n## MANUAL\r\n');
@@ -1780,6 +1838,50 @@ describe('<remember> notes from the Agent tool in the template hook', () => {
     });
   });
 
+  it('a working note from the template hook carries the session marker under OMC_MEMORY=1', async () => {
+    await withRepoAndHome(async ({ repo, home }) => {
+      runHookScript(TEMPLATE_HOOK_PATH, {
+        session_id: 'sess-tpl',
+        tool_name: 'Agent',
+        tool_input: {},
+        tool_response: '<remember>tpl note</remember>',
+        cwd: repo,
+      }, { OMC_MEMORY: '1', HOME: home, USERPROFILE: home });
+      const notepad = readFileSync(await memoryNotepadOf(repo, home), 'utf-8');
+      expect(notepad).toMatch(/^### \d{4}-\d{2}-\d{2} \d{2}:\d{2}\n<!-- S:sess-tpl -->\n\[untrusted agent output from Agent\]\ntpl note$/m);
+    });
+  });
+
+  it('a session id that is not a valid marker leaves the working note unmarked under OMC_MEMORY=1', async () => {
+    await withRepoAndHome(async ({ repo, home }) => {
+      runHookScript(TEMPLATE_HOOK_PATH, {
+        session_id: 'bad --> id',
+        tool_name: 'Agent',
+        tool_input: {},
+        tool_response: '<remember>tpl note</remember>',
+        cwd: repo,
+      }, { OMC_MEMORY: '1', HOME: home, USERPROFILE: home });
+      const notepad = readFileSync(await memoryNotepadOf(repo, home), 'utf-8');
+      expect(notepad).toContain('[untrusted agent output from Agent]\ntpl note');
+      expect(notepad).not.toContain('-->\n[untrusted');
+    });
+  });
+
+  it('a working note from the template hook has no session marker without OMC_MEMORY=1', async () => {
+    await withRepoAndHome(async ({ repo, home }) => {
+      runHookScript(TEMPLATE_HOOK_PATH, {
+        session_id: 'sess-tpl',
+        tool_name: 'Agent',
+        tool_input: {},
+        tool_response: '<remember>tpl note</remember>',
+        cwd: repo,
+      }, { OMC_MEMORY: '', HOME: home, USERPROFILE: home });
+      const notepad = readFileSync(join(repo, '.omc', 'notepad.md'), 'utf-8');
+      expect(notepad).toContain('[untrusted agent output from Agent]\ntpl note');
+      expect(notepad).not.toContain('<!-- S:');
+    });
+  });
+
   it('output of a tool that is not a delegation leaves no notepad', () => {
     withTempDir((tempDir) => {
       runHookScript(TEMPLATE_HOOK_PATH, {
@@ -1823,7 +1925,22 @@ describe('Agent is handled like Task', () => {
     expect(out.hookSpecificOutput?.additionalContext).toContain('Agent result stream clipped');
   });
 
-  it.each(['Task', 'Agent'])('%s output with a <remember> tag is written to the notepad', (toolName) => {
+  it('a final report with priority and working tags is saved under the agent type', () => {
+    withTempDir((tempDir) => {
+      runSubagentStop({
+        cwd: tempDir,
+        last_assistant_message: '<remember priority>keep this rule</remember><remember>second note</remember>',
+      });
+
+      const [priority, working] = readFileSync(join(tempDir, '.omc', 'notepad.md'), 'utf-8').split('## Working Memory');
+      expect(priority).toContain('## Priority Context');
+      expect(priority).toContain('keep this rule');
+      expect(priority).toContain(`[untrusted agent output from ${SUBAGENT_AGENT_TYPE}]`);
+      expect(working).toContain('second note');
+    });
+  });
+
+  it.each(['Task', 'Agent'])('%s output with a <remember> tag is not saved by the verifier', (toolName) => {
     withTempDir((tempDir) => {
       runPostToolVerifier({
         tool_name: toolName,
@@ -1833,11 +1950,7 @@ describe('Agent is handled like Task', () => {
         cwd: tempDir,
       });
 
-      const [priority, working] = readFileSync(join(tempDir, '.omc', 'notepad.md'), 'utf-8').split('## Working Memory');
-      expect(priority).toContain('## Priority Context');
-      expect(priority).toContain('keep this rule');
-      expect(priority).toContain(`[untrusted agent output from ${toolName}]`);
-      expect(working).toContain('second note');
+      expect(existsSync(join(tempDir, '.omc', 'notepad.md'))).toBe(false);
     });
   });
 
@@ -1937,17 +2050,11 @@ describe('Agent is handled like Task', () => {
     expect(out.hookSpecificOutput?.additionalContext).toContain('Agent result stream clipped');
   });
 
-  it.each(['task', 'agent'])('%s lowercase output with a <remember> tag is written to the notepad', (toolName) => {
+  it('an agent type without the plugin prefix is saved too', () => {
     withTempDir((tempDir) => {
-      runPostToolVerifier({
-        tool_name: toolName,
-        tool_input: {},
-        tool_response: `<remember>lower-${toolName}</remember>`,
-        session_id: `agent-lower-remember-${toolName}`,
-        cwd: tempDir,
-      });
+      runSubagentStop({ cwd: tempDir, agent_type: 'executor', last_assistant_message: '<remember>lower-executor</remember>' });
 
-      expect(readFileSync(join(tempDir, '.omc', 'notepad.md'), 'utf-8')).toContain(`lower-${toolName}`);
+      expect(readFileSync(join(tempDir, '.omc', 'notepad.md'), 'utf-8')).toContain('[untrusted agent output from executor]\nlower-executor');
     });
   });
 

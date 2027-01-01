@@ -72,6 +72,7 @@ const READS: Array<[string, Record<string, unknown>]> = [
   ['memory_entry', { action: 'show', id: 'wiki:deploy' }],
   ['memory_entry', { action: 'list' }],
   ['memory_entry', { action: 'history', id: 'wiki:deploy' }],
+  ['memory_entry', { action: 'neighbors', id: 'wiki:deploy' }],
   ['memory_conflicts', { action: 'list' }],
   ['memory_blacklist', { action: 'list' }],
   ['wiki_claim', { action: 'get', id: 'claim:1' }],

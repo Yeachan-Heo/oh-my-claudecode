@@ -8,13 +8,13 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { liveRelations } from '../graph.js';
-import { runWikiLifecycle } from '../lifecycle.js';
+import { type PageState, runWikiLifecycle } from '../lifecycle.js';
 import { listClaims, readClaim, runClaimWrite, writeClaimUnsafe } from '../claims.js';
 import { attachEvidence } from '../wiki-evidence.js';
 import { searchClaims } from '../claims-query.js';
 import { queryWiki } from '../query.js';
 import { deletePageUnsafe, listPages, parseFrontmatter, readIndex, readPage, resolvePageReference, writePage, writePageUnsafe } from '../storage.js';
-import { readHistoryRows, readSnapshotBytes, sha256Hex } from '../history.js';
+import { appendSnapshotUnsafe, readHistoryRows, readSnapshotBytes, sha256Hex } from '../history.js';
 import { ingestKnowledge } from '../ingest.js';
 import { listPageVersions, readPastPage } from '../past-time.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage } from '../types.js';
@@ -379,6 +379,72 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(target.undoneBy).toBe('req-undo-between');
   });
 
+  it('finishes a supersede that an interruption stopped after it wrote the replaced page, with the same request id', () => {
+    seed('older.md', 'Older', 'old text');
+    seed('current.md', 'Current', 'new text');
+    // The interrupted run superseded the older page for this request, and stopped before it wrote the current page.
+    const older = readPage(tempDir, 'older.md')!;
+    writePageUnsafe(tempDir, {
+      ...older,
+      frontmatter: { ...older.frontmatter, lifecycle: 'superseded', superseded_by: 'current.md', lifecycle_at: T0, lifecycle_reason: 'replaced' },
+    }, { op: 'supersede', requestId: 'req-supersede-resume', at: T0 });
+
+    const receipt = runWikiLifecycle(tempDir, {
+      action: 'supersede', page: 'current.md', replaces: ['older.md'], expectedRevision: 1, at: T0, requestId: 'req-supersede-resume', reason: 'replaced',
+    });
+
+    expect(receipt.effects.map(effect => effect.filename).sort()).toEqual(['current.md', 'older.md']);
+    expect(readPage(tempDir, 'current.md')?.frontmatter.supersedes).toEqual(['older.md']);
+    expect(readPage(tempDir, 'older.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'current.md' });
+    expect(fs.existsSync(wikiPath('.receipts/req-supersede-resume.json'))).toBe(true);
+    // The receipt makes the replacement undoable.
+    runWikiLifecycle(tempDir, { action: 'undo', target: 'req-supersede-resume', requestId: 'req-undo-supersede-resume', reason: 'not needed' });
+    expect(readPage(tempDir, 'older.md')?.frontmatter.lifecycle).toBeUndefined();
+    expect(readPage(tempDir, 'current.md')?.frontmatter.supersedes).toBeUndefined();
+  });
+
+  it('finishes a supersede that an interruption stopped after it wrote the replaced page and the survivor, with the same request id', () => {
+    seed('older.md', 'Older', 'old text');
+    seed('current.md', 'Current', 'current text');
+    // The interrupted run wrote both pages for this request, and stopped before its receipt.
+    const older = readPage(tempDir, 'older.md')!;
+    writePageUnsafe(tempDir, {
+      ...older,
+      frontmatter: { ...older.frontmatter, lifecycle: 'superseded', superseded_by: 'current.md', lifecycle_at: T0, lifecycle_reason: 'replaced' },
+    }, { op: 'supersede', requestId: 'req-supersede-both', at: T0 });
+    const current = readPage(tempDir, 'current.md')!;
+    writePageUnsafe(tempDir, {
+      ...current,
+      frontmatter: { ...current.frontmatter, supersedes: ['older.md'], lifecycle_at: T0 },
+    }, { op: 'supersede', requestId: 'req-supersede-both', at: T0 });
+
+    const receipt = runWikiLifecycle(tempDir, {
+      action: 'supersede', page: 'current.md', replaces: ['older.md'], expectedRevision: 1, at: T0, requestId: 'req-supersede-both', reason: 'replaced',
+    });
+
+    expect(receipt.effects.map(effect => effect.filename)).toEqual(['older.md', 'current.md']);
+    expect(readPage(tempDir, 'current.md')?.frontmatter.revision).toBe(2);
+    expect(readPage(tempDir, 'older.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'current.md' });
+    expect(fs.existsSync(wikiPath('.receipts/req-supersede-both.json'))).toBe(true);
+  });
+
+  it('finishes a withdraw that an interruption stopped after it wrote the page, with its receipt, and the undo brings the page back', () => {
+    seed('auth.md', 'Auth', 'old text');
+    const page = readPage(tempDir, 'auth.md')!;
+    // The interrupted run withdrew the page for this request, and stopped before its receipt.
+    writePageUnsafe(tempDir, {
+      ...page,
+      frontmatter: { ...page.frontmatter, lifecycle: 'withdrawn', lifecycle_at: T0, lifecycle_reason: 'gone' },
+    }, { op: 'withdraw', requestId: 'req-withdraw-resume', at: T0 });
+
+    runWikiLifecycle(tempDir, { action: 'withdraw', page: 'auth.md', expectedRevision: 1, requestId: 'req-withdraw-resume', reason: 'gone' });
+
+    expect(readPage(tempDir, 'auth.md')?.frontmatter.lifecycle).toBe('withdrawn');
+    expect(fs.existsSync(wikiPath('.receipts/req-withdraw-resume.json'))).toBe(true);
+    runWikiLifecycle(tempDir, { action: 'undo', target: 'req-withdraw-resume', requestId: 'req-undo-withdraw-resume', reason: 'back' });
+    expect(readPage(tempDir, 'auth.md')?.frontmatter.lifecycle).toBeUndefined();
+  });
+
   // The replacement of an interrupted correct, written as the interrupted run left it.
   function leftReplacement(extra: Record<string, unknown> = {}, content = 'new text'): void {
     writePage(tempDir, {
@@ -534,6 +600,33 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(readPage(tempDir, 'auth.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'auth-v2.md' });
     expect(receipt.effects.map(effect => effect.kind)).toEqual(['create', 'write']);
     expect(runWikiLifecycle(tempDir, input)).toEqual(receipt);
+  });
+
+  it('finishes a correct with sources that an interruption stopped before its receipt, and keeps the note source the page holds', () => {
+    const note = `claude-note:notes/auth.md#sha256:${'c'.repeat(64)}`;
+    seed('auth.md', 'Auth', 'old text', { sources: [note] });
+    const input = { ...resumeInput, requestId: 'req-correct-sources-cut', sources: ['session-2'] };
+    // The interrupted run wrote the replacement with the sources it was given and the note, then stopped before its receipt.
+    leftReplacement({ sources: ['session-2', note] });
+
+    const receipt = runWikiLifecycle(tempDir, input);
+
+    expect(readPage(tempDir, 'auth.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'auth-v2.md' });
+    expect(readPage(tempDir, 'auth-v2.md')?.frontmatter.sources).toEqual(['session-2', note]);
+    expect(runWikiLifecycle(tempDir, input)).toEqual(receipt);
+  });
+
+  it('refuses a repeat of an interrupted correct with other aliases, and finishes it with the aliases it was first given', () => {
+    seed('auth.md', 'Auth', 'old text');
+    const input = { ...resumeInput, requestId: 'req-correct-aliases-cut', aliases: ['Login'] };
+    leftReplacement({ aliases: ['Login'] });
+
+    expect(() => runWikiLifecycle(tempDir, { ...input, aliases: ['Sign in'] })).toThrow(/a page already exists: auth-v2\.md/);
+    expect(readPage(tempDir, 'auth.md')?.frontmatter.lifecycle).toBeUndefined();
+
+    runWikiLifecycle(tempDir, input);
+    expect(readPage(tempDir, 'auth.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'auth-v2.md' });
+    expect(readPage(tempDir, 'auth-v2.md')?.frontmatter.aliases).toEqual(['Login']);
   });
 
   it('finishes an interrupted correct whose content has CRLF line endings, as text pasted from Windows has', () => {
@@ -2205,6 +2298,258 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
       }
     });
 
+    it('an edit that gives only content keeps every other field, and undo restores the page as it was', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.', {
+        category: 'decision',
+        aliases: ['TTL'],
+        about: ['cache'],
+        evidence: 'ticket 12',
+        sources: [`claude-note:notes/ttl.md#sha256:${'a'.repeat(64)}`],
+      });
+      const before = readPage(tempDir, 'decision.md')?.frontmatter;
+
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 60 seconds.', expectedRevision: 1, requestId: 'req-edit-keep', reason: 'typo',
+      });
+      const edited = readPage(tempDir, 'decision.md');
+      expect(edited?.content).toContain('Use 60 seconds.');
+      expect(edited?.frontmatter).toMatchObject({
+        title: 'Cache TTL',
+        tags: ['memory'],
+        category: 'decision',
+        aliases: ['TTL'],
+        about: ['cache'],
+        evidence: 'ticket 12',
+        sources: before?.sources,
+        created: T0,
+      });
+
+      runWikiLifecycle(tempDir, { action: 'undo', target: 'req-edit-keep', requestId: 'req-undo-keep', reason: 'wrong edit' });
+      const restored = readPage(tempDir, 'decision.md');
+      expect(restored?.content).toContain('Use 30 seconds.');
+      expect(restored?.frontmatter).toMatchObject({
+        tags: ['memory'],
+        category: 'decision',
+        aliases: ['TTL'],
+        about: ['cache'],
+        evidence: 'ticket 12',
+        sources: before?.sources,
+      });
+    });
+
+    it('an edit given tags, category, aliases, about, sources and confidence writes them', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.', { category: 'decision', aliases: ['TTL'], about: ['cache'] });
+
+      runWikiLifecycle(tempDir, {
+        action: 'edit',
+        page: 'decision.md',
+        content: 'Use 60 seconds.',
+        tags: ['ops'],
+        category: 'reference',
+        aliases: [],
+        about: ['redis'],
+        sources: ['claude-note:notes/redis.md#sha256:' + 'b'.repeat(64)],
+        confidence: 'high',
+        expectedRevision: 1,
+        requestId: 'req-edit-fields',
+        reason: 'new facts',
+      });
+
+      expect(readPage(tempDir, 'decision.md')?.frontmatter).toMatchObject({
+        tags: ['ops'],
+        category: 'reference',
+        about: ['redis'],
+        sources: ['claude-note:notes/redis.md#sha256:' + 'b'.repeat(64)],
+        confidence: 'high',
+      });
+      expect(readPage(tempDir, 'decision.md')?.frontmatter.aliases).toBeUndefined();
+    });
+
+    it('an edit given sources keeps the note source the page holds, and a repeat of it returns the same receipt', () => {
+      const note = `claude-note:notes/ttl.md#sha256:${'a'.repeat(64)}`;
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.', { sources: [note] });
+      const input = {
+        action: 'edit' as const,
+        page: 'decision.md',
+        content: 'Use 60 seconds.',
+        sources: ['session-2'],
+        expectedRevision: 1,
+        requestId: 'req-edit-sources-note',
+        reason: 'new source',
+      };
+
+      const receipt = runWikiLifecycle(tempDir, input);
+      expect(readPage(tempDir, 'decision.md')?.frontmatter.sources).toEqual(['session-2', note]);
+      expect(runWikiLifecycle(tempDir, input)).toEqual(receipt);
+    });
+
+    it('a repeated undo whose write was interrupted writes the page again instead of reporting success', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 60 seconds.', expectedRevision: 1, requestId: 'req-edit-a', reason: 'first',
+      });
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 90 seconds.', expectedRevision: 2, requestId: 'req-edit-b', reason: 'second',
+      });
+      runWikiLifecycle(tempDir, { action: 'undo', target: 'req-edit-b', requestId: 'req-undo-b', reason: 'undo second' });
+
+      // The undo of the first edit wrote its history row, then stopped before it wrote the page.
+      const current = fs.readFileSync(wikiPath('decision.md'));
+      appendSnapshotUnsafe(path.join(tempDir, '.omc', 'wiki'), 'decision.md', {
+        revision: readPage(tempDir, 'decision.md')?.frontmatter.revision ?? 1,
+        recordedAt: T0,
+        supersededAt: T0,
+        op: 'undo',
+        requestId: 'req-undo-a',
+        bytes: current,
+      });
+
+      runWikiLifecycle(tempDir, { action: 'undo', target: 'req-edit-a', requestId: 'req-undo-a', reason: 'undo first' });
+      expect(readPage(tempDir, 'decision.md')?.content).toContain('Use 30 seconds.');
+    });
+
+    it('an edit that gives only content keeps a scalar about and aliases and links blocks this version cannot read', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      const file = wikiPath('decision.md');
+      fs.writeFileSync(file, fs.readFileSync(file, 'utf-8')
+        .replace('links: []', 'links:\n  - name: Ref')
+        .replace('\n---\n', '\nabout: src/cache.ts\naliases:\n  - name: TTL\n---\n'));
+
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 60 seconds.', expectedRevision: 1, requestId: 'req-edit-raw', reason: 'typo',
+      });
+
+      const text = fs.readFileSync(file, 'utf-8');
+      expect(text).toContain('Use 60 seconds.');
+      expect(text).toContain('about: src/cache.ts');
+      expect(text).toContain('  - name: TTL');
+      expect(text).toContain('  - name: Ref');
+    });
+
+    it('an edit that sets about drops the raw about it replaces and keeps the raw lines another field holds', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      const file = wikiPath('decision.md');
+      fs.writeFileSync(file, fs.readFileSync(file, 'utf-8')
+        .replace('\n---\n', '\nabout:\n  - name: Alias\ncustom:\n  - name: Alias\n---\n'));
+
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 60 seconds.', about: ['cache'], expectedRevision: 1, requestId: 'req-edit-raw-about', reason: 'typo',
+      });
+
+      const text = fs.readFileSync(file, 'utf-8');
+      expect(readPage(tempDir, 'decision.md')?.frontmatter.about).toEqual(['cache']);
+      expect(text).toContain('custom:\n  - name: Alias');
+      expect(text.split('\n').filter(line => line === '  - name: Alias')).toHaveLength(1);
+    });
+
+    it('refuses a repeated undo once a hand edit has changed the page after its interruption, and changes nothing', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 60 seconds.', expectedRevision: 1, requestId: 'req-edit-a', reason: 'first',
+      });
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 90 seconds.', expectedRevision: 2, requestId: 'req-edit-b', reason: 'second',
+      });
+      runWikiLifecycle(tempDir, { action: 'undo', target: 'req-edit-b', requestId: 'req-undo-b', reason: 'undo second' });
+      // The undo of the first edit wrote its history row, then stopped before it wrote the page. A hand edit came after that.
+      appendSnapshotUnsafe(path.join(tempDir, '.omc', 'wiki'), 'decision.md', {
+        revision: readPage(tempDir, 'decision.md')?.frontmatter.revision ?? 1,
+        recordedAt: T0,
+        supersededAt: T0,
+        op: 'undo',
+        requestId: 'req-undo-a',
+        bytes: fs.readFileSync(wikiPath('decision.md')),
+      });
+      fs.appendFileSync(wikiPath('decision.md'), '\nAdded by hand.\n');
+      const before = sha256Hex(fs.readFileSync(wikiPath('decision.md')));
+
+      expect(() => runWikiLifecycle(tempDir, { action: 'undo', target: 'req-edit-a', requestId: 'req-undo-a', reason: 'undo first' }))
+        .toThrow(/decision\.md changed since req-edit-a; undo refused/);
+      expect(sha256Hex(fs.readFileSync(wikiPath('decision.md')))).toBe(before);
+      expect(JSON.parse(fs.readFileSync(wikiPath('.receipts/req-edit-a.json'), 'utf-8')).undoneBy).toBeUndefined();
+    });
+
+    it('refuses to undo the first of two edits when a hand edit came between them and the second edit was undone', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 45 seconds.', expectedRevision: 1, requestId: 'req-edit-one', reason: 'first',
+      });
+      fs.appendFileSync(wikiPath('decision.md'), '\nAdded by hand.\n');
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 60 seconds.', expectedRevision: 2, requestId: 'req-edit-two', reason: 'second',
+      });
+      runWikiLifecycle(tempDir, { action: 'undo', target: 'req-edit-two', requestId: 'req-undo-two', reason: 'undo second' });
+      const before = sha256Hex(fs.readFileSync(wikiPath('decision.md')));
+
+      expect(() => runWikiLifecycle(tempDir, { action: 'undo', target: 'req-edit-one', requestId: 'req-undo-one', reason: 'undo first' }))
+        .toThrow(/decision\.md changed since req-edit-one; undo refused/);
+      expect(sha256Hex(fs.readFileSync(wikiPath('decision.md')))).toBe(before);
+      expect(readPage(tempDir, 'decision.md')?.content).toContain('Added by hand.');
+    });
+
+    it('a write that replaces a version records it at the event time it is given, so a read as of a later day finds the new text', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      runWikiLifecycle(tempDir, {
+        action: 'edit',
+        page: 'decision.md',
+        content: 'Use 60 seconds.',
+        expectedRevision: 1,
+        requestId: 'req-edit-at',
+        reason: 'imported decision',
+        at: '2026-03-01T10:00:00Z',
+      });
+
+      const read = readPastPage(tempDir, 'decision.md', { knownAsOf: '2026-03-02T00:00:00Z' });
+      expect(read?.verdict).toBe('value');
+      expect(read?.page?.content).toContain('Use 60 seconds.');
+    });
+
+    it('refuses a merge whose merged page holds a merged_from line this version cannot read, and changes nothing', () => {
+      seed('a.md', 'Alpha', 'One.');
+      seed('b.md', 'Beta', 'Two.');
+      const file = wikiPath('a.md');
+      fs.writeFileSync(file, fs.readFileSync(file, 'utf-8').replace('\n---\n', '\nmerged_from:\n  - name: Gamma\n---\n'));
+      const before = sha256Hex(fs.readFileSync(file));
+
+      expect(() => runWikiLifecycle(tempDir, {
+        action: 'merge', page: 'b.md', other: 'a.md', requestId: 'req-merge-raw', reason: 'duplicate',
+      })).toThrow(/merged_from line in page is not a list this version reads/);
+      expect(sha256Hex(fs.readFileSync(file))).toBe(before);
+      expect(fs.existsSync(wikiPath('archive/a.md'))).toBe(false);
+    });
+
+    it('records an operation at the event time it is given', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      const receipt = runWikiLifecycle(tempDir, {
+        action: 'withdraw',
+        page: 'decision.md',
+        expectedRevision: 1,
+        requestId: 'req-withdraw-at',
+        reason: 'replayed',
+        at: '2026-03-01T10:00:00Z',
+      });
+
+      expect(receipt.recordedAt).toBe('2026-03-01T10:00:00.000Z');
+      expect(readPage(tempDir, 'decision.md')?.frontmatter.lifecycle_at).toBe('2026-03-01T10:00:00.000Z');
+    });
+
+    it('refuses an event time that is not a time', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      expect(() => runWikiLifecycle(tempDir, {
+        action: 'withdraw', page: 'decision.md', expectedRevision: 1, requestId: 'req-withdraw-bad-at', reason: 'r', at: 'yesterday',
+      })).toThrow(/at: use an ISO 8601 time/);
+    });
+
+    it('a merge keeps the pages an earlier merge of the survivor took in', () => {
+      seed('a.md', 'Alpha', 'One.');
+      seed('b.md', 'Beta', 'Two.');
+      seed('c.md', 'Gamma', 'Three.');
+      runWikiLifecycle(tempDir, { action: 'merge', page: 'b.md', other: 'a.md', requestId: 'req-merge-ab', reason: 'duplicate' });
+      runWikiLifecycle(tempDir, { action: 'merge', page: 'c.md', other: 'b.md', requestId: 'req-merge-bc', reason: 'duplicate' });
+
+      expect(readPage(tempDir, 'c.md')?.frontmatter.merged_from).toEqual(expect.arrayContaining(['a.md', 'b.md']));
+    });
+
     it('refuses to edit a withdrawn page', () => {
       seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
       runWikiLifecycle(tempDir, {
@@ -2224,6 +2569,212 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
         reason: 'typo in the TTL',
       })).toThrow(/not active/);
       expect(readPage(tempDir, 'decision.md')?.frontmatter.revision).toBe(2);
+    });
+  });
+
+  describe('restate', () => {
+    it('takes a page through active, superseded by x, superseded by y and active again, with both targets right after each step', () => {
+      seed('a.md', 'Alpha', 'One.');
+      seed('x.md', 'Ex', 'Two.');
+      seed('y.md', 'Why', 'Three.');
+      const restate = (requestId: string, expectedRevision: number, state: PageState) => runWikiLifecycle(tempDir, {
+        action: 'restate', page: 'a.md', state, expectedRevision, requestId, reason: 'from the bundle',
+      });
+
+      restate('req-restate-x', 1, { kind: 'superseded', by: 'x.md' });
+      expect(readPage(tempDir, 'a.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'x.md' });
+      expect(readPage(tempDir, 'x.md')?.frontmatter.supersedes).toEqual(['a.md']);
+      expect(readPage(tempDir, 'y.md')?.frontmatter.supersedes).toBeUndefined();
+
+      restate('req-restate-y', 2, { kind: 'superseded', by: 'y.md' });
+      expect(readPage(tempDir, 'a.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'y.md' });
+      expect(readPage(tempDir, 'x.md')?.frontmatter.supersedes).toBeUndefined();
+      expect(readPage(tempDir, 'y.md')?.frontmatter.supersedes).toEqual(['a.md']);
+
+      restate('req-restate-active', 3, { kind: 'active' });
+      expect(readPage(tempDir, 'a.md')?.frontmatter.lifecycle).toBeUndefined();
+      expect(readPage(tempDir, 'a.md')?.frontmatter.superseded_by).toBeUndefined();
+      expect(readPage(tempDir, 'y.md')?.frontmatter.supersedes).toBeUndefined();
+    });
+
+    it('sets a page to supersede a target that is itself superseded', () => {
+      seed('a.md', 'Alpha', 'One.');
+      seed('x.md', 'Ex', 'Two.');
+      seed('z.md', 'Zed', 'Three.');
+      runWikiLifecycle(tempDir, {
+        action: 'restate', page: 'x.md', state: { kind: 'superseded', by: 'z.md' }, expectedRevision: 1, requestId: 'req-restate-x-z', reason: 'replaced',
+      });
+
+      runWikiLifecycle(tempDir, {
+        action: 'restate', page: 'a.md', state: { kind: 'superseded', by: 'x.md' }, expectedRevision: 1, requestId: 'req-restate-a-x', reason: 'from the bundle',
+      });
+
+      expect(readPage(tempDir, 'a.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'x.md' });
+      expect(readPage(tempDir, 'x.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'z.md', supersedes: ['a.md'] });
+    });
+
+    it('undoes one of two supersedes by the same page after the text of that page and of the replaced page changed', () => {
+      seed('a.md', 'Alpha', 'One.');
+      seed('b.md', 'Beta', 'Two.');
+      seed('x.md', 'Ex', 'Three.');
+      runWikiLifecycle(tempDir, {
+        action: 'restate', page: 'a.md', state: { kind: 'superseded', by: 'x.md' }, expectedRevision: 1, requestId: 'req-restate-a', reason: 'replaced',
+      });
+      runWikiLifecycle(tempDir, {
+        action: 'restate', page: 'b.md', state: { kind: 'superseded', by: 'x.md' }, expectedRevision: 1, requestId: 'req-restate-b', reason: 'replaced',
+      });
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'x.md', content: 'Three, changed.', expectedRevision: 3, requestId: 'req-edit-x', reason: 'fix the text',
+      });
+      // An edit refuses a replaced page, so its text changes by a plain write, as an import's update does.
+      const alpha = readPage(tempDir, 'a.md')!;
+      writePageUnsafe(tempDir, { ...alpha, content: '\n# Alpha\n\nOne, changed by hand.\n' });
+
+      runWikiLifecycle(tempDir, { action: 'undo', target: 'req-restate-a', requestId: 'req-undo-a', reason: 'a was replaced by mistake' });
+
+      expect(readPage(tempDir, 'a.md')?.frontmatter.lifecycle).toBeUndefined();
+      expect(readPage(tempDir, 'a.md')?.content).toContain('One, changed by hand.');
+      expect(readPage(tempDir, 'x.md')?.frontmatter.supersedes).toEqual(['b.md']);
+      expect(readPage(tempDir, 'x.md')?.content).toContain('Three, changed.');
+      expect(readPage(tempDir, 'b.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'x.md' });
+    });
+
+    it('refuses to undo a restate when someone else changed the state of the page since, and changes nothing', () => {
+      seed('a.md', 'Alpha', 'One.');
+      seed('x.md', 'Ex', 'Two.');
+      runWikiLifecycle(tempDir, {
+        action: 'restate', page: 'a.md', state: { kind: 'superseded', by: 'x.md' }, expectedRevision: 1, requestId: 'req-restate-refused', reason: 'replaced',
+      });
+      const page = readPage(tempDir, 'a.md')!;
+      writePageUnsafe(tempDir, {
+        ...page,
+        frontmatter: { ...page.frontmatter, lifecycle: 'withdrawn', superseded_by: undefined, lifecycle_reason: 'withdrawn by hand' },
+      }, { op: 'withdraw', requestId: 'req-hand-withdraw' });
+      const before = sha256Hex(fs.readFileSync(wikiPath('a.md')));
+
+      expect(() => runWikiLifecycle(tempDir, {
+        action: 'undo', target: 'req-restate-refused', requestId: 'req-undo-refused', reason: 'no',
+      })).toThrow(/a\.md changed since req-restate-refused; undo refused/);
+      expect(sha256Hex(fs.readFileSync(wikiPath('a.md')))).toBe(before);
+      expect(JSON.parse(fs.readFileSync(wikiPath('.receipts/req-restate-refused.json'), 'utf-8')).undoneBy).toBeUndefined();
+    });
+
+    it('undoes a restate, then the edit of the page it superseded, and the edit keeps the text before it', () => {
+      seed('a.md', 'Alpha', 'One.');
+      seed('x.md', 'Ex', 'Two.');
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'x.md', content: 'Two, edited.', expectedRevision: 1, requestId: 'req-edit-x-target', reason: 'fix the text',
+      });
+      runWikiLifecycle(tempDir, {
+        action: 'restate', page: 'a.md', state: { kind: 'superseded', by: 'x.md' }, expectedRevision: 1, requestId: 'req-restate-a-target', reason: 'replaced',
+      });
+
+      runWikiLifecycle(tempDir, {
+        action: 'undo', target: 'req-restate-a-target', requestId: 'req-undo-restate-a', reason: 'a was replaced by mistake',
+      });
+      expect(readPage(tempDir, 'a.md')?.frontmatter.lifecycle).toBeUndefined();
+      expect(readPage(tempDir, 'x.md')?.frontmatter.supersedes).toBeUndefined();
+
+      runWikiLifecycle(tempDir, {
+        action: 'undo', target: 'req-edit-x-target', requestId: 'req-undo-edit-x', reason: 'the edit was wrong',
+      });
+      expect(readPage(tempDir, 'x.md')?.content).toContain('Two.');
+      expect(readPage(tempDir, 'x.md')?.content).not.toContain('Two, edited.');
+    });
+
+    it('finishes an undo of a restate that an interruption stopped after it wrote the page, with a new request id', () => {
+      seed('a.md', 'Alpha', 'One.');
+      seed('x.md', 'Ex', 'Two.');
+      runWikiLifecycle(tempDir, {
+        action: 'restate', page: 'a.md', state: { kind: 'superseded', by: 'x.md' }, expectedRevision: 1, requestId: 'req-restate-cut', reason: 'replaced',
+      });
+      // The interrupted undo wrote the page back, and stopped before the back link and the receipt.
+      const page = readPage(tempDir, 'a.md')!;
+      writePageUnsafe(tempDir, {
+        ...page,
+        frontmatter: { ...page.frontmatter, lifecycle: undefined, superseded_by: undefined, lifecycle_reason: undefined },
+      }, { op: 'undo', requestId: 'req-undo-cut' });
+
+      runWikiLifecycle(tempDir, {
+        action: 'undo', target: 'req-restate-cut', requestId: 'req-undo-retry', reason: 'a was replaced by mistake',
+      });
+      expect(readPage(tempDir, 'a.md')?.frontmatter.lifecycle).toBeUndefined();
+      expect(readPage(tempDir, 'x.md')?.frontmatter.supersedes).toBeUndefined();
+      expect(JSON.parse(fs.readFileSync(wikiPath('.receipts/req-restate-cut.json'), 'utf-8')).undoneBy).toBe('req-undo-retry');
+    });
+
+    it('undoes an edit after an undo of a restate that moved a name in the supersedes list of the edited page', () => {
+      seed('a.md', 'Alpha', 'One.');
+      seed('b.md', 'Beta', 'Two.');
+      seed('x.md', 'Ex', 'Three.');
+      seed('y.md', 'Why', 'Four.');
+      runWikiLifecycle(tempDir, {
+        action: 'restate', page: 'a.md', state: { kind: 'superseded', by: 'x.md' }, expectedRevision: 1, requestId: 'req-restate-order-a', reason: 'replaced',
+      });
+      runWikiLifecycle(tempDir, {
+        action: 'restate', page: 'b.md', state: { kind: 'superseded', by: 'x.md' }, expectedRevision: 1, requestId: 'req-restate-order-b', reason: 'replaced',
+      });
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'x.md', content: 'Three, edited.', expectedRevision: 3, requestId: 'req-edit-x-order', reason: 'fix the text',
+      });
+      runWikiLifecycle(tempDir, {
+        action: 'restate', page: 'a.md', state: { kind: 'superseded', by: 'y.md' }, expectedRevision: 2, requestId: 'req-restate-order-moved', reason: 'replaced again',
+      });
+      // Undo of the move adds a back to x after b, so the names of x are in another order than the edit left them.
+      runWikiLifecycle(tempDir, {
+        action: 'undo', target: 'req-restate-order-moved', requestId: 'req-undo-order-moved', reason: 'a was superseded by x',
+      });
+      expect(readPage(tempDir, 'x.md')?.frontmatter.supersedes).toEqual(['b.md', 'a.md']);
+
+      runWikiLifecycle(tempDir, {
+        action: 'undo', target: 'req-edit-x-order', requestId: 'req-undo-edit-x-order', reason: 'the edit was wrong',
+      });
+      expect(readPage(tempDir, 'x.md')?.content).toContain('Three.');
+      expect(readPage(tempDir, 'x.md')?.content).not.toContain('Three, edited.');
+    });
+
+    it('refuses to undo a restate that a later restate of the same page has replaced, and changes nothing', () => {
+      seed('a.md', 'Alpha', 'One.');
+      seed('x.md', 'Ex', 'Two.');
+      runWikiLifecycle(tempDir, {
+        action: 'restate', page: 'a.md', state: { kind: 'superseded', by: 'x.md' }, expectedRevision: 1, requestId: 'req-restate-stale-1', reason: 'replaced',
+      });
+      runWikiLifecycle(tempDir, {
+        action: 'restate', page: 'a.md', state: { kind: 'active' }, expectedRevision: 2, requestId: 'req-restate-stale-2', reason: 'restored',
+      });
+      runWikiLifecycle(tempDir, {
+        action: 'restate', page: 'a.md', state: { kind: 'superseded', by: 'x.md' }, expectedRevision: 3, requestId: 'req-restate-stale-3', reason: 'replaced again',
+      });
+      const before = sha256Hex(fs.readFileSync(wikiPath('a.md')));
+
+      expect(() => runWikiLifecycle(tempDir, {
+        action: 'undo', target: 'req-restate-stale-1', requestId: 'req-undo-stale-1', reason: 'stale',
+      })).toThrow(/a\.md was restated by req-restate-stale-2 after req-restate-stale-1; undo refused/);
+      expect(sha256Hex(fs.readFileSync(wikiPath('a.md')))).toBe(before);
+      expect(JSON.parse(fs.readFileSync(wikiPath('.receipts/req-restate-stale-1.json'), 'utf-8')).undoneBy).toBeUndefined();
+    });
+
+    it('finishes a restate that an interruption stopped before its receipt, when the page was edited by hand before the repeat', () => {
+      seed('a.md', 'Alpha', 'One.');
+      seed('x.md', 'Ex', 'Two.');
+      const request = {
+        action: 'restate' as const, page: 'a.md', state: { kind: 'superseded' as const, by: 'x.md' }, expectedRevision: 1,
+        requestId: 'req-restate-cut-edited', reason: 'replaced',
+      };
+      // The interrupted run wrote the page for this request, and stopped before it wrote x and before the receipt.
+      const page = readPage(tempDir, 'a.md')!;
+      writePageUnsafe(tempDir, {
+        ...page,
+        frontmatter: { ...page.frontmatter, lifecycle: 'superseded', superseded_by: 'x.md', lifecycle_reason: 'replaced' },
+      }, { op: 'restate', requestId: request.requestId });
+      const edited = readPage(tempDir, 'a.md')!;
+      writePageUnsafe(tempDir, { ...edited, content: '\n# Alpha\n\nOne, edited by hand.\n' });
+
+      runWikiLifecycle(tempDir, request);
+
+      expect(readPage(tempDir, 'a.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'x.md' });
+      expect(readPage(tempDir, 'x.md')?.frontmatter.supersedes).toEqual(['a.md']);
+      expect(fs.existsSync(wikiPath('.receipts/req-restate-cut-edited.json'))).toBe(true);
     });
   });
 });

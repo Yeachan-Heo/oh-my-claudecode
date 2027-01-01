@@ -1,7 +1,8 @@
 /**
  * The memory blacklist (OMC_MEMORY_GUARD=1): patterns that no memory write may contain.
  *
- * Entries live in .omc/memory/blacklist.json of the repository: every worktree of one repository shares the list.
+ * Entries live in .omc/memory/blacklist.json of the repository: every worktree of one repository shares the list. With OMC_MEMORY=1 the
+ * list is in the memory state root of the location (memoryStateRoot), so a folder outside git keeps a list of its own.
  * The global library has a list of its own, global-memory/blacklist.json, beside its wiki; assertNotBlacklistedInWiki checks a
  * library write against that list and against the list of the project the write comes from.
  * A substring entry matches without regard to case;
@@ -16,7 +17,8 @@ import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync } from 'fs';
 import { basename, dirname, join, resolve } from 'path';
 import { atomicWriteFileSync } from '../atomic-write.js';
-import { getOmcRoot } from '../worktree-paths.js';
+import { isHomeOrFilesystemRoot, memoryStateRoot } from '../memory-location.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { memoryGuardEnabled } from './config.js';
 
 export type BlacklistKind = 'substring' | 'regex';
@@ -72,9 +74,16 @@ function gitCommonRootOf(root: string): string | null {
   }
 }
 
-/** The blacklist file of the repository `root` belongs to: one list for all of its worktrees. */
+/**
+ * The blacklist file of the repository `root` belongs to: one list for all of its worktrees. The memory state root of that repository
+ * holds it (memoryStateRoot, which is getOmcRoot without OMC_MEMORY=1). A refused location throws, as memoryStateRoot does.
+ * With OMC_MEMORY=1 a repository whose shared root is the home directory (a dotfiles repository) is in no project: a folder under it
+ * keeps its list in its own memory state root, so that root is used instead.
+ */
 export function blacklistPath(root: string): string {
-  return join(getOmcRoot(blacklistRootOf(root)), 'memory', 'blacklist.json');
+  const shared = blacklistRootOf(root);
+  const owner = memorySwitch('memory', process.env) && isHomeOrFilesystemRoot(shared) ? root : shared;
+  return join(memoryStateRoot(owner), 'memory', 'blacklist.json');
 }
 
 /** The file of the list a target names: the project's list, or the library's own list. */
@@ -202,20 +211,25 @@ function refuseMatching(list: CheckedList, texts: string[]): void {
 
 /**
  * A place a memory write goes to: a project root, or the global library with the project its writes come from (GlobalWiki in
- * hooks/wiki/storage.ts). Structural here, so this layer does not import the wiki.
+ * hooks/wiki/storage.ts), or null when the write comes from a directory in no project. Structural here, so this layer does not
+ * import the wiki.
  */
-export type BlacklistTarget = string | { readonly wikiDir: string; readonly project: string };
+export type BlacklistTarget = string | { readonly wikiDir: string; readonly project: string | null };
 
 /** The library's own list: blacklist.json beside its wiki directory, so global-memory/blacklist.json for global-memory/wiki. */
-function libraryBlacklistPath(wikiDir: string): string {
+export function libraryBlacklistPath(wikiDir: string): string {
   return join(dirname(wikiDir), 'blacklist.json');
 }
 
-/** The lists a write to `target` is checked against, in order: a project's own list; for the library, its own list and then the list of the project the write comes from. */
+/**
+ * The lists a write to `target` is checked against, in order: a project's own list; for the library, its own list and then the list of
+ * the project the write comes from, when it has one.
+ */
 function checkedListsOf(target: BlacklistTarget): CheckedList[] {
   if (typeof target === 'string') return [{ entries: readBlacklist(target) }];
   const file = libraryBlacklistPath(target.wikiDir);
-  return [{ entries: readBlacklistFile(file), file }, { entries: readBlacklist(target.project) }];
+  const library = { entries: readBlacklistFile(file), file };
+  return target.project === null ? [library] : [library, { entries: readBlacklist(target.project) }];
 }
 
 /**

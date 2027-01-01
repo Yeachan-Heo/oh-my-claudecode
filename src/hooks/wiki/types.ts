@@ -69,12 +69,38 @@ export interface WikiPageFrontmatter {
   evidence?: string;
   /** Files, issue numbers or components the page is about; matched exactly */
   about?: string[];
+  /** Where an imported page came from; one JSON line in the frontmatter */
+  imported_from?: WikiImportedFrom;
   /** Raw frontmatter lines of keys this version does not know, written back unchanged */
   extra?: string[];
 }
 
 /** Who wrote a page. */
 export type WikiOrigin = 'owner' | 'agent' | 'imported' | 'team';
+
+/**
+ * The source entry an imported page was made from. Fields this version does not name are kept as they are, so a later version
+ * that writes them back keeps them.
+ */
+export interface WikiImportedFrom {
+  /** The memory system the entry came from, e.g. reverie */
+  system: string;
+  /** The id the source system gave the entry */
+  id: string;
+  /** The layer of the source entry */
+  layer: string;
+  subtype?: string;
+  created_at?: string;
+  valid_from?: string;
+  source?: string;
+  /** Confidence of the source entry, as the source system gave it: a finite number */
+  confidence?: number;
+  superseded_by?: string;
+  /** Links of the source entry; every value is text or a finite number */
+  edges?: Array<Record<string, string | number>>;
+  source_digest?: string;
+  page_digest?: string;
+}
 
 /** Lifecycle of a page: active, replaced by another page, or withdrawn. */
 export type WikiLifecycle = 'active' | 'superseded' | 'withdrawn';

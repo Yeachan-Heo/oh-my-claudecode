@@ -12,7 +12,7 @@ import { secretsDir, setSecret } from '../../../../scripts/lib/secret-store.mjs'
 import { deletePage, getWikiDir, serializePage, writePage } from '../../wiki/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { findMemoryDoc, globalWikiDir, refreshIndex, searchMemoryWiki } from '../../wiki/memory-index.js';
-import { listLiveClaims, serializeClaim } from '../../wiki/claims.js';
+import { listLiveClaims, serializeClaim, type Claim } from '../../wiki/claims.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../wiki/types.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
@@ -22,9 +22,11 @@ import { externalAutoRecallOn, runRecall, preCompactText, postCompactClear, type
 import { deliverRecallAnswer, recallHandlePath, type RecallHandle, type RecallItem } from '../async.js';
 import { readShadowTail, shadowPath } from '../log.js';
 import { DEDUPE_TURNS, emptyState, readState, writeState, type RecallState } from '../state.js';
-import { loadApprovedCandidates, rankCandidateOf, sha256Of, topicQueryOf, type Candidate } from '../candidates.js';
+import { loadApprovedCandidates, overlapScore, rankCandidateOf, sha256Of, topicQueryOf, wordsOf, type Candidate } from '../candidates.js';
 import { rankMemory } from '../../wiki/memory-rank.js';
 import { approvalStorePath, approveEntry, approveGlobalEntry } from '../../../features/memory/approvals.js';
+import { approvableOf, type Approvable } from '../../../features/memory/approvable.js';
+import type { UserDirective } from '../../project-memory/types.js';
 import { readEntry } from '../../../features/memory/entries.js';
 import { globalWikiOf } from '../../../features/memory/global.js';
 import { askJudge, endpointAllowed, hintFor, judgeConfigFrom, rerankConfigFrom, rerankScores, selectRelevant, summarizeHits } from '../judge.js';
@@ -935,6 +937,7 @@ describe('approved items under OMC_MEMORY=1', () => {
     await writeSchedule(SUMMARY);
     approveAsSaved('deploy.md');
     const start = await sessionStartMemory({ cwd: root, sessionId: SESSION });
+    if (start === null) throw new Error('no start answer');
     expect(start.blocks.map(block => block.text).join('\n')).toContain(SUMMARY);
     commitSessionStartMemory({ cwd: root, sessionId: SESSION, shown: start.shown });
     expect((await ask(SCHEDULE_PROMPT)).context ?? '').not.toContain(`- wiki:deploy: ${SUMMARY}`);
@@ -1679,7 +1682,7 @@ describe('local gate (OMC_MEMORY=1)', () => {
     }
   });
 
-  it('leaves out a claim, a note and a directive under OMC_MEMORY=1, which have no approval yet', async () => {
+  it('leaves out a claim, a manual note and a directive under OMC_MEMORY=1 that are not approved', async () => {
     const CLAIM = '33333333-3333-4333-8333-333333333333';
     const claim = {
       frontmatter: {
@@ -1737,6 +1740,303 @@ describe('local gate (OMC_MEMORY=1)', () => {
     await fsp.writeFile(approvalStorePath(), '{not json');
     await expect(loadApprovedCandidates(root, Date.now(), LOCAL)).resolves.toEqual([]);
     expect((await loadApprovedCandidates(root, Date.now(), {})).map(candidate => candidate.id)).toEqual(['wiki:deploy']);
+  });
+
+  describe('notes, directives and claims', () => {
+    const NOTE_AT = Date.UTC(2026, 11, 1);
+    const CLAIM_ID = '44444444-4444-4444-8444-444444444444';
+    const CLAIM_TEXT = 'Deploy is on Thursday';
+    const note = { timestamp: NOTE_AT, source: 'manual' as const, category: 'inbox', content: 'Deploy notes live in the wiki' };
+    const directive: UserDirective = {
+      id: 'dir-a1b2c3d4', timestamp: NOTE_AT, directive: 'Deploy only on Thursdays', context: '', source: 'explicit', priority: 'high',
+    };
+
+    const shownIds = async (env: Record<string, string> = LOCAL): Promise<string[]> =>
+      (await loadApprovedCandidates(root, Date.now(), env)).map(candidate => candidate.id);
+    // Approves an item the way the consent of this computer does: its identifier and the sha256 of the text shown.
+    const approveItem = (item: Approvable): void => {
+      approveEntry(root, item.entryId, item.sha256);
+    };
+    async function writeClaim(extra: { relation?: 'contradicts'; valid_until?: string } = {}): Promise<Claim> {
+      const claim: Claim = {
+        frontmatter: {
+          format: 1 as const,
+          revision: 1,
+          id: CLAIM_ID,
+          subject: 'deploy.md',
+          claim_kind: 'fact',
+          assertion_origin: 'source' as const,
+          evidence: ['e1'],
+          lifecycle: 'active' as const,
+          recorded_at: '2026-12-01T00:00:00.000Z',
+          updated_at: '2026-12-01T00:00:00.000Z',
+          recall_summary: CLAIM_TEXT,
+          ...extra,
+        },
+        text: 'Deploy is on Thursday.',
+      };
+      const claimsDir = path.join(getWikiDir(root), 'claims');
+      await fsp.mkdir(claimsDir, { recursive: true });
+      await fsp.writeFile(path.join(claimsDir, `${CLAIM_ID}.md`), serializeClaim(claim));
+      return claim;
+    }
+
+    it('shows a note only with its approval, and a changed text ends the approval', async () => {
+      await saveProjectMemory(root, projectMemory({ customNotes: [note] }));
+      expect(await shownIds()).not.toContain(`note:${NOTE_AT}`);
+
+      approveItem(approvableOf({ kind: 'note', note }));
+      const shown = (await loadApprovedCandidates(root, Date.now(), LOCAL)).find(candidate => candidate.id === `note:${NOTE_AT}`);
+      expect(shown?.text).toBe(note.content);
+
+      await saveProjectMemory(root, projectMemory({ customNotes: [{ ...note, content: 'Deploy notes moved to the repository' }] }));
+      expect(await shownIds()).not.toContain(`note:${NOTE_AT}`);
+    });
+
+    it('shows a directive only with its approval, and not once it has expired or conflicts', async () => {
+      await saveProjectMemory(root, projectMemory({ userDirectives: [directive] }));
+      expect(await shownIds()).not.toContain(`directive:${NOTE_AT}`);
+
+      approveItem(approvableOf({ kind: 'directive', directive }));
+      expect(await shownIds()).toContain(`directive:${NOTE_AT}`);
+
+      await saveProjectMemory(root, projectMemory({ userDirectives: [{ ...directive, expiresAt: Date.now() - 60_000 }] }));
+      expect(await shownIds()).not.toContain(`directive:${NOTE_AT}`);
+
+      await saveProjectMemory(root, projectMemory({ userDirectives: [{ ...directive, conflicted: true }] }));
+      expect(await shownIds()).not.toContain(`directive:${NOTE_AT}`);
+    });
+
+    it('shows a claim only with its approval, and not once it has expired', async () => {
+      const claim = await writeClaim();
+      expect(await shownIds()).not.toContain(`claim:${CLAIM_ID}`);
+
+      approveItem(approvableOf({ kind: 'claim', claim }));
+      expect(await shownIds()).toContain(`claim:${CLAIM_ID}`);
+
+      await writeClaim({ valid_until: '2000-01-01T00:00:00.000Z' });
+      expect(await shownIds()).not.toContain(`claim:${CLAIM_ID}`);
+    });
+
+    async function writeClaimRecord(
+      id: string,
+      summary: string,
+      extra: { lifecycle?: 'active' | 'withdrawn'; relation?: 'contradicts' | 'reaffirms'; annotates?: string } = {},
+    ): Promise<Claim> {
+      const claim: Claim = {
+        frontmatter: {
+          format: 1 as const,
+          revision: 1,
+          id,
+          subject: 'deploy.md',
+          claim_kind: 'fact',
+          assertion_origin: 'source' as const,
+          evidence: ['e1'],
+          lifecycle: 'active' as const,
+          recorded_at: '2026-12-01T00:00:00.000Z',
+          updated_at: '2026-12-01T00:00:00.000Z',
+          recall_summary: summary,
+          ...extra,
+        },
+        text: `${summary}.`,
+      };
+      const claimsDir = path.join(getWikiDir(root), 'claims');
+      await fsp.mkdir(claimsDir, { recursive: true });
+      await fsp.writeFile(path.join(claimsDir, `${id}.md`), serializeClaim(claim));
+      return claim;
+    }
+
+    it('leaves out both claims of a live contradiction, and shows the other once its pair is withdrawn', async () => {
+      const TARGET = '55555555-5555-4555-8555-555555555555';
+      const CONTRADICTION = '66666666-6666-4666-8666-666666666666';
+      const targetText = 'Deploy is on Thursday';
+      const contradictionText = 'Deploy is on Friday';
+      const target = await writeClaimRecord(TARGET, targetText);
+      const contradiction = await writeClaimRecord(CONTRADICTION, contradictionText, { relation: 'contradicts', annotates: TARGET });
+      approveItem(approvableOf({ kind: 'claim', claim: target }));
+      approveItem(approvableOf({ kind: 'claim', claim: contradiction }));
+      expect(await shownIds()).not.toContain(`claim:${TARGET}`);
+      expect(await shownIds()).not.toContain(`claim:${CONTRADICTION}`);
+
+      await writeClaimRecord(TARGET, targetText, { lifecycle: 'withdrawn' });
+      expect(await shownIds()).toContain(`claim:${CONTRADICTION}`);
+      expect(await shownIds()).not.toContain(`claim:${TARGET}`);
+
+      await writeClaimRecord(TARGET, targetText);
+      await writeClaimRecord(CONTRADICTION, contradictionText, { relation: 'contradicts', annotates: TARGET, lifecycle: 'withdrawn' });
+      expect(await shownIds()).toContain(`claim:${TARGET}`);
+      expect(await shownIds()).not.toContain(`claim:${CONTRADICTION}`);
+    });
+
+    it('hides a confirmation with its own summary while its claim is disputed, together with the claim and the contradiction', async () => {
+      const SOURCE = '77777777-7777-4777-8777-777777777777';
+      const CONFIRMATION = '88888888-8888-4888-8888-888888888888';
+      const CONTRADICTION = '99999999-9999-4999-8999-999999999999';
+      const source = await writeClaimRecord(SOURCE, 'Deploy is on Thursday');
+      const confirmation = await writeClaimRecord(CONFIRMATION, 'Deploy happens on the Thursday release', { relation: 'reaffirms', annotates: SOURCE });
+      const contradiction = await writeClaimRecord(CONTRADICTION, 'Deploy is on Friday', { relation: 'contradicts', annotates: SOURCE });
+      for (const claim of [source, confirmation, contradiction]) approveItem(approvableOf({ kind: 'claim', claim }));
+
+      expect(await shownIds()).not.toContain(`claim:${SOURCE}`);
+      expect(await shownIds()).not.toContain(`claim:${CONFIRMATION}`);
+      expect(await shownIds()).not.toContain(`claim:${CONTRADICTION}`);
+    });
+
+    it('hides a claim confirmed by a confirmation that a contradiction disputes, and shows the chain again once it is withdrawn', async () => {
+      const SOURCE = '77777777-7777-4777-8777-777777777777';
+      const CONFIRMATION = '88888888-8888-4888-8888-888888888888';
+      const CONTRADICTION = '99999999-9999-4999-8999-999999999999';
+      const source = await writeClaimRecord(SOURCE, 'Deploy is on Thursday');
+      const confirmation = await writeClaimRecord(CONFIRMATION, 'Deploy is on Thursday', { relation: 'reaffirms', annotates: SOURCE });
+      const contradiction = await writeClaimRecord(CONTRADICTION, 'Deploy is on Friday', { relation: 'contradicts', annotates: CONFIRMATION });
+      for (const claim of [source, confirmation, contradiction]) approveItem(approvableOf({ kind: 'claim', claim }));
+
+      for (const id of [SOURCE, CONFIRMATION, CONTRADICTION]) expect(await shownIds()).not.toContain(`claim:${id}`);
+
+      await writeClaimRecord(CONTRADICTION, 'Deploy is on Friday', { relation: 'contradicts', annotates: CONFIRMATION, lifecycle: 'withdrawn' });
+      expect(await shownIds()).toContain(`claim:${SOURCE}`);
+      expect(await shownIds()).toContain(`claim:${CONFIRMATION}`);
+    });
+
+    it('shows a learned note of a learner category without approval, and any other learned note only with its approval', async () => {
+      const learned = ['runtime', 'dependency', 'env'].map((category, index) => ({
+        timestamp: NOTE_AT + index, source: 'learned' as const, category, content: `Learned ${category} hint`,
+      }));
+      const other = { timestamp: NOTE_AT + 10, source: 'learned' as const, category: 'inbox', content: 'Team prefers tabs' };
+      await saveProjectMemory(root, projectMemory({ customNotes: [...learned, other] }));
+      for (const { timestamp } of learned) expect(await shownIds()).toContain(`note:${timestamp}`);
+      expect(await shownIds()).not.toContain(`note:${other.timestamp}`);
+
+      approveItem(approvableOf({ kind: 'note', note: other }));
+      expect(await shownIds()).toContain(`note:${other.timestamp}`);
+    });
+
+    it('labels an automatic note in the recall text, and leaves an approved manual note unlabelled', async () => {
+      const learnedAt = NOTE_AT + 20;
+      await saveProjectMemory(root, projectMemory({
+        customNotes: [{ timestamp: learnedAt, source: 'learned', category: 'runtime', content: 'Deploy runtime pinned to Node 20' }, note],
+      }));
+      approveItem(approvableOf({ kind: 'note', note }));
+      // The label is not part of the match: the word 'automatic' in a prompt shares no word with this note.
+      const automatic = (await loadApprovedCandidates(root, Date.now(), LOCAL)).find(candidate => candidate.id === `note:${learnedAt}`);
+      expect(automatic).toMatchObject({ text: 'Deploy runtime pinned to Node 20', automatic: true });
+      expect(automatic && overlapScore(wordsOf('automatic retry'), automatic)).toBe(0);
+      const result = await runRecall({
+        root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: 'Kiedy robimy deploy?', env: LOCAL, now: Date.now(),
+      });
+      expect(result.context).toContain(`- note:${learnedAt}: automatic: Deploy runtime pinned to Node 20`);
+      expect(result.context).toContain(`- note:${NOTE_AT}: Deploy notes live in the wiki`);
+      expect(result.context).not.toContain(`- note:${NOTE_AT}: automatic:`);
+    });
+
+    it('recalls an automatic note without its label when OMC_MEMORY is off', async () => {
+      await saveProjectMemory(root, projectMemory({
+        customNotes: [{ timestamp: NOTE_AT + 20, source: 'learned', category: 'runtime', content: 'Deploy runtime pinned to Node 20' }],
+      }));
+      const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+      expect(result.context).toContain(`- note:${NOTE_AT + 20}: Deploy runtime pinned to Node 20`);
+      expect(result.context).not.toContain('automatic');
+    });
+
+    it('shows two notes of one time, each by its own approval, in either order of the list', async () => {
+      const first = { ...note, content: 'First note' };
+      const second = { ...note, content: 'Second note' };
+      approveItem(approvableOf({ kind: 'note', note: first }));
+      approveItem(approvableOf({ kind: 'note', note: second }));
+      const noteTexts = async (): Promise<string[]> => (await loadApprovedCandidates(root, Date.now(), LOCAL))
+        .filter(candidate => candidate.kind === 'note')
+        .map(candidate => candidate.text)
+        .sort();
+
+      await saveProjectMemory(root, projectMemory({ customNotes: [first, second] }));
+      expect(await noteTexts()).toEqual(['First note', 'Second note']);
+
+      await saveProjectMemory(root, projectMemory({ customNotes: [second, first] }));
+      expect(await noteTexts()).toEqual(['First note', 'Second note']);
+    });
+
+    it('shows nothing of these kinds from a damaged approvals file, and shows the note without OMC_MEMORY=1', async () => {
+      await saveProjectMemory(root, projectMemory({ customNotes: [note] }));
+      approveItem(approvableOf({ kind: 'note', note }));
+      expect(await shownIds()).toContain(`note:${NOTE_AT}`);
+
+      await fsp.writeFile(approvalStorePath(), '{not json');
+      await expect(loadApprovedCandidates(root, Date.now(), LOCAL)).resolves.toEqual([]);
+      expect(await shownIds({})).toContain(`note:${NOTE_AT}`);
+    });
+
+    // The session start recorded the item as shown: the record holds the sha256 of the text it showed.
+    const recordShown = (id: string, text: string): void => {
+      writeState(root, SESSION, { ...emptyState(), injected: { [id]: { turn: 0, sha256: sha256Of(text), preview: text } } });
+    };
+    const contextOf = async (prompt: string): Promise<string> =>
+      (await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt, env: LOCAL, now: Date.now() })).context ?? '';
+
+    it('reports a recorded directive whose text changed as unapproved, not as removed', async () => {
+      await saveProjectMemory(root, projectMemory({ userDirectives: [directive] }));
+      approveItem(approvableOf({ kind: 'directive', directive }));
+      recordShown(`directive:${NOTE_AT}`, directive.directive);
+
+      await saveProjectMemory(root, projectMemory({ userDirectives: [{ ...directive, directive: 'Deploy only on Fridays' }] }));
+      expect(await shownIds()).not.toContain(`directive:${NOTE_AT}`);
+      const context = await contextOf('Kiedy robimy deploy?');
+      expect(context).toContain(`- Updated: directive:${NOTE_AT}`);
+      expect(context).toContain('Recalled as: Deploy only on Thursdays');
+      expect(context).toContain('not approved now');
+      expect(context).not.toContain('No longer in memory');
+      expect(context).not.toContain('Deploy only on Fridays');
+    });
+
+    it('reports a recorded claim whose summary changed as unapproved, not as removed', async () => {
+      const claim = await writeClaim();
+      approveItem(approvableOf({ kind: 'claim', claim }));
+      recordShown(`claim:${CLAIM_ID}`, CLAIM_TEXT);
+
+      await writeClaimRecord(CLAIM_ID, 'Deploy is on Friday');
+      expect(await shownIds()).not.toContain(`claim:${CLAIM_ID}`);
+      const context = await contextOf('Kiedy robimy deploy?');
+      expect(context).toContain(`- Updated: claim:${CLAIM_ID}`);
+      expect(context).not.toContain('No longer in memory');
+      expect(context).not.toContain('Friday');
+    });
+
+    it('reports a recorded note that became conflicted as removed', async () => {
+      await saveProjectMemory(root, projectMemory({ customNotes: [note] }));
+      approveItem(approvableOf({ kind: 'note', note }));
+      recordShown(`note:${NOTE_AT}`, note.content);
+
+      await saveProjectMemory(root, projectMemory({ customNotes: [{ ...note, conflicted: true }] }));
+      const context = await contextOf('Kiedy robimy deploy?');
+      expect(context).toContain('No longer in memory');
+      expect(context).toContain(`- note:${NOTE_AT}`);
+      expect(context).not.toContain('not approved now');
+    });
+
+    it('keeps the automatic label in the preview and the change reminder, and the sum of the text', async () => {
+      const learnedAt = NOTE_AT + 20;
+      const learned = { timestamp: learnedAt, source: 'learned' as const, category: 'runtime', content: 'Deploy runtime pinned to Node 20' };
+      await saveProjectMemory(root, projectMemory({ customNotes: [learned] }));
+      const first = await contextOf('Kiedy robimy deploy?');
+      expect(first).toContain(`- note:${learnedAt}: automatic: Deploy runtime pinned to Node 20`);
+      expect(readState(root, SESSION).injected[`note:${learnedAt}`]).toMatchObject({
+        sha256: sha256Of(learned.content),
+        preview: `automatic: ${learned.content}`,
+      });
+
+      const savedMemory = process.env.OMC_MEMORY;
+      process.env.OMC_MEMORY = '1';
+      try {
+        expect(await preCompactText(root, SESSION)).toContain(`- note:${learnedAt}: automatic: Deploy runtime pinned to Node 20`);
+      } finally {
+        if (savedMemory === undefined) delete process.env.OMC_MEMORY;
+        else process.env.OMC_MEMORY = savedMemory;
+      }
+
+      await saveProjectMemory(root, projectMemory({ customNotes: [{ ...learned, content: 'Deploy runtime pinned to Node 22' }] }));
+      const second = await contextOf('Kiedy robimy deploy?');
+      expect(second).toContain('Recalled as: automatic: Deploy runtime pinned to Node 20');
+      expect(second).toContain('Now: automatic: Deploy runtime pinned to Node 22');
+    });
   });
 
   it('injects nothing for a question unrelated to the memory', async () => {

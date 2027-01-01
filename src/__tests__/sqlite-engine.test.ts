@@ -93,6 +93,9 @@ describe('sqlite engine: which engine the stores use', () => {
     [{ code: 'SQLITE_CORRUPT' }, 'SQLITE_CORRUPT'],
     [{ code: 'ERR_SQLITE_ERROR', errcode: 26 }, 'SQLITE_NOTADB'],
     [{ code: 'ERR_SQLITE_ERROR', errcode: 517 }, 'SQLITE_BUSY'],
+    [{ code: 'ERR_SQLITE_ERROR', errcode: 6 }, 'SQLITE_LOCKED'],
+    [{ code: 'ERR_SQLITE_ERROR', errcode: 8 }, 'SQLITE_READONLY'],
+    [{ code: 'ERR_SQLITE_ERROR', errcode: 14 }, 'SQLITE_CANTOPEN'],
     [{ code: 'ERR_SQLITE_ERROR', message: 'database disk image is malformed' }, 'SQLITE_CORRUPT'],
     [new Error('no such table: x'), ''],
   ])('names the SQLite code of %j as %s', (error, code) => {

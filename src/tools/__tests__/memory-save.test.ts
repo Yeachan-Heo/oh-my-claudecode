@@ -835,17 +835,18 @@ describe('memory_save to the global library', () => {
     expect(wikiFiles()).toEqual([]);
   });
 
-  it('a directory with no project refuses a save without scope and writes nothing', async () => {
+  it('a directory with no project saves without scope to the library, and scope project is refused there', async () => {
     const home = join(base, 'home');
 
-    const reply = await memorySaveTool.handler({ workingDirectory: home, title: 'Invoices', content: 'Net 14' });
-    const toLibrary = await memorySaveTool.handler({ workingDirectory: home, title: 'Invoices', content: 'Net 14', scope: 'global' });
+    const reply = await memorySaveTool.handler({ workingDirectory: home, title: 'Invoices', content: 'Net 14', decided_at: '2027-01-15' });
+    const projectReply = await memorySaveTool.handler({ workingDirectory: home, title: 'Invoices', content: 'Net 14', scope: 'project' });
 
-    expect(reply.isError).toBe(true);
-    expect(reply.content[0]?.text).toContain('Memory location refused');
-    expect(toLibrary.isError).toBe(true);
-    expect(toLibrary.content[0]?.text).toContain('Memory location refused');
-    expect(pagesIn(library)).toEqual([]);
+    expect(reply.isError).toBeUndefined();
+    expect(JSON.parse(reply.content[0]?.text ?? '')).toMatchObject({ status: 'saved', scope: 'global' });
+    expect(pagesIn(library).filter(isPageFilename)).toHaveLength(1);
+    expect(projectReply.isError).toBe(true);
+    expect(projectReply.content[0]?.text).toContain('scope project needs a project');
+    expect(pagesIn(library).filter(isPageFilename)).toHaveLength(1);
     expect(existsSync(join(home, '.omc'))).toBe(false);
   });
 

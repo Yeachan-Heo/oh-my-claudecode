@@ -103,6 +103,15 @@ describe('blacklist of the global library', () => {
     expect(listEntries(global)).toEqual([]);
   });
 
+  it('a library write from a directory in no project is checked against the library list alone', () => {
+    writeLibraryList([libraryEntry('bl-libonly01', LIBRARY_PHRASE)]);
+    addBlacklistEntry(project, { pattern: PROJECT_PHRASE, kind: 'substring', reason: 'test' });
+    const library = { wikiDir: globalWikiOf(project).wikiDir, project: null };
+
+    expect(() => assertNotBlacklistedInWiki(library, [`The ${LIBRARY_PHRASE} holds.`])).toThrow(`BLACKLISTED:bl-libonly01 in ${libraryList}`);
+    expect(() => assertNotBlacklistedInWiki(library, [`The ${PROJECT_PHRASE} holds.`])).not.toThrow();
+  });
+
   it('writes a library entry that neither list names while both lists exist', () => {
     writeLibraryList([libraryEntry('bl-libonly01', LIBRARY_PHRASE)]);
     addBlacklistEntry(project, { pattern: PROJECT_PHRASE, kind: 'substring', reason: 'test' });

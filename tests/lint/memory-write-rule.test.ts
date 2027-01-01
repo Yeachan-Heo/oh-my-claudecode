@@ -79,8 +79,10 @@ describe('memory write rule copies', () => {
     );
   });
 
-  it('sends the findings of a background subagent to the main session', () => {
-    expect(MEMORY_WRITE_RULE).toContain('from the report of a background subagent the main session takes them itself.');
+  it('gives the tags of a background subagent to the main session when the plugin is not installed', () => {
+    expect(MEMORY_WRITE_RULE).toContain(
+      "OMC writes a foreground subagent's tags to working notes; with the plugin, a background one's too. Otherwise the main session takes them itself.",
+    );
   });
 
   it('tells the skill to replace a Claude Code note with expected_sha256', () => {

@@ -200,7 +200,10 @@ const SCENARIOS: Scenario[] = [
   { id: 'deck-idle', script: 'session-events.mjs', args: ['deck'], payload: { hook_event_name: 'Notification', notification_type: 'idle_prompt', message: 'Claude is waiting for your input' } },
   { id: 'ptv-bash', script: 'post-tool-verifier.mjs', payload: post('Bash', { command: 'npm test' }, { stdout: 'Tests 3 passed', stderr: '', interrupted: false, isImage: false }) },
   { id: 'ptv-edit', script: 'post-tool-verifier.mjs', payload: post('Edit', { file_path: '$PROJ/src/a.ts', old_string: '1', new_string: '2' }, { filePath: '$PROJ/src/a.ts', oldString: '1', newString: '2', structuredPatch: [] }) },
-  { id: 'ptv-agent-remember', script: 'post-tool-verifier.mjs', payload: post('Agent', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix' }, { content: [{ type: 'text', text: 'Done. <remember>tests live in src</remember>' }], totalTokens: 12000, totalToolUseCount: 4, totalDurationMs: 9000 }) },
+  // The remember tags of a subagent report are saved by the SubagentStop hook, so the stop is the scenario that writes the note.
+  { id: 'sa-stop-remember', script: 'subagent-tracker.mjs', args: ['stop'], payload: { hook_event_name: 'SubagentStop', agent_id: 'agent-remember', agent_type: 'oh-my-claudecode:executor', last_assistant_message: 'Done. <remember>tests live in src</remember>', stop_hook_active: false }, check: (direct) => {
+    expect(direct.changes.some(change => change.includes('.omc/notepad.md'))).toBe(true);
+  } },
   {
     id: 'rules-edit-formatter-off',
     script: 'post-tool-rules-injector.mjs',

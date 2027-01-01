@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
+import Database from 'better-sqlite3';
 import {
   memoryDiagnoseCommand,
   memoryForgetCommand,
@@ -12,7 +13,9 @@ import {
   memorySearchCommand,
   memoryStatusCommand,
 } from '../memory.js';
-import { readPage, writePage } from '../../../hooks/wiki/storage.js';
+import { readPage, serializePage, writePage } from '../../../hooks/wiki/storage.js';
+import { globalIndexPath, openMemoryIndex, searchGlobalLibrary } from '../../../hooks/wiki/memory-index.js';
+import { memoryEgress } from '../../../lib/external-policy.js';
 import { WIKI_SCHEMA_VERSION } from '../../../hooks/wiki/types.js';
 import { saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { approveGlobalEntry } from '../../../features/memory/approvals.js';
@@ -20,6 +23,11 @@ import { readEntry } from '../../../features/memory/entries.js';
 import { globalWikiOf } from '../../../features/memory/global.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { clearSecurityConfigCache } from '../../../lib/security-config.js';
+
+vi.mock('../../../hooks/wiki/memory-index.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../hooks/wiki/memory-index.js')>();
+  return { ...actual, openMemoryIndex: vi.fn(actual.openMemoryIndex) };
+});
 
 const ENV_KEYS = [
   'OMC_HOME', 'OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_MEMORY_SCOPE', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV',
@@ -42,6 +50,20 @@ function capture(): Captured {
       error: (message?: unknown) => { errors.push(String(message ?? '')); },
     },
   };
+}
+
+/** A page of the global library, written by hand under the given OMC_HOME: the library is read-only for OMC. */
+function addLibraryPage(home: string): void {
+  const dir = join(home, 'global-memory', 'wiki');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'shared-runbook.md'), serializePage({
+    filename: 'shared-runbook.md',
+    frontmatter: {
+      title: 'Shared runbook', tags: [], created: '2027-01-01T00:00:00.000Z', updated: '2027-01-01T00:00:00.000Z',
+      sources: [], links: [], category: 'reference', confidence: 'medium', schemaVersion: WIKI_SCHEMA_VERSION,
+    },
+    content: '\nRotate the shared gateway token quarterly.\n',
+  }));
 }
 
 describe('omc memory subcommands', () => {
@@ -127,6 +149,24 @@ describe('omc memory subcommands', () => {
 
     expect(code).toBe(1);
     expect(out.errors.join('\n')).toContain('omc memory diagnose');
+  });
+
+  it('index returns 1 and says the index is busy while another process holds its file', async () => {
+    page('a-page.md', []);
+    await memoryIndexCommand(root, {}, capture().logger);
+    expect(existsSync(indexPath())).toBe(true);
+    const holder = new Database(indexPath());
+    holder.exec('BEGIN EXCLUSIVE');
+    const out = capture();
+    try {
+      const code = await memoryIndexCommand(root, {}, out.logger);
+
+      expect(code).toBe(1);
+      expect(out.errors.join('\n')).toContain('memory index is busy');
+    } finally {
+      holder.exec('ROLLBACK');
+      holder.close();
+    }
   });
 
   it('status and diagnose report the index as unavailable, and do not throw, when memory.db exists and FTS5 is missing', async () => {
@@ -405,6 +445,104 @@ describe('omc memory subcommands', () => {
       expect(out.lines.slice(-6).join('\n')).toContain('vectors: model-two');
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it('index --force rebuilds the library index too, and clears its vector pause', async () => {
+    const server = createServer((req, res) => {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        const { input } = JSON.parse(body) as { input: string[] };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: input.map((_, index) => ({ index, embedding: [1, 0, 0] })) }));
+      });
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    const omcHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-cli-omc-')));
+    process.env.OMC_HOME = omcHome;
+    try {
+      addLibraryPage(omcHome);
+      process.env.OMC_EMBED_URL = `http://127.0.0.1:${port}`;
+      process.env.OMC_EMBED_MODEL = 'model-one';
+      page('a-page.md', []);
+      await searchGlobalLibrary('gateway', { limit: 5, egress: memoryEgress(root, root) });
+
+      process.env.OMC_EMBED_MODEL = 'model-two';
+      const before = capture();
+      await memoryStatusCommand(root, before.logger);
+      expect(before.lines).toContain('library vectors: paused (stored model-one, configured model-two)');
+
+      const out = capture();
+      expect(await memoryIndexCommand(root, { force: true }, out.logger)).toBe(0);
+      expect(out.lines.some(line => line.startsWith('library index: indexed '))).toBe(true);
+      const after = capture();
+      await memoryStatusCommand(root, after.logger);
+      expect(after.lines).toContain('library vectors: model-two');
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      rmSync(omcHome, { recursive: true, force: true });
+    }
+  });
+
+  it('index --force names the library index as busy, and still reports the project index', async () => {
+    const omcHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-cli-omc-')));
+    process.env.OMC_HOME = omcHome;
+    try {
+      addLibraryPage(omcHome);
+      page('a-page.md', []);
+      await searchGlobalLibrary('gateway', { limit: 5 });
+      const holder = new Database(globalIndexPath());
+      holder.exec('BEGIN EXCLUSIVE');
+      try {
+        const out = capture();
+        expect(await memoryIndexCommand(root, { force: true }, out.logger)).toBe(1);
+        expect(out.lines.some(line => line.startsWith('indexed '))).toBe(true);
+        expect(out.errors.some(line => line.startsWith('library index is busy: '))).toBe(true);
+      } finally {
+        holder.exec('ROLLBACK');
+        holder.close();
+      }
+    } finally {
+      rmSync(omcHome, { recursive: true, force: true });
+    }
+  });
+
+  it('index --force names the project index when its document count fails, and still rebuilds the library', async () => {
+    const omcHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-cli-omc-')));
+    process.env.OMC_HOME = omcHome;
+    try {
+      addLibraryPage(omcHome);
+      page('a-page.md', []);
+      const counting = { db: { prepare: () => ({ get: () => { throw new Error('database is locked'); } }) }, close: vi.fn() };
+      vi.mocked(openMemoryIndex).mockImplementationOnce(async () => counting as never);
+      const out = capture();
+      expect(await memoryIndexCommand(root, { force: true }, out.logger)).toBe(1);
+      expect(out.errors.some(line => line.startsWith('memory index failed while counting its documents: '))).toBe(true);
+      expect(out.lines.some(line => line.startsWith('library index: indexed '))).toBe(true);
+    } finally {
+      rmSync(omcHome, { recursive: true, force: true });
+    }
+  });
+
+  it('search says the global library was not searched, as text and in --json, when its index cannot be opened', async () => {
+    const omcHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-cli-omc-')));
+    process.env.OMC_HOME = omcHome;
+    process.env.OMC_MEMORY_SCOPE = 'project-tagged';
+    try {
+      page('a-page.md', []);
+      // A directory where the library's index file belongs: the library cannot be opened, so its pages are missing from the answer.
+      mkdirSync(globalIndexPath(), { recursive: true });
+      const text = capture();
+      expect(await memorySearchCommand(root, 'body', {}, text.logger)).toBe(0);
+      expect(text.lines).toContain('not searched: global library');
+      const json = capture();
+      expect(await memorySearchCommand(root, 'body', { json: true }, json.logger)).toBe(0);
+      expect(JSON.parse(json.lines.join('\n'))).toMatchObject({ unanswered: ['global'] });
+    } finally {
+      rmSync(omcHome, { recursive: true, force: true });
     }
   });
 

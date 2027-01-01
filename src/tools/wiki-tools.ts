@@ -435,12 +435,16 @@ export const wikiQueryTool: ToolDefinition<{
         }));
 
       const pausedNote = search?.vectorPaused ? 'vector_paused: true\n\n' : '';
+      // A scope that did not answer contributed no hits, so an answer without them must say so, with or without matches.
+      const unansweredNote = search?.unanswered?.length
+        ? `not searched: ${search.unanswered.map(scope => (scope === 'global' ? 'global library' : 'project index')).join(', ')}\n\n`
+        : '';
       if (matches.length === 0) {
         const searched = search ? indexedSuffix(search.searched) : searchedSuffix(root, listPages(root).length);
         return {
           content: [{
             type: 'text' as const,
-            text: `${pausedNote}No wiki pages match "${args.query}".${searched}${notRetainedNote(root, args)}`,
+            text: `${pausedNote}${unansweredNote}No wiki pages match "${args.query}".${searched}${notRetainedNote(root, args)}`,
           }],
         };
       }
@@ -454,7 +458,7 @@ export const wikiQueryTool: ToolDefinition<{
       return {
         content: [{
           type: 'text' as const,
-          text: `## Wiki Query: "${args.query}"\n\n${pausedNote}${matches.length} results:\n\n${results.join('\n\n')}${notRetainedNote(root, args)}`,
+          text: `## Wiki Query: "${args.query}"\n\n${pausedNote}${unansweredNote}${matches.length} results:\n\n${results.join('\n\n')}${notRetainedNote(root, args)}`,
         }],
       };
     } catch (error) {
@@ -942,10 +946,11 @@ export const wikiReadIndexTool: ToolDefinition<typeof wikiReadIndexSchema> = {
           isError: true,
         };
       }
+      const updated = new Date(doc.updatedAt);
       return {
         content: [{
           type: 'text' as const,
-          text: `## ${doc.title}\n**Kind:** ${doc.kind} | **Origin:** ${doc.origin} | **Updated:** ${new Date(doc.updatedAt).toISOString()}\n\n${doc.content}`,
+          text: `## ${doc.title}\n**Kind:** ${doc.kind} | **Origin:** ${doc.origin} | **Updated:** ${Number.isNaN(updated.getTime()) ? 'unknown' : updated.toISOString()}\n\n${doc.content}`,
         }],
       };
     } catch (error) {

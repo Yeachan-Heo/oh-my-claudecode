@@ -52,16 +52,23 @@ afterEach(() => {
 });
 
 describe('global library', () => {
-  it('sits under OMC_HOME and names the project the writes come from', () => {
+  it('sits under OMC_HOME and, for a folder outside git, is the project of the folder', () => {
     const global = globalWikiOf(project);
 
     expect(global.wikiDir).toBe(library);
     expect(global.project).toBe(project);
   });
 
-  it('refuses a directory that cannot identify a project, such as the home directory', () => {
+  it('has no project for the home directory under OMC_MEMORY=1, and refuses an empty path', () => {
     expect(() => globalWikiOf('')).toThrow('not an empty path');
+    expect(globalWikiOf(home).project).toBeNull();
+  });
+
+  it('without OMC_MEMORY refuses the home directory, and a folder outside git is its own project', () => {
+    delete process.env.OMC_MEMORY;
+
     expect(() => globalWikiOf(home)).toThrow();
+    expect(globalWikiOf(project).project).toBe(project);
   });
 
   it('an entry written to the library is read from the library, and the project wiki stays empty', () => {

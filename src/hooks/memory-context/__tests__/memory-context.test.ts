@@ -3,27 +3,96 @@
  * shares with the recall. The real stores run: wiki pages, the approvals file, project memory and the secret store, all under a temporary home.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import fsp from 'fs/promises';
-import { realpathSync } from 'fs';
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { secretsDir, setSecret } from '../../../../scripts/lib/secret-store.mjs';
 import { approvalStorePath, approveEntry } from '../../../features/memory/approvals.js';
+import { approvableOf } from '../../../features/memory/approvable.js';
 import { readEntry } from '../../../features/memory/entries.js';
+import { NOT_REVIEWED_LABEL, notReviewedItemsOf, transitionStorePath } from '../../../features/memory/transition.js';
 import { setTunerMode } from '../../../features/tuner/state.js';
 import { recordFeedback } from '../../memory-utility/record.js';
-import { saveProjectMemory } from '../../project-memory/storage.js';
+import { getMemoryPath, saveProjectMemory } from '../../project-memory/storage.js';
 import { globalWikiDir } from '../../wiki/memory-index.js';
 import { withWikiLock, writeEnvironmentUnsafe, writePage } from '../../wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../wiki/types.js';
-import { commitSessionStartMemory } from '../../memory-recall/bridge.js';
-import { loadApprovedCandidates } from '../../memory-recall/candidates.js';
+import { commitSessionStartMemory, sessionStartMemory } from '../../memory-recall/bridge.js';
+import { loadApprovedCandidates, sha256Of } from '../../memory-recall/candidates.js';
 import { postCompactClear, runRecall } from '../../memory-recall/recall.js';
 import { readState } from '../../memory-recall/state.js';
+import { addWorkingMemoryEntry, readNotepad, setPriorityContext } from '../../notepad/index.js';
 import { composeMemoryContext, START_LIMITS, type MemoryBlockKind, type MemoryContext } from '../index.js';
-import { charsOf, selectBlock, type BlockItem } from '../select.js';
+import { charsOf, entryItems, otherSessionsNote, selectBlock, type BlockItem } from '../select.js';
+
+// Counts the project resolutions of a call, the reads of one start, and makes the memory module fail. The real functions run.
+const resolutions = vi.hoisted(() => ({ count: 0 }));
+const reads = vi.hoisted(() => ({ memory: 0, approvals: 0, pages: 0 }));
+const failure = vi.hoisted(() => ({ on: false }));
+
+vi.mock('../../../features/memory/projects.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../features/memory/projects.js')>();
+  return {
+    ...actual,
+    resolveProject: (directory: string) => {
+      resolutions.count += 1;
+      return actual.resolveProject(directory);
+    },
+  };
+});
+
+vi.mock('../../project-memory/storage.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../project-memory/storage.js')>();
+  return {
+    ...actual,
+    loadProjectMemory: (...args: Parameters<typeof actual.loadProjectMemory>) => {
+      reads.memory += 1;
+      return actual.loadProjectMemory(...args);
+    },
+  };
+});
+
+vi.mock('../../../features/memory/approvals.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../features/memory/approvals.js')>();
+  return {
+    ...actual,
+    approvedHashesOf: (...args: Parameters<typeof actual.approvedHashesOf>) => {
+      reads.approvals += 1;
+      return actual.approvedHashesOf(...args);
+    },
+    approvedHashesUnder: (...args: Parameters<typeof actual.approvedHashesUnder>) => {
+      reads.approvals += 1;
+      return actual.approvedHashesUnder(...args);
+    },
+  };
+});
+
+vi.mock('../../wiki/storage.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../wiki/storage.js')>();
+  return {
+    ...actual,
+    listPages: (...args: Parameters<typeof actual.listPages>) => {
+      // A string root is the project's wiki; the global library is a GlobalWiki object and is not counted.
+      if (typeof args[0] === 'string') reads.pages += 1;
+      return actual.listPages(...args);
+    },
+  };
+});
+
+// The start reaches the memory module through the bridge, which is the caller that must see its failure.
+vi.mock('../index.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../index.js')>();
+  return {
+    ...actual,
+    composeMemoryContext: async (input: Parameters<typeof actual.composeMemoryContext>[0]) => {
+      if (failure.on) throw new Error('memory module failure');
+      return actual.composeMemoryContext(input);
+    },
+  };
+});
 
 const OLD = '2000-01-01T00:00:00.000Z';
 const OMIT_LINE = 'memory items omitted; use recall_search';
@@ -32,6 +101,7 @@ const MEMORY_ON = { OMC_MEMORY: '1', OMC_MEMORY_RECALL: 'on' };
 const HOUR_MS = 60 * 60 * 1000;
 const ENV_KEYS = [
   'HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR', 'OMC_MEMORY', 'OMC_MEMORY_RECALL', 'OMC_MEMORY_UTILITY', 'OMC_HOME', 'OMC_ENABLE_TOOLS',
+  'OMC_JEV_LOG_DIR', 'OMC_OFF_RECORD',
 ] as const;
 
 let root: string;
@@ -113,6 +183,14 @@ function setMemory(on: boolean): void {
   else delete process.env.OMC_MEMORY;
 }
 
+/** Marks the test session off-record the way the prompt `omc: off-record` does: an empty marker file in the Jev log directory. */
+function markOffRecord(sessionId = SESSION): void {
+  const jevDir = path.join(home, 'jev');
+  mkdirSync(path.join(jevDir, 'off-record'), { recursive: true });
+  writeFileSync(path.join(jevDir, 'off-record', sessionId), '');
+  process.env.OMC_JEV_LOG_DIR = jevDir;
+}
+
 /** The text of all blocks of a start, in order. */
 function textOf(start: MemoryContext): string {
   return start.blocks.map(block => block.text).join('\n');
@@ -175,6 +253,26 @@ describe('selectBlock', () => {
   });
 });
 
+describe('selectBlock with a trailer', () => {
+  it('keeps the trailer line last and does not count it among the items left out', () => {
+    const items: BlockItem[] = Array.from({ length: 10 }, () => ({ line: 'x'.repeat(20) }));
+    const block = selectBlock(items, 120, 'waiting: 2 items');
+    const lines = block.text.split('\n');
+    expect(lines[lines.length - 1]).toBe('waiting: 2 items');
+    expect(lines[lines.length - 2]).toMatch(/^\d+ memory items omitted; use recall_search$/);
+    expect(block.omitted).toBe(10 - (lines.length - 2));
+    expect(charsOf(block.text)).toBeLessThanOrEqual(120);
+  });
+});
+
+describe('selectBlock with a trailer that does not fit the count', () => {
+  it('keeps the trailer when the line that counts the items left out does not fit', () => {
+    const trailer = 'x'.repeat(19);
+    const block = selectBlock([{ line: 'a'.repeat(30) }, { line: 'b'.repeat(30) }], 40, trailer);
+    expect(block).toEqual({ text: trailer, omitted: 2 });
+  });
+});
+
 describe('composeMemoryContext at the start, with OMC_MEMORY=1', () => {
   beforeEach(() => setMemory(true));
 
@@ -213,6 +311,20 @@ describe('composeMemoryContext at the start, with OMC_MEMORY=1', () => {
     expect(textOf(start)).not.toContain('wiki:deploy');
   });
 
+  it('says in the waiting line that the approvals cannot be read, and leaves out the approved rules and pages', async () => {
+    const directive = { id: 'd1', timestamp: 1, directive: 'Use tabs', context: '', source: 'explicit' as const, priority: 'high' as const };
+    writePage(root, pageOf('deploy.md', 'Deploy', 'Deploy notes in full.', { recall_summary: 'Deploy only on Thursday' }));
+    approve('deploy.md');
+    await saveProjectMemory(root, projectMemory({ userDirectives: [directive] }));
+    const approvable = approvableOf({ kind: 'directive', directive });
+    approveEntry(root, approvable.entryId, approvable.sha256);
+    await fsp.writeFile(approvalStorePath(), '{not json');
+    const start = await startOf();
+    expect(start.waitingLine).toBe('Approvals cannot be read; approved rules and pages are left out. Run "omc memory status".');
+    expect(blockOf(start, 'rules')).toBe('');
+    expect(textOf(start)).not.toContain('wiki:deploy');
+  });
+
   it('shows the same approved pages as the recall does', async () => {
     writePage(root, pageOf('deploy.md', 'Deploy', 'Deploy notes in full.', { recall_summary: 'Deploy only on Thursday' }));
     writePage(root, pageOf('release.md', 'Release', 'Release notes in full.', { recall_summary: 'Release on Monday' }));
@@ -225,7 +337,7 @@ describe('composeMemoryContext at the start, with OMC_MEMORY=1', () => {
     expect(text).not.toContain('(wiki:release)');
   });
 
-  it('shows a waiting correction of a rule, marked, only while the tuner is on', async () => {
+  it('never shows a waiting correction of a rule: the rule shows its own text, and the line counts the corrections', async () => {
     await saveProjectMemory(root, projectMemory({
       userDirectives: [{
         id: 'd1',
@@ -238,35 +350,13 @@ describe('composeMemoryContext at the start, with OMC_MEMORY=1', () => {
     }));
     setTunerMode(root, 'on');
     const on = await startOf();
-    expect(blockOf(on, 'rules')).toContain('- critical (provisional): Use spaces [directive:1]');
-    expect(blockOf(on, 'rules')).not.toContain('Use tabs');
+    expect(blockOf(on, 'rules')).toContain(`- critical (${NOT_REVIEWED_LABEL}): Use tabs [directive:1]`);
+    expect(blockOf(on, 'rules')).not.toContain('Use spaces');
 
     setTunerMode(root, 'off');
     const off = await startOf();
-    expect(blockOf(off, 'rules')).toContain('- critical: Use tabs [directive:1]');
-    expect(blockOf(off, 'rules')).not.toContain('(provisional)');
-    expect(blockOf(off, 'rules')).toContain('1 corrections await review (used only while the tuner is on)');
-  });
-
-  it('marks the correction of each directive by its own id when two directives have the same text', async () => {
-    await saveProjectMemory(root, projectMemory({
-      userDirectives: [
-        {
-          id: 'd1',
-          timestamp: 1,
-          directive: 'Use tabs',
-          source: 'explicit',
-          priority: 'high',
-          provisional: { id: 'prv-00000001', text: 'Use spaces', evidence: 'we use spaces now', proposedAt: 2 },
-        },
-        { id: 'd2', timestamp: 2, directive: 'Use tabs', source: 'explicit', priority: 'normal' },
-      ],
-    }));
-    setTunerMode(root, 'on');
-    const on = await startOf();
-    expect(blockOf(on, 'rules')).toContain('- critical (provisional): Use spaces [directive:1]');
-    expect(blockOf(on, 'rules')).toContain('- note: Use tabs [directive:2]');
-    expect(blockOf(on, 'rules')).not.toContain('(provisional): Use spaces [directive:2]');
+    expect(blockOf(off, 'rules')).not.toContain('Use spaces');
+    expect(blockOf(off, 'rules')).toContain('1 corrections await review (not shown)');
   });
 
   it('shows a rule by its id when its text does not fit the rules block', async () => {
@@ -290,7 +380,7 @@ describe('composeMemoryContext at the start, with OMC_MEMORY=1', () => {
       userDirectives: [...older, { id: 'new', timestamp: 100, directive: 'Release freeze applies to main', source: 'explicit', priority: 'high' }],
     }));
     const start = await startOf();
-    expect(blockOf(start, 'rules')).toContain('- critical: Release freeze applies to main [directive:100]');
+    expect(blockOf(start, 'rules')).toContain(`- critical (${NOT_REVIEWED_LABEL}): Release freeze applies to main [directive:100]`);
     expect(blockOf(start, 'rules')).not.toContain('Old rule 0');
   });
 
@@ -323,9 +413,9 @@ describe('composeMemoryContext at the start, with OMC_MEMORY=1', () => {
       })),
     }));
     const text = blockOf(await startOf(), 'rules');
-    expect(text).toContain('- note [env]: Note env fact');
-    expect(text).toContain('- note [deploy]: Note deploy fact');
-    expect(text).toContain('- note [test]: Note test fact');
+    expect(text).toContain(`- note [env] (${NOT_REVIEWED_LABEL}): Note env fact`);
+    expect(text).toContain(`- note [deploy] (${NOT_REVIEWED_LABEL}): Note deploy fact`);
+    expect(text).toContain(`- note [test] (${NOT_REVIEWED_LABEL}): Note test fact`);
     expect(text).not.toContain('Note other fact');
   });
 
@@ -347,7 +437,7 @@ describe('composeMemoryContext at the start, with OMC_MEMORY=1', () => {
     const text = blockOf(await startOf(), 'rules');
     const lines = text.split('\n');
     expect(text).toContain('[directive:3]');
-    expect(lines[lines.length - 1]).toBe('- 1 corrections await review (used only while the tuner is on)');
+    expect(lines[lines.length - 1]).toBe('- 1 corrections await review (not shown)');
     expect(text).not.toContain('omitted');
   });
 
@@ -375,6 +465,7 @@ describe('composeMemoryContext at the start, with OMC_MEMORY=1', () => {
     writePage(root, pageOf('unapproved.md', 'Unapproved', 'Unapproved notes.', { recall_summary: 'Unapproved on Monday' }));
     const start = await startOf();
     expect(start.waiting).toBe(2);
+    expect(start.waitingLine).toContain('omc memory review');
     expect(start.shown.map(page => page.id)).toEqual(['wiki:approved']);
   });
 
@@ -564,15 +655,29 @@ describe('composeMemoryContext at the start, with OMC_MEMORY=1', () => {
     expect(readState(root, clearSession).injected['wiki:deploy']?.moment).toBeUndefined();
   });
 
-  it('shows a conflicted directive and note, as the project summary does', async () => {
+  it('shows a conflicted directive or note that is on the not-reviewed list, labelled, and records neither', async () => {
     const written = Date.now() - 2 * HOUR_MS;
     await saveProjectMemory(root, projectMemory({
       userDirectives: [{ id: 'd1', timestamp: 1, directive: 'Deploy only on Thursdays', source: 'explicit', priority: 'high', conflicted: true }],
       customNotes: [{ timestamp: written, source: 'manual', category: 'deploy', content: 'Deploy notes fact', conflicted: true }],
     }));
+    const start = await startOf();
+    expect(blockOf(start, 'rules')).toContain(`- critical (${NOT_REVIEWED_LABEL}): Deploy only on Thursdays [directive:1]`);
+    expect(blockOf(start, 'rules')).toContain(`- note [deploy] (${NOT_REVIEWED_LABEL}): Deploy notes fact [note:${written}]`);
+    expect(start.shown).toEqual([]);
+  });
+
+  it('labels an automatic note in the rules block, and a manual note the start has not reviewed', async () => {
+    const written = Date.now() - 2 * HOUR_MS;
+    await saveProjectMemory(root, projectMemory({
+      customNotes: [
+        { timestamp: written, source: 'learned', category: 'runtime', content: 'Deploy runtime pinned to Node 20' },
+        { timestamp: written + 1, source: 'manual', category: 'deploy', content: 'Deploy notes fact' },
+      ],
+    }));
     const rules = blockOf(await startOf(), 'rules');
-    expect(rules).toContain('- critical: Deploy only on Thursdays [directive:1]');
-    expect(rules).toContain('- note [deploy]: Deploy notes fact');
+    expect(rules).toContain(`- note [runtime] automatic: Deploy runtime pinned to Node 20 [note:${written}]`);
+    expect(rules).toContain(`- note [deploy] (${NOT_REVIEWED_LABEL}): Deploy notes fact [note:${written + 1}]`);
   });
 
   it('cuts a long approved page to one line, so it does not keep the pages after it out', async () => {
@@ -588,6 +693,18 @@ describe('composeMemoryContext at the start, with OMC_MEMORY=1', () => {
     expect(lines[1]).toBe('- Short (wiki:bbb-short): Short on Monday');
   });
 
+  it('keeps the pages after a long one when another item waits for approval', async () => {
+    writePage(root, pageOf('aaa-long.md', 'Long', 'Long notes in full.', { recall_summary: 'q'.repeat(2000) }));
+    writePage(root, pageOf('bbb-short.md', 'Short', 'Short notes in full.', { recall_summary: 'Short on Monday' }));
+    writePage(root, pageOf('ccc-waiting.md', 'Waiting', 'Waiting notes.', { recall_summary: 'Waiting on Tuesday' }));
+    approve('aaa-long.md');
+    approve('bbb-short.md');
+    const start = await startOf();
+    expect(start.waiting).toBe(1);
+    expect(start.shown.map(page => page.id)).toEqual(['wiki:aaa-long', 'wiki:bbb-short']);
+    expect(blockOf(start, 'pages').split('\n')[1]).toBe('- Short (wiki:bbb-short): Short on Monday');
+  });
+
   it('shows the project pages when the global library cannot be read', async () => {
     process.env.OMC_HOME = path.join(home, 'omc-home');
     await fsp.mkdir(path.dirname(globalWikiDir()), { recursive: true });
@@ -596,6 +713,222 @@ describe('composeMemoryContext at the start, with OMC_MEMORY=1', () => {
     approve('deploy.md');
     const start = await startOf();
     expect(blockOf(start, 'pages')).toContain('(wiki:deploy): Deploy only on Thursday');
+  });
+});
+
+describe('rules and pages the start records as shown', () => {
+  beforeEach(() => setMemory(true));
+  const NOTE_AT = Date.now() - 2 * HOUR_MS;
+  const note = { timestamp: NOTE_AT, source: 'manual' as const, category: 'deploy', content: 'Deploy notes live in the wiki' };
+  const OTHER_TASK = 'Napisz funkcję sortującą tablicę liczb całkowitych';
+
+  /** Approves a note or a directive the way consent does: its identifier and the sha256 of the text shown. */
+  function approveRule(item: ReturnType<typeof approvableOf>): void {
+    approveEntry(root, item.entryId, item.sha256);
+  }
+
+  it('records an approved note, and a same-topic prompt in the window does not repeat it', async () => {
+    await saveProjectMemory(root, projectMemory({ customNotes: [note] }));
+    approveRule(approvableOf({ kind: 'note', note }));
+    const start = await startOf();
+    expect(blockOf(start, 'rules')).toContain(`[note:${NOTE_AT}]`);
+    expect(start.shown).toEqual([{ id: `note:${NOTE_AT}`, sha256: sha256Of(note.content), preview: note.content }]);
+    commitStart(start);
+    expect((await ask('Kiedy robimy deploy?', 'other-session')).context).toContain(`note:${NOTE_AT}`);
+    expect((await ask('Kiedy robimy deploy?')).context ?? '').not.toContain(`note:${NOTE_AT}`);
+  });
+
+  it('keeps the window for a same-topic prompt six turns after the start', async () => {
+    await saveProjectMemory(root, projectMemory({ customNotes: [note] }));
+    approveRule(approvableOf({ kind: 'note', note }));
+    commitStart(await startOf());
+    for (let turn = 0; turn < 6; turn += 1) await ask(OTHER_TASK);
+    expect((await ask('Kiedy robimy deploy?')).context ?? '').not.toContain(`note:${NOTE_AT}`);
+  });
+
+  it('records an automatic note with its label in the preview, and its text as the sum', async () => {
+    const learned = { timestamp: NOTE_AT + 20, source: 'learned' as const, category: 'runtime', content: 'Deploy runtime pinned to Node 20' };
+    await saveProjectMemory(root, projectMemory({ customNotes: [learned] }));
+    const start = await startOf();
+    expect(start.shown).toEqual([{
+      id: `note:${NOTE_AT + 20}`,
+      sha256: sha256Of(learned.content),
+      preview: `automatic: ${learned.content}`,
+    }]);
+    commitStart(start);
+    expect(readState(root, SESSION).injected[`note:${NOTE_AT + 20}`]).toMatchObject({
+      sha256: sha256Of(learned.content),
+      preview: `automatic: ${learned.content}`,
+    });
+  });
+
+  it('does not record a note without approval, or one whose approved text has changed', async () => {
+    await saveProjectMemory(root, projectMemory({ customNotes: [note] }));
+    const start = await startOf();
+    expect(blockOf(start, 'rules')).toContain(`[note:${NOTE_AT}]`);
+    expect(start.shown).toEqual([]);
+    approveRule(approvableOf({ kind: 'note', note }));
+    await saveProjectMemory(root, projectMemory({ customNotes: [{ ...note, content: 'Deploy notes moved to the repository' }] }));
+    expect((await startOf()).shown).toEqual([]);
+  });
+
+  it('does not show or record a conflicted note, even when it was approved before', async () => {
+    await saveProjectMemory(root, projectMemory({ customNotes: [note] }));
+    approveRule(approvableOf({ kind: 'note', note }));
+    await saveProjectMemory(root, projectMemory({ customNotes: [{ ...note, conflicted: true }] }));
+    const start = await startOf();
+    expect(blockOf(start, 'rules')).toBe('');
+    expect(start.shown).toEqual([]);
+  });
+
+  it('does not record an approved directive that is shown only by its id line', async () => {
+    const directive = {
+      id: 'dir-long', timestamp: NOTE_AT, directive: `Deploy ${'only on Thursdays '.repeat(40)}`, context: '', source: 'explicit' as const, priority: 'high' as const,
+    };
+    await saveProjectMemory(root, projectMemory({ userDirectives: [directive] }));
+    approveRule(approvableOf({ kind: 'directive', directive }));
+    const start = await startOf();
+    expect(blockOf(start, 'rules')).toBe(`- [directive:${NOTE_AT}]`);
+    expect(start.shown).toEqual([]);
+  });
+});
+
+describe('rules the start has not reviewed', () => {
+  beforeEach(() => setMemory(true));
+  const WRITTEN = Date.now() - 2 * HOUR_MS;
+  const directive = { id: 'd1', timestamp: WRITTEN, directive: 'Use tabs', context: '', source: 'explicit', priority: 'high' } as const;
+  const note = { timestamp: WRITTEN + 1, source: 'manual' as const, category: 'style', content: 'Keep lines short' };
+
+  it('an old user sees the rules it had before the change, labelled, and records none of them', async () => {
+    await saveProjectMemory(root, projectMemory({ userDirectives: [directive], customNotes: [note] }));
+    const start = await startOf();
+    expect(blockOf(start, 'rules')).toContain(`- critical (${NOT_REVIEWED_LABEL}): Use tabs [directive:${WRITTEN}]`);
+    expect(blockOf(start, 'rules')).toContain(`- note [style] (${NOT_REVIEWED_LABEL}): Keep lines short [note:${WRITTEN + 1}]`);
+    expect(start.shown).toEqual([]);
+  });
+
+  it('a rule whose text changed leaves the list: it is not shown, and it is counted as waiting', async () => {
+    await saveProjectMemory(root, projectMemory({ userDirectives: [directive] }));
+    expect(blockOf(await startOf(), 'rules')).toContain(`(${NOT_REVIEWED_LABEL})`);
+
+    await saveProjectMemory(root, projectMemory({ userDirectives: [{ ...directive, directive: 'Use spaces' }] }));
+    const start = await startOf();
+    expect(blockOf(start, 'rules')).toBe('');
+    expect(start.waiting).toBe(1);
+    expect(start.waitingLine).toBe('[Memory: 1 item waits for approval; review them with `omc memory review`.]');
+    expect(textOf(start)).not.toContain('[Memory:');
+  });
+
+  it('a new user sees nothing unapproved: a rule written after the list was taken is hidden and waits', async () => {
+    expect((await startOf()).waiting).toBe(0);
+    await saveProjectMemory(root, projectMemory({ userDirectives: [directive], customNotes: [note] }));
+    const start = await startOf();
+    expect(blockOf(start, 'rules')).toBe('');
+    expect(start.shown).toEqual([]);
+    expect(start.waiting).toBe(2);
+  });
+
+  it('an approved rule is shown without the label, and is recorded', async () => {
+    await saveProjectMemory(root, projectMemory({ userDirectives: [directive] }));
+    approveEntry(root, approvableOf({ kind: 'directive', directive }).entryId, approvableOf({ kind: 'directive', directive }).sha256);
+    const start = await startOf();
+    expect(blockOf(start, 'rules')).toContain(`- critical: Use tabs [directive:${WRITTEN}]`);
+    expect(start.shown.map(item => item.id)).toEqual([`directive:${WRITTEN}`]);
+  });
+
+  it('a conflicted rule written after the list was taken stays hidden, as any other unapproved rule does', async () => {
+    expect((await startOf()).waiting).toBe(0);
+    await saveProjectMemory(root, projectMemory({ userDirectives: [{ ...directive, conflicted: true }] }));
+    const start = await startOf();
+    expect(blockOf(start, 'rules')).toBe('');
+    expect(start.shown).toEqual([]);
+  });
+
+  it('an off-record start shows the same not-reviewed rules as a start, and writes no not-reviewed list', async () => {
+    const OFF_SESSION = 'session-off-record-list';
+    markOffRecord(OFF_SESSION);
+    await saveProjectMemory(root, projectMemory({ userDirectives: [directive], customNotes: [note] }));
+    const offStart = await startOf(undefined, OFF_SESSION);
+    expect(existsSync(transitionStorePath())).toBe(false);
+    expect(blockOf(offStart, 'rules')).toContain(`- critical (${NOT_REVIEWED_LABEL}): Use tabs [directive:${WRITTEN}]`);
+    expect(blockOf(offStart, 'rules')).toContain(`- note [style] (${NOT_REVIEWED_LABEL}): Keep lines short [note:${WRITTEN + 1}]`);
+    expect(offStart.shown).toEqual([]);
+    expect(offStart.waiting).toBe(2);
+
+    const start = await startOf();
+    expect(blockOf(start, 'rules')).toBe(blockOf(offStart, 'rules'));
+    expect(start.waiting).toBe(2);
+  });
+
+  it('an off-record start still shows an approved rule, and records nothing of the list', async () => {
+    markOffRecord();
+    await saveProjectMemory(root, projectMemory({ userDirectives: [directive], customNotes: [note] }));
+    const approvable = approvableOf({ kind: 'directive', directive });
+    approveEntry(root, approvable.entryId, approvable.sha256);
+    const start = await startOf();
+    expect(existsSync(transitionStorePath())).toBe(false);
+    expect(blockOf(start, 'rules')).toContain(`- critical: Use tabs [directive:${WRITTEN}]`);
+    expect(blockOf(start, 'rules')).not.toContain(`(${NOT_REVIEWED_LABEL}): Use tabs`);
+    expect(blockOf(start, 'rules')).toContain(`- note [style] (${NOT_REVIEWED_LABEL}): Keep lines short [note:${WRITTEN + 1}]`);
+  });
+});
+
+describe('the not-reviewed list', () => {
+  it('resolves the project once per take', async () => {
+    await saveProjectMemory(root, projectMemory({
+      userDirectives: [{ id: 'd1', timestamp: 1, directive: 'Use tabs', source: 'explicit', priority: 'high' }],
+    }));
+    resolutions.count = 0;
+    expect(await notReviewedItemsOf(root, Date.now())).toHaveLength(1);
+    expect(resolutions.count).toBe(1);
+  });
+});
+
+describe('one read of the memory on a start', () => {
+  beforeEach(() => setMemory(true));
+
+  it('reads the project memory, the approvals and the project pages once each, on a start and on an off-record start', async () => {
+    const OFF_SESSION = 'session-one-read-off';
+    markOffRecord(OFF_SESSION);
+    await saveProjectMemory(root, projectMemory({
+      userDirectives: [{ id: 'd1', timestamp: 1, directive: 'Use tabs', source: 'explicit', priority: 'high' }],
+    }));
+    writePage(root, pageOf('approved.md', 'Approved', 'Approved notes.', { recall_summary: 'Approved on Monday' }));
+    approve('approved.md');
+    writePage(root, pageOf('waiting.md', 'Waiting', 'Waiting notes.', { recall_summary: 'Waiting on Tuesday' }));
+
+    for (const sessionId of [SESSION, OFF_SESSION]) {
+      reads.memory = 0;
+      reads.approvals = 0;
+      reads.pages = 0;
+      const start = await startOf(undefined, sessionId);
+      expect({ ...reads }).toEqual({ memory: 1, approvals: 1, pages: 1 });
+      expect(start.shown.map(page => page.id)).toEqual(['wiki:approved']);
+      expect(start.waiting).toBe(2);
+    }
+  });
+});
+
+describe('sessionStartMemory', () => {
+  beforeEach(() => setMemory(true));
+
+  it('answers with an object, also with no rules, and with null when the memory module fails', async () => {
+    expect(await sessionStartMemory({ cwd: root, sessionId: SESSION })).toEqual({ blocks: [], shown: [], waiting: 0, waitingLine: null, working: null });
+    failure.on = true;
+    try {
+      expect(await sessionStartMemory({ cwd: root, sessionId: SESSION })).toBeNull();
+    } finally {
+      failure.on = false;
+    }
+  });
+
+  it('fails the start, and leaves the recall alone, when the project memory file is there but cannot be read', async () => {
+    const memoryFile = getMemoryPath(root);
+    mkdirSync(path.dirname(memoryFile), { recursive: true });
+    writeFileSync(memoryFile, '{not json');
+    await expect(startOf()).rejects.toThrow('the project memory file cannot be read');
+    expect(await sessionStartMemory({ cwd: root, sessionId: SESSION })).toBeNull();
+    await expect(loadApprovedCandidates(root, Date.now(), { OMC_MEMORY: '1' })).resolves.toEqual([]);
   });
 });
 
@@ -613,5 +946,128 @@ describe('composeMemoryContext at the start, without OMC_MEMORY=1', () => {
     expect(start.waiting).toBe(0);
     commitStart(start);
     expect(readState(root, SESSION).injected).toEqual({});
+  });
+});
+
+describe('Working Memory entries after a compaction', () => {
+  const entry = (timestamp: string, content: string) => ({ timestamp, content });
+  const TIME = '2027-01-01 10:00';
+
+  it('shows the newest entries first and counts the ones that do not fit', () => {
+    const items = entryItems([
+      entry(TIME, 'newest note'),
+      entry(TIME, 'older note'),
+      entry(TIME, 'oldest note'),
+    ]);
+
+    const block = selectBlock(items, 80);
+    expect(block.text).toBe(`- ${TIME} newest note\n2 memory items omitted; use recall_search`);
+    expect(block.omitted).toBe(2);
+  });
+
+  it('turns line breaks inside an entry into one line', () => {
+    const [item] = entryItems([entry(TIME, 'first line\nsecond line\n\nthird')]);
+
+    expect(item.line).toBe(`- ${TIME} first line / second line / third`);
+    expect(item.line).not.toMatch(/\n/);
+  });
+
+  it('says an entry too long to show is too long, and keeps its time', () => {
+    const items = entryItems([entry(TIME, 'a long note '.repeat(30))]);
+    const line = `- ${TIME} (too long to show; read it with notepad_read)`;
+
+    expect(items[0].idLine).toBe(line);
+    expect(selectBlock(items, charsOf(line)).text).toBe(line);
+  });
+
+  it('ends the block with the count of entries of other or unknown sessions', () => {
+    const items = entryItems([entry(TIME, 'mine')]);
+    const trailer = '2 working notes of other or unknown sessions are not shown; read them with notepad_read';
+
+    expect(otherSessionsNote(2)).toBe(trailer);
+    expect(selectBlock(items, 500, trailer).text).toBe(`- ${TIME} mine\n${trailer}`);
+  });
+});
+
+describe('the working notes of a compaction start', () => {
+  beforeEach(() => setMemory(true));
+  const OTHER = 'session-other-working';
+
+  it('shows this session\'s notes after a compaction, newest first, and no other session\'s', async () => {
+    addWorkingMemoryEntry(root, 'OTHER-SESSION-NOTE', OTHER);
+    addWorkingMemoryEntry(root, 'older note mine', SESSION);
+    addWorkingMemoryEntry(root, 'NEWER-NOTE-MINE', SESSION);
+    const text = (await startOf('compact')).working ?? '';
+    expect(text.indexOf('NEWER-NOTE-MINE')).toBeGreaterThan(-1);
+    expect(text.indexOf('older note mine')).toBeGreaterThan(text.indexOf('NEWER-NOTE-MINE'));
+    expect(text).not.toContain('OTHER-SESSION-NOTE');
+  });
+
+  it('shows no working notes at an ordinary start, after a clear, or without OMC_MEMORY=1', async () => {
+    addWorkingMemoryEntry(root, 'mine at startup', SESSION);
+    expect((await startOf(undefined)).working).toBeNull();
+    expect((await startOf('startup')).working).toBeNull();
+    expect((await startOf('resume')).working).toBeNull();
+    expect((await startOf('clear')).working).toBeNull();
+    setMemory(false);
+    expect((await startOf('compact')).working).toBeNull();
+  });
+
+  it('keeps the notes within the working limit and counts the ones left out', async () => {
+    for (let i = 0; i < 40; i += 1) addWorkingMemoryEntry(root, `note number ${i} with some padding text`, SESSION);
+    const text = (await startOf('compact')).working ?? '';
+    expect(charsOf(text)).toBeLessThanOrEqual(START_LIMITS.working);
+    expect(text).toContain(OMIT_LINE);
+    expect(text.split('\n')[0]).toContain('note number 39');
+  });
+
+  it('counts the notes without a session mark and does not show them', async () => {
+    addWorkingMemoryEntry(root, 'UNMARKED-NOTE');
+    addWorkingMemoryEntry(root, 'mine marked', SESSION);
+    const text = (await startOf('compact')).working ?? '';
+    expect(text).toContain('mine marked');
+    expect(text).not.toContain('UNMARKED-NOTE');
+    expect(text).toContain(otherSessionsNote(1));
+  });
+
+  it('counts the notes of other sessions together with the notes that have no mark, and shows neither', async () => {
+    addWorkingMemoryEntry(root, 'OTHER-COUNTED-NOTE', OTHER);
+    addWorkingMemoryEntry(root, 'UNMARKED-COUNTED-NOTE');
+    addWorkingMemoryEntry(root, 'mine counted', SESSION);
+    const text = (await startOf('compact')).working ?? '';
+    expect(text).toContain('mine counted');
+    expect(text).toContain('2 working notes of other or unknown sessions are not shown; read them with notepad_read');
+    expect(text).not.toContain('OTHER-COUNTED-NOTE');
+    expect(text).not.toContain('UNMARKED-COUNTED-NOTE');
+  });
+
+  it('leaves out a note that the Priority Context already shows', async () => {
+    addWorkingMemoryEntry(root, 'SHOWN-IN-PRIORITY', SESSION);
+    setPriorityContext(root, 'SHOWN-IN-PRIORITY');
+    addWorkingMemoryEntry(root, 'NOT-SHOWN-ELSEWHERE', SESSION);
+    const text = (await startOf('compact')).working ?? '';
+    expect(text).toContain('NOT-SHOWN-ELSEWHERE');
+    expect(text).not.toContain('SHOWN-IN-PRIORITY');
+  });
+
+  it('leaves out a note that repeats a Priority Context of several lines as a whole', async () => {
+    setPriorityContext(root, 'FIRST-PRIORITY-LINE\nSECOND-PRIORITY-LINE');
+    addWorkingMemoryEntry(root, 'FIRST-PRIORITY-LINE\nSECOND-PRIORITY-LINE', SESSION);
+    addWorkingMemoryEntry(root, 'NOT-SHOWN-ELSEWHERE-TWO', SESSION);
+    const text = (await startOf('compact')).working ?? '';
+    expect(text).toContain('NOT-SHOWN-ELSEWHERE-TWO');
+    expect(text).not.toContain('FIRST-PRIORITY-LINE');
+  });
+
+  it('shows the same notes off-record and writes nothing', async () => {
+    addWorkingMemoryEntry(root, 'OFF-RECORD-NOTE', SESSION);
+    await saveProjectMemory(root, projectMemory({
+      userDirectives: [{ id: 'd1', timestamp: 1, directive: 'Use tabs', context: '', source: 'explicit', priority: 'high' }],
+    }));
+    markOffRecord();
+    const before = readNotepad(root);
+    expect((await startOf('compact')).working ?? '').toContain('OFF-RECORD-NOTE');
+    expect(readNotepad(root)).toBe(before);
+    expect(existsSync(transitionStorePath())).toBe(false);
   });
 });

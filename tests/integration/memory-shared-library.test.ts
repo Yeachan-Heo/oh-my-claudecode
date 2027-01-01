@@ -121,13 +121,13 @@ describe('the shared library across two projects', () => {
     expect(saved.scope).toBe('global');
     expect(saved.approved).toBe(false);
 
-    expect(memoryStatus(alfa, process.env).counts.waitingForConsentGlobal).toEqual([saved.id]);
-    expect(memoryStatus(beta, process.env).counts.waitingForConsentGlobal).toEqual([saved.id]);
+    expect((await memoryStatus(alfa, process.env)).counts.waitingForConsentGlobal).toEqual([saved.id]);
+    expect((await memoryStatus(beta, process.env)).counts.waitingForConsentGlobal).toEqual([saved.id]);
     expect((await hintsIn(beta)).some((text) => text.includes(DECISION))).toBe(false);
 
     approveLibraryEntry(saved.id);
 
-    expect(memoryStatus(beta, process.env).counts.waitingForConsentGlobal).toEqual([]);
+    expect((await memoryStatus(beta, process.env)).counts.waitingForConsentGlobal).toEqual([]);
     expect((await hintsIn(beta)).some((text) => text.includes(DECISION))).toBe(true);
     expect(await searchFrom(beta)).toContain('300 seconds');
   });
@@ -138,14 +138,14 @@ describe('the shared library across two projects', () => {
     expect((await hintsIn(beta)).some((text) => text.includes(DECISION))).toBe(true);
 
     appendFileSync(join(getWikiDir(globalWikiOf(alfa)), saved.id), '\nAdded after the approval.\n');
-    expect(memoryStatus(beta, process.env).counts.waitingForConsentGlobal).toEqual([saved.id]);
+    expect((await memoryStatus(beta, process.env)).counts.waitingForConsentGlobal).toEqual([saved.id]);
     expect((await hintsIn(beta)).some((text) => text.includes(DECISION))).toBe(false);
 
     approveLibraryEntry(saved.id);
-    expect(memoryStatus(beta, process.env).counts.waitingForConsentGlobal).toEqual([]);
+    expect((await memoryStatus(beta, process.env)).counts.waitingForConsentGlobal).toEqual([]);
 
     expect(revokeGlobalApproval(saved.id)).toBe(true);
-    expect(memoryStatus(alfa, process.env).counts.waitingForConsentGlobal).toEqual([saved.id]);
+    expect((await memoryStatus(alfa, process.env)).counts.waitingForConsentGlobal).toEqual([saved.id]);
     expect((await hintsIn(alfa)).some((text) => text.includes(DECISION))).toBe(false);
     expect((await hintsIn(beta)).some((text) => text.includes(DECISION))).toBe(false);
   });

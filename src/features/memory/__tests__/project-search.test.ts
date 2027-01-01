@@ -1,16 +1,21 @@
 /**
  * Search of other projects' memory: nothing is opened without consent, consented results are labelled and limited to two, a
  * missing checkout is skipped, a consented index is read without being changed, the mode all keeps only pages with every query word,
- * and without SQLite the pages of a consented project are ranked from their files, and a checkout whose memory location is refused
- * is skipped alone. Each test uses its own home and state root.
+ * and without SQLite the pages of a consented project are ranked from their files, a checkout whose memory location is refused
+ * is skipped alone, and each page is labelled with whether its owner approved its text. A page changed after indexing is shown with
+ * its current text and labelled by that version's approval. A page that vanishes or changes between the two reads of one search is
+ * skipped, or shown as the version it was read as. Each test uses its own home and state root.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { sha256Hex } from '../../../hooks/wiki/history.js';
 import { memoryIndexPath, refreshIndex, searchMemoryWiki } from '../../../hooks/wiki/memory-index.js';
-import { readPageFile } from '../../../hooks/wiki/storage.js';
+import { approvalStorePath, approveEntry } from '../approvals.js';
+import { getWikiDir, readAllPages } from '../../../hooks/wiki/storage.js';
+import type { WikiPage } from '../../../hooks/wiki/types.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { wikiAddTool } from '../../../tools/wiki-tools.js';
 import { mergeMemoryResults } from '../merge-results.js';
@@ -22,9 +27,21 @@ vi.mock('../../../hooks/wiki/memory-index.js', async (importOriginal) => {
   return { ...actual, searchMemoryWiki: vi.fn(actual.searchMemoryWiki) };
 });
 
+// The test hook runs after each read of the pages of a checkout, before the search reads the page files again.
+const readHooks = vi.hoisted(() => ({
+  afterRead: null as null | ((checkout: string, pages: WikiPage[]) => void),
+}));
+
 vi.mock('../../../hooks/wiki/storage.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../hooks/wiki/storage.js')>();
-  return { ...actual, readPageFile: vi.fn(actual.readPageFile) };
+  return {
+    ...actual,
+    readAllPages: vi.fn((checkout: string) => {
+      const pages = actual.readAllPages(checkout);
+      readHooks.afterRead?.(checkout, pages);
+      return pages;
+    }),
+  };
 });
 
 // The checkout named by refused.dir has a refused memory location; every other directory keeps its real location.
@@ -73,13 +90,15 @@ beforeEach(() => {
   process.env.OMC_MEMORY_INDEX = '1';
   clearWorktreeCache();
   vi.mocked(searchMemoryWiki).mockClear();
-  vi.mocked(readPageFile).mockClear();
+  vi.mocked(readAllPages).mockClear();
+  readHooks.afterRead = null;
   refused.dir = '';
 });
 
 afterEach(() => {
   // Leave the project directory before it is removed: Windows cannot remove the current directory.
   process.chdir(originalCwd);
+  readHooks.afterRead = null;
   clearWorktreeCache();
   for (const key of ENV_KEYS) {
     if (saved[key] === undefined) delete process.env[key];
@@ -124,14 +143,14 @@ describe('searching consented projects', () => {
       const foreign = await project('foreign', 'Foreign rollout', 'Rollout of a foreign client.');
       const indexBefore = readFileSync(memoryIndexPath(foreign));
       vi.mocked(searchMemoryWiki).mockClear();
-      vi.mocked(readPageFile).mockClear();
+      vi.mocked(readAllPages).mockClear();
 
       const search = await searchConsentedProjects('rollout', { currentDirectory: current });
 
       expect(search).toEqual(NOTHING);
       expect(JSON.stringify(search)).not.toMatch(/foreign|Foreign|client/);
       expect(searchMemoryWiki).not.toHaveBeenCalled();
-      expect(readPageFile).not.toHaveBeenCalled();
+      expect(readAllPages).not.toHaveBeenCalled();
       expect(readFileSync(memoryIndexPath(foreign)).equals(indexBefore)).toBe(true);
     },
     SLOW,
@@ -230,6 +249,145 @@ describe('searching consented projects', () => {
 
       expect(search).toEqual(NOTHING);
       expect(searchMemoryWiki).not.toHaveBeenCalled();
+    },
+    SLOW,
+  );
+
+  it(
+    'labels a page of a consented project not-approved until its owner approves the text',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      const alpha = await project('alpha', 'Alpha rollout', 'Alpha rollout steps.');
+      grantProjectConsent(alpha);
+
+      const before = await searchConsentedProjects('rollout', { currentDirectory: current });
+      const entry = before.group.entries[0];
+      if (entry === undefined) throw new Error('the consented page was not found');
+      expect(entry).toMatchObject({ title: 'Alpha rollout', approved: false });
+
+      approveEntry(alpha, entry.id, entry.sha256);
+      const after = await searchConsentedProjects('rollout', { currentDirectory: current });
+
+      expect(after.group.entries).toEqual([expect.objectContaining({ id: entry.id, approved: true })]);
+    },
+    SLOW,
+  );
+
+  it(
+    'labels a page changed after indexing not-approved and shows its current text',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      const alpha = await project('alpha', 'Alpha rollout', 'Alpha rollout steps.');
+      grantProjectConsent(alpha);
+      const before = await searchConsentedProjects('rollout', { currentDirectory: current });
+      const entry = before.group.entries[0];
+      if (entry === undefined) throw new Error('the consented page was not found');
+      approveEntry(alpha, entry.id, entry.sha256);
+
+      // The owner edits the page and the index is not refreshed: the text and the approval must both come from the edited file.
+      appendFileSync(join(getWikiDir(alpha), entry.id), '\nEdited after indexing.\n');
+      const after = await searchConsentedProjects('rollout', { currentDirectory: current });
+
+      expect(after.group.entries).toEqual([expect.objectContaining({ id: entry.id, approved: false })]);
+      expect(after.group.entries[0]?.sha256).not.toBe(entry.sha256);
+      expect(after.hits.get(otherHitKey(resolveProject(alpha)?.id ?? '', entry.id))?.text).toContain('Edited after indexing.');
+    },
+    SLOW,
+  );
+
+  it(
+    'skips a page whose file vanishes between the two reads of its search and keeps the others',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      const alpha = await project('alpha', 'Alpha rollout', 'Alpha rollout steps.');
+      const added = await inDirectory(alpha, () =>
+        wikiAddTool.handler({ title: 'Alpha second rollout', content: 'Second rollout steps.', workingDirectory: alpha }));
+      expect(added.isError).toBeUndefined();
+      grantProjectConsent(alpha);
+      process.env.OMC_TEST_SQLITE_NO_FTS5 = '1';
+      let vanished = false;
+      // Only alpha is consented here, so the one read of pages is alpha's.
+      readHooks.afterRead = (_checkout, pages) => {
+        const gone = pages.find((page) => page.frontmatter.title === 'Alpha rollout');
+        if (gone === undefined) return;
+        rmSync(join(getWikiDir(alpha), gone.filename));
+        vanished = true;
+      };
+
+      const search = await searchConsentedProjects('rollout', { currentDirectory: current });
+
+      expect(vanished).toBe(true);
+      expect(search.otherProjectsSearched).toBe(true);
+      expect(search.group.entries.map((entry) => entry.title)).toEqual(['Alpha second rollout']);
+    },
+    SLOW,
+  );
+
+  it(
+    'shows a page edited between the two reads of its search as the version it was read as',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      const alpha = await project('alpha', 'Alpha rollout', 'Alpha rollout steps.');
+      grantProjectConsent(alpha);
+      const before = await searchConsentedProjects('rollout', { currentDirectory: current });
+      const entry = before.group.entries[0];
+      if (entry === undefined) throw new Error('the consented page was not found');
+      approveEntry(alpha, entry.id, entry.sha256);
+      const file = join(getWikiDir(alpha), entry.id);
+      process.env.OMC_TEST_SQLITE_NO_FTS5 = '1';
+      let edited = false;
+      // Only alpha is consented here, so the one read of pages is alpha's.
+      readHooks.afterRead = () => {
+        if (edited) return;
+        appendFileSync(file, '\nEdited between the reads.\n');
+        edited = true;
+      };
+
+      const search = await searchConsentedProjects('rollout', { currentDirectory: current });
+
+      expect(edited).toBe(true);
+      const [shown] = search.group.entries;
+      expect(shown).toMatchObject({ id: entry.id, approved: false });
+      expect(shown?.sha256).toBe(sha256Hex(readFileSync(file)));
+      expect(search.hits.get(otherHitKey(resolveProject(alpha)?.id ?? '', entry.id))?.text).toContain('Edited between the reads.');
+    },
+    SLOW,
+  );
+
+  it(
+    'labels a page approved when it is ranked from its file without an index',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      const alpha = await project('alpha', 'Alpha rollout', 'Alpha rollout steps.');
+      grantProjectConsent(alpha);
+      const before = await searchConsentedProjects('alpha rollout', { currentDirectory: current });
+      const entry = before.group.entries[0];
+      if (entry === undefined) throw new Error('the consented page was not found');
+      approveEntry(alpha, entry.id, entry.sha256);
+      process.env.OMC_TEST_SQLITE_NO_FTS5 = '1';
+
+      const search = await searchConsentedProjects('alpha rollout', { currentDirectory: current });
+
+      expect(search.group.entries).toEqual([expect.objectContaining({ id: entry.id, approved: true })]);
+    },
+    SLOW,
+  );
+
+  it(
+    'labels pages not-approved and still searches when the approval store is damaged',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      const alpha = await project('alpha', 'Alpha rollout', 'Alpha rollout steps.');
+      grantProjectConsent(alpha);
+      const before = await searchConsentedProjects('rollout', { currentDirectory: current });
+      const entry = before.group.entries[0];
+      if (entry === undefined) throw new Error('the consented page was not found');
+      approveEntry(alpha, entry.id, entry.sha256);
+      writeFileSync(approvalStorePath(), '{ not json', { mode: 0o600 });
+
+      const search = await searchConsentedProjects('rollout', { currentDirectory: current });
+
+      expect(search.group.entries).toEqual([expect.objectContaining({ id: entry.id, approved: false })]);
     },
     SLOW,
   );

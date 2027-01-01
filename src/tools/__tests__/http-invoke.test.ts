@@ -3,7 +3,7 @@
  * Origin and Host checks, failed-token limit) and the idempotency replay. Tests use a temporary working directory and
  * fake tools, so no real state or notepad is read or written.
  */
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -196,6 +196,7 @@ describe('invokeTool with OMC_MEMORY=1 in an off-record session', () => {
     ['memory_entry', { action: 'show', id: 'wiki:deploy' }],
     ['memory_entry', { action: 'list' }],
     ['memory_entry', { action: 'history', id: 'wiki:deploy' }],
+    ['memory_entry', { action: 'neighbors', id: 'wiki:deploy' }],
     ['memory_conflicts', { action: 'list' }],
     ['memory_blacklist', { action: 'list' }],
     ['wiki_claim', { action: 'get', id: 'claim:1' }],
@@ -278,6 +279,25 @@ describe('invokeTool with OMC_MEMORY=1 in an off-record session', () => {
     expect(write.status).toBe(200);
     const refused = await invokeTool({ tool: 'generate_image' }, memoryPolicy([egress]));
     expect(refused.status).toBe(403);
+  });
+});
+
+describe('memory read actions match the PreToolUse hook', () => {
+  // The hook and this module each keep a copy of the list, so both copies must name the same tools and actions.
+  function readActionsIn(source: string): Array<[string, string[]]> {
+    const declaration = source.slice(source.indexOf('const MEMORY_READ_ACTIONS'));
+    const block = declaration.slice(0, declaration.indexOf(']);'));
+    return [...block.matchAll(/\['(\w+)', \[([^\]]*)\]\]/g)].map(([, tool, actions]): [string, string[]] => [
+      tool,
+      [...actions.matchAll(/'([^']*)'/g)].map(([, action]) => action),
+    ]);
+  }
+
+  it('names the same tools and actions in both copies, with neighbors as a read action', () => {
+    const hook = readFileSync(join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs'), 'utf8');
+    const tsSource = readFileSync(join(process.cwd(), 'src', 'tools', 'http-invoke.ts'), 'utf8');
+    expect(readActionsIn(tsSource)).toEqual(readActionsIn(hook));
+    expect(readActionsIn(tsSource)).toContainEqual(['memory_entry', ['show', 'list', 'history', 'neighbors']]);
   });
 });
 

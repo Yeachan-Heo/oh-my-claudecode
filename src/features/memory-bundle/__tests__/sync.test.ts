@@ -13,6 +13,7 @@ import { deletePage, getWikiDir, readAllPages, readPage, writePage } from '../..
 import { getNotepadPath } from '../../../hooks/notepad/index.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { readHistoryRows } from '../../../hooks/wiki/history.js';
+import type { WikiImportedFrom } from '../../../hooks/wiki/types.js';
 import { globalWikiDir } from '../../../hooks/wiki/memory-index.js';
 import { globalWikiOf } from '../../memory/global.js';
 import { readBundleDir, refreshBundleIndex, rootIndexData, versionOf, writeBundleDir } from '../bundle.js';
@@ -60,6 +61,25 @@ function page(filename: string, content: string, updated: string) {
   };
 }
 
+/** A page made from an imported entry: the page, with the record of its source entry. */
+function importedPage(filename: string, content: string, imported: WikiImportedFrom) {
+  const base = page(filename, content, '2026-12-01T10:00:00.000Z');
+  return { ...base, frontmatter: { ...base.frontmatter, imported_from: imported } };
+}
+
+// The source record of an imported page. Its digests are fixed test values.
+const IMPORTED_FROM = {
+  system: 'reverie',
+  id: 'rev-0001',
+  layer: 'l2',
+  confidence: 0.82,
+  edges: [{ to: 'rev-0002', type: 'evidence', weight: 0.5, created_at: '2026-12-31T00:00:00.000Z' }],
+  source_digest: 'a3f1c9e07b52d84e6c1f9a0b3d7e2c58f4a6b9d1e0c3f7a2b5d8e6c4f9a1b0d3',
+  page_digest: '7e2b5d8c1f4a9e06b3d2c7f5a8e1b4d9c6f0a3e7b2d5c8f1a4e9b6d3c0f7a2e5',
+};
+// The AWS example key is a fixed, public test value; it matches the secret mask.
+const SECRET = 'AKIAIOSFODNN7EXAMPLE';
+
 describe('omc memory sync', () => {
   let shared: string;
   let logged: string[];
@@ -96,6 +116,34 @@ describe('omc memory sync', () => {
     expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
     expect(readPage(a, 'old.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'new.md' });
     expect(readPage(a, 'new.md')?.frontmatter.supersedes).toEqual(['old.md']);
+  });
+
+  it('carries the imported_from record of a page to another device, and a later sync changes nothing', async () => {
+    const a = tempDir('omc-sync-imported-a-');
+    const b = tempDir('omc-sync-imported-b-');
+    writePage(a, importedPage('imported.md', 'imported text\n', IMPORTED_FROM));
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+
+    expect(await memorySyncCommand({ project: b, dir: shared, pull: true })).toBe(0);
+    expect(readPage(b, 'imported.md')?.frontmatter.imported_from).toEqual(IMPORTED_FROM);
+
+    logged.length = 0;
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(logged.join('\n')).toContain('changed 0');
+  });
+
+  it('masks a secret in the imported_from record before a sync carries it to another device', async () => {
+    const a = tempDir('omc-sync-imported-secret-a-');
+    const b = tempDir('omc-sync-imported-secret-b-');
+    writePage(a, importedPage('secret.md', 'secret text\n', { ...IMPORTED_FROM, source: `key ${SECRET}` }));
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+
+    expect(await memorySyncCommand({ project: b, dir: shared, pull: true })).toBe(0);
+    const carried = readPage(b, 'secret.md')?.frontmatter.imported_from;
+    expect(carried?.id).toBe(IMPORTED_FROM.id);
+    expect(carried?.source_digest).toBe(IMPORTED_FROM.source_digest);
+    expect(carried?.page_digest).toBe(IMPORTED_FROM.page_digest);
+    expect(JSON.stringify(carried)).not.toContain(SECRET);
   });
 
   /** Two devices with wiki history on and the same pages, both synced once. */

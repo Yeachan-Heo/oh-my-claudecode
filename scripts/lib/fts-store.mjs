@@ -42,7 +42,7 @@ const RESERVED_META_KEYS = new Set(['retention_days']);
 const ROW_COLUMNS = 'sources.row_key AS key, sources.kind AS kind, sources.ref AS ref, sources.pos AS pos, sources.sha AS sha, '
   + 'sources.session AS session, sources.agent AS agent, sources.tool AS tool, sources.created AS created, sources.body AS text';
 const DAMAGE_CODE = /^SQLITE_(CORRUPT|NOTADB)/;
-const BUSY_CODE = /^SQLITE_BUSY/;
+const BUSY_CODE = /^SQLITE_(BUSY|LOCKED)/;
 const BUSY_TIMEOUT_MS = 5000;
 const BUSY_RETRY_STEP_MS = 25;
 

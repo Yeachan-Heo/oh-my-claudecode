@@ -3,13 +3,13 @@
  * to directories of its own before any state is written.
  */
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { approvalStorePath, approveEntry } from '../../../features/memory/approvals.js';
-import { listProjects, registerProject, resolveProject } from '../../../features/memory/projects.js';
+import { listNotesFolders, listProjects, registerProject, resolveProject } from '../../../features/memory/projects.js';
 import {
   memoryProjectsAllowCommand,
   memoryProjectsDenyCommand,
@@ -31,6 +31,28 @@ function logged(): string {
 
 function errored(): string {
   return vi.mocked(console.error).mock.calls.map((call) => String(call[0])).join('\n');
+}
+
+// Some Windows setups refuse to make a symbolic link without a privilege: the tests that need one are skipped there.
+function probeSymlink(): boolean {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-projects-link-')));
+  try {
+    mkdirSync(join(dir, 'target'));
+    symlinkSync(join(dir, 'target'), join(dir, 'link'), 'dir');
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+const canSymlink = probeSymlink();
+
+// The notes of a folder of Claude Code: <config>/projects/<name>/memory, where the config directory is CLAUDE_CONFIG_DIR.
+function notesMemory(name: string): string {
+  const memoryDir = join(root, 'claude', 'projects', name, 'memory');
+  mkdirSync(memoryDir, { recursive: true });
+  return memoryDir;
 }
 
 function makeFolder(...parts: string[]): string {
@@ -68,6 +90,8 @@ beforeEach(() => {
   vi.stubEnv('HOME', join(root, 'home'));
   vi.stubEnv('USERPROFILE', join(root, 'home'));
   vi.stubEnv('OMC_HOME', join(root, 'omc'));
+  vi.stubEnv('OMC_MEMORY', '');
+  vi.stubEnv('CLAUDE_CONFIG_DIR', join(root, 'claude'));
   originalTty = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
   vi.spyOn(console, 'log').mockImplementation(() => {});
   vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -306,8 +330,9 @@ describe('registerMemoryProjectsCommands', () => {
     const optionsOf = (name: string): string[] =>
       projects?.commands.find((command) => command.name() === name)?.options.map((option) => option.long ?? '') ?? [];
     expect(optionsOf('list')).toEqual(['--json']);
-    expect(optionsOf('allow')).toEqual(expect.arrayContaining(['--project', '--yes']));
-    expect(optionsOf('deny')).toContain('--project');
+    expect(optionsOf('allow')).toEqual(expect.arrayContaining(['--project', '--notes', '--yes']));
+    expect(optionsOf('deny')).toEqual(expect.arrayContaining(['--project', '--notes']));
+    expect(projects?.commands.find((command) => command.name() === 'deny')?.description()).toContain('deny -- -root');
     expect(optionsOf('remove')).toContain('--project');
   });
 
@@ -324,4 +349,257 @@ describe('registerMemoryProjectsCommands', () => {
     await memory.parseAsync(['projects', 'deny', 'nobody'], { from: 'user' });
     expect(process.exitCode).toBe(1);
   });
+});
+
+describe('memory projects with the Claude Code notes folders (OMC_MEMORY=1)', () => {
+  beforeEach(() => {
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('CLAUDE_CONFIG_DIR', join(root, 'claude'));
+  });
+
+  it('lists each notes folder after the projects, with its state and memory folder', () => {
+    const bakery = makeFolder('places', 'piekarnia');
+    registerProject(bakery);
+    const memory = notesMemory('-root');
+
+    expect(memoryProjectsListCommand({})).toBe(0);
+
+    const lines = logged().split('\n');
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toBe(`notes  -root  not allowed  ${memory}`);
+  });
+
+  it('with --json lists the notes folders after the projects, with kind "notes"', async () => {
+    const memory = notesMemory('-root');
+    await memoryProjectsAllowCommand({ name: '-root', yes: true });
+    vi.mocked(console.log).mockClear();
+
+    expect(memoryProjectsListCommand({ json: true })).toBe(0);
+    expect(JSON.parse(logged())).toEqual([
+      {
+        kind: 'notes',
+        name: '-root',
+        consent: true,
+        recorded: true,
+        memoryDir: memory,
+        present: true,
+        linked: false,
+      },
+    ]);
+  });
+
+  it('without OMC_MEMORY=1 lists no notes folder and allows none by name', async () => {
+    vi.stubEnv('OMC_MEMORY', '');
+    notesMemory('-root');
+
+    expect(memoryProjectsListCommand({})).toBe(0);
+    expect(logged()).toBe('No projects are registered.');
+    expect(await memoryProjectsAllowCommand({ name: '-root', yes: true })).toBe(1);
+    expect(errored()).toContain('no registered project matches "-root"');
+  });
+
+  it('allows the notes of a folder by its name with --yes, and exits 0', async () => {
+    const memory = notesMemory('-root');
+
+    expect(await memoryProjectsAllowCommand({ name: '-root', yes: true })).toBe(0);
+
+    expect(listNotesFolders()).toEqual([
+      { name: '-root', memoryDir: memory, consent: true, recorded: true, present: true, linked: false },
+    ]);
+    expect(logged()).toContain('Allowed: notes -root.');
+  });
+
+  it('shows the folder before it asks, and writes nothing when the answer is no', async () => {
+    const memory = notesMemory('-root');
+    const shownBeforeAsk: string[] = [];
+    const confirm = vi.fn(async (_question: string) => {
+      shownBeforeAsk.push(logged());
+      return false;
+    });
+
+    expect(await memoryProjectsAllowCommand({ name: '-root' }, confirm)).toBe(1);
+
+    expect(confirm).toHaveBeenCalledWith('Allow? [y/N] ');
+    expect(shownBeforeAsk[0]).toContain(`folder: ${memory}`);
+    expect(listNotesFolders()[0]?.consent).toBe(false);
+  });
+
+  it('denies the notes of a folder by its name, and exits 0', async () => {
+    notesMemory('-root');
+    await memoryProjectsAllowCommand({ name: '-root', yes: true });
+
+    expect(memoryProjectsDenyCommand({ name: '-root' })).toBe(0);
+
+    expect(listNotesFolders()[0]?.consent).toBe(false);
+    expect(logged()).toContain('Denied: notes -root.');
+  });
+
+  it.skipIf(!canSymlink)('refuses a notes folder that is a symbolic link, and exits 1', async () => {
+    notesMemory('-real');
+    symlinkSync(join(root, 'claude', 'projects', '-real'), join(root, 'claude', 'projects', '-link'), 'dir');
+
+    expect(await memoryProjectsAllowCommand({ name: '-link', yes: true })).toBe(1);
+
+    expect(errored()).toContain('it is a symbolic link');
+    expect(listNotesFolders().find((folder) => folder.name === '-link')?.consent).toBe(false);
+  });
+
+  it('refuses a name that is both a project and a notes folder, and exits 1', async () => {
+    registerProject(makeFolder('places', 'shared'));
+    notesMemory('shared');
+
+    expect(await memoryProjectsAllowCommand({ name: 'shared', yes: true })).toBe(1);
+
+    expect(errored()).toContain('matches a project and a notes folder');
+    expect(listProjects().every((project) => !project.consent)).toBe(true);
+    expect(listNotesFolders()[0]?.consent).toBe(false);
+  });
+
+  it('accepts a folder name that starts with a dash after --, through the command line', async () => {
+    const memory = notesMemory('-root');
+    const program = new Command('memory');
+    registerMemoryProjectsCommands(program);
+
+    await program.parseAsync(['projects', 'allow', '--yes', '--', '-root'], { from: 'user' });
+
+    expect(process.exitCode).toBe(0);
+    expect(listNotesFolders()).toEqual([expect.objectContaining({ name: '-root', memoryDir: memory, consent: true })]);
+  });
+
+  it('allow --all shows every project and notes folder, asks once, and allows them all', async () => {
+    const bakery = makeFolder('places', 'piekarnia');
+    registerProject(bakery);
+    const memory = notesMemory('-root');
+    const shownBeforeAsk: string[] = [];
+    const confirm = vi.fn(async (_question: string) => {
+      shownBeforeAsk.push(logged());
+      return true;
+    });
+
+    expect(await memoryProjectsAllowCommand({ all: true }, confirm)).toBe(0);
+
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(shownBeforeAsk[0]).toContain(`: ${bakery}`);
+    expect(shownBeforeAsk[0]).toContain(`notes -root: ${memory}`);
+    expect(listProjects()[0]?.consent).toBe(true);
+    expect(listNotesFolders()[0]?.consent).toBe(true);
+  });
+
+  it('allow --all writes nothing when the answer is no, and exits 1', async () => {
+    registerProject(makeFolder('places', 'piekarnia'));
+    notesMemory('-root');
+
+    expect(await memoryProjectsAllowCommand({ all: true }, async () => false)).toBe(1);
+
+    expect(listProjects().every((project) => !project.consent)).toBe(true);
+    expect(listNotesFolders()[0]?.consent).toBe(false);
+  });
+
+  it('allow --all leaves out a project whose checkout is gone, and says why', async () => {
+    const gone = makeFolder('places', 'gone');
+    registerProject(gone);
+    rmSync(gone, { recursive: true, force: true });
+    notesMemory('-root');
+
+    expect(await memoryProjectsAllowCommand({ all: true, yes: true })).toBe(0);
+
+    expect(logged()).toContain('not allowed, no checkout is still there');
+    expect(listProjects()[0]?.consent).toBe(false);
+    expect(listNotesFolders()[0]?.consent).toBe(true);
+  });
+
+  it('allow --all takes no name, and needs OMC_MEMORY=1', async () => {
+    expect(await memoryProjectsAllowCommand({ all: true, name: '-root', yes: true })).toBe(1);
+    expect(errored()).toContain('--all takes neither a name, --project nor --notes');
+
+    vi.stubEnv('OMC_MEMORY', '');
+    expect(await memoryProjectsAllowCommand({ all: true, yes: true })).toBe(1);
+    expect(errored()).toContain('--all needs OMC_MEMORY=1');
+  });
+
+  it('allows and withdraws a project and a notes folder that share a name, each by its own selection', async () => {
+    const shared = makeFolder('places', 'shared');
+    registerProject(shared);
+    notesMemory('shared');
+    expect(await memoryProjectsAllowCommand({ all: true, yes: true })).toBe(0);
+    expect(listProjects()[0]?.consent).toBe(true);
+    expect(listNotesFolders()[0]?.consent).toBe(true);
+
+    expect(memoryProjectsDenyCommand({ name: 'shared' })).toBe(1);
+    expect(errored()).toContain('or the folder with --notes');
+
+    expect(memoryProjectsDenyCommand({ name: 'shared', notes: true })).toBe(0);
+    expect(listNotesFolders()[0]?.consent).toBe(false);
+    expect(listProjects()[0]?.consent).toBe(true);
+
+    expect(memoryProjectsDenyCommand({ project: shared })).toBe(0);
+    expect(listProjects()[0]?.consent).toBe(false);
+  });
+
+  it('refuses --notes with --project, and a --notes name that is no notes folder, and exits 1', async () => {
+    notesMemory('-root');
+    expect(await memoryProjectsAllowCommand({ name: '-root', project: root, notes: true, yes: true })).toBe(1);
+    expect(errored()).toContain('--notes takes the name of a notes folder, and no --project');
+    expect(await memoryProjectsAllowCommand({ name: 'nobody', notes: true, yes: true })).toBe(1);
+    expect(errored()).toContain('no notes folder is named "nobody"');
+    expect(listNotesFolders()[0]?.consent).toBe(false);
+  });
+
+  it('allow refuses a directory that was replaced after the question, and allows nothing', async () => {
+    const bakery = makeFolder('places', 'piekarnia');
+    registerProject(bakery);
+    const confirm = async (): Promise<boolean> => {
+      rmSync(bakery, { recursive: true, force: true });
+      makeFolder('places', 'piekarnia');
+      return true;
+    };
+
+    expect(await memoryProjectsAllowCommand({ name: 'piekarnia' }, confirm)).toBe(1);
+
+    expect(errored()).toContain('no longer belongs to');
+    expect(listProjects()[0]?.consent).toBe(false);
+  });
+
+  it('allow --all shows the storage and every checkout of a project, and refuses one replaced after the question', async () => {
+    const bakery = makeFolder('places', 'piekarnia');
+    registerProject(bakery);
+    let shown = '';
+    const confirm = async (): Promise<boolean> => {
+      shown = logged();
+      rmSync(bakery, { recursive: true, force: true });
+      makeFolder('places', 'piekarnia');
+      return true;
+    };
+
+    expect(await memoryProjectsAllowCommand({ all: true }, confirm)).toBe(1);
+
+    expect(shown).toContain(`    storage: ${listProjects()[0]?.anchor.path}`);
+    expect(shown).toContain(`    checkout: ${bakery}`);
+    expect(errored()).toContain('no longer belongs to');
+    expect(listProjects()[0]?.consent).toBe(false);
+  });
+
+  it('allow --all exits 0 when everything it lists is already allowed', async () => {
+    notesMemory('-root');
+    expect(await memoryProjectsAllowCommand({ name: '-root', yes: true })).toBe(0);
+
+    expect(await memoryProjectsAllowCommand({ all: true, yes: true })).toBe(0);
+    expect(logged()).toContain('Everything listed is already allowed.');
+  });
+
+  // A file where the projects folder should be cannot be listed. Windows reports that differently, so the test is skipped there.
+  it.skipIf(process.platform === 'win32')(
+    'deny by a project name still withdraws it when the notes folders cannot be read, with a warning',
+    async () => {
+      const bakery = makeFolder('places', 'piekarnia');
+      await memoryProjectsAllowCommand({ project: bakery, yes: true });
+      mkdirSync(join(root, 'claude'), { recursive: true });
+      writeFileSync(join(root, 'claude', 'projects'), 'not a folder');
+
+      expect(memoryProjectsDenyCommand({ name: 'piekarnia' })).toBe(0);
+
+      expect(errored()).toContain('the notes folders were not read');
+      expect(resolveProject(bakery)?.consent).toBe(false);
+    },
+  );
 });

@@ -445,6 +445,43 @@ describe('purge of a memory entry', () => {
     expect(requireEntry(dir, projectId).title).toBe('Port rule');
   });
 
+  it('removes the library index files with a global entry, and leaves them for a project entry', () => {
+    const dir = project('library-index');
+    const libraryId = createEntry(globalWikiOf(dir), { title: 'Gateway rule', body: `Gateway token rotates quarterly. ${ALPHA}` }).id;
+    const projectId = createEntry(dir, { title: 'Project rule', body: 'Project keeps port 8080.' }).id;
+    const libraryIndex = join(process.env.OMC_HOME as string, 'global-memory', 'state', 'index');
+    for (const name of ['memory.db.v12', 'memory.db.v12-journal']) writeText(join(libraryIndex, name), `${ALPHA} library index\n`);
+    writeText(join(libraryIndex, 'notes.txt'), 'kept\n');
+
+    const projectPlan = planPurge(dir, projectId);
+    expect(projectPlan.items.filter(item => item.path.startsWith(libraryIndex))).toEqual([]);
+
+    const plan = planPurge(dir, libraryId, 'global');
+    expect(plan.items.filter(item => item.kind === 'index-db' && item.path.startsWith(libraryIndex)).map(item => basename(item.path)).sort())
+      .toEqual(['memory.db.v12', 'memory.db.v12-journal']);
+    purgeEntry(plan);
+
+    expect(existsSync(join(libraryIndex, 'memory.db.v12'))).toBe(false);
+    expect(existsSync(join(libraryIndex, 'memory.db.v12-journal'))).toBe(false);
+    expect(readFileSync(join(libraryIndex, 'notes.txt'), 'utf8')).toBe('kept\n');
+    expect(requireEntry(dir, projectId).title).toBe('Project rule');
+  });
+
+  it('removes the library index database with a global entry, and leaves its lock files', () => {
+    const dir = project('library-lock');
+    const libraryId = createEntry(globalWikiOf(dir), { title: 'Gateway rule', body: `Gateway token rotates quarterly. ${ALPHA}` }).id;
+    const libraryIndex = join(process.env.OMC_HOME as string, 'global-memory', 'state', 'index');
+    const locks = ['memory.db.v12.build.lock', 'memory.db.v12.vectors.lock'];
+    for (const name of ['memory.db.v12', ...locks]) writeText(join(libraryIndex, name), `${ALPHA} library index\n`);
+
+    const plan = planPurge(dir, libraryId, 'global');
+    expect(plan.items.filter(item => locks.includes(basename(item.path)))).toEqual([]);
+    purgeEntry(plan);
+
+    expect(existsSync(join(libraryIndex, 'memory.db.v12'))).toBe(false);
+    for (const name of locks) expect(existsSync(join(libraryIndex, name))).toBe(true);
+  });
+
   it('removes the team copy of an entry, and leaves no copy for the next run', () => {
     const dir = project('team');
     const id = createEntry(dir, { title: 'Session cache', body: 'Session cache keeps 5 minutes.', decidedOn: '2027-01-02' }).id;

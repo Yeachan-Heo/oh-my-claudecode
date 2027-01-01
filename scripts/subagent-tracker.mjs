@@ -307,6 +307,16 @@ async function main() {
     if (resultTarget) result = { ...result, systemMessage: `OMC saved the full result of agent ${data.agent_id}: ${resultTarget.file}` };
     console.log(JSON.stringify(result));
     if (resultTarget) await saveAgentResult(resultTarget.omcRoot, data, result);
+    // A stop that is not blocked is the agent's last: its <remember> tags go to the session's working notes, each saved once. This runs after
+    // the answer and the full report, so a busy notepad cannot hold either back.
+    if (action === 'stop' && result?.decision !== 'block') {
+      try {
+        const { rememberSubagentReport } = await import('./lib/remember-tags.mjs');
+        await rememberSubagentReport(data);
+      } catch {
+        // The answer is printed already: a failed load or save must not print a second answer from the catch below.
+      }
+    }
   } catch (error) {
     console.error('[subagent-tracker] Error:', error.message);
     console.log(JSON.stringify(verdictBlock ?? { continue: true, suppressOutput: true }));

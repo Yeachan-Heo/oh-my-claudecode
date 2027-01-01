@@ -261,13 +261,20 @@ function addPriorityNote(notepadPath, content) {
   } catch {}
 }
 
+// The session id of a Working Memory entry marker. Same pattern as SESSION_ID_PATTERN in src/hooks/notepad/index.ts; keep in sync.
+const WORKING_SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
 // Add working memory entry
-function addWorkingMemoryEntry(notepadPath, content) {
+function addWorkingMemoryEntry(notepadPath, content, sessionId) {
   try {
     let notepad = readFileSync(notepadPath, 'utf-8');
 
     const timestamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
-    const entry = '### ' + timestamp + '\n' + content.trim() + '\n\n';
+    // Under OMC_MEMORY=1 a valid session id goes in a hidden marker line, as addWorkingMemoryEntry in src/hooks/notepad/index.ts does.
+    const owner = memorySwitch('memory', process.env) && typeof sessionId === 'string' && WORKING_SESSION_ID.test(sessionId)
+      ? `<!-- S:${sessionId} -->\n`
+      : '';
+    const entry = '### ' + timestamp + '\n' + owner + content.trim() + '\n\n';
 
     // Insert before MANUAL section
     const manualIndex = notepad.indexOf('## MANUAL');
@@ -290,7 +297,7 @@ function agentResultText(response) {
 }
 
 // Process remember tags
-function processRememberTags(output, notepadPath, source) {
+function processRememberTags(output, notepadPath, source, sessionId) {
   if (!output) return;
 
   // Process priority remember tags
@@ -308,7 +315,7 @@ function processRememberTags(output, notepadPath, source) {
   while ((match = regularRegex.exec(output)) !== null) {
     const content = match[1].trim().replace(NOTE_STRUCTURE_SPACES, '\t');
     if (content) {
-      addWorkingMemoryEntry(notepadPath, framedAgentText(content, source));
+      addWorkingMemoryEntry(notepadPath, framedAgentText(content, source), sessionId);
     }
   }
 }
@@ -497,7 +504,7 @@ async function main() {
 
     // Initialize notepad and process tags
     const notepadPath = await initNotepad(directory);
-    if (notepadPath) processRememberTags(rememberText, notepadPath, toolName);
+    if (notepadPath) processRememberTags(rememberText, notepadPath, toolName, sessionId);
 
     answerHook({ continue: true, suppressOutput: true }, answerNotice, replacement);
   } catch (error) {

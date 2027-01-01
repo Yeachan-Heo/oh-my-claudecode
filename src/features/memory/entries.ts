@@ -18,11 +18,11 @@ import { basename, join } from 'path';
 import { assertNotBlacklistedInWiki } from '../../lib/memory-guard/blacklist.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { historyEnabled, sha256Hex } from '../../hooks/wiki/history.js';
-import { checkDecidedAt, localDay, runWikiLifecycle } from '../../hooks/wiki/lifecycle.js';
+import { checkDecidedAt, localDay, NOTE_SOURCE_PREFIX, runWikiLifecycle } from '../../hooks/wiki/lifecycle.js';
 import {
   appendLogUnsafe,
-  extractWikiLinkNames,
   getWikiDir,
+  hasUnknownLifecycle,
   isPageFilename,
   pageFileExists,
   parseFrontmatter,
@@ -39,11 +39,10 @@ import {
   type WikiLifecycle,
   type WikiOrigin,
   type WikiPage,
+  type WikiPageFrontmatter,
 } from '../../hooks/wiki/types.js';
 
 const REPLACE_REASON = 'replaced by a newer decision';
-/** Source prefix of a note of the Claude Code memory that an entry replaced; the sources hold `claude-note:<path>#sha256:<hex>`. */
-export const NOTE_SOURCE_PREFIX = 'claude-note:';
 const NOTE_HASH_MARK = '#sha256:';
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
@@ -71,6 +70,12 @@ export interface EntryInput {
   evidence?: string;
   /** Files, issue numbers or components the entry is about; matched exactly */
   about?: string[];
+  /** Other titles the entry is known by. Left out on a replacement: the entry keeps its own. */
+  aliases?: string[];
+  /** Sources the entry rests on. Left out on a replacement: the entry keeps its own. A note it replaced stays listed either way. */
+  sources?: string[];
+  /** How sure the entry is: medium for a new entry when omitted. Left out on a replacement: the entry keeps its own. */
+  confidence?: WikiPageFrontmatter['confidence'];
   /** Day the decision takes effect, YYYY-MM-DD; today (local time) when omitted */
   decidedOn?: string;
   /** The note of the Claude Code memory this entry replaces; only createEntry takes it */
@@ -92,6 +97,12 @@ export interface EntryRecord {
   content: string;
   category: WikiCategory;
   tags: string[];
+  /** Other titles the entry is known by */
+  aliases: string[];
+  /** Sources the entry rests on, as stored */
+  sources: string[];
+  /** How sure the entry is */
+  confidence: WikiPageFrontmatter['confidence'];
   origin: WikiOrigin | undefined;
   evidence: string | undefined;
   about: string[];
@@ -185,7 +196,7 @@ export function listEntries(project: WikiRoot): EntryRecord[] {
  *
  * A new title that resolves to the file of the old entry (the same title) is not a second entry: the file gets a new version
  * instead (replaceInPlace). Its id and title stay, and the old version stays in the history. Nothing is superseded, so a
- * repeat of the same request after it is refused as changed.
+ * repeat of the same request after it returns the receipt the first one stored.
  */
 export function replaceEntry(
   project: WikiRoot,
@@ -204,8 +215,11 @@ export function replaceEntry(
       page: oldId,
       title: input.title,
       content: input.body,
-      tags: input.tags ?? [],
-      category: input.category ?? 'decision',
+      tags: input.tags,
+      category: input.category,
+      aliases: input.aliases,
+      sources: input.sources,
+      confidence: input.confidence,
       origin: input.origin ?? null,
       evidence: input.evidence ?? null,
       about: (input.about ?? []).filter(item => item !== ''),
@@ -224,10 +238,10 @@ export function replaceEntry(
 }
 
 /**
- * A new version of an active entry under its own title: the same file, so the id and the title stay, and the revision and the
- * file hash the caller read are checked under the lock, as edit checks them, and the old version stays in the history.
- * Fields the input leaves out (origin, evidence) are cleared, as a correct clears them; the rest of the page is kept, except the
- * recall approval: the new text has to be shown and approved again, so recall and recall_summary are cleared.
+ * A new version of an active entry under its own title: the same file, so the id and the title stay. It is one lifecycle edit,
+ * which checks the revision and the file hash the caller read and keeps the old version in the history, so undo writes it back.
+ * Origin and evidence that the input leaves out are cleared, as a correct clears them; tags, category, aliases and sources that
+ * it leaves out are kept. Under OMC_MEMORY=1 the recall approval goes too: the new text has to be shown and approved again.
  */
 function replaceInPlace(
   root: WikiRoot,
@@ -236,56 +250,31 @@ function replaceInPlace(
   options: ReplaceOptions,
 ): EntryRef {
   if (!historyEnabled()) throw new Error('wiki lifecycle needs OMC_WIKI_HISTORY=1');
-  const decidedOn = checkDecidedAt(input.decidedOn);
-  return withWikiLock(root, () => {
-    const wikiDir = getWikiDir(root);
-    const stored = readPageFile(wikiDir, oldId);
-    if (stored === null) throw new Error(`wiki page not found: ${oldId}`);
-    const old = toRecord(wikiDir, stored);
-    if (old.lifecycle !== 'active') throw new EntryChangedError(`${oldId} is ${old.lifecycle}, not active`);
-    if (old.revision !== options.expectedRevision) {
-      throw new EntryChangedError(`revision_mismatch: ${oldId} is at revision ${old.revision}, expected ${options.expectedRevision}`);
-    }
-    if (old.sha256 !== options.expectedSha256) {
-      throw new EntryChangedError(`hash_mismatch: ${oldId} changed since it was read; read it again before replacing it`);
-    }
-    if (old.validFrom !== undefined && decidedOn < old.validFrom) {
-      throw new Error(`the decision day ${decidedOn} is before ${oldId} holds from ${old.validFrom}`);
-    }
-    const now = nowIso();
-    const content = `\n# ${input.title}\n\n${input.body}\n`;
-    const fm = stored.page.frontmatter;
-    const page: WikiPage = {
-      filename: oldId,
-      frontmatter: {
-        ...fm,
-        title: input.title,
-        tags: input.tags ?? [],
-        updated: now,
-        links: [...new Set(extractWikiLinkNames(content).map(name => resolvePageFilename(root, name)))]
-          .filter(link => link !== oldId),
-        category: input.category ?? 'decision',
-        origin: input.origin,
-        evidence: input.evidence,
-        about: (input.about ?? []).filter(item => item !== ''),
-        valid_from: decidedOn,
-        valid_until: undefined,
-        recall: undefined,
-        recall_summary: undefined,
-        relations: fm.relations?.filter(relation => content.includes(relation.evidence)),
-      },
-      content,
-    };
-    writePageUnsafe(root, page, { op: 'edit', requestId: options.requestId });
-    updateIndexUnsafe(root);
-    appendLogUnsafe(root, {
-      timestamp: now,
-      operation: 'lifecycle',
-      pagesAffected: [oldId],
-      summary: `Replaced "${input.title}" with a new version (${options.requestId})`,
+  // One lifecycle edit: its receipt lets undo write the previous version back, with its sources, tags and recall approval.
+  try {
+    runWikiLifecycle(root, {
+      action: 'edit',
+      page: oldId,
+      title: input.title,
+      content: input.body,
+      tags: input.tags,
+      category: input.category,
+      aliases: input.aliases,
+      sources: input.sources,
+      confidence: input.confidence,
+      about: (input.about ?? []).filter(item => item !== ''),
+      origin: input.origin ?? null,
+      evidence: input.evidence ?? null,
+      decidedAt: checkDecidedAt(input.decidedOn),
+      expectedRevision: options.expectedRevision,
+      expectedSha256: options.expectedSha256,
+      requestId: options.requestId,
+      reason: REPLACE_REASON,
     });
-    return { id: oldId, path: join(wikiDir, oldId) };
-  });
+  } catch (error) {
+    throw changedOrRethrow(error);
+  }
+  return { id: oldId, path: join(getWikiDir(root), oldId) };
 }
 
 // ============================================================================
@@ -312,7 +301,10 @@ function readUnderLock<T>(root: WikiRoot, empty: T, fn: () => T): T {
 
 /** The text a write puts on disk, for the memory guard. */
 function entryTexts(input: EntryInput): string[] {
-  return [input.title, input.body, input.evidence ?? '', ...(input.about ?? []), ...(input.tags ?? [])];
+  return [
+    input.title, input.body, input.evidence ?? '', ...(input.about ?? []), ...(input.tags ?? []), ...(input.aliases ?? []),
+    ...(input.sources ?? []),
+  ];
 }
 
 /** A file name inside the wiki directory: a page file, with no path part. */
@@ -333,7 +325,10 @@ function readPageFile(wikiDir: string, id: string): StoredPage | null {
   const bytes = readFileSync(path);
   const parsed = parseFrontmatter(bytes.toString('utf-8'));
   if (!parsed) return null;
-  return { page: { filename: id, frontmatter: parsed.frontmatter, content: parsed.content }, sha256: sha256Hex(bytes) };
+  const page: WikiPage = { filename: id, frontmatter: parsed.frontmatter, content: parsed.content };
+  // A lifecycle value this version does not know is not read as active, so such a page is not listed or replaced.
+  if (hasUnknownLifecycle(page)) return null;
+  return { page, sha256: sha256Hex(bytes) };
 }
 
 /** A blank title would make an empty heading and a page file with no name of its own. */
@@ -392,15 +387,16 @@ function newPage(input: EntryInput, decidedOn: string, now: string, supersedes: 
       tags: input.tags ?? [],
       created: now,
       updated: now,
-      sources: input.replacesNote ? [noteSource(input.replacesNote)] : [],
+      sources: [...(input.sources ?? []), ...(input.replacesNote ? [noteSource(input.replacesNote)] : [])],
       links: [],
       category: input.category ?? 'decision',
-      confidence: 'medium',
+      confidence: input.confidence ?? 'medium',
       schemaVersion: WIKI_SCHEMA_VERSION,
       valid_from: decidedOn,
       ...(input.origin ? { origin: input.origin } : {}),
       ...(input.evidence ? { evidence: input.evidence } : {}),
       ...(about.length > 0 ? { about } : {}),
+      ...(input.aliases && input.aliases.length > 0 ? { aliases: input.aliases } : {}),
       ...(supersedes.length > 0 ? { supersedes } : {}),
     },
     content: `\n# ${input.title}\n\n${input.body}\n`,
@@ -416,6 +412,9 @@ function toRecord(wikiDir: string, stored: StoredPage): EntryRecord {
     content: stored.page.content,
     category: fm.category,
     tags: fm.tags,
+    aliases: fm.aliases ?? [],
+    sources: fm.sources,
+    confidence: fm.confidence,
     origin: fm.origin,
     evidence: fm.evidence,
     about: fm.about ?? [],

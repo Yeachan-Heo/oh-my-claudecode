@@ -4,9 +4,10 @@
  * index (no SQLite engine) the active pages of the checkout are ranked from their files with the same word ranking. A project
  * without consent is never opened, and neither is a checkout that no longer exists, is refused, or has a refused memory location:
  * its index and its pages stay untouched. The result is one group in the shape mergeMemoryResults takes, with the text of each
- * result. Names and counts of other projects are visible only when the user consented to them.
+ * result and whether the owner of that project approved the page's text. Names and counts of other projects are visible only when
+ * the user consented to them.
  */
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { sha256Hex } from '../../hooks/wiki/history.js';
@@ -18,9 +19,10 @@ import {
   tokensOf,
 } from '../../hooks/wiki/memory-index.js';
 import { type MemoryRankCandidate, rankMemory } from '../../hooks/wiki/memory-rank.js';
-import { getWikiDir, isActivePage, readAllPages, readPageFile } from '../../hooks/wiki/storage.js';
+import { getWikiDir, isActivePage, parseFrontmatter, readAllPages } from '../../hooks/wiki/storage.js';
 import type { WikiOrigin, WikiPage } from '../../hooks/wiki/types.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
+import { ApprovalError, approvedHashesOf } from './approvals.js';
 import { type MemoryCandidate, type MemoryGroup, MAX_OTHER_PROJECT_RESULTS } from './merge-results.js';
 import { listProjects, type ProjectEntry, ProjectRegistryError, projectStorageKey, resolveProject } from './projects.js';
 
@@ -92,14 +94,14 @@ export async function searchConsentedProjects(query: string, options: OtherProje
       });
       otherProjectsSearched = true;
       // No index can be used, or the index holds no document: the checkout's pages are ranked from their files instead.
+      const approved = approvedPagesOf(checkout);
       if (search === null || search.searched === 0) {
-        found.push(...rankedPages(checkout, project, query, mode, now));
+        found.push(...rankedPages(checkout, project, query, mode, now, approved));
         continue;
       }
       for (const match of search.matches) {
-        const candidate = candidateOf(project, match);
-        if (candidate === null) continue;
-        found.push({ candidate, hit: { text: `${candidate.title}. ${match.preview.text}`, score: match.score } });
+        const indexed = candidateOf(project, match, approved);
+        if (indexed !== null) found.push(indexed);
       }
     }
   }
@@ -142,6 +144,17 @@ function locationRefused(checkout: string): boolean {
   return memorySwitch('memory', process.env) && !resolveMemoryLocation(checkout, process.env).ok;
 }
 
+// The pages this checkout's owner approved, by file name and the sha256 of the file. A store that cannot be read approves nothing, so
+// every page of it is labelled not-approved.
+function approvedPagesOf(checkout: string): ReadonlyMap<string, string> {
+  try {
+    return approvedHashesOf(checkout).project;
+  } catch (error) {
+    if (error instanceof ApprovalError) return new Map();
+    throw error;
+  }
+}
+
 // The checkouts of a consented project that are still that project. A missing checkout, or one refused as a copy, is skipped.
 function liveCheckouts(project: ProjectEntry): string[] {
   const key = projectStorageKey(project);
@@ -156,32 +169,62 @@ function liveCheckouts(project: ProjectEntry): string[] {
   });
 }
 
-// The candidate of an indexed page. The page file is read again, so its origin, decision day and state come from the file and
-// not from the index. A page that is no longer active, or has no readable decision day, is not a candidate.
-function candidateOf(project: ProjectEntry, match: MemoryWikiMatch): MemoryCandidate | null {
+// The candidate of an indexed page, and its hit. The page file is read again, so its origin, decision day, state and text come from the
+// file and not from the index. The index may be older than the file: the sha256 of the bytes read now tells which version is on disk,
+// and the text and the approval both come from that version. A page that is no longer active, or has no readable decision day, is not
+// a candidate.
+function candidateOf(project: ProjectEntry, match: MemoryWikiMatch, approved: ReadonlyMap<string, string>): Found | null {
   const file = basename(match.doc.path);
-  const page = readPageFile(match.doc.path, file);
-  if (page === null || !isActivePage(page)) return null;
+  const version = pageVersionOf(match.doc.path, file);
+  if (version === null || !isActivePage(version.page)) return null;
+  const { page, sha256 } = version;
   const day = DAY.exec(page.frontmatter.valid_from ?? page.frontmatter.created);
   if (day === null) return null;
+  // The preview is cut from the indexed text, so it is shown only while the file still holds that text.
+  const body = sha256 === match.doc.sha256 ? match.preview.text : page.content;
   return {
-    id: file,
-    project: project.id,
-    source: 'wiki',
-    branch: null,
-    title: page.frontmatter.title,
-    date: day[0],
-    origin: originOf(page),
-    state: 'active',
-    sha256: match.doc.sha256,
+    candidate: {
+      id: file,
+      project: project.id,
+      source: 'wiki',
+      branch: null,
+      title: page.frontmatter.title,
+      date: day[0],
+      origin: originOf(page),
+      state: 'active',
+      sha256,
+      approved: approved.get(file) === sha256,
+    },
+    hit: { text: `${page.frontmatter.title}. ${body}`, score: match.score },
   };
+}
+
+// A page file as it is on disk now, with the sha256 of the bytes it was parsed from, so the page and the sha256 describe one version.
+// Null when the file is missing or cannot be parsed.
+function pageVersionOf(path: string, filename: string): { page: WikiPage; sha256: string } | null {
+  if (!existsSync(path)) return null;
+  try {
+    const bytes = readFileSync(path);
+    const parsed = parseFrontmatter(bytes.toString('utf-8'));
+    if (!parsed) return null;
+    return { page: { filename, frontmatter: parsed.frontmatter, content: parsed.content }, sha256: sha256Hex(bytes) };
+  } catch {
+    return null;
+  }
 }
 
 /**
  * The active pages of a checkout with no readable index, ranked from their files by the word ranking of memory-rank.ts. A page is
  * a result only with a readable decision day, as an indexed one is.
  */
-function rankedPages(checkout: string, project: ProjectEntry, query: string, mode: MemoryMatchMode, now: number): Found[] {
+function rankedPages(
+  checkout: string,
+  project: ProjectEntry,
+  query: string,
+  mode: MemoryMatchMode,
+  now: number,
+  approved: ReadonlyMap<string, string>,
+): Found[] {
   const dir = getWikiDir(checkout);
   const ranks = readAllPages(checkout).filter(isActivePage).map((page) => ({ page, rank: rankOfPage(project, page) }));
   const pageOf = new Map<MemoryRankCandidate, WikiPage>(ranks.map(({ page, rank }): [MemoryRankCandidate, WikiPage] => [rank, page]));
@@ -190,8 +233,12 @@ function rankedPages(checkout: string, project: ProjectEntry, query: string, mod
     ranks.map(({ rank }) => rank),
   );
   return ranked.flatMap((hit): Found[] => {
-    const page = pageOf.get(hit.candidate);
-    if (page === undefined) return [];
+    const listed = pageOf.get(hit.candidate);
+    if (listed === undefined) return [];
+    // The page is read again, so its text, day, origin and sha256 all come from the same bytes. A page gone since the ranking is skipped.
+    const version = pageVersionOf(join(dir, listed.filename), listed.filename);
+    if (version === null || !isActivePage(version.page)) return [];
+    const { page, sha256 } = version;
     const day = DAY.exec(page.frontmatter.valid_from ?? page.frontmatter.created);
     const text = `${page.frontmatter.title}. ${page.content}`;
     if (day === null || (mode === 'all' && !holdsEveryWord(text, query))) return [];
@@ -205,7 +252,8 @@ function rankedPages(checkout: string, project: ProjectEntry, query: string, mod
         date: day[0],
         origin: originOf(page),
         state: 'active',
-        sha256: sha256Hex(readFileSync(join(dir, page.filename))),
+        sha256,
+        approved: approved.get(page.filename) === sha256,
       },
       hit: { text, score: hit.score },
     }];

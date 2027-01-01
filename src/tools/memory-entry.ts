@@ -8,8 +8,9 @@
  * are off; the read actions keep working.
  *
  * scope "global" addresses the global library (features/memory/global.ts) instead of the project. Its entries are kept apart
- * from the project entries, even under the same file name. link and unlink refuse the global library: relations live in one
- * project wiki.
+ * from the project entries, even under the same file name. A directory in no project (the home directory, a filesystem root, or a
+ * folder outside git) addresses the library by default, and scope project is refused in the home directory and a filesystem root.
+ * link and unlink refuse the global library and a directory in no project: relations live in one project wiki.
  */
 
 import { randomUUID } from 'crypto';
@@ -23,13 +24,16 @@ import { runWikiLifecycle, type WikiLifecycleEffect } from '../hooks/wiki/lifecy
 import { formatPageHistory, listPageVersions } from '../hooks/wiki/past-time.js';
 import { linkPage, unlinkPage } from '../hooks/wiki/relations.js';
 import type { WikiRoot } from '../hooks/wiki/storage.js';
-import { resolveMemoryLocation } from '../lib/memory-location.js';
+import { NO_PROJECT_REASON, noProjectOf, resolveMemoryLocation } from '../lib/memory-location.js';
 import type { ToolDefinition } from './types.js';
 
 const WRITE_ACTIONS: ReadonlySet<string> = new Set(['edit', 'withdraw', 'undo', 'link', 'unlink']);
 
 const GLOBAL_RELATIONS_REFUSAL = 'link and unlink do not work on the global library: relations are kept in one project wiki, '
   + 'and a relation between a project entry and the global library is refused. Nothing changed.';
+
+const NO_PROJECT_RELATIONS_REFUSAL = 'link and unlink do not work on the global library: relations are kept in a project wiki, '
+  + 'and a directory in no project has only the library. Nothing changed.';
 
 const memoryEntrySchema = {
   action: z.enum(['show', 'list', 'history', 'edit', 'withdraw', 'undo', 'link', 'unlink']).describe('Operation to run'),
@@ -60,14 +64,31 @@ function failure(text: string): ToolResult {
 
 /** The memory root of the project directory, the one the entries of features/memory/entries.ts are kept in. */
 function entryRoot(project: string): string {
+  if (noProjectOf(project)?.kind === 'home') {
+    throw new Error(`scope project needs a project, and ${NO_PROJECT_REASON.home}. Use scope global, or run from a project directory.`);
+  }
   const location = resolveMemoryLocation(project, process.env);
   if (!location.ok) throw new Error(location.reason);
   return location.projectRoot;
 }
 
-/** The wiki an action addresses: the project root of the directory, or with scope global the library the project writes to. */
+/**
+ * The wiki an action addresses: the project root of the directory, or the global library. A directory in no project addresses the
+ * library of that directory by default, and scope global addresses it too.
+ */
 function wikiOf(project: string, scope: MemoryEntryArgs['scope']): WikiRoot {
-  return scope === 'global' ? globalWikiOf(project) : entryRoot(project);
+  const noProject = noProjectOf(project);
+  if (scope === 'global') return globalWikiOf(noProject?.dir ?? project);
+  if (scope === undefined && noProject !== null) return globalWikiOf(noProject.dir);
+  return entryRoot(project);
+}
+
+/** Why link or unlink cannot run for this call, or null. Relations are kept in a project wiki, and the library is not one. */
+function relationRefusal(project: string, scope: MemoryEntryArgs['scope']): string | null {
+  const noProject = noProjectOf(project);
+  if (scope === 'global') return noProject === null ? GLOBAL_RELATIONS_REFUSAL : NO_PROJECT_RELATIONS_REFUSAL;
+  if (scope === undefined && noProject !== null) return NO_PROJECT_RELATIONS_REFUSAL;
+  return null;
 }
 
 function need(action: string, value: string | undefined, name: string): string {
@@ -162,7 +183,8 @@ function run(args: MemoryEntryArgs): ToolResult {
       return result(`Undid request ${target}. Request ${receipt.requestId}.`);
     }
     case 'link': {
-      if (args.scope === 'global') return failure(GLOBAL_RELATIONS_REFUSAL);
+      const refusal = relationRefusal(project, args.scope);
+      if (refusal !== null) return failure(refusal);
       const id = need(args.action, args.id, 'id');
       const linked = linkPage(entryRoot(project), {
         page: id,
@@ -174,7 +196,8 @@ function run(args: MemoryEntryArgs): ToolResult {
       return result(linked.added ? `Linked ${text}.` : `Already linked ${text}; nothing changed.`);
     }
     case 'unlink': {
-      if (args.scope === 'global') return failure(GLOBAL_RELATIONS_REFUSAL);
+      const refusal = relationRefusal(project, args.scope);
+      if (refusal !== null) return failure(refusal);
       const id = need(args.action, args.id, 'id');
       const rel = need(args.action, args.relation, 'relation');
       const to = need(args.action, args.to, 'to');
@@ -188,7 +211,7 @@ function run(args: MemoryEntryArgs): ToolResult {
 
 export const memoryEntryTool: ToolDefinition<typeof memoryEntrySchema> = {
   name: 'memory_entry',
-  description: 'Show, list, or change a memory entry without losing its history. show and list read entries; history lists the stored versions of one. edit stores new text under the same file name and title (expected_revision must match the entry revision). withdraw stops serving an entry. undo reverts an earlier edit, withdraw or undo, given by target (the request id history shows). link relates an entry to another one by causes, supports, contradicts or depends_on (or a relation of the wiki SCHEMA.md table), with a quote from the entry as evidence; unlink removes that relation and leaves both entries as they are. Nothing is deleted. Write actions refuse while memory writes are off; reads still work. scope "global" works on the global library that every project reads, instead of this project; link and unlink do not work there.',
+  description: 'Show, list, or change a memory entry without losing its history. show and list read entries; history lists the stored versions of one. edit stores new text under the same file name and title (expected_revision must match the entry revision). withdraw stops serving an entry. undo reverts an earlier edit, withdraw or undo, given by target (the request id history shows). link relates an entry to another one by causes, supports, contradicts or depends_on (or a relation of the wiki SCHEMA.md table), with a quote from the entry as evidence; unlink removes that relation and leaves both entries as they are. Nothing is deleted. Write actions refuse while memory writes are off; reads still work. scope "global" works on the global library that every project reads, instead of this project; link and unlink do not work there. In a directory in no project (the home directory, a filesystem root, or a folder outside git) show, list and changes act on the global library by default; scope project is refused in the home directory and a filesystem root, and link and unlink do not work there.',
   schema: memoryEntrySchema,
   handler: async (args: MemoryEntryArgs): Promise<ToolResult> => {
     try {

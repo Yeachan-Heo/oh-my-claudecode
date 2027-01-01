@@ -18,7 +18,7 @@ import { dirname, join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { strictProcessStartIdentityForPlatform } from '../../team/team-owner-epoch.js';
 import { memoryStateRoot } from '../../lib/memory-location.js';
-import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, topicQueryOf, wordsOf, type Candidate } from './candidates.js';
+import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, shownTextOf, topicQueryOf, wordsOf, type Candidate } from './candidates.js';
 import { recalledBlock, recalledItemsFit, cpSlice, type MemoryItem } from './format.js';
 import { isPastQuestion, maskMemoryText, recallGate, recallMode, sanitizeQuery, userPromptWords } from './gate.js';
 import { appendRecallFailed } from './log.js';
@@ -336,7 +336,7 @@ export async function runRecallWorker(input: {
       }
     }
     items = chosen.map(candidate => ({
-      id: candidate.id, sha256: candidate.sha256, preview: cpSlice(candidate.text, PREVIEW_CHARS), text: candidate.text,
+      id: candidate.id, sha256: candidate.sha256, preview: cpSlice(shownTextOf(candidate), PREVIEW_CHARS), text: shownTextOf(candidate),
     }));
   }
   const current = readHandle(path);
