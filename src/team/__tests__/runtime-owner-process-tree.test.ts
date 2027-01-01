@@ -101,8 +101,8 @@ describe('owner process tree path detection', () => {
     () => {
       const original = Object.getOwnPropertyDescriptor(process, 'platform');
       const restorePowerShell = installFakeWindowsPowerShell([
-        '1|0|1|System|',
-        `${process.pid}|2147483641|2000|node.exe|node C:\\team-repo\\scripts`,
+        '1|0|1|1|System|',
+        `${process.pid}|2147483641|2000|2000|node.exe|node C:\\team-repo\\scripts`,
       ].join('\n') + '\n');
       Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
       try {
@@ -121,9 +121,9 @@ describe('owner process tree path detection', () => {
     () => {
       const original = Object.getOwnPropertyDescriptor(process, 'platform');
       const restorePowerShell = installFakeWindowsPowerShell([
-        '1|0|1|System|',
-        `${process.pid}|2147483645|3000|node.exe|node runner`,
-        '2147483645|2147483646|2000|sh.exe|sh -c hook C:\\team-repo\\.git\\hooks\\post-checkout',
+        '1|0|1|1|System|',
+        `${process.pid}|2147483645|3000|3000|node.exe|node runner`,
+        '2147483645|2147483646|2000|2000|sh.exe|sh -c hook C:\\team-repo\\.git\\hooks\\post-checkout',
       ].join('\n') + '\n');
       Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
       try {
@@ -141,7 +141,7 @@ describe('owner process tree path detection', () => {
     const original = Object.getOwnPropertyDescriptor(process, 'platform');
     const resumed = join(tempDir('omc-owner-resume-'), 'resumed');
     const restorePowerShell = installFakeWindowsPowerShell(
-      '1|0|1|System|\n2147483647|1|1000|node.exe|node owner\n',
+      '1|0|1|1|System|\n2147483647|1|1000|1000|node.exe|node owner\n',
       `sleep 1; : > '${resumed}'; exit 5`,
     );
     Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
@@ -157,9 +157,9 @@ describe('owner process tree path detection', () => {
 
   describe.skipIf(process.platform === 'win32')('children of a Windows owner that exited', () => {
     const owner = 2_147_483_647;
-    const ownerRow = `${owner}|1|1000|node.exe|node owner`;
-    const child = `2147483640|${owner}|2000|git.exe|git merge`;
-    const table = (...rows: string[]): string => `${['1|0|1|System|', ...rows].join('\n')}\n`;
+    const ownerRow = `${owner}|1|1000|1000|node.exe|node owner`;
+    const child = `2147483640|${owner}|2000|2000|git.exe|git merge`;
+    const table = (...rows: string[]): string => `${['1|0|1|1|System|', ...rows].join('\n')}\n`;
 
     async function onWindows<T>(rows: string, termination: string, run: () => T | Promise<T>): Promise<T> {
       const original = Object.getOwnPropertyDescriptor(process, 'platform');
@@ -178,7 +178,7 @@ describe('owner process tree path detection', () => {
 
     it.each([
       ['whose PID is free', table(child)],
-      ['whose PID a later process has', table(`${owner}|1|3000|other.exe|other`, child)],
+      ['whose PID a later process has', table(`${owner}|1|3000|3000|other.exe|other`, child)],
     ])('does not stop a child it cannot tie to an owner %s', async (_name, rows) => {
       const calls = join(tempDir('omc-owner-orphan-'), 'calls');
       const [state, result] = await onWindows(rows, leaving(calls, table()), async () => [
@@ -198,13 +198,13 @@ describe('owner process tree path detection', () => {
 
     it('does not stop another process that got the PID of a child it saw', async () => {
       const calls = join(tempDir('omc-owner-orphan-'), 'calls');
-      const helper = `${leaving(calls, table(child.replace('|2000|', '|2500|')))}; exit 2`;
+      const helper = `${leaving(calls, table(child.replace('|2000|2000|', '|2500|2500|')))}; exit 2`;
       expect(await onWindows(table(ownerRow, child), helper, terminate)).toBe('unknown');
       expect(readFileSync(calls, 'utf8')).toBe('call\n');
     });
 
     it('ignores the shutdown process when its parent had the PID of the owner', async () => {
-      const rows = table(`${process.pid}|${owner}|2000|node.exe|node shutdown`);
+      const rows = table(`${process.pid}|${owner}|2000|2000|node.exe|node shutdown`);
       expect(await onWindows(rows, 'exit 6', () => inspectServiceOwnerGroup(owner, 'win32:1000', 'win32:1000')))
         .toEqual({ status: 'stopped' });
     });

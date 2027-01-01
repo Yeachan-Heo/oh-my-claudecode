@@ -27,7 +27,7 @@ describe('Windows owner tree classification and recovery', () => {
     const realWin32 = process.platform === 'win32';
     const restorePowerShell = realWin32
       ? () => undefined
-      : installFakeWindowsPowerShell('1|0|1|System|\n');
+      : installFakeWindowsPowerShell('1|0|1|1|System|\n');
     Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
     try {
       expect(isServiceOwnerGroupConfirmedStopped(2_147_483_647, 'win32:999999')).toBe(true);
@@ -42,8 +42,8 @@ describe('Windows owner tree classification and recovery', () => {
     () => {
       const original = Object.getOwnPropertyDescriptor(process, 'platform');
       const restorePowerShell = installFakeWindowsPowerShell([
-        '1|0|1|System|',
-        '2147483646|2147483647|2000|git.exe|git status',
+        '1|0|1|1|System|',
+        '2147483646|2147483647|2000|2000|git.exe|git status',
       ].join('\n') + '\n');
       Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
       try {
@@ -63,8 +63,8 @@ describe('Windows owner tree classification and recovery', () => {
     () => {
       const original = Object.getOwnPropertyDescriptor(process, 'platform');
       const restorePowerShell = installFakeWindowsPowerShell([
-        '1|0|1|System|',
-        '2147483646|2147483647||git.exe|git status',
+        '1|0|1|1|System|',
+        '2147483646|2147483647|||git.exe|git status',
       ].join('\n') + '\n');
       Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
       try {
@@ -84,10 +84,10 @@ describe('Windows owner tree classification and recovery', () => {
     () => {
       const original = Object.getOwnPropertyDescriptor(process, 'platform');
       const restorePowerShell = installFakeWindowsPowerShell([
-        '1|0|1|System|',
-        '2147483647|1|5000|new-owner.exe|',
-        '2147483646|2147483647|2000|git.exe|old child',
-        '2147483645|2147483647|6000|newchild.exe|new child',
+        '1|0|1|1|System|',
+        '2147483647|1|5000|5000|new-owner.exe|',
+        '2147483646|2147483647|2000|2000|git.exe|old child',
+        '2147483645|2147483647|6000|6000|newchild.exe|new child',
       ].join('\n') + '\n');
       Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
       try {
@@ -106,9 +106,9 @@ describe('Windows owner tree classification and recovery', () => {
     () => {
       const original = Object.getOwnPropertyDescriptor(process, 'platform');
       const restorePowerShell = installFakeWindowsPowerShell([
-        '1|0|1|System|',
-        '2147483647|1|1000|owner.exe|',
-        '2147483646|2147483647|2000|git.exe|git status',
+        '1|0|1|1|System|',
+        '2147483647|1|1000|1000|owner.exe|',
+        '2147483646|2147483647|2000|2000|git.exe|git status',
       ].join('\n') + '\n');
       Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
       try {
@@ -127,8 +127,8 @@ describe('Windows owner tree classification and recovery', () => {
     () => {
       const original = Object.getOwnPropertyDescriptor(process, 'platform');
       const restorePowerShell = installFakeWindowsPowerShell([
-        '1|0|1|System|',
-        '2147483640|2147483641|2000|sh.exe|sh -c hook C:\\team-repo\\.git\\hooks\\post-checkout',
+        '1|0|1|1|System|',
+        '2147483640|2147483641|2000|2000|sh.exe|sh -c hook C:\\team-repo\\.git\\hooks\\post-checkout',
       ].join('\n') + '\n');
       Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
       try {
@@ -150,9 +150,9 @@ describe('Windows owner tree classification and recovery', () => {
     () => {
       const original = Object.getOwnPropertyDescriptor(process, 'platform');
       const restorePowerShell = installFakeWindowsPowerShell([
-        '1|0|1|System|',
-        '2147483641|1|3000|git.exe|reused parent',
-        '2147483640|2147483641|2000|sh.exe|sh -c hook C:\\team-repo\\.git\\hooks\\post-checkout',
+        '1|0|1|1|System|',
+        '2147483641|1|3000|3000|git.exe|reused parent',
+        '2147483640|2147483641|2000|2000|sh.exe|sh -c hook C:\\team-repo\\.git\\hooks\\post-checkout',
       ].join('\n') + '\n');
       Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
       try {
@@ -171,9 +171,9 @@ describe('Windows owner tree classification and recovery', () => {
     () => {
       const original = Object.getOwnPropertyDescriptor(process, 'platform');
       const restorePowerShell = installFakeWindowsPowerShell([
-        '1|0|1|System|',
-        '2147483640|2147483641|2000|svchost.exe|C:\\Windows\\System32\\svchost.exe',
-        '2147483642|2147483643|2000|sh.exe|sh -c echo unrelated',
+        '1|0|1|1|System|',
+        '2147483640|2147483641|2000|2000|svchost.exe|C:\\Windows\\System32\\svchost.exe',
+        '2147483642|2147483643|2000|2000|sh.exe|sh -c echo unrelated',
       ].join('\n') + '\n');
       Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
       try {
@@ -197,8 +197,8 @@ describe('Windows owner tree classification and recovery', () => {
       dirs.push(cwd);
       const original = Object.getOwnPropertyDescriptor(process, 'platform');
       const restorePowerShell = installFakeWindowsPowerShell(
-        ['1|0|1|System|', '2147483646|2147483647|2000|git.exe|git status'].join('\n') + '\n',
-        { afterTermination: '1|0|1|System|\n', expectedTargetCount: 1 },
+        ['1|0|1|1|System|', '2147483646|2147483647|2000|2000|git.exe|git status'].join('\n') + '\n',
+        { afterTermination: '1|0|1|1|System|\n', expectedTargetCount: 1 },
       );
       Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
       try {
@@ -227,11 +227,11 @@ describe('Windows owner tree classification and recovery', () => {
     async () => {
       const original = Object.getOwnPropertyDescriptor(process, 'platform');
       const restorePowerShell = installFakeWindowsPowerShell([
-        '1|0|1|System|',
-        '2147483647|1|1000|owner.exe|',
-        '2147483646|2147483647|2000|git.exe|git status',
-        '2147483645|2147483647|3000|sh.exe|git hook',
-      ].join('\n') + '\n', { afterTermination: '1|0|1|System|\n', expectedTargetCount: 3 });
+        '1|0|1|1|System|',
+        '2147483647|1|1000|1000|owner.exe|',
+        '2147483646|2147483647|2000|2000|git.exe|git status',
+        '2147483645|2147483647|3000|3000|sh.exe|git hook',
+      ].join('\n') + '\n', { afterTermination: '1|0|1|1|System|\n', expectedTargetCount: 3 });
       Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
       try {
         await expect(terminateServiceOwnerProcessGroup(2_147_483_647, 'win32:1000', 'win32:1000', 10_000))
@@ -251,8 +251,8 @@ describe('Windows owner tree classification and recovery', () => {
       const original = Object.getOwnPropertyDescriptor(process, 'platform');
       const restorePowerShell = installFakeWindowsPowerShell(
         [
-          '1|0|1|System|',
-          `2147483640|2147483641|2000|sh.exe|sh -c hook ${cwd}/.git/hooks/post-checkout`,
+          '1|0|1|1|System|',
+          `2147483640|2147483641|2000|2000|sh.exe|sh -c hook ${cwd}/.git/hooks/post-checkout`,
         ].join('\n') + '\n',
         { killExit: 6 },
       );
@@ -286,8 +286,8 @@ describe('Windows owner tree classification and recovery', () => {
       const original = Object.getOwnPropertyDescriptor(process, 'platform');
       const restorePowerShell = installFakeWindowsPowerShell(
         [
-          '1|0|1|System|',
-          '2147483640|2147483641|2000|svchost.exe|C:\\Windows\\System32\\svchost.exe',
+          '1|0|1|1|System|',
+          '2147483640|2147483641|2000|2000|svchost.exe|C:\\Windows\\System32\\svchost.exe',
         ].join('\n') + '\n',
       );
       Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
@@ -318,9 +318,9 @@ describe('Windows owner tree classification and recovery', () => {
     async () => {
       const original = Object.getOwnPropertyDescriptor(process, 'platform');
       const restorePowerShell = installFakeWindowsPowerShell([
-        '1|0|1|System|',
-        '2147483647|1|1000|owner.exe|',
-        '2147483646|2147483647|2000|git.exe|git status',
+        '1|0|1|1|System|',
+        '2147483647|1|1000|1000|owner.exe|',
+        '2147483646|2147483647|2000|2000|git.exe|git status',
       ].join('\n') + '\n', { killExit: 6 });
       Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
       try {

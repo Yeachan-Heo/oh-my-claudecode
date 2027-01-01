@@ -104,6 +104,7 @@ vi.mock('../../cli/tmux-utils.js', () => ({
 
 vi.mock('../model-contract.js', async (importOriginal) => ({
   assertSandboxAllowsWorktreeFlow: vi.fn(),
+  isPromptModeAgent: () => false,
   buildWorkerArgv: modelMocks.buildWorkerArgv,
   clearResolvedPathCache: modelMocks.clearResolvedPathCache,
   resolveValidatedBinaryPath: modelMocks.resolveValidatedBinaryPath,

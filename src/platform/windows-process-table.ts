@@ -49,10 +49,10 @@ const PROCESS_TABLE_SCRIPT = "Get-CimInstance Win32_Process -ErrorAction Stop | 
 
 const PROCESS_TABLE_ARGS = ['-NoProfile', '-NonInteractive', '-Command', PROCESS_TABLE_SCRIPT];
 
-// The start time of a process and its Win32_Process creation time are read at different moments, and each is rounded. A gap
-// above one second means the PID was reused between the table read and the PID lookup, so the start time is another
-// process's and is not trusted. A PID reused within the same second is not told apart by this check.
-const START_MATCHES_CREATION_TICKS = BigInt(10_000_000);
+// The Win32_Process creation time has microsecond precision and the start time has 100 ns ticks, so the two readings of one
+// process differ by less than 10 ticks. A larger gap means the PID was reused between the table read and the PID lookup, so
+// the start time is another process's and is not trusted: a caller can terminate the process that it names.
+const CREATION_PRECISION_TICKS = BigInt(10);
 
 type RunOptions = { encoding: 'utf8'; timeout: number; maxBuffer: number; windowsHide: boolean };
 export type AsyncRun = (file: string, args: string[], options: RunOptions) => Promise<{ stdout: string }>;
@@ -75,7 +75,7 @@ function confirmedStartTicks(startTicks: string, creationTicks: string): string 
   if (startTicks === '' || creationTicks === '') return null;
   const gap = BigInt(startTicks) - BigInt(creationTicks);
   const distance = gap < BigInt(0) ? -gap : gap;
-  return distance <= START_MATCHES_CREATION_TICKS ? startTicks : null;
+  return distance < CREATION_PRECISION_TICKS ? startTicks : null;
 }
 
 /**
