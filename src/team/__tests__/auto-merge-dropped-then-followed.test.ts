@@ -245,6 +245,7 @@ describe('dropped leader lines that the worker changed in several steps', () => 
     ['enableFast();', 'f();', 'held'],
     ['enableFast();', 'g(1);', 'held'],
     ['f();', 'enableSlow();', 'held'],
+    ['g(1);', 'enableSlow();', 'held'],
     ['f();', 'g(1);', 'held'],
     ['# Fast', '# B', 'held'],
     ['enableFast();', 'return 1;', 'merged'],
