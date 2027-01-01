@@ -13,7 +13,7 @@ import { delimiter, dirname, join } from 'path';
 import { userSshHostsPath } from '../../lib/ssh-hosts.js';
 import { getBranchName } from '../git-worktree.js';
 import { readRemoteLink } from '../remote-link.js';
-import { type BridgeClock, syncRemoteWorker } from '../remote-bridge.js';
+import { type BridgeClock, type BridgeRetry, syncRemoteWorker } from '../remote-bridge.js';
 import { remoteWorkerId } from '../remote-protocol.js';
 import { teamListMailbox } from '../team-ops.js';
 import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
@@ -44,6 +44,8 @@ const SEND_ID = '3b1f7c2e-1111-4222-8333-444455557777';
 const CHECKPOINT_ID = '3b1f7c2e-1111-4222-8333-444455558888';
 const RETRY_MS = 1000;
 const PING_MS = 15_000;
+const SCAN_MS = 1_000;
+const MESSAGE_ID = '3b1f7c2e-1111-4222-8333-444455550000';
 const PROGRESS_MS = 7000;
 const PART_BYTES = 32 * 1024;
 const GIT_ENV = {
@@ -189,6 +191,37 @@ async function passRetryPause(
 ): Promise<void> {
   await until(() => active(RETRY_MS) && cancelled(RETRY_MS));
   expect(fire(RETRY_MS)).toBe(true);
+}
+
+/** Fires the scan tick of the open connection until `ready` holds. The scan is the tick that sends a nudge. */
+async function scanUntil(fire: (ms: number) => boolean, active: (ms: number) => boolean, ready: () => boolean): Promise<void> {
+  await until(() => {
+    if (active(SCAN_MS)) fire(SCAN_MS);
+    return ready();
+  });
+}
+
+/** Fires the scan tick of the open connection `times` times. Each firing is one scan of the leader's files and mailbox. */
+function fireScans(fire: (ms: number) => boolean, times: number): void {
+  for (let index = 0; index < times; index += 1) expect(fire(SCAN_MS)).toBe(true);
+}
+
+/** Writes one message to the worker that the worker has not read yet. */
+function writeWaitingMessage(): void {
+  writeFileSync(join(teamStateRoot(base, TEAM), 'mailbox', `${WORKER}.json`), JSON.stringify({
+    messages: [{
+      message_id: MESSAGE_ID,
+      from_worker: 'leader-fixed',
+      to_worker: WORKER,
+      body: 'Start the next task',
+      created_at: new Date(START).toISOString(),
+    }],
+  }));
+}
+
+/** How many nudge lines the leader has sent. */
+function nudgeCount(): number {
+  return sentLines().filter((line) => line !== 'input_ended' && line.event === 'nudge').length;
 }
 
 /** One scripted ssh connection of worker_sync: its host lines, and how it ends. */
@@ -640,5 +673,67 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     expect(fire(PROGRESS_MS)).toBe(true);
 
     await expect(run).rejects.toMatchObject({ code: 'no_progress' });
+  });
+
+  it('reports each lost connection to onRetry before the pause that follows it', async () => {
+    connections(
+      { lines: [], exit: true },
+      { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
+    );
+    const { clock, fire, active, cancelled } = manualClock();
+    const retries: BridgeRetry[] = [];
+
+    const run = syncRemoteWorker(writeSpec(), {
+      cwd: base,
+      clock,
+      onRetry: (retry) => {
+        retries.push(retry);
+      },
+    });
+    await passRetryPause(fire, active, cancelled);
+
+    expect(await run).toBe(0);
+    expect(retries).toEqual([{ attempt: 1, delayMs: RETRY_MS, message: expect.stringContaining('ssh ended with exit code 1') }]);
+  });
+
+  it('closes the connection and its timers when the signal is aborted, and rejects with aborted', async () => {
+    hostLines([state({ run: 1, alive: true, drained: false })]);
+    const { clock, active, cancelled } = manualClock();
+    const controller = new AbortController();
+
+    const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, signal: controller.signal });
+    await until(() => active(PING_MS));
+    controller.abort();
+
+    await expect(run).rejects.toMatchObject({ code: 'aborted' });
+    expect(active(PING_MS)).toBe(false);
+    expect(active(SCAN_MS)).toBe(false);
+    expect(cancelled(PING_MS)).toBe(true);
+    expect(await readRemoteLink(TEAM, WORKER, base)).toMatchObject({ state: 'reconnecting', last_error: 'the sync was stopped' });
+  });
+
+  it('nudges the agent once for each connection while a message waits, and not on the ticks between', async () => {
+    writeWaitingMessage();
+    connections(
+      { lines: [state({ run: 1, alive: true, drained: false })], echoStored: true, exitOnPing: true },
+      { lines: [state({ run: 1, alive: true, drained: false })], echoStored: true, exitOnPing: true },
+      { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
+    );
+    const { clock, fire, active, cancelled } = manualClock();
+
+    const run = syncRemoteWorker(writeSpec(), { cwd: base, clock });
+    await scanUntil(fire, active, () => nudgeCount() === 1);
+    fireScans(fire, 3);
+    expect(fire(PING_MS)).toBe(true);
+    await passRetryPause(fire, active, cancelled);
+
+    await scanUntil(fire, active, () => nudgeCount() === 2);
+    fireScans(fire, 3);
+    expect(fire(PING_MS)).toBe(true);
+    await passRetryPause(fire, active, cancelled);
+
+    expect(await run).toBe(0);
+    expect(nudgeCount()).toBe(2);
+    expect(sentLines()).toContainEqual(expect.objectContaining({ event: 'nudge', text: expect.stringContaining('inbox.md') }));
   });
 });

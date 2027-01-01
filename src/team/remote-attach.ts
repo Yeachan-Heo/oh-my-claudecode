@@ -2,7 +2,7 @@
  * The panel program of one remote worker, `omc team remote-attach --spec <file>`. It checks that the host is the host of the spec,
  * prepares the worker's copy there, and starts the sync of the bridge. The agent starts only once the host has stored the start files,
  * and then the agent's screen is shown. The sync goes on after the screen ends, until the host has drained the run. While the link is
- * down, keys are dropped and Ctrl+C ends the process.
+ * down, keys are dropped, and Ctrl+C stops the sync.
  */
 import { spawn } from 'child_process';
 import { readFileSync } from 'fs';
@@ -210,11 +210,12 @@ function holdTerminal(onInterrupt: () => void): () => void {
   };
 }
 
-/** Waits for the sync to end. While it runs with the link down, Ctrl+C ends it with the interrupt code. */
-async function waitWhileDisconnected(end: Promise<SyncEnd>): Promise<SyncEnd> {
+/** Waits for the sync to end. While it runs with the link down, Ctrl+C stops it and ends with the interrupt code. */
+async function waitWhileDisconnected(end: Promise<SyncEnd>, stop: () => void): Promise<SyncEnd> {
   let release = (): void => undefined;
   const interrupted = new Promise<SyncEnd>((resolve) => {
     release = holdTerminal(() => {
+      stop();
       resolve({ code: INTERRUPT_CODE });
     });
   });
@@ -242,6 +243,7 @@ async function attach(specPath: string, cwd: string): Promise<number> {
   await prepare(host, spec);
 
   const sync = { ended: false };
+  const controller = new AbortController();
   let markFirstSync = (): void => undefined;
   const firstSync = new Promise<'synced'>((resolve) => {
     markFirstSync = () => {
@@ -250,8 +252,13 @@ async function attach(specPath: string, cwd: string): Promise<number> {
   });
   const end = syncRemoteWorker(specPath, {
     cwd,
+    signal: controller.signal,
     onFirstSync: () => {
       markFirstSync();
+    },
+    onRetry: (retry) => {
+      // The first loss of a connection is shown at once, even while the screen is up.
+      if (retry.attempt === 1) process.stdout.write(`[omc] connection to ${spec.host} lost, retrying\n`);
     },
   }).then(
     (code): SyncEnd => {
@@ -276,13 +283,13 @@ async function attach(specPath: string, cwd: string): Promise<number> {
 
   await attachScreen(host, spec.worker_id);
   if (sync.ended) return exitCodeOf(await end);
-  process.stdout.write(`[omc] connection to ${spec.host} lost, retrying\n`);
-  return exitCodeOf(await waitWhileDisconnected(end));
+  return exitCodeOf(await waitWhileDisconnected(end, () => controller.abort()));
 }
 
 /**
  * Runs the panel of one remote worker and resolves with its exit code. Every error is reported on the terminal and gives 1.
- * The caller ends the process with the code: the sync may still hold the process open when this resolves.
+ * The sync may still run when this resolves, until the host has drained the worker; the caller sets the exit code and lets the
+ * process end when the sync has ended.
  */
 export async function runRemoteAttach(specPath: string, cwd: string): Promise<number> {
   try {

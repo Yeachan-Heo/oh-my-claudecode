@@ -14,6 +14,7 @@ import { loadSshHosts, sshTargetArgs, type SshHost } from '../lib/ssh-hosts.js';
 import { resolveOmcCliPrefix } from '../utils/omc-cli-rendering.js';
 import type { TeamApiEnvelope } from './api-interop.js';
 import { getBranchName } from './git-worktree.js';
+import { isUndelivered } from './mailbox-unread.js';
 import { applyRemoteApi, ensureRemoteLeases, type RemoteApiContext, type RemoteApiOutcome } from './remote-api-apply.js';
 import { fetchRemoteBranch, type RemoteBranchResult, type RemoteBranchSpec } from './remote-branch.js';
 import { acceptHostFile, leaderFilesFor, type RemoteTextRewrite } from './remote-leader-files.js';
@@ -35,7 +36,7 @@ import {
   type WireState,
 } from './remote-sync-wire.js';
 import { teamStateRoot } from './state-paths.js';
-import { teamReadConfig } from './team-ops.js';
+import { teamListMailbox, teamReadConfig } from './team-ops.js';
 import type { WorkerInfo } from './types.js';
 
 export { fetchRemoteBranch } from './remote-branch.js';
@@ -48,6 +49,13 @@ export interface BridgeClock {
   setTimer(callback: () => void, ms: number): () => void;
 }
 
+/** A lost connection: the attempt that failed, the pause before the next attempt, and the reason it was lost. */
+export interface BridgeRetry {
+  attempt: number;
+  delayMs: number;
+  message: string;
+}
+
 export interface SyncRemoteWorkerOptions {
   /** The leader's working directory. The team state and the ssh host registry are found from it. */
   cwd: string;
@@ -57,6 +65,10 @@ export interface SyncRemoteWorkerOptions {
   timeoutMs?: number;
   /** Called once, after the first sync: when the host has stored every start file and leader file. */
   onFirstSync?: () => void;
+  /** Called each time a connection is lost, before the pause that precedes the next attempt. */
+  onRetry?: (retry: BridgeRetry) => void;
+  /** Stops the sync when aborted: the connection and the timers are closed, and the sync rejects with an `aborted` RemoteError. */
+  signal?: AbortSignal;
   clock?: BridgeClock;
 }
 
@@ -208,6 +220,8 @@ class RemoteBridge {
   private readonly untilDrained: boolean;
   private readonly timeoutMs: number | undefined;
   private readonly firstSyncCallback: (() => void) | undefined;
+  private readonly retryCallback: ((retry: BridgeRetry) => void) | undefined;
+  private readonly signal: AbortSignal | undefined;
   private readonly clock: BridgeClock;
   private readonly teamRoot: string;
   private readonly workerDir: string;
@@ -235,6 +249,10 @@ class RemoteBridge {
   private attempt = 0;
   private finished = false;
   private queue: Promise<void> = Promise.resolve();
+  /** The inbox version that the last nudge announced on this connection. */
+  private nudgedInbox: string | undefined;
+  /** The inbox version seen first on this connection; an inbox change after it is news even with no message waiting. */
+  private inboxBaseline: string | undefined;
 
   constructor(spec: RemoteLaunchSpec, host: SshHost, options: SyncRemoteWorkerOptions) {
     this.spec = spec;
@@ -243,6 +261,8 @@ class RemoteBridge {
     this.untilDrained = options.untilDrained ?? false;
     this.timeoutMs = options.timeoutMs;
     this.firstSyncCallback = options.onFirstSync;
+    this.retryCallback = options.onRetry;
+    this.signal = options.signal;
     this.clock = options.clock ?? SYSTEM_CLOCK;
     this.teamRoot = teamStateRoot(options.cwd, spec.team);
     this.workerDir = join(this.teamRoot, 'workers', spec.worker);
@@ -266,7 +286,18 @@ class RemoteBridge {
     };
     await this.saveLink();
     this.watchProgress(this.timeoutMs ?? 0);
-    this.connect();
+    if (this.signal?.aborted === true) {
+      await this.abort();
+    } else {
+      this.signal?.addEventListener(
+        'abort',
+        () => {
+          void this.abort();
+        },
+        { once: true },
+      );
+      this.connect();
+    }
     return this.done;
   }
 
@@ -289,6 +320,8 @@ class RemoteBridge {
     this.sent.clear();
     this.awaiting.clear();
     this.sentSinceOpen = false;
+    this.nudgedInbox = undefined;
+    this.inboxBaseline = undefined;
     const child = spawn('ssh', [...SSH_LIFE_ARGS, ...sshTargetArgs(this.host)], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     this.child = child;
     const reader = new LineReader();
@@ -366,6 +399,7 @@ class RemoteBridge {
     const delay = retryDelay(this.attempt);
     const message = messageOf(error);
     this.log(`connection ended: ${message}; the next attempt is in ${delay} ms`);
+    this.retryCallback?.({ attempt: this.attempt, delayMs: delay, message });
     this.link = {
       ...this.link,
       state: 'reconnecting',
@@ -389,6 +423,24 @@ class RemoteBridge {
     this.link = { ...this.link, state: 'ended', since: this.nowIso(), last_error: messageOf(error) };
     void this.saveLinkQuietly();
     this.rejectDone(error);
+  }
+
+  /** Stops the sync at the request of its caller: the connection and the timers are closed, and the sync rejects. */
+  private async abort(): Promise<void> {
+    if (this.finished) return;
+    this.finished = true;
+    const child = this.dropConnection();
+    this.stopWatches();
+    child?.kill();
+    this.log('sync stopped by its caller');
+    this.link = {
+      ...this.link,
+      state: 'reconnecting',
+      since: this.link.state === 'reconnecting' ? this.link.since : this.nowIso(),
+      last_error: 'the sync was stopped',
+    };
+    await this.saveLinkQuietly();
+    this.rejectDone(new RemoteError('aborted', 'the sync was stopped'));
   }
 
   /** Ends the sync once the host has drained a run. The input is closed, so the host ends its side. */
@@ -732,6 +784,29 @@ class RemoteBridge {
     }
     this.sentSinceOpen = true;
     this.maybeFirstSync();
+    await this.nudge();
+  }
+
+  /**
+   * Sends a nudge line, which types a short text into the agent, when the agent runs, the leader's files are stored and either a message
+   * of the worker waits or the inbox has changed. Each inbox version is announced once per connection. A new connection announces it
+   * again, since a line sent on a lost connection may never arrive.
+   */
+  private async nudge(): Promise<void> {
+    if (!this.firstSyncDone || this.state?.alive !== true || this.awaiting.size > 0) return;
+    const inbox = this.inboxVersion();
+    if (this.inboxBaseline === undefined) this.inboxBaseline = inbox;
+    const messages = await teamListMailbox(this.spec.team, this.spec.worker, this.cwd);
+    const waiting = messages.some((message) => message.to_worker === this.spec.worker && isUndelivered(message));
+    if (inbox === this.nudgedInbox || (!waiting && inbox === this.inboxBaseline)) return;
+    this.nudgedInbox = inbox;
+    this.write({ event: 'nudge', text: `Read $OMC_TEAM_STATE_ROOT/workers/${this.spec.worker}/inbox.md, execute now.` });
+  }
+
+  /** The sha256 of the worker's inbox.md, or the empty string while the file is missing. */
+  private inboxVersion(): string {
+    const path = join(this.workerDir, 'inbox.md');
+    return existsSync(path) ? sha256Of(readFileSync(path)) : '';
   }
 
   private rewrite(workspace: string): RemoteTextRewrite {

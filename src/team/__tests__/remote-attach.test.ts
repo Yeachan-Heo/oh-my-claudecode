@@ -3,7 +3,7 @@
  * file the leader sends in its sync, starts the agent, and runs the screen at once. The fake logs every call in order, so a test checks
  * what was started before what. Each test runs with HOME, USERPROFILE and OMC_HOME in a temporary directory.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
@@ -26,6 +26,8 @@ const ENV_KEYS = [
   'FAKE_ATTACH_ALIVE',
   'FAKE_ATTACH_ATTEMPT',
   'FAKE_ATTACH_DRAIN_ON_SCREEN',
+  'FAKE_ATTACH_SCREEN_END',
+  'FAKE_ATTACH_DROP',
 ] as const;
 const TEAM = 'attach-team';
 const WORKER = 'worker-2';
@@ -53,7 +55,14 @@ const FAKE_SSH = [
   "if (process.argv.includes('-tt')) {",
   "  log('screen');",
   "  if (env.FAKE_ATTACH_DRAIN_ON_SCREEN === '1') fs.writeFileSync(env.FAKE_ATTACH_DRAIN, '');",
-  '  setTimeout(() => process.exit(0), 50);',
+  "  if (env.FAKE_ATTACH_SCREEN_END === undefined) setTimeout(() => process.exit(0), 50);",
+  '  else {',
+  '    const timer = setInterval(() => {',
+  '      if (!fs.existsSync(env.FAKE_ATTACH_SCREEN_END)) return;',
+  '      clearInterval(timer);',
+  '      process.exit(0);',
+  '    }, 20);',
+  '  }',
   '} else {',
   '  let head;',
   "  let pending = '';",
@@ -84,6 +93,10 @@ const FAKE_SSH = [
   "    if (head.op === 'worker_sync') {",
   '      send(state({ run: 0, alive: false, drained: false }));',
   '      const timer = setInterval(() => {',
+  "        if (env.FAKE_ATTACH_DROP !== undefined && fs.existsSync(env.FAKE_ATTACH_DROP)) {",
+  '          fs.rmSync(env.FAKE_ATTACH_DROP);',
+  '          process.exit(1);',
+  '        }',
   '        if (!fs.existsSync(env.FAKE_ATTACH_DRAIN)) return;',
   '        clearInterval(timer);',
   "        send(state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } }));",
@@ -191,6 +204,8 @@ beforeEach(() => {
   delete process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID;
   delete process.env.FAKE_ATTACH_ALIVE;
   delete process.env.FAKE_ATTACH_DRAIN_ON_SCREEN;
+  delete process.env.FAKE_ATTACH_SCREEN_END;
+  delete process.env.FAKE_ATTACH_DROP;
   process.env.FAKE_ATTACH_LOG = join(base, 'ssh.log');
   process.env.FAKE_ATTACH_DRAIN = join(base, 'drain');
   process.env.FAKE_ATTACH_ATTEMPT = ATTEMPT;
@@ -259,4 +274,40 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
     writeFileSync(join(base, 'drain'), '');
     await untilLogHas('input_ended');
   }, TEST_MS);
+
+  it('shows a lost link at once, while the screen is still up', async () => {
+    process.env.FAKE_ATTACH_SCREEN_END = join(base, 'screen-end');
+    process.env.FAKE_ATTACH_DROP = join(base, 'drop');
+    const written: string[] = [];
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      written.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write);
+    let ended = false;
+    try {
+      const run = runRemoteAttach(writeSpec(), base).then((code) => {
+        ended = true;
+        return code;
+      });
+      await untilLogHas('screen');
+      writeFileSync(join(base, 'drop'), '');
+      await until(() => written.some((text) => text.includes('[omc] connection to build lost, retrying')));
+      expect(ended).toBe(false);
+
+      writeFileSync(join(base, 'drain'), '');
+      writeFileSync(join(base, 'screen-end'), '');
+      expect(await run).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+  }, TEST_MS);
 });
+
+/** Waits until `ready` holds. The fake host runs as a real process, so the wait polls with a pause under a generous limit. */
+async function until(ready: () => boolean): Promise<void> {
+  for (let tries = 0; tries < 1500; tries += 1) {
+    if (ready()) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error('the panel did not reach the expected state');
+}
