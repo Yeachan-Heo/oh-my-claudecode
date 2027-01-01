@@ -223,6 +223,12 @@ const MOVED_BLOCK_GAP = 3;
 /** Git takes a search text as an argument, which has a limited size. */
 const SEARCH_TEXT_LENGTH = 1000;
 
+/** Whether a commit adds a file or a line, and does not only take something out. */
+export const addsAnything = (repoRoot: string, commit: string): boolean => (
+  Array.from(changedPaths(repoRoot, `${commit}^`, commit).values()).some(({ from, to }) => from.mode === NO_FILE && to.mode !== NO_FILE)
+  || addedLines(repoRoot, `${commit}^`, commit).flat(2).length > 0
+);
+
 /** Whether the change `base..tip` adds, in any file, a line that one of these commits added. */
 export function addsLinesOf(repoRoot: string, commits: string[], base: string, tip: string): boolean {
   const added = new Set(addedLines(repoRoot, base, tip).flat(2));
@@ -551,25 +557,67 @@ const isFile = (entry: Side | undefined): entry is Side => entry !== undefined &
 
 const isEmpty = (repoRoot: string, { sha }: Side): boolean => git(repoRoot, 'cat-file', '-s', sha).toString('utf-8').trim() === '0';
 
+/** The subject of the commit that joins two histories of a held worker, see carryingTipAt(). */
+export const JOINED_HISTORY = 'History of a held worker';
+
+/** Whether no line of a file can show where it came from: it is binary, empty, or has only signs. */
+const isOpaque = (repoRoot: string, { sha }: Side): boolean => {
+  const content = git(repoRoot, 'cat-file', 'blob', sha);
+  return content.includes(0) || !/[\p{L}\p{N}_$]/u.test(content.toString('utf-8'));
+};
+
+/** Whether a file can be an edited form of another where no line shows it. Text in place of a binary file is new, but an empty file can get any content. */
+const isStillOpaque = (repoRoot: string, theirs: Side, mine: Side): boolean => (
+  isEmpty(repoRoot, theirs) || isEmpty(repoRoot, mine) || (isOpaque(repoRoot, theirs) && isOpaque(repoRoot, mine))
+);
+
 /**
- * Whether `tip` still has a file that this commit added and the leader does not have, where the lines cannot show it: the file was empty,
- * whatever the worker wrote into it, or the worker emptied it. `names` are the names that the file can have now.
+ * Whether `tip` still has a file that this commit added and the leader does not have, where the lines cannot show it. `names` are the names that the file can have now.
  */
-const keepsEmptyFile = (repoRoot: string, commit: string, path: string, added: Side, names: Iterable<string>, leaderSha: string, tip: string): boolean => (
+const keepsOpaqueFile = (repoRoot: string, commit: string, path: string, added: Side, names: Iterable<string>, leaderSha: string, tip: string): boolean => (
   Array.from(names).some((name) => {
     const mine = entryAt(repoRoot, tip, name);
-    return isFile(mine) && (isEmpty(repoRoot, added) || isEmpty(repoRoot, mine)) && !hasPath(repoRoot, leaderSha, name)
+    return isFile(mine) && isStillOpaque(repoRoot, added, mine) && !hasPath(repoRoot, leaderSha, name)
       && linesSince(repoRoot, commit, path, new Map(), tip, name) !== undefined;
   })
 );
 
-/** Whether `tip` still has a file that this commit added and the leader does not have, where no line can show it. */
-export function keepsEmptyFileOf(repoRoot: string, commit: string, leaderSha: string, tip: string): boolean {
-  const added = Array.from(changedPaths(repoRoot, `${commit}^`, commit))
-    .filter(([path, { from, to }]) => from.mode === NO_FILE && isFile(to) && !hasPath(repoRoot, leaderSha, path));
-  if (added.length === 0) return false;
-  const renames = renamesSince(repoRoot, commit, tip, added.map(([path]) => path));
-  return added.some(([path, { to }]) => keepsEmptyFile(repoRoot, commit, path, to, [path, ...(renames.get(path) ?? [])], leaderSha, tip));
+/**
+ * Whether the worker's own commits up to `tip` gave this file one of these contents again, after it had the one of `commit`. A merge of the
+ * leader brings in commits that did so as well: they are behind the second parent. In a tip that joins two histories of the worker, that is its later one.
+ */
+function tookBack(repoRoot: string, commit: string, tip: string, name: string, contents: string[]): boolean {
+  const gaveBack = (range: string): boolean => git(
+    repoRoot, '--literal-pathspecs', 'log', '--first-parent', '--diff-merges=first-parent', '--format=', '--raw', '--no-abbrev', '--no-renames', range, '--', name,
+  ).toString('utf-8').split('\n').some((line) => contents.includes(line.split(' ')[3] ?? ''));
+  for (let at = tip; ;) {
+    const [parents, subject] = git(repoRoot, 'log', '-1', '--no-show-signature', '--format=%P%n%s', at).toString('utf-8').split('\n');
+    const [saved, later] = parents!.split(' ');
+    if (subject !== JOINED_HISTORY || !saved || !later) return gaveBack(`${commit}..${at}`);
+    if (gaveBack(`${saved}..${later}`)) return true;
+    at = saved;
+  }
+}
+
+/**
+ * Whether `tip` still has a file of this commit where no line can show it: one that the commit added and the leader does not have, or an
+ * opaque one that it changed and the worker changed again without taking the version before or the leader's in between.
+ */
+export function keepsOpaqueFileOf(repoRoot: string, commit: string, leaderSha: string, tip: string): boolean {
+  const files = Array.from(changedPaths(repoRoot, `${commit}^`, commit)).filter(([, { to }]) => isFile(to));
+  if (files.length === 0) return false;
+  const renames = renamesSince(repoRoot, commit, tip, files.map(([path]) => path));
+  return files.some(([path, { from, to }]) => {
+    const names = [path, ...(renames.get(path) ?? [])];
+    if (from.mode === NO_FILE) return !hasPath(repoRoot, leaderSha, path) && keepsOpaqueFile(repoRoot, commit, path, to, names, leaderSha, tip);
+    if (!isOpaque(repoRoot, to)) return false;
+    return names.some((name) => {
+      const mine = entryAt(repoRoot, tip, name);
+      const others = [from.sha, entryAt(repoRoot, leaderSha, path)?.sha, entryAt(repoRoot, leaderSha, name)?.sha].filter((sha) => sha !== undefined);
+      return isFile(mine) && isStillOpaque(repoRoot, to, mine) && linesSince(repoRoot, commit, path, new Map(), tip, name) !== undefined
+        && !tookBack(repoRoot, commit, tip, name, others);
+    });
+  });
 }
 
 /**
@@ -616,7 +664,7 @@ export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string
     }
     if (from.mode === NO_FILE && isFile(to) && !hasPath(repoRoot, leaderSha, path)) {
       renames ??= renamesSince(repoRoot, commit, tip, touched);
-      const isKept = keepsEmptyFile(repoRoot, commit, path, to, [path, ...(renames.get(path) ?? [])], leaderSha, tip);
+      const isKept = keepsOpaqueFile(repoRoot, commit, path, to, [path, ...(renames.get(path) ?? [])], leaderSha, tip);
       if (isKept || isEmpty(repoRoot, to)) return isKept;
     }
     const own = edited.get(path);

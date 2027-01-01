@@ -59,7 +59,7 @@ const VALUES = [
 ];
 
 /** A YAML or Markdown list entry, or a value alone in its line as in a JSON array: a text, a number, a bare word, an array or an object. */
-const isEntry = (line: string): boolean => (
+export const isEntry = (line: string): boolean => (
   /^(?:[-*+]|\d+[.)])\s+\S/.test(line)
   || VALUES.some((value) => {
     const found = value.exec(line)?.[0];

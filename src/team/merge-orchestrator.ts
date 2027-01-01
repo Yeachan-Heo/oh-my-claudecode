@@ -94,7 +94,7 @@ import {
 import { leaderHasChangesOf, sameInPathsOf } from './restored-changes.js';
 import { copiesLinesOf, keepsEditedLinesOf } from './copied-lines.js';
 import {
-  addsLinesOf, addsOnlyLinesOf, dropsLinesOf, editsPlaceOf, keepsAddedLinesOf, keepsEmptyFileOf, keepsLinesOf, movesLinesOf, remerge, renamedAfterRestore, tookVersionOf,
+  addsAnything, addsLinesOf, addsOnlyLinesOf, dropsLinesOf, editsPlaceOf, keepsAddedLinesOf, keepsLinesOf, keepsOpaqueFileOf, movesLinesOf, remerge, renamedAfterRestore, tookVersionOf,
 } from './undone-change.js';
 
 // ---------------------------------------------------------------------------
@@ -3197,6 +3197,22 @@ export async function startMergeOrchestrator(
     return true;
   }
 
+  /**
+   * Forgets the dropped commits that a worker was held for: all of them once its work is in the leader. Before that, those whose change
+   * the leader has again stay: the merge can still fail, and the leader can drop the change once more. A commit that Git has pruned can no
+   * longer be compared.
+   */
+  function releaseCarriedCommits(entry: WorkerEntry, leaderSha?: string): void {
+    const hadCommits = Array.from(carriedByBranch.get(entry.workerBranch) ?? []);
+    const released = hadCommits.filter((sha) => leaderSha === undefined || isMissingObject(sha) || isDroppedLeaderCommit(sha, leaderSha)
+      || !addsAnything(config.repoRoot, sha));
+    if (released.length === 0) return;
+    const kept = hadCommits.filter((sha) => !released.includes(sha));
+    if (kept.length > 0) carriedByBranch.set(entry.workerBranch, new Set(kept));
+    else carriedByBranch.delete(entry.workerBranch);
+    unpinCarriedCommits(config.repoRoot, config.teamName, entry.workerBranch, released, kept.length === 0);
+  }
+
   async function applyWithdrawnStatus(
     entry: WorkerEntry,
     status: 'integrated' | 'inherited' | 'withdrawn' | 'eligible' | 'unknown' | 'unreadable',
@@ -3220,11 +3236,7 @@ export async function startMergeOrchestrator(
       if (status !== 'unknown' && heldWorkers.delete(sanitizeName(entry.workerName))) {
         unpinHeldWorker(config.repoRoot, config.teamName, entry.workerName);
       }
-      const hadCommits = carriedByBranch.get(entry.workerBranch);
-      if (status !== 'unknown' && hadCommits) {
-        carriedByBranch.delete(entry.workerBranch);
-        unpinCarriedCommits(config.repoRoot, config.teamName, entry.workerBranch, Array.from(hadCommits));
-      }
+      if (status !== 'unknown') releaseCarriedCommits(entry, status === 'integrated' ? undefined : tips.leaderSha);
       if (status === 'unknown') {
         // The leader may be merging the tip it was told about while the worker commits more, so keep that tip
         // unless the worker rewrote its branch.
@@ -3967,12 +3979,12 @@ export async function startMergeOrchestrator(
     return gitOutput(config.repoRoot, 'log', '-g', '--format=%H', `refs/heads/${workerBranch}`, '--').split('\n').includes(second);
   }
 
-  /** Whether the worker still adds an edited line or an empty file of a dropped commit that it had when it was held, although it rewrote its branch since. */
+  /** Whether the worker still adds an edited line or a file without telling lines of a dropped commit that it had when it was held, although it rewrote its branch since. */
   function keepsEditedWorkOfHeldTip(sha: string, bases: string[], workerBranch: string, { workerSha, leaderSha }: WorkerTips): boolean {
     const saved = loadCarryingTip(config.repoRoot, config.teamName, workerBranch);
     if (saved === undefined || !isAncestor(sha, saved) || isAncestor(sha, workerSha)) return false;
     const tip = carryingTipAt(config.repoRoot, saved, workerSha);
-    return keepsEmptyFileOf(config.repoRoot, sha, leaderSha, tip) || keepsEditedLinesOf(config.repoRoot, sha, tip, bases, leaderSha, workerSha);
+    return keepsOpaqueFileOf(config.repoRoot, sha, leaderSha, tip) || keepsEditedLinesOf(config.repoRoot, sha, tip, bases, leaderSha, workerSha);
   }
 
   /**
@@ -4727,6 +4739,7 @@ export async function startMergeOrchestrator(
     if (!retrying) {
       setWorkerBase(entry, tips.workerSha);
       entry.lastCheckedLeaderSha = published;
+      releaseCarriedCommits(entry);
     } else {
       // An older fan-out can fill a pre-publication base before confirmation.
       // Promote it to the confirmed tip, or to the part of it that a rewritten worker branch kept, if the base is older.

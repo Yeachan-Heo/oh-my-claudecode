@@ -1,5 +1,5 @@
 // Whether a worker still has lines of a dropped leader commit that it copied to another place, judged from its history.
-import { editedMovesOf, followedLinesIn, followLines, hasCall, isStillLine, KEYWORDS, linesSince, topicsOf } from './line-history.js';
+import { editedMovesOf, followedLinesIn, followLines, hasCall, isEntry, isStillLine, KEYWORDS, linesSince, settingOf, topicsOf } from './line-history.js';
 import {
   addedByFile, addedLines, changedPaths, entryAt, git, GITLINK_MODE, hasLine, hunksOf, isTelling, pathOfHeader, renamesSince, SYMLINK_MODE,
 } from './undone-change.js';
@@ -10,10 +10,15 @@ const IMPORT_LINE = /^(?:import|from|use|using|require|#include|export\b.*\bfrom
 /** A short line that only opens or closes a block, such as `done` or `</ul>`. Many files have the same. */
 const BLOCK_EDGE = /^(?:(?:done|fi|esac|then|begin|end|endif|pass|EOF);?|<\/?[a-z][a-z0-9]*>)$/;
 
+/** Whether a line is an entry of a list or sets a value, and has more than keywords: also one with a single letter or number, such as `- x`. */
+const isShortEntry = (line: string): boolean => (
+  (isEntry(line) || settingOf(line) !== undefined) && (line.match(/[\p{L}\p{N}_$]+/gu) ?? []).some((word) => !KEYWORDS.has(word))
+);
+
 /** Whether a line says where it came from: it does not import something and has more than keywords or the edge of a block. */
 const canTell = (line: string): boolean => !IMPORT_LINE.test(line) && (isTelling(line)
   ? (line.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? []).some((word) => !KEYWORDS.has(word))
-  : (topicsOf(line).size > 0 || hasCall(line)) && !BLOCK_EDGE.test(line));
+  : (topicsOf(line).size > 0 || hasCall(line) || isShortEntry(line)) && !BLOCK_EDGE.test(line));
 
 /** The targets of all symlinks in a commit. The search for lines leaves links out. */
 const linkTargets = (repoRoot: string, sha: string): Set<string> => {

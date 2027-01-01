@@ -65,6 +65,34 @@ describe('a dropped line that a worker edited', () => {
     expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
   });
 
+  it.each([
+    ['- x', '- y', false],
+    ['"x",', '"y",', false],
+    ['- 7', '- 8', false],
+    ['x: 1', 'x: 2', false],
+    ['- true', '- x', true],
+    ['},', ']', true],
+  ])('handles a worker that copied the short line %s to another file, made it %s and then took the removal', async (line, edited, expected) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const list = (entry: string): string => `first part\n  ${entry}\nlast part\n`;
+    commit(config.repoRoot, 'x.ts', restoredText());
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'x.ts', `${restoredText()}${line}\n`);
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(config.repoRoot, 'x.ts', restoredText());
+    commit(cwd, 'own.ts', list(line));
+    commit(cwd, 'own.ts', list(edited));
+    takeRemoval(cwd, restoredText());
+    commit(cwd, 'newer.txt', 'newer work\n');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+
+    expect(leaderFiles().includes('newer.txt')).toBe(expected);
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+  });
+
   it('takes a line with one word for a moved one only where nothing but values differs', () => {
     expect(Array.from(editedMovesOf(['retry(1);'], ['retry(2);', 'retry.all(done);', 'stop(1);']))).toEqual([['retry(2);', 'retry(1);']]);
   });
