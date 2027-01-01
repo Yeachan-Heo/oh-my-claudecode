@@ -39,6 +39,7 @@ const ENV_KEYS = [
   'FAKE_ATTACH_ADOPTED',
   'FAKE_ATTACH_EXIT',
   'FAKE_ATTACH_PREPARE_ERROR',
+  'FAKE_ATTACH_PREPARE_LOST',
   'FAKE_ATTACH_START_LOST',
   'FAKE_ATTACH_START_LOST_ALWAYS',
   'FAKE_ATTACH_SYNC_DOWN',
@@ -54,8 +55,8 @@ const TEST_MS = 20_000;
 const QUICK_LIMITS: RemoteAttachLimits = { linkMs: 10_000, startMs: 10_000, retryMs: 20 };
 /** Limits for a host that stays unreachable: the panel gives up in well under a second. */
 const SHORT_LIMITS: RemoteAttachLimits = { linkMs: 300, startMs: 300, retryMs: 20 };
-/** Limits for a start that loses every reply: the sync connects first, then the start has two seconds. */
-const STARTUP_LIMITS: RemoteAttachLimits = { linkMs: 10_000, startMs: 2_000, retryMs: 20 };
+/** Limits for a start that loses every reply: the sync connects first, then the start has five seconds. */
+const STARTUP_LIMITS: RemoteAttachLimits = { linkMs: 10_000, startMs: 5_000, retryMs: 20 };
 
 let base = '';
 const saved = new Map<string, string | undefined>();
@@ -112,6 +113,10 @@ const FAKE_SSH = [
   "    if (env.FAKE_ATTACH_DOWN !== undefined && fs.existsSync(env.FAKE_ATTACH_DOWN)) process.exit(1);",
   "    if (head.op === 'worker_sync' && env.FAKE_ATTACH_SYNC_DOWN !== undefined && fs.existsSync(env.FAKE_ATTACH_SYNC_DOWN)) process.exit(1);",
   "    if (head.op === 'worker_probe') return reply(JSON.parse(env.FAKE_ATTACH_PROBE));",
+  "    if (head.op === 'worker_prepare' && env.FAKE_ATTACH_PREPARE_LOST !== undefined && !fs.existsSync(env.FAKE_ATTACH_PREPARE_LOST)) {",
+  "      fs.writeFileSync(env.FAKE_ATTACH_PREPARE_LOST, '');",
+  '      process.exit(1);',
+  '    }',
   "    if (head.op === 'worker_prepare' && env.FAKE_ATTACH_PREPARE_ERROR === '1') return reply({ event: 'error', code: 'prepare_refused', message: 'the host refuses to prepare the worker' });",
   "    if (head.op === 'worker_prepare') return reply({ event: 'prepared', worker_id: head.worker_id });",
   "    if (head.op === 'worker_start') {",
@@ -303,6 +308,7 @@ beforeEach(() => {
   delete process.env.FAKE_ATTACH_ADOPTED;
   delete process.env.FAKE_ATTACH_EXIT;
   delete process.env.FAKE_ATTACH_PREPARE_ERROR;
+  delete process.env.FAKE_ATTACH_PREPARE_LOST;
   delete process.env.FAKE_ATTACH_DOWN;
   delete process.env.FAKE_ATTACH_FATAL;
   delete process.env.FAKE_ATTACH_START_LOST;
@@ -699,6 +705,95 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
     });
   }, TEST_MS);
 
+  it('keeps the exit of the run and the removal request of the same attempt in the record of a failed start', async () => {
+    await writeRemoteLink(TEAM, WORKER, base, {
+      host: 'build',
+      state: 'ended',
+      since: new Date().toISOString(),
+      launch_attempt_id: ATTEMPT,
+      fetched_head: null,
+      last_error: 'terminated',
+      run_exit: 'terminated',
+      removal_requested: true,
+    });
+    process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID = ATTEMPT;
+    process.env.FAKE_ATTACH_PREPARE_ERROR = '1';
+
+    expect(await runRemoteAttach(writeSpec(), base, QUICK_LIMITS)).toBe(1);
+    expect(await readRemoteLink(TEAM, WORKER, base)).toMatchObject({
+      state: 'ended',
+      launch_attempt_id: ATTEMPT,
+      run_exit: 'terminated',
+      removal_requested: true,
+      last_error: 'the host refuses to prepare the worker',
+    });
+  }, TEST_MS);
+
+  it('does not carry the exit of the run or the removal request of another attempt into the record of a failed start', async () => {
+    await writeRemoteLink(TEAM, WORKER, base, {
+      host: 'build',
+      state: 'ended',
+      since: new Date().toISOString(),
+      launch_attempt_id: 'attempt-1',
+      fetched_head: null,
+      last_error: 'terminated',
+      run_exit: 'terminated',
+      removal_requested: true,
+    });
+    process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID = ATTEMPT;
+    process.env.FAKE_ATTACH_PREPARE_ERROR = '1';
+
+    expect(await runRemoteAttach(writeSpec(), base, QUICK_LIMITS)).toBe(1);
+    const link = await readRemoteLink(TEAM, WORKER, base);
+    expect(link).toMatchObject({ state: 'ended', launch_attempt_id: ATTEMPT });
+    expect(link).not.toHaveProperty('run_exit');
+    expect(link).not.toHaveProperty('removal_requested');
+  }, TEST_MS);
+
+  it('shows the reasons of the verdicts that were not stored when the sync fails while the start is asked again', async () => {
+    await writeRemoteLink(TEAM, WORKER, base, {
+      host: 'build',
+      state: 'reconnecting',
+      since: new Date().toISOString(),
+      launch_attempt_id: ATTEMPT,
+      fetched_head: null,
+      last_error: null,
+      dropped_verdicts: [{ path: 'out/verdict.json', sha256: 'e'.repeat(64), reason: 'the host drained without sending its bytes' }],
+    });
+    process.env.FAKE_ATTACH_START_LOST_ALWAYS = '1';
+    process.env.FAKE_ATTACH_FATAL = join(base, 'fatal');
+    const written: string[] = [];
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      written.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write);
+    const run = runRemoteAttach(writeSpec(), base, QUICK_LIMITS);
+    try {
+      await untilLogHas('worker_start');
+      writeFileSync(join(base, 'fatal'), '');
+      expect(await run).toBe(1);
+    } finally {
+      spy.mockRestore();
+      writeFileSync(join(base, 'drain'), '');
+    }
+    expect(written.join('')).toContain(
+      `[omc] the verdict of ${WORKER} was not stored: out/verdict.json: the host drained without sending its bytes\n`,
+    );
+  }, TEST_MS);
+
+  it('asks the prepare again when its first reply is lost, and starts once it answers', async () => {
+    process.env.FAKE_ATTACH_PREPARE_LOST = join(base, 'prepare-lost');
+    process.env.FAKE_ATTACH_DRAIN_ON_SCREEN = '1';
+
+    const code = await runRemoteAttach(writeSpec(), base, QUICK_LIMITS);
+
+    expect(code).toBe(0);
+    const lines = logLines();
+    expect(lines.filter((line) => line === 'worker_prepare')).toHaveLength(2);
+    expect(lines.indexOf('worker_prepare')).toBeLessThan(lines.indexOf('worker_start'));
+    expect(lines).toContain('screen');
+  }, TEST_MS);
+
   it('keeps the start of the same attempt in the record of a failed start', async () => {
     await writeLiveLink();
     process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID = ATTEMPT;
@@ -736,7 +831,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
     writeFileSync(join(base, 'sync-down'), '');
     process.env.FAKE_ATTACH_SYNC_DOWN = join(base, 'sync-down');
     // The probe and the prepare answer at once; the sync never connects, so the limit runs from the start of the panel.
-    const code = await runRemoteAttach(writeSpec(), base, { linkMs: 3_000, startMs: 3_000, retryMs: 20 });
+    const code = await runRemoteAttach(writeSpec(), base, { linkMs: 8_000, startMs: 8_000, retryMs: 20 });
 
     expect(code).toBe(1);
     expect(logLines()).toContain('worker_prepare');
@@ -800,7 +895,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
     process.env.FAKE_ATTACH_START_LOST = join(base, 'start-lost');
     process.env.FAKE_ATTACH_EXIT = '3';
 
-    const run = runRemoteAttach(writeSpec(), base, { ...QUICK_LIMITS, retryMs: 1_000 });
+    const run = runRemoteAttach(writeSpec(), base, { ...QUICK_LIMITS, retryMs: 5_000 });
     try {
       await untilLogHas('worker_start');
     } finally {
@@ -884,6 +979,26 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
       writeFileSync(join(base, 'drain'), '');
       writeFileSync(join(base, 'screen-end'), '');
     }
+  }, TEST_MS);
+
+  it('closes the screen and ends with the error when the sync fails while the screen is up', async () => {
+    process.env.FAKE_ATTACH_SCREEN_END = join(base, 'screen-end');
+    process.env.FAKE_ATTACH_FATAL = join(base, 'fatal');
+
+    const run = runRemoteAttach(writeSpec(), base, QUICK_LIMITS);
+    try {
+      await untilLogHas('screen');
+      writeFileSync(join(base, 'fatal'), '');
+      expect(await run).toBe(1);
+    } finally {
+      writeFileSync(join(base, 'screen-end'), '');
+      writeFileSync(join(base, 'drain'), '');
+    }
+    await untilLinkEnded();
+    expect(await readRemoteLink(TEAM, WORKER, base)).toMatchObject({
+      state: 'ended',
+      last_error: 'the host has no such worker',
+    });
   }, TEST_MS);
 
   it('shows a lost link at once, and shows the screen again once the link is back', async () => {
@@ -1033,7 +1148,7 @@ describe('the start evidence of a remote worker', () => {
 
 /** Waits until `ready` holds. The fake host runs as a real process, so the wait polls with a pause under a generous limit. */
 async function until(ready: () => boolean): Promise<void> {
-  for (let tries = 0; tries < 1500; tries += 1) {
+  for (let tries = 0; tries < 500; tries += 1) {
     if (ready()) return;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }

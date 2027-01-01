@@ -2167,9 +2167,8 @@ function commandTarget(words, src, ctx, stdinInput, shellOptions = {}) {
       let runsScript = false;
       let shortOptionSeen = false;
       while (k < values.length) {
-        // An expansion in option position may be -c, so it counts as one: the word after the options is then read as the script.
+        // An expansion in option position is skipped as an unknown option. It does not imply -c: a later -c still sets runsScript.
         if (isExpansionWord(words[k])) {
-          runsScript = true;
           shortOptionSeen = true;
           k += 1;
           continue;
@@ -2181,8 +2180,9 @@ function commandTarget(words, src, ctx, stdinInput, shellOptions = {}) {
           k += 1;
           break;
         }
-        // -rcfile and -init-file take a value only in bash and sh, before the first short option. Elsewhere they are read as clusters.
-        const valueOption = LONG_VALUE_SHELL_OPTIONS.has(option) && (name === 'bash' || name === 'sh') && !shortOptionSeen;
+        // --rcfile and --init-file always take a value. -rcfile and -init-file take one only in bash and sh, before the first short option.
+        // Elsewhere they are read as clusters.
+        const valueOption = LONG_VALUE_SHELL_OPTIONS.has(option) && (option.startsWith('--') || ((name === 'bash' || name === 'sh') && !shortOptionSeen));
         if (!valueOption && option[1] !== '-') shortOptionSeen = true;
         if (option === '-o' || option === '+o' || option === '-O' || option === '+O' || valueOption) {
           if (option === '-o' || option === '+o') setInvocationOption(values[k + 1], sign);

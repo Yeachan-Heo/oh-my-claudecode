@@ -255,10 +255,12 @@ describe('memory publish drain', () => {
 
   it.skipIf(onWindows)('still drains its own queue when the older queue cannot be looked for', async () => {
     // Outside git the older queue lives in the home folder. A home that is the filesystem root has no safe state root, so looking for it throws.
+    // The source id of this computer is kept in the global state root: OMC_HOME keeps it inside this test's folder, not under the filesystem root.
     const outside = join(root, 'outside');
     mkdirSync(outside);
     vi.stubEnv('HOME', '/');
     vi.stubEnv('USERPROFILE', '/');
+    vi.stubEnv('OMC_HOME', join(root, 'omc-home'));
     vi.stubEnv('OMC_MEMORY', '1');
     vi.stubEnv('OMC_MEMORY_PUBLISH', '1');
     enqueuePublish(outside, [{ ...wikiEntry(), project: outside }], process.env, outside);

@@ -268,6 +268,8 @@ async function markEnded(spec: RemoteLaunchSpec, cwd: string, attempt: string, r
     ...(previous?.held_verdicts !== undefined ? { held_verdicts: previous.held_verdicts } : {}),
     ...(sameAttempt && previous?.rejected_verdicts !== undefined ? { rejected_verdicts: previous.rejected_verdicts } : {}),
     ...(sameAttempt && previous?.dropped_verdicts !== undefined ? { dropped_verdicts: previous.dropped_verdicts } : {}),
+    ...(sameAttempt && previous?.run_exit !== undefined ? { run_exit: previous.run_exit } : {}),
+    ...(sameAttempt && previous?.removal_requested === true ? { removal_requested: true as const } : {}),
   });
 }
 
@@ -284,15 +286,19 @@ export function firstOccurrence(): (text: string) => boolean {
   };
 }
 
-/** Shows the agent's terminal through ssh. The session keeps the agent when the terminal leaves. Resolves when ssh has ended. */
-function attachScreen(host: SshHost, workerId: string): Promise<void> {
+/**
+ * Shows the agent's terminal through ssh. The session keeps the agent when the terminal leaves. Resolves when ssh has ended, or once the
+ * signal aborts it: the ssh process is then killed, and the session on the host goes on.
+ */
+function attachScreen(host: SshHost, workerId: string, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     const child = spawn('ssh', ['-tt', ...SSH_LIFE_ARGS, ...sshTargetArgs(host), `worker-attach ${workerId}`], {
       stdio: 'inherit',
       windowsHide: true,
+      signal,
     });
     child.on('error', (error) => {
-      console.error(error.message);
+      if (!signal.aborted) console.error(error.message);
       resolve();
     });
     child.on('close', () => {
@@ -418,13 +424,16 @@ async function attach(specPath: string, cwd: string, limits: RemoteAttachLimits)
       return { error };
     },
   ).then(async (outcome) => {
-    // A sync that ended normally left its link with the reasons its verdicts were refused or dropped, which the panel shows once here.
-    if ('code' in outcome) {
-      for (const reason of verdictReasons(await readRemoteLink(spec.team, spec.worker, cwd))) {
-        process.stdout.write(`[omc] the verdict of ${spec.worker} was not stored: ${reason}\n`);
-      }
+    // However the sync ended, its link holds the reasons its verdicts were refused or dropped; the panel shows them once here.
+    for (const reason of verdictReasons(await readRemoteLink(spec.team, spec.worker, cwd))) {
+      process.stdout.write(`[omc] the verdict of ${spec.worker} was not stored: ${reason}\n`);
     }
     return outcome;
+  });
+  // A sync that fails leaves nothing to follow, so the screen is closed with it. The session on the host keeps the agent.
+  const screenStop = new AbortController();
+  void end.then((outcome) => {
+    if ('error' in outcome) screenStop.abort();
   });
 
   let state: HostReply;
@@ -465,8 +474,9 @@ async function attach(specPath: string, cwd: string, limits: RemoteAttachLimits)
   if (state.alive !== true) return exitCodeOf(await end);
 
   for (;;) {
+    if (sync.ended) return exitCodeOf(await end);
     const shown = sync.connections;
-    await attachScreen(host, spec.worker_id);
+    await attachScreen(host, spec.worker_id, screenStop.signal);
     if (sync.ended) return exitCodeOf(await end);
     // The link came back while the screen was up, so the screen is shown again at once.
     if (sync.linked && sync.connections !== shown) continue;

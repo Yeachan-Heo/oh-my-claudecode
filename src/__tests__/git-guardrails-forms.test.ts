@@ -184,6 +184,7 @@ describe('git guardrails: shell options before the script', () => {
     ['bash -rcfile after a short option', "bash -x -rcfile 'git push --force'"],
     ['bash -rcfile before a -c', "bash -rcfile rc.sh -c 'git push --force'"],
     ['a script file given by a variable, then -c', "bash $X -c 'git push --force'"],
+    ['a word that ends inside a substitution, then -c', "bash \"$(echo /x)\" -c 'git push --force'"],
   ])('refuses %s (exit 2)', (_label, command) => {
     expect(runGuard(command).status, command).toBe(2);
   });
@@ -194,5 +195,16 @@ describe('git guardrails: shell options before the script', () => {
     `bash "$DIR/notify.sh" "It's done"`,
   ])('lets a script with a variable in its path and arguments through: %s', (command) => {
     expect(runGuard(command).status).toBe(0);
+  });
+
+  // A word that the shell expands and that ends in a literal path ("$DIR/x.sh", "${DIR}/x.sh", "$(dirname "$0")/x.sh") is a file: the -c and -s
+  // after it are its arguments, and a pipe into it does not feed a script to the shell.
+  it.each([
+    "bash \"$DIR/x.sh\" -c 'git push --force'",
+    "printf 'git reset --hard\\n' | bash \"$DIR/x.sh\" -s",
+    "bash \"${DIR}/x.sh\" -c 'git push --force'",
+    "bash \"$(dirname \"$0\")/x.sh\" -c 'git push --force'",
+  ])('lets a script file named by an expanded path through, arguments included: %s', (command) => {
+    expect(runGuard(command).status, command).toBe(0);
   });
 });

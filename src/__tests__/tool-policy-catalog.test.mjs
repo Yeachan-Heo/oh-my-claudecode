@@ -606,6 +606,17 @@ describe('tool policy hook: review fixes', () => {
     expect(decisionOf(callTool('Bash', { command: "bash -c -e 'ls -la'" }))).toBe('allow');
   });
 
+  it('reads the -c text after an o or O in the -c cluster, and after a - that ends the options', () => {
+    writeUser({ enabledPolicies: ['block-rm-rf'] });
+    expect(decisionOf(callTool('Bash', { command: "bash -c -oe pipefail 'rm -rf x'" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "bash -oc pipefail 'rm -rf x'" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "bash -c - 'rm -rf x'" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "sh -c -oe pipefail 'rm -rf x'" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "sh -c - 'rm -rf x'" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "bash -c -oe pipefail 'ls -la'" }))).toBe('allow');
+    expect(decisionOf(callTool('Bash', { command: "bash -c - 'ls -la'" }))).toBe('allow');
+  });
+
   it('reads the -c text after the long options -debug and -debugger', () => {
     writeUser({ enabledPolicies: ['block-rm-rf'] });
     expect(decisionOf(callTool('Bash', { command: "bash -debug -rcfile x -c 'rm -rf y'" }))).toBe('deny');

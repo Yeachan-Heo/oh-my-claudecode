@@ -202,16 +202,23 @@ async function finalizeCopy(worker: WorkerInfo, context: RemoteWorkerContext): P
   const parked = await parkRemoteWorker(worker, context);
   if (parked.missing) {
     const record = await readRemoteLink(context.teamName, worker.name, context.cwd);
-    // A removal requested before a lost reply: the host has no copy now, so it was removed and its record goes with it.
+    // A removal requested before a lost reply: the host has no copy now, but the removal was never confirmed, so the leader says where
+    // the fetched commits are and where a leftover copy may be. The refused verdicts are repeated, since their warnings were lost with the reply.
     if (record?.removal_requested === true) {
+      for (const reason of verdictReasons(record)) warnings.push(`The verdict of ${worker.name} was not stored: ${reason}`);
+      warnings.push(`Any commits fetched from ${host.name} are kept in refs/omc/remote/${workerId}.`);
+      warnings.push(`The removal of ${worker.name} was not confirmed. Check remote-workers/${workerId} on ${host.name} for a leftover copy.`);
       await removeRemoteLink(context.teamName, worker.name, context.cwd);
       return { outcome: 'removed', warnings };
     }
     // A damaged record is a link too: only a missing file means the leader has none.
     if (await remoteLinkFileExists(context.teamName, worker.name, context.cwd)) {
+      const unreadable = record === null
+        ? ` The link record of ${worker.name} is unreadable: ${absPath(context.cwd, linkRecordPath(context.teamName, worker.name))}. Repair it or move it aside, then retry.`
+        : '';
       throw new RemoteError(
         'worker_unknown_to_host',
-        `${host.name} has no copy of ${worker.name} under the current grant, so its work was not checked there. It may be under the previous grant, in remote-workers/${workerId} on ${host.name}. Nothing was removed there.`,
+        `${host.name} has no copy of ${worker.name} under the current grant, so its work was not checked there. It may be under the previous grant, in remote-workers/${workerId} on ${host.name}. Nothing was removed there.${unreadable}`,
       );
     }
     return { outcome: 'missing', warnings };
@@ -283,9 +290,14 @@ export function verdictReasons(link: RemoteLinkRecord | null): string[] {
   return reasons;
 }
 
+/** The path of the leader's link record of a worker, relative to the leader's repository. */
+function linkRecordPath(teamName: string, workerName: string): string {
+  return `${TeamPaths.workerDir(teamName, workerName)}/remote-link.json`;
+}
+
 /** Removes the leader's link record of a worker once its copy on the host is gone. */
 async function removeRemoteLink(teamName: string, workerName: string, cwd: string): Promise<void> {
-  const path = `${TeamPaths.workerDir(teamName, workerName)}/remote-link.json`;
+  const path = linkRecordPath(teamName, workerName);
   await assertTeamStatePathSafe(cwd, path);
   await rm(absPath(cwd, path), { force: true });
 }

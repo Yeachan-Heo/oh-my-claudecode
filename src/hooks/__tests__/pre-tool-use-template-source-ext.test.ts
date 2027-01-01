@@ -411,7 +411,10 @@ describe('pre-tool-use template ultragoal confirmation', () => {
     }
   });
 
-  it.each(['inna-wtyczka:ralph', 'inna-wtyczka:ultragoal'])('leaves state alone for the foreign plugin skill %s', (skill) => {
+  it.each([
+    ['inna-wtyczka:ralph', 'ralph'],
+    ['inna-wtyczka:ultragoal', 'ultragoal'],
+  ])('leaves state alone for the foreign plugin skill %s', (skill, mode) => {
     const { root, project, env } = makeSkillFixture();
     try {
       const own = 'foreign-skill-confirm';
@@ -419,13 +422,16 @@ describe('pre-tool-use template ultragoal confirmation', () => {
       invokeSkill('plan', project, env, own);
       const records = skillStateFiles(root);
       expect(records).toHaveLength(1);
-      const ownPath = join(dirname(records[0]), 'ralph-state.json');
+      const [slotPath] = records;
+      const slotText = readFileSync(slotPath, 'utf-8');
+      const ownPath = join(dirname(slotPath), `${mode}-state.json`);
       const ownText = JSON.stringify({ active: true, session_id: own, awaiting_confirmation: true });
       writeFileSync(ownPath, ownText);
 
       invokeSkill(skill, project, env, own);
 
       expect(readFileSync(ownPath, 'utf-8')).toBe(ownText);
+      expect(readFileSync(slotPath, 'utf-8')).toBe(slotText);
       expect(skillStateFiles(root)).toEqual(records);
     } finally {
       rmSync(root, { recursive: true, force: true });

@@ -479,13 +479,12 @@ describe('processHook Skill confirmation for ultragoal', () => {
       execFileSync('git', ['init'], { cwd: tempDir, stdio: 'pipe' });
       const sessionId = 'ultragoal-confirm-session';
       const otherSessionId = 'ultragoal-confirm-other';
-      const sessionsDir = join(tempDir, '.omc', 'state', 'sessions');
-      const ownDir = join(sessionsDir, sessionId);
-      const otherDir = join(sessionsDir, otherSessionId);
+      const stateDir = join(tempDir, '.omc', 'state');
+      const ownDir = join(stateDir, 'sessions', sessionId);
       mkdirSync(ownDir, { recursive: true });
-      mkdirSync(otherDir, { recursive: true });
       const ownPath = join(ownDir, 'ultragoal-state.json');
-      const otherPath = join(otherDir, 'ultragoal-state.json');
+      // The unscoped state file is shared and may hold the ultragoal state of another session.
+      const sharedPath = join(stateDir, 'ultragoal-state.json');
       writeFileSync(
         ownPath,
         JSON.stringify({
@@ -496,7 +495,7 @@ describe('processHook Skill confirmation for ultragoal', () => {
         }, null, 2),
       );
       const otherText = JSON.stringify({ active: true, session_id: otherSessionId, awaiting_confirmation: true });
-      writeFileSync(otherPath, otherText);
+      writeFileSync(sharedPath, otherText);
 
       const result = await processHook('pre-tool-use', {
         sessionId,
@@ -515,7 +514,7 @@ describe('processHook Skill confirmation for ultragoal', () => {
       expect(ownState.active).toBe(true);
       expect(ownState.awaiting_confirmation).toBeUndefined();
       expect(ownState.awaiting_confirmation_set_at).toBeUndefined();
-      expect(readFileSync(otherPath, 'utf-8')).toBe(otherText);
+      expect(readFileSync(sharedPath, 'utf-8')).toBe(otherText);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

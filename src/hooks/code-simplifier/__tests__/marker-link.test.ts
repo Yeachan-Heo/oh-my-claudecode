@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { processCodeSimplifier } from '../index.js';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
 const PLUGIN_HOOK = join(REPO_ROOT, 'scripts', 'code-simplifier.mjs');
@@ -101,6 +102,25 @@ function runHook(box: Sandbox, hookPath: string) {
   });
 }
 
+// Runs the TypeScript hook in this process, with the sandbox's home and global config in place of the real ones.
+function processInProcess(box: Sandbox, stateDir: string): ReturnType<typeof processCodeSimplifier> {
+  const keys = ['HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_JEV', 'TYPESAFE_API_KEY'] as const;
+  const saved = keys.map((key) => [key, process.env[key]] as const);
+  try {
+    process.env.HOME = box.home;
+    process.env.USERPROFILE = box.home;
+    process.env.OMC_HOME = box.omcHome;
+    delete process.env.OMC_JEV;
+    delete process.env.TYPESAFE_API_KEY;
+    return processCodeSimplifier(box.repo, stateDir);
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
 describe.skipIf(process.platform === 'win32')('code-simplifier marker path that is a link', () => {
   it.each<[string, (box: Sandbox) => string]>([
     ['plugin script', () => PLUGIN_HOOK],
@@ -116,5 +136,30 @@ describe.skipIf(process.platform === 'win32')('code-simplifier marker path that 
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout)).toEqual({ continue: true });
     expect(existsSync(target)).toBe(false);
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('code-simplifier TypeScript marker path that is a link', () => {
+  it('ends the Stop without a block and writes nothing through a dangling marker link', () => {
+    const box = sandbox();
+    const stateDir = stateDirOf(box);
+    mkdirSync(stateDir, { recursive: true });
+    const target = join(box.root, 'outside-marker.txt');
+    symlinkSync(target, join(stateDir, MARKER));
+
+    expect(processInProcess(box, stateDir)).toEqual({ shouldBlock: false, message: '' });
+    expect(existsSync(target)).toBe(false);
+  });
+
+  it('blocks once and writes the marker when the state directory itself is a link', () => {
+    const box = sandbox();
+    const stateDir = stateDirOf(box);
+    const elsewhere = join(box.root, 'state-elsewhere');
+    mkdirSync(elsewhere);
+    mkdirSync(dirname(stateDir), { recursive: true });
+    symlinkSync(elsewhere, stateDir, 'dir');
+
+    expect(processInProcess(box, stateDir).shouldBlock).toBe(true);
+    expect(existsSync(join(elsewhere, MARKER))).toBe(true);
   });
 });

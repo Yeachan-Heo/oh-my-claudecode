@@ -533,23 +533,25 @@ function collectFilesIn(directory: string, prefix: string, files: LeaderFile[], 
       problems.push(`${path}: the name cannot be sent, not sent`);
       continue;
     }
-    // Names equal under Unicode normalization would be stored over each other on a host such as macOS, so only the first in sorted order is sent.
+    // Names equal under Unicode normalization would be stored over each other on a host such as macOS, so only the first one sent in sorted order is kept.
     const form = name.normalize('NFC');
     const first = firstByForm.get(form);
     if (first !== undefined) {
       problems.push(`${path}: the same name as ${prefix}/${first} in another Unicode form, not sent`);
       continue;
     }
-    firstByForm.set(form, name);
     const entry = join(directory, name);
     const entryStat = lstatSync(entry);
     if (entryStat.isDirectory()) {
+      const sentBefore = files.length;
       collectFilesIn(entry, path, files, problems, cache);
+      if (files.length > sentBefore) firstByForm.set(form, name);
     } else if (entryStat.isFile()) {
       if (entryStat.size > REMOTE_FILE_MAX_BYTES) {
         problems.push(`${path}: larger than 64 MiB, not sent`);
       } else {
         files.push(diskFile(path, entry, entryStat, cache));
+        firstByForm.set(form, name);
       }
     }
   }

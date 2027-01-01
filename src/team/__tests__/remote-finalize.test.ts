@@ -471,7 +471,35 @@ describe('finalizeRemoteWorker', () => {
     expect((await readRemoteLink(TEAM, WORKER, cwd))?.removal_requested).toBe(true);
 
     hostReplies({ keep: stopped({ missing: true }) });
-    expect(await finalizeRemoteWorker(worker, context())).toEqual({ outcome: 'removed', warnings: [] });
+    expect(await finalizeRemoteWorker(worker, context())).toEqual({
+      outcome: 'removed',
+      warnings: [
+        `Any commits fetched from ${HOST.name} are kept in refs/omc/remote/${WORKER_ID}.`,
+        `The removal of ${WORKER} was not confirmed. Check remote-workers/${WORKER_ID} on ${HOST.name} for a leftover copy.`,
+      ],
+    });
+    expect(await readRemoteLink(TEAM, WORKER, cwd)).toBeNull();
+  });
+
+  it('names the commits, the leftover copy and the refused verdicts after a rewritten history and a lost removal reply', async () => {
+    hostReplies({ states: [state(1, NEW_HEAD), state(1, NEW_HEAD)], removeLost: true });
+    fetchAnswers({ code: 'remote_history_rewritten', message: 'the history changed' });
+    await writeLink(OLD_HEAD, {
+      rejected_verdicts: [{ path: 'out/verdict.json', sha256: 'd'.repeat(64), reason: 'the merge failed' }],
+    });
+
+    await expect(finalizeRemoteWorker(worker, context())).rejects.toThrow('the reply to the removal was lost');
+    expect((await readRemoteLink(TEAM, WORKER, cwd))?.removal_requested).toBe(true);
+
+    hostReplies({ keep: stopped({ missing: true }) });
+    expect(await finalizeRemoteWorker(worker, context())).toEqual({
+      outcome: 'removed',
+      warnings: [
+        `The verdict of ${WORKER} was not stored: out/verdict.json: the merge failed`,
+        `Any commits fetched from ${HOST.name} are kept in refs/omc/remote/${WORKER_ID}.`,
+        `The removal of ${WORKER} was not confirmed. Check remote-workers/${WORKER_ID} on ${HOST.name} for a leftover copy.`,
+      ],
+    });
     expect(await readRemoteLink(TEAM, WORKER, cwd)).toBeNull();
   });
 
@@ -479,7 +507,14 @@ describe('finalizeRemoteWorker', () => {
     hostReplies({ keep: stopped({ missing: true }) });
     writeFileSync(join(absPath(cwd, TeamPaths.workerDir(TEAM, WORKER)), 'remote-link.json'), '{"state":"reconnecting"', 'utf8');
 
-    await expect(finalizeRemoteWorker(worker, context())).rejects.toMatchObject({ code: 'worker_unknown_to_host' });
+    const error = await finalizeRemoteWorker(worker, context()).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+    expect(error).toMatchObject({ code: 'worker_unknown_to_host' });
+    expect((error as Error).message).toContain(
+      `The link record of ${WORKER} is unreadable: ${join(absPath(cwd, TeamPaths.workerDir(TEAM, WORKER)), 'remote-link.json')}`,
+    );
     expect(steps).toEqual(['keep']);
   });
 

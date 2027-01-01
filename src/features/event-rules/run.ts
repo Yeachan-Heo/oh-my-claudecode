@@ -446,9 +446,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
    * once the file takes them, with whatever backlog they follow, it runs again.
    */
   function writeEventRows(rows: readonly RuleRow[]): void {
-    if (journal.flushReport() === 'wrote') resume('written');
-    journal.write(rows);
-    if (journal.flushReport() !== 'waiting') resume('written');
+    if (journal.write(rows)) resume('written');
   }
 
   function readState(): RuleState | null {

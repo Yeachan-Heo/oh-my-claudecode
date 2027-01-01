@@ -326,6 +326,20 @@ describe('leaderFilesFor', () => {
     expect(inFolder).toEqual([`${folder}/e\u0301.txt`]);
     expect(result.problems).toEqual([`${folder}/\u00e9.txt: the same name as ${folder}/e\u0301.txt in another Unicode form, not sent`]);
   });
+
+  it.skipIf(process.platform === 'darwin')('sends a name whose Unicode form is not yet taken when the earlier form was not sent', () => {
+    seedLeaderState();
+    const folder = `workers/${WORKER}/files/in/forms`;
+    put(`${folder}/e\u0301.txt`, '');
+    truncateSync(join(teamRoot, `${folder}/e\u0301.txt`), REMOTE_FILE_MAX_BYTES + 1);
+    put(`${folder}/\u00e9.txt`, 'composed');
+
+    const result = sent(false);
+    const inFolder = result.files.map((file) => file.path).filter((path) => path.startsWith(`${folder}/`));
+
+    expect(inFolder).toEqual([`${folder}/\u00e9.txt`]);
+    expect(result.problems).toEqual([`${folder}/e\u0301.txt: larger than 64 MiB, not sent`]);
+  });
 });
 
 describe('leaderFileMissing', () => {

@@ -11,7 +11,7 @@ import { stripJsoncComments } from './lib/agent-model-config.mjs';
 import { ensureGithubAccountEnv } from './lib/github-account.mjs';
 
 import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync, renameSync, unlinkSync, rmSync, statSync, lstatSync } from 'fs';
-import { join, dirname, normalize, resolve } from 'path';
+import { join, dirname, normalize, relative, resolve, sep } from 'path';
 import { homedir } from 'os';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -1110,16 +1110,33 @@ function tmuxSocketFromEnv(value) {
   return socket.startsWith('/') && !/[\u0000-\u001f\u007f]/.test(socket) ? socket : null;
 }
 
+// True when a component below base, down to filePath itself, is a symbolic link. The base is not checked: it may be a link.
+function pathHasSymbolicLink(base, filePath) {
+  let current = base;
+  for (const part of relative(base, filePath).split(sep).filter(Boolean)) {
+    current = join(current, part);
+    try {
+      if (lstatSync(current).isSymbolicLink()) return true;
+    } catch {
+      // A missing component is not a link.
+    }
+  }
+  return false;
+}
+
 function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath) {
   if (!sessionId || !SAFE_SESSION_ID_PATTERN.test(sessionId)) return;
   try {
-    const dir = join(omcRoot, 'state', 'sessions', sessionId);
+    const stateDir = join(omcRoot, 'state');
+    const dir = join(stateDir, 'sessions', sessionId);
+    // A link on the way to either file is never written through.
+    if (pathHasSymbolicLink(stateDir, join(dir, SESSION_STARTED_MARKER_FILE)) || pathHasSymbolicLink(stateDir, join(dir, LAST_START_FILE))) return;
     mkdirSync(dir, { recursive: true });
     const tmuxPane = process.env.TMUX_PANE ?? '';
     const tmuxSocket = tmuxSocketFromEnv(process.env.TMUX);
     const startedAt = new Date().toISOString();
     atomicWriteFileSync(join(dir, LAST_START_FILE), JSON.stringify({ session_id: sessionId, started_at: startedAt }));
-    writeFileSync(
+    atomicWriteFileSync(
       join(dir, SESSION_STARTED_MARKER_FILE),
       JSON.stringify({
         session_id: sessionId,
@@ -1131,7 +1148,6 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
         // A pane id repeats across tmux servers, so the pane is recorded with the server socket it lives on.
         ...(TMUX_PANE_PATTERN.test(tmuxPane) && tmuxSocket ? { tmux_pane: tmuxPane, tmux_socket: tmuxSocket } : {}),
       }, null, 2),
-      { encoding: 'utf-8', mode: 0o600 },
     );
   } catch {
     // Best-effort only; SessionStart must remain non-blocking.

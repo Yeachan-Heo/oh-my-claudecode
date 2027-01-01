@@ -347,7 +347,10 @@ describe('worktree-paths', () => {
     let linkedDir: string;
     let restoreGit: (() => void) | null = null;
 
-    /** Puts a git wrapper first on PATH that fails --path-format=absolute as git before 2.31 does; other calls reach the real git. */
+    /**
+     * Puts a git wrapper first on PATH that behaves as git before 2.31 does for --path-format=absolute: it prints the unknown option on stdout,
+     * then runs git without that flag. Other calls reach the real git.
+     */
     function useGitWithoutPathFormat(): void {
       const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
       const binDir = join(root, 'old-git-bin');
@@ -356,10 +359,15 @@ describe('worktree-paths', () => {
         join(binDir, 'git'),
         [
           '#!/bin/sh',
-          'for arg in "$@"; do',
+          'left=$#',
+          'while [ "$left" -gt 0 ]; do',
+          '  arg=$1',
+          '  shift',
+          '  left=$((left - 1))',
           '  if [ "$arg" = "--path-format=absolute" ]; then',
-          '    echo "unknown option: --path-format=absolute" >&2',
-          '    exit 0',
+          '    echo "unknown option: --path-format=absolute"',
+          '  else',
+          '    set -- "$@" "$arg"',
           '  fi',
           'done',
           `exec "${realGit}" "$@"`,

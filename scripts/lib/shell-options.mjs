@@ -152,6 +152,13 @@ export function replaceOption(spec, a, next) {
 
 // A word that a shell expands at its start: its value may be an option. A word expanded later (scripts/*.sh) names a path that starts as written.
 const EXPANDED_OPTION = /^[$`*?[{]/;
+const EXPANSION_SYNTAX = /[$`(){}*?[\]]/;
+// Whether an expanded word names a path: it has a slash, and no expansion syntax follows its last slash ("$DIR/run.sh", "${DIR}/run.sh",
+// "$(dirname "$0")/run.sh"). A shell option holds no slash, so such a word is a path or an invalid option the shell stops at. One scan, no nested quantifier.
+function namesPath(word) {
+  const slash = word.lastIndexOf('/');
+  return slash !== -1 && !EXPANSION_SYNTAX.test(word.slice(slash + 1));
+}
 
 // The options of the shells the guard reads (readShellOptions). script: the letter whose value is the shell text (-c). init: the letter whose value fish
 // runs before its script (fish -C), or null. textRest: the rest of a script or init word is its text too (fish -cTEXT, -CTEXT). value: the letters that take
@@ -298,11 +305,12 @@ export function readShellOptions(command, tokens, spec, nextValue, budget = { re
     }
     if (option[0] !== '-' && option[0] !== '+') {
       // A word that is no option: the script file, or an argument of it; after a -c it is the script. A word that the shell expands at its start may
-      // hold an option (bash $X -c TEXT runs TEXT when $X is -e), so it is read as a possible option and the options go on after it.
+      // hold an option (bash $X -c TEXT runs TEXT when $X is -e), so it is read as a possible option and the options go on after it, unless it names
+      // a path (bash "$DIR/run.sh" -c TEXT runs the file, and its arguments are not options).
       if (afterScript) {
         addScript(option, index + 1 < tokens.length);
         scripted = true;
-      } else if (EXPANDED_OPTION.test(option)) {
+      } else if (EXPANDED_OPTION.test(option) && !namesPath(option)) {
         operand = true;
         continue;
       } else {
