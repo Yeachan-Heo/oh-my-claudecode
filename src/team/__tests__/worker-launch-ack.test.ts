@@ -23,6 +23,7 @@ import {
   loadCurrentWorkerLaunchAttempt,
   loadPendingWorkerLaunchAttempt,
   prepareWorkerLaunchAttempt,
+  WORKER_LAUNCH_RECORD_UNREADABLE,
   materializeWorkerLaunchTransport,
   runWorkerLaunchBootstrap,
   readAndConsumeWorkerLaunchDescriptor,
@@ -917,6 +918,47 @@ describe('worker launch acknowledgement', () => {
     await expect(isWorkerLaunchAttemptAccepted(launchAttempt)).resolves.toBe(false);
     const decision = JSON.parse(await readFile(launchAttempt.decisionPath, 'utf8'));
     expect(decision).toMatchObject({ decision: 'revoked', reason: 'ack_malformed' });
+  });
+
+  it('keeps waiting for an acknowledgement it cannot read, and times out without revoking it as malformed', async () => {
+    const launchAttempt = await attempt();
+    await mkdir(launchAttempt.ackPath, { recursive: true });
+
+    await expect(awaitWorkerLaunchAcknowledgement(launchAttempt, {
+      timeoutMs: 50,
+      pollIntervalMs: 5,
+    })).resolves.toEqual({ ok: false, reason: 'ack_timeout' });
+  });
+
+  it('refuses a launch record it cannot read only when the caller asks, and reads a malformed one as no record', async () => {
+    const launchAttempt = await attempt();
+    const input = {
+      cwd,
+      teamName: 'launch-team',
+      workerName: 'worker-1',
+      instanceId: launchAttempt.instance_id,
+      paneId: '%2',
+      provider: 'codex' as const,
+      attemptId: launchAttempt.attempt_id,
+      runtimeCliPath: '/runtime-cli.cjs',
+    };
+    await writeFile(launchAttempt.expectedPath, '{not-json', 'utf8');
+    await expect(loadWorkerLaunchAttempt(input, { throwIfUnreadable: true })).resolves.toBeNull();
+
+    await rm(launchAttempt.expectedPath, { force: true });
+    await mkdir(launchAttempt.expectedPath, { recursive: true });
+    await expect(loadWorkerLaunchAttempt(input)).resolves.toBeNull();
+    await expect(loadWorkerLaunchAttempt(input, { throwIfUnreadable: true })).rejects.toThrow(WORKER_LAUNCH_RECORD_UNREADABLE);
+  });
+
+  it('writes no capture over, and ends no start from, a record it cannot read', async () => {
+    const launchAttempt = await attempt();
+    await mkdir(`${launchAttempt.decisionPath}.retired.fenced-capture`, { recursive: true });
+    await expect(addToWorkerLaunchFencedCapture(launchAttempt, [{ pid: 1 }])).resolves.toBe(false);
+
+    await mkdir(launchAttempt.startedPath, { recursive: true });
+    await expect(endWorkerLaunchOfEarlierBoot(launchAttempt)).resolves.toBe(false);
+    await expect(readFile(`${launchAttempt.startedPath}.termination-complete`, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('does not clean a superseded or expected-only current launch attempt', async () => {

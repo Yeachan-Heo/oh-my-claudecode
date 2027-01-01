@@ -58,6 +58,8 @@ function handle(message) {
     return;
   }
   if (message.method === 'account/rateLimits/read') {
+    // Codex 0.153 and older take no params: an object there is refused, so the question must omit them.
+    if (message.params !== undefined) return fail(message.id, 'Invalid request: invalid type: map, expected unit');
     if (mode === 'rate-limits-error') return fail(message.id, 'rate limits unavailable');
     if (mode === 'rate-limits-silent') return;
     const windows = {

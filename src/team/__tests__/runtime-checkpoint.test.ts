@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -13,6 +13,18 @@ import {
 } from '../task-recovery-checkpoint.js';
 import { TeamPaths, absPath } from '../state-paths.js';
 import type { TeamTaskV2 } from '../types.js';
+
+const publishFailure = vi.hoisted(() => ({ taskId: null as string | null }));
+vi.mock('../team-ops.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../team-ops.js')>();
+  return {
+    ...actual,
+    teamPublishTaskRecoveryCheckpoint: async (input: Parameters<typeof actual.teamPublishTaskRecoveryCheckpoint>[0], cwd: string) => {
+      if (input.taskId === publishFailure.taskId) throw new Error('simulated publish failure');
+      return actual.teamPublishTaskRecoveryCheckpoint(input, cwd);
+    },
+  };
+});
 
 const teamName = 'runtime-checkpoint-team';
 const workerName = 'worker-1';
@@ -68,6 +80,7 @@ beforeEach(() => {
   delete process.env.OMC_STATE_DIR;
 });
 afterEach(() => {
+  publishFailure.taskId = null;
   if (previousHome === undefined) delete process.env.HOME;
   else process.env.HOME = previousHome;
   if (previousUserProfile === undefined) delete process.env.USERPROFILE;
@@ -114,7 +127,7 @@ describe('ensureRuntimeCheckpoints', () => {
     expect(results).toEqual([{
       taskId: '1', ok: true, action: 'published', sequence: 2, path: checkpointPath(2), previousPayloadIncluded: false,
     }]);
-    expect(readPayload(checkpointPath(2))).toMatchObject({ reason: 'usage_limit', previous_payload: null });
+    expect(readPayload(checkpointPath(2))).toMatchObject({ reason: 'usage_limit', previous_payload: null, previous_payload_omitted: true });
     expect(await selectTaskRecoveryCheckpoint(teamName, task(), cwd)).toMatchObject({ ok: true, checkpoint: { sequence: 2 } });
   });
 
@@ -140,6 +153,19 @@ describe('ensureRuntimeCheckpoints', () => {
     const results = await ensureRuntimeCheckpoints(teamName, workerName, cwd, 'worker_stopped');
     expect(results).toEqual([{ taskId: '1', ok: false, error: 'ambiguous' }]);
     expect(readdirSync(checkpointDir()).sort()).toEqual(before);
+  });
+
+  it('reports an exception for one task and still publishes the other tasks', async () => {
+    writeTask(task());
+    writeTask(task({ id: '2' }));
+    publishFailure.taskId = '1';
+    const results = await ensureRuntimeCheckpoints(teamName, workerName, cwd, 'worker_stopped');
+    expect(results).toHaveLength(2);
+    expect(results).toEqual(expect.arrayContaining([
+      { taskId: '1', ok: false, error: 'unexpected_error' },
+      { taskId: '2', ok: true, action: 'published', sequence: 1, path: checkpointPath(1, '2'), previousPayloadIncluded: false },
+    ]));
+    expect(readPayload(checkpointPath(1, '2')).reason).toBe('worker_stopped');
   });
 
   it('leaves a task owned by another worker untouched', async () => {

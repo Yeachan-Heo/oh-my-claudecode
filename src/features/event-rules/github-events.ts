@@ -275,7 +275,9 @@ function answerDue(entry: CiGroupState, now: number): boolean {
  * for the next read. Returns the new state; the caller stores it.
  */
 async function readCiWatch(repo: string, sinceCi: number, state: EventsState, gh: GhRunner, now: number): Promise<{ events: RepoEvent[]; truncated: boolean; ci: EventsState['ci'] }> {
-  const from = new Date(now - RUN_WINDOW_MS).toISOString();
+  // The runs API filters by creation time only. The window starts no later than the cursor, which the caller sets from its
+  // own clock read; a later clock read here must not cut off the results between the two.
+  const from = new Date(Math.min(now - RUN_WINDOW_MS, sinceCi)).toISOString();
   const { runs, truncated } = await readRuns(repo, `&created=${encodeURIComponent(`>=${from}`)}`, gh, WATCH_PAGES);
   const ci: EventsState['ci'] = {};
   const due: CiGroup[] = [];

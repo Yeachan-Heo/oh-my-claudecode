@@ -276,6 +276,12 @@ export const TeamPaths = {
     `.omc/state/team/${teamName}/recovery/attempts`,
   recoveryAttempt: (teamName: string, recoveryId: string) =>
     `.omc/state/team/${teamName}/recovery/attempts/${recoveryId}.json`,
+  recoveryRemoteMode: (teamName: string, recoveryId: string) => {
+    if (recoveryId.length === 0 || recoveryId.length > 128 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(recoveryId)) {
+      throw new Error('invalid_recovery_request_id');
+    }
+    return `.omc/state/team/${teamName}/recovery/attempts/${recoveryId}.remote-mode.json`;
+  },
   recoveryRefusalSettlement: (teamName: string, recoveryId: string) =>
     `.omc/state/team/${teamName}/recovery/refusal-settlement/${recoveryId}.json`,
   recoveryActivation: (teamName: string, recoveryId: string, paneAttemptId: string) =>

@@ -89,11 +89,12 @@ export function processStartIdentity(pid, timeoutMs = 3000) {
   if (process.platform === 'darwin') {
     if (timeoutMs <= 0) return null;
     try {
+      // lstart carries no zone: read it in UTC and parse it as UTC, so the epoch does not shift in the repeated hour of a DST fall-back.
       const result = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], {
-        encoding: 'utf8', timeout: Math.max(1, Math.min(2000, Math.floor(timeoutMs))), env: { ...process.env, LC_ALL: 'C' },
+        encoding: 'utf8', timeout: Math.max(1, Math.min(2000, Math.floor(timeoutMs))), env: { ...process.env, ...PS_START_ENV },
       });
       if (result.status === 0 && result.stdout) {
-        const time = new Date(result.stdout.trim()).getTime();
+        const time = new Date(`${result.stdout.trim()} UTC`).getTime();
         if (!Number.isNaN(time)) return String(time);
       }
     } catch {}
@@ -379,6 +380,16 @@ function isFreshEmptyLockArtifact(path, testHooks) {
   }
 }
 
+/** True when the lock file no longer exists: it was removed after its owner record was read, so the lock is free now. */
+function lockArtifactGone(path) {
+  try {
+    statSync(path);
+    return false;
+  } catch (error) {
+    return error?.code === 'ENOENT';
+  }
+}
+
 /** Refusal text for a lock file with no valid owner record that is not a fresh empty publication. */
 function invalidLockRefusal(path) {
   return `lock file ${path} has no valid owner record and is not a fresh empty publication. Remove this file by hand to unblock the state write.`;
@@ -601,6 +612,7 @@ function acquireFileLock(lockPath, attempts, processProbeDeadline, operationDead
         }
         return null;
       }
+      if (!existing && lockArtifactGone(lockPath)) continue;
       if (!existing) {
         // No owner record and not fresh: never reclaimed automatically, a second owner could appear in the gap.
         recordFailure('unverifiable', invalidLockRefusal(lockPath));
@@ -820,6 +832,12 @@ function acquireStateFileLockAtPathWithDeadline(lockPath, attempts, requireExclu
         db.close();
         recordFailure('contention');
         return attempts > 1 ? retryAcquisition() : null;
+      }
+      if (!artifact && lockArtifactGone(lockPath)) {
+        // Removed after it was read: the lock is free, so the next attempt takes it.
+        db.exec('ROLLBACK');
+        db.close();
+        return retryAcquisition();
       }
       if (!artifact) {
         db.exec('ROLLBACK');

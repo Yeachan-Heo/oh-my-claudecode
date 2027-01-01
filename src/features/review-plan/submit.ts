@@ -414,10 +414,20 @@ function recordedRound(review: StoredReview, pr: number, cwd: string): RoundReco
   return readRoundsState(pr, cwd).rounds.find((record) => record.fingerprint === fingerprint);
 }
 
+const WORD_CHARACTER = /[\p{L}\p{N}_]/u;
+
+/** Whether the fragment occurs in the text as whole words: no letter, digit or underscore on either side of it. */
+function namesWhole(text: string, fragment: string): boolean {
+  for (let at = text.indexOf(fragment); at !== -1; at = text.indexOf(fragment, at + 1)) {
+    if (!WORD_CHARACTER.test(text.charAt(at - 1)) && !WORD_CHARACTER.test(text.charAt(at + fragment.length))) return true;
+  }
+  return false;
+}
+
 /**
  * Refuses a report that names a finding which the recorded round defers. The report is free Markdown, so the check looks for the
- * summary or the short summary of each deferred finding as written. A text that the round also publishes is not a leak. Only the
- * count is reported, never the text.
+ * summary or the short summary of each deferred finding as written, as whole words. A text that the round also publishes is not a
+ * leak. Only the count is reported, never the text.
  */
 function refuseDeferredInReport(round: RoundRecord | undefined, report: string): void {
   if (round === undefined) return;
@@ -425,7 +435,7 @@ function refuseDeferredInReport(round: RoundRecord | undefined, report: string):
   const named = round.deferred.filter((finding) =>
     [finding.summary, finding.shortSummary].some((text) => {
       const trimmed = text.trim();
-      return trimmed !== '' && !published.has(trimmed) && report.includes(trimmed);
+      return trimmed !== '' && !published.has(trimmed) && namesWhole(report, trimmed);
     }),
   );
   if (named.length > 0) {
@@ -478,7 +488,7 @@ export function submitReview(options: SubmitOptions): SubmitResult {
     );
   }
 
-  refuseDeferredInReport(recordedRound(saved, options.pr, options.cwd ?? process.cwd()), report);
+  refuseDeferredInReport(roundsEnabled() ? recordedRound(saved, options.pr, options.cwd ?? process.cwd()) : undefined, report);
 
   const login = readLogin(gh, warn);
   // Without the account the reviews cannot be told apart from others, so none is read, reused or dismissed.

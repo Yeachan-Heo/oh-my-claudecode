@@ -44,6 +44,8 @@ const mocks = vi.hoisted(() => ({
 }));
 
 const cfg = vi.hoisted(() => ({ reply: null as unknown }));
+// The channel stream stands in only when a test enables it; its pass is busy while the test says so.
+const channelFake = vi.hoisted(() => ({ enabled: false, busy: false }));
 
 vi.mock("child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("child_process")>();
@@ -75,12 +77,27 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
   const sendToPane = vi.fn((_paneId: string, _text: string, _pressEnter?: boolean) => true);
   return {
     ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
-    providerRunningInPane: vi.fn(() => true),
+    providerRunningInPaneAsync: vi.fn(async () => true),
     capturePaneContent: vi.fn(() => "Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n"),
     sendToPane,
     sendToPaneOutcome: vi.fn((paneId: string, text: string, pressEnter?: boolean) =>
       sendToPane(paneId, text, pressEnter) ? "delivered" : "not_attempted",
     ),
+  };
+});
+
+vi.mock("../channel-stream.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../channel-stream.js")>();
+  const fake = {
+    tick: async () => {},
+    get busy() {
+      return channelFake.busy;
+    },
+  };
+  return {
+    ...actual,
+    createDaemonChannelStream: (...args: Parameters<typeof actual.createDaemonChannelStream>) =>
+      channelFake.enabled ? (fake as never) : actual.createDaemonChannelStream(...args),
   };
 });
 
@@ -226,6 +243,8 @@ beforeEach(() => {
   children = [];
   rejected.clear();
   codeGate.open = true;
+  channelFake.enabled = false;
+  channelFake.busy = false;
   cfg.reply = replyConfig();
 
   mocks.spawn.mockReset();
@@ -333,6 +352,23 @@ describe("the poll loop's handoff to newer code", () => {
     await run;
   });
 
+  it("waits while a channel stream pass runs, and hands over once it ends", async () => {
+    channelFake.enabled = true;
+    channelFake.busy = true;
+
+    const run = pollLoop();
+    await runUntil(() => mocks.loadsInChild.mock.calls.length > 0);
+    await rounds(2);
+
+    expect(mocks.spawn).not.toHaveBeenCalled();
+
+    channelFake.busy = false;
+    await runUntil(() => mocks.spawn.mock.calls.length > 0);
+
+    children[0]!.emit("exit", 0, null);
+    await run;
+  });
+
   it("resumes its inputs without a successor when a chat turn started at the stop outlasts the 10 s wait", async () => {
     // The turn starts when the inputs are stopped for the handoff, so the handoff finds it running for the whole wait.
     mocks.relayInbound.mockImplementationOnce(async (_onMessage, signal) => {
@@ -425,6 +461,7 @@ describe("the poll loop's handoff to newer code", () => {
     expect(mocks.loadsInChild).toHaveBeenCalledWith(join(NEW_ROOT, "dist", "notifications", "reply-listener.js"));
     expect(mocks.nextDaemonCode).not.toHaveBeenCalled();
     expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(readLog()).toContain(`OMC ${NEW_VERSION} is installed; exiting with code 75 so the service starts it`);
     expect(readState()).toMatchObject({ isRunning: false, pid: null });
   });
 
@@ -441,7 +478,7 @@ describe("the poll loop's handoff to newer code", () => {
     expect(process.exit).toHaveBeenCalledWith(75);
     expect(mocks.serviceUpdate).toHaveBeenCalled();
     expect(mocks.spawn).not.toHaveBeenCalled();
-    expect(readLog()).toContain(`OMC ${RUNNING_VERSION} is installed; exiting with code 75 so the service starts it`);
+    expect(readLog()).toContain("settings.json changed; exiting with code 75 so the service starts it");
     expect(readState()).toMatchObject({ isRunning: false, pid: null });
   });
 

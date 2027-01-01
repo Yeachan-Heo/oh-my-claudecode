@@ -1,8 +1,14 @@
 import { readFile } from 'node:fs/promises';
 import { tmuxExecAsync } from '../cli/tmux-utils.js';
 import { isTeamFromEarlierBoot } from './host-boot.js';
-import { migrateTeamConfigRevision, readRevisionedTeamConfig, readTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
-import { scaleUpFenceBlocks } from './scaling.js';
+import {
+  FORMER_LEADERS_LIMIT,
+  migrateTeamConfigRevision,
+  readRevisionedTeamConfig,
+  readTeamConfig,
+  saveTeamConfigAtRevision,
+} from './monitor.js';
+import { scaleFenceBlocksTeamMutations } from './scaling.js';
 import { currentLeaderProcess, observeTeamLeader } from './team-leader.js';
 import { isProcessIdentityDead } from './team-owner-epoch.js';
 import { withTeamInstanceLifecycleLock } from './team-instance.js';
@@ -18,8 +24,6 @@ import type { TeamConfig, TeamMailboxMessage, TmuxServerIdentity } from './types
 
 /** Undelivered `leader-fixed` messages a takeover lists: the newest ones. */
 const TAKEOVER_MESSAGE_LIMIT = 20;
-/** Leader sessions kept in `former_leaders`, newest last. */
-const FORMER_LEADERS_LIMIT = 10;
 /** Leading characters of the leader session id that a `--confirm` must repeat. */
 const CONFIRM_PREFIX_LENGTH = 8;
 /** The token of a leader that has no recorded session id. */
@@ -179,22 +183,23 @@ async function partialMove(config: TeamConfig, callerWindow: string, previous: P
 }
 
 /**
- * The window the team made for its old leader, when a takeover has moved the leader to another window and that window is still open.
- * Only a window or detached session the team made counts: a split-pane team's window belongs to the user. A window that no longer exists
- * is not named. A window list that cannot be read counts as open. Nothing is closed here; the user closes the named window by hand.
+ * The window the old leader's pane is in now, when that window is not the caller's: a takeover leaves the old leader's pane where it is, so
+ * the window is the one the user may still have open. Only a window or detached session the team made counts: a split-pane team's window
+ * belongs to the user. A pane that is gone names nothing, even when another pane is still in its old window. A pane list that cannot be
+ * read counts the team's window as open. Nothing is closed here; the user closes the named window by hand.
  */
 async function formerWindowOpen(config: TeamConfig, leaderWindow: string): Promise<string | null> {
   const target = config.tmux_session;
   if (!target || target === leaderWindow) return null;
   if (config.tmux_window_owned !== true && target.includes(':')) return null;
-  const windows = await tmuxExecAsync(['list-windows', '-a', '-F', '#{session_name}:#{window_index}'])
-    .then(({ stdout }) => stdout.split('\n').map((line) => line.trim()).filter(Boolean))
+  if (!config.leader_pane_id) return null;
+  const panes = await tmuxExecAsync(['list-panes', '-a', '-F', '#{pane_id}\t#{session_name}:#{window_index}'])
+    .then(({ stdout }) => stdout.split('\n').filter(Boolean))
     .catch(() => null);
-  if (windows === null) return target;
-  const open = target.includes(':')
-    ? windows.includes(target)
-    : windows.some((window) => window.startsWith(`${target}:`));
-  return open ? target : null;
+  if (panes === null) return target;
+  const row = panes.map((line) => line.split('\t')).find(([pane]) => pane === config.leader_pane_id);
+  const window = row?.[1] ?? '';
+  return window !== '' && window !== leaderWindow ? window : null;
 }
 
 /**
@@ -253,7 +258,7 @@ async function takeOverLocked(
   // Refusals that change nothing.
   if (config.lifecycle_state === 'shutting_down') return refused('team_mutation_busy');
   if ((config.lifecycle_state ?? 'active') !== 'active') return refused('team_not_active');
-  if (config.active_scale_down !== undefined || scaleUpFenceBlocks(config)) return refused('team_mutation_busy');
+  if (scaleFenceBlocksTeamMutations(config)) return refused('team_mutation_busy');
   if (config.active_recovery !== undefined && !ownerDead(config)) return refused('team_mutation_busy');
   if (config.sleep && (config.sleep.phase === 'stopping' || config.sleep.phase === 'waking') && !isProcessIdentityDead(config.sleep.owner)) {
     return refused('team_mutation_busy');

@@ -7,22 +7,65 @@ const NOTICE_LIMIT = 5;
 // Wait limits for the hook: when the state is busy, the hook shows nothing rather than delay the session start.
 const NOTICE_BUDGET = { busyTimeoutMs: 250, processProbeTimeoutMs: 100, overallTimeoutMs: 250 };
 
+/** The team-mail block the session start delivered: the team names it lists, and the state root of the session that showed it. */
+export interface ShownMail {
+  teams: readonly string[];
+  omcRoot: string;
+  /** The state root a directory resolves to. A rejection counts as another root. */
+  resolveRoot: (directory: string) => Promise<string>;
+}
+
+export interface NoticeOptions {
+  file?: string;
+  shownMail?: ShownMail;
+}
+
 /**
  * Picks up to five entries whose state differs from the state last shown, marks them as shown now, and returns their messages.
- * Returns no messages when the lock is busy, the state is absent or it cannot be read.
+ * A team named in `shownMail.teams` whose directory resolves to `shownMail.omcRoot` is passed over: its entry is marked as shown
+ * without a message, and it takes no place among the five. Returns no messages when the lock is busy, the state is absent or it
+ * cannot be read.
  */
-export function takeAbandonedNotices(now: number, options: { file?: string } = {}): string[] {
-  if (readAbandonedState(options.file).items.length === 0) return [];
+export async function takeAbandonedNotices(now: number, options: NoticeOptions = {}): Promise<string[]> {
+  const stored = readAbandonedState(options.file).items;
+  if (stored.length === 0) return [];
+  const passedOver = await passedOverKeys(stored, options.shownMail);
   let lines: string[] = [];
   const update = markNotified((items) => {
-    const picked = items.flatMap((item) => {
+    const keys: string[] = [];
+    const texts: string[] = [];
+    for (const item of items) {
       const text = item.state === item.notified_state ? null : noticeText(item);
-      return text === null ? [] : [{ key: item.key, text }];
-    }).slice(0, NOTICE_LIMIT);
-    lines = picked.map((entry) => entry.text);
-    return picked.map((entry) => entry.key);
+      if (text === null) continue;
+      if (passedOver.has(item.key)) {
+        keys.push(item.key);
+      } else if (texts.length < NOTICE_LIMIT) {
+        texts.push(text);
+        keys.push(item.key);
+      }
+    }
+    lines = texts;
+    return keys;
   }, now, { file: options.file, budget: NOTICE_BUDGET });
   return update.acquired ? lines : [];
+}
+
+async function passedOverKeys(items: readonly AbandonedItem[], shownMail: ShownMail | undefined): Promise<ReadonlySet<string>> {
+  const keys = new Set<string>();
+  if (shownMail === undefined) return keys;
+  for (const item of items) {
+    if (item.kind !== 'team' || !shownMail.teams.includes(item.name)) continue;
+    if (await resolvesToOmcRoot(item.cwd, shownMail)) keys.add(item.key);
+  }
+  return keys;
+}
+
+async function resolvesToOmcRoot(directory: string, shownMail: ShownMail): Promise<boolean> {
+  try {
+    return (await shownMail.resolveRoot(directory)) === shownMail.omcRoot;
+  } catch {
+    return false;
+  }
 }
 
 function noticeText(item: AbandonedItem): string | null {

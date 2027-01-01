@@ -13,6 +13,7 @@ import { getGlobalOmcStatePath } from './global-state-root.mjs';
 import { nativeMemoryDir } from './native-memory-dir.mjs';
 import { withStateFileLockSync } from './state-lock.mjs';
 import { findWorkspaceRoot } from './state-root.mjs';
+import { memorySwitch } from './memory-switch.cjs';
 
 const VERSION = 1;
 const GLOBAL_FILE = 'project-paths.json';
@@ -205,22 +206,31 @@ function memoryFilesOf(source, place) {
 }
 
 // A source has data when it keeps memory files, an OMC state folder of its own, a project memory file, or an auto memory store.
-function hasData(source, place, omcRoot) {
+function hasData(source, place, omcRoot, env) {
   if (memoryFilesOf(source, place) > 0) return true;
   if (source.omcRoot && source.omcRoot !== place.omcRoot && isDirectory(source.omcRoot)) return true;
   if (source.projectMemory && source.projectMemory !== place.projectMemory && isFile(source.projectMemory)) return true;
-  return isDirectory(join(source.omcRoot ?? omcRoot, 'auto-memory', movedProjectName(source.path)));
+  // The store of a moved folder moves with it: it sits under the current folder, named by the old path.
+  const store = source.omcRoot ?? memoryOmcRootOfFolder(place.path, env) ?? omcRoot;
+  return isDirectory(join(store, 'auto-memory', movedProjectName(source.path)));
 }
 
-function isProposed(source, record, place, omcRoot) {
+// Under OMC_MEMORY=1 a folder outside git and outside a workspace keeps its memory store in <folder>/.omc (memoryOmcRoot in
+// memory-root.mjs). Null otherwise: a repository's store is named by the state root the caller passes.
+function memoryOmcRootOfFolder(path, env) {
+  if (!memorySwitch('memory', env) || gitRoot(path) !== null || findWorkspaceRoot(path, env) !== null) return null;
+  return join(path, '.omc');
+}
+
+function isProposed(source, record, place, omcRoot, env) {
   // A folder that now holds another project is not a move.
   if (isDirectory(source.path) && realPathOf(source.path) !== place.path) return false;
   if (paired(record.dismissed, source.path, place.path)) return false;
-  return hasData(source, place, omcRoot);
+  return hasData(source, place, omcRoot, env);
 }
 
-function proposalOf(record, place, omcRoot) {
-  const sources = record.sources.filter((source) => isProposed(source, record, place, omcRoot));
+function proposalOf(record, place, omcRoot, env) {
+  const sources = record.sources.filter((source) => isProposed(source, record, place, omcRoot, env));
   if (sources.length === 0) return null;
   return {
     to: place,
@@ -230,16 +240,16 @@ function proposalOf(record, place, omcRoot) {
 }
 
 // The record the project has now and the proposal for it. Pure: nothing is written here.
-function advance(record, place, omcRoot) {
+function advance(record, place, omcRoot, env) {
   if (record === null) return { next: freshRecord(place), proposal: null };
   if (record.current.path !== place.path) {
     // The old path is still a folder of its own: this one is a copy, so it starts with an empty record.
     if (existsSync(record.current.path) && realPathOf(record.current.path) !== place.path) return { next: freshRecord(place), proposal: null };
     const next = movedRecord(record, place);
-    return { next, proposal: proposalOf(next, place, omcRoot) };
+    return { next, proposal: proposalOf(next, place, omcRoot, env) };
   }
   const next = { ...record, current: refreshedCurrent(record.current, place) };
-  return { next, proposal: proposalOf(next, place, omcRoot) };
+  return { next, proposal: proposalOf(next, place, omcRoot, env) };
 }
 
 /**
@@ -255,10 +265,10 @@ export function checkProjectMove({ directory, omcRoot, env = process.env, readOn
     if (loc === null) return null;
     const current = realPathNearest(loc.root);
     const place = placeAt(current, loc.git, omcRoot, env, nativeMemoryDir(current, env));
-    if (readOnly) return advance(loadRecord(loc), place, omcRoot).proposal;
+    if (readOnly) return advance(loadRecord(loc), place, omcRoot, env).proposal;
     return inLock(loc, () => {
       const record = loadRecord(loc);
-      const { next, proposal } = advance(record, place, omcRoot);
+      const { next, proposal } = advance(record, place, omcRoot, env);
       if (JSON.stringify(next) !== JSON.stringify(record)) saveRecord(loc, next);
       return proposal;
     }) ?? null;

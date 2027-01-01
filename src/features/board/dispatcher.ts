@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { constants as osConstants } from 'node:os';
 import { join } from 'node:path';
-import { setImmediate as immediate } from 'node:timers/promises';
+import { setImmediate as immediate, setTimeout as delay } from 'node:timers/promises';
 import {
   afkFeedbackCommands,
   prepareRalphSkill,
@@ -43,6 +43,8 @@ const SESSION_MAX_STDOUT_BYTES = 64 * 1024 * 1024;
 const STDOUT_GRACE_MS = 5 * 1000;
 /** Signals that stop a run: the session is killed, its task released, and the run exits with 128 plus the signal number. */
 const STOP_SIGNALS = ['SIGHUP', 'SIGINT', 'SIGTERM'] as const;
+/** How long a failed verify command waits for the stop signal that may have ended it. */
+const LATE_SIGNAL_MS = 1_000;
 /** The git rules ralph's read-only set grants. A session gets these and the verify rule, nothing else from that list. */
 const READONLY_GIT_RULE = /^Bash\(git (status|log|diff|rev-parse|show|merge-base)\)$/;
 /** The session time bound `omc ralph loop` reads; the dispatcher honours the same variable. */
@@ -327,6 +329,9 @@ async function runTask(ctx: RunContext, task: SnapshotTask): Promise<Stop | unde
     // The command blocks the loop, so a stop signal received meanwhile is handled only after two turns of the loop.
     await immediate();
     await immediate();
+    // On a busy machine the signal can arrive a little later. A command that the signal ended is not a failed attempt.
+    const giveUpAt = Date.now() + LATE_SIGNAL_MS;
+    while (check.exitCode !== 0 && ctx.state.interrupted === undefined && Date.now() < giveUpAt) await delay(20);
     const signalAfterVerify = ctx.state.interrupted;
     if (signalAfterVerify !== undefined) return stopForSignal(ctx, task, lease, signalAfterVerify);
     if (check.exitCode !== 0) return failTask(ctx, task, lease, `verify failed: ${command}`);

@@ -58,7 +58,7 @@ import {
   sendToPaneOutcome,
   isTmuxAvailable,
   listTmuxPanesStrict,
-  providerRunningInPane,
+  providerRunningInPaneAsync,
   type PaneSendOutcome,
 } from "../features/rate-limit-wait/tmux-detector.js";
 import {
@@ -89,6 +89,7 @@ import {
   debounceMsFromEnv,
   InboundBatcher,
   isUrgentCommand,
+  parseRouteRecipient,
   resolveRoute,
   toBatch,
   type Consideration,
@@ -96,6 +97,8 @@ import {
   type InboundMessage,
   type Injection,
   type RouteMatch,
+  type RouteRecipient,
+  type TaskRecipient,
 } from "./inbound-router.js";
 import { appendRoomEvent, roomsDir } from "./room-events.js";
 import { pollXMentions } from "./x-poll.js";
@@ -217,6 +220,7 @@ import { INGRESS_MAX_ATTEMPTS } from "./ingress-queue.js";
 import { fileRefusalText, NO_PROJECT_REFUSAL } from "./media-classify.js";
 import {
   getProcessStartIdentity,
+  getProcessStartIdentitySync,
   isProcessAlive,
   isProcessIdentityLive,
   terminateOwnedProcessTree,
@@ -239,6 +243,7 @@ import {
   type SlackValidationResult,
 } from "./slack-socket.js";
 import {
+  activeTasks,
   chatSessionsEnabled,
   chatTasksPath,
   findChatTaskRecord,
@@ -488,6 +493,8 @@ export function createMinimalDaemonEnv(xEnabled = false, relayOnly = false): Nod
       env[key] = process.env[key];
     }
   }
+  // A listener started from here is not a service run: the service markers stay out of its environment.
+  for (const key of ["OMC_SERVICE", "OMC_SERVICE_NAME", "OMC_SERVICE_LAUNCHER"]) delete env[key];
   return env;
 }
 
@@ -711,6 +718,18 @@ function removePidFile(): void {
   if (existsSync(PID_FILE_PATH)) {
     unlinkSync(PID_FILE_PATH);
   }
+}
+
+/**
+ * Whether the state records a start identity that the process now on its PID does not have: the PID was reused after the
+ * listener exited, so the record is stale. An identity that cannot be read is not a mismatch, and the listener counts as running.
+ */
+function recordedListenerReused(): boolean {
+  const recorded = readDaemonState()?.processStartIdentity;
+  const record = readPidRecord();
+  if (!recorded || record === null) return false;
+  const live = getProcessStartIdentitySync(record.pid);
+  return live !== null && live !== recorded;
 }
 
 /**
@@ -1011,7 +1030,9 @@ async function attachRouteFiles(
   try {
     const session = match.route.target.session;
     const registered = session === undefined ? undefined : lookupBySessionId(session)?.projectPath;
-    const project = registered || projectDirOfPane(selectedTaskOf(message)?.paneId ?? match.paneId);
+    // The selected task comes first: the message is typed into its pane, so its files go to that pane's project.
+    const task = selectedTaskOf(message);
+    const project = task !== undefined ? projectDirOfPane(task.paneId) : registered || projectDirOfPane(match.paneId);
     const parts = await renderInboundParts(files, {
       inboxDir: join(projectOmcRoot(project), "inbox", message.messageId),
       maxBytes: mediaLimitBytes(config.mediaMaxMb),
@@ -1134,7 +1155,12 @@ export function startAdapterInbound(
     // A relay-only daemon runs the relay inbound and no other adapter.
     if (config.relayOnly && adapter.id !== "relay") continue;
     const onMessage: InboundHandler = adapter.durableInbound
-      ? (message) => trackInbound(() => store(bindMessageToAdapter(message, adapter.id)))
+      ? (message) => {
+          // The store writes the row before it returns. A failed write throws to the adapter's caller, so the webhook
+          // answers with an error and the platform retries. Wrapping it in trackInbound would turn the throw into a rejection
+          // nobody awaits.
+          store(bindMessageToAdapter(message, adapter.id));
+        }
       : (message) =>
           // The adapter gets the disposition back: it keeps a waiting entry only for a message a route accepted.
           trackInbound(() => handle(bindMessageToAdapter(message, adapter.id), config, state, rateLimiter)).catch((error) => {
@@ -1334,6 +1360,13 @@ export function resetBotIdentitiesForTests(): void {
   identityOutage.clear();
 }
 
+/** @internal Exported for testing only. Forgets the chat routing state (waiting, held and dropped batches, modes) and closes the queue handle. */
+export function resetRoutingForTests(): void {
+  routing = null;
+  ingressQueue?.close();
+  ingressQueue = null;
+}
+
 const DISCORD_EPOCH_MS = 1420070400000;
 
 /** Time a Discord snowflake was created, in epoch milliseconds: its top bits count ms since the Discord epoch. */
@@ -1369,6 +1402,11 @@ export async function deliverRoutedMessages(
 ): Promise<void> {
   if (!routing) return;
   const { batcher, activation } = routing;
+  // Texts that /stop dropped before their debounce ended: they end here, and their sender is told they were not delivered.
+  for (const dropped of batcher.takeDropped()) {
+    await settleRouted(dropped.messages, "dropped");
+    await sendChatCommandReply(config, dropped.messages[0], STOPPED_TEXT_REFUSAL);
+  }
   // A batch that goes back to the batcher, or whose rows the rate limit defers, holds the later batches of its conversation
   // in this pass: they wait until the deferral is due, in order, so a newer message does not overtake the older one.
   // An urgent command (/stop, /approve, /deny) is not held.
@@ -1407,17 +1445,15 @@ export async function deliverRoutedMessages(
     // With named tasks, a message without a reply goes to the selected task while that task's pane is still there.
     // Without a selection it goes to the pane the route names. An unreadable task file stops the delivery rather than
     // sending to the wrong pane.
-    let paneId: string | null;
-    let refusal: string | null = null;
+    let recipient: RouteRecipient | null;
+    let target: { paneId: string | null; refusal: string | null };
     // The messages the activation takes as injections. A batch with none is context only.
     const injected = batch.messages.filter(
       (message) => batch.decided !== undefined || activation.injects(batch.match, message),
     );
     try {
-      const task = selectedTaskOf(first);
-      // A refusal closes a dead task, so it is asked only for a batch that injects into that task.
-      refusal = task && injected.length > 0 ? refuseDeadTask(task, taskKey(first), sessionCommandDeps()) : null;
-      paneId = task?.paneId ?? batch.match.paneId;
+      recipient = recipientOf(batch);
+      target = recipient === null ? { paneId: null, refusal: null } : paneOfRecipient(recipient, batch, first, injected.length > 0);
     } catch (error) {
       state.errors++;
       log(`WARN: Chat tasks unreadable, routed message not delivered: ${errorText(error)}`);
@@ -1425,8 +1461,10 @@ export async function deliverRoutedMessages(
       if (requeued) deferred.set(conversation, Date.now());
       continue;
     }
+    const { paneId, refusal } = target;
     // routeMessage queues only matches that have a pane; a pane that is gone since then ends the messages here.
     if (paneId === null) {
+      if (refusal !== null) await sendChatCommandReply(config, first, refusal);
       await settleRouted(batch.messages, "dropped");
       continue;
     }
@@ -1449,6 +1487,10 @@ export async function deliverRoutedMessages(
       const ended = new Set([...injected, ...injections.flatMap((injection) => injection.messages)]);
       await settleRouted([...ended], "dropped");
       continue;
+    }
+    // Each injection remembers the recipient before it is typed or deferred: a retry of its messages goes there.
+    if (recipient !== null) {
+      for (const injection of injections) rememberRecipient(injection.messages, recipient);
     }
     // The injections from one on go back together, in order, each as it was decided.
     const putBack = async (from: number, error: string, deferUntil?: number): Promise<boolean> => {
@@ -1493,6 +1535,8 @@ export async function deliverRoutedMessages(
         state.errors++;
         log(`WARN: Routed reply for pane ${paneId} may have reached the pane, not retried`);
         markDeadRouted(injection.messages, "typed, Enter unconfirmed, not retried");
+        // The text may be in the pane: the sender is told so, not that it was not delivered. The mention ends the injection.
+        await sendChatCommandReply(config, injection.messages[injection.messages.length - 1], replyRefusalText("unconfirmed"));
       } else {
         state.errors++;
         // A message without a queue row cannot wait for the queue, and no later injection may overtake it:
@@ -1519,6 +1563,74 @@ function taskKey(message: InboundMessage): ChatTaskKey {
 function selectedTaskOf(message: InboundMessage): ChatTask | undefined {
   if (!chatSessionsEnabled()) return undefined;
   return selectedChatTask(findChatTaskRecord(readChatTasks(), taskKey(message)));
+}
+
+/** The reply to a sender whose text /stop dropped before the text was typed. */
+const STOPPED_TEXT_REFUSAL = "Your text was not delivered to the agent: it came before /stop, so it was dropped.";
+
+/**
+ * The recipient of a batch. A put-back injection is addressed by its mention, which keeps the recipient of its first attempt;
+ * its context may come from other attempts. Otherwise a message that was attempted before keeps its recipient, so a retry
+ * goes where the first attempt went. Failing both, it is the selected task of the sender, or the pane of the route when no
+ * task is selected.
+ */
+function recipientOf(batch: InboundBatch): RouteRecipient | null {
+  const remembered =
+    batch.decided !== undefined
+      ? addressee(batch).recipient
+      : batch.messages.find((message) => message.recipient !== undefined)?.recipient;
+  if (remembered !== undefined) return remembered;
+  const task = selectedTaskOf(addressee(batch));
+  if (task !== undefined) return { kind: "task", name: task.name, paneId: task.paneId, server: task.server };
+  return batch.match.paneId === null ? null : { kind: "pane", paneId: batch.match.paneId };
+}
+
+/** The active task a remembered recipient names: the same name on the same pane of the same tmux server. */
+function activeTaskOf(sender: InboundMessage, recipient: TaskRecipient): ChatTask | undefined {
+  const record = findChatTaskRecord(readChatTasks(), taskKey(sender));
+  if (record === undefined) return undefined;
+  return activeTasks(record).find(
+    (task) => task.name === recipient.name && task.paneId === recipient.paneId && task.server === recipient.server,
+  );
+}
+
+/**
+ * The pane a batch is typed into for its recipient, with the refusal the sender gets when the recipient is gone. Nothing is
+ * typed into a pane other than the recipient's: a task that has ended, or a route whose pane moved since the first attempt,
+ * ends the batch. A refusal is asked only for a batch that injects into the recipient, as before.
+ */
+function paneOfRecipient(
+  recipient: RouteRecipient,
+  batch: InboundBatch,
+  sender: InboundMessage,
+  injecting: boolean,
+): { paneId: string | null; refusal: string | null } {
+  if (recipient.kind === "pane") {
+    if (batch.match.paneId === recipient.paneId) return { paneId: recipient.paneId, refusal: null };
+    return { paneId: null, refusal: injecting ? replyRefusalText("not_attempted") : null };
+  }
+  const task = activeTaskOf(sender, recipient);
+  if (task === undefined) {
+    const refusal = `Task ${recipient.name} is no longer active. Nothing was sent. Start it again with /session new ${recipient.name}.`;
+    return { paneId: null, refusal: injecting ? refusal : null };
+  }
+  // A refusal closes a dead task, so it is asked only for a batch that injects into that task.
+  return {
+    paneId: task.paneId,
+    refusal: injecting ? refuseDeadTask(task, taskKey(sender), sessionCommandDeps()) : null,
+  };
+}
+
+/**
+ * Remembers the recipient on the messages of an injection that have none, and on their queue rows, so that a retry after a
+ * restart goes to the same recipient. It is called before the text is typed, or before the rate limit defers it.
+ */
+function rememberRecipient(messages: readonly InboundMessage[], recipient: RouteRecipient): void {
+  for (const message of messages) {
+    if (message.recipient !== undefined) continue;
+    message.recipient = recipient;
+    if (message.row !== undefined) ingress().setRecipient(message.row, recipient);
+  }
 }
 
 /** The directory of a tmux pane: where a task started from that pane begins. */
@@ -1679,15 +1791,22 @@ async function retryRouted(
   const unqueued = batch.messages.filter((message) => message.row === undefined);
   const again = batch.attempts + 1 < ROUTED_MAX_ATTEMPTS;
   const waits = again && batch.decided !== undefined && unqueued.length > 0;
+  // The queued messages whose last attempt this was: the queue marks their rows dead.
+  const ended: InboundMessage[] = [];
   if (!waits) {
     for (const message of batch.messages) {
       if (message.row === undefined) continue;
       routing?.batcher.forget(message);
       adapterDeduper.forget(adapterMessageKey(message.platform, message.messageId));
-      if (deferUntil === undefined) ingress().markFailed(message.row, error, Date.now());
-      else ingress().defer(message.row, deferUntil);
+      if (deferUntil !== undefined) {
+        ingress().defer(message.row, deferUntil);
+      } else if (ingress().markFailed(message.row, error, Date.now()).state === "dead") {
+        ended.push(message);
+      }
     }
   }
+  // As for a message without a row, the sender of a queued message whose last attempt failed is told it was not delivered.
+  if (ended.length > 0) await sendChatCommandReply(config, ended[0], replyRefusalText("not_attempted"));
   if (unqueued.length === 0) return false;
   if (again) {
     const back =
@@ -2517,7 +2636,7 @@ async function injectReplyOutcome(
     // Type only into a pane whose agent still runs: a pane whose agent exited shows its shell, which the screen
     // cannot tell apart. A trust prompt or a choice dialog gets no reply, except the ask-user-question dialog that the reply answers.
     if (
-      providerRunningInPane(paneId) !== true ||
+      (await providerRunningInPaneAsync(paneId)) !== true ||
       !paneAcceptsReply(content, mapping?.event === "ask-user-question")
     ) {
       log(`WARN: Pane ${paneId} is not at the agent input field. Skipping injection.`);
@@ -2851,7 +2970,12 @@ export async function drainIngressQueue(
 ): Promise<void> {
   const result = await drainIngress(ingress(), async (row): Promise<DeliveryOutcome> => {
     if (isAdapterInboundPayload(row.payload)) {
-      return drainAdapterInbound({ ...row.payload.message, row: row.id }, config, state, rateLimiter);
+      return drainAdapterInbound(
+        { ...row.payload.message, row: row.id, recipient: parseRouteRecipient(row.recipient) },
+        config,
+        state,
+        rateLimiter,
+      );
     }
     const payload = row.payload as IngressPayload;
     if (!sessionStillOnPane(payload)) {
@@ -4894,6 +5018,9 @@ async function pollLoop(): Promise<void> {
             await import("./slack-socket.js");
           const slackChannelId = config.slackChannelId;
           const slackBotToken = config.slackBotToken;
+          // Routed Slack messages are handled one after another in arrival order: the socket delivers events in parallel, so a
+          // text would otherwise overtake a file that came before it while the file is downloaded.
+          let slackRouting: Promise<boolean> = Promise.resolve(false);
 
           slackSocket = new SlackSocketClient(
             {
@@ -4948,7 +5075,11 @@ async function pollLoop(): Promise<void> {
                 const files = slackInboundFiles(event.files ?? [], slackBotToken ?? "");
                 const unsaved = files.length === 0 && (event.files?.length ?? 0) > 0;
                 const routed = unsaved ? { ...inbound, text: routedText(event.text, true) } : inbound;
-                if (routeInbound(await attachRouteFiles(routed, files, config, null), config, null)) return;
+                const handled = slackRouting.then(async () =>
+                  routeInbound(await attachRouteFiles(routed, files, config, null), config, null),
+                );
+                slackRouting = handled.catch(() => false);
+                if (await handled) return;
               }
 
               // Rate limiting
@@ -5112,7 +5243,8 @@ async function pollLoop(): Promise<void> {
     try {
       for (;;) {
         await deliverRoutedMessages(config, state, rateLimiter);
-        if (!listenerBusy()) return true;
+        // A channel stream pass in progress may send a block whose ids are already recorded: its end is waited for too.
+        if (!listenerBusy() && !channelStream?.busy) return true;
         if (Date.now() >= deadline) return false;
         await new Promise((resolve) => setTimeout(resolve, HANDOFF_QUIET_STEP_MS));
       }
@@ -5131,7 +5263,11 @@ async function pollLoop(): Promise<void> {
       return null;
     }
     if (process.env.OMC_SERVICE === "1") {
-      log(`OMC ${next.version} is installed; exiting with code ${SERVICE_RESTART_EXIT} so the service starts it`);
+      log(
+        next.version === RUNNING_VERSION
+          ? `settings.json changed; exiting with code ${SERVICE_RESTART_EXIT} so the service starts it`
+          : `OMC ${next.version} is installed; exiting with code ${SERVICE_RESTART_EXIT} so the service starts it`,
+      );
       // The stopped state is written from a copy: when a write fails, the live state still runs and the inputs restart.
       writeDaemonState({ ...state, isRunning: false, pid: null, streamBlockTargets: [] });
       removePidFile();
@@ -5636,7 +5772,7 @@ export function claimForegroundListener(): string | null {
   const lock = acquireFileLockSync(START_LOCK_PATH, START_LOCK_OPTIONS);
   if (lock === null) return "Reply listener is being replaced";
   try {
-    if (isDaemonRunning()) return "Reply listener daemon is already running";
+    if (isDaemonRunning() && !recordedListenerReused()) return "Reply listener daemon is already running";
     const state = resumeDaemonState(readDaemonState());
     state.generation = randomUUID();
     state.processStartIdentity = undefined;

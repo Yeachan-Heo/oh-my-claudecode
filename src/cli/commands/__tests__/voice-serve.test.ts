@@ -72,6 +72,7 @@ describe('omc voice serve', () => {
       from: 'user',
     });
     expect(errors.join('\n')).toMatch(/mock provider does not open a port/);
+    expect(errors.join('\n')).toContain('set provider to twilio in calls.json');
     expect(logs.join('\n')).not.toContain('listening');
     expect(createRuntime).not.toHaveBeenCalled();
     expect(process.exitCode).toBe(1);

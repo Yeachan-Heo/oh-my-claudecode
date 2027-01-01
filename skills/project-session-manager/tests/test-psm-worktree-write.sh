@@ -1089,6 +1089,7 @@ psm_in_home() {
     (
         export HOME="$home"
         source "${PSM_LIB_DIR}/config.sh"
+        source "${PSM_LIB_DIR}/parse.sh"
         source "${PSM_LIB_DIR}/worktree.sh"
         psm_init >/dev/null
         "$@"
@@ -1229,7 +1230,7 @@ mkdir -p "$home"
 git -C "$repo" config omc.baseRemote origin
 git -C "$repo" remote set-url origin "${case_dir}/missing.git"
 base_out="$(psm_in_home "$home" psm_base_source "$repo" 2>/dev/null)"
-assert_equals "origin unreadable: the error says origin cannot be read, not that main is missing" "error|Could not read from origin" "$base_out"
+assert_contains "origin unreadable: the error says origin cannot be read, with git's reason, not that main is missing" "error|Could not read from origin: " "$base_out"
 
 case_dir="$(new_case "base-upstream-unreadable-hint")"
 home="${case_dir}/home"
@@ -1238,8 +1239,33 @@ mkdir -p "$home"
 git -C "$repo" remote set-url upstream https://github.com/example/gone.git
 git -C "$repo" config "url.${case_dir}/gone.git.insteadOf" https://github.com/example/gone.git
 base_out="$(psm_in_home "$home" psm_base_source "$repo" 2>/dev/null)"
-assert_contains "upstream default branch unreadable: the error names the remote" "error|Could not read the default branch of upstream." "$base_out"
+assert_contains "upstream default branch unreadable: the error names the remote and git's reason" "error|Could not read the default branch of upstream: " "$base_out"
 assert_contains "upstream default branch unreadable: the error says how to start from origin" "To start from origin, run git config omc.baseRemote origin." "$base_out"
+
+echo ""
+echo "=== existing branch: used as it is when origin cannot be read, for issue and feature worktrees ==="
+
+case_dir="$(new_case "existing-issue-branch-origin-unreadable")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" main)"
+mkdir -p "$home"
+git -C "$repo" branch fix/1-slug
+git -C "$repo" remote set-url origin "${case_dir}/missing.git"
+issue_out="$(psm_in_home "$home" psm_create_issue_worktree "$repo" demo 1 slug "" 2>/dev/null)"
+assert_contains "existing issue branch, origin unreadable: created without an error" "created|" "$issue_out"
+assert_equals "existing issue branch, origin unreadable: HEAD is the existing branch" "$(git -C "$repo" rev-parse fix/1-slug)" "$(git -C "${home}/.psm/worktrees/demo/issue-1" rev-parse HEAD)"
+assert_equals "existing issue branch, origin unreadable: no base is recorded" "" "$(git -C "$repo" config --get branch.fix/1-slug.psmBase)"
+
+case_dir="$(new_case "existing-feature-branch-origin-unreadable")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" main)"
+mkdir -p "$home"
+git -C "$repo" branch feature/oauth
+git -C "$repo" remote set-url origin "${case_dir}/missing.git"
+feature_out="$(psm_in_home "$home" psm_create_feature_worktree "$repo" demo oauth "" 2>/dev/null)"
+assert_contains "existing feature branch, origin unreadable: created without an error" "created|" "$feature_out"
+assert_equals "existing feature branch, origin unreadable: HEAD is the existing branch" "$(git -C "$repo" rev-parse feature/oauth)" "$(git -C "${home}/.psm/worktrees/demo/feat-oauth" rev-parse HEAD)"
+assert_equals "existing feature branch, origin unreadable: no base is recorded" "" "$(git -C "$repo" config --get branch.feature/oauth.psmBase)"
 
 echo ""
 echo "=== push address without a matching remote: origin's transport, SSH when origin is SSH ==="

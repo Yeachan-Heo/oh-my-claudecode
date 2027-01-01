@@ -5,11 +5,14 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { compareStartIdentity, recordedStartIdentity } from '../../scripts/lib/state-lock.mjs';
+import { compareStartIdentity, processStartIdentity, recordedStartIdentity } from '../../scripts/lib/state-lock.mjs';
 
 const START_EPOCH = 1798000000;
 const PID = 4000001;
 const OTHER_START = 'Mon Jan  1 00:00:00 2001';
+// Europe/Berlin repeats 02:00-02:59 on 2026-10-25: the clocks go back at 03:00 CEST. 02:30 CEST is 00:30 UTC, 02:30 CET is 01:30 UTC.
+const REPEATED_HOUR_FIRST_MS = Date.UTC(2026, 9, 25, 0, 30);
+const REPEATED_HOUR_SECOND_MS = Date.UTC(2026, 9, 25, 1, 30);
 const PS_STUB = `#!/bin/sh
 LC_ALL=C exec date -d "@$FAKE_PS_EPOCH" '+%a %b %e %H:%M:%S %Y'
 `;
@@ -44,6 +47,7 @@ beforeAll(() => {
 afterEach(() => {
   if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform);
   process.env.TZ = saved.TZ;
+  process.env.FAKE_PS_EPOCH = String(START_EPOCH);
 });
 
 afterAll(() => {
@@ -77,6 +81,28 @@ describe('the start identity on macOS', () => {
     asMacOs('Europe/Berlin');
     const legacy = psTextIn('Europe/Berlin');
     expect(compareStartIdentity(PID, legacy)).toBe('same');
+  });
+
+  it('reads the two 02:30 starts of a repeated DST hour as the two instants they are', () => {
+    asMacOs('Europe/Berlin');
+    process.env.FAKE_PS_EPOCH = String(REPEATED_HOUR_FIRST_MS / 1000);
+    const first = processStartIdentity(PID);
+    process.env.FAKE_PS_EPOCH = String(REPEATED_HOUR_SECOND_MS / 1000);
+    const second = processStartIdentity(PID);
+
+    expect(first).toBe(String(REPEATED_HOUR_FIRST_MS));
+    expect(second).toBe(String(REPEATED_HOUR_SECOND_MS));
+  });
+
+  it('reads the same start identity for a repeated DST hour in every zone', () => {
+    process.env.FAKE_PS_EPOCH = String(REPEATED_HOUR_SECOND_MS / 1000);
+    asMacOs('Europe/Berlin');
+    const berlin = processStartIdentity(PID);
+    process.env.TZ = 'America/New_York';
+    const newYork = processStartIdentity(PID);
+
+    expect(berlin).toBe(String(REPEATED_HOUR_SECOND_MS));
+    expect(newYork).toBe(berlin);
   });
 
   it('a record of another start is another process', () => {

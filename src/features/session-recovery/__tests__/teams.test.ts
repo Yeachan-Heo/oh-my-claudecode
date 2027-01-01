@@ -131,6 +131,18 @@ describe('scanInterruptedTeams', () => {
     expect(result.unreadable).toHaveLength(1);
     expect(result.unreadable[0]).toContain(broken);
   });
+
+  it('counts a broken provider-session.json of a helper as no sign of activity, without noting it or hiding the team', () => {
+    const f = fixture();
+    const teamRoot = writeTeam(f, 'api', { workers: [{ name: 'worker-1' }] }, BOOT_TIME - 60);
+    writeAt(join(teamRoot, 'workers', 'worker-1', 'provider-session.json'), '{ not json', BOOT_TIME - 60);
+
+    const result = scan(f);
+
+    expect(result.unreadable).toEqual([]);
+    expect(result.teams.map((team) => team.name)).toEqual(['api']);
+    expect(result.teams[0]).toMatchObject({ tooOld: false, lastActivityMs: (BOOT_TIME - 60) * 1000 });
+  });
 });
 
 /** A pane that shows `screen(enters)` on every read: an Error is thrown instead of a screen. The clock moves 500 ms per sleep. */

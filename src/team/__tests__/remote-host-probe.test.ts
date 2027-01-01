@@ -216,4 +216,12 @@ describe('the start check', () => {
     requireVariable(REQUIRED_VARIABLE);
     expect(await codeOf(workerProbe(probeRequest(), deps({ env: { OMC_TEAM_PREFLIGHT: '1' } })))).toBe('worker_preflight_failed');
   });
+
+  it('returns the warnings of the start check when OMC_TEAM_PREFLIGHT is 1', async () => {
+    const answer = await workerProbe(
+      probeRequest({ check: { agent: 'codex', model: null, effort: null, role: null } }),
+      deps({ env: { OMC_TEAM_PREFLIGHT: '1', OMC_TEAM_PREFLIGHT_SKIP: 'no-such-check' } }),
+    );
+    expect(answer.warnings.filter((warning) => warning.code === 'preflight_skip_unknown')).toHaveLength(1);
+  });
 });

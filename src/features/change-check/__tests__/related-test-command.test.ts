@@ -144,7 +144,7 @@ describe('relatedTestCommand', () => {
     [
       'a changed Vitest config',
       (root: string) => {
-        write(root, { 'vitest.config.ts': 'export default {};\n' });
+        write(root, { 'vitest.config.ts': 'export default { test: {} };\n' });
       },
     ],
     [
@@ -178,7 +178,7 @@ describe('relatedTestCommand', () => {
     ['a script that is not Vitest or Jest', { test: 'node --test' }, 'test'],
     ['a script with shell syntax', { test: 'vitest run && node scripts/check.js' }, 'test'],
     ['a script that is missing', { test: 'vitest run' }, 'test:run'],
-    ['a script that is not a test script', { test: 'vitest run', lint: 'eslint .' }, 'lint'],
+    ['a script that is not a test script', { test: 'vitest run', lint: 'vitest run' }, 'lint'],
   ])('returns null for %s', (_name, scripts, script) => {
     const root = repo({ 'package.json': packageJson(scripts), 'src/a.ts': 'export {};\n' });
     write(root, { 'src/a.ts': 'export const a = 1;\n' });

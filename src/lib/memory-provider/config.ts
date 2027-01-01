@@ -1,6 +1,7 @@
 /**
  * Administrator configuration of the external memory provider, named by OMC_MEMORY_EXTERNAL_CONFIG (an absolute path,
- * empty means off). It is read once per process. Any invalid part makes the whole configuration unavailable, so a
+ * empty means off). Every call to loadProviderConfig or loadClaudeMemConfig reads the file again: nothing here is cached, so a
+ * changed file takes effect at the next call. Any invalid part makes the whole configuration unavailable, so a
  * half-valid file never searches or deletes anything. The credential is never in this file: tokenEnv names the
  * environment variable that holds it, and that name must start with OMC_. The file itself must lie outside the project:
  * project settings can point OMC_MEMORY_EXTERNAL_CONFIG at a file inside the repository, so it is refused after its path

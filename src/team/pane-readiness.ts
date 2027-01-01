@@ -729,8 +729,11 @@ export function paneLooksReady(
 
 // A numbered choice with its focus marker: "❯ 1. Yes" in Claude Code, "› 1. Trust" in Codex. A framed one counts too.
 const FOCUSED_CHOICE_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?[❯›]\s*\d+\.\s/u;
-// The footer of a choice dialog.
-const CHOICE_FOOTER_LINE = /Esc to cancel/iu;
+// A numbered choice without its focus marker: "  2. No".
+const NUMBERED_CHOICE_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?(?:[❯›]\s*)?\d+\.\s/u;
+// The footer of a choice dialog: a row of its own, optionally after other `·`-separated hints. Draft text that
+// mentions the key, such as "rename Esc to cancel", is not one.
+const CHOICE_FOOTER_LINE = /^(?:[│┃║▌▐▏▕╎┆┊]\s*)?(?:[^·]*·\s)*Esc to cancel(?:\s*·|\s*[│┃║▌▐▏▕╎┆┊]?\s*$)/iu;
 // A busy provider's work line, e.g. "⠏ Working... (esc to cancel, 1m 5s)", is not a footer.
 const BUSY_TIMER_LINE = /\(esc to cancel,\s*\d+[smh](?:\s*\d+[smh])*\)/iu;
 // The footer of an ask-user-question dialog.
@@ -840,14 +843,24 @@ function busyTimerAt(lines: readonly string[], index: number): boolean {
   return BUSY_TIMER_LINE.test(line) || BUSY_TIMER_LINE.test(line + (lines[index + 1] ?? ''));
 }
 
+// A focused numbered line is a choice only with its options: another numbered line below it, or the option above it
+// when the focus is on the last one. A lone "❯ 1. Fix the build" is text in the input field, not an open question.
+function focusedChoiceAt(lines: readonly string[], index: number): boolean {
+  if (!FOCUSED_CHOICE_LINE.test(lines[index]!)) return false;
+  return (
+    NUMBERED_CHOICE_LINE.test(lines[index - 1] ?? '') ||
+    lines.slice(index + 1).some((line) => NUMBERED_CHOICE_LINE.test(line))
+  );
+}
+
 function choiceDialogIsOpen(lines: readonly string[], promptLine: RegExp, typedText?: string): boolean {
   const prompt = lines.findLastIndex((line) => promptLine.test(line));
   if (prompt < 0) return false;
   return (
     lines.some(
-      (line, index) =>
+      (_, index) =>
         index >= prompt &&
-        FOCUSED_CHOICE_LINE.test(line) &&
+        focusedChoiceAt(lines, index) &&
         !(typedText !== undefined && echoesTypedText(lines, index, typedText)),
     ) ||
     lines

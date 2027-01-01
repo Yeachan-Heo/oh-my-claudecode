@@ -14,9 +14,27 @@ it('pins the Darwin identity probe locale despite an inherited non-English local
   });
   vi.stubEnv('LC_ALL', 'fr_FR.UTF-8');
   try {
-    expect(getProcessStartIdentitySync(123)).toBe(String(new Date('Thu Sep 10 12:00:00 2026').getTime()));
+    expect(getProcessStartIdentitySync(123)).toBe(String(Date.UTC(2026, 8, 10, 12, 0, 0)));
     expect(spawn).toHaveBeenCalledWith('ps', ['-p', '123', '-o', 'lstart='], expect.objectContaining({
       env: expect.objectContaining({ LC_ALL: 'C' }),
+    }));
+  } finally {
+    spawn.mockRestore();
+    platform.mockRestore();
+    vi.unstubAllEnvs();
+  }
+});
+
+it('runs the Darwin identity probe in UTC, so the start time does not depend on the local zone', () => {
+  const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+  const spawn = vi.spyOn(childProcess, 'spawnSync').mockReturnValue({
+    pid: 123, status: 0, signal: null, output: [], stdout: 'Fri Jan  1 10:00:00 2027\n', stderr: '',
+  });
+  vi.stubEnv('TZ', 'America/New_York');
+  try {
+    expect(getProcessStartIdentitySync(123)).toBe(String(Date.UTC(2027, 0, 1, 10, 0, 0)));
+    expect(spawn).toHaveBeenCalledWith('ps', ['-p', '123', '-o', 'lstart='], expect.objectContaining({
+      env: expect.objectContaining({ TZ: 'UTC' }),
     }));
   } finally {
     spawn.mockRestore();

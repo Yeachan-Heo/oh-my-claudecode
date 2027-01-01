@@ -8,13 +8,14 @@
  * workspace root when the caller passes one. A bare repository, or a container whose .git names one, is its own project. A
  * home directory or a filesystem root is never a project. When git is absent or refuses the repository's owner, a directory
  * holding a .git directory is still the project, with identity '.'; a .git file is then refused, and any other git failure
- * is refused as transient.
+ * is refused as transient. A search for a repository climbs no further than git does: it never enters a directory listed in
+ * GIT_CEILING_DIRECTORIES, though it always searches the directory it starts from.
  */
 
 import { spawnSync } from 'node:child_process';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { readRegularFile } from './regular-file.mjs';
 
 // The limit on every git call that decides a memory project. The TypeScript resolver and the scripts use the same limit.
@@ -76,20 +77,34 @@ function once(memo, key, compute) {
   return memo.get(key);
 }
 
-/** True when a `.git` entry, or a bare repository's HEAD and objects, lies in `dir` or above it. */
-function repositoryAbove(dir) {
-  for (let cursor = dir; ; cursor = dirname(cursor)) {
-    if (existsSync(join(cursor, '.git')) || (existsSync(join(cursor, 'HEAD')) && existsSync(join(cursor, 'objects')))) return true;
-    if (dirname(cursor) === cursor) return false;
-  }
+/** The absolute, canonical directories of GIT_CEILING_DIRECTORIES: a search for a repository never climbs into them. */
+function ceilingDirectories() {
+  const value = process.env.GIT_CEILING_DIRECTORIES ?? '';
+  return new Set(value.split(delimiter).filter((entry) => isAbsolute(entry)).map(canonicalOf));
 }
 
-/** The nearest directory, `dir` or above it, that holds a `.git` entry; null when there is none. */
-function nearestGitEntryOf(dir) {
-  for (let cursor = dir; ; cursor = dirname(cursor)) {
-    if (existsSync(join(cursor, '.git'))) return cursor;
-    if (dirname(cursor) === cursor) return null;
+/** The directory a repository search climbs to from `dir`, or null when it stops: at a filesystem root or at a ceiling. */
+function searchParentOf(dir, ceilings) {
+  const parent = dirname(dir);
+  return parent === dir || ceilings.has(parent) ? null : parent;
+}
+
+/** True when a `.git` entry, or a bare repository's HEAD and objects, lies in `dir` or above it, within the search of git. */
+function repositoryAbove(dir) {
+  const ceilings = ceilingDirectories();
+  for (let cursor = dir; cursor !== null; cursor = searchParentOf(cursor, ceilings)) {
+    if (existsSync(join(cursor, '.git')) || (existsSync(join(cursor, 'HEAD')) && existsSync(join(cursor, 'objects')))) return true;
   }
+  return false;
+}
+
+/** The nearest directory, `dir` or above it within the search of git, that holds a `.git` entry; null when there is none. */
+function nearestGitEntryOf(dir) {
+  const ceilings = ceilingDirectories();
+  for (let cursor = dir; cursor !== null; cursor = searchParentOf(cursor, ceilings)) {
+    if (existsSync(join(cursor, '.git'))) return cursor;
+  }
+  return null;
 }
 
 /** The git directory a `.git` file names, canonical, when it exists; null otherwise. A linked worktree's administrative directory names its `.git` back. */

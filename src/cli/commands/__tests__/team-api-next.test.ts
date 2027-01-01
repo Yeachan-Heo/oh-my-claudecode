@@ -1,13 +1,15 @@
 import { describe, it, expect, afterEach, beforeEach } from 'vitest';
 import { mkdtemp, rm, mkdir, writeFile } from 'fs/promises';
+import { realpathSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { teamCommand } from '../team.js';
 
 const LIST_TASKS_NEXT = 'Run omc team api list-tasks to see the task ids.';
-const CLAIM_CONFLICT_NEXT = 'Read the task with omc team api read-task. Do not work on a task that another worker holds.';
+const CLAIM_CONFLICT_NEXT = 'Read the task with omc team api read-task. Do not work on a task that another worker holds. If you already have a result for it, do not send it to leader-fixed: the task belongs to another worker.';
 const RENEW_INVALID_TRANSITION_NEXT = 'The task is no longer in progress, so this claim cannot be renewed. Read the task with omc team api read-task and do not keep working on it under the old claim. Tell leader-fixed what you have done so far with omc team api send-message.';
-const TRANSITION_INVALID_TRANSITION_NEXT = 'Read the task with omc team api read-task. If it is still in_progress, send the transition again with from in_progress and to completed or failed. Otherwise your claim has ended: do not retry the transition; send your result to leader-fixed with omc team api send-message.';
+const TRANSITION_INVALID_TRANSITION_NEXT = 'Read the task with omc team api read-task. If it is still in_progress, send the transition again with from in_progress and to completed or failed. Otherwise the task is no longer in progress: do not retry the transition. If you still hold its claim, give it back with omc team api release-task-claim; send your result to leader-fixed with omc team api send-message.';
 
 /** Helper: capture console.log output during a callback */
 async function captureLog(fn: () => Promise<void>): Promise<string[]> {
@@ -24,7 +26,7 @@ async function captureLog(fn: () => Promise<void>): Promise<string[]> {
 
 /** Helper: init minimal team state on disk */
 async function initTeamState(teamName: string, wd: string): Promise<void> {
-  const base = join(wd, '.omc', 'state', 'team', teamName);
+  const base = join(getOmcRoot(wd), 'state', 'team', teamName);
   await mkdir(join(base, 'tasks'), { recursive: true });
   await mkdir(join(base, 'workers', 'worker-1'), { recursive: true });
   await mkdir(join(base, 'mailbox'), { recursive: true });
@@ -69,17 +71,24 @@ describe('omc team api next step', () => {
   let previousCwd: string;
   let previousHome: string | undefined;
   let previousUserProfile: string | undefined;
+  let previousOmcHome: string | undefined;
+  let previousPluginRoot: string | undefined;
   let previousStateDir: string | undefined;
 
   beforeEach(async () => {
-    wd = await mkdtemp(join(tmpdir(), 'omc-team-api-next-'));
+    wd = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-team-api-next-')));
     previousCwd = process.cwd();
     previousHome = process.env.HOME;
     previousUserProfile = process.env.USERPROFILE;
+    previousOmcHome = process.env.OMC_HOME;
+    previousPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
     previousStateDir = process.env.OMC_STATE_DIR;
     process.env.HOME = wd;
     process.env.USERPROFILE = wd;
+    process.env.OMC_HOME = join(wd, 'omc-home');
     delete process.env.OMC_STATE_DIR;
+    // With the plugin root set, the command becomes the plugin bridge when omc is not on PATH. Unset, it is `omc` on every machine.
+    delete process.env.CLAUDE_PLUGIN_ROOT;
     process.chdir(wd);
     await initTeamState(TEAM_NAME, wd);
   });
@@ -91,6 +100,10 @@ describe('omc team api next step', () => {
     else process.env.HOME = previousHome;
     if (previousUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = previousUserProfile;
+    if (previousOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = previousOmcHome;
+    if (previousPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
+    else process.env.CLAUDE_PLUGIN_ROOT = previousPluginRoot;
     if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
     else process.env.OMC_STATE_DIR = previousStateDir;
     process.exitCode = 0;
@@ -153,7 +166,7 @@ describe('omc team api next step', () => {
   });
 
   it('gives the read-task step for renew-task-claim on a blocked task, and tells leader-fixed what was done', async () => {
-    await writeFile(join(wd, '.omc', 'state', 'team', TEAM_NAME, 'tasks', 'task-1.json'), JSON.stringify({
+    await writeFile(join(getOmcRoot(wd), 'state', 'team', TEAM_NAME, 'tasks', 'task-1.json'), JSON.stringify({
       id: '1',
       subject: 'Blocked task',
       description: 'CLI next step test',

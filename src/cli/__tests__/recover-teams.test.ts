@@ -1,6 +1,6 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { recoverAutoCommand, recoverListCommand } from '../commands/recover.js';
 import { bootTimeNow, hostnameNow, machineIdNow } from '../../../scripts/lib/session-recover.mjs';
@@ -51,6 +51,9 @@ const RESUME_OFFER = 'Resume this conversation?\n❯ 1. Resume\n  2. Start a new
 const OTHER_OFFER = 'Resume this conversation?\n  1. Resume\n❯ 2. Start a new conversation\n';
 const READY = 'done\n❯ ';
 
+/** The socket the fake tmux server reports for every pane, unless OMC_FAKE_SOCKET names another one. */
+const FAKE_SOCKET = '/fake/omc-tmux.sock';
+
 // Fake tmux: each call appends its argv, tab-separated, as one NUL-terminated record of the log: an argument may hold newlines. The pane is the file in OMC_PANE_SCREEN; a
 // send-keys copies the file in OMC_PANE_AFTER over it, and a capture of a pane that OMC_PANE_GONE marks as gone fails.
 const FAKE_TMUX = [
@@ -63,6 +66,7 @@ const FAKE_TMUX = [
   '      if [ -n "$OMC_PANE_GONE" ]; then echo "can\'t find pane: %42" >&2; exit 1; fi',
   '      cat "$OMC_PANE_SCREEN"; exit 0 ;;',
   '    send-keys) cp "$OMC_PANE_AFTER" "$OMC_PANE_SCREEN"; exit 0 ;;',
+  '    display-message) if [ -n "$OMC_FAKE_SOCKET_GONE" ]; then echo "no server running" >&2; exit 1; fi; printf "%s\\n" "$OMC_FAKE_SOCKET"; exit 0 ;;',
   '  esac',
   'done',
   'exit 0',
@@ -112,6 +116,9 @@ const SAVED_ENV = {
   OMC_PANE_SCREEN: process.env.OMC_PANE_SCREEN,
   OMC_PANE_AFTER: process.env.OMC_PANE_AFTER,
   OMC_PANE_GONE: process.env.OMC_PANE_GONE,
+  OMC_FAKE_SOCKET: process.env.OMC_FAKE_SOCKET,
+  OMC_FAKE_SOCKET_GONE: process.env.OMC_FAKE_SOCKET_GONE,
+  TMUX_TMPDIR: process.env.TMUX_TMPDIR,
 };
 
 /** Points PATH at the fake tmux and claude, with the pane showing `screen` until a key press shows `after`. */
@@ -122,6 +129,7 @@ function useFake(f: Fixture, screen: string, after: string = screen): void {
   process.env.OMC_FAKE_LOG = f.log;
   process.env.OMC_PANE_SCREEN = f.screen;
   process.env.OMC_PANE_AFTER = f.after;
+  process.env.OMC_FAKE_SOCKET = FAKE_SOCKET;
   process.env.OMC_RECOVER = '1';
 }
 
@@ -179,7 +187,7 @@ function team(f: Fixture, name: string, leaderId: string, config: Record<string,
 }
 
 /** The recover record and the transcript of a leader session, which the restart ended. */
-function leader(f: Fixture, sid: string, opts: { bootTime?: number; hostname?: string; turnEnded?: number } = {}): void {
+function leader(f: Fixture, sid: string, opts: { bootTime?: number; hostname?: string; turnEnded?: number; permissionMode?: string } = {}): void {
   const dir = join(f.omcRoot, 'state', 'sessions', sid);
   mkdirSync(dir, { recursive: true });
   const transcript = join(f.project, `${sid}.jsonl`);
@@ -190,7 +198,7 @@ function leader(f: Fixture, sid: string, opts: { bootTime?: number; hostname?: s
     cwd: f.project,
     transcript_path: transcript,
     bootTime: opts.bootTime ?? EARLIER,
-    permission_mode: 'default',
+    permission_mode: opts.permissionMode ?? 'default',
     pluginRoot: null,
     hostPid: 4242,
     hostStart: 'HOST',
@@ -205,6 +213,22 @@ function runningSession(f: Fixture, sid: string): void {
   const dir = join(f.omcRoot, 'state', 'sessions', sid);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'ralph-state.json'), JSON.stringify({ active: true, current_phase: 'execution' }));
+}
+
+/** The record as a SessionStart without OMC_RECOVER=1 leaves it: the host is forgotten, the boot time is kept. */
+function forgetHost(f: Fixture, sid: string): void {
+  const path = join(f.omcRoot, 'state', 'sessions', sid, 'recover.json');
+  const record = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
+  writeFileSync(path, JSON.stringify({
+    ...record,
+    hostPid: null,
+    hostStart: null,
+    hostUnreadable: false,
+    machineId: null,
+    machineIdUnreadable: false,
+    hostname: null,
+    pidNamespace: null,
+  }));
 }
 
 function sleepOf(phase: string, reason: string): Record<string, unknown> {
@@ -238,7 +262,7 @@ describe('omc recover auto: interrupted teams', () => {
     expect((newSessions(f)[0] ?? []).join(' ')).toContain('omc team wake api --report --wait 100');
     expect(beginWakeReport).toHaveBeenCalledWith('api', f.project, 'restart');
     expect(wakeTeam).toHaveBeenCalledTimes(1);
-    expect(wakeTeam).toHaveBeenCalledWith('api', f.project, { host: { paneId: '%42', leader: 'ready' } });
+    expect(wakeTeam).toHaveBeenCalledWith('api', f.project, { host: { paneId: '%42', socketPath: FAKE_SOCKET, leader: 'ready' } });
     expect(failWakeReport).not.toHaveBeenCalled();
     expect(lines).toContain('Team "api": 3 of 3 workers are back.');
     // The leader may be a session candidate too; the team resumed it, so no session line names it.
@@ -296,9 +320,45 @@ describe('omc recover auto: interrupted teams', () => {
     expect(code).toBe(0);
     expect(keyPresses(f)).toHaveLength(0);
     expect(wakeTeam).toHaveBeenCalledWith('api', f.project, {
-      host: { paneId: '%42', leader: 'waiting', attach: 'Attach with: tmux attach -t omc-recover-alphalea' },
+      host: { paneId: '%42', socketPath: FAKE_SOCKET, leader: 'waiting', attach: `Attach with: tmux -S '${FAKE_SOCKET}' attach -t omc-recover-alphalea` },
+    });
+    expect(lines).toContain(`team api: the leader may be waiting for an answer; attach with tmux -S '${FAKE_SOCKET}' attach -t omc-recover-alphalea`);
+  });
+
+  // The default socket of the user is found under TMUX_TMPDIR, which the test points at its fixture so the host's /tmp does not matter.
+  it.skipIf(process.getuid?.() === undefined)('attaches with the plain tmux command when the leader pane is on the default socket', async () => {
+    const f = fixture();
+    leader(f, LEADER);
+    team(f, 'api', LEADER);
+    useFake(f, OTHER_OFFER);
+    const tmpdir = dirname(f.globalRoot);
+    process.env.TMUX_TMPDIR = tmpdir;
+    process.env.OMC_FAKE_SOCKET = join(tmpdir, `tmux-${process.getuid?.()}`, 'default');
+
+    const { lines } = await runAuto(f);
+
+    expect(wakeTeam).toHaveBeenCalledWith('api', f.project, {
+      host: expect.objectContaining({ paneId: '%42', leader: 'waiting', attach: 'Attach with: tmux attach -t omc-recover-alphalea' }),
     });
     expect(lines).toContain('team api: the leader may be waiting for an answer; attach with tmux attach -t omc-recover-alphalea');
+  });
+
+  it('does not report the leader as not resumed when the socket of its pane cannot be read, and uses the default socket', async () => {
+    const f = fixture();
+    leader(f, LEADER);
+    team(f, 'api', LEADER);
+    useFake(f, READY);
+    process.env.OMC_FAKE_SOCKET_GONE = '1';
+
+    const { code, lines } = await runAuto(f);
+
+    expect(code).toBe(0);
+    expect(newSessions(f)).toHaveLength(1);
+    expect(failWakeReport).not.toHaveBeenCalled();
+    expect(wakeTeam).toHaveBeenCalledWith('api', f.project, { host: { paneId: '%42', leader: 'ready' } });
+    expect(lines.some((line) => line.startsWith('team api: the socket of the leader pane could not be read'))).toBe(true);
+    expect(lines.some((line) => line.includes('not resumed') || line.includes('could not be resumed'))).toBe(false);
+    expect(lines).toContain('Team "api": 3 of 3 workers are back.');
   });
 
   it('ends the wake report with leader_not_resumed and wakes nothing when the leader pane is gone', async () => {
@@ -377,6 +437,22 @@ describe('omc recover auto: interrupted teams', () => {
     expect(wakeTeam).toHaveBeenCalledTimes(1);
   });
 
+  it('does not take a leader whose host was forgotten, though its boot time matches the team boot time', async () => {
+    const f = fixture();
+    leader(f, LEADER);
+    forgetHost(f, LEADER);
+    team(f, 'api', LEADER);
+    useFake(f, READY);
+
+    const { code, lines } = await runAuto(f);
+
+    expect(code).toBe(2);
+    expect(newSessions(f)).toHaveLength(0);
+    expect(beginWakeReport).not.toHaveBeenCalled();
+    expect(wakeTeam).not.toHaveBeenCalled();
+    expect(lines).toContain(`${LEADER}: no restart record on this machine; not resumed`);
+  });
+
   it('does not take a leader whose host was renamed and whose boot time differs from the team boot time', async () => {
     const f = fixture();
     leader(f, LEADER, { hostname: 'renamed-host', bootTime: EARLIER + 60 * 60 });
@@ -405,6 +481,23 @@ describe('omc recover auto: interrupted teams', () => {
     expect(parkTeamAfterRestart).not.toHaveBeenCalled();
     expect(wakeTeam).not.toHaveBeenCalled();
     expect(lines).toContain('team api: asleep; wake it with omc team wake api');
+  });
+
+  it('resumes the leader of an asleep team as a session when the restart interrupted it', async () => {
+    const f = fixture();
+    leader(f, LEADER);
+    runningSession(f, LEADER);
+    team(f, 'api', LEADER, { sleep: sleepOf('asleep', 'user') });
+    useFake(f, READY);
+
+    const { code, lines } = await runAuto(f);
+
+    expect(code).toBe(0);
+    expect(newSessions(f)).toHaveLength(1);
+    expect(newSessions(f)[0]).toContain('omc-recover-alphalea');
+    expect(lines).toContain('team api: asleep; wake it with omc team wake api');
+    expect(beginWakeReport).not.toHaveBeenCalled();
+    expect(wakeTeam).not.toHaveBeenCalled();
   });
 
   it('parks a partly asleep team as asleep and wakes nothing', async () => {
@@ -449,6 +542,23 @@ describe('omc recover auto: interrupted teams', () => {
     expect(lines).toContain('team api: too old; not resumed');
   });
 
+  it('does not resume the leader of a team too old for the day before the restart as a session, though its turn is open', async () => {
+    const f = fixture();
+    leader(f, LEADER, { turnEnded: BOOT - 2 * DAY });
+    team(f, 'api', LEADER, {}, BOOT - 2 * DAY);
+    const turn = join(f.omcRoot, 'state', 'sessions', LEADER, 'turn.json');
+    writeFileSync(turn, JSON.stringify({ state: 'started', ts: new Date((BOOT - 2 * DAY) * 1000).toISOString() }));
+    utimesSync(turn, BOOT - 2 * DAY, BOOT - 2 * DAY);
+    useFake(f, READY);
+
+    const { code, lines } = await runAuto(f);
+
+    expect(code).toBe(0);
+    expect(lines).toContain('team api: too old; not resumed');
+    expect(newSessions(f)).toHaveLength(0);
+    expect(wakeTeam).not.toHaveBeenCalled();
+  });
+
   it('keeps the next team going when one team fails', async () => {
     const f = fixture();
     leader(f, LEADER);
@@ -465,6 +575,86 @@ describe('omc recover auto: interrupted teams', () => {
     expect(newSessions(f)).toHaveLength(1);
     expect(wakeTeam).toHaveBeenCalledTimes(1);
     expect(wakeTeam).toHaveBeenCalledWith('web', f.project, expect.anything());
+  });
+
+  it('ends the wake report with the refusal reason when wakeTeam refuses', async () => {
+    const f = fixture();
+    leader(f, LEADER);
+    team(f, 'api', LEADER);
+    useFake(f, READY);
+    vi.mocked(wakeTeam).mockResolvedValueOnce({ code: 2, reason: 'preflight_failed', message: 'A helper cannot be launched.', report: null });
+
+    const { code, lines } = await runAuto(f);
+
+    expect(code).toBe(2);
+    expect(failWakeReport).toHaveBeenCalledWith('api', f.project, 'preflight_failed');
+    expect(lines).toContain('A helper cannot be launched.');
+  });
+
+  it('ends the wake report with the error and exits 2 when wakeTeam throws', async () => {
+    const f = fixture();
+    leader(f, LEADER);
+    team(f, 'api', LEADER);
+    useFake(f, READY);
+    vi.mocked(wakeTeam).mockRejectedValueOnce(new Error('boom'));
+
+    const { code, lines } = await runAuto(f);
+
+    expect(code).toBe(2);
+    expect(failWakeReport).toHaveBeenCalledWith('api', f.project, 'boom');
+    expect(lines).toContain('team api: could not be woken: boom');
+  });
+
+  it('tells the operator to wake the team in a leader that already runs since the restart', async () => {
+    const f = fixture();
+    leader(f, LEADER, { bootTime: BOOT });
+    team(f, 'api', LEADER);
+    useFake(f, READY);
+
+    const { code, lines } = await runAuto(f);
+
+    expect(code).toBe(2);
+    expect(newSessions(f)).toHaveLength(0);
+    expect(beginWakeReport).not.toHaveBeenCalled();
+    expect(wakeTeam).not.toHaveBeenCalled();
+    expect(lines).toContain(`${LEADER}: already running since this restart; run omc team wake api in it`);
+  });
+
+  it('names the permission mode that is not restored when the leader was bypassing permissions', async () => {
+    const f = fixture();
+    leader(f, LEADER, { permissionMode: 'bypassPermissions' });
+    team(f, 'api', LEADER);
+    useFake(f, READY);
+
+    const { code, lines } = await runAuto(f);
+
+    expect(code).toBe(0);
+    expect(newSessions(f)).toHaveLength(1);
+    expect(lines).toContain(`${LEADER}: permission mode not restored (bypassPermissions); pass --allow-bypass to pass the skip flag`);
+  });
+
+  it('does not resume a team that changed after the scan, and leaves its leader out of the sessions too', async () => {
+    const f = fixture();
+    leader(f, LEADER);
+    leader(f, WEB_LEADER);
+    runningSession(f, WEB_LEADER);
+    team(f, 'api', LEADER);
+    team(f, 'web', WEB_LEADER);
+    useFake(f, READY);
+    let changed = '';
+    vi.mocked(wakeTeam).mockImplementationOnce(async (name) => {
+      changed = name === 'api' ? 'web' : 'api';
+      team(f, changed, changed === 'api' ? LEADER : WEB_LEADER, { sleep: sleepOf('asleep', 'user') });
+      return { code: 0, reason: null, message: `Team "${name}": 3 of 3 workers are back.`, report: { schema_version: 1 } } as unknown as WakeTeamResult;
+    });
+
+    const { code, lines } = await runAuto(f);
+
+    expect(code).toBe(0);
+    expect(changed).not.toBe('');
+    expect(wakeTeam).toHaveBeenCalledTimes(1);
+    expect(newSessions(f)).toHaveLength(1);
+    expect(lines).toContain(`team ${changed}: changed since the scan; not resumed`);
   });
 });
 

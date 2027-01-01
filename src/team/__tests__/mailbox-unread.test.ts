@@ -280,6 +280,20 @@ describe('mailbox readers for the leader', () => {
     expect(await describeUnreadMail(TEAM, cwd, NOW)).toEqual([]);
   });
 
+  it('drops a report with delivered_at from the status, and keeps an undelivered report', async () => {
+    writeLeaderMessages([
+      { message_id: 'm-delivered', from_worker: 'worker-1', to_worker: 'leader-fixed', kind: 'report', body: 'Read already', created_at: minutesBefore(120), delivered_at: minutesBefore(100) },
+      { message_id: 'm-open', from_worker: 'worker-2', to_worker: 'leader-fixed', kind: 'report', body: 'Still unread', created_at: minutesBefore(45) },
+    ]);
+
+    expect(teamMail.unreadLeaderReports(omcRoot, TEAM).map((message) => message.messageId)).toEqual(['m-open']);
+    expect(await describeUnreadMail(TEAM, cwd, NOW)).toEqual([
+      'leader_unread reports=1 questions=0 oldest=45m',
+      `read: ${leaderMailboxListCommand(TEAM)}`,
+      `mark handled: ${leaderMarkDeliveredCommand(TEAM, '<message_id>')}`,
+    ]);
+  });
+
   it('retries exactly the reasons that have a sentence, except the one whose text may already be typed', () => {
     const withSentence = Object.keys(MAILBOX_REASON_TEXT)
       .filter((reason) => reason !== 'notification_delivery_uncertain')

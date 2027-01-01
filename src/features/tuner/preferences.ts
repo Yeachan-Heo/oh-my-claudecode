@@ -116,7 +116,9 @@ export async function tunePreferences({ directory, now = Date.now() }: { directo
     report.lines.push(caught instanceof Error ? caught.message : String(caught));
     return report;
   }
-  const checkout = checkoutIdentity(projectRoot);
+  // Without OMC_MEMORY each checkout keeps its own memory and state, so a checkout git cannot name (a linked worktree moved by mv) is the `.`
+  // checkout, as backup.ts names it. Under OMC_MEMORY=1 such a checkout is refused.
+  const checkout = checkoutIdentity(projectRoot) ?? (memorySwitch('memory', process.env) ? null : '.');
   if (checkout === null) {
     report.lines.push('the checkout has no identity: git could not read its repository, so nothing is checked or saved');
     return report;

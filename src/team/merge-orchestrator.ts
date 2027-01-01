@@ -1633,7 +1633,14 @@ export async function startMergeOrchestrator(
   /** Whether the worker was held for this commit, or a tip in its branch's reflog contained it. */
   function workerOnceHad(workerBranch: string, sha: string): boolean {
     if (carriedByBranch.get(workerBranch)?.has(sha)) return true;
-    const tips = gitOutput(config.repoRoot, 'log', '-g', '--format=%H', `refs/heads/${workerBranch}`, '--').split('\n');
+    // A long worker reflog is larger than the default 1 MiB output buffer, so the listing gets the patch buffer.
+    const tips = execFileSync('git', ['log', '-g', '--format=%H', `refs/heads/${workerBranch}`, '--'], {
+      cwd: config.repoRoot,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+      maxBuffer: PATCH_BUFFER_SIZE,
+    }).split('\n');
     return Array.from(new Set(tips)).some((tip) => OBJECT_SHA.test(tip) && isAncestor(sha, tip));
   }
 

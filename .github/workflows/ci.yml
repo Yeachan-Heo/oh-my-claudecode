@@ -55,14 +55,14 @@ jobs:
         run: npm run test:contracts
 
   test-shard:
-    name: Test (shard ${{ matrix.shard }}/2)
+    name: Test (shard ${{ matrix.shard }}/3)
     if: github.event_name != 'push' || github.ref_type != 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -85,6 +85,10 @@ jobs:
       - name: Build the CLI bundle for agent tests
         run: node scripts/build-cli.mjs
 
+      # The remote team tests start bridge/runtime-cli.cjs, which neither the tsc step nor the CLI bundle builds.
+      - name: Build the runtime CLI bundle for remote team tests
+        run: node scripts/build-runtime-cli.mjs
+
       # Without tmux the suites that need a real tmux server are skipped.
       - name: Install tmux
         timeout-minutes: 5
@@ -92,10 +96,10 @@ jobs:
           command -v tmux || { sudo apt-get update && sudo apt-get install -y tmux; }
           tmux -V
 
-      - name: Run functional tests (shard ${{ matrix.shard }}/2)
-        run: npm test -- --run --shard=${{ matrix.shard }}/2
+      - name: Run functional tests (shard ${{ matrix.shard }}/3)
+        run: npm test -- --run --shard=${{ matrix.shard }}/3
 
-      # Runs once, in shard 1, so the tmux smoke test is not run by both shards.
+      # Runs once, in shard 1, so the tmux smoke test is not run by every shard.
       - name: Run omc team wait tmux smoke test
         if: matrix.shard == 1
         env:
@@ -107,7 +111,7 @@ jobs:
         if: matrix.shard == 1
         run: npm exec vitest -- run tests/perf/subagent-lock.bench.ts --fileParallelism=false --maxWorkers=1
 
-  # The release job runs the full suite unsharded on Node 24, while test-shard runs it in two shards on Node 20. Run the
+  # The release job runs the full suite unsharded on Node 24, while test-shard runs it in three shards on Node 20. Run the
   # release command on pull requests to main so a release PR sees the Node 24-only failures before a tag is pushed.
   test-main-node24:
     name: Test (main PR, Node 24)
@@ -135,6 +139,10 @@ jobs:
       # The agent tests start bridge/cli.cjs, which the tsc step does not build.
       - name: Build the CLI bundle for agent tests
         run: node scripts/build-cli.mjs
+
+      # The remote team tests start bridge/runtime-cli.cjs, which neither the tsc step nor the CLI bundle builds.
+      - name: Build the runtime CLI bundle for remote team tests
+        run: node scripts/build-runtime-cli.mjs
 
       # Without tmux the suites that need a real tmux server are skipped.
       - name: Install tmux
@@ -211,7 +219,7 @@ jobs:
           echo "CHROME_PATH=/usr/bin/google-chrome" >> "$GITHUB_ENV"
 
       - name: Run browser launcher suites
-        run: npx vitest run tests/scripts/browser-mcp.test.ts tests/scripts/firefox-hub-client.test.ts tests/scripts/firefox-hub-bundle.test.ts
+        run: npx vitest run tests/scripts/browser-mcp.test.ts tests/scripts/browser-relay-tab-guard.test.ts src/__tests__/browser-effects.test.mjs src/__tests__/browser-relay-effects.test.mjs tests/scripts/firefox-hub-client.test.ts tests/scripts/firefox-hub-bundle.test.ts
 
   test-windows:
     name: Test (Windows path suite)

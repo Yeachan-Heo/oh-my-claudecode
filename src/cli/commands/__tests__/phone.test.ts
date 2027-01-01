@@ -8,13 +8,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { lockPathFor } from '../../../lib/file-lock.js';
 import { callsConfigPath } from '../../../voice/calls/config.js';
 import { placeCall, type CallResult } from '../../../phone/call.js';
 import { readPhoneConfig, writePhoneConfig } from '../../../phone/config.js';
 import { getRuntimePackageVersion } from '../../../lib/version.js';
 import { phonePaths } from '../../../phone/paths.js';
 import { callActive, startVoice, stopVoice, venvPythonOf, voiceRunning, voiceVersionDir } from '../../../phone/process.js';
-import type { CommandResult, RunCommand } from '../../../phone/python-env.js';
+import { writeRuntimeFile, type CommandResult, type RunCommand } from '../../../phone/python-env.js';
 import type { SessionDriver } from '../../../phone/session-driver.js';
 import { writeSecrets } from '../../../phone/secrets.js';
 import type { SetupIo } from '../../../phone/setup.js';
@@ -155,7 +156,7 @@ let errors: string[];
 beforeEach(() => {
   vi.clearAllMocks();
   saved = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
-  root = realpathSync(mkdtempSync(join(tmpdir(), 'omc-phone-cli-')));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-phone-cli-')));
   process.env.OMC_HOME = root;
   process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
   process.env.XDG_RUNTIME_DIR = join(root, 'xdg');
@@ -524,5 +525,75 @@ describe('omc phone remove', () => {
     const trunk = io.commands.find((command) => command.args[1]?.includes('twilio_trunk.remove'));
     expect(trunk?.env?.OMC_TWILIO_AUTH_TOKEN).toBe('twilio-test-token-0001');
     expect(allText()).not.toContain('twilio-test-token-0001');
+  });
+
+  it('removes the trunk when setup stopped after it wrote runtime.json and before calls.json named the trunk', async () => {
+    installPhone();
+    writePhoneConfig({ trunkId: undefined });
+    writeRuntimeFile(readPhoneConfig());
+    io = new FakeIo([], () => ok(''));
+    expect(await run('remove')).toBe(0);
+    expect(io.commands.some((command) => command.args[1]?.includes('twilio_trunk.remove'))).toBe(true);
+    expect(allText()).toContain('the trunks and the files are deleted');
+    expect(existsSync(phonePaths().root)).toBe(false);
+  });
+
+  it('names no trunk when setup never made one: no trunk step, and the message does not mention trunks', async () => {
+    installPhone();
+    writePhoneConfig({ trunkId: undefined });
+    io = new FakeIo([], () => ok(''));
+    expect(await run('remove')).toBe(0);
+    expect(io.commands.some((command) => command.args[1]?.includes('twilio_trunk.remove'))).toBe(false);
+    expect(io.asked).toEqual([]);
+    expect(allText()).toContain('and the files are deleted');
+    expect(allText()).not.toContain('trunks');
+    expect(existsSync(phonePaths().root)).toBe(false);
+  });
+
+  it('an unfinished install whose Python environment is gone deletes its files and names the trunks to delete by hand', async () => {
+    installPhone();
+    writePhoneConfig({ trunkId: undefined });
+    writeRuntimeFile(readPhoneConfig());
+    rmSync(versionDir(), { recursive: true, force: true });
+    io = new FakeIo([], () => ok(''));
+    expect(await run('remove')).toBe(1);
+    expect(allText()).toContain('omc-phone-twilio');
+    expect(allText()).not.toContain('The settings are kept');
+    expect(existsSync(phonePaths().root)).toBe(false);
+  });
+
+  it('keeps an unfinished install when no Twilio Auth Token is given, so a later remove can ask again', async () => {
+    installPhone();
+    writePhoneConfig({ trunkId: undefined });
+    writeRuntimeFile(readPhoneConfig());
+    delete process.env.OMC_TWILIO_AUTH_TOKEN;
+    io = new FakeIo([''], () => ok(''));
+    expect(await run('remove')).toBe(1);
+    expect(io.commands.some((command) => command.args[1]?.includes('twilio_trunk.remove'))).toBe(false);
+    expect(allText()).toContain('The settings are kept');
+    expect(existsSync(phonePaths().root)).toBe(true);
+  });
+
+  it('deletes nothing while another live process holds the lock on calls.json, and a later remove finishes the job', async () => {
+    installPhone();
+    io = new FakeIo([], () => ok(''));
+    const lock = lockPathFor(callsConfigPath());
+    const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    try {
+      // The lock names another live pid, so it is not this process's lock and must not be taken over.
+      writeFileSync(lock, JSON.stringify({ pid: other.pid, timestamp: Date.now() }));
+      expect(await run('remove')).toBe(1);
+      expect(allText()).toContain('Deleting the files failed');
+      expect(existsSync(phonePaths().root)).toBe(true);
+      expect(existsSync(phonePaths().bridgeDir)).toBe(true);
+      expect(readFileSync(callsConfigPath(), 'utf8')).toContain('accountId');
+    } finally {
+      other.kill('SIGKILL');
+    }
+
+    rmSync(lock, { force: true });
+    expect(await run('remove')).toBe(0);
+    expect(existsSync(phonePaths().root)).toBe(false);
+    expect(JSON.parse(readFileSync(callsConfigPath(), 'utf8'))).toEqual({ defaultMode: 'classic', port: 8080 });
   });
 });

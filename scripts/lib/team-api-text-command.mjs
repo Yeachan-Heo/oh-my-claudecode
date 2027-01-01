@@ -22,6 +22,11 @@ export function renderTeamApiJsonStdin({ prefix, operation, json }) {
 const TEXT_FORM = /^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api ([a-z-]+) --input '([^']*)' --text-stdin ([a-z_]+)( --json)? <<'OMC_TEXT'$/;
 const JSON_FORM = /^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api ([a-z-]+) --input - --json <<'OMC_TEXT'$/;
 
+// Only a JSON object is a valid `omc team api` input, so a form that carries anything else is not a text form.
+function objectOf(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value : null;
+}
+
 /**
  * The command line of a text-form command, without its here-document. Any other command comes back unchanged.
  * A command counts as a text form only when re-rendering its parts gives back the same text.
@@ -38,9 +43,15 @@ export function teamApiCommandHead(command) {
   const body = lines.slice(1, -1).join('\n');
   let rendered;
   try {
-    rendered = textMatch
-      ? renderTeamApiText({ prefix: textMatch[1], operation: textMatch[2], input: JSON.parse(textMatch[3]), field: textMatch[4], text: body, jsonOutput: textMatch[5] !== undefined })
-      : renderTeamApiJsonStdin({ prefix: jsonMatch[1], operation: jsonMatch[2], json: JSON.parse(body) });
+    if (textMatch) {
+      const input = objectOf(JSON.parse(textMatch[3]));
+      if (!input) return command;
+      rendered = renderTeamApiText({ prefix: textMatch[1], operation: textMatch[2], input, field: textMatch[4], text: body, jsonOutput: textMatch[5] !== undefined });
+    } else {
+      const json = objectOf(JSON.parse(body));
+      if (!json) return command;
+      rendered = renderTeamApiJsonStdin({ prefix: jsonMatch[1], operation: jsonMatch[2], json });
+    }
   } catch {
     return command;
   }

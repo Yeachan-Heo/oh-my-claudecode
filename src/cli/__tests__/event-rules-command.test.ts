@@ -1,5 +1,5 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -21,10 +21,10 @@ let livePid: number;
 let logs: string[];
 let errors: string[];
 let ghCalls: string[][];
-let previousHome: string | undefined;
+let previousEnv: Record<'HOME' | 'USERPROFILE' | 'OMC_HOME', string | undefined>;
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'omc-event-rules-cli-'));
+  root = mkdtempSync(join(realpathSync.native(tmpdir()), 'omc-event-rules-cli-'));
   // A live process stands in for the watcher: the record names it, and a stop signals only this child, never the test runner.
   child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
   livePid = child.pid as number;
@@ -34,7 +34,9 @@ beforeEach(() => {
   errors = [];
   ghCalls = [];
   // enable and list read the watcher record and the rule runs under OMC_HOME: a test must not touch the user's state.
-  previousHome = process.env.OMC_HOME;
+  previousEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, OMC_HOME: process.env.OMC_HOME };
+  process.env.HOME = join(root, 'home');
+  process.env.USERPROFILE = join(root, 'home');
   process.env.OMC_HOME = join(root, 'omc-home');
   vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
     logs.push(args.join(' '));
@@ -47,8 +49,10 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   child.kill();
-  if (previousHome === undefined) delete process.env.OMC_HOME;
-  else process.env.OMC_HOME = previousHome;
+  for (const [key, value] of Object.entries(previousEnv)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -169,11 +173,12 @@ function ciRun(sha: string, actor: string, updatedAt: string): unknown {
   };
 }
 
-/** Turns the placeholders of the refusal table into real paths: a repository, a repository without a remote, a prompt file. */
+/** Turns the placeholders of the refusal table into real paths: a repository, a repository without a remote, a missing directory, a prompt file. */
 function resolveRefusal(options: AddOptions): AddOptions {
   const resolved: AddOptions = { ...options };
   if (resolved.cwd === 'REPO') resolved.cwd = makeRepo('https://github.com/acme/shop.git');
   if (resolved.cwd === 'NOREMOTE') resolved.cwd = makeRepo();
+  if (resolved.cwd === 'MISSING') resolved.cwd = join(root, 'no-such-dir');
   if (resolved.promptFile === 'FILE') {
     resolved.promptFile = join(root, 'long-prompt.md');
     writeFileSync(resolved.promptFile, 'x'.repeat(4001));
@@ -263,12 +268,15 @@ describe('omc event-rules command', () => {
     ['--session and --new together', 'both', addOptions({ session: 'sess-1', new: true, maxUsd: '1' }), 'use exactly one of --session or --new'],
     ['neither --session nor --new', 'neither', addOptions({}), 'use exactly one of --session or --new'],
     ['--session current with no session id', 'current-none', addOptions({ session: 'current' }), `--session current needs CLAUDE_CODE_SESSION_ID, which Claude Code sets`],
+    ['--session with a path', 'session-path', addOptions({ session: '../x' }), 'Invalid session ID: path traversal not allowed (../x)'],
+    ['--session with a space', 'session-space', addOptions({ session: 'sess 1' }), 'Invalid session ID: must be alphanumeric with hyphens/underscores'],
     ['--new flag on a session', 'new-flag', addOptions({ session: 'sess-1', maxUsd: '1' }), '--max-usd only works with --new'],
     ['--allow-command on a session', 'session-cmd', addOptions({ session: 'sess-1', allowCommand: ['npm test'] }), '--allow-command only works with --new and --access edit'],
     ['--prompt and --prompt-file', 'both-prompts', addOptions({ session: 'sess-1', promptFile: 'FILE' }), 'use exactly one of --prompt or --prompt-file'],
     ['--access not read or edit', 'access-bad', addOptions({ new: true, maxUsd: '1', access: 'write', cwd: 'REPO' }), '--access must be read or edit'],
     ['--on not an event', 'on-bad', addOptions({ on: 'push', session: 'sess-1' }), '--on must be one of pr-merged, ci-passed, ci-failed, issue-opened'],
     ['edit with no remote for --repo', 'no-remote', addOptions({ new: true, maxUsd: '1', access: 'edit', cwd: 'NOREMOTE' }), 'has no git remote for acme/shop'],
+    ['read with a --cwd that does not exist', 'cwd-missing', addOptions({ new: true, maxUsd: '1', cwd: 'MISSING' }), '--cwd is not a directory'],
   ])('refuses %s with code 1 and saves nothing', async (_label, name, options, message) => {
     expect(await add('seed', addOptions({ session: 'sess-1' }))).toBe(0);
     const before = snapshot(state);
@@ -435,6 +443,30 @@ describe('omc event-rules command', () => {
     expect(logs[0]).toMatch(/^unreadable  broken: \S/);
   });
 
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('reports a read error of the rules file as that error, not as invalid JSON', async () => {
+    mkdirSync(state, { recursive: true });
+    writeFileSync(file, JSON.stringify({ rules: [] }));
+    chmodSync(file, 0o000);
+    try {
+      expect(await runEventRules({ action: 'list' }, deps())).toBe(1);
+      expect(errors.at(-1)).toContain('EACCES');
+      expect(errors.at(-1)).not.toContain('not valid JSON');
+    } finally {
+      chmodSync(file, 0o600);
+    }
+  });
+
+  it('lists each rule with its runs today unknown when the run journal cannot be read', async () => {
+    expect(await add('pr-rule', addOptions({ new: true, maxUsd: '1', cwd: makeRepo() }))).toBe(0);
+    mkdirSync(ruleRunsFile(), { recursive: true });
+    logs.length = 0;
+    expect(await runEventRules({ action: 'list' }, deps())).toBe(0);
+    expect(logs.find((line) => line.startsWith('pr-rule'))).toMatch(/runs today unknown$/);
+    expect(errors).toHaveLength(1);
+    expect(errors[0].startsWith(`cannot read ${ruleRunsFile()}: `)).toBe(true);
+    expect(errors[0].endsWith('; no rule session starts until it can be read')).toBe(true);
+  });
+
   it('says so when the file holds no rules', async () => {
     expect(await runEventRules({ action: 'list' }, deps())).toBe(0);
     expect(logs).toEqual([
@@ -522,6 +554,19 @@ describe('omc event-rules disable and remove stop the rules-only watcher', () =>
     writeRuleRows([startedRow('taken', new Date(Date.now() - 60_000).toISOString())]);
     expect(await runEventRules({ action: 'disable', name: 'pr-rule' }, deps({ platform }))).toBe(0);
     expect(logs.at(-1)).toBe(`the rules-only watcher (pid ${livePid}) stays while its rule session runs; then ${hint}`);
+  });
+
+  it.each(['disable', 'remove'] as const)('keeps the rules-only watcher and says so on %s when the run journal cannot be read', async (action) => {
+    await enabledRule();
+    mkdirSync(ruleRunsFile(), { recursive: true });
+    expect(await runEventRules({ action, name: 'pr-rule' }, deps({ platform: 'linux' }))).toBe(0);
+    expect(logs).toEqual([action === 'disable' ? 'rule pr-rule is off' : 'rule pr-rule removed']);
+    expect(listRules(file).rules.some((rule) => rule.enabled)).toBe(false);
+    expect(errors).toHaveLength(2);
+    expect(errors[0].startsWith(`the rules-only watcher (pid ${livePid}) stays: cannot read ${ruleRunsFile()} to rule out a running rule session (`)).toBe(true);
+    expect(errors[1]).toBe('once no session runs, run: OMC_EVENT_WATCH=1 omc event-watch stop');
+    expect(runningDaemon()?.pid).toBe(livePid);
+    expect(isProcessAlive(livePid)).toBe(true);
   });
 
   it('says the watcher still runs when its SIGTERM fails, and prints the stop command', async () => {

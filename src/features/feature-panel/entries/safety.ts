@@ -896,7 +896,7 @@ const group: GroupFile = {
       name: 'OMC_SSH_AGENT_LINK',
       feature: 'git-guardrails',
       title: 'Keep SSH agent after a reconnect',
-      summary: 'Point tmux sessions at a live SSH agent after a reconnect. Read-only workers and containers do not get it.',
+      summary: 'Point tmux at a live SSH agent after a reconnect. Writing workers get it; read-only and containers do not.',
       switch: { kind: 'env', env: 'OMC_SSH_AGENT_LINK', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [

@@ -21,10 +21,10 @@ const ENVELOPE_END = '[end of untrusted data]';
 
 interface Run { code: number | null; stdout: string; stderr: string; ms: number }
 
-function run(script: string, env: NodeJS.ProcessEnv, stdin: string, timeoutMs = 60_000): Promise<Run> {
+function runNode(args: string[], env: NodeJS.ProcessEnv, stdin: string, timeoutMs = 60_000): Promise<Run> {
   const started = Date.now();
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [RUN_CJS, script], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
@@ -41,7 +41,19 @@ function run(script: string, env: NodeJS.ProcessEnv, stdin: string, timeoutMs = 
   });
 }
 
+function run(script: string, env: NodeJS.ProcessEnv, stdin: string, timeoutMs = 60_000): Promise<Run> {
+  return runNode([RUN_CJS, script], env, stdin, timeoutMs);
+}
+
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** The pid of a process that has exited and been reaped. */
+async function exitedPid(): Promise<number> {
+  const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+  await new Promise<void>((resolve) => child.on('exit', () => resolve()));
+  if (child.pid === undefined) throw new Error('child has no pid');
+  return child.pid;
+}
 
 describe('event-rule messages, through run.cjs', () => {
   let base: string;
@@ -179,6 +191,18 @@ describe('event-rule messages, through run.cjs', () => {
     const result = await run(hook('pr-watch-wake.mjs'), env, wakePayload, 30_000);
     expect(result.code).toBe(2);
     expect(result.stderr).toContain(long);
+  }, 40_000);
+
+  it('an orphaned hook whose host is gone exits with 0 and leaves the message queued', async () => {
+    addNudge(true);
+    queue('s1', 'ci-failed-abc');
+    // The hook is run directly: run.cjs would overwrite this variable with its own parent.
+    const host = await exitedPid();
+    const orphanEnv = { ...env, OMC_HOOK_RUNNER_PARENT_PID: String(host) };
+    const result = await runNode([hook('pr-watch-wake.mjs')], orphanEnv, wakePayload, 30_000);
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain(PROMPT);
+    expect(peekMessages('s1', inboxDir)).toHaveLength(1);
   }, 40_000);
 
   it('a message of one session is not shown to another, and a session without a rule exits in under 5 s', async () => {

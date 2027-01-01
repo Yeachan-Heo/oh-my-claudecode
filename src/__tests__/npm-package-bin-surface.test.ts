@@ -193,8 +193,9 @@ function getPackedPackage(): PackedPackage {
 }
 
 // The fixture holds full copies of the repository (committed snapshot and pack
-// workspace) plus the extracted tarball. The `node_modules` entries are symlinks,
-// which rmSync removes without following, so only fixture files are deleted.
+// workspace) plus the extracted tarball. Most `node_modules` entries are symlinks,
+// which rmSync removes without following. The clean tarball install has a real
+// `node_modules` directory, which rmSync removes recursively.
 // Removing this many files can exceed the default 10-second hook timeout.
 afterAll(() => {
   if (fixtureRootCache) {

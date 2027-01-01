@@ -105,6 +105,8 @@ interface ProjectDirectory {
   readonly name: string;
   readonly identity: DirIdentity;
   readonly anchor: StorageAnchor;
+  /** True for a linked worktree: its git directory is a folder in the storage's `worktrees`, not the storage itself. */
+  readonly linkedWorktree: boolean;
 }
 
 function sameIdentity(a: DirIdentity, b: DirIdentity): boolean {
@@ -318,6 +320,7 @@ function projectDirectory(directory: string): ProjectDirectory {
       name: basename(root) || root,
       identity,
       anchor: { ...storage, path: storagePath },
+      linkedWorktree: dirs !== null && dirs.gitDir !== dirs.commonDir,
     };
   });
 }
@@ -337,7 +340,8 @@ function pointsAtGitDir(root: string, gitDir: string): boolean {
 // The index of the entry whose storage is this directory's storage, or -1. A storage that is still alive at a path that does not
 // lead to it was not moved but copied, so that copy is refused. A link left at the old path leads to the storage, so it is no copy.
 // A git directory not named `.git` may be named by a `.git` file of another checkout (--separate-git-dir): while the first checkout
-// still lives there and names it, a second one is refused.
+// still lives there and names it, a second one is refused. A linked worktree is no such second checkout: the main checkout names the
+// storage itself, and the worktree names a folder of it.
 function ownerIndex(projects: readonly ProjectEntry[], directory: ProjectDirectory): number {
   const index = projects.findIndex((project) => sameIdentity(project.anchor, directory.anchor));
   if (index !== -1) {
@@ -347,10 +351,12 @@ function ownerIndex(projects: readonly ProjectEntry[], directory: ProjectDirecto
         `the storage of this directory is still at ${anchor.path}; this copy is refused: ${directory.root}`,
       );
     }
-    const first = paths.find(
-      (checkout) =>
-        checkout.path !== directory.root && isLive(checkout) && pointsAtGitDir(checkout.path, directory.anchor.path),
-    );
+    const first = directory.linkedWorktree
+      ? undefined
+      : paths.find(
+          (checkout) =>
+            checkout.path !== directory.root && isLive(checkout) && pointsAtGitDir(checkout.path, directory.anchor.path),
+        );
     if (first !== undefined) {
       throw new ProjectRegistryError(
         `the git directory of this checkout is still used by the checkout at ${first.path}; this checkout is refused: ${directory.root}`,

@@ -103,7 +103,10 @@ export function readPrWatchConfig(env: NodeJS.ProcessEnv): PrWatchConfig {
   };
 }
 
-/** Longest a wake hook waits before it exits with 0. The host allows a Stop hook 3600 s, so the default stays under it. */
+/**
+ * Longest a wake hook waits before it exits with 0. The value is capped at 3600 s and the default, 55 minutes, stays under the cap.
+ * hooks/hooks.json declares a 43200 s timeout for the wake hook, so the wait ends before the host ends the hook.
+ */
 export function readWakeMaxMs(env: NodeJS.ProcessEnv): number {
   return intSetting(env, 'OMC_PR_WATCH_WAKE_MAX_MS', 55 * 60_000, 1_000, 3_600_000);
 }

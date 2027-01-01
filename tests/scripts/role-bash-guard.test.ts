@@ -325,6 +325,14 @@ describe('ANSI-C words', () => {
     expect(vf("$'\\x72m\\0' -rf src")).toBe(false);
   });
 
+  it('refuses a raw NUL byte in the command under both profiles', () => {
+    for (const profile of ['readonly', 'verify'] as const) {
+      const verdict = evaluateRoleBash('r\0m -rf src', profile);
+      expect(verdict.ok, profile).toBe(false);
+      expect(verdict.reason, profile).toMatch(/NUL byte/);
+    }
+  });
+
   it('refuses a $\'...\' word with a control escape in both profiles, though bash decodes \\t and \\n exactly (fail-closed, see docs/HOOKS.md)', () => {
     expect(ro("git log --format=$'%h\\t%s'")).toBe(false);
     expect(vf("printf $'%s\\n' x | tee /tmp/out")).toBe(false);
@@ -368,6 +376,7 @@ describe('verify profile', () => {
     expect(vf('timeout 5 rm x')).toBe(false);
     expect(vf("bash -c 'rm x'")).toBe(false);
     expect(vf('bash -o pipefail -c "rm x"')).toBe(false);
+    expect(vf("zsh -c -onomatch 'rm -rf src'")).toBe(false);
     expect(vf('mv a b')).toBe(false);
     expect(vf('git commit -m x')).toBe(false);
     expect(vf('git checkout .')).toBe(false);

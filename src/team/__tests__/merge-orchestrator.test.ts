@@ -18,6 +18,19 @@ vi.mock('../git-worktree.js', async (importOriginal) => ({
   untrustedWorktreeGit: () => worktreeTrust.foreign,
 }));
 
+// Only the commit the reflog test names is judged here; every other call keeps the real answer.
+const undoneChange = vi.hoisted(() => ({ droppedCommit: undefined as string | undefined }));
+vi.mock('../undone-change.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../undone-change.js')>();
+  return {
+    ...actual,
+    // remerge(repoRoot, base, commit, onto): the commit's change is missing from the leader and edited in the worker.
+    remerge: (...args: Parameters<typeof actual.remerge>) => (args[2] === undoneChange.droppedCommit ? 'altered' : actual.remerge(...args)),
+    // movesLinesOf(repoRoot, commit, base, tip)
+    movesLinesOf: (...args: Parameters<typeof actual.movesLinesOf>) => args[1] === undoneChange.droppedCommit || actual.movesLinesOf(...args),
+  };
+});
+
 // ---------------------------------------------------------------------------
 // Hoisted mock state (must be declared before vi.mock factories run).
 // ---------------------------------------------------------------------------
@@ -26,7 +39,7 @@ interface GitCall {
   cmd: string;
   args: readonly string[];
   cwd?: string;
-  options?: { cwd?: string; encoding?: string; stdio?: string; windowsHide?: boolean; input?: string };
+  options?: { cwd?: string; encoding?: string; stdio?: string; windowsHide?: boolean; input?: string; maxBuffer?: number };
 }
 
 const mocks = vi.hoisted(() => {
@@ -130,7 +143,7 @@ import { configureHarnessMergeAttributes, removeHarnessMergeAttributes } from '.
 // ---------------------------------------------------------------------------
 
 function makeRepoRoot(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'merge-orchestrator-test-'));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'merge-orchestrator-test-')));
   process.env.HOME = dir;
   process.env.USERPROFILE = dir;
   delete process.env.OMC_STATE_DIR;
@@ -2136,6 +2149,84 @@ describe('leader reflog ancestry batching', () => {
       expect(perTipAncestry).toEqual([]);
 
       await handle.drainAndStop();
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Worker reflog read
+// ---------------------------------------------------------------------------
+
+describe('worker reflog read', () => {
+  it('reads a worker reflog longer than the default 1 MiB output buffer', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      // The leader dropped this commit: it is in the leader reflog, and the worker carries its change.
+      const droppedSha = 'd'.repeat(40);
+      const parentSha = 'c'.repeat(40);
+      const baseSha = 'f'.repeat(40);
+      const workerSha = '4'.repeat(40);
+      const branchName = `omc-team/${cfg.teamName}/${sanitizeName('alice')}`;
+      // The dropped commit is the newest worker tip. The other tips push the listing past 1 MiB (41 bytes per line).
+      const workerReflog = `${[droppedSha, ...Array.from({ length: 26000 }, () => 'e'.repeat(40))].join('\n')}\n`;
+      undoneChange.droppedCommit = droppedSha;
+      try {
+        on(
+          (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchName}`,
+          () => `${workerSha}\n`,
+        );
+        on(
+          (args) => args[0] === 'reflog' && args[1] === 'show',
+          () => `${droppedSha}\n`,
+        );
+        on(
+          (args) => args[0] === 'rev-parse' && args[1] === '--verify' && args[3] === `${droppedSha}^`,
+          () => `${parentSha}\n`,
+        );
+        on(
+          (args) => args[0] === 'cat-file' && args[1] === '--batch-check',
+          (_args, _cwd, options) => (options?.input ?? '').split('\n').filter(Boolean).map((sha) => `${sha} commit 123`).join('\n'),
+        );
+        on(
+          (args) => args[0] === 'rev-list' && args[1] === '--no-walk',
+          () => `${droppedSha}\n`,
+        );
+        on(
+          (args) => args[0] === 'log' && args.includes('-g'),
+          (_args, _cwd, options) => {
+            // As with execFileSync, a listing beyond maxBuffer fails; the default is 1 MiB.
+            if (Buffer.byteLength(workerReflog) > (options?.maxBuffer ?? 1024 * 1024)) {
+              return { throw: true, message: 'stdout maxBuffer length exceeded' };
+            }
+            return workerReflog;
+          },
+        );
+        // Matched before the generic merge-base handler: the base must be a commit id to be kept.
+        mocks.handlers.unshift({
+          match: (args) => args[0] === 'merge-base' && args[1] === '--all',
+          handler: () => `${baseSha}\n`,
+        });
+
+        const handle = await startMergeOrchestrator(cfg);
+        await handle.registerWorker('alice', leaderHeadSha);
+
+        const eventLog = omcPath(repoRoot, 'state', 'team', sanitizeName(cfg.teamName), 'orchestrator-events.jsonl');
+        expect(existsSync(eventLog)).toBe(true);
+        const types = readFileSync(eventLog, 'utf-8')
+          .trim()
+          .split('\n')
+          .map((l) => (JSON.parse(l) as { type: string }).type);
+        expect(types).toContain('worker_withdrawn');
+
+        await handle.drainAndStop();
+      } finally {
+        undoneChange.droppedCommit = undefined;
+      }
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }

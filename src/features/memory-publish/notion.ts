@@ -257,14 +257,24 @@ export function createNotionSink(options: NotionSinkOptions): PublishSink {
 
   async function createPage(egress: MemoryEgress, entry: PublishEntry, exportKey: string, current: Schema, progress?: PublishProgress): Promise<void> {
     const blocks = blocksOf(entry.body);
+    const marked = blocks.length > NOTION_BLOCK_BATCH;
+    // The progress call mutates the entry, so the value it held before is kept here.
+    const previous = entry.notionPage;
     // Recorded before the create call: if its answer is lost (a timeout, a 502 or 504) after Notion made the page, the next attempt finds
     // the page by its key and archives it, instead of taking a page cut to its first batch as done.
-    if (blocks.length > NOTION_BLOCK_BATCH) progress?.({ notionPage: PENDING_PAGE });
-    const created = await request(egress, 'POST', '/pages', {
-      parent: { database_id: options.databaseId },
-      properties: pageProperties(entry, exportKey, current),
-      children: blocks.slice(0, NOTION_BLOCK_BATCH),
-    }, exportKey) as { id?: string };
+    if (marked) progress?.({ notionPage: PENDING_PAGE });
+    let created: { id?: string };
+    try {
+      created = await request(egress, 'POST', '/pages', {
+        parent: { database_id: options.databaseId },
+        properties: pageProperties(entry, exportKey, current),
+        children: blocks.slice(0, NOTION_BLOCK_BATCH),
+      }, exportKey) as { id?: string };
+    } catch (error) {
+      // No page was made when the egress held the call or Notion answered with a client error: the mark goes back.
+      if (marked && createRefused(error)) progress?.({ notionPage: previous });
+      throw error;
+    }
     const pageId = created.id;
     if (!pageId || blocks.length <= NOTION_BLOCK_BATCH) return;
     // Recorded before the next batch: an attempt that dies from here on leaves the page to the next attempt, which archives it.
@@ -315,6 +325,14 @@ export function createNotionSink(options: NotionSinkOptions): PublishSink {
       }
     },
   };
+}
+
+/**
+ * Whether a create call certainly made no page: the egress held it, or Notion answered with a client error. A timeout, a 5xx or a network
+ * failure may have left the page, so it does not count.
+ */
+function createRefused(error: unknown): boolean {
+  return error instanceof MemoryEgressRefused || (error instanceof NotionHttpError && error.status < 500);
 }
 
 /**

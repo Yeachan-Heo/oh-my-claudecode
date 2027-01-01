@@ -1140,6 +1140,51 @@ ${'- preserve this startup guidance\n'.repeat(400)}
     expect(context.length).toBeLessThanOrEqual(6000);
   });
 
+  it('keeps the full team mail ahead of a large root AGENTS.md in the aggregate budget', () => {
+    const teamDir = join(fakeProject, '.omc', 'state', 'team', 'alpha-team');
+    mkdirSync(join(teamDir, 'mailbox'), { recursive: true });
+    writeFileSync(join(teamDir, 'config.json'), JSON.stringify({ workers: [{ name: 'worker-1' }] }));
+    writeFileSync(
+      join(teamDir, 'mailbox', 'leader-fixed.json'),
+      JSON.stringify({
+        messages: [{
+          message_id: 'm-report-1',
+          from_worker: 'worker-1',
+          to_worker: 'leader-fixed',
+          body: 'Finished the parser.',
+          created_at: new Date().toISOString(),
+        }],
+      }),
+    );
+    writeFileSync(
+      join(fakeProject, 'AGENTS.md'),
+      `# oh-my-claudecode - Intelligent Multi-Agent Orchestration
+
+<guidance_schema_contract>schema</guidance_schema_contract>
+
+<operating_principles>
+${'- keep this startup guidance\n'.repeat(200)}</operating_principles>`,
+    );
+
+    const output = runSessionStart({
+      hook_event_name: 'SessionStart',
+      session_id: 'session-team-mail',
+      cwd: fakeProject,
+      source: 'startup',
+    }, {
+      OMC_TEAM_MAIL_REMINDERS: '1',
+      OMC_STATE_DIR: '',
+      CLAUDE_PLUGIN_ROOT: '',
+    });
+
+    const context = output.hookSpecificOutput?.additionalContext || '';
+    expect(output.continue).toBe(true);
+    expect(context).toContain('[TEAM MAIL] Team work is waiting in this project: alpha-team (1 unread report');
+    expect(context).toContain('Before assigning this work again, read it:');
+    expect(context).toContain('[ROOT AGENTS.md LOADED]');
+    expect(context.length).toBeLessThanOrEqual(6000);
+  });
+
   it('compacts large OMC AGENTS guidance and caps aggregate session context', () => {
     mkdirSync(fakeProject, { recursive: true });
     const largeAgents = [

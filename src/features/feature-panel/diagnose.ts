@@ -724,15 +724,17 @@ export async function diagnoseFeatureWith(deps: DiagnoseDeps, id: string, ctx: D
   if (entry === undefined) return [problem(`unknown feature: ${id}`, 'List the features with: omc features list.')];
 
   const shell = shellOf(deps.env, ctx.loadedFromSettings);
-  const unreadable = (): Finding[] => [
+  // Names each file that cannot be read, so the user knows which one to fix.
+  const unreadable = (files: readonly string[]): Finding[] => [
     problem(
-      'A settings file cannot be read, so the feature cannot be diagnosed yet.',
+      `Cannot read ${files.join(' and ')}, so the feature cannot be diagnosed yet.`,
       'Check that the user settings.json and the project .claude/settings.json and .claude/settings.local.json each hold a JSON object.',
     ),
   ];
   // The panel reads every project settings file, and a FIFO or a directory there would block or fail that read: such a file is refused first.
   const present = projectPaths(deps).filter((file) => existsSync(file.path));
-  if (present.some((file) => !isRegularFile(file.path))) return unreadable();
+  const notRegular = present.filter((file) => !isRegularFile(file.path)).map((file) => file.label);
+  if (notRegular.length > 0) return unreadable(notRegular);
   const model = loadPanelWith({ ...deps, env: shell });
   // The project settings files are read by a session feature, and by a command-line feature that a session need reads.
   const readsProject =
@@ -740,7 +742,9 @@ export async function diagnoseFeatureWith(deps: DiagnoseDeps, id: string, ctx: D
     entry.needs.flatMap(leafNeeds).some((need) => need.kind === 'env' && need.anyOf.some((name) => readsSessionLayers(entry, name)));
   const projectLabels = readsProject ? present : [];
   // A project file that is not JSON blocks the diagnosis; one that is JSON but not an object holds no settings, and is reported below.
-  if (model.problem !== undefined || projectLabels.some((file) => !parsesAsJson(file.path))) return unreadable();
+  const notJson = projectLabels.filter((file) => !parsesAsJson(file.path)).map((file) => file.label);
+  const unreadableFiles = [...(model.problem === undefined ? [] : ['the user settings.json']), ...notJson];
+  if (unreadableFiles.length > 0) return unreadable(unreadableFiles);
   const view = model.features.find((candidate) => candidate.id === id);
   if (view === undefined) return [unknown(`${id}: no state could be read.`)];
 

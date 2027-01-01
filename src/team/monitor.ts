@@ -18,6 +18,7 @@ import type { CliHome, RoleAssignment } from '../shared/types.js';
 import { isBuiltinAgentType, isProviderName } from './providers.js';
 
 import { WORKER_NAME_SAFE_PATTERN } from './contracts.js';
+import { REMOTE_WORKER_ID_PATTERN } from './remote-protocol.js';
 
 import { TeamPaths, absPath, canonicalTeamStatePath, teamIdentityCwd } from './state-paths.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
@@ -169,6 +170,12 @@ function isStringArray(value: unknown): value is string[] {
 }
 
 
+/** A remote worker's host, workspace and remote worker id: three non-empty texts, the id in the remote worker id shape. */
+function isRemoteWorkerRef(value: unknown): boolean {
+  return isRecord(value) && isNonEmptyString(value.host) && isNonEmptyString(value.workspace)
+    && isNonEmptyString(value.worker_id) && REMOTE_WORKER_ID_PATTERN.test(value.worker_id);
+}
+
 function isWorkerInfo(value: unknown): boolean {
   if (!isRecord(value) || typeof value.name !== 'string' || !WORKER_NAME_SAFE_PATTERN.test(value.name) || !isSafeCounter(value.index) || value.index < 1) return false;
   return (value.role === undefined || typeof value.role === 'string')
@@ -185,6 +192,7 @@ function isWorkerInfo(value: unknown): boolean {
     && (value.worktree_detached === undefined || typeof value.worktree_detached === 'boolean')
     && (value.worktree_created === undefined || typeof value.worktree_created === 'boolean')
     && (value.team_state_root === undefined || typeof value.team_state_root === 'string')
+    && (value.remote === undefined || isRemoteWorkerRef(value.remote))
     && (value.output_file === undefined || typeof value.output_file === 'string')
     && (value.recovery_id === undefined || isNonEmptyString(value.recovery_id))
     && (value.replacement_generation === undefined || isSafeCounter(value.replacement_generation))
@@ -216,8 +224,8 @@ function isLeaderProcess(value: unknown): boolean {
     && (value.machine_id === undefined || value.machine_id === null || isNonEmptyString(value.machine_id));
 }
 
-/** A takeover keeps at most this many former leader sessions. */
-const FORMER_LEADERS_LIMIT = 10;
+/** A takeover keeps at most this many former leader sessions, newest last. */
+export const FORMER_LEADERS_LIMIT = 100;
 
 function isFormerLeaders(value: unknown): boolean {
   return Array.isArray(value) && value.length <= FORMER_LEADERS_LIMIT
@@ -962,11 +970,10 @@ function leaderRecordMayStillRun(config: TeamConfig): boolean {
 }
 
 /**
- * Whether the record of `config` names another process that may still run. Without a readable process of this hook there is nothing to
- * compare, so the record does not block the write.
+ * Whether the record of `config` names another process that may still run. The comparison uses the pid of the reading, so it holds even when
+ * the reading has no readable process: a live leader of another pid is never taken over.
  */
 function leaderHeldByOtherProcess(config: TeamConfig, reading: LeaderReading): boolean {
-  if (reading.process === undefined) return false;
   return config.leader_process !== undefined && config.leader_process.pid !== reading.pid && leaderRecordMayStillRun(config);
 }
 

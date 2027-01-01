@@ -293,6 +293,26 @@ describe('launchResumed', () => {
     expect(command).toContain('OMC_RECOVER=1');
     expect(command).not.toContain('OMC_RECOVER=0');
   });
+
+  it('the service markers of this process stay out of the tmux server, and come back after the launch', () => {
+    const f = fixture();
+    writeFileSync(join(f.bin, 'tmux'), TMUX_ENV_DUMP);
+    useFake(f);
+    // Set after this module loaded, so settings.json did not load them: the markers must be kept out of tmux anyway.
+    const restore = setEnv({ OMC_SERVICE: '1', OMC_SERVICE_NAME: 'recover', OMC_SERVICE_LAUNCHER: '/launch/service.mjs' });
+    try {
+      launchResumed(candidate(f), 'check the mode', {}, false);
+      const [seen] = tmuxEnvBlocks(f);
+      expect(seen.OMC_SERVICE).toBeUndefined();
+      expect(seen.OMC_SERVICE_NAME).toBeUndefined();
+      expect(seen.OMC_SERVICE_LAUNCHER).toBeUndefined();
+      expect(process.env.OMC_SERVICE).toBe('1');
+      expect(process.env.OMC_SERVICE_NAME).toBe('recover');
+      expect(process.env.OMC_SERVICE_LAUNCHER).toBe('/launch/service.mjs');
+    } finally {
+      restore();
+    }
+  });
 });
 
 describe('omc recover', () => {

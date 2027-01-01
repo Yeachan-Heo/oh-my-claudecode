@@ -194,6 +194,16 @@ export function decideStoppedScaleDownFence(
   return decideScaleDownFence(record, stopped, force, config);
 }
 
+/** The same decision for a scale-up record. A failed one of a live process still blocks, because that process can go on with it. */
+export function decideStoppedScaleUpFence(
+  config: Pick<TeamConfig, 'active_scale_up'> & Partial<Pick<TeamConfig, 'leader_cwd' | 'team_state_root'>>,
+  force = false,
+): ScaleFenceDecision {
+  const record = config.active_scale_up;
+  const stopped = record !== undefined && isFenceProcessStopped(record);
+  return decideScaleUpFence(record, stopped, force, config);
+}
+
 /**
  * Decide which active fences survive a confirmed-dead owner. A scale record is
  * releasable only when the process it names is confirmed gone (or is the dead

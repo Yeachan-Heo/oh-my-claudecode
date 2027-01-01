@@ -1,5 +1,5 @@
 // Usage ledger (scripts/lib/usage-ledger.mjs): incremental transcript scan, goal attribution, pricing.
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -12,7 +12,7 @@ afterAll(() => {
 });
 
 function tempRoot() {
-  const dir = mkdtempSync(join(tmpdir(), 'omc-usage-ledger-'));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-usage-ledger-')));
   dirs.push(dir);
   return dir;
 }
@@ -221,6 +221,33 @@ describe('usage ledger cost', () => {
     const summary = usageSummary({ stateRoot: root, prices, nowMs: Date.parse('2026-12-18T11:00:00Z') });
     expect(summary.total.costPartial).toBe(true);
     expect(summary.total.costUsd).toBeCloseTo(4.5, 10);
+  });
+
+  it('keeps the cost null when the only rows of a target carry no tokens', () => {
+    const root = tempRoot();
+    const pricing = join(root, 'prices.json');
+    writeFileSync(pricing, JSON.stringify({ 'm-x': { input: 3, output: 15 } }));
+    const prices = loadPricing(pricing);
+    const transcript = join(root, 't.jsonl');
+    writeFileSync(transcript, `${assistant('s', '2026-12-18T10:05:00Z', {}, '<synthetic>')}\n`);
+    scanTranscript({ stateRoot: root, key: 'k', transcriptPath: transcript });
+    const summary = usageSummary({ stateRoot: root, prices, nowMs: Date.parse('2026-12-18T11:00:00Z') });
+    expect(summary.total.messages).toBe(1);
+    expect(summary.total.costUsd).toBeNull();
+    expect(summary.total.costPartial).toBe(false);
+  });
+
+  it('keeps the cost null, and marks it partial, when a zero-token row sits beside an unpriced row', () => {
+    const root = tempRoot();
+    const pricing = join(root, 'prices.json');
+    writeFileSync(pricing, JSON.stringify({ 'm-x': { input: 3, output: 15 } }));
+    const prices = loadPricing(pricing);
+    const transcript = join(root, 't.jsonl');
+    writeFileSync(transcript, `${assistant('s', '2026-12-18T10:05:00Z', {}, '<synthetic>')}\n${assistant('u', '2026-12-18T10:06:00Z', { input_tokens: 1 }, 'm-unknown')}\n`);
+    scanTranscript({ stateRoot: root, key: 'k', transcriptPath: transcript });
+    const summary = usageSummary({ stateRoot: root, prices, nowMs: Date.parse('2026-12-18T11:00:00Z') });
+    expect(summary.total.costUsd).toBeNull();
+    expect(summary.total.costPartial).toBe(true);
   });
 
   it('rejects a pricing file that is not an object of non-negative numbers', () => {

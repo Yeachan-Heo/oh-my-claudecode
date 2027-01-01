@@ -160,7 +160,7 @@ export function replaceOption(spec, a, next) {
 // reads every -c and -C up to the first word that is not an option); the POSIX shells stop at the script. None of these lists is checked on a live shell.
 export const POSIX_SHELL_OPTIONS = {
   script: 'c', init: null, textRest: false, value: 'oO', valueRest: '', readings: [true], optionsAfterScript: false,
-  scriptLong: ['--command'], initLong: [], valueLong: ['--rcfile', '--init-file'],
+  scriptLong: ['--command'], initLong: [], valueLong: ['--rcfile', '--init-file', '-rcfile', '-init-file'],
 };
 export const BOTH_FORMS_SHELL_OPTIONS = { ...POSIX_SHELL_OPTIONS, readings: [true, false] };
 // csh and tcsh: -o and -O are no value letters; -D takes the rest of its word (tcsh -DFOO -c TEXT), and no next word.
@@ -250,6 +250,16 @@ export function readShellOptions(command, tokens, spec, nextValue, budget = { re
         }
       }
       break;
+    }
+    if (option[0] === '-' && option.length > 2 && !option.startsWith('--') && spec.valueLong.includes(option)) {
+      // A single-dash long option (bash -rcfile FILE -c TEXT) takes the next word as its value, not the letters of a cluster.
+      if (tokens[index + 1]?.includes(UNDECODED)) {
+        texts.push(UNDECODED);
+        scripted = true;
+        break;
+      }
+      index += 1;
+      continue;
     }
     if (option.startsWith('--')) {
       // A long option takes its value after = or in the next word. The text of the script ends the options; the words after it are its positional

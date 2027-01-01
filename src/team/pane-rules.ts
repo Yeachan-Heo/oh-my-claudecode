@@ -70,7 +70,10 @@ export interface CompleteRules extends PaneRules {
   providers: Record<string, ProviderRules>;
 }
 
-export type PaneRulesParse = { ok: true; rules: PaneRules } | { ok: false; error: string };
+/** `skipped` names the providers of a complete file that this release does not know; their rules are left out. */
+export type PaneRulesParse =
+  | { ok: true; rules: PaneRules; skipped: readonly string[] }
+  | { ok: false; error: string };
 
 export interface CompiledPaneFields {
   readonly idlePromptLine: RegExp;
@@ -311,17 +314,23 @@ function sharedAt(value: unknown, path: FieldPath, complete: boolean): Partial<S
   return shared;
 }
 
-function providersAt(value: unknown): Record<string, ProviderRules> {
+// A complete file may name a program this release does not know, since a newer release can add one. Its entry is left
+// out and named in `skipped`, so the rest of the file still applies. A user's file refuses such a name.
+function providersAt(value: unknown, complete: boolean, skipped: string[]): Record<string, ProviderRules> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) reject(['providers'], 'expected an object');
   const providers: Record<string, ProviderRules> = {};
   for (const [name, entry] of Object.entries(value)) {
-    if (!isBuiltinAgentType(name)) reject(['providers', name], 'not a built-in provider');
+    if (!isBuiltinAgentType(name)) {
+      if (!complete) reject(['providers', name], 'not a built-in provider');
+      skipped.push(name);
+      continue;
+    }
     providers[name] = providerRulesAt(entry, ['providers', name]);
   }
   return providers;
 }
 
-function validateRules(value: unknown, complete: boolean): PaneRules {
+function validateRules(value: unknown, complete: boolean, skipped: string[]): PaneRules {
   const root = objectAt(value, [], ['schema_version', 'version', 'shared', 'providers']);
   const rules: PaneRules = {};
   const schemaVersion = fieldAt(root, 'schema_version', [], complete);
@@ -338,7 +347,7 @@ function validateRules(value: unknown, complete: boolean): PaneRules {
   }
   const shared = fieldAt(root, 'shared', [], complete);
   if (shared !== undefined) rules.shared = sharedAt(shared, ['shared'], complete);
-  if (root.providers !== undefined) rules.providers = providersAt(root.providers);
+  if (root.providers !== undefined) rules.providers = providersAt(root.providers, complete, skipped);
   return rules;
 }
 
@@ -356,20 +365,22 @@ function errorMessage(error: unknown): string {
 
 // Checks a parsed rules file. A complete one must set its version and every shared field.
 function checkRules(value: unknown, complete: boolean): PaneRulesParse {
+  const skipped: string[] = [];
   try {
-    const rules = validateRules(value, complete);
+    const rules = validateRules(value, complete, skipped);
     if (complete && !isComplete(rules)) {
       return { ok: false, error: 'invalid pane rules at (root): a complete file sets version and every shared field' };
     }
-    return { ok: true, rules };
+    return { ok: true, rules, skipped };
   } catch (error) {
     return { ok: false, error: errorMessage(error) };
   }
 }
 
 /**
- * Reads a rules file. A complete one (the bundled file) must set its version and every shared field; the user's file may
- * set one field and needs no version. Never throws: a file that does not check is refused with its error.
+ * Reads a rules file. A complete one (the bundled or published file) must set its version and every shared field, and may
+ * name providers this release does not know, which are listed in `skipped`; the user's file may set one field, needs no
+ * version and refuses such a name. Never throws: a file that does not check is refused with its error.
  */
 export function parsePaneRules(text: string, options: { complete: boolean }): PaneRulesParse {
   if (Buffer.byteLength(text, 'utf8') > MAX_RULES_FILE_BYTES) {
@@ -388,6 +399,9 @@ function bundledRules(): CompleteRules {
   const checked = checkRules(bundledPaneRules, true);
   if (!checked.ok || !isComplete(checked.rules)) {
     throw new Error(`bundled pane rules are invalid: ${checked.ok ? 'incomplete' : checked.error}`);
+  }
+  if (checked.skipped.length > 0) {
+    throw new Error(`bundled pane rules are invalid: providers.${checked.skipped[0]}: not a built-in provider`);
   }
   return checked.rules;
 }
@@ -497,11 +511,14 @@ let downloadedSource: RulesSource | null = null;
 let activeDownloaded: PaneRules | null = null;
 const warnedMessages = new Set<string>();
 
-function warnOnce(path: string, reason: string): void {
-  const message = `Pane rules in ${path} were ignored: ${reason}`;
+function warnOnceMessage(message: string): void {
   if (warnedMessages.has(message)) return;
   warnedMessages.add(message);
   console.warn(message);
+}
+
+function warnOnce(path: string, reason: string): void {
+  warnOnceMessage(`Pane rules in ${path} were ignored: ${reason}`);
 }
 
 // The path must be absolute, so every process reads the same file, and a relative one is never read from the working
@@ -587,6 +604,9 @@ function refreshSource(previous: RulesSource | null, path: string, complete: boo
   if (!parsed.ok) {
     warnOnce(path, parsed.error);
     return { path, stamp, rules: null };
+  }
+  for (const name of parsed.skipped) {
+    warnOnceMessage(`Pane rules in ${path} skip providers.${name}: not a built-in provider, so its rules are not used`);
   }
   return { path, stamp, rules: parsed.rules };
 }

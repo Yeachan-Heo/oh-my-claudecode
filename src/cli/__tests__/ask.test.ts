@@ -5,7 +5,7 @@ import { delimiter, join, dirname } from 'path';
 import { tmpdir } from 'os';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
-import { ASK_READ_ONLY_ROLES, parseAskArgs, resolveAskAdvisorScriptPath } from '../ask.js';
+import { ASK_READ_ONLY_ROLES, ASK_USAGE, parseAskArgs, resolveAskAdvisorScriptPath } from '../ask.js';
 import {
   PROVIDER_BINARIES,
   buildProviderArgs,
@@ -473,6 +473,24 @@ describe('parseAskArgs', () => {
     for (const late of ['--agent-prompt=critic ', '--agent-prompt= critic']) {
       expect(() => parseAskArgs(['codex', '-p', 'review', late])).toThrow('Put --agent-prompt before -p');
     }
+  });
+
+  it.each(['-p', '--print', '--prompt'])('refuses text before %s instead of dropping it', (promptFlag) => {
+    const message = `Text before ${promptFlag} would be dropped`;
+    expect(() => parseAskArgs(['codex', 'review', promptFlag, 'this'])).toThrow(message);
+    expect(() => parseAskArgs(['codex', '--read-only=true', promptFlag, 'review'])).toThrow(message);
+    expect(() => parseAskArgs(['codex', 'review', `${promptFlag}=this`])).toThrow(message);
+  });
+
+  it('keeps ask flags before a prompt flag, since they are not prompt text', () => {
+    expect(parseAskArgs(['codex', '--read-only', '-p', 'review'])).toEqual({ provider: 'codex', prompt: 'review', readOnly: true });
+    expect(parseAskArgs(['codex', '--agent-prompt=critic', '--prompt=review'])).toEqual({
+      provider: 'codex', prompt: 'review', agentPromptRole: 'critic', readOnly: true,
+    });
+  });
+
+  it('says in the usage text that a prompt naming an ask flag must be quoted', () => {
+    expect(ASK_USAGE).toContain('Put a prompt that names an ask flag (--read-only, --allow-write, --prompt-stdin, --agent-prompt) in quotes');
   });
 
   it('takes a quoted prompt that starts with one of its own flags', () => {

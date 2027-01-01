@@ -367,6 +367,12 @@ function boundaryModeOf(roundDir: string): unknown {
  * boundary.json says, because the PR code can rewrite boundary.json.
  */
 export function stopRound(roundDir: string): void {
+  // A round with a gate and no consent is a container round. Its container goes before boundary.json is read: the PR code can
+  // rewrite boundary.json to host, vm or unreadable JSON, and consentOf would refuse that before the container was removed.
+  if (readConsent(roundDir) === undefined && existsSync(join(roundDir, 'boundary-gate.json'))) {
+    removeGateContainer(roundDir);
+    return;
+  }
   // A host or vm round has no container, but the PR code wrote into its home inside the round: that directory is removed.
   // consentOf has checked that roundDir is the round the consent names.
   if (consentOf(roundDir)) {
@@ -374,6 +380,11 @@ export function stopRound(roundDir: string): void {
     return;
   }
   if (!existsSync(join(roundDir, 'boundary-gate.json')) && boundaryModeOf(roundDir) === 'waived') return;
+  removeGateContainer(roundDir);
+}
+
+/** Removes the container that the round's gate names, with the runtime the gate records. */
+function removeGateContainer(roundDir: string): void {
   const gate = readGate(roundDir);
   runtimeCall(gate.runtime, ['rm', '-f', gate.name]);
 }

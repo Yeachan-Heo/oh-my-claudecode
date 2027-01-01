@@ -1,13 +1,14 @@
 /**
  * Remote worker operations on the host, through the real runner (scripts/remote-serve.mjs). The worker host modules load from
  * dist/team, which CI builds before the tests. Covers the worker permission, the operation names, the ownership of a worker by
- * its grant, the bodies of files and bundles that move through the host, and the stop of a worker: keep, and remove with its
- * copy. Starting an agent is not covered here: its command is the remote-exec command of the OMC CLI.
+ * its grant, the bodies of files and bundles that move through the host, the sync of a worker with its first line and its end, and
+ * the stop of a worker: keep, and remove with its copy. Starting an agent is not covered here: its command is the remote-exec
+ * command of the OMC CLI.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { execFileSync, spawn } from 'child_process';
+import { execFileSync, spawn, type ChildProcess } from 'child_process';
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { once } from 'events';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -47,11 +48,21 @@ function specFor(): Record<string, unknown> {
   return { repo, team: 'demo-team', worker: 'w1', agent: 'claude', model: null, effort: null, role: null, base_commit: base };
 }
 
-/** Runs the runner once for `grant`, with `input` on stdin, and returns what it wrote to stdout and its exit code. */
-async function serve(grant: string, input: Buffer | string, extraEnv: Record<string, string> = {}): Promise<{ out: Buffer; code: number | null }> {
+/** Starts the runner `script` for `grant`, in the test home. Its stdin is left to the caller. */
+function spawnRunner(grant: string, extraEnv: Record<string, string> = {}, script = REMOTE_SERVE): ChildProcess {
   const env: Record<string, string | undefined> = { ...process.env, OMC_HOME: home, HOME: root, USERPROFILE: root, ...extraEnv };
   if (extraEnv.SSH_ORIGINAL_COMMAND === undefined) delete env.SSH_ORIGINAL_COMMAND;
-  const child = spawn(process.execPath, [REMOTE_SERVE, '--grant', grant], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  return spawn(process.execPath, [script, '--grant', grant], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+}
+
+/** Runs the runner once for `grant`, with `input` on stdin, and returns what it wrote to stdout and its exit code. */
+async function serve(
+  grant: string,
+  input: Buffer | string,
+  extraEnv: Record<string, string> = {},
+  script = REMOTE_SERVE,
+): Promise<{ out: Buffer; code: number | null }> {
+  const child = spawnRunner(grant, extraEnv, script);
   const chunks: Buffer[] = [];
   child.stdout?.on('data', (chunk: Buffer) => {
     chunks.push(chunk);
@@ -93,9 +104,28 @@ function workerDir(): string {
   return join(home, 'remote-workers', WORKER_ID);
 }
 
+/** The team state of the worker: the leader's files for it, and its files in and out, sit under it. */
+function teamStateDir(): string {
+  return join(workerDir(), '.omc', 'state', 'team', 'demo-team');
+}
+
 /** The directory of one area of the worker's files in its team state. */
 function filesDir(area: 'in' | 'out'): string {
-  return join(workerDir(), '.omc', 'state', 'team', 'demo-team', 'workers', 'w1', 'files', area);
+  return join(teamStateDir(), 'workers', 'w1', 'files', area);
+}
+
+/** One file line of the leader for `path`, with its body in one part. */
+function fileLine(path: string, body: Buffer): string {
+  return line({ event: 'file', path, sha256: sha256(body), part: 0, parts: 1, data: body.toString('base64') });
+}
+
+/** Resolves once the output of a child holds `text`. Polls every 20 ms and gives up after 20 s. */
+async function outputHolds(chunks: Buffer[], text: string): Promise<void> {
+  const deadline = Date.now() + 20_000;
+  while (!Buffer.concat(chunks).toString('utf8').includes(text)) {
+    if (Date.now() > deadline) throw new Error(`the output did not hold ${text}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
 }
 
 /** The staged files of bytes that have not been placed. None is left once a request has ended. */
@@ -148,11 +178,6 @@ describe('worker permission', () => {
     expect(eventsOf(worker.out)).toEqual([expect.objectContaining({ event: 'error', code: 'unsupported_op' })]);
     const unknown = await serve('b', line({ op: 'worker_nope' }));
     expect(eventsOf(unknown.out)).toEqual([expect.objectContaining({ event: 'error', code: 'unsupported_op' })]);
-  });
-
-  it('refuses worker_sync until the host serves it', async () => {
-    const { out } = await serve('b', line({ op: 'worker_sync', worker_id: WORKER_ID }));
-    expect(eventsOf(out)).toEqual([expect.objectContaining({ event: 'error', code: 'unsupported_op' })]);
   });
 
   it('keeps a worker of one grant from another grant, in every operation', async () => {
@@ -281,6 +306,69 @@ describe('worker files', () => {
     const state = await serve('b', line({ op: 'worker_state', worker_id: WORKER_ID }));
     expect(eventsOf(state.out)).toEqual([expect.objectContaining({ event: 'state', head })]);
   }, 30_000);
+});
+
+describe('worker sync', () => {
+  it('refuses a grant without the worker permission', async () => {
+    const withoutWorker = await serve('d', line({ op: 'worker_sync', worker_id: WORKER_ID }));
+    expect(eventsOf(withoutWorker.out)).toEqual([expect.objectContaining({ event: 'error', code: 'op_not_allowed' })]);
+    const noEntry = await serve('e', line({ op: 'worker_sync', worker_id: WORKER_ID }));
+    expect(eventsOf(noEntry.out)).toEqual([expect.objectContaining({ event: 'error', code: 'op_not_allowed' })]);
+  });
+
+  it('refuses a worker that was never prepared', async () => {
+    const { out } = await serve('b', line({ op: 'worker_sync', worker_id: WORKER_ID }));
+    expect(eventsOf(out)).toEqual([expect.objectContaining({ event: 'error', code: 'worker_not_found' })]);
+  });
+
+  it('refuses a worker of another grant', async () => {
+    await prepare('b');
+    const { out } = await serve('c', line({ op: 'worker_sync', worker_id: WORKER_ID }));
+    expect(eventsOf(out)).toEqual([expect.objectContaining({ event: 'error', code: 'worker_not_found' })]);
+  });
+
+  it('takes the first line sent with its request, and ends with stdin without an error', async () => {
+    await prepare();
+    const body = Buffer.from('the leader brief');
+    const { out, code } = await serve('b', line({ op: 'worker_sync', worker_id: WORKER_ID }) + fileLine('workers/w1/inbox.md', body));
+    expect(eventsOf(out)).toContainEqual({ event: 'stored', path: 'workers/w1/inbox.md', sha256: sha256(body) });
+    expect(eventsOf(out).some((event) => event.event === 'error')).toBe(false);
+    expect(code).toBe(0);
+    expect(readFileSync(join(teamStateDir(), 'workers', 'w1', 'inbox.md'), 'utf8')).toBe('the leader brief');
+  });
+
+  it('keeps the sync going while stdin stays open, and ends when stdin is closed', async () => {
+    await prepare();
+    const child = spawnRunner('b');
+    const chunks: Buffer[] = [];
+    child.stdout?.on('data', (chunk: Buffer) => {
+      chunks.push(chunk);
+    });
+    child.stdin?.on('error', () => {});
+    try {
+      child.stdin?.write(line({ op: 'worker_sync', worker_id: WORKER_ID }));
+      const body = Buffer.from('second brief');
+      child.stdin?.write(fileLine('workers/w1/inbox.md', body));
+      const stored = { event: 'stored', path: 'workers/w1/inbox.md', sha256: sha256(body) };
+      await outputHolds(chunks, line(stored));
+      expect(child.exitCode).toBeNull();
+      expect(eventsOf(Buffer.concat(chunks))).toContainEqual(stored);
+      child.stdin?.end();
+      const [code] = (await once(child, 'close')) as [number | null];
+      expect(code).toBe(0);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
+  }, 30_000);
+
+  it('answers capability_unsupported when this install has no build of the worker host', async () => {
+    const runner = join(root, 'unbuilt', 'scripts', 'remote-serve.mjs');
+    mkdirSync(join(root, 'unbuilt', 'scripts'), { recursive: true });
+    copyFileSync(REMOTE_SERVE, runner);
+    cpSync(join(import.meta.dirname, '../../scripts/lib'), join(root, 'unbuilt', 'scripts', 'lib'), { recursive: true });
+    const { out } = await serve('b', line({ op: 'worker_sync', worker_id: WORKER_ID }), {}, runner);
+    expect(eventsOf(out)).toEqual([expect.objectContaining({ event: 'error', code: 'capability_unsupported' })]);
+  });
 });
 
 describe('worker stop', () => {

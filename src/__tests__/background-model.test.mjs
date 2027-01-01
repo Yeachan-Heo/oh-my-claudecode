@@ -2,7 +2,7 @@
 // Shared background model call (scripts/lib/background-model.mjs): the claude child by default, the endpoint profile with
 // OMC_BACKGROUND_BACKEND=endpoint. The endpoint is a loopback HTTP server; the claude binary is a fake on OMC_CLAUDE_CHILD_BIN.
 import http from 'node:http';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
@@ -23,19 +23,19 @@ process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: '
 `;
 
 function box() {
-  const root = mkdtempSync(join(tmpdir(), 'background-model-'));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'background-model-')));
   boxes.push(root);
   const bin = join(root, 'claude-fake.cjs');
   writeFileSync(bin, FAKE_CLAUDE);
   chmodSync(bin, 0o755);
-  const b = { root, bin, log: join(root, 'claude-calls.jsonl'), hold: join(root, 'state', 'endpoint-hold.json'), project: join(root, 'project'), worktree: join(root, 'worktree'), xdg: join(root, 'xdg') };
+  const b = { root, bin, log: join(root, 'claude-calls.jsonl'), hold: join(root, 'state', 'endpoint-hold.json'), project: join(root, 'project'), worktree: join(root, 'worktree'), xdg: join(root, 'xdg'), appdata: join(root, 'appdata') };
   b.egress = egressOf(b);
   return b;
 }
 
 // The egress object of a box: the project directory is its working directory, `extraDirs` are the other directories the switch may stand
-// in. The user configuration is read from the box's own config directory.
-function egressOf(b, { cwd = b.project, extraDirs = [], env = { XDG_CONFIG_HOME: b.xdg } } = {}) {
+// in. The user configuration is read from the box's own config directory: APPDATA on Windows, XDG_CONFIG_HOME elsewhere.
+function egressOf(b, { cwd = b.project, extraDirs = [], env = { XDG_CONFIG_HOME: b.xdg, APPDATA: b.appdata } } = {}) {
   return createMemoryEgress({ cwd, gitTop: null, anchor: cwd, root: cwd, memoryRoot: null, locationUnknown: false, extraDirs, env });
 }
 
@@ -45,10 +45,11 @@ function disableIn(dir) {
   writeFileSync(join(dir, '.claude', 'omc.jsonc'), '{"security":{"disableExternalLLM":true}}');
 }
 
-// Turns the switch on in the user configuration of the box.
+// Turns the switch on in the user configuration of the box, in the directory externalLlmDisabled reads on this platform.
 function disableUser(b) {
-  mkdirSync(join(b.xdg, 'claude-omc'), { recursive: true });
-  writeFileSync(join(b.xdg, 'claude-omc', 'config.jsonc'), '{"security":{"disableExternalLLM":true}}');
+  const configDir = join(process.platform === 'win32' ? b.appdata : b.xdg, 'claude-omc');
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(join(configDir, 'config.jsonc'), '{"security":{"disableExternalLLM":true}}');
 }
 
 function server() {
@@ -294,28 +295,20 @@ describe('background model: endpoint backend', () => {
     }
   });
 
-  it('under the switch a real loopback server that redirects to a remote address gets no follow-up request', async () => {
+  it('under the switch a real loopback server that redirects to another loopback address gets no follow-up request', async () => {
     const b = box();
     disableUser(b);
-    const srv = await redirecting('https://example.test/v1/chat/completions');
-    const realFetch = globalThis.fetch;
-    const remoteCalls = [];
-    vi.stubGlobal('fetch', async (url, init) => {
-      if (String(url).startsWith('https://')) {
-        remoteCalls.push(String(url));
-        return new Response('{}', { status: 500 });
-      }
-      return realFetch(url, init);
-    });
+    const target = await server();
+    const srv = await redirecting(`http://127.0.0.1:${target.port}/v1/chat/completions`);
     try {
       const file = profilesFile(b.root, { baseUrl: `http://127.0.0.1:${srv.port}/v1`, model: 'm', keySlots: [1] });
       const error = await completeInBackground({ purpose: 'test', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file }), holdFile: b.hold, egress: b.egress }).catch((caught) => caught);
       expect(error).toMatchObject({ kind: 'retriable' });
       expect(srv.hits).toHaveLength(1);
-      expect(remoteCalls).toHaveLength(0);
+      expect(target.hits).toHaveLength(0);
     } finally {
-      vi.unstubAllGlobals();
       await srv.close();
+      await target.close();
     }
   });
 

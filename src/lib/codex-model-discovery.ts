@@ -127,7 +127,8 @@ async function readRateLimits(client: AppServerClient, remainingMs: number): Pro
     timer = setTimeout(() => reject(new TimeoutError()), Math.min(RATE_LIMIT_TIMEOUT_MS, remainingMs));
   });
   try {
-    return readRateLimitWindows(await Promise.race([client.request('account/rateLimits/read', {}), silence]));
+    // Codex 0.153 and older declare no params for this request and refuse an object; omitting them works on 0.153 and on newer releases.
+    return readRateLimitWindows(await Promise.race([client.request('account/rateLimits/read', undefined), silence]));
   } catch {
     return undefined;
   } finally {

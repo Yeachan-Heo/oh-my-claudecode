@@ -117,9 +117,19 @@ function promptTooLarge(): InferError {
   return new InferError('prompt_too_large', 'the prompt is over 1 MiB (1048576 bytes of UTF-8)');
 }
 
-/** The end of an error text: the reason comes last, after a provider's long settings header. */
+// Terminal escape sequences and control characters: a provider's error text must not move the cursor or repaint the terminal.
+// eslint-disable-next-line no-control-regex
+const ESCAPE_SEQUENCE = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[@-Z\\-_]/g;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/g;
+
+/**
+ * The end of an error text, cleaned and on one line: the reason comes last, after a provider's long settings header. The escape
+ * sequences are removed before the cut, so a cut never leaves half of one in the text.
+ */
 function excerpt(text: string): string {
-  return text.trim().slice(-ERROR_EXCERPT_CHARS);
+  const clean = text.replace(ESCAPE_SEQUENCE, '').replace(CONTROL_CHARACTER, ' ').replace(/\s+/g, ' ').trim();
+  return clean.slice(-ERROR_EXCERPT_CHARS);
 }
 
 function errorTail(bytes: Buffer): string {

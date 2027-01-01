@@ -15,11 +15,11 @@ import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLock } from '../../lib/file-lock.js';
 import {
   bareSshHost,
+  isSshHostScope,
   loadSshHosts,
   MAX_REGISTRY_BYTES,
   projectSshHostsPath,
   readSshHostFileEntries,
-  sshHostScopeSchema,
   sshTargetArgs,
   userSshHostsPath,
   validateSshHostEntry,
@@ -59,8 +59,7 @@ const COMMAND_KILL_FALLBACK_MS = 50;
 const REGISTRY_LOCK_TIMEOUT_MS = 5_000;
 
 function parseScope(value: string | undefined): SshHostScope | undefined {
-  const parsed = sshHostScopeSchema.safeParse(value);
-  return parsed.success ? parsed.data : undefined;
+  return isSshHostScope(value) ? value : undefined;
 }
 
 function registryPathFor(scope: SshHostScope): string {

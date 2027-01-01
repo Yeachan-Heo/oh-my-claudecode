@@ -31,6 +31,11 @@ function clearSwitch(dir: string): void {
   rmSync(join(dir, '.claude', 'omc.jsonc'), { force: true });
 }
 
+// The user configuration lives where externalLlmDisabled reads it: APPDATA on Windows, XDG_CONFIG_HOME elsewhere.
+function userConfigDir(): string {
+  return process.platform === 'win32' ? join(home, 'AppData', 'Roaming') : join(home, '.config');
+}
+
 // The user configuration and the environment are fixed here, so no real config of the machine applies.
 function env(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   return { XDG_CONFIG_HOME: join(home, '.config'), APPDATA: join(home, 'AppData', 'Roaming'), ...extra };
@@ -111,7 +116,7 @@ describe('memory egress: the switch in each directory', () => {
   });
 
   it('refuses when the switch is set in the user configuration', async () => {
-    const userConfig = join(home, '.config', 'claude-omc');
+    const userConfig = join(userConfigDir(), 'claude-omc');
     mkdirSync(userConfig, { recursive: true });
     writeFileSync(join(userConfig, 'config.jsonc'), SWITCH);
     const egress = createMemoryEgress(facts());
@@ -207,9 +212,9 @@ describe('memory egress: loopback under the switch (E3)', () => {
   });
 
   it('reads the global fetch at the time of the send when no fetchImpl is given', async () => {
+    const egress = createMemoryEgress(facts({ fetchImpl: undefined }));
     const stub = makeFetch();
     vi.stubGlobal('fetch', stub);
-    const egress = createMemoryEgress(facts({ fetchImpl: undefined }));
 
     await egress.fetch(REMOTE, {}, 'allow');
 

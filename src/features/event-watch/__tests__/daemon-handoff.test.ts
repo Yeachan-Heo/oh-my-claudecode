@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { announceDaemonCode, RUNNING_VERSION } from '../../../lib/daemon-code.js';
+import { announceDaemonCode } from '../../../lib/daemon-code.js';
 import { createJournal, ruleRunsFile } from '../../event-rules/journal.js';
 import { getGlobalOmcStatePath } from '../../../utils/paths.js';
 import { isProcessAlive, runForeground, runningDaemon, startBackground, stopBackground } from '../daemon.js';
@@ -447,6 +447,34 @@ describe('background daemon handoff to newer installed code', () => {
     expect(await run).toBe(0);
   }, TEST_MS);
 
+  it('closes the event rules runner at once when a stop comes during the first tick', async () => {
+    let release: () => void = () => undefined;
+    const firstTick = new Promise<void>((resolve) => {
+      release = (): void => resolve();
+    });
+    const rules = { tick: vi.fn(() => firstTick), close: vi.fn(() => Promise.resolve()) };
+
+    let ended = false;
+    const run = runForeground(OPTIONS, { panes: () => null, rules }).finally(() => {
+      ended = true;
+    });
+    let stopped = false;
+    try {
+      await vi.waitFor(() => expect(rules.tick).toHaveBeenCalledTimes(1), { timeout: WAIT_MS });
+      stopped = true;
+      process.emit('SIGINT');
+      // The tick is still in progress: the runner is closed now, so no session the tick starts outlives the stop.
+      await vi.waitFor(() => expect(rules.close).toHaveBeenCalledTimes(1), { timeout: WAIT_MS });
+      // The run waits for the tick in progress before it ends.
+      expect(ended).toBe(false);
+    } finally {
+      release();
+      // Only when no stop was sent: a run whose first tick never started would wait for one.
+      if (!stopped) process.emit('SIGINT');
+    }
+    expect(await run).toBe(0);
+  }, TEST_MS);
+
   it('starts no successor when a stop comes during the code check', async () => {
     writeNewerRoot('999.0.3');
     writeFileSync(join(newRoot, 'slow-load'), '');
@@ -676,7 +704,7 @@ describe('background daemon handoff to newer installed code', () => {
       await run;
       expect(startedPid()).toBeNull();
       expect(errors).toHaveBeenCalledWith(
-        expect.stringContaining(`OMC ${RUNNING_VERSION} is installed; exiting with code 75`),
+        expect.stringContaining('the OMC_* settings in settings.json changed; exiting with code 75'),
       );
     } finally {
       exit.mockRestore();

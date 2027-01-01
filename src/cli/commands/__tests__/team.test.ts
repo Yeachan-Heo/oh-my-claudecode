@@ -10,6 +10,10 @@ import { teamCommand, parseTeamArgs, buildTeamLaunchTasks, resolveAvailableTeamN
 import { executeTeamApiOperation } from '../../../team/api-interop.js';
 import { retryTeamTask } from '../../../team/task-retry.js';
 import { teamCommandErrorText } from '../../../team/team-command-errors.js';
+import { readLocalTeams, type LocalTeam } from '../../../team/local-teams.js';
+import { runTeamStartPreflight } from '../../../team/start-preflight.js';
+import { readTeamConfig } from '../../../team/monitor.js';
+import { scaleDown } from '../../../team/scaling.js';
 
 const autoMergeMocks = vi.hoisted(() => ({
   startTeamV2: vi.fn(),
@@ -34,6 +38,17 @@ vi.mock('../../../team/task-retry.js', async (importOriginal) => {
   return { ...actual, retryTeamTask: vi.fn(actual.retryTeamTask) };
 });
 
+// The team listing and the start preflight are spies that keep the real implementation unless a test sets a result for one call.
+vi.mock('../../../team/local-teams.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../team/local-teams.js')>();
+  return { ...actual, readLocalTeams: vi.fn(actual.readLocalTeams) };
+});
+
+vi.mock('../../../team/start-preflight.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../team/start-preflight.js')>();
+  return { ...actual, runTeamStartPreflight: vi.fn(actual.runTeamStartPreflight) };
+});
+
 // The takeover calls are spies that keep the real implementation unless a test sets a result for one call.
 vi.mock('../../../team/team-takeover.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../team/team-takeover.js')>();
@@ -42,6 +57,17 @@ vi.mock('../../../team/team-takeover.js', async (importOriginal) => {
     takeoverTeam: vi.fn(actual.takeoverTeam),
     isFormerLeaderSession: vi.fn(actual.isFormerLeaderSession),
   };
+});
+
+// The release reads the team and runs the scale-down: spies that keep the real implementation unless a test sets a result for one call.
+vi.mock('../../../team/monitor.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../team/monitor.js')>();
+  return { ...actual, readTeamConfig: vi.fn(actual.readTeamConfig) };
+});
+
+vi.mock('../../../team/scaling.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../team/scaling.js')>();
+  return { ...actual, scaleDown: vi.fn(actual.scaleDown) };
 });
 
 /** Helper: capture console.log output during a callback */
@@ -243,6 +269,46 @@ describe('teamCommand release without a worker', () => {
   });
 });
 
+describe('teamCommand release refusal text', () => {
+  const WORKER_CONFIG = {
+    name: 't',
+    instance_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    workers: [{ name: 'worker-1', index: 1 }, { name: 'worker-2', index: 2 }],
+  } as never;
+  let originalError: typeof console.error;
+  let errors: string[];
+
+  beforeEach(() => {
+    vi.stubEnv('OMC_TEAM_WORKER', '');
+    vi.stubEnv('OMX_TEAM_WORKER', '');
+    originalError = console.error;
+    errors = [];
+    console.error = (...args: unknown[]) => errors.push(args.map(String).join(' '));
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    console.error = originalError;
+    process.exitCode = 0;
+  });
+
+  it.each([
+    ['task_release_failed:3', 'worker-2 is stopped, but its release is not finished: task_release_failed:3. Run the same command again.'],
+    ['release_record_failed:worker-2', 'worker-2 is stopped, but its release is not finished: release_record_failed:worker-2. Run the same command again.'],
+    ['provider_cleanup_unverified:worker-2', 'worker-2 was not released, and it may still be running: provider_cleanup_unverified:worker-2. Check its pane, then run the same command again.'],
+    ['pane_cleanup_failed:worker-2:pane_liveness_unknown', 'worker-2 was not released, and it may still be running: pane_cleanup_failed:worker-2:pane_liveness_unknown. Check its pane, then run the same command again.'],
+    ['team_instance_authority_missing', 'worker-2 was not released: team_instance_authority_missing. Run the same command again.'],
+  ])('names the state of the worker for %s', async (code, text) => {
+    vi.mocked(readTeamConfig).mockResolvedValueOnce(WORKER_CONFIG);
+    vi.mocked(scaleDown).mockResolvedValueOnce({ ok: false, error: code } as never);
+
+    await teamCommand(['release', 't', 'worker-2']);
+
+    expect(process.exitCode).toBe(1);
+    expect(errors).toEqual([text]);
+  });
+});
+
 describe('teamCommand api operations', () => {
   let wd: string;
   let previousCwd: string;
@@ -281,6 +347,34 @@ describe('teamCommand api operations', () => {
     expect(envelope.ok).toBe(false);
     expect(envelope.operation).toBe('unknown');
     expect(envelope.error.code).toBe('invalid_input');
+  });
+
+  it('names a known operation in a parse failure, with its help as the next step', async () => {
+    const logs = await captureLog(async () => {
+      process.exitCode = 0;
+      await teamCommand(['api', 'send-message', '--bogus', '--json']);
+    });
+    const envelope = JSON.parse(logs[0]);
+    expect(envelope.operation).toBe('send-message');
+    expect(envelope.error).toEqual({ code: 'invalid_input', message: 'Unknown argument for "omc team api": --bogus' });
+    expect(envelope.next).toBe('Run omc team api send-message --help for the required fields and an example.');
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('prints a parse failure of a known operation on stderr with its help as the next step, and exits 1', async () => {
+    const errors: string[] = [];
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')); });
+    try {
+      process.exitCode = 0;
+      await teamCommand(['api', 'send-message', '--bogus']);
+    } finally {
+      errorSpy.mockRestore();
+    }
+    expect(errors).toEqual([
+      'Unknown argument for "omc team api": --bogus',
+      'next: Run omc team api send-message --help for the required fields and an example.',
+    ]);
+    expect(process.exitCode).toBe(1);
   });
 
   it('executes send-message with stable JSON envelope', async () => {
@@ -1607,5 +1701,120 @@ describe('omc team reserved subcommands', () => {
     await teamCommand(args);
 
     expect(errors.join('\n')).not.toContain('Unsupported team command');
+  });
+
+  it.each<[string, string[], string]>([
+    ['a flag before show', ['--json', 'show', 'demo-team'], 'show'],
+    ['a flag before api', ['--json', 'api', 'list-tasks'], 'api'],
+    ['a flag before a reserved word', ['--json', 'resume'], 'resume'],
+  ])('refuses %s, exits 1 and starts no team', async (_label, args, word) => {
+    await teamCommand(args);
+
+    expect(errors).toEqual([`Put "${word}" first and its flags after it, for example: omc team ${word} <team-name> [--json]`]);
+    expect(process.exitCode).toBe(1);
+    expect(autoMergeMocks.startTeamV2).not.toHaveBeenCalled();
+  });
+
+  it('does not refuse a --task value that names a subcommand', async () => {
+    await teamCommand(['--task', 'show']);
+
+    expect(errors.join('\n')).not.toContain('Put "show" first');
+  });
+});
+
+describe('omc team show from a subdirectory of the project', () => {
+  let root: string;
+  let previousCwd: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+
+  beforeEach(async () => {
+    root = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-team-show-root-')));
+    execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'pipe' });
+    await mkdir(join(root, 'packages', 'app'), { recursive: true });
+    previousCwd = process.cwd();
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    process.env.HOME = root;
+    process.env.USERPROFILE = root;
+    process.chdir(join(root, 'packages', 'app'));
+  });
+
+  afterEach(async () => {
+    process.chdir(previousCwd);
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    await rm(root, { recursive: true, force: true }).catch(() => {});
+  });
+
+  it('shows an open team started at the repository root as open here, from a subdirectory of it', async () => {
+    const team = {
+      instance_id: null,
+      team_name: 'show-team',
+      cwd: root,
+      team_state_root: join(root, '.omc'),
+      created_at: '2026-01-01T00:00:00.000Z',
+      config: { worker_count: 1 },
+    } as unknown as LocalTeam;
+    vi.mocked(readLocalTeams).mockResolvedValueOnce({ teams: [team], unreadable: [] });
+
+    const logs = await captureLog(() => teamCommand(['show', 'show-team']));
+
+    expect(logs).toEqual(['The team is still open: omc team status show-team']);
+  });
+});
+
+describe('omc team start with the preflight check, in --json output', () => {
+  const FAKE_RUNTIME = {
+    teamName: 'preflight-team',
+    sessionName: 'preflight-session',
+    instanceId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    config: { worker_count: 1 },
+    startupFailures: [],
+  };
+  const WARNING = { level: 'warning' as const, code: 'agent_cli_updating', message: 'an update is available', fix: 'Update it later.' };
+  const ENV_NAMES = ['HOME', 'USERPROFILE', 'OMC_TEAM_PREFLIGHT', 'OMC_TEAM_PREFLIGHT_SKIP', ...autoMergeEnvNames()];
+  let wd: string;
+  let previousCwd: string;
+  let previousEnv: Map<string, string | undefined>;
+  let errorSpy: MockInstance<typeof console.error>;
+
+  beforeEach(async () => {
+    wd = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-team-preflight-')));
+    execFileSync('git', ['init', '-q'], { cwd: wd, stdio: 'pipe' });
+    previousCwd = process.cwd();
+    process.chdir(wd);
+    previousEnv = new Map(ENV_NAMES.map((name) => [name, process.env[name]]));
+    for (const name of ENV_NAMES) delete process.env[name];
+    process.env.HOME = wd;
+    process.env.USERPROFILE = wd;
+    process.env.OMC_TEAM_PREFLIGHT = '1';
+    autoMergeMocks.startTeamV2.mockResolvedValue(FAKE_RUNTIME);
+    autoMergeMocks.monitorTeamV2.mockResolvedValue(null);
+    vi.mocked(runTeamStartPreflight).mockClear();
+    vi.mocked(runTeamStartPreflight).mockResolvedValue({ findings: [WARNING] });
+    errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  });
+
+  afterEach(async () => {
+    process.chdir(previousCwd);
+    errorSpy.mockRestore();
+    for (const [name, value] of previousEnv) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    process.exitCode = 0;
+    await rm(wd, { recursive: true, force: true }).catch(() => {});
+  });
+
+  it('prints the preflight findings and the workers in the --json output of a start', async () => {
+    const logs = await captureLog(() => teamCommand(['1:claude', 'fix login bug', '--json']));
+
+    expect(runTeamStartPreflight).toHaveBeenCalledTimes(1);
+    const printed = JSON.parse(logs.at(-1) ?? '') as { preflight: unknown; workers: unknown[] };
+    expect(printed.preflight).toEqual({ findings: [WARNING] });
+    expect(printed.workers).toHaveLength(1);
   });
 });

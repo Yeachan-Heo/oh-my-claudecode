@@ -82,6 +82,48 @@ describe('monitorTeamV2 pane-based stall inference', () => {
     );
   });
 
+  it('reads a status with a non-string state or task id as unknown for that worker, and the snapshot is still written', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-status-types-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    const statusPath = absPath(cwd, TeamPaths.workerStatus('demo-team', 'worker-1'));
+    await mkdir(dirname(statusPath), { recursive: true });
+    await writeFile(statusPath, JSON.stringify({
+      state: 42, current_task_id: 7, updated_at: new Date().toISOString(),
+    }), 'utf-8');
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(snapshot?.workers.find((worker) => worker.name === 'worker-1')?.status).toEqual({ state: 'unknown', updated_at: '' });
+    expect(JSON.parse(await readFile(join(teamStateRoot(cwd, 'demo-team'), 'monitor-snapshot.json'), 'utf-8')).workerStateByName)
+      .toEqual({ 'worker-1': 'unknown' });
+  });
+
+  it('reads a blocked status without updated_at as blocked, and derives its blocked attention entry', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-blocked-status-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress');
+    const statusPath = absPath(cwd, TeamPaths.workerStatus('demo-team', 'worker-1'));
+    await mkdir(dirname(statusPath), { recursive: true });
+    // The shape the worker bootstrap asks for. A null current_task_id is absent, not a type error.
+    await writeFile(statusPath, JSON.stringify({
+      state: 'blocked', reason: 'needs a design decision', current_task_id: null,
+    }), 'utf-8');
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+    const attention = snapshot
+      ? deriveWorkerAttention(snapshot, { now: Date.now() })
+      : null;
+
+    expect(snapshot?.workers.find((worker) => worker.name === 'worker-1')?.status)
+      .toEqual({ state: 'blocked', reason: 'needs a design decision', updated_at: '' });
+    expect(attention).toContainEqual(expect.objectContaining({
+      worker: 'worker-1', kind: 'blocked', reason: 'needs a design decision', task_ids: ['1'],
+    }));
+  });
+
   const monitorWithPane = async (prefix: string, capture: string) => {
     cwd = await mkdtemp(join(tmpdir(), prefix));
     isolateFixtureRoot(cwd);
@@ -404,7 +446,7 @@ describe('monitorTeamV2 pane-based stall inference', () => {
       reason: 'the provider returned rate_limit',
       since: '2026-12-31T10:00:00.000Z',
       task_ids: ['1'],
-      key: 'provider_error:worker-1:rate_limit',
+      key: 'provider_error:worker-1:rate_limit:2026-12-31T10:00:00.000Z',
     }]);
   });
 

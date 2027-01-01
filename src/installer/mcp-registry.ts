@@ -1,10 +1,10 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, fchmodSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join, normalize, resolve } from 'path';
 import { createHash } from 'crypto';
 import { isDeepStrictEqual } from 'util';
 
-import { atomicWriteJsonSync } from '../lib/atomic-write.js';
+import { atomicWriteFileSync, atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import {
   CODEX_MCP_SERVER_NAME_PATTERN,
@@ -1558,11 +1558,13 @@ export function claudeMcpConfigHasServer(name: string): boolean {
  * Replaces the Claude MCP entry `name` with `next`, but only while the file still holds `expected` for it, compared deeply.
  * Other servers and settings are written back as parsed. An entry that changed since it was read, or a file without it,
  * gives 'changed' and nothing is written. A file that is not a JSON object throws, so a write never replaces it.
+ * The write is atomic and goes to the file a symlink points to, so the link stays and the file keeps its mode.
  */
 export function replaceClaudeMcpEntry(name: string, expected: unknown, next: unknown): 'written' | 'changed' {
   const claudeConfigPath = getClaudeMcpConfigPath();
   if (!existsSync(claudeConfigPath)) return 'changed';
-  const raw = readFileSync(claudeConfigPath, 'utf-8');
+  const target = realpathSync(claudeConfigPath);
+  const raw = readFileSync(target, 'utf-8');
   if (raw.trim() === '') return 'changed';
   let config: unknown;
   try {
@@ -1578,7 +1580,17 @@ export function replaceClaudeMcpEntry(name: string, expected: unknown, next: unk
   if (!isRecord(servers) || !Object.hasOwn(servers, name)) return 'changed';
   if (!isDeepStrictEqual(servers[name], expected)) return 'changed';
   servers[name] = next;
-  writeMcpFileSync(claudeConfigPath, JSON.stringify(config, null, 2), false);
+  const mode = statSync(target).mode & 0o777;
+  atomicWriteFileSync(target, JSON.stringify(config, null, 2), {
+    beforeRename: ({ fd }) => {
+      // The temporary file is private (0600); give it the mode the owner chose. A chmod the file system refuses is not fatal.
+      try {
+        fchmodSync(fd, mode);
+      } catch {
+        // Keep going: the file is still written.
+      }
+    },
+  });
   return 'written';
 }
 

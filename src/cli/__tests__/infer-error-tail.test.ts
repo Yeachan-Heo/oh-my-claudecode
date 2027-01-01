@@ -86,4 +86,31 @@ describe('omc infer model run: provider error text', () => {
     expect(envelope()).toMatchObject({ ok: false, error: { code: 'provider_failed' } });
     expect(envelope().error.message).toContain('Please run /login');
   });
+
+  it('removes terminal escapes and line breaks, so the reason is one clean line', async () => {
+    // A colored error with a CRLF line end, then an OSC title sequence before the second line.
+    fakeProvider(
+      'codex',
+      "printf '\\033[31mERROR: bad key end\\033[0m\\r\\n\\033]0;title\\007Hint: check the key\\r\\n' >&2\nexit 1",
+    );
+    await runInfer(['model', 'run', '--provider', 'codex', '--prompt', 'hi', '--json']);
+
+    const message: string = envelope().error.message;
+    expect(message.endsWith(': ERROR: bad key end Hint: check the key')).toBe(true);
+    expect(message).not.toContain('\u001b');
+    expect(message).not.toContain('\r');
+    expect(message).not.toContain('\n');
+  });
+
+  it('cuts the reason to 300 visible characters after the escapes are removed', async () => {
+    // The last 300 visible characters are 100 H and then 200 R; the escape between the two runs is not counted.
+    const head = 'H'.repeat(200);
+    const reason = 'R'.repeat(200);
+    fakeProvider('codex', `printf '${head}\\033[33m${reason}\\033[0m\\n' >&2\nexit 1`);
+    await runInfer(['model', 'run', '--provider', 'codex', '--prompt', 'hi', '--json']);
+
+    const message: string = envelope().error.message;
+    expect(message.endsWith(`: ${'H'.repeat(100)}${reason}`)).toBe(true);
+    expect(message).not.toContain('\u001b');
+  });
 });

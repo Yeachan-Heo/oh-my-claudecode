@@ -5,7 +5,7 @@
  * these functions. Layout: remote-workers/<worker_id>/ holds the worker; remote-workers/<worker_id>.start.lock sits beside it.
  */
 import { randomUUID } from 'crypto';
-import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { RemoteError, readCeiling, remoteRoot } from '../../scripts/lib/remote-runs.mjs';
 import { acquireFileLock, releaseFileLock } from '../lib/file-lock.js';
@@ -22,6 +22,8 @@ const STAGING_MAX_AGE_MS = 3_600_000;
 
 /** The spec of a worker as spec.json holds it: the spec the host prepared, with the grant it belongs to and the digest of the spec. */
 export type StoredWorkerSpec = RemoteWorkerSpec & { digest: string };
+
+const WORKTREE_READY_MARKER = 'worktree.ready';
 
 function remoteWorkersDir(): string {
   return join(remoteRoot(), 'remote-workers');
@@ -92,7 +94,10 @@ function isDeliveredEntry(value: unknown): value is DeliveredEntry {
     && (entry.rejected === undefined || typeof entry.rejected === 'string');
 }
 
-/** The entries of delivered.json, keyed by `<area>:<path>`, or none when nothing was delivered yet. */
+/**
+ * The entries of delivered.json, keyed by the path relative to the team state root, for example `workers/<worker>/files/out/a.pdf`,
+ * or none when nothing was delivered yet.
+ */
 export function readDelivered(workerId: string): Record<string, DeliveredEntry> {
   const stored = readJsonObjectOrNull(join(remoteWorkerDir(workerId), 'delivered.json'), 'delivered_invalid');
   if (stored === null) return {};
@@ -114,6 +119,17 @@ export function recordDelivered(workerId: string, entries: Record<string, Delive
  */
 export function touchContact(workerId: string): void {
   writeFileSync(join(remoteWorkerDir(workerId), 'contact'), '');
+}
+
+/** Whether the worktree of a worker is complete: git created it and the host marked it ready. */
+export function isWorktreeReady(workerId: string): boolean {
+  const dir = remoteWorkerDir(workerId);
+  return existsSync(join(dir, 'worktree')) && existsSync(join(dir, WORKTREE_READY_MARKER));
+}
+
+/** Marks the worktree of a worker as complete. Called only after git has created the worktree. */
+export function markWorktreeReady(workerId: string): void {
+  writeFileSync(join(remoteWorkerDir(workerId), WORKTREE_READY_MARKER), '');
 }
 
 /** Remote workers run their agent with the full rights of the account, so the host ceiling must be bypassPermissions. */
@@ -149,8 +165,11 @@ export function stagingPath(): string {
   mkdirSync(dir, { recursive: true, mode: DIR_MODE });
   const cutoff = Date.now() - STAGING_MAX_AGE_MS;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile()) continue;
     const path = join(dir, entry.name);
-    if (entry.isFile() && statSync(path).mtimeMs < cutoff) rmSync(path, { force: true });
+    // Another operation may remove its file after readdir; a file that is gone has nothing left to clean.
+    const stat = statSync(path, { throwIfNoEntry: false });
+    if (stat !== undefined && stat.mtimeMs < cutoff) rmSync(path, { force: true });
   }
   return join(dir, randomUUID());
 }

@@ -8,6 +8,7 @@ import type { PaneTreeTermination } from '../tmux-session.js';
 import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
 import { createHash } from 'node:crypto';
+import { WORKER_LAUNCH_RECORD_UNREADABLE } from '../worker-launch-ack.js';
 
 const realSetTimeout = setTimeout;
 
@@ -6751,6 +6752,12 @@ describe('runtime v2 startup inbox dispatch', () => {
       ]));
       expect(config.envVars.OMC_TEAM_WORKER_TRANSPORT).toBe('acp');
       expect(mocks.sendToWorker).toHaveBeenCalledTimes(1);
+      // The ACP adapter starts within its own 120 s limit, not the 30 s tmux startup wait.
+      expect(mocks.deliverStartupInbox).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.any(String),
+        expect.objectContaining({ readyTimeoutMs: 120_000 }),
+      );
     } finally {
       if (originalAcp === undefined) delete process.env.OMC_TEAM_ACP;
       else process.env.OMC_TEAM_ACP = originalAcp;
@@ -7625,6 +7632,41 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
         expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
         expect(existsSync(splitPath)).toBe(true);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('keeps a committed pane and reports a retryable cleanup failure when its launch record cannot be read now', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { fixture } = await commitRecoveryPaneThenRestart('committed-record-unreadable');
+        const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8'));
+        const worker = config.workers.find((candidate: { name?: string }) => candidate.name === 'worker-1');
+        const committedLaunch = {
+          attempt_id: worker.launch_attempt_id,
+          nonce: 'committed-launch-nonce',
+          pane_id: '%2',
+          context: {
+            kind: 'recovery',
+            recovery_id: fixture.recoveryId,
+            replacement_generation: 1,
+            pane_attempt_id: worker.pane_attempt_id,
+          },
+        } as never;
+        launchMocks.loadCurrentWorkerLaunchAttempt.mockResolvedValue(committedLaunch);
+        // The recorded start of the committed pane cannot be read now. A recovery that requires the start is refused that read, so it keeps
+        // the pane and retries; a read that reported the start as valid would let the recovery go on.
+        launchMocks.loadWorkerLaunchAttempt.mockImplementation(async (_input, options?: { throwIfUnreadable?: boolean }) => {
+          if (options?.throwIfUnreadable) throw new Error(WORKER_LAUNCH_RECORD_UNREADABLE);
+          return committedLaunch;
+        });
+        launchMocks.observeWorkerLaunchProvider.mockResolvedValue('alive');
+        // The committed pane is alive with an intact binary: only the unreadable record stands in the way.
+        mocks.getWorkerLiveness.mockImplementation(async (paneId: string) => (paneId === '%2' ? 'alive' : 'dead'));
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
       } finally {
         vi.unstubAllEnvs();
       }

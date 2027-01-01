@@ -3,7 +3,7 @@
  * Each test runs against a real git repository in a temporary config root. Symlink cases are skipped on Windows, where creating
  * links needs a privilege the test does not ask for.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
@@ -14,12 +14,32 @@ import { remoteWorkerId } from '../remote-protocol.js';
 import { openDownload, storeUpload, workerPrepare } from '../remote-host.js';
 import { stagingPath, workerRef, workerStateRoot } from '../remote-host-store.js';
 
+const hooks = vi.hoisted(() => ({ beforeBundleCreate: undefined as (() => void) | undefined }));
+
+// Lets a test run code between the reads of the host and `git bundle create`, as a worker that commits meanwhile would.
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('child_process')>();
+  return {
+    ...actual,
+    execFileSync: ((...args: Parameters<typeof actual.execFileSync>) => {
+      const argv: readonly unknown[] = args[1] ?? [];
+      const hook = hooks.beforeBundleCreate;
+      if (hook !== undefined && argv.includes('bundle') && argv.includes('create')) {
+        hooks.beforeBundleCreate = undefined;
+        hook();
+      }
+      return actual.execFileSync(...args);
+    }) as typeof actual.execFileSync,
+  };
+});
+
 const TEAM = 'team-a';
 const WORKER = 'w1';
 const GRANT = 'alpha';
 const OTHER_GRANT = 'beta';
 const ID = remoteWorkerId(TEAM, WORKER, 'instance-1');
-const ENV_KEYS = ['OMC_HOME', 'HOME', 'USERPROFILE'] as const;
+const READY_MARKER = 'worktree.ready';
+const ENV_KEYS = ['OMC_HOME', 'HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'GIT_CONFIG_NOSYSTEM'] as const;
 const GIT_ENV = {
   GIT_AUTHOR_NAME: 'Test Author',
   GIT_AUTHOR_EMAIL: 'author@example.invalid',
@@ -184,6 +204,8 @@ beforeEach(() => {
   mkdirSync(home);
   process.env.HOME = home;
   process.env.USERPROFILE = home;
+  process.env.XDG_CONFIG_HOME = join(home, '.config');
+  process.env.GIT_CONFIG_NOSYSTEM = '1';
   ({ repo, commit } = makeRepo());
   trust([repo]);
   writeFileSync(join(root, 'remote-ceiling.json'), JSON.stringify({ permission_mode: 'bypassPermissions' }));
@@ -234,6 +256,15 @@ describe('worker_prepare', () => {
     expect(typeof stored.digest).toBe('string');
     expect(existsSync(filesIn())).toBe(true);
     expect(existsSync(filesOut())).toBe(true);
+    expect(existsSync(join(workerDir(), READY_MARKER))).toBe(true);
+  });
+
+  it('rebuilds a worktree without the ready marker, so a copy an operation left unfinished is not taken for a complete one', async () => {
+    await prepare();
+    rmSync(join(workerDir(), READY_MARKER));
+    rmSync(join(worktree(), 'README.md'));
+    expect(await prepare()).toEqual({ event: 'prepared', worker_id: ID, branch: `omc-remote/${ID}` });
+    expect(readFileSync(join(worktree(), 'README.md'), 'utf8')).toBe('base\n');
   });
 
   it('accepts the same spec again as reused and refuses a different spec for the same worker with worker_conflict', async () => {
@@ -371,6 +402,16 @@ describe('storeUpload', () => {
     expect(await codeOfAsync(() => upload('file', Buffer.from('x\n'), { path: inPath('linkdir/new.txt') }))).toBe('bad_request');
     expect(existsSync(join(outsideDir, 'new.txt'))).toBe(false);
   });
+
+  it.skipIf(process.platform === 'win32')('refuses a file when files/in is replaced by a link to another directory, and writes nothing there', async () => {
+    await prepare();
+    const outsideDir = join(root, 'outside');
+    mkdirSync(outsideDir);
+    rmSync(filesIn(), { recursive: true, force: true });
+    symlinkSync(outsideDir, filesIn());
+    expect(await codeOfAsync(() => upload('file', Buffer.from('x\n'), { path: inPath('new.txt') }))).toBe('bad_request');
+    expect(existsSync(join(outsideDir, 'new.txt'))).toBe(false);
+  });
 });
 
 describe('openDownload', () => {
@@ -406,6 +447,16 @@ describe('openDownload', () => {
     await prepare();
     expect(await codeOfAsync(() => download('file', { path: inPath('a.txt') }))).toBe('bad_request');
     expect(await codeOfAsync(() => download('file', { path: `workers/${WORKER}/files/out/../../../secret.txt` }))).toBe('bad_request');
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses to send a file when files/out is replaced by a link to another directory', async () => {
+    await prepare();
+    const outsideDir = join(root, 'outside');
+    mkdirSync(outsideDir);
+    writeFileSync(join(outsideDir, 'secret.txt'), 'secret\n');
+    rmSync(filesOut(), { recursive: true, force: true });
+    symlinkSync(outsideDir, filesOut());
+    expect(await codeOfAsync(() => download('file', { path: outPath('secret.txt') }))).toBe('bad_request');
   });
 
   it.skipIf(process.platform === 'win32')('refuses a link in files/out that leads outside and sends nothing', async () => {
@@ -459,6 +510,29 @@ describe('openDownload', () => {
     expect(opened.size).toBeGreaterThan(0);
     expect(opened.head).toBe(work);
     await opened.done(false);
+  });
+
+  it('refuses a bundle once its repository is no longer on the trusted list, and sends nothing', async () => {
+    await prepare();
+    commitInWorktree('agent.txt', 'work\n');
+    trust([]);
+    expect(await codeOfAsync(() => download('bundle', { since: commit }))).toBe('workspace_not_trusted');
+  });
+
+  it('reports the head the bundle holds when the worker commits while the bundle is made', async () => {
+    await prepare();
+    commitInWorktree('agent.txt', 'work\n');
+    let later = '';
+    hooks.beforeBundleCreate = () => {
+      later = commitInWorktree('more.txt', 'more\n');
+    };
+    const opened = await download('bundle', { since: commit });
+    expect(later).not.toBe('');
+    expect(opened.head).toBe(later);
+    const copy = copyOf(opened);
+    expect(git(repo, ['bundle', 'list-heads', copy])).toContain(`${later} refs/heads/omc-remote/${ID}`);
+    await opened.done(true);
+    expect(git(repo, ['rev-parse', workerRef(ID)]).trim()).toBe(later);
   });
 
   it('refuses a since that is not a full commit id with bad_request', async () => {

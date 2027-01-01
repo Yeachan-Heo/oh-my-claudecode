@@ -63,7 +63,8 @@ function refused(
 }
 
 /**
- * Runs a failed task again on the same task number, optionally on another model or reasoning effort.
+ * Runs a failed task again on the same task number, optionally on another model or reasoning effort. A remote worker
+ * keeps its model and reasoning effort, so a retry of one refuses them.
  * The worker is stopped, the task is reopened, the launch is rewritten and the worker is started again.
  * The whole retry runs under one lock of the team, so a second retry is refused before anything is stopped.
  * A refusal before the stop leaves the worker running. From the stop on, the worker is started again on its current
@@ -103,6 +104,8 @@ async function retryUnderLock(input: RetryTeamTaskInput): Promise<RetryTeamTaskR
   const worker = config.workers.find((entry) => entry.name === workerName);
   if (!worker) return fail('worker_not_found', { worker: workerName });
 
+  // A sleeping team keeps its workers stopped until it is woken, so the retry says so instead of a generic busy.
+  if (config.sleep) return fail('team_asleep', { worker: workerName });
   const blocker = teamMutationBlocker(config);
   if (blocker) return fail(blocker, { worker: workerName });
   const otherTask = (await teamListTasks(teamName, cwd)).find((entry) => (
@@ -125,6 +128,10 @@ async function retryUnderLock(input: RetryTeamTaskInput): Promise<RetryTeamTaskR
     return fail('task_not_failed', { worker: workerName, status: task.status });
   }
 
+  // A remote worker's model and effort are part of its spec on the host, which a retry does not rewrite. Refused before any stop.
+  if (worker.remote && (input.model !== undefined || input.reasoningEffort !== undefined)) {
+    return fail('remote_launch_settings_fixed', { worker: workerName });
+  }
   const descriptor = worker.launch_descriptor;
   if (!descriptor) return fail('launch_descriptor_unresolvable', { worker: workerName });
   // A team's own provider resolves only once its team.customProviders are registered.
@@ -228,12 +235,9 @@ async function retryUnderLock(input: RetryTeamTaskInput): Promise<RetryTeamTaskR
     }
     stage = 'reopened';
 
-    const current = await teamReadConfig(teamName, cwd);
-    if (!current) return refuseAfterReopen('team_not_found');
-    const currentAssigned = current.workers.find((entry) => entry.name === workerName)?.assigned_tasks ?? [];
     const updated = await updateWorkerLaunch(teamName, cwd, workerName, {
-      launch_descriptor: launch,
-      assigned_tasks: [...new Set([taskId, ...currentAssigned])],
+      launch: { from: descriptor, to: launch },
+      add_assigned_tasks: [taskId],
     });
     if (!updated.ok) return refuseAfterReopen(updated.error);
     stage = 'launch_written';

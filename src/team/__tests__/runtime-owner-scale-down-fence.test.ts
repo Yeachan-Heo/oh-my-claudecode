@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { decideDeadOwnerActiveFences } from '../runtime-owner-shutdown.js';
+import { decideDeadOwnerActiveFences, decideStoppedScaleUpFence } from '../runtime-owner-shutdown.js';
 import { SCALE_UP_DESCENDANT_ENV_KEY } from '../scale-up-descendants.js';
 
 const children: ChildProcess[] = [];
@@ -68,6 +68,33 @@ function deadOwner(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
 }
+
+describe('a scale-up that ended while the team owner lives', () => {
+  afterEach(async () => {
+    for (const child of children.splice(0)) await stopChild(child);
+  });
+
+  it.each(['effects', 'failed'])('blocks a shutdown in phase %s without force while its Git and hook children are unknown', (phase) => {
+    const record = scaleDownFence({ phase, descendant_marker: undefined }) as never;
+    expect(decideStoppedScaleUpFence({ active_scale_up: record })).toEqual({
+      release: false, block: true,
+      detail: 'scale_up_descendants_unverified:scale_up_descendant_marker_missing:force_shutdown_releases_fence',
+    });
+    expect(decideStoppedScaleUpFence({ active_scale_up: record }, true)).toEqual({ release: true, block: false });
+  });
+
+  it.skipIf(process.platform !== 'linux')('blocks a forced shutdown while one of its children runs', async () => {
+    const marker = `scale-up-alive-${Date.now()}`;
+    const child = spawnLiveChild({ [SCALE_UP_DESCENDANT_ENV_KEY]: marker });
+    const record = scaleDownFence({ descendant_marker: marker }) as never;
+    await expect.poll(() => decideStoppedScaleUpFence({ active_scale_up: record }, true), { timeout: 5_000 })
+      .toEqual({ release: false, block: true, detail: `scale_up_descendants_alive:${child.pid}` });
+  });
+
+  it('does not block a shutdown with a committed scale-up', () => {
+    expect(decideStoppedScaleUpFence({ active_scale_up: scaleDownFence({ phase: 'committed' }) as never }).block).toBe(false);
+  });
+});
 
 describe('dead-owner scale-down fence decisions', () => {
   afterEach(async () => {

@@ -322,8 +322,9 @@ export async function resolveTddRulesRoot(directory) {
 
 /**
  * The .omc root of a project for the files a hook writes: the resolved state root inside a git repository or a workspace
- * root, and <project>/.omc outside them. The resolved state root outside git is ~/.omc, which every such project would
- * share, so it is not used there. Matches projectOmcRoot in src/lib/worktree-paths.ts.
+ * root. Outside them it is <project>/.omc, or with OMC_STATE_DIR set a folder for this directory under OMC_STATE_DIR. The
+ * resolved state root outside git is ~/.omc, which every such project would share, so it is not used there. Matches
+ * projectOmcRoot in src/lib/worktree-paths.ts.
  *
  * @param {string} directory - Project directory
  * @returns {Promise<string>} Absolute path to the .omc root
@@ -332,7 +333,11 @@ export async function projectOmcRoot(directory) {
   const workspaceRoot = findWorkspaceRoot(directory);
   const inWorkspace = workspaceRoot !== null && isSafeWorkspaceRoot(workspaceRoot);
   const probe = probeGitRoot(directory);
-  if (!inWorkspace && !probe) return join(directory, '.omc');
+  if (!inWorkspace && !probe) {
+    // The folder named for this directory's project identifier, as projectOmcRoot names it.
+    if (process.env.OMC_STATE_DIR) return join(process.env.OMC_STATE_DIR, await projectIdentifierOf(directory));
+    return join(directory, '.omc');
+  }
   // The resolver is called with the repository top level: from a subdirectory, the dist getOmcRoot would otherwise return
   // <subdirectory>/.omc, which splits the state tree.
   const root = inWorkspace ? workspaceRoot : probe.root;

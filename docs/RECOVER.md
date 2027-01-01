@@ -84,7 +84,7 @@ omc recover dismiss --all
   A session from before the restart whose host cannot be checked, or whose pid another live Claude process has now, is not resumed,
   but its activity counts for the 30-minute limit.
   A crash can cut off the last line of the index or a ledger, and a row with an invalid field stops `auto` the same way: it names the line, and `auto` stays off until that line is removed.
-- `auto` brings back the interrupted teams first (see Teams), then resumes the sessions. A team's leader is never resumed a second time as a session.
+- `auto` brings back the interrupted teams first (see Teams), then resumes the sessions. A leader that a team took on (resumed with its team, or of a team that changed after the scan) is not resumed a second time as a session. The leader of an asleep or partly asleep team takes the session path, where the age limits do not apply to an active team's leader. The leader of a team that is too old is left out together with its team: it is not resumed as a session, even when its turn was open at the restart.
 
 ```
 [Unit]
@@ -114,18 +114,24 @@ the user manager. A user unit may not inherit the shell PATH, so use absolute pa
 
 A team is listed when it is active and its `host_boot` names this machine in an earlier boot. Its last activity is the newest
 modification time of its config, its leader's transcript, and each helper's transcript, status and heartbeat. A team whose last
-activity is more than 24 h before the boot is `too old; not resumed`.
+activity is more than 24 h before the boot is `too old; not resumed`. Its leader is not resumed as a session either.
 
 `auto` handles the teams one at a time, before the sessions. An error in one team does not stop the next:
 
-- `asleep`: nothing is started. The output says `team <name>: asleep; wake it with omc team wake <name>`.
-- `partial`: the helpers are parked as asleep, since the restart ended their processes, and the team stays asleep. The same row is printed.
+- `asleep`: no helper is started and the team is not woken. The output says `team <name>: asleep; wake it with omc team wake <name>`. The leader, if the restart interrupted it, is resumed as a session (see the session path above), with no wake report.
+- `partial`: the helpers are parked as asleep, since the restart ended their processes, and the team stays asleep. The same row is printed. The leader takes the session path, as for an asleep team.
 - Any other phase (`waking`, `stopping`, or none): the leader is resumed first, in a detached tmux session named as for a session.
   A wake report is begun before the leader starts, so the leader never reads the report of an earlier wake. The leader gets a
   prompt that tells it to run `omc team wake <name> --report --wait 100` until every helper is back. The leader takes the same
   limits and reservation as a session resume. Its pane is then read for up to 60 s: a focused "Resume" offer gets one Enter,
   any other focused option gets no key. The team is woken with the leader's pane as `ready`, or as `waiting` (or `unknown`), in
-  which case the output names `tmux attach -t <session>`.
+  which case the output names the attach command: `tmux attach -t <session>`, with `-S <socket>` after `tmux` when the pane is on a socket
+  other than the default one. If that socket cannot be read, the default socket is used, and the leader still counts as resumed.
+- A team that changed after the scan (its lifecycle state, instance id, host boot, sleep state or leader differs when it is read again
+  just before it is acted on) is not resumed. The output says `team <name>: changed since the scan; not resumed`, and its leader is not
+  resumed as a session in that run either.
+- A leader that is already running since this restart (no restart candidate, but its recover record was written in this boot) is not
+  resumed. The output says `<session id>: already running since this restart; run omc team wake <name> in it`, and the exit code is 2.
 - A leader that cannot be resumed (no restart record on this machine, a dismissed or failed offer, the resume limit, a tmux
   failure, or a pane that is gone) leaves the team as it is. A wake report that was begun ends with the error `leader_not_resumed`.
   The output says `team <name>: leader session not resumed; open claude in the project and run omc team takeover <name>`, and the

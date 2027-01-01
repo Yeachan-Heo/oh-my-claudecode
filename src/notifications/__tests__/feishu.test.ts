@@ -33,7 +33,7 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
   const sendToPane = vi.fn((_paneId: string, _text: string, _pressEnter?: boolean) => true);
   return {
     ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
-    providerRunningInPane: vi.fn(() => true),
+    providerRunningInPaneAsync: vi.fn(async (_paneId: string, _socket?: string): Promise<boolean | null> => true),
     capturePaneContent: vi.fn(() => "Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n"),
     sendToPane,
     // Routed replies send through the outcome primitive, which reports through sendToPane: the sends stay counted there.

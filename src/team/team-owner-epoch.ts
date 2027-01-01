@@ -272,7 +272,11 @@ export function observeProcessIdentity(
   return observed === record.process_started_at ? 'matching' : 'dead';
 }
 
-function processStartIdentitiesMayMatch(recorded: string, observed: string): boolean {
+/**
+ * Whether a recorded start identity may name the same process as an observed one. A Darwin token with zero microseconds is the
+ * second-resolution form (ps), which matches any token of the same second; every other pair must be equal.
+ */
+export function processStartIdentitiesMayMatch(recorded: string, observed: string): boolean {
   if (recorded === observed) return true;
   const recordedDarwin = /^darwin:([1-9]\d*):(\d+)$/.exec(recorded);
   const observedDarwin = /^darwin:([1-9]\d*):(\d+)$/.exec(observed);

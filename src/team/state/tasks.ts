@@ -209,7 +209,7 @@ interface ClaimTaskDeps extends TaskReadDeps {
   isClaimFenced?: () => Promise<boolean>;
   /** Re-checked under the claim lock on the locked task read; false refuses the claim. */
   claimGate?: (task: TeamTaskV2) => Promise<boolean>;
-  /** Lease window for claim and renewal; defaults to taskLeaseMs(). */
+  /** Lease window for claim, renewal and recovery adoption; defaults to taskLeaseMs(). */
   leaseMs?: number;
 }
 
@@ -951,7 +951,7 @@ export async function adoptRecoveryReservations(taskIds: string[], workerName: s
       const updated: TeamTaskV2 = { ...task, status: 'in_progress', owner: workerName, claim: {
         owner: workerName,
         token: claimToken,
-        leased_until: new Date(Date.now() + taskLeaseMs()).toISOString(),
+        leased_until: new Date(Date.now() + (deps.leaseMs ?? taskLeaseMs())).toISOString(),
         ...(deps.launchAttemptId ? { launch_attempt_id: deps.launchAttemptId } : {}),
       }, version: task.version + 1, recovery_reservation: undefined, recovery_adoption: { recovery_id: reservation.recovery_id, request_id: reservation.request_id, continuation_sequence: reservation.continuation_sequence, checkpoint_path: reservation.checkpoint_path, checkpoint_hash: reservation.checkpoint_hash, replacement_worker: workerName, replacement_generation: reservation.replacement_generation, adopted_at: adoptedAt } };
       await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));

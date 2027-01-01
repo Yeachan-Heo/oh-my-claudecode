@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import * as ownerEpoch from '../team-owner-epoch.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 
-const { publishOwnerEpoch } = ownerEpoch;
+const { publishOwnerEpoch, currentProcessStartIdentity } = ownerEpoch;
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const monitorMocks = vi.hoisted(() => ({
@@ -300,14 +300,30 @@ describe('runtime-v2 committed service reconciliation', () => {
 
   it('does not repair services while a durable non-committed scale-up fence is active', async () => {
     const scaling = config({ name: 'demo-scale-up-fence' });
+    // The owner is this process, so the fence is live and blocks.
     scaling.active_scale_up = {
-      operation_id: 'scale-up-1', phase: 'effects', pid: 1234,
-      process_started_at: 'linux:123', state_revision: 2,
+      operation_id: 'scale-up-1', phase: 'effects', pid: process.pid,
+      process_started_at: currentProcessStartIdentity() ?? 'unavailable', state_revision: 2,
       created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
     };
     await expect(reconcileCommittedTeamServices(scaling, '/repo')).resolves.toBe('repair_required');
     expect(mergeMocks.startMergeOrchestrator).not.toHaveBeenCalled();
     expect(cadenceMocks.installCommitCadence).not.toHaveBeenCalled();
+  });
+
+  it.each(['reserved', 'effects'] as const)('repairs services while a scale-up fence in phase %s belongs to a dead owner', async (phase) => {
+    // A pid that does not exist, with a start identity of this platform's shape: isProcessIdentityDead() reads it as a dead owner.
+    const deadStart = process.platform === 'darwin'
+      ? 'darwin:1700000000:123456'
+      : process.platform === 'win32' ? 'win32:424242' : 'linux:424242';
+    const scaling = config({ name: `demo-dead-scale-up-${phase}` });
+    scaling.active_scale_up = {
+      operation_id: `scale-up-${phase}-dead`, phase, pid: 999999,
+      process_started_at: deadStart, state_revision: 2,
+      created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+    };
+    await expect(reconcileCommittedTeamServices(scaling, '/repo')).resolves.toBe('synced');
+    expect(mergeMocks.startMergeOrchestrator).toHaveBeenCalled();
   });
 
   it('repairs services while only a committed scale-up fence remains', async () => {

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createHash } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -8,11 +9,16 @@ import type { MailboxNotificationTarget } from '../mailbox-notification-guard.js
 import { withPaneInputLock, writePaneInputRecord } from '../pane-input-lock.js';
 import {
   invokeDirectMailboxEffect,
+  retryStartupInboxSubmit,
   type DirectMailboxEffectDependencies,
   type DirectMailboxEffectOptions,
   type DirectMailboxEffectResult,
+  type StartupPaneContext,
   type TmuxServerIdentityDependencies,
+  type WorkerPaneOwnership,
 } from '../tmux-session.js';
+import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+import { awaitWorkerLaunchAcknowledgement, prepareWorkerLaunchAttempt } from '../worker-launch-ack.js';
 import type { TmuxServerIdentity } from '../types.js';
 
 // A fake pane answers the pane reads and the guarded send-keys commands, so the input field and the keys
@@ -40,6 +46,8 @@ interface Scenario {
   history?: string[];
   /** Typed text shows as a paste placeholder instead of the text. */
   pasted?: boolean;
+  /** Screen captures after this many throw, so the guard reads the pane and the submit evidence cannot. */
+  captureFailsAfter?: number;
   /** Fake-clock ms after typing before the typed text shows; null: never. */
   visibleAfterMs?: number | null;
   dialogAfterLiteral?: boolean;
@@ -60,6 +68,8 @@ interface PaneState {
   literals: string[];
   /** Field content seen by each Enter. */
   enterFields: string[];
+  /** Screen captures so far. */
+  captureReads: number;
 }
 
 const pane = vi.hoisted(() => ({ state: undefined as PaneState | undefined }));
@@ -68,20 +78,27 @@ vi.mock('../../cli/tmux-utils.js', async importOriginal => ({
   ...await importOriginal<typeof import('../../cli/tmux-utils.js')>(),
   tmuxExecAsync: vi.fn(async (args: string[]) => {
     if (args.includes('list-panes')) return { stdout: '%9\n', stderr: '' };
-    if (args.includes('capture-pane')) return { stdout: captureScreen(), stderr: '' };
+    if (args.includes('capture-pane')) {
+      const state = pane.state;
+      if (state) state.captureReads += 1;
+      const after = state?.scenario.captureFailsAfter;
+      if (state && after !== undefined && state.captureReads > after) throw new Error('capture failed');
+      return { stdout: captureScreen(), stderr: '' };
+    }
     return { stdout: '', stderr: '' };
   }),
   tmuxCmdAsync: vi.fn(async (args: string[]) => {
     if (args.includes('if-shell')) return { stdout: applyGuardedInput(args), stderr: '' };
     if (args.includes('capture-pane')) return { stdout: captureScreen(), stderr: '' };
     if (args.includes('#{pane_in_mode}')) return { stdout: '0\n', stderr: '' };
+    if (args.includes('#{pid}')) return { stdout: `${process.pid}\n`, stderr: '' };
     return { stdout: '4242\n', stderr: '' };
   }),
 }));
 
 vi.mock('../../features/rate-limit-wait/tmux-detector.js', async importOriginal => ({
   ...await importOriginal<typeof import('../../features/rate-limit-wait/tmux-detector.js')>(),
-  providerRunningInPane: () => (pane.state?.shellExited ? false : true),
+  providerRunningInPaneAsync: async () => (pane.state?.shellExited ? false : true),
 }));
 
 const RULE = '─'.repeat(40);
@@ -158,6 +175,7 @@ function setupPane(scenario: Scenario = {}): PaneState {
     enters: 0,
     literals: [],
     enterFields: [],
+    captureReads: 0,
   };
   return pane.state;
 }
@@ -239,7 +257,7 @@ let omcHome = '';
 let savedOmcHome: string | undefined;
 
 beforeEach(async () => {
-  omcHome = await mkdtemp(join(tmpdir(), 'omc-input-submit-'));
+  omcHome = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-input-submit-')));
   savedOmcHome = process.env.OMC_HOME;
   process.env.OMC_HOME = omcHome;
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
@@ -341,11 +359,47 @@ const ROWS: Row[] = [
   },
   { name: 'submit_only, field holds our text', scenario: { field: MESSAGE }, mode: 'submit_only', expected: CONFIRMED, literals: 0, enters: 1 },
   {
-    name: 'submit_only, empty field, pane record holds the hash',
+    name: 'submit_only, text left the field with no sign of sending, typed again',
     scenario: {},
     mode: 'submit_only',
     remembered: MESSAGE,
     expected: CONFIRMED,
+    literals: 1,
+    enters: 1,
+  },
+  {
+    name: 'submit_only, text left the field, provider is working on it',
+    scenario: { history: ['✻ Thinking…', '  (esc to interrupt at any time to stop)'] },
+    mode: 'submit_only',
+    remembered: MESSAGE,
+    expected: CONFIRMED,
+    literals: 0,
+    enters: 0,
+  },
+  {
+    name: 'submit_only, text left the field, text is in the history',
+    scenario: { history: ['⏺ Read inbox', `❯ ${MESSAGE}`, '⏺ ok'] },
+    mode: 'submit_only',
+    remembered: MESSAGE,
+    expected: CONFIRMED,
+    literals: 0,
+    enters: 0,
+  },
+  {
+    name: 'submit_only, text left the field, pane history cannot be read',
+    scenario: { captureFailsAfter: 1 },
+    mode: 'submit_only',
+    remembered: MESSAGE,
+    expected: NOT_SUBMITTED,
+    literals: 0,
+    enters: 0,
+  },
+  {
+    name: 'submit_only, text left the field, someone else text is in the field',
+    scenario: { field: 'someone else draft' },
+    mode: 'submit_only',
+    remembered: MESSAGE,
+    expected: NOT_SUBMITTED,
     literals: 0,
     enters: 0,
   },
@@ -447,6 +501,88 @@ describe('guarded tmux input submit under the pane input lock', () => {
     } finally {
       release();
       await holder;
+    }
+  });
+});
+
+const RESUME_OFFER = 'Resume this conversation?\n❯ 1. Resume\n  2. Start a new conversation\n';
+
+function processStartedAt(): string {
+  const started = currentStrictProcessStartIdentity();
+  if (started === null) throw new Error('process start identity unavailable');
+  return started;
+}
+
+/** A Claude startup context whose launch attempt is acknowledged, as after a worker's launch. */
+async function acknowledgedClaudeContext(cwd: string): Promise<StartupPaneContext> {
+  const attempt = await prepareWorkerLaunchAttempt({
+    cwd,
+    teamName: 'input-team',
+    workerName: 'worker-1',
+    instanceId: randomUUID(),
+    paneId: PANE,
+    provider: 'claude',
+    runtimeCliPath: '/runtime-cli.cjs',
+  });
+  await writeFile(attempt.ackPath, JSON.stringify({
+    schema_version: attempt.schema_version,
+    attempt_id: attempt.attempt_id,
+    nonce: attempt.nonce,
+    instance_id: attempt.instance_id,
+    team_name: attempt.team_name,
+    worker_name: attempt.worker_name,
+    pane_id: attempt.pane_id,
+    provider: attempt.provider,
+    created_at: attempt.created_at,
+    kind: 'worker_launch_ack',
+    written_at: new Date().toISOString(),
+  }), 'utf8');
+  await settleOnFakeClock(awaitWorkerLaunchAcknowledgement(attempt, { timeoutMs: 100, pollIntervalMs: 5 }));
+  const ownership: WorkerPaneOwnership = {
+    provider: 'tmux',
+    providerTarget: 'input-team:0',
+    paneId: PANE,
+    splitTarget: '%1',
+    leaderPaneId: '%1',
+    reservedPaneIds: [],
+    source: 'split',
+    tmuxServerIdentity: {
+      socket_path: '/tmp/omc-input-submit-live.sock',
+      server_pid: process.pid,
+      process_started_at: processStartedAt(),
+    },
+  };
+  return { ownership, attempt, provider: 'claude' };
+}
+
+describe('retryStartupInboxSubmit on the Claude resume offer', () => {
+  it.skipIf(!supportsStrictTmuxFixture)('sends no Enter when the wait answered the resume choice', async () => {
+    const state = setupPane({ frame: false, plain: `${MESSAGE}\n${RESUME_OFFER}` });
+    const cwd = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-input-submit-resume-')));
+    try {
+      const context = await acknowledgedClaudeContext(cwd);
+      const outcome = await settleOnFakeClock(
+        retryStartupInboxSubmit(context, MESSAGE, { attemptAlreadyFenced: true, resumeChoice: true }),
+      );
+      expect(outcome).toBe('unavailable');
+      expect(state.enters).toBe(0);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(!supportsStrictTmuxFixture)('reads the same offer as plain pane text without the resume choice', async () => {
+    const state = setupPane({ frame: false, plain: `${MESSAGE}\n${RESUME_OFFER}` });
+    const cwd = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-input-submit-resume-')));
+    try {
+      const context = await acknowledgedClaudeContext(cwd);
+      const outcome = await settleOnFakeClock(
+        retryStartupInboxSubmit(context, MESSAGE, { attemptAlreadyFenced: true }),
+      );
+      expect(outcome).toBe('resubmitted');
+      expect(state.enters).toBe(1);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
     }
   });
 });

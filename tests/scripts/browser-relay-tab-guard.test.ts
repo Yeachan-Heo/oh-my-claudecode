@@ -358,19 +358,16 @@ describe.runIf(NODE_22_OR_NEWER)('the tab guard of a native Chrome session', () 
     }
   });
 
-  it('refuses a click on a page number that the server gave to a foreign page after the session\'s own page closed without close_page', async () => {
+  it('passes a click on page 2 after the session\'s popup has moved to another address, since the number is the session\'s', async () => {
     const session = await startSession(BASE);
     try {
       session.call(1, 'click', { pageId: 2, uid: '1_1' });
       expect((await session.answer(1)).result.isError).not.toBe(true);
-      // The session's popup is gone, and the server numbers a page of another session as 2, with the same address.
-      session.setPages([USER, { targetId: 'F1', url: 'https://popup.test/' }]);
+      session.setPages([USER, { ...OWN_POPUP, url: 'https://elsewhere.test/' }]);
       session.call(2, 'click', { pageId: 2, uid: '1_1' });
-      const answer = await session.answer(2);
-      expect(answer.result.isError).toBe(true);
-      expect(textOf(answer)).toContain('Page 2 was not opened by this session');
+      expect((await session.answer(2)).result.isError).not.toBe(true);
       await session.sync();
-      expect(session.calls('click').map((call) => call.id)).toEqual([1]);
+      expect(session.calls('click').map((call) => call.id)).toEqual([1, 2]);
     } finally {
       await session.close();
     }

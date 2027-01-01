@@ -13,7 +13,7 @@ const SKIPPED_TEXT = 'Push check: skipped, this directory has no git repository,
 const GH_OK_TEXT = 'Push check: gh is logged in, so a pull request can be opened.';
 
 export interface DoctorPushResult extends PushCheckResult {
-  // True only when the push works and, with --pr, gh is not failing. A skipped check is not ok.
+  // True only when the push works and gh is ok or was not asked. A skipped check is not ok.
   ok: boolean;
   messages: string[];
 }
@@ -36,7 +36,7 @@ export async function doctorPushCommand(
 ): Promise<number> {
   const pr = options.pr ?? false;
   const check = await checkPush({ cwd, pr, env, timeoutMs: TIMEOUT_MS });
-  const ok = check.push === 'ok' && check.gh !== 'failed' && check.gh !== 'timeout';
+  const ok = check.push === 'ok' && (check.gh === 'ok' || check.gh === 'skipped');
   const messages = messagesOf(check);
 
   if (options.json) {

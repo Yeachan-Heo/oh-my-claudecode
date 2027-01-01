@@ -14,6 +14,17 @@ import {
   sessionOwnerProbeMs,
 } from '../../../scripts/lib/session-owner.mjs';
 
+/** When set, replaces hostProcess for the test; otherwise the real chain walk runs. */
+const hostMock = vi.hoisted(() => ({ override: null as null | ((startPid: number) => unknown) }));
+
+vi.mock('../../../scripts/lib/session-recover.mjs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../scripts/lib/session-recover.mjs')>();
+  return {
+    ...actual,
+    hostProcess: (startPid: number) => (hostMock.override ? hostMock.override(startPid) : actual.hostProcess(startPid)),
+  };
+});
+
 describe('sessionOwnerProbeMs', () => {
   it('gives the identity probe more time on Windows, where PowerShell starts slowly', () => {
     expect(sessionOwnerProbeMs('win32')).toBe(3000);
@@ -110,16 +121,72 @@ function deadPid(): number {
 }
 
 describe('resolveHostPid', () => {
-  it('uses a valid OMC_SESSION_OWNER_PID', () => {
-    expect(resolveHostPid({ OMC_SESSION_OWNER_PID: '4321' })).toBe(4321);
+  // The ancestor search is remembered per module instance, so each test imports a fresh copy.
+  async function freshResolveHostPid(): Promise<typeof resolveHostPid> {
+    vi.resetModules();
+    return (await import('../../../scripts/lib/session-owner.mjs')).resolveHostPid;
+  }
+
+  beforeEach(() => {
+    hostMock.override = null;
   });
 
-  it.each(['', 'x', '1', '-5', '0'])('falls back to the parent PID for %j', (value) => {
-    expect(resolveHostPid({ OMC_SESSION_OWNER_PID: value })).toBe(process.ppid);
+  it.skipIf(process.platform === 'win32')('a claude host among the ancestors wins over OMC_SESSION_OWNER_PID', async () => {
+    const resolve = await freshResolveHostPid();
+    hostMock.override = () => ({ pid: 777, start: 'Tue Dec 22 09:00:00 2026' });
+    expect(resolve({ OMC_SESSION_OWNER_PID: '4321' })).toBe(777);
   });
 
-  it('falls back to the parent PID when the variable is absent', () => {
-    expect(resolveHostPid({})).toBe(process.ppid);
+  it('uses a valid OMC_SESSION_OWNER_PID when no claude host is among the ancestors', async () => {
+    const resolve = await freshResolveHostPid();
+    hostMock.override = () => null;
+    expect(resolve({ OMC_SESSION_OWNER_PID: '4321' })).toBe(4321);
+  });
+
+  it('uses OMC_SESSION_OWNER_PID when the ancestor chain cannot be read', async () => {
+    const resolve = await freshResolveHostPid();
+    hostMock.override = () => {
+      throw new Error('chain unreadable');
+    };
+    expect(resolve({ OMC_SESSION_OWNER_PID: '4321' })).toBe(4321);
+  });
+
+  it.each(['', 'x', '1', '-5', '0'])('falls back to the parent PID for %j when no claude host is among the ancestors', async (value) => {
+    const resolve = await freshResolveHostPid();
+    hostMock.override = () => null;
+    expect(resolve({ OMC_SESSION_OWNER_PID: value })).toBe(process.ppid);
+  });
+
+  it('falls back to the parent PID when the variable is absent and no claude host is among the ancestors', async () => {
+    const resolve = await freshResolveHostPid();
+    hostMock.override = () => null;
+    expect(resolve({})).toBe(process.ppid);
+  });
+
+  it('on Windows an inherited pid wins without reading the ancestor chain', async () => {
+    const resolve = await freshResolveHostPid();
+    let chainRead = false;
+    hostMock.override = () => {
+      chainRead = true;
+      return null;
+    };
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      expect(resolve({ OMC_SESSION_OWNER_PID: '4321' })).toBe(4321);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+    expect(chainRead).toBe(false);
+  });
+
+  it.skipIf(process.platform !== 'linux')('finds a claude-named ancestor in the real process table before OMC_SESSION_OWNER_PID', async () => {
+    // The middle process is named claude (argv0), so the chain from the grandchild holds a claude host at its first link.
+    const grandchild = `import(${JSON.stringify(pathToFileURL(OWNER_MODULE).href)}).then((m) => process.stdout.write(String(m.resolveHostPid({ OMC_SESSION_OWNER_PID: '4321' }))));`;
+    const middle = `process.stdout.write(process.pid + ' ' + require('node:child_process').spawnSync(process.execPath, ['-e', ${JSON.stringify(grandchild)}], { encoding: 'utf8' }).stdout);`;
+    const out = spawnSync(process.execPath, ['-e', middle], { encoding: 'utf8', argv0: 'claude' }).stdout;
+    const [middlePid, host] = out.split(' ');
+    expect(Number(host)).toBe(Number(middlePid));
   });
 });
 

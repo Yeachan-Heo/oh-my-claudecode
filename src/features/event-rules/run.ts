@@ -355,7 +355,9 @@ function watcherStateOf(run: RuleRun): ProcessState {
 /** The state of the claude process of a run, as its started row names it. The session is a group, so its members count. */
 function claudeStateOf(run: RuleRun): ProcessState {
   const started = run.started;
-  return processState(started === null || started.pid === null ? null : { pid: started.pid, start: started.start }, true);
+  if (started === null) return processState(null, true);
+  const id = started.pid === null ? null : { pid: started.pid, start: started.start };
+  return processState(id, true, Date.parse(started.at));
 }
 
 /** The engine: state lives in the closure, so each runner owns its queue, sessions and status. Creating one reads and writes nothing. */
@@ -383,8 +385,8 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
   const groups = new Map<number, ProcessId>();
   /** Runs that are ending: their notices and rows. close() waits for them. */
   const ending = new Set<Promise<void>>();
-  /** The runs file fault in force, if any. The owner is told once when a fault begins, and again only when its kind changes. */
-  let fault: 'read' | 'written' | null = null;
+  /** The runs file faults in force. The owner is told once when a fault begins, and once more when a success ends it. */
+  const faults = new Set<'read' | 'written'>();
   let closed = false;
   let closing = false;
   let inTick: Promise<void> | undefined;
@@ -408,14 +410,15 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
   /** The runs file cannot be read or written. Nothing starts while it cannot: the journal decides, and a failed decision starts nothing. */
   function pause(what: 'read' | 'written', reason: string): void {
     log(`[event-rules] ${runsFile} cannot be ${what}: ${reason}`);
-    if (fault === what) return;
-    fault = what;
+    if (faults.has(what)) return;
+    faults.add(what);
     track(tell(`Rule sessions are paused: ${runsFile} cannot be ${what} (${reason}).`));
   }
 
-  /** The kind of runs file fault that a success has ended. */
+  /** A success ends a fault in force, and the owner is told once that the runs file works again. */
   function resume(what: 'read' | 'written'): void {
-    if (fault === what) fault = null;
+    if (!faults.delete(what)) return;
+    track(tell(`Rule sessions are running again: ${runsFile} can be ${what} again.`));
   }
 
   function readState(): RuleState | null {
@@ -666,11 +669,11 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       await discard();
       return { skipped: `cannot write the runs file (${messageOf(error)})` };
     }
-    resume('written');
     if (!committed) {
       await discard();
       return { skipped: 'the run was already closed' };
     }
+    resume('written');
     const cwd = worktree ?? target.cwd;
     const env = sessionEnv(target.access);
     const spawn: { pid?: number; exited: boolean } = { exited: false };
@@ -801,8 +804,11 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       if (settlement.kind === 'hold') continue;
       const pid = run.started?.pid ?? null;
       if (settlement.kill && pid !== null) signalGroup(pid, 'SIGKILL');
-      log(`[event-rules] ${run.rule}: run ${run.run.slice(0, 8)} of an earlier watcher ended ${settlement.end}: ${settlement.reason}`);
-      await endRun(refOfRun(run), settlement.end, settlement.reason);
+      // `stopped` is silent, and is kept for a watcher's own stop. An earlier watcher's run whose session ended leaves no result to
+      // report, so it ends `unknown`, which is noticed.
+      const end: RunEnd = settlement.end === 'stopped' ? 'unknown' : settlement.end;
+      log(`[event-rules] ${run.rule}: run ${run.run.slice(0, 8)} of an earlier watcher ended ${end}: ${settlement.reason}`);
+      await endRun(refOfRun(run), end, settlement.reason);
     }
   }
 
@@ -857,16 +863,37 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
   }
 
   /**
-   * Expires the old events, then starts the queued events from the oldest while the journal admits them, then writes the waiting rows of
-   * the events that stay queued. Nothing starts while a row waits to be written.
+   * Writes a waiting row for each queued event that is free and has none, except `skip`, the event whose run is starting: its copying row
+   * records it. Without the row, a queued event is lost when the watcher ends before it starts.
+   */
+  function recordWaiting(state: RuleState, skip?: Queued): void {
+    const waiting: Array<Extract<RuleRow, { type: 'waiting' }>> = [];
+    for (const item of queue) {
+      if (item === skip) continue;
+      const ref = eventRefOf(item);
+      if (eventState(state, ref) !== 'free' || state.waiting.has(eventId(ref))) continue;
+      waiting.push({ type: 'waiting', at: iso(clock()), eventAt: item.event.at, ...ref });
+    }
+    if (waiting.length > 0) journal.write(waiting);
+  }
+
+  /**
+   * Expires the old events, then starts the queued events from the oldest while the journal admits them. The events that stay queued have
+   * their waiting rows before each start and at the end, also when the runner is closing. Nothing starts while a row waits to be written.
    */
   async function drain(active: Map<string, Watch>): Promise<void> {
     queue.sort((a, b) => Date.parse(a.event.at) - Date.parse(b.event.at) || a.event.key.localeCompare(b.event.key));
     let state = readState();
     if (state === null) return;
-    await expire(state, active);
+    // A closing runner starts nothing and expires nothing; the events it leaves queued are recorded, and expire later.
+    if (!closed) await expire(state, active);
     for (const item of [...queue]) {
-      if (closed) return;
+      if (closed) break;
+      // A rule disabled or removed during an earlier copy takes its queued events with it: none of them is copied.
+      if (!ruleStillOn(item.active)) {
+        removeItem(item);
+        continue;
+      }
       const ref = eventRefOf(item);
       const verdict = eventState(state, ref);
       if (verdict === 'closed') {
@@ -878,10 +905,12 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       const decision = admission(state, ref, maxRunsPerDay, clock());
       if (decision === 'full') break;
       if (decision !== 'start') continue;
-      if (!journal.flush()) {
+      const flushed = journal.flushReport();
+      if (flushed === 'waiting') {
         pause('written', 'earlier rows are still waiting');
         return;
       }
+      if (flushed === 'wrote') resume('written');
       const run = randomUUID();
       let reserved: Admission;
       try {
@@ -890,26 +919,26 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
         pause('written', messageOf(error));
         return;
       }
-      resume('written');
+      // Only a written copying row ends a write fault; a declined admission writes nothing.
+      if (reserved === 'start') resume('written');
       if (reserved === 'full') break;
       if (reserved !== 'start') continue;
+      recordWaiting(state, item);
       await startRun(item, run);
+      // A rule disabled during this copy leaves its event out of the queue, as runTick does for a rule that changed.
+      if (!ruleStillOn(item.active)) removeItem(item);
       const next = readState();
       if (next === null) return;
       state = next;
     }
-    const waiting: Array<Extract<RuleRow, { type: 'waiting' }>> = [];
-    for (const item of queue) {
-      const ref = eventRefOf(item);
-      if (eventState(state, ref) !== 'free' || state.waiting.has(eventId(ref))) continue;
-      waiting.push({ type: 'waiting', at: iso(clock()), eventAt: item.event.at, ...ref });
-    }
-    if (waiting.length > 0) journal.write(waiting);
+    recordWaiting(state);
   }
 
   async function runTick(): Promise<void> {
     pruneGroups();
-    if (!journal.flush()) pause('written', 'earlier rows are still waiting');
+    const flushed = journal.flushReport();
+    if (flushed === 'waiting') pause('written', 'earlier rows are still waiting');
+    else if (flushed === 'wrote') resume('written');
     const state = readState();
     if (state !== null) await settleOpenRuns(state, clock());
     let rules: EventRule[];
@@ -932,11 +961,11 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     }
     status.keepOnly(new Set(byRepo.keys()));
     for (const [repo, list] of byRepo) {
-      if (closed) return;
+      if (closed) break;
       await readRepo(repo, list);
     }
     if (!closed) await noticeWaiting(active);
-    if (!closed) await drain(active);
+    await drain(active);
   }
 
   async function runTickOnce(): Promise<void> {

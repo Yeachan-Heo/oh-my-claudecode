@@ -13,8 +13,8 @@ const noTargets = () => [];
 const attach = (log, sessionId, targetId, targetInfo = {}) =>
   log.onEvent({ method: 'Target.attachedToTarget', params: { sessionId, targetInfo: { targetId, type: 'page', ...targetInfo } } });
 const frame = (log, sessionId, frameInfo) => log.onEvent({ method: 'Page.frameNavigated', sessionId, params: { frame: frameInfo } });
-const download = (log, frameId, suggestedFilename, method = 'Page.downloadWillBegin') =>
-  log.onEvent({ method, params: { frameId, suggestedFilename } });
+const download = (log, frameId, suggestedFilename, { method = 'Browser.downloadWillBegin', sessionId, guid } = {}) =>
+  log.onEvent({ method, sessionId, params: { frameId, suggestedFilename, guid } });
 const consoleError = (log, sessionId, text, timestamp = T0 + 1) =>
   log.onEvent({
     method: 'Runtime.consoleAPICalled',
@@ -124,7 +124,43 @@ describe('createEffectsLog: lines of one action', () => {
     expect(await log.end(token)).toEqual([]);
   });
 
-  it('gives no line when nothing happened, and empties the buffer when the action ends', async () => {
+  it('takes a page download by its session when the frame has no event yet', async () => {
+    const log = createEffectsLog({ listTargets: noTargets, now });
+    log.connect(vi.fn());
+    attach(log, 'S1', 'T1');
+    const token = log.begin('T1');
+    download(log, 'UNKNOWN', 'c.bin', { method: 'Page.downloadWillBegin', sessionId: 'S1' });
+
+    expect(await log.end(token)).toEqual(['Download started: c.bin']);
+  });
+
+  it('reports a download of a target=_blank page from the browser event, whose frame id is the new page target', async () => {
+    const log = createEffectsLog({ listTargets: noTargets, now });
+    log.connect(vi.fn());
+    attach(log, 'S1', 'T1');
+    const token = log.begin('T1');
+    attach(log, 'S2', 'T2', { openerId: 'T1' });
+    download(log, 'T2', 'b.csv', { guid: 'G-blank' });
+
+    expect(await log.end(token)).toEqual([
+      'Opened a new page (list_pages shows its address)',
+      'Download started: b.csv',
+    ]);
+  });
+
+  it('counts a download that both download events report once', async () => {
+    const log = createEffectsLog({ listTargets: noTargets, now });
+    log.connect(vi.fn());
+    attach(log, 'S1', 'T1');
+    frame(log, 'S1', { id: 'F1', url: 'https://a.test/' });
+    const token = log.begin('T1');
+    download(log, 'F1', 'r.csv', { method: 'Page.downloadWillBegin', sessionId: 'S1', guid: 'G1' });
+    download(log, 'F1', 'r.csv', { guid: 'G1' });
+
+    expect(await log.end(token)).toEqual(['Download started: r.csv']);
+  });
+
+  it('gives no line when nothing happened, and keeps no event of an action after it ended', async () => {
     const log = createEffectsLog({ listTargets: noTargets, now });
     log.connect(vi.fn());
     attach(log, 'S1', 'T1');
@@ -132,7 +168,37 @@ describe('createEffectsLog: lines of one action', () => {
     expect(await log.end(token)).toEqual([]);
 
     consoleError(log, 'S1', 'after the action');
-    expect(await log.end(token)).toEqual([]);
+    const next = log.begin('T1');
+    expect(await log.end(next)).toEqual([]);
+  });
+
+  it('gives the address of a frame with its fragment, and the address of a subframe is not a navigation', async () => {
+    const log = createEffectsLog({ listTargets: noTargets, now });
+    log.connect(vi.fn());
+    attach(log, 'S1', 'T1');
+    const token = log.begin('T1');
+    frame(log, 'S1', { id: 'F1', url: 'https://a.test/app', urlFragment: '#/settings' });
+    frame(log, 'S1', { id: 'SUB', parentId: 'F1', url: 'https://ads.test/' });
+
+    expect(await log.end(token)).toEqual(['Now at https://a.test/app#/settings']);
+  });
+
+  it('redacts the address of every line that carries one', async () => {
+    const log = createEffectsLog({ listTargets: () => [{ targetId: 'T2', url: 'https://b.test/?token=abc' }], now });
+    log.connect(vi.fn());
+    attach(log, 'S1', 'T1');
+    const token = log.begin('T1');
+    frame(log, 'S1', { id: 'F1', url: 'https://a.test/?token=abc' });
+    attach(log, 'S2', 'T2', { openerId: 'T1' });
+    frame(log, 'S2', { id: 'F2', url: 'https://c.test/?token=abc' });
+    frame(log, 'S1', { id: 'F1', url: 'https://a.test/?token=abc', unreachableUrl: 'https://d.test/?token=abc' });
+
+    const lines = await log.end(token);
+    expect(lines).toEqual([
+      'Now at https://a.test/?token=***',
+      'Opened a new page: https://c.test/?token=*** (list_pages shows its number)',
+      'Load failed: https://d.test/?token=***',
+    ]);
   });
 });
 
@@ -240,19 +306,11 @@ describe('createEffectsLog: owned pages and foreign pages', () => {
 });
 
 describe('createEffectsLog: browser-level downloads', () => {
-  it('connects Browser.setDownloadBehavior and takes the download from the browser event only when asked', async () => {
-    const log = createEffectsLog({ listTargets: noTargets, now, browserDownloads: true });
+  it('connects Browser.setDownloadBehavior with download events on the browser connection', () => {
+    const log = createEffectsLog({ listTargets: noTargets, now });
     const send = vi.fn();
     log.connect(send);
     expect(send).toHaveBeenCalledWith('Browser.setDownloadBehavior', { behavior: 'default', eventsEnabled: true });
-
-    attach(log, 'S1', 'T1');
-    frame(log, 'S1', { id: 'F1', url: 'https://a.test/' });
-    const token = log.begin('T1');
-    download(log, 'F1', 'page-event.csv', 'Page.downloadWillBegin');
-    download(log, 'F1', 'browser-event.csv', 'Browser.downloadWillBegin');
-
-    expect(await log.end(token)).toEqual(['Download started: browser-event.csv']);
   });
 });
 

@@ -13,6 +13,7 @@ import {
   TEAM_API_OPERATIONS,
   resolveTeamApiOperation,
   executeTeamApiOperation,
+  type TeamApiEnvelope,
   type TeamApiOperation,
 } from '../../team/api-interop.js';
 import { teamApiNextStep } from '../../team/api-next-step.js';
@@ -35,7 +36,7 @@ import { homedir } from 'node:os';
 import { join, resolve as resolvePath } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { quoteShellArg, tmuxExec } from '../tmux-utils.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getGitTopLevel, getOmcRoot } from '../../lib/worktree-paths.js';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { createSwallowedErrorLogger } from '../../lib/swallowed-error.js';
@@ -53,6 +54,14 @@ import { resolveHostBashSessionId } from '../../lib/session-id.js';
 
 const HELP_TOKENS = new Set(['--help', '-h', 'help']);
 const RESERVED_TEAM_SUBCOMMANDS = new Set(['resume', 'logs', 'attach']);
+// Every word teamCommand takes as a subcommand; a start that would take one of them for a task is refused.
+const TEAM_SUBCOMMANDS = new Set([
+  'api', 'list', 'ls', 'show', 'read', 'status', 'wait', 'sleep', 'wake', 'wake-run', 'takeover', 'shutdown', 'release', 'retry', 'hooks',
+  'remote-exec',
+  ...RESERVED_TEAM_SUBCOMMANDS,
+]);
+// Start flags that take a value, so the word after one is not a subcommand.
+const TEAM_START_VALUE_FLAGS = new Set(['--task', '--repos']);
 const CLOSED_LIST_LIMIT = 10;
 const MIN_WORKER_COUNT = 1;
 const MAX_WORKER_COUNT = 20;
@@ -102,6 +111,7 @@ Examples:
   omc team 2:codex:architect "design auth system"
   omc team 1:gemini:executor "implement feature"
   omc team 1:codex,1:gemini "compare approaches"
+  omc team 1:claude,1:codex@build "fix the login tests"
   omc team 1:cursor:executor "apply the implementation"
   omc team 1:antigravity:executor "apply the implementation"
   omc team 1:openhands:executor "apply the implementation"
@@ -158,6 +168,8 @@ Runtime safety:
   This command reports only the tmux runtime-v2 outcome. An implicit team
   finishing does not make it succeed, and it does not finish an implicit team.
   --force skips the task-status gate, the graceful waits, and the ownership checks of a worker with no recorded pane or with a pane whose ownership cannot be confirmed; the other cleanup verification still applies. After a successful shutdown the team's state is removed, tasks and messages included, unless the result is preserved.
+  A remote worker's work is fetched back before its copy on the host is removed. If the host does not answer, the shutdown fails and
+  keeps the team state; with --force it goes on and names the host to revoke.
   Unverified worker/provider cleanup preserves worktrees and team state. Errors report the outcome and reason/detail; preserved outcomes name affected workers.
   Some failures also write details to stderr.
   Retained paths need later operator or janitor cleanup.
@@ -257,6 +269,16 @@ const TEAM_API_OPERATION_NOTES: Partial<Record<TeamApiOperation, string>> = {
 function shouldPrintTeamHelpForError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /^Usage:\s+omc team\b/.test(message);
+}
+
+/** The subcommand that follows leading flags, as in `omc team --json show x`. Null when no flag leads or the first word is not one. */
+function subcommandAfterLeadingFlags(args: string[]): string | null {
+  let index = 0;
+  while (index < args.length && args[index].startsWith('--')) {
+    index += TEAM_START_VALUE_FLAGS.has(args[index]) ? 2 : 1;
+  }
+  const word = (args[index] ?? '').toLowerCase();
+  return index > 0 && TEAM_SUBCOMMANDS.has(word) ? word : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -380,6 +402,8 @@ export function resolveAvailableTeamName(baseName: string, cwd: string): string 
 export interface ParsedWorkerSpec {
   agentType: string;
   role?: string;
+  /** The SSH host the worker runs on, from `@host[:/abs/path]`. Absent for a local worker. */
+  host?: { name: string; workspace?: string };
 }
 
 export interface ParsedTeamArgs {
@@ -404,6 +428,7 @@ interface NormalizedWorkerSpecSegment {
   count: number;
   agentType: string;
   role?: string;
+  host?: ParsedWorkerSpec['host'];
 }
 
 function isTeamStateLive(config: { tmux_session?: string } | null): boolean {
@@ -485,8 +510,20 @@ function workerLimitHint(maxWorkers: number): string {
   return maxWorkers < MAX_WORKER_COUNT ? ' The maximum is set by team.ops.maxAgents.' : '';
 }
 
-/** Regex for a single worker spec segment: N[:type[:role]] */
-const SINGLE_SPEC_RE = /^(\d+)(?::([a-z][a-z0-9-]*)(?::([a-z][a-z0-9-]*))?)?$/i;
+/** Regex for a single worker spec segment: N[:type[:role]][@host[:/abs/path]] */
+const SINGLE_SPEC_RE = /^(\d+)(?::([a-z][a-z0-9-]*)(?::([a-z][a-z0-9-]*))?)?(?:@([A-Za-z0-9_-]{1,64})(?::(\/[^\s,]+))?)?$/i;
+
+/**
+ * A first argument that reads like a worker spec with a host but does not parse. It has no spaces, so a task that
+ * mentions an e-mail address stays task text.
+ */
+const HOST_SPEC_LOOKALIKE_RE = /^\d+(?::[a-z][a-z0-9-]*){0,2}@\S*$/i;
+
+/** The host named by the `@host[:/abs/path]` part of a worker spec segment, if any. */
+function workerHostOf(match: RegExpMatchArray): ParsedWorkerSpec['host'] {
+  if (match[4] === undefined) return undefined;
+  return { name: match[4], ...(match[5] !== undefined ? { workspace: match[5] } : {}) };
+}
 
 function normalizeWorkerSpecSegment(
   match: RegExpMatchArray,
@@ -499,10 +536,11 @@ function normalizeWorkerSpecSegment(
     throw new Error(`Invalid worker count "${match[1]}". Expected ${MIN_WORKER_COUNT}-${maxWorkers}.${hint}`);
   }
 
+  const host = workerHostOf(match);
   const token = match[2]?.toLowerCase();
   const explicitRole = match[3]?.toLowerCase();
   if (!token) {
-    return { count, agentType: defaultAgentType };
+    return { count, agentType: defaultAgentType, host };
   }
 
   if (explicitRole) {
@@ -513,14 +551,14 @@ function normalizeWorkerSpecSegment(
         `For a role-only shorthand on the default agent, use "${count}:${explicitRole}".`,
       );
     }
-    return { count, agentType: token, role: explicitRole };
+    return { count, agentType: token, role: explicitRole, host };
   }
 
   if (isKnownProvider(token)) {
-    return { count, agentType: token };
+    return { count, agentType: token, host };
   }
 
-  return { count, agentType: defaultAgentType, role: token };
+  return { count, agentType: defaultAgentType, role: token, host };
 }
 
 const TEAM_REPOS_USAGE = 'Usage: omc team --repos <dir,dir> [N:agent-type[:role]] "<task description>"';
@@ -600,7 +638,11 @@ export function parseTeamArgs(
         workerCount += seg.count;
         for (let i = 0; i < seg.count; i++) {
           agentTypes.push(seg.agentType);
-          workerSpecs.push({ agentType: seg.agentType, ...(seg.role ? { role: seg.role } : {}) });
+          workerSpecs.push({
+            agentType: seg.agentType,
+            ...(seg.role ? { role: seg.role } : {}),
+            ...(seg.host ? { host: seg.host } : {}),
+          });
         }
       }
       // If every segment specifies the same role, use it; otherwise leave undefined
@@ -624,10 +666,20 @@ export function parseTeamArgs(
       workerSpecs = Array.from({ length: workerCount }, () => ({
         agentType: normalized.agentType,
         ...(role ? { role } : {}),
+        ...(normalized.host ? { host: normalized.host } : {}),
       }));
       explicitWorkerSpec = true;
       filteredArgs.shift();
     }
+  }
+
+  // A spec with a host that did not parse ("1@build:", "1:codex@") fails loudly as well, never as task text.
+  if (!explicitWorkerSpec && HOST_SPEC_LOOKALIKE_RE.test(first)) {
+    throw new Error(
+      `Invalid worker spec "${first}". Expected "N[:agent-type[:role]]@host[:/abs/path]" ` +
+      `(e.g. "1:codex@build" or "1:codex@build:/srv/app"). The host is 1-64 letters, digits, "_" or "-"; ` +
+      `the path is absolute.`,
+    );
   }
 
   // A token that clearly looks like a worker spec ("N:<word>...") but failed to
@@ -676,6 +728,12 @@ export function parseTeamArgs(
     workerCount, agentTypes, workerSpecs, role, task, teamName, json, newWindow, autoMerge, explicitWorkerSpec, noDecompose, dryRun,
     ...(repos !== undefined ? { repos } : {}),
   };
+}
+
+/** The host of each worker by worker index, for the first `workerCount` workers; undefined when every one of them is local. */
+function workerHostsOf(parsed: ParsedTeamArgs, workerCount: number): Array<ParsedWorkerSpec['host']> | undefined {
+  const hosts = parsed.workerSpecs.slice(0, workerCount).map((spec) => spec.host);
+  return hosts.some((host) => host !== undefined) ? hosts : undefined;
 }
 
 export interface TeamLaunchTask {
@@ -974,6 +1032,7 @@ async function startupPlanOf(parsed: ParsedTeamArgs, tasks: TeamLaunchTask[], wo
   const { resolveTeamStartupPlan, resolveLeaderBranch } = await import('../../team/runtime-v2.js');
   const { resolvePreflightBinaryPath } = await import('../../team/cli-detection.js');
   const { loadTeamRoutingState } = await import('../../team/routing-state.js');
+  const workerHosts = workerHostsOf(parsed, workerCount);
   const config = {
     teamName,
     workerCount,
@@ -983,6 +1042,7 @@ async function startupPlanOf(parsed: ParsedTeamArgs, tasks: TeamLaunchTask[], wo
     workerRoles: parsed.workerSpecs.map((spec) => spec.role ?? spec.agentType),
     ...(parsed.autoMerge ? { autoMerge: true } : {}),
     ...(parsed.repos !== undefined ? { repos: parsed.repos } : {}),
+    ...(workerHosts !== undefined ? { workerHosts } : {}),
   };
   const plan = resolveTeamStartupPlan(config, {
     pluginConfig: loadConfig(),
@@ -1004,23 +1064,43 @@ function workerApiKeyHint(env: NodeJS.ProcessEnv, workerTypes: string[]): string
   return 'Claude workers use their saved login: ANTHROPIC_API_KEY is set for the leader but is not passed to them. To pass it, add ANTHROPIC_API_KEY to OMC_TEAM_WORKER_ENV_PASSTHROUGH before starting the team; the value is not printed.';
 }
 
+type StartupFailureWorker = { name: string; working_dir?: string; remote?: { host: string; workspace: string } };
+
 // The folders the failing workers start in, named in a trust hint so the user knows which folder to trust.
 function workerFolderSentence(
   failures: Array<{ worker: string }>,
-  workers: ReadonlyArray<{ name: string; working_dir?: string }>,
+  workers: ReadonlyArray<StartupFailureWorker>,
 ): string {
   const folders = [...new Set(failures.map((failure) => workers.find((worker) => worker.name === failure.worker)?.working_dir))]
     .filter((folder): folder is string => folder !== undefined);
   return folders.length > 0 ? `The worker folder is ${folders.join(', ')}. ` : '';
 }
 
-// Each hint answers a trust or first-run question that omc team does not answer for the user.
-function startupFailureHints(
+// The host and workspace of each failing remote worker, each listed once: the place its first-run questions are answered.
+function remoteStartsOf(
+  failures: Array<{ worker: string }>,
+  workers: ReadonlyArray<StartupFailureWorker>,
+): Array<{ host: string; workspace: string }> {
+  const starts = new Map<string, { host: string; workspace: string }>();
+  for (const failure of failures) {
+    const remote = workers.find(worker => worker.name === failure.worker)?.remote;
+    if (remote !== undefined) starts.set(`${remote.host}\n${remote.workspace}`, { host: remote.host, workspace: remote.workspace });
+  }
+  return [...starts.values()];
+}
+
+// Each hint answers a trust or first-run question that omc team does not answer for the user. A remote worker answers its own on
+// its host, in the workspace it starts in there.
+export function startupFailureHints(
   failures: Array<{ worker: string; reason: string }>,
-  workers: ReadonlyArray<{ name: string; working_dir?: string }>,
+  workers: ReadonlyArray<StartupFailureWorker>,
 ): string[] {
   const hints: string[] = [];
-  if (failures.some(failure => /(?:claude_bypass_permissions_consent_required|claude_onboarding_required)$/.test(failure.reason))) {
+  const localFailures = (matching: Array<{ worker: string; reason: string }>) =>
+    matching.filter(failure => workers.find(worker => worker.name === failure.worker)?.remote === undefined);
+
+  const bypassFailures = failures.filter(failure => /(?:claude_bypass_permissions_consent_required|claude_onboarding_required)$/.test(failure.reason));
+  if (localFailures(bypassFailures).length > 0) {
     hints.push(
       'Claude Code has first-run screens that omc team does not answer for you. '
       + 'Run `claude --dangerously-skip-permissions` once in a terminal with the same CLAUDE_CONFIG_DIR, '
@@ -1028,21 +1108,48 @@ function startupFailureHints(
       + 'exit Claude Code, then run omc team again.',
     );
   }
+  for (const { host, workspace } of remoteStartsOf(bypassFailures, workers)) {
+    hints.push(
+      'Claude Code has first-run screens that omc team does not answer for a remote worker. '
+      + `On ${host}, run \`claude --dangerously-skip-permissions\` once in ${workspace}, `
+      + 'finish Claude Code\'s first-run setup, choose "Yes, I accept" on the Bypass Permissions warning, '
+      + 'exit Claude Code, then run omc team again.',
+    );
+  }
+
   const claudeTrustFailures = failures.filter(failure => /claude_directory_consent_required$/.test(failure.reason));
-  if (claudeTrustFailures.length > 0) {
+  const localClaudeTrustFailures = localFailures(claudeTrustFailures);
+  if (localClaudeTrustFailures.length > 0) {
     hints.push(
       'Claude Code asks whether to trust the folder a worker starts in, and omc team does not answer that question for you. '
-      + workerFolderSentence(claudeTrustFailures, workers)
+      + workerFolderSentence(localClaudeTrustFailures, workers)
       + 'Run `claude` once in the repository\'s main folder (a worktree uses the trust of the main checkout; `git worktree list` shows it first), '
+      + 'choose "Yes, I trust this folder", exit Claude Code. '
+      + 'A submodule is a separate repository with its own trust: for a worker in one, run `claude` once in that submodule\'s folder the same way, then run omc team again.',
+    );
+  }
+  for (const { host, workspace } of remoteStartsOf(claudeTrustFailures, workers)) {
+    hints.push(
+      'Claude Code asks whether to trust the folder a remote worker starts in, and omc team does not answer that question for you. '
+      + `On ${host}, run \`claude\` once in ${workspace}, `
       + 'choose "Yes, I trust this folder", exit Claude Code, then run omc team again.',
     );
   }
+
   const codexTrustFailures = failures.filter(failure => /codex_workspace_untrusted$/.test(failure.reason));
-  if (codexTrustFailures.length > 0) {
+  const localCodexTrustFailures = localFailures(codexTrustFailures);
+  if (localCodexTrustFailures.length > 0) {
     hints.push(
       'Codex asks whether to trust the folder a worker starts in, and omc team does not answer that question for you. '
-      + workerFolderSentence(codexTrustFailures, workers)
+      + workerFolderSentence(localCodexTrustFailures, workers)
       + 'Run `codex` once in the project folder (with worktrees on, also in the worker worktree listed by `git worktree list`), '
+      + 'choose to trust it, exit Codex, then run omc team again.',
+    );
+  }
+  for (const { host, workspace } of remoteStartsOf(codexTrustFailures, workers)) {
+    hints.push(
+      'Codex asks whether to trust the folder a remote worker starts in, and omc team does not answer that question for you. '
+      + `On ${host}, run \`codex\` once in ${workspace}, `
       + 'choose to trust it, exit Codex, then run omc team again.',
     );
   }
@@ -1172,6 +1279,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   for (const warning of spend.warnings) console.error(warning);
   await prepareProviderHooks(agentTypes, cwd);
 
+  const workerHosts = workerHostsOf(parsed, effectiveWorkerCount);
   let runtime: Awaited<ReturnType<typeof startTeamV2>>;
   try {
     runtime = await startTeamV2({
@@ -1185,6 +1293,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       ...rolePromptOptions,
       ...(parsed.autoMerge ? { autoMerge: true, persistentOwner: true } : {}),
       ...(parsed.repos !== undefined ? { repos: parsed.repos } : {}),
+      ...(workerHosts !== undefined ? { workerHosts } : {}),
     });
   } catch (error) {
     // Only this start's reservation: a parallel start of the same team name may be running.
@@ -1321,10 +1430,17 @@ async function describeUnreadMailForStatus(teamName: string, cwd: string, now: n
   }
 }
 
+/** The local clock time of an ISO time, as HH:MM. */
+function localClockOf(iso: string): string {
+  const date = new Date(iso);
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+}
+
 async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
   const { isRuntimeV2Enabled } = await import('../../team/runtime-v2.js');
   if (isRuntimeV2Enabled()) {
     const { monitorTeamV2, describeAutoMergeService } = await import('../../team/runtime-v2.js');
+    const { readRemoteLink } = await import('../../team/remote-link.js');
     const { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance } = await import('../../team/leader-nudge-guidance.js');
     const { readTeamEventsByType } = await import('../../team/events.js');
     const { deriveWorkerAttention, formatWorkerAttention } = await import('../../team/worker-attention.js');
@@ -1360,6 +1476,8 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
       if (providerState) {
         console.log(`provider_state worker=${worker.name} state=${providerState.state} source=${providerState.source} reason=${providerState.reason ?? 'n/a'} updated_at=${providerState.updated_at}`);
       }
+      const link = await readRemoteLink(teamName, worker.name, cwd);
+      if (link !== null) console.log(`${worker.name} @${link.host}: ${link.state} since ${localClockOf(link.since)}`);
     }
     console.log(`tasks: total=${snapshot.tasks.total} pending=${snapshot.tasks.pending} blocked=${snapshot.tasks.blocked} in_progress=${snapshot.tasks.in_progress} completed=${snapshot.tasks.completed} failed=${snapshot.tasks.failed}`);
     for (const line of renderTaskFailureLines(snapshot.tasks.items, failureLimit, teamName, workerNames)) {
@@ -1826,6 +1944,7 @@ async function refuseFormerLeader(team: string, cwd: string, json: boolean): Pro
 const TEAM_WAKE_USAGE = 'Usage: omc team wake <team-name> [--wait <seconds>] [--report] [--json]';
 const TEAM_WAKE_RUN_USAGE = 'Usage: omc team wake-run <team-name> [--host-pane <id>]';
 const TEAM_REMOTE_EXEC_USAGE = 'Usage: omc team remote-exec <worker home>';
+const TEAM_REMOTE_ATTACH_USAGE = 'Usage: omc team remote-attach --spec <file>';
 /** Longest wait for the report, and the default wait. */
 const TEAM_WAKE_MAX_WAIT_SECONDS = 100;
 const TEAM_WAKE_POLL_MS = 500;
@@ -1913,13 +2032,20 @@ function wakeRunEnv(hostPane: string | undefined, cmuxTeam: boolean): NodeJS.Pro
   return env;
 }
 
-/** The owner of the wake the team is recorded as running: 'live' or 'dead'; null when no wake is recorded. */
+/**
+ * The owner of the wake the team is recorded as running: 'live' or 'dead'; null when no wake is recorded. Before a wake claims the sleep
+ * (a leader resume comes first), the unfinished wake report names the process that began the wake.
+ */
 async function wakeOwnerState(cwd: string, team: string): Promise<'live' | 'dead' | null> {
   const { readTeamConfig } = await import('../../team/monitor.js');
   const { isProcessIdentityDead } = await import('../../team/team-owner-epoch.js');
+  const { readWakeReport } = await import('../../team/team-wake.js');
   const sleep = (await readTeamConfig(team, cwd))?.sleep;
-  if (sleep?.phase !== 'waking') return null;
-  return isProcessIdentityDead(sleep.owner) ? 'dead' : 'live';
+  if (sleep?.phase === 'waking') return isProcessIdentityDead(sleep.owner) ? 'dead' : 'live';
+  // A report written before owners were recorded has none, and is not read as a live wake.
+  const report = readWakeReport(cwd, team);
+  if (report === null || report.finished_at !== null || !report.owner) return null;
+  return isProcessIdentityDead(report.owner) ? 'dead' : 'live';
 }
 
 type WakeWait =
@@ -2076,7 +2202,7 @@ function emitWake(parsed: TeamWakeArgs, output: WakeOutput): void {
 
 /**
  * `omc team wake <team-name>`: starts a detached `wake-run` and waits for its report. A wake already running is joined instead of
- * started again. `--report` only reads the last report. Exit 0 all back, 2 refused, 4 some not back or still waking.
+ * started again. `--report` reads the last report, or waits for a wake that is running. Exit 0 all back, 2 refused, 4 some not back or still waking.
  */
 async function handleTeamWake(args: string[], cwd: string): Promise<void> {
   const parsed = parseTeamWakeArgs(args);
@@ -2095,6 +2221,9 @@ async function handleTeamWake(args: string[], cwd: string): Promise<void> {
 
 async function wakeTeamCommand(parsed: TeamWakeArgs, cwd: string): Promise<void> {
   const { readTeamConfig } = await import('../../team/monitor.js');
+  const { realignManifestOnMismatch } = await import('../../team/team-relocate.js');
+  // An interrupted host rebind leaves the manifest on the new server while the config names the old one; the read below refuses that pair.
+  await realignManifestOnMismatch(parsed.team, cwd);
   const config = await readTeamConfig(parsed.team, cwd);
   if (!config) {
     emitWake(parsed, { code: 2, report: null, lines: [`Team "${parsed.team}" is not active.`] });
@@ -2154,6 +2283,21 @@ async function handleTeamRemoteExec(args: string[]): Promise<void> {
   }
   const { runRemoteExec } = await import('../../team/remote-exec.js');
   await runRemoteExec(home);
+}
+
+/** `omc team remote-attach --spec <file>`: hidden, the panel program of a remote worker. It ends the process with the code of the run. */
+async function handleTeamRemoteAttach(args: string[], cwd: string): Promise<void> {
+  const [flag, specPath, ...rest] = args;
+  if (flag !== '--spec' || specPath === undefined || rest.length > 0) {
+    console.error(TEAM_REMOTE_ATTACH_USAGE);
+    process.exitCode = 1;
+    return;
+  }
+  const { runRemoteAttach } = await import('../../team/remote-attach.js');
+  // The sync may run after the screen has ended; the process ends once it has, so the code is set and the process is not forced to end.
+  // The panel runs in the worker's worktree, which holds no team state of its own. The team state is the leader's, and the panel's
+  // environment names the leader's directory.
+  process.exitCode = await runRemoteAttach(specPath, process.env.OMC_TEAM_LEADER_CWD || cwd);
 }
 
 /** `omc team wake-run <team-name> [--host-pane <id>]`: the hidden detached process `omc team wake` starts; it runs the wake. */
@@ -2383,7 +2527,9 @@ async function handleTeamShow(args: string[], cwd: string): Promise<void> {
   const { readTeamHistory } = await import('../../team/team-history.js');
   const matchingOpen = (await readLocalTeams({ cwd })).teams
     .filter((team) => team.team_name === nameOrId || team.instance_id === nameOrId);
-  const sameProject = (team: LocalTeam): boolean => safeRealpath(team.cwd) === safeRealpath(cwd);
+  // The project a directory belongs to: its git top level, or the directory itself outside git.
+  const projectOf = (directory: string): string => safeRealpath(getGitTopLevel(directory) ?? directory);
+  const sameProject = (team: LocalTeam): boolean => projectOf(team.cwd) === projectOf(cwd);
   const printOpen = (team: LocalTeam, here: boolean): void => {
     if (json) {
       console.log(JSON.stringify(safeJson({ state: 'open', team_name: team.team_name, instance_id: team.instance_id, cwd: team.cwd }), null, 2));
@@ -2473,11 +2619,17 @@ async function handleTeamRelease(args: string[], cwd: string): Promise<void> {
     refuse(teamCommandErrorText('team_shutting_down', context));
     return;
   }
+  // A sleeping team keeps its workers stopped until it is woken, so the release says so.
+  if (config.sleep) {
+    refuse(teamCommandErrorText('team_asleep', context));
+    return;
+  }
 
   const outcome = await scaleDown(teamName, cwd, { workerNames: [workerName], force, release: true })
     .catch((error: unknown): ScaleError => ({ ok: false, error: error instanceof Error ? error.message : String(error) }));
   if (!outcome.ok) {
-    refuse(releaseRefusalText(teamName, workerName, outcome.error));
+    const returned = await returnedTaskLines(teamName, cwd, outcome.returnedTaskIds ?? []);
+    refuse([releaseRefusalText(teamName, workerName, outcome.error), ...returned].join('\n'));
     return;
   }
 
@@ -2485,27 +2637,10 @@ async function handleTeamRelease(args: string[], cwd: string): Promise<void> {
   const lines = [outcome.newWorkerCount === 0
     ? `Released ${released}. The team has no workers left; stop it with: omc team shutdown ${teamName}.`
     : `Released ${released}. The other workers keep running.`];
-  if (outcome.returnedTaskIds.length > 0) {
-    const liveWorker = await firstLiveWorker(await readTeamConfig(teamName, cwd), teamName, cwd);
-    for (const taskId of outcome.returnedTaskIds) {
-      if (!liveWorker) {
-        lines.push(`Task ${taskId} has no worker now, and no running worker can take it.`);
-        continue;
-      }
-      const input = JSON.stringify({
-        team_name: teamName,
-        from_worker: 'leader-fixed',
-        to_worker: liveWorker,
-        body: `Claim task ${taskId} and do it.`,
-      });
-      lines.push(
-        `Task ${taskId} has no worker now. Give it to ${liveWorker} with:`,
-        `  omc team api send-message --input '${input}' --json`,
-      );
-    }
-  }
+  lines.push(...await returnedTaskLines(teamName, cwd, outcome.returnedTaskIds));
   for (const kept of outcome.keptWorktrees) {
     lines.push(`Kept its worktree with unsaved work: ${kept.path} (${kept.reason})`);
+    if (kept.branch) lines.push(`Its branch ${kept.branch} holds that work. Merge it by hand.`);
   }
   lines.push(`Record: ${outcome.releaseRecordPath}`);
   console.log(lines.join('\n'));
@@ -2519,7 +2654,41 @@ function releaseRefusalText(teamName: string, workerName: string, code: string):
     return `Release of ${stale} is unfinished. Run: omc team release ${teamName} ${stale}`;
   }
   const text = teamCommandErrorText(code, { team: teamName, worker: workerName, command: 'release' });
-  return text === code ? `${workerName} was not released: ${code}. Run the same command again.` : text;
+  if (text !== code) return text;
+  // The pane is closed before the tasks are returned and the release record is written, so these failures leave the worker stopped.
+  if (/^(task_release_failed|release_record_failed):/.test(code)) {
+    return `${workerName} is stopped, but its release is not finished: ${code}. Run the same command again.`;
+  }
+  // A failed pane cleanup does not prove the provider stopped.
+  if (/^(provider_cleanup_unverified|pane_cleanup_failed):/.test(code)) {
+    return `${workerName} was not released, and it may still be running: ${code}. Check its pane, then run the same command again.`;
+  }
+  return `${workerName} was not released: ${code}. Run the same command again.`;
+}
+
+/** One line per task a release returned to the queue, naming the live worker that can take it, or saying that none can. */
+async function returnedTaskLines(teamName: string, cwd: string, taskIds: string[]): Promise<string[]> {
+  if (taskIds.length === 0) return [];
+  const { readTeamConfig } = await import('../../team/monitor.js');
+  const liveWorker = await firstLiveWorker(await readTeamConfig(teamName, cwd), teamName, cwd);
+  const lines: string[] = [];
+  for (const taskId of taskIds) {
+    if (!liveWorker) {
+      lines.push(`Task ${taskId} has no worker now, and no running worker can take it.`);
+      continue;
+    }
+    const input = JSON.stringify({
+      team_name: teamName,
+      from_worker: 'leader-fixed',
+      to_worker: liveWorker,
+      body: `Claim task ${taskId} and do it.`,
+    });
+    lines.push(
+      `Task ${taskId} has no worker now. Give it to ${liveWorker} with:`,
+      `  omc team api send-message --input '${input}' --json`,
+    );
+  }
+  return lines;
 }
 
 /** The first remaining worker whose provider is proven alive, or undefined when none is. */
@@ -2570,28 +2739,32 @@ async function handleTeamApi(args: string[], cwd: string): Promise<void> {
   try {
     parsedApi = await parseTeamApiArgs(args);
   } catch (error) {
+    // A known operation keeps its name, so the next step names the operation the caller asked for.
+    const failedOperation: TeamApiEnvelope['operation'] = resolveTeamApiOperation(args[0] || '') ?? 'unknown';
+    const parseFailure = {
+      ok: false as const,
+      operation: failedOperation,
+      error: {
+        code: 'invalid_input',
+        message: error instanceof Error ? error.message : String(error),
+      },
+    };
+    const parseNext = teamApiNextStep(failedOperation, parseFailure);
     if (wantsJson) {
-      const parseFailure = {
-        ok: false as const,
-        operation: 'unknown' as const,
-        error: {
-          code: 'invalid_input',
-          message: error instanceof Error ? error.message : String(error),
-        },
-      };
-      const parseNext = teamApiNextStep('unknown', parseFailure);
       console.log(JSON.stringify({
         ...jsonBase,
         ok: false,
         command: 'omc team api',
-        operation: 'unknown',
+        operation: failedOperation,
         error: parseFailure.error,
         ...(parseNext ? { next: parseNext } : {}),
       }));
-      process.exitCode = 1;
-      return;
+    } else {
+      console.error(parseFailure.error.message);
+      if (parseNext) console.error(`next: ${parseNext}`);
     }
-    throw error;
+    process.exitCode = 1;
+    return;
   }
 
   // A worker with an SSH agent socket may hold a dead link to it: repoint it before the call. The config is the leader's, since a
@@ -2865,6 +3038,17 @@ export async function teamCommand(args: string[]): Promise<void> {
     return;
   }
 
+  // omc team remote-attach --spec <file>: hidden, the panel program of a remote worker
+  if (subcommand === 'remote-attach') {
+    try {
+      await handleTeamRemoteAttach(args.slice(1), cwd);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
+    return;
+  }
+
   // omc team takeover <team-name> [--confirm <id>] [--json]
   if (subcommand === 'takeover') {
     try {
@@ -2913,6 +3097,14 @@ export async function teamCommand(args: string[]): Promise<void> {
   // omc team hooks status | install codex|cursor | remove codex|cursor. `hooks` is a subcommand only with one of these actions.
   if (subcommand === 'hooks' && HOOKS_ACTIONS.has((args[1] ?? '').toLowerCase())) {
     await handleTeamHooks(args.slice(1));
+    return;
+  }
+
+  // A subcommand after leading flags (`omc team --json show x`) is refused: the default start would take it for a task.
+  const misplaced = subcommandAfterLeadingFlags(args);
+  if (misplaced) {
+    console.error(`Put "${misplaced}" first and its flags after it, for example: omc team ${misplaced} <team-name> [--json]`);
+    process.exitCode = 1;
     return;
   }
 

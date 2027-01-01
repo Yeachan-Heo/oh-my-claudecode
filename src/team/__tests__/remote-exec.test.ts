@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
+import { randomUUID } from 'crypto';
 import {
   chmodSync,
   existsSync,
@@ -15,24 +16,30 @@ import {
 } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
+import { fileURLToPath } from 'url';
 import { acquireSlot, REMOTE_SLOT_LIMIT, releaseSlot, setGrantOp } from '../../../scripts/lib/remote-runs.mjs';
+import { buildStartupInboxTrigger } from '../runtime-v2.js';
 import { readJsonObjectOrNull, writeJsonAtomic } from '../remote-files.js';
 import { omcCommandScript, type RemoteExecOptions, runRemoteExec } from '../remote-exec.js';
 import { remoteWorkerDir, workerStateRoot } from '../remote-host-store.js';
 import { type RemoteWorkerSpec, remoteWorkerId } from '../remote-protocol.js';
+import type { StartupScreen } from '../tmux-session.js';
 
 const TEAM = 'team-a';
 const WORKER = 'w1';
 const GRANT = 'grant-a';
-const ATTEMPT = 'attempt-1';
+/** Unique per run: a stop signals every process that carries the launch attempt, so two test files must not share one. */
+const ATTEMPT = `attempt-${randomUUID()}`;
 const ID = remoteWorkerId(TEAM, WORKER, 'instance-1');
 const CLI = '/opt/omc/bridge/cli.cjs';
 const ENV_KEYS = ['OMC_HOME', 'HOME', 'USERPROFILE', 'CODEX_HOME'] as const;
 const FAKE_TIMERS = ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] as const;
-/** A bound for waiting on a child process. It only ends a wait that never completes; no expectation depends on its length. */
-const WAIT_MS = 30_000;
-/** An agent that ignores the stop signals, as a stuck agent does: only SIGKILL ends it. */
-const STUCK_AGENT = "trap '' TERM HUP\nwhile :; do sleep 1; done";
+/**
+ * A bound for one wait on a child process. It only ends a wait that never completes; no expectation depends on its length. It is below the
+ * 30 s test timeout, so one stuck wait names its stage; two waits in a row can together exceed that timeout.
+ */
+const WAIT_MS = 20_000;
+const CORPUS = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pane-frames');
 const savedEnv = new Map<string, string | undefined>();
 
 let root: string;
@@ -95,6 +102,14 @@ function writeStart(attempt: string): void {
   writeJsonAtomic(join(home, 'start.json'), { launch_attempt_id: attempt });
 }
 
+/**
+ * An agent that ignores the stop signals, as a stuck agent does: only SIGKILL ends it. It writes `ready` once its trap is set, and one
+ * line to `received` for each stop signal it gets, so a test can wait for the SIGTERM before it moves the fake clock to the SIGKILL.
+ */
+function stuckAgent(ready: string, received: string): string {
+  return `RECEIVED='${received}'\ntrap 'echo stop >> "$RECEIVED"' TERM HUP\n: > '${ready}'\nwhile :; do sleep 1; done`;
+}
+
 /** An agent program: a shell script that ignores the arguments of the launch. */
 function agentScript(name: string, body: string): string {
   const path = join(root, 'agents', name);
@@ -104,10 +119,34 @@ function agentScript(name: string, body: string): string {
   return path;
 }
 
+/** A screen that answers each read with the next capture (the last one repeats), and records every action taken on it. */
+function fakeScreen(captures: string[]): { screen: StartupScreen; actions: string[] } {
+  const actions: string[] = [];
+  let reads = 0;
+  const screen: StartupScreen = {
+    provider: 'claude',
+    label: 'session=fake',
+    read: async () => {
+      const captured = captures[Math.min(reads, captures.length - 1)]!;
+      reads += 1;
+      return { ok: true, captured };
+    },
+    type: async (text) => {
+      actions.push(`type:${text}`);
+    },
+    key: async (key) => {
+      actions.push(`key:${key}`);
+    },
+  };
+  return { screen, actions };
+}
+
+/** The options of a run whose agent is `program`. The screen is an idle Claude prompt, unless a test gives its own. */
 function optionsFor(program: string, extra: Partial<RemoteExecOptions> = {}): RemoteExecOptions {
   return {
     cli: CLI,
     deps: { resolveBinary: () => program, installPushGuard: () => ({}) },
+    screen: fakeScreen(['❯ ']).screen,
     ...extra,
   };
 }
@@ -157,6 +196,10 @@ function processGone(pid: number): boolean {
 
 function processGroupOf(pid: number): string {
   return execFileSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8' }).trim();
+}
+
+function parentOf(pid: number): number {
+  return Number(execFileSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' }).trim());
 }
 
 describe('omcCommandScript', () => {
@@ -302,24 +345,36 @@ describe.skipIf(process.platform === 'win32')('runRemoteExec', () => {
 
   it('kills an agent that ignores SIGTERM and SIGHUP when its grant is revoked', async () => {
     vi.useFakeTimers({ toFake: [...FAKE_TIMERS] });
-    const running = runRemoteExec(home, optionsFor(agentScript('stuck', STUCK_AGENT)));
-    await waitFor(() => runRecord() !== null, 'the run record');
+    const ready = join(root, 'stuck.ready');
+    const received = join(root, 'stuck.received');
+    const running = runRemoteExec(home, optionsFor(agentScript('stuck', stuckAgent(ready, received))));
+    await waitFor(() => existsSync(ready), 'the agent to set its traps');
 
     process.emit('SIGTERM', 'SIGTERM');
-    // Past the SIGKILL timer of the stop. Nothing before SIGKILL can end the agent.
+    // The SIGTERM follows the listing of the descendants, which runs on real timers: the SIGKILL timer is moved only after it arrived.
+    await waitFor(() => existsSync(received), 'the agent to receive SIGTERM');
     vi.advanceTimersByTime(10_000);
     await running;
 
+    expect(readFileSync(received, 'utf8')).toBe('stop\n');
     expect(exitRecord()).toEqual({ code: null, reason: 'terminated' });
     expect(slotFiles()).toEqual([]);
   });
 
   it('kills an agent that ignores SIGTERM and SIGHUP when the leader has gone', async () => {
     vi.useFakeTimers({ toFake: [...FAKE_TIMERS] });
-    const running = runRemoteExec(home, optionsFor(agentScript('stuck', STUCK_AGENT), { contactLimitMs: 2_000, checkMs: 100 }));
+    const ready = join(root, 'stuck.ready');
+    const received = join(root, 'stuck.received');
+    const program = agentScript('stuck', stuckAgent(ready, received));
+    const running = runRemoteExec(home, optionsFor(program, { contactLimitMs: 2_000, checkMs: 100 }));
+    // The spawn handler sets the contact check and then writes run.json. The agent can set its traps before that handler runs,
+    // and a clock moved that early would never reach the check.
     await waitFor(() => runRecord() !== null, 'the run record');
+    await waitFor(() => existsSync(ready), 'the agent to set its traps');
 
-    // The leader is gone after 2 s of fake time; the SIGKILL timer starts at that stop and fires within this advance.
+    // The leader is gone after 2 s of fake time. The stop sends SIGTERM once the listing has run; the SIGKILL timer is moved after that.
+    vi.advanceTimersByTime(2_500);
+    await waitFor(() => existsSync(received), 'the agent to receive SIGTERM');
     vi.advanceTimersByTime(10_000);
     await running;
 
@@ -336,7 +391,7 @@ describe.skipIf(process.platform === 'win32')('runRemoteExec', () => {
     await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim() !== '', 'the descendant');
     const descendant = Number(readFileSync(pidFile, 'utf8').trim());
     try {
-      expect(processGroupOf(descendant)).not.toBe(processGroupOf(process.pid));
+      await waitFor(() => processGroupOf(descendant) !== processGroupOf(process.pid), 'the descendant to start a group of its own');
 
       process.emit('SIGTERM', 'SIGTERM');
       await running;
@@ -345,6 +400,29 @@ describe.skipIf(process.platform === 'win32')('runRemoteExec', () => {
       expect(exitRecord()).toEqual({ code: null, reason: 'terminated' });
     } finally {
       if (!processGone(descendant)) process.kill(descendant, 'SIGKILL');
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('stops a process of the agent whose parent ended before the stop', async () => {
+    const orphanFile = join(root, 'orphan.pid');
+    const agentFile = join(root, 'agent.pid');
+    // The background job is a child of a subshell that ends before the agent continues, so the job is re-parented; the agent then
+    // writes its pid and becomes the sleep. Only the launch attempt in its environment ties the job to this agent.
+    const program = agentScript('orphans', `( sleep 1000 & echo $! > '${orphanFile}' )\necho $$ > '${agentFile}'\nexec sleep 1000`);
+    const running = runRemoteExec(home, optionsFor(program));
+    await waitFor(() => existsSync(agentFile) && readFileSync(agentFile, 'utf8').trim() !== '', 'the agent');
+    const agent = Number(readFileSync(agentFile, 'utf8').trim());
+    const orphan = Number(readFileSync(orphanFile, 'utf8').trim());
+    try {
+      expect(parentOf(orphan)).not.toBe(agent);
+
+      process.emit('SIGTERM', 'SIGTERM');
+      await running;
+
+      expect(processGone(orphan)).toBe(true);
+      expect(exitRecord()).toEqual({ code: null, reason: 'terminated' });
+    } finally {
+      if (!processGone(orphan)) process.kill(orphan, 'SIGKILL');
     }
   });
 
@@ -407,5 +485,86 @@ describe.skipIf(process.platform === 'win32')('runRemoteExec', () => {
     });
     process.emit('SIGTERM', 'SIGTERM');
     await running;
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('runRemoteExec startup command', () => {
+  it('types the leader command once into the ready agent, and marks the run started', async () => {
+    const fake = fakeScreen(['❯ ']);
+    const running = runRemoteExec(home, optionsFor(agentScript('sleeps', 'exec sleep 1000'), { screen: fake.screen }));
+    await waitFor(() => runRecord()?.started === true, 'the started mark');
+
+    expect(fake.actions.filter((action) => action.startsWith('type:'))).toEqual([
+      `type:${buildStartupInboxTrigger(home, TEAM, WORKER, ATTEMPT)}`,
+    ]);
+    process.emit('SIGTERM', 'SIGTERM');
+    await running;
+    expect(exitRecord()).toEqual({ code: null, reason: 'terminated' });
+  });
+
+  it('stops the agent with the name of the dialog that needs the user, and types nothing', async () => {
+    const fake = fakeScreen([readFileSync(join(CORPUS, 'claude/2.1.325/trust.txt'), 'utf8')]);
+    await runRemoteExec(home, optionsFor(agentScript('sleeps', 'exec sleep 1000'), { screen: fake.screen }));
+
+    expect(exitRecord()).toEqual({ code: null, reason: 'claude_directory_consent_required' });
+    expect(fake.actions).toEqual([]);
+    expect(runRecord()).not.toHaveProperty('started');
+    expect(slotFiles()).toEqual([]);
+  });
+
+  it('starts a prompt-mode agent without a command, and records it started at once', async () => {
+    writeSpec({ agent: 'gemini' });
+    const fake = fakeScreen(['❯ ']);
+    const running = runRemoteExec(home, optionsFor(agentScript('sleeps', 'exec sleep 1000'), { screen: fake.screen }));
+    await waitFor(() => runRecord() !== null, 'the run record');
+
+    expect(runRecord()).toMatchObject({ started: true });
+    expect(fake.actions).toEqual([]);
+    process.emit('SIGTERM', 'SIGTERM');
+    await running;
+  });
+
+  it('types one command for each start of the worker, and the command carries the attempt it starts', async () => {
+    const first = fakeScreen(['❯ ']);
+    const running = runRemoteExec(home, optionsFor(agentScript('sleeps', 'exec sleep 1000'), { screen: first.screen }));
+    await waitFor(() => runRecord()?.started === true, 'the first start');
+    process.emit('SIGTERM', 'SIGTERM');
+    await running;
+
+    writeStart('attempt-2');
+    const second = fakeScreen(['❯ ']);
+    const restarted = runRemoteExec(home, optionsFor(agentScript('sleeps', 'exec sleep 1000'), { screen: second.screen }));
+    await waitFor(() => runRecord()?.started === true && runRecord()?.launch_attempt_id === 'attempt-2', 'the second start');
+    process.emit('SIGTERM', 'SIGTERM');
+    await restarted;
+
+    const typed = (actions: string[]): string[] => actions.filter((action) => action.startsWith('type:'));
+    expect(typed(first.actions)).toEqual([`type:${buildStartupInboxTrigger(home, TEAM, WORKER, ATTEMPT)}`]);
+    expect(typed(second.actions)).toEqual([`type:${buildStartupInboxTrigger(home, TEAM, WORKER, 'attempt-2')}`]);
+  });
+
+  it('stops with terminated, and types nothing, when it is stopped before the agent is ready', async () => {
+    let ended = false;
+    const actions: string[] = [];
+    const screen: StartupScreen = {
+      provider: 'claude',
+      label: 'session=fake',
+      read: async () => (ended ? { ok: false, reason: 'provider_exited' } : { ok: true, captured: '' }),
+      type: async (text) => {
+        actions.push(`type:${text}`);
+      },
+      key: async (key) => {
+        actions.push(`key:${key}`);
+      },
+    };
+    const running = runRemoteExec(home, optionsFor(agentScript('sleeps', 'exec sleep 1000'), { screen }));
+    await waitFor(() => runRecord() !== null, 'the run record');
+
+    ended = true;
+    process.emit('SIGTERM', 'SIGTERM');
+    await running;
+
+    expect(exitRecord()).toEqual({ code: null, reason: 'terminated' });
+    expect(actions).toEqual([]);
   });
 });

@@ -49,7 +49,7 @@ async function serveVoice(options: VoiceServeOptions): Promise<number> {
     return 1;
   }
   if (config.provider === 'mock') {
-    console.error('omc voice serve: the mock provider does not open a port; set provider in calls.json to a real provider');
+    console.error('omc voice serve: the mock provider does not open a port; set provider to twilio in calls.json');
     return 1;
   }
   const ownerNumber = config.ownerNumber;

@@ -1,10 +1,12 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // @ts-expect-error Lib module is a JS module loaded directly by the tests; it has no declaration file.
 import { teamMailStartBlock } from '../../scripts/lib/team-mail-start.mjs';
+import { omcPrefix } from '../../scripts/lib/team-mail.mjs';
+import { resolveHostPid } from '../../scripts/lib/session-owner.mjs';
 import { leaderProcessOf } from '../team/team-leader.js';
 
 const REPO = join(__dirname, '..', '..');
@@ -15,6 +17,35 @@ const OTHER_SESSION = 'team-mail-other-session';
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
+
+// Fixtures read a leader record with this limit. On Windows the start identity is read through PowerShell, whose cold start can take longer
+// than the hook probe limit (PROCESS_START_PROBE_TIMEOUT_MS). A read that times out leaves the record undefined, and the test then fails
+// before the code under test runs.
+const LARGE_BUDGET_MS = 60_000;
+
+/** A process that stays alive until stop(): the leader process of a team of another session. */
+interface Sleeper {
+  pid: number;
+  stop(): void;
+}
+
+function startSleeper(): Promise<Sleeper> {
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'ignore', windowsHide: true });
+  return new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('spawn', () => {
+      if (child.pid === undefined) reject(new Error('The sleeper process has no pid'));
+      else resolve({ pid: child.pid, stop: () => { child.kill(); } });
+    });
+  });
+}
+
+/** The leader record of a live process, read with LARGE_BUDGET_MS. */
+function leaderRecordOf(pid: number): Record<string, unknown> {
+  const leader = leaderProcessOf(pid, LARGE_BUDGET_MS);
+  if (leader === undefined) throw new Error('The start identity of the leader process cannot be read');
+  return { ...leader };
+}
 
 interface Team {
   name: string;
@@ -298,9 +329,10 @@ describe.each(['script', 'template'] as const)('%s team mail at session start', 
       messages: [report('r-1', ago(HOUR))],
     });
 
+    const prefix = omcPrefix(observedEnv());
     const context = runHook(hook, project, observedEnv(), 'startup');
     expect(context).toContain(
-      'asleep-other (1 unread report, oldest 1h, asleep; to continue it here: omc team takeover asleep-other, then omc team wake asleep-other)',
+      `asleep-other (1 unread report, oldest 1h, asleep; to continue it here: ${prefix} team takeover asleep-other, then ${prefix} team wake asleep-other)`,
     );
   });
 
@@ -312,38 +344,53 @@ describe.each(['script', 'template'] as const)('%s team mail at session start', 
       messages: [report('r-1', ago(5 * MINUTE))],
     });
 
+    const prefix = omcPrefix(observedEnv());
     const context = runHook(hook, project, observedEnv(), 'startup');
-    expect(context).toContain('asleep-own (1 unread report, oldest 5m, asleep; to wake it: omc team wake asleep-own)');
+    expect(context).toContain(`asleep-own (1 unread report, oldest 5m, asleep; to wake it: ${prefix} team wake asleep-own)`);
+  });
+});
+
+// The leader module is a contract of each hook, not a timing: a hook without it reads every other-session leader as unknown. The hook reads the
+// module from its own place (the build beside the script, or the plugin root of the template), so each source is checked.
+describe.each(['script', 'template'] as const)('%s hook passes the leader module to the team-mail block', (kind) => {
+  it('passes the plugin build of team-leader.js as leaderModule', () => {
+    const source = readFileSync(kind === 'template' ? TEMPLATE_HOOK : SCRIPT_HOOK, 'utf8');
+    const start = source.indexOf('teamMailStartBlock({');
+    expect(start).toBeGreaterThanOrEqual(0);
+    const call = source.slice(start, source.indexOf('});', start));
+    expect(call).toMatch(/leaderModule:[^\n]*team-leader\.js/);
   });
 });
 
 // The leader reading called directly, with a budget the child cannot run out of: alive and dead do not depend on how fast the machine starts it.
 describe('team mail leader reading at session start', () => {
-  const LARGE_BUDGET_MS = 60_000;
   const LEADER_MODULE = join(REPO, 'dist', 'team', 'team-leader.js');
   let root: string;
   let project: string;
+  let sleeper: Sleeper | undefined;
 
   interface StartBlock {
     full: string;
     teams: string[];
   }
 
-  beforeEach(() => {
+  beforeEach(async () => {
     root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-team-mail-reading-')));
     project = join(root, 'project');
     mkdirSync(project, { recursive: true });
+    sleeper = await startSleeper();
   });
 
   afterEach(() => {
+    sleeper?.stop();
+    sleeper = undefined;
     rmSync(root, { recursive: true, force: true });
   });
 
-  /** The leader record this test process would be recorded with: observed alive while the test runs. */
+  /** The leader record of a live process of the test's own, alive while the test runs. Not the test process: a hook started by the test has it as its host. */
   function liveLeader(): Record<string, unknown> {
-    const leader = leaderProcessOf(process.pid);
-    if (leader === undefined) throw new Error('The start identity of the test process cannot be read');
-    return { ...leader };
+    if (sleeper === undefined) throw new Error('The sleeper process is not running');
+    return leaderRecordOf(sleeper.pid);
   }
 
   /** A leader record whose process has already exited: observed dead. */
@@ -399,5 +446,20 @@ describe('team mail leader reading at session start', () => {
     });
 
     expect(startBlock(1)?.full).toContain('budget-spent (1 unread report, oldest 1h, led by another session)');
+  });
+
+  it('shows at once a team of another session whose leader is an earlier session of this Claude, with the takeover command', () => {
+    // The host is the process that resolveHostPid names for this env; the block reads the same host, so the record matches it.
+    const host = resolveHostPid({});
+    writeTeam(project, {
+      name: 'earlier-session',
+      leaderSession: OTHER_SESSION,
+      leaderProcess: leaderRecordOf(host),
+      messages: [report('r-1', ago(5 * MINUTE))],
+    });
+
+    expect(startBlock(LARGE_BUDGET_MS)?.full).toContain(
+      'earlier-session (1 unread report, oldest 5m, led by an earlier session of this Claude; to lead it here: omc team takeover earlier-session)',
+    );
   });
 });

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProviderStateRecord } from '../../../team/provider-state.js';
 import type { TeamSnapshotV2 } from '../../../team/runtime-v2.js';
+import type { RemoteLinkRecord } from '../../../team/remote-link.js';
 import type { TeamConfig, TeamTask, WorkerInfo } from '../../../team/types.js';
 
 const runtimeV2Mocks = vi.hoisted(() => ({
@@ -13,6 +14,18 @@ const monitorMocks = vi.hoisted(() => ({
     instance_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
   })),
 }));
+
+const remoteLinkMocks = vi.hoisted(() => ({
+  readRemoteLink: vi.fn(async (): Promise<RemoteLinkRecord | null> => null),
+}));
+
+vi.mock('../../../team/remote-link.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../team/remote-link.js')>();
+  return {
+    ...actual,
+    readRemoteLink: remoteLinkMocks.readRemoteLink,
+  };
+});
 
 vi.mock('../../../team/runtime-v2.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../team/runtime-v2.js')>();
@@ -388,5 +401,49 @@ describe('teamCommand status attention lines', () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it('prints the link of a remote worker after its worker line, with the local time of the state', async () => {
+    const since = new Date(2027, 0, 1, 12, 3).toISOString();
+    runtimeV2Mocks.monitorTeamV2.mockResolvedValue(snapshotOf(
+      [worker({ name: 'worker-2', assignedTasks: ['2'] })],
+      [task('2', 'in_progress', { owner: 'worker-2' })],
+    ));
+    monitorMocks.readTeamConfig.mockResolvedValueOnce({
+      instance_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      workers: [workerInfo('worker-2')],
+    });
+    remoteLinkMocks.readRemoteLink.mockResolvedValueOnce({
+      host: 'build',
+      state: 'reconnecting',
+      since,
+      launch_attempt_id: 'attempt-1',
+      fetched_head: null,
+      last_error: null,
+    });
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['status', 'fix-the-bug']);
+
+    const lines = logSpy.mock.calls.flat() as string[];
+    const workerIndex = lines.findIndex((line) => line.startsWith('worker=worker-2 '));
+    expect(lines[workerIndex + 1]).toBe('worker-2 @build: reconnecting since 12:03');
+  });
+
+  it('prints no link line for a worker that has no remote link', async () => {
+    runtimeV2Mocks.monitorTeamV2.mockResolvedValue(snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'] })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    ));
+    monitorMocks.readTeamConfig.mockResolvedValueOnce({
+      instance_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      workers: [workerInfo('worker-1')],
+    });
+    const { teamCommand } = await import('../team.js');
+
+    await teamCommand(['status', 'fix-the-bug']);
+
+    expect(remoteLinkMocks.readRemoteLink).toHaveBeenCalledWith('fix-the-bug', 'worker-1', expect.any(String));
+    expect((logSpy.mock.calls.flat() as string[]).some((line) => /^worker-1 @/.test(line))).toBe(false);
   });
 });

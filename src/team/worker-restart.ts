@@ -3,6 +3,7 @@ import { containerRuntimeOfBinary } from './container-launch.js';
 import { assertHostRecordedLaunch, recordContainerLaunch } from './container-launch-record.js';
 import { removeWorkerContainer } from './model-contract.js';
 import { readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
+import { isRemoteLaunch, parkRemoteWorker } from './remote-launch.js';
 import { resolveRuntimeCliPath } from './runtime-owner-client.js';
 import type { TeamConfig, WorkerInfo, WorkerLaunchDescriptor } from './types.js';
 import { withTeamInstanceLifecycleLock } from './team-instance.js';
@@ -29,12 +30,15 @@ export type WorkerRestartError =
 
 export type WorkerRestartResult = { ok: true } | { ok: false; error: WorkerRestartError };
 
-/** The only worker fields a restart may replace. */
+/** The only worker fields a restart may change. */
 export type WorkerLaunchChange = Partial<{
-  launch_descriptor: WorkerInfo['launch_descriptor'];
   cli_home: CliHome;
-  assigned_tasks: string[];
-}>;
+  /** Task ids added to the assigned tasks that the config holds under the lock. */
+  add_assigned_tasks: string[];
+}> & {
+  /** The new launch, and the launch it replaces as the caller read it (undefined when the worker had none). */
+  launch?: { from: WorkerInfo['launch_descriptor']; to: WorkerLaunchDescriptor };
+};
 
 const STOP_VERIFY_TIMEOUT_MS = 10_000;
 const STOP_VERIFY_INTERVAL_MS = 200;
@@ -108,13 +112,15 @@ async function waitForProviderDeath(attempt: WorkerLaunchAttempt): Promise<boole
 
 /**
  * Stops the provider of one worker and returns only once its launch receipt proves it dead.
+ * A remote worker's agent runs on its host, so the host stops it before the panel is killed; a host that does not
+ * confirm that, or reports the worker missing, leaves the panel running.
  * Refuses while the team is busy or shutting down, and when the provider state is unknown.
  */
 export async function stopWorkerProvider(
   teamName: string,
   cwd: string,
   config: TeamConfig,
-  worker: ProviderLivenessWorker,
+  worker: WorkerInfo,
 ): Promise<WorkerRestartResult> {
   const fresh = await readRevisionedTeamConfig(teamName, cwd);
   if (!fresh) return { ok: false, error: 'team_not_found' };
@@ -124,6 +130,18 @@ export async function stopWorkerProvider(
   const attempt = await loadWorkerAttempt(teamName, cwd, config.instance_id, worker);
   if (!attempt) return { ok: false, error: 'worker_liveness_unknown' };
   const liveness = await observeWorkerLaunchProvider(attempt);
+  if (liveness !== 'alive' && liveness !== 'dead') return { ok: false, error: 'worker_liveness_unknown' };
+
+  // Parked only once the panel state is known: an unknown state leaves the host untouched.
+  if (worker.remote) {
+    try {
+      const parked = await parkRemoteWorker(worker, { teamName, cwd: config.leader_cwd ?? cwd });
+      if (parked.missing) return { ok: false, error: 'worker_stop_unverified' };
+    } catch {
+      return { ok: false, error: 'worker_stop_unverified' };
+    }
+  }
+
   if (liveness === 'dead') {
     // A dead runtime client does not prove that its container stopped, so the container is removed here too.
     try {
@@ -133,7 +151,6 @@ export async function stopWorkerProvider(
     }
     return { ok: true };
   }
-  if (liveness !== 'alive') return { ok: false, error: 'worker_liveness_unknown' };
 
   // A refused fence or an unverified termination is left to the death check below.
   try {
@@ -154,6 +171,8 @@ function registryAccepts(
   leaderCwd: string,
   descriptor: WorkerLaunchDescriptor,
 ): boolean {
+  // The panel of a remote worker has no container launch record. Its recovery accepts it by its spec path, and so does this check.
+  if (isRemoteLaunch(descriptor, teamName, workerName, leaderCwd)) return true;
   try {
     assertHostRecordedLaunch(descriptor, teamName, workerName, leaderCwd);
     return true;
@@ -162,14 +181,21 @@ function registryAccepts(
   }
 }
 
+/** Whether two launches are the same descriptor. Two missing launches are the same. */
+function sameLaunch(a: WorkerLaunchDescriptor | undefined, b: WorkerLaunchDescriptor | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 /**
- * Writes the launch fields of one worker under the config revision check, retrying a stale revision.
- * A launch change is refused when the worker has a current launch that the registry does not accept and the registry does not
- * accept the change either. A container change is recorded before each config write: next to the current launch when the
- * registry accepts it, or alone when the worker has no current launch. So a failed or refused config write leaves the
- * current launch accepted. The config write is the only write that changes the config. After it lands, the change is recorded
- * alone, which drops the replaced launch from the registry. A failure of that last record leaves the result ok: the record
- * before the config write already accepts the change.
+ * Writes the launch and the assigned tasks of one worker under the config revision check, retrying a stale revision.
+ * The config and the registry are read under the lock in every attempt. A launch change is refused before anything is recorded
+ * or written: with stale_state_revision when the config no longer holds the launch the caller read, and with
+ * launch_descriptor_unresolvable when the registry does not accept that launch. A container change is recorded before each config
+ * write: next to the current launch, or alone when the worker has none. So a failed or refused config write leaves the current
+ * launch accepted. After the config write lands, the change is recorded alone, which drops the replaced launch from the registry.
+ * A failure of that last record leaves the result ok: the record before the config write already accepts the change.
+ * Assigned tasks are added to the list the config holds in that attempt, so a write made since the caller read is kept.
  */
 async function commitWorkerLaunch(
   teamName: string,
@@ -177,7 +203,7 @@ async function commitWorkerLaunch(
   workerName: string,
   change: WorkerLaunchChange,
 ): Promise<WorkerRestartResult> {
-  const launched = change.launch_descriptor;
+  const launched = change.launch?.to;
   const containerChange = launched && containerRuntimeOfBinary(launched.binary) !== undefined ? launched : undefined;
   for (let attempt = 0; attempt < UPDATE_LAUNCH_ATTEMPTS; attempt += 1) {
     const current = await readRevisionedTeamConfig(teamName, cwd);
@@ -188,12 +214,10 @@ async function commitWorkerLaunch(
     if (!existing) return { ok: false, error: 'worker_not_found' };
     const leaderCwd = current.config.leader_cwd ?? cwd;
 
-    // The config is writable from inside a container, so a launch change is checked against the config read in this attempt.
     const oldDescriptor = existing.launch_descriptor;
-    let currentAccepted = false;
-    if (launched && oldDescriptor) {
-      currentAccepted = registryAccepts(teamName, workerName, leaderCwd, oldDescriptor);
-      if (!currentAccepted && !registryAccepts(teamName, workerName, leaderCwd, launched)) {
+    if (change.launch) {
+      if (!sameLaunch(oldDescriptor, change.launch.from)) return { ok: false, error: 'stale_state_revision' };
+      if (oldDescriptor && !registryAccepts(teamName, workerName, leaderCwd, oldDescriptor)) {
         return { ok: false, error: 'launch_descriptor_unresolvable' };
       }
     }
@@ -201,7 +225,7 @@ async function commitWorkerLaunch(
       try {
         if (oldDescriptor === undefined) {
           recordContainerLaunch(leaderCwd, teamName, workerName, containerChange);
-        } else if (currentAccepted) {
+        } else {
           recordContainerLaunch(leaderCwd, teamName, workerName, containerChange, oldDescriptor);
         }
       } catch {
@@ -209,11 +233,14 @@ async function commitWorkerLaunch(
       }
     }
 
+    const assignedTasks = change.add_assigned_tasks
+      ? [...new Set([...change.add_assigned_tasks, ...existing.assigned_tasks])]
+      : undefined;
     const worker: WorkerInfo = {
       ...existing,
       ...(launched ? { launch_descriptor: launched } : {}),
       ...(change.cli_home ? { cli_home: change.cli_home } : {}),
-      ...(change.assigned_tasks ? { assigned_tasks: change.assigned_tasks } : {}),
+      ...(assignedTasks ? { assigned_tasks: assignedTasks } : {}),
     };
     const next: TeamConfig = {
       ...current.config,
@@ -241,7 +268,7 @@ async function commitWorkerLaunch(
 }
 
 /**
- * Replaces the launch fields of one worker under the team lifecycle lock. Lock timeouts propagate to the caller.
+ * Changes the launch and the assigned tasks of one worker under the team lifecycle lock. Lock timeouts propagate to the caller.
  */
 export async function updateWorkerLaunch(
   teamName: string,

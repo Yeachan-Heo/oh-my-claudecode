@@ -6,11 +6,11 @@ vi.mock('child_process', async (importOriginal) => {
 });
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();
-  return { ...actual, openSync: vi.fn(actual.openSync), unlinkSync: vi.fn(actual.unlinkSync), renameSync: vi.fn(actual.renameSync) };
+  return { ...actual, openSync: vi.fn(actual.openSync), unlinkSync: vi.fn(actual.unlinkSync), renameSync: vi.fn(actual.renameSync), linkSync: vi.fn(actual.linkSync) };
 });
 import { execFileSync, spawn } from 'child_process';
 import * as childProcess from 'child_process';
-import { mkdirSync, rmSync, existsSync, readFileSync, readlinkSync, statSync, writeFileSync, utimesSync } from 'fs';
+import { mkdirSync, rmSync, existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync, utimesSync } from 'fs';
 import * as fsModule from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -34,7 +34,7 @@ describe('file-lock', () => {
 
   beforeEach(() => {
     testDir = join(
-      tmpdir(),
+      realpathSync.native(tmpdir()),
       `file-lock-test-${Date.now()}-${Math.random().toString(36).slice(2)}`,
     );
     mkdirSync(testDir, { recursive: true });
@@ -135,6 +135,31 @@ describe('file-lock', () => {
         expect(readFileSync(lockPath, 'utf-8')).toBe(freshPayload);
       } finally {
         spy.mockRestore();
+      }
+    });
+
+    it('should keep a dead-owner lock replaced after its payload was judged when hard links are unavailable', () => {
+      const lockPath = join(testDir, 'test.lock');
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() - 60_000 }));
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, oldTime, oldTime);
+      const freshPayload = JSON.stringify({ pid: process.pid, timestamp: Date.now() });
+      const spy = vi.spyOn(platform, 'isProcessAlive').mockImplementation(() => {
+        writeFileSync(lockPath, freshPayload);
+        return false;
+      });
+      const linkMock = fsModule.linkSync as unknown as ReturnType<typeof vi.fn>;
+      const actualLink = linkMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      linkMock.mockImplementation(() => {
+        throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+      });
+      try {
+        expect(acquireFileLockSync(lockPath, { staleLockMs: 1000 })).toBeNull();
+        expect(readFileSync(lockPath, 'utf-8')).toBe(freshPayload);
+        expect(readdirSync(testDir)).toEqual(['test.lock']);
+      } finally {
+        spy.mockRestore();
+        linkMock.mockImplementation(actualLink);
       }
     });
 

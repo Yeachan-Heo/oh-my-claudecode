@@ -114,6 +114,7 @@ beforeEach(() => {
   vi.stubEnv('OMC_GBRAIN_BIN', bin);
   vi.stubEnv('CLAUDE_PROJECT_DIR', '');
   vi.stubEnv('OMC_SECURITY', '');
+  vi.stubEnv('OMC_MEMORY_PUBLISH_NOTION', '');
   clearSecurityConfigCache();
   vi.spyOn(console, 'log').mockImplementation(() => {});
   vi.spyOn(console, 'error').mockImplementation(() => {});

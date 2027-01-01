@@ -90,14 +90,16 @@ export function installedVersion(agent: BuiltinAgentType, result: CliProbeResult
 
 /**
  * Checks the agents used in the last 30 days, and stores their versions. An agent that is not installed, or that is no
- * longer used, loses its entry. A source that cannot be read keeps the previous entry.
+ * longer used, loses its entry. A source that cannot be read keeps the previous entry. Returns the installed agents whose
+ * version could not be checked, so the caller can say so; the check itself does not fail.
  */
-export async function runAgentCliCheck(options: AgentCliCheckOptions = {}): Promise<void> {
+export async function runAgentCliCheck(options: AgentCliCheckOptions = {}): Promise<BuiltinAgentType[]> {
   const { env = process.env, now = Date.now(), probe = probeTeamCli, release = defaultReleaseDeps, force = false, agents } = options;
-  if (!force && !agentCliUpdateCheckEnabled(env)) return;
+  if (!force && !agentCliUpdateCheckEnabled(env)) return [];
   const targets = agents ? [...agents] : checkTargets(readAgentCliUpdateState(), now);
   // Null means not installed: the entry is removed. A missing key means the probe or the source failed: the entry stays.
   const results: Record<string, AgentCliVersions | null> = {};
+  const unchecked: BuiltinAgentType[] = [];
   for (const agent of targets) {
     const probed = probe(agent);
     if (!probed.found) {
@@ -105,15 +107,22 @@ export async function runAgentCliCheck(options: AgentCliCheckOptions = {}): Prom
       continue;
     }
     const installed = installedVersion(agent, probed);
-    if (installed === undefined) continue;
+    if (installed === undefined) {
+      unchecked.push(agent);
+      continue;
+    }
     let latest: string | undefined;
     try {
       // latestRelease picks the opencode package by the core version, so a prerelease of 2.0.0 gets the 2.x package.
       latest = await latestRelease(agent, installed.replace(/-.*$/, ''), release);
     } catch {
+      latest = undefined;
+    }
+    if (latest === undefined) {
+      unchecked.push(agent);
       continue;
     }
-    if (latest !== undefined) results[agent] = { installed, latest };
+    results[agent] = { installed, latest };
   }
   updateAgentCliUpdateState((current) => {
     const agents: Record<string, AgentCliVersions> = {};
@@ -123,6 +132,7 @@ export async function runAgentCliCheck(options: AgentCliCheckOptions = {}): Prom
     }
     return { ...current, agents };
   });
+  return unchecked;
 }
 
 /**

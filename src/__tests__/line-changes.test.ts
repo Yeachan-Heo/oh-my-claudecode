@@ -138,6 +138,19 @@ describe('undoChange', () => {
     expect(undoChange('A\n', hunks, later)).toEqual({ ok: true, text: 'A\n' });
   });
 
+  it('takes a change back when the later changes that followed it cancel out on the text', () => {
+    // 'B' is added, 'ZZ' replaces it, then 'Q' is added. Taking back 'ZZ' and then 'Q' leaves the text as it was right
+    // after 'B', so 'B' is taken back where it stands.
+    const t0 = 'A\n';
+    const t1 = 'A\nB\n';
+    const t2 = 'A\nZZ\n';
+    const t3 = 'A\nZZ\nQ\n';
+    const t4 = 'A\nB\nQ\n';
+    const t5 = 'A\nB\n';
+    const later = [lineHunks(t1, t2), lineHunks(t2, t3), lineHunks(t3, t4), lineHunks(t4, t5)];
+    expect(undoChange(t5, lineHunks(t0, t1), later)).toEqual({ ok: true, text: 'A\n' });
+  });
+
   it('finds the added line by its place when the same line occurs again', () => {
     const before = 'Y\nB\nY\nA';
     const after = 'Y\nA\nY\nA';

@@ -648,8 +648,7 @@ describe('deriveWorkerAttention', () => {
     },
   );
 
-  // Passes on the previous code too: lastStatusMs clamps a future report time to now.
-  it('not_reporting row: a report time in the future is cut to now', () => {
+  it('not_reporting row: a report time in the future is kept as written', () => {
     const snapshot = snapshotOf(
       [
         worker({
@@ -669,7 +668,7 @@ describe('deriveWorkerAttention', () => {
         worker: 'worker-6',
         kind: 'not_reporting',
         reason: 'no meaningful turn progress and pane is idle at prompt',
-        since: new Date(NOW).toISOString(),
+        since: minutesAgo(-30),
         task_ids: ['7'],
         key: 'not_reporting:worker-6:no_meaningful_turn_progress',
       },
@@ -790,7 +789,7 @@ describe('deriveWorkerAttention: provider state', () => {
         reason: 'the provider returned usage_limit_exceeded',
         since: minutesAgo(4),
         task_ids: ['2'],
-        key: 'provider_error:worker-2:usage_limit_exceeded',
+        key: `provider_error:worker-2:usage_limit_exceeded:${minutesAgo(4)}`,
       },
     ]);
   });
@@ -817,7 +816,7 @@ describe('deriveWorkerAttention: provider state', () => {
         reason,
         since: minutesAgo(4),
         task_ids: ['2'],
-        key: 'provider_error:worker-2:rate_limit',
+        key: `provider_error:worker-2:rate_limit:${minutesAgo(4)}`,
       },
     ]);
   });
@@ -837,6 +836,37 @@ describe('deriveWorkerAttention: provider state', () => {
     expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual(['waiting']);
   });
 
+  it('waiting row: one turn keeps one key, though its record is rewritten', () => {
+    const first = snapshotOf(
+      [worker({ name: 'worker-1', providerState: providerState({ state: 'waiting', turn_id: 'turn-7', updated_at: minutesAgo(3) }) })],
+      [],
+    );
+    const later = snapshotOf(
+      [worker({ name: 'worker-1', providerState: providerState({ state: 'waiting', turn_id: 'turn-7', updated_at: minutesAgo(1) }) })],
+      [],
+    );
+    expect(deriveWorkerAttention(first, { now: NOW }).map((entry) => entry.key)).toEqual(['waiting:worker-1:turn-7']);
+    expect(deriveWorkerAttention(later, { now: NOW }).map((entry) => entry.key)).toEqual(['waiting:worker-1:turn-7']);
+  });
+
+  it('waiting row: a waiting record older than 30 minutes no longer hides the worker other attention', () => {
+    const stale = (waitingMinutes: number) =>
+      snapshotOf(
+        [
+          worker({
+            name: 'worker-1',
+            status: { state: 'blocked', reason: 'needs an API decision', updated_at: minutesAgo(40) },
+            assignedTasks: ['1'],
+            providerState: providerState({ state: 'waiting', reason: 'permission', updated_at: minutesAgo(waitingMinutes) }),
+          }),
+        ],
+        [task('1', 'in_progress', { owner: 'worker-1' })],
+      );
+
+    expect(deriveWorkerAttention(stale(31), { now: NOW }).map((entry) => entry.kind)).toEqual(['blocked']);
+    expect(deriveWorkerAttention(stale(29), { now: NOW }).map((entry) => entry.kind)).toEqual(['waiting']);
+  });
+
   it('a working provider state with a still screen is silent, not not_reporting', () => {
     const snapshot = snapshotOf(
       [worker({ name: 'worker-4', unchangedSince: minutesAgo(31), providerState: providerState({ state: 'working' }), assignedTasks: ['5'] })],
@@ -850,6 +880,106 @@ describe('deriveWorkerAttention: provider state', () => {
         since: minutesAgo(31),
         task_ids: ['5'],
         key: 'silent:worker-4',
+      },
+    ]);
+  });
+});
+
+describe('deriveWorkerAttention: remote link', () => {
+  type RemoteLink = NonNullable<SnapshotWorker['remoteLink']>;
+  const link = (state: RemoteLink['state'], since: string): RemoteLink => ({
+    host: 'build',
+    state,
+    since,
+    launch_attempt_id: 'attempt-1',
+    fetched_head: null,
+    last_error: null,
+  });
+
+  it('gives no entry for a reconnecting link before it has been down for ten minutes', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'], remoteLink: link('reconnecting', minutesAgo(9)) })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('gives one remote_disconnected entry once the link has been down for ten minutes', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'], remoteLink: link('reconnecting', minutesAgo(10)) })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-1',
+        kind: 'remote_disconnected',
+        reason: 'the remote link to build has been down for 10m',
+        since: minutesAgo(10),
+        task_ids: ['1'],
+        key: 'remote_disconnected:worker-1',
+      },
+    ]);
+  });
+
+  it('gives no silent entry for a reconnecting link with a screen still for forty minutes', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'], unchangedSince: minutesAgo(40), remoteLink: link('reconnecting', minutesAgo(5)) })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('gives no not_reporting entry for a reconnecting link, even with a stall reason', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-1',
+          assignedTasks: ['1'],
+          unchangedSince: minutesAgo(40),
+          stallReason: 'no_work_start_evidence',
+          remoteLink: link('reconnecting', minutesAgo(5)),
+        }),
+      ],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('a dead worker with a reconnecting link gives the dead entry', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-1',
+          liveness: 'dead',
+          providerLiveness: 'dead',
+          assignedTasks: ['1'],
+          remoteLink: link('reconnecting', minutesAgo(20)),
+        }),
+      ],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual(['dead']);
+  });
+
+  it('the silence clock starts when a connected link came back, not at the last screen change', () => {
+    const fresh = snapshotOf(
+      [worker({ name: 'worker-1', unchangedSince: minutesAgo(40), assignedTasks: ['1'], remoteLink: link('connected', minutesAgo(5)) })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(fresh, { now: NOW })).toEqual([]);
+
+    const long = snapshotOf(
+      [worker({ name: 'worker-1', unchangedSince: minutesAgo(40), assignedTasks: ['1'], remoteLink: link('connected', minutesAgo(31)) })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(long, { now: NOW })).toEqual([
+      {
+        worker: 'worker-1',
+        kind: 'silent',
+        reason: 'no change on screen for 31m',
+        since: minutesAgo(31),
+        task_ids: ['1'],
+        key: 'silent:worker-1',
       },
     ]);
   });
@@ -901,6 +1031,11 @@ describe('formatWorkerAttention', () => {
   it('writes since=unknown and no duration when the time is missing', () => {
     const entry: WorkerAttention = { worker: 'w', kind: 'dead', reason: 'gone', since: null, task_ids: ['1'], key: 'dead:w:1' };
     expect(formatWorkerAttention(entry, NOW)).toBe('attention worker=w kind=dead tasks=1 since=unknown reason="gone"');
+  });
+
+  it('writes since=unknown and no duration when the time is after now', () => {
+    const entry: WorkerAttention = { worker: 'w', kind: 'not_reporting', reason: 'stalled', since: minutesAgo(-30), task_ids: ['1'], key: 'k' };
+    expect(formatWorkerAttention(entry, NOW)).toBe('attention worker=w kind=not_reporting tasks=1 since=unknown reason="stalled"');
   });
 
   it('turns whitespace into spaces, double quotes into apostrophes, and cuts the reason at 300 characters', () => {

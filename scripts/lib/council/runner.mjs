@@ -156,7 +156,8 @@ export function dispatch({ provider, prompt, cwd, env, timeoutMs = DISPATCH_TIME
       finish({ ok: false, stdout, stderr: String(error.message) });
       return;
     }
-    const registration = registerOwned({ pid: child.pid, kind: 'council', group: !windows });
+    const deadlineAt = new Date(Date.now() + timeoutMs).toISOString();
+    const registration = registerOwned({ pid: child.pid, kind: 'council', group: !windows, deadlineAt });
     timer = setTimeout(() => {
       timedOut = true;
       stderr += `\n[council] killed after ${timeoutMs} ms`;

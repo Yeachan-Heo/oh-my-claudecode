@@ -340,6 +340,20 @@ describe('verify-pr container', () => {
     expect(readDockerCalls(binDir).at(-1)?.args).toEqual(['rm', '-f', gate.name]);
   });
 
+  it('removes the container when boundary.json is rewritten to host while the gate exists', () => {
+    const gate = startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
+    writeFileSync(join(roundDir, 'boundary.json'), JSON.stringify({ mode: 'host' }));
+    stopRound(roundDir);
+    expect(readDockerCalls(binDir).at(-1)?.args).toEqual(['rm', '-f', gate.name]);
+  });
+
+  it('removes the container when boundary.json is unreadable JSON while the gate exists', () => {
+    const gate = startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
+    writeFileSync(join(roundDir, 'boundary.json'), '{"mode":');
+    stopRound(roundDir);
+    expect(readDockerCalls(binDir).at(-1)?.args).toEqual(['rm', '-f', gate.name]);
+  });
+
   it('refuses to stop a container round that has no gate', () => {
     expect(() => stopRound(roundDir)).toThrow(/run start first/);
     expect(readDockerCalls(binDir)).toEqual([]);

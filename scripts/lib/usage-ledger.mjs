@@ -542,13 +542,14 @@ function newTarget(durationMs) {
 
 function addRow(target, row, cost) {
   for (const bucket of BUCKETS) target[bucket] += tokens(row[bucket]);
-  target.total += tokens(row.input) + tokens(row.output) + tokens(row.cacheCreation) + tokens(row.cacheRead);
+  const rowTokens = tokens(row.input) + tokens(row.output) + tokens(row.cacheCreation) + tokens(row.cacheRead);
+  target.total += rowTokens;
   target.messages += 1;
   if (cost === null) {
     target.costPartial = true;
   } else {
     target.costUsd += cost;
-    target.pricedMessages += 1;
+    if (rowTokens > 0) target.pricedMessages += 1;
   }
 }
 
@@ -562,7 +563,7 @@ function finishTarget(target) {
  * Usage per goal and in total. A row goes to the goal whose window holds its
  * timestamp and always to the total. Cost: 0 for a row without tokens (such a
  * row needs no price); null for a row whose model has no price (costPartial is
- * then true); costUsd is null when no row of a target is priced.
+ * then true); costUsd is null when no row of a target with tokens is priced.
  * @param {{ stateRoot: string, prices?: object|null, nowMs?: number, sinceMs?: number|null }} options
  */
 export function usageSummary({ stateRoot, prices = null, nowMs = Date.now(), sinceMs = null }) {

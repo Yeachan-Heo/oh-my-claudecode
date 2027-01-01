@@ -84,9 +84,18 @@ describe('the Claude resume offer', () => {
   });
 });
 describe('paneShowsChoiceDialog without typed text', () => {
-  it('reads a focused numbered line as an open choice dialog', () => {
-    expect(paneShowsChoiceDialog('❯ 1. Fix the build\n', 'claude')).toBe(true);
-    expect(paneShowsChoiceDialog('› 1. Fix the build\n', 'codex')).toBe(true);
+  it('reads a focused numbered line with its options below as an open choice dialog', () => {
+    expect(paneShowsChoiceDialog('❯ 1. Yes\n  2. No\n', 'claude')).toBe(true);
+    expect(paneShowsChoiceDialog('› 1. Yes\n  2. No\n', 'codex')).toBe(true);
+  });
+
+  it('reads a focused last option with the option above it as an open choice dialog', () => {
+    expect(paneHasChoiceDialog('  1. Yes\n› 2. No, quit\nPress enter to continue\n', 'codex')).toBe(true);
+  });
+
+  it('does not read a lone numbered line in the input field as an open choice dialog', () => {
+    expect(paneShowsChoiceDialog('❯ 1. Fix the build\n', 'claude')).toBe(false);
+    expect(paneShowsChoiceDialog('› 1. Fix the build\n', 'codex')).toBe(false);
   });
 });
 
@@ -110,15 +119,15 @@ describe('paneShowsChoiceDialog with the typed text on the input line', () => {
   });
 
   it('compares the echo with white space removed', () => {
-    expect(paneShowsChoiceDialog('❯ 1. Fix the build\n', 'claude', '1.   Fix\tthe build')).toBe(false);
+    expect(paneShowsChoiceDialog('❯ 1. Fix the build\n  2. No\n', 'claude', '1.   Fix\tthe build\n2.No')).toBe(false);
   });
 
   it('reads a focused line longer than the typed text as a dialog', () => {
-    expect(paneShowsChoiceDialog('❯ 1. Fix the build\n', 'claude', '1. Fix')).toBe(true);
+    expect(paneShowsChoiceDialog('❯ 1. Fix the build\n  2. No\n', 'claude', '1. Fix')).toBe(true);
   });
 
   it('reads a focused line that does not start the typed text as a dialog', () => {
-    expect(paneShowsChoiceDialog('❯ 1. Fix the build\n', 'claude', 'Fix the build')).toBe(true);
+    expect(paneShowsChoiceDialog('❯ 1. Fix the build\n  2. No\n', 'claude', 'Fix the build')).toBe(true);
   });
 
   it('keeps another focused choice on screen as an open dialog', () => {
@@ -179,6 +188,26 @@ describe('the choice footer of a busy provider wrapped in a narrow pane', () => 
 
   it('still reads a choice footer alone on its line as an open dialog', () => {
     expect(paneHasChoiceDialog('› \nEsc to cancel\n', 'gemini')).toBe(true);
+  });
+});
+
+describe('the input field holding text that mentions a choice', () => {
+  it('does not read draft text that mentions the footer key as a choice footer', () => {
+    expect(paneHasChoiceDialog('› \nrename Esc to cancel\n', 'gemini')).toBe(false);
+    expect(paneHasChoiceDialog('› \nEsc to cancel to close\n', 'gemini')).toBe(false);
+  });
+
+  it('reads a footer row with hints before the key, or framed, as an open choice dialog', () => {
+    expect(paneHasChoiceDialog('› \n│ Enter to confirm · Esc to cancel │\n', 'gemini')).toBe(true);
+    expect(paneHasChoiceDialog('› \n↑/↓ to navigate · Esc to cancel\n', 'gemini')).toBe(true);
+  });
+
+  it('accepts a reply at a Codex input holding numbered text', () => {
+    expect(paneAcceptsReply('Ask Codex to do anything\n› 1. Fix the build\n', false, 'codex')).toBe(true);
+  });
+
+  it('accepts a reply at a Claude input holding the footer key as its text', () => {
+    expect(paneAcceptsReply('❯ Esc to cancel\n', false, 'claude')).toBe(true);
   });
 });
 
