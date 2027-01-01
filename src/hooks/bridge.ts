@@ -197,6 +197,7 @@ const MODE_CONFIRMATION_SKILL_MAP: Record<string, string[]> = {
   ralph: ["ralph"],
   autopilot: ["autopilot"],
   ralplan: ["ralplan"],
+  ultragoal: ["ultragoal"],
 };
 
 const DEFAULT_SESSION_START_CONTEXT_BUDGET = 6000;

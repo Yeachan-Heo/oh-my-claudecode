@@ -1,6 +1,6 @@
 import { describe, expect, it, afterAll } from 'vitest';
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -292,5 +292,79 @@ describe.skipIf(!built)('session-start abandoned leftovers: notice and sweep', (
       expect(message.startsWith(busyTeamText('api', box.project))).toBe(true);
       expect(message).toContain('OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD is retired');
     });
+  });
+});
+
+// Creating a symbolic link needs a privilege on Windows, so these cases run on POSIX systems.
+describe.skipIf(!built || process.platform === 'win32')('session-start does not write through a link', () => {
+  // The reconcile cases need a Linux boot id, which marks a session as left by an earlier boot.
+  const linuxBootId = process.platform === 'linux' && existsSync('/proc/sys/kernel/random/boot_id');
+
+  function stateFile(box: Sandbox, ...parts: string[]): string {
+    return join(box.project, '.omc', 'state', ...parts);
+  }
+
+  function earlierBootMarker(box: Sandbox, sessionId: string): void {
+    const dir = stateFile(box, 'sessions', sessionId);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'session-started.json'), JSON.stringify({ session_id: sessionId, started_at: AT, boot_id: 'boot-of-an-earlier-start' }));
+  }
+
+  it('leaves the file that a session-started marker links to unchanged, and starts normally', () => {
+    const box = sandbox();
+    const target = join(box.root, 'outside-marker.json');
+    writeFileSync(target, 'keep');
+    const marker = stateFile(box, 'sessions', 'sess-abandoned', 'session-started.json');
+    mkdirSync(dirname(marker), { recursive: true });
+    symlinkSync(target, marker);
+
+    const result = runHook(box);
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).continue).toBe(true);
+    expect(readFileSync(target, 'utf-8')).toBe('keep');
+  });
+
+  it('writes no session-started marker or last-start record into a sessions folder that is a link', () => {
+    const box = sandbox();
+    const elsewhere = join(box.root, 'elsewhere');
+    mkdirSync(elsewhere);
+    const sessionDir = stateFile(box, 'sessions', 'sess-abandoned');
+    mkdirSync(dirname(sessionDir), { recursive: true });
+    symlinkSync(elsewhere, sessionDir);
+
+    const result = runHook(box);
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).continue).toBe(true);
+    expect(existsSync(join(elsewhere, 'session-started.json'))).toBe(false);
+    expect(existsSync(join(elsewhere, 'last-start.json'))).toBe(false);
+  });
+
+  it.skipIf(!linuxBootId)('leaves the mission state that is a link to another file unchanged', () => {
+    const box = sandbox();
+    const target = join(box.root, 'outside-mission.json');
+    const original = JSON.stringify({ missions: [{ id: 'mission-sess-old', source: 'session' }] });
+    writeFileSync(target, original);
+    mkdirSync(stateFile(box), { recursive: true });
+    symlinkSync(target, stateFile(box, 'mission-state.json'));
+    earlierBootMarker(box, 'sess-old');
+
+    const result = runHook(box);
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).continue).toBe(true);
+    expect(readFileSync(target, 'utf-8')).toBe(original);
+  });
+
+  it.skipIf(!linuxBootId)('writes no ended record through a dangling link', () => {
+    const box = sandbox();
+    const target = join(box.root, 'outside-ended.json');
+    const sessions = join(box.project, '.omc', 'sessions');
+    mkdirSync(sessions, { recursive: true });
+    symlinkSync(target, join(sessions, 'sess-old.json'));
+    earlierBootMarker(box, 'sess-old');
+
+    const result = runHook(box);
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).continue).toBe(true);
+    expect(existsSync(target)).toBe(false);
   });
 });

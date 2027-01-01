@@ -14,14 +14,15 @@
 
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
+import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import {
   existsSync,
+  lstatSync,
   readFileSync,
-  writeFileSync,
   mkdirSync,
   unlinkSync,
 } from 'fs';
-import { join, dirname } from 'path';
+import { join, dirname, relative, sep } from 'path';
 import { homedir } from 'os';
 import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -78,6 +79,20 @@ function readOmcConfig() {
 
 function isEnabled(config) {
   return config?.codeSimplifier?.enabled === true;
+}
+
+// True when a component below base, down to filePath itself, is a symbolic link. The base is not checked: it may be a link.
+function pathHasSymbolicLink(base, filePath) {
+  let current = base;
+  for (const part of relative(base, filePath).split(sep).filter(Boolean)) {
+    current = join(current, part);
+    try {
+      if (lstatSync(current).isSymbolicLink()) return true;
+    } catch {
+      // A missing component is not a link.
+    }
+  }
+  return false;
 }
 
 function getModifiedFiles(cwd, extensions, maxFiles) {
@@ -162,12 +177,18 @@ async function main() {
       return;
     }
 
+    // A link on the marker path is never written through. Without a marker a block would repeat at every Stop, so the Stop ends here.
+    if (pathHasSymbolicLink(stateDir, markerPath)) {
+      process.stdout.write(JSON.stringify({ continue: true }) + '\n');
+      return;
+    }
+
     // Write trigger marker to prevent re-triggering within this turn cycle
     try {
       if (!existsSync(stateDir)) {
         mkdirSync(stateDir, { recursive: true });
       }
-      writeFileSync(markerPath, new Date().toISOString(), 'utf-8');
+      atomicWriteFileSync(markerPath, new Date().toISOString());
     } catch {
       // best-effort — proceed even if marker write fails
     }

@@ -6,7 +6,7 @@ import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createMonitorFixture } from './helpers/runtime-v2-monitor-fixture.js';
-import { adoptionLeaseMs, readRemoteLink, writeRemoteLink, type RemoteLinkRecord } from '../remote-link.js';
+import { adoptionLeaseMs, readRemoteLink, remoteLinkFileExists, writeRemoteLink, type RemoteLinkRecord } from '../remote-link.js';
 import { REMOTE_TASK_LEASE_MS } from '../remote-protocol.js';
 import { clearWorktreeCache } from '../../lib/worktree-paths.js';
 import { teamStateRoot } from '../state-paths.js';
@@ -143,6 +143,12 @@ describe('remote link record', () => {
     expect(await readRemoteLink(TEAM, WORKER, cwd)).toEqual(link({ run_exit: '' }));
   });
 
+  it('reads back a record that carries removal_requested', async () => {
+    await writeRemoteLink(TEAM, WORKER, cwd, link({ removal_requested: true }));
+
+    expect(await readRemoteLink(TEAM, WORKER, cwd)).toEqual(link({ removal_requested: true }));
+  });
+
   it('writes no dropped_verdicts key once the list is empty', async () => {
     await writeRemoteLink(TEAM, WORKER, cwd, link({ dropped_verdicts: [] }));
 
@@ -205,6 +211,16 @@ describe('remote link record', () => {
     expect(await readRemoteLink(TEAM, WORKER, cwd)).toBeNull();
   });
 
+  it('reports no link file as absent', async () => {
+    expect(await remoteLinkFileExists(TEAM, WORKER, cwd)).toBe(false);
+  });
+
+  it('reports a damaged link file as present', async () => {
+    await writeRawLink('not json');
+
+    expect(await remoteLinkFileExists(TEAM, WORKER, cwd)).toBe(true);
+  });
+
   it.each([
     ['text that is not JSON', 'not json'],
     ['a JSON array', '[]'],
@@ -225,6 +241,7 @@ describe('remote link record', () => {
     ['a dropped_verdicts entry with no reason', JSON.stringify({ ...link(), dropped_verdicts: [{ path: 'p', sha256: 's' }] })],
     ['a dropped_verdicts entry whose sha256 is not a string', JSON.stringify({ ...link(), dropped_verdicts: [{ path: 'p', sha256: 1, reason: 'r' }] })],
     ['a run_exit that is not a string', JSON.stringify({ ...link(), run_exit: 7 })],
+    ['a removal_requested that is not true', JSON.stringify({ ...link(), removal_requested: false })],
   ])('reads null for %s', async (_label, body) => {
     await writeRawLink(body);
 

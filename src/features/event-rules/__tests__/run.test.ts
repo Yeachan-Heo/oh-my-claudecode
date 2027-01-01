@@ -1758,6 +1758,28 @@ describe('event rule inbox', () => {
     expect(rowsOf('delivered')).toHaveLength(1);
   });
 
+  it('a delivered row written after a refused copy ends the write fault: one notice that the runs file runs again', async () => {
+    now = Date.now();
+    enable(sessionRule('ask'), now - 60 * MIN);
+    enable(readRule('review'), now - 60 * MIN);
+    const pulls: unknown[] = [pull(12, now - 5 * MIN)];
+    const runner = runnerWith({ gh: fakeGh({ pulls }), runClaude: fakeClaude().run });
+    // The copy of review is refused, so the fault starts with no backlog for the file to take again.
+    faults.failTypes = ['copying'];
+    await runner.tick();
+    faults.failTypes = [];
+    // Disabling review keeps its queued event from being copied, so only the delivered row of a new event for ask can end the fault.
+    disableRule('review', file);
+    pulls.push(pull(13, now - 4 * MIN));
+    now += MIN;
+    await runner.tick();
+    await runner.close();
+
+    expect(notices.filter((text) => text.includes('paused'))).toHaveLength(1);
+    expect(notices.filter((text) => text.includes('running again'))).toHaveLength(1);
+    expect(peekMessages(SESSION, stateDir)).toHaveLength(2);
+  });
+
   it('notices a message once, after two minutes, when its session is not listening', async () => {
     now = Date.now();
     enable(sessionRule('ask'), now - 60 * MIN);

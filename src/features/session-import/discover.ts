@@ -4,7 +4,7 @@
  * come from the history search's project targets. Codex discovery is adapted from gajae-code (MIT),
  * packages/coding-agent/src/session-import/service.ts (importCodexSessions).
  */
-import { closeSync, openSync, readdirSync, readSync, statSync } from 'fs';
+import { closeSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'fs';
 import { basename, dirname, join, parse, resolve } from 'path';
 import { homedir } from 'os';
 import { buildCurrentProjectTargets } from '../session-history-search/index.js';
@@ -100,18 +100,27 @@ function modifiedAtOrAfter(path: string, timeMs: number): boolean {
   }
 }
 
-/** Codex rollouts under `<codexHome>/sessions` whose session cwd is `cwd`, newest first. */
+/** The path with its links resolved; a path that does not exist is only resolved. */
+function realOrResolved(path: string): string {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/** Codex rollouts under `<codexHome>/sessions` whose session cwd is `cwd`, newest first. A link to a directory matches its target. */
 export function discoverCodexSessions(
   cwd: string,
   codexHome: string = codexHomeDirectory(),
   options: CodexDiscoveryOptions = {},
 ): DiscoveredSession[] {
-  const current = resolve(cwd);
+  const current = realOrResolved(cwd);
   const found: Array<DiscoveredSession & { mtime: number }> = [];
   for (const path of rolloutFiles(join(codexHome, 'sessions'))) {
     if (options.modifiedAfterMs !== undefined && !modifiedAtOrAfter(path, options.modifiedAfterMs)) continue;
     const meta = readSessionMeta(path);
-    if (!meta || resolve(meta.cwd) !== current) continue;
+    if (!meta || realOrResolved(meta.cwd) !== current) continue;
     let mtime: number;
     try {
       mtime = statSync(path).mtimeMs;

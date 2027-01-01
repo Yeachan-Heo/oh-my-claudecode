@@ -100,7 +100,7 @@ const BRANCH_SWITCHED_MESSAGE = `The host's worker branch does not hold the work
 const NOT_ON_BRANCH_MESSAGE = `The leader's copy of the worker does not have omc-team/team-a/worker-1 checked out, so the branch was not moved. Check out omc-team/team-a/worker-1 in that copy. Or, on omc-team/team-a/worker-1, run git merge --ff-only refs/omc/remote/team-a-worker-1-0123456789abcdef to move it by hand.`;
 
 function rewrittenMessage(commit: string): string {
-  return `Commit ${commit} is on ${BRANCH} but not in the history of the host's worker branch, so the branch was not moved. If the host checked out another branch, run git switch omc-remote/${WORKER_ID} on the host. If the host holds ${commit} and its history was rewritten, run git reset --soft ${commit} on the host, then commit the result. If ${commit} was committed in the leader's copy of the worker, keep it with git branch ${BRANCH}-leader ${commit}, then run git reset --keep ${LEADER_REF} on ${BRANCH} in that copy, because that ref holds the host's commits.`;
+  return `Commit ${commit} is on ${BRANCH} but not in the history of the host's worker branch, so the branch was not moved. If the host checked out another branch, run git switch omc-remote/${WORKER_ID} on the host. If the host holds ${commit} and its history was rewritten, run git reset --soft ${commit} on the host, then commit the result. If ${commit} was committed in the leader's copy of the worker, keep it with git branch ${BRANCH}-leader-${commit.slice(0, 12)} ${commit}, then run git reset --keep ${LEADER_REF} on ${BRANCH} in that copy, because that ref holds the host's commits.`;
 }
 
 beforeEach(() => {
@@ -353,21 +353,46 @@ describe('fetchRemoteBranch', () => {
     const own = commitFile(worktree, 'leader.txt', 'leader\n', 'leader work');
     const head = hostCommit('one\n');
     const result = await fetchRemoteBranch(specOf(null), head);
-    const keep = `git branch ${BRANCH}-leader ${own}`;
+    const keep = `git branch ${BRANCH}-leader-${own.slice(0, 12)} ${own}`;
     const reset = `git reset --keep ${LEADER_REF}`;
 
     expect(result).toEqual({ fetched_head: head, error: { code: 'remote_history_rewritten', message: rewrittenMessage(own) } });
     expect(result.error?.message).toContain(keep);
     expect(result.error?.message).toContain(reset);
     for (const command of [keep, reset]) git(worktree, ...command.split(' ').slice(1));
-    expect(git(leader, 'rev-parse', `${BRANCH}-leader`)).toBe(own);
+    expect(git(leader, 'rev-parse', `${BRANCH}-leader-${own.slice(0, 12)}`)).toBe(own);
     expect(git(worktree, 'rev-parse', 'HEAD')).toBe(head);
 
     const next = hostCommit('two\n');
     expect(await fetchRemoteBranch(specOf(head), next)).toEqual({ fetched_head: next });
     expect(git(leader, 'rev-parse', BRANCH)).toBe(next);
     expect(git(worktree, 'rev-parse', 'HEAD')).toBe(next);
-    expect(git(leader, 'rev-parse', `${BRANCH}-leader`)).toBe(own);
+    expect(git(leader, 'rev-parse', `${BRANCH}-leader-${own.slice(0, 12)}`)).toBe(own);
+  });
+
+  it('names the kept branch by commit, so two rewrites in a row keep both leader commits', async () => {
+    const firstOwn = commitFile(worktree, 'leader.txt', 'leader one\n', 'leader work one');
+    const head = hostCommit('one\n');
+    const first = await fetchRemoteBranch(specOf(null), head);
+    expect(first.error?.message).toBe(rewrittenMessage(firstOwn));
+    const firstKeep = `${BRANCH}-leader-${firstOwn.slice(0, 12)}`;
+    git(worktree, 'branch', firstKeep, firstOwn);
+    git(worktree, 'reset', '--keep', LEADER_REF);
+
+    const secondOwn = commitFile(worktree, 'leader.txt', 'leader two\n', 'leader work two');
+    const next = hostCommit('two\n');
+    const second = await fetchRemoteBranch(specOf(head), next);
+    expect(second).toEqual({ fetched_head: next, error: { code: 'remote_history_rewritten', message: rewrittenMessage(secondOwn) } });
+    const secondKeep = `${BRANCH}-leader-${secondOwn.slice(0, 12)}`;
+    expect(secondKeep).not.toBe(firstKeep);
+    expect(second.error?.message).toContain(`git branch ${secondKeep} ${secondOwn}`);
+    git(worktree, 'branch', secondKeep, secondOwn);
+    git(worktree, 'reset', '--keep', LEADER_REF);
+
+    expect(git(leader, 'rev-parse', firstKeep)).toBe(firstOwn);
+    expect(git(leader, 'rev-parse', secondKeep)).toBe(secondOwn);
+    expect(git(worktree, 'rev-parse', 'HEAD')).toBe(next);
+    expect(git(leader, 'rev-parse', BRANCH)).toBe(next);
   });
 
   it('fast-forwards the worker branch once the host commits on top of the sent commit, as the message advises', async () => {
@@ -394,6 +419,7 @@ describe('fetchRemoteBranch', () => {
     expect(result.error?.code).toBe('remote_merge_failed');
     expect(result.error?.message).toMatch(/^The branch was not moved \([\s\S]+\)\. /);
     expect(result.error?.message).toContain(`In the leader's copy of the worker, fix what stops git merge --ff-only ${LEADER_REF} on ${BRANCH}.`);
+    expect(result.error?.message).toContain('work.txt');
     expect(save).toHaveBeenCalledWith(head);
     expect(git(leader, 'rev-parse', BRANCH)).toBe(base);
   });
