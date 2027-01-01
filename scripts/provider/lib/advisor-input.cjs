@@ -23,7 +23,7 @@ const { createHash } = require('node:crypto');
 const { lstatSync, readFileSync, realpathSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
 const nodePath = require('node:path');
-const { maskCredentialShapes, maskCredentialShapesExceptBearer } = require('./redact.cjs');
+const { maskCredentialShapes, maskCredentialShapesExceptBearer, maskWithInstallationJwts } = require('./redact.cjs');
 const { basename, join, posix: posixPath, relative, win32: win32Path } = nodePath;
 const { guardConfig } = require('../provider-bash-guard.cjs');
 const { pathWithin } = require('./pathform.cjs');
@@ -722,9 +722,11 @@ function isCredentialValue(value) {
 // The masking of the webchat package and of its write check: the credential shapes of redact.cjs, the inline credentials above, then the
 // patterns of the secret scan.
 function maskSecrets(text) {
-  let s = maskCredentialShapes(String(text ?? ''));
-  for (const [pattern, replacement] of PACKAGE_INLINE_PATTERNS) s = s.replace(pattern, replacement);
-  return redactPatterns(s);
+  return maskWithInstallationJwts(text, (original) => {
+    let s = maskCredentialShapes(original);
+    for (const [pattern, replacement] of PACKAGE_INLINE_PATTERNS) s = s.replace(pattern, replacement);
+    return redactPatterns(s);
+  });
 }
 
 // File masks (maskFileSecrets) are separate from maskSecrets: maskSecrets also serves text that is not a file, and its rules match ordinary words
@@ -775,7 +777,10 @@ function maskConfigLine(line) {
 // value looks like a credential. Any other file (a configuration file, a file with an unknown name or without an extension) masks the whole value of a
 // line whose key names a secret, whatever the value looks like.
 function maskFileSecrets(text, file) {
-  let s = maskKeyBlocks(String(text ?? ''));
+  return maskWithInstallationJwts(text, (original) => maskFileText(original, file));
+}
+function maskFileText(text, file) {
+  let s = maskKeyBlocks(text);
   s = maskCredentialShapesExceptBearer(s);
   s = s.replace(FILE_AUTH_HEADER_PATTERN, '$1[REDACTED]');
   if (CODE_FILE.test(basename(file))) {
