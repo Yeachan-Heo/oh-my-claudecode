@@ -35,6 +35,7 @@ import { openFirefoxHubSession } from './lib/firefox-hub-client.mjs';
 import { openGeckodriverCache } from './lib/geckodriver-cache.mjs';
 import { closeTarget, listTargets, openSessionWindow, popupsOf } from './lib/browser-window.mjs';
 import { relayStdio } from './lib/browser-relay.mjs';
+import { createEffectsLog } from './lib/browser-effects.mjs';
 import { createSnapshotMemory } from './lib/browser-snapshot-delta.mjs';
 import { startDialogGuard } from './lib/browser-dialog-guard.mjs';
 import { loadBrowserPackage } from './lib/browser-packages.mjs';
@@ -195,6 +196,10 @@ async function runSession({ profile, env }) {
   try {
     // A Firefox profile has no Chrome to acquire and no DevTools endpoint for the dialog guard: its MCP server starts Firefox.
     let wsEndpoint;
+    // The effects of an action are logged on the dialog guard's events, so the log exists only with a guard (a native Chrome session).
+    const effects = env.OMC_BROWSER_EFFECTS === '1' && opensWindow(profile)
+      ? createEffectsLog({ listTargets: () => listTargets(wsEndpoint) })
+      : null;
     if (profile.browser !== 'firefox') {
       ({ wsEndpoint } = await acquireBrowser({ profile, ownerPid, env }));
       acquired = true;
@@ -205,12 +210,14 @@ async function runSession({ profile, env }) {
         policy: profile.dialogPolicy,
         signal: controller.signal,
         onFailure: (error) => console.error(`omc-browser: dialog guard stopped: ${redactUrl(error.message)}`),
+        onEvent: effects?.onEvent,
       }).catch((error) => {
         if (requestedSignal === null) {
           console.error(`omc-browser: dialog guard unavailable: ${redactUrl(error.message)}`);
         }
         return null;
       });
+      if (effects !== null && guard !== null) effects.connect(guard.send);
     }
     if (requestedSignal !== null) return signalExitCode(requestedSignal);
 
@@ -252,6 +259,7 @@ async function runSession({ profile, env }) {
         sessionWindow,
         snapshots: snapshotMemoryFor(env),
         guardPages,
+        effects,
       });
     }
     const code = await new Promise((resolveExit) => {

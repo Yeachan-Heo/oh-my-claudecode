@@ -23,6 +23,10 @@
  *   - With `snapshots` (OMC_BROWSER_SNAPSHOT_DELTA=1), the answer to tools/list describes `full` for take_snapshot, the calls go through
  *     the memory of browser-snapshot-delta.mjs (which takes `full` out of their arguments), and the snapshot section of a read is
  *     shaped by it. A read that the client cancels is not kept. Without `snapshots` no message is changed.
+ *   - With `effects` (the effects log of browser-effects.mjs, OMC_BROWSER_EFFECTS=1), the window and the pages the session opened are
+ *     owned by the log, and an action on one of those pages begins an effects record before it is sent. Its answer is held
+ *     EFFECTS_SETTLE_MS after the server's answer, then it gets an `Effects:` list of what the pages did (answerAction). A cancelled action
+ *     drops its record. Without `effects` no message, timing or answer changes.
  * While a new_page is being opened or a page is being checked, tools/call messages from the client wait behind it. A waiting call the
  * client cancelled is dropped, and so is a waiting new_page or checked call once the client's input has ended. Notifications and answers
  * pass at once.
@@ -40,6 +44,8 @@ const PAGE_POLL_MS = 250;
 const LIST_MISS_LIMIT = 5;
 // A page check that has not ended within this time is refused as unchecked (see checkPage).
 const CHECK_LIMIT_MS = 10_000;
+// The effects of an action are read this long after its answer, so that the pages can show what the action did (see answerAction).
+const EFFECTS_SETTLE_MS = 100;
 const SIGN_IN_RULE = [
   'Sign-in pages: when a page shows a sign-in form, stop. Do not type, guess or look for a password, code or token, do not ask for one',
   'in the chat, and do not go around the login. Ask the user to sign in once in a visible browser window, then take a fresh snapshot',
@@ -98,6 +104,38 @@ function pageWithTag(result, tag) {
   return null;
 }
 
+// The text an answer carries: its text blocks and the message of its error.
+function answerText(message) {
+  const blocks = Array.isArray(message.result?.content) ? message.result.content : [];
+  return [...blocks.filter((block) => block?.type === 'text').map((block) => block.text), message.error?.message ?? ''].join('\n');
+}
+
+// The address or text that an effect line carries, without its label and its list hint. Empty when the line carries none.
+function effectPayload(effect) {
+  return effect
+    .replace(/ \(list_pages shows its (?:number|address)\)$/, '')
+    .replace(/^(?:Now at|Opened a new page|Download started|Load failed|Console error)(?::)?\s*/, '');
+}
+
+// The answer with its effects added as an `Effects:` list, one line each. A line whose address or text the answer already has is left
+// out. With no line left the answer is returned unchanged. An error answer keeps its error and gets the list in its message.
+function withEffects(line, message, effectLines) {
+  const answered = answerText(message);
+  const listed = effectLines.filter((effect) => {
+    const payload = effectPayload(effect);
+    return payload === '' || !answered.includes(payload);
+  });
+  if (listed.length === 0) return line;
+  const note = ['Effects:', ...listed.map((effect) => `- ${effect}`)].join('\n');
+  if (message.result !== null && typeof message.result === 'object') {
+    return JSON.stringify({ ...message, result: appendText(message.result, note) });
+  }
+  if (typeof message.error?.message === 'string') {
+    return JSON.stringify({ ...message, error: { ...message.error, message: `${message.error.message}\n${note}` } });
+  }
+  return line;
+}
+
 // A pause that ends early when the signal aborts; the caller looks at the signal itself.
 const pause = (ms, signal) => sleep(ms, undefined, { signal }).catch(() => {});
 
@@ -149,10 +187,12 @@ export const UNCHECKED_TOOLS = new Set();
  * `snapshots` is a memory from createSnapshotMemory (browser-snapshot-delta.mjs), or null for no snapshot change.
  * `guardPages` (default false) refuses the actions on pages this session did not open (see checkPage). False passes every call on, as
  * before the guard existed: new_page, list_pages and the window are handled as they were.
+ * `effects` is the effects log of the session (createEffectsLog, browser-effects.mjs), or null. With it the log owns the window and the
+ * pages of the session, and the actions on those pages get their effects (see answerAction). Null changes nothing.
  *
  * Returns `{ drained }`, a promise that resolves once the server has exited and no new_page is being opened.
  */
-export function relayStdio({ server, input, output, sessionWindow = null, snapshots = null, guardPages = false }) {
+export function relayStdio({ server, input, output, sessionWindow = null, snapshots = null, guardPages = false, effects = null }) {
   // Answers to the relay's own requests, keyed by the JSON of their id. Each one takes the answer, or an error when it ends.
   const ownPending = new Map();
   // The client's requests whose answer changes, keyed the same way.
@@ -275,18 +315,25 @@ export function relayStdio({ server, input, output, sessionWindow = null, snapsh
     return job;
   };
 
+  // The session's window is owned by the effects log, so the log sees its events. Nothing happens without effects or a window.
+  const ownWindow = () => {
+    if (effects !== null && sessionWindow !== null && sessionWindow.targetId !== null) effects.own(sessionWindow.targetId);
+  };
+
   // The session window is opened again when its page is gone, as when the user closed it, and when there is none (targetId null, when
   // the window could not be opened at the start). The new window is reported on stderr.
   const ensureWindow = async () => {
     if (sessionWindow.targetId === null) {
       console.error('omc-browser: opening a window for this session again');
       sessionWindow.targetId = await openSessionWindow(sessionWindow.wsUrl);
+      ownWindow();
       return;
     }
     const targets = await listTargets(sessionWindow.wsUrl);
     if (targets.some((target) => target.targetId === sessionWindow.targetId)) return;
     console.error('omc-browser: the window of this session was closed; opening a new window for this session');
     sessionWindow.targetId = await openSessionWindow(sessionWindow.wsUrl);
+    ownWindow();
   };
 
   // The target of the page that window.open made, or null when no target with the tag shows in time (see patienceOver).
@@ -444,6 +491,7 @@ export function relayStdio({ server, input, output, sessionWindow = null, snapsh
     const entry = guardPages ? ownEntry(pageId) : undefined;
     if (entry !== undefined) entry.targetId = targetId;
     else ownPages.push({ pageId, targetId });
+    if (effects !== null && targetId !== null) effects.own(targetId);
   };
 
   // With guardPages, forgets the pages of this session that a list_pages answer no longer names. An answer with no page line
@@ -463,10 +511,40 @@ export function relayStdio({ server, input, output, sessionWindow = null, snapsh
     return result;
   };
 
-  // A tools/call that goes to the server unchanged. Its answer is checked when it comes (see fromServer).
+  // The target of the page that an action acts on, when the session opened that page and there is an effects log; otherwise null.
+  const actionTarget = (message) => {
+    const name = message.params?.name;
+    if (effects === null || typeof name !== 'string' || READ_TOOLS.has(name) || PAGELESS_TOOLS.has(name)) return null;
+    const pageId = message.params?.arguments?.pageId;
+    return typeof pageId === 'number' ? (ownEntry(pageId)?.targetId ?? null) : null;
+  };
+
+  // A tools/call that goes to the server unchanged. Its answer is checked when it comes (see fromServer). An action on a page the
+  // session opened begins an effects record first, which its answer ends (answerAction).
   const forward = (line, message) => {
-    clientPending.set(keyOf(message.id), { call: { name: message.params?.name, args: message.params?.arguments ?? {} } });
+    const target = actionTarget(message);
+    const token = target === null ? null : effects.begin(target);
+    clientPending.set(keyOf(message.id), { call: { name: message.params?.name, args: message.params?.arguments ?? {} }, token });
     sendCall(line, message);
+  };
+
+  // Ends an action whose answer is not waited for: its record is dropped, and nothing of it is read.
+  const dropEffects = (token) => {
+    effects.end(token).catch(() => {});
+  };
+
+  // The answer to an action that began an effects record. Its effects are read EFFECTS_SETTLE_MS after the answer, so the pages have time
+  // to show what the action did, and they are added to the answer (withEffects). A failed read leaves the answer as it was. The answer
+  // comes through this job, so a server that exits meanwhile does not lose it: drained waits for the job.
+  const answerAction = async (line, message, pending) => {
+    let effectLines = [];
+    try {
+      await sleep(EFFECTS_SETTLE_MS);
+      effectLines = await effects.end(pending.token);
+    } catch {
+      effectLines = [];
+    }
+    toClient(withEffects(line, message, effectLines));
   };
 
   // Answers a tools/call with an error result, without sending it to the server.
@@ -596,7 +674,8 @@ export function relayStdio({ server, input, output, sessionWindow = null, snapsh
       return;
     }
     if (!guardPages) {
-      sendCall(line, message);
+      if (actionTarget(message) === null) sendCall(line, message);
+      else forward(line, message);
       return;
     }
     if (name === 'new_page') {
@@ -637,6 +716,7 @@ export function relayStdio({ server, input, output, sessionWindow = null, snapsh
     // A forwarded call is no longer tracked: its answer, if the server sends one, passes to the client as it always did.
     if (pending !== undefined && 'call' in pending) {
       clientPending.delete(key);
+      if (pending.token) dropEffects(pending.token);
       return;
     }
     // A call that was sent is dropped at once: nothing waits for its answer, and an answer that comes later is ignored.
@@ -720,6 +800,11 @@ export function relayStdio({ server, input, output, sessionWindow = null, snapsh
       toClient(message.result === undefined ? line : JSON.stringify({ ...message, result: snapshots.describeTools(message.result) }));
       return;
     }
+    if ('call' in pending && pending.token) {
+      if (pending.call.name === 'close_page' && message.result !== undefined && !message.result.isError) forgetPage(pending.call.args.pageId);
+      track(answerAction(line, message, pending));
+      return;
+    }
     if (message.result === undefined || message.result.isError) {
       toClient(line);
       return;
@@ -750,11 +835,15 @@ export function relayStdio({ server, input, output, sessionWindow = null, snapsh
       serverClosed = true;
       for (const settle of ownPending.values()) settle({ error: { message: 'the server exited' } });
       ownPending.clear();
-      for (const pending of clientPending.values()) if ('settle' in pending) pending.settle();
+      for (const pending of clientPending.values()) {
+        if ('settle' in pending) pending.settle();
+        else if (pending.token) dropEffects(pending.token);
+      }
       whenIdle().then(() => Promise.all(background)).then(() => resolveDrained());
     });
   });
 
+  ownWindow();
   splitLines(server.stdout, (line) => fromServer(shapeAnswer(line)));
   splitLines(input, handle, endInput);
   return { drained };
