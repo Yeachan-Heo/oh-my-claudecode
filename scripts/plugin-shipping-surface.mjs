@@ -60,6 +60,7 @@ export const OPTIONAL_GENERATED_PAYLOADS = new Set([
   'dist/features/semantic-index/build-lock.js',
   'dist/features/service/status.js',
   'dist/features/session-archive/hook.js',
+  'dist/features/session-recovery/offers-read.js',
   'dist/features/tuner/schedule.js',
   'dist/features/tuner/state.js',
   'dist/hooks/beads-context/core.js',

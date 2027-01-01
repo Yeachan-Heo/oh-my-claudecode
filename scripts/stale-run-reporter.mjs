@@ -17,7 +17,8 @@
  */
 
 import { realpathSync } from 'fs';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
+import { join } from 'path';
 import { spawn } from 'child_process';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
@@ -95,8 +96,10 @@ async function runResumeCheck() {
 }
 
 async function resumableSessionIdsOf({ sessionIds, globalRoot, bootTime, windowsLookup }) {
-  const { scanSessions } = await import(new URL('../dist/features/session-recovery/scan.js', import.meta.url).href);
-  const { readOffers, isDismissed } = await import(new URL('../dist/features/session-recovery/offers-read.js', import.meta.url).href);
+  // Built modules are loaded by file URL from the plugin root; join keeps each path visible to the shipping check.
+  const pluginRoot = fileURLToPath(new URL('..', import.meta.url));
+  const { scanSessions } = await import(pathToFileURL(join(pluginRoot, 'dist', 'features', 'session-recovery', 'scan.js')).href);
+  const { readOffers, isDismissed } = await import(pathToFileURL(join(pluginRoot, 'dist', 'features', 'session-recovery', 'offers-read.js')).href);
   const scan = scanSessions({
     globalRoot,
     sessionIds,
