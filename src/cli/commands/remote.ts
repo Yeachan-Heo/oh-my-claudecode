@@ -10,8 +10,8 @@ import { existsSync, readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import {
+  GRANT_OPS,
   GRANT_PATTERN,
-  REMOTE_OPS,
   dropGrantOps,
   explicitGrantOps,
   listLiveRuns,
@@ -41,7 +41,7 @@ function formatOps(ops: string[]): string {
   return ops.length === 0 ? 'none' : ops.join(', ');
 }
 
-function grantLine(name: string, options: { pubkey?: string }): number {
+function grantLine(name: string, options: { pubkey?: string; worker?: boolean }): number {
   if (invalidGrantName(name)) return 1;
   const script = runnerScript();
   if (/['"]/.test(script)) {
@@ -50,7 +50,8 @@ function grantLine(name: string, options: { pubkey?: string }): number {
   }
   const ops = explicitGrantOps(name);
   if (ops !== undefined) console.error(`grant ${name} allows: ${formatOps(ops)}`);
-  const prefix = `command="node '${script}' --grant ${name}",restrict`;
+  const flags = options.worker ? 'restrict,pty' : 'restrict';
+  const prefix = `command="node '${script}' --grant ${name}",${flags}`;
   if (options.pubkey === undefined) {
     console.log(`${prefix} <public key>`);
     return 0;
@@ -75,8 +76,8 @@ function listRuns(): number {
 
 function setOpCommand(name: string, op: string, allowed: boolean): number {
   if (invalidGrantName(name)) return 1;
-  if (!REMOTE_OPS.includes(op)) {
-    console.error(`unknown operation ${op}; known: ${REMOTE_OPS.join(', ')}`);
+  if (!GRANT_OPS.includes(op)) {
+    console.error(`unknown operation ${op}; known: ${GRANT_OPS.join(', ')}`);
     return 1;
   }
   const ops = setGrantOp(name, op, allowed);
@@ -89,11 +90,25 @@ function setOpCommand(name: string, op: string, allowed: boolean): number {
       'Off-record sessions are left out, with their workers and mission items. Goal titles, goal failure reasons and team names are not filtered by off-record. A forced ssh command does not see CLAUDE_CONFIG_DIR, so the overview reads ~/.claude/settings.json; a custom OMC_JEV_LOG_DIR must be in the env block of that file, or the overview does not see the off-record markers.',
     );
   }
+  if (allowed && op === 'worker') {
+    console.log(
+      `Worker operations also need the key line from omc remote grant ${name} --worker (restrict,pty) and a remote-ceiling.json of bypassPermissions.`,
+    );
+  }
   return 0;
 }
 
 function revokeRuns(name: string): number {
   if (invalidGrantName(name)) return 1;
+  // The permissions go first, so a start cannot slip in between the stop and the removal. A failure to drop them still stops the runs,
+  // and is raised after the runs have been reported.
+  let dropped = false;
+  let dropFailed: { error: unknown } | undefined;
+  try {
+    dropped = dropGrantOps(name);
+  } catch (error) {
+    dropFailed = { error };
+  }
   const { stopped, unstopped } = revokeGrant(name);
   console.log(
     `stopped ${stopped} run${stopped === 1 ? '' : 's'} of grant ${name}; remove its line from authorized_keys to stop new runs`,
@@ -101,7 +116,8 @@ function revokeRuns(name: string): number {
   for (const run of unstopped) {
     console.log(`not stopped: pid ${run.pid} (run ${run.id}): ${run.reason}`);
   }
-  if (dropGrantOps(name)) console.log(`removed the extra permissions of grant ${name}`);
+  if (dropFailed !== undefined) throw dropFailed.error;
+  if (dropped) console.log(`removed the extra permissions of grant ${name}`);
   // A run that is still alive after revoke is not a success.
   return unstopped.length > 0 ? 1 : 0;
 }
@@ -126,20 +142,21 @@ export function remoteCommand(): Command {
     .command('grant <name>')
     .description('Print the authorized_keys line that gives an ssh key the runner under this grant name')
     .option('--pubkey <file>', 'public key file to put on the line')
-    .action((name: string, options: { pubkey?: string }) => {
+    .option('--worker', 'print the line with restrict,pty, so the key may attach to a worker terminal')
+    .action((name: string, options: { pubkey?: string; worker?: boolean }) => {
       guard(() => grantLine(name, options));
     });
 
   cmd
     .command('allow <name> <op>')
-    .description('Let a grant run one more operation: task or overview')
+    .description('Let a grant run one more operation: task, overview or worker')
     .action((name: string, op: string) => {
       guard(() => setOpCommand(name, op, true));
     });
 
   cmd
     .command('deny <name> <op>')
-    .description('Stop a grant from running an operation: task or overview')
+    .description('Stop a grant from running an operation: task, overview or worker')
     .action((name: string, op: string) => {
       guard(() => setOpCommand(name, op, false));
     });
