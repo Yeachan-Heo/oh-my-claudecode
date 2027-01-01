@@ -211,13 +211,13 @@ notepad_read()
 
 #### `notepad_write_priority`
 
-Saves a note at the highest priority. Restored first during compaction.
+Replaces the whole Priority Context section, which is added to the context at each session start, also after a compaction. To keep what is there, read it with `notepad_read(section="priority")` and write the old and the new text together.
 
 ```
 notepad_write_priority(content="This project uses TypeScript strict mode")
 ```
 
-Use for architecture decisions, critical constraints, and information that must never be forgotten.
+Use for architecture decisions and critical constraints. Keep the section under 500 characters.
 
 #### `notepad_write_working`
 

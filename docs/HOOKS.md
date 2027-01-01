@@ -1703,9 +1703,9 @@ The notepad supports three priority levels:
 
 | Priority | Tool | Description |
 |----------|------|-------------|
-| Priority | `notepad_write_priority` | Information that must never be lost |
-| Working | `notepad_write_working` | Current work-in-progress status |
-| Manual | `notepad_write_manual` | Manually recorded notes |
+| Priority | `notepad_write_priority` | Notes added to the context at session start. Each write replaces the whole section |
+| Working | `notepad_write_working` | Current work-in-progress status. Each write adds an entry |
+| Manual | `notepad_write_manual` (deprecated) | Manually recorded notes. Each write adds an entry |
 
 Use `notepad_prune` to clean up old entries and `notepad_stats` to check status.
 
