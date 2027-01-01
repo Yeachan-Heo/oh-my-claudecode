@@ -69,7 +69,7 @@ function hostAmend(text: string): string {
 }
 
 /** The host's side of worker_get for a bundle: the commits after `since`, or after the base commit without one. */
-async function serveBundle(request: Record<string, unknown>, options: TransferOptions): Promise<TransferReply> {
+async function serveBundle(_host: SshHost, request: Record<string, unknown>, options: TransferOptions): Promise<TransferReply> {
   if (options.sink === undefined) throw new Error('the test host only sends bundles to a sink');
   const since = typeof request.since === 'string' ? request.since : base;
   git(hostRepo, 'bundle', 'create', options.sink, HOST_REF, `^${since}`);

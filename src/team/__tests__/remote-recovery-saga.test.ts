@@ -351,10 +351,10 @@ async function setUpRemoteTeam(task: 'in_progress' | 'none'): Promise<Record<str
   mkdirSync(dirname(taskPath), { recursive: true });
   writeFileSync(taskPath, task === 'in_progress'
     ? JSON.stringify({
-      id: '1', subject: 'Build', description: 'Build it', status: 'in_progress', owner: WORKER, version: 1,
+      id: '1', subject: 'Build', description: 'Build it', created_at: new Date().toISOString(), status: 'in_progress', owner: WORKER, version: 1,
       claim: { owner: WORKER, token: CLAIM_TOKEN, leased_until: new Date(Date.now() + 3_600_000).toISOString(), launch_attempt_id: deadAttempt.attempt_id },
     })
-    : JSON.stringify({ id: '1', subject: 'Build', description: 'Build it', status: 'completed', owner: WORKER, version: 2 }));
+    : JSON.stringify({ id: '1', subject: 'Build', description: 'Build it', created_at: new Date().toISOString(), status: 'completed', owner: WORKER, version: 2 }));
   // The open task needs a recovery checkpoint before the recovery may reserve it, as a worker stopped by the runtime would leave.
   if (task === 'in_progress') await ensureRuntimeCheckpoints(TEAM, WORKER, cwd, 'worker_stopped');
   const workerDir = absPath(cwd, TeamPaths.workerDir(TEAM, WORKER));

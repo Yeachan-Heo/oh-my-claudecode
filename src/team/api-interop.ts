@@ -876,10 +876,15 @@ function leaderMailboxNext(
   return sentences.length > 0 ? sentences.join('\n') : undefined;
 }
 
-/** Options only an internal caller sets; the public CLI never passes them. */
+/** Options only the leader's remote request path sets; the public CLI never passes them, and request arguments never reach them. */
 export interface TeamApiInternalOptions {
   /** Stable id of the message a send-message writes, or of the broadcast whose recipient copies derive theirs from it. */
   messageId?: string;
+  /**
+   * The worker the leader has already checked for this request, from its own state. It stands in for the worker environment, which
+   * the leader does not carry. Only the leader's own callers set it.
+   */
+  workerContext?: { teamName: string; workerName: string };
 }
 
 /**
@@ -967,7 +972,7 @@ export async function executeTeamApiOperation(
           || !isFiniteInteger(taskVersion) || taskVersion <= 0 || !isFiniteInteger(sequence) || sequence <= 0) {
           return { ok: false, operation, error: { code: 'invalid_input', message: 'team_name, task_id, worker, claim_token, positive task_version, positive sequence, and resume_payload are required' } };
         }
-        const workerContext = parseTeamWorkerContextFromEnv();
+        const workerContext = internal.workerContext ?? parseTeamWorkerContextFromEnv();
         if (!workerContext) {
           return { ok: false, operation, error: { code: 'worker_auth_required', message: 'write-task-checkpoint requires OMC_TEAM_WORKER or OMX_TEAM_WORKER authentication' } };
         }

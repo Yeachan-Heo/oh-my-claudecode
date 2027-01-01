@@ -4,6 +4,7 @@
  * replaced; remote.json and remote-link.json are real files in a temporary directory.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -47,6 +48,7 @@ let worker: WorkerInfo;
 
 beforeEach(() => {
   cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-remote-finalize-')));
+  execFileSync('git', ['init', '-q'], { cwd });
   mkdirSync(absPath(cwd, TeamPaths.workerDir(TEAM, WORKER)), { recursive: true });
   writeRemoteSpec(remoteSpecPath(cwd, TEAM, WORKER), spec());
   worker = {

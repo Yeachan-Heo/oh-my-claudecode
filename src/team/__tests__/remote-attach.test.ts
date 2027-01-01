@@ -181,7 +181,6 @@ function writeTeam(remote: boolean): void {
     created_at: new Date().toISOString(),
     next_task_id: 1,
   }, null, 2));
-  writeFileSync(join(root, 'config.json'), `{"name":"${TEAM}"}\n`);
 }
 
 function writeSpec(overrides: Record<string, unknown> = {}): string {

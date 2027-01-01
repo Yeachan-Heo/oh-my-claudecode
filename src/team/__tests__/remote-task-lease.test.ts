@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
@@ -100,6 +101,7 @@ describe('renewTaskClaim lease', () => {
 
   beforeEach(async () => {
     cwd = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-remote-task-lease-renew-')));
+    execFileSync('git', ['init', '-q'], { cwd });
     await writeTeamConfig(cwd);
     await teamCreateTask(teamName, { subject: 'Long task', description: 'runs for a day', status: 'pending' }, cwd);
   });
@@ -151,6 +153,7 @@ describe('recovery adoption lease', () => {
 
   beforeEach(async () => {
     cwd = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-remote-task-lease-adopt-')));
+    execFileSync('git', ['init', '-q'], { cwd });
     await writeTeamConfig(cwd);
   });
 

@@ -7,7 +7,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { RemoteError } from '../../scripts/lib/remote-runs.mjs';
-import { executeTeamApiOperation, TEAM_API_OPERATIONS, type TeamApiEnvelope, type TeamApiOperation } from './api-interop.js';
+import { executeTeamApiOperation, TEAM_API_OPERATIONS, type TeamApiEnvelope, type TeamApiInternalOptions, type TeamApiOperation } from './api-interop.js';
 import { readJsonObjectOrNull, writeJsonAtomic } from './remote-files.js';
 import { REMOTE_TASK_LEASE_MS } from './remote-protocol.js';
 import { absPath, TeamPaths } from './state-paths.js';
@@ -208,7 +208,9 @@ async function run(
       const taskId = text(args.task_id);
       if (!taskId) return invalid(op, 'task_id is required');
       if (!await ownsTask(context, taskId)) return refusal(op);
-      return executeTeamApiOperation(op, args, cwd);
+      // The checks above have named this worker, and the leader has no worker environment: the checkpoint is written as it.
+      const internal: TeamApiInternalOptions = op === 'write-task-checkpoint' ? { workerContext: { teamName, workerName } } : {};
+      return executeTeamApiOperation(op, args, cwd, internal);
     }
     case 'read-task':
     case 'list-tasks':

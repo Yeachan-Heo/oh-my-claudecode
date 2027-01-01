@@ -209,10 +209,13 @@ async function until(ready: () => boolean): Promise<void> {
   }
 }
 
-/** Waits until the bridge has lost its connection and set the pause before the next one, then lets that pause pass. */
-async function passRetryPause(fire: (ms: number) => boolean, active: (ms: number) => boolean): Promise<void> {
-  await until(() => !active(PING_MS) && active(RETRY_MS));
-  expect(fire(RETRY_MS)).toBe(true);
+/**
+ * Waits until the bridge has lost its connection and set the pause of `delay` ms before the next one, then lets that pause pass.
+ * The pause grows with each lost connection that is not followed by a stable one: the second loss waits RETRY_MS * 2.
+ */
+async function passRetryPause(fire: (ms: number) => boolean, active: (ms: number) => boolean, delay = RETRY_MS): Promise<void> {
+  await until(() => !active(PING_MS) && active(delay));
+  expect(fire(delay)).toBe(true);
 }
 
 /** Fires the scan tick of the open connection until `ready` holds. The scan is the tick that sends a nudge. */
@@ -384,11 +387,13 @@ function repliesTo(id: string): Array<Record<string, unknown>> {
   return sentLines().filter((line): line is Record<string, unknown> => line !== 'input_ended' && line.event === 'reply' && line.id === id);
 }
 
-/** The team API envelope the leader replied with for one request id, from its first part. */
+/** The team API envelope the leader replied with for one request id, joined from all the parts of its first reply. */
 function replyEnvelope(id: string): Record<string, unknown> {
-  const [reply] = repliesTo(id);
-  if (reply === undefined) throw new Error(`the leader sent no reply to ${id}`);
-  return JSON.parse(Buffer.from(String(reply.data), 'base64').toString('utf8')) as Record<string, unknown>;
+  const parts = repliesTo(id);
+  if (parts.length === 0) throw new Error(`the leader sent no reply to ${id}`);
+  const count = Number(parts[0].parts);
+  const bytes = Buffer.concat(parts.slice(0, count).map((part) => Buffer.from(String(part.data), 'base64')));
+  return JSON.parse(bytes.toString('utf8')) as Record<string, unknown>;
 }
 
 /** Writes the leader's state of the team: one remote worker, and the files the leader sends from the team state. */
@@ -913,7 +918,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     const readsAfterSecond = mailboxReads();
     await scanUntil(fire, active, () => mailboxReads() >= readsAfterSecond + 3);
     expect(fire(PING_MS)).toBe(true);
-    await passRetryPause(fire, active);
+    await passRetryPause(fire, active, RETRY_MS * 2);
 
     expect(await run).toBe(0);
     expect(nudgeCount()).toBe(2);
@@ -959,7 +964,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
 
     await scanUntil(fire, active, () => nudgeCount() === 1);
     expect(fire(PING_MS)).toBe(true);
-    await passRetryPause(fire, active);
+    await passRetryPause(fire, active, RETRY_MS * 2);
 
     expect(await run).toBe(0);
     expect(nudgeCount()).toBe(1);
@@ -991,7 +996,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
 
     await scanUntil(fire, active, () => nudgeCount() === 1);
     expect(fire(PING_MS)).toBe(true);
-    await passRetryPause(fire, active);
+    await passRetryPause(fire, active, RETRY_MS * 2);
 
     expect(await run).toBe(0);
     expect(nudgeCount()).toBe(1);
@@ -1022,7 +1027,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
 
     await scanUntil(fire, active, () => nudgeCount() === 1);
     expect(fire(PING_MS)).toBe(true);
-    await passRetryPause(fire, active);
+    await passRetryPause(fire, active, RETRY_MS * 2);
 
     expect(await run).toBe(0);
     expect(nudgeCount()).toBe(1);
@@ -1060,7 +1065,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     const readsBefore = mailboxReads();
     await scanUntil(fire, active, () => mailboxReads() >= readsBefore + 2);
     expect(fire(PING_MS)).toBe(true);
-    await passRetryPause(fire, active);
+    await passRetryPause(fire, active, RETRY_MS * 2);
 
     expect(await run).toBe(0);
     expect(nudgeCount()).toBe(1);
@@ -1091,7 +1096,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
 
     await scanUntil(fire, active, () => nudgeCount() === 2);
     expect(fire(PING_MS)).toBe(true);
-    await passRetryPause(fire, active);
+    await passRetryPause(fire, active, RETRY_MS * 2);
 
     expect(await run).toBe(0);
     expect(nudgeCount()).toBe(2);

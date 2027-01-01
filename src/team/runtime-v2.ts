@@ -14829,6 +14829,7 @@ async function shutdownTeamState(
     }
   }
   if (containerFailures.length > 0) {
+    if (!(await rollbackShutdownForRetry())) await finalizeAutoMerge();
     return {
       outcome: "failed",
       reason: "worker_container_cleanup_failed",
@@ -14865,6 +14866,7 @@ async function shutdownTeamState(
   }
   if (remoteFailures.length > 0) {
     if (!force || options.closedBy === "leader-session-ended") {
+      if (!(await rollbackShutdownForRetry())) await finalizeAutoMerge();
       return {
         outcome: "failed",
         reason: "worker_remote_cleanup_failed",

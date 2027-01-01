@@ -63,6 +63,15 @@ const CONTAINER_ENV = {
   OMC_TEAM_CONTAINER_ENV: 'ANTHROPIC_API_KEY',
 };
 
+const PROMPT_NAMES = ['GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE', 'GIT_ASKPASS', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE'];
+
+// The host's own flag and prompt variables are removed, so only the values given here reach the launch.
+function launchEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...CONTAINER_ENV };
+  for (const name of ['OMC_GIT_NO_PROMPTS', ...PROMPT_NAMES]) delete env[name];
+  return { ...env, ...extra };
+}
+
 describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
   let savedEnv: NodeJS.ProcessEnv;
 
@@ -499,14 +508,6 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
 
   describe('git and ssh prompt pairs in the container', () => {
     const PAIRS = ['GIT_TERMINAL_PROMPT=0', 'GCM_INTERACTIVE=never', 'GIT_ASKPASS=', 'SSH_ASKPASS=', 'SSH_ASKPASS_REQUIRE=force'];
-    const PROMPT_NAMES = ['GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE', 'GIT_ASKPASS', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE'];
-
-    // The host's own flag and prompt variables are removed, so only the values given here reach the launch.
-    function launchEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
-      const env: NodeJS.ProcessEnv = { ...process.env, ...CONTAINER_ENV };
-      for (const name of ['OMC_GIT_NO_PROMPTS', ...PROMPT_NAMES]) delete env[name];
-      return { ...env, ...extra };
-    }
 
     it('gives the container the five pairs as literal -e values when OMC_GIT_NO_PROMPTS is 1', () => {
       const args = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], launchEnv({ OMC_GIT_NO_PROMPTS: '1' })).args;

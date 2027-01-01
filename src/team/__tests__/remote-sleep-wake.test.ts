@@ -5,6 +5,7 @@ import { join } from 'node:path';
 
 import { setRuntimeOwnerRecoveryClient, type RuntimeOwnerRecoveryClient } from '../runtime-v2.js';
 import type { RemoteWorkerContext } from '../remote-launch.js';
+import { remoteWorkerId } from '../remote-protocol.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { sleepTeam } from '../team-sleep.js';
 import { wakeTeam } from '../team-wake.js';
@@ -148,7 +149,7 @@ function localWorker(name: string, paneId: string | undefined, fields: Partial<W
 }
 
 function remoteWorker(name: string, paneId: string | undefined, fields: Partial<WorkerInfo> = {}): WorkerInfo {
-  return localWorker(name, paneId, { remote: { ...REMOTE, worker_id: `w-${name}` }, ...fields });
+  return localWorker(name, paneId, { remote: { ...REMOTE, worker_id: remoteWorkerId(teamName, name, INSTANCE) }, ...fields });
 }
 
 function parkedRecord(fields: Partial<WorkerParked> = {}): WorkerParked {
@@ -333,7 +334,7 @@ describe('waking a team with a remote worker', () => {
 
     const result = await wakeTeam(teamName, cwd);
 
-    expect(result).toMatchObject({ code: 2 });
+    expect(result).toMatchObject({ code: 2, reason: 'preflight_failed' });
     expect(recoveryCalls).toEqual([]);
     expect(readFileSync(configPath(), 'utf8')).toBe(before);
   });

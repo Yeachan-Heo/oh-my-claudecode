@@ -16,8 +16,8 @@ import { writeRemoteLink } from '../remote-link.js';
 import { remoteWorkerId, type RemoteLaunchSpec } from '../remote-protocol.js';
 import { transfer, type TransferReply } from '../remote-transfer.js';
 import { disposeTeamInstanceUnderLock, reserveTeamInstance } from '../team-instance.js';
-import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
-import type { WorkerInfo } from '../types.js';
+import { absPath, canonicalTeamStatePath, canonicalTeamStateRoot, TeamPaths, teamStateRoot, teamWorkspaceHash } from '../state-paths.js';
+import type { TeamInstanceBinding, TeamInstanceCleanupResult, WorkerInfo } from '../types.js';
 import { loadSshHosts, type SshHost } from '../../lib/ssh-hosts.js';
 
 const tmux = vi.hoisted(() => ({
@@ -98,6 +98,7 @@ beforeEach(async () => {
     steps.push('fetch');
     return { fetched_head: head };
   });
+  await reserveTeam();
   writeRemoteSpec(remoteSpecPath(cwd, TEAM, WORKER), spec());
   await writeRemoteLink(TEAM, WORKER, cwd, {
     host: 'build',
@@ -170,6 +171,14 @@ function remoteWorker(worktreePath: string, branch: string): WorkerInfo {
   };
 }
 
+/** A remote worker whose agent is stopped: parked with no pane, as a sleep leaves it (team-sleep.ts). */
+function stoppedRemoteWorker(worktreePath: string, branch: string): WorkerInfo {
+  return {
+    ...remoteWorker(worktreePath, branch),
+    parked: { pane_id: '%9', reason: 'sleep', interrupted: false, parked_at: '2027-01-01T00:00:00.000Z', conversation: null },
+  };
+}
+
 /** Reserves the team instance, as a started team has it. */
 async function reserveTeam(): Promise<void> {
   await reserveTeamInstance({ teamName: TEAM, cwd, instanceId: TEAM_INSTANCE_ID });
@@ -191,6 +200,7 @@ function writeTeamConfig(worker: WorkerInfo): string {
     workers: [worker],
     created_at: new Date().toISOString(),
     tmux_session: `${TEAM}:0`,
+    tmux_server_identity: { socket_path: join(cwd, 'tmux.sock'), server_pid: 1, process_started_at: 'linux:1' },
     leader_pane_id: null,
     hud_pane_id: null,
     resize_hook_name: null,
@@ -198,11 +208,6 @@ function writeTeamConfig(worker: WorkerInfo): string {
     next_task_id: 1,
   }, null, 2), 'utf-8');
   return root;
-}
-
-async function activateTeam(worker: WorkerInfo): Promise<string> {
-  await reserveTeam();
-  return writeTeamConfig(worker);
 }
 
 async function shutdown(options: { force?: boolean; closedBy?: 'leader-session-ended' } = {}) {
@@ -216,7 +221,7 @@ function stderrText(spy: { mock: { calls: unknown[][] } }): string {
 
 describe('shutdownTeamV2 with a remote worker', () => {
   it('stops the agent, fetches its last commit, and only then removes the copy', async () => {
-    const root = await activateTeam(remoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
+    const root = writeTeamConfig(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
 
     await expect(shutdown()).resolves.toEqual({ outcome: 'cleaned' });
 
@@ -226,7 +231,7 @@ describe('shutdownTeamV2 with a remote worker', () => {
   });
 
   it.each([false, true])('keeps a dirty copy on the host and reports its path (force: %s)', async (force) => {
-    await activateTeam(remoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
+    writeTeamConfig(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
     hostAnswers.remove = stopped({ kept: REMOTE_PATH, reason: 'dirty' });
     const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
 
@@ -239,7 +244,7 @@ describe('shutdownTeamV2 with a remote worker', () => {
   });
 
   it('keeps a copy whose files are over the size limit on the host', async () => {
-    await activateTeam(remoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
+    writeTeamConfig(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
     hostAnswers.remove = stopped({ kept: REMOTE_PATH, reason: 'files_not_sent' });
     const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
 
@@ -252,7 +257,7 @@ describe('shutdownTeamV2 with a remote worker', () => {
   });
 
   it('keeps the team state when the host does not answer', async () => {
-    const root = await activateTeam(remoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
+    const root = writeTeamConfig(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
     hostAnswers.reachable = false;
 
     const result = await shutdown();
@@ -264,7 +269,7 @@ describe('shutdownTeamV2 with a remote worker', () => {
   });
 
   it('keeps the team state under force when the leader session ended and the host does not answer', async () => {
-    const root = await activateTeam(remoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
+    const root = writeTeamConfig(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
     hostAnswers.reachable = false;
 
     const result = await shutdown({ force: true, closedBy: 'leader-session-ended' });
@@ -275,7 +280,7 @@ describe('shutdownTeamV2 with a remote worker', () => {
   });
 
   it('goes on under force when the host does not answer and names the host to revoke', async () => {
-    const root = await activateTeam(remoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
+    const root = writeTeamConfig(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
     hostAnswers.reachable = false;
     const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
 
@@ -291,7 +296,7 @@ describe('shutdownTeamV2 with a remote worker', () => {
   });
 
   it('cleans up on a second shutdown once the host answers again', async () => {
-    const root = await activateTeam(remoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
+    const root = writeTeamConfig(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
     hostAnswers.reachable = false;
     await expect(shutdown()).resolves.toMatchObject({ outcome: 'failed', reason: 'worker_remote_cleanup_failed' });
     expect(existsSync(root)).toBe(true);
@@ -304,10 +309,9 @@ describe('shutdownTeamV2 with a remote worker', () => {
   });
 
   it('keeps the leader worktree with unmerged commits as preserved even though the host copy is removed', async () => {
-    await reserveTeam();
     mkdirSync(teamStateRoot(cwd, TEAM), { recursive: true });
     const worktree = createWorkerWorktree(TEAM, WORKER, cwd);
-    const root = writeTeamConfig(remoteWorker(worktree.path, worktree.branch));
+    const root = writeTeamConfig(stoppedRemoteWorker(worktree.path, worktree.branch));
     writeFileSync(join(worktree.path, 'work.txt'), 'unmerged work\n', 'utf8');
     execFileSync('git', ['add', 'work.txt'], { cwd: worktree.path, env: GIT_ENV, stdio: 'pipe' });
     execFileSync('git', ['commit', '-q', '-m', 'unmerged'], { cwd: worktree.path, env: GIT_ENV, stdio: 'pipe' });
@@ -321,7 +325,40 @@ describe('shutdownTeamV2 with a remote worker', () => {
 });
 
 describe('rollbackStartedNativeWorktreeStartup with a remote worker', () => {
-  function rollbackArgs(worker: WorkerInfo) {
+  function instanceOf(): TeamInstanceBinding {
+    return {
+      instance_id: TEAM_INSTANCE_ID,
+      team_name: TEAM,
+      cwd,
+      workspace_hash: teamWorkspaceHash(cwd, TEAM),
+      state_root: canonicalTeamStateRoot(cwd, TEAM),
+    };
+  }
+
+  function cleanupOf(instance: TeamInstanceBinding): TeamInstanceCleanupResult {
+    const { workspace_hash: workspaceHash, instance_id: instanceId } = instance;
+    return {
+      outcome: 'cleaned',
+      binding: instance,
+      receipt: {
+        schema_version: 1,
+        kind: 'team-instance-cleanup',
+        instance_id: instanceId,
+        team_name: instance.team_name,
+        cwd: instance.cwd,
+        workspace_hash: workspaceHash,
+        state_root: instance.state_root,
+        detached_root: canonicalTeamStatePath(cwd, TeamPaths.teamInstanceDetachedRoot(workspaceHash, TEAM, instanceId)),
+        receipt_path: canonicalTeamStatePath(cwd, TeamPaths.teamInstanceCleanupReceipt(workspaceHash, TEAM, instanceId)),
+        phase: 'completed',
+        authorization: { protocol: 'caller-owned-final-state-v1', providers: 'disposed', panes: 'disposed', worktrees: 'disposed' },
+        created_at: '2027-01-01T00:00:00.000Z',
+        updated_at: '2027-01-01T00:00:00.000Z',
+      },
+    };
+  }
+
+  function rollbackArgs(worker: WorkerInfo, instance: TeamInstanceBinding) {
     return {
       teamName: TEAM,
       cwd,
@@ -335,17 +372,18 @@ describe('rollbackStartedNativeWorktreeStartup with a remote worker', () => {
         descriptor: worker.launch_descriptor!,
         worker,
       }],
-      instance: {} as never,
+      instance,
     };
   }
 
   it('finishes the copy of the failed start on the host before it disposes the team state', async () => {
     const worker = remoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`);
-    const root = await activateTeam(worker);
-    vi.mocked(disposeTeamInstanceUnderLock).mockResolvedValueOnce(undefined);
+    const root = writeTeamConfig(worker);
+    const instance = instanceOf();
+    vi.mocked(disposeTeamInstanceUnderLock).mockResolvedValueOnce(cleanupOf(instance));
     const { rollbackStartedNativeWorktreeStartup } = await import('../runtime-v2.js');
 
-    await expect(rollbackStartedNativeWorktreeStartup(rollbackArgs(worker))).resolves.toBeUndefined();
+    await expect(rollbackStartedNativeWorktreeStartup(rollbackArgs(worker, instance))).resolves.toBeUndefined();
 
     expect(steps).toEqual(['keep', 'state', 'sync', 'state', 'fetch', `remove:${NEW_HEAD}`]);
     expect(vi.mocked(disposeTeamInstanceUnderLock)).toHaveBeenCalledTimes(1);
@@ -354,11 +392,11 @@ describe('rollbackStartedNativeWorktreeStartup with a remote worker', () => {
 
   it('keeps the copy and the team state when the host does not answer', async () => {
     const worker = remoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`);
-    const root = await activateTeam(worker);
+    const root = writeTeamConfig(worker);
     hostAnswers.reachable = false;
     const { rollbackStartedNativeWorktreeStartup } = await import('../runtime-v2.js');
 
-    await expect(rollbackStartedNativeWorktreeStartup(rollbackArgs(worker))).rejects.toThrow('worker_cleanup_incomplete');
+    await expect(rollbackStartedNativeWorktreeStartup(rollbackArgs(worker, instanceOf()))).rejects.toThrow('worker_cleanup_incomplete');
 
     expect(steps).not.toContain('remove:' + NEW_HEAD);
     expect(vi.mocked(disposeTeamInstanceUnderLock)).not.toHaveBeenCalled();

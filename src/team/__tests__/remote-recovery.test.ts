@@ -143,7 +143,7 @@ const HEAD = 'c'.repeat(40);
 const WORKER_ID = remoteWorkerId(TEAM, WORKER, TEAM_INSTANCE_ID);
 const TASK_IN_PROGRESS_CLAIM = 'claim-token';
 const TASK_IN_PROGRESS = (attemptId: string): string => JSON.stringify({
-  id: '1', subject: 'Build', description: 'Build it', status: 'in_progress', owner: WORKER, version: 1,
+  id: '1', subject: 'Build', description: 'Build it', created_at: new Date().toISOString(), status: 'in_progress', owner: WORKER, version: 1,
   claim: { owner: WORKER, token: TASK_IN_PROGRESS_CLAIM, leased_until: new Date(Date.now() + 3_600_000).toISOString(), launch_attempt_id: attemptId },
 });
 
@@ -187,6 +187,8 @@ beforeEach(async () => {
   vi.mocked(syncRemoteWorker).mockResolvedValue(0);
   vi.mocked(fetchRemoteBranch).mockResolvedValue({ fetched_head: HEAD });
   panelScript = startedPanel;
+  // The panel-open counter is cleared per case: no case may count a panel opened by an earlier one.
+  tmuxMocks.splitTeamWorkerPaneWithEvidence.mockClear();
   tmuxMocks.spawnOwnedWorkerInPane.mockReset();
   tmuxMocks.spawnOwnedWorkerInPane.mockImplementation(async (_session: string, ownership: { paneId: string }, config: { workerName: string; envVars?: Record<string, string> }) => {
     const gate = JSON.parse(config.envVars?.OMC_RECOVERY_GATE_SPEC ?? 'null') as GateSpec;
@@ -445,10 +447,11 @@ describe('remote worker recovery chooses its way before any team state changes',
     await expect(recover()).resolves.toMatchObject({ outcome: 'recovered', committed: true, activation: 'active', servicesSync: 'synced', recoveryId: RECOVERY_ID });
     const choice = readFileSync(modePath(), 'utf8');
 
-    // The host now reports the agent gone, but the recorded choice is read instead of asked again. The reattached panel is the
-    // worker's now, so the retry finds the worker alive and replaces nothing.
+    // The retry of the same request returns the result the first run saved. The final record the first run wrote is kept and is
+    // read before the phases (persistRecoveryFinal and readRecoveryOutcome), so the host is not asked again and no panel starts.
+    // The host reports the agent gone now, which the retry never reads.
     hostState({ alive: false, drained: true, run: 2, head: HEAD, launch_attempt_id: 'attempt-live' });
-    await expect(recover()).resolves.toMatchObject({ outcome: 'already_running', recoveryId: RECOVERY_ID });
+    await expect(recover()).resolves.toMatchObject({ outcome: 'recovered', committed: true, activation: 'active', servicesSync: 'synced', recoveryId: RECOVERY_ID });
 
     expect(stateRequests()).toHaveLength(1);
     expect(spawned).toHaveLength(1);
