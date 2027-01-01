@@ -99,11 +99,18 @@ function sharedTopics(line: string, next: string): string[] {
 /** The signs before the first word, such as `#` of a heading or `//` of a comment. */
 const markerOf = (line: string): string => /^[^\p{L}\p{N}\s"'`_$]*/u.exec(line)![0];
 
-/** A call that stands alone in its line, such as `enableFast();`. */
+/**
+ * A call that stands alone, such as `enableFast();` or `if (ready) await enableFast();`, or the first line of one that goes on below, such
+ * as `enableFast(`. A method has a body after its closing bracket, so it is none.
+ */
 const isCall = (line: string): boolean => {
-  const name = /^(?:await\s+)?([\p{L}_$][\p{L}\p{N}_$.:]*)\s*\(.*\)\s*[;,]?$/u.exec(line)?.[1];
-  return name !== undefined && !KEYWORDS.has(name);
+  const [, name, rest = ''] = /^(?:if\s*\(.*?\)\s*)?(?:(?:await|void|new|return|yield)\s+)*([\p{L}_$][\p{L}\p{N}_$.:]*)\s*(\(.*)$/u.exec(line) ?? [];
+  if (name === undefined || KEYWORDS.has(name)) return false;
+  return /\)\s*[;,]?$/.test(rest) || rest.split('(').length > rest.split(')').length;
 };
+
+/** What a line assigns: `enableFast();` of `const handle = enableFast();`. */
+const assignedIn = (line: string): string => line.replace(/^(?:(?:const|let|var)\s+)?[^=()"'`]+=(?![=>])\s*/, '');
 
 /** A line that gives something a name or imports one. Another line of the same form then names another thing. */
 const isNaming = (line: string): boolean => (
@@ -113,7 +120,7 @@ const isNaming = (line: string): boolean => (
 
 /** Whether both lines are calls, or differ only in their words, such as `<Fast />` and `<Slow />`. Words alone have no form. */
 function hasSameForm(line: string, next: string): boolean {
-  if (isCall(line) && isCall(next)) return true;
+  if (isCall(line) && isCall(assignedIn(next))) return true;
   const form = (text: string): string => text.replace(/[\p{L}\p{N}_$]+/gu, 'x');
   return !isNaming(line) && !isNaming(next) && /[^x\s]/.test(form(line)) && form(line) === form(next);
 }
