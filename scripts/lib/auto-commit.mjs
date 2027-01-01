@@ -242,11 +242,22 @@ export function saveDirtyTracked(cwd) {
 }
 
 /**
+ * The paths of the turn that are new by their status and whose name looks like a credential; notInHead has the last word. A path that was there at the start of the
+ * turn is the user's own. One recorded as 'deleted' was not there: the turn made it again.
+ */
+function credentialsOf(entries, startDirty) {
+  return entries
+    .filter((entry) => unknownToHead(entry) && CREDENTIAL_NAME.test(basename(entry.path)))
+    .map((entry) => entry.path)
+    .filter((path) => !Object.hasOwn(startDirty, path) || startDirty[path] === 'deleted');
+}
+
+/**
  * Commit the files the turn changed: dirty files whose state differs from the state at the start of the turn (or from
  * HEAD, for files that were clean then), and untracked files that did not exist at the start. Returns { committed, failed }.
- * `budgetMs` bounds all git calls of the call together.
+ * `budgetMs` bounds all git calls of the call together. The paths that the commit leaves out for their name are added to `leftOut`.
  */
-export function commitTurnChanges(cwd, { sessionId, turn, prompt, startDirty, budgetMs = COMMIT_TIMEOUT_MS }) {
+export function commitTurnChanges(cwd, { sessionId, turn, prompt, startDirty, budgetMs = COMMIT_TIMEOUT_MS, leftOut = [] }) {
   const budget = { deadline: Date.now() + budgetMs };
   const changed = [];
   let root;
@@ -255,6 +266,7 @@ export function commitTurnChanges(cwd, { sessionId, turn, prompt, startDirty, bu
     if (!root) return { committed: false, failed: false };
     const entries = turnEntries(dirtyEntries(root, budget));
     if (indexIsBusy(root, entries, budget)) return { committed: false, failed: false };
+    leftOut.push(...credentialsOf(entries, startDirty));
     // A path untracked at the start of the turn stays the user's even after the agent's `git add -A` has staged it.
     const own = entries.filter((entry) => !untrackedAtStart(startDirty, entry.path));
     const states = worktreeStates(root, own.filter((entry) => entry.code !== '??').map((entry) => entry.path), budget);
@@ -301,4 +313,40 @@ export function commitTurnChanges(cwd, { sessionId, turn, prompt, startDirty, bu
     if (index && !landed) restoreIndex(root, index, restore);
     return { committed: landed, failed: !landed };
   }
+}
+
+/** The paths that commitTurnChanges would leave out for their name, for a turn whose commit is not tried. Empty when git fails. */
+export function leftOutFiles(cwd, startDirty) {
+  const budget = { deadline: Date.now() + COMMIT_TIMEOUT_MS };
+  try {
+    const root = repoRoot(cwd, budget);
+    if (!root) return [];
+    const entries = turnEntries(dirtyEntries(root, budget));
+    return indexIsBusy(root, entries, budget) ? [] : credentialsOf(entries, startDirty);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The paths that HEAD does not hold. HEAD can hold one of them: a git hook added it to the commit, or the turn removed it from the
+ * index only. Empty when git gives no answer before the deadline, because no notice is better than a wrong one.
+ */
+export function notInHead(cwd, paths, deadline) {
+  const budget = { deadline };
+  const held = new Set();
+  try {
+    const root = Date.now() < deadline ? repoRoot(cwd, budget) : null;
+    if (!root) return [];
+    if (!headOf(root, budget)) return paths;
+    // 100 paths per call keep the command line under the limit of Windows.
+    for (let start = 0; start < paths.length; start += 100) {
+      if (Date.now() >= deadline) return [];
+      const args = ['--literal-pathspecs', 'ls-tree', '-z', '--name-only', 'HEAD', '--', ...paths.slice(start, start + 100)];
+      for (const path of git(root, args, undefined, timeFor(budget)).split('\0')) held.add(path);
+    }
+  } catch {
+    return [];
+  }
+  return paths.filter((path) => !held.has(path));
 }
