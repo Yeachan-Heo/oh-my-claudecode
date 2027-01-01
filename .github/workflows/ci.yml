@@ -40,6 +40,9 @@ jobs:
         run: npm ci
 
       - name: Type check
+        # The type check needs more than 4 GB of heap: the default limit on the runner aborts it (heap out of memory, exit 134).
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
         run: npx tsc --noEmit
 
       - name: Lint
