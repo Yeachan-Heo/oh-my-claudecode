@@ -237,10 +237,12 @@ while True:
   }, 20_000);
 
   it.each([
-    ['does not block on or end an agent', 'gpg-agent', 'stopped'],
-    ['waits for a helper that a hook became, without ending it,', 'helper', 'unknown'],
-  ])('%s outside the team paths', async (_name, command, status) => {
-    const { root, pid } = await runHook((outside, pidFile) => [
+    ['does not block on or end an agent outside the team paths', 'gpg-agent', 'stopped', false],
+    ['does not block on or end an agent in a team path', 'gpg-agent', 'stopped', true],
+    ['does not block on or end a credential cache in a team path', 'git-credential-cache--daemon', 'stopped', true],
+    ['waits for a helper that a hook became outside the team paths, without ending it', 'helper', 'unknown', false],
+  ])('%s', async (_name, command, status, inTeam) => {
+    const { root, outside: place, pid } = await runHook((outside, pidFile) => [
       '#!/bin/sh',
       `cd '${outside}'`,
       // Not a copy of `sleep`: where that is a multi-call program, as in Ubuntu 26.04, it ends at once under another name.
@@ -253,7 +255,8 @@ while True:
     const environment = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
     expect(environment).toContain(`${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=${INSTANCE_ID}`);
     expect(environment.some((entry) => entry.startsWith('GIT_PREFIX='))).toBe(true);
-    const [ownerPid, started, strictStarted, roots, instance] = owner(root);
+    const [ownerPid, started, strictStarted, [team], instance] = owner(root);
+    const roots = inTeam ? [team!, place] : [team!];
 
     expect(inspectServiceOwnerGroup(ownerPid, started, strictStarted, roots, instance).status).toBe(status);
     await terminateServiceOwnerProcessGroup(ownerPid, started, strictStarted, 1_000, roots, instance);

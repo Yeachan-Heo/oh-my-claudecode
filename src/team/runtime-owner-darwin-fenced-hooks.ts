@@ -125,7 +125,7 @@ function canComeFromHook(
     top = parent;
   }
   if (top === entry) return true;
-  if (top.uid !== entry.uid) return false;
+  if (top.uid !== process.getuid?.()) return false;
   try {
     const started = native.processStartTime(top.pid);
     if (started === null) return true;
@@ -185,7 +185,7 @@ function belowGitState(
   entry: DarwinProcessEntry, entries: ReadonlyMap<number, DarwinProcessEntry>, inTerminal: boolean, native: NativeProcessReader, context: DarwinFencedHookContext,
 ): 'skip' | 'exited' | 'unknown' {
   const isOwnersGit = ({ pid, uid }: DarwinProcessEntry): boolean => {
-    if (uid !== entry.uid) return false;
+    if (uid !== process.getuid?.()) return false;
     let environment: NativeProcessEnvironment | 'failed';
     try {
       environment = native.processEnvironment(pid);
@@ -258,7 +258,7 @@ function inspectorProcessPids(entries: ReadonlyMap<number, DarwinProcessEntry>):
 
 /**
  * Find marked hooks of the owner that left its process group and session. Only processes of this user that started at
- * or after the owner are considered. One with a terminal (or an ancestor with one) is never killed: it makes the answer
+ * or after the owner are considered, and ones of another user below a Git process of the owner, which make the answer unknown. One with a terminal (or an ancestor with one) is never killed: it makes the answer
  * unknown if it has the marker and Git started it, else it is skipped, such as a tmux server of the owner and its panes.
  * A hidden environment is never killed either: inside a team path it makes the answer unknown, elsewhere it is skipped,
  * and so is one in a terminal that does not come from a hook. Below a Git process of the owner, a process without a
@@ -280,7 +280,19 @@ export function inspectDarwinFencedHooks(context: DarwinFencedHookContext, exclu
     for (const entry of listing.entries.values()) {
       if (entry.pid <= 1 || entry.pid === listing.psPid || entry.pid === process.pid || settled.has(entry.pid)) continue;
       if (entry.stat.startsWith('Z') || entry.stat.startsWith('X')) continue;
-      if (entry.uid !== uid) continue;
+      if (entry.uid !== uid) {
+        // A hook can change its user while Git waits for it. Its environment cannot be read then, but Git above it shows whose it is.
+        let below: 'skip' | 'exited' | 'unknown';
+        try {
+          below = belowGitState(entry, listing.entries, hasTerminalOrTerminalAncestor(entry, listing.entries), native, context);
+        } catch {
+          return { status: 'unknown' };
+        }
+        if (below === 'unknown') return { status: 'unknown' };
+        if (below === 'exited') exited = true;
+        else settled.add(entry.pid);
+        continue;
+      }
       if (excludedPid !== undefined) {
         // A process with the reused PID of the owner can be in the session of an older hook that started it.
         const session = native.processSession?.(entry.pid);
@@ -353,8 +365,11 @@ export function inspectDarwinFencedHooks(context: DarwinFencedHookContext, exclu
           const cwd = native.processCwd(entry.pid);
           if (cwd === null) outside = 'exited';
           else if (typeof cwd !== 'string') outside = 'unknown';
-          else if (context.teamRoots.some((root) => pathIsWithinRoot(cwd, root))) outside = 'hook';
-          else outside = outsideMarkedState(entry, listing.entries, environment, context.marker, native);
+          else if (context.teamRoots.some((root) => pathIsWithinRoot(cwd, root))) {
+            const command = readDarwinCommand(entry.pid);
+            // An agent that a hook started serves other repositories too.
+            outside = command === null ? 'exited' : isAgent(command) ? 'skip' : 'hook';
+          } else outside = outsideMarkedState(entry, listing.entries, environment, context.marker, native);
           // A tmux server holds a user's sessions. One that a hook started looks like a hook, so cleanup waits for it.
           if (outside === 'hook' && terminalAncestors.has(entry.pid)) {
             outside = isMarkedHook(environment, context.marker)

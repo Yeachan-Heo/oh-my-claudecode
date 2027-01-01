@@ -451,9 +451,9 @@ while True:
 
   /** Start `git checkout`, in a shell that owns the session if `owned`, and wait until its hook has left and hidden itself. */
   // A process that really hides (PR_SET_DUMPABLE=0) also looks unreadable to the test files that run at the same time.
-  async function startHiddenHook(kind: string, terminal: boolean, owned = false) {
+  async function startHiddenHook(kind: string, terminal: boolean, owned = false, inTeam = false) {
     const root = tempDir('omc-hidden-root-');
-    const outside = tempDir('omc-hidden-outside-');
+    const outside = inTeam ? root : tempDir('omc-hidden-outside-');
     const pidFile = join(outside, 'pid');
     const program = [
       'import fcntl, os, pty, termios, time',
@@ -550,6 +550,37 @@ while True:
     // While many other processes start and exit, the last scan can stay `unknown` although the owner was ended.
     expect(['terminated', 'unknown']).toContain(await terminate(5_000));
     await ownerEnded;
+  }, 30_000);
+
+  it.each([
+    ['whose directory and environment are denied', false, ['cwd', 'environ']],
+    ['whose environment is denied, in a team path', true, ['environ']],
+    ['that is readable, in a team path, also after Git has ended', true, []],
+  ])('waits for a process of another user that a hook became, %s', async (_name, inTeam, denied) => {
+    const { root, pid, gitChild, gitEnded } = await startHiddenHook('helper', false, false, inTeam);
+    fault.otherUser.add(pid);
+    if (!denied.includes('cwd')) fault.cwdDenied.delete(pid);
+    if (!denied.includes('environ')) fault.environDenied.delete(pid);
+    const { processStartedAt, strictStartedAt } = startTicksForDeadOwner();
+    const inspect = () => inspectServiceOwnerGroup(DEAD_OWNER_PID, processStartedAt, strictStartedAt, [root], INSTANCE_ID).status;
+    const waits = async (): Promise<void> => {
+      expect(inspect()).toBe('unknown');
+      await expect(terminateServiceOwnerProcessGroup(
+        DEAD_OWNER_PID, processStartedAt, strictStartedAt, 1_000, [root], INSTANCE_ID,
+      )).resolves.toBe('unknown');
+      expect(readLinuxProcStat(pid)?.state).toMatch(/^[^ZX]$/);
+    };
+
+    await waits();
+    expect([gitChild.exitCode, gitChild.signalCode]).toEqual([null, null]);
+    if (denied.length === 0) {
+      gitChild.kill('SIGKILL');
+      await gitEnded;
+      await waits();
+    }
+    process.kill(pid, 'SIGKILL');
+    await gitEnded;
+    await waitFor(() => inspect() === 'stopped');
   }, 30_000);
 
   it('skips a hidden program below a hidden Git process of another user', async () => {

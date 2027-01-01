@@ -20,7 +20,24 @@ const native = vi.hoisted(() => ({
   hasCwd: true,
   hiddenEnvironments: new Set<number>(),
   unreadableCwds: new Set<number>(),
+  otherUsers: new Set<number>(),
 }));
+vi.mock('node:child_process', async (importOriginal) => {
+  const original = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...original,
+    // Without root, no test can start a process of another user, so the list shows another one for it.
+    spawnSync: ((...args: Parameters<typeof original.spawnSync>) => {
+      const result = original.spawnSync(...args);
+      if (args[0] !== 'ps' || native.otherUsers.size === 0 || !String(args[1]).includes('uid=')) return result;
+      const stdout = String(result.stdout).split('\n').map((line) => {
+        const fields = line.trim().split(/\s+/);
+        return native.otherUsers.has(Number(fields[0])) ? [...fields.slice(0, 3), '4294967294', ...fields.slice(4)].join(' ') : line;
+      }).join('\n');
+      return { ...result, stdout };
+    }) as typeof original.spawnSync,
+  };
+});
 vi.mock('../../graph/runtime/native-contained-fs.js', async (importOriginal) => {
   const original = await importOriginal<typeof import('../../graph/runtime/native-contained-fs.js')>();
   const realAddon = () => original.getNativeContainedFs();
@@ -104,6 +121,7 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     native.hasCwd = true;
     native.hiddenEnvironments.clear();
     native.unreadableCwds.clear();
+    native.otherUsers.clear();
     for (const pid of [owner?.pid, hookPid]) if (pid && isAlive(pid)) process.kill(pid, 'SIGKILL');
     const children = candidates.splice(0);
     for (const child of children) {
@@ -385,6 +403,18 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     else expect(isAlive(other.pid!)).toBe(true);
   });
 
+  it.each(['gpg-agent', 'git-credential-cache--daemon'])('does not block on or end a marked %s that Git started in a team path', async (program) => {
+    const root = tempDir('omc-darwin-team-agent-');
+    const instanceId = `darwin-team-agent-${program}`;
+    const { pid, startedAt } = await startOwner(true);
+    const file = join(root, program);
+    symlinkSync(process.execPath, file);
+    const agent = await spawnReady(file, ['-e', READY_SLEEP], root, { ...markedEnv(instanceId), GIT_PREFIX: '' });
+    expect(inspectServiceOwnerGroup(pid, startedAt, startedAt, [root], instanceId)).toEqual({ status: 'stopped' });
+    await expect(terminateServiceOwnerProcessGroup(pid, startedAt, startedAt, 1_000, [root], instanceId)).resolves.toBe('already-dead');
+    expect(isAlive(agent.pid!)).toBe(true);
+  });
+
   const parentOf = (pid: number): number => Number(execFileSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' }).trim());
 
   it.each([
@@ -393,6 +423,8 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     ['cleared its environment', 'for (const name of Object.keys(env)) delete env[name];', []],
     ['hides its environment', '', ['helper']],
     ['hides its environment like Git', '', ['helper', 'git']],
+    ['became a process of another user', '', ['helper', 'user']],
+    ['became a process of another user, while Git hides its environment', '', ['helper', 'git', 'user']],
   ] as const)('does not end Git while a helper that it waits for left the team paths and %s', async (_name, change, hides) => {
     const root = tempDir('omc-darwin-git-helper-team-');
     const outside = tempDir('omc-darwin-git-helper-outside-');
@@ -409,7 +441,10 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     owner = spawn(process.execPath, ['-e', runOwner], { cwd: outside, env, detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
     hookPid = Number(String((await once(owner.stdout!, 'data'))[0]).trim());
     const pid = owner.pid!;
-    for (const name of hides) native.hiddenEnvironments.add(name === 'helper' ? hookPid : parentOf(hookPid));
+    for (const name of hides) {
+      if (name === 'user') native.otherUsers.add(hookPid);
+      else native.hiddenEnvironments.add(name === 'helper' ? hookPid : parentOf(hookPid));
+    }
     asDarwin();
     const startedAt = strictProcessStartIdentityForPlatform(pid, 'darwin')!;
 

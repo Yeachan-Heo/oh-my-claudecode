@@ -194,6 +194,12 @@ function unmarkedState(pid: number, marker: string): 'skip' | 'exited' | 'blocki
   }
 }
 
+/** A process of another user. It is the owner's only while Git still waits for it: a hook can change its user. It is never ended. */
+function otherUserState(pid: number, marker: string): HookClassification {
+  const unmarked = unmarkedState(pid, marker);
+  return unmarked === 'blocking' ? { status: 'inconclusive', blocking: true } : { status: unmarked };
+}
+
 /**
  * A process of this user that hides its directory and environment (PR_SET_DUMPABLE=0). Agents do that, but a hook can too. Its
  * command line and its parents stay readable: it is a hook if it runs a hook file, or if a Git process with the owner's marker is
@@ -244,8 +250,8 @@ function outsideHookState(pid: number, marker: string, ppid: number): 'hook' | '
 }
 
 /**
- * Classifies a non-member process as a fenced owner hook. Inside the team paths its name and command line are not trusted;
- * outside of them the command line is needed to tell a hook from an agent. An ancestor of this process is not ended, but one that is
+ * Classifies a non-member process as a fenced owner hook. Its command line tells it from an agent, and outside
+ * the team paths also from a helper. An ancestor of this process is not ended, but one that is
  * a hook or Git of the owner can go on after the shutdown, so cleanup waits for it.
  */
 export function classifyFencedOwnerHook(
@@ -270,7 +276,7 @@ function classifyHookProcess(
   pid: number, stat: NonNullable<ReturnType<typeof readLinuxProcStat>>, context: FencedOwnerHookContext,
 ): HookClassification {
   // Rule for unreadable entries: only a vanished process, a process proven to belong to another user
-  // (denied status under hidepid), a terminal descendant, or a cwd permanently denied by EACCES/EPERM
+  // (denied status under hidepid) that Git does not wait for, a terminal descendant, or a cwd permanently denied by EACCES/EPERM
   // with nothing tying it to the team may be skipped. Every other read failure is inconclusive: retry
   // it in the next scan pass, and fail closed as unknown when it stays unreadable; a transient EIO
   // is never proof that the process is unrelated.
@@ -283,7 +289,7 @@ function classifyHookProcess(
       if (recheck === 'inconclusive') return { status: 'inconclusive' };
       const owner = linuxProcEntryOwner(pid);
       if (owner === 'gone') return { status: 'exited' };
-      if (owner === 'other') return { status: 'skip' };
+      if (owner === 'other') return otherUserState(pid, context.marker);
       if (owner === 'unknown') return { status: 'inconclusive' };
       // A permanently denied cwd (for example a non-dumpable ssh-agent) of this user is skipped only
       // when nothing readable ties it to this team. Check a readable marker before letting terminal
@@ -319,7 +325,7 @@ function classifyHookProcess(
     if (environment.kind === 'gone') return { status: 'exited' };
     const owner = linuxProcEntryOwner(pid);
     if (owner === 'gone') return { status: 'exited' };
-    if (owner === 'other') return { status: 'skip' };
+    if (owner === 'other') return otherUserState(pid, context.marker);
     // Inside a team path, an unreadable environment of this user may carry the marker: retry, never skip,
     // even for a terminal process that could be a Git hook with GIT_PREFIX and its own controlling PTY.
     return { status: 'inconclusive' };
@@ -330,7 +336,7 @@ function classifyHookProcess(
       if (recheck === 'exited') return { status: 'exited' };
       const owner = linuxProcEntryOwner(pid);
       if (owner === 'gone') return { status: 'exited' };
-      if (owner === 'other') return { status: 'skip' };
+      if (owner === 'other') return otherUserState(pid, context.marker);
       // A hook can have emptied its environment and taken a terminal while Git still waits for it.
       const unmarked = unmarkedState(pid, context.marker);
       if (unmarked === 'blocking') return { status: 'inconclusive', blocking: true };
@@ -342,12 +348,22 @@ function classifyHookProcess(
     const unmarked = unmarkedState(pid, context.marker);
     return unmarked === 'blocking' ? { status: 'inconclusive', blocking: true } : { status: unmarked };
   }
+  // An agent that a hook started serves other repositories too, also when its directory is a team path.
+  try {
+    if (isAgent(readFileSync(linuxProcPath(pid, 'cmdline'), 'utf8').split('\0'))) return { status: 'skip' };
+  } catch (error) {
+    return { status: procErrorRead(error).kind === 'gone' ? 'exited' : 'inconclusive' };
+  }
   const owner = linuxProcEntryOwner(pid);
   if (owner === 'gone') return { status: 'exited' };
   if (owner === 'unknown') return { status: 'inconclusive' };
-  if (owner === 'other') return { status: 'skip' };
   // Git sets GIT_PREFIX, even if empty, for every hook; the owner does not set it for what it starts itself. A hook can have removed it.
   const startedByGit = environment.value.split('\0').some((entry) => entry.startsWith('GIT_PREFIX=')) || hasMarkedGitAbove(pid, context.marker);
+  if (owner === 'other') {
+    // A hook that changed its user can still move refs, also once its Git has ended.
+    const waiting = otherUserState(pid, context.marker);
+    return waiting.status === 'skip' && startedByGit ? { status: 'inconclusive' } : waiting;
+  }
   const terminal = hookTerminalMembership(pid);
   // A foreground Git hook can acquire its own controlling terminal after leaving the owner session while still
   // able to update refs: keep it inconclusive instead of skipping it like a daemon behind a terminal.
