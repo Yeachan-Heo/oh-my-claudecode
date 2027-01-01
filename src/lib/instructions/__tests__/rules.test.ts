@@ -108,8 +108,6 @@ describe('collectRules', () => {
   it('masks an emphasized key that starts with an underscore after its prefix, and a long JWT', () => {
     expect(textsOf([`__sk-proj-_${'a'.repeat(40)}__`])).toEqual(['__sk-proj-[REDACTED]__']);
     expect(textsOf([`Use ghs_123456_eyJ${'a'.repeat(20)}.${'b'.repeat(5000)}.${'c'.repeat(40)} here`])).toEqual(['Use ghs_**** here']);
-    // Behind a name the patterns find no token, so the text stays as it was written.
-    expect(textsOf([`prefix_${jwtToken}`])).toEqual([`prefix_${jwtToken}`]);
   });
 
   it('masks the value of a name that starts like a GitHub token with OMC_REDACT_KEY_SHAPES=1', () => {
@@ -120,6 +118,13 @@ describe('collectRules', () => {
       expect(text).not.toContain(value);
       expect(text).not.toContain('bbb');
     }
+  });
+
+  it('masks a GitHub token with a JWT behind a name, and one with a part that looks like another key', () => {
+    expect(textsOf([`prefix_${jwtToken}`, `Use my_prefix_${jwtToken}.`])).toEqual(['prefix_ghs_****', 'Use my_prefix_ghs_****.']);
+    expect(textsOf(['_Bearer sensitivevalue_ghs_eyJabcde.def.ghi_'])).toEqual(['_Bearer ****_']);
+    const keyShaped = `ghs_eyJ${'x'.repeat(20)}.eyJ${'y'.repeat(20)}-sk-${'y'.repeat(20)}.${'z'.repeat(30)}`;
+    expect(textsOf([`Use __${keyShaped}__ here`, `Use _${keyShaped}_.`])).toEqual(['Use __ghs_****[REDACTED]__ here', 'Use _ghs_****[REDACTED]_.']);
   });
 
   it('masks a key with an underscore at an edge of its parts', () => {
