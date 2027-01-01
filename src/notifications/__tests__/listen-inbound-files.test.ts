@@ -67,7 +67,8 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
     mockSendToPane(paneId, text, enter) ? "delivered" : "not_attempted",
 }));
 
-const mockTmuxExec = vi.fn((_args: string[], _options?: unknown) => "");
+// The pane's directory is the project: a route saves its files there. Other tmux calls answer nothing, so no socket lock is taken.
+const mockTmuxExec = vi.fn((args: string[], _options?: unknown) => (args.includes("#{pane_current_path}") ? project : ""));
 vi.mock("../../cli/tmux-utils.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../cli/tmux-utils.js")>()),
   tmuxExec: (args: string[], options?: unknown) => mockTmuxExec(args, options),
@@ -355,7 +356,7 @@ describe("a Discord file from the sender reaches the session", () => {
     expect(existsSync(join(project, ".omc", "inbox", "M4", "voice.wav"))).toBe(false);
   });
 
-  it("passes a file on a chat route as [attachment: omitted] and downloads nothing", async () => {
+  it("saves a file of a chat route to the pane's project inbox and names its path", async () => {
     process.env.OMC_REPLY_ROUTES = "1";
     const routes = router.parseReplyRoutes([
       { platform: "discord-bot", chat: "C1", target: { pane: "%7" }, allowFrom: [DISCORD_USER], activation: "always" },
@@ -365,15 +366,18 @@ describe("a Discord file from the sender reaches the session", () => {
     const url = `${DISCORD_CDN}/A5/shot.png`;
     serve(
       [discordMessage("M5", null, "zobacz", [{ id: "A5", filename: "shot.png", size: 9, url, content_type: "image/png" }])],
-      { [url]: { body: "PNG-BYTES", type: "image/png" } },
+      { [url]: { body: PNG_FILE, type: "image/png" } },
     );
 
     await reply.pollDiscord(config, state, new reply.RateLimiter(60));
     await reply.deliverRoutedMessages(config, state, new reply.RateLimiter(60));
 
-    expect(firstSentText()).toContain("zobacz [attachment: omitted]");
+    const path = join(project, ".omc", "inbox", "M5", "shot.png");
+    expect(firstSentText()).toContain(`[attachment: ${path}]`);
+    expect(firstSentText()).not.toContain("[attachment: omitted]");
     expect(mockSendToPane.mock.calls[0][0]).toBe("%7");
-    expect(fileRequests).toEqual([]);
+    expect(readFileSync(path)).toEqual(PNG_FILE);
+    expect(fileRequests).toEqual([url]);
   });
 
   it("keeps a file in a room as [attachment: omitted] and never injects it", async () => {
