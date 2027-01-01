@@ -58,6 +58,34 @@ describe('auto-merge absolute leader hooks path', () => {
     else expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
+  it.each([
+    ['untracked', 0, true, ['pre-merge-commit', 'post-merge']],
+    ['untracked', 1, false, ['pre-merge-commit']],
+    ['tracked on that branch only', 1, true, []],
+  ] as const)('while the repository is on another branch, a relative folder of hooks that is %s, exit %s', async (kind, exit, merged, expected) => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const log = join(repoRoot, '..', 'parked.log');
+    const handle = await start();
+    await handle.registerWorker(worker.name, git(repoRoot, 'rev-parse', 'HEAD'));
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    git(repoRoot, 'config', 'core.hooksPath', 'review-hooks');
+    git(repoRoot, 'checkout', '-b', 'parked');
+    mkdirSync(join(repoRoot, 'review-hooks'));
+    for (const [name, status] of [['pre-merge-commit', exit], ['post-merge', 0]] as const) {
+      writeFileSync(join(repoRoot, 'review-hooks', name), `#!/bin/sh\necho ${name} >> ${JSON.stringify(log)}\nexit ${status}\n`, { mode: 0o755 });
+    }
+    if (kind !== 'untracked') {
+      git(repoRoot, 'add', '--', 'review-hooks');
+      git(repoRoot, 'commit', '-m', 'hooks of the other branch');
+    }
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha) === 0).toBe(merged);
+    expect(existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []).toEqual(expected);
+  });
+
   it('runs the merged hook when the merge changes the tracked hook', async () => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];

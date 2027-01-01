@@ -1785,10 +1785,13 @@ function leaderConfigContext(repoRoot: string, leaderBranch: string, detachedFal
   return detachedFallback ?? repoRoot;
 }
 
-/** Checkout with the uncommitted hooks of the leader's configuration; none when that is the merger itself. */
-function leaderHookSource(repoRoot: string, leaderBranch: string, mergerRoot: string, leaderSha: string): HookSource | undefined {
+/**
+ * Checkout with the uncommitted hooks of the leader. Without a leader checkout that is `repoRoot`, also when it is on another
+ * branch: its configuration is not the leader's then, but its untracked files belong to no branch.
+ */
+function leaderHookSource(repoRoot: string, leaderBranch: string, mergerRoot: string, leaderSha: string): HookSource {
   const checkout = leaderConfigContext(repoRoot, leaderBranch, mergerRoot);
-  return checkout === mergerRoot ? undefined : { checkout, leaderSha };
+  return { checkout: checkout === mergerRoot ? repoRoot : checkout, leaderSha };
 }
 
 function leaderMergeConfig(repoRoot: string, leaderBranch: string, mergerRoot: string, detachedFallback = mergerRoot, incomingTree?: string): GitConfigSetting[] {
