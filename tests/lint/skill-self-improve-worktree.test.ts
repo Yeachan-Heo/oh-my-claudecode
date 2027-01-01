@@ -99,6 +99,13 @@ describe("self-improve worktree, merge and trust doc-lint", () => {
     expect(SKILL).not.toContain("skip to step 5 (resume path)");
   });
 
+  it(`${SKILL_PATH}: tells the executor to commit before the benchmark`, () => {
+    const step7 = SKILL.slice(SKILL.indexOf("### Step 7"), SKILL.indexOf("### Step 8"));
+    const commit = step7.indexOf("Commit your changed files by name on the experiment branch");
+    expect(commit).toBeGreaterThan(-1);
+    expect(commit).toBeLessThan(step7.indexOf("run the benchmark command"));
+  });
+
   it(`${SKILL_PATH}: runs the seal check from the orchestrator, not the executor`, () => {
     expect(SKILL).toContain("seal check from the orchestrator's cwd, not the executor");
     expect(SKILL).toContain("git -C <exp-wt> diff --name-status -M {base_sha}");
