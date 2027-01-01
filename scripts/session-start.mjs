@@ -1053,8 +1053,8 @@ function reconcileSessionEndJobsInBackground(pluginRoot, directory) {
   }
 }
 
-// The setting of the leftover sweep, written to the sweep's state directory. A detached sweep reads this file before each cycle, so it
-// follows the setting of the session that started it and not the frozen environment it was spawned with. Nothing is written while the
+// The setting of the leftover sweep, written to the sweep's state directory. A detached sweep reads this file before each cycle, so the mode
+// is the one of the most recently started top-level session, not the frozen environment the sweep was spawned with. Nothing is written while the
 // setting is off and the file does not exist, that is, while the feature has never been on.
 function syncAbandonedMode(env) {
   const setting = env.OMC_ABANDONED_CLEANUP;
@@ -2528,12 +2528,17 @@ function mediaGroupEnabled() {
 async function teamMailStart(directory, data) {
   if (!isTopLevelSession(data) || !['startup', 'resume', 'clear'].includes(data.source)) return null;
   try {
+    // The leader reading gets the hook time left, less the output reserve, up to the platform limit. It is at least 1 ms, since 0 means no limit.
     return teamMailStartBlock({
       omcRoot: await resolveOmcStateRoot(directory),
       sessionId: data.session_id || data.sessionId || '',
       now: Date.now(),
       env: process.env,
       leaderModule: join(__dirname, '..', 'dist', 'team', 'team-leader.js'),
+      observeBudgetMs: Math.max(
+        1,
+        Math.min(process.platform === 'win32' ? 3000 : 300, SESSION_START_INNER_MS - performance.now() - SESSION_START_OUTPUT_RESERVE_MS),
+      ),
     });
   } catch {
     return null;
@@ -3467,7 +3472,8 @@ async function main() {
 
     // The record is committed only after the output carries the line (see below).
     let commitPresenceLine = () => {};
-    const presenceBudgetMs = Math.min(SESSION_START_PRESENCE_BUDGET_MS, SESSION_START_INNER_MS - performance.now() - SESSION_START_OUTPUT_RESERVE_MS);
+    // Whole milliseconds: the presence reader passes it on as child process timeouts, which reject fractions.
+    const presenceBudgetMs = Math.floor(Math.min(SESSION_START_PRESENCE_BUDGET_MS, SESSION_START_INNER_MS - performance.now() - SESSION_START_OUTPUT_RESERVE_MS));
     const presence = presenceBudgetMs > 0
       ? await presenceHintCheck(join(omcRoot, 'state'), sessionId, true, presenceBudgetMs)
       : { line: '', commit() {} };
@@ -4045,8 +4051,9 @@ ${framed}
     }
 
     // Leftovers of earlier sessions (OMC_ABANDONED_CLEANUP=report or stop), for the top-level session only. They are taken, and the sweep
-    // started, once the final context is built: a team whose team-mail block is in that context is passed over, and the sweep does not
-    // change an entry before it is shown. A missing build or an error adds no message.
+    // started, once the final context is built: a busy or stopped team that the full team-mail block names is passed over, and the sweep
+    // does not change an entry before it is shown. A missing build or an error adds no message. The notices go first in userMessages, so a
+    // cut of the joined messages keeps them.
     if (
       (process.env.OMC_ABANDONED_CLEANUP === 'report' || process.env.OMC_ABANDONED_CLEANUP === 'stop')
       && isTopLevelSession(data)
@@ -4054,10 +4061,11 @@ ${framed}
     ) {
       try {
         const { takeAbandonedNotices } = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'features', 'abandoned', 'notice.js')).href);
-        const mailShown = teamMailBlock && teamMailDelivered.length > 0 && additionalContext.includes(teamMailDelivered[0])
+        const mailShown = teamMailBlock && additionalContext.includes(teamMailBlock.full)
           ? { teams: teamMailBlock.teams, omcRoot, resolveRoot: resolveOmcStateRoot }
           : undefined;
-        for (const line of await takeAbandonedNotices(Date.now(), { shownMail: mailShown })) userMessages.push(cleanBlock(line));
+        const notices = await takeAbandonedNotices(Date.now(), { shownMail: mailShown });
+        userMessages.unshift(...notices.map((line) => cleanBlock(line)));
       } catch {
         // The notices are advisory: never break session start on them.
       }

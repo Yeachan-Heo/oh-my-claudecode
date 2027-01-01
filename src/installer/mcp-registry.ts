@@ -1,10 +1,10 @@
-import { chmodSync, existsSync, fchmodSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join, normalize, resolve } from 'path';
 import { createHash } from 'crypto';
 import { isDeepStrictEqual } from 'util';
 
-import { atomicWriteFileSync, atomicWriteJsonSync } from '../lib/atomic-write.js';
+import { atomicReplaceUserFileSync, atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import {
   CODEX_MCP_SERVER_NAME_PATTERN,
@@ -165,7 +165,8 @@ function isLauncherBackedMcpCommand(command: string, args: readonly string[]): b
   return base === 'npm' && args[0]?.toLowerCase() === 'exec';
 }
 
-function normalizeRegistryEntry(value: unknown): UnifiedMcpRegistryEntry | null {
+/** The registry form of one entry: only the fields the registry keeps, with empty ones dropped. Null when it has no command or url, or is retired. */
+export function normalizeRegistryEntry(value: unknown): UnifiedMcpRegistryEntry | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return null;
   }
@@ -1558,12 +1559,16 @@ export function claudeMcpConfigHasServer(name: string): boolean {
  * Replaces the Claude MCP entry `name` with `next`, but only while the file still holds `expected` for it, compared deeply.
  * Other servers and settings are written back as parsed. An entry that changed since it was read, or a file without it,
  * gives 'changed' and nothing is written. A file that is not a JSON object throws, so a write never replaces it.
- * The write is atomic and goes to the file a symlink points to, so the link stays and the file keeps its mode.
+ * The write goes to the file a symlink points to, so the link stays. A file with other hard links throws, because the
+ * rename would split them. A rename the file system refuses (a mount point, another file system) falls back to an in-place
+ * write, which is not atomic.
  */
 export function replaceClaudeMcpEntry(name: string, expected: unknown, next: unknown): 'written' | 'changed' {
   const claudeConfigPath = getClaudeMcpConfigPath();
   if (!existsSync(claudeConfigPath)) return 'changed';
   const target = realpathSync(claudeConfigPath);
+  // Taken before the read, so a change made after it is refused by the replace below.
+  const seen = statSync(target, { bigint: true });
   const raw = readFileSync(target, 'utf-8');
   if (raw.trim() === '') return 'changed';
   let config: unknown;
@@ -1580,17 +1585,7 @@ export function replaceClaudeMcpEntry(name: string, expected: unknown, next: unk
   if (!isRecord(servers) || !Object.hasOwn(servers, name)) return 'changed';
   if (!isDeepStrictEqual(servers[name], expected)) return 'changed';
   servers[name] = next;
-  const mode = statSync(target).mode & 0o777;
-  atomicWriteFileSync(target, JSON.stringify(config, null, 2), {
-    beforeRename: ({ fd }) => {
-      // The temporary file is private (0600); give it the mode the owner chose. A chmod the file system refuses is not fatal.
-      try {
-        fchmodSync(fd, mode);
-      } catch {
-        // Keep going: the file is still written.
-      }
-    },
-  });
+  atomicReplaceUserFileSync(target, JSON.stringify(config, null, 2), seen, undefined, { allowInPlace: true });
   return 'written';
 }
 

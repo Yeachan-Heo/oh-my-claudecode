@@ -23,8 +23,8 @@ export const PRIMARY_ORDER = Object.freeze([
  * Sources that write a one-time marker before their block can lose (code-simplifier). The dispatcher starts them only when no
  * other source blocks or stops, so a marker is written only for a block that reaches the host. A one-time source held back does
  * not run, writes no marker, and is asked again at the next Stop. The other sources have already written their state when they
- * block, so combineStopOutputs passes the text (reason, or else hookSpecificOutput.additionalContext) of each deferred block on in full, except persistent-mode under a budget
- * stop, which is only named in the deferred line.
+ * block, so combineStopOutputs passes the text (reason, or else hookSpecificOutput.additionalContext) of each deferred block on in
+ * full, except persistent-mode under a budget stop, which gives only its team question, if any.
  */
 export const ONE_TIME_SOURCES = Object.freeze(['code-simplifier']);
 
@@ -65,10 +65,20 @@ export function deferredLine(sources) {
  * first such source in PRIMARY_ORDER is the one. Its own system message comes first, then the system messages of the other
  * sources, one per line. One block is passed through with the joined system messages of all sources. Several blocks give the
  * block of the highest-priority source, the text of each other block in full (its reason, or else its
- * hookSpecificOutput.additionalContext), and the deferred line. A budget stop leaves out
- * the persistent-mode reason: that source is only named in the deferred line. System messages of all sources are joined.
+ * hookSpecificOutput.additionalContext), and the deferred line. A budget stop leaves out the persistent-mode reason and keeps only
+ * its team question, if it has one. System messages of all sources are joined.
+ *
+ * A result whose output carries `teamQuestion` (persistent-mode under the dispatcher) has that field removed here, so the answer
+ * never carries it; the question text is the one a budget stop keeps.
  */
 export function combineStopOutputs(results) {
+  let question = '';
+  results = results.map((result) => {
+    if (!result.output?.teamQuestion) return result;
+    const { teamQuestion, ...output } = result.output;
+    question = teamQuestion.text;
+    return { ...result, output };
+  });
   const stop = results.find((result) => result.output?.continue === false);
   if (stop) {
     const isText = (message) => typeof message === 'string' && message.length > 0;
@@ -99,11 +109,10 @@ export function combineStopOutputs(results) {
   const [winner, ...deferred] = blocks;
   const winnerReason = typeof winner.output.reason === 'string' ? winner.output.reason : '';
   // A deferred block has already written its state, so its text reaches the host with the winner's, except persistent-mode under
-  // a budget stop.
+  // a budget stop, where only its team question goes on.
   const dropsPersistent = winner.source === 'budget-guard';
   const deferredReasons = deferred
-    .filter((block) => !(dropsPersistent && block.source === 'persistent-mode'))
-    .map((block) => blockText(block.output))
+    .map((block) => (dropsPersistent && block.source === 'persistent-mode' ? question : blockText(block.output)))
     .filter((text) => text.length > 0);
   const reason = [winnerReason, ...deferredReasons, deferredLine([...deferred.map((block) => block.source), ...held])].join('\n');
   // The winner's own fields stay, such as hookSpecificOutput, which can carry an instruction without a reason.

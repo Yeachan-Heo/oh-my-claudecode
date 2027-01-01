@@ -45,6 +45,7 @@ vi.mock('../remote-branch.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../remote-branch.js')>()),
   fetchRemoteBranch: vi.fn(),
 }));
+// Without importOriginal: loading the real bridge here loads remote-launch.ts inside this mock, and its later import of the bridge then gets the real one.
 // Only syncRemoteWorker is used from the bridge, so the real module is not loaded under this mock.
 vi.mock('../remote-bridge.js', () => ({ syncRemoteWorker: vi.fn() }));
 vi.mock('../../lib/ssh-hosts.js', async (importOriginal) => ({
@@ -74,11 +75,17 @@ const GIT_ENV = {
 };
 
 let cwd = '';
+let cliDir = '';
 let steps: string[] = [];
 let hostAnswers: { reachable: boolean; states: TransferReply[]; remove: TransferReply };
 
 beforeEach(async () => {
   cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-remote-shutdown-')));
+  // The runtime CLI of the remote panel is a file of this case, so no case needs a build of the bridge.
+  cliDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-remote-shutdown-cli-')));
+  writeFileSync(join(cliDir, 'runtime-cli.cjs'), '');
+  writeFileSync(join(cliDir, 'cli.cjs'), '');
+  vi.stubEnv('OMC_RUNTIME_CLI_PATH', join(cliDir, 'runtime-cli.cjs'));
   vi.stubEnv('OMC_STATE_DIR', join(cwd, 'omc-state'));
   execFileSync('git', ['init', '-q'], { cwd, env: GIT_ENV, stdio: 'pipe' });
   writeFileSync(join(cwd, 'README.md'), '# test\n', 'utf8');
@@ -113,6 +120,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.clearAllMocks();
   rmSync(cwd, { recursive: true, force: true });
+  rmSync(cliDir, { recursive: true, force: true });
 });
 
 function spec(): RemoteLaunchSpec {

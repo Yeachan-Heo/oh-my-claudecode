@@ -12,6 +12,7 @@ import {
   resolveRoute,
   toBatch,
   type Consideration,
+  type Injection,
   type InboundMessage,
 } from "../inbound-router.js";
 import { registerMessage, lookupBySessionId } from "../session-registry.js";
@@ -231,7 +232,12 @@ describe("InboundBatcher", () => {
 
   it("drops the sender's pending texts on /stop: they are not typed after the stop and are handed out as dropped", () => {
     const clock = { now: 0 };
-    const batcher = new InboundBatcher({ debounceMs: 1000, now: () => clock.now, slashKeepsOrder: () => true });
+    const batcher = new InboundBatcher({
+      debounceMs: 1000,
+      now: () => clock.now,
+      slashKeepsOrder: () => true,
+      stopInterrupts: () => ({}),
+    });
 
     batcher.push(message({ messageId: "1", text: "a" }), ROUTE_MATCH);
     clock.now = 100;
@@ -240,22 +246,66 @@ describe("InboundBatcher", () => {
     expect(batcher.flush().map((batch) => batch.text)).toEqual(["/stop"]);
     clock.now = 1100;
     expect(batcher.flush()).toEqual([]);
-    expect(batcher.takeDropped().map((batch) => batch.messages.map((item) => item.messageId))).toEqual([["1"]]);
-    expect(batcher.takeDropped()).toEqual([]);
+    expect(batcher.takeDropped().dropped.map((batch) => batch.messages.map((item) => item.messageId))).toEqual([["1"]]);
+    expect(batcher.takeDropped()).toEqual({ dropped: [], context: [] });
   });
 
   it("drops the pending texts on /stop without named chat tasks, and keeps the texts sent after it", () => {
     const clock = { now: 0 };
-    const batcher = new InboundBatcher({ debounceMs: 1000, now: () => clock.now });
+    const batcher = new InboundBatcher({ debounceMs: 1000, now: () => clock.now, stopInterrupts: () => ({}) });
 
     batcher.push(message({ messageId: "1", text: "a" }), ROUTE_MATCH);
     batcher.push(message({ messageId: "2", text: "/stop" }), ROUTE_MATCH);
     batcher.push(message({ messageId: "3", text: "b" }), ROUTE_MATCH);
 
     expect(batcher.flush().map((batch) => batch.text)).toEqual(["/stop"]);
-    expect(batcher.takeDropped().map((batch) => batch.text)).toEqual(["a"]);
+    expect(batcher.takeDropped().dropped.map((batch) => batch.text)).toEqual(["a"]);
     clock.now = 1100;
     expect(batcher.flush().map((batch) => batch.text)).toEqual(["b"]);
+  });
+
+  it("keeps the sender's waiting texts on a /stop that does not interrupt, and sends them after their debounce", () => {
+    const clock = { now: 0 };
+    const batcher = new InboundBatcher({ debounceMs: 1000, now: () => clock.now, stopInterrupts: () => null });
+
+    batcher.push(message({ messageId: "1", text: "a" }), ROUTE_MATCH);
+    batcher.push(message({ messageId: "2", text: "/stop" }), ROUTE_MATCH);
+
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["/stop"]);
+    expect(batcher.takeDropped()).toEqual({ dropped: [], context: [] });
+    clock.now = 1000;
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["a"]);
+  });
+
+  it("drops the sender's held texts too on a /stop that interrupts, and hands them out as dropped", () => {
+    const clock = { now: 0 };
+    const batcher = new InboundBatcher({ debounceMs: 1000, now: () => clock.now, stopInterrupts: () => ({}) });
+    batcher.requeue(toBatch(ROUTE_MATCH, [message({ messageId: "5", text: "held" })], 0), 5000);
+
+    batcher.push(message({ messageId: "6", text: "/stop" }), ROUTE_MATCH);
+
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["/stop"]);
+    expect(batcher.takeDropped().dropped.map((batch) => batch.text)).toEqual(["held"]);
+    clock.now = 5000;
+    expect(batcher.flush()).toEqual([]);
+  });
+
+  it("does not join a text to the waiting texts of another recipient, in either direction", () => {
+    const clock = { now: 0 };
+    const batcher = batcherAt(clock);
+    const pane = { kind: "pane" as const, paneId: "%9" };
+
+    batcher.push(message({ messageId: "1", text: "a", recipient: pane }), ROUTE_MATCH);
+    batcher.push(message({ messageId: "2", text: "b" }), ROUTE_MATCH);
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["a"]);
+    clock.now = 1000;
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["b"]);
+
+    batcher.push(message({ messageId: "3", text: "c" }), ROUTE_MATCH);
+    batcher.push(message({ messageId: "4", text: "d", recipient: pane }), ROUTE_MATCH);
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["c"]);
+    clock.now = 2000;
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["d"]);
   });
 
   it("keeps other commands after the sender's pending texts when named chat tasks are on", () => {
@@ -274,21 +324,167 @@ describe("InboundBatcher", () => {
     const batcher = batcherAt(clock);
     batcher.requeue(toBatch(ROUTE_MATCH, [message({ messageId: "5", text: "held" })], 0), 5000);
 
-    batcher.push(message({ messageId: "6", text: "/stop" }), ROUTE_MATCH);
-    expect(batcher.flush().map((batch) => batch.text)).toEqual(["/stop"]);
+    batcher.push(message({ messageId: "6", text: "/approve" }), ROUTE_MATCH);
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["/approve"]);
     clock.now = 5000;
     expect(batcher.flush().map((batch) => batch.text)).toEqual(["held"]);
   });
 
-  it("recognizes only /stop, /approve and /deny, with an optional bot name or task name", () => {
-    expect(isUrgentCommand("/stop")).toBe(true);
-    expect(isUrgentCommand(" /STOP ")).toBe(true);
-    expect(isUrgentCommand("/stop@my_bot")).toBe(true);
-    expect(isUrgentCommand("/approve b")).toBe(true);
-    expect(isUrgentCommand("/deny")).toBe(true);
-    expect(isUrgentCommand("/stopnow")).toBe(false);
-    expect(isUrgentCommand("please /stop")).toBe(false);
-    expect(isUrgentCommand("/status")).toBe(false);
+  it("recognizes /approve and /deny, with an optional bot name, and a /stop only when it interrupts", () => {
+    expect(isUrgentCommand("/approve b", false)).toBe(true);
+    expect(isUrgentCommand(" /DENY ", false)).toBe(true);
+    expect(isUrgentCommand("/stop", true)).toBe(true);
+    expect(isUrgentCommand(" /STOP ", true)).toBe(true);
+    expect(isUrgentCommand("/stop@my_bot", true)).toBe(true);
+    expect(isUrgentCommand("/stop", false)).toBe(false);
+    expect(isUrgentCommand("/stopnow", true)).toBe(false);
+    expect(isUrgentCommand("please /stop", true)).toBe(false);
+    expect(isUrgentCommand("/status", true)).toBe(false);
+  });
+
+  it("holds a /stop that does not interrupt behind the sender's pending texts, as any other command", () => {
+    const clock = { now: 0 };
+    const batcher = new InboundBatcher({
+      debounceMs: 1000,
+      now: () => clock.now,
+      slashKeepsOrder: () => true,
+      stopInterrupts: () => null,
+    });
+
+    batcher.push(message({ messageId: "1", text: "a" }), ROUTE_MATCH);
+    clock.now = 100;
+    batcher.push(message({ messageId: "2", text: "/stop" }), ROUTE_MATCH);
+
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["a", "/stop"]);
+  });
+
+  it("drops the pending texts of the recipient the /stop goes to, and keeps those of another recipient", () => {
+    const clock = { now: 0 };
+    const batcher = new InboundBatcher({
+      debounceMs: 1000,
+      now: () => clock.now,
+      stopInterrupts: () => ({ recipient: { kind: "pane", paneId: "%7" } }),
+    });
+
+    batcher.push(message({ messageId: "1", text: "a", recipient: { kind: "pane", paneId: "%9" } }), ROUTE_MATCH);
+    batcher.push(message({ messageId: "2", text: "/stop" }), ROUTE_MATCH);
+
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["/stop"]);
+    expect(batcher.takeDropped()).toEqual({ dropped: [], context: [] });
+    clock.now = 1000;
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["a"]);
+  });
+
+  it("on a queued /stop that comes back after a failed attempt, drops the older texts of its sender and keeps the newer", () => {
+    const clock = { now: 0 };
+    const PANE = { kind: "pane", paneId: "%7" } as const;
+    const batcher = new InboundBatcher({ debounceMs: 1000, now: () => clock.now, stopInterrupts: () => ({ recipient: PANE }) });
+
+    batcher.push(message({ messageId: "1", row: 1, text: "older", recipient: PANE }), ROUTE_MATCH);
+    batcher.push(message({ messageId: "2", row: 2, senderId: "43", sender: "bob", text: "bob's", recipient: PANE }), ROUTE_MATCH);
+    batcher.push(message({ messageId: "4", row: 4, text: "newer", recipient: PANE }), ROUTE_MATCH);
+    batcher.push(message({ messageId: "3", row: 3, text: "/stop", recipient: PANE }), ROUTE_MATCH);
+
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["/stop"]);
+    expect(batcher.takeDropped()).toEqual({ dropped: [toBatch(ROUTE_MATCH, [message({ messageId: "1", row: 1, text: "older", recipient: PANE })], 0)], context: [] });
+    clock.now = 1000;
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["newer", "bob's"]);
+  });
+
+  it("on a queued /stop from its first attempt, drops only the texts of its sender with a lower row", () => {
+    const clock = { now: 0 };
+    const batcher = new InboundBatcher({ debounceMs: 1000, now: () => clock.now, stopInterrupts: () => ({}) });
+
+    batcher.push(message({ messageId: "1", row: 1, text: "older" }), ROUTE_MATCH);
+    batcher.push(message({ messageId: "3", row: 3, text: "newer" }), ROUTE_MATCH);
+    batcher.push(message({ messageId: "2", row: 2, text: "/stop" }), ROUTE_MATCH);
+
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["/stop"]);
+    expect(batcher.takeDropped().dropped.map((batch) => batch.text)).toEqual(["older"]);
+    clock.now = 1000;
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["newer"]);
+  });
+
+  it("on a queued /stop, drops the older texts that a command holds back, and keeps the command", () => {
+    const clock = { now: 0 };
+    const batcher = new InboundBatcher({
+      debounceMs: 1000,
+      now: () => clock.now,
+      slashKeepsOrder: () => true,
+      stopInterrupts: (stopMessage) => (stopMessage.text === "/stop" ? {} : null),
+    });
+
+    batcher.push(message({ messageId: "1", row: 1, text: "older" }), ROUTE_MATCH);
+    batcher.push(message({ messageId: "2", row: 2, text: "/session b" }), ROUTE_MATCH);
+    batcher.push(message({ messageId: "3", row: 3, text: "/stop" }), ROUTE_MATCH);
+
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["/session b", "/stop"]);
+    expect(batcher.takeDropped().dropped.map((batch) => batch.text)).toEqual(["older"]);
+  });
+
+  it("on a queued /stop, drops the older texts of a put-back injection and puts back the newer ones as a batch of their own", () => {
+    const clock = { now: 0 };
+    const batcher = new InboundBatcher({ debounceMs: 1000, now: () => clock.now, stopInterrupts: () => ({}) });
+    const context = message({ messageId: "7", row: 1, senderId: "43", sender: "bob", text: "context" });
+    const older = message({ messageId: "8", row: 2, text: "older" });
+    const newer = message({ messageId: "10", row: 4, text: "newer" });
+    const decided: Injection = { text: "context / older / newer", messages: [context, older, newer], own: [older, newer] };
+    batcher.requeue({ match: ROUTE_MATCH, messages: [context, older, newer], text: decided.text, attempts: 1, decided }, 5000);
+
+    batcher.push(message({ messageId: "9", row: 3, text: "/stop" }), ROUTE_MATCH);
+
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["/stop"]);
+    expect(batcher.waiting).toBe(3);
+    const { dropped, context: back } = batcher.takeDropped();
+    expect(dropped.map((batch) => batch.messages.map((item) => item.messageId))).toEqual([["8"]]);
+    expect(back.map((batch) => batch.messages.map((item) => item.messageId))).toEqual([["7"]]);
+    expect(batcher.waiting).toBe(1);
+    clock.now = 5000;
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["newer"]);
+  });
+
+  it("counts the batches a /stop dropped until they are taken", () => {
+    const clock = { now: 0 };
+    const batcher = new InboundBatcher({ debounceMs: 1000, now: () => clock.now, stopInterrupts: () => ({}) });
+
+    batcher.push(message({ messageId: "1", text: "a" }), ROUTE_MATCH);
+    batcher.push(message({ messageId: "2", text: "/stop" }), ROUTE_MATCH);
+
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["/stop"]);
+    expect(batcher.waiting).toBe(1);
+    batcher.takeDropped();
+    expect(batcher.waiting).toBe(0);
+  });
+
+  it("keeps a held command when a /stop interrupts, and releases the command after the stop", () => {
+    const clock = { now: 0 };
+    const batcher = new InboundBatcher({ debounceMs: 1000, now: () => clock.now, stopInterrupts: () => ({}) });
+    batcher.requeue(toBatch(ROUTE_MATCH, [message({ messageId: "5", text: "/session switch b" })], 0), 5000);
+
+    batcher.push(message({ messageId: "6", text: "/stop" }), ROUTE_MATCH);
+
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["/stop"]);
+    expect(batcher.takeDropped()).toEqual({ dropped: [], context: [] });
+    clock.now = 5000;
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["/session switch b"]);
+  });
+
+  it("on /stop drops only the sender's texts of a put-back injection, and hands the other senders' context back", () => {
+    const clock = { now: 0 };
+    const batcher = new InboundBatcher({ debounceMs: 1000, now: () => clock.now, stopInterrupts: () => ({}) });
+    const context = message({ messageId: "7", senderId: "43", sender: "bob", text: "context" });
+    const mention = message({ messageId: "8", text: "@bot status" });
+    const decided: Injection = { text: "context / @bot status", messages: [context, mention], own: [mention] };
+    batcher.requeue({ match: ROUTE_MATCH, messages: [context, mention], text: decided.text, attempts: 1, decided }, 5000);
+
+    batcher.push(message({ messageId: "9", text: "/stop" }), ROUTE_MATCH);
+
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["/stop"]);
+    const { dropped, context: back } = batcher.takeDropped();
+    expect(dropped.map((batch) => batch.messages.map((item) => item.messageId))).toEqual([["8"]]);
+    expect(back.map((batch) => batch.messages.map((item) => item.messageId))).toEqual([["7"]]);
+    clock.now = 5000;
+    expect(batcher.flush()).toEqual([]);
   });
 
   it("reads a stored recipient only when it names a task or a pane completely", () => {
@@ -343,6 +539,62 @@ describe("InboundBatcher", () => {
       ["%1", "run tests"],
       ["%2", "status"],
     ]);
+  });
+
+  it("drops a queued text with a lower row than a /stop when it comes back after the /stop, and keeps a newer text", () => {
+    const clock = { now: 0 };
+    const PANE = { kind: "pane" as const, paneId: "%7" };
+    const batcher = new InboundBatcher({ debounceMs: 1000, now: () => clock.now, stopInterrupts: () => ({ recipient: PANE }) });
+
+    batcher.push(message({ messageId: "2", row: 2, text: "/stop", recipient: PANE }), ROUTE_MATCH);
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["/stop"]);
+
+    // A text accepted before the /stop failed its injection, and the queue gives it back after the /stop.
+    batcher.push(message({ messageId: "1", row: 1, text: "older", recipient: PANE }), ROUTE_MATCH);
+    batcher.push(message({ messageId: "3", row: 3, text: "newer", recipient: PANE }), ROUTE_MATCH);
+
+    clock.now = 1000;
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["newer"]);
+    expect(batcher.takeDropped().dropped.map((batch) => batch.text)).toEqual(["older"]);
+  });
+
+  it("drops a text without a row that was accepted before a /stop, when its failed delivery is put back after the /stop", () => {
+    const clock = { now: 0 };
+    const batcher = new InboundBatcher({ debounceMs: 1000, now: () => clock.now, stopInterrupts: () => ({}) });
+
+    batcher.push(message({ messageId: "1", text: "older" }), ROUTE_MATCH);
+    clock.now = 1000;
+    const [delivering] = batcher.flush();
+    expect(delivering.text).toBe("older");
+
+    // The text is being injected when the /stop and a newer text arrive, so it is not waiting for the /stop.
+    batcher.push(message({ messageId: "2", text: "/stop" }), ROUTE_MATCH);
+    batcher.push(message({ messageId: "3", text: "newer" }), ROUTE_MATCH);
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["/stop"]);
+
+    batcher.requeue(delivering, 5000);
+    clock.now = 5000;
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["newer"]);
+    expect(batcher.takeDropped().dropped.map((batch) => batch.text)).toEqual(["older"]);
+  });
+
+  it("keeps the /stop marks of at most 256 senders, so the oldest mark no longer drops a text", () => {
+    const clock = { now: 0 };
+    const batcher = new InboundBatcher({ debounceMs: 1000, now: () => clock.now, stopInterrupts: () => ({}) });
+
+    batcher.push(message({ messageId: "0", senderId: "u0", sender: "u0", text: "older" }), ROUTE_MATCH);
+    clock.now = 1000;
+    const [delivering] = batcher.flush();
+
+    batcher.push(message({ messageId: "s0", senderId: "u0", sender: "u0", text: "/stop" }), ROUTE_MATCH);
+    for (let index = 1; index <= 256; index++) {
+      batcher.push(message({ messageId: `s${index}`, senderId: `u${index}`, sender: `u${index}`, text: "/stop" }), ROUTE_MATCH);
+    }
+
+    batcher.requeue(delivering, 5000);
+    clock.now = 5000;
+    expect(batcher.takeDropped().dropped).toEqual([]);
+    expect(batcher.flush().map((batch) => batch.text)).toContain("older");
   });
 
   it("keeps at most 5000 dedup keys", () => {
@@ -534,6 +786,22 @@ describe("ChatActivation", () => {
 
     expect(activation.consider(limited, [row(1), row(2)]).released).toEqual([]);
     expect(activation.consider(limited, [row(3)]).released.map((item) => item.row)).toEqual([1]);
+  });
+
+  it("puts back another sender's context ahead of the history, and releases what the history limit drops", () => {
+    const activation = new ChatActivation();
+    const [route] = parseReplyRoutes([
+      { ...TELEGRAM_ROUTE, chat: "-100", activation: "mention", mentionPatterns: ["@omc_bot"], historyLimit: 2 },
+    ]);
+    const limited = { route, key: "telegram:-100", paneId: "%7" };
+    const row = (id: number) => ({ ...from(`u${id}`, `${id}`, "x"), row: id });
+
+    expect(activation.consider(limited, [row(1)]).released).toEqual([]);
+    expect(activation.restore(limited, [row(2), row(3)]).map((item) => item.row)).toEqual([2]);
+    const [text] = texts(activation.consider(limited, [{ ...from("m", "9", "@omc_bot go"), mentionsBot: true }]));
+    expect(text).toContain("u3: x");
+    expect(text).toContain("u1: x");
+    expect(text).not.toContain("u2: x");
   });
 
   it("releases a command at once, with its row", () => {

@@ -424,7 +424,7 @@ describe('teleport GitHub PR worktrees', () => {
 
       expect(result.success).toBe(false);
       expect(result.error).toMatch(
-        /^Could not fetch the default branch from parent\/repo: fatal: .+ does not appear to be a git repository\. No worktree was created\. To start from origin instead, use --base origin\/main, or run git config omc\.baseRemote origin to keep it for this project\.$/,
+        /^Could not fetch the default branch from parent\/repo: fatal: .+ does not appear to be a git repository\. No worktree was created\. To start from origin instead, use --base origin\/<branch>, or run git config omc\.baseRemote origin to keep it for this project\.$/,
       );
       expect(existsSync(join(worktreePath, 'feat/repo-search'))).toBe(false);
       expect(git('branch', '--list', 'feat/search')).toBe('');

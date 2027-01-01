@@ -10,12 +10,14 @@ import { writePage } from '../../../hooks/wiki/storage.js';
 import { saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import type { ProjectMemory } from '../../../hooks/project-memory/types.js';
 import { REGISTRY } from '../../../features/feature-panel/registry.js';
+import { repoOf } from '../../../../scripts/lib/auto-check-config.mjs';
 import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 import { setSecret } from '../../../../scripts/lib/secret-store.mjs';
 import { safeRealpath } from '../../../lib/safe-realpath.js';
 import { drainPublishQueue, type PublishResult, type PublishSink } from '../drain.js';
 import {
   PUBLISH_QUEUE_MAX,
+  drainMemorySwitch,
   enabledSinks,
   enqueuePublish,
   listPublishQueue,
@@ -79,6 +81,7 @@ beforeEach(() => {
   vi.stubEnv('OMC_MEMORY_PUBLISH', '1');
   vi.stubEnv('OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT', '/unused/vault');
   vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', '');
+  vi.stubEnv('OMC_MEMORY', '');
   vi.spyOn(console, 'error').mockImplementation(() => {});
 });
 
@@ -147,6 +150,119 @@ describe('publish queue hooks', () => {
   });
 });
 
+describe('publish exclusion of linked worktrees and subfolders', () => {
+  const identity = { GIT_AUTHOR_NAME: 'omc', GIT_AUTHOR_EMAIL: 'omc@example.invalid', GIT_COMMITTER_NAME: 'omc', GIT_COMMITTER_EMAIL: 'omc@example.invalid' };
+  let linkedBase: string;
+  let worktree: string;
+
+  function git(...args: string[]): void {
+    execFileSync('git', ['-C', project, ...args], { env: { ...process.env, ...identity }, windowsHide: true });
+  }
+
+  beforeEach(() => {
+    mkdirSync(join(project, 'sub'));
+    writeFileSync(join(project, 'sub', 'kept.txt'), 'kept\n');
+    git('add', 'sub');
+    git('commit', '-q', '-m', 'init');
+    linkedBase = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-publish-worktree-')));
+    worktree = join(linkedBase, 'feature');
+    git('worktree', 'add', '-q', '-b', 'omc-publish-feature', worktree);
+  });
+
+  afterEach(() => {
+    rmSync(linkedBase, { recursive: true, force: true });
+  });
+
+  it('excludes a subfolder by its full path in a linked worktree and in the main repository alike', () => {
+    vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', join(project, 'sub'));
+    expect(publishEnabled(join(worktree, 'sub'))).toBe(false);
+    expect(publishEnabled(join(project, 'sub'))).toBe(false);
+    expect(publishEnabled(worktree)).toBe(true);
+    expect(publishEnabled(project)).toBe(true);
+  });
+
+  it('excludes a linked worktree by its full path, and with OMC_MEMORY=1 also the memory it shares with the main repository', () => {
+    vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', worktree);
+    expect(publishEnabled(worktree)).toBe(false);
+    expect(publishEnabled(project)).toBe(true);
+    vi.stubEnv('OMC_MEMORY', '1');
+    expect(publishEnabled(project)).toBe(false);
+  });
+
+  it('holds back the shared queue in a drain from a linked worktree, and sends it once the worktree is not excluded', async () => {
+    vi.stubEnv('OMC_MEMORY', '1');
+    enqueuePublish(project, [entry('a.md')]);
+    expect(listPublishQueue(worktree)).toHaveLength(1);
+
+    vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', worktree);
+    const held = fakeSink('obsidian');
+    await drainPublishQueue(worktree, [held], { sleep: noSleep, log: () => {} });
+    expect(held.calls).toEqual([]);
+    expect(listPublishQueue(project)).toHaveLength(1);
+
+    vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', 'other');
+    const sink = fakeSink('obsidian');
+    await drainPublishQueue(worktree, [sink], { sleep: noSleep, log: () => {} });
+    expect(sink.calls).toEqual(['a.md']);
+  });
+
+  it('holds back a checkout whose link to its main repository cannot be read while the list has an entry', () => {
+    rmSync(join(project, '.git', 'worktrees', 'feature'), { recursive: true, force: true });
+    expect(repoOf(worktree).unresolved).toBe(true);
+    vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', 'other');
+    expect(publishEnabled(worktree)).toBe(false);
+    expect(publishEnabled(project)).toBe(true);
+  });
+
+  it('publishes a checkout whose link cannot be read when the list is empty', () => {
+    rmSync(join(project, '.git', 'worktrees', 'feature'), { recursive: true, force: true });
+    expect(repoOf(worktree).unresolved).toBe(true);
+    vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', '');
+    expect(publishEnabled(worktree)).toBe(true);
+    expect(publishEnabled(project)).toBe(true);
+  });
+
+  it('keeps the shared memory excluded by the full path of a checkout whose link cannot be read', () => {
+    rmSync(join(project, '.git', 'worktrees', 'feature'), { recursive: true, force: true });
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', worktree);
+    expect(publishEnabled(project)).toBe(false);
+  });
+
+  it('excludes a subfolder of a linked worktree when its main repository is named', () => {
+    vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', basename(project));
+    expect(publishEnabled(join(worktree, 'sub'))).toBe(false);
+  });
+
+  it('reads OMC_MEMORY with surrounding spaces as on, as the memory switch does', () => {
+    vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', worktree);
+    vi.stubEnv('OMC_MEMORY', '1 ');
+    expect(publishEnabled(project)).toBe(false);
+  });
+
+  it('reads the link of a checkout named in another letter case only where the file system ignores the case', () => {
+    const named = join(worktree, '.git').toUpperCase();
+    const ignoresCase = existsSync(named);
+    writeFileSync(join(project, '.git', 'worktrees', 'feature', 'gitdir'), `${named}\n`);
+    expect(repoOf(worktree).unresolved).toBe(!ignoresCase);
+    vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', basename(project));
+    expect(publishEnabled(worktree)).toBe(false);
+  });
+});
+
+describe('drainMemorySwitch', () => {
+  it('takes OMC_MEMORY from settings.json when the shell does not set it, and not when the shell sets it', () => {
+    const configDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-publish-config-')));
+    try {
+      writeFileSync(join(configDir, 'settings.json'), JSON.stringify({ env: { OMC_MEMORY: '1' } }));
+      expect(drainMemorySwitch({}, configDir)).toBe('1');
+      expect(drainMemorySwitch({ OMC_MEMORY: '' }, configDir)).toBeUndefined();
+    } finally {
+      rmSync(configDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('OMC_MEMORY_PUBLISH_EXCLUDE', () => {
   let base: string;
   let secret: string;
@@ -167,6 +283,13 @@ describe('OMC_MEMORY_PUBLISH_EXCLUDE', () => {
     vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', exclude);
     return publishEnabled(root);
   }
+
+  it('does not hold back a project for an entry that is a file, with OMC_MEMORY=1', () => {
+    const file = join(base, 'note.txt');
+    writeFileSync(file, 'x\n');
+    vi.stubEnv('OMC_MEMORY', '1');
+    expect(enabledWith(file)).toBe(true);
+  });
 
   it('matches the exact path and the folder name', () => {
     expect(enabledWith(`other, ${secret}`)).toBe(false);

@@ -115,6 +115,8 @@ jobs:
             if [ "$HAS_RULES_FILE" = true ]; then
               gh release download "$TAG" --pattern pane-rules.json --dir "$RUNNER_TEMP/published" --clobber
               PUBLISHED_VERSION=$(node -p "require(process.argv[1]).version" "$RUNNER_TEMP/published/pane-rules.json")
+            else
+              echo "::warning::The release $TAG has no pane-rules.json, so its version cannot be compared with this one."
             fi
           fi
 

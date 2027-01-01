@@ -40,7 +40,7 @@ import { getGitTopLevel, getOmcRoot } from '../../lib/worktree-paths.js';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { createSwallowedErrorLogger } from '../../lib/swallowed-error.js';
-import { canonicalTeamOmcRoot, teamOmcRoot, teamStateRoot } from '../../team/state-paths.js';
+import { canonicalTeamOmcRoot, canonicalTeamStateRoot, teamOmcRoot, teamStateRoot } from '../../team/state-paths.js';
 import { replanStateAnchor } from '../../features/replan-hints/config.js';
 import { terminalText } from '../../lib/terminal-text.js';
 import { safeRealpath } from '../../lib/safe-realpath.js';
@@ -51,6 +51,7 @@ import { teamCommandErrorText, type TeamCommandErrorContext } from '../../team/t
 import type { TeamClosedBy, TeamHistoryRecord } from '../../team/team-history.js';
 import type { TakeoverTeamResult } from '../../team/team-takeover.js';
 import { resolveHostBashSessionId } from '../../lib/session-id.js';
+import { sanitizeTeamName } from '../../team/team-name.js';
 
 const HELP_TOKENS = new Set(['--help', '-h', 'help']);
 const RESERVED_TEAM_SUBCOMMANDS = new Set(['resume', 'logs', 'attach']);
@@ -128,7 +129,7 @@ Sleep: omc team sleep <team-name> stops every worker and keeps tasks, reports an
   Exit 0 asleep, 2 refused, 4 partly asleep.
 
 Wake: omc team wake <team-name> returns each stopped worker to its conversation, one at a time, and waits up to 100 seconds for the report.
-  The wake goes on when this command ends. --report only reads the last report; --wait <seconds> (0-100) sets the wait.
+  The wake goes on when this command ends. --report reads the last report, or waits for the report of a wake that is running; --wait <seconds> (0-100) sets that wait.
   Exit 0 all workers back, 2 refused, 4 some workers not back or still waking.
 
 Takeover: omc team takeover <team-name> makes this session the team's leader. Its worker panes move into this session's window. When the team is asleep, only the leader is recorded, and the next step is omc team wake.
@@ -168,6 +169,8 @@ Runtime safety:
   This command reports only the tmux runtime-v2 outcome. An implicit team
   finishing does not make it succeed, and it does not finish an implicit team.
   --force skips the task-status gate, the graceful waits, and the ownership checks of a worker with no recorded pane or with a pane whose ownership cannot be confirmed; the other cleanup verification still applies. After a successful shutdown the team's state is removed, tasks and messages included, unless the result is preserved.
+  A starting worker that an interrupted scale-up left with no recorded pane keeps the team state even with --force, since its pane may
+  still be alive; the shutdown error names the manual steps.
   A remote worker's work is fetched back before its copy on the host is removed. If the host does not answer, the shutdown fails and
   keeps the team state; with --force it goes on and names the host to revoke.
   Unverified worker/provider cleanup preserves worktrees and team state. Errors report the outcome and reason/detail; preserved outcomes name affected workers.
@@ -260,7 +263,7 @@ const TEAM_API_OPERATION_NOTES: Partial<Record<TeamApiOperation, string>> = {
   'release-task-claim': 'Use this only for rollback/requeue to pending (not for completion).',
   'renew-task-claim': 'Extends a live claim\'s 15-minute lease for long-running tasks. Call it again well before the lease lapses; once the lease is expired the API returns lease_expired and only dead-worker recovery may reclaim the task.',
   'transition-task-status': 'Lifecycle flow is claim-safe and typically transitions in_progress -> completed|failed.',
-  'recover-worker': 'v2 live-session recovery only: it proceeds only after confirmed worker death, refuses unknown liveness, and replays idempotently by request_id. A timeout may return before the durable result is final; use read-recovery-result to look it up. In-progress tasks require a checkpoint; idle dead workers recover without one.',
+  'recover-worker': 'v2 live-session recovery only: it proceeds only after confirmed worker death, refuses unknown liveness, and replays idempotently by request_id. A timeout may return before the durable result is final; use read-recovery-result to look it up. For a remote worker the client waits 480 s; timeout_ms is checked but does not change that wait. In-progress tasks require a checkpoint; idle dead workers recover without one.',
   'write-task-checkpoint': 'Authenticated worker checkpoint producer. The resume_payload must be JSON and no larger than 64 KiB; repeat the same sequence and payload to replay safely.',
   'read-recovery-result': 'Looks up the durable pending, succeeded, failed, or commit_unknown recovery outcome by request_id in the canonical team workspace state.',
   'retry-task': 'Runs a failed task again under the same task_id, on its owner or on worker. Use it instead of creating a replacement task: a replacement loses the failure count and does not unblock tasks waiting on this one. Past the failure limit it needs override_reason.',
@@ -374,6 +377,34 @@ export function splitTaskString(task: string): DecompositionPlan {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * The team name as the runtime stores it, so every command finds the state the start wrote (see sanitizeTeamName).
+ * A typed name with no letter or digit names no team and stays as typed, so the command reports it as it did before.
+ */
+function teamNameOf(typed: string): string {
+  return /[A-Za-z0-9]/.test(typed) ? sanitizeTeamName(typed) : typed;
+}
+
+/** The longest team name the runtime stores; a longer name is cut to it (see sanitizeTeamName). */
+const TEAM_NAME_STORED_MAX = 30;
+
+/** Says under which name a team is stored when the typed name differs from it; shutdown and release call it so they never act on another team unannounced. */
+function warnIfStoredAs(typed: string, stored: string): void {
+  if (stored !== typed) console.error(`Team "${typed}" is stored as "${stored}".`);
+}
+
+/**
+ * Refuses --force on a name cut to the stored length: that name may belong to another team, so --force does not act on it.
+ * `operands` follow the name in the command the message tells the user to run. Returns true when it refused.
+ */
+function refuseForceOnCutName(command: 'shutdown' | 'release', typed: string, name: string, force: boolean, operands: string[] = []): boolean {
+  if (!force || name.length !== TEAM_NAME_STORED_MAX || typed.length <= TEAM_NAME_STORED_MAX) return false;
+  const rerun = [name, ...operands].join(' ');
+  console.error(`Team "${typed}" is stored as "${name}": a name longer than ${TEAM_NAME_STORED_MAX} characters is cut to that length. ${command} --force refuses it; run: omc team ${command} ${rerun} --force`);
+  process.exitCode = 1;
+  return true;
+}
 
 function slugifyTask(task: string): string {
   const compact = task
@@ -514,10 +545,11 @@ function workerLimitHint(maxWorkers: number): string {
 const SINGLE_SPEC_RE = /^(\d+)(?::([a-z][a-z0-9-]*)(?::([a-z][a-z0-9-]*))?)?(?:@([A-Za-z0-9_-]{1,64})(?::(\/[^\s,]+))?)?$/i;
 
 /**
- * A first argument that reads like a worker spec with a host but does not parse. It has no spaces, so a task that
- * mentions an e-mail address stays task text.
+ * A first argument that reads like a worker spec with a host but does not parse, for one or a comma-separated list of counts.
+ * Every segment before the last may name a host too. The last host is either the last word of the argument or is followed by
+ * ":/", so a task that mentions an e-mail address stays task text.
  */
-const HOST_SPEC_LOOKALIKE_RE = /^\d+(?::[a-z][a-z0-9-]*){0,2}@\S*$/i;
+const HOST_SPEC_LOOKALIKE_RE = /^(?:\d+(?::[a-z0-9-]*){0,2}(?:@[^\s,]*)?,)*\d+(?::[a-z0-9-]*){0,2}@(?:\S*$|[A-Za-z0-9_-]+:\/)/i;
 
 /** The host named by the `@host[:/abs/path]` part of a worker spec segment, if any. */
 function workerHostOf(match: RegExpMatchArray): ParsedWorkerSpec['host'] {
@@ -678,7 +710,7 @@ export function parseTeamArgs(
     throw new Error(
       `Invalid worker spec "${first}". Expected "N[:agent-type[:role]]@host[:/abs/path]" ` +
       `(e.g. "1:codex@build" or "1:codex@build:/srv/app"). The host is 1-64 letters, digits, "_" or "-"; ` +
-      `the path is absolute.`,
+      `the path is absolute and has no spaces or commas.`,
     );
   }
 
@@ -1264,6 +1296,10 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
     console.error(formatPreflight(input.workers.length, preflightFindings, process.env, preflightWorkerList));
   }
   const agentTypes = [...plan.startupAssignments.values()].map((assignment) => assignment.agentType);
+  // A remote worker's CLI and hooks are on its host, so the local hints below cover only the workers that run here.
+  const localAgentTypes = plan.workerNames.flatMap((worker, index) =>
+    plan.workerHosts?.[index] === undefined ? [plan.startupAssignments.get(worker)!.agentType] : [],
+  );
   // Published pane rules are fetched only with OMC_PANE_RULES_UPDATE=1 and only for a team with a non-Claude agent. The fetch
   // ends within 3 seconds and never fails the start.
   if ([...plan.startupAssignments.values()].some((assignment) => assignment.agentType !== 'claude')) {
@@ -1277,7 +1313,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   });
   if (!spend.ok) throw new Error(spend.reason);
   for (const warning of spend.warnings) console.error(warning);
-  await prepareProviderHooks(agentTypes, cwd);
+  await prepareProviderHooks(localAgentTypes, cwd);
 
   const workerHosts = workerHostsOf(parsed, effectiveWorkerCount);
   let runtime: Awaited<ReturnType<typeof startTeamV2>>;
@@ -1343,7 +1379,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   const { teamWaitGuidance } = await import('../../team/leader-nudge-guidance.js');
   const waitGuidance = teamWaitGuidance(runtime.teamName, false);
 
-  const apiKeyHint = workerApiKeyHint(process.env, parsed.agentTypes.slice(0, runtime.config.worker_count));
+  const apiKeyHint = workerApiKeyHint(process.env, localAgentTypes);
   if (parsed.json) {
     if (apiKeyHint) console.error(apiKeyHint);
     console.log(JSON.stringify({
@@ -1547,7 +1583,7 @@ function parseTeamReadArgs(args: string[]): TeamReadArgs {
   }
   const [team, worker, ...extra] = positional;
   if (team === undefined || worker === undefined || extra.length > 0) throw new Error(TEAM_READ_USAGE);
-  return { team, worker, cursor, limit, json };
+  return { team: teamNameOf(team), worker, cursor, limit, json };
 }
 
 function sourceLineOf(result: WorkerReadResult): string {
@@ -1640,7 +1676,7 @@ function parseTeamWaitArgs(args: string[]): TeamWaitArgs {
     else throw new Error(TEAM_WAIT_USAGE);
   }
   if (team === undefined) throw new Error(TEAM_WAIT_USAGE);
-  return { team, timeoutMs: timeoutMs ?? TEAM_WAIT_DEFAULT_TIMEOUT_MINUTES * 60_000, silenceMs, json };
+  return { team: teamNameOf(team), timeoutMs: timeoutMs ?? TEAM_WAIT_DEFAULT_TIMEOUT_MINUTES * 60_000, silenceMs, json };
 }
 
 /** One line per open question of `omc team wait`; line breaks and quotes in the worker's text are flattened onto the line. */
@@ -1723,7 +1759,7 @@ function parseTeamSleepArgs(args: string[]): { team: string; json: boolean } {
     else throw new Error(TEAM_SLEEP_USAGE);
   }
   if (team === undefined) throw new Error(TEAM_SLEEP_USAGE);
-  return { team, json };
+  return { team: teamNameOf(team), json };
 }
 
 /** One line per worker: its state, the task it is in the middle of, and whether its conversation can be resumed. */
@@ -1812,7 +1848,7 @@ function parseTeamTakeoverArgs(args: string[]): { team: string; confirm: string 
     else throw new Error(TEAM_TAKEOVER_USAGE);
   }
   if (team === undefined) throw new Error(TEAM_TAKEOVER_USAGE);
-  return { team, confirm, json };
+  return { team: teamNameOf(team), confirm, json };
 }
 
 /** The lines that say why a takeover was refused. */
@@ -1983,7 +2019,7 @@ function parseTeamWakeArgs(args: string[]): TeamWakeArgs {
     else throw new Error(TEAM_WAKE_USAGE);
   }
   if (team === undefined) throw new Error(TEAM_WAKE_USAGE);
-  return { team, waitSeconds, report, json };
+  return { team: teamNameOf(team), waitSeconds, report, json };
 }
 
 function parseTeamWakeRunArgs(args: string[]): { team: string; hostPane: string | undefined } {
@@ -1999,7 +2035,7 @@ function parseTeamWakeRunArgs(args: string[]): { team: string; hostPane: string 
     else throw new Error(TEAM_WAKE_RUN_USAGE);
   }
   if (team === undefined) throw new Error(TEAM_WAKE_RUN_USAGE);
-  return { team, hostPane };
+  return { team: teamNameOf(team), hostPane };
 }
 
 /** A session started in a borrowed pane or window carries `CLAUDE_JOB_DIR`. */
@@ -2205,7 +2241,7 @@ function emitWake(parsed: TeamWakeArgs, output: WakeOutput): void {
  */
 async function handleTeamWake(args: string[], cwd: string): Promise<void> {
   const parsed = parseTeamWakeArgs(args);
-  // `--report` only reads the last report, so a replaced session may read it.
+  // `--report` reads the last report, or waits for a wake that is running, so a replaced session may read it.
   if (!parsed.report && await refuseFormerLeader(parsed.team, cwd, parsed.json)) return;
   try {
     await wakeTeamCommand(parsed, cwd);
@@ -2313,6 +2349,35 @@ async function handleTeamWakeRun(args: string[], cwd: string): Promise<void> {
 // Team shutdown
 // ---------------------------------------------------------------------------
 
+/**
+ * The manual steps for a preserved shutdown. A starting worker with no recorded pane may still have a live pane, and the code cannot
+ * prove it does not: its steps end with the removal of the team state folder. The other preserved workers are named too, since removing
+ * the folder would drop their records as well. A preserved shutdown does not finish any remote worker, so each remote worker is named with
+ * its copy, whether or not it is preserved: its work must be fetched before the folder is removed. Empty when neither applies.
+ */
+function unrecordedStartingPaneAdvice(config: TeamConfig, cwd: string, teamName: string, preserved: string[]): string {
+  const names = config.workers
+    .filter((worker) => preserved.includes(worker.name) && worker.operational_state === 'starting' && !worker.pane_id)
+    .map((worker) => worker.name);
+  const remoteCopies = config.workers.flatMap((worker) => worker.remote
+    ? [`${worker.name} on ${worker.remote.host}, copy in remote-workers/${worker.remote.worker_id} on ${worker.remote.host}`]
+    : []);
+  if (names.length === 0 && remoteCopies.length === 0) return '';
+  const steps: string[] = [];
+  if (names.length > 0) {
+    steps.push(`Starting worker(s) without a recorded pane: ${names.join(', ')}. Their pane may still be alive in tmux session ${config.tmux_session}. `
+      + 'Check that session, close the pane by hand, keep the worktree.');
+    const others = preserved.filter((name) => !names.includes(name));
+    if (others.length > 0) steps.push(`Stop the other preserved worker(s) ${others.join(', ')} by hand too.`);
+  }
+  if (remoteCopies.length > 0) {
+    steps.push(`Remote worker(s) not finished: ${remoteCopies.join('; ')}. Fetch their work from the host before the team state folder is removed: `
+      + 'this shutdown did not fetch it, and remote.json in that folder is the only record of the copy.');
+  }
+  if (names.length > 0) steps.push(`Then remove the team state folder ${canonicalTeamStateRoot(cwd, teamName)}.`);
+  return `\n${steps.join(' ')}`;
+}
+
 async function handleTeamShutdown(teamName: string, cwd: string, force: boolean): Promise<void> {
   const { readTeamConfig } = await import('../../team/monitor.js');
   const { shutdownTeamV2, cleanupStaleReservations } = await import('../../team/runtime-v2.js');
@@ -2353,7 +2418,8 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean)
     const detail = shutdown.outcome === 'preserved'
       ? `${shutdown.reason}:${shutdown.workers.join(',')}`
       : `${shutdown.reason}:${shutdown.detail}`;
-    throw new Error(`Team shutdown ${shutdown.outcome}: ${detail}`);
+    const advice = shutdown.outcome === 'preserved' ? unrecordedStartingPaneAdvice(config, cwd, teamName, shutdown.workers) : '';
+    throw new Error(`Team shutdown ${shutdown.outcome}: ${detail}${advice}`);
   }
   console.log(`Team shutdown complete: ${teamName}`);
 }
@@ -2389,7 +2455,7 @@ function parseTeamRetryArgs(args: string[]): TeamRetryArgs {
     throw new Error(TEAM_RETRY_USAGE);
   }
   return {
-    team,
+    team: teamNameOf(team),
     task,
     worker: flags.get('--worker'),
     model: flags.get('--model'),
@@ -2524,8 +2590,25 @@ async function handleTeamShow(args: string[], cwd: string): Promise<void> {
   const json = args.includes('--json');
   const { readLocalTeams } = await import('../../team/local-teams.js');
   const { readTeamHistory } = await import('../../team/team-history.js');
-  const matchingOpen = (await readLocalTeams({ cwd })).teams
-    .filter((team) => team.team_name === nameOrId || team.instance_id === nameOrId);
+  const { teams } = await readLocalTeams({ cwd });
+  // readTeamHistory returns every match, newest first. Each name is read at most once, and only when its closed records are needed.
+  const closedByName = new Map<string, TeamHistoryRecord[]>();
+  const closedOf = (key: string): TeamHistoryRecord[] => {
+    let records = closedByName.get(key);
+    if (!records) {
+      records = readTeamHistory(cwd, key);
+      closedByName.set(key, records);
+    }
+    return records;
+  };
+  const lookup = (key: string): { open: LocalTeam[]; closed: () => TeamHistoryRecord[] } => ({
+    open: teams.filter((team) => team.team_name === key || team.instance_id === key),
+    closed: () => closedOf(key),
+  });
+  // The name as typed or the instance id decides first; the name the runtime stores it under only when that finds nothing.
+  const typedMatch = lookup(nameOrId);
+  const found = typedMatch.open.length > 0 || typedMatch.closed().length > 0 ? typedMatch : lookup(teamNameOf(nameOrId));
+  const matchingOpen = found.open;
   // The project a directory belongs to: its git top level, or the directory itself outside git.
   const projectOf = (directory: string): string => safeRealpath(getGitTopLevel(directory) ?? directory);
   const sameProject = (team: LocalTeam): boolean => projectOf(team.cwd) === projectOf(cwd);
@@ -2543,8 +2626,7 @@ async function handleTeamShow(args: string[], cwd: string): Promise<void> {
     printOpen(openHere, true);
     return;
   }
-  // readTeamHistory returns every match, newest first.
-  const matches = readTeamHistory(cwd, nameOrId);
+  const matches = found.closed();
   if (matches.length === 0) {
     const openElsewhere = matchingOpen[0];
     if (openElsewhere) {
@@ -2587,8 +2669,11 @@ async function handleTeamRelease(args: string[], cwd: string): Promise<void> {
     process.exitCode = 1;
     return;
   }
-  const [teamName, workerName] = positional;
+  const [typedTeam, workerName] = positional;
+  const teamName = teamNameOf(typedTeam);
   const force = flags.includes('--force');
+  if (refuseForceOnCutName('release', typedTeam, teamName, force, [workerName])) return;
+  warnIfStoredAs(typedTeam, teamName);
   const context: TeamCommandErrorContext = { team: teamName, worker: workerName, command: 'release' };
   const refuse = (text: string): void => {
     console.error(text);
@@ -2654,13 +2739,9 @@ function releaseRefusalText(teamName: string, workerName: string, code: string):
   }
   const text = teamCommandErrorText(code, { team: teamName, worker: workerName, command: 'release' });
   if (text !== code) return text;
-  // The pane is closed before the tasks are returned and the release record is written, so these failures leave the worker stopped.
-  if (/^(task_release_failed|release_record_failed):/.test(code)) {
-    return `${workerName} is stopped, but its release is not finished: ${code}. Run the same command again.`;
-  }
   // A failed pane cleanup does not prove the provider stopped.
   if (/^(provider_cleanup_unverified|pane_cleanup_failed):/.test(code)) {
-    return `${workerName} was not released, and it may still be running: ${code}. Check its pane, then run the same command again.`;
+    return `${workerName} was not released, and it may still be running: ${code}. Check its pane or the processes named in the warning, then run the same command again.`;
   }
   return `${workerName} was not released: ${code}. Run the same command again.`;
 }
@@ -2983,7 +3064,7 @@ export async function teamCommand(args: string[]): Promise<void> {
   if (subcommand === 'status') {
     const name = args[1];
     if (!name) throw new Error('Usage: omc team status <team-name>');
-    await handleTeamStatus(name, cwd);
+    await handleTeamStatus(teamNameOf(name), cwd);
     return;
   }
 
@@ -3062,9 +3143,12 @@ export async function teamCommand(args: string[]): Promise<void> {
   // omc team shutdown <team-name> [--force]
   if (subcommand === 'shutdown') {
     const nameOrFlag = args.filter(a => !a.startsWith('--'));
-    const name = nameOrFlag[1]; // skip 'shutdown' itself
-    if (!name) throw new Error('Usage: omc team shutdown <team-name> [--force]');
+    const typed = nameOrFlag[1]; // skip 'shutdown' itself
+    if (!typed) throw new Error('Usage: omc team shutdown <team-name> [--force]');
+    const name = teamNameOf(typed);
     const force = args.includes('--force');
+    if (refuseForceOnCutName('shutdown', typed, name, force)) return;
+    warnIfStoredAs(typed, name);
     try {
       if (await refuseFormerLeader(name, cwd, false)) return;
       await handleTeamShutdown(name, cwd, force);

@@ -11,6 +11,8 @@ export interface TeamCommandErrorContext {
   provider?: string;
   /** Comma-separated reasoning efforts the provider accepts. */
   allowed?: string;
+  /** Message of the error that refused a launch setting. effort_unsupported shows it as its text. */
+  reason?: string;
   /** Failures of the task, oldest first, each rendered as one line. */
   failures?: string[];
   count?: number;
@@ -28,6 +30,9 @@ const MISSING_PANE_LIVENESS_CODE = 'scale_down_worker_liveness_unknown:missing_p
 /** Release codes that carry the task id or the worker name after a colon. The worker is stopped, but its release is not finished. */
 const RELEASE_NOT_FINISHED_PREFIXES = ['task_release_failed:', 'release_record_failed:'];
 
+/** The code of a remote worker whose stop its host did not confirm. The cause follows after a colon. */
+const REMOTE_STOP_UNVERIFIED_PREFIX = 'worker_remote_stop_unverified:';
+
 /**
  * Text shown to the user for a refused team command. An unknown code is returned unchanged, so a new
  * code stays visible until it gets a text here.
@@ -35,6 +40,10 @@ const RELEASE_NOT_FINISHED_PREFIXES = ['task_release_failed:', 'release_record_f
 export function teamCommandErrorText(code: string, context: TeamCommandErrorContext = {}): string {
   if (RELEASE_NOT_FINISHED_PREFIXES.some((prefix) => code.startsWith(prefix))) {
     return `${context.worker} is stopped, but its release is not finished: ${code}. Run the same command again.`;
+  }
+  if (code.startsWith(REMOTE_STOP_UNVERIFIED_PREFIX)) {
+    return `${context.worker} did not stop on its host, so nothing was started again. `
+      + 'Check the connection to the host and the grant, then run the same command again.';
   }
   const kind = code === MISSING_PANE_LIVENESS_CODE || code.startsWith(`${MISSING_PANE_LIVENESS_CODE}:`)
     ? MISSING_PANE_LIVENESS_CODE
@@ -95,7 +104,7 @@ export function teamCommandErrorText(code: string, context: TeamCommandErrorCont
     case 'model_unsupported':
       return `${context.provider} takes no model from OMC. Set it in its own configuration.`;
     case 'effort_unsupported':
-      return `${context.provider} takes no reasoning effort from OMC.`;
+      return context.reason === undefined ? `${context.provider} takes no reasoning effort from OMC.` : `${context.reason}.`;
     case 'retry_worker_not_started':
       return `Task ${context.task} is assigned to ${context.worker}, but the worker did not start: ${context.code}. `
         + 'Run the same command again.';

@@ -9,7 +9,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync } fro
 import { dirname, join } from 'node:path';
 import { acquireFileLockSync, releaseFileLockSync } from '../../lib/file-lock.js';
 import { isAutoUpdateDisabled } from '../../lib/security-config.js';
-import { isProcessAlive } from '../../platform/index.js';
+import { getProcessStartIdentitySync, isProcessAlive } from '../../platform/index.js';
 import { probeTeamCli, type CliProbeResult } from '../../team/cli-detection.js';
 import type { BuiltinAgentType } from '../../team/providers.js';
 import { getOmcConfigDir } from '../../utils/config-dir.js';
@@ -134,17 +134,24 @@ function lockPath(): string {
 }
 
 /**
- * True while `omc update --agents` holds its lock, judged by the live owner PID recorded in it. Reads only: taking the lock
- * here would block a real update. A lock that cannot be read counts as not running.
+ * True while `omc update --agents` holds its lock, judged by the live owner PID recorded in it. A PID that now has another start
+ * identity was reused, so it does not hold the lock. Reads only: taking the lock here would block a real update. A lock that
+ * cannot be read counts as not running; an identity that cannot be read on either side keeps the PID holding the lock.
  */
 export function agentCliUpdateRunning(): boolean {
-  let pid: unknown;
+  let lock: { pid?: unknown; start?: unknown } | null;
   try {
-    pid = (JSON.parse(readFileSync(lockPath(), 'utf8')) as { pid?: unknown } | null)?.pid;
+    lock = JSON.parse(readFileSync(lockPath(), 'utf8')) as { pid?: unknown; start?: unknown } | null;
   } catch {
     return false;
   }
-  return typeof pid === 'number' && pid > 0 && isProcessAlive(pid);
+  const pid = lock?.pid;
+  if (typeof pid !== 'number' || pid <= 0 || !isProcessAlive(pid)) return false;
+  if (typeof lock?.start === 'string' && lock.start !== '') {
+    const current = getProcessStartIdentitySync(pid);
+    if (current !== null && current !== lock.start) return false;
+  }
+  return true;
 }
 
 function normalize(path: string): string {
@@ -299,7 +306,10 @@ export async function updateAgents(options: AgentCliUpdateOptions = {}, deps: Ag
   const state = readAgentCliUpdateState();
   const outdated = outdatedAgents(state.agents, targets);
   if (outdated.length === 0) {
-    if (unchecked.length > 0) return { lines: unchecked, failed: false };
+    if (unchecked.length > 0) {
+      if (options.auto) appendLog(unchecked);
+      return { lines: unchecked, failed: false };
+    }
     return { lines: options.auto ? [] : [UP_TO_DATE_LINE], failed: false };
   }
 
@@ -308,7 +318,10 @@ export async function updateAgents(options: AgentCliUpdateOptions = {}, deps: Ag
   }
 
   const handle = acquireFileLockSync(lockPath());
-  if (handle === null) return { lines: options.auto ? [] : [...AGENT_CLI_UPDATING_LINES], failed: false };
+  if (handle === null) {
+    if (options.auto) appendLog(unchecked);
+    return { lines: options.auto ? [] : [...AGENT_CLI_UPDATING_LINES], failed: false };
+  }
   const lines: string[] = [...unchecked];
   const versions: Record<string, AgentCliVersions> = {};
   const tried: Record<string, string> = {};

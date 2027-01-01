@@ -4,8 +4,8 @@
  * was, and the answer names why.
  */
 import { randomUUID } from 'crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, type Stats } from 'fs';
-import { dirname, join } from 'path';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, type Stats } from 'fs';
+import { basename, dirname, join } from 'path';
 import { RemoteError } from '../../scripts/lib/remote-runs.mjs';
 import { parseCliWorkerVerdict } from './cli-worker-contract.js';
 import { isWirePath, resolveInside, sha256Of, sha256OfFile, writeJsonAtomic } from './remote-files.js';
@@ -101,8 +101,8 @@ export interface HostFileInput {
   /** The wire path of the file, relative to the team state root. */
   path: string;
   bytes: Buffer;
-  /** The last state line of the host: its clock, and the launch attempt it reports. */
-  hostState: { now: string; launch_attempt_id?: string };
+  /** The last state line of the host: its clock, the launch attempt it reports, and the leader's clock when the line arrived. */
+  hostState: { now: string; launch_attempt_id?: string; received_ms: number };
   /** The launch attempt of the current panel. It replaces the host's launch attempt in the files that carry one. */
   panelLaunchAttemptId: string;
   /** The leader's clock, in milliseconds since the epoch. */
@@ -169,6 +169,7 @@ function storeHostFile(input: HostFileInput): void {
   if (!isRemoteHostFile(worker, path)) refuse('the host may not send this path for the worker');
   const kind = hostFileKind(worker, path);
   const target = resolveInside(teamRoot, path);
+  if (lstatOrNull(target)?.isDirectory()) refuse('the leader holds a directory at this path');
 
   if (kind === 'out') {
     if (bytes.length > REMOTE_FILE_MAX_BYTES) refuse('the file is larger than 64 MiB');
@@ -188,7 +189,7 @@ function storeHostFile(input: HostFileInput): void {
   const hostMs = Date.parse(input.hostState.now);
   if (!Number.isFinite(hostMs)) refuse('the host state has no readable clock');
   checkLaunchAttempt(kind, record, input.hostState.launch_attempt_id, input.panelLaunchAttemptId);
-  moveClock(record, input.nowMs - hostMs);
+  moveClock(record, input.hostState.received_ms - hostMs);
   if (kind === 'provider-session') record.transcript_path = null;
   if (kind === 'provider-state') delete record.transcript_path;
 
@@ -198,8 +199,11 @@ function storeHostFile(input: HostFileInput): void {
 }
 
 /**
- * Refuses a file under files/out that would add an entry to a directory which already holds the limit. A directory that the file needs
- * and that does not exist yet is an entry of the directory above it, and everything below it is new and empty, so the walk stops there.
+ * Refuses a file under files/out that would add an entry to a directory which already holds the limit. A new file counts only the entries
+ * that are not directories, as the host counts them; a new directory counts every entry. A directory that the file needs and that does not
+ * exist yet is an entry of the directory above it, and everything below it is new and empty, so the walk stops there. A name that lstat
+ * finds only under another letter case, or in another Unicode form on macOS, is refused, since the file would be stored over the one that
+ * is there.
  */
 function refuseIfOutFull(directory: string, names: readonly string[]): void {
   const [name, ...rest] = names;
@@ -207,12 +211,30 @@ function refuseIfOutFull(directory: string, names: readonly string[]): void {
   const child = join(directory, name);
   const stat = lstatOrNull(child);
   if (stat === null) {
-    if (entryCount(directory) >= REMOTE_DIR_MAX_ENTRIES) refuse(`the directory already holds ${REMOTE_DIR_MAX_ENTRIES} entries`);
+    if (entryCount(directory, rest.length === 0) >= REMOTE_DIR_MAX_ENTRIES) {
+      refuse(`the directory already holds ${REMOTE_DIR_MAX_ENTRIES} entries`);
+    }
     return;
   }
+  refuseIfNameDiffers(directory, child, name);
   // The last name is a file that replaces the one there; a file in the way of a directory is refused when the directory is made.
   if (rest.length === 0 || !stat.isDirectory()) return;
   refuseIfOutFull(child, rest);
+}
+
+/**
+ * Refuses a name that lstat found only because the system ignores letter case, or, on macOS, the Unicode form of the name. The directory
+ * must hold the name itself. Only macOS treats two Unicode forms of one name as the same file, so only there is a name in another form
+ * accepted. The refusal names the entry the leader holds.
+ */
+function refuseIfNameDiffers(directory: string, child: string, name: string): void {
+  const entries = readdirSync(directory);
+  if (entries.includes(name)) return;
+  const wanted = name.normalize('NFC');
+  if (process.platform === 'darwin' && entries.some((entry) => entry.normalize('NFC') === wanted)) return;
+  const folded = wanted.toLowerCase();
+  const held = entries.find((entry) => entry.normalize('NFC').toLowerCase() === folded) ?? basename(realpathSync.native(child));
+  refuse(`the leader holds this file under another form of its name: ${held}`);
 }
 
 function hostFileKind(worker: string, path: string): HostFileKind {
@@ -351,8 +373,11 @@ function writeBytesAtomic(path: string, bytes: Buffer): void {
   }
 }
 
-function entryCount(directory: string): number {
-  return existsSync(directory) ? readdirSync(directory).length : 0;
+/** The entries of a directory, or only those that are not directories. A directory that does not exist holds none. */
+function entryCount(directory: string, filesOnly: boolean): number {
+  if (!existsSync(directory)) return 0;
+  const entries = readdirSync(directory, { withFileTypes: true });
+  return filesOnly ? entries.filter((entry) => !entry.isDirectory()).length : entries.length;
 }
 
 /**
@@ -376,6 +401,31 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function jsonText(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
+}
+
+/**
+ * Whether a file the leader sent is no longer in its state. A link counts as present. A directory in its place counts as missing: the host's
+ * file under the path is removed first, so the files the directory holds are sent under it. Each name of the path must be held exactly as
+ * it is written, so a file or a folder that the leader renamed only in letter case is missing under its old name.
+ */
+export function leaderFileMissing(teamRoot: string, path: string): boolean {
+  let dir = teamRoot;
+  for (const name of path.split('/')) {
+    if (!holdsName(dir, name)) return true;
+    dir = join(dir, name);
+  }
+  const stat = lstatOrNull(dir);
+  return stat === null || stat.isDirectory();
+}
+
+/** Whether a directory holds the name itself. Only macOS takes another Unicode form of a name as the same name. */
+function holdsName(directory: string, name: string): boolean {
+  const stat = lstatOrNull(directory);
+  if (stat === null || !stat.isDirectory()) return false;
+  const entries = readdirSync(directory);
+  if (entries.includes(name)) return true;
+  const wanted = name.normalize('NFC');
+  return process.platform === 'darwin' && entries.some((entry) => entry.normalize('NFC') === wanted);
 }
 
 /** The stat of a path without following a link, or null when nothing is there. */
@@ -515,8 +565,46 @@ function rewriteText(text: string, rewrite: RemoteTextRewrite): string {
   return replaceWord(withRepo, rewrite.localCliPrefix, rewrite.remoteCliPrefix);
 }
 
+/**
+ * Replaces a path only where it ends at a name boundary, so `/x/repo` does not change `/x/repo-old`. A path that ends with a separator is
+ * complete. After any other path a dot ends the name when no name character follows it, as at the end of a sentence.
+ */
 function replaceLiteral(text: string, from: string, to: string): string {
-  return from === '' ? text : text.split(from).join(to);
+  if (from === '') return text;
+  let out = '';
+  let start = 0;
+  for (;;) {
+    const at = text.indexOf(from, start);
+    if (at === -1) return out + text.slice(start);
+    out += text.slice(start, at) + (isNameBoundary(text, from, at) ? to : from);
+    start = at + from.length;
+  }
+}
+
+/**
+ * Whether the text before a match is a prefix that does not make the match part of a name: the `://` of a URL, or a short option such as
+ * `-I` that is set apart from what comes before it.
+ */
+function isAfterPrefix(text: string, start: number): boolean {
+  if (start >= 3 && text.slice(start - 3, start) === '://') return true;
+  if (start < 2 || !/^-[A-Za-z]$/.test(text.slice(start - 2, start))) return false;
+  const beforeOption: string | undefined = text[start - 3];
+  return beforeOption === undefined || !/[\w./\\-]/.test(beforeOption);
+}
+
+/** Whether the match of `from` at `start` is a whole name: no name character before it, and none after it that continues the name. */
+function isNameBoundary(text: string, from: string, start: number): boolean {
+  const before: string | undefined = text[start - 1];
+  if (before !== undefined && /[\w./\\-]/.test(before) && !isAfterPrefix(text, start)) return false;
+  if (/[\\/]$/.test(from)) return true;
+  const end = start + from.length;
+  const after: string | undefined = text[end];
+  if (after === undefined) return true;
+  if (after === '.') {
+    const next: string | undefined = text[end + 1];
+    return next === undefined || !/[\w-]/.test(next);
+  }
+  return !/[\w-]/.test(after);
 }
 
 function replaceWord(text: string, word: string, to: string): string {

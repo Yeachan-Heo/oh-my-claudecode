@@ -623,6 +623,19 @@ describe('worker-bootstrap', () => {
         expect(count(overlay, EXCEPTION)).toBe(1);
       });
 
+      it('gives a gemini worker on ACP the wait for the reply at the end of its turn, and a native gemini worker the poll', () => {
+        const acp = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'gemini', transport: 'acp' });
+        const acpOverlay = generateWorkerOverlay({ ...baseParams, agentType: 'gemini', transport: 'acp' });
+        for (const text of [acp, acpOverlay]) {
+          expect(count(text, INTERACTIVE)).toBe(1);
+          expect(count(text, POLL)).toBe(0);
+          expect(count(text, LIMIT)).toBe(0);
+        }
+        const native = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'gemini', transport: 'native' });
+        expect(count(native, POLL)).toBe(1);
+        expect(count(native, INTERACTIVE)).toBe(0);
+      });
+
       it('sends the question as a message of kind question in the here-document form', () => {
         const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'claude' });
         const [question] = bashBlocks(protocol).filter(block => block.includes('"kind":"question"'));
@@ -652,6 +665,28 @@ describe('worker-bootstrap', () => {
         const [poll] = bashBlocks(protocol).filter(block => block.includes('include_delivered'));
         expect(poll!).toMatch(/^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api mailbox-list --input "\{\\"team_name\\":\\"test-team\\",\\"worker\\":\\"worker-1\\",\\"include_delivered\\":false\}" --json$/);
         expect(protocol).not.toContain("--input '{");
+      });
+
+      it('has a prompt-mode worker fail its task with the question after the poll limit', () => {
+        const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'gemini' });
+        const [fail] = bashBlocks(protocol).filter(block => block.includes('"to":"failed"'));
+        expect(protocol.indexOf('"to":"failed"')).toBeGreaterThan(protocol.indexOf(LIMIT));
+        expect(fail!.split('\n')).toEqual([
+          expect.stringMatching(/^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api transition-task-status --input '\{"team_name":"test-team","task_id":"<id>","from":"in_progress","to":"failed","claim_token":"<claim_token>"\}' --text-stdin error --json <<'OMC_TEXT'$/),
+          '<question>',
+          'OMC_TEXT',
+        ]);
+      });
+
+      it('gives a Windows prompt-mode worker the one-line failure with the question as its error', () => {
+        setPlatform('win32');
+        const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'gemini' });
+        expect(protocol).toContain('team api transition-task-status --input "{\\"team_name\\":\\"test-team\\",\\"task_id\\":\\"<id>\\",\\"from\\":\\"in_progress\\",\\"to\\":\\"failed\\",\\"claim_token\\":\\"<claim_token>\\",\\"error\\":\\"<question>\\"}" --json');
+      });
+
+      it('never tells a claude worker to fail its task', () => {
+        const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'claude' });
+        expect(protocol).not.toContain('failed');
       });
 
       it('tells every worker to mark a read message delivered once, in the protocol and the overlay', () => {

@@ -71,6 +71,50 @@ describe.skipIf(!isWindows)('cli-detection native Windows integration', () => {
     sentinelPath = undefined;
   });
 
+  // Places a batch file in a directory with the given name and checks that cmd.exe runs it for the probe.
+  function expectBatchRunsFromDirectory(directoryName: string): void {
+    const batchDir = join(fixtureRoot!, directoryName);
+    mkdirSync(batchDir, { recursive: true });
+    const batchPath = join(batchDir, 'omc-literal.cmd');
+    writeFileSync(
+      batchPath,
+      [
+        '@echo off',
+        'if /i not "%~1"=="--version" exit /b 17',
+        '>>"%OMC_CLI_DETECTION_EXPECTED_LAUNCH%" echo expected-launch',
+        'echo omc-literal 1.0.0',
+        '',
+      ].join('\r\n'),
+      'utf8',
+    );
+    const launchLog = join(fixtureRoot!, 'expected-launch.txt');
+    process.env.OMC_CLI_DETECTION_EXPECTED_LAUNCH = launchLog;
+    process.env.PATH = `${batchDir}${delimiter}${originalPath ?? ''}`;
+
+    const result = probeCli('omc-literal');
+    expect(result).toMatchObject({ found: true, version: 'omc-literal 1.0.0' });
+    expect(result.path).toBeDefined();
+    expect(canonicalWindowsPath(result.path!)).toBe(canonicalWindowsPath(batchPath));
+    const launches = readFileSync(launchLog, 'utf8').split(/\r?\n/).filter(Boolean);
+    expect(launches).toEqual(['expected-launch']);
+  }
+
+  it('runs a batch path in a parenthesized directory through cmd.exe', () => {
+    expectBatchRunsFromDirectory('tools (x86)');
+  });
+
+  it.each([
+    ['apostrophe', "literal'dir"],
+    ['at sign', 'literal@dir'],
+    ['plus', 'literal+dir'],
+    ['comma', 'literal,dir'],
+    ['equals', 'literal=dir'],
+    ['dollar', 'literal$dir'],
+    ['tilde', 'literal~dir'],
+  ])('runs a batch path with a %s character in its directory through cmd.exe', (_name, directoryName) => {
+    expectBatchRunsFromDirectory(directoryName);
+  });
+
   it('resolves a temporary .exe through where.exe and PATHEXT', () => {
     const exePath = join(fixtureRoot!, 'omc-native-exe.exe');
     installFixtureExe(exePath);
@@ -124,7 +168,7 @@ describe.skipIf(!isWindows)('cli-detection native Windows integration', () => {
   it('never invokes unsafe legal metacharacter batch paths or creates the sentinel', () => {
     process.env.OMC_CLI_DETECTION_EXPECTED_LAUNCH = sentinelPath!;
 
-    for (const character of ['%', '!', '^', '&', '(', ')']) {
+    for (const character of ['%', '!', '^', '&']) {
       const unsafeDir = join(fixtureRoot!, `unsafe${character}dir`);
       mkdirSync(unsafeDir, { recursive: true });
       const unsafeBatch = join(unsafeDir, 'omc-unsafe.cmd');

@@ -23,6 +23,8 @@ const PREPARE_MS = 5 * 60_000;
 const BUNDLE_MS = 10 * 60_000;
 /** The hooks path of every git call here. No file is found there, so no hook of the repository runs. */
 const NO_HOOKS_PATH = '/dev/null';
+/** The worker protocol of the probe answer this leader reads. A host that answers another protocol runs another OMC. */
+const PROBE_PROTOCOL = 2;
 
 /** A remote worker of the team start: where it runs on the host, and the agent it runs. */
 export interface RemoteWorkerTarget {
@@ -81,6 +83,15 @@ function refusal(reply: HostReply): RemoteError {
   );
 }
 
+/** The refusal of a host whose probe answer has another worker protocol. Nothing is sent to that host. */
+function outdated(host: SshHost, omcVersion: unknown): RemoteError {
+  const version = typeof omcVersion === 'string' ? omcVersion : 'unknown';
+  return new RemoteError(
+    'host_outdated',
+    `${host.name} runs OMC ${version}, which does not speak worker protocol ${PROBE_PROTOCOL}. Update OMC on ${host.name} with "npm i -g oh-my-claude-sisyphus@latest", then start the team again.`,
+  );
+}
+
 /** One short call to the host, which answers with one event. An `error` event, or no event at all, is a RemoteError. */
 async function ask(host: SshHost, request: Record<string, unknown>, timeoutMs: number): Promise<HostReply> {
   const received: { reply?: HostReply } = {};
@@ -128,7 +139,9 @@ async function probeWorker(target: RemoteWorkerTarget, commits: string[]): Promi
   );
   const hostId = reply.host_id;
   const findings = reply.warnings;
-  if (reply.event !== 'worker_probe' || typeof hostId !== 'string' || !Array.isArray(findings)) {
+  if (reply.event !== 'worker_probe') throw new RemoteError('probe_failed', 'the host did not answer the probe');
+  if (reply.protocol !== PROBE_PROTOCOL) throw outdated(host, reply.omc_version);
+  if (typeof hostId !== 'string' || !Array.isArray(findings)) {
     throw new RemoteError('probe_failed', 'the host did not answer the probe');
   }
   const base = baseOf(reply.base);

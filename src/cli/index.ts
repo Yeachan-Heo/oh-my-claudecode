@@ -134,7 +134,7 @@ import { queueRunCommand, queueStatusCommand } from './commands/queue.js';
 import { annotateRenderCommand } from './commands/annotate.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
 import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
-import { registerMemoryPublishCommands } from './commands/memory-publish.js';
+import { applySettingsMemorySwitch, registerMemoryPublishCommands } from './commands/memory-publish.js';
 import { registerMemoryBackupCommands } from './commands/memory-backup.js';
 import { registerMemoryChangesCommand } from './commands/memory-changes.js';
 import { registerMemoryRelocateCommand } from './commands/memory-relocate.js';
@@ -2096,6 +2096,8 @@ queueCmd
 const memoryCmd = program
   .command('memory')
   .description('Inspect and edit project memory');
+// Commander runs this parent preAction hook before every memory subcommand, so OMC_MEMORY from settings.json applies to all of them.
+memoryCmd.hook('preAction', applySettingsMemorySwitch);
 
 const memoryDirectivesCmd = memoryCmd
   .command('directives')

@@ -45,9 +45,11 @@ import { resolveOmcStateRoot } from '../../../../scripts/lib/state-root.mjs';
 
 // The events database copy can be made to find a database of the new place that appeared in the meantime. A file system without hard
 // links makes linkSync fail with EISDIR (FAT and exFAT on Windows); `linkFails` makes every link fail that way, after its hook ran.
+// `storeRefused` makes the automatic memory location refused for every call.
 const hooks = vi.hoisted(() => ({
   beforeVacuum: null as (() => void) | null,
   linkFails: null as ((to: string) => void) | null,
+  storeRefused: false,
 }));
 
 vi.mock('../../../../scripts/lib/observation-store.mjs', async (importOriginal) => {
@@ -58,6 +60,15 @@ vi.mock('../../../../scripts/lib/observation-store.mjs', async (importOriginal) 
       hooks.beforeVacuum?.();
       actual.vacuumEventsInto(from, to);
     },
+  };
+});
+
+vi.mock('../../../../scripts/lib/auto-memory-store.mjs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../../scripts/lib/auto-memory-store.mjs')>();
+  return {
+    ...actual,
+    storeLocationOf: async (...args: Parameters<typeof actual.storeLocationOf>) =>
+      hooks.storeRefused ? null : await actual.storeLocationOf(...args),
   };
 });
 
@@ -85,6 +96,7 @@ const CLEARED = [
   'OMC_MEMORY',
   'OMC_MEMORY_HISTORY',
   'OMC_AUTO_MEMORY',
+  'CLAUDE_PROJECT_DIR',
   'CLAUDE_CODE_PROJECT_DIR',
   'CLAUDE_CODE_PROJECT_DIR_NAME',
   'CLAUDE_CODE_DISABLE_AUTO_MEMORY',
@@ -211,6 +223,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   hooks.beforeVacuum = null;
   hooks.linkFails = null;
+  hooks.storeRefused = false;
   rmSync(root, { recursive: true, force: true });
   for (const [name, value] of Object.entries(savedEnv)) setEnv(name, value);
   for (const name of Object.keys(savedEnv)) delete savedEnv[name];
@@ -669,6 +682,31 @@ describe('omc memory relocate', () => {
     expect(read(join(store, 'raw', 's1.md'))).toBe('extract\n');
     expect(autoMemoryEnabled({}, project)).toBe(true);
     expect(stdoutText()).toContain('Automatic memory stays on for this project.');
+  });
+
+  it('does not fail when the automatic memory location is refused and the old path has no store', async () => {
+    hooks.storeRefused = true;
+    const project = gitProject('shop-api');
+    const oldPath = join(work, 'shop');
+    write(join(ccMemoryOf(oldPath), 'x.md'), 'old\n');
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(read(join(ccMemoryOf(project), 'x.md'))).toBe('old\n');
+    expect(stderrText()).not.toContain('the automatic memory');
+  });
+
+  it('fails when the automatic memory location is refused and the old path has a store, and leaves that store and the open move as they are', async () => {
+    const { project } = await movedProject();
+    const oldPath = join(work, 'shop');
+    const oldStore = join(project, '.omc', 'auto-memory', movedProjectName(oldPath));
+    write(join(oldStore, 'memory_summary.md'), 'Old summary\n');
+    hooks.storeRefused = true;
+
+    expect(await run({ project })).toBe(1);
+    expect(stderrText()).toContain('could not copy the automatic memory: its memory location is refused');
+    expect(read(join(oldStore, 'memory_summary.md'))).toBe('Old summary\n');
+    const record = JSON.parse(read(join(project, '.git', 'omc-project-path.json'))) as { sources: { path: string }[] };
+    expect(record.sources.map((source) => source.path)).toEqual([oldPath]);
   });
 
   it('copies the auto memory store without consent, and automatic memory stays off', async () => {

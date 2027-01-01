@@ -776,8 +776,8 @@ describe('worker pane startup safety', () => {
 
     // Pane is ready initially (returns idle prompt), but picker appears before
     // the message is sent. This tests the preInputBlockReason path in
-    // deliverStartupInbox, which calls startupPaneSubmitBlockReason after
-    // confirming readiness but before sending text.
+    // typeStartupCommand, which deliverStartupInbox calls. It calls
+    // screenBlockReason after confirming readiness but before sending text.
     tmuxState.args = [];
     tmuxState.captures = [idle, picker];
     await expect(deliverStartupInbox(context, 'List files and report the result.')).resolves.toEqual({

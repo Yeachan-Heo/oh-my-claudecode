@@ -7,8 +7,8 @@ import { createRequire } from 'node:module';
 import { GITHUB_TOKENS, OTHER_TOKENS } from '../helpers/credential-shapes.js';
 
 const require = createRequire(import.meta.url);
-const { mask } = require('../../../scripts/provider/lib/redact.cjs');
-const { redactPatterns, secretsInText, maskSecrets } = require('../../../scripts/provider/lib/advisor-input.cjs');
+const { mask, maskSpecific } = require('../../../scripts/provider/lib/redact.cjs');
+const { redactPatterns, secretsInText, maskSecrets, maskFileSecrets } = require('../../../scripts/provider/lib/advisor-input.cjs');
 
 describe.skipIf(process.platform === 'win32')('mask (secret redaction)', () => {
   it('(17) masks the six credential shapes, JSON fields and provider keys; labels stay; plain texts are unchanged', () => {
@@ -142,6 +142,63 @@ describe('the secret scan of the advisor input', () => {
       expect(maskSecrets(`x ${token} y`)).toBe('x [REDACTED] y');
       expect(maskSecrets(`x\\n${token}-${token} y`)).toMatch(/^x\\n(?:\[REDACTED\]){1,2} y$/);
     }
+  });
+
+  describe('a GitHub installation token with a JWT in messages and files', () => {
+    const payload = `eyJpYXQ${'b'.repeat(40)}`;
+    const jwt = (signature = 'Sg1_-x'.repeat(50), id = '123456_') => `ghs_${id}eyJ${'a'.repeat(33)}.${payload}.${signature}`;
+    const masks = [mask, maskSpecific, maskSecrets, (text) => maskFileSecrets(text, 'notes.txt'), (text) => maskFileSecrets(text, 'client.ts')];
+
+    it('leaves no part of it visible', () => {
+      for (const masked of masks) {
+        for (const id of ['', '123456_']) expect(masked(`Use ${jwt(undefined, id)}. Then`)).toMatch(/^Use (?:ghs_)?\[REDACTED\](?:\.\[REDACTED\]){0,2}\. Then$/);
+      }
+    });
+
+    it('finds it after an escape, an underscore and another token', () => {
+      for (const masked of masks) {
+        for (const before of ['\\n', '%2F', '\\u003d', '_', 'prefix_', `ghp_${'d'.repeat(36)}`, `${jwt()}-`, jwt()]) {
+          const text = masked(`x${before}${jwt()} y`);
+          for (const part of ['eyJ', 'Sg1_', 'aaa', 'bbb']) expect(text, before).not.toContain(part);
+          expect(text).toMatch(/ y$/);
+        }
+      }
+    });
+
+    it('masks the payload when the signature looks like another key', () => {
+      for (const signature of [`sk-${'c'.repeat(40)}`, `AIza${'c'.repeat(35)}`, `ghs_${'c'.repeat(40)}`, `${'c'.repeat(20)}-sk-${'c'.repeat(20)}`, `${'c'.repeat(40)}-ghp_${'d'.repeat(36)}`]) {
+        for (const masked of masks) expect(masked(`Use ${jwt(signature)} here`)).not.toMatch(/bbb|ccc/);
+      }
+    });
+
+    it('masks the payload when the text ends inside the token', () => {
+      const whole = jwt('c'.repeat(40));
+      for (const masked of masks) {
+        for (const cut of [20, 39, 40, 41, 48]) expect(masked(`${whole.slice(0, -cut)}\n[${cut} bytes cut]`), `${cut}`).not.toContain('bbb');
+      }
+    });
+
+    it('reads a long text without a limit on its runs', () => {
+      const long = 'x'.repeat(8 * 1024 * 1024);
+      expect(maskSpecific(`${jwt()}\n${long}`).endsWith(`\n${long}`)).toBe(true);
+      expect(maskSpecific(jwt(long))).not.toContain('xxx');
+    });
+
+    it('keeps the Markdown emphasis around it', () => {
+      for (const masked of [maskSpecific, masks[3], masks[4]]) {
+        for (const edge of ['_', '__']) expect(masked(`Use ${edge}${jwt()}${edge} here`)).toMatch(new RegExp(`^Use ${edge}ghs_\\[REDACTED\\]\\.\\[REDACTED\\]\\.\\[REDACTED\\]${edge} here$`));
+      }
+    });
+
+    it('still masks a named value right behind it', () => {
+      for (const masked of [mask, maskSpecific, masks[3]]) {
+        for (const name of ['_token', '&token', '-api_key']) expect(masked(`${jwt()}${name}=unrelated1234`), name).not.toContain('unrelated1234');
+      }
+    });
+
+    it('keeps what follows a token that is no JWT', () => {
+      for (const host of ['example.github.com', 'enterprise.githubinternal.com']) expect(maskSpecific(`https://ghs_${'a'.repeat(36)}.${host}/path`)).toBe(`https://ghs_[REDACTED].${host}/path`);
+    });
   });
 
   it('redacts the value of a name that starts with a key', () => {

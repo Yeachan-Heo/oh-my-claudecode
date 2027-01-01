@@ -186,6 +186,14 @@ describe('abandoned notices', () => {
       expect(await takeAbandonedNotices(NOW + 1, { file })).toEqual([]);
     });
 
+    it('is shown when it is refused, because the block does not tell how to handle a refused team', async () => {
+      updateAbandonedState(() => [itemOf(TEAM_KEY, { state: 'refused', evidence: 'a worker is still running' })], NOW, { file });
+
+      expect(await takeAbandonedNotices(NOW, { file, shownMail: shownMail() })).toEqual([
+        '[OMC] Team api in /work/app lost its leader, but its workers could not all be stopped (a worker is still running). See: omc doctor processes',
+      ]);
+    });
+
     it('is shown when a team of the same name resolves to another state root', async () => {
       updateAbandonedState(() => [itemOf(TEAM_KEY, { state: 'busy' })], NOW, { file });
 

@@ -18,8 +18,9 @@ const REASON_BY_CODE = new Map([
 ]);
 const UNKNOWN_REASON = 'an API error without a known reason';
 const RESET = /\bresets?\s+(?:at\s+)?([A-Za-z0-9:,()\/_+ -]{1,60})/gi;
-// A reset time names a clock time, or a day or month, as a limit message gives it.
-const RESET_TIME = /^(?:(?:at|on)\s+)?(?:\d|(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day)?|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*)\b)/i;
+// A reset time names a clock time, a relative time ("in 5 hours", "tomorrow", "midnight", "noon"), or a day or month,
+// as a limit message gives it.
+const RESET_TIME = /^(?:(?:at|on)\s+)?(?:\d|in\s+\d|(?:tomorrow|midnight|noon)\b|(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day)?|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*)\b)/i;
 const LIMIT = /\blimit\b/i;
 const LIMIT_KIND = /\b(session|weekly|Opus|Sonnet)\b/i;
 const RATE_LIMIT_TEXT = /\bhit your\b[^\n]*\blimit\b|\busage limit reached\b/i;
@@ -39,7 +40,7 @@ function rateLimitReason(texts) {
 
 /**
  * The first reset time that a message names, trimmed, or null. A reset word counts only in a limit message (or for a rate_limit
- * code), and only when a clock time or a day follows it: "reset" in an error text is not a reset time.
+ * code), and only when a time (clock, relative, or a day) follows it: "reset" in an error text is not a reset time.
  */
 function resetOf(texts, rateLimit) {
   for (const text of texts) {

@@ -114,6 +114,7 @@ vi.mock('../remote-branch.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../remote-branch.js')>()),
   fetchRemoteBranch: vi.fn(),
 }));
+// Without importOriginal: loading the real bridge here loads remote-launch.ts inside this mock, and its later import of the bridge then gets the real one.
 vi.mock('../remote-bridge.js', () => ({ syncRemoteWorker: vi.fn() }));
 vi.mock('../../lib/ssh-hosts.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../lib/ssh-hosts.js')>()),
@@ -121,7 +122,7 @@ vi.mock('../../lib/ssh-hosts.js', async (importOriginal) => ({
 }));
 
 import { reserveRecoveryRequest as persistRecoveryRequest } from '../recovery-request-store.js';
-import { executeRecoverDeadWorkerV2Owner } from '../runtime-v2.js';
+import { executeRecoverDeadWorkerV2Owner, REMOTE_START_LIMITS, validateRecoveryConversation } from '../runtime-v2.js';
 import { syncRemoteWorker } from '../remote-bridge.js';
 import { fetchRemoteBranch } from '../remote-branch.js';
 import { buildRemoteLaunchDescriptor, readRemoteSpec, remoteSpecPath, writeRemoteSpec } from '../remote-launch.js';
@@ -147,6 +148,7 @@ const HEAD = 'c'.repeat(40);
 const WORKER_ID = remoteWorkerId(TEAM, WORKER, TEAM_INSTANCE_ID);
 const CLAIM_TOKEN = 'claim-token';
 const ORIGINAL_INBOX = 'ORIGINAL INBOX: the instruction the dead agent was given.\n';
+const RESUME_SESSION_ID = 'remote-resume-session';
 
 interface GateSpec {
   recoveryId: string;
@@ -156,6 +158,7 @@ interface GateSpec {
   readyPath: string;
   activatePath: string;
   runPath: string;
+  env: Record<string, string>;
 }
 
 /** What the fake panel saw when the leader created it. */
@@ -165,11 +168,14 @@ interface SpawnedPanel {
   /** The expect_attempt_id in remote.json at the moment the panel was created. */
   expectAttemptId: string | null;
   runPath: string;
+  /** The environment the panel starts with, as its gate carries it. */
+  env: Record<string, string>;
 }
 
 let cwd = '';
 let previousHome: string | undefined;
 let previousUserProfile: string | undefined;
+let previousRuntimeCliPath: string | undefined;
 let deadAttempt: WorkerLaunchAttempt;
 let spawned: SpawnedPanel[] = [];
 const timers: NodeJS.Timeout[] = [];
@@ -179,6 +185,7 @@ let panelScript: (attemptId: string, runPath: string) => Promise<void> = started
 beforeEach(() => {
   previousHome = process.env.HOME;
   previousUserProfile = process.env.USERPROFILE;
+  previousRuntimeCliPath = process.env.OMC_RUNTIME_CLI_PATH;
   spawned = [];
   panelScript = startedPanel;
   vi.mocked(transfer).mockReset();
@@ -203,7 +210,7 @@ beforeEach(() => {
     }));
     // The panel reads remote.json when it starts, so what the recovery wrote there before the pane exists is what it expects.
     const expectAttemptId = readRemoteSpec(remoteSpecPath(cwd, TEAM, WORKER)).expect_attempt_id ?? null;
-    spawned.push({ paneId: ownership.paneId, attemptId: attempt.attempt_id, expectAttemptId, runPath: gate.runPath });
+    spawned.push({ paneId: ownership.paneId, attemptId: attempt.attempt_id, expectAttemptId, runPath: gate.runPath, env: gate.env });
     tmuxMocks.setPaneLiveness(ownership.paneId, 'alive');
     // The gate publishes its ready and adoption records; the provider is reported launched once the leader publishes the run record.
     const record = {
@@ -241,6 +248,9 @@ afterEach(() => {
   else process.env.HOME = previousHome;
   if (previousUserProfile === undefined) delete process.env.USERPROFILE;
   else process.env.USERPROFILE = previousUserProfile;
+  if (previousRuntimeCliPath === undefined) delete process.env.OMC_RUNTIME_CLI_PATH;
+  else process.env.OMC_RUNTIME_CLI_PATH = previousRuntimeCliPath;
+  vi.unstubAllEnvs();
 });
 
 function linkOf(launchAttemptId: string, state: RemoteLinkRecord['state'], options: { lastError?: string | null; started?: boolean } = {}): RemoteLinkRecord {
@@ -278,6 +288,15 @@ function endedAfterConnectPanel(reason: string): (attemptId: string, runPath: st
   };
 }
 
+/** Names a runtime CLI in a bridge directory of this case, with an OMC CLI beside it, so no case needs a build of the bridge. */
+function useTestRuntimeCli(): void {
+  const bridge = join(cwd, 'bridge');
+  mkdirSync(bridge, { recursive: true });
+  writeFileSync(join(bridge, 'runtime-cli.cjs'), '');
+  writeFileSync(join(bridge, 'cli.cjs'), '');
+  process.env.OMC_RUNTIME_CLI_PATH = join(bridge, 'runtime-cli.cjs');
+}
+
 /**
  * The team of one remote worker on a dead agent. `task` says what the worker holds: a task in progress under the dead
  * launch attempt, or nothing. Returns the snapshot a refusal must leave as it is.
@@ -286,6 +305,7 @@ async function setUpRemoteTeam(task: 'in_progress' | 'none'): Promise<Record<str
   cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'remote-saga-')));
   process.env.HOME = cwd;
   process.env.USERPROFILE = cwd;
+  useTestRuntimeCli();
   await reserveTeamInstance({ teamName: TEAM, cwd, instanceId: TEAM_INSTANCE_ID });
   deadAttempt = await vi.importActual<typeof launchAck>('../worker-launch-ack.js').then((actual) => actual.prepareWorkerLaunchAttempt({
     cwd,
@@ -403,6 +423,21 @@ function workerFile(name: string): string {
   return join(absPath(cwd, TeamPaths.workerDir(TEAM, WORKER)), name);
 }
 
+/** The provider record of the dead agent, naming a Claude conversation the recovery can resume. The leader has no transcript of it. */
+function writeResumableProviderSession(): void {
+  writeFileSync(workerFile('provider-session.json'), JSON.stringify({
+    schema_version: 1,
+    provider: 'claude',
+    session_id: RESUME_SESSION_ID,
+    transcript_path: null,
+    cwd,
+    launch_attempt_id: deadAttempt.attempt_id,
+    host_pid: null,
+    source: 'hook',
+    recorded_at: new Date().toISOString(),
+  }));
+}
+
 function modePath(): string {
   return absPath(cwd, TeamPaths.recoveryRemoteMode(TEAM, RECOVERY_ID));
 }
@@ -411,13 +446,14 @@ function hostState(state: Record<string, unknown>): void {
   vi.mocked(transfer).mockResolvedValue({ event: 'state', ...state });
 }
 
-function recover(): ReturnType<typeof executeRecoverDeadWorkerV2Owner> {
+function recover(options: { resumeConversation?: boolean } = {}): ReturnType<typeof executeRecoverDeadWorkerV2Owner> {
   return executeRecoverDeadWorkerV2Owner({
     teamName: TEAM,
     cwd,
     workerName: WORKER,
     requestId: REQUEST_ID,
     instanceId: TEAM_INSTANCE_ID,
+    ...(options.resumeConversation === true ? { resumeConversation: true } : {}),
   });
 }
 
@@ -428,6 +464,8 @@ function readTask(): { status: string; owner?: string; claim?: { launch_attempt_
 describe('remote worker recovery, from the choice to the start of the new panel', () => {
   it('reattaches a live agent with an open task: the run record is published, the task follows the new attempt, the inbox stays', async () => {
     await setUpRemoteTeam('in_progress');
+    vi.stubEnv('OMC_HOME', join(cwd, 'omc-home'));
+    vi.stubEnv('XDG_CONFIG_HOME', join(cwd, 'xdg-config'));
     hostState({ alive: true, drained: false, run: 2, head: HEAD, launch_attempt_id: 'attempt-live' });
 
     await expect(recover()).resolves.toMatchObject({ outcome: 'recovered', committed: true, activation: 'active', servicesSync: 'synced', recoveryId: RECOVERY_ID });
@@ -436,6 +474,8 @@ describe('remote worker recovery, from the choice to the start of the new panel'
     const panel = spawned[0]!;
     // remote.json named the live agent before the panel existed.
     expect(panel.expectAttemptId).toBe('attempt-live');
+    // The panel starts under the leader's config roots, so it reads the same ssh-hosts.json.
+    expect(panel.env).toMatchObject({ OMC_HOME: join(cwd, 'omc-home'), XDG_CONFIG_HOME: join(cwd, 'xdg-config') });
     // The leader published the gate's run record under the new launch attempt.
     expect(JSON.parse(readFileSync(panel.runPath, 'utf8'))).toMatchObject({ launch_attempt_id: panel.attemptId, worker_name: WORKER });
     // The open task stays with the worker. A reattach adopts nothing: the rebinding in writeRun moves the claim to this attempt and keeps its token.
@@ -524,5 +564,100 @@ describe('remote worker recovery, from the choice to the start of the new panel'
     expect(JSON.parse(readFileSync(workerFile('provider-session.json'), 'utf8'))).toEqual({ launch_attempt_id: firstAttempt, session_id: 'session-1' });
     expect(readTask()).toMatchObject({ status: 'in_progress', owner: WORKER, claim: { launch_attempt_id: firstAttempt } });
     expect(readTask().claim?.token).toBe(CLAIM_TOKEN);
+  });
+
+  it('prints the reason a refused rebinding gives, before the recovery fails', async () => {
+    await setUpRemoteTeam('in_progress');
+    hostState({ alive: true, drained: false, run: 2, head: HEAD, launch_attempt_id: 'attempt-live' });
+    vi.mocked(teamRebindRemoteClaims).mockImplementationOnce(async () => {
+      throw new Error('the task claim lock is held by another leader');
+    });
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      await expect(recover()).resolves.toMatchObject({ outcome: 'failed', committed: false, recoveryId: RECOVERY_ID });
+      const written = stderr.mock.calls.map(([chunk]) => String(chunk)).join('');
+      expect(written).toContain('[team/runtime-v2] the task claim lock is held by another leader\n');
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
+  it('ends a replace whose resumed Claude conversation did not open with conversation_resume_failed', async () => {
+    await setUpRemoteTeam('none');
+    hostState({ alive: false, drained: true, run: 0, head: '', launch_attempt_id: 'attempt-dead' });
+    // The provider record of the dead agent names the conversation it ran, so the recovery asks to resume it.
+    writeResumableProviderSession();
+    // The host's agent stops at the resume prompt: it connects, then ends with that reason, and never reports started.
+    panelScript = endedAfterConnectPanel('claude_resume_choice_pending');
+
+    await expect(recover({ resumeConversation: true })).resolves.toMatchObject({
+      outcome: 'failed',
+      error: 'worker_startup_not_ready',
+      message: 'worker_startup_not_ready:conversation_resume_failed',
+      recoveryId: RECOVERY_ID,
+    });
+    expect(spawned).toHaveLength(1);
+    // The conversation was decided as resumed, with no transcript on the leader, and the panel was told to reopen it.
+    expect(JSON.parse(readFileSync(absPath(cwd, TeamPaths.recoveryConversation(TEAM, RECOVERY_ID)), 'utf8'))).toMatchObject({
+      conversation: 'resumed',
+      session_id: RESUME_SESSION_ID,
+      transcript_path: null,
+    });
+    expect(readRemoteSpec(remoteSpecPath(cwd, TEAM, WORKER))).toMatchObject({ resume_session_id: RESUME_SESSION_ID });
+  });
+
+  it('ends a replace with an open task whose resumed conversation reports started but shows no work, as a resume that did not open', async () => {
+    await setUpRemoteTeam('in_progress');
+    hostState({ alive: false, drained: true, run: 2, head: HEAD, launch_attempt_id: 'attempt-dead' });
+    writeResumableProviderSession();
+    // The default panel connects and reports the agent started, and no task or status change follows. The evidence wait is the
+    // production budget of a Claude pane with no work (1.25 s, then 30 s), which the test does not shorten: the timeout covers it.
+    await expect(recover({ resumeConversation: true })).resolves.toMatchObject({
+      outcome: 'failed',
+      error: 'worker_startup_not_ready',
+      message: 'worker_startup_not_ready:conversation_resume_failed',
+      recoveryId: RECOVERY_ID,
+    });
+    // The failure is final for the resumed conversation: no second panel is started.
+    expect(spawned).toHaveLength(1);
+    expect(readRemoteSpec(remoteSpecPath(cwd, TEAM, WORKER))).toMatchObject({ resume_session_id: RESUME_SESSION_ID });
+    expect(readTask()).toMatchObject({ status: 'in_progress', owner: WORKER, claim: { launch_attempt_id: spawned[0]!.attemptId } });
+  }, 60_000);
+
+  it('ends a replace whose new agent never connects within the link limit as runtime_owner_unavailable', async () => {
+    await setUpRemoteTeam('none');
+    hostState({ alive: false, drained: true, run: 0, head: '', launch_attempt_id: 'attempt-dead' });
+    const savedLimits = { ...REMOTE_START_LIMITS };
+    // The new panel reports nothing, so the start runs out of its link limit. The limits are shortened only for this case.
+    try {
+      Object.assign(REMOTE_START_LIMITS, { linkMs: 200, startMs: 200 });
+      panelScript = async () => {};
+      // The saga does not catch the timeout thrown by writeRun; the owner maps it to runtime_owner_unavailable and keeps the message.
+      await expect(recover()).resolves.toMatchObject({
+        outcome: 'failed',
+        error: 'runtime_owner_unavailable',
+        message: 'startup_ack_timeout',
+        recoveryId: RECOVERY_ID,
+      });
+    } finally {
+      Object.assign(REMOTE_START_LIMITS, savedLimits);
+    }
+    expect(spawned).toHaveLength(1);
+  });
+});
+
+describe('recovery decision record', () => {
+  const resumed = {
+    schema_version: 1,
+    recovery_id: RECOVERY_ID,
+    conversation: 'resumed',
+    reason: null,
+    session_id: RESUME_SESSION_ID,
+    transcript_path: null,
+  };
+
+  it('accepts a resumed conversation with no transcript only for a remote worker', () => {
+    expect(validateRecoveryConversation(resumed, RECOVERY_ID, true)).toEqual(resumed);
+    expect(() => validateRecoveryConversation(resumed, RECOVERY_ID, false)).toThrow('invalid_persisted_state');
   });
 });

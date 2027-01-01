@@ -5,6 +5,7 @@ import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
 import { formatOmcCliInvocation } from '../utils/omc-cli-rendering.js';
 import { absPath, TeamPaths } from './state-paths.js';
 import { isRuntimeV2Enabled } from './runtime-flags.js';
+import { sanitizeTeamName } from './team-name.js';
 import {
   assertTeamInstanceUnderLock,
   createTeamInstanceBinding,
@@ -67,6 +68,7 @@ export const TEAM_WAIT_REASONS = [
   'worker_blocked',
   'worker_waiting',
   'worker_remote_disconnected',
+  'worker_remote_work_held',
   'worker_not_reporting',
   'worker_silent',
   'team_idle',
@@ -89,6 +91,7 @@ const ATTENTION_REASON: Partial<Record<WorkerAttentionKind, TeamWaitReason>> = {
   provider_error: 'worker_provider_error',
   blocked: 'worker_blocked',
   remote_disconnected: 'worker_remote_disconnected',
+  remote_work_held: 'worker_remote_work_held',
   not_reporting: 'worker_not_reporting',
   silent: 'worker_silent',
 };
@@ -101,6 +104,7 @@ const ATTENTION_REASON_ORDER: readonly TeamWaitReason[] = [
   'worker_blocked',
   'worker_waiting',
   'worker_remote_disconnected',
+  'worker_remote_work_held',
   'worker_not_reporting',
   'worker_silent',
 ];
@@ -174,12 +178,6 @@ function failure(code: TeamWaitErrorCode, message: string): TeamWaitResult {
   return { ok: false, error: { code, message } };
 }
 
-/** Same rule as the monitor's team name, so the wait state sits beside the team it watches. */
-function waitTeamName(name: string): string | null {
-  const sanitized = name.toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 30);
-  return sanitized === '' ? null : sanitized;
-}
-
 function ownWaiter(token: string): TeamWaitWaiter {
   return { token, pid: process.pid, process_started_at: currentProcessStartIdentity(process.pid) };
 }
@@ -208,6 +206,11 @@ async function readWaitState(cwd: string, team: string): Promise<TeamWaitState> 
 function isWaiterRunning(waiter: TeamWaitWaiter): boolean {
   return isValidProcessStartIdentity(waiter.process_started_at)
     && !isProcessIdentityDead({ pid: waiter.pid, process_started_at: waiter.process_started_at });
+}
+
+/** A live waiter that is neither this wait nor the one read at startup: a newer wait has taken the team. */
+function isNewerWaiter(waiter: TeamWaitWaiter | undefined, token: string, startupWaiter: string | undefined): boolean {
+  return waiter !== undefined && waiter.token !== token && waiter.token !== startupWaiter && isWaiterRunning(waiter);
 }
 
 /** What a write of the wait state does with the waiter that is in the file. */
@@ -270,8 +273,12 @@ async function saveWaitState(
 
 /** True while a live process holds the wait of this team. */
 export async function isTeamWaitRunning(teamName: string, cwd: string): Promise<boolean> {
-  const team = waitTeamName(teamName);
-  if (team === null) return false;
+  let team: string;
+  try {
+    team = sanitizeTeamName(teamName);
+  } catch {
+    return false;
+  }
   const waiter = (await readWaitState(cwd, team)).waiter;
   return waiter !== undefined && isWaiterRunning(waiter);
 }
@@ -363,6 +370,16 @@ function isFreeWorker(
   if (attention?.kind === 'provider_error' || attention?.kind === 'waiting') return false;
   // A worker whose remote link is down still works on its host: neither its pane nor its silence frees it.
   if (worker.remoteLink?.state === 'reconnecting') return false;
+  // Held work that can start waits for a fix in the leader: the worker is not free, and recovering it would refuse its verdict.
+  // The held record decides this, not the attention entry, because a blocked entry of the same worker hides it.
+  // Open tasks that cannot start yet leave no held work to wait for, so the worker is judged like any other.
+  if (
+    worker.remoteLink?.state === 'connected' &&
+    worker.remoteLink.held !== undefined &&
+    workableTaskIds(worker, tasks).length > 0
+  ) {
+    return false;
+  }
   if (
     attention &&
     attention.kind !== 'silent' &&
@@ -451,6 +468,8 @@ function reasonStep(reason: TeamWaitReason, team: string, blockedIds: string[], 
       return `Open the worker pane and answer the question, then run ${waitAgain()}.`;
     case 'worker_remote_disconnected':
       return `The worker's remote link is down, and the worker may still be working on its host. Check ${status}, then run ${waitAgain()}.`;
+    case 'worker_remote_work_held':
+      return `The leader's worker branch does not take the worker's commits. Do what the worker's reason in this result says, then run ${waitAgain()}.`;
     case 'worker_not_reporting':
     case 'worker_silent':
       return `Look at the worker pane before you act; nothing was stopped. Then run ${waitAgain()}.`;
@@ -479,8 +498,12 @@ export async function waitForTeam(
   const sleep = options.sleep ?? defaultSleep;
   const now = options.now ?? Date.now;
 
-  const team = waitTeamName(teamName);
-  if (team === null) return failure('team_not_found', `No team state found for ${teamName}`);
+  let team: string;
+  try {
+    team = sanitizeTeamName(teamName);
+  } catch {
+    return failure('team_not_found', `No team state found for ${teamName}`);
+  }
   let first: TeamConfig | null;
   try {
     first = await readConfig(team, cwd);
@@ -549,7 +572,7 @@ export async function waitForTeam(
   for (;;) {
     let current = await readWaitState(cwd, team);
     if (current.waiter && current.waiter.token !== token) {
-      // Superseded only after this wait held the file. Until then, a stopped waiter is taken over, and so is the live waiter
+      // Superseded once this wait held the file. Until then, a stopped waiter is taken over, and so is the live waiter
       // seen at startup when the startup write failed and left it in place.
       if (holding) return done('superseded', now(), null, [], []);
       if (!isWaiterRunning(current.waiter) || current.waiter.token === startupWaiter) {
@@ -558,10 +581,11 @@ export async function waitForTeam(
           from: current.waiter.token,
           state: { ...current, waiter },
         });
-        if (holding) current = await readWaitState(cwd, team);
+        current = await readWaitState(cwd, team);
       }
+      // A refused write that leaves a live waiter other than the startup one: a newer wait has the team.
+      if (!holding && isNewerWaiter(current.waiter, token, startupWaiter)) return done('superseded', now(), null, [], []);
     }
-    knownKeys = new Set(Object.keys(current.reported));
 
     let snapshot: TeamSnapshotV2 | null;
     let config: TeamConfig | null;
@@ -646,6 +670,7 @@ export async function waitForTeam(
 
     // Keys of the full condition list, including unconfirmed dead entries and team_idle before its grace ends.
     reported = { ...current.reported };
+    knownKeys = new Set(Object.keys(current.reported));
     // A silenced entry is not reported while its worker asks, so it alarms again as soon as the question is answered.
     for (const entry of attention) {
       if (silenced(entry)) delete reported[entry.key];
@@ -710,6 +735,9 @@ export async function waitForTeam(
       || (await saveWaitState(cwd, team, instanceId, token, { kind: 'hold', state: roundState }))
     ) {
       holding = true;
+    } else if (isNewerWaiter((await readWaitState(cwd, team)).waiter, token, startupWaiter)) {
+      // A refused write with a live newer waiter in the file: a newer wait has the team.
+      return done('superseded', now(), null, [], []);
     }
     await sleep(TEAM_WAIT_POLL_MS);
   }

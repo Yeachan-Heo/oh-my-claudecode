@@ -80,10 +80,11 @@ function observeOtherLeaders(items, leaderModule, budgetMs) {
   const states = new Map();
   if (items.length === 0 || !leaderModule || !existsSync(leaderModule)) return states;
   try {
+    // spawnSync throws on a fractional timeout, and the budget the hook passes is the time left in milliseconds, which has a fraction.
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', OBSERVE_SCRIPT, leaderModule], {
       input: JSON.stringify(items.map((item) => ({ team: item.team, config: item.leaderConfig }))),
       encoding: 'utf8',
-      timeout: budgetMs,
+      timeout: Math.max(1, Math.floor(budgetMs)),
       windowsHide: true,
     });
     if (result.status !== 0 || typeof result.stdout !== 'string') return states;
@@ -189,14 +190,18 @@ function fullText(shown, prefix, now) {
   return sentences.join(' ');
 }
 
-/** The short form: as many team names as fit in SHORT_MAX_CHARS, or null when not even the first one does. */
+/**
+ * The short form: as many team names as fit in SHORT_MAX_CHARS. It ends with the command that reads the first team when that fits; otherwise
+ * it names the teams alone. Null when not even the first team fits.
+ */
 function shortText(shown, prefix) {
   const names = shown.map((item) => item.team);
-  for (let kept = names.length; kept >= 1; kept -= 1) {
-    const listed = names.slice(0, kept);
-    const more = names.length - kept;
-    const text = `[TEAM MAIL] Team work is waiting in: ${listed.join(', ')}${more > 0 ? `, and ${more} more` : ''}. Run ${prefix} team status ${listed[0]}.`;
-    if (text.length <= SHORT_MAX_CHARS) return text;
+  for (const ending of [`. Run ${prefix} team status ${names[0]}.`, '.']) {
+    for (let kept = names.length; kept >= 1; kept -= 1) {
+      const more = names.length - kept;
+      const text = `[TEAM MAIL] Team work is waiting in: ${names.slice(0, kept).join(', ')}${more > 0 ? `, and ${more} more` : ''}${ending}`;
+      if (text.length <= SHORT_MAX_CHARS) return text;
+    }
   }
   return null;
 }
@@ -211,7 +216,7 @@ function writeResultsThrough(omcRoot, team, newest) {
 /**
  * The team-mail block of a SessionStart, or null when the switch is off or no team has work to show. The caller checks that the
  * session is a top-level one that starts, resumes or clears. `leaderModule` is the path of the plugin's dist/team/team-leader.js, or
- * null when there is no plugin build; without it every team led by another session is unknown. `teams` names the teams shown.
+ * null when there is no plugin build; without it every team led by another session is unknown. `teams` names the teams the full text names.
  * `commit(text)` records the results of the teams the full text names, and only when `text` is that full text; it runs only once the
  * block is in the final context. Reading does not mark any report as handled.
  * `observeBudgetMs` is the time limit in milliseconds of the whole leader reading of the teams led by another session. It defaults to
@@ -264,7 +269,7 @@ export function teamMailStartBlock({
       id: 'team-mail',
       full,
       short: shortText(shown, prefix),
-      teams: shown.map((item) => item.team),
+      teams: shown.slice(0, SHOWN_TEAMS).map((item) => item.team),
       commit(text) {
         if (text !== full) return;
         for (const item of named) {

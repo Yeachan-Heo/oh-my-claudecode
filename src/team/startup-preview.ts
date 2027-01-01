@@ -104,6 +104,7 @@ export function buildTeamStartupPreview(
   const localCodex = plan.workerNames.some(
     (worker, index) => plan.startupAssignments.get(worker)!.agentType === 'codex' && plan.workerHosts?.[index] === undefined,
   );
+  const remoteWorkers = plan.workerHosts?.some((remote) => remote !== undefined) ?? false;
 
   const allocationByTask = new Map(
     plan.startupAllocations.map((allocation) => [allocation.taskIndex, allocation]),
@@ -156,6 +157,7 @@ export function buildTeamStartupPreview(
       : {}),
     future_gates: [
       'cli_binary_preflight',
+      ...(remoteWorkers ? ['remote_host_probe'] : []),
       'worker_binary_attestation',
       'team_instance_reservation',
       'tmux_session',

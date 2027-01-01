@@ -267,6 +267,14 @@ describe('worker_prepare', () => {
     expect(readFileSync(join(worktree(), 'README.md'), 'utf8')).toBe('base\n');
   });
 
+  it('rebuilds a locked worktree without the ready marker, so an interrupted worktree add does not block the next prepare', async () => {
+    await prepare();
+    git(repo, ['worktree', 'lock', worktree()]);
+    rmSync(join(workerDir(), READY_MARKER));
+    expect(await prepare()).toEqual({ event: 'prepared', worker_id: ID, branch: `omc-remote/${ID}` });
+    expect(readFileSync(join(worktree(), 'README.md'), 'utf8')).toBe('base\n');
+  });
+
   it('accepts the same spec again as reused and refuses a different spec for the same worker with worker_conflict', async () => {
     await prepare();
     expect(await prepare()).toEqual({ event: 'prepared', worker_id: ID, branch: `omc-remote/${ID}`, reused: true });

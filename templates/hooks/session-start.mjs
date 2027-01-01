@@ -1608,6 +1608,11 @@ ${wishes}
           now: Date.now(),
           env: process.env,
           leaderModule: pluginRoot ? join(pluginRoot, 'dist', 'team', 'team-leader.js') : null,
+          // The leader reading gets the hook time left, less the output reserve, up to the platform limit. It is at least 1 ms, since 0 means no limit.
+          observeBudgetMs: Math.max(
+            1,
+            Math.min(process.platform === 'win32' ? 3000 : 300, sessionStartDeadline - Date.now() - SESSION_START_OUTPUT_RESERVE_MS),
+          ),
         });
       } catch {
         // A failure of the team mail never breaks session start.

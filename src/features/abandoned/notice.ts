@@ -7,7 +7,7 @@ const NOTICE_LIMIT = 5;
 // Wait limits for the hook: when the state is busy, the hook shows nothing rather than delay the session start.
 const NOTICE_BUDGET = { busyTimeoutMs: 250, processProbeTimeoutMs: 100, overallTimeoutMs: 250 };
 
-/** The team-mail block the session start delivered: the team names it lists, and the state root of the session that showed it. */
+/** The team-mail block the session start delivered in full: the teams its full text names, and the state root of the session that showed it. */
 export interface ShownMail {
   teams: readonly string[];
   omcRoot: string;
@@ -22,9 +22,10 @@ export interface NoticeOptions {
 
 /**
  * Picks up to five entries whose state differs from the state last shown, marks them as shown now, and returns their messages.
- * A team named in `shownMail.teams` whose directory resolves to `shownMail.omcRoot` is passed over: its entry is marked as shown
- * without a message, and it takes no place among the five. Returns no messages when the lock is busy, the state is absent or it
- * cannot be read.
+ * A busy or stopped team named in `shownMail.teams` whose directory resolves to `shownMail.omcRoot` is passed over: its entry is marked
+ * as shown without a message, and it takes no place among the five. The team-mail block gives the takeover command for such a team when
+ * it is asleep or its leader is known to be gone or an earlier session of this Claude; otherwise it says only that another session leads
+ * it. Returns no messages when the lock is busy, the state is absent or it cannot be read.
  */
 export async function takeAbandonedNotices(now: number, options: NoticeOptions = {}): Promise<string[]> {
   const stored = readAbandonedState(options.file).items;
@@ -54,7 +55,7 @@ async function passedOverKeys(items: readonly AbandonedItem[], shownMail: ShownM
   const keys = new Set<string>();
   if (shownMail === undefined) return keys;
   for (const item of items) {
-    if (item.kind !== 'team' || !shownMail.teams.includes(item.name)) continue;
+    if (item.kind !== 'team' || (item.state !== 'busy' && item.state !== 'stopped') || !shownMail.teams.includes(item.name)) continue;
     if (await resolvesToOmcRoot(item.cwd, shownMail)) keys.add(item.key);
   }
   return keys;

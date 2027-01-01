@@ -159,13 +159,21 @@ describe('ensureRuntimeCheckpoints', () => {
     writeTask(task());
     writeTask(task({ id: '2' }));
     publishFailure.taskId = '1';
-    const results = await ensureRuntimeCheckpoints(teamName, workerName, cwd, 'worker_stopped');
-    expect(results).toHaveLength(2);
-    expect(results).toEqual(expect.arrayContaining([
-      { taskId: '1', ok: false, error: 'unexpected_error' },
-      { taskId: '2', ok: true, action: 'published', sequence: 1, path: checkpointPath(1, '2'), previousPayloadIncluded: false },
-    ]));
-    expect(readPayload(checkpointPath(1, '2')).reason).toBe('worker_stopped');
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const results = await ensureRuntimeCheckpoints(teamName, workerName, cwd, 'worker_stopped');
+      expect(results).toHaveLength(2);
+      expect(results).toEqual(expect.arrayContaining([
+        { taskId: '1', ok: false, error: 'unexpected_error' },
+        { taskId: '2', ok: true, action: 'published', sequence: 1, path: checkpointPath(1, '2'), previousPayloadIncluded: false },
+      ]));
+      expect(readPayload(checkpointPath(1, '2')).reason).toBe('worker_stopped');
+      const output = stderr.mock.calls.map(([chunk]) => String(chunk)).join('');
+      expect(output).toContain('task 1');
+      expect(output).toContain('simulated publish failure');
+    } finally {
+      stderr.mockRestore();
+    }
   });
 
   it('leaves a task owned by another worker untouched', async () => {

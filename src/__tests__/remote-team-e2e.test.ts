@@ -8,17 +8,18 @@
  * before the tests: both sides load dist/team, and the leader starts bridge/cli.cjs. Skipped on Windows and without tmux.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { execFileSync, spawn, spawnSync } from 'child_process';
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'child_process';
 import { once } from 'events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, type Dirent } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, type Dirent } from 'fs';
 import { tmpdir } from 'os';
-import { basename, delimiter, isAbsolute, join, relative, sep } from 'path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from 'path';
 import { removeWithPushGuards } from '../team/__tests__/push-guard-cleanup.js';
 import { readTeamConfig } from '../team/monitor.js';
 import { readRemoteLink } from '../team/remote-link.js';
 import { absPath, TeamPaths } from '../team/state-paths.js';
 import { observeProcessIdentity } from '../team/team-owner-epoch.js';
 import { teamListTasks } from '../team/team-ops.js';
+import { privateTmuxSocketDirectory } from '../team/tmux-session.js';
 import type { TeamTask } from '../team/types.js';
 
 const REPO_ROOT = join(import.meta.dirname, '../..');
@@ -40,7 +41,7 @@ const GIT_IDENTITY = {
   GIT_COMMITTER_NAME: 'Test',
   GIT_COMMITTER_EMAIL: 'test@example.invalid',
 };
-/** What a leader must not inherit from the shell that runs the suite: it would name another session, pane or worker. */
+/** What a leader must not inherit from the shell that runs the suite: it would name another session, pane, worker or multiplexer surface. */
 const INHERITED_LEADER_ENV = [
   'TMUX',
   'TMUX_PANE',
@@ -53,6 +54,7 @@ const INHERITED_LEADER_ENV = [
   'OMC_TEAM_WORKER',
   'OMC_TEAM_NAME',
   'SSH_ORIGINAL_COMMAND',
+  'CMUX_SURFACE_ID',
 ];
 /** The longest wait for a condition. Each check decides the outcome; the bound only ends a wait that never holds. */
 const WAIT_MS = 120_000;
@@ -162,16 +164,14 @@ function takeTask(inboxPath) {
   runTeamApi(completeCommand.replace('<claim_token>', claimToken));
 }
 
-let inboxPath;
 let taskDone = false;
 
 const input = createInterface({ input: process.stdin });
 input.on('line', (text) => {
   const match = /Read (\S+\/inbox\.md), execute now/.exec(text);
   if (!match || taskDone) return;
-  inboxPath = match[1];
   try {
-    takeTask(inboxPath);
+    takeTask(match[1]);
   } catch (error) {
     fail(error.message);
   }
@@ -182,10 +182,12 @@ input.on('line', (text) => {
 input.on('close', () => process.exit(129));
 
 function acknowledgeShutdown() {
-  if (!taskDone || inboxPath === undefined) return;
-  const inbox = readFileSync(expandStateRoot(inboxPath), 'utf8');
+  if (!taskDone) return;
+  // The inbox of this worker, under the team state root the agent was started with.
+  const worker = process.env.OMC_TEAM_WORKER.split('/')[1];
+  const inbox = readFileSync(join(process.env.OMC_TEAM_STATE_ROOT, 'workers', worker, 'inbox.md'), 'utf8');
   const target = /^Write your ack to: (\S+)$/m.exec(inbox);
-  if (!inbox.startsWith('# Shutdown Request') || !target) return;
+  if (!/^# Shutdown Request/m.test(inbox) || !target) return;
   writeFileSync(expandStateRoot(target[1]), JSON.stringify({ status: 'accept', reason: 'ok', updated_at: new Date().toISOString() }));
   process.exit(0);
 }
@@ -254,7 +256,6 @@ let fixture: Fixture | undefined;
 let team = '';
 let workerId = '';
 let taskId = '';
-let leaderSocket: string | undefined;
 let commandCount = 0;
 /** The first stage that failed. Every later stage fails at once with its name, instead of waiting for a condition that can no longer hold. */
 let failedStage: string | undefined;
@@ -332,7 +333,9 @@ function hostEnvironment(f: Fixture): Record<string, string> {
 function leaderEnv(session: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const f = fx();
   const env: NodeJS.ProcessEnv = { ...process.env, ...GIT_IDENTITY };
-  for (const name of INHERITED_LEADER_ENV) delete env[name];
+  for (const name of Object.keys(env)) {
+    if (isInheritedLeaderEnv(name)) delete env[name];
+  }
   return {
     ...env,
     OMC_HOME: f.leaderHome,
@@ -340,21 +343,42 @@ function leaderEnv(session: string, extra: Record<string, string> = {}): NodeJS.
     USERPROFILE: f.leaderUser,
     SHELL: '/bin/bash',
     TMUX_TMPDIR: f.leaderTmux,
+    OMC_TEAM_MULTIPLEXER: 'tmux',
     CLAUDE_SESSION_ID: session,
     PATH: [f.leaderBin, f.sshBin, process.env.PATH ?? ''].join(delimiter),
     ...extra,
   };
 }
 
-/** Runs the OMC CLI of the leader in the leader's repository, as the user would in a shell of that session. */
-function runOmc(args: string[], session = LEADER_SESSION, extra: Record<string, string> = {}): Run {
-  const result = spawnSync(process.execPath, [OMC_CLI, ...args], {
+/** The OMC CLI runs that have not ended yet: afterAll ends them before it removes the fixture. */
+const omcChildren = new Set<ChildProcess>();
+
+/** Runs the OMC CLI of the leader in the leader's repository, as the user would in a shell of that session. It is killed after STAGE_MS. */
+async function runOmc(args: string[], session = LEADER_SESSION, extra: Record<string, string> = {}): Promise<Run> {
+  const child = spawn(process.execPath, [OMC_CLI, ...args], {
     cwd: fx().leaderRepo,
     env: leaderEnv(session, extra),
-    encoding: 'utf8',
-    timeout: STAGE_MS,
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
-  return { code: result.status ?? -1, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
+  omcChildren.add(child);
+  const stdout: Buffer[] = [];
+  const stderr: Buffer[] = [];
+  child.stdout?.on('data', (chunk: Buffer) => {
+    stdout.push(chunk);
+  });
+  child.stderr?.on('data', (chunk: Buffer) => {
+    stderr.push(chunk);
+  });
+  const timer = setTimeout(() => {
+    child.kill('SIGKILL');
+  }, STAGE_MS);
+  try {
+    const [code] = (await once(child, 'close')) as [number | null];
+    return { code: code ?? -1, stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8') };
+  } finally {
+    clearTimeout(timer);
+    omcChildren.delete(child);
+  }
 }
 
 /**
@@ -367,6 +391,7 @@ async function runOmcWatched(args: string[]): Promise<Run> {
     env: leaderEnv(LEADER_SESSION),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
+  omcChildren.add(child);
   const out: Buffer[] = [];
   const err: Buffer[] = [];
   child.stdout?.on('data', (chunk: Buffer) => {
@@ -391,12 +416,13 @@ async function runOmcWatched(args: string[]): Promise<Run> {
   } finally {
     clearInterval(watch);
     clearTimeout(limit);
+    omcChildren.delete(child);
   }
 }
 
 /** A team API call of the leader; its JSON envelope is returned. The envelope's `ok` and `data` are the answer. */
-function teamApi(operation: string, input: Record<string, unknown>): Record<string, unknown> {
-  const run = runOmc(['team', 'api', operation, '--input', JSON.stringify(input), '--json']);
+async function teamApi(operation: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const run = await runOmc(['team', 'api', operation, '--input', JSON.stringify(input), '--json']);
   expect(run.code, run.stderr + run.stdout).toBe(0);
   return JSON.parse(run.stdout) as Record<string, unknown>;
 }
@@ -807,7 +833,7 @@ async function remoteLaunchAttempt(): Promise<string | undefined> {
 }
 
 /** Asks the leader to recover the remote worker, and returns the envelope of the answer. */
-function recoverWorker(): Record<string, unknown> {
+async function recoverWorker(): Promise<Record<string, unknown>> {
   return teamApi('recover-worker', { team_name: team, worker: REMOTE });
 }
 
@@ -831,6 +857,37 @@ async function takeoverWindow(): Promise<{ pane: string; env: Record<string, str
       TMUX_PANE: pane,
     },
   };
+}
+
+/** Whether a leader must not inherit the variable: a name of INHERITED_LEADER_ENV, or any HERDR_* of the multiplexer that runs the suite. */
+function isInheritedLeaderEnv(name: string): boolean {
+  return INHERITED_LEADER_ENV.includes(name) || name.startsWith('HERDR_');
+}
+
+/** Whether `path` is a socket tmux gives a private team server: an `o-*.sock` in the folder tmux uses for them. */
+function isPrivateTmuxSocket(path: string): boolean {
+  return dirname(path) === privateTmuxSocketDirectory() && /^o-.*\.sock$/.test(basename(path));
+}
+
+/** The teams in the leader's state, by their folders, so a team whose start failed before it read its name is found too. */
+function teamNamesInState(repo: string): string[] {
+  try {
+    return readdirSync(join(repo, '.omc', 'state', 'team'), { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+  } catch (error) {
+    if (isMissing(error)) return [];
+    throw error;
+  }
+}
+
+/** The newest modification time of the team sources the build compiles; the tests beside them are not part of the build. */
+function newestTeamSourceMtime(): number {
+  let newest = 0;
+  for (const file of filesUnder(join(REPO_ROOT, 'src', 'team'))) {
+    if (!file.includes(`${sep}__tests__${sep}`)) newest = Math.max(newest, statSync(file).mtimeMs);
+  }
+  return newest;
 }
 
 function makeFixture(): Fixture {
@@ -930,13 +987,14 @@ function fakeSshScript(f: Fixture): string {
 
 describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
   beforeAll(() => {
-    if (!existsSync(OMC_CLI) || !existsSync(BUILT_HOST_RUN) || !existsSync(REMOTE_SERVE)) {
-      throw new Error('bridge/cli.cjs and dist/team are missing: build first with npm run build');
+    // The three built files the suite loads must be newer than the sources of src/team: an older build would test the old code.
+    const sources = newestTeamSourceMtime();
+    for (const built of [OMC_CLI, BUILT_HOST_RUN, RUNTIME_CLI]) {
+      if (!existsSync(built) || statSync(built).mtimeMs < sources) {
+        throw new Error(`${relative(REPO_ROOT, built)} is missing or older than src/team: run npm run build first`);
+      }
     }
-    // A copy from an earlier build has no remote reattach; the build script writes the current bundle.
-    if (!existsSync(RUNTIME_CLI) || !readFileSync(RUNTIME_CLI, 'utf8').includes('reattach')) {
-      throw new Error('bridge/runtime-cli.cjs is missing or predates remote reattach: build it with node scripts/build-runtime-cli.mjs');
-    }
+    if (!existsSync(REMOTE_SERVE)) throw new Error('scripts/remote-serve.mjs is missing from the repository');
     fixture = makeFixture();
   });
 
@@ -949,7 +1007,9 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
   });
 
   afterAll(async () => {
-    // Ends what the stages started, whether they passed or not: the leader's tmux server, the host's, and every process under the fixture.
+    // Ends what the stages started, whether they passed or not: the OMC CLI runs first, then the leader's tmux server, the host's, and
+    // every process under the fixture.
+    for (const child of omcChildren) child.kill('SIGKILL');
     const f = fixture;
     if (f === undefined) return;
     // A failed stage prints what names its cause, before the cleanup below removes it. A passing run prints nothing.
@@ -960,21 +1020,25 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
         console.log(`the failure report could not be made: ${(error as Error).message}`);
       }
     }
-    // A stage that failed after the start may not have read the socket yet, so the config is read again.
-    const config = team === '' ? undefined : await readTeamConfig(team, f.leaderRepo).catch(() => null);
-    // The recovery owner runs without the test's directory in its arguments, so it is stopped by the identity the config records.
-    const owner = config?.runtime_owner_epoch;
-    if (owner && observeProcessIdentity(owner) === 'matching') {
-      try {
-        process.kill(owner.pid, 'SIGKILL');
-      } catch {
-        // It has already ended.
+    // The teams come from the leader's state, so a stage that failed before it read the team name still ends its team.
+    for (const name of teamNamesInState(f.leaderRepo)) {
+      const config = await readTeamConfig(name, f.leaderRepo).catch(() => null);
+      // The recovery owner runs without the test's directory in its arguments, so it is stopped by the identity the config records.
+      const owner = config?.runtime_owner_epoch;
+      if (owner && observeProcessIdentity(owner) === 'matching') {
+        try {
+          process.kill(owner.pid, 'SIGKILL');
+        } catch {
+          // It has already ended.
+        }
       }
-    }
-    // Only a server that listens inside the leader's own tmux directory is the test's; any other socket is not touched.
-    const socket = leaderSocket ?? config?.tmux_server_identity?.socket_path;
-    if (socket !== undefined && isInside(socket, f.leaderTmux)) {
-      spawnSync('tmux', ['-S', socket, 'kill-server'], { env: leaderEnv(LEADER_SESSION), stdio: 'ignore' });
+      // Only the server of this team's config is ended, and only on a socket the test's team can have: a private tmux socket, or one
+      // inside the leader's tmux directory. Any other socket, such as the user's own server, is not touched.
+      const socket = config?.tmux_server_identity?.socket_path;
+      if (socket !== undefined && (isPrivateTmuxSocket(socket) || isInside(socket, f.leaderTmux))) {
+        spawnSync('tmux', ['-S', socket, 'kill-server'], { env: leaderEnv(LEADER_SESSION), stdio: 'ignore' });
+        rmSync(socket, { force: true });
+      }
     }
     spawnSync('tmux', ['-L', HOST_TMUX_SOCKET, 'kill-server'], { env: hostEnvironment(f), stdio: 'ignore' });
     endBackgroundSend();
@@ -1013,7 +1077,6 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
     expect(remote).toMatchObject({ host: HOST, workspace: fx().hostRepo });
     expect(config?.workers.find((worker) => worker.name === LOCAL)?.remote).toBeUndefined();
     workerId = remote?.worker_id ?? '';
-    leaderSocket = config?.tmux_server_identity?.socket_path;
 
     await waitUntil(async () => (await hostState()).alive === true);
     expect(hostAgents()).toHaveLength(1);
@@ -1072,7 +1135,7 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
     await waitUntil(async () => bridgeProcesses().length === 0);
     expect(hostAgents()).toHaveLength(1);
 
-    expect(recoverWorker()).toMatchObject({ ok: true, data: { result: { outcome: 'recovered' } } });
+    expect(await recoverWorker()).toMatchObject({ ok: true, data: { result: { outcome: 'recovered' } } });
     const attempt = await remoteLaunchAttempt();
     expect(attempt, 'a launch attempt in the config').toBeDefined();
     expect(attempt).not.toBe(attemptBefore);
@@ -1100,7 +1163,7 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
     // The panel ends once the host has drained the run; recovery must not find it still running.
     await waitUntil(async () => bridgeProcesses().length === 0);
 
-    expect(recoverWorker()).toMatchObject({ ok: true, data: { result: { outcome: 'recovered' } } });
+    expect(await recoverWorker()).toMatchObject({ ok: true, data: { result: { outcome: 'recovered' } } });
     await waitUntil(async () => hostAgents().length === 1);
     expect(agentLaunches()).toHaveLength(launchesBefore + 1);
     expect(hostHead()).toBe(head);
@@ -1110,7 +1173,7 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
   it('sleeps the team with no agent left on the host, and wakes it with its copy kept', async () => {
     const head = hostHead();
 
-    const asleep = runOmc(['team', 'sleep', team, '--json']);
+    const asleep = await runOmc(['team', 'sleep', team, '--json']);
     expect(asleep.code, asleep.stderr + asleep.stdout).toBe(0);
     expect(JSON.parse(asleep.stdout)).toMatchObject({ outcome: 'asleep' });
     await waitUntil(async () => hostAgents().length === 0);
@@ -1118,7 +1181,7 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
     expect(existsSync(hostWorktree())).toBe(true);
     expect(hostHead()).toBe(head);
 
-    const awake = runOmc(['team', 'wake', team, '--json']);
+    const awake = await runOmc(['team', 'wake', team, '--json']);
     expect(awake.code, awake.stderr + awake.stdout).toBe(0);
     await waitUntil(async () => hostAgents().length === 1);
     expect((await hostState()).alive).toBe(true);
@@ -1126,11 +1189,11 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
 
   it('lets another session take the team over from a window on the leader tmux server, and the sync goes on to that leader', async () => {
     const takeoverFrom = await takeoverWindow();
-    let takeover = runOmc(['team', 'takeover', team, '--json'], NEXT_SESSION, takeoverFrom.env);
+    let takeover = await runOmc(['team', 'takeover', team, '--json'], NEXT_SESSION, takeoverFrom.env);
     if (takeover.code === 3) {
       const token = (JSON.parse(takeover.stdout) as { confirm_token?: string }).confirm_token ?? '';
       expect(token, takeover.stdout).not.toBe('');
-      takeover = runOmc(['team', 'takeover', team, '--confirm', token, '--json'], NEXT_SESSION, takeoverFrom.env);
+      takeover = await runOmc(['team', 'takeover', team, '--confirm', token, '--json'], NEXT_SESSION, takeoverFrom.env);
     }
     expect(takeover.code, takeover.stderr + takeover.stdout).toBe(0);
     const config = await readTeamConfig(team, fx().leaderRepo);
@@ -1161,7 +1224,7 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
     expect(leaderHas(BODY_LAST)).toBe(false);
     expect(leaderBranchHead()).not.toBe(last);
 
-    const closed = runOmc(['team', 'shutdown', team], NEXT_SESSION);
+    const closed = await runOmc(['team', 'shutdown', team], NEXT_SESSION);
     // A send still running ends here, so that it does not write into the host's home while the assertions below read it.
     endBackgroundSend();
     // The worker commits are reachable from no other branch, so the worktree and its branch are preserved with the team state, and the

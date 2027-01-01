@@ -36,7 +36,7 @@ const mockCapturePaneContent = vi.fn<(paneId: string, lines?: number) => string>
 );
 vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
-  providerRunningInPane: vi.fn(() => true),
+  providerRunningInPaneAsync: vi.fn(async (): Promise<boolean | null> => true),
   capturePaneContent: (paneId: string, lines?: number) => mockCapturePaneContent(paneId, lines),
 }));
 

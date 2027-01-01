@@ -501,7 +501,7 @@ describe('omc team wake', () => {
     expect(process.exitCode).toBe(4);
   });
 
-  it('--report only reads the last report: no wake-run is started', async () => {
+  it('--report reads the last report when no wake is running: no wake-run is started', async () => {
     mocks.readWakeReport.mockReturnValue(wakeReport([worker('worker-1', 'resumed')]));
 
     await teamCommand(['wake', 'api', '--report']);

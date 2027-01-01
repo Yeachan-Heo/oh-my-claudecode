@@ -228,6 +228,11 @@ describe('teamCommand help output', () => {
     expect(logs[0]).toContain('omc team release <team-name> <worker> [--force]');
   });
 
+  it('says --report waits for the report of a wake that is running', async () => {
+    const logs = await captureLog(() => teamCommand(['--help']));
+    expect(logs[0]).toContain('--report reads the last report, or waits for the report of a wake that is running');
+  });
+
   it('prints api help for omc team api --help', async () => {
     const logs = await captureLog(() => teamCommand(['api', '--help']));
     expect(logs[0]).toContain('Supported operations');
@@ -295,8 +300,8 @@ describe('teamCommand release refusal text', () => {
   it.each([
     ['task_release_failed:3', 'worker-2 is stopped, but its release is not finished: task_release_failed:3. Run the same command again.'],
     ['release_record_failed:worker-2', 'worker-2 is stopped, but its release is not finished: release_record_failed:worker-2. Run the same command again.'],
-    ['provider_cleanup_unverified:worker-2', 'worker-2 was not released, and it may still be running: provider_cleanup_unverified:worker-2. Check its pane, then run the same command again.'],
-    ['pane_cleanup_failed:worker-2:pane_liveness_unknown', 'worker-2 was not released, and it may still be running: pane_cleanup_failed:worker-2:pane_liveness_unknown. Check its pane, then run the same command again.'],
+    ['provider_cleanup_unverified:worker-2', 'worker-2 was not released, and it may still be running: provider_cleanup_unverified:worker-2. Check its pane or the processes named in the warning, then run the same command again.'],
+    ['pane_cleanup_failed:worker-2:pane_liveness_unknown', 'worker-2 was not released, and it may still be running: pane_cleanup_failed:worker-2:pane_liveness_unknown. Check its pane or the processes named in the warning, then run the same command again.'],
     ['team_instance_authority_missing', 'worker-2 was not released: team_instance_authority_missing. Run the same command again.'],
   ])('names the state of the worker for %s', async (code, text) => {
     vi.mocked(readTeamConfig).mockResolvedValueOnce(WORKER_CONFIG);
@@ -334,6 +339,7 @@ describe('teamCommand api operations', () => {
     else process.env.USERPROFILE = previousUserProfile;
     if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
     else process.env.OMC_STATE_DIR = previousStateDir;
+    vi.unstubAllEnvs();
     process.exitCode = 0;
   });
 
@@ -350,6 +356,8 @@ describe('teamCommand api operations', () => {
   });
 
   it('names a known operation in a parse failure, with its help as the next step', async () => {
+    // With CLAUDE_PLUGIN_ROOT set and no omc on PATH, the next step would name the plugin bridge instead of omc.
+    vi.stubEnv('CLAUDE_PLUGIN_ROOT', '');
     const logs = await captureLog(async () => {
       process.exitCode = 0;
       await teamCommand(['api', 'send-message', '--bogus', '--json']);
@@ -362,6 +370,7 @@ describe('teamCommand api operations', () => {
   });
 
   it('prints a parse failure of a known operation on stderr with its help as the next step, and exits 1', async () => {
+    vi.stubEnv('CLAUDE_PLUGIN_ROOT', '');
     const errors: string[] = [];
     const errorSpy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')); });
     try {

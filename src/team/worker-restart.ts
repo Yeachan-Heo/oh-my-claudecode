@@ -1,10 +1,12 @@
 import type { CliHome } from '../shared/types.js';
+import { RemoteError } from '../../scripts/lib/remote-runs.mjs';
 import { containerRuntimeOfBinary } from './container-launch.js';
 import { assertHostRecordedLaunch, recordContainerLaunch } from './container-launch-record.js';
 import { removeWorkerContainer } from './model-contract.js';
 import { readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
 import { isRemoteLaunch, parkRemoteWorker } from './remote-launch.js';
 import { resolveRuntimeCliPath } from './runtime-owner-client.js';
+import { scaleFenceBlocksTeamMutations } from './scaling.js';
 import type { TeamConfig, WorkerInfo, WorkerLaunchDescriptor } from './types.js';
 import { withTeamInstanceLifecycleLock } from './team-instance.js';
 import {
@@ -24,6 +26,7 @@ export type WorkerRestartError =
   | 'worker_not_found'
   | 'worker_liveness_unknown'
   | 'worker_stop_unverified'
+  | `worker_remote_stop_unverified:${string}`
   | 'launch_descriptor_unresolvable'
   | 'stale_state_revision'
   | 'config_commit_failed';
@@ -50,13 +53,13 @@ function delay(ms: number): Promise<void> {
 
 /**
  * Reports why a team config forbids changing a worker's provider or launch record.
- * A recovery or scale-down record blocks while present; a scale-up blocks unless it is committed;
- * a sleep blocks in every phase, because the sleep owns the workers' providers until the team wakes.
+ * A recovery or scale-down record blocks while present. A scale-up blocks only while it is not committed and its owner
+ * process is alive or unknown. A sleep blocks in every phase, because the sleep owns the workers' providers until the team wakes.
  */
 export function teamMutationBlocker(config: TeamConfig): TeamMutationBlock | null {
   const busy = Boolean(config.active_recovery)
     || Boolean(config.active_scale_down)
-    || (config.active_scale_up !== undefined && config.active_scale_up.phase !== 'committed')
+    || scaleFenceBlocksTeamMutations(config)
     || config.sleep !== undefined;
   if (busy) return 'team_mutation_busy';
   if (config.lifecycle_state === 'shutting_down' || config.lifecycle_state === 'stopped') {
@@ -100,6 +103,11 @@ function removeWorkerContainerIfAny(teamName: string, leaderCwd: string, worker:
   }
 }
 
+/** The stop of a remote worker that its host did not confirm. The cause follows the colon: the host's error code, or `worker_missing`. */
+function remoteStopUnverified(cause: string): WorkerRestartError {
+  return `worker_remote_stop_unverified:${cause}`;
+}
+
 async function waitForProviderDeath(attempt: WorkerLaunchAttempt): Promise<boolean> {
   const deadlineAt = Date.now() + STOP_VERIFY_TIMEOUT_MS;
   for (;;) {
@@ -134,12 +142,13 @@ export async function stopWorkerProvider(
 
   // Parked only once the panel state is known: an unknown state leaves the host untouched.
   if (worker.remote) {
+    let parked: { missing: boolean };
     try {
-      const parked = await parkRemoteWorker(worker, { teamName, cwd: config.leader_cwd ?? cwd });
-      if (parked.missing) return { ok: false, error: 'worker_stop_unverified' };
-    } catch {
-      return { ok: false, error: 'worker_stop_unverified' };
+      parked = await parkRemoteWorker(worker, { teamName, cwd: config.leader_cwd ?? cwd });
+    } catch (error) {
+      return { ok: false, error: remoteStopUnverified(error instanceof RemoteError ? error.code : 'host_error') };
     }
+    if (parked.missing) return { ok: false, error: remoteStopUnverified('worker_missing') };
   }
 
   if (liveness === 'dead') {
@@ -169,10 +178,12 @@ function registryAccepts(
   teamName: string,
   workerName: string,
   leaderCwd: string,
+  isRemote: boolean,
   descriptor: WorkerLaunchDescriptor,
 ): boolean {
   // The panel of a remote worker has no container launch record. Its recovery accepts it by its spec path, and so does this check.
-  if (isRemoteLaunch(descriptor, teamName, workerName, leaderCwd)) return true;
+  // Only a remote worker may have such a panel: a local or container worker with the same arguments is checked like any other launch.
+  if (isRemote && isRemoteLaunch(descriptor, teamName, workerName, leaderCwd)) return true;
   try {
     assertHostRecordedLaunch(descriptor, teamName, workerName, leaderCwd);
     return true;
@@ -217,7 +228,7 @@ async function commitWorkerLaunch(
     const oldDescriptor = existing.launch_descriptor;
     if (change.launch) {
       if (!sameLaunch(oldDescriptor, change.launch.from)) return { ok: false, error: 'stale_state_revision' };
-      if (oldDescriptor && !registryAccepts(teamName, workerName, leaderCwd, oldDescriptor)) {
+      if (oldDescriptor && !registryAccepts(teamName, workerName, leaderCwd, existing.remote !== undefined, oldDescriptor)) {
         return { ok: false, error: 'launch_descriptor_unresolvable' };
       }
     }

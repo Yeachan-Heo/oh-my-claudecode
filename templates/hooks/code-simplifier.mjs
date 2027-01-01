@@ -13,6 +13,7 @@
  */
 
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+import { isAuthenticationError, isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
 import {
   existsSync,
   readFileSync,
@@ -120,6 +121,12 @@ async function main() {
     try {
       data = JSON.parse(input);
     } catch {
+      process.stdout.write(JSON.stringify({ continue: true }) + '\n');
+      return;
+    }
+
+    // A Stop at a full context, a user abort and an authentication error are never blocked, and pass before any state is read or written.
+    if (isContextLimitStop(data) || isUserAbort(data) || isAuthenticationError(data)) {
       process.stdout.write(JSON.stringify({ continue: true }) + '\n');
       return;
     }

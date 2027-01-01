@@ -779,7 +779,8 @@ function teamStateOf(team: InterruptedTeam): string {
 /**
  * The candidate of a team's leader, read from its record alone. When the record's boot time matches the boot time the team recorded,
  * the record is from this machine, also after a rename of the host (a Mac that was renamed). A record whose host was forgotten has no
- * machine id or host name, so it is not taken on its boot time.
+ * machine id or host name, so it is not taken on its boot time. A record whose machine id could not be read (machineIdUnreadable) has
+ * no machine id either, so it is dropped the same way.
  */
 function leaderCandidate(team: InterruptedTeam, bootTime: number): RecoverCandidate | null {
   const sessionId = team.config.leader_session_id;

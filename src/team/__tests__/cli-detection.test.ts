@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync } from 'fs';
 import { spawnSync } from 'child_process';
 import { clearSecurityConfigCache } from '../../lib/security-config.js';
-import { detectCli, detectAllClis, probeCli, probeTeamCli } from '../cli-detection.js';
+import { detectCli, detectAllClis, isLiteralSafeBatchPath, probeCli, probeTeamCli } from '../cli-detection.js';
 
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
@@ -368,7 +368,6 @@ describe('cli-detection', () => {
     ['pipe path', 'C:\\Tools\\provider|inject.cmd', spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
     ['less-than path', 'C:\\Tools\\provider<inject.cmd', spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
     ['greater-than path', 'C:\\Tools\\provider>inject.cmd', spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
-    ['parentheses path', 'C:\\Tools\\provider(inject).cmd', spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
     ['quoted path', 'C:\\Tools\\provider"inject.cmd', spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
     ['NUL path', `C:\\Tools\\provider${String.fromCharCode(0)}inject.cmd`, spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
     ['UNC path', '\\\\server\\share\\provider.cmd', spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException })],
@@ -407,6 +406,62 @@ describe('cli-detection', () => {
       error: 'version probe skipped: batch path is not literal-safe',
     });
     expect(mockSpawnSync).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['Polish letters', 'C:\\Users\\Michał\\npm\\provider.cmd'],
+    ['Polish letters with z-dot', 'C:\\Users\\Żółw\\npm\\provider.cmd'],
+    ['CJK directory', 'C:\\工具\\provider.cmd'],
+    ['combining mark', 'C:\\Tools\\cafe\u0301\\provider.cmd'],
+    ['parenthesized x86 directory', 'C:\\Program Files (x86)\\Provider\\provider.cmd'],
+    ['open parenthesis', 'C:\\Tools\\pro(vider.cmd'],
+    ['close parenthesis', 'C:\\Tools\\pro)vider.cmd'],
+    ['apostrophe', "C:\\Users\\O'Brien\\npm\\provider.cmd"],
+    ['at sign', 'C:\\Tools\\pro@vider.cmd'],
+    ['plus', 'C:\\Tools\\pro+vider.cmd'],
+    ['comma', 'C:\\Tools\\pro,vider.cmd'],
+    ['equals', 'C:\\Tools\\pro=vider.cmd'],
+    ['dollar', 'C:\\Tools\\pro$vider.cmd'],
+    ['tilde', 'C:\\RUNNER~1\\pro~vider.cmd'],
+  ])('accepts a literal-safe batch path with %s', (_name, resolvedPath) => {
+    expect(isLiteralSafeBatchPath(resolvedPath)).toBe(true);
+  });
+
+  it.each([
+    ['percent', 'C:\\Tools\\pro%vider.cmd'],
+    ['exclamation', 'C:\\Tools\\pro!vider.cmd'],
+    ['double quote', 'C:\\Tools\\pro"vider.cmd'],
+    ['ampersand', 'C:\\Tools\\pro&vider.cmd'],
+    ['pipe', 'C:\\Tools\\pro|vider.cmd'],
+    ['less-than', 'C:\\Tools\\pro<vider.cmd'],
+    ['greater-than', 'C:\\Tools\\pro>vider.cmd'],
+    ['caret', 'C:\\Tools\\pro^vider.cmd'],
+    ['line feed', 'C:\\Tools\\pro\nvider.cmd'],
+    ['carriage return', 'C:\\Tools\\pro\rvider.cmd'],
+    ['NUL', `C:\\Tools\\pro${String.fromCharCode(0)}vider.cmd`],
+  ])('rejects a batch path containing %s', (_name, resolvedPath) => {
+    expect(isLiteralSafeBatchPath(resolvedPath)).toBe(false);
+  });
+
+  it('runs a Unicode and parenthesized batch path through COMSPEC inside double quotes', () => {
+    restorePlatform = setProcessPlatform('win32');
+    vi.stubEnv('COMSPEC', 'C:\\Windows\\System32\\cmd.exe');
+    mockSpawnSync
+      .mockReturnValueOnce(spawnResult({ status: 0, stdout: 'C:\\Program Files (x86)\\Żółw\\Michał\\provider.cmd\r\n' }))
+      .mockReturnValueOnce(spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException }))
+      .mockReturnValueOnce(spawnResult({ status: 0, stdout: 'provider 7.0.0\r\n' }));
+
+    expect(probeCli('provider')).toEqual({
+      found: true,
+      path: 'C:\\Program Files (x86)\\Żółw\\Michał\\provider.cmd',
+      version: 'provider 7.0.0',
+    });
+    expect(mockSpawnSync).toHaveBeenNthCalledWith(
+      3,
+      'C:\\Windows\\System32\\cmd.exe',
+      ['/d', '/v:off', '/s', '/c', '""C:\\Program Files (x86)\\Żółw\\Michał\\provider.cmd" --version"'],
+      expect.objectContaining({ windowsVerbatimArguments: true }),
+    );
   });
 
   it('preserves the legacy detectAllClis keys', () => {

@@ -1183,11 +1183,12 @@ function isAuthoritativeModeActive(stateDir, mode, loaded, sessionId) {
 }
 
 /**
- * Whether the live Ralph slot of the session is a child of the autopilot run. The ledger names the parent of a slot; a slot with
- * no recorded parent (parent_skill null or absent) is taken as a child of the autopilot, since the autopilot is the workflow that
- * leads a session's Ralph loop.
+ * Whether the Ralph loop of the session is released because its autopilot parent is paused. Needs a Ralph slot in the ledger; a
+ * slot with no recorded parent (parent_skill null or absent) is taken as a child of the autopilot. The loop is released only if it
+ * started no later than the pause: a `/ralph` run after the pause is a new loop. The start is the later readable time of the ledger
+ * slot and of the loop state, since a restarted `/ralph` keeps the old slot time. Without a readable start the loop is not released.
  */
-function isRalphUnderAutopilot(stateDir, sessionId) {
+function isRalphReleasedWithPausedAutopilot(stateDir, sessionId, autopilotState, ralphState) {
   const safeSessionId = sanitizeSessionId(sessionId);
   const ledgerPath = safeSessionId
     ? join(stateDir, "sessions", safeSessionId, "skill-active-state.json")
@@ -1197,7 +1198,11 @@ function isRalphUnderAutopilot(stateDir, sessionId) {
   const parent = typeof slot.parent_skill === "string"
     ? slot.parent_skill.toLowerCase().replace(/^oh-my-claudecode:/, "")
     : "autopilot";
-  return parent === "autopilot";
+  if (parent !== "autopilot") return false;
+  const pausedAt = parseTimestamp(autopilotState?.paused_at);
+  if (pausedAt === null) return false;
+  const starts = [parseTimestamp(slot.started_at), parseTimestamp(ralphState?.started_at)].filter((value) => value !== null);
+  return starts.length > 0 && Math.max(...starts) <= pausedAt;
 }
 
 
@@ -1908,9 +1913,9 @@ async function main() {
 
     // Priority 1: Ralph Loop (explicit persistence mode)
     // Skip if state is stale (older than 2 hours) - prevents blocking new sessions.
-    // A paused autopilot releases the Ralph loop under it, so the loop does not resume the paused run.
+    // A paused autopilot releases a Ralph loop under it that started before the pause, so the loop does not resume the paused run.
     const ralphReleasedWithAutopilot = isCurrentAutopilotState(autopilot.state, directory, autopilot.isGlobal, hasValidSessionId, sessionId) &&
-      isAutopilotPaused(autopilot.state) && isRalphUnderAutopilot(stateDir, sessionId);
+      isAutopilotPaused(autopilot.state) && isRalphReleasedWithPausedAutopilot(stateDir, sessionId, autopilot.state, ralph.state);
     if (
       isAuthoritativeModeActive(stateDir, "ralph", ralph, sessionId) && !isAwaitingConfirmation(ralph.state) &&
       !ralphReleasedWithAutopilot && !isStaleState(ralph.state) &&

@@ -42,9 +42,10 @@ function restoreEnv(name: string, value: string | undefined): void {
   }
 }
 
-afterAll(() => {
+afterAll(async () => {
   restoreEnv('HOME', homeIsolation.previous.home);
   restoreEnv('USERPROFILE', homeIsolation.previous.userProfile);
+  await rm(homeIsolation.root, { recursive: true, force: true });
 });
 
 function taskPath(cwd: string, taskId: string): string {

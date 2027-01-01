@@ -26,7 +26,7 @@ import {
 } from "../inbound-media.js";
 import { deferInboundMedia, renderDeferredMedia, streamToFile, type DeferredFile } from "./deferred-media.js";
 import { BOT_FRAMEWORK_KEYS_URL, BotKeys, verifyBotToken } from "./teams-auth.js";
-import { pairRefusedSender, serveWebhookUntil, type WebhookRoute } from "./webhook-channel.js";
+import { pairRefusedSender, serveWebhookUntil, WebhookStorageError, type WebhookRoute } from "./webhook-channel.js";
 import type { PlatformAdapter } from "./registry.js";
 
 export const TEAMS_PATH = "/api/messages";
@@ -249,12 +249,22 @@ export interface TeamsRouteOptions {
   log?: (line: string) => void;
 }
 
+/** Keeps a conversation reference. A failed write is a server failure, not a malformed activity, so Teams retries it. */
+function rememberReference(store: TeamsReferenceStore, chat: string, reference: TeamsReference): void {
+  try {
+    store.remember(chat, reference);
+  } catch (error) {
+    throw new WebhookStorageError(`Teams conversation reference could not be saved: ${String(error)}`);
+  }
+}
+
 /**
  * The webhook route. The token is verified before the activity is parsed, and its serviceurl claim must name the
  * activity's service URL. The sender gate runs before the message is kept. The conversation reference is stored
  * before the message is handed on; a refused sender's reference is stored only for the home conversation, and only while
- * that conversation has none, so a pairing code has somewhere to go. The files of the message are only named here; they
- * are fetched by the adapter's beforePrompt hook, after the 200 answer.
+ * that conversation has none, so a pairing code has somewhere to go. A reference that cannot be stored fails the request
+ * with 500. The files of the message are only named here; they are fetched by the adapter's beforePrompt hook, after the
+ * 200 answer.
  */
 export function teamsRoute(options: TeamsRouteOptions): WebhookRoute {
   const { appId, tenantId, keys, store, now, requireMention = true, allowed, homeChannel, refused, log } = options;
@@ -282,12 +292,12 @@ export function teamsRoute(options: TeamsRouteOptions): WebhookRoute {
         // Only while the home conversation has no reference, and without the thread suffix: a refused sender must not
         // replace the reference an allowed sender set.
         if (homeChannel !== undefined && inbound.message.chat === homeChannel && store.get(homeChannel) === undefined) {
-          store.remember(inbound.message.chat, { ...inbound.reference, conversationId: inbound.message.chat });
+          rememberReference(store, inbound.message.chat, { ...inbound.reference, conversationId: inbound.message.chat });
         }
         refused?.(inbound.message.senderId);
         return [];
       }
-      store.remember(inbound.message.chat, inbound.reference);
+      rememberReference(store, inbound.message.chat, inbound.reference);
       if (files.length === 0) return [inbound.message];
       return [deferInboundMedia(inbound.message, { typed: typedText(activity), files })];
     },

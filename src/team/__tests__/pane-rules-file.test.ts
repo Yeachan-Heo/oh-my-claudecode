@@ -1,7 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
+import { parse as parseYaml } from 'yaml';
 import type { CliAgentType } from '../model-contract.js';
 import { activePaneRules, resetPaneRulesCacheForTests } from '../pane-rules.js';
 import { detectPaneTrustPromptKind, paneHasActiveTask, paneLooksReady } from '../pane-readiness.js';
@@ -258,5 +260,21 @@ describe('reading the file again', () => {
     vi.advanceTimersByTime(5_000);
     expect(paneLooksReady('READY>', CODEX)).toBe(false);
     expect(warn).not.toHaveBeenCalled();
+  });
+});
+
+describe('the publish step of the pane rules workflow', () => {
+  it('warns and keeps going when the release has no pane-rules.json', () => {
+    const workflow = parseYaml(
+      readFileSync(fileURLToPath(new URL('../../../.github/workflows/pane-rules.yml', import.meta.url)), 'utf8'),
+    ) as { jobs: { publish: { steps: { name?: string; run?: string }[] } } };
+    const script = workflow.jobs.publish.steps.find((step) => step.name === 'Read the published release')?.run ?? '';
+    // The branch taken when the release exists but the rules file is missing.
+    const branch = /if \[ "\$HAS_RULES_FILE" = true \]; then[\s\S]*?\n\s*else\n([\s\S]*?)\n\s*fi\n/.exec(script)?.[1];
+    expect(branch).toBeDefined();
+    expect(branch).toMatch(
+      /^\s*echo "::warning::The release \$TAG has no pane-rules\.json, so its version cannot be compared with this one\."\s*$/m,
+    );
+    expect(branch).not.toMatch(/\bexit\b/);
   });
 });

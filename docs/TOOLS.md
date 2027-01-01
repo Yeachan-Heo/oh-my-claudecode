@@ -2267,7 +2267,9 @@ Before the team state is created, the leader:
 2. sends the leader's commits after the base as a bundle, unless the host already has `HEAD`, and prepares the worker's copy there on branch `omc-remote/<worker_id>`;
 3. writes `remote.json` (mode 0600) in the worker folder and starts the worker's panel, `omc team remote-attach --spec <remote.json>`.
 
-The panel starts the agent on the host once the sync link is up. The leader waits up to 60 seconds for the link to show the new start. Otherwise the start fails with `startup_ack_timeout`, or with `worker_startup_not_ready:remote_agent_ended` when the agent has already ended.
+The panel starts the agent on the host once the sync link is up. The link must connect within 60 seconds, then the host has 180 seconds to report the agent started. Otherwise the start fails with `startup_ack_timeout`, or with `worker_startup_not_ready:remote_agent_ended` when the agent has already ended.
+
+The host reads the agent's readiness wait from `OMC_TEAM_READY_TIMEOUT_MS` in the environment of its `remote-exec` process. The value is clamped to 30 to 120 seconds, and 30 seconds applies when it is unset or not a whole number. The start request carries only the launch attempt and the session to resume, so the leader's value does not reach that wait. The start passes no `-e` to `tmux new-session`, so the agent's session gets the variable only from the environment of the `omc-remote` tmux server (`tmux -L omc-remote`). Set the variable where that server starts, then restart that server; restarting it also stops the agents it runs on the host.
 
 The start is refused before the team state is created for these:
 
@@ -2278,15 +2280,51 @@ The start is refused before the team state is created for these:
 - `This session is off-record, so no worker is started on "build".`
 - `Remote workers cannot be combined with <feature>.` where the feature is `auto-merge`, `OMC_TEAM_PR_FLOW=1`, `OMC_TEAM_STACK_BASE=1`, `OMC_TEAM_RESUME_BRANCH`, `a container backend`, `--repos`, `a custom provider` or `a CLI account`.
 
-A remote worker's model and effort are fixed. `omc team retry` with `--model` or `--effort` on it is refused with `remote_launch_settings_fixed`. A plain retry first stops the worker's agent on the host, then starts a new one in the same copy.
+A remote worker's model and effort are fixed. Only the model written in `team.roleRouting.<role>.model` for the provider that role runs reaches the host; a Claude tier (`HIGH`, `MEDIUM`, `LOW`) reaches it as the alias `opus`, `sonnet` or `haiku`. A tier written for another provider sends no model, and neither does a worker that starts without a task. Without a written model the host uses its own default. `omc team retry` with `--model` or `--effort` on it is refused with `remote_launch_settings_fixed`. A plain retry first stops the worker's agent on the host, then starts a new one in the same copy.
 
 #### Files
 
-The leader sends the files under the worker's `files/in` folder to the host, and the host sends its `files/out` files back to the leader. A file is at most 64 MiB, and a folder holds at most 200 entries. Entries beyond that, and names that are not safe paths, are not sent. Each file that is not sent or is refused is listed in the worker's `remote.log` and `remote-link.json`, and the copy on the host keeps it.
+The leader sends the files under the worker's `files/in` folder to the host, and the host sends its `files/out` files back to the leader. A file is at most 64 MiB. A folder holds at most 200 entries, and the two directions count them as follows:
+
+- Leader to host: the first 200 entries of a folder under `files/in`, by name, are sent, and the others are not. A name that is not a safe path is not sent either. Both are listed in the worker's `remote.log` as `not sent`.
+- Host to leader, `files/out`: the host counts only the files of a folder, not its subfolders, and sends at most 200 of them. A file past that is not sent. The host reports it as the link's `last_error`, as `workers/<worker>/files/out/<path>: more than 200 files in one directory`. The link's `last_error` keeps that message until the link reconnects or the host reports another error; `remote.log` has no line for it, and the file stays on the host.
+- Leader refusing a file from the host: a new file is refused when its folder already holds 200 entries that are not folders. A new folder is refused when its parent holds 200 entries of any kind, so the leader can refuse a folder whose files the host has sent. A file that replaces an existing one is never refused for the limit.
+- On a system that ignores letter case, such as macOS or Windows, a file or folder whose name differs only in letter case from an entry the leader holds is refused with the reason `the leader holds this file under another form of its name: <name>`, where `<name>` is the entry the leader holds. A Windows 8.3 short name of such an entry is refused the same way, and the reason gives the long name. Only macOS takes another Unicode form of a held name as the same name, and stores the file over it. On another system, a name that is found in another Unicode form is refused the same way; where the two forms are two different files, both are stored.
+
+A file under `files/out` that the leader refuses is written to `remote.log` as `<path> was not stored: <reason>`, where `<path>` is the wire path, such as `workers/<worker>/files/out/Report.txt`. The leader keeps the file it had, and `remote-link.json` does not record it. The copy on the host keeps that file, and `omc team shutdown` keeps the copy with `files_not_sent` while the file is still refused at its version.
+
+A file under `files/in` that the host refuses is written to the leader's `remote.log` as `<path> was not stored by the host: <reason>`, for example `workers/<worker>/files/in/Report.txt was not stored by the host: the host holds this file under another form of its name: report.txt`. The host does not keep that file, so it exists only in the leader's `files/in` folder. A file that is not sent (see the limits above) is not on the host either.
 
 #### Connection loss
 
 A lost link does not stop the agent. While the link is down, the panel drops the keys typed into it, and it opens a new connection after a pause that grows. A file that the leader has not confirmed is sent again on the next connection. A verdict is stored only after its commits are in the leader's repository. Ctrl+C while the link is down stops the panel's sync, with exit code 130.
+
+#### A verdict the leader cannot take
+
+A verdict is stored only after its commits are on the leader's worker branch. When the leader's copy of the worker has another branch checked out, or a file in it blocks `git merge --ff-only` (`remote_merge_failed`), the verdict is held and the panel keeps the connection:
+
+- The verdict is not answered, so the host keeps it. The sync tries it again every 5 minutes while the worker runs, and after a restart once the host has sent the verdict's bytes again. There is no time limit.
+- The link stays `connected`, and the reason is in its `held` field in `workers/<worker>/remote-link.json`; `last_error` repeats it, unless the host reports an error of its own. The panel prints the reason once for each change of its text. The leader shows the held work as `remote_work_held` while the worker has open tasks: `omc team status` prints `kind=remote_work_held`, and `omc team wait` ends with `worker_remote_work_held`.
+- Other files and messages go on. Another verdict is held too while the branch cannot move. A second verdict for the same path, such as a new verdict the agent writes, replaces the held one.
+- A head that does not continue the head the verdict was held at keeps it held while the agent runs, if the leader's branch can move to it. It is stored only when a later head continues both that head and the commit the leader's branch is on, or when the agent writes a new verdict; a later head that does not contain that commit is refused with `remote_history_rewritten`. A verdict stored at a later head that continues the held one covers every commit the host added after the hold, including a commit that reverses the work the agent judged: the leader checks only that the held head and the commit the leader's branch is on are ancestors of the later head.
+- The sync does not end while a verdict is held and the agent runs. Once the agent has ended, or the run only drains, a held verdict is judged again at the next retry, at most 5 minutes later: it is stored if its branch can now move, and refused with its reason otherwise. The sync ends once the host has drained the run and no verdict is held; the verdicts still held are refused then. A verdict restored from the link without its bytes is dropped when the run has drained, since the host sends nothing more.
+
+A verdict can also end refused or dropped. Each kind is kept in `workers/<worker>/remote-link.json` for the attempt that made it, up to 16 of each, and the oldest is forgotten first:
+
+- Refused (`rejected_verdicts`): the leader does not store the verdict for its version or head. A verdict that cannot be stored is refused at once when the agent has ended or the run only drains, since no retry follows; a verdict held while the agent runs is refused the same way at the first retry after the run drains. The cases are a branch that cannot move (`remote_merge_failed`), a host that reports no head, a worker history rewritten after the hold (`remote_history_rewritten`), a branch fetch that fails for another reason (refused at once, whatever the state), and a verdict file the leader cannot store, for example because its content is not a valid verdict. A refusal of the same bytes stands for the same version in the same attempt. A refusal that depends on the repository is judged again under the head it was held at, and a new version of the verdict is judged afresh.
+- Dropped (`dropped_verdicts`): the leader does not try the verdict again. This happens to a held verdict restored from the link when the host drains the run without sending its bytes, and to a verdict that the host reports with an error that names its path. That host error is not always final: while the agent runs, the host retries a verdict whose commit failed, and the leader stores it when the retry works. For any other such host error, the host sends the verdict again only when its head or its file changes. A drop stays until a verdict of the same path is stored.
+
+A refusal or a drop shows in these places:
+
+- `remote.log`: `<path> was not stored: <reason>` for a refusal, and `<path> was dropped: the host drained without sending its bytes` for a held verdict that a drained run left without its bytes. A drop from a host error is not logged here.
+- `remote-link.json`: `last_error` shows the reason while it stands, and the verdict is in `rejected_verdicts` or `dropped_verdicts`. After a reconnect, `last_error` no longer shows a dropped reason, so `dropped_verdicts` is the lasting record of a host refusal.
+- The panel, once when its sync ends normally: `[omc] the verdict of <worker> was not stored: <reason>`.
+- `omc team shutdown`, on stderr: `[team/runtime-v2] The verdict of <worker> was not stored: <reason>`, once for each reason, for a worker that has run.
+- The worker, when the leader refuses the content of a verdict the worker sent: a message from the leader that reads `The leader did not store your verdict <path>: <reason>. The verdict must be sent again with changed content.`
+
+For a held verdict, a person fixes the cause in the leader's copy of the worker: check out the branch the reason names, and remove what blocks the fast-forward. Do not commit on that branch while fixing it: a commit the host does not have makes the next try refuse the held verdict with `remote_history_rewritten`. The next try moves the branch by itself, so no command is needed. To move it at once, run `git merge --ff-only refs/omc/remote/<worker_id>` on that branch in the copy. A rewritten history on the host is fixed there. A verdict that is already refused is judged again only when the host sends it again, which happens when its head or the verdict file changes; a fix in the leader's copy does not store it.
+
+If the connection is lost while a verdict is held, the panel keeps the verdict and the head it was held at, and judges the same verdict against that head when the host sends it again. A restart of the panel keeps that head too, whatever its launch attempt: the panel writes each held verdict's path, head and hash into `workers/<worker>/remote-link.json`, and the restarted panel takes them back. The verdict's bytes are not kept there, so the restarted panel judges the verdict against that head only when the host sends its bytes again. A panel of another launch attempt takes them back the same way, since the host sends the same bytes under the same path. It does not take back the `held` reason, which stays empty until the verdict is held again. A panel that ends with an error, such as a failed start, writes the held verdicts and their `held` reason too. While the link reconnects, `last_error` holds the connection's message, and `held` keeps the reason until a fetch of the branch succeeds. Once the link is connected, `last_error` holds the reason again unless the host reports an error of its own; `held` keeps the reason until that fetch succeeds. A run that only drains, such as `omc team shutdown` or recovery, does not hold a verdict whose merge failed: it is refused with the reason.
 
 #### Recovery
 
@@ -2295,6 +2333,8 @@ When a worker's agent or panel is lost, `omc team api recover-worker` first asks
 - No answer, or the host refuses the question: the leader records `worker_liveness_unknown` and changes nothing, including the task files. Run recovery again when the host answers.
 - The agent is still alive on the host: the leader reattaches to it. Its in-progress tasks keep their claim tokens and leases, and nothing new starts.
 - The agent is gone: the leader replaces it. A new agent starts in the same copy, and its tasks get a new claim token. When the host has not drained the worker, the leader first syncs the copy and fetches its branch, so a task that the old agent finished is not given out again.
+
+For a local worker the call waits for `timeout_ms` from 180000 through 300000 (180000 when it is absent). For a remote worker the client waits up to 480 seconds: `timeout_ms` is still checked against 180000 through 300000, but it does not change that wait.
 
 The choice is recorded once in `<recovery_id>.remote-mode.json`, so running recovery again takes the same path. A conversation is resumed through `resume_session_id` in `remote.json`. Replacing the agent keeps the copy and its commits on the host.
 
@@ -2315,9 +2355,9 @@ If the leader has not contacted the host for 24 hours, the host stops the agent,
 - `dirty`: the copy has uncommitted changes.
 - `not_fetched`: the copy has a commit that the leader has not fetched.
 - `undelivered`: the worker is not drained, so a file or message is not yet confirmed.
-- `files_not_sent`: a file under `files/out` was refused by the leader.
+- `files_not_sent`: a verdict or a file under `files/out` was refused, by the leader or by the host.
 
-A kept copy is reported with `Unsaved work was kept on build: <path>`. `--force` does not change this. If the host does not answer, shutdown fails with `worker_remote_cleanup_failed:<worker>: <message>` and keeps the team state, so running shutdown again after the host is back retries the cleanup. With `--force` the shutdown goes on and prints `Remote worker <id> on <host> may still run. On that host run: omc remote revoke <grant>`. When the leader's session ended, the team state is kept even with `--force`. A local copy with unmerged commits still gives `worktrees_preserved`, as before.
+A kept copy is reported with `Unsaved work was kept on build: <path> (<reason>: <description>)`, the reason being one of the four above, for example `(dirty: the copy has uncommitted changes)`. `--force` does not change this. If the host does not answer, shutdown fails with `worker_remote_cleanup_failed:<worker>: <message>` and keeps the team state, so running shutdown again after the host is back retries the cleanup. With `--force` the shutdown goes on and prints `Remote worker <id> on <host> may still run. On that host run: omc remote revoke <grant>`. When the leader's session ended, the team state is kept even with `--force`. A local copy with unmerged commits still gives `worktrees_preserved`, as before.
 
 What stays on the host after shutdown:
 
@@ -2325,7 +2365,7 @@ What stays on the host after shutdown:
 - A kept copy stays as it is: `remote-workers/<worker_id>/` (spec, git worktree and team state) with its branch `omc-remote/<worker_id>` and its ref `refs/omc/remote/<worker_id>` in the host's repository.
 - The grant, the trusted workspaces and the keys are not changed by shutdown.
 
-To get the work of a kept copy, fix the cause and run `omc team shutdown <team>` again: the leader fetches the copy and removes it once no unsaved work is left. To read the work on the host, `git -C <worktree of the copy> log` shows its commits, and `git -C <repository> log refs/omc/remote/<worker_id>` shows the commits the leader has fetched. If the leader reports `remote_branch_switched`, the host's worker branch does not hold the worker's commits. Run `git switch omc-remote/<worker_id>` on the host, then run the same command again.
+To get the work of a kept copy, fix the cause. While the team state exists, run `omc team shutdown <team>` again: the leader fetches the copy and removes it once no unsaved work is left. A shutdown that ends `cleaned` removes the team state, with `remote.log`, `remote-link.json` and the verdict records, even when a copy is kept. After it, the copy on the host holds the refused verdict. A refused verdict is not sent again while its head and its file stay the same, so its copy is kept. Read the verdict there, at `<OMC config root>/remote-workers/<worker_id>/.omc/state/team/<team>/workers/<worker>/verdict.json` (or `verdict-<task>-<attempt>.json`). Then either apply it by hand, or fix the cause and have the agent write the verdict again while it runs; a changed file makes the host send it again. The OMC config root is `OMC_HOME` when it is set, otherwise `${XDG_CONFIG_HOME:-~/.config}/omc` on Linux and `~/.omc` on macOS and Windows. To read the work on the host, `git -C <worktree of the copy> log` shows its commits, and `git -C <repository> log refs/omc/remote/<worker_id>` shows the commits the leader has fetched. If the leader reports `remote_branch_switched`, the host's worker branch does not hold the worker's commits. Run `git switch omc-remote/<worker_id>` on the host, then run the same command again.
 
 #### Errors
 
@@ -2333,12 +2373,15 @@ Errors and warnings on the leader. Host-side errors are listed in [Protocol](#pr
 
 - `worker_liveness_unknown`: recovery could not reach the host. Nothing changed.
 - `worker_remote_cleanup_failed`: a worker could not be fetched or stopped. The team state is kept.
-- `worker_stop_unverified`: a worker could not be parked on the host before a retry or a sleep. The task is not changed.
+- `worker_remote_stop_unverified:<cause>`: a remote worker's agent could not be parked on the host before a retry. The cause is the host's error code, `worker_missing` when the host has no copy of the worker under the current grant, or `host_error` when the error has no code. The task is not changed. A sleep that cannot park a remote worker leaves it running, as described under [Sleep and wake](#sleep-and-wake).
+- `worker_stop_unverified`: a local worker's provider could not be proven stopped before a retry. The task is not changed.
+- `host_outdated`: the host's `worker_probe` answer has another worker protocol than 2. Nothing else is sent to that host. Update OMC on the host, then start the team again.
 - `remote_launch_settings_fixed`: `omc team retry` was given `--model` or `--effort` for a remote worker.
-- `startup_ack_timeout`, `worker_startup_not_ready:remote_agent_ended`: the start did not connect within 60 seconds, or the agent ended.
+- `startup_ack_timeout`, `worker_startup_not_ready:remote_agent_ended`: the link did not connect within 60 seconds, the host did not report the agent started within 180 seconds after that, or the agent ended.
 - `remote_result_not_fetched`: the leader could not fetch the worker's head. The command stops.
 - `remote_branch_switched`: see above.
-- `remote_history_rewritten`, `remote_merge_failed`: not fatal. The commits stay in `refs/omc/remote/<worker_id>`, and the link records the message.
+- `remote_history_rewritten`: not fatal. The verdict is refused with this message, and the panel does not try it again. A verdict that was already held can stay held instead, as described in [A verdict the leader cannot take](#a-verdict-the-leader-cannot-take). The commits stay in `refs/omc/remote/<worker_id>`, and the link records the message.
+- `remote_merge_failed`: not fatal. While the worker runs, the verdict is held and tried again, as described in [A verdict the leader cannot take](#a-verdict-the-leader-cannot-take); a run that only drains, or an agent that has ended, refuses it. Shutdown warns with the same message. The commits stay in `refs/omc/remote/<worker_id>`, and the link records the message.
 - `repo_unrelated`: the host's clone has none of the leader's last 500 commits. Fetch the project on the host first.
 
 #### Limits
@@ -2370,7 +2413,7 @@ An operation that takes the lock of a worker (all except `worker_probe` and `wor
 
 Request: `workspace` (absolute), `commits` (1 to 500 full lower-case commit ids, 40 or 64 hex digits), and `check` with `agent` (a known agent type) and `model`, `effort` and `role` (each a string or null).
 
-Checks, in order: the ceiling is `bypassPermissions`; `git` and `tmux` are on the PATH; the workspace is on the trusted list; it is the root of a git repository; the agent's binary is found. Answer `worker_probe`: `protocol` (1), `omc_version`, `host_id` (a UUID that the host creates once in `remote-host-id` under the config root), `base` (the first of `commits` that the repository has, or null), and `warnings`, a list of `{level, code, message, fix}`. Warnings come only when `OMC_TEAM_PREFLIGHT=1` is in the runner's environment, and then a preflight problem answers `worker_preflight_failed`. The probe writes only `remote-host-id` and creates no worker directory.
+Checks, in order: the ceiling is `bypassPermissions`; `git` and `tmux` are on the PATH; the workspace is on the trusted list; it is the root of a git repository; the agent's binary is found. Answer `worker_probe`: `protocol` (2), `omc_version`, `host_id` (a UUID that the host creates once in `remote-host-id` under the config root), `base` (the first of `commits` that the repository has, or null), and `warnings`, a list of `{level, code, message, fix}`. Warnings come only when `OMC_TEAM_PREFLIGHT=1` is in the runner's environment, and then a preflight problem answers `worker_preflight_failed`. The probe writes only `remote-host-id` and creates no worker directory.
 
 Errors: `capability_unsupported` (a missing tool, or a build without the worker modules), `workspace_not_trusted`, `not_a_git_repository`, `agent_unavailable`, `worker_preflight_failed`, `worker_needs_bypass_ceiling`, `bad_request`.
 
@@ -2433,7 +2476,7 @@ Mode `keep` then answers `stopped`. Mode `remove` keeps the copy when one of the
 - `dirty`: the worktree has a change, as in `worker_state`.
 - `not_fetched`: the worktree HEAD or the tip of `omc-remote/<worker_id>` is not `fetched_head`. Without `fetched_head`, any tip keeps the copy.
 - `undelivered`: the worker is not drained, as in `worker_state`.
-- `files_not_sent`: a file under `files/out` that the leader recorded as `rejected` is still at that version.
+- `files_not_sent`: a verdict or a file under `files/out` that is recorded as `rejected` is still at that version.
 
 Otherwise the copy is removed: its worktree, its branch `omc-remote/<worker_id>`, its ref `refs/omc/remote/<worker_id>`, then its directory, and the answer is `stopped`.
 
