@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseJevConfig } from '../../hooks/jev/config.js';
 import { diagnoseJev, doctorJevCommand, type JevCheck } from '../commands/doctor-jev.js';
 import { holdsPartOfKey, withheldText } from '../../../scripts/lib/jev-key-check.mjs';

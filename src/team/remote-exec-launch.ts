@@ -6,6 +6,7 @@
 import { type Dirent, existsSync, readdirSync, readFileSync } from 'fs';
 import { homedir } from 'os';
 import { delimiter, join } from 'path';
+import { OmcPaths } from '../lib/worktree-paths.js';
 import { WORKER_NAME_SAFE_PATTERN } from './contracts.js';
 import { installExternalPushGuard } from './external-push-guard.js';
 import {
@@ -52,7 +53,7 @@ export function buildRemoteAgentLaunch(input: RemoteAgentLaunchInput): RemoteAge
   const resolveBinary = input.deps?.resolveBinary ?? resolveValidatedBinaryPath;
   const installPushGuard = input.deps?.installPushGuard ?? installExternalPushGuard;
 
-  const stateRoot = join(home, '.omc', 'state', 'team', spec.team);
+  const stateRoot = join(home, OmcPaths.STATE, 'team', spec.team);
   const worktree = join(home, 'worktree');
   const binary = resolveBinary(spec.agent);
   const workerEnv = getWorkerEnv(spec.team, spec.worker, spec.agent, env, spec.role ?? undefined);
