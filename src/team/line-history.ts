@@ -238,7 +238,7 @@ function moveLines(lines: Lines, hunks: Place[]): Lines {
         else if (isEntry(text)) found = entries.get(settingOf(before)) ?? [];
         else found = similarLines(fresh, before, text);
         places = Array.from(found, (i) => hunk.to + i);
-        if (places.length === 0 && before.length >= TELLING_LENGTH) {
+        if (places.length === 0 && (before.length >= TELLING_LENGTH || isEntry(text))) {
           added ??= indexLines(hunks.flatMap((other) => indexOf(other).to.map((next, i): [number, string] => [other.to + i, next])));
           places = added.equal.get(before) ?? [];
           if (places.length === 0 && !isEntry(text) && !name) {
