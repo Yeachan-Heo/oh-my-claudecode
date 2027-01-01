@@ -104,13 +104,15 @@ function snapshotMemoryFor(env) {
 }
 
 // The window a session opened, with the endpoint it was opened on and the pages the session opens in it (tabs, filled by the
-// relay). A window that cannot be opened is reported, and the session goes on without one.
-async function openWindow(wsUrl) {
+// relay). A window that cannot be opened is reported. With the page guard the session goes on with targetId null: the relay opens one
+// at the next new_page, and until then the pages it checks are found through the targets of the browser. Without the guard the
+// session goes on with no window (null), as it always did.
+async function openWindow(wsUrl, guardPages = false) {
   try {
     return { wsUrl, targetId: await openSessionWindow(wsUrl), tabs: [] };
   } catch (error) {
     console.error(`omc-browser: cannot open a window for this session: ${redactUrl(error.message)}`);
-    return null;
+    return guardPages ? { wsUrl, targetId: null, tabs: [] } : null;
   }
 }
 
@@ -124,7 +126,8 @@ async function closeWindow(sessionWindow, { withPopups }) {
   if (sessionWindow === null) return;
   if (withPopups) {
     try {
-      const popups = popupsOf(await listTargets(sessionWindow.wsUrl), [sessionWindow.targetId, ...sessionWindow.tabs]);
+      const roots = [sessionWindow.targetId, ...sessionWindow.tabs].filter((targetId) => targetId !== null);
+      const popups = popupsOf(await listTargets(sessionWindow.wsUrl), roots);
       for (const targetId of popups) if (!sessionWindow.tabs.includes(targetId)) sessionWindow.tabs.push(targetId);
     } catch (error) {
       console.error(`omc-browser: cannot look for the popups of this session: ${redactUrl(error.message)}`);
@@ -137,6 +140,7 @@ async function closeWindow(sessionWindow, { withPopups }) {
       console.error(`omc-browser: cannot close a page of this session: ${redactUrl(error.message)}`);
     }
   }
+  if (sessionWindow.targetId === null) return;
   try {
     await closeTarget(sessionWindow.wsUrl, sessionWindow.targetId);
   } catch (error) {
@@ -210,8 +214,9 @@ async function runSession({ profile, env }) {
     }
     if (requestedSignal !== null) return signalExitCode(requestedSignal);
 
+    const guardPages = env.OMC_BROWSER_PAGE_GUARD === '1';
     if (opensWindow(profile)) {
-      sessionWindow = await openWindow(wsEndpoint);
+      sessionWindow = await openWindow(wsEndpoint, guardPages);
       if (requestedSignal !== null) return signalExitCode(requestedSignal);
     }
 
@@ -239,7 +244,16 @@ async function runSession({ profile, env }) {
       stdio: relayed ? ['pipe', 'pipe', 'inherit'] : 'inherit',
       env: childEnv,
     });
-    if (relayed) relay = relayStdio({ server: child, input: process.stdin, output: process.stdout, sessionWindow, snapshots: snapshotMemoryFor(env) });
+    if (relayed) {
+      relay = relayStdio({
+        server: child,
+        input: process.stdin,
+        output: process.stdout,
+        sessionWindow,
+        snapshots: snapshotMemoryFor(env),
+        guardPages,
+      });
+    }
     const code = await new Promise((resolveExit) => {
       child.on('error', (error) => {
         console.error(`omc-browser: cannot start npx: ${error.message}`);

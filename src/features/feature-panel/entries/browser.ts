@@ -884,6 +884,22 @@ const file: GroupFile = {
         },
       ],
     },
+    {
+      kind: 'option',
+      name: 'OMC_BROWSER_PAGE_GUARD',
+      feature: 'browser',
+      title: 'Block actions on tabs it did not open',
+      summary: 'Refuse clicks, typing and other actions on pages this session did not open. Native Chrome profile only.',
+      switch: { kind: 'env', env: 'OMC_BROWSER_PAGE_GUARD', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'Clicks, typing and other actions on a page this session did not open are refused. Reading such a page still works.',
+        },
+      ],
+    },
     { kind: 'value', name: 'OMC_DISCORD_VOICE_CHANNELS', feature: 'discord-voice' },
     { kind: 'value', name: 'OMC_DISCORD_VOICE_FOLLOW', feature: 'discord-voice' },
     { kind: 'value', name: 'OMC_VOICE_LANG', feature: 'discord-voice' },
