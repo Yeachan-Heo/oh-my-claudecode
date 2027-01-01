@@ -1484,6 +1484,16 @@ const settings: SettingEntry[] = [
     ],
   },
   {
+    kind: 'option',
+    name: 'OMC_TEAM_MAIL_RETRY',
+    feature: 'team-runtime',
+    title: 'Retry team messages that stayed unsent',
+    summary: 'Off by default. Set to 1: OMC sends again a team message that a worker pane did not take.',
+    switch: { kind: 'env', env: 'OMC_TEAM_MAIL_RETRY', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [],
+  },
+  {
     kind: 'value',
     name: 'OMC_TEAM_ENGAGED_PANE_RECHECK_MS',
     feature: 'team-runtime',

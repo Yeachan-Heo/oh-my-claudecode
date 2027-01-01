@@ -618,6 +618,23 @@ async function mailboxTriggerForWorker(
   return withLaunchMarker(trigger, worker, conversation);
 }
 
+/** The trigger text for a mailbox notification; the same text is used when a message is sent and when it is redriven. */
+export async function mailboxTriggerFor(
+  teamName: string,
+  config: TeamConfig,
+  toWorker: string,
+  target: WorkerDispatchTarget,
+  cwd: string,
+): Promise<string> {
+  if (toWorker === 'leader-fixed') return generateLeaderMailboxTriggerMessage(teamName, target.instructionStateRoot);
+  return mailboxTriggerForWorker(
+    teamName,
+    config.workers.find((worker) => worker.name === toWorker),
+    generateMailboxTriggerMessage(teamName, toWorker, 1, target.instructionStateRoot),
+    cwd,
+  );
+}
+
 function hasExactText(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value === value.trim();
 }
@@ -660,7 +677,7 @@ async function readMailboxGuardWithCanonicalLeaderTarget(
   });
 }
 
-async function notifyMailboxTarget(params: {
+export async function notifyMailboxTarget(params: {
   teamName: string;
   toWorker: string;
   triggerMessage: string;
@@ -680,11 +697,17 @@ async function notifyMailboxTarget(params: {
   });
 }
 
-function findWorkerDispatchTarget(
+export interface WorkerDispatchTarget {
+  paneId?: string;
+  workerIndex?: number;
+  instructionStateRoot?: string;
+}
+
+export function findWorkerDispatchTarget(
   teamName: string,
   toWorker: string,
   cwd: string,
-): Promise<{ paneId?: string; workerIndex?: number; instructionStateRoot?: string }>
+): Promise<WorkerDispatchTarget>
 {
   return teamReadConfig(teamName, cwd).then((config) => {
     if (toWorker === 'leader-fixed') {
@@ -1007,14 +1030,7 @@ export async function executeTeamApiOperation(
 
         let message: Awaited<ReturnType<typeof sendDirectMessage>> | null = null;
         const target = await findWorkerDispatchTarget(teamName, toWorker, cwd);
-        const triggerMessage = toWorker === 'leader-fixed'
-          ? generateLeaderMailboxTriggerMessage(teamName, target.instructionStateRoot)
-          : await mailboxTriggerForWorker(
-            teamName,
-            config.workers.find((worker) => worker.name === toWorker),
-            generateMailboxTriggerMessage(teamName, toWorker, 1, target.instructionStateRoot),
-            cwd,
-          );
+        const triggerMessage = await mailboxTriggerFor(teamName, config, toWorker, target, cwd);
         const notificationOutcome = await queueDirectMailboxMessage({
           teamName,
           fromWorker,

@@ -225,6 +225,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'TEAM_TASK_FAILURE_LIMIT',
     'TEAM_WORKER_NOTIFY',
     'TEAM_WORKER_REPORTS',
+    'TEAM_MAIL_RETRY',
     'PANE_RULES_FILE',
     'PANE_RULES_UPDATE',
     'FILE_LOCKS',
