@@ -2,9 +2,9 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { isHostPluginDir, recoverAutoCommand, recoverListCommand, recoverResumeCommand } from '../commands/recover.js';
+import { isHostPluginDir, launchResumed, recoverAutoCommand, recoverListCommand, recoverResumeCommand } from '../commands/recover.js';
 import { hostnameNow, machineIdNow } from '../../../scripts/lib/session-recover.mjs';
-import type { ProcessLookup } from '../../features/session-recovery/scan.js';
+import type { ProcessLookup, RecoverCandidate } from '../../features/session-recovery/scan.js';
 
 const roots: string[] = [];
 const savedEnv = { PATH: process.env.PATH, OMC_FAKE_LOG: process.env.OMC_FAKE_LOG, OMC_RECOVER: process.env.OMC_RECOVER };
@@ -245,6 +245,55 @@ function tmuxEnvBlocks(f: Fixture): Array<Record<string, string>> {
 }
 
 const BOOT = 5000;
+
+// Fake tmux that answers the new-session call with a pane id, as `-P -F '#{pane_id}'` makes it print.
+const PANE_FAKE = [
+  '#!/bin/sh',
+  '{ printf "%s" "$(basename "$0")"; for a in "$@"; do printf "\\t%s" "$a"; done; printf "\\n"; } >> "$OMC_FAKE_LOG"',
+  'for a in "$@"; do if [ "$a" = -P ]; then printf "%s\\n" "%42"; fi; done',
+  'exit 0',
+  '',
+].join('\n');
+
+describe('launchResumed', () => {
+  const candidate = (f: Fixture): RecoverCandidate => ({
+    sessionId: 'abc',
+    interruption: 'test-interruption',
+    bootTime: BOOT,
+    kind: 'interrupted_turn',
+    reason: 'boot-changed',
+    projectRoot: f.project,
+    omcRoot: f.omcRoot,
+    cwd: f.project,
+    permissionMode: 'default',
+    pluginRoot: null,
+    configDir: null,
+  });
+
+  it('returns the id of the new pane and passes the extra variables to the resumed session', () => {
+    const f = fixture();
+    writeFileSync(join(f.bin, 'tmux'), PANE_FAKE);
+    useFake(f);
+    const paneId = launchResumed(candidate(f), 'check the mode', { OMC_TEST_EXTRA: 'from-leader' }, false);
+    expect(paneId).toBe('%42');
+    const [argv] = calls(f);
+    expect(argv[argv.indexOf('-P') + 1]).toBe('-F');
+    expect(argv[argv.indexOf('-F') + 1]).toBe('#{pane_id}');
+    const command = argv[argv.length - 1];
+    expect(command).toContain('OMC_TEST_EXTRA=from-leader');
+    expect(command).toContain("'check the mode'");
+  });
+
+  it('the recover marker of the resumed session wins over an extra variable of the same name', () => {
+    const f = fixture();
+    writeFileSync(join(f.bin, 'tmux'), PANE_FAKE);
+    useFake(f);
+    launchResumed(candidate(f), 'check the mode', { OMC_RECOVER: '0' }, false);
+    const command = calls(f)[0][calls(f)[0].length - 1];
+    expect(command).toContain('OMC_RECOVER=1');
+    expect(command).not.toContain('OMC_RECOVER=0');
+  });
+});
 
 describe('omc recover', () => {
   it('lists the killed ralph session and the plain session killed mid-turn, not a plain session whose turn ended', async () => {

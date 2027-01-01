@@ -2008,10 +2008,11 @@ const recoverCmd = program
 
 recoverCmd
   .command('list')
-  .description('List sessions with an active mode that a restart or a crash interrupted')
-  .option('--json', 'Output as JSON')
+  .description('List sessions with an active mode, and teams, that a restart or a crash interrupted')
+  .option('--json', 'Output as JSON: the interrupted sessions, or the teams with --teams')
+  .option('--teams', 'With --json, print the interrupted teams instead of the sessions')
   .action(async (options) => {
-    process.exitCode = await recoverListCommand({ json: options.json });
+    process.exitCode = await recoverListCommand({ json: options.json, teams: options.teams });
   });
 
 recoverCmd
@@ -2045,7 +2046,7 @@ recoverCmd
 
 recoverCmd
   .command('auto')
-  .description('Resume every session a boot change interrupted (needs OMC_RECOVER=1)')
+  .description('Resume every session and team a boot change interrupted (needs OMC_RECOVER=1)')
   .action(async () => {
     process.exitCode = await recoverAutoCommand({});
   });

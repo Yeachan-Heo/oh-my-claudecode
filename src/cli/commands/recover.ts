@@ -19,11 +19,27 @@ import {
   processInfo,
   readJsonLinesFile,
   readMachineId,
+  readRecoverRecord,
   recoverIndexPath,
   recoverRecordPath,
   resumeLogPath,
 } from '../../../scripts/lib/session-recover.mjs';
-import { type AgeSession, type ProcessLookup, type RecoverCandidate, type SessionScan, type UnknownSession, scanSessions } from '../../features/session-recovery/scan.js';
+import {
+  type AgeSession,
+  candidateForSession,
+  type ProcessLookup,
+  type RecoverCandidate,
+  type SessionScan,
+  scanSessions,
+  type UnknownSession,
+} from '../../features/session-recovery/scan.js';
+import {
+  type InterruptedTeam,
+  type LeaderResumeState,
+  scanInterruptedTeams,
+  settleLeaderResume,
+} from '../../features/session-recovery/teams.js';
+import type { WakeLeaderState, WakeTeamResult } from '../../team/team-wake.js';
 import {
   type DismissResult,
   type DismissTarget,
@@ -399,8 +415,20 @@ function ageVerdictsLocked(
   }, AGE_CUTOFF_LOCK_OPTIONS);
 }
 
-export async function recoverListCommand(options: ScanSettings & { json?: boolean } = {}, out: Out = console.log): Promise<number> {
-  const { globalRoot } = settings(options);
+/** The fields `list --json --teams` prints for one interrupted team. */
+function teamListing(team: InterruptedTeam): Record<string, unknown> {
+  return {
+    name: team.name,
+    projectRoot: team.projectRoot,
+    cwd: team.cwd,
+    workers: team.config.workers.length,
+    sleep: team.config.sleep?.phase ?? null,
+    tooOld: team.tooOld,
+  };
+}
+
+export async function recoverListCommand(options: ScanSettings & { json?: boolean; teams?: boolean } = {}, out: Out = console.log): Promise<number> {
+  const { globalRoot, bootTime } = settings(options);
   const machineProblem = machineIdProblem();
   if (machineProblem) {
     out(`machine id could not be read: ${machineProblem}; nothing listed`);
@@ -408,6 +436,7 @@ export async function recoverListCommand(options: ScanSettings & { json?: boolea
   }
   const { candidates: scanned, unknown: scannedUnknown } = scanAll(options);
   const offers = readOffers(globalRoot);
+  const teamScan = scanInterruptedTeams({ globalRoot, bootTime });
   // Without a readable offers file nothing is dismissed or marked failed: the list still works.
   const shown = scanned
     .filter((candidate) => !isDismissed(offers, targetOf(candidate)))
@@ -418,17 +447,19 @@ export async function recoverListCommand(options: ScanSettings & { json?: boolea
     return target === undefined || !isDismissed(offers, target);
   });
   if (options.json) {
-    out(JSON.stringify(shown.map(({ candidate }) => listedFields(candidate))));
+    out(JSON.stringify(options.teams ? teamScan.teams.map(teamListing) : shown.map(({ candidate }) => listedFields(candidate))));
     return 0;
   }
   if (!offers.ok) out(`${offersUnreadableMessage(globalRoot)}: dismissed and failed offers are not applied`);
-  if (shown.length === 0 && unknown.length === 0) out('no interrupted sessions');
+  if (shown.length === 0 && unknown.length === 0 && teamScan.teams.length === 0) out('no interrupted sessions');
   for (const { candidate, offer } of shown) {
     const failed = offer?.state === 'failed' ? `  failed: ${offer.reason ?? 'unknown reason'}` : '';
     out(`${candidate.sessionId}  ${candidate.kind}  ${candidate.reason}  ${candidate.cwd}${failed}`);
   }
   // The host of these could not be read this time, so their state is unknown. Neither resume nor auto touches them.
   for (const session of unknown) out(`${session.sessionId}  unknown  host-unreadable  ${session.cwd}`);
+  for (const team of teamScan.teams) out(`team ${team.name}  interrupted  ${team.config.workers.length} workers  ${team.cwd}`);
+  for (const file of teamScan.unreadable) out(`could not be read: ${file}`);
   return 0;
 }
 
@@ -496,6 +527,93 @@ function buildResumeCommand(argv: string[], env: Record<string, string>, unsetNa
   return wrapWithLoginShell(`${securityPrefix}${unsetPrefix}${buildTmuxShellCommandWithEnv('claude', argv, env)}`);
 }
 
+/**
+ * The command that resumes a candidate in its tmux pane. `extraEnv` joins the variables of the resumed session, but OMC_RECOVER=1 and the
+ * saved config dir win over it: without a saved config dir CLAUDE_CONFIG_DIR is removed from the environment.
+ */
+function resumeCommand(candidate: RecoverCandidate, prompt: string, extraEnv: Record<string, string>, allowBypass: boolean): string {
+  const argv = ['--resume', candidate.sessionId];
+  if (candidate.pluginRoot && !isHostPluginDir(candidate.pluginRoot, candidate.configDir)) argv.push('--plugin-dir', candidate.pluginRoot);
+  if (candidate.permissionMode === 'bypassPermissions' && allowBypass) argv.push('--dangerously-skip-permissions');
+  argv.push(prompt);
+  // OMC_RECOVER=1 in the tmux session: the resumed session records its host again, so the next interruption can be found.
+  const tmuxEnv: Record<string, string> = { ...extraEnv, OMC_RECOVER: '1' };
+  if (candidate.configDir) tmuxEnv.CLAUDE_CONFIG_DIR = candidate.configDir;
+  else delete tmuxEnv.CLAUDE_CONFIG_DIR;
+  // Without a saved config dir the session uses ~/.claude: a CLAUDE_CONFIG_DIR inherited from the tmux server or from omc is removed.
+  return buildResumeCommand(argv, tmuxEnv, candidate.configDir ? [] : ['CLAUDE_CONFIG_DIR']);
+}
+
+/**
+ * Starts the resumed session in a detached tmux session and returns the id of its pane. The caller checks the resume limit and
+ * reserves and settles the interruption; a tmux failure throws.
+ */
+export function launchResumed(candidate: RecoverCandidate, prompt: string, extraEnv: Record<string, string>, allowBypass: boolean): string {
+  const command = resumeCommand(candidate, prompt, extraEnv, allowBypass);
+  // A tmux server started here takes its environment from this process: the settings.json values stay out of it, and the shell values stay in.
+  const taken = takeLoadedSwitches();
+  try {
+    return tmuxExec(
+      ['new-session', '-d', '-P', '-F', '#{pane_id}', '-s', sessionName(candidate.sessionId), '-c', candidate.cwd, command],
+      { stripTmux: true },
+    ).trim();
+  } finally {
+    Object.assign(process.env, taken);
+  }
+}
+
+/** The owner of a reservation that tmux may start for, or the exit code of the refusal. */
+type LaunchGate = { owner: ReservationOwner } | { code: number };
+
+/**
+ * Checks the resume limit, then reserves the interruption of a candidate and marks it launching, before tmux starts. A refusal is printed,
+ * except an interruption that auto finds dismissed or failed, which gives code 0 and no line.
+ */
+function reserveForLaunch(sid: string, candidate: RecoverCandidate, globalRoot: string, options: ResumeOptions, out: Out): LaunchGate {
+  if (resumesWithin(globalRoot, sid, Date.now()) >= RESUMES_PER_WINDOW) {
+    appendJsonLine(resumeLogPath(globalRoot), { ts: new Date().toISOString(), sessionId: sid, event: 'operator_required' });
+    out(`${sid}: resumed ${RESUMES_PER_WINDOW} times in five minutes; operator required`);
+    return { code: 3 };
+  }
+  // Reserved before tmux starts: another process resuming the same interruption is refused until this one settles it.
+  const target = targetOf(candidate);
+  const lookup = options.processInfo ?? processInfo;
+  let reserved: ReserveResult;
+  try {
+    reserved = reserveOffer(globalRoot, candidate.omcRoot, target, lookup, Date.now(), {
+      auto: options.auto,
+    });
+  } catch (error) {
+    out(`${sid}: ${errorMessage(error)}; not resumed`);
+    return { code: 1 };
+  }
+  if (reserved.outcome !== 'reserved') {
+    if (reserved.outcome === 'settled') return { code: 0 };
+    if (reserved.outcome === 'started') {
+      out(`${sid}: already resumed; not resumed again until its record changes or ten minutes pass`);
+      return { code: 2 };
+    }
+    if (reserved.outcome === 'held') {
+      out(`${sid}: another process is resuming it; not resumed`);
+      return { code: 2 };
+    }
+    out(`${sid}: session record changed after the scan; not resumed`);
+    return { code: 2 };
+  }
+  const { owner } = reserved;
+  try {
+    const marked = markLaunching(globalRoot, candidate.omcRoot, target, owner, Date.now());
+    if (marked !== 'marked') {
+      out(`${sid}: ${marked === 'held' ? 'another process is resuming it' : 'session record changed after the scan'}; not resumed`);
+      return { code: 2 };
+    }
+  } catch (error) {
+    out(`${sid}: ${errorMessage(error)}; not resumed`);
+    return { code: 1 };
+  }
+  return { owner };
+}
+
 function resumeOne(
   sid: string,
   candidate: RecoverCandidate | undefined,
@@ -517,79 +635,29 @@ function resumeOne(
     return 2;
   }
 
-  const argv = ['--resume', sid];
-  if (candidate.pluginRoot && !isHostPluginDir(candidate.pluginRoot, candidate.configDir)) argv.push('--plugin-dir', candidate.pluginRoot);
+  const allowBypass = options.allowBypass === true;
   if (candidate.permissionMode === 'bypassPermissions') {
-    if (options.allowBypass) argv.push('--dangerously-skip-permissions');
-    else out(`${sid}: permission mode not restored (bypassPermissions); pass --allow-bypass to pass the skip flag`);
+    if (!allowBypass) out(`${sid}: permission mode not restored (bypassPermissions); pass --allow-bypass to pass the skip flag`);
   } else if (candidate.permissionMode === null) {
     out(`${sid}: permission mode not recorded; resumed in the default mode`);
   }
-  argv.push(options.prompt ?? DEFAULT_RESUME_PROMPT);
-  // OMC_RECOVER=1 in the tmux session: the resumed session records its host again, so the next interruption can be found.
-  const tmuxEnv: Record<string, string> = { OMC_RECOVER: '1' };
-  if (candidate.configDir) tmuxEnv.CLAUDE_CONFIG_DIR = candidate.configDir;
-  // Without a saved config dir the session uses ~/.claude: a CLAUDE_CONFIG_DIR inherited from the tmux server or from omc is removed.
-  const command = buildResumeCommand(argv, tmuxEnv, candidate.configDir ? [] : ['CLAUDE_CONFIG_DIR']);
+  const prompt = options.prompt ?? DEFAULT_RESUME_PROMPT;
   if (options.dryRun) {
-    out(`${sid}: ${command}`);
+    out(`${sid}: ${resumeCommand(candidate, prompt, {}, allowBypass)}`);
     return 0;
   }
 
-  if (resumesWithin(globalRoot, sid, Date.now()) >= RESUMES_PER_WINDOW) {
-    appendJsonLine(resumeLogPath(globalRoot), { ts: new Date().toISOString(), sessionId: sid, event: 'operator_required' });
-    out(`${sid}: resumed ${RESUMES_PER_WINDOW} times in five minutes; operator required`);
-    return 3;
-  }
-
-  // Reserved before tmux starts: another process resuming the same interruption is refused until this one settles it.
+  const launch = reserveForLaunch(sid, candidate, globalRoot, options, out);
+  if (!('owner' in launch)) return launch.code;
+  const { owner } = launch;
   const target = targetOf(candidate);
-  const lookup = options.processInfo ?? processInfo;
-  let reserved: ReserveResult;
   try {
-    reserved = reserveOffer(globalRoot, candidate.omcRoot, target, lookup, Date.now(), {
-      auto: options.auto,
-    });
-  } catch (error) {
-    out(`${sid}: ${errorMessage(error)}; not resumed`);
-    return 1;
-  }
-  if (reserved.outcome !== 'reserved') {
-    if (reserved.outcome === 'settled') return 0;
-    if (reserved.outcome === 'started') {
-      out(`${sid}: already resumed; not resumed again until its record changes or ten minutes pass`);
-      return 2;
-    }
-    if (reserved.outcome === 'held') {
-      out(`${sid}: another process is resuming it; not resumed`);
-      return 2;
-    }
-    out(`${sid}: session record changed after the scan; not resumed`);
-    return 2;
-  }
-  const { owner } = reserved;
-
-  try {
-    const marked = markLaunching(globalRoot, candidate.omcRoot, target, owner, Date.now());
-    if (marked !== 'marked') {
-      out(`${sid}: ${marked === 'held' ? 'another process is resuming it' : 'session record changed after the scan'}; not resumed`);
-      return 2;
-    }
-  } catch (error) {
-    out(`${sid}: ${errorMessage(error)}; not resumed`);
-    return 1;
-  }
-  // A tmux server started here takes its environment from this process: the settings.json values stay out of it, and the shell values stay in.
-  const taken = takeLoadedSwitches();
-  try {
-    tmuxExec(['new-session', '-d', '-s', sessionName(sid), '-c', candidate.cwd, command], { stripTmux: true });
+    launchResumed(candidate, prompt, {}, allowBypass);
   } catch (error) {
     const reason = `tmux did not start the session: ${errorMessage(error)}`;
     settleSafely(sid, globalRoot, target, owner, reason, out);
     out(`${sid}: ${reason}`);
     return 1;
-  } finally {
-    Object.assign(process.env, taken);
   }
   settleSafely(sid, globalRoot, target, owner, null, out);
   appendJsonLine(resumeLogPath(globalRoot), { ts: new Date().toISOString(), sessionId: sid, event: 'resume' });
@@ -624,6 +692,159 @@ export async function recoverResumeCommand(sids: string[], options: ResumeOption
     code = Math.max(code, resumeOne(sid, byId.get(sid), unknownIds.has(sid), globalRoot, options, out));
   }
   return code;
+}
+
+/** What a team's resume needs from this run of `auto`. */
+interface TeamRun {
+  options: ResumeOptions;
+  globalRoot: string;
+  bootTime: number;
+  out: Out;
+}
+
+/** The error a wake report records when its team's leader was not resumed. */
+const LEADER_NOT_RESUMED = 'leader_not_resumed';
+
+/** The prompt a resumed leader gets: it reads the wake report until every helper of its team is back. */
+function leaderPrompt(team: string): string {
+  return [
+    `The computer restarted. OMC is reopening the workers of team "${team}". Do not start replacements.`,
+    `Run "omc team wake ${team} --report --wait 100". Repeat it until the list is complete, then continue leading the team.`,
+  ].join(' ');
+}
+
+/** The launch variables a resumed leader gets: those of the first Claude helper, for the names this process does not set itself. */
+function leaderLaunchEnv(team: InterruptedTeam): Record<string, string> {
+  const helper = team.config.workers.find((worker) => (worker.launch_descriptor?.provider ?? worker.worker_cli) === 'claude');
+  const env: Record<string, string> = {};
+  for (const [name, value] of Object.entries(helper?.launch_env ?? {})) {
+    if (process.env[name] === undefined) env[name] = value;
+  }
+  return env;
+}
+
+/**
+ * The candidate of a team's leader, read from its record alone. When the record's boot time matches the boot time the team recorded,
+ * the record is from this machine, also after a rename of the host (a Mac that was renamed).
+ */
+function leaderCandidate(team: InterruptedTeam, bootTime: number): RecoverCandidate | null {
+  const sessionId = team.config.leader_session_id;
+  const hostBoot = team.config.host_boot;
+  if (sessionId === undefined || hostBoot === undefined) return null;
+  const recordedBoot = readRecoverRecord(team.omcRoot, sessionId)?.bootTime;
+  const sameMachine = typeof recordedBoot === 'number' && Math.abs(recordedBoot - hostBoot.boot_time) <= BOOT_CHANGE_TOLERANCE_SECONDS;
+  return candidateForSession({ omcRoot: team.omcRoot, projectRoot: team.projectRoot, sessionId, bootTime, sameMachine });
+}
+
+/**
+ * Resumes a team's leader in a tmux pane and wakes the team with that pane. Exit 2 when the leader is not resumed, and nothing of the team
+ * is woken then. The wake report is begun before the leader starts, so the leader does not read the report of an earlier wake.
+ */
+async function resumeLeaderAndWake(team: InterruptedTeam, run: TeamRun): Promise<number> {
+  const { name, projectRoot } = team;
+  const { out, globalRoot, options } = run;
+  const notResumed = (): number => {
+    out(`team ${name}: leader session not resumed; open claude in the project and run omc team takeover ${name}`);
+    return 2;
+  };
+  const leader = leaderCandidate(team, run.bootTime);
+  if (leader === null) {
+    out(`${team.config.leader_session_id ?? 'leader'}: no restart record on this machine; not resumed`);
+    return notResumed();
+  }
+  const sid = leader.sessionId;
+  if (leader.kind === 'degraded_history') {
+    out(`${sid}: degraded_history (transcript missing or unreadable); not resumed`);
+    return notResumed();
+  }
+  if (!existsSync(leader.cwd)) {
+    out(`${sid}: saved cwd ${leader.cwd} does not exist; not resumed`);
+    return notResumed();
+  }
+  const launch = reserveForLaunch(sid, leader, globalRoot, { ...options, auto: true }, out);
+  if (!('owner' in launch)) {
+    if (launch.code === 0) out(`${sid}: dismissed or failed earlier; not resumed`);
+    return notResumed();
+  }
+  const { owner } = launch;
+  const target = targetOf(leader);
+  const { beginWakeReport, failWakeReport, wakeTeam } = await import('../../team/team-wake.js');
+  const endReport = (error: string): void => {
+    try {
+      failWakeReport(name, projectRoot, error);
+    } catch (endError) {
+      out(`team ${name}: wake report not ended: ${errorMessage(endError)}`);
+    }
+  };
+  let begun = false;
+  let paneId = '';
+  let leaderState: WakeLeaderState = 'unknown';
+  let failure: string | null = null;
+  try {
+    await beginWakeReport(name, projectRoot, 'restart');
+    begun = true;
+    paneId = launchResumed(leader, leaderPrompt(name), leaderLaunchEnv(team), options.allowBypass === true);
+    appendJsonLine(resumeLogPath(globalRoot), { ts: new Date().toISOString(), sessionId: sid, event: 'resume' });
+    const state: LeaderResumeState = await settleLeaderResume(paneId);
+    if (state === 'gone') failure = 'the leader pane was gone after the resume';
+    else leaderState = state;
+  } catch (error) {
+    failure = `could not be resumed: ${errorMessage(error)}`;
+  }
+  settleSafely(sid, globalRoot, target, owner, failure, out);
+  if (failure !== null) {
+    out(`${sid}: ${failure}`);
+    if (begun) endReport(LEADER_NOT_RESUMED);
+    return notResumed();
+  }
+  // Only a leader that may wait for an answer is named with a way to attach to its window.
+  const attach = leaderState === 'ready' ? undefined : `Attach with: tmux attach -t ${sessionName(sid)}`;
+  if (attach !== undefined) out(`team ${name}: the leader may be waiting for an answer; attach with tmux attach -t ${sessionName(sid)}`);
+  let result: WakeTeamResult;
+  try {
+    result = await wakeTeam(name, projectRoot, { host: { paneId, leader: leaderState, attach } });
+  } catch (error) {
+    endReport(errorMessage(error));
+    out(`team ${name}: could not be woken: ${errorMessage(error)}`);
+    return 2;
+  }
+  // A wake that refused, or found the team awake, writes no report, so the one begun above is ended here.
+  if (result.report === null) endReport(result.reason ?? 'team_already_awake');
+  for (const line of result.message.split('\n')) out(line);
+  return result.code;
+}
+
+/**
+ * Brings one interrupted team back and returns its exit code. A team that is too old or asleep is left alone. A partly asleep team has its
+ * helpers parked and stays asleep. Any other team has its leader resumed first, then is woken with the leader's pane.
+ */
+async function resumeTeam(team: InterruptedTeam, run: TeamRun): Promise<number> {
+  const { out } = run;
+  if (team.tooOld) {
+    out(`team ${team.name}: too old; not resumed`);
+    return 0;
+  }
+  const phase = team.config.sleep?.phase;
+  if (phase === 'asleep') {
+    out(`team ${team.name}: asleep; wake it with omc team wake ${team.name}`);
+    return 0;
+  }
+  const instanceId = team.config.instance_id;
+  if (instanceId === undefined) {
+    out(`team ${team.name}: no instance id; not resumed`);
+    return 2;
+  }
+  if (phase === 'partial') {
+    const { parkTeamAfterRestart } = await import('../../team/team-relocate.js');
+    const parked = await parkTeamAfterRestart(team.name, team.projectRoot, instanceId, 'asleep');
+    if (!parked.ok) {
+      out(`team ${team.name}: could not be parked: ${parked.message}`);
+      return 2;
+    }
+    out(`team ${team.name}: asleep; wake it with omc team wake ${team.name}`);
+    return 0;
+  }
+  return resumeLeaderAndWake(team, run);
 }
 
 /** Resumes every session a restart interrupted, after the boot time changed. Needs OMC_RECOVER=1. */
@@ -665,9 +886,34 @@ export async function recoverAutoCommand(
     out(`age cutoffs not available: ${errorMessage(error)}; nothing resumed`);
     return 1;
   }
+  const teamScan = scanInterruptedTeams({ globalRoot, bootTime });
+  if (teamScan.teams.length > 0 && (!isTmuxAvailable() || !isClaudeAvailable())) {
+    out('omc recover auto needs tmux and claude on PATH to resume teams; nothing resumed');
+    return 1;
+  }
+  // Teams first, one at a time: an error in one team does not stop the next.
+  const run: TeamRun = { options, globalRoot, bootTime, out };
+  let code = 0;
+  for (const team of teamScan.teams) {
+    try {
+      code = Math.max(code, await resumeTeam(team, run));
+    } catch (error) {
+      out(`team ${team.name}: ${errorMessage(error)}`);
+      code = Math.max(code, 1);
+    }
+  }
+  // A team file that cannot be read may hide its leader, so the sessions are not resumed then, as with an unreadable session record.
+  if (teamScan.unreadable.length > 0) {
+    for (const file of teamScan.unreadable) out(`could not be read: ${file}`);
+    out('the team scan is not complete; sessions not resumed');
+    return Math.max(code, 1);
+  }
+  // The leader of each team was handled with its team above, so it is not resumed a second time as a session.
+  const leaders = new Set(teamScan.teams.map((team) => team.config.leader_session_id));
   const sids: string[] = [];
   for (const candidate of candidates) {
     if (candidate.reason !== 'boot-changed' || candidate.kind === 'degraded_history') continue;
+    if (leaders.has(candidate.sessionId)) continue;
     // A dismissed or failed interruption is not offered again by auto; an explicit resume still takes it.
     const offer = offerOfInterruption(offers.offers, targetOf(candidate));
     if (offer?.state === 'dismissed' || offer?.state === 'failed') continue;
@@ -678,8 +924,8 @@ export async function recoverAutoCommand(
     }
     sids.push(candidate.sessionId);
   }
-  if (sids.length === 0) return 0;
-  return recoverResumeCommand(sids, { ...options, auto: true }, out);
+  if (sids.length === 0) return code;
+  return Math.max(code, await recoverResumeCommand(sids, { ...options, auto: true }, out));
 }
 
 /**

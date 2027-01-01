@@ -117,6 +117,37 @@ export function readWakeReport(cwd: string, teamName: string): WakeReport | null
   }
 }
 
+/**
+ * Starts a fresh wake report for a team that is about to be returned by a restart. It replaces any report an earlier wake left, finished or not,
+ * and lists every parked helper as not attempted, so a reader never takes an old outcome for this one.
+ */
+export async function beginWakeReport(teamName: string, cwd: string, reason: TeamSleepState['reason']): Promise<void> {
+  const current = await loadConfig(teamName, cwd);
+  if (!current) throw new Error('team_not_active');
+  const report: WakeReport = {
+    schema_version: 1,
+    team: teamName,
+    reason,
+    started_at: new Date().toISOString(),
+    finished_at: null,
+    error: null,
+    leader: null,
+    attach: null,
+    workers: notAttemptedWorkers(current.config),
+  };
+  atomicWriteJson(wakeReportPath(cwd, teamName), report);
+}
+
+/**
+ * Ends the current wake report with an error, so a return that stopped before its wake finished does not read as still running.
+ * Throws when there is no readable report to end.
+ */
+export function failWakeReport(teamName: string, cwd: string, error: string): void {
+  const report = readWakeReport(cwd, teamName);
+  if (!report) throw new Error('wake_report_missing');
+  atomicWriteJson(wakeReportPath(cwd, teamName), { ...report, finished_at: new Date().toISOString(), error });
+}
+
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -210,6 +241,22 @@ async function currentConfig(run: WakeRun): Promise<TeamConfig> {
 
 function writeReport(run: WakeRun): void {
   atomicWriteJson(wakeReportPath(run.cwd, run.teamName), run.report);
+}
+
+/** The report rows every parked helper of a team starts with: not attempted, with the launch variables it still lacks. */
+function notAttemptedWorkers(config: TeamConfig): WakeReportWorker[] {
+  return config.workers
+    .filter((worker) => worker.parked)
+    .map((worker): WakeReportWorker => ({
+      name: worker.name,
+      outcome: 'not_attempted',
+      reason: null,
+      task_id: null,
+      task_subject: null,
+      last_saved: null,
+      last_saved_at: null,
+      missing_env: worker.launch_env_missing_names ?? [],
+    }));
 }
 
 const SAVED_TEXT_KEYS = ['summary', 'note'] as const;
@@ -592,18 +639,7 @@ export async function wakeTeam(teamName: string, cwd: string, options: WakeTeamO
         error: null,
         leader: options.host?.leader ?? null,
         attach: options.host?.attach ?? relocation?.attach ?? null,
-        workers: claimed.config.workers
-          .filter((worker) => worker.parked)
-          .map((worker) => ({
-            name: worker.name,
-            outcome: 'not_attempted',
-            reason: null,
-            task_id: null,
-            task_subject: null,
-            last_saved: null,
-            last_saved_at: null,
-            missing_env: worker.launch_env_missing_names ?? [],
-          })),
+        workers: notAttemptedWorkers(claimed.config),
       },
     };
     writeReport(run);
