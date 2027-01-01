@@ -76,7 +76,9 @@ describe('omc acp close and the owner of a run', () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     await runAcp(['close', ID, '--cwd', cwd]);
     expect(process.exitCode).toBe(1);
-    expect(error.mock.calls.flat().join('\n')).toContain('team worker demo/worker-1: Ctrl-C in its pane ends its turn, and Ctrl-C without a turn ends the worker');
+    const message = error.mock.calls.flat().join('\n');
+    expect(message).toContain('team worker demo/worker-1: Ctrl-C in its pane ends its turn, and Ctrl-C without a turn ends the worker');
+    expect(message).toContain('check that the pid still belongs to omc');
     expect(readSession(cwd, ID)?.status).toBe('running');
   });
 

@@ -175,7 +175,8 @@ export function acpCommand(): Command {
       const takesCancel = record.mode === 'session' || record.controlEndpoint !== undefined;
       if (!takesCancel && record.status === 'running' && isTurnOwnerAlive(cwd, record)) {
         const howToStop = record.team_worker !== undefined
-          ? `It is the team worker ${record.team_worker}: Ctrl-C in its pane ends its turn, and Ctrl-C without a turn ends the worker.`
+          ? `It is the team worker ${record.team_worker}: Ctrl-C in its pane ends its turn, and Ctrl-C without a turn ends the worker. ` +
+            'If the pane is gone, check that the pid still belongs to omc: it may be another process by now.'
           : 'Ctrl-C in its terminal stops it; ' +
             'a run in the background stops when that process gets SIGTERM: check first that the pid still belongs to omc. ' +
             'A run of the acp_run tool has no terminal: that process is the MCP server, and the run ends by itself or at its timeout.';
