@@ -73,7 +73,7 @@ describe('saved worker bases after a publication that the leader reflog no longe
     execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe', env: { ...process.env, GIT_EDITOR: 'true' } }).trim()
   );
 
-  async function handOver(probe: Probe, change: Change, log: Log, published: boolean) {
+  async function handOver(probe: Probe, change: Change, log: Log, published: boolean, expires: 'before' | 'after' = 'before') {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
     vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
@@ -103,10 +103,13 @@ describe('saved worker bases after a publication that the leader reflog no longe
     await first.drainAndStop();
     active = undefined;
 
+    const expire = (): void => {
+      git(repoRoot, 'reflog', 'expire', '--expire-unreachable=now', `refs/heads/${fixture.leaderBranch}`);
+    };
     if (published) {
       git(repoRoot, 'merge', '-q', '--no-ff', '-m', 'publish worker', worker.branch);
       git(repoRoot, 'reset', '-q', '--hard', leader);
-      git(repoRoot, 'reflog', 'expire', '--expire-unreachable=now', `refs/heads/${fixture.leaderBranch}`);
+      if (expires === 'before') expire();
     }
     if (change === 'append') {
       await fixture.commitFile(worker.name, 'later.txt', 'later\n');
@@ -137,6 +140,7 @@ describe('saved worker bases after a publication that the leader reflog no longe
     await next.registerWorker(worker.name, base);
     if (rebases) {
       await next.pollOnce();
+      if (expires === 'after') expire();
       git(cwd, 'rebase', change === 'aborts a rebase' ? '--abort' : '--continue');
       expect(fixture.getBranchSha(worker.branch) === saved).toBe(change === 'aborts a rebase');
     }
@@ -159,6 +163,12 @@ describe('saved worker bases after a publication that the leader reflog no longe
   ] as Array<[Probe, Change, Log]>)('holds removed work (first read: %s, worker then: %s, worker reflog: %s)', async (probe, change, log) => {
     expect(await handOver(probe, change, log, true)).toEqual({ reasons: ['worker-base-unknown'], onLeader: false });
   }, 30_000);
+
+  it.each(['aborts a rebase', 'finishes a rebase'] as Change[])(
+    'holds removed work when the leader reflog expires after the next owner found the rebase (worker then: %s)', async (change) => {
+      expect(await handOver('works', change, 'complete', true, 'after')).toEqual({ reasons: ['worker-base-unknown'], onLeader: false });
+    }, 30_000,
+  );
 
   it.each([
     ['works', 'append', 'complete'],

@@ -3555,6 +3555,10 @@ export async function startMergeOrchestrator(
         if (rebaseDir) {
           // A rebase paused across the registration keeps its resolution and the commits after it. The base the worktree
           // started from is durable and is checked against both tips on every use, so it also survives an abort of this rebase.
+          // The leader can have published and removed the saved tip already, and its reflog can expire while the rebase is paused.
+          if (initialBaseSha && savedTip) {
+            entry.pendingBase ??= { baseSha: initialBaseSha, originalSha: savedTip, ...savedLeader };
+          }
           if (entry.pendingBase) {
             const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
             resolvePendingRegistrationBase(entry, { workerSha: entry.lastObservedSha, leaderSha }, rebaseDir);
